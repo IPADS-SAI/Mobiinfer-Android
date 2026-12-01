@@ -14,6 +14,7 @@
 #include "model/common/rope.hpp"
 #include "model/diffusion/dit.hpp"
 #include "model/diffusion/model.hpp"
+#include "model/diffusion/moss_qkv_probe.hpp"
 #include "model_loader.h"
 
 #ifdef GGML_USE_HEXAGON
@@ -287,18 +288,16 @@ namespace MOSSImage {
             if (traits == nullptr || traits->to_float == nullptr) {
                 return 0;
             }
-            const int64_t n_rows = w->ne[1];
-            std::vector<uint8_t> raw((size_t) ggml_nbytes(w));
-            if (ggml_backend_buffer_is_host(w->buffer) && w->data != nullptr) {
-                std::memcpy(raw.data(), w->data, raw.size());
-            } else {
-                ggml_backend_tensor_get(w, raw.data(), 0, raw.size());
+            const char* probe_rows = std::getenv("SD_MOSS_QKV_PROBE_ROWS");
+            const bool sample_only = (!probe_rows || std::strcmp(probe_rows, "0") != 0) && can_sample_qkv_probe_rows(w);
+            const bool profile = std::getenv("SD_PROFILE_SEGMENTS") != nullptr;
+            const int64_t start = profile ? ggml_time_us() : 0;
+            const auto rows = read_qkv_probe_rows(w, *traits, sample_only);
+            if (profile) {
+                LOG_DEBUG("moss_image: qkv readback mode=%s buffer=%s elapsed_ms=%.3f",
+                          sample_only ? "rows" : "full", ggml_backend_buffer_name(w->buffer),
+                          (ggml_time_us() - start) / 1000.0);
             }
-            std::vector<float> dense((size_t) in_dim * n_rows);
-            traits->to_float(raw.data(), dense.data(), (int64_t) dense.size());
-            auto row = [&](int64_t r, std::vector<float>& out) {
-                out.assign(dense.begin() + r * in_dim, dense.begin() + (r + 1) * in_dim);
-            };
             auto corr = [](const std::vector<float>& a, const std::vector<float>& b) {
                 double n = 0.0, da = 0.0, db = 0.0;
                 for (size_t i = 0; i < a.size(); ++i) {
@@ -308,12 +307,8 @@ namespace MOSSImage {
                 }
                 return (da > 0.0 && db > 0.0) ? std::abs(n) / std::sqrt(da * db) : 0.0;
             };
-            std::vector<float> r0, r1, r_other;
-            row(0, r0);
-            row(1, r1);
-            row(n_rows - 1, r_other);
-            const double c_adj   = corr(r0, r1);
-            const double c_other = corr(r0, r_other);
+            const double c_adj   = corr(rows[0], rows[1]);
+            const double c_other = corr(rows[0], rows[2]);
             LOG_DEBUG("moss_image: qkv layout probe corr(adj) = %.4f corr(other) = %.4f", c_adj, c_other);
             if (c_adj < 0.5 * c_other) {
                 return n_head;
