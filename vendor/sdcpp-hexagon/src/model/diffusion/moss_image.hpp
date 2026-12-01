@@ -16,6 +16,10 @@
 #include "model/diffusion/model.hpp"
 #include "model_loader.h"
 
+#ifdef GGML_USE_HEXAGON
+#include "ggml-hexagon.h"
+#endif
+
 namespace MOSSImage {
     struct MOSSImageConfig {
         int64_t dim      = 3072;
@@ -73,6 +77,21 @@ namespace MOSSImage {
         a      = ggml_mul(c, a, ggml_sigmoid(c, gate));
         auto b = ggml_scale(c, ggml_tanh(c, ggml_scale(c, hidden, 1.f / 25.f)), 25.f);
         return ggml_mul(c, a, b);
+    }
+
+    inline ggml_tensor* situ_up_gate(GGMLRunnerContext* ctx, ggml_tensor* up_gate, int64_t ffn_dim) {
+        auto c = ctx->ggml_ctx;
+#ifdef GGML_USE_HEXAGON
+        const char* fused = std::getenv("SD_MOSS_SITU_FUSED");
+        if ((!fused || std::strcmp(fused, "0") != 0) && ggml_backend_is_hexagon(ctx->backend) &&
+            up_gate->type == GGML_TYPE_F32 && up_gate->ne[0] == 2 * ffn_dim && ggml_is_contiguous(up_gate)) {
+            auto op = ggml_glu(c, up_gate, GGML_GLU_OP_SITU, false);
+            if (ggml_backend_supports_op(ctx->backend, op)) {
+                return op;
+            }
+        }
+#endif
+        return situ(c, ggml_ext_slice(c, up_gate, 0, 0, ffn_dim), ggml_ext_slice(c, up_gate, 0, ffn_dim, 2 * ffn_dim));
     }
 
     struct TextBlock : public GGMLBlock {
@@ -154,7 +173,7 @@ namespace MOSSImage {
             y            = norm("norm2", x);
             y            = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(4))), part(3));
             auto up_gate = linear("proj.ffn_up_gate", y);
-            y            = situ(c, ggml_ext_slice(c, up_gate, 0, 0, config.ffn_dim), ggml_ext_slice(c, up_gate, 0, config.ffn_dim, 2 * config.ffn_dim));
+            y            = situ_up_gate(ctx, up_gate, config.ffn_dim);
             y            = linear("proj.ffn_down", y);
             y            = ggml_mul(c, y, part(5));
             return ggml_add(c, x, y);

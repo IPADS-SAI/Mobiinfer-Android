@@ -646,6 +646,7 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1300,6 +1301,7 @@ extern "C" {
     // A: n columns, r rows,
     // result is n / 2 columns, r rows,
     // expects gate in second half of row, unless swapped is true
+    // SITU requires contiguous FP32 rows in [hidden, gate] order.
     GGML_API struct ggml_tensor * ggml_glu(
             struct ggml_context * ctx,
              struct ggml_tensor * a,

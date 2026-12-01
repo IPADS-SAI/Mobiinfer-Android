@@ -9010,6 +9010,7 @@ static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
                 case GGML_GLU_OP_GEGLU:        return HTP_OP_GLU_GEGLU;
                 case GGML_GLU_OP_GEGLU_QUICK:  return HTP_OP_GLU_GEGLU_QUICK;
                 case GGML_GLU_OP_GEGLU_ERF:    return HTP_OP_GLU_GEGLU_ERF;
+                case GGML_GLU_OP_SITU:         return HTP_OP_GLU_SITU;
                 default: break;
             }
             break;
@@ -10121,6 +10122,10 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_GEGLU_ERF:
                     supp = (op->src[0]->type == GGML_TYPE_F32) && ggml_hexagon_supported_activations(sess, op);
+                    break;
+                case GGML_GLU_OP_SITU:
+                    supp = opt_arch == 79 && !op->src[1] && op->src[0]->type == GGML_TYPE_F32 &&
+                           ggml_is_contiguous(op->src[0]) && ggml_hexagon_supported_activations(sess, op);
                     break;
                 default:
                     supp = false;
