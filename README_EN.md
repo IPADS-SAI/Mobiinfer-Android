@@ -12,7 +12,7 @@
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
-[![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
 [中文](README.md) | English
 
@@ -191,4 +191,8 @@ docs/les/                  LES lookahead expert scheduling docs (CN/EN)
 - [Qualcomm Snapdragon Toolchain](https://github.com/snapdragon-toolchain)
 - MiniCPM-V model family
 
-Licensed under MIT — see [LICENSE](LICENSE).
+Licensed under the Apache License 2.0 with additional terms for commercial use:
+commercial use requires a separate commercial cooperation agreement with the
+copyright holder — contact fengerhu1@sjtu.edu.cn. See [LICENSE](LICENSE).
+Third-party components (llama.cpp and others) remain under their own licenses —
+see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -12,7 +12,7 @@
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
-[![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
 中文 | [English](README_EN.md)
 
@@ -205,4 +205,6 @@ docs/les/                  LES 前瞻专家调度说明（中英）
 - [Qualcomm Snapdragon Toolchain](https://github.com/snapdragon-toolchain)
 - MiniCPM-V 系列模型 / MiniCPM-V model family
 
-遵循 MIT 许可，详见 [LICENSE](LICENSE)。
+遵循 Apache License 2.0，并附商用附加条款：商用须与版权方另行签订商业合作协议，
+联系方式 fengerhu1@sjtu.edu.cn。详见 [LICENSE](LICENSE)；本项目基于 llama.cpp 等第三方组件，
+其许可证与归属声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

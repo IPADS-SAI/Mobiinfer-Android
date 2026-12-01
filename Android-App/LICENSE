@@ -1,33 +1,66 @@
-MIT License
+Copyright 2026 Erhu Feng
 
-Copyright (c) 2026 tc-mb
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+    http://www.apache.org/licenses/LICENSE-2.0
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+=======================================================================
+
+ADDITIONAL TERMS (COMMERCIAL USE)
+
+This Android application is licensed under the Apache License, Version 2.0,
+plus the additional terms for commercial use reproduced below. The full
+additional terms, which take precedence over the corresponding permissions of
+the Apache License, Version 2.0 solely with respect to commercial use, are
+stated in the repository-root LICENSE file. The operative part is repeated
+here so this directory is self-contained.
+
+1. Commercial use requires a separate agreement
+
+   "Commercial use" means any use of this application in connection with an
+   activity from which you (or the entity on whose behalf you act) derive
+   revenue, or that is conducted for commercial advantage or monetary
+   compensation. This includes, without limitation: selling, bundling, or
+   pre-loading it into a commercial product or device; providing it as part of
+   a paid cloud or hosted service; using it to provide paid services to third
+   parties; and using it internally in commercial operations.
+
+   Commercial use is permitted only after you have entered into a separate,
+   written commercial cooperation agreement with the copyright holder.
+   Contact the commercial licensing email below to sign one.
+
+     Commercial licensing contact: fengerhu1@sjtu.edu.cn
+
+   Until such an agreement is signed by both parties, the permissions granted
+   by this file do NOT extend to any commercial use.
+
+2. Non-commercial use is unchanged
+
+   Use for personal study, research, teaching, evaluation, and other
+   non-commercial purposes is licensed under the Apache License, Version 2.0,
+   without the need to enter into the agreement described in paragraph 1.
 
 ---
 
 Third-party components
 ======================
 
-The inference engine at the top of the enclosing repository (`MobiInfer-Android`) is a
-fork of llama.cpp and is licensed under the MIT License, Copyright (c) 2023-2026 The ggml
-authors and contributors. See the repository-root `LICENSE` for the full text.
+This application links against the inference engine at the top of the
+enclosing repository (`MobiInfer-Android`), which is a fork of llama.cpp and
+llama.cpp-omni and is licensed under the MIT License, Copyright (c) 2023-2026
+The ggml authors. That MIT grant is unaffected by the additional terms above.
+
+See the repository-root `THIRD_PARTY_NOTICES.md` for the full list of
+third-party components and their licenses, and `licenses/LICENSE-llamacpp`
+for the retained MIT text.
 
 Model weights downloaded at runtime (GGUF / mmproj / CoreML) are distributed by
 their respective publishers under their own terms and are not covered by this
