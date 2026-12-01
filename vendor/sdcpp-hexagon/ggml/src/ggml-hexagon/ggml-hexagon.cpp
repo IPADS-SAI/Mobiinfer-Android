@@ -194,6 +194,7 @@ enum ggml_hexagon_fusion_flags {
     GGML_HEXAGON_FUSE_MUL_MAT_NX    = (1 << 4), // 16
     GGML_HEXAGON_FUSE_MUL_MAT_ID_NX = (1 << 5), // 32
     GGML_HEXAGON_FUSE_GDN_CPY       = (1 << 6), // 64
+    GGML_HEXAGON_FUSE_MOSS_MODULATE = (1 << 7), // 128
 };
 
 static inline bool ggml_hexagon_is_fusion_enabled(int flag) {
@@ -6200,6 +6201,9 @@ static bool ggml_hexagon_precompute_binary_params(
     } else if (is_row_bcast) {
         kernel_type = HTP_BINARY_KERNEL_ROW_BCAST;
         src1_size = src1_row_size_aligned;
+        if (op == HTP_OP_MOSS_MODULATE) {
+            src2_size = src1_row_size_aligned;
+        }
     } else if (is_scalar) {
         src1_size = hex_round_up(ggml_nelements(src1) * elem_size, 128);
         if (src1_size > sess->vtcm_size) {
@@ -9142,6 +9146,48 @@ static bool is_mergeable_mul_mat_id_pair(const ggml_tensor * n1, const ggml_tens
     return true;
 }
 
+static bool ggml_hexagon_fuse_moss_modulate(const ggml_hexagon_session * sess, const ggml_cgraph * graph,
+                                          int i, htp_opnode & node) {
+    if (i + 2 >= graph->n_nodes || strcmp(graph->nodes[i + 2]->name, "moss_image.modulate") != 0 ||
+        !ggml_can_fuse(graph, i, { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD })) {
+        return false;
+    }
+
+    auto * mul = graph->nodes[i];
+    auto * sum = graph->nodes[i + 1];
+    auto * dst = graph->nodes[i + 2];
+    const auto * x = mul->src[0];
+    const auto * scale = mul->src[1];
+    const auto * shift = dst->src[1];
+    if (dst->view_src || sum->src[0] != x || sum->src[1] != mul || dst->src[0] != sum ||
+        ggml_n_dims(scale) != 1 || !ggml_are_same_shape(scale, shift) || scale->ne[0] != x->ne[0]) {
+        return false;
+    }
+    for (const auto * t : { x, scale, shift, static_cast<const ggml_tensor *>(dst) }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+
+    // Parallel row writes can reuse the exact input range. Partial aliasing can clobber an unread row.
+    const auto input = reinterpret_cast<uintptr_t>(x->data);
+    const auto output = reinterpret_cast<uintptr_t>(dst->data);
+    if (input != output && std::max(input, output) - std::min(input, output) < ggml_nbytes(x)) {
+        return false;
+    }
+
+    auto * params = reinterpret_cast<htp_binary_kernel_params *>(node.kernel_params);
+    if (!ggml_hexagon_precompute_binary_params(sess, HTP_OP_MOSS_MODULATE, x, scale, dst, params) ||
+        params->kernel_type != HTP_BINARY_KERNEL_ROW_BCAST) {
+        return false;
+    }
+    node.opcode = HTP_OP_MOSS_MODULATE;
+    node.name = "MOSS_MODULATE";
+    node.inputs = { x, scale, shift };
+    node.outputs = { dst };
+    return true;
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -9177,6 +9223,12 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         }
 
         computed_nodes.reserve(graph->n_nodes);
+        static const bool moss_modulate_fused = [] {
+            const char * env = getenv("SD_MOSS_MODULATE_FUSED");
+            return !env || strcmp(env, "0") != 0;
+        }();
+        const bool fuse_moss_modulate = moss_modulate_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
+            ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE);
 
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
@@ -9185,6 +9237,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             }
 
             htp_opnode node(HTP_OP_INVALID, n);
+            if (fuse_moss_modulate && n->op == GGML_OP_MUL && ggml_hexagon_fuse_moss_modulate(sess, graph, i, node)) {
+                computed_nodes.push_back(std::move(node));
+                i += 2;
+                continue;
+            }
             node.opcode = op_remap_to_htp(n);
             if (node.opcode == HTP_OP_GROUP_NORM && opt_group_norm_scalar) {
                 // Debug switch: force the scalar path so a device bisect can tell

@@ -95,6 +95,12 @@ namespace MOSSImage {
         return situ(c, ggml_ext_slice(c, up_gate, 0, 0, ffn_dim), ggml_ext_slice(c, up_gate, 0, ffn_dim, 2 * ffn_dim));
     }
 
+    inline ggml_tensor* modulate_block(ggml_context* c, ggml_tensor* y, ggml_tensor* scale, ggml_tensor* shift) {
+        auto out = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, scale)), shift);
+        ggml_set_name(out, "moss_image.modulate");
+        return out;
+    }
+
     struct TextBlock : public GGMLBlock {
         MOSSImageConfig config;
 
@@ -154,7 +160,7 @@ namespace MOSSImage {
             auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
             auto part   = [&](int i) { return mod[i]; };
             auto y      = norm("norm1", x);
-            y           = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(1))), part(0));
+            y           = modulate_block(c, y, part(1), part(0));
             auto qkv    = linear("proj.qkv", y);
             if (config.qkv_interleaved_heads > 0) {
                 // [hd, nh, seq, batch] -> [seq, hd, nh, batch] -> [seq, dim, batch]
@@ -172,7 +178,7 @@ namespace MOSSImage {
             y            = ggml_mul(c, y, part(2));
             x            = ggml_add(c, x, y);
             y            = norm("norm2", x);
-            y            = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(4))), part(3));
+            y            = modulate_block(c, y, part(4), part(3));
             auto up_gate = linear("proj.ffn_up_gate", y);
             y            = situ_up_gate(ctx, up_gate, config.ffn_dim);
             y            = linear("proj.ffn_down", y);

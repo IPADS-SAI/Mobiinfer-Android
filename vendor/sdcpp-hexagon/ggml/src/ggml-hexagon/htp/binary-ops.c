@@ -157,13 +157,14 @@ DEFINE_COMPUTE_SAME_SHAPE(div_f32, hvx_div_f32_aaa)
 DEFINE_COMPUTE_SAME_SHAPE(div_f16, hvx_div_f16_aaa)
 
 typedef void (*compute_row_bcast_t)(
-    uint8_t * dst, const uint8_t * src0, const uint8_t * src1,
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1, const uint8_t * src2,
     uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00);
 
 #define DEFINE_COMPUTE_ROW_BCAST(NAME, HVX_FN)                                               \
 static void compute_row_bcast_##NAME(                                                        \
-    uint8_t * dst, const uint8_t * src0, const uint8_t * src1,                               \
-    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                 \
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1, const uint8_t * src2,          \
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                  \
+    (void) src2;                                                                            \
     for (uint32_t r = 0; r < n_rows; r++) {                                                  \
         HVX_FN(dst + r * dst_stride, src0 + r * src0_stride, src1, ne00);                    \
     }                                                                                        \
@@ -177,6 +178,31 @@ DEFINE_COMPUTE_ROW_BCAST(mul_f32, hvx_mul_f32_aaa)
 DEFINE_COMPUTE_ROW_BCAST(mul_f16, hvx_mul_f16_aaa)
 DEFINE_COMPUTE_ROW_BCAST(div_f32, hvx_div_f32_aaa)
 DEFINE_COMPUTE_ROW_BCAST(div_f16, hvx_div_f16_aaa)
+
+static inline HVX_Vector moss_modulate_vec_f32(HVX_Vector x, HVX_Vector scale, HVX_Vector shift) {
+    // Match the two intermediate FP32 roundings of MUL -> ADD -> ADD.
+    const HVX_Vector scaled = hvx_vec_mul_f32_f32(x, scale);
+    return hvx_vec_add_f32_f32(hvx_vec_add_f32_f32(x, scaled), shift);
+}
+
+static void compute_row_bcast_moss_modulate_f32(
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1, const uint8_t * src2,
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {
+    const HVX_Vector * scale = (const HVX_Vector *) src1;
+    const HVX_Vector * shift = (const HVX_Vector *) src2;
+    const uint32_t nvec = ne00 / (VLEN / sizeof(float));
+    const uint32_t tail_bytes = (ne00 * sizeof(float)) % VLEN;
+    for (uint32_t r = 0; r < n_rows; r++) {
+        HVX_Vector * out = (HVX_Vector *) (dst + r * dst_stride);
+        const HVX_Vector * x = (const HVX_Vector *) (src0 + r * src0_stride);
+        for (uint32_t i = 0; i < nvec; i++) {
+            out[i] = moss_modulate_vec_f32(x[i], scale[i], shift[i]);
+        }
+        if (tail_bytes) {
+            hvx_vec_store_a(out + nvec, tail_bytes, moss_modulate_vec_f32(x[nvec], scale[nvec], shift[nvec]));
+        }
+    }
+}
 
 typedef void (*compute_complex_t)(
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_plane,
@@ -483,7 +509,8 @@ static void binary_thread_vector_row_broadcast(unsigned int nth, unsigned int it
     uint32_t ir_prefetch = start_row;
     int spad_idx = 0;
 
-    void * s1_ptr = VTCM_LAYOUT_PTR(void, bctx->vtcm_base, layout->off_src1);
+    const uint8_t * s1_ptr = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_src1);
+    const uint8_t * s2_ptr = layout->src2_size ? VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_src2) : NULL;
 
     for (int k = 0; k < 2 && ir_prefetch < end_row; k++) {
         uint32_t current_block_size = calc_block_size(bctx, ir_prefetch, end_row, ne01, ne02);
@@ -513,7 +540,7 @@ static void binary_thread_vector_row_broadcast(unsigned int nth, unsigned int it
         uint8_t * s0_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
-        compute(d_spad, s0_spad, (const uint8_t *)s1_ptr, current_block_size,
+        compute(d_spad, s0_spad, s1_ptr, s2_ptr, current_block_size,
                 bctx->dst_row_size_aligned, bctx->src0_row_size_aligned, ne00);
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
@@ -1150,6 +1177,11 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     uint8_t * vtcm_src1 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src1);
     if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
         dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), bctx.vtcm_layout.src1_size, 0, src1->ne[0] * elem_size, 1);
+        if (octx->op == HTP_OP_MOSS_MODULATE) {
+            const struct htp_tensor * shift = octx->src[2];
+            uint8_t * vtcm_shift = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src2);
+            dma_queue_push(dma_q, dma_make_data(vtcm_shift, shift->data), bctx.vtcm_layout.src2_size, 0, src1_row_size, 1);
+        }
     } else if (kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR ||
                kparams->kernel_type == HTP_BINARY_KERNEL_REPEAT ||
                kparams->kernel_type == HTP_BINARY_KERNEL_COMPLEX) {
@@ -1233,6 +1265,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
             worker_func = binary_thread_vector_row_broadcast;
             if (src0_type == HTP_TYPE_F32) {
                 switch (octx->op) {
+                    case HTP_OP_MOSS_MODULATE: compute_func = compute_row_bcast_moss_modulate_f32; break;
                     case HTP_OP_ADD: compute_func = compute_row_bcast_add_f32; break;
                     case HTP_OP_SUB: compute_func = compute_row_bcast_sub_f32; break;
                     case HTP_OP_MUL: compute_func = compute_row_bcast_mul_f32; break;
