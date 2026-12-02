@@ -57,7 +57,30 @@ struct htp_group_norm_context {
     uint32_t groups_per_thread;
     uint32_t group_start;
     uint32_t total_groups; // n_groups * ne3
+    // Per-channel affine (src1 = weight, src2 = bias), each [1,1,ne2,1]. When
+    // both are NULL the kernel produces the normalised value only.
+    const float * weight;
+    const float * bias;
 };
+
+// Fused sd.cpp GroupNorm affine: apply the same per-channel F32 mul then add
+// that the separate MUL/ADD binary kernels perform. The affine table is
+// [1,1,ne2,1]; the binary path broadcasts it through the SCALAR kernel, whose
+// per-lane op is a single F32 mul or add, so mimicking that rounding here keeps
+// the result bit-identical to the unfused graph.
+// Mimic the binary MUL then ADD on HTP v79: the SCALAR binary kernel applies a
+// single F32 multiply (Q6_Vsf_vmpy) followed by a single F32 add (Q6_Vsf_vadd),
+// so using those exact intrinsics keeps the affine bit-identical to the
+// separate MUL/ADD nodes.
+static inline HVX_Vector group_norm_affine_vec(HVX_Vector nv, float w, float b) {
+    const HVX_Vector vw = hvx_vec_splat_f32(w);
+    const HVX_Vector vb = hvx_vec_splat_f32(b);
+    /* Same F32 multiply/add forms the unfused MUL and ADD binary kernels emit
+       (hvx-base.h hvx_vec_mul_f32_f32 / hvx_vec_add_f32_f32), so the two
+       roundings stay bit-identical to the separate MUL->ADD nodes. */
+    const HVX_Vector m = hvx_vec_mul_f32_f32(nv, vw);
+    return hvx_vec_add_f32_f32(m, vb);
+}
 
 static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
     const struct htp_group_norm_context * gctx = (const struct htp_group_norm_context *) data;
@@ -154,15 +177,26 @@ static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
         const HVX_Vector vscale = hvx_vec_splat_f32(scale);
         const HVX_Vector vmean  = hvx_vec_splat_f32(mean);
 
-        // Pass 3: normalise.
+        // Pass 3: normalise, optionally applying the fused per-channel affine.
+        const bool affine   = gctx->weight != NULL && gctx->bias != NULL;
         for (uint32_t i2 = c0; i2 < c1; ++i2) {
+            const float w = affine ? gctx->weight[i2] : 1.0f;
+            const float b = affine ? gctx->bias[i2]   : 0.0f;
             for (uint32_t i1 = 0; i1 < ne1; ++i1) {
                 const size_t off = (size_t) i1 * nb1 + (size_t) i2 * nb2 + (size_t) i3 * nb3;
                 const float * x = (const float *) ((const uint8_t *) src->data + off);
                       float * y = (      float *) ((      uint8_t *) dst->data + off);
                 if (scalar_only) {
                     for (uint32_t i0 = 0; i0 < ne0; ++i0) {
-                        y[i0] = (x[i0] - mean) * scale;
+                        float v = (x[i0] - mean) * scale;
+                        if (affine) {
+                            /* Two separate F32 roundings (mul then add), matching the
+                               unfused MUL->ADD binary kernels; keep the compiler from
+                               contracting into an FMA. */
+                            v = v * w;
+                            v = v + b;
+                        }
+                        y[i0] = v;
                     }
                     continue;
                 }
@@ -170,10 +204,20 @@ static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
                 for (; i0 + 32 <= ne0; i0 += 32) {
                     const HVX_Vector v = hvx_vmemu((const HVX_UVector *) (x + i0));
                     const HVX_Vector d = hvx_vec_sub_f32_f32(v, vmean);
-                    hvx_vmemu((HVX_UVector *) (y + i0)) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d, vscale));
+                    HVX_Vector nv = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d, vscale));
+                    if (affine) {
+                        nv = group_norm_affine_vec(nv, w, b);
+                    }
+                    hvx_vmemu((HVX_UVector *) (y + i0)) = nv;
                 }
                 for (; i0 < ne0; ++i0) {
-                    y[i0] = (x[i0] - mean) * scale;
+                    float v = (x[i0] - mean) * scale;
+                    if (affine) {
+                        /* Two separate F32 roundings, matching the unfused MUL/ADD. */
+                        v = v * w;
+                        v = v + b;
+                    }
+                    y[i0] = v;
                 }
             }
         }
@@ -230,6 +274,65 @@ int op_group_norm(struct htp_ops_context * octx) {
 
     FARF(HIGH, "group_norm: (%ux%ux%ux%u) groups=%u cpg=%u eps=%f type=%u\n",
          src->ne[0], src->ne[1], src->ne[2], src->ne[3], n_groups, gctx.cpg, eps, dst->type);
+
+    work_queue_run(octx->ctx->work_queue, group_norm_thread, &gctx, octx->n_threads);
+
+    return HTP_STATUS_OK;
+}
+
+// GROUP_NORM with the sd.cpp per-channel affine folded in: same reduction and
+// normalise as op_group_norm, then y = y*weight[c] + bias[c] in the final pass.
+int op_group_norm_affine(struct htp_ops_context * octx) {
+    const struct htp_tensor * dst  = octx->dst;
+    const struct htp_tensor * src  = octx->src[0];
+    const struct htp_tensor * w    = octx->src[1];
+    const struct htp_tensor * b    = octx->src[2];
+
+    if (!w || !b || w->type != HTP_TYPE_F32 || b->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 || src->nb[0] != sizeof(float)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t n_groups = (uint32_t) octx->op_params[0];
+    float eps;
+    memcpy(&eps, &octx->op_params[1], sizeof(float));
+
+    const uint32_t ne2 = src->ne[2];
+    if (n_groups == 0 || ne2 % n_groups != 0) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src->ne[3] != dst->ne[3] || src->ne[2] != dst->ne[2] ||
+        src->ne[1] != dst->ne[1] || src->ne[0] != dst->ne[0]) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    // Affine tables are laid out as [1,1,ne2,1]: one scalar per channel.
+    if ((uint32_t) w->ne[0] * w->ne[1] * w->ne[2] * w->ne[3] != ne2 ||
+        (uint32_t) b->ne[0] * b->ne[1] * b->ne[2] * b->ne[3] != ne2) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    struct htp_group_norm_context gctx = {
+        .octx         = octx,
+        .n_groups     = n_groups,
+        .cpg          = ne2 / n_groups,
+        .eps          = eps,
+        .total_groups = n_groups * src->ne[3],
+        .weight       = (const float *) w->data,
+        .bias         = (const float *) b->data,
+    };
+    gctx.group_elems = src->ne[0] * src->ne[1] * gctx.cpg;
+
+    if (gctx.total_groups == 0) {
+        return HTP_STATUS_OK;
+    }
+
+    gctx.groups_per_thread = fastdiv(gctx.total_groups + octx->n_threads - 1, &octx->n_threads_div);
+    gctx.group_start       = 0;
+
+    FARF(HIGH, "group_norm_affine: (%ux%ux%ux%u) groups=%u cpg=%u eps=%f\n",
+         src->ne[0], src->ne[1], src->ne[2], src->ne[3], n_groups, gctx.cpg, eps);
 
     work_queue_run(octx->ctx->work_queue, group_norm_thread, &gctx, octx->n_threads);
 

@@ -195,6 +195,7 @@ enum ggml_hexagon_fusion_flags {
     GGML_HEXAGON_FUSE_MUL_MAT_ID_NX = (1 << 5), // 32
     GGML_HEXAGON_FUSE_GDN_CPY       = (1 << 6), // 64
     GGML_HEXAGON_FUSE_MOSS_MODULATE = (1 << 7), // 128
+    GGML_HEXAGON_FUSE_GROUP_NORM_AFFINE = (1 << 8), // 256
 };
 
 static inline bool ggml_hexagon_is_fusion_enabled(int flag) {
@@ -3756,6 +3757,89 @@ struct ggml_hexagon_opbatch {
         return true;
     }
 
+    // Match a binary node whose src1 is the per-channel affine table used by
+    // ggml_ext_group_norm: shape [1,1,C,1], same channel count as the norm.
+    static const ggml_tensor * group_norm_affine_operand(const htp_opnode & node, const ggml_tensor * norm_out) {
+        const ggml_tensor * s0 = node.src0();
+        const ggml_tensor * s1 = node.src1();
+        const ggml_tensor * t;
+        if (s0 == norm_out || (s0 && s1 && s0->data == norm_out->data)) {
+            t = s1;
+        } else if (s1 == norm_out || (s0 && s1 && s1->data == norm_out->data)) {
+            t = s0;
+        } else {
+            return nullptr;
+        }
+        if (!t || t->ne[0] != 1 || t->ne[1] != 1 || t->ne[3] != 1) return nullptr;
+        if (t->ne[2] != norm_out->ne[2]) return nullptr;
+        return t;
+    }
+
+    // Fuse the sd.cpp GroupNorm affine (GROUP_NORM -> in-place MUL(w) -> in-place
+    // ADD(b)) into a single GROUP_NORM_AFFINE op. w/b are [1,1,C,1]; the ne[2]
+    // broadcast routes each round to the SCALAR binary kernel, whose per-lane
+    // op is a F32 mul/add. The kernel repeats that exact rounding after its
+    // normalise step, so the result stays bit-identical. Streaming fusion: the
+    // MUL arrives first, then the ADD.
+    bool try_fuse_group_norm_affine(const htp_opnode & node) {
+        if (n_ops == 0) return false;
+        htp_opnode & last = ops[n_ops - 1];
+        const ggml_tensor * norm_out = last.dst();
+        if (!norm_out || !ggml_hexagon_tensor_is_fuseable(norm_out)) return false;
+
+        if (node.opcode == HTP_OP_MUL) {
+            if (last.opcode != HTP_OP_GROUP_NORM) return false;
+            const ggml_tensor * w = group_norm_affine_operand(node, norm_out);
+            if (!w || !ggml_are_same_shape(norm_out, node.dst())) return false;
+            if (!try_fuse_common(w, node.dst())) return false;
+
+            last.opcode = HTP_OP_GROUP_NORM_AFFINE;
+            last.name   = "GROUP_NORM+MUL";
+            last.inputs.clear();
+            last.inputs.push_back(last.src0());
+            last.inputs.push_back(w);
+            last.outputs.clear();
+            last.outputs.push_back(node.dst());
+            last.fused.push_back(node.node);
+
+            htp_op_desc & o = h_ops[n_ops - 1];
+            o.opcode = HTP_OP_GROUP_NORM_AFFINE;
+            o.src[0] = add_tensor(last.src0());
+            o.src[1] = add_tensor(w);
+            for (uint32_t s = 2; s < HTP_OP_MAX_INPUTS; s++) {
+                o.src[s] = 0xffff;
+            }
+            o.dst[0] = add_tensor(node.dst());
+            for (uint32_t d = 1; d < HTP_OP_MAX_OUTPUTS; d++) {
+                o.dst[d] = 0xffff;
+            }
+            HEX_VERBOSE("ggml-hex: %s fused GROUP_NORM+MUL (#%u)\n", sess->c_name(), n_ops - 1);
+            return true;
+        }
+
+        if (node.opcode == HTP_OP_ADD) {
+            if (last.opcode != HTP_OP_GROUP_NORM_AFFINE) return false;
+            const ggml_tensor * b = group_norm_affine_operand(node, norm_out);
+            if (!b || !ggml_are_same_shape(norm_out, node.dst())) return false;
+            if ((size_t) last.inputs.size() < 2 || !last.inputs[1]) return false;
+            if (!try_fuse_common(b, node.dst())) return false;
+
+            last.name = "GROUP_NORM+MUL+ADD";
+            last.inputs.push_back(b);
+            last.outputs.clear();
+            last.outputs.push_back(node.dst());
+            last.fused.push_back(node.node);
+
+            htp_op_desc & o = h_ops[n_ops - 1];
+            o.src[2] = add_tensor(b);
+            o.dst[0] = add_tensor(node.dst());
+            HEX_VERBOSE("ggml-hex: %s fused GROUP_NORM+MUL+ADD (#%u)\n", sess->c_name(), n_ops - 1);
+            return true;
+        }
+
+        return false;
+    }
+
     bool try_fuse_mul_mat_add(const htp_opnode & node) {
         if (n_ops == 0) return false;
         if (node.opcode != HTP_OP_ADD) return false;
@@ -4213,6 +4297,7 @@ struct ggml_hexagon_opbatch {
         if (ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_NX)    && try_fuse_mul_mat_nx(node))    return true;
         if (ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_ID_NX) && try_fuse_mul_mat_id_nx(node)) return true;
         if (ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_GDN_CPY)       && try_fuse_gdn_cpy(node))       return true;
+        if (ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_GROUP_NORM_AFFINE) && try_fuse_group_norm_affine(node)) return true;
         return false;
     }
 };
@@ -9213,6 +9298,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             extra->flags &= ~GGML_HEXAGON_TENSOR_FUSEABLE;
 
             if (graph->nodes[i]->op == GGML_OP_RMS_NORM && ggml_can_fuse(graph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+                extra->flags |= GGML_HEXAGON_TENSOR_FUSEABLE;
+            } else if (graph->nodes[i]->op == GGML_OP_GROUP_NORM && ggml_can_fuse(graph, i, { GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
                 extra->flags |= GGML_HEXAGON_TENSOR_FUSEABLE;
             } else if (graph->nodes[i]->op == GGML_OP_MUL_MAT || graph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
                 if ((i + 1 < graph->n_nodes && graph->nodes[i + 1]->op == GGML_OP_ADD && ggml_can_fuse(graph, i, { graph->nodes[i]->op, GGML_OP_ADD })) ||

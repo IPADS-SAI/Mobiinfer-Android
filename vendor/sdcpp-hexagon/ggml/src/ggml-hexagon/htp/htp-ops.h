@@ -125,6 +125,7 @@ enum htp_op_code {
     HTP_OP_CONV_2D,
     HTP_OP_GLU_SITU,
     HTP_OP_MOSS_MODULATE,
+    HTP_OP_GROUP_NORM_AFFINE,
 
     HTP_OP_INVALID
 };

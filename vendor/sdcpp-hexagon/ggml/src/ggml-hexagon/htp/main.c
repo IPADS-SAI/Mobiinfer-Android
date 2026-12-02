@@ -1024,6 +1024,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_GROUP_NORM:
             return op_group_norm(octx);
 
+        case HTP_OP_GROUP_NORM_AFFINE:
+            return op_group_norm_affine(octx);
+
         case HTP_OP_ROPE_APPLY:
             return op_rope_apply(octx);
         case HTP_OP_CONV_2D:
