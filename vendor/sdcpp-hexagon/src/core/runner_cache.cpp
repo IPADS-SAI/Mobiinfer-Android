@@ -69,7 +69,11 @@ namespace sd {
             ggml_backend_tensor_get(source, data.data(), 0, data.size());
             ggml_backend_tensor_set(entry->tensor, data.data(), 0, data.size());
         } else {
-            ggml_backend_tensor_copy(source, entry->tensor);
+            // Both tensors live in device buffers on this backend, so let the device
+            // perform the copy (DMA) instead of bouncing the tensor through host
+            // memory. The op is queued in-order; capture()'s synchronize below still
+            // guarantees the cached copy is complete before it returns.
+            ggml_backend_tensor_copy_async(backend, backend, source, entry->tensor);
         }
         status = GGML_STATUS_SUCCESS;
         return entry;
