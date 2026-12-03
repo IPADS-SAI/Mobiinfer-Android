@@ -163,9 +163,8 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
     const uint32_t tok_bytes = ne1 * row_bytes;
 
     // dst rows are ordered (batch, head, token) with token fastest, so a token's
-    // ne1 rows are ne2 rows apart in dst and cannot be moved as one run. src0
-    // orders heads contiguously (src0_row_stride == row_bytes), so src0 does move
-    // as one run per token; dst is written back row by row.
+    // ne1 rows are ne2 rows apart in dst; both src0 and dst move as one strided
+    // 2-D run per token.
     for (uint32_t tok = tok_begin; tok < tok_end; tok++) {
         const uint32_t batch = tok / ne2;
         const uint32_t t     = tok % ne2;
@@ -202,16 +201,16 @@ static void rope_apply_thread(unsigned int nth, unsigned int ith, void * data) {
 
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) (tok & 0x7fff));
 
-        // dst: head h of this token lives at row (h*ne2 + t)
-        for (uint32_t h = 0; h < ne1; h++) {
-            dma_queue_push(dma_q, dma_make_data(rctx->data_dst +
-                                                (size_t) (batch * ne1 * ne2 + h * ne2 + t) * row_bytes,
-                                                (uintptr_t) (d_vtcm + h * spad_row)),
-                           row_bytes, row_bytes, row_bytes, 1);
-        }
-        for (uint32_t h = 0; h < ne1; h++) {
-            dma_queue_pop(dma_q);
-        }
+        // dst: head h of this token lives at row (h*ne2 + t), so this token's
+        // ne1 head rows are ne2 rows apart. Write the whole run with one strided
+        // 2-D descriptor (row = one head, dst stride = ne2 rows, src stride = the
+        // staged VTCM row) instead of one descriptor per head; this is the exact
+        // mirror of the read descriptor above and moves the same bytes.
+        dma_queue_push(dma_q, dma_make_data(rctx->data_dst +
+                                            (size_t) (batch * ne1 * ne2 + t) * row_bytes,
+                                            (uintptr_t) d_vtcm),
+                       (size_t) ne2 * row_bytes, (size_t) spad_row, row_bytes, ne1);
+        dma_queue_pop(dma_q);
     }
 }
 
