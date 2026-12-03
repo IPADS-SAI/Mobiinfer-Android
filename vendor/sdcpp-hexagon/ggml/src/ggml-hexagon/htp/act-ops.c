@@ -179,6 +179,9 @@ static void situ_f32(const float * restrict src0,
         const HVX_Vector * gate   = (const HVX_Vector *) ((const uint8_t *) src1 + row * src1_row_size_aligned);
         HVX_Vector * out          = (HVX_Vector *) ((uint8_t *) dst + row * dst_row_size_aligned);
 
+        // The three per-lane sigmoid/Newton-inverse chains are latency bound; interleaving
+        // several independent vectors hides the vmpy dependency depth (math unchanged).
+        _Pragma("unroll(2)")
         for (uint32_t i = 0; i < nvec; ++i) {
             out[i] = hvx_vec_situ_f32(hidden[i], gate[i]);
         }
