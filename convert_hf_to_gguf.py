@@ -152,6 +152,12 @@ def parse_args() -> argparse.Namespace:
         "--fp8-as-q8", action="store_true",
         help="Store tensors dequantized from FP8 as Q8_0 instead of BF16/F16.",
     )
+    parser.add_argument(
+        "--target-model-dir", type=str, default=None,
+        help=("Path to the HF directory of the target model, used by speculator models "
+              "(DFlash / DSpark drafts) for the tokenizer, vocab and optional embeddings. "
+              "Required for DFlash / DSpark checkpoints."),
+    )
 
     args = parser.parse_args()
     if not args.print_supported_models and args.model is None:
@@ -252,7 +258,7 @@ def main() -> None:
         if args.mtp or args.no_mtp:
             from conversion.qwen import _Qwen35MtpMixin
             if not issubclass(model_class, _Qwen35MtpMixin):
-                logger.error("--mtp / --no-mtp are only supported for Qwen3.5/3.6 text variants today")
+                logger.error("--mtp / --no-mtp are only supported for Qwen3.5/3.6 and Qwen4Exp text variants")
                 sys.exit(1)
             if args.no_mtp:
                 model_class.no_mtp = True
@@ -270,6 +276,7 @@ def main() -> None:
                                      sentence_transformers_dense_modules=args.sentence_transformers_dense_modules,
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
                                      fp8_as_q8=args.fp8_as_q8,
+                                     target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
                                      )
 
         if args.vocab_only:

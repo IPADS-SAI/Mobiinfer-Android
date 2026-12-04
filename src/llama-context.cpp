@@ -95,6 +95,24 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
+    // The v81 DSP can abort when DFlash2's selector operations are batched.
+    // Synchronize the draft graph on Hexagon while retaining HTP execution.
+    if (!cparams.cb_eval && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
+            return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
+        })) {
+        cparams.cb_eval = [](ggml_tensor *, bool, void *) { return true; };
+    }
+
+    if (!cparams.cb_eval && model.arch == LLM_ARCH_QWEN4EXP && params.n_ubatch > 4 &&
+        std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
+            return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
+        })) {
+        // Asking for no individual node keeps each backend split batched.
+        // The callback path fences each split before the scheduler reuses its
+        // buffers; without this boundary, wide batches can abort on v81.
+        cparams.cb_eval = [](ggml_tensor *, bool, void *) { return false; };
+    }
+
     cparams.ctx_other = nullptr;
 
     cparams.ctx_type          = params.ctx_type;
@@ -2865,10 +2883,10 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-    if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
+    if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
-    uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    uint32_t res = std::max<uint32_t>(1024u, (model.hparams.dflash_selector_rank ? 12u : 8u)*model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

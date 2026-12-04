@@ -320,7 +320,7 @@ trap cleanup EXIT
 acquire_devlock
 
 if [ -n "${RUNTIME_JSON:-}" ]; then
-  if "${ADB[@]}" exec-out run-as "$PKG" cat "$DEV_DIR/runtime.json" > "$RUN_DIR/runtime.json.orig" 2>/dev/null; then
+  if "${ADB[@]}" shell -T run-as "$PKG" cat "$DEV_DIR/runtime.json" > "$RUN_DIR/runtime.json.orig" 2>/dev/null; then
     RUNTIME_HAD_ORIG=1
   elif "${ADB[@]}" shell run-as "$PKG" ls "$DEV_DIR/runtime.json" >/dev/null 2>&1; then
     echo "app_bench: cannot back up existing runtime.json; refusing to overwrite" >&2
