@@ -22,6 +22,7 @@
 
 ## 最新动态
 
+- [2026.12.04] 📦 发布 **MobiInfer-Android v0.4.8**，Qwen4-35B-A3B 端侧推理与 DFlash2 投机解码
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
 - [2026.11.23] 🚀 发布 **MobiInfer-Android v0.4.6**，Q2 tiled 专家包让 35B-A3B 解码达到 31.1 tok/s
@@ -93,6 +94,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**�
 | 模型 / Model | 规模 / Scale | 权重大小 | 说明 / Notes |
 |---|---|---|---|
 | **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~19.3G | 端侧 MoE 主线目标，多模态（视觉 + 文本） |
+| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~32G | 文本，LES + 40 层 tiled 专家 + DFlash2 |
 | **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~25.1G | 视觉 + 文本，LES + DFlash |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B 总参 / 3B 激活 | ~20.3G | 文本，LES + 外置专家 |
 | **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~24.6G | 视觉 + 文本（agentic），LES + 外置专家 |
