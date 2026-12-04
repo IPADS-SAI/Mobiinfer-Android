@@ -82,6 +82,8 @@ data class ModelInfo(
      * decoding.
      */
     val draftFileName: String? = null,
+    /** Checksum for a draft uploaded separately from the bundle manifest. */
+    val supplementalDraftSha256: String? = null,
     /**
      * Size in bytes of the payload the downloader cannot count from
      * [ggufBytes] / [mmprojBytes] / [extraFileBytes] (bundle models, whose
@@ -281,6 +283,19 @@ data class ModelInfo(
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
                 totalBytes = 24_632_376_251L
+            ),
+            ModelInfo(
+                id = "qwen4-35b-a3b",
+                displayName = "Qwen4-35B-A3B (NPU)",
+                descriptionResName = "model_desc_qwen4",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
+                supplementalDraftSha256 = "80d1fb70b4f2cc7786656b3addcee8ed41cde9aafc96829719cd752a2fba6dfd",
+                totalBytes = 31_992_727_024L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40
             ),
             // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: text-only, same
             // tiled-expert layout as the MiniCPM 4.7 bundle.  Main GGUF and the

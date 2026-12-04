@@ -1,3 +1,4 @@
+#include <cmath>
 #include "speculative.h"
 
 #include "common.h"
@@ -897,6 +898,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool is_mrope = false;
 
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
+    int32_t selector_top_k = 0;
     const bool is_dspark;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
@@ -1074,6 +1076,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         n_embd_tgt    = llama_model_n_embd(model_tgt);
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
+
+        selector_top_k = llama_model_dflash_selector_top_k(model_dft);
+        if (selector_top_k && is_dspark) {
+            throw std::invalid_argument("DFlash2 requires the dflash speculative type");
+        }
 
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
@@ -1327,7 +1334,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // A4 publishes aux hidden / z through the pre-norm channel for *all* block rows, but the copy
         // length of the masked mode is n_outputs (only the head_k rows request logits) -> use the
         // unmasked mode for A4 so every block row shows up in the channel.
-        llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !a4_armed);
+        llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !a4_armed && !selector_top_k);
         llama_set_causal_attn(ctx_dft, false); // DFlash needs non-causal attention
 
         a4_guard.committed = true;
@@ -2096,7 +2103,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // G2-A4: the draft head only produces head_k logits rows (the lookahead rows never go
                 // through it), so only those rows may request outputs - n_outputs drives the logits
                 // copy in llama_context::decode(), which must not exceed the tensor size.
-                const bool want_logits = !a4_armed || i < a4_head_k;
+                const bool want_logits = !selector_top_k && (!a4_armed || i < a4_head_k);
                 common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, want_logits);
             }
         }
@@ -2337,6 +2344,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (a4_timing) {
                     a4_last_draft_end_us = ggml_time_us();
                 }
+            } else if (selector_top_k) {
+                const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
+                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+
+                    predecessor = (int32_t) std::distance(scores,
+                            std::max_element(scores, scores + selector_top_k));
+                    if (params.p_min > 0.0f) {
+                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                            sum += std::exp(scores[k] - scores[predecessor]);
+                        }
+                        if (1.0f / sum < params.p_min) {
+                            break;
+                        }
+                    }
+                    result.push_back((llama_token) row[predecessor]);
+                }
+
             } else if (is_dspark) {
                 // DSpark predicts the next token from position 0 and optionally truncates
                 // at the first position below the confidence threshold.

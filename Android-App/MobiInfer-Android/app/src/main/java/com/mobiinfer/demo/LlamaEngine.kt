@@ -1312,6 +1312,15 @@ class LlamaEngine private constructor(
                     ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
                     ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
                 downloadBundle(context, dir, msBase, bundleManifest, sink)
+                model.supplementalDraftSha256?.let { checksum ->
+                    val draft = File(dir, requireNotNull(model.draftFileName))
+                    val parent = requireNotNull(draft.parentFile)
+                    parent.mkdirs()
+                    sink.message(draft.name)
+                    downloadFileMultiSource(context, parent, draft.name,
+                        listOf(FileSource("ModelScope", URL("$msBase/${model.draftFileName}"))), null, sink,
+                        checksum)
+                }
                 sink.message(context.getString(R.string.download_all_complete))
                 return@withContext
             }

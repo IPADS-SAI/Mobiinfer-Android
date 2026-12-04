@@ -62,25 +62,6 @@ static bool can_reuse_kq_mask(
 
 // impl
 
-static ggml_tensor * ggml_mul_mat_aux(
-        ggml_context * ctx,
-        ggml_tensor * cur,
-        ggml_tensor * rot) {
-    const auto n = rot->ne[0];
-
-    ggml_tensor * res;
-
-    if (!ggml_is_contiguous(cur)) {
-        res = ggml_cont_2d   (ctx, cur, n, ggml_nelements(cur)/n);
-    } else {
-        res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n);
-    }
-    res = ggml_mul_mat   (ctx, rot, res);
-    ggml_mul_mat_set_hint(res, GGML_HINT_SRC0_IS_HADAMARD);
-    res = ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
-
-    return res;
-}
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
@@ -637,7 +618,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
         mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
 
-        mctx->get_base()->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        // KV-only injection allocates the indices without an attention mask.
+        if (self_kq_mask && self_kq_mask->buffer) {
+            mctx->get_base()->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -645,7 +629,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
         mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
 
-        mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
+        // KV-only injection allocates the indices without an attention mask.
+        if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
+            mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
+        }
     }
 
     if (self_k_rot) {
@@ -1496,6 +1483,42 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     return cur;
+}
+
+// Predict future layers from the current router input. The slot manager uses
+// these predictions only for I/O; actual routing still uses each layer's gate.
+void llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer) {
+    ggml_tensor * lookahead_next = nullptr;
+    if (moe_slots && moe_slots->lookahead_prefetch_enabled() &&
+        ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
+        const int horizon = moe_slots->lookahead_horizon();
+        std::vector<ggml_tensor *> preds;
+        preds.reserve((size_t) horizon);
+        for (int k = 1; k <= horizon && il + k < end_layer; ++k) {
+            if (model.layers[il + k].ffn_gate_inp == nullptr) {
+                break;
+            }
+            ggml_tensor * prefetch_router_logits =
+                build_lora_mm(model.layers[il + k].ffn_gate_inp, router_input);
+            cb(prefetch_router_logits, "prefetch_router_logits", il);
+            ggml_tensor * top = ggml_cont(ctx0, ggml_argsort_top_k(
+                ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));
+            cb(top, "prefetch_topk", il);
+            ggml_build_forward_expand(gf, top);
+            preds.push_back(top);
+        }
+        if (!preds.empty()) {
+            lookahead_next = preds[0];
+            for (size_t i = 1; i < preds.size(); ++i) {
+                lookahead_next = ggml_cont(ctx0, ggml_concat(ctx0, lookahead_next, preds[i], 0));
+                cb(lookahead_next, "prefetch_topk_cat", il);
+                ggml_build_forward_expand(gf, lookahead_next);
+            }
+        }
+    }
+    if (moe_slots) {
+        moe_slots->set_lookahead_pred(lookahead_next);
+    }
 }
 
 ggml_tensor * llm_graph_context::build_moe_ffn(
@@ -2475,12 +2498,12 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot) {
-        q_cur = ggml_mul_mat_aux(ctx0, q_cur, inp->self_k_rot);
-        k_cur = ggml_mul_mat_aux(ctx0, k_cur, inp->self_k_rot);
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot);
     }
 
     if (inp->self_v_rot) {
-        v_cur = ggml_mul_mat_aux(ctx0, v_cur, inp->self_v_rot);
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -2511,7 +2534,7 @@ ggml_tensor * llm_graph_context::build_attn(
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {
-        cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot);
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot);
     }
 
     if (wo) {
@@ -2716,14 +2739,14 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * v_rot = is_swa ? inp->self_v_rot_swa : inp->self_v_rot;
 
     if (k_rot) {
-        q_cur = ggml_mul_mat_aux(ctx0, q_cur, k_rot);
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
         if (k_cur) {
-            k_cur = ggml_mul_mat_aux(ctx0, k_cur, k_rot);
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
         }
     }
     if (v_rot) {
         if (v_cur) {
-            v_cur = ggml_mul_mat_aux(ctx0, v_cur, v_rot);
+            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
         }
     }
 
@@ -2766,7 +2789,7 @@ ggml_tensor * llm_graph_context::build_attn(
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
-        cur = ggml_mul_mat_aux(ctx0, cur, v_rot);
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     }
 
     if (wo) {

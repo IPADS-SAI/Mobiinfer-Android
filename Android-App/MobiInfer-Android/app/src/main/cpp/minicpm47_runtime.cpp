@@ -132,11 +132,17 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     }
     impl->memory_budget_mb = memory.budget_mb;
     impl->cache_slots = memory.cache_slots;
-    int prefetch = memory.prefetch;
+    const bool qwen4 = std::filesystem::path(model).filename() == "qwen4-les-hexagon.gguf";
+    const bool qwen4_bench_window = qwen4 && memory.cache_slots >= 80 && memory.prefetch >= 8;
+    if (qwen4) {
+        impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
+    }
+    const int default_prefetch = qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch;
+    int prefetch = default_prefetch;
     int io_threads = 8;
     int benchmark_cache_slots = -1;
-    int benchmark_ubatch = memory.ubatch;
-    int benchmark_bank = memory.bank;
+    int benchmark_ubatch = qwen4 && !qwen4_bench_window ? 4 : memory.ubatch;
+    int benchmark_bank = qwen4 && !qwen4_bench_window ? 32 : memory.bank;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
     int cfg_draft_n_max = -1;
@@ -195,7 +201,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     }
     // Keep the total decode window within the selected memory budget when
     // comparing prefetch depths. Disabled prefetch returns its slots to cache.
-    impl->cache_slots = memory.cache_slots + memory.prefetch - prefetch;
+    impl->cache_slots += default_prefetch - prefetch;
     // Explicit local experiments may exceed the budget-derived slot estimate.
     if (benchmark_cache_slots != -1) {
         impl->cache_slots = benchmark_cache_slots;
@@ -334,7 +340,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             // and longer ones rarely land. An explicit runtime.json "draft_n_max"
             // still overrides this.
             const int default_n_max = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
-                ? 5 : memory.draft;
+                ? (qwen4 ? 3 : 5) : memory.draft;
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
