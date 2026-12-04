@@ -197,6 +197,7 @@ enum ggml_hexagon_fusion_flags {
     GGML_HEXAGON_FUSE_GDN_CPY       = (1 << 6), // 64
     GGML_HEXAGON_FUSE_MOSS_MODULATE = (1 << 7), // 128
     GGML_HEXAGON_FUSE_GROUP_NORM_AFFINE = (1 << 8), // 256
+    GGML_HEXAGON_FUSE_MOSS_GATE_RESIDUAL = (1 << 9), // 512
 };
 
 static inline bool ggml_hexagon_is_fusion_enabled(int flag) {
@@ -6308,6 +6309,11 @@ static bool ggml_hexagon_precompute_binary_params(
         src1_size = src1_row_size_aligned;
         if (op == HTP_OP_MOSS_MODULATE) {
             src2_size = src1_row_size_aligned;
+        } else if (op == HTP_OP_MOSS_GATE_RESIDUAL) {
+            // The residual plane shares src0's geometry and is streamed through
+            // the per-thread double-buffered src2 scratch (no static VTCM table).
+            kernel_type = HTP_BINARY_KERNEL_GATE_RESIDUAL;
+            kparams->gate_residual = 1;
         }
     } else if (is_scalar) {
         src1_size = hex_round_up(ggml_nelements(src1) * elem_size, 128);
@@ -6354,7 +6360,8 @@ static bool ggml_hexagon_precompute_binary_params(
     if (src0->ne[2] > 1) {
         if (kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE) {
             split_at_ne01 = (src1->ne[2] != src0->ne[2]) || !src0_contig_dim1 || !src1_contig_dim1 || !dst_contig_dim1;
-        } else if (kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
+        } else if (kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
+                   kernel_type == HTP_BINARY_KERNEL_GATE_RESIDUAL) {
             split_at_ne01 = !src0_contig_dim1 || !dst_contig_dim1;
         } else {
             split_at_ne01 = true;
@@ -6366,7 +6373,8 @@ static bool ggml_hexagon_precompute_binary_params(
     if (src0->ne[3] > 1) {
         if (kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE) {
             split_at_ne02 = (src1->ne[3] != src0->ne[3]) || !src0_contig_dim2 || !src1_contig_dim2 || !dst_contig_dim2;
-        } else if (kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
+        } else if (kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
+                   kernel_type == HTP_BINARY_KERNEL_GATE_RESIDUAL) {
             split_at_ne02 = !src0_contig_dim2 || !dst_contig_dim2;
         } else {
             split_at_ne02 = true;
@@ -9416,6 +9424,92 @@ static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session *
     return true;
 }
 
+// Fuse the DiT per-layer output epilogue  y = MUL(mm_out, scale); x = ADD(x, y)
+// (moss_image.hpp attention `:177-179` and FFN `:186`) into one kernel that
+// streams the residual x and the gate y together: out = x + y*scale. The two
+// stand-alone kernels each write a full [dim, L] tensor; fusing deletes the
+// intermediate MUL round-trip. `scale` is the per-layer [dim] broadcast vector.
+static bool ggml_hexagon_fuse_moss_gate_residual(const ggml_hexagon_session * sess, const ggml_cgraph * graph,
+                                                int i, htp_opnode & node) {
+    if (i + 1 >= graph->n_nodes) {
+        return false;
+    }
+    auto * mul = graph->nodes[i];
+    auto * dst = graph->nodes[i + 1];
+    if (mul->op != GGML_OP_MUL || dst->op != GGML_OP_ADD) {
+        return false;
+    }
+    // Only the attention/FFN output gate MUL: its first operand is the mm_out
+    // (a row-tensor), never the [dim] broadcast scale itself.
+    if (mul->src[1]->ne[1] * mul->src[1]->ne[2] * mul->src[1]->ne[3] != 1) {
+        return false;
+    }
+    // The gate MUL result has a single consumer: this residual ADD. This ADDs on
+    // top of ggml_can_fuse's own use-count guard, which the MOSS_MODULATE matcher
+    // already runs for the same chain.
+    if (ggml_node_get_use_count(graph, i) != 1) {
+        return false;
+    }
+    // Don't split a live modulate chain (ADD, ADD) - that matcher owns it.
+    if (i + 2 < graph->n_nodes && graph->nodes[i + 2]->op == GGML_OP_ADD &&
+        strcmp(graph->nodes[i + 2]->name, "moss_image.modulate") == 0) {
+        return false;
+    }
+    const auto * y     = mul->src[0];
+    const auto * scale = mul->src[1];
+    if (dst->src[0] != mul && dst->src[1] != mul) {
+        return false;
+    }
+    const auto * x = (dst->src[0] == mul) ? dst->src[1] : dst->src[0];
+    if (!y || !x || !scale) {
+        return false;
+    }
+    // Row broadcast only, and the residual must be a *different* tensor than the
+    // gate operand. Matching x == y would also capture the modulate chain
+    // (x + x*scale), which the MOSS_MODULATE matcher owns.
+    if (ggml_n_dims(scale) != 1 ||
+        scale->ne[0] != y->ne[0] || scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1) {
+        return false;
+    }
+    if (x->data == y->data) {
+        return false;
+    }
+    if (!ggml_are_same_shape(x, y) || !ggml_are_same_shape(x, dst)) {
+        return false;
+    }
+    for (const auto * t : { y, x, scale, static_cast<const ggml_tensor *>(dst) }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    if (y->view_src || dst->view_src) {
+        return false;
+    }
+
+    // Streaming reads/writes the same row per element, so an exact alias of the
+    // output onto either input is fine; partial overlap is not.
+    const auto in_y  = reinterpret_cast<uintptr_t>(y->data);
+    const auto in_x  = reinterpret_cast<uintptr_t>(x->data);
+    const auto out_p = reinterpret_cast<uintptr_t>(dst->data);
+    auto overlaps = [](uintptr_t a, uintptr_t b, size_t n) {
+        return a != b && std::max(a, b) - std::min(a, b) < n;
+    };
+    if (overlaps(in_y, out_p, ggml_nbytes(y)) || overlaps(in_x, out_p, ggml_nbytes(x))) {
+        return false;
+    }
+
+    auto * params = reinterpret_cast<htp_binary_kernel_params *>(node.kernel_params);
+    if (!ggml_hexagon_precompute_binary_params(sess, HTP_OP_MOSS_GATE_RESIDUAL, y, scale, dst, params, x) ||
+        params->kernel_type != HTP_BINARY_KERNEL_GATE_RESIDUAL) {
+        return false;
+    }
+    node.opcode = HTP_OP_MOSS_GATE_RESIDUAL;
+    node.name = "MOSS_GATE_RESIDUAL";
+    node.inputs = { y, scale, x };
+    node.outputs = { dst };
+    return true;
+}
+
 // ggml_can_fuse() for the sd.cpp GroupNorm affine chain
 // (GROUP_NORM -> MUL(w) -> ADD(b)), but tolerant of two things the generic
 // helper rejects:
@@ -9530,6 +9624,12 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         }();
         const bool fuse_rms_modulate = rms_modulate_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
             ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE);
+        static const bool moss_gate_residual_fused = [] {
+            const char * env = getenv("SD_MOSS_GATE_RESIDUAL_FUSED");
+            return !env || strcmp(env, "0") != 0;
+        }();
+        const bool fuse_gate_residual = moss_gate_residual_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
+            ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_GATE_RESIDUAL);
 
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
@@ -9556,6 +9656,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             if (fuse_moss_modulate && n->op == GGML_OP_MUL && ggml_hexagon_fuse_moss_modulate(sess, graph, i, node)) {
                 computed_nodes.push_back(std::move(node));
                 i += 2;
+                continue;
+            }
+            if (fuse_gate_residual && n->op == GGML_OP_MUL && ggml_hexagon_fuse_moss_gate_residual(sess, graph, i, node)) {
+                computed_nodes.push_back(std::move(node));
+                i += 1;
                 continue;
             }
             node.opcode = op_remap_to_htp(n);

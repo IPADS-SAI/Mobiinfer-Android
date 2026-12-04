@@ -363,7 +363,8 @@ struct htp_opformat {
             snprintf(str, max_size, "%s-%s vtcm %u", path, kparams->kda ? "kda" : "scalar",
                      (unsigned int) (kparams->vtcm_size ? kparams->vtcm_size : kparams->vtcm_per_thread * kparams->n_threads));
         } else if (node.opcode == HTP_OP_MUL || node.opcode == HTP_OP_ADD || node.opcode == HTP_OP_ADD_ID ||
-                   node.opcode == HTP_OP_SUB || node.opcode == HTP_OP_DIV || node.opcode == HTP_OP_MOSS_MODULATE) {
+                   node.opcode == HTP_OP_SUB || node.opcode == HTP_OP_DIV || node.opcode == HTP_OP_MOSS_MODULATE ||
+                   node.opcode == HTP_OP_MOSS_GATE_RESIDUAL) {
             const auto * kparams = (const struct htp_binary_kernel_params *) node.kernel_params;
             snprintf(str, max_size, "vtcm %u", (unsigned int) kparams->vtcm_size);
         } else if (node.opcode == HTP_OP_RMS_NORM_MUL_MODULATE) {

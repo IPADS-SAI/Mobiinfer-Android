@@ -933,6 +933,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_DIV:
         case HTP_OP_ADD_ID:
         case HTP_OP_MOSS_MODULATE:
+        case HTP_OP_MOSS_GATE_RESIDUAL:
             return op_binary(octx);
 
         case HTP_OP_NORM:

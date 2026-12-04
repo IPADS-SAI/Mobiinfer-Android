@@ -204,6 +204,30 @@ static void compute_row_bcast_moss_modulate_f32(
     }
 }
 
+// out = residual + gate*scale, fusing a row-broadcast MUL and the residual ADD.
+// Row r reads the broadcast `scale`/`shift` in VTCM and the matching row of the
+// staged residual plane, reproducing the two kernels' F32 roundings exactly
+// (mul, then add, same operands/order as hvx_mul_f32 / hvx_add_f32).
+static void compute_gate_residual_f32(
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1, const uint8_t * src2,
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {
+    const HVX_Vector * scale = (const HVX_Vector *) src1;
+    const uint32_t nvec = ne00 / (VLEN / sizeof(float));
+    const uint32_t tail_bytes = (ne00 * sizeof(float)) % VLEN;
+    for (uint32_t r = 0; r < n_rows; r++) {
+        HVX_Vector * out = (HVX_Vector *) (dst + r * dst_stride);
+        const HVX_Vector * y = (const HVX_Vector *) (src0 + r * src0_stride);
+        const HVX_Vector * x = (const HVX_Vector *) (src2 + r * src0_stride);
+        for (uint32_t i = 0; i < nvec; i++) {
+            out[i] = hvx_vec_add_f32_f32(x[i], hvx_vec_mul_f32_f32(y[i], scale[i]));
+        }
+        if (tail_bytes) {
+            hvx_vec_store_a(out + nvec, tail_bytes,
+                hvx_vec_add_f32_f32(x[nvec], hvx_vec_mul_f32_f32(y[nvec], scale[nvec])));
+        }
+    }
+}
+
 typedef void (*compute_complex_t)(
     uint8_t * dst, const uint8_t * src0, const uint8_t * src1_plane,
     uint32_t i01, uint32_t ne11, const struct fastdiv_values * div11, uint32_t src1_stride,
@@ -560,6 +584,101 @@ static void binary_thread_vector_row_broadcast(unsigned int nth, unsigned int it
             p01  = prem - p02 * ne01;
             dma_addr_t s0_next = src0->data + p03 * nb03 + p02 * nb02 + p01 * nb01;
             dma_queue_push(dma_q, dma_make_data(s0_spad, s0_next), bctx->src0_row_size_aligned, nb01, row_size_bytes, next_block_size);
+            ir_prefetch += next_block_size;
+        }
+        ir += current_block_size;
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+// 3b. Gate-residual (MUL row-broadcast fused with the residual ADD). Like the
+// row-broadcast worker but the residual plane (src2) is streamed through a
+// double-buffered VTCM scratch alongside src0, and the broadcast `scale` stays
+// resident once per thread.
+static void binary_thread_gate_residual(unsigned int nth, unsigned int ith, void * data) {
+    struct htp_binary_context * bctx = (struct htp_binary_context *) data;
+    struct htp_ops_context * octx = bctx->octx;
+    htp_binary_preamble;
+    const struct htp_tensor * src2 = octx->src[2];
+
+    const uint32_t row_size_bytes = bctx->row_size_bytes;
+    const uint32_t start_row  = bctx->row_start + bctx->nrows_per_thread * ith;
+    const uint32_t end_row    = MIN(start_row + bctx->nrows_per_thread, bctx->row_start + bctx->total_rows);
+    if (start_row >= end_row) return;
+
+    FARF(HIGH, "binary-gate-residual: %d/%d (%u:%u) row-size %u (%u)",
+         ith, nth, start_row, end_row, nb01, bctx->dst_row_size_aligned);
+
+    const struct htp_binary_vtcm_layout * layout = &bctx->vtcm_layout;
+    uint8_t * src0_spad_base = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_src0) + (ith * layout->src0_bytes_per_thread);
+    uint8_t * src2_spad_base = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_src2) + (ith * layout->src2_bytes_per_thread);
+    uint8_t * dst_spad_base  = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_dst)  + (ith * layout->dst_bytes_per_thread);
+
+    size_t src0_spad_half = layout->src0_spad_half_size;
+    size_t src2_spad_half = layout->src2_spad_half_size;
+    size_t dst_spad_half  = layout->dst_spad_half_size;
+
+    dma_queue * dma_q = octx->ctx->dma[ith];
+    uint32_t ir_prefetch = start_row;
+    int spad_idx = 0;
+
+    const uint8_t * s1_ptr = VTCM_LAYOUT_PTR(uint8_t, bctx->vtcm_base, layout->off_src1);
+
+    for (int k = 0; k < 2 && ir_prefetch < end_row; k++) {
+        uint32_t current_block_size = calc_block_size(bctx, ir_prefetch, end_row, ne01, ne02);
+        uint32_t i03 = fastdiv(ir_prefetch, &bctx->src0_dim12_div);
+        uint32_t rem = ir_prefetch - i03 * (ne02 * ne01);
+        uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
+        uint32_t i01 = rem - i02 * ne01;
+
+        dma_addr_t src0_curr = src0->data + i03 * nb03 + i02 * nb02 + i01 * nb01;
+        dma_addr_t src2_curr = src2->data + i03 * src2->nb[3] + i02 * src2->nb[2] + i01 * src2->nb[1];
+        dma_addr_t dst_curr  = dst->data  + i03 * nb3  + i02 * nb2  + i01 * nb1;
+
+        uint8_t * s0_spad = src0_spad_base + spad_idx * src0_spad_half;
+        uint8_t * s2_spad = src2_spad_base + spad_idx * src2_spad_half;
+        uint8_t * d_spad  = dst_spad_base  + spad_idx * dst_spad_half;
+
+        dma_queue_push(dma_q, dma_make_data(dst_curr, d_spad), nb1, bctx->dst_row_size_aligned, row_size_bytes, 0);
+        dma_queue_push(dma_q, dma_make_data(s0_spad, src0_curr), bctx->src0_row_size_aligned, nb01, row_size_bytes, current_block_size);
+        dma_queue_push(dma_q, dma_make_data(s2_spad, src2_curr), bctx->src0_row_size_aligned, src2->nb[1], row_size_bytes, current_block_size);
+        ir_prefetch += current_block_size;
+        spad_idx ^= 1;
+    }
+
+    struct htp_thread_trace * tr = &octx->ctx->trace[ith];
+    compute_row_bcast_t compute = (compute_row_bcast_t) bctx->compute;
+
+    for (uint32_t ir = start_row; ir < end_row; ) {
+        uint32_t current_block_size = calc_block_size(bctx, ir, end_row, ne01, ne02);
+        uint8_t * d_spad  = (uint8_t *) dma_queue_pop(dma_q).src;
+        uint8_t * s0_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
+        uint8_t * s2_spad = (uint8_t *) dma_queue_pop(dma_q).dst;
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+        compute(d_spad, s0_spad, s1_ptr, s2_spad, current_block_size,
+                bctx->dst_row_size_aligned, bctx->src0_row_size_aligned, ne00);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+
+        uint32_t i03 = fastdiv(ir, &bctx->src0_dim12_div);
+        uint32_t rem = ir - i03 * (ne02 * ne01);
+        uint32_t i02 = fastdiv(rem, &bctx->src0_dim1_div);
+        uint32_t i01 = rem - i02 * ne01;
+        dma_addr_t dst_curr = dst->data + i03 * nb3 + i02 * nb2 + i01 * nb1;
+        dma_queue_push(dma_q, dma_make_data(dst_curr, d_spad), nb1, bctx->dst_row_size_aligned, row_size_bytes, current_block_size);
+
+        if (ir_prefetch < end_row) {
+            uint32_t next_block_size = calc_block_size(bctx, ir_prefetch, end_row, ne01, ne02);
+            uint32_t p03, p02, p01, prem;
+            p03  = fastdiv(ir_prefetch, &bctx->src0_dim12_div);
+            prem = ir_prefetch - p03 * (ne02 * ne01);
+            p02  = fastdiv(prem, &bctx->src0_dim1_div);
+            p01  = prem - p02 * ne01;
+            dma_addr_t s0_next = src0->data + p03 * nb03 + p02 * nb02 + p01 * nb01;
+            dma_addr_t s2_next = src2->data + p03 * src2->nb[3] + p02 * src2->nb[2] + p01 * src2->nb[1];
+            dma_queue_push(dma_q, dma_make_data(s0_spad, s0_next), bctx->src0_row_size_aligned, nb01, row_size_bytes, next_block_size);
+            dma_queue_push(dma_q, dma_make_data(s2_spad, s2_next), bctx->src0_row_size_aligned, src2->nb[1], row_size_bytes, next_block_size);
             ir_prefetch += next_block_size;
         }
         ir += current_block_size;
@@ -1175,7 +1294,8 @@ static int execute_op_binary(struct htp_ops_context * octx) {
 
     dma_queue * dma_q = octx->ctx->dma[0];
     uint8_t * vtcm_src1 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src1);
-    if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
+    if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
+        kparams->kernel_type == HTP_BINARY_KERNEL_GATE_RESIDUAL) {
         dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), bctx.vtcm_layout.src1_size, 0, src1->ne[0] * elem_size, 1);
         if (octx->op == HTP_OP_MOSS_MODULATE) {
             const struct htp_tensor * shift = octx->src[2];
@@ -1258,6 +1378,14 @@ static int execute_op_binary(struct htp_ops_context * octx) {
                     case HTP_OP_MUL: compute_func = compute_same_shape_mul_f16; break;
                     case HTP_OP_DIV: compute_func = compute_same_shape_div_f16; break;
                     default: break;
+                }
+            }
+            break;
+        case HTP_BINARY_KERNEL_GATE_RESIDUAL:
+            worker_func = binary_thread_gate_residual;
+            if (src0_type == HTP_TYPE_F32) {
+                if (octx->op == HTP_OP_MOSS_GATE_RESIDUAL) {
+                    compute_func = compute_gate_residual_f32;
                 }
             }
             break;
@@ -1358,6 +1486,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     bctx.compute = compute_func;
 
     if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
+        kparams->kernel_type == HTP_BINARY_KERNEL_GATE_RESIDUAL ||
         kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR ||
         kparams->kernel_type == HTP_BINARY_KERNEL_REPEAT ||
         kparams->kernel_type == HTP_BINARY_KERNEL_COMPLEX ||
