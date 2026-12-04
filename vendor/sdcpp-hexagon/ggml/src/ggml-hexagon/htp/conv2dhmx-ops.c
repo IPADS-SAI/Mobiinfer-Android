@@ -238,9 +238,85 @@ static void cv_build_act_tiles(__fp16 * restrict tiles,
     }
 }
 
+struct cv_seg {
+    uint32_t lane, length, n, oh, ow;
+};
+
+// Gather the 32-pixel activation vector for one tap (ic, kh, kw) across the 32
+// output pixels that start at (n, oh, ow). This is the pixel dimension of the
+// patch, which is the HMX B operand: W is contiguous in the [W][H][IC]
+// activation, so an interior tile is one vector load and needs no transpose.
+// The caller tracks (ic, kh, kw) incrementally so the hot loop has no integer
+// division by the runtime KH*KW/KW.
+static inline HVX_Vector cv_gather_tap(const struct htp_conv2dhmx_ctx * c,
+                                       uint32_t ic, uint32_t kh, uint32_t kw,
+                                       uint32_t rows, uint32_t row0,
+                                       uint32_t ow, uint32_t oh, uint32_t n,
+                                       float * edge, const struct cv_seg * segments,
+                                       uint32_t n_segments) {
+    const struct htp_conv2dhmx_kernel_params * kp = c->kp;
+    const HVX_Vector zero = Q6_V_vzero();
+    const int32_t ih = (int32_t) (oh * kp->stride + kh) - kp->pad;
+    const int32_t iw = (int32_t) (ow * kp->stride + kw) - kp->pad;
+    if (rows == 32 && kp->stride == 1 && ow + 32 <= kp->OW &&
+        ih >= 0 && ih < (int32_t) kp->IH && iw >= 0 && iw + 32 <= (int32_t) kp->IW) {
+        return hvx_vmemu(c->src + (((size_t) n * kp->IC + ic) * kp->IH + ih) * kp->IW + iw);
+    }
+    if (kp->stride == 1 && ow + rows <= kp->OW) {
+        if (ih < 0 || ih >= (int32_t) kp->IH) {
+            return zero;
+        }
+        memset(edge, 0, 32 * sizeof(float));
+        const int32_t first = iw < 0 ? -iw : 0;
+        const int32_t last = MIN((int32_t) rows, (int32_t) kp->IW - iw);
+        if (last > first) {
+            const float * src = c->src + (((size_t) n * kp->IC + ic) * kp->IH + ih) * kp->IW + (iw + first);
+            memcpy(edge + first, src, (size_t) (last - first) * sizeof(float));
+        }
+        return hvx_vmem(edge);
+    }
+    if (kp->stride == 1) {
+        memset(edge, 0, 32 * sizeof(float));
+        for (uint32_t s = 0; s < n_segments; s++) {
+            const int32_t y = (int32_t) (segments[s].oh + kh) - kp->pad;
+            if (y < 0 || y >= (int32_t) kp->IH) {
+                continue;
+            }
+            const int32_t x = (int32_t) (segments[s].ow + kw) - kp->pad;
+            const int32_t first = x < 0 ? -x : 0;
+            const int32_t last = MIN((int32_t) segments[s].length, (int32_t) kp->IW - x);
+            if (last > first) {
+                const float * src = c->src +
+                    (((size_t) segments[s].n * kp->IC + ic) * kp->IH + y) * kp->IW + (x + first);
+                memcpy(edge + segments[s].lane + first, src, (size_t) (last - first) * sizeof(float));
+            }
+        }
+        return hvx_vmem(edge);
+    }
+    for (uint32_t r = 0; r < 32; r++) {
+        float value = 0.0f;
+        if (r < rows) {
+            const uint32_t m = row0 + r;
+            const uint32_t bn = m / (kp->OW * kp->OH);
+            const int32_t y = (int32_t) (((m / kp->OW) % kp->OH) * kp->stride + kh) - kp->pad;
+            const int32_t x = (int32_t) ((m % kp->OW) * kp->stride + kw) - kp->pad;
+            if (y >= 0 && y < (int32_t) kp->IH && x >= 0 && x < (int32_t) kp->IW) {
+                value = c->src[(((size_t) bn * kp->IC + ic) * kp->IH + y) * kp->IW + x];
+            }
+        }
+        edge[r] = value;
+    }
+    return hvx_vmem(edge);
+}
+
+// Build the [n_dot_tiles][1024] fp16 patch tiles as the HMX B operand for the 32
+// output pixels at row0. The B tile layout is, per 32-k window, 16 vectors where
+// vector i holds the interleaved f16 pair (k=2i, k=2i+1) across the 32 pixel
+// lanes - exactly what hmx_interleave_rows_to_tiles produces for a [pixel][k]
+// row-major matrix, but gathered directly from the row-contiguous activation so
+// there is no 32x32 transpose.
 static void cv_pack_act_tiles(__fp16 * restrict tiles,
                               const struct htp_conv2dhmx_ctx * c,
-                              HVX_Vector * restrict matrix,
                               uint32_t row0, uint32_t rows) {
     const struct htp_conv2dhmx_kernel_params * kp = c->kp;
     const uint32_t ow = row0 % kp->OW;
@@ -248,9 +324,7 @@ static void cv_pack_act_tiles(__fp16 * restrict tiles,
     const uint32_t n = row0 / (kp->OW * kp->OH);
     const HVX_Vector zero = Q6_V_vzero();
     float edge[32] __attribute__((aligned(128)));
-    struct {
-        uint32_t lane, length, n, oh, ow;
-    } segments[32];
+    struct cv_seg segments[32];
     uint32_t n_segments = 0;
     if (kp->stride == 1 && ow + rows > kp->OW) {
         uint32_t cursor = row0;
@@ -268,91 +342,69 @@ static void cv_pack_act_tiles(__fp16 * restrict tiles,
             remaining -= length;
         }
     }
-    for (uint32_t ic = 0; ic < kp->IC; ic++) {
-        for (uint32_t kh = 0; kh < kp->KH; kh++) {
-            for (uint32_t kw = 0; kw < kp->KW; kw++) {
-                const uint32_t k = (ic * kp->KH + kh) * kp->KW + kw;
-                const int32_t ih = (int32_t) (oh * kp->stride + kh) - kp->pad;
-                const int32_t iw = (int32_t) (ow * kp->stride + kw) - kp->pad;
-                HVX_Vector v;
-                if (rows == 32 && kp->stride == 1 && ow + 32 <= kp->OW &&
-                    ih >= 0 && ih < (int32_t) kp->IH && iw >= 0 && iw + 32 <= (int32_t) kp->IW) {
-                    v = hvx_vmemu(c->src + (((size_t) n * kp->IC + ic) * kp->IH + ih) * kp->IW + iw);
-                } else if (kp->stride == 1 && ow + rows <= kp->OW) {
-                    v = zero;
-                    if (ih >= 0 && ih < (int32_t) kp->IH) {
-                        memset(edge, 0, sizeof(edge));
-                        const int32_t first = iw < 0 ? -iw : 0;
-                        const int32_t last = MIN((int32_t) rows, (int32_t) kp->IW - iw);
-                        if (last > first) {
-                            const float * src = c->src + (((size_t) n * kp->IC + ic) * kp->IH + ih) * kp->IW + (iw + first);
-                            memcpy(edge + first, src, (size_t) (last - first) * sizeof(float));
-                        }
-                        v = hvx_vmem(edge);
+
+    // One HVX vector per k-pair; 16 vectors per 1024-element tile. Taps are
+    // walked in the weight's k order (ic outer, then kh, then kw) and paired
+    // incrementally, so the hot path costs no division by the runtime kernel
+    // geometry and the common full-tile interior case is a plain vector load.
+    HVX_Vector * restrict outv = (HVX_Vector *) tiles;
+    const uint32_t n_pairs = kp->n_dot_tiles * 16;
+
+    // A row tile is interior when all 32 pixels lie in one output row, every
+    // tap lands fully inside the input, and no wrap/edge handling is needed.
+    const bool interior = rows == 32 && kp->stride == 1 && ow + 32 <= kp->OW &&
+                          ow >= kp->pad && ow + 32 + kp->KW - 1 - kp->pad <= kp->IW &&
+                          oh >= kp->pad && oh + kp->KH - 1 - kp->pad < kp->IH;
+
+    uint32_t k = 0;
+    HVX_Vector v_even = zero;
+    if (interior) {
+        const float * base = c->src + (size_t) n * kp->IC * kp->IH * kp->IW;
+        for (uint32_t ic = 0; ic < kp->IC; ic++) {
+            const float * plane = base + (size_t) ic * kp->IH * kp->IW;
+            for (uint32_t kh = 0; kh < kp->KH; kh++) {
+                const float * row = plane + (size_t) (oh + kh - kp->pad) * kp->IW + (ow - kp->pad);
+                for (uint32_t kw = 0; kw < kp->KW; kw++, k++) {
+                    const HVX_Vector v = hvx_vmemu(row + kw);
+                    if (k & 1) {
+                        outv[k >> 1] = hvx_vec_f32_to_f16_shuff(v_even, v);
+                    } else {
+                        v_even = v;
                     }
-                } else if (kp->stride == 1) {
-                    memset(edge, 0, sizeof(edge));
-                    for (uint32_t s = 0; s < n_segments; s++) {
-                        const int32_t y = (int32_t) (segments[s].oh + kh) - kp->pad;
-                        if (y < 0 || y >= (int32_t) kp->IH) {
-                            continue;
-                        }
-                        const int32_t x = (int32_t) (segments[s].ow + kw) - kp->pad;
-                        const int32_t first = x < 0 ? -x : 0;
-                        const int32_t last = MIN((int32_t) segments[s].length, (int32_t) kp->IW - x);
-                        if (last > first) {
-                            const float * src = c->src +
-                                (((size_t) segments[s].n * kp->IC + ic) * kp->IH + y) * kp->IW + (x + first);
-                            memcpy(edge + segments[s].lane + first, src, (size_t) (last - first) * sizeof(float));
-                        }
-                    }
-                    v = hvx_vmem(edge);
-                } else {
-                    for (uint32_t r = 0; r < 32; r++) {
-                        float value = 0.0f;
-                        if (r < rows) {
-                            const uint32_t m = row0 + r;
-                            const uint32_t bn = m / (kp->OW * kp->OH);
-                            const int32_t y = (int32_t) (((m / kp->OW) % kp->OH) * kp->stride + kh) - kp->pad;
-                            const int32_t x = (int32_t) ((m % kp->OW) * kp->stride + kw) - kp->pad;
-                            if (y >= 0 && y < (int32_t) kp->IH && x >= 0 && x < (int32_t) kp->IW) {
-                                value = c->src[(((size_t) bn * kp->IC + ic) * kp->IH + y) * kp->IW + x];
-                            }
-                        }
-                        edge[r] = value;
-                    }
-                    v = hvx_vmem(edge);
                 }
-                matrix[k % 32] = hvx_vec_f32_to_f16(v, zero);
-                if (k % 32 == 31) {
-                    hvx_transpose_32x32_w_shuff((uint8_t *) (tiles + (size_t) (k / 32) * 1024),
-                                              128, matrix, 16, 32);
+            }
+        }
+    } else {
+        for (uint32_t ic = 0; ic < kp->IC; ic++) {
+            for (uint32_t kh = 0; kh < kp->KH; kh++) {
+                for (uint32_t kw = 0; kw < kp->KW; kw++, k++) {
+                    const HVX_Vector v = cv_gather_tap(c, ic, kh, kw, rows, row0,
+                                                       ow, oh, n, edge, segments, n_segments);
+                    if (k & 1) {
+                        outv[k >> 1] = hvx_vec_f32_to_f16_shuff(v_even, v);
+                    } else {
+                        v_even = v;
+                    }
                 }
             }
         }
     }
-    // Flush a trailing partial dot tile. The transpose above only fires on
-    // k % 32 == 31, so when K is not a multiple of 32 the last group of k values
-    // is left in `matrix` and never written. The unused lanes still hold the
-    // previous group, so they must be re-zeroed before the transpose.
-    const uint32_t k_rem = kp->k_valid % 32;
-    if (k_rem) {
-        const HVX_Vector zero2 = Q6_V_vzero();
-        for (uint32_t t = k_rem; t < 32; t++) {
-            matrix[t] = zero2;
-        }
-        hvx_transpose_32x32_w_shuff((uint8_t *) (tiles + (size_t) (kp->k_valid / 32) * 1024),
-                                  128, matrix, 16, 32);
+    // Odd k_valid: pair the last real tap with zero.
+    uint32_t n_written = (k + 1u) >> 1;
+    if (k & 1) {
+        outv[k >> 1] = hvx_vec_f32_to_f16_shuff(v_even, zero);
+    }
+    // Zero every pair past the real taps (the K padding up to a 64 multiple).
+    for (uint32_t p = n_written; p < n_pairs; p++) {
+        outv[p] = zero;
     }
 }
 
 struct cv_pack_job {
     struct htp_conv2dhmx_ctx * c;
     __fp16 * act;
-    __fp16 * scratch;
     uint32_t batch;
     uint32_t count;
-    size_t scratch_stride;
 };
 
 static void cv_pack_worker(unsigned int nth, unsigned int ith, void * data) {
@@ -361,23 +413,16 @@ static void cv_pack_worker(unsigned int nth, unsigned int ith, void * data) {
     for (uint32_t i = ith; i < j->count; i += nth) {
         const uint32_t row0 = (j->batch + i) * 32;
         __fp16 * base = j->act + (size_t) i * kp->n_dot_tiles * 1024;
-        // The packer only writes the ceil(k_valid/32) tiles that hold real taps.
-        // When K was padded up to a multiple of 64 the remaining dot tile must be
-        // zero, otherwise stale VTCM participates in the dot product.
-        const uint32_t n_dot_valid = (kp->k_valid + 31u) / 32u;
-        for (uint32_t t = n_dot_valid; t < kp->n_dot_tiles; t++) {
-            memset(base + (size_t) t * 1024, 0, 1024 * sizeof(__fp16));
-        }
-        cv_pack_act_tiles(base, j->c,
-                          (HVX_Vector *) (j->scratch + ith * j->scratch_stride),
-                          row0, MIN(32, kp->total_rows - row0));
+        // cv_pack_act_tiles() writes every tile vector, zeroing the taps past
+        // k_valid, so no stale VTCM can reach the dot product.
+        cv_pack_act_tiles(base, j->c, row0, MIN(32, kp->total_rows - row0));
     }
 }
 
 struct cv_hmx_job {
-    __fp16 * act;        // [n_row_tiles][n_dot][1024] patch-row tiles
-    __fp16 * wtile;      // [n_dot][1024] one output-channel tile
-    __fp16 * otile;      // [n_row_tiles][1024] results, same tile layout as act
+    __fp16 * act;        // [n_row_tiles][n_dot][1024] patch-row tiles (B operand)
+    __fp16 * wtile;      // [n_dot][1024] one output-channel tile (A operand)
+    __fp16 * otile;      // [n_row_tiles][1024] results, [32 cout][32 pixels] per tile
     void *   scales;     // HMX column scales (identity), 256 B aligned
     uint32_t n_dot;
     uint32_t n_row_tiles;
@@ -385,25 +430,17 @@ struct cv_hmx_job {
 
 static void conv2d_hmx_dot_worker(void * data) {
     struct cv_hmx_job * j = (struct cv_hmx_job *) data;
-    // HMX needs an explicit output-scale tile; without HMX_SET_BIAS the bias
-    // register holds garbage and the result is all-zero / NaN. FA does the same
-    // with an identity tile (flash-attn-ops.c:1612).
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)(uintptr_t) j->scales));
 
-    // `range` is a 16-bit field (max 65535 = 32 dot tiles), so long K has to be
-    // walked in chunks of 32 dot tiles -- exactly what
-    // core_mma_chunk_fp16() does for n_dot_tiles > 32.
-    // Every row tile this worker owns is accumulated in one call, mirroring
-    // core_dot_chunk_fp16(): the row loop wraps the whole K sweep and the tail
-    // store. Pushing once per row tile instead costs one queue round trip per
-    // tile, which for the VAE shapes is ~140k serialised round trips.
     const uint32_t n_loops = j->n_dot / 32;
     const uint32_t rem     = j->n_dot % 32;
     const size_t   dot_stride = (size_t) j->n_dot * CV_TILE_ELMS;
 
+    // Pixels are now the HMX "weight" (B) operand and weights the "activation"
+    // (A) operand, so the accumulator tile is [32 output channels][32 pixels].
     for (uint32_t r = 0; r < j->n_row_tiles; r++) {
-        const __fp16 * row_tiles = j->act + r * dot_stride;
-        const __fp16 * col_tiles = j->wtile;
+        const __fp16 * row_tiles = j->wtile;      // A: 32 cout x k
+        const __fp16 * col_tiles = j->act + r * dot_stride;  // B: 32 pixels x k
 
         asm volatile(HMX_CLRACC_F16());
         for (uint32_t l = 0; l < n_loops; l++) {
@@ -459,7 +496,7 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
         const uint32_t rt_n   = rt_end - batch;
 
         if (!c->dump_tiles) {
-            struct cv_pack_job pack = { c, act, stage_act, batch, rt_n, 2048 };
+            struct cv_pack_job pack = { c, act, batch, rt_n };
             ((volatile float *) c->dst)[0] = 21.0f;   /* before activation pack */
             if (!work_queue_run(c->ctx->work_queue, cv_pack_worker, &pack, MIN(c->n_pack_threads, rt_n))) {
                 c->failed = true;
@@ -477,9 +514,9 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
                     }
                 }
             }
-            hmx_interleave_cols_to_tiles(act + (size_t) i * n_dot * CV_TILE_ELMS,
+            hmx_interleave_rows_to_tiles(act + (size_t) i * n_dot * CV_TILE_ELMS,
                                          stage_act, CV_TILE_ROWS, kp->patch_stride,
-                                         (size_t) kp->patch_stride, 1,
+                                         (size_t) kp->patch_stride,
                                          0, CV_TILE_ROWS);
         }
 
@@ -661,14 +698,15 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
                 const __fp16 * ot = otile + (size_t) i * CV_TILE_ELMS;
 
                 if (row0 / (OH * OW) == (row0 + rows - 1) / (OH * OW)) {
+                    // Swapped operands make the accumulator [32 cout][32 pixels],
+                    // HMX-interleaved so vector v holds cout rows 2v and 2v+1. Only
+                    // a halfword deinterleave is needed, no 32x32 transpose.
                     HVX_Vector matrix[32] __attribute__((aligned(128)));
-                    HVX_Vector scratch[32] __attribute__((aligned(128)));
-                    for (uint32_t r = 0; r < 32; r += 2) {
-                        const HVX_VectorPair pair = hvx_vec_f16_to_f32_shuff(hvx_vmem(ot + r * 32));
-                        matrix[r] = Q6_V_lo_W(pair);
-                        matrix[r + 1] = Q6_V_hi_W(pair);
+                    for (uint32_t r = 0; r < 16; r++) {
+                        const HVX_VectorPair pair = hvx_vec_f16_to_f32_shuff(hvx_vmem(ot + r * 64));
+                        matrix[2 * r + 0] = Q6_V_lo_W(pair);
+                        matrix[2 * r + 1] = Q6_V_hi_W(pair);
                     }
-                    hvx_transpose_32x32_w_shuff_inplace(matrix, scratch);
                     const uint32_t n = row0 / (OH * OW);
                     const uint32_t pos = row0 % (OH * OW);
                     for (uint32_t l = 0; l < MIN(32, OC - oc0); l++) {
@@ -687,9 +725,9 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
                     for (uint32_t l = 0; l < CV_TILE_COLS; l++) {
                         const uint32_t oc = oc0 + l;
                         if (oc >= OC) break;
-                        // HMX interleaves the two rows of each output vector at
-                        // halfword granularity, as in the existing matmul path.
-                        const size_t oidx = (size_t) (lane >> 1) * 64 + l * 2 + (lane & 1);
+                        // [32 cout][32 pixels], interleaved pair per vector: vector
+                        // l/2 holds couts 2*(l/2) and 2*(l/2)+1 at halfword stride 2.
+                        const size_t oidx = (size_t) (l >> 1) * 64 + (size_t) lane * 2 + (l & 1);
                         dpx[(size_t) oc * OH * OW] = (float) ot[oidx];
                     }
                 }
@@ -822,9 +860,11 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
             } else {
                 cv_build_weight_tiles(stage_w, &c, kp, ct * CV_TILE_COLS);
             }
-            hmx_interleave_rows_to_tiles(wtile_all + (size_t) ct * kp->n_dot_tiles * CV_TILE_ELMS,
+            // Weights are the HMX A operand: 32 cout rows x k -> [pixel-major] tiles
+            // via the row-pair column interleave (no per-row-tile transpose).
+            hmx_interleave_cols_to_tiles(wtile_all + (size_t) ct * kp->n_dot_tiles * CV_TILE_ELMS,
                                          stage_w, CV_TILE_COLS, kp->patch_stride,
-                                         (size_t) kp->patch_stride,
+                                         (size_t) kp->patch_stride, 1,
                                          0, CV_TILE_COLS);
         }
     }
