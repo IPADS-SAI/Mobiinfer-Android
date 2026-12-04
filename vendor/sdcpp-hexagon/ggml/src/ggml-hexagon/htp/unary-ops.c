@@ -36,6 +36,14 @@ typedef void (*unary_rms_norm_mul_compute_fn_t)(const void * restrict src,
                                                 uint32_t num_rows,
                                                 const struct htp_unary_context * uctx);
 
+typedef void (*unary_rms_norm_mul_mod_compute_fn_t)(const void * restrict src,
+                                                     const void * restrict weight,
+                                                     const void * restrict scale,
+                                                     const void * restrict shift,
+                                                     void * restrict dst,
+                                                     uint32_t num_rows,
+                                                     const struct htp_unary_context * uctx);
+
 typedef void (*unary_tri_compute_fn_t)(const void * restrict src,
                                        void * restrict dst,
                                        uint32_t num_rows,
@@ -71,6 +79,7 @@ struct htp_unary_context {
 
     size_t                    src0_row_size_aligned;
     size_t                    src1_row_size_aligned;
+    size_t                    src2_row_size_aligned;  // one [dim] F32 vector (scale or shift)
     size_t                    dst_row_size_aligned;
 
     size_t                    src0_vtcm_half_size;
@@ -84,13 +93,17 @@ struct htp_unary_context {
     uint32_t                  nc;
     uint32_t                  col_tile;             // tiled mode
     bool                      broadcast_weight;
+    dma_addr_t                data_src2;            // scale tensor for RMS_NORM_MUL_MODULATE
+    dma_addr_t                data_src3;            // shift tensor for RMS_NORM_MUL_MODULATE
 
     uint8_t *                 vtcm_src0;
     uint8_t *                 vtcm_src1;
+    uint8_t *                 vtcm_src2;
     uint8_t *                 vtcm_dst;
 
     size_t                    vtcm_src0_size_per_thread;
     size_t                    vtcm_src1_size_per_thread;
+    size_t                    vtcm_src2_size_per_thread;
     size_t                    vtcm_dst_size_per_thread;
 };
 
@@ -238,6 +251,29 @@ static void rms_norm_mul_f32(const void * restrict src,
         uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
 
         hvx_fast_rms_norm_mul_f32(src_local, w_local, dst_local, ne0, epsilon);
+    }
+}
+
+static void rms_norm_mul_modulate_f32(const void * restrict src,
+                                      const void * restrict weight,
+                                      const void * restrict scale,
+                                      const void * restrict shift,
+                                      void * restrict dst,
+                                      const uint32_t num_rows,
+                                      const struct htp_unary_context * uctx) {
+    htp_unary_op_preamble;
+    float epsilon = 0.f;
+    memcpy(&epsilon, op_params, sizeof(float));
+
+    for (uint32_t ir = 0; ir < num_rows; ir++) {
+        const uint8_t * restrict src_local   = (const uint8_t *)src + (ir * src0_row_size_aligned);
+        const uint8_t * restrict w_local     = (const uint8_t *)weight + (uctx->broadcast_weight ? 0 : ir * uctx->src1_row_size_aligned);
+        // scale/shift are the modulate [dim] row vectors: always row 0.
+        const uint8_t * restrict scale_local = (const uint8_t *)scale;
+        const uint8_t * restrict shift_local = (const uint8_t *)shift;
+        uint8_t * restrict dst_local         = (uint8_t *)dst + (ir * dst_row_size_aligned);
+
+        hvx_fast_rms_norm_mul_modulate_f32(src_local, w_local, scale_local, shift_local, dst_local, ne0, epsilon);
     }
 }
 
@@ -1237,6 +1273,172 @@ static void unary_thread_rms_norm_mul_f32(unsigned int nth, unsigned int ith, vo
     dma_queue_flush(dma_q);
 }
 
+// 2b. RMS_NORM_MUL with modulate epilogue: same DMA stream as RMS_NORM_MUL, but the
+// scale and shift row vectors are streamed alongside (or held resident in broadcast mode)
+// and the modulate arithmetic is appended to the norm's scale pass.
+static void unary_thread_rms_norm_mul_modulate_f32(unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    const struct htp_unary_context * uctx = (const struct htp_unary_context *) data;
+    struct htp_ops_context * octx = uctx->octx;
+    const struct htp_tensor * src = octx->src[0];
+    const struct htp_tensor * dst = octx->dst;
+    struct htp_thread_trace * tr = &octx->ctx->trace[ith];
+
+    htp_unary_preamble;
+
+    const uint32_t src0_nrows_per_thread = uctx->src0_nrows_per_thread;
+    const size_t src0_data_row_size = uctx->src0_data_row_size;
+    const size_t dst_data_row_size  = uctx->dst_data_row_size;
+    const size_t src0_row_size_aligned = uctx->src0_row_size_aligned;
+    const size_t dst_row_size_aligned  = uctx->dst_row_size_aligned;
+
+    const uint32_t src0_nrows = uctx->src0_nrows;
+    const uint32_t src0_start_row = uctx->row_start + src0_nrows_per_thread * ith;
+    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_thread, uctx->row_start + uctx->src0_nrows);
+
+    if (src0_start_row >= src0_end_row) {
+        return;
+    }
+
+    const dma_addr_t data_src  = uctx->data_src0;
+    const dma_addr_t data_src1 = uctx->data_src1;
+    const dma_addr_t data_src2 = uctx->data_src2;
+    const dma_addr_t data_src3 = uctx->data_src3;
+    const dma_addr_t data_dst  = uctx->data_dst;
+
+    const struct htp_tensor * src1 = octx->src[1];
+    const uint32_t nb11 = src1->nb[1];
+    const uint32_t nb12 = src1->nb[2];
+    const uint32_t nb13 = src1->nb[3];
+    const uint32_t nb11_bc = (src1->ne[1] > 1) ? nb11 : 0;
+    const uint32_t nb12_bc = (src1->ne[2] > 1) ? nb12 : 0;
+    const uint32_t nb13_bc = (src1->ne[3] > 1) ? nb13 : 0;
+    const bool src1_contig = ((nb12 == (size_t)ne01 * nb11) && (nb13 == (size_t)ne02 * nb12));
+
+    uint8_t * src0_vtcm_data = uctx->vtcm_src0 + (ith * uctx->vtcm_src0_size_per_thread);
+    uint8_t * src1_vtcm_data = uctx->vtcm_src1 + (ith * uctx->vtcm_src1_size_per_thread);
+    uint8_t * src2_vtcm_data = uctx->vtcm_src2 + (ith * uctx->vtcm_src2_size_per_thread);
+    uint8_t * dst_vtcm_data  = uctx->vtcm_dst + (ith * uctx->vtcm_dst_size_per_thread);
+
+    const size_t src0_vtcm_half_size = uctx->src0_vtcm_half_size;
+    const size_t src1_vtcm_half_size = uctx->src1_vtcm_half_size;
+    const size_t dst_vtcm_half_size  = uctx->dst_vtcm_half_size;
+
+    const bool src0_contig = (nb02 == (size_t)ne01 * nb01) &&
+                             (nb03 == (size_t)ne02 * nb02);
+    const bool dst_contig  = (nb2  == (size_t)ne1  * nb1)  &&
+                             (nb3  == (size_t)ne2  * nb2);
+
+    const struct fastdiv_values * div_ne01  = &uctx->kparams->div_ne01;
+    const struct fastdiv_values * div_ne02  = &uctx->kparams->div_ne02;
+    const struct fastdiv_values * div_ne012 = &uctx->kparams->div_ne012;
+
+    const bool src1_needs_row_clip = !uctx->broadcast_weight && !src1_contig;
+    const bool block_src0_contig = src0_contig && !src1_needs_row_clip;
+    const bool block_dst_contig  = dst_contig  && !src1_needs_row_clip;
+
+    const uint32_t src0_max_block = block_src0_contig ? uctx->block : MIN((uint32_t)uctx->block, ne01);
+    const uint32_t dst_max_block  = block_dst_contig  ? uctx->block : MIN((uint32_t)uctx->block, ne1);
+    const uint32_t BLOCK = MIN(src0_max_block, dst_max_block);
+    if (BLOCK == 0) {
+        FARF(ERROR, "unary-rms-norm-mul-mod : current VTCM reservation %zu is too small, needed at least %zu\n",
+             uctx->vtcm_src0_size_per_thread, src0_row_size_aligned);
+        return;
+    }
+
+    dma_queue * dma_q = octx->ctx->dma[ith];
+
+    if (uctx->broadcast_weight) {
+        dma_queue_push(dma_q, dma_make_data(src1_vtcm_data, data_src1),
+                       uctx->src1_row_size_aligned, 0, uctx->src1_data_row_size, 1);
+        dma_queue_push(dma_q, dma_make_data(src2_vtcm_data, data_src2),
+                       uctx->src2_row_size_aligned, 0, uctx->src1_data_row_size, 1);
+        dma_queue_push(dma_q, dma_make_data(src2_vtcm_data + uctx->src2_row_size_aligned, data_src3),
+                       uctx->src2_row_size_aligned, 0, uctx->src1_data_row_size, 1);
+        dma_queue_flush(dma_q);
+    }
+
+    for (uint32_t ir = src0_start_row, vtcm_idx = 0; ir < src0_end_row && vtcm_idx < 2; vtcm_idx++) {
+        const uint32_t block_size = unary_block_size(ir, src0_end_row, BLOCK, block_src0_contig, block_dst_contig,
+                                                     ne01, div_ne01);
+
+        dma_queue_push(dma_q,
+            dma_make_data(data_dst, dst_vtcm_data + (vtcm_idx * dst_vtcm_half_size)),
+            nb1, dst_row_size_aligned, dst_data_row_size, 0);
+
+        const size_t src0_off = src0_contig ? (ir * nb01) :
+            unary_row_offset(ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb01, nb02, nb03);
+        dma_queue_push(dma_q,
+            dma_make_data(src0_vtcm_data + (vtcm_idx * src0_vtcm_half_size), data_src + src0_off),
+            src0_row_size_aligned, nb01, src0_data_row_size, block_size);
+
+        if (!uctx->broadcast_weight) {
+            const size_t src1_off = src1_contig ? (ir * nb11) :
+                unary_row_offset(ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb11_bc, nb12_bc, nb13_bc);
+            dma_queue_push(dma_q,
+                dma_make_data(src1_vtcm_data + (vtcm_idx * src1_vtcm_half_size), data_src1 + src1_off),
+                uctx->src1_row_size_aligned, nb11, uctx->src1_data_row_size, block_size);
+        }
+
+        ir += block_size;
+    }
+
+    unary_rms_norm_mul_mod_compute_fn_t compute = (unary_rms_norm_mul_mod_compute_fn_t) uctx->compute;
+
+    for (uint32_t ir = src0_start_row; ir < src0_end_row; ) {
+        const uint32_t block_size = unary_block_size(ir, src0_end_row, BLOCK, block_src0_contig, block_dst_contig,
+                                                     ne01, div_ne01);
+
+        void * dst_vtcm  = (void *) (uintptr_t) dma_queue_pop(dma_q).src;
+        void * src0_vtcm = (void *) (uintptr_t) dma_queue_pop(dma_q).dst;
+        void * src1_vtcm = NULL;
+        if (!uctx->broadcast_weight) {
+            src1_vtcm = (void *) (uintptr_t) dma_queue_pop(dma_q).dst;
+        }
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir);
+        const void * w = uctx->broadcast_weight ? (const void *) src1_vtcm_data : src1_vtcm;
+        const void * sc = src2_vtcm_data;
+        const void * sh = src2_vtcm_data + uctx->src2_row_size_aligned;
+        compute(src0_vtcm, w, sc, sh, dst_vtcm, block_size, uctx);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir);
+
+        const size_t dst_off = dst_contig ? (ir * nb1) :
+            unary_row_offset(ir, ne1, ne2, div_ne01, div_ne02, div_ne012, nb1, nb2, nb3);
+        dma_queue_push(dma_q,
+            dma_make_data(data_dst + dst_off, dst_vtcm),
+            nb1, dst_row_size_aligned, dst_data_row_size, block_size);
+
+        const uint32_t next_ir = ir + block_size;
+        if (next_ir < src0_end_row) {
+            const uint32_t next_block_size = unary_block_size(next_ir, src0_end_row, BLOCK, block_src0_contig,
+                                                              block_dst_contig, ne01, div_ne01);
+            const uint32_t pref_ir = next_ir + next_block_size;
+            if (pref_ir < src0_end_row) {
+                const uint32_t pref_block_size = unary_block_size(pref_ir, src0_end_row, BLOCK, block_src0_contig,
+                                                                  block_dst_contig, ne01, div_ne01);
+                const size_t src0_pref_off = src0_contig ? (pref_ir * nb01) :
+                    unary_row_offset(pref_ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb01, nb02, nb03);
+                dma_queue_push(dma_q,
+                    dma_make_data(src0_vtcm, data_src + src0_pref_off),
+                    src0_row_size_aligned, nb01, src0_data_row_size, pref_block_size);
+
+                if (!uctx->broadcast_weight) {
+                    const size_t src1_pref_off = src1_contig ? (pref_ir * nb11) :
+                        unary_row_offset(pref_ir, ne01, ne02, div_ne01, div_ne02, div_ne012, nb11_bc, nb12_bc,
+                                          nb13_bc);
+                    dma_queue_push(dma_q,
+                        dma_make_data(src1_vtcm, data_src1 + src1_pref_off),
+                        uctx->src1_row_size_aligned, nb11, uctx->src1_data_row_size, pref_block_size);
+                }
+            }
+        }
+        ir += block_size;
+    }
+
+    dma_queue_flush(dma_q);
+}
+
 // 3. TRI row-block task with row index ir.
 static void unary_thread_tri_f32(unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
@@ -1603,6 +1805,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         case HTP_OP_NORM:            op_type = is_f16 ? "norm-f16"     : "norm-f32";         break;
         case HTP_OP_RMS_NORM:        op_type = is_f16 ? "rmsnorm-f16"  : "rmsnorm-f32";      break;
         case HTP_OP_RMS_NORM_MUL:    op_type = "rmsnorm-mul-f32";                            break;
+        case HTP_OP_RMS_NORM_MUL_MODULATE: op_type = "rmsnorm-mul-mod-f32";                  break;
         case HTP_OP_SCALE:           op_type = is_f16 ? "scale-f16"    : "scale-f32";        break;
         case HTP_OP_CLAMP:           op_type = is_f16 ? "clamp-f16"    : "clamp-f32";        break;
         case HTP_OP_LEAKY_RELU:      op_type = "leaky-relu-f32";                             break;
@@ -1691,7 +1894,7 @@ static int execute_op_unary(struct htp_ops_context * octx) {
 
     // RMS_NORM_MUL fusion is F32-only (its weight tensor is always F32; see
     // try_fuse_node()'s type guard), so this never triggers when is_f16 is true.
-    if (octx->op == HTP_OP_RMS_NORM_MUL) {
+    if (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_MODULATE) {
         src1 = octx->src[1];
         src1_data_row_size = src1->ne[0] * sizeof(float);
     }
@@ -1718,7 +1921,9 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         .row_start             = row_start,
 
         .data_src0             = src0->data,
-        .data_src1             = (octx->op == HTP_OP_RMS_NORM_MUL) ? src1->data : 0,
+        .data_src1             = (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_MODULATE) ? src1->data : 0,
+        .data_src2             = (octx->op == HTP_OP_RMS_NORM_MUL_MODULATE) ? octx->src[2]->data : 0,
+        .data_src3             = (octx->op == HTP_OP_RMS_NORM_MUL_MODULATE) ? octx->src[3]->data : 0,
         .data_dst              = dst->data,
 
         .src0_data_row_size    = src0_data_row_size,
@@ -1727,10 +1932,11 @@ static int execute_op_unary(struct htp_ops_context * octx) {
 
         .src0_row_size_aligned = src0_row_size_aligned,
         .src1_row_size_aligned = src1_row_size_aligned,
+        .src2_row_size_aligned = kparams->src2_row_size_aligned,
         .dst_row_size_aligned  = dst_row_size_aligned,
 
         .src0_vtcm_half_size   = kparams->vtcm_src0_size_per_thread / 2,
-        .src1_vtcm_half_size   = (octx->op == HTP_OP_RMS_NORM_MUL) ? (kparams->vtcm_src1_size_per_thread / (broadcast_weight ? 1 : 2)) : 0,
+        .src1_vtcm_half_size   = (octx->op == HTP_OP_RMS_NORM_MUL || octx->op == HTP_OP_RMS_NORM_MUL_MODULATE) ? (kparams->vtcm_src1_size_per_thread / (broadcast_weight ? 1 : 2)) : 0,
         .dst_vtcm_half_size    = kparams->vtcm_dst_size_per_thread / 2,
 
         .block                 = kparams->block,
@@ -1740,10 +1946,12 @@ static int execute_op_unary(struct htp_ops_context * octx) {
 
         .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, base, 0),
         .vtcm_src1             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, kparams->vtcm_src0_size, kparams->vtcm_src1_size > 0),
-        .vtcm_dst              = VTCM_LAYOUT_PTR(uint8_t, base, kparams->vtcm_src0_size + kparams->vtcm_src1_size),
+        .vtcm_src2             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, kparams->vtcm_src0_size + kparams->vtcm_src1_size, kparams->vtcm_src2_size > 0),
+        .vtcm_dst              = VTCM_LAYOUT_PTR(uint8_t, base, kparams->vtcm_src0_size + kparams->vtcm_src1_size + kparams->vtcm_src2_size),
 
         .vtcm_src0_size_per_thread = kparams->vtcm_src0_size_per_thread,
         .vtcm_src1_size_per_thread = kparams->vtcm_src1_size_per_thread,
+        .vtcm_src2_size_per_thread = kparams->vtcm_src2_size_per_thread,
         .vtcm_dst_size_per_thread  = kparams->vtcm_dst_size_per_thread,
     };
 
@@ -1802,6 +2010,10 @@ static int execute_op_unary(struct htp_ops_context * octx) {
             case HTP_OP_RMS_NORM_MUL:
                 task_func    = unary_thread_rms_norm_mul_f32;
                 compute_func = (void *) rms_norm_mul_f32;
+                break;
+            case HTP_OP_RMS_NORM_MUL_MODULATE:
+                task_func    = unary_thread_rms_norm_mul_modulate_f32;
+                compute_func = (void *) rms_norm_mul_modulate_f32;
                 break;
             case HTP_OP_SCALE:           compute_func = (void *) scale_f32;               break;
             case HTP_OP_CLAMP:           compute_func = (void *) clamp_f32;               break;

@@ -14,14 +14,17 @@ struct htp_unary_kernel_params {
 
     uint32_t  vtcm_src0_size_per_thread;
     uint32_t  vtcm_src1_size_per_thread;
+    uint32_t  vtcm_src2_size_per_thread;
     uint32_t  vtcm_dst_size_per_thread;
 
     uint32_t  vtcm_src0_size;
     uint32_t  vtcm_src1_size;
+    uint32_t  vtcm_src2_size;
     uint32_t  vtcm_dst_size;
 
     uint32_t  src0_row_size_aligned;
     uint32_t  src1_row_size_aligned;
+    uint32_t  src2_row_size_aligned;
     uint32_t  dst_row_size_aligned;
 
     uint32_t  vtcm_size;
@@ -46,6 +49,7 @@ static inline bool htp_op_is_unary(uint32_t opcode) {
         case HTP_OP_NORM:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
+        case HTP_OP_RMS_NORM_MUL_MODULATE:
         case HTP_OP_SCALE:
         case HTP_OP_SQR:
         case HTP_OP_SQRT:
@@ -74,10 +78,12 @@ struct htp_unary_vtcm_layout {
     size_t total_bytes;
     size_t off_src0;
     size_t off_src1;
+    size_t off_src2;
     size_t off_dst;
 
     size_t src0_bytes;
     size_t src1_bytes;
+    size_t src2_bytes;
     size_t dst_bytes;
 };
 
@@ -101,19 +107,26 @@ static inline void htp_unary_vtcm_layout_build(
     const size_t dst_row_size_aligned  = hex_round_up(dst_data_row_size,  128);
 
     size_t src1_row_size_aligned = 0;
-    if (op == HTP_OP_RMS_NORM_MUL) {
+    if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE) {
         // RMS_NORM_MUL fusion is F32-only; its weight tensor is always F32.
         const size_t src1_data_row_size = ne11 * sizeof(float);
         src1_row_size_aligned = hex_round_up(src1_data_row_size, 128);
     }
+    // The modulate epilogue streams scale and shift (both [dim] F32 row vectors) for every row.
+    // Both are resident per thread: [scale | shift] back to back.
+    const size_t src2_row_size_aligned = (op == HTP_OP_RMS_NORM_MUL_MODULATE)
+        ? hex_round_up((size_t) ne11 * sizeof(float), 128) : 0;
 
     size_t vtcm_size_per_row = 0;
     size_t vtcm_row_per_thread = 0;
 
-    if (op == HTP_OP_RMS_NORM_MUL) {
+    if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE) {
+        const bool is_mod = op == HTP_OP_RMS_NORM_MUL_MODULATE;
         if (broadcast_weight) {
+            // weight is per-thread resident; the modulate epilogue adds scale and shift.
+            const size_t vectors = is_mod ? 3 : 1;
             size_t available_vtcm = vtcm_size;
-            size_t src1_vtcm_total = n_threads * src1_row_size_aligned;
+            size_t src1_vtcm_total = n_threads * src1_row_size_aligned * vectors;
             if (available_vtcm > src1_vtcm_total) {
                 available_vtcm -= src1_vtcm_total;
             } else {
@@ -131,7 +144,8 @@ static inline void htp_unary_vtcm_layout_build(
     }
 
     const bool is_reduction = (op == HTP_OP_NORM || op == HTP_OP_RMS_NORM ||
-                               op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_L2_NORM);
+                               op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE ||
+                               op == HTP_OP_L2_NORM);
     // The tiled fallback path below only has F32 task functions (unary_task_f32_tiled_*);
     // F16 has no tiled kernels, so it must stay on the row-block path like reduction ops.
     // NOTE: if F16 ends up with vtcm_row_per_thread == 0 here (row too large for the VTCM
@@ -152,7 +166,7 @@ static inline void htp_unary_vtcm_layout_build(
     } else {
         L->src0_bytes = src0_row_size_aligned * vtcm_row_per_thread * 2;
         L->dst_bytes  = dst_row_size_aligned * vtcm_row_per_thread * 2;
-        if (op == HTP_OP_RMS_NORM_MUL) {
+        if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE) {
             if (broadcast_weight) {
                 L->src1_bytes = src1_row_size_aligned;
             } else {
@@ -163,12 +177,16 @@ static inline void htp_unary_vtcm_layout_build(
         }
     }
 
+    L->src2_bytes = (op == HTP_OP_RMS_NORM_MUL_MODULATE) ? 2 * src2_row_size_aligned : 0;
+
     L->off_src0 = 0;
-    if (op == HTP_OP_RMS_NORM_MUL) {
+    if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE) {
         L->off_src1 = L->off_src0 + L->src0_bytes * n_threads;
-        L->off_dst  = L->off_src1 + L->src1_bytes * n_threads;
+        L->off_src2 = L->off_src1 + L->src1_bytes * n_threads;
+        L->off_dst  = L->off_src2 + L->src2_bytes * n_threads;
     } else {
         L->off_src1 = 0;
+        L->off_src2 = 0;
         L->off_dst  = L->off_src0 + L->src0_bytes * n_threads;
     }
 

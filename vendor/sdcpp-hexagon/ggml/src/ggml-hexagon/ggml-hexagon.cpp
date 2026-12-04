@@ -397,6 +397,10 @@ static void ggml_hexagon_precompute_unary_params(
     struct htp_unary_kernel_params * kparams
 );
 
+static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session * sess,
+                                                    const ggml_cgraph * graph, int i,
+                                                    htp_opnode & node);
+
 static bool ggml_hexagon_precompute_binary_params(
     const struct ggml_hexagon_session * sess,
     uint32_t op,
@@ -6438,7 +6442,7 @@ static void ggml_hexagon_precompute_unary_params(
     size_t src1_row_size_aligned = 0;
     bool broadcast_weight = false;
 
-    if (op == HTP_OP_RMS_NORM_MUL) {
+    if (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE) {
         GGML_ASSERT(src1 != nullptr);
         src1_data_row_size = src1->ne[0] * ggml_type_size(src1->type);
         src1_row_size_aligned = hex_round_up(src1_data_row_size, 128);
@@ -6446,6 +6450,7 @@ static void ggml_hexagon_precompute_unary_params(
     }
 
     kparams->src1_row_size_aligned = src1_row_size_aligned;
+    kparams->src2_row_size_aligned = (op == HTP_OP_RMS_NORM_MUL_MODULATE) ? src1_row_size_aligned : 0;
     kparams->broadcast_weight      = broadcast_weight;
 
     struct htp_unary_vtcm_layout L;
@@ -6453,7 +6458,7 @@ static void ggml_hexagon_precompute_unary_params(
     uint32_t vtcm_row_per_thread = 0;
 
     htp_unary_vtcm_layout_build(&L, op, src0->ne[0], dst->ne[0],
-                                op == HTP_OP_RMS_NORM_MUL ? src1->ne[0] : 0,
+                                (op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_MODULATE) ? src1->ne[0] : 0,
                                 broadcast_weight, n_threads, sess->vtcm_size, elem_size,
                                 &col_tile, &vtcm_row_per_thread);
 
@@ -6463,10 +6468,12 @@ static void ggml_hexagon_precompute_unary_params(
 
     kparams->vtcm_src0_size_per_thread = L.src0_bytes;
     kparams->vtcm_src1_size_per_thread = L.src1_bytes;
+    kparams->vtcm_src2_size_per_thread = L.src2_bytes;
     kparams->vtcm_dst_size_per_thread  = L.dst_bytes;
 
     kparams->vtcm_src0_size = L.src0_bytes * n_threads;
     kparams->vtcm_src1_size = L.src1_bytes * n_threads;
+    kparams->vtcm_src2_size = L.src2_bytes * n_threads;
     kparams->vtcm_dst_size  = L.dst_bytes * n_threads;
 
     kparams->block = col_tile ? 0 : ((L.src0_bytes / 2) / src0_row_size_aligned);
@@ -9289,6 +9296,126 @@ static bool ggml_hexagon_fuse_moss_modulate(const ggml_hexagon_session * sess, c
     return true;
 }
 
+static bool ggml_hexagon_fuse_rms_norm_mul_modulate(const ggml_hexagon_session * sess,
+                                                    const ggml_cgraph * graph, int i,
+                                                    htp_opnode & node) {
+    // RMSNorm.forward() emits  x0 = rms_norm(x); n = x0 * w  (in-place MUL).
+    // modulate_block() then emits  m = n*scale; a = n + m; out = a + shift.
+    // Fold the four elementwise nodes into the norm kernel, computing `n` in
+    // registers and applying the modulate roundings before the single DDR write.
+    auto next_compute = [&](int idx) {
+        for (int j = idx + 1; j < graph->n_nodes; j++) {
+            if (!ggml_op_is_empty(graph->nodes[j]->op)) {
+                return j;
+            }
+        }
+        return -1;
+    };
+
+    ggml_tensor * rms = graph->nodes[i];
+    if (rms->op != GGML_OP_RMS_NORM) return false;
+
+    const int j_nw = next_compute(i);
+    const int j_mul = j_nw >= 0 ? next_compute(j_nw) : -1;
+    const int j_sum = j_mul >= 0 ? next_compute(j_mul) : -1;
+    const int j_dst = j_sum >= 0 ? next_compute(j_sum) : -1;
+    if (j_dst < 0) return false;
+
+    ggml_tensor * norm_mul = graph->nodes[j_nw];
+    ggml_tensor * mul_node = graph->nodes[j_mul];
+    ggml_tensor * sum_node = graph->nodes[j_sum];
+    ggml_tensor * dst_node = graph->nodes[j_dst];
+    if (norm_mul->op != GGML_OP_MUL || mul_node->op != GGML_OP_MUL ||
+        sum_node->op != GGML_OP_ADD || dst_node->op != GGML_OP_ADD) {
+        return false;
+    }
+    if (strcmp(dst_node->name, "moss_image.modulate") != 0) return false;
+
+    for (const ggml_tensor * t : { rms, norm_mul, mul_node, sum_node, dst_node }) {
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return false;
+        // The intermediate norm/mul/add results must not be graph outputs.
+        if (t != dst_node && (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+    }
+
+    auto aliases = [](const ggml_tensor * src, const ggml_tensor * want) {
+        return src && want && src->data == want->data;
+    };
+    // rms_out feeds only the in-place weight MUL; that MUL's aliased result n is
+    // consumed by both the modulate MUL and the first ADD (2 uses); the modulate
+    // MUL and the first ADD each have a single consumer.
+    if (ggml_node_get_use_count(graph, i) != 1) return false;
+    if (ggml_node_get_use_count(graph, j_nw) != 2) return false;
+    if (ggml_node_get_use_count(graph, j_mul) != 1) return false;
+    if (ggml_node_get_use_count(graph, j_sum) != 1) return false;
+
+    const ggml_tensor * x = rms->src[0];
+    if (!x) return false;
+
+    // n = rms_out * w. ggml_rms_norm carries no weight: w is the MUL's other operand.
+    if (!aliases(norm_mul->src[0], rms) && !aliases(norm_mul->src[1], rms)) return false;
+    const ggml_tensor * n = norm_mul;
+    const ggml_tensor * w = aliases(norm_mul->src[0], rms) ? norm_mul->src[1] : norm_mul->src[0];
+    if (!w) return false;
+
+    // m = n * scale
+    if (!aliases(mul_node->src[0], n) && !aliases(mul_node->src[1], n)) return false;
+    const ggml_tensor * scale = aliases(mul_node->src[0], n) ? mul_node->src[1] : mul_node->src[0];
+
+    // a = n + m
+    if (!aliases(sum_node->src[0], n) && !aliases(sum_node->src[1], n)) return false;
+    if (!aliases(sum_node->src[0], mul_node) && !aliases(sum_node->src[1], mul_node)) return false;
+
+    // out = a + shift
+    if (!aliases(dst_node->src[0], sum_node) && !aliases(dst_node->src[1], sum_node)) return false;
+    const ggml_tensor * shift = aliases(dst_node->src[0], sum_node) ? dst_node->src[1] : dst_node->src[0];
+
+
+    // The modulate epilogue is a [dim] row broadcast, matched to the norm width.
+    if (ggml_n_dims(scale) != 1 || !ggml_are_same_shape(scale, shift) || scale->ne[0] != x->ne[0]) {
+        return false;
+    }
+    // The kernel stages scale/shift once per thread (row broadcast). The norm
+    // weight is always the broadcast [dim] vector in this graph; reject anything else.
+    if (w->ne[1] * w->ne[2] * w->ne[3] != 1) return false;
+    for (const ggml_tensor * t : { x, w, scale, shift, static_cast<const ggml_tensor *>(dst_node) }) {
+        if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
+    }
+    if (!ggml_are_same_shape(rms, dst_node) || !ggml_are_same_shape(mul_node, dst_node) ||
+        !ggml_are_same_shape(sum_node, dst_node)) {
+        return false;
+    }
+    if (dst_node->view_src) return false;
+
+    // The single output write must not clobber a still-unread input row.
+    const auto input_addr  = reinterpret_cast<uintptr_t>(x->data);
+    const auto output_addr = reinterpret_cast<uintptr_t>(dst_node->data);
+    if (input_addr != output_addr &&
+        std::max(input_addr, output_addr) - std::min(input_addr, output_addr) < ggml_nbytes(x)) {
+        return false;
+    }
+
+    struct htp_unary_kernel_params kparams;
+    ggml_hexagon_precompute_unary_params(sess, HTP_OP_RMS_NORM_MUL_MODULATE, x, w, dst_node, &kparams);
+    if ((size_t) kparams.vtcm_size > sess->vtcm_size) {
+        HEX_VERBOSE("ggml-hex: %s skip RMS_NORM_MUL_MODULATE fusion: VTCM needed (%d) > budget (%zu)\n",
+                    sess->c_name(), kparams.vtcm_size, sess->vtcm_size);
+        return false;
+    }
+    // Row-block only: the tiled fallback has no rms/mul/modulate kernel.
+    if (kparams.col_tile != 0 || kparams.block == 0) return false;
+
+    memcpy(node.kernel_params, &kparams, sizeof(kparams));
+    node.opcode = HTP_OP_RMS_NORM_MUL_MODULATE;
+    node.name   = "RMS_NORM+MUL+MODULATE";
+    node.inputs = { x, w, scale, shift };
+    node.outputs = { dst_node };
+    node.fused.push_back(norm_mul);
+    node.fused.push_back(mul_node);
+    node.fused.push_back(sum_node);
+    node.fused.push_back(dst_node);
+    return true;
+}
+
 // ggml_can_fuse() for the sd.cpp GroupNorm affine chain
 // (GROUP_NORM -> MUL(w) -> ADD(b)), but tolerant of two things the generic
 // helper rejects:
@@ -9397,6 +9524,12 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         }();
         const bool fuse_moss_modulate = moss_modulate_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
             ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE);
+        static const bool rms_modulate_fused = [] {
+            const char * env = getenv("SD_MOSS_RMS_MODULATE_FUSED");
+            return !env || strcmp(env, "0") != 0;
+        }();
+        const bool fuse_rms_modulate = rms_modulate_fused && opt_arch == 79 && sess->mdev.count <= 1 &&
+            ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MOSS_MODULATE);
 
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
@@ -9405,6 +9538,21 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             }
 
             htp_opnode node(HTP_OP_INVALID, n);
+            // The norm->modulate fold must be tried before the standalone
+            // MUL->ADD->ADD matcher, which would otherwise consume this chain.
+            if (opt_opfusion && fuse_rms_modulate && n->op == GGML_OP_RMS_NORM &&
+                ggml_hexagon_fuse_rms_norm_mul_modulate(sess, graph, i, node)) {
+                computed_nodes.push_back(std::move(node));
+                int j = i;
+                for (int consumed = 0; consumed < 4; ) {
+                    j++;
+                    if (j >= graph->n_nodes) break;
+                    if (!ggml_op_is_empty(graph->nodes[j]->op)) consumed++;
+                }
+                // j now indexes the last consumed compute node; resume after it.
+                i = j;
+                continue;
+            }
             if (fuse_moss_modulate && n->op == GGML_OP_MUL && ggml_hexagon_fuse_moss_modulate(sess, graph, i, node)) {
                 computed_nodes.push_back(std::move(node));
                 i += 2;

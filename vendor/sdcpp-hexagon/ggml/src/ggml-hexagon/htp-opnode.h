@@ -343,8 +343,7 @@ struct htp_opformat {
                 path = "hvx";
             }
             snprintf(str, max_size, "%s vtcm %d", path, (int) kparams->vtcm_size);
-        } else if (htp_op_is_unary(node.opcode)) {
-            const auto * kparams = (const struct htp_unary_kernel_params *) node.kernel_params;
+        } else if (htp_op_is_unary(node.opcode)) {            const auto * kparams = (const struct htp_unary_kernel_params *) node.kernel_params;
             snprintf(str, max_size, "%s vtcm %d", kparams->col_tile ? "wide-row" : "row-block", (int) kparams->vtcm_size);
         } else if (node.opcode == HTP_OP_MDEV_GROUP && node.node) {
             snprintf(str, max_size, "idx %d count %d", (int) node.node->op_params[0], (int) node.dst()->ne[1]);
@@ -367,6 +366,9 @@ struct htp_opformat {
                    node.opcode == HTP_OP_SUB || node.opcode == HTP_OP_DIV || node.opcode == HTP_OP_MOSS_MODULATE) {
             const auto * kparams = (const struct htp_binary_kernel_params *) node.kernel_params;
             snprintf(str, max_size, "vtcm %u", (unsigned int) kparams->vtcm_size);
+        } else if (node.opcode == HTP_OP_RMS_NORM_MUL_MODULATE) {
+            const auto * kparams = (const struct htp_unary_kernel_params *) node.kernel_params;
+            snprintf(str, max_size, "row-block vtcm %u", (unsigned int) kparams->vtcm_size);
         } else if (node.opcode == HTP_OP_ARGSORT || node.opcode == HTP_OP_TOP_K) {
             const auto * kparams = (const struct htp_sort_kernel_params *) node.kernel_params;
             snprintf(str, max_size, "%s nth %d nchk %d chk %d vtcm %d",
