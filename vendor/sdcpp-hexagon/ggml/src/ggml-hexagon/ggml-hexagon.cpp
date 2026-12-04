@@ -130,6 +130,7 @@ static const std::pair<const char *, int> htp_power_mode_names[] = {
     { "high_performance",           HTP_POWER_MODE_HIGH_PERFORMANCE },
     { "sustained_high_performance", HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE },
     { "burst",                      HTP_POWER_MODE_BURST },
+    { "svs_fixed",                  HTP_POWER_MODE_SVS_FIXED },
     { "default",                    HTP_POWER_MODE_BURST }, // flip this to change the default mode
 };
 

@@ -428,6 +428,20 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
         .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
         .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
     },
+    [HTP_POWER_MODE_SVS_FIXED] = {
+        .dcvs_enable        = FALSE,
+        .bus_min_corner     = HAP_DCVS_VCORNER_SVS,
+        .bus_max_corner     = HAP_DCVS_VCORNER_SVS,
+        .bus_target_corner  = HAP_DCVS_VCORNER_SVS,
+        .core_min_corner    = HAP_DCVS_VCORNER_SVS,
+        .core_max_corner    = HAP_DCVS_VCORNER_SVS,
+        .core_target_corner = HAP_DCVS_VCORNER_SVS,
+        .sleep_disable      = TRUE,
+        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+    },
 };
 
 #undef HTP_POWER_PROFILE_ENTRY
