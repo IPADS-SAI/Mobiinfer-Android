@@ -22,6 +22,7 @@
 
 ## News
 
+- [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app downloads and local inference on the Hexagon NPU
 - [2026.11.24] 📦 Released **MobiInfer-Android v0.4.7**: Qwen3.5-35B-A3B in three tiers, down to 15.1 GB
 - [2026.11.23] 🚀 Released **MobiInfer-Android v0.4.6**: the Q2 tiled expert pack takes 35B-A3B decode to 31.1 tok/s
 - [2026.11.11] 🚀 Released **MobiInfer-Android v0.4.5**: MiniCPM-V 4.7 decodes at 23.3 tok/s and runs alongside other apps
