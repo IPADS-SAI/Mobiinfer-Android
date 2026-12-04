@@ -10115,8 +10115,17 @@ static void ggml_backend_hexagon_device_get_memory(ggml_backend_dev_t dev, size_
     // constraint is fastrpc/VTCM, not these caps). Report the addressable device
     // memory instead, and let GGML_HEXAGON_MBUF=dyn,static,total override it when
     // a caller wants a hard figure.
+    //
+    // The reported size must cover what a model actually keeps resident. A DiT
+    // with its weights plus one full-graph compute reserve is ~4.1 GiB, so a
+    // 4 GiB report makes sd.cpp's capacity manager evict the tail layers and
+    // re-upload them every step (measured: 277 ms/step at 896, 438 ms/step at
+    // 1024). The DSP accepts the larger set -- verified end to end at 896 and
+    // 1024 with bit-identical output and the VAE decode intact -- so report the
+    // device-addressable figure instead of the old 4 GiB approximation. The
+    // per-buffer caps above still reject a genuinely oversized allocation.
     constexpr size_t MiB = 1024 * 1024;
-    *free  = opt_mbuf_total ? opt_mbuf_total : (size_t) 4096 * MiB;
+    *free  = opt_mbuf_total ? opt_mbuf_total : (size_t) 4608 * MiB;
     *total = *free;
 
     GGML_UNUSED(dev);
