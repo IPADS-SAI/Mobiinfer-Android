@@ -32,6 +32,39 @@ struct htp_repeat_context {
     size_t   type_size;
 };
 
+// Fill one destination row of nr0 tiled copies of the (possibly shorter) source
+// row. The common TE case is a scalar broadcast (ne00 == 1) where the source is
+// a single F32 and every one of the nr0 copies, laid out contiguously in the
+// destination row, holds the same value: vectorise it with one splat + aligned
+// 32-lane stores instead of nr0 scalar 4-byte memcpys.
+static inline void repeat_fill_row(uint8_t * dst, const uint8_t * src,
+                                   uint32_t nr0, uint32_t ne00, uint32_t row_bytes,
+                                   uint32_t nb0, size_t type_size) {
+    if (nr0 > 1 && type_size == 4 && nb0 == 4 && row_bytes == 4) {
+        const float val = *(const float *) src;
+        const HVX_Vector v = hvx_vec_splat_f32(val);
+        float * f = (float *) dst;
+        const uint32_t n = nr0 * ne00;
+        uint32_t i = 0;
+        // Scalar prologue until the store address is 128B aligned (hvx_vmemu is
+        // an aligned store; dst_base alignment depends on nb1 = nr0*4).
+        while (i < n && ((uintptr_t) (f + i) & 127u)) {
+            f[i] = val;
+            ++i;
+        }
+        for (; i + 32 <= n; i += 32) {
+            hvx_vmemu((HVX_UVector *) (f + i)) = v;
+        }
+        for (; i < n; ++i) {
+            f[i] = val;
+        }
+        return;
+    }
+    for (uint32_t i0 = 0; i0 < nr0; ++i0) {
+        memcpy(dst + (size_t) i0 * ne00 * nb0, src, row_bytes);
+    }
+}
+
 static void repeat_job_per_thread(unsigned int nth, unsigned int ith, void * data) {
     const struct htp_repeat_context * rctx = (const struct htp_repeat_context *) data;
     struct htp_ops_context * octx = rctx->octx;
@@ -86,10 +119,7 @@ static void repeat_job_per_thread(unsigned int nth, unsigned int ith, void * dat
         uint8_t * dst_base      = (uint8_t *) dst->data + i1 * nb1 + i2 * nb2 + i3 * nb3;
 
         // Tile along dimension 0
-        for (uint32_t i0 = 0; i0 < nr0; i0++) {
-            uint8_t * dst_ptr = dst_base + i0 * ne00 * nb0;
-            memcpy(dst_ptr, src_row, row_bytes);
-        }
+        repeat_fill_row(dst_base, src_row, nr0, ne00, (uint32_t) row_bytes, nb0, rctx->type_size);
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, row_start);

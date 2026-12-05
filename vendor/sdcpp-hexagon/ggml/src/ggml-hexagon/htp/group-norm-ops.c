@@ -140,7 +140,8 @@ static inline float group_norm_sumsq_row(const float * x, uint32_t ne0, float me
 // Normalise one row, optionally applying the fused per-channel affine. Same
 // arithmetic forms as the direct kernel.
 static inline void group_norm_norm_row(float * y, const float * x, uint32_t ne0,
-                                       float mean, float scale, bool affine, float w, float b) {
+                                       float mean, float scale, bool affine, float w, float b,
+                                       bool row_padded) {
     const HVX_Vector vscale = hvx_vec_splat_f32(scale);
     const HVX_Vector vmean  = hvx_vec_splat_f32(mean);
     uint32_t i0 = 0;
@@ -152,6 +153,21 @@ static inline void group_norm_norm_row(float * y, const float * x, uint32_t ne0,
             nv = group_norm_affine_vec(nv, w, b);
         }
         hvx_vmemu((HVX_UVector *) (y + i0)) = nv;
+    }
+    // Tail: a full vector's worth of lanes for a scalar row tail avoids the
+    // per-element scalar loop that dominates when ne0 % 32 != 0. Only safe when
+    // the row is padded to row_al (the DMA staging buffer), so the 32-lane read
+    // stays in-bounds; the direct-DDR path keeps the scalar tail.
+    if (i0 < ne0 && row_padded) {
+        const uint32_t ntail = ne0 - i0;
+        const HVX_Vector v = hvx_vmemu((const HVX_UVector *) (x + i0));
+        const HVX_Vector d = Q6_Vsf_vsub_VsfVsf(v, vmean);
+        HVX_Vector nv = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d, vscale));
+        if (affine) {
+            nv = group_norm_affine_vec(nv, w, b);
+        }
+        hvx_vec_store_u(y + i0, ntail * sizeof(float), nv);
+        return;
     }
     for (; i0 < ne0; ++i0) {
         float v = (x[i0] - mean) * scale;
@@ -256,7 +272,7 @@ static void group_norm_thread_direct(unsigned int nth, unsigned int ith, void * 
                     }
                     continue;
                 }
-                group_norm_norm_row(y, x, ne0, mean, scale, affine, w, b);
+                group_norm_norm_row(y, x, ne0, mean, scale, affine, w, b, false);
             }
         }
     }
@@ -404,7 +420,7 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
             for (uint32_t r = 0; r < nr; ++r) {
                 group_norm_norm_row((float *) (dsp + (size_t) r * row_al),
                                     (const float *) (ssp + (size_t) r * row_al),
-                                    ne0, mean, scale, affine, w, b);
+                                    ne0, mean, scale, affine, w, b, true);
             }
             dma_queue_push(q, dma_make_data(ch_d + (size_t) st * dnb1, dsp), dnb1, row_al, row_b, nr);
             if (k + 2 < nb_blocks) {
