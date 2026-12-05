@@ -53,6 +53,7 @@ struct htp_conv2dhmx_ctx {
     uint32_t  max_row_tiles;       // row tiles accumulated per HMX pass
     struct htp_context * ctx;
     uint32_t n_pack_threads;
+    uint32_t n_store_threads;      // work_queue width for the output store pass
     hmx_queue_t hmx_q;
 };
 
@@ -463,6 +464,85 @@ static void conv2d_hmx_dot_worker(void * data) {
     }
 }
 
+struct cv_store_job {
+    struct htp_conv2dhmx_ctx * c;
+    const __fp16 * otile;   // [n_row_tiles][1024] this col tile's HMX results
+    uint32_t batch;         // first row-tile index of this HMX pass
+    uint32_t rt_n;          // row tiles in this pass
+    uint32_t oc0;           // first output channel of this col tile
+};
+
+// Write one row tile's [32 cout][32 pixels] result into dst. This is the exact
+// store body that used to run inline; pulled out so the (read-only) otile can
+// be drained by several threads at once.
+static void cv_store_row_tile(struct htp_conv2dhmx_ctx * c, const __fp16 * ot,
+                              uint32_t tile, uint32_t oc0) {
+    const struct htp_conv2dhmx_kernel_params * kp = c->kp;
+    const uint32_t OC = kp->OC, OH = kp->OH, OW = kp->OW;
+    const uint32_t row0 = tile * CV_TILE_ROWS;
+    const uint32_t rows = MIN(CV_TILE_ROWS, kp->total_rows - row0);
+
+    if (row0 / (OH * OW) == (row0 + rows - 1) / (OH * OW)) {
+        // Swapped operands make the accumulator [32 cout][32 pixels],
+        // HMX-interleaved so vector v holds cout rows 2v and 2v+1. Only
+        // a halfword deinterleave is needed, no 32x32 transpose.
+        HVX_Vector matrix[32] __attribute__((aligned(128)));
+        // HP->SP widen. The HMX accumulator is fp16, so the only mathematically
+        // correct f32 value is the exact widen of the halfword. `vmpy(hf,1.0)`
+        // yields a qf32-style result whose mantissa may carry bits below the
+        // fp16 grid; whether the compiler emits the extra `vconv sf,qf32` that
+        // clears them depends on code shape (the big inline loop kept it, this
+        // out-of-line worker did not -> +1..+32 ulp). Mask the low 13 mantissa
+        // bits explicitly so the store is bit-identical regardless of lowering,
+        // without changing the arithmetic (each fp16 value has <=10 mantissa
+        // bits, so the masked value is the exact f32 representation of it).
+        const HVX_Vector f16_grid = Q6_V_vsplat_R(0xFFFFE000u);
+        for (uint32_t r = 0; r < 16; r++) {
+            const HVX_VectorPair pair = hvx_vec_f16_to_f32_shuff(hvx_vmem(ot + r * 64));
+            matrix[2 * r + 0] = Q6_V_vand_VV(Q6_V_lo_W(pair), f16_grid);
+            matrix[2 * r + 1] = Q6_V_vand_VV(Q6_V_hi_W(pair), f16_grid);
+        }
+        const uint32_t n = row0 / (OH * OW);
+        const uint32_t pos = row0 % (OH * OW);
+        for (uint32_t l = 0; l < MIN(32, OC - oc0); l++) {
+            float * dst = c->dst + ((size_t) n * OC + oc0 + l) * OH * OW + pos;
+            hvx_vec_store_u(dst, rows * sizeof(float), matrix[l]);
+        }
+        return;
+    }
+    for (uint32_t lane = 0; lane < rows; lane++) {
+        const uint32_t r = row0 + lane;
+        const uint32_t ow_i = r % OW;
+        const uint32_t oh_i = (r / OW) % OH;
+        const uint32_t n_i  = r / (OW * OH);
+        float * dpx = c->dst + ((size_t) n_i * OC * OH * OW)
+                            + (size_t) oh_i * OW + ow_i;
+        for (uint32_t l = 0; l < CV_TILE_COLS; l++) {
+            const uint32_t oc = oc0 + l;
+            if (oc >= OC) break;
+            // [32 cout][32 pixels], interleaved pair per vector: vector
+            // l/2 holds couts 2*(l/2) and 2*(l/2)+1 at halfword stride 2.
+            const size_t oidx = (size_t) (l >> 1) * 64 + (size_t) lane * 2 + (l & 1);
+            dpx[(size_t) oc * OH * OW] = (float) ot[oidx];
+        }
+    }
+}
+
+static void cv_store_worker(unsigned int nth, unsigned int ith, void * data) {
+    struct cv_store_job * j = (struct cv_store_job *) data;
+    // Contiguous row-tile chunks: rows are disjoint slices of dst, so any
+    // partition is race-free; contiguous keeps each worker writing one span
+    // (better write coalescing) and leaves only chunk boundaries adjacent.
+    const uint32_t q = j->rt_n / nth;
+    const uint32_t r = j->rt_n % nth;
+    const uint32_t begin = ith * q + MIN(ith, r);
+    const uint32_t end   = begin + q + (ith < r ? 1u : 0u);
+    for (uint32_t i = begin; i < end; i++) {
+        cv_store_row_tile(j->c, j->otile + (size_t) i * CV_TILE_ELMS,
+                          j->batch + i, j->oc0);
+    }
+}
+
 static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
     struct htp_conv2dhmx_ctx * c = (struct htp_conv2dhmx_ctx *) data;
@@ -691,48 +771,28 @@ static void conv2d_hmx_thread(unsigned int nth, unsigned int ith, void * data) {
                 return;
             }
 
-            for (uint32_t i = 0; i < rt_n; i++) {
-                const uint32_t tile = batch + i;
-                const uint32_t row0 = tile * CV_TILE_ROWS;
-                const uint32_t rows = MIN(CV_TILE_ROWS, kp->total_rows - row0);
-                const __fp16 * ot = otile + (size_t) i * CV_TILE_ELMS;
-
-                if (row0 / (OH * OW) == (row0 + rows - 1) / (OH * OW)) {
-                    // Swapped operands make the accumulator [32 cout][32 pixels],
-                    // HMX-interleaved so vector v holds cout rows 2v and 2v+1. Only
-                    // a halfword deinterleave is needed, no 32x32 transpose.
-                    HVX_Vector matrix[32] __attribute__((aligned(128)));
-                    for (uint32_t r = 0; r < 16; r++) {
-                        const HVX_VectorPair pair = hvx_vec_f16_to_f32_shuff(hvx_vmem(ot + r * 64));
-                        matrix[2 * r + 0] = Q6_V_lo_W(pair);
-                        matrix[2 * r + 1] = Q6_V_hi_W(pair);
-                    }
-                    const uint32_t n = row0 / (OH * OW);
-                    const uint32_t pos = row0 % (OH * OW);
-                    for (uint32_t l = 0; l < MIN(32, OC - oc0); l++) {
-                        float * dst = c->dst + ((size_t) n * OC + oc0 + l) * OH * OW + pos;
-                        hvx_vec_store_u(dst, rows * sizeof(float), matrix[l]);
-                    }
-                    continue;
-                }
-                for (uint32_t lane = 0; lane < rows; lane++) {
-                    const uint32_t r = row0 + lane;
-                    const uint32_t ow_i = r % OW;
-                    const uint32_t oh_i = (r / OW) % OH;
-                    const uint32_t n_i  = r / (OW * OH);
-                    float * dpx = c->dst + ((size_t) n_i * OC * OH * OW)
-                                        + (size_t) oh_i * OW + ow_i;
-                    for (uint32_t l = 0; l < CV_TILE_COLS; l++) {
-                        const uint32_t oc = oc0 + l;
-                        if (oc >= OC) break;
-                        // [32 cout][32 pixels], interleaved pair per vector: vector
-                        // l/2 holds couts 2*(l/2) and 2*(l/2)+1 at halfword stride 2.
-                        const size_t oidx = (size_t) (l >> 1) * 64 + (size_t) lane * 2 + (l & 1);
-                        dpx[(size_t) oc * OH * OW] = (float) ot[oidx];
-                    }
-                }
+            // Drain this col tile's results across the work queue. The same
+            // store body, unchanged and writing disjoint dst rows. The HMX
+            // dot above is the single producer; joining here restores the
+            // original happens-before for every element except dst[0], which
+            // conv2d_hmx_thread treats as a progress marker (re-stamped 33.0f
+            // after all workers join).
+            struct cv_store_job store = { c, otile, batch, rt_n, oc0 };
+            if (!work_queue_run(c->ctx->work_queue, cv_store_worker, &store,
+                                MIN(c->n_store_threads, rt_n))) {
+                c->failed = true;
+                return;
             }
         }
+    }
+    // Only the col-0 store touches dst[0] (writing the real conv value); the
+    // last (row batch, col tile) iteration re-stamps the "HMX job completed"
+    // marker afterwards, so the shipped element 0 is 33.0f whenever the op runs
+    // more than one such iteration. With the store now parallel that ordering
+    // is not implied, so restore the marker explicitly. A single iteration
+    // leaves the real value untouched, as before.
+    if ((tile_end - tile_begin > max_rt) || (n_col > 1)) {
+        ((volatile float *) c->dst)[0] = 33.0f;
     }
 }
 
@@ -822,6 +882,15 @@ int op_conv_2d_hmx(struct htp_ops_context * octx) {
     c.kp     = kp;
     c.ctx    = octx->ctx;
     c.n_pack_threads = n_pack_threads;
+    // The output store pass is bandwidth-bound and was serialised only because
+    // the HMX queue has a single producer; the store itself is independent.
+    // Each row tile stores exactly 32 whole 128 B lines when the channel-row
+    // stride (OH*OW floats) and the 32-float tile step are both 128 B aligned,
+    // i.e. OH*OW % 32 == 0. Only then are adjacent row tiles line-disjoint, so
+    // workers never read-modify-write a shared line; other geometries stay
+    // serial to keep the result race-free.
+    c.n_store_threads = (kp->dump_tiles || ((uint64_t) kp->OH * kp->OW) % 32) ? 1
+                        : MIN(6u, octx->ctx->n_threads);
     c.src    = (const float *) octx->src[1]->data;
     c.wf32   = kp->kernel_type == HTP_TYPE_F16 ? NULL : (const float *) octx->src[0]->data;
     c.w16    = kp->kernel_type == HTP_TYPE_F16 ? (const __fp16 *) octx->src[0]->data : NULL;
