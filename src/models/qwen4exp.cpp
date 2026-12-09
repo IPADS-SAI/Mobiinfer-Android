@@ -407,6 +407,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+// LLAMA_QWEN4_PLE_HOIST:
+//   1 (default): hoist PLE GET_ROWS before Layer 0 when n_heads * n_tokens <= 256
+//                (decode/verify), collapsing the Layer-1 CPU split bounce into the
+//                initial CPU embedding split alongside tok_embd while keeping
+//                prefill (> 256 rows) at Layer 1 so its 8 async madvise threads
+//                still overlap Layer 0 HTP execution.
+//   2:           hoist unconditionally (runs prefill madvise synchronously before
+//                GET_ROWS so it never races with unfaulted pages).
+//   0:           disabled (legacy Layer-1 placement).
+static int q4_ple_hoist_mode() {
+    const char * e = std::getenv("LLAMA_QWEN4_PLE_HOIST");
+    if (!e || !*e) {
+        return 1;
+    }
+    if (e[0] == '0') {
+        return 0;
+    }
+    if (e[0] == '2') {
+        return 2;
+    }
+    return 1;
+}
+
+static bool q4_should_hoist_ple(int64_t ple_rows_total) {
+    const int mode = q4_ple_hoist_mode();
+    return (mode == 2) || (mode == 1 && ple_rows_total <= 256);
+}
+
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -431,6 +459,28 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+    const int n_main = n_layer - hparams.nextn_predict_layers;
+
+    // Hoist PLE GET_ROWS before Layer 0 when enabled so the CPU gather merges
+    // into Split 0 with tok_embd instead of forcing an HTP -> CPU -> HTP split
+    // bounce at Layer 1. Registering llm_graph_input_ple early also starts
+    // MADV_WILLNEED prefetch before remaining graph inputs and tok_embd gather.
+    ggml_tensor * hoisted_ple_embd = nullptr;
+    int ple_il = -1;
+    for (int il = 0; il < n_main; ++il) {
+        if (hparams.is_ple(il)) {
+            ple_il = il;
+            break;
+        }
+    }
+    if (ple_il >= 0 && model.per_layer_tok_embd != nullptr) {
+        const int64_t ple_rows_total = (int64_t) hparams.ple_n_heads * n_tokens;
+        if (q4_should_hoist_ple(ple_rows_total)) {
+            hoisted_ple_embd = build_ple_embd(mctx_hyb, ple_il, /* sync_prefetch = */ ple_rows_total > 256);
+            ggml_build_forward_expand(gf, hoisted_ple_embd);
+        }
+    }
+
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -440,7 +490,6 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             n_embd, hc, n_tokens, 1);
     cb(res_hc, "hc_init", -1);
 
-    const int n_main = n_layer - hparams.nextn_predict_layers;
     for (int il = 0; il < n_main; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -449,7 +498,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         if (hparams.is_ple(il)) {
-            res_hc = build_ple(inp->get_recr(), mctx_hyb, res_hc, il);
+            res_hc = build_ple(inp->get_recr(), mctx_hyb, res_hc, il, hoisted_ple_embd);
         }
 
         ggml_tensor * inject = nullptr;
@@ -1394,7 +1443,9 @@ static void ple_prefetch_rows(const ggml_tensor *, const std::vector<int32_t> &,
 class llm_graph_input_ple : public llm_graph_input_i {
 public:
     llm_graph_input_ple(const llama_model_qwen4exp & pmodel,
-                        const llama_kv_cache_context * mctx) : pmodel(pmodel), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx,
+                        bool sync_prefetch = false) :
+        pmodel(pmodel), mctx(mctx), sync_prefetch(sync_prefetch) {}
     virtual ~llm_graph_input_ple() {
         for (auto & w : prefetch_workers) {
             if (w.joinable()) {
@@ -1416,6 +1467,11 @@ public:
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
+
+    // when PLE GET_ROWS is hoisted before Layer 0 on prefill (> 256 rows),
+    // finish parallel MADV_WILLNEED before returning from set_input() so CPU
+    // GET_ROWS in Split 0 does not race ahead of async prefetch workers.
+    bool sync_prefetch = false;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
@@ -1485,8 +1541,9 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     // The PLE table is a multi-GiB file mapping: each hash-selected row is a
     // random page and costs a synchronous major fault when GET_ROWS touches it.
     // Start those reads now, before the scheduler reaches the gather, so they
-    // overlap the first HTP splits.  Same rows, same bytes, same values.
-    ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, &prefetch_workers);
+    // overlap the first HTP splits (or complete synchronously when hoisted on
+    // prefill).  Same rows, same bytes, same values.
+    ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, sync_prefetch ? nullptr : &prefetch_workers);
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
@@ -1599,18 +1656,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     return conv_input;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_ple(
-        llm_graph_input_rs * inp,
+ggml_tensor * llama_model_qwen4exp::graph::build_ple_embd(
         const llama_memory_hybrid_idx_context * mctx_hyb,
-        ggml_tensor *        hidden,
-        int                  il) {
-    const int64_t hc      = hparams.dsv4_hc_mult;
-    const int64_t hc_dim  = hc * n_embd;
+        int il,
+        bool sync_prefetch) {
     const int64_t n_heads = hparams.ple_n_heads;
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_ple>(
-            static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn());
+            static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn(), sync_prefetch);
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
@@ -1621,6 +1675,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", il);
+    return emb;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+        llm_graph_input_rs * inp,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        ggml_tensor *        hidden,
+        int                  il,
+        ggml_tensor *        precomputed_emb) {
+    const int64_t hc      = hparams.dsv4_hc_mult;
+    const int64_t hc_dim  = hc * n_embd;
+
+    ggml_tensor * emb = precomputed_emb != nullptr
+        ? precomputed_emb
+        : build_ple_embd(mctx_hyb, il, /* sync_prefetch = */ false);
 
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);

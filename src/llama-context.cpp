@@ -1834,10 +1834,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (model.arch == LLM_ARCH_QWEN4EXP && cparams.cb_eval == q4_target_split_fence) {
         const char * scope = std::getenv("LLAMA_Q4_TARGET_SYNC_SCOPE");
-        const int mode = scope && std::strcmp(scope, "2") == 0 ? 2 :
+        const int mode = scope && std::strcmp(scope, "3") == 0 ? 3 :
+                         scope && std::strcmp(scope, "2") == 0 ? 2 :
                          scope && std::strcmp(scope, "1") == 0 ? 1 : 0;
         const bool guarded = !((mode == 1 && ubatch.n_tokens <= 4) ||
-                               (mode == 2 && ubatch.n_tokens == 4));
+                               (mode == 2 && ubatch.n_tokens == 4) ||
+                               (mode == 3 && ubatch.n_tokens <= 8));
         // Set this for every graph, including reuse and transitions back to
         // wide prefill. Keep cparams (and all non-automatic callbacks) intact.
         ggml_backend_sched_set_eval_callback(sched.get(), guarded ? cparams.cb_eval : nullptr,

@@ -460,7 +460,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         q4_env_property("debug.mobiinfer.q4_fused_rs_verify", "LLAMA_Q4_FUSED_RS_VERIFY");
         q4_env_property("debug.mobiinfer.q4_hc_group_norm", "LLAMA_Q4_HC_GROUP_NORM");
         const auto q4_target_sync=q4_env_property("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
-        if((q4_target_sync=="0" || q4_target_sync=="1" || q4_target_sync=="2") && q4_trace_property[0]=='1')
+        if((q4_target_sync=="0" || q4_target_sync=="1" || q4_target_sync=="2" || q4_target_sync=="3") && q4_trace_property[0]=='1')
             setenv("LLAMA_Q4_TARGET_SYNC_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
         else unsetenv("LLAMA_Q4_TARGET_SYNC_DIR");
         q4_env_property("debug.mobiinfer.q4_fa_fixed_bc", "LLAMA_Q4_FA_FIXED_BC");
@@ -491,6 +491,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             unsetenv("LLAMA_Q4_DSP_PROFILE_PATH");
         }
         q4_env_property("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
+        q4_env_property("debug.mobiinfer.qwen4_ple_hoist", "LLAMA_QWEN4_PLE_HOIST");
         q4_env_property("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
         const std::string q4_probe       = q4_env_property("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
         const std::string q4_probe_cases = q4_env_property("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
