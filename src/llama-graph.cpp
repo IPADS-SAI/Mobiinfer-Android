@@ -1143,6 +1143,14 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     }
 }
 
+bool llm_graph_context::use_moe_decode_window(const ggml_tensor * cur) const {
+    if (!moe_slots || moe_slots->decode_window() <= 0) {
+        return false;
+    }
+    const int64_t n_rows = cur ? cur->ne[1] : n_tokens;
+    return n_rows <= moe_slots->window_max_rows();
+}
+
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
@@ -1748,13 +1756,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, weights);
 
     const bool use_slots = moe_slots && moe_slots->uses_layer(il);
-    const bool split_experts = use_slots && moe_decode_phase && moe_slots->matmul_split() > 0 &&
+    const bool layer_decode_window = use_moe_decode_window(cur);
+    const bool split_experts = use_slots && layer_decode_window && moe_slots->matmul_split() > 0 &&
         type_op == LLM_FFN_SILU &&
         !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
         !up_exps_b && !gate_exps_b && !down_exps_b &&
         !up_exps_s && !gate_exps_s && !down_exps_s &&
         n_expert_used > moe_slots->matmul_split();
-    const bool prefill_split_overlap = use_slots && !moe_decode_phase &&
+    const bool prefill_split_overlap = use_slots && !layer_decode_window &&
         moe_slots->prefill_split_overlap_enabled() &&
         n_tokens > moe_slots->lookahead_prefetch_max_rows() &&
         type_op == LLM_FFN_SILU && !weight_before_ffn && !gate_up_exps &&

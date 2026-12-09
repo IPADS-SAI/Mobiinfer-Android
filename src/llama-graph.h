@@ -662,6 +662,7 @@ struct llm_graph_params {
     // 张量指针 —— 那就会拿 prefill 的共享张量去跑 decode（窗口失效但不报错）。
     // n_tokens 不足以区分：单 token 的 prefill 与 decode 都是 1。
     bool moe_decode_phase = false;
+    int  moe_window_max_rows = 0;
     bool moe_prefill_warmed = false;
     const llama_cross            * cross;
 
@@ -781,6 +782,7 @@ struct llm_graph_params {
             loras == other.loras &&
             moe_slots == other.moe_slots &&
             moe_decode_phase == other.moe_decode_phase &&
+            moe_window_max_rows == other.moe_window_max_rows &&
             moe_prefill_warmed == other.moe_prefill_warmed &&
             aux_rows == other.aux_rows &&
             aux_hidden == other.aux_hidden &&
@@ -969,6 +971,12 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // Per-layer MoE decode-window predicate matching llama_moe_slot_runtime::process():
+    // the final layer can be sliced by inp_out_ids to <= window_max_rows() rows even
+    // inside a large prefill ubatch, so graph tensor binding (.dec vs prefill bank)
+    // must check cur->ne[1] rather than ubatch.n_tokens.
+    bool use_moe_decode_window(const ggml_tensor * cur) const;
 
     //
     // common
