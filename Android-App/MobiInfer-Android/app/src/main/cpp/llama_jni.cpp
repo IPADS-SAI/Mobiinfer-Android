@@ -524,7 +524,10 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         q4_env_property("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
         q4_env_property("debug.mobiinfer.qwen4_ple_hoist", "LLAMA_QWEN4_PLE_HOIST");
         q4_env_property("debug.mobiinfer.gallocr_fusion_layout", "GGML_GALLOCR_FUSION_LAYOUT");
+        q4_env_property("debug.mobiinfer.gallocr_ssm_conv", "GGML_GALLOCR_FUSION_SSM_CONV");
         q4_env_property("debug.mobiinfer.hex_opfusion", "GGML_HEXAGON_OPFUSION");
+        q4_env_property("debug.mobiinfer.hex_4row", "GGML_HEXAGON_4ROW");
+        q4_env_property("debug.mobiinfer.hmx_smallm_pipe", "GGML_HEXAGON_HMX_SMALLM_PIPELINE");
         q4_env_property("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
         const std::string q4_probe       = q4_env_property("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
         const std::string q4_probe_cases = q4_env_property("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
