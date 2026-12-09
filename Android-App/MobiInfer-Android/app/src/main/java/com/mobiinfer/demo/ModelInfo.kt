@@ -364,7 +364,7 @@ data class ModelInfo(
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 15_056_375_978L
+                totalBytes = 15_056_594_884L
             ),
             // Same Qwen3.5-35B-A3B Hexagon bundle at the mid quality tier: Q3_K_M
             // dense weights and experts, imatrix-weighted. 41 tiled layers, i.e.
@@ -385,7 +385,7 @@ data class ModelInfo(
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 20_437_552_395L
+                totalBytes = 20_437_786_978L
             ),
             // Qwen3-30B-A3B (qwen3moe) Hexagon bundle: text-only MoE, no draft and
             // no mmproj. Same hexagon-tiled-v1 expert layout (48 layers).
