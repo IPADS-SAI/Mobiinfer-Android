@@ -694,11 +694,23 @@ static bool htp_matmul_is_hmx_eligible(
     return true;
 }
 
-// Dense (MUL_MAT / MUL_MAT+ADD) narrow-batch dispatch: try HVX before HMX.
-// The decision logic (including the measured anchors and the device-dependent crossover)
+// Dense (MUL_MAT / MUL_MAT+ADD / MUL_MAT_NX) narrow-batch dispatch: try HVX before HMX.
+// The decision logic (including quant-aware Q2_K thresholds and device-dependent crossovers)
 // lives in htp-mm-dispatch.h so that it can be unit tested on the host.
-static int htp_matmul_dense_hvx_max_rows(const struct ggml_hexagon_session * sess) {
-    return htp_mm_dispatch_dense_hvx_max_rows((int) htp_session_n_hvx(sess), opt_mm_dense_hvx_max_rows);
+static_assert(HTP_MM_DISPATCH_TYPE_Q2_K == (int) GGML_TYPE_Q2_K,
+              "HTP_MM_DISPATCH_TYPE_Q2_K must match GGML_TYPE_Q2_K");
+
+static bool htp_matmul_dense_prefer_hvx(
+    const struct ggml_hexagon_session * sess, int wtype, int m, int n_row_tiles
+) {
+    const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
+    const int dense_hvx_override = (env_dense_hvx && *env_dense_hvx)
+                                 ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
+    const char * env_dense_q2k_hvx = getenv("GGML_HEXAGON_MM_DENSE_Q2K_HVX_MAX_ROWS");
+    const int dense_q2k_hvx_override = (env_dense_q2k_hvx && *env_dense_q2k_hvx)
+                                     ? atoi(env_dense_q2k_hvx) : -1;
+    return htp_mm_dispatch_dense_prefer_hvx_for_type(
+        (int) htp_session_n_hvx(sess), wtype, dense_hvx_override, dense_q2k_hvx_override, m, n_row_tiles);
 }
 
 static bool htp_kparams_solve_hmx_mm(
@@ -1006,18 +1018,15 @@ static bool htp_kparams_solve_matmul_impl(
     // The window only widens where HMX is otherwise eligible (n > 4), and an HVX "unsupported"
     // verdict still falls through to the HMX solve below, so that fallback stays intact.
     const int moe_hvx_max = htp_moe_hvx_first_window(htp_session_n_hvx(sess));
-    // Dense (MUL_MAT / MUL_MAT+ADD) narrow-batch preference: for 5 <= m <= max_rows,
-    // try HVX before HMX. max_rows is derived from n_hvx by htp-mm-dispatch.h
-    // (v81 / 8 HVX -> 5; v79 / 6 HVX -> 4, i.e. the rule stays inactive there), and the
-    // same binary can sweep it with GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS
-    // (-1 = auto, 0 = never, >0 = explicit m limit). MUL_MAT_ID never takes this branch:
-    // it has the MoE window above.
+    // Dense (MUL_MAT / MUL_MAT+ADD / MUL_MAT_NX) narrow-batch preference: for 5 <= m <= max_rows,
+    // try HVX before HMX. max_rows and min row tiles are derived from (n_hvx, wtype) by
+    // htp-mm-dispatch.h (general quants: v81/8 HVX -> m<=5, N>=512; Q2_K: v81/8 HVX -> m<=8,
+    // N>=256), and the same binary can sweep them with GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS
+    // (global) and GGML_HEXAGON_MM_DENSE_Q2K_HVX_MAX_ROWS (Q2_K-specific). MUL_MAT_ID never
+    // takes this branch: it has the MoE window above.
     const bool moe_hvx_first = is_matmul_id && ne12 <= moe_hvx_max;
-    const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
-    const int dense_hvx_override = (env_dense_hvx && *env_dense_hvx) ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
-    const bool dense_hvx_first = !is_matmul_id && htp_mm_dispatch_dense_prefer_hvx(
-            (int) htp_session_n_hvx(sess), dense_hvx_override, ne11,
-            (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
+    const bool dense_hvx_first = !is_matmul_id && htp_matmul_dense_prefer_hvx(
+            sess, wtype, ne11, (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
     if (hmx_eligible && (moe_hvx_first || dense_hvx_first)) {
         htp_kparams_solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, ne02, ne03, ne10, ne11, ne12, ne13,
                                  is_matmul_id, src2_row_size, vtcm_budget, kparams);
@@ -1216,6 +1225,67 @@ bool htp_kparams_solve_matmul_add(
     return htp_kparams_solve_matmul_impl(sess, src0, src1, dst, src2 ? src2->nb[1] : 0, src2_size, kparams);
 }
 
+static bool htp_kparams_solve_hvx_mmnx(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * act,
+    int wtype,
+    bool is_tiled,
+    int ne10,
+    int ne11,
+    int ne12,
+    int ne13,
+    int32_t n_weights,
+    size_t vtcm_budget,
+    struct htp_mm_kernel_params * kparams
+) {
+    if (opt_mm_select < 1 || !is_tiled || act->type != GGML_TYPE_F32 ||
+        ne10 % (int) htp_tensor_get_tile_k(wtype) != 0) {
+        return false;
+    }
+
+    const uint32_t n_hvx         = htp_session_n_hvx(sess);
+    const int      act_nrows     = ne11 * ne12 * ne13;
+    const size_t   act_row_size  = htp_mm_tiled_act_row_size(wtype, ne10);
+    const size_t   src0_row_size = src0->nb[1];
+
+    const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+    uint32_t best_n_prefetch = 2;
+    for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
+        struct htp_mm_hvx_vtcm_layout L;
+        htp_mm_hvx_vtcm_layout_build(
+            &L, HTP_MM_KERNEL_HVX_QUANT_ROW, wtype, ne10, act_nrows, n_hvx,
+            0, src0_row_size, act_row_size, 0, d, false, true
+        );
+        if (L.total_bytes <= vtcm_budget) {
+            best_n_prefetch = d;
+            break;
+        }
+    }
+
+    struct htp_mm_hvx_vtcm_layout L;
+    htp_mm_hvx_vtcm_layout_build(
+        &L, HTP_MM_KERNEL_HVX_QUANT_ROW, wtype, ne10, act_nrows, n_hvx,
+        0, src0_row_size, act_row_size, 0, best_n_prefetch, false, true
+    );
+
+    if (L.total_bytes > vtcm_budget) {
+        return false;
+    }
+
+    kparams->n_hmx             = 0;
+    kparams->n_hvx             = n_hvx;
+    kparams->kernel_type       = HTP_MM_KERNEL_HVX_QUANT_ROW;
+    kparams->tile_size         = htp_tensor_get_tile_size(wtype);
+    kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+    kparams->act_row_size      = act_row_size;
+    kparams->vtcm_bias_size    = 0;
+    kparams->vtcm_size         = L.total_bytes;
+    kparams->n_prefetch        = best_n_prefetch;
+    kparams->n_weights         = n_weights;
+    return true;
+}
+
 bool htp_kparams_solve_mmnx(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
@@ -1247,57 +1317,30 @@ bool htp_kparams_solve_mmnx(
     const int  ne01_tiled  = hex_round_up(ne01, 32);
     const bool is_batched  = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
 
-    const bool hmx_enabled = (n_hmx > 0) && (opt_mm_select >= 2);
-    if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched)) {
+    const bool hmx_enabled     = (n_hmx > 0) && (opt_mm_select >= 2);
+    const bool hmx_eligible    = hmx_enabled && htp_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched);
+    const bool dense_hvx_first = htp_matmul_dense_prefer_hvx(
+            sess, wtype, ne11, (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
+
+    if (hmx_eligible && dense_hvx_first) {
+        if (htp_kparams_solve_hvx_mmnx(sess, src0, act, wtype, is_tiled, ne10, ne11, ne12, ne13, n_weights, vtcm_budget, kparams)) {
+            goto finalize;
+        }
+        // HVX cannot serve this fused MUL_MAT_NX shape - retry with HMX below.
+        memset(kparams, 0, sizeof(*kparams));
+        kparams->n_hvx = n_hvx;
+    }
+
+    if (hmx_eligible) {
         if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
             kparams->n_weights = n_weights;
             goto finalize;
         }
     }
 
-    if (!is_tiled || act->type != GGML_TYPE_F32 || ne10 % 32 != 0) {
+    if (!htp_kparams_solve_hvx_mmnx(sess, src0, act, wtype, is_tiled, ne10, ne11, ne12, ne13, n_weights, vtcm_budget, kparams)) {
         kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
         return false;
-    }
-
-    {
-        const int    act_nrows     = ne11 * ne12 * ne13;
-        const size_t act_row_size  = htp_mm_tiled_act_row_size(wtype, ne10);
-        const size_t src0_row_size = src0->nb[1];
-
-        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
-        uint32_t best_n_prefetch = 2;
-        for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
-            struct htp_mm_hvx_vtcm_layout L;
-            htp_mm_hvx_vtcm_layout_build(
-                &L, HTP_MM_KERNEL_HVX_QUANT_ROW, wtype, ne10, act_nrows, n_hvx,
-                0, src0_row_size, act_row_size, 0, d, false, true
-            );
-            if (L.total_bytes <= vtcm_budget) {
-                best_n_prefetch = d;
-                break;
-            }
-        }
-
-        struct htp_mm_hvx_vtcm_layout L;
-        htp_mm_hvx_vtcm_layout_build(
-            &L, HTP_MM_KERNEL_HVX_QUANT_ROW, wtype, ne10, act_nrows, n_hvx,
-            0, src0_row_size, act_row_size, 0, best_n_prefetch, false, true
-        );
-
-        if (opt_mm_select >= 1 && L.total_bytes <= vtcm_budget) {
-            kparams->kernel_type       = HTP_MM_KERNEL_HVX_QUANT_ROW;
-            kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-            kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
-            kparams->act_row_size      = act_row_size;
-            kparams->vtcm_bias_size    = 0;
-            kparams->vtcm_size         = L.total_bytes;
-            kparams->n_prefetch        = best_n_prefetch;
-            kparams->n_weights         = n_weights;
-        } else {
-            kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
-            return false;
-        }
     }
 
 finalize:
