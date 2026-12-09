@@ -664,6 +664,7 @@ struct llm_graph_params {
     bool moe_decode_phase = false;
     int  moe_window_max_rows = 0;
     bool moe_prefill_warmed = false;
+    uint64_t moe_window_generation = 0;
     const llama_cross            * cross;
 
     // target aux LM-head rows (see llm_graph_input_aux): extra rows concatenated to the verify
@@ -784,6 +785,7 @@ struct llm_graph_params {
             moe_decode_phase == other.moe_decode_phase &&
             moe_window_max_rows == other.moe_window_max_rows &&
             moe_prefill_warmed == other.moe_prefill_warmed &&
+            moe_window_generation == other.moe_window_generation &&
             aux_rows == other.aux_rows &&
             aux_hidden == other.aux_hidden &&
             aux_n_seq_max == other.aux_n_seq_max &&

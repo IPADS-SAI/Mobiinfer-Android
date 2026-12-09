@@ -1059,6 +1059,8 @@ struct llama_model::impl {
     std::unique_ptr<llama_moe_experts> moe_experts;
     bool moe_shared_decode = false;
     std::atomic<bool> moe_shared_bank_in_use{false};
+    size_t moe_prefill_bank_bytes = 0;
+    mutable std::atomic<int> moe_dynamic_contexts{0};
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -2224,14 +2226,42 @@ int32_t llama_model::moe_slot_bank_size() const {
     return pimpl->moe_experts ? params.moe_slot_bank : 0;
 }
 
+void llama_model::moe_set_prefill_bank_bytes(size_t bytes) const {
+    pimpl->moe_prefill_bank_bytes = bytes;
+}
+
+size_t llama_model::moe_prefill_bank_bytes() const {
+    return pimpl->moe_prefill_bank_bytes;
+}
+
 int32_t llama_model::moe_experts_layer_count() const {
     return pimpl->moe_experts ? pimpl->moe_experts->layer_count() : 0;
 }
 
 bool llama_model::moe_phase_reuse() const {
+    if (moe_dynamic_window()) {
+        return false;
+    }
     const char * value = std::getenv("LLAMA_MOE_PHASE_REUSE");
     return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
            value && *value && *value != '0';
+}
+
+bool llama_model::moe_dynamic_window() const {
+    if (!pimpl->moe_experts || (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP)) {
+        return false;
+    }
+    const char * value = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
+    return value && *value && *value != '0';
+}
+
+bool llama_model::moe_claim_dynamic_context() const {
+    int expected = 0;
+    return pimpl->moe_dynamic_contexts.compare_exchange_strong(expected, 1);
+}
+
+void llama_model::moe_release_dynamic_context() const {
+    pimpl->moe_dynamic_contexts.fetch_sub(1);
 }
 
 int32_t llama_model::moe_prefill_banks() const {
@@ -2259,7 +2289,8 @@ void llama_model::release_moe_shared_bank() const {
 }
 
 int32_t llama_model::moe_decode_window() const {
-    if (!pimpl->moe_experts) {
+    const char * global = std::getenv("LLAMA_MOE_BASELESS_POOL");
+    if ((global && !strcmp(global, "1")) || !pimpl->moe_experts) {
         return 0;
     }
     const int32_t n_moe = pimpl->moe_experts->layer_count();
@@ -3200,6 +3231,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     };
     const int64_t prefill_cap = moe_slot_bank_size();
     const bool phase_reuse = moe_phase_reuse();
+    const bool dynamic_window = moe_dynamic_window();
     const int64_t n_pf_banks = moe_prefill_banks();
     const int64_t prefill_total = prefill_cap * n_pf_banks;
 
@@ -3231,8 +3263,10 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 group_total += width_of(il);
             }
             group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (phase_reuse ? std::max(prefill_total, group_total)
-                                          : prefill_total + group_total) : prefill_total;
+                (dec_enabled && !dynamic_window)
+                    ? (phase_reuse ? std::max(prefill_total, group_total)
+                                   : prefill_total + group_total)
+                    : prefill_total;
         }
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
@@ -3369,7 +3403,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 n_grp++;
 
                 int64_t group_total = 0;
-                if (dec_enabled) {
+                if (dec_enabled && !dynamic_window) {
                     for (int il : members) {
                         group_total += width_of(il);
                     }
@@ -3378,7 +3412,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 // when the decode pool is larger than prefill_total. Early MoE layers (0..3) have the widest
                 // expert dispersion and suffer the most from losing prefill-warm & cross-turn decode cache;
                 // overlapping only the concentrated tail layers keeps layers 0..(N-4) hot across turns.
-                const int64_t pf_base_slot = (phase_reuse && dec_enabled && group_total >= prefill_total)
+                const int64_t pf_base_slot = (phase_reuse && dec_enabled && !dynamic_window && group_total >= prefill_total)
                     ? (group_total - prefill_total) : 0;
 
                 // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
@@ -3405,7 +3439,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                             orig.c_str(), base, pf_base_slot + bank_id * prefill_cap, prefill_cap, e->bytes_per_expert);
                     }
                     n_win++;
-                    if (dec_enabled) {
+                    if (dec_enabled && !dynamic_window) {
                         const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
                         // 偏移 = prefill 段之后（非复用时）或 0（复用时，prefill 段在尾部）
                         // + 组内**前面各层**宽度之和（各层宽度可能不同）。
@@ -3421,16 +3455,18 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             }
         }
 
-        if (phase_reuse && dec_enabled) {
+        moe_set_prefill_bank_bytes(resident);
+        if (phase_reuse && dec_enabled && !dynamic_window) {
             LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill banks placed at pool tail; disjoint layers retain prefill warming\n", __func__);
         }
         LLAMA_LOG_INFO(
             "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows (banks=%lld)%s\n",
             __func__, n_grp, resident / 1024.0 / 1024.0, n_win, (long long) n_pf_banks,
-            dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
+            dynamic_window ? " (dynamic decode arena: owned by slot runtime)"
+                           : (dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
                                  n_win, (int) dec_c,
                                  getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
-                        : " (no decode windows)");
+                                          : " (no decode windows)"));
     }
 }
 

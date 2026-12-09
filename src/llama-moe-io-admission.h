@@ -36,9 +36,10 @@ public:
         uint32_t active, waiting, capacity;
         const void * payload;
     };
-    // Diagnostic callback only, under the admission mutex. It must be noexcept,
-    // nonblocking, and must not call this gate or any layer/queue API.
-    using observer = void (*)(void *, const observation &) noexcept;
+    // Diagnostic callback only, under the admission mutex. It must be noexcept
+    // by contract, nonblocking, and must not call this gate or any layer/queue
+    // API; the pointer type keeps C++14 compatibility for the NDK test build.
+    using observer = void (*)(void *, const observation &);
     struct statistics {
         uint64_t grants = 0, releases = 0, cancelled = 0, boosted = 0;
         uint64_t demand_grants = 0, needed_grants = 0, background_grants = 0;

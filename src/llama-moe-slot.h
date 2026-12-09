@@ -4,6 +4,7 @@
 #include "llama-moe-config.h"
 
 #include <memory>
+#include <vector>
 
 struct llama_model;
 
@@ -31,6 +32,9 @@ public:
     int  lookahead_prefetch_max_rows() const;
     /// 每层 decode 窗口宽度（slot 数）。0 = 未启用按层窗口。
     int  decode_window() const;
+    uint64_t window_generation() const;
+    bool resize_decode_window(int width);
+    bool resize_decode_window_layers(const std::vector<int32_t> & widths);
     /// 窗口覆盖的最大批宽（行数）。1 = 只服务单 token decode；>1 时投机验证
     /// （DSpark，批宽 = n_max+1）这类小批次也走窗口。
     ///
@@ -38,6 +42,22 @@ public:
     /// 张量（每层 `.dec` 视图 vs prefill 共享视图），见 llama-context 的
     /// `moe_decode_phase`。两处判据不一致 → 张量所指的槽段与实际写入的槽段错位。
     int  window_max_rows() const;
+    size_t decode_window_bytes() const;
+    bool chunk_paging_enabled() const;
+    int64_t chunk_paging_tick(int64_t sync_us = -1);
+    size_t chunk_paging_mapped_bytes() const;
+    int32_t chunk_paging_resident_chunks() const;
+    int32_t layer_cached_experts(int32_t layer) const;
+    uint64_t layer_generation(int32_t layer) const;
+    uint64_t layer_cache_digest(int32_t layer) const;
+    size_t release_window_slabs(size_t target_bytes);
+    size_t restore_window_slabs(size_t target_bytes);
+    int64_t pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    bool decode_in_flight() const;
+    size_t pool_bytes() const;
+    int64_t total_unique() const;
+    int64_t total_miss() const;
+    size_t pressure_full_bytes() const;
     static void map_custom_deferred(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
                                     int ith, int nth, void * userdata);
     // 0 = off (no next-layer predict / prefetch). 1..16 = predicted experts per layer.
@@ -110,9 +130,17 @@ public:
     /// decode 段与 prefill 段物理分离，所以这笔读能活过 prefill，阶段切换只重挂映射。
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
+    int32_t prefill_warm_rows() const;
     void set_prefill_warm_enabled(bool enabled);
 
 private:
+    static void map_custom_slab(
+            ggml_tensor * dst,
+            const ggml_tensor * ids_unused,
+            const ggml_tensor * expert_ids,
+            int ith,
+            int nth,
+            void * userdata);
     static void map_custom(
         ggml_tensor * dst,
         const ggml_tensor * src,

@@ -1,3 +1,8 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <android/log.h>
 #include <jni.h>
 #include <dlfcn.h>
@@ -938,7 +943,12 @@ JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/) {
     if (g_moe_runtime) {
         try {
-            return g_moe_runtime->start() ? 0 : 1;
+            if (!g_moe_runtime->start()) {
+                return 1;
+            }
+            LOGi("MoE window stats after prepare: %s",
+                 g_moe_runtime->moeWindowStatsJson().c_str());
+            return 0;
         } catch (const std::exception & e) {
             LOGe("MiniCPM47 startup failed: %s", e.what());
             return 1;
@@ -2228,6 +2238,250 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
         result = env->NewStringUTF("");
     }
     return result;
+}
+
+// Debug runs can override the pressure thresholds without rebuilding
+// (and without faking MemAvailable). Read-only system properties, never stored.
+static int pressure_prop_int(const char * name, int fallback, bool allow_zero = false) {
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX] = {0};
+    __system_property_get(name, value);
+    if (value[0] != '\0') {
+        const int parsed = atoi(value);
+        if (allow_zero ? parsed >= 0 : parsed > 0) return parsed;
+    }
+#else
+    (void) name;
+    (void) allow_zero;
+#endif
+    return fallback;
+}
+
+// Single-owner pressure controller hand-off.
+//
+// ALL llama_synchronize() and llama_moe_pressure_step() calls run exclusively
+// on impl->worker inside tools/server/server-context.cpp::update_slots().
+// Neither the UI thread nor llamaDispatcher ever touches ctx_tgt directly.
+// When g_pressure_elastic_active == false (default-off), all entry points
+// return immediately with strictly zero synchronization or /proc/meminfo I/O.
+static std::atomic<bool>    g_pressure_elastic_active{false};
+static std::atomic<bool>    g_pressure_pending{false};
+static std::atomic<int64_t> g_pressure_handled_ms{0};
+
+static std::mutex              g_pressure_mtx;
+static std::condition_variable g_pressure_cv;
+static int64_t                 g_pressure_async_ms = 0;
+static bool                    g_pressure_sync_pending = false;
+static uint64_t                g_pressure_sync_seq = 0;
+static uint64_t                g_pressure_sync_done_seq = 0;
+static int32_t                 g_pressure_sync_low = 2500;
+static int32_t                 g_pressure_sync_high = 3800;
+static int32_t                 g_pressure_sync_need = 600;
+static int32_t                 g_pressure_sync_cooldown = 500;
+static int64_t                 g_pressure_sync_requested_ms = 0;
+static int64_t                 g_pressure_sync_delta = 0;
+static MoeWindowStats          g_pressure_sync_stats{};
+
+extern "C" void mobiinfer_pressure_set_elastic(int active) {
+    const bool on = active != 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pressure_mtx);
+        g_pressure_elastic_active.store(on, std::memory_order_release);
+        if (!on) {
+            g_pressure_async_ms = 0;
+            g_pressure_sync_pending = false;
+            g_pressure_pending.store(false, std::memory_order_release);
+        }
+    }
+    g_pressure_cv.notify_all();
+}
+
+extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
+                                                   int32_t need_mb, int32_t cooldown_ms,
+                                                   int64_t requested_at_ms) {
+    std::lock_guard<std::mutex> lock(g_pressure_mtx);
+    ++g_pressure_sync_seq;
+    g_pressure_sync_pending = true;
+    g_pressure_sync_low = low_mb;
+    g_pressure_sync_high = high_mb;
+    g_pressure_sync_need = need_mb;
+    g_pressure_sync_cooldown = cooldown_ms;
+    g_pressure_sync_requested_ms = requested_at_ms;
+    g_pressure_pending.store(true, std::memory_order_release);
+    return g_pressure_sync_seq;
+}
+
+extern "C" int mobiinfer_pressure_wait_sync(uint64_t seq, int32_t timeout_ms,
+                                            int64_t * out_delta_bytes,
+                                            MoeWindowStats * out_stats) {
+    std::unique_lock<std::mutex> lock(g_pressure_mtx);
+    const bool done = g_pressure_cv.wait_for(
+            lock, std::chrono::milliseconds(timeout_ms), [&] {
+                return g_pressure_sync_done_seq >= seq ||
+                       !g_pressure_elastic_active.load(std::memory_order_acquire);
+            });
+    if (!done || g_pressure_sync_done_seq < seq) {
+        return 0;
+    }
+    if (out_delta_bytes) *out_delta_bytes = g_pressure_sync_delta;
+    if (out_stats) *out_stats = g_pressure_sync_stats;
+    return 1;
+}
+
+// Executed EXCLUSIVELY on server_context's sole owner thread (impl->worker).
+extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
+    if (!g_pressure_elastic_active.load(std::memory_order_acquire) || !ctx) {
+        return 0;
+    }
+    if (!g_pressure_pending.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    bool is_sync = false;
+    uint64_t sync_seq = 0;
+    int32_t low = 2500;
+    int32_t high = 3800;
+    int32_t need = 600;
+    int32_t cooldown = 500;
+    int64_t requested = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pressure_mtx);
+        if (!g_pressure_sync_pending && g_pressure_async_ms <= 0) {
+            g_pressure_pending.store(false, std::memory_order_release);
+            return 0;
+        }
+        if (g_pressure_sync_pending) {
+            is_sync = true;
+            sync_seq = g_pressure_sync_seq;
+            low = g_pressure_sync_low;
+            high = g_pressure_sync_high;
+            need = g_pressure_sync_need;
+            cooldown = g_pressure_sync_cooldown;
+            requested = std::max(g_pressure_sync_requested_ms, g_pressure_async_ms);
+            g_pressure_sync_pending = false;
+            g_pressure_async_ms = 0;
+        } else {
+            requested = g_pressure_async_ms;
+            g_pressure_async_ms = 0;
+        }
+        g_pressure_pending.store(false, std::memory_order_release);
+    }
+
+    low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
+    high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
+    need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
+    cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+
+    llama_synchronize(ctx);
+    const int64_t delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
+    MoeWindowStats stats{};
+    stats.has_context = true;
+    const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
+    stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
+    stats.width = llama_moe_window_width(ctx);
+    stats.window_bytes = llama_moe_window_bytes(ctx);
+    stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
+    stats.pool_bytes = llama_moe_pool_bytes(ctx);
+    stats.generation = llama_moe_window_generation(ctx);
+    stats.unique_experts = llama_moe_total_unique(ctx);
+    stats.miss_experts = llama_moe_total_miss(ctx);
+
+    LOGi("moe-pressure-worker: mode=%s requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
+         "executed=1 delta=%lld window=%zu pool=%zu full=%zu generation=%llu",
+         is_sync ? "sync" : "async", (long long) requested, low, high, need, cooldown,
+         (long long) delta, stats.window_bytes, stats.pool_bytes, stats.full_bytes,
+         (unsigned long long) stats.generation);
+
+    {
+        std::lock_guard<std::mutex> lock(g_pressure_mtx);
+        if (requested > 0) {
+            const int64_t prev = g_pressure_handled_ms.load(std::memory_order_relaxed);
+            if (requested > prev) {
+                g_pressure_handled_ms.store(requested, std::memory_order_release);
+            }
+        }
+        if (is_sync) {
+            g_pressure_sync_delta = delta;
+            g_pressure_sync_stats = stats;
+            g_pressure_sync_done_seq = sync_seq;
+        }
+    }
+    if (is_sync) {
+        g_pressure_cv.notify_all();
+    }
+    return 1;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativePressureNotify(
+        JNIEnv * /*env*/, jobject /*unused*/, jlong requested_at_ms) {
+    if (!g_pressure_elastic_active.load(std::memory_order_acquire) || requested_at_ms <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_pressure_mtx);
+    if (requested_at_ms > g_pressure_async_ms) {
+        g_pressure_async_ms = requested_at_ms;
+    }
+    g_pressure_pending.store(true, std::memory_order_release);
+}
+
+extern "C"
+JNIEXPORT jlong JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativePressureHandledAtMs(
+        JNIEnv * /*env*/, jobject /*unused*/) {
+    return (jlong) g_pressure_handled_ms.load(std::memory_order_acquire);
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativePressureCancel(
+        JNIEnv * /*env*/, jobject /*unused*/) {
+    {
+        std::lock_guard<std::mutex> lock(g_pressure_mtx);
+        g_pressure_async_ms = 0;
+        g_pressure_sync_pending = false;
+        g_pressure_pending.store(false, std::memory_order_release);
+    }
+    g_pressure_cv.notify_all();
+}
+
+extern "C"
+JNIEXPORT jlongArray JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
+        JNIEnv * env, jobject /*unused*/, jint low_mb, jint high_mb, jint need_mb,
+        jint cooldown_ms, jlong requested_at_ms) {
+    jlong values[7] = {0, 0, 0, 0, 0, 0, 0};
+    if (g_moe_runtime && g_pressure_elastic_active.load(std::memory_order_acquire)) {
+        const auto outcome = g_moe_runtime->pressureStep(
+                low_mb, high_mb, need_mb, cooldown_ms, (int64_t) requested_at_ms);
+        values[0] = outcome.executed ? 1 : 0;
+        values[1] = outcome.busy ? 1 : 0;
+        values[2] = outcome.delta_bytes;
+        values[3] = (jlong) outcome.stats.window_bytes;
+        values[4] = (jlong) outcome.stats.pool_bytes;
+        values[5] = (jlong) outcome.stats.full_bytes;
+        values[6] = (jlong) outcome.stats.generation;
+        LOGi("moe-pressure: low=%d high=%d need=%d cooldown=%d busy=%d executed=%d "
+             "delta=%lld window=%zu pool=%zu full=%zu generation=%llu",
+             low_mb, high_mb, need_mb, cooldown_ms, outcome.busy ? 1 : 0, outcome.executed ? 1 : 0,
+             (long long) outcome.delta_bytes, outcome.stats.window_bytes,
+             outcome.stats.pool_bytes, outcome.stats.full_bytes,
+             (unsigned long long) outcome.stats.generation);
+    }
+    jlongArray out = env->NewLongArray(7);
+    if (!out) return nullptr;
+    env->SetLongArrayRegion(out, 0, 7, values);
+    return out;
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unused*/) {
+    if (!g_moe_runtime) {
+        return env->NewStringUTF("{\"ready\":false,\"reason\":\"no_moe_runtime\"}");
+    }
+    return env->NewStringUTF(g_moe_runtime->moeWindowStatsJson().c_str());
 }
 
 extern "C"

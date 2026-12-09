@@ -18,8 +18,11 @@
 #include "q4-hc-norm-probe.h"
 #include "q4-fa-numerics.h"
 
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -56,6 +59,18 @@ llama_context::llama_context(
     t_load_us  = model.t_load_us;
 
     const auto & hparams = model.hparams;
+
+    if (!moe_slots) {
+        const char * paging = std::getenv("LLAMA_MOE_CHUNK_PAGING");
+        if (paging && *paging && std::strcmp(paging, "0") != 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CHUNK_PAGING=%s ignored: model has no MoE slot runtime (%s)\n",
+                    __func__, paging,
+                    hparams.n_expert == 0
+                        ? "dense model (n_expert == 0)"
+                        : "MoE experts runtime not enabled; paging requires the qwen35moe/qwen4exp "
+                          "decode layout with a dynamic per-layer window");
+        }
+    }
 
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
@@ -2654,6 +2669,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
     //synchronize();
 
     aux_guard.ok = true;
+
+    if (moe_slots && moe_slots->chunk_paging_enabled()) {
+        const int64_t sync_t0 = ggml_time_us();
+        synchronize();
+        const int64_t sync_us = ggml_time_us() - sync_t0;
+        moe_slots->chunk_paging_tick(sync_us);
+    }
+
     return 0;
 }
 
@@ -3131,6 +3154,7 @@ llm_graph_params llama_context::graph_params(
         /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
                                    ? moe_slots->window_max_rows() : 0,
         /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
+        /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.cross       =*/ &cross,
         // draft-pool A4: aux head rows. The rows are not part of the batch; the graph only needs
         // the row count and the stable host buffer pointer. Both are part of allow_reuse(), so
@@ -4392,6 +4416,14 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
     ctx->set_abort_callback(abort_callback, abort_callback_data);
 }
 
+int32_t llama_context::moe_prefill_warm_rows() const {
+    return moe_slots ? moe_slots->prefill_warm_rows() : 0;
+}
+
+int32_t llama_moe_prefill_warm_rows(const llama_context * ctx) {
+    return ctx ? ctx->moe_prefill_warm_rows() : 0;
+}
+
 void llama_set_moe_prefill_final(llama_context * ctx, bool value) {
     ctx->set_moe_prefill_final(value);
 }
@@ -4416,6 +4448,183 @@ void llama_moe_prewarm_experts(llama_context * ctx) {
     if (ctx) {
         ctx->prewarm_moe_experts();
     }
+}
+
+int32_t llama_context::moe_window_width() const {
+    return moe_slots ? moe_slots->decode_window() : 0;
+}
+
+uint64_t llama_context::moe_window_generation() const {
+    return moe_slots ? moe_slots->window_generation() : 0;
+}
+
+int64_t llama_context::moe_total_unique() const {
+    return moe_slots ? moe_slots->total_unique() : 0;
+}
+
+int64_t llama_context::moe_total_miss() const {
+    return moe_slots ? moe_slots->total_miss() : 0;
+}
+
+size_t llama_context::moe_pool_bytes() const {
+    return moe_slots ? moe_slots->pool_bytes() : 0;
+}
+
+size_t llama_context::moe_pressure_full_bytes() const {
+    return moe_slots ? moe_slots->pressure_full_bytes() : 0;
+}
+
+size_t llama_context::moe_window_bytes() const {
+    return moe_slots ? moe_slots->decode_window_bytes() : 0;
+}
+
+bool llama_context::moe_resize_window(int32_t width) {
+    return moe_slots && moe_slots->resize_decode_window((int) width);
+}
+
+bool llama_context::moe_resize_window_layers(const int32_t * widths, int32_t n_widths) {
+    if (!moe_slots || !widths || n_widths <= 0) {
+        return false;
+    }
+    return moe_slots->resize_decode_window_layers(
+        std::vector<int32_t>(widths, widths + n_widths));
+}
+
+int32_t llama_context::moe_layer_cached_experts(int32_t layer) const {
+    return moe_slots ? moe_slots->layer_cached_experts(layer) : -1;
+}
+
+size_t llama_context::moe_release_window_slabs(size_t target_bytes) {
+    if (!moe_slots || moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    synchronize();
+    return moe_slots->release_window_slabs(target_bytes);
+}
+
+size_t llama_context::moe_restore_window_slabs(size_t target_bytes) {
+    if (!moe_slots || moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    synchronize();
+    return moe_slots->restore_window_slabs(target_bytes);
+}
+
+int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
+    if (!moe_slots || moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    static const bool timing = [] {
+        const char * v = std::getenv("LLAMA_MOE_TIMING");
+        return v && *v && *v != '0';
+    }();
+    const int64_t t0 = timing ? (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
+    synchronize();
+    const int64_t t1 = timing ? (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
+    const int64_t rc = moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms);
+    if (timing) {
+        const int64_t t2 = (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        fprintf(stderr, "PRESSURE-TIME sync_ms=%.3f step_ms=%.3f total_ms=%.3f delta=%lld\n",
+                (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (t2 - t0) / 1000.0, (long long) rc);
+    }
+    return rc;
+}
+
+uint64_t llama_context::moe_layer_generation(int32_t layer) const {
+    return moe_slots ? moe_slots->layer_generation(layer) : 0;
+}
+
+uint64_t llama_context::moe_layer_cache_digest(int32_t layer) const {
+    return moe_slots ? moe_slots->layer_cache_digest(layer) : 0;
+}
+
+int32_t llama_moe_window_width(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_width() : 0;
+}
+
+uint64_t llama_moe_window_generation(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_generation() : 0;
+}
+
+size_t llama_moe_window_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_bytes() : 0;
+}
+
+size_t llama_context::moe_chunk_paging_mapped_bytes() const {
+    return moe_slots ? moe_slots->chunk_paging_mapped_bytes() : 0;
+}
+
+int32_t llama_context::moe_chunk_paging_resident_chunks() const {
+    return moe_slots ? moe_slots->chunk_paging_resident_chunks() : -1;
+}
+
+size_t llama_moe_chunk_mapped_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_chunk_paging_mapped_bytes() : 0;
+}
+
+int32_t llama_moe_chunk_resident_chunks(const llama_context * ctx) {
+    return ctx ? ctx->moe_chunk_paging_resident_chunks() : -1;
+}
+
+int64_t llama_moe_total_unique(const llama_context * ctx) {
+    return ctx ? ctx->moe_total_unique() : 0;
+}
+
+int64_t llama_moe_total_miss(const llama_context * ctx) {
+    return ctx ? ctx->moe_total_miss() : 0;
+}
+
+size_t llama_moe_pool_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_pool_bytes() : 0;
+}
+
+size_t llama_moe_pressure_full_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_pressure_full_bytes() : 0;
+}
+
+int32_t llama_moe_resize_window(llama_context * ctx, int32_t width) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->moe_resize_window(width) ? 0 : -1;
+}
+
+int32_t llama_moe_resize_window_layers(
+        llama_context * ctx, const int32_t * widths, int32_t n_widths) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->moe_resize_window_layers(widths, n_widths) ? 0 : -1;
+}
+
+int32_t llama_moe_layer_cached_experts(const llama_context * ctx, int32_t layer) {
+    return ctx ? ctx->moe_layer_cached_experts(layer) : -1;
+}
+
+uint64_t llama_moe_layer_generation(const llama_context * ctx, int32_t layer) {
+    return ctx ? ctx->moe_layer_generation(layer) : 0;
+}
+
+uint64_t llama_moe_layer_cache_digest(const llama_context * ctx, int32_t layer) {
+    return ctx ? ctx->moe_layer_cache_digest(layer) : 0;
+}
+
+size_t llama_moe_release_window_slabs(llama_context * ctx, size_t target_bytes) {
+    return ctx ? ctx->moe_release_window_slabs(target_bytes) : 0;
+}
+
+size_t llama_moe_restore_window_slabs(llama_context * ctx, size_t target_bytes) {
+    return ctx ? ctx->moe_restore_window_slabs(target_bytes) : 0;
+}
+
+int64_t llama_moe_pressure_step(llama_context * ctx, int32_t low_mb, int32_t high_mb,
+                                int32_t need_mb, int32_t cooldown_ms) {
+    return ctx ? ctx->moe_pressure_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {

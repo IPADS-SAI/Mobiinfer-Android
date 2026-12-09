@@ -90,6 +90,17 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 //
+// MoE decode-window residency (elastic window, P1b/P2/P3)
+//
+LLAMA_API int32_t  llama_moe_layer_cached_experts(const struct llama_context * ctx, int32_t layer);
+LLAMA_API uint64_t llama_moe_layer_generation(const struct llama_context * ctx, int32_t layer);
+LLAMA_API uint64_t llama_moe_layer_cache_digest(const struct llama_context * ctx, int32_t layer);
+LLAMA_API size_t   llama_moe_release_window_slabs(struct llama_context * ctx, size_t target_bytes);
+LLAMA_API size_t   llama_moe_restore_window_slabs(struct llama_context * ctx, size_t target_bytes);
+LLAMA_API int64_t  llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
+                                           int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+
+//
 // pre-norm embeddings (hidden state before the final output norm)
 //
 

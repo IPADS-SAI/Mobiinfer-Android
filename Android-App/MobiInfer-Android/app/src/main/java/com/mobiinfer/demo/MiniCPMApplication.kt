@@ -1,8 +1,17 @@
 package com.mobiinfer.demo
 
 import android.app.Application
+import android.content.ComponentCallbacks2
+import android.util.Log
 
-class MiniCPMApplication : Application() {
+/**
+ * Process-level memory callback entry point.
+ *
+ * Callbacks run on the main thread, so this only enqueues requests without
+ * calling any llama/JNI API or blocking the UI thread. Actual context work is
+ * serialized on LlamaEngine's single-threaded dispatcher at safe points.
+ */
+class MiniCPMApplication : Application(), ComponentCallbacks2 {
     override fun onCreate() {
         super.onCreate()
         LocaleManager.applyOnAppStart(this)
@@ -10,5 +19,25 @@ class MiniCPMApplication : Application() {
         // Persistent pipeline trail: logcat is flooded by the DSP driver while
         // an image model runs, and process deaths must not erase the evidence.
         CriticalLog.install(this)
+        registerComponentCallbacks(this)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        MoeMemoryPressure.onTrimMemory(level)
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        ) {
+            Log.i(TAG, "onTrimMemory level=$level enqueued; snapshot=${MoeMemoryPressure.snapshot()}")
+        }
+    }
+
+    override fun onLowMemory() {
+        MoeMemoryPressure.onLowMemory()
+        Log.i(TAG, "onLowMemory enqueued; snapshot=${MoeMemoryPressure.snapshot()}")
+    }
+
+    companion object {
+        private val TAG = MiniCPMApplication::class.java.simpleName
     }
 }

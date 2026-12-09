@@ -10,6 +10,67 @@ struct htp_iface_pmu_conf {
     uint32 events[8];
 };
 
+// DSP 侧 mmap 表实际占用/生命周期计数（P2 S0 遥测）。
+struct htp_iface_mmap_counters {
+    uint32 live_mmaps;    // 当前占用的 ctx->mmap[] 槽数
+    uint32 peak_mmaps;    // 峰值占用槽数
+    uint32 table_size;    // 表容量（HTP_MAX_MMAPS，默认 512；隔离实验构建 1024/4096）
+    uint32 reserved;
+    uint64 live_bytes;    // 当前占用槽字节数
+    uint64 peak_bytes;    // 峰值字节数
+    uint64 mmap_calls;    // 累计新建映射次数
+    uint64 munmap_calls;  // 累计解除映射次数
+    uint64 reuse;         // 累计复用命中次数
+    uint64 defrag;        // 累计 defrag 次数
+    uint64 drop;          // 累计 drop 的槽数
+    uint64 full;          // 累计表满失败次数
+    uint64 fail;          // 累计 htp_mmap 失败次数
+    uint64 batches;       // 累计 opbatch 数
+    uint64 map_us;        // 累计 htp_mmap() DSP 耗时（us）
+    uint64 unmap_us;      // 累计 htp_munmap() DSP 耗时（us）
+};
+
+// M1 间接寻址：DSP 侧 {base, local, valid} 地址表的遥测快照。
+struct htp_iface_slab_table_stats {
+    uint32 n_slots;    // 最近一次发布的逻辑 slot 数
+    uint32 n_local0;   // 其中由 src0（第一个 slab）提供的数量（weight0）
+    uint32 valid_now;  // 当前表内有效项数（op 结束后应为 0）
+    uint32 max_slots;  // 表容量（HTP_SLAB_TABLE_MAX）
+    // M2 slab-NX（gate/up 融合）：n_weights=2 时 weight1 的布局与两张表的基址
+    uint32 n_weights;  // 最近一次发布的表数（1=MUL_MAT_ID_SLAB，2=SLAB_NX）
+    uint32 n_local0_1; // weight1 由 src[1] 提供的逻辑 slot 数
+    uint32 reserved;   // 填充：保持后续 uint64 自然对齐（8×4B）
+    uint32 reserved2;
+    uint64 base0;      // weight0 → slab0 基址（DSP VA，非 host 指针）
+    uint64 base1;      // weight0 → slab1 基址（DSP VA，非 host 指针）
+    uint64 base0_1;    // weight1 → slab0 基址（SLAB_NX）
+    uint64 base1_1;    // weight1 → slab1 基址（SLAB_NX）
+    uint64 publishes;  // 累计发布次数（每个 slab op 一次）
+    uint64 releases;   // 累计清空次数
+};
+
+// M3：HAP 稳定 VA 探针（A/B/C）。
+struct htp_iface_hap_payload {
+    uint32 op;
+    uint32 flags;
+    int32  fd;
+    uint32 seed;
+    uint32 write;
+    int32  status;      // out: HAP 返回码（0 = 成功）
+    uint32 aux0;        // out: fd_info.flags / 其它
+    uint32 aux1;        // out: fd_info.sid
+    uint64 len;
+    uint64 addr;
+    uint64 out_va;
+    uint64 out_pa;
+    uint64 out_len;
+    uint64 out_bad;
+    uint64 heap_bytes_free;
+    uint64 heap_bytes_used;
+    uint64 heap_seg_free;
+    uint64 heap_seg_used;
+};
+
 interface htp_iface : remote_handle64 {
     AEEResult start(in uint32 sess_id, in uint64 dsp_queue_id, in uint32 n_hvx, in uint32 n_hmx, in uint64 vtcm_size, in uint64 max_vmem, in uint32 power_mode);
     AEEResult stop();
@@ -19,6 +80,15 @@ interface htp_iface : remote_handle64 {
     AEEResult etm(in uint32 enable);
     AEEResult hwinfo(rout uint32 n_threads, rout uint32 n_hvx, rout uint32 n_hmx, rout uint64 vtcm_size);
     AEEResult capabilities(rout uint32 flags);
+    // 追加在末尾（保持 capabilities 槽位不变）：
+    AEEResult mmap_stats(rout htp_iface_mmap_counters stats);
+    AEEResult slab_table(rout htp_iface_slab_table_stats stats);
+    AEEResult hap_cmd(in htp_iface_hap_payload cmd, rout htp_iface_hap_payload out_cmd);
+    // Requires a quiesced queue; uses the same table as queued weight ops.
+    AEEResult mmap_extended(in uint32 fd, in uint64 size);
+    // Host/skel wire-ABI pairing check (see HTP_IFACE_ABI_VERSION); appended at
+    // the end so old method numbers are unchanged.
+    AEEResult abi_version(rout uint32 abi_version);
 };
 
 #endif /* HTP_IDL */

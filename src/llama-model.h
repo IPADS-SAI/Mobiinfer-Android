@@ -313,10 +313,10 @@ struct llama_layer {
     // 每层 ne[2] = c（小），c 的上限就只剩 RAM。
     //
     // 为空表示没启用（未开 experts，或窗口宽度为 0）。
-    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
-    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
-    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
-    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+    mutable struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    mutable struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    mutable struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    mutable struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -697,12 +697,17 @@ struct llama_model {
 
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
+    void moe_set_prefill_bank_bytes(size_t bytes) const;
+    size_t moe_prefill_bank_bytes() const;
     /// 每层 decode 窗口宽度（slot 数），0 = 未启用。
     /// 由 `LLAMA_MOE_DECODE_WINDOW` 决定（`auto` = bank / MoE 层数）。
     int32_t moe_decode_window() const;
-    // Experimental Qwen3.5 MoE layout: overlap prefill and decode expert storage.
+    // Experimental Qwen3.5/Qwen4 MoE layout: overlap prefill and decode expert storage.
     bool moe_phase_reuse() const;
     int32_t moe_prefill_banks() const;
+    bool moe_dynamic_window() const;
+    bool moe_claim_dynamic_context() const;
+    void moe_release_dynamic_context() const;
     bool moe_shared_decode() const;
     bool acquire_moe_shared_bank() const;
     void release_moe_shared_bank() const;

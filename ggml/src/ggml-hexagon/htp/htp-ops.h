@@ -126,6 +126,14 @@ enum htp_op_code {
     HTP_OP_TOP_K_MASK,
     HTP_OP_LIGHTNING_INDEXER,
 
+    // M1: indirect slab addressing MUL_MAT_ID (appended after existing opcodes)
+    HTP_OP_MUL_MAT_ID_SLAB,
+    HTP_OP_MUL_MAT_ID_SLAB_NX,
+    HTP_OP_MUL_MAT_ID_SLAB_N,
+    HTP_OP_MUL_MAT_ID_REGISTRY,
+    HTP_OP_MUL_MAT_ID_CHUNKS,
+    HTP_OP_MUL_MAT_ID_CHUNKS_NX,
+
     HTP_OP_INVALID
 };
 
@@ -167,6 +175,8 @@ enum htp_tensor_flags {
 
 enum htp_buf_flags {
     HTP_BUF_EXTENDED = (1U << 0),
+    HTP_BUF_RESERVED = (1U << 1),   // registry tracking-slot reservation (fd=-2, size=1, not mapped)
+    HTP_BUF_LEAKED   = (1U << 2),   // cleanup-only entry: unmap retry failed at map time; never reuse
 };
 
 // Tensor descriptor
@@ -187,6 +197,7 @@ struct htp_buf_desc {
     uint64_t size;     // total size
     uint32_t flags;    // HTP_BUF_*
     uint32_t fd;       // file descriptor
+    uint64_t fixed_va; // test-only (B fixed-VA): nonzero = must map to this DSP VA (extended)
 };
 
 // Probe acknowledgement in the otherwise unused high bit of profiler opcode.
@@ -203,6 +214,16 @@ enum htp_op_flags {
     HTP_OPFLAGS_Q4_SKIP_CACHE = (1U << 3),
     HTP_OPFLAGS_Q4_RANGE_CACHE = (1U << 4),
 };
+
+// Wire ABI version for host/skel pairing. Bump whenever *anything* about the
+// host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
+// Version 6: Mobiinfer-Android IDL (keeps capabilities() before mmap_stats/...)
+// + HTP_SLAB_TABLE_MAX=256 + opbuf stats in htp_opbatch_rsp.
+#define HTP_IFACE_ABI_VERSION 6
+
+// stop() returns this when compute/queue teardown succeeded but one or more DSP
+// mappings could not be unmapped; the context is kept for a close() retry.
+#define HTP_ERR_UNMAP_UNCONFIRMED 0x8000DEAD /* project-private, not an AEE transport code */
 
 // Op descriptor
 struct htp_op_desc {

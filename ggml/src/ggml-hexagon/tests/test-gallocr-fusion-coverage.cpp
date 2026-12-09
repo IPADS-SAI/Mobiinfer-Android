@@ -95,6 +95,9 @@ bool ggml_hexagon_tensor_extra_is_owned(const ggml_tensor *) { return true; }
 bool ggml_hexagon_tensor_is_pending_compact(const ggml_tensor *) { return false; }
 void ggml_hexagon_tensor_mark_pending_compact(ggml_tensor *) {}
 void ggml_hexagon_tensor_forget_pending_compact(ggml_tensor *) {}
+bool ggml_hexagon_slab_meta_get(const ggml_tensor *, struct ggml_hexagon_slab_meta *) { return false; }
+bool ggml_hexagon_slab_nx_fuse_enabled() { return true; }
+void ggml_hexagon_slab_note_nx_fusion(bool) {}
 
 // ---------------------------------------------------------------------------
 // Minimal virtual-address ggml_backend_buffer_type matching Hexagon alignment (128B)

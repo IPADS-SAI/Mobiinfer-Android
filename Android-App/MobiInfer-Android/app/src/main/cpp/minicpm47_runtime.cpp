@@ -9,14 +9,68 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <thread>
 #include <chrono>
 #include <stdexcept>
 #include <mutex>
 #include <unistd.h>
+
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+// Debug-only env overrides: some dynamic-window/slab/paging paths are env-gated
+// and must be set before the model/slot runtime initializes. Defaults stay off;
+// `unset` removes an inherited env var.
+static void apply_debug_env_override(const char * prop, const char * env) {
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX] = {0};
+    __system_property_get(prop, value);
+    if (value[0] == '\0') {
+        return;
+    }
+    if (std::strcmp(value, "unset") == 0) {
+        unsetenv(env);
+        LOGi("debug env override: unset %s (from %s)", env, prop);
+        return;
+    }
+    setenv(env, value, 1);
+    LOGi("debug env override: %s=%s (from %s)", env, value, prop);
+#else
+    (void) prop;
+    (void) env;
+#endif
+}
+
+static bool env_flag_enabled(const char * name) {
+    const char * v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+}
+
+// Clear all runtime-managed elastic MoE env vars so switching from an elastic
+// model to stock Qwen4 or MiniCPM-V-4.7 can never inherit sticky process state.
+static void unset_managed_elastic_envs() {
+    static const char * kManagedElasticEnvs[] = {
+        "LLAMA_MOE_DYNAMIC_WINDOW",
+        "LLAMA_MOE_SLAB_EXPERIMENT",
+        "LLAMA_MOE_OWNERSHIP_GROUP",
+        "LLAMA_MOE_RESIZE_PROFILE",
+        "LLAMA_MOE_BASELESS_POOL",
+        "LLAMA_MOE_BASELESS_DIRECT",
+        "LLAMA_MOE_BASELESS_PREFETCH",
+        "LLAMA_MOE_CHUNK_PAGING",
+        "LLAMA_MOE_CHUNK_SLOTS",
+        "LLAMA_MOE_CHUNK_BUDGET_MB",
+    };
+    for (const char * name : kManagedElasticEnvs) {
+        unsetenv(name);
+    }
+}
 
 // Defined in llama_jni.cpp: number of HTP sessions the device exposes
 // (1 on single-NSP SoCs, 2 where a second NSP is available).
@@ -25,6 +79,22 @@ extern "C" int mobiinfer_htp_session_count();
 // Defined in llama_jni.cpp: non-zero when the device's HTP needs a reduced
 // memory layout (Hexagon v73 and older with a 32-bit HTP mapping window).
 extern "C" int mobiinfer_low_vmem_required();
+
+// Decode-owner pressure pump (defined in llama_jni.cpp) and the worker-safe-point
+// hook registration (defined in tools/server/server-context.cpp).
+extern "C" void mobiinfer_pressure_set_elastic(int active);
+extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx);
+extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
+                                                   int32_t need_mb, int32_t cooldown_ms,
+                                                   int64_t requested_at_ms);
+extern "C" int mobiinfer_pressure_wait_sync(uint64_t seq, int32_t timeout_ms,
+                                            int64_t * out_delta_bytes,
+                                            MoeWindowStats * out_stats);
+extern "C" void llama_server_set_moe_pressure_owner_cb(void (*cb)(llama_context *));
+
+static void mobiinfer_pressure_owner_cb(llama_context * ctx) {
+    mobiinfer_pressure_worker_step(ctx);
+}
 
 static const std::string kThinkOpen = "\x3Cthink\x3E";
 static const std::string kThinkClose = "\x3C/think\x3E";
@@ -121,6 +191,7 @@ struct MiniCPM47Runtime::Impl {
     std::string directory;
     std::string vision_path;
     bool vision_loaded = false;
+    bool elastic_active = false;
     bool benchmark_eager_mmproj = true;
     std::string label;
     int benchmark_max_tokens = 0;
@@ -245,6 +316,17 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     std::string cfg_layer_windows;
     std::string cfg_prewarm;
     bool phase_reuse = qwen4_q2k_16g ? true : ((qwen4 && qwen4_bench_window) ? false : memory.phase_reuse);
+    // Clear managed elastic env vars before reading runtime.json / debug props
+    // so switching models never leaks sticky elastic state across loads.
+    unset_managed_elastic_envs();
+    bool dynamic_window = false;
+    bool has_cfg_dynamic_window = false;
+    bool cfg_baseless_pool = false;
+    bool has_cfg_baseless_pool = false;
+    bool cfg_baseless_direct = false;
+    bool has_cfg_baseless_direct = false;
+    bool cfg_chunk_paging = false;
+    bool has_cfg_chunk_paging = false;
     bool config_had_prefetch = false;
     // Optional local benchmark overrides. Normal use defaults to HTP + DSpark.
     std::ifstream config_file(dir + "/runtime.json");
@@ -301,6 +383,22 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         cfg_layer_windows = config.value("layer_windows", std::string());
         cfg_prewarm     = config.value("prewarm", std::string());
         phase_reuse    = config.value("phase_reuse", phase_reuse);
+        if (config.contains("dynamic_window")) {
+            has_cfg_dynamic_window = true;
+            dynamic_window = config.value("dynamic_window", false);
+        }
+        if (config.contains("baseless_pool")) {
+            has_cfg_baseless_pool = true;
+            cfg_baseless_pool = config.value("baseless_pool", false);
+        }
+        if (config.contains("baseless_direct")) {
+            has_cfg_baseless_direct = true;
+            cfg_baseless_direct = config.value("baseless_direct", false);
+        }
+        if (config.contains("chunk_paging")) {
+            has_cfg_chunk_paging = true;
+            cfg_chunk_paging = config.value("chunk_paging", false);
+        }
         config_had_prefetch = config.contains("prefetch");
         prefetch = config.value("prefetch", prefetch);
         io_threads = config.value("io_threads", io_threads);
@@ -541,6 +639,70 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             LOGi("MiniCPM47 runtime: draft = %s", draft_path.c_str());
         }
     }
+    // Apply runtime.json elastic settings first (honoring explicit false), then
+    // let Android debug properties override for debug runs.
+    if (has_cfg_baseless_pool) {
+        if (cfg_baseless_pool) setenv("LLAMA_MOE_BASELESS_POOL", "1", 1);
+        else unsetenv("LLAMA_MOE_BASELESS_POOL");
+    }
+    if (has_cfg_baseless_direct) {
+        if (cfg_baseless_direct) setenv("LLAMA_MOE_BASELESS_DIRECT", "1", 1);
+        else unsetenv("LLAMA_MOE_BASELESS_DIRECT");
+    }
+    if (has_cfg_chunk_paging) {
+        if (cfg_chunk_paging) setenv("LLAMA_MOE_CHUNK_PAGING", "1", 1);
+        else unsetenv("LLAMA_MOE_CHUNK_PAGING");
+    }
+#ifdef __ANDROID__
+    {
+        char prop[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.dynamic_window", prop);
+        if (prop[0] != '\0') {
+            dynamic_window = std::strcmp(prop, "0") != 0 && std::strcmp(prop, "unset") != 0;
+        }
+    }
+#endif
+    (void) has_cfg_dynamic_window;
+    apply_debug_env_override("debug.mobiinfer.slab_experiment", "LLAMA_MOE_SLAB_EXPERIMENT");
+    apply_debug_env_override("debug.mobiinfer.ownership_group", "LLAMA_MOE_OWNERSHIP_GROUP");
+    apply_debug_env_override("debug.mobiinfer.resize_profile", "LLAMA_MOE_RESIZE_PROFILE");
+    apply_debug_env_override("debug.mobiinfer.baseless_pool", "LLAMA_MOE_BASELESS_POOL");
+    apply_debug_env_override("debug.mobiinfer.baseless_direct", "LLAMA_MOE_BASELESS_DIRECT");
+    apply_debug_env_override("debug.mobiinfer.baseless_prefetch", "LLAMA_MOE_BASELESS_PREFETCH");
+    apply_debug_env_override("debug.mobiinfer.chunk_paging", "LLAMA_MOE_CHUNK_PAGING");
+    apply_debug_env_override("debug.mobiinfer.chunk_slots", "LLAMA_MOE_CHUNK_SLOTS");
+    apply_debug_env_override("debug.mobiinfer.chunk_budget_mb", "LLAMA_MOE_CHUNK_BUDGET_MB");
+    const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
+    const bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
+    if (chunk_paging_on) {
+        dynamic_window = true;
+    }
+    impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
+    if (baseless_pool_on || chunk_paging_on) {
+        // READY/REFRESH slot-manager is incompatible with baseless direct pool and
+        // chunk paging; force both off cleanly instead of crashing at init.
+        if (impl->ready || impl->refresh) {
+            LOGi("MiniCPM47 runtime: forcing READY=0 REFRESH=0 (baseless_pool=%d chunk_paging=%d)",
+                 baseless_pool_on ? 1 : 0, chunk_paging_on ? 1 : 0);
+            impl->ready = 0;
+            impl->refresh = 0;
+        }
+        if (baseless_pool_on && cfg_prefill_banks > 1) {
+            LOGi("MiniCPM47 runtime: forcing single prefill bank for baseless_pool=1 (was %d)",
+                 cfg_prefill_banks);
+            cfg_prefill_banks = 1;
+            cfg_prefill_prefetch = 0;
+            cfg_prefill_dec_ram_hit = 0;
+            cfg_prefill_split = 0;
+        }
+    }
+    // Must be set before server_context::load_model(): the model captures the
+    // dynamic-window mode once and allocates its own arena on that basis.
+    if (dynamic_window) {
+        setenv("LLAMA_MOE_DYNAMIC_WINDOW", "1", 1);
+    } else {
+        unsetenv("LLAMA_MOE_DYNAMIC_WINDOW");
+    }
     setenv("LLAMA_MOE_DECODE_WINDOW", std::to_string(impl->cache_slots).c_str(), 1);
     setenv("LLAMA_MOE_PHASE_REUSE", phase_reuse ? "1" : "0", 1);
     // Optional per-layer decode windows ("llama,windows" style: "0:16,1:19,...").
@@ -587,8 +749,9 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "8", 1);
     setenv("LLAMA_MOE_EXPERT_READY", impl->ready ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFETCH_REFRESH", impl->refresh ? "1" : "0", 1);
-    LOGi("MiniCPM47 expert configuration: cache=%d prefetch=%d io_threads=%d",
-         impl->cache_slots, prefetch, io_threads);
+    LOGi("MiniCPM47 expert configuration: cache=%d prefetch=%d io_threads=%d dynamic_window=%d baseless=%d chunk_paging=%d",
+         impl->cache_slots, prefetch, io_threads, dynamic_window ? 1 : 0,
+         baseless_pool_on ? 1 : 0, chunk_paging_on ? 1 : 0);
     if (const char * trace=std::getenv("LLAMA_Q4_TRACE"); trace && std::strcmp(trace,"1")==0) {
         const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         nlohmann::json config={{"version",1},{"cache_slots",impl->cache_slots},{"prefetch",prefetch},
@@ -643,9 +806,14 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
 }
 
 MiniCPM47Runtime::~MiniCPM47Runtime() {
+    // Disarm pressure first (waking any waiter) and stop the decode owner
+    // before unregistering the callback or clearing elastic env vars.
+    mobiinfer_pressure_set_elastic(0);
     impl->reader.reset();
     if (impl->server) impl->server->terminate();
     if (impl->worker.joinable()) impl->worker.join();
+    llama_server_set_moe_pressure_owner_cb(nullptr);
+    unset_managed_elastic_envs();
 }
 
 void MiniCPM47Runtime::setVisionPath(const std::string & path) {
@@ -676,6 +844,18 @@ bool MiniCPM47Runtime::start() {
         }
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
+    // Only register the worker-thread pressure hook when an elastic mode is
+    // actually active; default-off has strictly zero callback overhead.
+    mobiinfer_pressure_set_elastic(impl->elastic_active ? 1 : 0);
+    llama_server_set_moe_pressure_owner_cb(impl->elastic_active ? &mobiinfer_pressure_owner_cb : nullptr);
+    {
+        const auto window = moeWindowStats();
+        LOGi("MiniCPM47 MoE window: ready=%d dynamic_env=%d width=%d window_mib=%.1f "
+             "full_mib=%.1f pool_mib=%.1f generation=%llu",
+             window.has_context ? 1 : 0, window.dynamic_window_env ? 1 : 0, window.width,
+             window.window_bytes / 1024.0 / 1024.0, window.full_bytes / 1024.0 / 1024.0,
+             window.pool_bytes / 1024.0 / 1024.0, (unsigned long long) window.generation);
+    }
     impl->worker = std::thread([this] {
         try {
             impl->server->start_loop();
@@ -718,8 +898,10 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
         // by server_context. Recreate them before submitting any image tokens.
         // Release the text runtime first so two target/draft models never coexist.
         LOGi("MiniCPM47 first image: switching to vision runtime; preserving chat history");
+        mobiinfer_pressure_set_elastic(0);
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
+        llama_server_set_moe_pressure_owner_cb(nullptr);
         impl->server.reset();
         impl->cache_prompt = false;
         impl->params.mmproj.path = impl->vision_path;
@@ -930,4 +1112,73 @@ std::array<double, 5> MiniCPM47Runtime::performanceStats() const {
 
 bool MiniCPM47Runtime::contextTruncated() const {
     return impl->context_truncated;
+}
+
+MoePressureOutcome MiniCPM47Runtime::pressureStep(int32_t low_mb, int32_t high_mb,
+                                                  int32_t need_mb, int32_t cooldown_ms,
+                                                  int64_t requested_at_ms) {
+    MoePressureOutcome out;
+    // Default-off fast path: strictly zero wakeup, zero llama_synchronize,
+    // zero /proc/meminfo read when no elastic mode is active.
+    if (!impl->elastic_active || !impl->server) {
+        return out;
+    }
+    // A completion is in flight: the worker hook will consume pending pressure
+    // at the next update_slots() boundary without blocking llamaDispatcher.
+    if (impl->reader) {
+        out.busy = true;
+        return out;
+    }
+    // Route exclusively to the sole context owner (impl->worker): never call
+    // llama_moe_pressure_step(ctx_tgt) directly from llamaDispatcher, because
+    // impl->worker may still be draining an async cancel or final response.
+    const uint64_t seq = mobiinfer_pressure_submit_sync(
+            low_mb, high_mb, need_mb, cooldown_ms, requested_at_ms);
+    impl->server->wakeup();
+    int64_t delta = 0;
+    MoeWindowStats stats{};
+    if (mobiinfer_pressure_wait_sync(seq, /*timeout_ms=*/250, &delta, &stats)) {
+        out.executed = true;
+        out.delta_bytes = delta;
+        out.stats = stats;
+    } else {
+        // Worker did not reach update_slots() within 250 ms (e.g. still
+        // finishing a cancelled decode); report busy so Kotlin re-queues.
+        out.busy = true;
+    }
+    return out;
+}
+
+MoeWindowStats MiniCPM47Runtime::moeWindowStats() const {
+    MoeWindowStats stats;
+    const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
+    stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
+    if (!impl->server) return stats;
+    llama_context * ctx = impl->server->get_llama_context();
+    if (!ctx) return stats;
+    stats.has_context = true;
+    stats.width = llama_moe_window_width(ctx);
+    stats.window_bytes = llama_moe_window_bytes(ctx);
+    stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
+    stats.pool_bytes = llama_moe_pool_bytes(ctx);
+    stats.generation = llama_moe_window_generation(ctx);
+    stats.unique_experts = llama_moe_total_unique(ctx);
+    stats.miss_experts = llama_moe_total_miss(ctx);
+    return stats;
+}
+
+std::string MiniCPM47Runtime::moeWindowStatsJson() const {
+    const MoeWindowStats stats = moeWindowStats();
+    std::ostringstream out;
+    out << "{\"ready\":" << (stats.has_context ? "true" : "false")
+        << ",\"dynamic_env\":" << (stats.dynamic_window_env ? "true" : "false")
+        << ",\"width\":" << stats.width
+        << ",\"window_bytes\":" << stats.window_bytes
+        << ",\"full_bytes\":" << stats.full_bytes
+        << ",\"pool_bytes\":" << stats.pool_bytes
+        << ",\"generation\":" << stats.generation
+        << ",\"unique\":" << stats.unique_experts
+        << ",\"miss\":" << stats.miss_experts
+        << "}";
+    return out.str();
 }

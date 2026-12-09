@@ -8,6 +8,8 @@
 #include "htp-trace.h"
 #include "work-queue.h"
 #include "hex-fastdiv.h"
+#include "htp-mmap-stats.h"
+#include "htp-slab-table.h"
 
 #include <assert.h>
 #include <dspqueue.h>
@@ -17,7 +19,16 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define HTP_MAX_MMAPS 64
+#ifndef HTP_MAX_NTHREADS
+#define HTP_MAX_NTHREADS 10
+#endif
+
+#ifndef HTP_MAX_MMAPS
+#define HTP_MAX_MMAPS        512
+#endif
+#ifndef HTP_MAX_DIRTY_RANGES
+#define HTP_MAX_DIRTY_RANGES 64
+#endif
 
 // Memory mapping
 struct htp_mmap {
@@ -78,11 +89,44 @@ struct htp_ops_context {
     } __attribute__((aligned(128)));
 };
 
+// K=1 per-slot persistent slab registry (test-only; task-34/29).
+#define HTP_REGISTRY_MAX_ENTRIES HTP_SLAB_TABLE_MAX
+struct htp_registry_entry {
+    uint64_t base;
+    uint64_t size;
+    int32_t  fd;
+    int32_t  family;
+    int32_t  slot;
+    uint32_t epoch;
+    uint32_t valid;
+    int32_t  mmap_idx;   // ctx->mmap[] slot
+};
+struct htp_slab_registry {
+    uint32_t id;
+    uint32_t max_entries;
+    uint32_t n_entries;
+    uint32_t busy;
+    uint64_t epoch;
+    struct htp_registry_entry entries[HTP_REGISTRY_MAX_ENTRIES];
+};
+
 // Main context for htp DSP backend
+// fd -> ctx->mmap[] slot open-addressing hash table.
+#ifndef HTP_MMAP_HASH_TOMB
+#define HTP_MMAP_HASH_TOMB 0xFFFFu
+#endif
+#ifndef HTP_MMAP_HASH_SIZE
+#define HTP_MMAP_HASH_SIZE (HTP_MAX_MMAPS * 2)
+#endif
+
 struct htp_context {
     dspqueue_t             dsp_queue;
 
     struct htp_mmap        mmap[HTP_MAX_MMAPS];
+    uint16_t               mmap_hash[HTP_MMAP_HASH_SIZE];  // fd -> slot+1 (0 empty / 0xFFFF tombstone)
+    uint32_t               mmap_hash_tombs;
+    struct htp_mmap_stats  mmap_stats;
+    volatile uint32_t      mmap_slot_lock;
     dma_queue_t            dma[HTP_MAX_NTHREADS];
     struct htp_thread_trace trace[HTP_MAX_NTHREADS];
     work_queue_t           hvx_queue;
@@ -115,6 +159,25 @@ struct htp_context {
     // P1-I.1: Adaptive DMA64 bus-master pacing state
     uint32_t               dma_pace_ap_cyc_per_kb;
     uint32_t               dma_pace_flags;
+
+    // DSP-local indirect slab address tables (fixed DSP memory, not host pointers).
+    struct htp_slab_addr_entry slab_table[2][HTP_SLAB_TABLE_MAX];
+    struct htp_slab_registry   registry[2];
+    uint32_t                   registry_next_id;
+    uint32_t                   slab_table_n;
+    uint32_t                   slab_table_n_log;
+
+    // slab table telemetry
+    uint64_t                   slab_pub_count;
+    uint64_t                   slab_rel_count;
+    uint64_t                   slab_last_base0;
+    uint64_t                   slab_last_base1;
+    uint64_t                   slab_last_base0_1;
+    uint64_t                   slab_last_base1_1;
+    uint32_t                   slab_last_n_slots;
+    uint32_t                   slab_last_n_local0;
+    uint32_t                   slab_last_n_local0_1;
+    uint32_t                   slab_last_n_weights;
 
     struct htp_mdev_group  mdev;
     struct htp_ops_context octx;
@@ -168,6 +231,12 @@ static inline void htp_ops_context_set_status(struct htp_ops_context * octx, int
 
 int op_matmul(struct htp_ops_context * octx);
 int op_matmul_id(struct htp_ops_context * octx);
+int op_matmul_id_slab(struct htp_ops_context * octx);
+int op_matmul_id_slab_n(struct htp_ops_context * octx);
+int op_matmul_id_chunks(struct htp_ops_context * octx);
+int htp_fill_chunk_routes(struct htp_context * ctx, uint32_t family, const struct htp_tensor * bank,
+                          const struct htp_tensor * ids, const struct htp_tensor * routes, uint32_t n);
+int op_matmul_id_registry(struct htp_ops_context * octx);
 int op_matmul_nx(struct htp_ops_context * octx);
 int op_matmul_id_nx(struct htp_ops_context * octx);
 int op_binary(struct htp_ops_context * octx);

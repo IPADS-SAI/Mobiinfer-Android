@@ -52,6 +52,8 @@ add_library(${HTP_LIB} SHARED
     allreduce-ops.c
     dsv4-hc-ops.c
     lightning-indexer-ops.c
+    hap-va-probe.c
+    slab-registry.c
 )
 
 target_compile_definitions(${HTP_LIB} PRIVATE
@@ -59,6 +61,20 @@ target_compile_definitions(${HTP_LIB} PRIVATE
     $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,FARF_HIGH=1,>)
 
 build_idl(htp_iface.idl ${HTP_LIB})
+
+if (DEFINED ENV{GGML_HTP_MMAP_TRACE} AND NOT "$ENV{GGML_HTP_MMAP_TRACE}" STREQUAL "")
+    target_compile_definitions(${HTP_LIB} PRIVATE HTP_MMAP_TRACE="$ENV{GGML_HTP_MMAP_TRACE}")
+    message(STATUS "ggml-htp: HTP_MMAP_TRACE=$ENV{GGML_HTP_MMAP_TRACE} (DSP mmap telemetry -> runtime FARF file)")
+endif()
+
+if (DEFINED ENV{GGML_HTP_MAX_MMAPS} AND NOT "$ENV{GGML_HTP_MAX_MMAPS}" STREQUAL "")
+    target_compile_definitions(${HTP_LIB} PRIVATE HTP_MAX_MMAPS=$ENV{GGML_HTP_MAX_MMAPS})
+    message(STATUS "ggml-htp: HTP_MAX_MMAPS=$ENV{GGML_HTP_MAX_MMAPS} (DSP mmap table size experiment)")
+endif()
+if (DEFINED ENV{GGML_HTP_MMAP_MASK_WORDS} AND NOT "$ENV{GGML_HTP_MMAP_MASK_WORDS}" STREQUAL "")
+    target_compile_definitions(${HTP_LIB} PRIVATE HTP_MMAP_MASK_WORDS=$ENV{GGML_HTP_MMAP_MASK_WORDS})
+    message(STATUS "ggml-htp: HTP_MMAP_MASK_WORDS=$ENV{GGML_HTP_MMAP_MASK_WORDS}")
+endif()
 
 set_target_properties(${HTP_LIB} PROPERTIES EXPORT_COMPILE_COMMANDS ON)
 

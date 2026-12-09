@@ -33,6 +33,7 @@ import java.net.URL
 import java.nio.channels.FileLock
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
@@ -53,7 +54,7 @@ sealed class LlamaState {
 class LlamaEngine private constructor(
     private val context: Context,
     private val nativeLibDir: String
-) {
+) : MoeMemoryPressure.Owner {
 
     companion object {
         private val TAG = LlamaEngine::class.java.simpleName
@@ -115,6 +116,13 @@ class LlamaEngine private constructor(
         const val DMA_PACE_MODE_HOST = 1
         const val DMA_PACE_MODE_DSP_AUTO = 2
         const val DMA_PACE_MODE_HYBRID = 3
+
+        // MoE memory pressure thresholds (MB / ms); overridable via
+        // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
+        const val PRESSURE_LOW_MB = 2500
+        const val PRESSURE_HIGH_MB = 3800
+        const val PRESSURE_NEED_MB = 600
+        const val PRESSURE_COOLDOWN_MS = 500
 
         /**
          * Upper bound for the runtime memory budget on this device.
@@ -2198,6 +2206,15 @@ class LlamaEngine private constructor(
     private val llamaDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
 
+    // Context-owner pressure requests (serialized on llamaDispatcher).
+    private val pressureScheduled = AtomicBoolean(false)
+    @Volatile
+    private var pressureEpoch = 0L
+    @Volatile
+    private var inferenceActive = false
+    @Volatile
+    private var nativeModelReady = false
+
     private class NativeCallTimeoutException(
         message: String,
         cause: Throwable,
@@ -2346,6 +2363,17 @@ class LlamaEngine private constructor(
     private external fun nativeCancelGeneration()
     private external fun unload()
     private external fun shutdown()
+    private external fun nativePressureStep(
+        lowMb: Int,
+        highMb: Int,
+        needMb: Int,
+        cooldownMs: Int,
+        requestedAtMs: Long
+    ): LongArray
+    private external fun nativePressureNotify(requestedAtMs: Long)
+    private external fun nativePressureHandledAtMs(): Long
+    private external fun nativePressureCancel()
+    private external fun nativeMoeStats(): String
 
     init {
         llamaScope.launch {
@@ -2469,8 +2497,10 @@ class LlamaEngine private constructor(
                 _cancelGeneration = false
                 setEnableThinkingNative(getEnableThinking(context))
                 _state.value = LlamaState.ModelReady
+                attachPressureOwner()
             } catch (e: Exception) {
                 Log.e(TAG, (e.message ?: "Error loading model") + "\n" + pathToModel, e)
+                detachPressureOwner()
                 if (e !is NativeCallTimeoutException) {
                     unload()
                 }
@@ -2569,6 +2599,7 @@ class LlamaEngine private constructor(
             }
             Log.i(TAG, "System prompt processed! Awaiting user prompt...")
             _state.value = LlamaState.ModelReady
+            consumePendingPressure()
         }
 
     suspend fun prefillImage(imageData: ByteArray) =
@@ -2587,6 +2618,7 @@ class LlamaEngine private constructor(
             }
             Log.i(TAG, "Image prefilled!")
             _state.value = LlamaState.ModelReady
+            consumePendingPressure()
         }
 
     suspend fun resetPerformanceStats() = withContext(llamaDispatcher) {
@@ -2693,6 +2725,7 @@ class LlamaEngine private constructor(
                 setImageMaxSliceNumsNative(savedSliceCap)
             }
             _state.value = LlamaState.ModelReady
+            runCatching { consumePendingPressure() }
         }
     }
 
@@ -2713,6 +2746,7 @@ class LlamaEngine private constructor(
             }
             _readyForSystemPrompt = true
             Log.i(TAG, "Context fully reset - context recreated, ready for new conversation")
+            consumePendingPressure()
         }
 
     /**
@@ -2755,6 +2789,110 @@ class LlamaEngine private constructor(
             throw IllegalStateException("Failed to restore conversation (code: $result)")
         }
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${images.size} images")
+        consumePendingPressure()
+    }
+
+    // ------------------------------------------------------------------
+    // MoE memory pressure controller (owner callbacks & safe points).
+    // ------------------------------------------------------------------
+    override fun onPressureRequested(request: MoePressureRequest) {
+        if (!nativeModelReady) return
+        if (request.reason.actionable) {
+            runCatching { nativePressureNotify(request.requestedAtMs) }
+        }
+        if (!pressureScheduled.compareAndSet(false, true)) return
+        llamaScope.launch {
+            try {
+                consumePendingPressure()
+            } finally {
+                pressureScheduled.set(false)
+            }
+        }
+    }
+
+    private suspend fun consumePendingPressure() {
+        if (!nativeModelReady || inferenceActive) return
+        if (_state.value !is LlamaState.ModelReady) return
+        val epoch = pressureEpoch
+        if (epoch <= 0L) return
+        val request = MoeMemoryPressure.takeIfCurrent(epoch) ?: return
+        if (!request.reason.actionable) {
+            Log.i(TAG, "MoE pressure hint consumed without budget action: " +
+                "id=${request.id} reason=${request.reason} epoch=${request.epoch}")
+            return
+        }
+        if (!nativeModelReady || inferenceActive) {
+            MoeMemoryPressure.requeue(request)
+            return
+        }
+        val handled = runCatching { nativePressureHandledAtMs() }.getOrDefault(0L)
+        if (handled >= request.requestedAtMs) {
+            Log.i(TAG, "MoE pressure request id=${request.id} already handled on the " +
+                "decode-owner thread (handled_ms=$handled, requested_ms=${request.requestedAtMs})")
+            return
+        }
+        executePressureStep(request)
+    }
+
+    private fun executePressureStep(request: MoePressureRequest) {
+        val queuedMs = (System.nanoTime() / 1_000_000L) - request.requestedAtMs
+        val result = try {
+            nativePressureStep(
+                PRESSURE_LOW_MB,
+                PRESSURE_HIGH_MB,
+                PRESSURE_NEED_MB,
+                PRESSURE_COOLDOWN_MS,
+                request.requestedAtMs,
+            )
+        } catch (e: Throwable) {
+            Log.e(TAG, "MoE pressure step failed (id=${request.id})", e)
+            return
+        }
+        if (result.size < 7) {
+            Log.w(TAG, "MoE pressure step returned malformed result size=${result.size}")
+            return
+        }
+        val executed = result[0] == 1L
+        val busy = result[1] == 1L
+        val deltaBytes = result[2]
+        val windowBytes = result[3]
+        val poolBytes = result[4]
+        val fullBytes = result[5]
+        val generation = result[6]
+        Log.i(TAG, "MoE pressure step id=${request.id} epoch=${request.epoch} " +
+            "reason=${request.reason} attempts=${request.attempts} queued_ms=$queuedMs " +
+            "executed=$executed busy=$busy delta_bytes=$deltaBytes window_bytes=$windowBytes " +
+            "pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation")
+        if (busy) {
+            MoeMemoryPressure.requeue(request)
+        }
+    }
+
+    private fun logMoeStats(prefix: String) {
+        val stats = try {
+            nativeMoeStats()
+        } catch (e: Throwable) {
+            Log.w(TAG, "$prefix: nativeMoeStats failed", e)
+            return
+        }
+        Log.i(TAG, "$prefix: $stats")
+    }
+
+    private fun attachPressureOwner() {
+        nativeModelReady = true
+        pressureEpoch = MoeMemoryPressure.attach(this)
+        Log.i(TAG, "MoE pressure owner attached epoch=$pressureEpoch")
+        logMoeStats("MoE window stats after load")
+    }
+
+    private fun detachPressureOwner() {
+        if (nativeModelReady || pressureEpoch != 0L) {
+            Log.i(TAG, "MoE pressure owner detach; snapshot=${MoeMemoryPressure.snapshot()}")
+        }
+        nativeModelReady = false
+        pressureEpoch = 0L
+        runCatching { nativePressureCancel() }
+        MoeMemoryPressure.detach(this)
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
@@ -2774,6 +2912,7 @@ class LlamaEngine private constructor(
         }
 
         try {
+            inferenceActive = true
             _cancelGeneration = false
             Log.i(TAG, "Sending user prompt...")
             _readyForSystemPrompt = false
@@ -2810,6 +2949,9 @@ class LlamaEngine private constructor(
             runCatching { nativeCancelGeneration() }
             _state.value = LlamaState.Error(e)
             throw e
+        } finally {
+            inferenceActive = false
+            runCatching { consumePendingPressure() }
         }
     }.flowOn(llamaDispatcher)
 
@@ -2841,6 +2983,7 @@ class LlamaEngine private constructor(
             return
         }
         if (_state.value is LlamaState.ModelReady || _state.value is LlamaState.Error) {
+            detachPressureOwner()
             Log.i(TAG, "Unloading model...")
             _readyForSystemPrompt = false
             _mmprojLoaded = false
@@ -2853,6 +2996,7 @@ class LlamaEngine private constructor(
     }
 
     fun resetToInitialized() {
+        detachPressureOwner()
         loadedModelId = null
         _mmprojLoaded = false
         _readyForSystemPrompt = false
@@ -2874,6 +3018,7 @@ class LlamaEngine private constructor(
         runBlocking(llamaDispatcher) {
             when (val state = _state.value) {
                 is LlamaState.ModelReady -> {
+                    detachPressureOwner()
                     Log.i(TAG, "Unloading model and free resources...")
                     _readyForSystemPrompt = false
                     _mmprojLoaded = false
@@ -2884,6 +3029,7 @@ class LlamaEngine private constructor(
                     Log.i(TAG, "Model unloaded!")
                 }
                 is LlamaState.Error -> {
+                    detachPressureOwner()
                     Log.i(TAG, "Resetting error states...")
                     unload()
                     loadedModelId = null
@@ -2903,6 +3049,7 @@ class LlamaEngine private constructor(
             return
         }
         runBlocking(llamaDispatcher) {
+            detachPressureOwner()
             _readyForSystemPrompt = false
             _mmprojLoaded = false
             when (_state.value) {

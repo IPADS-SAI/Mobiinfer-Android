@@ -1,5 +1,6 @@
 #include "llama-moe-slot.h"
 #include "llama-moe-slot-manager.h"
+#include "llama-moe-shared-cache.h"
 #include "llama-moe-live-union.h"
 #include "llama-moe-io-admission.h"
 #include "llama-moe-prefetch-schedule.h"
@@ -7,6 +8,16 @@
 #include "llama-moe-merge-read-hardening.h"
 #include "llama-moe-merge-gate.h"
 #include "llama-moe-io-timing.h"
+#include "llama-moe-unmap-state.h"
+#include "llama-moe-evict.h"
+#include "llama-moe-chunk-pager.h"
+#include "llama-moe-packed-directory.h"
+#include "llama-moe-pool-publish.h"
+#include "llama-moe-global-slot-pool.h"
+#include "llama-moe-pool-plan.h"
+#include "llama-moe-pool-ledger.h"
+#include "llama-moe-reclaim-policy.h"
+#include "llama-moe-release-compaction.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -25,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -36,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -46,16 +59,522 @@ namespace pfmerge = llama_moe::prefetch_merge;
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <dirent.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <sys/mman.h>
+extern "C" void ggml_print_backtrace(void);
 #endif
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
-#endif
+#endif // _WIN32
+
+namespace {
+
+// K_backing：每层独立可回收 backing 数（默认 8，历史 K8 行为）。
+// 由 LLAMA_MOE_K8_BACKINGS 覆盖；仅影响 A-indirect split/reclaim/view 的 peer 数。
+static bool part_trace_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_MOE_DEBUG_PARTS");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+// 故障注入（仅测试）：让指定 part/leaf 的第一次 ext_unmap 假装失败，用来验证
+// partial-failure 记账与下一次安全点重试；PERSIST=1 时每次都失败，用来验证
+// premap quarantine 的 fail-closed 分支。默认关闭，不改变正常路径。
+static bool test_unmap_fail_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_MOE_TEST_UNMAP_FAIL");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+static size_t test_unmap_fail_leaf() {
+    static const size_t leaf = [] {
+        const char * v = std::getenv("LLAMA_MOE_TEST_UNMAP_FAIL_LEAF");
+        if (!v || !*v) return size_t{0};
+        return (size_t) std::strtoul(v, nullptr, 10);
+    }();
+    return leaf;
+}
+
+static size_t test_unmap_fail_part() {
+    static const size_t part = [] {
+        const char * v = std::getenv("LLAMA_MOE_TEST_UNMAP_FAIL_PART");
+        if (!v || !*v) return size_t{0};
+        return (size_t) std::strtoul(v, nullptr, 10);
+    }();
+    return part;
+}
+
+static int test_unmap_fail_group() {
+    static const int group = [] {
+        const char * v = std::getenv("LLAMA_MOE_TEST_UNMAP_FAIL_GROUP");
+        if (!v || !*v) return -1;
+        return (int) std::strtol(v, nullptr, 10);
+    }();
+    return group;
+}
+
+static bool test_unmap_fail_persist() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_MOE_TEST_UNMAP_FAIL_PERSIST");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+static int moe_k8_backings() {
+    static const int n = [] {
+        const char * v = std::getenv("LLAMA_MOE_K8_BACKINGS");
+        int k = (v && *v) ? std::atoi(v) : 8;
+        if (k < 2 || k > 8) {
+            throw std::runtime_error("LLAMA_MOE_K8_BACKINGS must be in [2,8]");
+        }
+        return k;
+    }();
+    return n;
+}
+
+// The safe extended mapping count depends on the model and the device.
+static int moe_k8_extended_backings() {
+    static const int count = [] {
+        const char * value = std::getenv("LLAMA_MOE_K8_EXTENDED_BACKINGS");
+        if (!value || !*value) return 0;
+        if (value[0] < '0' || value[0] > '7' || value[1] != '\0') {
+            throw std::runtime_error("LLAMA_MOE_K8_EXTENDED_BACKINGS must be in [0,7]");
+        }
+        return value[0] - '0';
+    }();
+    return count;
+}
+
+// The K8/paging configuration helpers and the sparse-bind proc query below only
+// depend on the standard library and ggml, so they stay outside the Linux-only
+// signal-handling block: chunk_paging_init_config() and arena creation call
+// them unconditionally on every platform.
+
+// Parse the explicit paging override. Automatic selection needs the resolved window layout.
+static bool moe_chunk_paging_enabled() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_PAGING");
+    if (!v || !*v) return false;
+    if (std::strcmp(v, "0") == 0) return false;
+    if (std::strcmp(v, "1") != 0) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING must be 0 or 1");
+    }
+    return true;
+}
+
+static int32_t moe_chunk_paging_slots(bool default_global) {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
+    if (!v || !*v) return default_global ? 11 : 10;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 1 || n > 64) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_SLOTS must be an integer in [1,64]");
+    }
+    return (int32_t) n;
+}
+
+static int32_t moe_chunk_paging_budget_mb() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_BUDGET_MB");
+    if (!v || !*v) return 0;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_BUDGET_MB must be >= 0 (0 = full window)");
+    }
+    return (int32_t) n;
+}
+
+static int64_t moe_chunk_paging_hot_age() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_HOT_AGE");
+    if (!v || !*v) return 0;
+    char * end = nullptr;
+    const long long n = std::strtoll(v, &end, 10);
+    if (!end || *end || n < 0) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_HOT_AGE must be >= 0");
+    }
+    return (int64_t) n;
+}
+
+static bool moe_chunk_paging_trace() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_TRACE");
+    return v && *v && *v != '0';
+}
+
+// 边界时间/操作预算：一个操作只处理一个 chunk，但一个边界可以串行做多个 op
+// （每次 op 都是一次 ~ms 级的 map/unmap RPC）。给上限避免单次 decode 长尾，
+// 同时保证 W80 从 base 长到满窗不需要几百个 token。
+static int32_t moe_chunk_paging_ops_max(bool default_global) {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_OPS_MAX");
+    if (!v || !*v) return default_global ? 16 : 4;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 1 || n > 64) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_OPS_MAX must be an integer in [1,64]");
+    }
+    return (int32_t) n;
+}
+
+// 每个 shortage 信号允许连续 alloc 的 chunk 数（默认 2 = 增长期一次长 2 个 chunk；
+// 设 1 回到旧行为）。tick 仍受 OPS_MAX / TICK_MS / absent 约束。
+// 常驻 chunk（= HAP 映射）数量上限：设备实测 c10 在 ~244–247 个 16 MiB 映射后卡死，
+// c20/c40 的 160/80 个映射满窗正常 → 疑似单进程映射数量限制。默认 224 留余量；
+// 0 = 不限制（旧行为）。超过上限时按预算处理（不再增长，必要时回收），避免卡死。
+static int32_t moe_chunk_paging_max_maps() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_MAX_MAPS");
+    if (!v || !*v) return 224;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 100000) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_MAX_MAPS must be an integer in [0,100000] (0 = off)");
+    }
+    return (int32_t) n;
+}
+
+static int32_t moe_chunk_paging_grow_burst(bool default_global) {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_GROW_BURST");
+    if (!v || !*v) return default_global ? 8 : 2;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 1 || n > 8) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_GROW_BURST must be an integer in [1,8]");
+    }
+    return (int32_t) n;
+}
+
+// 边界时间预算：默认 8 ms（够 burst=2 做两次 ~4 ms 的 16 MiB 映射；
+// 设 2 可回到旧的“一 tick 基本只做 1 个 op”的行为）。
+static int32_t moe_chunk_paging_tick_ms(bool default_global) {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_TICK_MS");
+    if (!v || !*v) return default_global ? 16 : 8;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 100) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_TICK_MS must be an integer in [0,100] (0 = no time cap)");
+    }
+    return (int32_t) n;
+}
+
+// 内存富余门限（MiB）：一次 alloc 之后 MemAvailable 不得低于该值。
+// 0（默认）= 关闭：增长判据与旧实现完全一致（只看 shortage / 预算 / 映射上限）。
+// >0 = 开门限：内存紧张时即使有 shortage 也不增长，只做淘汰。
+static int32_t moe_chunk_paging_grow_floor_mb() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_GROW_FLOOR_MB");
+    if (!v || !*v) return 0;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 65536) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_GROW_FLOOR_MB must be an integer in [0,65536] (0 = off)");
+    }
+    return (int32_t) n;
+}
+
+// headroom 增长：没有 shortage 时，只要内存富余就主动长一个 chunk（P2）。
+// 默认 0 = 关闭（与旧实现逐字节一致）；要配合 GROW_FLOOR_MB > 0 才有效。
+static bool moe_chunk_paging_grow_headroom() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_GROW_HEADROOM");
+    return v && *v && *v != '0';
+}
+
+// P2 统一水位：增长上沿（MiB）。MemAvailable 高于它才允许增长。
+// 默认 3 GiB；0 = 用默认值。
+static int32_t moe_chunk_paging_grow_high_mb() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_GROW_HIGH_MB");
+    if (!v || !*v) return 3072;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 65536) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_GROW_HIGH_MB must be an integer in [0,65536]");
+    }
+    return (int32_t) n;
+}
+
+// P2 统一水位：释放下沿（MiB）。MemAvailable 低于它只释放、不增长。
+// 默认 1536（1.5 GiB）。
+static int32_t moe_chunk_paging_shrink_low_mb() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
+    if (!v || !*v) return 1536;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 65536) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_SHRINK_LOW_MB must be an integer in [0,65536]");
+    }
+    return (int32_t) n;
+}
+
+// 批内映射加速的 env 占位：**强制拒绝**。decode 批内做显式映射已复现 DSP 0x2e
+// （DESIGN §1.4 / DSH-W80-DIFFERENTIAL-RESULT），要等 P0 设备探针 PASS 后才能开。
+// 现在留这个 env 只是为了让"以为开了"的配置在 init 就失败，而不是静默忽略。
+static void moe_chunk_paging_check_inline_map() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_INLINE_MAP");
+    if (v && *v && *v != '0') {
+        throw std::runtime_error(
+            "LLAMA_MOE_CHUNK_INLINE_MAP=1 is not supported: in-batch chunk mapping is known to "
+            "trigger DSP 0x2e; it requires the P0 device probe. Keep it 0 (boundary-only paging).");
+    }
+}
+
+// 半全局池：base 仍每层常驻，额外容量来自全局池（init 建好并 map 一次，不 unmap）。
+// 0 = 关闭（现有行为）。
+static int32_t moe_chunk_paging_pool_chunks(bool default_global) {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_CHUNKS");
+    if (!v || !*v) return default_global ? 24 : 0;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 4096) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_POOL_CHUNKS must be an integer in [0,4096]");
+    }
+    return (int32_t) n;
+}
+
+// 半全局池的预算 churn：1 = 池满后允许 pager free→alloc 跨层重平衡（默认 0，
+// 因为 v1 设备上出现挂住，见 DEVICE-RESULTS §16.4）。
+
+static int32_t moe_chunk_paging_map_reserve() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_MAP_RESERVE");
+    if (!v || !*v) return 8;   // 给非 MoE / clone / quarantine 映射留余量
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 128) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_MAP_RESERVE must be an integer in [0,128]");
+    }
+    return (int32_t) n;
+}
+
+static bool moe_chunk_paging_fail_pool_unmap() {
+    const char * v = std::getenv("LLAMA_MOE_TEST_FAIL_POOL_UNMAP");
+    return v && *v && *v != '0';
+}
+
+static bool moe_chunk_paging_pool_dormant_trim() {
+    // 生产路径只做 dormant-only（只回收 free-list 空闲项）。
+    // live trim（unassign live chunk）未完成 clone/HAP/worker 严格顺序，仅允许
+    // test-only LLAMA_MOE_TEST_LIVE_TRIM=1 打开；DORMANT_TRIM 只用于文档兼容。
+    const char * live = std::getenv("LLAMA_MOE_TEST_LIVE_TRIM");
+    const bool want_live = live && *live && *live != '0';
+    if (want_live) {
+        std::fprintf(stderr, "chunk-pool: WARN TEST_LIVE_TRIM=1: live trim is experimental and "
+                "does not yet satisfy the full clone/HAP/worker ordering contract\n");
+        return false;
+    }
+    return true;
+}
+
+static bool moe_chunk_paging_pool_unmap_only() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_UNMAP_ONLY");
+    return v && *v && *v != '0';
+}
+
+static bool moe_chunk_paging_pool_trim() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_TRIM");
+    // 实验性：默认关闭。首次真机 pressure trim 在 unmap/free 池 buffer 后触发设备
+    // reboot（见 DEVICE-RESULTS §16.6），根因未定位前不要默认开启。
+    if (!v || !*v) return false;
+    return *v != '0';
+}
+
+static int32_t moe_chunk_paging_pool_floor() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_FLOOR");
+    if (!v || !*v) return 0;
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 0 || n > 4096) {
+        throw std::runtime_error("LLAMA_MOE_CHUNK_POOL_FLOOR must be an integer in [0,4096]");
+    }
+    return (int32_t) n;
+}
+
+static bool moe_chunk_paging_release_compact_plan() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_PLAN");
+    return v && *v && *v != '0';
+}
+
+static int moe_chunk_paging_release_compact_budget() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_BUDGET");
+    if (!v || !*v) return 4;
+    return std::max(0, std::atoi(v));
+}
+
+static int64_t moe_chunk_paging_release_compact_hot_age() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_RELEASE_COMPACT_HOT_AGE");
+    if (!v || !*v) return 64;
+    return std::max<int64_t>(1, std::atoll(v));
+}
+
+static bool moe_chunk_paging_pool_debug() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_DEBUG");
+    return v && *v && *v != '0';
+}
+
+static bool moe_chunk_paging_pool_churn() {
+    // 默认：池启用时开启池满 churn；LLAMA_MOE_CHUNK_POOL_CHURN=0 可关掉（固定池）。
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_POOL_CHURN");
+    if (!v || !*v) return true;
+    return *v != '0';
+}
+
+// 全局池（v1）：池满时允许从其它层 re-own 一个可回收 chunk（只改 slab 表/bind，
+// 不 HAP remap）。默认 off；semi-global 仍是默认回退。
+static bool moe_chunk_paging_global_pool() {
+    const char * v = std::getenv("LLAMA_MOE_GLOBAL_POOL");
+    return v && *v && *v != '0';
+}
+
+// test-only：每个 decode 边界给所有 pager 层注入 shortage，用于强制走
+// alloc/global-steal 路径（不用于生产；默认 off）。
+static bool moe_chunk_paging_test_force_shortage() {
+    const char * v = std::getenv("LLAMA_MOE_TEST_FORCE_CHUNK_SHORTAGE");
+    return v && *v && *v != '0';
+}
+
+static int32_t moe_chunk_paging_global_floor() {
+    const char * v = std::getenv("LLAMA_MOE_GLOBAL_FLOOR");
+    if (!v || !*v) return 2;   // base + one retained chunk (page8)
+    char * end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (!end || *end || n < 1 || n > 8) {
+        throw std::runtime_error("LLAMA_MOE_GLOBAL_FLOOR must be an integer in [1,8]");
+    }
+    return (int32_t) n;
+}
+
+// test-only：冻结 tick 的“短缺增长”，只允许 pressure/free 路径回收。用于在设备上
+// 隔离验证 pressure release→restore：没有 tick 增长补回时，mapped 才会净下降/回升。
+static bool moe_chunk_paging_test_no_tick_grow() {
+    const char * v = std::getenv("LLAMA_MOE_CHUNK_TEST_NO_TICK_GROW");
+    return v && *v && *v != '0';
+}
+
+// test-only：让后续 N 次池目录发布在映射前失败，用于验证 restore 失败路径
+// 不会建立映射、不会改账本，并且下一轮还能重试成功。
+static int32_t moe_chunk_paging_test_fail_pool_publish() {
+    const char * v = std::getenv("LLAMA_MOE_TEST_FAIL_POOL_PUBLISH");
+    if (!v || !*v) return 0;
+    return std::max(0, std::atoi(v));
+}
+
+// fault injection：下一次 chunk alloc 的显式映射失败（验证回滚/不发布新容量）。
+static bool moe_chunk_paging_fail_map() {
+    const char * v = std::getenv("LLAMA_MOE_TEST_FAIL_CHUNK_MAP");
+    return v && *v && *v != '0';
+}
+
+using moe_slab_bind_sparse_fn = bool (*)(ggml_tensor *, ggml_tensor **, int32_t);
+
+// backend proc：sparse slab bind（nullptr peer = 该段 absent / inactive）。
+static moe_slab_bind_sparse_fn moe_slab_bind_sparse_proc(ggml_tensor * t) {
+    if (!t || !t->buffer) return nullptr;
+    auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? (moe_slab_bind_sparse_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_slab_bind_sparse")
+               : nullptr;
+}
+} // namespace
+
+#if defined(__linux__)
+namespace {
+
+struct k8_io_rec {
+    int32_t layer, expert, slot, slot_use, fam, group, local, per;
+    uint64_t iov_base, iov_len, tensor_data, buf_base, buf_size;
+};
+k8_io_rec g_k8_io_ring[32];
+std::atomic<uint32_t> g_k8_io_n{0};
+std::atomic_flag g_k8_io_lock = ATOMIC_FLAG_INIT;
+bool k8_backtrace_enabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("LLAMA_MOE_SIGSEGV_BT");
+        return value && *value && *value != '0';
+    }();
+    return enabled;
+}
+
+void k8_io_note(int layer, int expert, int slot, int slot_use, int fam, int group, int local, int per,
+                const void * iov, size_t len, const ggml_tensor * t) {
+    if (!k8_backtrace_enabled()) return;
+    while (g_k8_io_lock.test_and_set(std::memory_order_acquire)) {}
+    uint32_t i = g_k8_io_n.fetch_add(1, std::memory_order_relaxed) % 32;
+    g_k8_io_ring[i] = { layer, expert, slot, slot_use, fam, group, local, per,
+        (uint64_t)(uintptr_t) iov, (uint64_t) len, (uint64_t)(uintptr_t)(t ? t->data : nullptr),
+        t && t->buffer ? (uint64_t)(uintptr_t) ggml_backend_buffer_get_base(t->buffer) : 0,
+        t && t->buffer ? (uint64_t) ggml_backend_buffer_get_size(t->buffer) : 0 };
+    g_k8_io_lock.clear(std::memory_order_release);
+}
+void moe_segv_backtrace(int sig, siginfo_t * si, void *) {
+    char buf[2048];
+    int n = snprintf(buf, sizeof(buf), "\n[moe-segv] sig=%d addr=%p\n", sig, si ? si->si_addr : nullptr);
+    (void) !write(2, buf, (size_t) n);
+    ggml_print_backtrace();
+    uint32_t cnt = g_k8_io_n.load();
+    for (uint32_t k = 0; k < 8 && k < cnt; ++k) {
+        const auto & r = g_k8_io_ring[(cnt - 1 - k) % 32];
+        n = snprintf(buf, sizeof(buf),
+            "[moe-segv-k8] L=%d E=%d slot=%d use=%d fam=%d g=%d loc=%d per=%d iov=0x%llx len=%llu data=0x%llx base=0x%llx size=%llu\n",
+            r.layer, r.expert, r.slot, r.slot_use, r.fam, r.group, r.local, r.per,
+            (unsigned long long) r.iov_base, (unsigned long long) r.iov_len,
+            (unsigned long long) r.tensor_data, (unsigned long long) r.buf_base,
+            (unsigned long long) r.buf_size);
+        (void) !write(2, buf, (size_t) n);
+    }
+    _exit(128 + sig);
+}
+void moe_install_segv_backtrace() {
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    if (k8_backtrace_enabled()) {
+        struct sigaction sa{};
+        sa.sa_sigaction = moe_segv_backtrace;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGABRT, &sa, nullptr);
+    }
+}
+}
+
+#endif // __linux__
+
+static void reject_inert_slot_manager_env() {
+    const auto reject = [](const char * name, const char * value, const char * hint = "") {
+        throw std::runtime_error(format(
+            "%s=%s is not supported with LLAMA_MOE_SHARED_DECODE=1: shared decode has its own ClassLRU "
+            "and does not use the decode window or slot_manager%s", name, value, hint));
+    };
+    if (const char * v = std::getenv("LLAMA_MOE_EXPERT_READY"); v && *v && std::strcmp(v, "0") != 0) {
+        reject("LLAMA_MOE_EXPERT_READY", v);
+    }
+    if (const char * v = std::getenv("LLAMA_MOE_EVICT"); v && *v && std::strcmp(v, "lru") != 0) {
+        bool valid = true;
+        try {
+            llama_moe::parse_evict_spec(v, "LLAMA_MOE_EVICT");
+        } catch (const std::exception &) {
+            valid = false;
+        }
+        reject("LLAMA_MOE_EVICT", v, valid ? "" : " (value must be lru | lfu | lfu<N>)");
+    }
+    if (const char * v = std::getenv("LLAMA_MOE_EVICT_LAYERS"); v && *v) {
+        reject("LLAMA_MOE_EVICT_LAYERS", v, " (per-layer eviction override)");
+    }
+    if (const char * v = std::getenv("LLAMA_MOE_EXPERT_IO_BUDGET"); v && *v) {
+        if (std::strtoul(v, nullptr, 10) > 0) {
+            reject("LLAMA_MOE_EXPERT_IO_BUDGET", v);
+        }
+    }
+    if (const char * v = std::getenv("LLAMA_MOE_PF_PROBATION"); v && std::strcmp(v, "1") == 0) {
+        reject("LLAMA_MOE_PF_PROBATION", v);
+    }
+    if (const char * v = std::getenv("LLAMA_MOE_PREFETCH_H1_FRONT"); v && std::strcmp(v, "1") == 0) {
+        reject("LLAMA_MOE_PREFETCH_H1_FRONT", v);
+    }
+}
 
 namespace {
 // Parallel pread threads per layer wave.
@@ -172,6 +691,24 @@ static bool prefetch_refresh_enabled() {
         const char * value = std::getenv("LLAMA_MOE_PREFETCH_REFRESH");
         if (!value || !*value || std::strcmp(value, "0") == 0) return false;
         if (std::strcmp(value, "1") != 0) throw std::runtime_error("LLAMA_MOE_PREFETCH_REFRESH must be 0 or 1");
+        return true;
+    }();
+    return enabled;
+}
+
+/// LLAMA_MOE_K8_PREMAP —— K8 reclaim 的**显式预映射**探针（默认关闭，严格 opt-in）。
+///
+/// 只允许 "0"/"1"；未设或空 = 关闭。非法值直接抛错而不是静默当 0，
+/// 避免"以为开了 premap 其实没开"的假阴性。
+/// 语义：在 init 阶段对每个 K8 独立 backing 调用 restore 路径已验证的
+/// `ggml_backend_extended_prepare_buffer`（host 注册 + DSP HAP map），
+/// 使首个 K8 批不再包含任何映射动作，并把映射失败变成 in-band 返回码。
+/// 只在 `LLAMA_MOE_K8_RECLAIM` 生效时可达（调用点在 init_k8_reclaim 末尾）。
+static bool k8_premap_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("LLAMA_MOE_K8_PREMAP");
+        if (!value || !*value || std::strcmp(value, "0") == 0) return false;
+        if (std::strcmp(value, "1") != 0) throw std::runtime_error("LLAMA_MOE_K8_PREMAP must be 0 or 1");
         return true;
     }();
     return enabled;
@@ -365,6 +902,14 @@ constexpr int32_t kSlotPending = -2;
 // Kept as a named constant (rather than deleting the loop) so the cap stays explicit.
 constexpr int kMoeSsdIoChunk = 256;
 
+static bool moe_timing_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_MOE_TIMING");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
 static int64_t now_ns() {
 #ifndef _WIN32
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -373,6 +918,7 @@ static int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
 }
+
 
 // Xcode 能抓住 stderr（和 [MBMtmd] 一样）。llama-cli 的 callback 会吞掉纯 LLAMA_LOG_INFO。
 static void moe_log(const char * fmt, ...) {
@@ -451,6 +997,112 @@ static q4_self_io q4_read_self_io() {
     out.ok = true;
 #endif
     return out;
+}
+
+// K8-PREMAP 专用日志：**单写 stderr**（只 fprintf + fflush，不调 LLAMA_LOG_INFO）。
+// moe_log 在默认 log callback 下同一行会在 stderr 出现两次（E1 artifacts 里
+// `K8-RECLAIM init` 40 层 = 80 行）；设备 runner（dsh-w80-premap-run.sh）按
+// "K8-PREMAP begin 恰好 1 次 / 每个 backing 恰好 1 条 result=1" 解析，双写会被
+// 判成 begin=2、dups=320。与 moe_profile_log 同样的单写策略。
+LLAMA_ATTRIBUTE_FORMAT(1, 2)
+static void k8_premap_log(const char * fmt, ...) {
+    char buf[768];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[moe-ssd] %s\n", buf);
+    fflush(stderr);
+}
+
+// ── P0 观测：resize 分阶段计时与内存账本（默认关闭）──────────────────────
+//
+// 只读诊断，opt-in（LLAMA_MOE_RESIZE_PROFILE=1）。关闭时不取时间戳、不打印新日志，
+// 保证对照臂与 5de3352a5 的 stderr 逐行一致；打开后每次 resize/初始化打一行 JSONL。
+// 单独用 moe_profile_log 而不是 moe_log：后者会同时走 LLAMA_LOG_INFO，导致每行在
+// stderr 出现两次，机器解析容易重复计数。
+static bool moe_resize_profile() {
+    static const bool on = [] {
+        const char * v = std::getenv("LLAMA_MOE_RESIZE_PROFILE");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+static void moe_profile_log(const char * fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[moe-p0] %s\n", buf);
+    fflush(stderr);
+}
+
+// 进程打开的 fd 数（P1a：逐 resize 泄漏观测）。失败返回 -1。
+static int moe_count_fds() {
+#ifndef _WIN32
+    DIR * d = opendir("/proc/self/fd");
+    if (!d) {
+        return -1;
+    }
+    int n = 0;
+    while (readdir(d)) {
+        ++n;
+    }
+    closedir(d);
+    // opendir("/proc/self/fd") 的目录 fd 自身 + "."/".." 共 3 项，不属于进程资源。
+    return n >= 3 ? n - 3 : n;
+#else
+    return -1;
+#endif
+}
+
+// 读 /proc 里的单个数值；失败返回 -1。只在 profile 打开的冷路径调用。
+static long moe_read_proc_value(const char * path, const char * key) {
+    FILE * f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    char line[256];
+    long v = -1;
+    const size_t klen = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) != 0) {
+            continue;
+        }
+        char * p = strchr(line, ':');
+        if (!p) {
+            continue;
+        }
+        v = strtol(p + 1, nullptr, 10);
+        break;
+    }
+    fclose(f);
+    return v;
+}
+
+// 压力控制器的时钟（微秒）。LLAMA_MOE_TEST_CLOCK_MS=<ms> 覆盖为固定值，只用于
+// 主机/设备上的冷却测试（注入"0 和 1 ms 都在冷却内、2 ms 冷却刚过"这类序列）。
+static int64_t pressure_now_us() {
+    const char * v = std::getenv("LLAMA_MOE_TEST_CLOCK_MS");
+    if (v && *v) {
+        char * end = nullptr;
+        const long long ms = std::strtoll(v, &end, 10);
+        if (end && !*end) return ms * 1000;
+    }
+    return now_ns() / 1000;
+}
+
+// MemAvailable（KB）。LLAMA_MOE_TEST_MEMAVAIL_KB 覆盖 /proc 读数（压力测试）。
+static long pressure_read_avail_kb() {
+    const char * v = std::getenv("LLAMA_MOE_TEST_MEMAVAIL_KB");
+    if (v && *v) {
+        char * end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end && !*end) return n;
+    }
+    return moe_read_proc_value("/proc/meminfo", "MemAvailable");
 }
 
 struct moe_handoff_context {
@@ -792,6 +1444,88 @@ static metal_buf_fn lookup_metal_buf_fn(ggml_backend_buffer_t buf, const char * 
     }
     return (metal_buf_fn) ggml_backend_reg_get_proc_address(reg, name);
 }
+
+// ── B fixed-VA（task-23）runtime 侧 helper ──────────────────────────────────
+// runtime 只通过 backend test-only proc 操作固定 VA（env-gated，默认不调用）。
+using fixedva_reserve_fn   = bool (*)(ggml_backend_buffer_t, uint64_t, uint64_t *);
+using fixedva_unreserve_fn = bool (*)(ggml_backend_buffer_t, uint64_t, uint64_t);
+using fixedva_set_fn       = bool (*)(ggml_backend_buffer_t, uint64_t);
+using fixedva_premap_fn    = bool (*)(ggml_backend_buffer_t);
+using fixedva_hapmap_fn    = bool (*)(ggml_backend_buffer_t);
+using fixedva_mapsize_fn   = uint64_t (*)(ggml_backend_buffer_t);
+/// task-44: 撤销 fixed VA 的 DSP HAP 映射 + host fastrpc_munmap，**保留 reservation**。
+/// 必须在释放 fixed arena（buffer free / window_arenas[g].reset()）之前调用，
+/// 否则 reserved VA 上残留旧 HAP 映射，restore 用新 fd remap 同一 VA 会
+/// fastrpc_mmap err 0x1a（task-32 B8+3GiB / B24 复现）。
+using fixedva_unmap_fn     = bool (*)(ggml_backend_buffer_t, uint64_t, uint64_t);
+/// task-44/task-48: 普通（unfixed）extended buffer 的 DSP HAP unmap + host best-effort。
+/// 空指针 = 旧 backend，保持原行为（仅 sbuf->unmap()）。
+using extended_unmap_fn    = bool (*)(ggml_backend_buffer_t);
+
+struct fixedva_procs {
+    fixedva_reserve_fn   reserve   = nullptr;
+    fixedva_unreserve_fn unreserve = nullptr;
+    fixedva_set_fn       set       = nullptr;
+    fixedva_premap_fn    premap    = nullptr;
+    fixedva_hapmap_fn    hapmap    = nullptr;
+    fixedva_mapsize_fn   map_size  = nullptr;
+    fixedva_unmap_fn     unmap     = nullptr;
+    extended_unmap_fn    ext_unmap = nullptr;
+    fixedva_premap_fn    ext_prepare = nullptr;
+};
+
+static fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf) {
+    fixedva_procs p;
+    if (!buf) return p;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) return p;
+    p.reserve   = (fixedva_reserve_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_reserve_buffer");
+    p.unreserve = (fixedva_unreserve_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_unreserve_buffer");
+    p.set       = (fixedva_set_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_set_buffer");
+    p.premap    = (fixedva_premap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_premap_buffer");
+    p.hapmap    = (fixedva_hapmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_hap_map_buffer");
+    p.map_size  = (fixedva_mapsize_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_map_size");
+    p.unmap     = (fixedva_unmap_fn)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_unmap_buffer");
+    p.ext_unmap = (extended_unmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_unmap_buffer");
+    p.ext_prepare = (fixedva_premap_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_prepare_buffer");
+    return p;
+}
+
+/// LLAMA_MOE_FIXEDVA_LAYERS：unset/空/`0` = 关闭；整数 N = 前 N 层（0..N-1）；
+/// 也支持 "a,b" 或 "a-b" 列表。默认 0，环境不设置时完全无行为变化。
+static std::set<int32_t> read_fixedva_layers_env() {
+    std::set<int32_t> out;
+    const char * e = std::getenv("LLAMA_MOE_FIXEDVA_LAYERS");
+    if (!e || !*e) return out;
+    std::string s(e);
+    if (s == "0") return out;
+    const bool list = s.find(',') != std::string::npos || s.find('-') != std::string::npos;
+    if (!list) {
+        const int n = std::atoi(s.c_str());
+        for (int i = 0; i < n; ++i) out.insert(i);
+        return out;
+    }
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        const size_t comma = s.find(',', pos);
+        const std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!tok.empty()) {
+            const size_t dash = tok.find('-');
+            if (dash != std::string::npos && dash > 0 && dash + 1 < tok.size()) {
+                const int a = std::atoi(tok.substr(0, dash).c_str());
+                const int b = std::atoi(tok.substr(dash + 1).c_str());
+                for (int i = std::min(a, b); i <= std::max(a, b); ++i) out.insert(i);
+            } else {
+                out.insert(std::atoi(tok.c_str()));
+            }
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
 } // namespace
 
 // Next-layer router × current hidden (attn_post_norm). Decode only. LLAMA_MOE_LOOKAHEAD_PREFETCH=1.
@@ -930,6 +1664,9 @@ struct lookahead_expert_prefetch {
 
     void init(int32_t slots, int32_t experts, int32_t last_moe,
               std::function<read_result(int, int, int, bool, llama_moe::slot_manager::ticket)> fn, moe_handoff_trace * trace_sink) {
+#if defined(__linux__)
+        moe_install_segv_backtrace();
+#endif
         handoff = trace_sink;
         n_slots = slots;
         n_expert = experts;
@@ -1792,10 +2529,722 @@ struct lookahead_expert_prefetch {
     }
 };
 
+static std::vector<char> k8_split_layers_from_env(size_t count) {
+    std::vector<char> selected(count, 0);
+    const char * spec = std::getenv("LLAMA_MOE_K8_SPLIT_LAYERS");
+    const bool ranges = spec && *spec;
+    if (!ranges) spec = std::getenv("LLAMA_MOE_K8_LAYER");
+    if (!spec || !*spec) return selected;
+    if (ranges && std::strcmp(spec, "all") == 0) {
+        std::fill(selected.begin(), selected.end(), 1);
+        return selected;
+    }
+    auto index = [&]() {
+        if (*spec < '0' || *spec > '9') throw std::runtime_error("invalid K8 split layer list");
+        char * end = nullptr;
+        const long v = std::strtol(spec, &end, 10);
+        if (v < 0 || (size_t) v >= count) throw std::runtime_error("K8 split layer out of range");
+        spec = end;
+        return v;
+    };
+    for (;;) {
+        const long lo = index();
+        long hi = lo;
+        if (ranges && *spec == '-') { ++spec; hi = index(); }
+        if (hi < lo) throw std::runtime_error("descending K8 split layer range");
+        for (long l = lo; l <= hi; ++l) selected[(size_t) l] = 1;
+        if (!*spec) break;
+        if (!ranges || *spec++ != ',') throw std::runtime_error("invalid K8 split layer list");
+    }
+    return selected;
+}
+
+/// Separately owned decode-window arena.
+///
+/// The prefill bank stays in the model's own buffers.  This arena contains one
+/// plain tensor per (layer, family) with ne[2] = width + prefetch, allocated
+/// through its own ggml context + backend buffer.  It can therefore be freed
+/// and replaced without touching the model weights, KV cache or the prefill
+/// bank.  A tensor allocated here must never be freed by the model's
+/// ctxs_bufs / multi-buffer owner.
+struct moe_window_arena {
+    struct part {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_context *             ctx  = nullptr;
+        ggml_backend_buffer_t      buf  = nullptr;
+        std::vector<ggml_tensor *> tensors;
+        size_t                     bytes = 0;
+        /// LLAMA_MOE_K8_PREMAP：该 backing 由 opt-in premap 在 init 做过
+        /// host 注册 + DSP HAP map，且 unmap 尚未被确认。
+        /// 身份必须挂在 **part 实例** 上，不能用"buffer 指针的全局集合"：
+        /// k8_release_one() free 后 `*p = {}`，k8_restore_layer() 可能在
+        /// 同一地址分配新 backing（指针复用），指针集合会把从未 premap 的
+        /// backing 误判成 premap 成员（地址复用导致的假阳性泄漏/错误归属）。
+        bool premap_backing = false;
+        bool evictable_mapping = false;
+        /// 同一 part 的 DSP 映射只撤一次；重复 unmap 会在 backend 侧
+        /// 触摸已释放的 shared_buffer（G=40 teardown UAF，2026-11-26）。
+        bool unmap_done = false;
+        /// multi part 的 leaf 级记账：成功的 leaf 不重复 unmap，失败的 leaf
+        /// 保留身份以便下一次安全点重试（partial failure，2026-11-26 review）。
+        llama_moe::unmap_leaf_state unmap_leaves;
+    };
+
+    std::vector<part> parts;
+    size_t bytes = 0;
+    int    width = 0;
+    int    prefetch = 0;
+
+    /// P1b: 两阶段发布用。create(publish=false) 只建张量/分配 buffer，不改
+    /// model->.dec；全部成功后调用 publish_dec_pointers() 才切换，保证局部
+    /// resize 分配失败时旧窗口的指针/缓存原样保留。
+    struct dec_entry {
+        size_t        il = 0;
+        int           fam = 0;
+        ggml_tensor * t = nullptr;
+    };
+    struct k8_entry {
+        size_t il;
+        int fam;
+        ggml_tensor * base = nullptr;
+        ggml_tensor * view = nullptr;
+        std::vector<ggml_tensor *> peers;
+        size_t raw_nb1 = 0, raw_nb2 = 0, raw_nb3 = 0;
+    };
+    std::vector<dec_entry> entries;
+    std::vector<k8_entry> k8_entries;
+    bool k8_view = false;
+
+    void publish_dec_pointers(const llama_model & model) const {
+        struct fam_t {
+            ggml_tensor * llama_layer::* dec;
+        };
+        static const fam_t fams[4] = {
+            { &llama_layer::ffn_gate_up_exps_dec },
+            { &llama_layer::ffn_gate_exps_dec    },
+            { &llama_layer::ffn_up_exps_dec      },
+            { &llama_layer::ffn_down_exps_dec    },
+        };
+        for (const auto & e : entries) {
+            auto & L = const_cast<llama_layer &>(model.layers[e.il]);
+            L.*fams[e.fam].dec = e.t;
+        }
+    }
+
+    moe_window_arena() = default;
+    moe_window_arena(const moe_window_arena &) = delete;
+    moe_window_arena & operator=(const moe_window_arena &) = delete;
+
+    ~moe_window_arena() { destroy(); }
+
+    void destroy() {
+        for (auto & p : parts) {
+            if (p.buf) {
+                ggml_backend_buffer_free(p.buf);
+            }
+            if (p.ctx) {
+                ggml_free(p.ctx);
+            }
+        }
+        parts.clear();
+        bytes = 0;
+    }
+
+    static std::unique_ptr<moe_window_arena> create(
+            const llama_model & model, const std::vector<int32_t> & widths, int prefetch,
+            size_t il_begin = 0, size_t il_end = (size_t) -1, bool publish = true,
+            bool is_resize = false, const std::vector<char> * split_layers = nullptr,
+            bool chunk_paging = false, int32_t chunk_slots = 0,
+            int32_t paging_base_chunks = 1) {
+        // Fault injection for the experiment branch（init 与 resize 分开）：
+        //   LLAMA_MOE_TEST_FAIL_ARENA         → 初始化分配失败（bank-only 回退路径）
+        //   LLAMA_MOE_TEST_FAIL_ARENA_RESIZE  → 局部 resize 分配失败（P1b：旧窗口应保留）
+        const char * fail = std::getenv(is_resize ? "LLAMA_MOE_TEST_FAIL_ARENA_RESIZE"
+                                                  : "LLAMA_MOE_TEST_FAIL_ARENA");
+        if (fail && *fail && *fail != '0') {
+            throw std::runtime_error(is_resize ? "LLAMA_MOE_TEST_FAIL_ARENA_RESIZE injected failure"
+                                               : "LLAMA_MOE_TEST_FAIL_ARENA injected failure");
+        }
+        int width_max = 0;
+        for (size_t il = il_begin; il < widths.size() && il < il_end; ++il) {
+            width_max = std::max(width_max, widths[il]);
+        }
+        if (width_max <= 0) {
+            return nullptr;
+        }
+        auto arena = std::make_unique<moe_window_arena>();
+        arena->width = width_max;
+        arena->prefetch = prefetch;
+
+        // One context + one backend buffer per buffer type (one HTP device on
+        // vivo; two on the dual-NSP phones).
+        std::map<ggml_backend_buffer_type_t, size_t> part_of;
+        auto get_part = [&](ggml_backend_buffer_type_t buft) -> part & {
+            auto it = part_of.find(buft);
+            if (it != part_of.end()) {
+                return arena->parts[it->second];
+            }
+            arena->parts.push_back({});
+            auto & p = arena->parts.back();
+            p.buft = buft;
+            ggml_init_params ip = {
+                /*.mem_size   =*/ (size_t) 8 * 1024 * 1024,
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            p.ctx = ggml_init(ip);
+            if (!p.ctx) {
+                throw std::runtime_error("failed to create decode-window ggml context");
+            }
+            part_of.emplace(buft, arena->parts.size() - 1);
+            return p;
+        };
+
+        struct fam_t {
+            ggml_tensor * llama_layer::* pf;
+            ggml_tensor * llama_layer::* dec;
+        };
+        // P1：paging 模式下每层常驻的 base chunk 数（rows==1 → 1，rows=4 → 4）。
+        // 由调用方传入（create() 是静态成员函数，拿不到 runtime impl 的成员）；
+        // 调用方用 chunk_paging_base_chunks，与 pager 的 base_chunks 同一个值。
+        const int n_base = chunk_paging && chunk_slots > 0 ? std::max(1, paging_base_chunks) : 1;
+        const fam_t fams[4] = {
+            { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
+            { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
+            { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
+            { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
+        };
+
+        const char * k8v = std::getenv("LLAMA_MOE_K8_VIEW");
+        const bool k8_view = k8v && *k8v && *k8v != '0';
+        std::vector<char> k8_view_layers(model.layers.size(), 0);
+        if (k8_view) {
+            const char * k8ls = std::getenv("LLAMA_MOE_K8_LAYERS");
+            std::string spec = k8ls && *k8ls ? k8ls : "all";
+            if (spec == "all") {
+                std::fill(k8_view_layers.begin(), k8_view_layers.end(), 1);
+            } else {
+                size_t pos = 0;
+                while (pos < spec.size()) {
+                    size_t comma = spec.find(',', pos);
+                    std::string tok = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    if (!tok.empty()) {
+                        size_t dash = tok.find('-');
+                        if (dash != std::string::npos) {
+                            int a = std::atoi(tok.substr(0, dash).c_str());
+                            int b = std::atoi(tok.substr(dash + 1).c_str());
+                            for (int i = a; i <= b && i >= 0 && i < (int) model.layers.size(); ++i) k8_view_layers[(size_t) i] = 1;
+                        } else {
+                            int a = std::atoi(tok.c_str());
+                            if (a >= 0 && a < (int) model.layers.size()) k8_view_layers[(size_t) a] = 1;
+                        }
+                    }
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
+        }
+        arena->k8_view = k8_view;
+        const char * reclaim = std::getenv("LLAMA_MOE_K8_RECLAIM");
+        const bool reclaim_enabled = reclaim && *reclaim && *reclaim != '0';
+
+        for (size_t il = il_begin; il < model.layers.size() && il < il_end; ++il) {
+            const int32_t w_il = il < widths.size() ? widths[il] : 0;
+            if (w_il <= 0) {
+                continue;
+            }
+            auto & L = const_cast<llama_layer &>(model.layers[il]);
+            // task-47 split：目标层每 group 一个独立 part（1 backing = 3 family 张量），
+            // 8 group -> 8 mappings/layer。其它层仍是共享 part。
+            const bool k8_view_this = k8_view && k8_view_layers[(size_t) il] && (w_il % moe_k8_backings()) == 0;
+            // LLAMA_MOE_CHUNK_PAGING：每层只建 chunk 0（base）。每个 family 一个
+            // per-slot 的 backing（= split 布局的单组），peers[0] 指向它，其余 peer
+            // 为 nullptr → sparse bind 后 DSP 用 inactive 位图跳过 absent chunk。
+            const bool paging_this = chunk_paging && !k8_view_this && chunk_slots > 0 &&
+                    (w_il % chunk_slots) == 0 && (w_il / chunk_slots) >= 2 && (w_il / chunk_slots) <= 8;
+            std::vector<size_t> k8_pidx;
+            if (!k8_view_this && !paging_this && split_layers && (*split_layers)[il] && (w_il % moe_k8_backings()) == 0) {
+                ggml_backend_buffer_type_t kbuft = nullptr;
+                for (int fk = 0; fk < 4 && !kbuft; ++fk) {
+                    ggml_tensor * pf = (fk==0?L.ffn_gate_up_exps:(fk==1?L.ffn_gate_exps:(fk==2?L.ffn_up_exps:L.ffn_down_exps)));
+                    if (pf && pf->buffer) kbuft = ggml_backend_buffer_get_type(pf->buffer);
+                }
+                if (kbuft) {
+                    const int extended_groups = moe_k8_backings() == 8 && !reclaim_enabled ?
+                            moe_k8_extended_backings() : 0;
+                    for (int g = 0; g < moe_k8_backings(); ++g) {
+                        arena->parts.push_back({});
+                        auto & p = arena->parts.back();
+                        p.buft = kbuft;
+                        p.evictable_mapping = moe_k8_backings() == 8 && !reclaim_enabled && g >= extended_groups;
+                        ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+                        p.ctx = ggml_init(ip);
+                        if (!p.ctx) throw std::runtime_error("K8 part ctx");
+                        k8_pidx.push_back(arena->parts.size() - 1);
+                    }
+                }
+            }
+            for (int fi = 0; fi < 4; ++fi) {
+                const auto & fam = fams[fi];
+                ggml_tensor * prefill = L.*fam.pf;
+                if (!prefill || !prefill->buffer) {
+                    continue;
+                }
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(prefill->buffer);
+                const std::string name = std::string(ggml_get_name(prefill)) + ".dec";
+                ggml_tensor * dec_t = nullptr;
+                if (paging_this) {
+                    // base chunk：每 family **每个 base chunk** 一个 per-slot 张量，peer 组
+                    // 填前 n_base 段。peers 长度 = 该层 chunk 数（= W / chunk_slots，≤8）；
+                    // 其余 nullptr = absent，DSP 侧走 inactive 位图跳过。
+                    //
+                    // P1：rows > 1 时 n_base > 1（每层常驻多个 base chunk），这样窗口模式
+                    // 才装得下"本批最坏并集"；rows == 1 时 n_base == 1，与旧实现完全一致。
+                    part & p = get_part(buft);
+                    const int n_chunks = w_il / chunk_slots;
+                    const int per = w_il / n_chunks;
+                    k8_entry ke;
+                    ke.il = il; ke.fam = fi;
+                    ke.peers.assign((size_t) n_chunks, nullptr);
+                    for (int b = 0; b < n_base; ++b) {
+                        const std::string bname = b == 0 ? name : format("%s.%d", name.c_str(), b);
+                        ggml_tensor * gt = ggml_new_tensor_3d(p.ctx, prefill->type,
+                                prefill->ne[0], prefill->ne[1], per);
+                        ggml_set_name(gt, bname.c_str());
+                        p.tensors.push_back(gt);
+                        p.bytes += ggml_nbytes(gt);
+                        ke.peers[(size_t) b] = gt;
+                    }
+                    // view 仍是 chunk 0（第 0 段即 slot [0, per)），页表 / 寻址不变。
+                    dec_t = ke.peers[0];
+                    ke.view = dec_t;
+                    arena->k8_entries.push_back(std::move(ke));
+                } else if (k8_view_this) {
+                    part & p = get_part(buft);
+                    const int per = w_il / moe_k8_backings();
+                    ggml_tensor * base_t = ggml_new_tensor_3d(p.ctx, prefill->type,
+                            prefill->ne[0], prefill->ne[1], w_il);
+                    ggml_set_name(base_t, name.c_str());
+                    const size_t raw_nb1 = base_t->nb[1], raw_nb2 = base_t->nb[2], raw_nb3 = base_t->nb[3];
+                    // 关键：allocator 按 tensor nb 布局，必须在 alloc 前把 Q3_K base
+                    // 改成 tiled nb，否则 3 个 family 各按 raw 39.6MB 排布而实际需 46.1MB。
+                    {
+                        auto dev = ggml_backend_buft_get_device(p.buft);
+                        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                        auto layout = reg ? (bool (*)(ggml_tensor *, uint64_t *, uint64_t *))
+                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_tiled_layout") : nullptr;
+                        uint64_t tr = 0, ts = 0;
+                        if (layout && layout(base_t, &tr, &ts) && tr && ts) {
+                            base_t->nb[1] = (size_t) tr;
+                            base_t->nb[2] = (size_t) ts;
+                            base_t->nb[3] = (size_t) ts * (size_t) base_t->ne[2];
+                        }
+                    }
+                    p.tensors.push_back(base_t);
+                    p.bytes += ggml_nbytes(base_t);
+                    (void) per;
+                    k8_entry ke;
+                    ke.il = il; ke.fam = fi; ke.base = base_t;
+                    ke.raw_nb1 = raw_nb1; ke.raw_nb2 = raw_nb2; ke.raw_nb3 = raw_nb3;
+                    dec_t = base_t;   // 分配后（repack 后）再建 view
+                    arena->k8_entries.push_back(std::move(ke));
+                } else if (!k8_pidx.empty()) {
+                    const int per = w_il / moe_k8_backings();
+                    k8_entry ke;
+                    ke.il = il; ke.fam = fi;
+                    for (int g = 0; g < moe_k8_backings(); ++g) {
+                        auto & gp = arena->parts[k8_pidx[(size_t) g]];
+                        ggml_tensor * gt = ggml_new_tensor_3d(gp.ctx, prefill->type,
+                                prefill->ne[0], prefill->ne[1], per);
+                        ggml_set_name(gt, name.c_str());
+                        gp.tensors.push_back(gt);
+                        gp.bytes += ggml_nbytes(gt);
+                        ke.peers.push_back(gt);
+                    }
+                    ke.view = ke.peers[0];
+                    arena->k8_entries.push_back(std::move(ke));
+                    dec_t = arena->k8_entries.back().view;
+                } else {
+                    part & p = get_part(buft);
+                    ggml_tensor * t = ggml_new_tensor_3d(p.ctx, prefill->type,
+                            prefill->ne[0], prefill->ne[1], w_il);
+                    ggml_set_name(t, name.c_str());
+                    p.tensors.push_back(t);
+                    p.bytes += ggml_nbytes(t);
+                    dec_t = t;
+                }
+                arena->entries.push_back({ il, fi, dec_t });
+                if (publish) {
+                    L.*fam.dec = dec_t;
+                }
+            }
+            if (paging_this) {
+                // 预建 chunk 槽位：只有 chunk 0 有 buffer，1..n-1 是空 part 占位，
+                // alloc 时直接填，指针/布局不随 chunk 增删变化。
+                const size_t n_chunks = (size_t) (w_il / chunk_slots);
+                while (arena->parts.size() < n_chunks) {
+                    arena->parts.push_back({});
+                }
+            }
+        }
+
+        size_t part_idx = 0;
+        for (auto & p : arena->parts) {
+            const size_t cur_idx = part_idx++;
+            if (p.tensors.empty()) {
+                continue;
+            }
+            p.buf = ggml_backend_alloc_ctx_tensors_from_buft(p.ctx, p.buft);
+            if (!p.buf) {
+                arena->destroy();
+                throw std::runtime_error("failed to allocate decode-window backend buffer");
+            }
+            for (auto * tt : p.tensors) {
+                if (!tt->buffer) moe_log("K8-DEBUG tensor=%s buffer=null partbuf=%p", ggml_get_name(tt), (void*)p.buf);
+            }
+            moe_log("K8-DEBUG part#%zu tensors=%zu buf=%p pbytes=%zu get_size=%zu", cur_idx, p.tensors.size(), (void*)p.buf, p.bytes, ggml_backend_buffer_get_size(p.buf));
+            ggml_backend_buffer_set_usage(p.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (p.evictable_mapping) {
+                // Wide eight-way arenas can exhaust CDSP extended mappings.
+                // Ordinary mappings can be evicted by the DSP between batches.
+                auto dev = ggml_backend_buft_get_device(p.buft);
+                auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto use_32bit = reg ? (bool (*)(ggml_backend_buffer_t))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_use_32bit_mapping") : nullptr;
+                if (use_32bit && !use_32bit(p.buf)) {
+                    arena->destroy();
+                    throw std::runtime_error("failed to select evictable K8 backing mapping");
+                }
+            }
+
+            // Count the real backend allocation (MBUF alignment/guard pages
+            // included), not just the sum of tensor nbytes.  This is the
+            // number that should track the DMA-BUF ledger.
+            arena->bytes += ggml_backend_buffer_get_size(p.buf);
+        }
+        if (arena->parts.empty() || arena->bytes == 0) {
+            arena->destroy();
+            throw std::runtime_error("decode-window arena contains no tensors");
+        }
+        moe_log("K8-DEBUG create done il=%zu..%zu parts=%zu k8=%zu entries=%zu bytes=%zu",
+                il_begin, il_end, arena->parts.size(), arena->k8_entries.size(),
+                arena->entries.size(), arena->bytes);
+        if (part_trace_enabled()) {
+            for (size_t pi = 0; pi < arena->parts.size(); ++pi) {
+                const auto & p = arena->parts[pi];
+                std::vector<ggml_backend_buffer_t> distinct;
+                for (const auto * t : p.tensors) {
+                    if (std::find(distinct.begin(), distinct.end(), t->buffer) == distinct.end()) {
+                        distinct.push_back(t->buffer);
+                    }
+                }
+                std::string bufs;
+                for (size_t i = 0; i < distinct.size() && i < 6; ++i) {
+                    bufs += format(" %p(%s,%zu)", (void *) distinct[i],
+                            distinct[i] ? ggml_backend_buft_name(ggml_backend_buffer_get_type(distinct[i])) : "null",
+                            distinct[i] ? ggml_backend_buffer_get_size(distinct[i]) : 0);
+                }
+                moe_log("PART-TRACE create il=%zu..%zu pi=%zu buf=%p(%s,%zu) tensors=%zu distinct=%zu%s",
+                        il_begin, il_end, pi, (void *) p.buf,
+                        p.buft ? ggml_backend_buft_name(p.buft) : "null",
+                        p.buf ? ggml_backend_buffer_get_size(p.buf) : 0,
+                        p.tensors.size(), distinct.size(), bufs.c_str());
+            }
+        }
+        // task-47：Q3_K base 在 alloc/repack 后 nb[2] 才变成 tiled slot stride，
+        // 必须在分配后创建 view，否则 offset 仍按旧 nb2，view0 与 base 错位。
+        if (arena->k8_view) {
+            for (auto & ke : arena->k8_entries) {
+                if (!ke.base || !ke.base->buffer) continue;
+                if (!ke.peers.empty()) continue;
+                auto & L2 = const_cast<llama_layer &>(model.layers[ke.il]);
+                ggml_tensor ** fam_dec = ke.fam == 0 ? &L2.ffn_gate_up_exps_dec :
+                    ke.fam == 1 ? &L2.ffn_gate_exps_dec :
+                    ke.fam == 2 ? &L2.ffn_up_exps_dec : &L2.ffn_down_exps_dec;
+                ggml_context * cctx = nullptr;
+                for (auto & p : arena->parts) if (!p.tensors.empty() && p.buf == ke.base->buffer) cctx = p.ctx;
+                if (!cctx) throw std::runtime_error("K8 view: base part ctx missing");
+                const int per = (int) ke.base->ne[2] / moe_k8_backings();
+                uint64_t trow = 0, tslot = 0;
+                {
+                    auto buft = ggml_backend_buffer_get_type(ke.base->buffer);
+                    auto dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+                    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                    auto layout = reg ? (bool (*)(ggml_tensor *, uint64_t *, uint64_t *))
+                        ggml_backend_reg_get_proc_address(reg, "ggml_backend_tiled_layout") : nullptr;
+                    if (layout) layout(ke.base, &trow, &tslot);
+                }
+                moe_log("K8-STRIDE il=%zu fam=%d nb1=%zu nb2=%zu buf_size=%zu tiled_row=%llu tiled_slot=%llu per=%d",
+                        ke.il, ke.fam, (size_t) ke.base->nb[1], (size_t) ke.base->nb[2],
+                        ggml_backend_buffer_get_size(ke.base->buffer),
+                        (unsigned long long) trow, (unsigned long long) tslot, per);
+                const size_t vslot = tslot ? (size_t) tslot : (size_t) ke.base->nb[2];
+                if (ke.raw_nb1) {
+                    // upload_moe_expert 以 tensor->nb[2] 校验 raw size，内部按 tiled
+                    // stride 重排；因此分配后 base 描述符恢复 raw，buffer 仍按 tiled 预留。
+                    ke.base->nb[1] = ke.raw_nb1;
+                    ke.base->nb[2] = ke.raw_nb2;
+                    ke.base->nb[3] = ke.raw_nb3;
+                }
+                for (int g = 0; g < moe_k8_backings(); ++g) {
+                    // Keep the logical strides contiguous for backend selection.
+                    // Hexagon view_init translates the address to tiled storage;
+                    // the HTP op serializer derives its own physical strides.
+                    ggml_tensor * v = ggml_new_tensor_3d(cctx, ke.base->type,
+                            ke.base->ne[0], ke.base->ne[1], per);
+                    ggml_set_name(v, ke.base->name);
+                    const size_t raw_slot = ke.raw_nb2 ? ke.raw_nb2 : (size_t) ke.base->nb[2];
+                    v->view_src  = ke.base;
+                    // init_tensor 要求 view_offs 是 raw_stride 的整数倍，然后内部换算到
+                    // tiled 地址；所以这里用 raw slot stride，而不是 tiled_slot。
+                    v->view_offs = (size_t) g * per * raw_slot;
+                    if (ggml_backend_view_init(v) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error("K8 view: ggml_backend_view_init failed");
+                    }
+                    if (!ggml_is_contiguous(v) || v->buffer != ke.base->buffer ||
+                        v->data != (uint8_t *) ke.base->data + (size_t) g * per * vslot) {
+                        throw std::runtime_error("K8 view: logical layout or tiled alias mismatch");
+                    }
+                    if (g == 0) {
+                        moe_log("K8-PEER il=%zu fam=%d data=%p nb1=%zu nb2=%zu raw=%zu tiled=%zu",
+                                ke.il, ke.fam, (void*)v->data, (size_t)v->nb[1], (size_t)v->nb[2],
+                                (size_t) (ke.raw_nb2 ? ke.raw_nb2 : ke.base->nb[2]), vslot);
+                    }
+                    ke.peers.push_back(v);
+                }
+                ke.view = ke.peers[0];
+                for (auto & e : arena->entries) if (e.il == ke.il && e.fam == ke.fam) e.t = ke.view;
+                if (publish) *fam_dec = ke.view;
+                moe_log("K8-VIEW il=%zu fam=%d type=%d ne0=%lld ne1=%lld base_ne2=%lld nb2=%zu per=%d view0=%p data=%p",
+                        ke.il, ke.fam, (int) ke.base->type, (long long) ke.base->ne[0], (long long) ke.base->ne[1],
+                        (long long) ke.base->ne[2], (size_t) ke.base->nb[2], per,
+                        (void*)ke.view, (void*)ke.view->data);
+            }
+        }
+        // task-47：把 8 个 group 张量绑成 SLAB_N 的 peers（test-only backend proc）。
+        for (auto & ke : arena->k8_entries) {
+            for (size_t gi = 0; gi < ke.peers.size(); ++gi) {
+                if (!chunk_paging && (!ke.peers[gi] || !ke.peers[gi]->buffer)) {
+                    // split/view 模式 null peer 是异常；paging 模式的 peers[1..] 本来就是
+                    // nullptr（absent chunk），不要刷 K8-DEBUG。
+                    moe_log("K8-DEBUG group=%zu fam=%d tensor=%zu buffer=null", gi, ke.fam, gi);
+                }
+            }
+            if (!ke.view || !ke.view->buffer) {
+                moe_log("K8-DEBUG view buffer=null fam=%d", ke.fam);
+            }
+            if (chunk_paging) {
+                // chunk 分页：peer 数组长度 = K，只有 chunk 0 非空；必须用 sparse bind
+                auto bind_sparse = moe_slab_bind_sparse_proc(ke.view);
+                if (!bind_sparse) {
+                    arena->destroy();
+                    throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING requires ggml_backend_slab_bind_sparse");
+                }
+                if (!bind_sparse(ke.view, ke.peers.data(), (int32_t) ke.peers.size())) {
+                    arena->destroy();
+                    throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING slab_bind_sparse failed");
+                }
+                continue;
+            }
+            auto buft = ggml_backend_buffer_get_type(ke.view->buffer);
+            auto dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            auto reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto bind_n = reg ? (bool (*)(ggml_tensor *, ggml_tensor **, int32_t))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_slab_bind_n") : nullptr;
+            if (!bind_n) {
+                arena->destroy();
+                throw std::runtime_error("LLAMA_MOE_K8_LAYER requires ggml_backend_slab_bind_n");
+            }
+            if (!bind_n(ke.view, ke.peers.data(), (int32_t) ke.peers.size())) {
+                arena->destroy();
+                throw std::runtime_error("LLAMA_MOE_K8_LAYER slab_bind_n failed");
+            }
+        }
+        return arena;
+    }
+};
+
+
 struct llama_moe_slot_runtime::impl {
+    // task-47：view0(dec) -> base(width=w) 映射；写入/绑定用 base，graph 用 view0。
+    std::map<ggml_tensor *, ggml_tensor *> k8_base;
+    bool k8_bind_active = false;
+    std::vector<char> k8_split_layers;
+    std::vector<size_t> k8_reclaim_layers;
+    size_t k8_restore_cursor = 0;
+    bool k8_restore_quarantined = false;
+    /// B4：opt-in premap 生效时，**restore 自己 prepared 的 backing** 也按同一
+    /// per-instance fail-closed 规则记账。只在 `init_k8_reclaim()` 里解析一次
+    /// （premap=0 → false → restore/teardown 行为与 V2 之前完全一致）。
+    bool premap_watch_enabled = false;
+    /// B3：`LLAMA_MOE_TEST_FAIL_K8_MAP` 的注入标记只打一次（每个 runtime 实例）。
+    bool k8_premap_fault_marker_logged = false;
+
+    // ── LLAMA_MOE_CHUNK_PAGING chunk 分页状态 ─────────────────────
+    /// env 解析结果（init 权力的唯一来源）。false 时下面所有字段都不参与任何路径。
+    bool chunk_paging = false;
+    /// 一个 chunk 的 slot 数（LLAMA_MOE_CHUNK_SLOTS，默认 10）。窗口宽度必须整除它。
+    int32_t chunk_slots = 10;
+    /// pager layer index -> model layer index（只含 enabled 的窗口层）。
+    std::vector<int32_t> chunk_paging_layers;
+    /// model layer index -> pager layer index（-1 = 不参与分页）。
+    std::vector<int32_t> chunk_paging_layer_slot;
+    /// 纯逻辑页表/分类/预算账本（backend 无关）。只在 decode 边界串行调用。
+    std::unique_ptr<llama_moe::chunk_pager> pager;
+    /// 单调递增的边界 age（每个 tick/压力步 +1）。pager 的 hot_age 判据用它。
+    int64_t chunk_paging_age = 0;
+    /// 全窗（所有 chunk 都常驻）的字节数，用于压力路径的"恢复到多少"账本。
+    size_t chunk_paging_full_bytes = 0;
+    /// LLAMA_MOE_CHUNK_BUDGET_MB 换算出的常驻 chunk 上限（0 = 不限）。
+    int32_t chunk_paging_budget_chunks = 0;
+    int32_t chunk_paging_budget_mb = 0;
+    int64_t chunk_paging_hot_age = 0;
+    bool chunk_paging_trace = false;
+    /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
+    int32_t chunk_paging_alloc_failures = 0;
+    bool chunk_paging_alloc_blocked = false;
+    /// 压力恢复的轮转游标（pager layer index）。
+    size_t chunk_paging_restore_cursor = 0;
+    /// 每个边界最多做几个 chunk 事务 / 最多花多少毫秒（env，见 moe_chunk_paging_*）。
+    int32_t chunk_paging_ops_max = 4;
+    bool default_global = false;
+    int32_t chunk_paging_grow_burst = 2;
+    int32_t chunk_paging_max_maps = 224;
+    int32_t chunk_paging_tick_ms = 8;
+    // ── P1/P2：批宽（投机解码）与内存富余度 ──────────────────────────────
+    /// 每层 base chunk 数（P1）：= ceil(min(rows × top_k, n_expert) / chunk_slots)。
+    /// rows == 1 时恒为 1（与旧实现一致）。base chunk 常驻、永不回收。
+    int32_t chunk_paging_base_chunks = 1;
+    /// P2 内存富余门限（KB；0 = 关闭）。alloc 后 MemAvailable 不得低于它。
+    int64_t chunk_paging_grow_floor_kb = 0;
+    /// P2 headroom 增长开关：没有 shortage 时也按内存富余主动长。
+    bool    chunk_paging_grow_headroom = false;
+    /// 本 tick 读到的 MemAvailable（KB；-1 = 未知/未读到）。
+    /// 门限关闭时恒为 -1，即完全不读 /proc（默认路径零开销、零行为变化）。
+    int64_t chunk_paging_memavail_kb = -1;
+    /// P2 统一水位判定：参数与滞回方向（-1 释放 / +1 增长 / 0 无历史）。
+    llama_moe::chunk_pager::watermarks chunk_paging_watermarks;
+    int8_t  chunk_paging_last_dir = 0;
+    /// 释放下限被 SHRINK_LOW_MB 抬高时的解释日志只打一次（避免每个边界刷屏）。
+    bool    chunk_paging_low_override_logged = false;
+    // ── 半全局池 ────────────────────────────────────────────────────────────
+    int32_t chunk_paging_pool_chunks = 0;      // env 原值（0 = 关闭）
+    int32_t chunk_paging_pool_chunks_eff = 0;  // clamp 后实际池大小
+    bool    chunk_paging_pool_churn = false;   // 池满后是否允许 free→alloc 重平衡
+    bool    chunk_paging_global_pool = false;  // v1 全局池：可跨层 re-own
+    int32_t chunk_paging_global_floor = 2;     // 每层最少常驻 chunk（含 base）
+    uint64_t chunk_paging_global_steals = 0;   // 成功跨层 re-own 次数
+    std::recursive_mutex chunk_pool_mutex;      // free/owner/pager 事务串行化
+    bool    chunk_paging_pool_debug = false;   // 池调试日志
+    bool    chunk_paging_release_compact_plan = false;
+    int     chunk_paging_release_compact_budget = 4;
+    int64_t chunk_paging_release_compact_hot_age = 64;
+    bool chunk_pool_share_slots = false;
+    int32_t global_spare_target = 0;
+    bool advance_spare = false;
+    std::string reclaim_experiment;
+    bool reclaim_finished = false;
+    bool global_pressure = false;
+    // Both modes share the directory. Direct chunks are mapped for DSP consumption.
+    std::unique_ptr<llama_moe::global_slot_pool> global_slots;
+    ggml_backend_buffer_type_t direct_buft = nullptr;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> route_ctx{nullptr, ggml_free};
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> route_buf{nullptr, ggml_backend_buffer_free};
+    int (*chunk_fd)(ggml_backend_buffer_t) = nullptr;
+    std::unordered_map<ggml_tensor *, ggml_tensor *> route_tables;
+    std::vector<llama_moe::global_slot_pool::location> graph_pins;
+    bool direct_small = false;
+    bool direct_prefetch = false;
+    size_t packed_prefetched = 0;
+    bool direct_growth_failed = false;
+    size_t direct_hits = 0;
+    struct packed_chunk {
+        std::unique_ptr<uint8_t[]> data;
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        int fd = -1;
+        bool quarantined = false;
+        uint64_t last_use = 0;
+    };
+    std::unordered_map<uint32_t, packed_chunk> packed_chunks;
+    std::mutex packed_mutex;
+    size_t packed_stride = 0;
+    size_t packed_chunk_bytes = 0;
+    size_t packed_reserve_slots = 0;
+    size_t packed_limit = 0;
+    size_t packed_target = 0;
+    size_t packed_auto_target = 0;
+    int32_t packed_high_mb = 0;
+    int32_t packed_low_mb = 0;
+    int64_t packed_next_sample_ns = 0;
+    uint32_t packed_next_id = 0;
+    uint64_t packed_clock = 0;
+    int64_t packed_growth_retry_ns = 0;
+    unsigned packed_allocation_backoff = 0;
+    unsigned packed_growth_low_memory = 0;
+    unsigned packed_growth_alloc_failures = 0;
+    unsigned packed_backing_failures = 0;
+    unsigned packed_mapping_failures = 0;
+    unsigned packed_fd_failures = 0;
+    int64_t packed_growth_alloc_us = 0;
+    uint64_t packed_hits = 0, packed_misses = 0;
+    int64_t packed_restore_ns = 0;
+    int64_t packed_store_ns = 0;
+    int64_t packed_wait_ns = 0;
+
+    std::vector<int32_t> suspended_layer_width;
+    int32_t suspended_decode_window = 0;
+    int32_t suspended_prefetch = 0;
+    int32_t suspended_rows = 0;
+    size_t suspended_base_bytes = 0;
+    size_t paging_quarantined_bytes = 0;
+    int pressure_restore_chunks = 0;
+    std::vector<uint8_t> reclaim_classes;
+    bool audit_spare = false;
+    bool in_shared_tick = false;
+    std::atomic<uint64_t> global_access_age{0};
+    std::array<size_t, 3> chunk_pool_slot_bytes{};
+    struct chunk_pool_entry {
+        ggml_context *             ctx = nullptr;
+        ggml_backend_buffer_t      buf = nullptr;
+        std::array<ggml_tensor *, 3> tensors{};
+        size_t                     bytes = 0;   // 该 chunk 的 3 family buffer 字节
+        std::unique_ptr<llama_moe::shared_chunk_slots> slots;
+        bool                       unmap_failed = false;  // DSP unmap 未确认：quarantine
+        bool                       unmapped_only = false; // unmap-only 诊断：buffer 仍在
+    };
+    std::vector<chunk_pool_entry>    chunk_pool;
+    llama_moe::pool_ledger           chunk_pool_ledger;           // free / vacant / [layer][chunk] owner
+    size_t                           chunk_pool_bytes = 0;         // 池总映射字节（DSP mapped）
+    size_t                           chunk_pool_host_retained_bytes = 0; // unmap-only：DSP 已 unmap、host buffer 仍保留
+    int32_t                          chunk_pool_target = 0;        // init 目标池大小
+    int32_t                          chunk_pool_alive = 0;         // 尚未释放的池 entry 数（含 free、bound、unmapped 和 quarantined）
+    bool                             chunk_paging_pool_unmap_only = false;
+    bool                             chunk_paging_pool_dormant = false;  // 只 trim 空闲 free-list，不 unassign
+    int32_t                          chunk_pool_budget_cap = 0;    // churn 时 pager 的原始预算上限
+    int32_t                          chunk_pool_floor = 0;         // 压力 trim 的保留下限
+    bool                             chunk_paging_pool_trim = true;
+    int32_t                          chunk_paging_map_reserve = 8;   // MAX_MAPS 之外的 scoped 余量
+    std::array<ggml_tensor *, 3>     chunk_pool_src{};
+    ggml_backend_buffer_type_t       chunk_pool_buft = nullptr;
+    /// 当前实际映射的 chunk 字节和（账本口径：window_bytes 保持"配置全窗"不变，
+    /// 这里是 paging 的独立统计；llama_moe_decode_window_bytes 仍是配置全窗）。
+    size_t chunk_paging_mapped_bytes = 0;
+    /// 一个 chunk 的 backend buffer 字节（= base_bytes / 层数；payload 口径，
+    /// 不含 HAP size-class 放大/guard 对齐部分）。用于固定预算下的 pressure 口径。
+    size_t chunk_paging_chunk_bytes = 0;
+    /// decode 边界序号（每个 chunk_paging_tick() +1；trace 的 `tick` 字段）。
+    int64_t chunk_paging_tick_seq = 0;
+    /// LLAMA_MOE_TEST_FAIL_CHUNK_MAP 的注入标记只打一次。
+    bool chunk_paging_fail_map_marker_logged = false;
+    bool chunk_paging_test_no_tick_grow = false;
+    bool chunk_paging_test_force_shortage = false;
+    int32_t chunk_paging_test_fail_pool_publish = 0;
+
     struct binding {
         ggml_tensor * tensor = nullptr;
         const llama_moe_experts_entry * entry = nullptr;
+        size_t tiled_bytes = 0;
+        ggml_tensor * chunk_routes = nullptr;
     };
 
     // 一次读取要用的「打包视图」：prefill 和 decode 各有自己的一套张量与文件布局。
@@ -1819,20 +3268,112 @@ struct llama_moe_slot_runtime::impl {
         bool retry = false;
     };
 
+    /// P0 resize 分阶段计时累加器（LLAMA_MOE_RESIZE_PROFILE=1）。
+    /// 字段为 -1 表示本次没发生该阶段（例如 shrink 没有 alloc/bind）。
+    struct resize_phase_acc {
+        int64_t begin_ns = 0;
+        int64_t drain_ns = -1, drop_state_ns = -1, free_ns = -1, state_ns = -1;
+        int64_t alloc_ns = -1, bind_ns = -1, manager_ns = -1, publish_ns = -1;
+        /// 失败后回滚（再次 drop）的耗时；成功路径为 -1。
+        int64_t rollback_ns = -1;
+        int64_t total_ns = -1;
+        /// 账本快照 + /proc 读取耗时（不含 fprintf/fflush）。它发生在 total 之后、
+        /// API 返回之前，属于观测开销；API 墙钟与 total 的差值 = synchronize +
+        /// observer + API 入口。
+        int64_t observer_ns = -1;
+        size_t freed_bytes = 0, alloc_bytes = 0;
+        size_t rollback_freed_bytes = 0;
+        int32_t from_w = 0, to_w = 0;
+        // P1b：ownership 信息（init/resize 都填）
+        int32_t ownership_group = 0, groups_total = 0, groups_rebuilt = 0, layers_rebuilt = 0;
+        /// 1 = 先分配新组再释放旧组（局部、原子）；0 = 先释放后分配（全窗/内存不足）。
+        int32_t atomic = -1;
+    };
+    /// MoE prefill bank 的模型 buffer 字节（4 个 family 的 prefill tensor 之和）。
+    /// 这部分在 model 自己的 buffer 里，P0 阶段不可回收，账本单列。
+    size_t prefill_bank_bytes = 0;
+
+    struct tiled_span {
+        size_t stride = 0;
+        std::string path;
+        const llama_moe_packed_shard * index = nullptr;
+    };
+
     struct layer_state {
         bool enabled = false;
         bool pack_ok = false;
+        /// P2 实验：该层被整组释放（无窗口、走 bank 回退）。仅 slab 实验使用。
+        bool slab_released = false;
         int32_t window_start = 0;   // 本层 decode 窗口的起始 slot（0 表示未启用窗口）
         /// 本层窗口的**总宽度**（缓存区 c_il + 预读暂存区 K）。各层可不同 ——
         /// 见 llama_model::moe_layer_windows()：热层给大、冷层给小。
         /// window_start 恒为 0（每层有自己的 decode 张量，slot 空间就是 [0, width)）。
         int32_t window_width = 0;
+        uint8_t k8_missing = 0;
+        int32_t k8_group_width = 0;
+
+        std::array<llama_moe::shared_chunk_slots *, 8> shared_chunks{};
+        // One offset is guaranteed to each attached borrower until detach.
+        // Store offset+1 so a zero-initialized layer means no reservation.
+        std::array<int32_t, 8> shared_reservation{};
+        struct cold_offer {
+            int group, offset, owner, expert;
+            uint64_t age;
+        };
+        std::vector<cold_offer> cold_offers;
+        bool needs_spare = false;
+        uint8_t shared_shortages = 0;
+        int32_t shared_binding_base = 0;
+        std::array<size_t, 3> shared_pack_order{};
+        const uint8_t * placement_classes = nullptr;
+        bool preferred_slot(int slot, int expert) const {
+            if (!placement_classes) return false;
+            auto * shared = shared_chunks[(size_t)(slot / k8_group_width)];
+            if (!shared) return false;
+            // The physical primary identifies a base backing even when borrowed.
+            // Growth backings prefer cold rows; base groups span all three classes.
+            int g = shared->primary ? (shared->primary - 1) % 8 : 7;
+            return placement_classes[expert] == (g < 3 ? 2 : g < 6 ? 1 : 0);
+        }
+        std::atomic<int32_t> spare_base_slots{0};
+
+        bool claim_physical_slot(int32_t slot) const {
+            if (!shared_binding_base) return true;
+            const int32_t group = slot / k8_group_width;
+            auto * shared = shared_chunks[(size_t) group];
+            if (!shared) return true;
+            return shared->claim((size_t) (slot % k8_group_width), shared_binding_base + group);
+        }
+
+        bool window_slot_backed(int32_t slot) const {
+            if (!k8_missing) return true;
+            const int32_t group = slot < 0 ? -1 : slot / k8_group_width;
+            return group >= 0 && group < moe_k8_backings() && !(k8_missing & (1u << group));
+        }
+        // Called with the layer lock by both demand and prefetch. Bank-mode
+        // slots do not use decode-window backing metadata.
+        int32_t first_free_slot(int32_t from, int32_t end, bool window_mode, int expert) const {
+            if (window_mode && placement_classes) {
+                for (int s = from; s < end; ++s)
+                    if (slot_to_expert[(size_t)s] == kSlotFree && window_slot_backed(s) &&
+                        preferred_slot(s, expert) && claim_physical_slot(s)) return s;
+            }
+            for (int32_t slot = from; slot < end; ++slot) {
+                if (slot_to_expert[(size_t) slot] == kSlotFree &&
+                    (!window_mode || (window_slot_backed(slot) && claim_physical_slot(slot)))) {
+                    return slot;
+                }
+            }
+            return -1;
+        }
+
         size_t pack_base = 0;
         size_t pack_bytes = 0;
         size_t pack_stride = 0;
         std::string pack_path;
         std::vector<binding> bindings;
         std::vector<size_t> pack_order; // bindings sorted by file offset, i.e. experts packed order
+        tiled_span tiled;
 
         // decode 专用的一套（每层独立窗口，ne[2] = c）。prefill 用上面那套。
         bool dec_pack_ok = false;
@@ -1841,6 +3382,8 @@ struct llama_moe_slot_runtime::impl {
         std::string dec_pack_path;
         std::vector<binding> dec_bindings;
         std::vector<size_t> dec_pack_order;
+        std::vector<int> dec_bind_fams; // binding index -> family
+        tiled_span dec_tiled;
 
         /// 预读成功发布进本窗口的次数（诊断用；与 n_hits 的区别是后者统计的是
         /// 主路径命中，这里统计 worker 的产出）。
@@ -1863,6 +3406,10 @@ struct llama_moe_slot_runtime::impl {
         /// prefill RAM-hit acceleration even when phase_reuse=1.
         bool dec_overlaps_prefill = false;
         uint64_t age = 0;
+        std::atomic<uint64_t> * global_clock = nullptr;
+        uint64_t touch_age() {
+            return global_clock ? age = 1 + global_clock->fetch_add(1, std::memory_order_relaxed) : ++age;
+        }
         std::mutex mutex;
         std::unique_ptr<llama_moe::slot_manager> manager;
         std::vector<llama_moe::slot_manager::result> requests;
@@ -1885,6 +3432,7 @@ struct llama_moe_slot_runtime::impl {
     struct map_userdata {
         llama_moe_slot_runtime * runtime = nullptr;
         int layer = -1;
+        bool deferred = false;
     };
 
     moe_io_pool io_pool;
@@ -1955,6 +3503,8 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<uint64_t> n_miss{0};
         std::atomic<uint64_t> n_bytes{0};
         std::atomic<int64_t>  pread_ns{0};
+        std::atomic<int64_t>  crc_ns{0};
+        std::atomic<uint64_t> crc_reads{0};
     };
 
     /// Q4 I/O 计时全局累计：只在 q4_io_timing_enabled() 时更新，每读单元一次。
@@ -2013,6 +3563,7 @@ struct llama_moe_slot_runtime::impl {
     /// 只有下面日志限流用的 static clamp_logs 那 16 条额度）。收尾打 horizon-clamp-summary。
     std::atomic<uint64_t> g_n_horizon_clamped{0};
     /// LLAMA_MOE_VERIFY_SLOT 的自检计数
+    std::atomic<int> decode_active{0};
     std::atomic<uint64_t> n_verify_ok{0};
     std::atomic<uint64_t> n_verify_bad{0};
     std::atomic<uint64_t> io_calls_all{0};
@@ -2086,6 +3637,27 @@ struct llama_moe_slot_runtime::impl {
         deferred(model.layers.size()),
         miss_per_layer(model.layers.size(), 0),
         userdata(model.layers.size()) {
+        dynamic_window = model.moe_dynamic_window();
+        if (dynamic_window && !model.moe_claim_dynamic_context()) {
+            throw std::runtime_error("dynamic MoE window supports only one live context per model");
+        }
+        // If the constructor throws after the arena has published model->.dec
+        // pointers, ~impl() does not run (the object was never constructed) and
+        // member destruction would free the arena first, leaving dangling
+        // pointers in the model.  This guard clears them during unwinding.
+        struct construction_guard {
+            impl * self;
+            bool active = true;
+            ~construction_guard() {
+                if (active && self->dynamic_window) {
+                    self->lookahead.stop();
+                    self->clear_model_dec_pointers();
+                    self->free_arenas();
+                    self->model.moe_release_dynamic_context();
+                }
+            }
+            void dismiss() { active = false; }
+        } guard{this};
         for (size_t il = 0; il < model.layers.size(); ++il) {
             auto & state = layers[il];
             const auto & layer = model.layers[il];
@@ -2105,7 +3677,13 @@ struct llama_moe_slot_runtime::impl {
 
             state.enabled = true;
             if (first_moe_layer < 0) first_moe_layer = (int) il;
+            moe_log("MOE-LAYER il=%zu enabled=%d width=%d first=%d", il, (int) layers[(size_t) il].enabled,
+                    (int) (il < layer_width.size() ? layer_width[(size_t) il] : 0), first_moe_layer);
             finalize_pack(state);
+            state.tiled = get_tiled_span(state.bindings, state.pack_order, state.pack_path);
+            if (state.tiled.stride) {
+                state.pack_bytes = state.tiled.stride;
+            }
             state.slot_to_expert.assign(n_slots, kSlotFree);
             state.expert_to_slot.assign(n_expert, kSlotFree);
             state.expert_to_pos.resize((size_t) n_expert);
@@ -2190,8 +3768,13 @@ struct llama_moe_slot_runtime::impl {
             }
         }
 
+        // 预读必须先 init：resolve_decode_window() 要用 lookahead.enabled/depth 算
+        // prefetch_slots（缓存+预读的分区宽度）。这里曾经把 init 放在 resolve 之后，
+        // 导致 lookahead 还没就绪时读到 depth=0 -> prefetch_slots=0 -> 窗口
+        // 只分配缓存区、预读永远写不进去（usedpf=0，decode 慢约 18%）。
         lookahead.init((int32_t) n_slots, n_expert, last_moe_layer,
             [this](int layer, int expert, int slot, bool to_window, llama_moe::slot_manager::ticket request) {
+                if (direct_prefetch) return prefetch_direct_expert(layer, expert);
                 if (to_window && layers[(size_t) layer].manager) return install_managed_prefetch(layer, expert, request);
                 if (to_window) {
                     return install_prefetch_into_window(layer, expert);
@@ -2203,6 +3786,20 @@ struct llama_moe_slot_runtime::impl {
             return install_prefetch_batch(batch);
         };
         resolve_decode_window();
+        k8_split_layers = k8_split_layers_from_env(layers.size());
+        fixedva_layers = read_fixedva_layers_env();
+        if (!fixedva_layers.empty()) {
+            moe_log("fixedva: B fixed-VA enabled for %zu layer(s); ownership_group forced to 1",
+                    fixedva_layers.size());
+        }
+        ownership_group = resolve_ownership_group();
+        n_arena_groups = (int32_t) ((model.layers.size() + (size_t) ownership_group - 1) / (size_t) ownership_group);
+        layer_arena.assign(model.layers.size(), -1);
+        layer_generation.assign(model.layers.size(), 0);
+        fallback_active.clear(); fallback_active.resize(model.layers.size());
+        fallback_pool.clear();
+        window_arenas.clear();
+        window_arenas.resize((size_t) n_arena_groups);
         {
             const char * e = std::getenv("LLAMA_MOE_MATMUL_SPLIT");
             matmul_split = e ? std::atoi(e) : 0;
@@ -2212,52 +3809,92 @@ struct llama_moe_slot_runtime::impl {
             }
         }
 
+        const char * baseless = std::getenv("LLAMA_MOE_BASELESS_POOL");
+        if (baseless && !strcmp(baseless, "1")) {
+            init_global_slot_pool();
+        }
+        init_shared_decode();
+
+        chunk_paging_init_config();
+        // Keep the shared bank as the startup path on memory-constrained devices.
+        // Decide before creating any per-layer arena or binding decode tensors.
+        if (chunk_paging && default_global && shared_bank) {
+            const int64_t available_kib = pressure_read_avail_kb();
+            size_t base_bytes = 0;
+            for (const int32_t il : chunk_paging_layers) {
+                const int32_t slots = layer_width[il] / moe_k8_backings() * chunk_paging_base_chunks;
+                base_bytes += layer_window_bytes_per_slot(il) * slots;
+            }
+            const int64_t reserve_kib = std::max<int64_t>(chunk_paging_grow_floor_kb,
+                    (int64_t) moe_chunk_paging_grow_high_mb() * 1024);
+            if (available_kib < reserve_kib + (int64_t) ((base_bytes + 1023) / 1024)) {
+                suspended_base_bytes = base_bytes;
+                suspended_layer_width = layer_width;
+                suspended_decode_window = decode_window;
+                suspended_prefetch = prefetch_slots;
+                suspended_rows = window_max_rows;
+                configured_prefetch = prefetch_slots;
+                chunk_paging = false;
+                decode_window = 0;
+                prefetch_slots = 0;
+                window_max_rows = 1;
+                lookahead.drain();
+                lookahead.enabled = false;
+                lookahead.window_mode = false;
+                moe_log("decode-cache: shared bank selected at startup, MemAvailable=%lld KiB",
+                        (long long) available_kib);
+            }
+        }
         // decode 窗口那一套绑定要等 resolve_decode_window() —— 它依赖 shared_bank
         // 和 last_moe_layer，两者都在上面的层循环里才确定。
         if (decode_window > 0) {
-            // 模型侧每层张量的宽度是 c_il + K（缓存区 + 预读暂存区），**按层不同**。
-            // 见 qwen35moe.cpp 与 install_prefetch_into_window 的分区说明。
-            int n_dec = 0;
-            std::string fail;
-            for (size_t il = 0; il < model.layers.size() && fail.empty(); ++il) {
-                auto & state = layers[il];
-                if (!state.enabled) {
-                    continue;
-                }
-                const auto & layer = model.layers[il];
-                const std::pair<ggml_tensor *, const char *> fam[4] = {
-                    { layer.ffn_gate_up_exps_dec, "gate_up" },
-                    { layer.ffn_gate_exps_dec,    "gate"    },
-                    { layer.ffn_up_exps_dec,      "up"      },
-                    { layer.ffn_down_exps_dec,    "down"    },
-                };
-                for (int k = 0; k < 4 && fail.empty(); ++k) {
-                    if (!fam[k].first) {
-                        continue;
+            if (dynamic_window) {
+                try {
+                    build_arenas();
+                    if (!chunk_paging_auto_byte_gate()) {
+                        // The probe above built the base-only paging layout. Its
+                        // real get_size values leave no growth chunk under the
+                        // byte/map budget, so keep the ordinary full per-layer
+                        // window instead of letting init_chunk_paging() throw.
+                        // free_arenas() is the same teardown path used when an
+                        // arena build fails; rebuild before binding dec tensors.
+                        chunk_paging = false;
+                        default_global = false;
+                        chunk_paging_global_pool = false;
+                        chunk_pool_share_slots = false;
+                        global_spare_target = 0;
+                        advance_spare = false;
+                        audit_spare = false;
+                        clear_chunk_paging_state();
+                        clear_model_dec_pointers();
+                        free_arenas();
+                        build_arenas();
+                        moe_log("chunk-paging: auto byte gate failed; rebuilt the per-layer window");
                     }
-                    try {
-                        const int32_t expect = layer_width[il] > 0 ? layer_width[il]
-                                                                   : decode_window + prefetch_slots;
-                        bind(state, fam[k].first, expect, &state.dec_bindings);
-                    } catch (const std::exception & e) {
-                        ggml_tensor * t = fam[k].first;
-                        fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu "
-                                      "win=%d :: %s",
-                                      il, fam[k].second, ggml_get_name(t),
-                                      (long long) t->ne[2], ggml_nbytes(t),
-                                      (int) decode_window, e.what());
-                    }
-                }
-                if (fail.empty() && state.dec_bindings.empty()) {
-                    fail = format("layer %zu has no decode tensors", il);
-                }
-                if (fail.empty()) {
-                    finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
-                                  state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
-                    n_dec++;
+                    configured_prefetch = prefetch_slots;
+                    moe_log("decode-cache: dynamic arenas %.2f MiB (width=%d K=%d, ownership_group=%d, groups=%d)",
+                            window_bytes / 1024.0 / 1024.0, (int) decode_window, (int) prefetch_slots,
+                            (int) ownership_group, (int) n_arena_groups);
+                } catch (const std::exception & e) {
+                    moe_log("decode-cache: dynamic arena allocation failed: %s", e.what());
+                    // 分页依赖 per-layer arena + dec 绑定；arena 没了就不能继续
+                    // 静默退回共享 bank —— 那样 chunk_paging 仍为真、
+                    // chunk_paging_layers 非空，而 window_arenas 已被 free_arenas()
+                    // 清空，init_chunk_paging() 会先下标访问空 vector 再越界。
+                    // 显式 paging 是用户要求：明确报错；自动选择的 paging 是默认
+                    // 便利路径：同步关掉 paging，让 pager/pool/压力控制器都不初始化，
+                    // 继续走共享 bank。
+                    clear_model_dec_pointers();
+                    free_arenas();
+                    decode_window = 0;
+                    prefetch_slots = 0;
+                    lookahead.window_mode = false;
+                    disable_chunk_paging_after_window_loss(
+                        std::string("dynamic arena construction failed: ") + e.what(), "arena failure");
                 }
             }
-            if (!fail.empty()) {
+            std::string fail;
+            if (decode_window > 0 && !bind_decode_tensors(fail)) {
                 // 绑不上就退回共享 bank（那是正确路径），但必须**大声**报出来 ——
                 // 静默回退会让人以为窗口生效了，测出来的数是假的。
                 moe_log("decode-cache: 绑定失败，回退到共享 bank（窗口关闭）。原因: %s",
@@ -2267,75 +3904,6662 @@ struct llama_moe_slot_runtime::impl {
                     st.dec_pack_order.clear();
                     st.dec_pack_ok = false;
                 }
+                clear_model_dec_pointers();
+                free_arenas();
                 decode_window = 0;
-            } else {
+                prefetch_slots = 0;
+                lookahead.window_mode = false;
+                // 与上面的 arena 构建失败同一处理：分页依赖每层 arena + dec 绑定，
+                // 绑定失败后 window_arenas 已被释放、窗口已关。显式 paging 明确报错，
+                // 自动选择的 paging 同步关闭（否则 init_chunk_paging() 会在空
+                // window_arenas 上取下标）。
+                disable_chunk_paging_after_window_loss(
+                    "decode tensor binding failed: " + fail, "binding failure");
+            } else if (decode_window > 0) {
                 moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
-                        n_dec, (int) (decode_window + prefetch_slots), (int) decode_window,
+                        (int) std::count_if(layers.begin(), layers.end(),
+                            [](const layer_state & st) { return !st.dec_bindings.empty(); }),
+                        (int) (decode_window + prefetch_slots), (int) decode_window,
                         (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
-
-                // Compute exact per-layer physical overlap between decode windows
-                // and prefill bank(s) in the same base buffer. Store per-tensor
-                // intervals (never merge across gaps between distinct families or
-                // quant groups sharing one ggml_backend_buffer_t).
-                std::unordered_map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> pf_ranges;
-                for (const auto & st : layers) {
-                    if (!st.enabled) continue;
-                    for (const auto & b : st.bindings) {
-                        if (!b.tensor || !b.tensor->buffer || !b.tensor->data) continue;
-                        const uintptr_t lo = (uintptr_t) b.tensor->data;
-                        const uintptr_t hi = lo + ggml_nbytes(b.tensor);
-                        auto & vec = pf_ranges[b.tensor->buffer];
-                        if (std::find(vec.begin(), vec.end(), std::make_pair(lo, hi)) == vec.end()) {
-                            vec.emplace_back(lo, hi);
-                        }
-                    }
-                }
-                int n_overlap = 0;
-                for (auto & st : layers) {
-                    if (!st.enabled) continue;
-                    st.dec_overlaps_prefill = false;
-                    for (const auto & db : st.dec_bindings) {
-                        if (!db.tensor || !db.tensor->buffer || !db.tensor->data) continue;
-                        auto it = pf_ranges.find(db.tensor->buffer);
-                        if (it == pf_ranges.end()) continue;
-                        const uintptr_t lo = (uintptr_t) db.tensor->data;
-                        const uintptr_t hi = lo + ggml_nbytes(db.tensor);
-                        for (const auto & iv : it->second) {
-                            if (lo < iv.second && hi > iv.first) {
-                                st.dec_overlaps_prefill = true;
-                                break;
-                            }
-                        }
-                        if (st.dec_overlaps_prefill) break;
-                    }
-                    if (st.dec_overlaps_prefill) n_overlap++;
-                }
-                if (n_overlap > 0) {
-                    moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint layers keep prefill-warm & RAM-hit)",
-                            n_overlap, n_dec, n_dec - n_overlap);
-                }
             }
         }
+        // chunk 分页：arena 与 dec binding 都已就绪，只保留 base chunk 的显式映射，
+        // 然后建 pager。失败直接抛（init 明确拒绝，不静默降级）。
+        init_chunk_paging();
+        init_chunk_pool();
+        init_k8_reclaim();
         sweep_init();
         prewarm_init();
         // 必须在 prewarm_init() 之后：pins 会影响「最坏并集还装不装得下」。
         resolve_live_union_rows();
         try { init_slot_managers(); init_io_admission(); init_h1_front(); init_prefetch_refresh(); }
         catch (...) { lookahead.stop(); if (io_budget) io_budget->close(); throw; }
+        if (const char * prof = std::getenv("LLAMA_MOE_SLAB_PROFILE")) {
+            if (!strcmp(prof, "memory")) fallback_width_profile = 16;
+            else if (!strcmp(prof, "balanced")) fallback_width_profile = 24;
+            else if (!strcmp(prof, "throughput")) fallback_width_profile = 32;
+        }
+        prefill_bank_bytes = model.moe_prefill_bank_bytes();
+        {
+            if (const char * pv = std::getenv("LLAMA_MOE_SLAB_POOL_PRELOW_MB")) {
+                if (*pv) pool_prelow_mb = std::max(0, std::atoi(pv));
+            }
+            if (const char * rv = std::getenv("LLAMA_MOE_SLAB_RESTORE_STEP_MB")) {
+                if (*rv) restore_step_mb = std::max(0, std::atoi(rv));
+            }
+            if (const char * gv = std::getenv("LLAMA_MOE_SLAB_RESTORE_GAP_MS")) {
+                if (*gv) restore_gap_ms = std::max(0, std::atoi(gv));
+            }
+            if (const char * dv = std::getenv("LLAMA_MOE_SLAB_RESTORE_DELAY_MS")) {
+                if (*dv) restore_delay_ms = std::max(0, std::atoi(dv));
+            }
+            if (const char * tv = std::getenv("LLAMA_MOE_SLAB_POOL_TRIM_MB")) {
+                if (*tv) pool_trim_mb = std::max(0, std::atoi(tv));
+            }
+            const char * pp = std::getenv("LLAMA_MOE_SLAB_POOL_PREALLOC");
+            const char * bb = std::getenv("LLAMA_MOE_SLAB_POOL_BUDGET_MB");
+            const int want = (pp && *pp) ? std::atoi(pp) : 0;
+            int budget_mb = 0;
+            if ((!bb || !*bb) && fallback_width_profile > 0) {
+                // profile 预设：目标 8 层深度（小窗口 ≈ 完整窗口/40 * W/full）。
+                const int64_t full = decode_window + prefetch_slots;
+                const int64_t est = (int64_t) (window_bytes >> 20) * fallback_width_profile /
+                        std::max<int64_t>(1, (int64_t) layers.size() * full) * 8;
+                budget_mb = (int) std::min<int64_t>(512, std::max<int64_t>(96, est));
+            } else if (bb && *bb) {
+                if (!strcmp(bb, "auto")) {
+                    // 默认预算：完整窗口的 4%，clamp 到 [96, 512] MiB。
+                    budget_mb = (int) std::min<int64_t>(512, std::max<int64_t>(96,
+                            (int64_t) (window_bytes >> 20) * 4 / 100));
+                } else {
+                    budget_mb = std::atoi(bb);
+                }
+            }
+            if (want > 0) {
+                prealloc_pool_generic(want);
+            } else if (budget_mb > 0) {
+                prealloc_pool_budget(budget_mb);
+            }
+            pool_target_depth = (int32_t) fallback_pool.size();
+            if (budget_mb > 0 && want > 0 && !fallback_pool.empty()) {
+                // PREALLOC 只决定初始深度；BUDGET 决定预扩目标。
+                const size_t one = fallback_pool.front()->bytes;
+                const size_t budget = (size_t) budget_mb << 20;
+                pool_target_depth = (int32_t) std::min<size_t>(64, std::max<size_t>(1, budget / std::max<size_t>(1, one)));
+            }
+            pool_base_depth = (int32_t) fallback_pool.size();
+        }
+        if (moe_resize_profile()) {
+            resize_phase_acc prof;
+            prof.begin_ns = now_ns();
+            prof.from_w = decode_window;
+            prof.to_w   = decode_window;
+            prof.alloc_bytes = window_bytes;
+            prof.ownership_group = ownership_group;
+            prof.groups_total = n_arena_groups;
+            prof.groups_rebuilt = n_arena_groups;
+            prof.layers_rebuilt = (int32_t) std::count_if(layers.begin(), layers.end(),
+                    [](const layer_state & st) { return st.enabled; });
+            // 初始化不是一次 resize：阶段计时字段保持 -1，只有字节账本有意义。
+            prof.total_ns = -1;
+            log_resize_profile("init", dynamic_window ? "init-dynamic" : "init-static", prof);
+        }
+        {
+            const char * busy = std::getenv("LLAMA_MOE_TEST_BUSY");
+            if (busy && *busy && *busy != '0') {
+                decode_active.fetch_add(1, std::memory_order_relaxed);
+                moe_log("decode-cache: LLAMA_MOE_TEST_BUSY forced decode_active=1 (release/restore will be rejected)");
+            }
+        }
+        guard.dismiss();
     }
 
     bool managers_active() const {
         return first_moe_layer >= 0 && layers[(size_t) first_moe_layer].manager != nullptr;
     }
 
-    void init_slot_managers() {
+    /// Bind the runtime's decode tensors (model-owned in the old layout,
+    /// arena-owned in dynamic mode).  Must run after resolve_decode_window()
+    /// sets layer_width, and after a dynamic arena has published its pointers.
+    /// P1b：对给定 4 个 family 张量做绑定（不读 model->.dec），用于两阶段发布
+    /// 在释放旧 arena 之前预校验。
+    void map_k8_bases(moe_window_arena & arena) {
+        for (auto & ke : arena.k8_entries) {
+            if (ke.base) k8_base[ke.view] = ke.base;
+        }
+    }
+
+    bool k8_view_live(size_t il) {
+        if (chunk_paging && pager && chunk_paging_pl(il) >= 0) {
+            return false; // init_chunk_paging requires split peers for every paged layer.
+        }
+        for (auto & a : window_arenas) {
+            if (a && a->k8_view) {
+                for (auto & ke : a->k8_entries) if (ke.il == il) return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<ggml_tensor *> * k8_peers_live(size_t il, int fam) {
+        // Paging requires one arena per layer. Read its current peers on every
+        // lookup so growth and reclamation need no separate cache invalidation.
+        if (chunk_paging && pager && chunk_paging_pl(il) >= 0) {
+            const auto & arena = window_arenas[il];
+            if (arena) {
+                for (auto & entry : arena->k8_entries) {
+                    if (entry.fam == fam) return &entry.peers;
+                }
+            }
+            return nullptr;
+        }
+        for (auto & a : window_arenas) {
+            if (!a) continue;
+            for (auto & ke : a->k8_entries) {
+                if (ke.il == il && ke.fam == fam) return &ke.peers;
+            }
+        }
+        return nullptr;
+    }
+
+    bool bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
+                                std::string & fail) {
+        auto & state = layers[il];
+        k8_bind_active = false;
+        for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
+        struct k8_guard { bool & f; ~k8_guard() { f = false; } } k8g{k8_bind_active};
+        state.dec_bindings.clear();
+        state.dec_pack_order.clear();
+        state.dec_bind_fams.clear();
+        state.dec_pack_ok = false;
+        state.dec_pack_base = 0;
+        state.dec_pack_stride = 0;
+        state.dec_pack_path.clear();
+        static const char * fam_names[4] = { "gate_up", "gate", "up", "down" };
+        for (int k = 0; k < 4 && fail.empty(); ++k) {
+            if (!ts[k]) {
+                continue;
+            }
+            if (k8_bind_active) {
+                if (k == 0 && !k8_view_live(il)) continue;   // split 时 gate_up 无 8 backing；view 可绑定
+                auto * vp = k8_peers_live(il, k);
+                if (!vp || vp->size() != (size_t) moe_k8_backings()) continue;
+            }
+            try {
+                bind(state, ts[k], expect_width, &state.dec_bindings);
+                state.dec_bind_fams.push_back(k);
+            } catch (const std::exception & e) {
+                fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
+                              il, fam_names[k], ggml_get_name(ts[k]),
+                              (long long) ts[k]->ne[2], ggml_nbytes(ts[k]),
+                              (int) expect_width, e.what());
+            }
+        }
+        if (fail.empty() && state.dec_bindings.empty()) {
+            fail = format("layer %zu has no decode tensors", il);
+        }
+        if (fail.empty()) {
+            finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
+                          state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
+        }
+        return fail.empty();
+    }
+
+    bool bind_decode_tensors(std::string & fail, const std::vector<char> * only = nullptr) {
+        fail.clear();
+        k8_base.clear();
+        for (auto & a : window_arenas) {
+            if (a) map_k8_bases(*a);
+        }
+        const char * fail_bind = std::getenv("LLAMA_MOE_TEST_FAIL_BIND");
+        if (fail_bind && *fail_bind && *fail_bind != '0') {
+            fail = "LLAMA_MOE_TEST_FAIL_BIND injected failure";
+            return false;
+        }
+        int n_dec = 0;
+        for (size_t il = 0; il < model.layers.size() && fail.empty(); ++il) {
+            auto & state = layers[il];
+            if (!state.enabled) {
+                continue;
+            }
+            if (only && !(*only)[il]) {
+                continue;
+            }
+            state.dec_bindings.clear();
+            state.dec_pack_order.clear();
+            state.dec_bind_fams.clear();
+            state.dec_pack_ok = false;
+            k8_bind_active = false;
+            for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
+            const auto & layer = model.layers[il];
+            const std::pair<ggml_tensor *, const char *> fam[4] = {
+                { layer.ffn_gate_up_exps_dec, "gate_up" },
+                { layer.ffn_gate_exps_dec,    "gate"    },
+                { layer.ffn_up_exps_dec,      "up"      },
+                { layer.ffn_down_exps_dec,    "down"    },
+            };
+            for (int k = 0; k < 4 && fail.empty(); ++k) {
+                if (!fam[k].first) {
+                    continue;
+                }
+                if (k8_bind_active) {
+                    if (k == 0 && !k8_view_live(il)) continue;   // split 时跳过；view 可绑定
+                    auto * vp = k8_peers_live(il, k);
+                    if (!vp || vp->size() != (size_t) moe_k8_backings()) continue;
+                }
+                try {
+                    const int32_t expect = layer_width[il] > 0 ? layer_width[il]
+                                                               : decode_window + prefetch_slots;
+                    bind(state, fam[k].first, expect, &state.dec_bindings);
+                    state.dec_bind_fams.push_back(k);
+                } catch (const std::exception & e) {
+                    ggml_tensor * t = fam[k].first;
+                    fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu "
+                                  "win=%d :: %s",
+                                  il, fam[k].second, ggml_get_name(t),
+                                  (long long) t->ne[2], ggml_nbytes(t),
+                                  (int) decode_window, e.what());
+                }
+            }
+            if (k8_bind_active) {
+                std::string fs;
+                for (int f : state.dec_bind_fams) fs += std::to_string(f) + ",";
+                moe_log("K8-BINDFAMS il=%zu fams=[%s] nbind=%zu", il, fs.c_str(), state.dec_bindings.size());
+            }
+            if (fail.empty() && state.dec_bindings.empty()) {
+                fail = format("layer %zu has no decode tensors", il);
+            }
+            if (fail.empty()) {
+                finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
+                              state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
+                // main 的合并 readv 快路径需要 decode 阶段的 tiled 句柄。
+                state.dec_tiled = get_tiled_span(state.dec_bindings, state.dec_pack_order, state.dec_pack_path);
+                n_dec++;
+            }
+            if (k8_bind_active && fail.empty()) {
+                std::string fs, ns, os;
+                for (size_t fi = 0; fi < state.dec_bind_fams.size(); ++fi) {
+                    if (!fs.empty()) fs += ",";
+                    fs += std::to_string(state.dec_bind_fams[fi]);
+                }
+                for (const auto & b : state.dec_bindings) {
+                    if (!ns.empty()) ns += ",";
+                    ns += ggml_get_name(b.tensor);
+                }
+                for (size_t oi : state.dec_pack_order) {
+                    if (!os.empty()) os += ",";
+                    os += std::to_string(oi);
+                }
+                moe_log("K8-BIND il=%zu fams=[%s] names=[%s] order=[%s]", il, fs.c_str(), ns.c_str(), os.c_str());
+            }
+        }
+        if (fail.empty()) {
+            recompute_dec_overlaps_prefill();
+        }
+        return fail.empty();
+    }
+
+    /// Compute exact per-layer physical overlap between decode windows and
+    /// prefill bank(s) in the same base buffer. Store per-tensor intervals
+    /// (never merge across gaps between distinct families or quant groups
+    /// sharing one ggml_backend_buffer_t).
+    void recompute_dec_overlaps_prefill() {
+        std::unordered_map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> pf_ranges;
+        for (const auto & st : layers) {
+            if (!st.enabled) continue;
+            for (const auto & b : st.bindings) {
+                if (!b.tensor || !b.tensor->buffer || !b.tensor->data) continue;
+                const uintptr_t lo = (uintptr_t) b.tensor->data;
+                const uintptr_t hi = lo + ggml_nbytes(b.tensor);
+                auto & vec = pf_ranges[b.tensor->buffer];
+                if (std::find(vec.begin(), vec.end(), std::make_pair(lo, hi)) == vec.end()) {
+                    vec.emplace_back(lo, hi);
+                }
+            }
+        }
+        int n_dec = 0;
+        int n_overlap = 0;
+        for (auto & st : layers) {
+            if (!st.enabled) continue;
+            if (!st.dec_bindings.empty()) n_dec++;
+            st.dec_overlaps_prefill = false;
+            for (const auto & db : st.dec_bindings) {
+                if (!db.tensor || !db.tensor->buffer || !db.tensor->data) continue;
+                auto it = pf_ranges.find(db.tensor->buffer);
+                if (it == pf_ranges.end()) continue;
+                const uintptr_t lo = (uintptr_t) db.tensor->data;
+                const uintptr_t hi = lo + ggml_nbytes(db.tensor);
+                for (const auto & iv : it->second) {
+                    if (lo < iv.second && hi > iv.first) {
+                        st.dec_overlaps_prefill = true;
+                        break;
+                    }
+                }
+                if (st.dec_overlaps_prefill) break;
+            }
+            if (st.dec_overlaps_prefill) n_overlap++;
+        }
+        if (n_overlap > 0) {
+            moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint layers keep prefill-warm & RAM-hit)",
+                    n_overlap, n_dec, n_dec - n_overlap);
+        }
+    }
+
+    void clear_model_dec_pointers() {
+        for (size_t il = 0; il < model.layers.size(); ++il) {
+            auto & L = const_cast<llama_layer &>(model.layers[il]);
+            L.ffn_gate_up_exps_dec = nullptr;
+            L.ffn_gate_exps_dec    = nullptr;
+            L.ffn_up_exps_dec      = nullptr;
+            L.ffn_down_exps_dec    = nullptr;
+        }
+    }
+
+    int32_t compute_window_max_rows_for(const std::vector<int32_t> & widths, int32_t prefetch) const {
+        int32_t cache_min = 0;
+        bool have_capacity = false;
+        for (size_t il = 0; il < widths.size() && il < layers.size(); ++il) {
+            if (!layers[il].enabled || widths[il] <= 0) {
+                continue;
+            }
+            // Unified live-union budgets rows on the whole window minus permanent
+            // pins; split/legacy budgets on the cache region only. Preflight,
+            // staging and the resolver must use the same rule. A usable==0 layer
+            // (e.g. all experts pinned) still limits the batch to one row.
+            const int32_t usable = (live_union_active && prefetch_unified)
+                    ? std::max<int32_t>(0, widths[il] - (int32_t) std::count(
+                            layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1))
+                    : std::max<int32_t>(0, widths[il] - prefetch);
+            if (!have_capacity || usable < cache_min) {
+                cache_min = usable;
+                have_capacity = true;
+            }
+        }
+        if (!have_capacity) {
+            cache_min = decode_window;
+        }
+        const char * rows_env = std::getenv("LLAMA_MOE_WINDOW_MAX_ROWS");
+        const int32_t rows_want = std::min(std::max(1, rows_env && *rows_env ? atoi(rows_env) : 1),
+                                           llama_moe::kWindowMaxRowsGraphLimit);
+        const int32_t n_used = (int32_t) model.hparams.n_expert_used;
+        int32_t rows = rows_want;
+        while (rows > 1 && cache_min < std::min(rows * n_used, n_expert)) {
+            rows--;
+        }
+        return rows;
+    }
+
+    void compute_window_max_rows() {
+        window_max_rows = compute_window_max_rows_for(layer_width, prefetch_slots);
+    }
+
+    /// 每层窗口当前仍驻留的专家数（expert_to_slot 有效）与窗口宽度。
+    /// 用来验证“resize 是否保留热缓存”：旧机制是全量重建，期望驻留数归零。
+    void cache_snapshot(std::string & occupied, std::string & widths) const {
+        occupied.clear();
+        widths.clear();
+        for (const auto & st : layers) {
+            if (!st.enabled) {
+                continue;
+            }
+            int n_occ = 0;
+            for (int32_t slot : st.expert_to_slot) {
+                if (slot != kSlotFree) {
+                    ++n_occ;
+                }
+            }
+            if (!occupied.empty()) {
+                occupied += ',';
+                widths += ',';
+            }
+            occupied += std::to_string(n_occ);
+            widths += std::to_string(st.window_width);
+        }
+    }
+
+    /// 一行 JSONL：阶段耗时 + 字节账本 + 缓存驻留 + 系统侧计数。冷路径才调用。
+    void log_resize_profile(const char * ev, const char * tag, resize_phase_acc & p) const {
+        const int64_t t_prep = now_ns();
+        std::string occ, wns;
+        cache_snapshot(occ, wns);
+        const long rss = moe_read_proc_value("/proc/self/status", "VmRSS");
+        const long avail = moe_read_proc_value("/proc/meminfo", "MemAvailable");
+        const long read_bytes = moe_read_proc_value("/proc/self/io", "read_bytes");
+        const long rchar = moe_read_proc_value("/proc/self/io", "rchar");
+        p.observer_ns = now_ns() - t_prep;
+        moe_profile_log(
+            "{\"ev\":\"%s\",\"tag\":\"%s\",\"gen\":%llu,\"from_w\":%d,\"to_w\":%d,"
+            "\"phases_ns\":{\"drain\":%lld,\"drop_state\":%lld,\"free\":%lld,\"state\":%lld,"
+            "\"alloc\":%lld,\"bind\":%lld,\"manager\":%lld,\"publish\":%lld,"
+            "\"rollback\":%lld,\"observer\":%lld,\"total\":%lld},"
+            "\"bytes\":{\"freed\":%zu,\"alloc\":%zu,\"rollback_freed\":%zu,"
+            "\"arena\":%zu,\"prefill_bank\":%zu},\"arena_buft\":\"%s\","
+            "\"ownership\":{\"group\":%d,\"groups_total\":%d,\"groups_rebuilt\":%d,"
+            "\"layers_rebuilt\":%d,\"atomic\":%d},"
+            "\"cache\":{\"occupied\":[%s],\"window_width\":[%s]},"
+            "\"sys\":{\"rss_kb\":%ld,\"memavail_kb\":%ld,\"read_bytes\":%ld,\"rchar\":%ld,"
+            "\"fds\":%d}}",
+            ev, tag,
+            (unsigned long long) window_generation, (int) p.from_w, (int) p.to_w,
+            (long long) p.drain_ns, (long long) p.drop_state_ns, (long long) p.free_ns,
+            (long long) p.state_ns, (long long) p.alloc_ns, (long long) p.bind_ns,
+            (long long) p.manager_ns, (long long) p.publish_ns,
+            (long long) p.rollback_ns, (long long) p.observer_ns, (long long) p.total_ns,
+            p.freed_bytes, p.alloc_bytes, p.rollback_freed_bytes,
+            window_bytes,
+            prefill_bank_bytes,
+            first_arena_buft_name(),
+            (int) p.ownership_group, (int) p.groups_total,
+            (int) p.groups_rebuilt, (int) p.layers_rebuilt, (int) p.atomic,
+            occ.c_str(), wns.c_str(), rss, avail, read_bytes, rchar, moe_count_fds());
+    }
+
+    // ── P1b：按层组 ownership 的 arena 管理 ──────────────────────────────
+    /// LLAMA_MOE_OWNERSHIP_GROUP = 每多少层共用一个 arena（1=逐层，40=整窗）。
+    /// 默认取层数，保持与 P0/P1a 的「整窗一个 arena」行为兼容。
+    bool has_k8_split() const {
+        return std::find(k8_split_layers.begin(), k8_split_layers.end(), 1) != k8_split_layers.end();
+    }
+
+    int32_t resolve_ownership_group() const {
+        if (has_k8_split()) return 1;
+        // B fixed-VA MVP 按层固定 VA：一个 group 必须正好是一层。
+        if (!fixedva_layers.empty()) return 1;
+        const char * k8v = std::getenv("LLAMA_MOE_K8_VIEW");
+        if (k8v && *k8v && *k8v != '0') return 1;   // K8 view: one backing per layer
+        const size_t n = model.layers.size();
+        const char * e = std::getenv("LLAMA_MOE_OWNERSHIP_GROUP");
+        int32_t g = (e && *e) ? std::atoi(e) : (int32_t) n;
+        if (g <= 0) g = (int32_t) n;
+        if (g > (int32_t) n) g = (int32_t) n;
+        return g;
+    }
+
+    size_t group_begin(int32_t g) const { return (size_t) g * (size_t) ownership_group; }
+    size_t group_end(int32_t g) const {
+        return std::min(model.layers.size(), group_begin(g) + (size_t) ownership_group);
+    }
+    bool group_has_width(int32_t g) const {
+        for (size_t il = group_begin(g); il < group_end(g); ++il) {
+            if (layers[il].enabled && il < layer_width.size() && layer_width[il] > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// B fixed-VA：给一个 group 的 window arena buffer 设置固定 extended VA。
+    /// 必须在 buffer 第一次 mmap 之前调用（arena 刚 create、尚未执行 compute）。
+    /// 失败时返回 false 并按普通（随机 VA）路径继续；reservation 复用见 fixedva_res。
+    bool fixedva_apply_group(moe_window_arena & arena, int32_t g, const char * phase) {
+        if (fixedva_layers.empty() || arena.parts.empty()) return true;
+        bool any = false;
+        for (size_t il = group_begin(g); il < group_end(g); ++il) {
+            if (layers[il].enabled && fixedva_layers.count((int32_t) il)) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return true;
+        if (arena.parts.size() != 1) {
+            throw std::runtime_error(format("fixedva: group=%d has %zu parts; single-part arena required (fail closed)",
+                    (int) g, arena.parts.size()));
+        }
+        moe_window_arena::part & p = arena.parts[0];
+        if (part_is_multi(p)) {
+            // MBUF 上限把大 part 拆成 multi buffer 时，fixed VA 需要覆盖多个 leaf，
+            // 当前实现不支持；fail closed（调用方回退到 bank-only）。
+            throw std::runtime_error(format("fixedva: group=%d part is split into multi-buffer leaves; unsupported (fail closed)",
+                    (int) g));
+        }
+        const fixedva_procs procs = lookup_fixedva_procs(p.buf);
+        if (!procs.reserve || !procs.set) {
+            throw std::runtime_error(format("fixedva: group=%d backend has no fixedva procs (fail closed)", (int) g));
+        }
+        // 必须按 backend 实际 rpcmem 映射大小 reserve：buffer 逻辑大小 132 MiB 会
+        // 被对齐成 134 MiB（guard/对齐），reserve 132 而 DSP map 134 会
+        // 0x80000583（task-31 根因），随后 op batch map 失败并 reset 0x2e。
+        const uint64_t bytes = procs.map_size ? procs.map_size(p.buf)
+                                              : (uint64_t) ggml_backend_buffer_get_size(p.buf);
+        auto it = fixedva_res.find(g);
+        if (it == fixedva_res.end() || it->second.bytes != bytes) {
+            if (it != fixedva_res.end()) {
+                // 窗口宽度变化：旧 reservation 不再匹配，先释放再重新 reserve。
+                procs.unreserve(p.buf, it->second.va, it->second.bytes);
+                fixedva_res.erase(it);
+            }
+            uint64_t va = 0;
+            if (!procs.reserve(p.buf, bytes, &va)) {
+                throw std::runtime_error(format("fixedva: group=%d reserve failed (%.2f MiB) (fail closed)",
+                        (int) g, (double) bytes / 1048576.0));
+            }
+            it = fixedva_res.emplace(g, fixedva_reservation{va, bytes}).first;
+        }
+        if (!procs.set(p.buf, it->second.va)) {
+            throw std::runtime_error(format("fixedva: group=%d set fixed_va failed (va=0x%llx) (fail closed)",
+                    (int) g, (unsigned long long) it->second.va));
+        }
+        // 预先映射：把 fixed buffer 的 fastrpc/DSP mapping 提前到 init，避免第一个
+        // op batch 里同时做第二个 fixed map（task-31：2 个 fixed 时 DSP reset 0x2e）。
+        if (procs.premap && !procs.premap(p.buf)) {
+            moe_log("fixedva[%s]: group=%d premap failed; falling back to lazy map", phase, (int) g);
+        }
+        // task-44 根因（2026-11-17）：不要在这里直接 HAP map（旧 PREHAP 路径）。
+        // `hapmap` 会在 init/restore 时先做一次 direct HAP_MEM_MAP，而首个 op batch 的
+        // fixed_va 路径还会再 map 一次；release 时一次 HAP_MEM_UNMAP 只撤掉一份引用，
+        // 导致 restore 用新 fd 在同一 VA premap 失败（fastrpc_mmap err 0x1a）。
+        // 正确做法：这里只做 host fastrpc 注册（上面的 premap），fixed HAP map 交给
+        // 首个使用该 buffer 的 op batch（lazy fixed path）。B8/B24/B8+3GiB n=64 已验证
+        // 无 PREHAP 时 release/restore 全 PASS（hash cc9d542bab25b441、KV equal=1）。
+        (void) procs.hapmap;   // proc 保留但不再调用（backend 仍可导出给测试/诊断）
+        moe_log("fixedva[%s]: group=%d layer(s) %zu..%zu buffer=%.2f MiB va=0x%llx fixed (same VA reused)",
+                phase,
+                (int) g, group_begin(g), group_end(g) - 1,
+                (double) bytes / 1048576.0, (unsigned long long) it->second.va);
+        return true;
+    }
+
+    /// task-44：释放 fixed 组前撤销固定 VA 的 DSP 映射（保留 reservation）。
+    /// 返回 false 表示“现在不能安全释放”（proc 缺失/映射失败），调用方必须保留
+    /// arena —— 不能 free 出 stale HAP 映射，否则 restore 会在同一 VA 上失败。
+    bool fixedva_unmap_group(int32_t g) {
+        if (fixedva_layers.empty()) return true;
+        if (g < 0 || (size_t) g >= window_arenas.size() || !window_arenas[(size_t) g]) return true;
+        auto it = fixedva_res.find(g);
+        if (it == fixedva_res.end()) return true;   // 该组不是 fixed 组
+        moe_window_arena & arena = *window_arenas[(size_t) g];
+        if (arena.parts.size() != 1) {
+            moe_log("fixedva[release]: group=%d has %zu parts; cannot unmap fixed VA", (int) g, arena.parts.size());
+            return false;
+        }
+        moe_window_arena::part & p = arena.parts[0];
+        if (part_is_multi(p)) {
+            moe_log("fixedva[release]: group=%d part is split into multi-buffer leaves; keeping arena mapped",
+                    (int) g);
+            return false;
+        }
+        const fixedva_procs procs = lookup_fixedva_procs(p.buf);
+        if (!procs.unmap) {
+            moe_log("fixedva[release]: group=%d backend has no fixedva_unmap proc; keeping arena mapped", (int) g);
+            return false;
+        }
+        if (!procs.unmap(p.buf, it->second.va, it->second.bytes)) {
+            moe_log("fixedva[release]: group=%d unmap FAILED va=0x%llx bytes=%.2f MiB; keeping arena mapped",
+                    (int) g, (unsigned long long) it->second.va, (double) it->second.bytes / 1048576.0);
+            return false;
+        }
+        moe_log("fixedva[release]: group=%d layer(s) %zu..%zu va=0x%llx unmap ok (reservation kept)",
+                (int) g, group_begin(g), group_end(g) - 1, (unsigned long long) it->second.va);
+        return true;
+    }
+
+    /// 大 part 会被 `ggml_backend_buft_alloc_buffer_n()` 拆成 multi buffer：
+    /// `part.buf` 是 wrapper（context 是 multi context，不是 shared_buffer），
+    /// 真正持有 DSP 映射的是张量上的 leaf buffer。这里收集这部分 leaf。
+    /// 未拆分时返回 {p.buf}。
+    static std::vector<ggml_backend_buffer_t> part_leaf_buffers(const moe_window_arena::part & p) {
+        std::vector<ggml_backend_buffer_t> out;
+        for (const auto * t : p.tensors) {
+            if (!t || !t->buffer) continue;
+            if (std::find(out.begin(), out.end(), t->buffer) == out.end()) out.push_back(t->buffer);
+        }
+        if (out.empty() && p.buf) out.push_back(p.buf);
+        return out;
+    }
+
+    static bool part_is_multi(const moe_window_arena::part & p) {
+        if (p.tensors.empty()) return false;
+        // 只要任一 tensor 指向 wrapper 之外的 buffer，就是 multi part。
+        // 不只看第一个 tensor：空指针/异常布局不能把它误判成单 backing。
+        for (const auto * t : p.tensors) {
+            if (t && t->buffer && t->buffer != p.buf) return true;
+        }
+        return false;
+    }
+
+    /// task-44/task-48：释放 **非 fixed** extended 组前显式撤销 DSP HAP 映射
+    /// （host best-effort，proc 内部会打 heap stats）。旧 backend 无此 proc 时
+    /// 保持原行为（只靠 sbuf->unmap()）。fixed 组已由 fixedva_unmap_group 处理。
+    /// @param quarantine_premap  teardown 语义（只有 free_arenas 传 true）：
+    ///        `part::premap_backing` 的 backing 若 DSP unmap 结果不确定，**不 free**，
+    ///        从 part 摘除（intentional process-lifetime leak）。否则随后的 arena
+    ///        析构会 `ggml_backend_buffer_free()`，其 `~shared_buffer → unmap()` 只
+    ///        重试一次并忽略结果就释放 rpcmem —— DSP 会留下指向已释放内存的
+    ///        stale mapping（UAF/ABA）。
+    /// @param quarantined  可选输出：本次被摘除（未 free）的 premap backing 数量。
+    bool extended_unmap_group(int32_t g, bool quarantine_premap = false, size_t * quarantined = nullptr) {
+        if (g < 0 || (size_t) g >= window_arenas.size() || !window_arenas[(size_t) g]) return true;
+        if (fixedva_res.count(g)) return true;   // fixed 组走 fixedva_unmap_group
+        moe_window_arena & arena = *window_arenas[(size_t) g];
+        bool ok = true;
+        for (size_t pi = 0; pi < arena.parts.size(); ++pi) {
+            auto & p = arena.parts[pi];
+            if (!p.buf) continue;                // 空 part（create() 跳过 tensors.empty()）
+            if (p.unmap_done) continue;          // 幂等：同一 part 只撤一次 DSP 映射
+            if (part_trace_enabled()) {
+                const ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(p.buf);
+                moe_log("PART-TRACE unmap g=%d pi=%zu buf=%p tensors=%zu bytes=%zu buft=%s"
+                        " first_tensor_buf=%p first_data=%p multi=%d",
+                        (int) g, pi, (void *) p.buf, p.tensors.size(), p.bytes,
+                        bt ? ggml_backend_buft_name(bt) : "null",
+                        p.tensors.empty() ? nullptr : (void *) p.tensors[0]->buffer,
+                        p.tensors.empty() ? nullptr : p.tensors[0]->data,
+                        (int) part_is_multi(p));
+            }
+            bool part_ok = true;
+            const std::vector<ggml_backend_buffer_t> leaves = part_leaf_buffers(p);
+            for (size_t li = 0; li < leaves.size(); ++li) {
+                ggml_backend_buffer_t leaf = leaves[li];
+                if (p.unmap_leaves.done(leaf)) {
+                    continue;  // 已在更早的安全点成功撤销
+                }
+                const bool was_failed = p.unmap_leaves.failed(leaf);
+                const int fail_group = test_unmap_fail_group();
+                const bool inject = test_unmap_fail_enabled() &&
+                        (fail_group < 0 || g == fail_group) &&
+                        pi == test_unmap_fail_part() && li == test_unmap_fail_leaf() &&
+                        (test_unmap_fail_persist() || !was_failed);
+                if (inject) {
+                    moe_log("extended_unmap: TEST-INJECT group=%d pi=%zu leaf=%zu buf=%p persistent=%d; "
+                            "pretending ext_unmap failed",
+                            (int) g, pi, li, (void *) leaf, (int) test_unmap_fail_persist());
+                    p.unmap_leaves.mark_failed(leaf);
+                    part_ok = false;
+                    continue;
+                }
+                const fixedva_procs procs = lookup_fixedva_procs(leaf);
+                if (!procs.ext_unmap) {
+                    // 旧 backend：保持 sbuf->unmap() 行为，不需要显式动作。
+                    p.unmap_leaves.mark_done(leaf);
+                    continue;
+                }
+                if (procs.ext_unmap(leaf)) {
+                    p.unmap_leaves.mark_done(leaf);
+                    if (was_failed) {
+                        moe_log("extended_unmap: group=%d pi=%zu leaf=%zu retry ok", (int) g, pi, li);
+                    }
+                    continue;
+                }
+                p.unmap_leaves.mark_failed(leaf);
+                moe_log("extended_unmap: group=%d pi=%zu leaf=%zu buf=%p ext_unmap failed (will retry)",
+                        (int) g, pi, li, (void *) leaf);
+                part_ok = false;
+            }
+            // 只有全部 leaf 成功才标记 part 完成；失败时保留 failed leaf 身份，
+            // 让 drop/free_arenas 的下一次安全点只重试失败的 leaf。
+            p.unmap_done = part_ok;
+            if (part_ok) continue;
+            if (quarantine_premap && p.premap_backing) {
+                // Fail closed：DSP 侧是否还映射着这个 backing 无法确认。
+                // 单 backing：只摘除这一条（同组其它 part 仍按既有规则释放）。
+                // 带 part 索引是给设备 runner 的：它把连续完全相同的 K8-PREMAP 行判成
+                // 重复写（bad_runs），同一 group 多条同尺寸 backing 失败时不能撞行。
+                if (part_is_multi(p)) {
+                    // 正常不可达：premap 建立处已拒绝 split backing。若仍发生，
+                    // 不能只摘一个 leaf（multi wrapper 是唯一 owner），只能整体保留。
+                    k8_premap_log("K8-PREMAP teardown: group=%d part=%zu size=%zu split part has failed leaf(s); "
+                            "keeping whole part mapped (intentional leak, no UAF)", (int) g, pi, p.bytes);
+                } else {
+                    k8_premap_log("K8-PREMAP teardown: group=%d part=%zu size=%zu premapped backing unmap uncertain; "
+                            "detaching (intentional leak, no UAF)", (int) g, pi, p.bytes);
+                }
+                if (chunk_paging) paging_quarantined_bytes += p.bytes;
+                p.buf = nullptr;
+                p.premap_backing = false;
+                if (quarantined) ++*quarantined;
+            } else {
+                moe_log("extended_unmap: group=%d part=%zu has failed leaf(s); will retry at next safe point, "
+                        "otherwise destruction falls back to sbuf->unmap",
+                        (int) g, pi);
+            }
+            ok = false;
+        }
+        return ok;
+    }
+
+    /// 按当前 layer_width 建全部组 arena；失败时清空并抛出（init 的 bank-only 回退
+    /// 由调用方处理）。调用前 ownership_group 已确定。
+    void build_arenas() {
+        window_arenas.clear();
+        layer_arena.assign(model.layers.size(), -1);
+        window_bytes = 0;
+        n_arena_groups = (int32_t) ((model.layers.size() + (size_t) ownership_group - 1) / (size_t) ownership_group);
+        window_arenas.clear();
+        window_arenas.resize((size_t) n_arena_groups);
+        try {
+            for (int32_t g = 0; g < n_arena_groups; ++g) {
+                if (!group_has_width(g)) {
+                    continue;
+                }
+                window_arenas[(size_t) g] = moe_window_arena::create(
+                        model, layer_width, prefetch_slots, group_begin(g), group_end(g), true, false,
+                        &k8_split_layers, chunk_paging, chunk_slots,
+                        chunk_paging_base_chunks);
+                if (!window_arenas[(size_t) g]) {
+                    continue;
+                }
+                fixedva_apply_group(*window_arenas[(size_t) g], g, "init");
+                window_bytes += window_arenas[(size_t) g]->bytes;
+                for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                    if (layers[il].enabled && layer_width[il] > 0) {
+                        layer_arena[il] = g;
+                    }
+                }
+            }
+        } catch (...) {
+            window_arenas.clear();
+            window_bytes = 0;
+            layer_arena.assign(model.layers.size(), -1);
+            throw;
+        }
+        // Strict B preflight: a requested fixed layer must have a live arena and a
+        // reservation. This turns silent bank fallback into a hard failure for
+        // acceptance runs; default remains off.
+        const char * strict = std::getenv("LLAMA_MOE_FIXEDVA_STRICT");
+        if (strict && *strict && *strict != '0' && !fixedva_layers.empty()) {
+            for (int32_t il : fixedva_layers) {
+                if (il < 0 || (size_t) il >= layers.size()) {
+                    throw std::runtime_error(format("fixedva-strict: invalid layer %d", (int) il));
+                }
+                const int32_t g = layer_arena[(size_t) il];
+                if (g < 0 || (size_t) g >= window_arenas.size() || !window_arenas[(size_t) g]) {
+                    throw std::runtime_error(format("fixedva-strict: layer %d has no arena", (int) il));
+                }
+                if (fixedva_res.find(g) == fixedva_res.end()) {
+                    throw std::runtime_error(format("fixedva-strict: group %d has no reservation", (int) g));
+                }
+            }
+        }
+    }
+
+    void free_arenas() {
+        // task-44：fixed 组必须先撤销 DSP HAP 映射（保留 reservation），再 free arena；
+        // 否则 reserved VA 上残留旧映射，后续 restore/remap 会失败。teardown 路径
+        // （bank-only drop / resize / ctx 销毁）即使 unmap 失败也继续释放，避免泄漏。
+        bool quarantined = false;
+        if (!fixedva_layers.empty()) {
+            for (int32_t g = 0; g < (int32_t) window_arenas.size(); ++g) {
+                if (!window_arenas[(size_t) g]) continue;
+                if (!fixedva_unmap_group(g)) {
+                    // Fail closed: do NOT free a buffer whose DSP fixed-VA mapping
+                    // could not be removed. Destroying it would leave the DSP with a
+                    // stale mapping and allow UAF/ABA on the next same-VA restore.
+                    // Quarantine the arena (intentional process-lifetime leak) and
+                    // preserve the reservation; teardown safety > reclaim here.
+                    moe_log("fixedva: free_arenas group=%d unmap failed; quarantining arena (leak, no UAF)", (int) g);
+                    window_arenas[(size_t) g].release();
+                    quarantined = true;
+                }
+            }
+        }
+        if (quarantined) {
+            moe_log("fixedva: teardown quarantined arena(s); DSP-backed memory intentionally not freed");
+        }
+        free_chunk_pool();
+        // task-48：teardown 时也显式 unmap 非 fixed extended 组（旧 backend no-op）。
+        // K8-PREMAP：opt-in 预映射的 backing 若 unmap 结果不确定，摘除而不 free
+        // （fail closed）。构造失败（ctor guard）与正常析构（~impl / drop）都走这里；
+        // premap 关闭时没有任何 part 带该标记，行为与 v1 之前完全一致。
+        size_t premap_quarantined = 0;
+        int unmap_passes = 1;
+        if (const char * v = std::getenv("LLAMA_MOE_TEST_UNMAP_PASSES")) {
+            const int n = std::atoi(v);
+            if (n > 1) unmap_passes = n;
+        }
+        if (unmap_passes > 1) {
+            moe_log("extended_unmap: TEST unmap_passes=%d (partial-failure retry check)", unmap_passes);
+        }
+        for (int pass = 0; pass < unmap_passes; ++pass) {
+            for (int32_t g = 0; g < (int32_t) window_arenas.size(); ++g) {
+                if (!window_arenas[(size_t) g]) continue;
+                extended_unmap_group(g, true, &premap_quarantined);
+            }
+        }
+        if (premap_quarantined) {
+            k8_premap_log("K8-PREMAP teardown quarantined=%zu backing(s); DSP-backed memory intentionally not freed",
+                    premap_quarantined);
+        }
+        // B fixed-VA：释放 arena 前先归还 VA reservation（有 buffer 才能调 DSP unreserve）。
+        if (!fixedva_res.empty()) {
+            size_t skipped_unreserve = 0;
+            for (auto & kv : fixedva_res) {
+                const int32_t g = kv.first;
+                if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g] &&
+                    !window_arenas[(size_t) g]->parts.empty()) {
+                    auto & p = window_arenas[(size_t) g]->parts[0];
+                    if (!part_is_multi(p)) {
+                        const fixedva_procs procs = lookup_fixedva_procs(p.buf);
+                        if (procs.unreserve) {
+                            procs.unreserve(p.buf, kv.second.va, kv.second.bytes);
+                            continue;
+                        }
+                    }
+                }
+                // 没有可用的单 backing buffer 可调 unreserve：账本仍必须清掉
+                // （arena 即将销毁），但这是进程级 VA reservation 泄漏，明确记录。
+                ++skipped_unreserve;
+            }
+            if (skipped_unreserve) {
+                moe_log("fixedva: teardown dropped %zu reservation(s) without unreserve "
+                        "(part absent/multi or proc missing); process-level VA reservation may leak",
+                        skipped_unreserve);
+            }
+            fixedva_res.clear();
+        }
+        window_arenas.clear();
+        fallback_active.clear(); fallback_active.resize(layers.size());
+        fallback_pool.clear();
+        window_bytes = 0;
+        if (!layer_arena.empty()) {
+            layer_arena.assign(layer_arena.size(), -1);
+        }
+    }
+
+    const char * first_arena_buft_name() const {
+        for (const auto & a : window_arenas) {
+            if (a && !a->parts.empty() && a->parts[0].buft) {
+                return ggml_backend_buft_name(a->parts[0].buft);
+            }
+        }
+        return "none";
+    }
+
+    /// 每层每 slot 的窗口字节（用 prefill tensor 的 nbytes/ne[2] 估算），
+    /// 只用于「先分配还是先释放」的内存决策，不参与精确账本。
+    size_t layer_window_bytes_per_slot(size_t il) const {
+        size_t total = 0;
+        const auto & L = model.layers[il];
+        const ggml_tensor * ts[4] = { L.ffn_gate_up_exps, L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps };
+        for (const ggml_tensor * t : ts) {
+            if (!t || t->ne[2] <= 0) {
+                continue;
+            }
+            total += ggml_nbytes(t) / (size_t) t->ne[2];
+        }
+        return total;
+    }
+
+    /// P1b：resize 前预检 slot-manager 预算（persistent pins + 最坏选中 ≤ 新 cache）。
+    /// 避免「发布新窗口后才在 init_slot_managers 抛异常 → 整窗退 bank-only」的事务漏洞。
+    bool manager_budget_ok(const std::vector<char> & affected,
+                           const std::vector<int32_t> & target, int32_t staged_prefetch,
+                           std::string & why) const {
+        why.clear();
+        if (!slot_manager_enabled() || matmul_split > 0) {
+            return true;
+        }
+        // W0 -> positive grow: OLD decode_window can be 0 while target widths are
+        // valid, so the preflight must validate the target, not the old window.
+        // Same capacity rule as the staging/init gates: unified live-union may use
+        // the whole staged window (c+K), split/legacy only the cache region.
+        auto usable_of = [&](int32_t w) {
+            return (live_union_active && prefetch_unified) ? w : std::max<int32_t>(0, w - staged_prefetch);
+        };
+        int32_t cache_min = 0;
+        bool have_capacity = false;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            const int32_t w = affected[il] ? target[il] : (il < layer_width.size() ? layer_width[il] : 0);
+            // Pins are permanent only in the unified live-union capacity model;
+            // in the legacy split model the per-layer check below rejects the
+            // pin+worst budget against the cache region instead.
+            const int32_t pins = (live_union_active && prefetch_unified)
+                    ? (int32_t) std::count(layers[il].pinned_experts.begin(),
+                                           layers[il].pinned_experts.end(), (uint8_t) 1)
+                    : 0;
+            const int32_t usable = std::max<int32_t>(0, usable_of(w) - pins);
+            if (!have_capacity || usable < cache_min) {
+                cache_min = usable;
+                have_capacity = true;
+            }
+        }
+        if (!have_capacity) {
+            cache_min = decode_window;
+        }
+        const char * rows_env = std::getenv("LLAMA_MOE_WINDOW_MAX_ROWS");
+        const int32_t rows_want = std::min(std::max(1, rows_env && *rows_env ? atoi(rows_env) : 1),
+                                           llama_moe::kWindowMaxRowsGraphLimit);
+        const int32_t n_used = (int32_t) model.hparams.n_expert_used;
+        int32_t rows = rows_want;
+        while (rows > 1 && cache_min < std::min(rows * n_used, n_expert)) {
+            rows--;
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            // The new row limit is global: validate unchanged layers too, using
+            // their current width (an unchanged pinned layer can become illegal
+            // when another layer's grow lifts the global row limit).
+            const int32_t w = affected[il] ? target[il] : (il < layer_width.size() ? layer_width[il] : 0);
+            const int32_t persistent = (int32_t) std::count(
+                    layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1);
+            const int32_t worst_selected = std::min(n_expert - persistent, rows * n_used);
+            const int32_t cache = usable_of(w);
+            if (persistent + worst_selected > cache) {
+                why = format("layer %zu: persistent %d + worst selected %d > cache %d",
+                             il, persistent, worst_selected, cache);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Free the current decode arena and all runtime state that points into it.
+    /// The caller must guarantee that no decode is in flight.  This publishes a
+    /// valid bank-only configuration before returning; it never leaves dangling
+    /// model->.dec pointers.
+    /// Drop one layer's runtime state (manager/cache/bindings/dec pointers) without
+    /// touching other layers or other groups' arenas.  Caller must hold the safety
+    /// guarantee (drained lookahead, no decode in flight).
+    void drop_layer_state_locked(size_t il) {
+        auto & st = layers[il];
+        if (!st.enabled) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(st.mutex);
+        if (st.manager) {
+            st.manager->release_selected();
+            st.manager->reset_binding();
+            st.manager.reset();
+        }
+        clear_layer_cache(st);
+        st.dec_bindings.clear();
+        st.dec_pack_order.clear();
+        st.dec_pack_ok = false;
+        st.dec_pack_base = 0;
+        st.dec_pack_stride = 0;
+        st.dec_pack_path.clear();
+        st.window_start = 0;
+        st.window_width = 0;
+        st.slot_to_expert.assign(n_slots, kSlotFree);
+        st.slot_age.assign(n_slots, 0);
+        st.expert_to_slot.assign(n_expert, kSlotFree);
+        st.protected_experts.assign(n_expert, 0);
+        st.requests.clear();
+        st.slab_released = false;
+        // P1b：arena 换掉后，旧组里被重建层的 prewarm 落位记录必须移除；
+        // 否则首次进入窗口时 publish_prewarm_placed() 只重挂整数映射、不重读字节，
+        // 会把新 arena 的空槽当成预热点（静默读错权重）。
+        if (!prewarm_placed.empty()) {
+            prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
+                [&](const prewarm_place & p) { return p.layer == (int) il; }), prewarm_placed.end());
+            // prewarm_ready=false 可能表示「本轮的 placement 已被消费/清缓存」，
+            // 删掉一层后不能把它重新置 true（否则下一次窗口会重挂被淘汰的旧 slot）。
+            prewarm_ready = prewarm_ready && !prewarm_placed.empty();
+        }
+    }
+
+    void clear_layer_dec_pointers(size_t il) {
+        auto & L = const_cast<llama_layer &>(model.layers[il]);
+        L.ffn_gate_up_exps_dec = nullptr;
+        L.ffn_gate_exps_dec    = nullptr;
+        L.ffn_up_exps_dec      = nullptr;
+        L.ffn_down_exps_dec    = nullptr;
+    }
+
+    void drop_decode_window_locked(resize_phase_acc * prof = nullptr) {
+        int64_t t_phase = prof ? now_ns() : 0;
+        // Always drain: lookahead workers may be writing into the arena even
+        // when the managed slot-manager path is disabled.  Releasing the
+        // backing buffer before they stop is a use-after-free.
+        lookahead.drain();
+        if (prof) {
+            prof->drain_ns = now_ns() - t_phase;
+            t_phase = now_ns();
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            drop_layer_state_locked(il);
+            // The pool owns shared_chunks. Bank-only execution must not use
+            // slot owners or reservations from the window being destroyed.
+            auto & st = layers[il];
+            st.shared_chunks.fill(nullptr);
+            st.shared_reservation.fill(0);
+            st.shared_binding_base = 0;
+            st.placement_classes = nullptr;
+            st.k8_missing = 0;
+            st.k8_group_width = 0;
+            st.cold_offers.clear();
+            st.shared_shortages = 0;
+            st.needs_spare = false;
+            if (il < layer_generation.size()) {
+                ++layer_generation[il];
+            }
+        }
+        clear_model_dec_pointers();
+        if (prof) {
+            prof->drop_state_ns = now_ns() - t_phase;
+            t_phase = now_ns();
+        }
+        const size_t freed_bytes = window_bytes;
+        for (auto & a : fallback_active) a.reset();
+        fallback_pool.clear();
+        free_arenas();
+        if (prof) {
+            prof->free_ns = now_ns() - t_phase;
+            prof->freed_bytes = freed_bytes;
+            prof->ownership_group = ownership_group;
+            prof->groups_total = n_arena_groups;
+            prof->groups_rebuilt = n_arena_groups;
+            prof->layers_rebuilt = (int32_t) layers.size();
+        }
+        if (freed_bytes) {
+            moe_log("decode-cache: released decode arenas %.2f MiB", freed_bytes / 1024.0 / 1024.0);
+        }
+        decode_window = 0;
+        prefetch_slots = 0;
+        window_max_rows = 1;
+        layer_width.assign(layers.size(), 0);
+        // refresh_far/near in process() does not re-check window_mode and calls
+        // arm_refreshed()->enqueue_fn; after the managers are gone that would
+        // dereference a null st.manager.  Static W0 is rejected at init for the
+        // same reason, so a dynamic shrink must disable refresh permanently
+        // (a later grow keeps the simpler non-refresh prefetch path).
+        if (lookahead.refresh) {
+            lookahead.refresh = false;
+            moe_log("decode-cache: prefetch-refresh disabled after window drop");
+        }
+        lookahead.window_mode = false;
+        prewarm_ready = false;
+        prewarm_placed.clear();
+        // Predictions and deferred installs refer to the old arena/slots.
+        // Workers are drained above and no decode is active, so it is safe to
+        // drop them before the next resize publishes a new generation.
+        {
+            std::lock_guard<std::mutex> lk(pred_mtx);
+            for (auto & v : predicted) v.clear();
+            for (auto & v : pred_hint) v.clear();
+            for (auto & v : pred_hist) v.clear();
+        }
+        for (auto & v : deferred) v.clear();
+        ++window_generation;
+    }
+
+    /// Per-layer runtime resize.  `widths` is indexed by model layer and must
+    /// contain exactly model.layers.size() entries; disabled entries are
+    /// ignored.  All enabled entries must be positive, or all zero (bank-only).
+    bool resize_decode_window_layers(const std::vector<int32_t> & widths) {
+        if (pool_enabled() && std::any_of(fallback_active.begin(), fallback_active.end(),
+                                          [](const std::unique_ptr<moe_window_arena> & a) { return a != nullptr; })) {
+            moe_log("decode-cache: resize rejected while slab fallback pool is active; restore first");
+            return false;
+        }
+        if (!dynamic_window) {
+            moe_log("decode-cache: resize rejected (LLAMA_MOE_DYNAMIC_WINDOW is off)");
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(resize_mutex);
+        if (cur.n_layers > 0) {
+            moe_log("decode-cache: resize rejected (decode state is active)");
+            return false;
+        }
+        if (widths.size() != layers.size()) {
+            moe_log("decode-cache: resize rejected (got %zu widths, expected %zu)",
+                    widths.size(), layers.size());
+            return false;
+        }
+
+        int n_positive = 0;
+        int n_zero = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            if (widths[il] < 0) {
+                moe_log("decode-cache: resize rejected (negative width %d at layer %zu)",
+                        (int) widths[il], il);
+                return false;
+            }
+            if (widths[il] == 0) {
+                ++n_zero;
+            } else {
+                ++n_positive;
+            }
+        }
+        if (n_positive > 0 && n_zero > 0) {
+            moe_log("decode-cache: resize rejected (mixed zero/non-zero layer widths)");
+            return false;
+        }
+        if (n_positive == 0) {
+            if (decode_window == 0) {
+                return true;
+            }
+            resize_phase_acc prof;
+            const bool prof_on = moe_resize_profile();
+            if (prof_on) {
+                prof.begin_ns = now_ns();
+                prof.from_w = decode_window;
+            }
+            moe_log("decode-cache: resize %d -> 0 (bank-only)", (int) decode_window);
+            drop_decode_window_locked(prof_on ? &prof : nullptr);
+            const int64_t t_pub = prof_on ? now_ns() : 0;
+            moe_log("decode-cache: bank-only published (generation %llu)",
+                    (unsigned long long) window_generation);
+            if (prof_on) {
+                prof.publish_ns = now_ns() - t_pub;
+                prof.to_w = 0;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "shrink-bank-only", prof);
+            }
+            return true;
+        }
+
+        const int32_t n_used = (int32_t) model.hparams.n_expert_used;
+        std::vector<int32_t> want(layers.size(), 0);
+        int32_t max_w = 0;
+        bool changed = false;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            int32_t w = std::max<int32_t>(widths[il], n_used);
+            w = std::min<int32_t>(w, 1024);
+            want[il] = w;
+            max_w = std::max(max_w, w);
+        }
+        if (configured_prefetch <= 0) {
+            configured_prefetch = model.moe_prefetch_slots();
+        }
+        const int32_t K = std::max(0, configured_prefetch);
+        if (decode_window != max_w || prefetch_slots != K) {
+            changed = true;
+        }
+        for (size_t il = 0; il < layers.size() && !changed; ++il) {
+            if (layers[il].enabled && layer_width[il] != want[il] + K) {
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return true;
+        }
+
+        // ── P1b：按层组增量 resize ────────────────────────────────────────
+        // 旧实现靠 drop_decode_window_locked() 里的 lookahead.drain() 保证没有
+        // 预读 worker 还在写 arena；P1b 不再整窗 drop，必须在改动任何 arena 前
+        // 自己 drain，否则可能在释放/重绑定时与在飞 I/O 竞争（UAF）。
+        const bool needs_change = (int32_t) decode_window != max_w || prefetch_slots != K ||
+            std::any_of(layers.begin(), layers.end(), [&](const layer_state & st) {
+                const size_t il = (size_t) (&st - layers.data());
+                return st.enabled && il < layer_width.size() && layer_width[il] != want[il] + K;
+            });
+        if (!needs_change) {
+            return true;
+        }
+        const int64_t t_drain = now_ns();
+        lookahead.drain();
+        const int64_t drain_ns = now_ns() - t_drain;
+
+        // target[il] = cache 宽度 + K；只重建受影响层所在的组，未受影响的组
+        // 保留自己的 buffer/映射/slot 缓存。
+        std::vector<int32_t> target(layers.size(), 0);
+        std::vector<char> affected(layers.size(), 0);
+        int32_t n_layers_rebuilt = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            const int32_t t = want[il] + K;
+            target[il] = t;
+            const int32_t cur = (il < layer_width.size()) ? layer_width[il] : 0;
+            if (cur != t || (il < layer_arena.size() && layer_arena[il] < 0)) {
+                affected[il] = 1;
+                ++n_layers_rebuilt;
+            }
+        }
+        std::set<int32_t> rebuild_groups;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!affected[il]) {
+                continue;
+            }
+            int32_t g = (il < layer_arena.size() && layer_arena[il] >= 0)
+                        ? layer_arena[il]
+                        : (int32_t) (il / (size_t) std::max(1, (int) ownership_group));
+            rebuild_groups.insert(g);
+        }
+        // arena 是组级替换：组内**所有** enabled 层都必须 drop/rebind，否则未改
+        // 宽度的层的 dec_bindings 会指向已释放的旧 arena（UAF）。
+        n_layers_rebuilt = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            if (affected[il]) {
+                // already
+            } else if (il < layer_arena.size() && layer_arena[il] >= 0 &&
+                       rebuild_groups.count(layer_arena[il])) {
+                affected[il] = 1;
+            }
+            if (affected[il]) {
+                ++n_layers_rebuilt;
+            }
+        }
+        if (n_layers_rebuilt == 0 && (int32_t) decode_window == max_w && prefetch_slots == K) {
+            return true;
+        }
+
+        resize_phase_acc prof;
+        const bool prof_on = moe_resize_profile();
+        if (prof_on) {
+            prof.begin_ns = now_ns() - drain_ns;
+            prof.drain_ns = drain_ns;
+            prof.from_w = decode_window;
+            prof.ownership_group = ownership_group;
+            prof.groups_total = n_arena_groups;
+            prof.groups_rebuilt = (int32_t) rebuild_groups.size();
+            prof.layers_rebuilt = n_layers_rebuilt;
+        }
+        moe_log("decode-cache: resize layers max %d -> %d (K=%d), ownership_group=%d, "
+                "rebuild %d group(s)/%d layer(s), generation %llu",
+                (int) decode_window, (int) max_w, (int) K, (int) ownership_group,
+                (int) rebuild_groups.size(), (int) n_layers_rebuilt,
+                (unsigned long long) (window_generation + 1));
+
+        // 1) 先分配新组 arena：失败时旧窗口原样保留（P1b 的原子性要求）。
+        std::vector<int32_t> new_widths(layers.size(), 0);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            new_widths[il] = affected[il] ? target[il] : layer_width[il];
+        }
+        if (prof_on) {
+            std::string mgr_why;
+            if (!manager_budget_ok(affected, target, K, mgr_why)) {
+                moe_log("decode-cache: resize rejected before allocation: %s; keeping old window",
+                        mgr_why.c_str());
+                prof.to_w = decode_window;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "manager-rejected-keep-old", prof);
+                return false;
+            }
+        } else {
+            std::string mgr_why;
+            if (!manager_budget_ok(affected, target, K, mgr_why)) {
+                moe_log("decode-cache: resize rejected before allocation: %s; keeping old window",
+                        mgr_why.c_str());
+                return false;
+            }
+        }
+
+        // 1) 决定「先分配后释放（局部、原子）」还是「先释放后分配（全窗/内存不足）」：
+        //    - 全窗重建（ownership_group=层数，或重建覆盖所有组）沿用旧机制路径，
+        //      否则会同时持有 2× 窗口（vivo 15GB 装不下，实测会被 LMKD 杀掉）；
+        //    - 局部重建时，若估计新增字节 + 2 GiB 余量超过 MemAvailable，也先释放，
+        //      并在 JSONL 里记 atomic=0，避免把非原子路径当原子证据。
+        const bool full_rebuild = rebuild_groups.size() == (size_t) n_arena_groups;
+        size_t old_rebuild_bytes = 0;
+        for (int32_t g : rebuild_groups) {
+            if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
+                old_rebuild_bytes += window_arenas[(size_t) g]->bytes;
+            }
+        }
+        size_t new_est_bytes = 0;
+        for (int32_t g : rebuild_groups) {
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (layers[il].enabled && new_widths[il] > 0) {
+                    new_est_bytes += layer_window_bytes_per_slot(il) * (size_t) new_widths[il];
+                }
+            }
+        }
+        new_est_bytes += new_est_bytes / 64; // ~2% 对齐/guard 余量
+        const long avail_kb = moe_read_proc_value("/proc/meminfo", "MemAvailable");
+        // 原子路径要**同时持有旧组 + 新组**，所需额外内存是整份 new_est（不是差值）。
+        const double new_est_mb = (double) new_est_bytes / (1024.0 * 1024.0);
+        const bool allow_atomic = !full_rebuild &&
+                (avail_kb < 0 || new_est_mb + 2048.0 <= (double) (avail_kb / 1024));
+        prof.atomic = allow_atomic ? 1 : 0;
+
+        std::map<int32_t, std::unique_ptr<moe_window_arena>> new_arenas;
+        size_t freed_bytes = 0;
+        int64_t t_phase = prof_on ? now_ns() : 0;
+
+        if (!allow_atomic) {
+            // 先释放受影响组/层（旧窗口这一步就没了；失败则退回 bank-only）。
+            for (int32_t g : rebuild_groups) {
+                for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                    if (!affected[il]) {
+                        continue;
+                    }
+                    drop_layer_state_locked(il);
+                    clear_layer_dec_pointers(il);
+                }
+                if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
+                    freed_bytes += window_arenas[(size_t) g]->bytes;
+                    window_arenas[(size_t) g].reset();
+                }
+            }
+            window_bytes = 0;
+            for (const auto & a : window_arenas) {
+                if (a) {
+                    window_bytes += a->bytes;
+                }
+            }
+            if (prof_on) {
+                prof.free_ns = now_ns() - t_phase;
+                prof.freed_bytes = freed_bytes;
+                t_phase = now_ns();
+            }
+        }
+
+        const int64_t t_alloc = prof_on ? now_ns() : 0;
+        try {
+            for (int32_t g : rebuild_groups) {
+                bool any = false;
+                for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                    if (layers[il].enabled && new_widths[il] > 0) {
+                        any = true;
+                        break;
+                    }
+                }
+                if (!any) {
+                    new_arenas[g] = nullptr;
+                    continue;
+                }
+                new_arenas[g] = moe_window_arena::create(
+                        model, new_widths, K, group_begin(g), group_end(g),
+                        allow_atomic ? false : true, /*is_resize=*/true);
+                if (!new_arenas[g]) {
+                    throw std::runtime_error("empty group arena");
+                }
+                fixedva_apply_group(*new_arenas[g], g, "resize");
+            }
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: resize allocation failed: %s (%s)", e.what(),
+                    allow_atomic ? "keeping old window" : "old window already released");
+            if (prof_on) {
+                prof.alloc_ns = now_ns() - t_alloc;
+            }
+            if (allow_atomic) {
+                // 两阶段发布：create(publish=false) 没有改 model->.dec / runtime 状态，
+                // 旧窗口的指针、映射、缓存全部原样保留。
+                if (prof_on) {
+                    prof.to_w = decode_window;
+                    prof.total_ns = now_ns() - prof.begin_ns;
+                    log_resize_profile("resize", "alloc-failed-keep-old", prof);
+                }
+                return false;
+            }
+            const int64_t t_rb = prof_on ? now_ns() : 0;
+            drop_decode_window_locked();
+            if (prof_on) {
+                prof.rollback_ns = now_ns() - t_rb;
+                prof.to_w = 0;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "alloc-failed-bank-only", prof);
+            }
+            return false;
+        }
+        if (prof_on) {
+            prof.alloc_ns = now_ns() - t_alloc;
+            for (const auto & kv : new_arenas) {
+                if (kv.second) {
+                    prof.alloc_bytes += kv.second->bytes;
+                }
+            }
+        }
+
+        // 1.5) 局部事务：在释放旧组之前完成「新张量绑定」和「slot_manager 构造」，
+        //      任何一步失败都恢复旧绑定字段/指针并保留旧窗口（bind/manager 也不
+        //      再是发布后的不可回滚点）。
+        struct staged_layer {
+            std::vector<binding> bindings;
+            std::vector<size_t> pack_order;
+            bool pack_ok = false;
+            size_t pack_base = 0, pack_stride = 0;
+            std::string pack_path;
+            std::unique_ptr<llama_moe::slot_manager> manager;
+            int32_t width = 0;
+            std::vector<int32_t> slot_to_expert;
+            std::vector<uint64_t> slot_age;
+            std::vector<llama_moe::slot_manager::result> requests;
+        };
+        struct saved_layer {
+            std::vector<binding> bindings;
+            std::vector<size_t> pack_order;
+            bool pack_ok = false;
+            size_t pack_base = 0, pack_stride = 0;
+            std::string pack_path;
+            std::vector<int> dec_bind_fams;
+        };
+        std::map<size_t, staged_layer> staged;
+        std::map<size_t, saved_layer> saved_old;
+        int64_t stage_bind_ns = -1, stage_mgr_ns = -1;
+        bool staged_ok = false;
+        if (allow_atomic) {
+            // 无分配回滚：catch 里必须先恢复旧 binding 字段，再做任何可能抛异常的诊断
+            // 字符串/日志（bad_alloc 时恢复本身不能再分配）。
+            bool restored = false;
+            auto restore_saved = [&]() noexcept {
+                if (restored) {
+                    return;
+                }
+                restored = true;
+                for (auto & kv : saved_old) {
+                    try {
+                        auto & st = layers[kv.first];
+                        st.dec_bindings = std::move(kv.second.bindings);
+                        st.dec_bind_fams = std::move(kv.second.dec_bind_fams);
+                        st.dec_pack_order = std::move(kv.second.pack_order);
+                        st.dec_pack_ok = kv.second.pack_ok;
+                        st.dec_pack_base = kv.second.pack_base;
+                        st.dec_pack_stride = kv.second.pack_stride;
+                        st.dec_pack_path = std::move(kv.second.pack_path);
+                    } catch (...) {
+                        // move 到已有对象不应分配；真抛也只能放弃该层恢复。
+                    }
+                }
+            };
+            std::string why;
+            bool ok = true;
+            const int64_t t_bind = prof_on ? now_ns() : 0;
+            try {
+            std::map<size_t, std::array<ggml_tensor *, 4>> new_ts;
+            for (const auto & kv : new_arenas) {
+                if (!kv.second) {
+                    continue;
+                }
+                for (const auto & e : kv.second->entries) {
+                    new_ts[e.il][(size_t) e.fam] = e.t;
+                }
+            }
+            const int32_t rows_new = compute_window_max_rows_for(new_widths, K);
+            for (size_t il = 0; il < layers.size() && ok; ++il) {
+                if (!layers[il].enabled || !affected[il]) {
+                    continue;
+                }
+                auto & st = layers[il];
+                saved_old[il] = saved_layer{ st.dec_bindings, st.dec_pack_order, st.dec_pack_ok,
+                                             st.dec_pack_base, st.dec_pack_stride, st.dec_pack_path , st.dec_bind_fams};
+                if (!bind_decode_layer_from(il, new_ts[il].data(), target[il], why)) {
+                    ok = false;
+                    break;
+                }
+                auto & sc = staged[il];
+                sc.bindings = st.dec_bindings;
+                sc.pack_order = st.dec_pack_order;
+                sc.pack_ok = st.dec_pack_ok;
+                sc.pack_base = st.dec_pack_base;
+                sc.pack_stride = st.dec_pack_stride;
+                sc.pack_path = st.dec_pack_path;
+                sc.width = target[il];
+                const size_t capacity = (size_t) std::max(n_slots, target[il]);
+                sc.slot_to_expert.assign(capacity, kSlotFree);
+                sc.slot_age.assign(capacity, 0);
+                st.requests.resize((size_t) n_expert);
+                sc.requests = st.requests;
+            }
+            stage_bind_ns = prof_on ? now_ns() - t_bind : -1;
+            const int64_t t_mgr = prof_on ? now_ns() : 0;
+            if (ok && slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
+                for (size_t il = 0; il < layers.size() && ok; ++il) {
+                    if (!layers[il].enabled || !affected[il]) {
+                        continue;
+                    }
+                    auto m = make_slot_manager(il, target[il], K, rows_new, why);
+                    if (!m) {
+                        ok = false;
+                        break;
+                    }
+                    staged[il].manager = std::move(m);
+                }
+            }
+            stage_mgr_ns = prof_on ? now_ns() - t_mgr : -1;
+            } catch (const std::bad_alloc &) {
+                ok = false;
+                restore_saved();
+                why = "staging bad_alloc";
+            } catch (const std::exception & e) {
+                ok = false;
+                restore_saved();
+                try { why = format("staging exception: %s", e.what()); } catch (...) { why = "staging exception"; }
+            } catch (...) {
+                ok = false;
+                restore_saved();
+                why = "staging exception (unknown)";
+            }
+            if (!ok) {
+                restore_saved();
+                moe_log("decode-cache: staged resize failed: %s; keeping old window", why.c_str());
+                if (prof_on) {
+                    prof.bind_ns = stage_bind_ns;
+                    prof.manager_ns = stage_mgr_ns;
+                    prof.to_w = decode_window;
+                    prof.total_ns = now_ns() - prof.begin_ns;
+                    log_resize_profile("resize", "staged-failed-keep-old", prof);
+                }
+                return false;
+            }
+            staged_ok = true;
+        }
+
+        // 2) 发布：局部路径先切换 model->.dec 到新张量（两阶段），再释放旧组；
+        //    未受影响的层/组完全不动。
+        if (allow_atomic) {
+            for (const auto & kv : new_arenas) {
+                if (kv.second) {
+                    kv.second->publish_dec_pointers(model);
+                }
+            }
+        }
+        decode_window = max_w;
+        prefetch_slots = K;
+        int64_t t_pub = prof_on ? now_ns() : 0;
+        if ((int32_t) window_arenas.size() < n_arena_groups) {
+            window_arenas.resize((size_t) n_arena_groups);
+        }
+        for (int32_t g : rebuild_groups) {
+            if (allow_atomic) {
+                for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                    if (!affected[il]) {
+                        continue;
+                    }
+                    // 只清 runtime 状态；model->.dec 已由新 arena 的 create() 指向新张量。
+                    drop_layer_state_locked(il);
+                    auto it = staged.find(il);
+                    if (it != staged.end()) {
+                        auto & sc = it->second;
+                        auto & st2 = layers[il];
+                        st2.dec_bindings = std::move(sc.bindings);
+                        st2.dec_pack_order = std::move(sc.pack_order);
+                        st2.dec_pack_ok = sc.pack_ok;
+                        st2.dec_pack_base = sc.pack_base;
+                        st2.dec_pack_stride = sc.pack_stride;
+                        st2.dec_pack_path = std::move(sc.pack_path);
+                        // commit 只做 noexcept move：requests/slot 数组已在 staging 预分配。
+                        st2.slot_to_expert = std::move(sc.slot_to_expert);
+                        st2.slot_age = std::move(sc.slot_age);
+                        st2.requests = std::move(sc.requests);
+                        if (sc.manager) {
+                            st2.manager = std::move(sc.manager);
+                        }
+                    }
+                }
+                if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
+                    freed_bytes += window_arenas[(size_t) g]->bytes;
+                    window_arenas[(size_t) g].reset();
+                }
+            }
+            window_arenas[(size_t) g] = std::move(new_arenas[g]);
+        }
+        if (allow_atomic && prof_on) {
+            prof.free_ns = now_ns() - t_pub;
+            prof.freed_bytes = freed_bytes;
+        }
+        if (prof_on) {
+            t_phase = now_ns();
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled || !affected[il]) {
+                continue;
+            }
+            layer_width[il] = target[il];
+            layers[il].window_start = 0;
+            layers[il].window_width = target[il];
+            layers[il].slab_released = false;
+            if (!staged_ok) {
+                const size_t capacity = (size_t) std::max(n_slots, target[il]);
+                layers[il].slot_to_expert.assign(capacity, kSlotFree);
+                layers[il].slot_age.assign(capacity, 0);
+            }
+        }
+        for (int32_t g = 0; g < n_arena_groups; ++g) {
+            const bool have = (size_t) g < window_arenas.size() && window_arenas[(size_t) g] != nullptr;
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (!layers[il].enabled) {
+                    continue;
+                }
+                layer_arena[il] = (have && new_widths[il] > 0) ? g : -1;
+            }
+        }
+        window_bytes = 0;
+        for (const auto & a : window_arenas) {
+            if (a) {
+                window_bytes += a->bytes;
+            }
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].enabled && affected[il] && il < layer_generation.size()) {
+                ++layer_generation[il];
+            }
+        }
+        compute_window_max_rows();
+        resolve_live_union_rows();   // resize/fallback 收缩+恢复后按当前物理容量重算
+        ++window_generation;
+        if (prof_on) {
+            if (prof.free_ns < 0) {
+                // 非原子路径没有单独的 free 窗口时（理论上不会到这里）才兜底。
+                prof.free_ns = now_ns() - t_phase;
+                prof.freed_bytes = freed_bytes;
+            }
+            t_phase = now_ns();
+        }
+
+        // 3) 只 bind/初始化受影响的层；未受影响的层保留原 binding/manager/cache。
+        //    原子路径已在发布前完成绑定/manager（staged_ok），这里只处理非原子路径。
+        if (staged_ok) {
+            if (prof_on) {
+                prof.bind_ns = stage_bind_ns;
+                prof.manager_ns = stage_mgr_ns;
+                t_phase = now_ns();
+            }
+            lookahead.window_mode = prefetch_slots > 0;
+        } else {
+        std::string fail;
+        if (!bind_decode_tensors(fail, &affected)) {
+            moe_log("decode-cache: partial resize bind failed: %s; dropping to bank-only", fail.c_str());
+            if (prof_on) {
+                prof.bind_ns = now_ns() - t_phase;
+            }
+            const int64_t t_rb = prof_on ? now_ns() : 0;
+            drop_decode_window_locked();
+            if (prof_on) {
+                prof.rollback_ns = now_ns() - t_rb;
+                prof.to_w = 0;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "bind-failed", prof);
+            }
+            return false;
+        }
+        if (prof_on) {
+            prof.bind_ns = now_ns() - t_phase;
+            t_phase = now_ns();
+        }
+        lookahead.window_mode = prefetch_slots > 0;
+        try {
+            init_slot_managers(&affected);
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: partial resize manager init failed: %s; dropping to bank-only", e.what());
+            if (prof_on) {
+                prof.manager_ns = now_ns() - t_phase;
+            }
+            const int64_t t_rb = prof_on ? now_ns() : 0;
+            drop_decode_window_locked();
+            if (prof_on) {
+                prof.rollback_ns = now_ns() - t_rb;
+                prof.to_w = 0;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "manager-failed", prof);
+            }
+            return false;
+        }
+        if (prof_on) {
+            prof.manager_ns = now_ns() - t_phase;
+            t_phase = now_ns();
+        }
+        }
+        moe_log("decode-cache: window %d (K=%d, rows<=%d) published, %.2f MiB in %d arenas, "
+                "rebuilt %d layer(s), generation %llu",
+                (int) decode_window, (int) prefetch_slots, (int) window_max_rows,
+                window_bytes / 1024.0 / 1024.0, (int) n_arena_groups, (int) n_layers_rebuilt,
+                (unsigned long long) window_generation);
+        if (prof_on) {
+            prof.publish_ns = now_ns() - t_phase;
+            prof.to_w = decode_window;
+            prof.total_ns = now_ns() - prof.begin_ns;
+            log_resize_profile("resize", "published", prof);
+        }
+        return true;
+    }
+
+    void recompute_window_bytes() {
+        size_t mapped = 0;
+        for (const auto & a : window_arenas) {
+            if (a) {
+                mapped += a->bytes;
+            }
+        }
+        for (const auto & a : fallback_active) {
+            if (a) {
+                mapped += a->bytes;
+            }
+        }
+        for (const auto & a : fallback_pool) {
+            if (a) {
+                mapped += a->bytes;
+            }
+        }
+        if (chunk_paging) {
+            // ROADMAP §4.3：window_bytes 是"配置全窗字节"（llama_moe_decode_window_bytes /
+            // moe-window-resize / check-w80-pressure 依赖它）；paging 的当前映射量单列。
+            // 半全局池的 chunk 在 init 就常驻映射，所以恒计入 mapped
+            // （v1：free 只 unassign，不 unmap/free；trim 未实现）。
+            chunk_paging_mapped_bytes = mapped + chunk_pool_bytes;
+            window_bytes = chunk_paging_full_bytes;
+            return;
+        }
+        window_bytes = mapped;
+    }
+
+    using k8_sparse_bind_fn = bool (*)(ggml_tensor *, ggml_tensor **, int32_t);
+
+    static k8_sparse_bind_fn k8_sparse_bind(ggml_tensor * t) {
+        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        return reg ? (k8_sparse_bind_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_slab_bind_sparse") : nullptr;
+    }
+
+    void init_k8_reclaim() {
+        const char * cfg = std::getenv("LLAMA_MOE_K8_RECLAIM");
+        if (!cfg || !*cfg || *cfg == '0') return;
+        if (!dynamic_window ||
+            decode_window <= 0 || ownership_group != 1 || !fixedva_layers.empty() ||
+            matmul_split > 0 || slot_manager_enabled() || !prefetch_unified) {
+            throw std::runtime_error("K8 reclaim requires dynamic per-layer ownership and legacy unified slots");
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!k8_split_layers[il]) continue;
+            auto & arena = window_arenas[il];
+            auto & st = layers[il];
+            if (arena) {
+                for (const auto & part : arena->parts) {
+                    if (part_is_multi(part)) {
+                        throw std::runtime_error(format("K8 reclaim layer %zu: part is split into multi-buffer leaves; "
+                                "single-backing parts required", il));
+                    }
+                }
+            }
+            if (k8_view_live(il) || !arena || arena->k8_entries.size() != 3 || st.dec_bindings.size() != 3) {
+                throw std::runtime_error(format("K8 reclaim layer %zu requires three live split families", il));
+            }
+            const int32_t per = (int32_t) arena->k8_entries[0].view->ne[2];
+            for (const auto & ke : arena->k8_entries) {
+                if (ke.peers.size() != (size_t) moe_k8_backings() || !k8_sparse_bind(ke.view)) {
+                    throw std::runtime_error("K8 reclaim requires sparse Hexagon bindings on every family");
+                }
+            }
+            std::vector<ggml_backend_buffer_t> backings((size_t) moe_k8_backings());
+            for (size_t g = 0; g < backings.size(); ++g) {
+                auto * buf = arena->k8_entries[0].peers[g]->buffer;
+                const auto procs = lookup_fixedva_procs(buf);
+                if (!buf || !procs.ext_unmap || !procs.ext_prepare ||
+                    std::find(backings.begin(), backings.begin() + g, buf) != backings.begin() + g) {
+                    throw std::runtime_error("K8 reclaim requires eight independent DSP backings and explicit unmap");
+                }
+                backings[g] = buf;
+                for (const auto & ke : arena->k8_entries) {
+                    if (ke.peers[g]->buffer != buf || ke.peers[g]->ne[2] != per) {
+                        throw std::runtime_error("K8 reclaim requires one packed backing per group");
+                    }
+                }
+            }
+            st.k8_group_width = per;
+            k8_reclaim_layers.push_back(il);
+            moe_log("K8-RECLAIM init layer=%zu logical=%d group_width=%d", il, st.window_width, per);
+        }
+        if (k8_reclaim_layers.empty()) {
+            throw std::runtime_error("K8 reclaim requires a nonempty split layer selection");
+        }
+        // 预映射必须排在**全部校验之后**：校验失败时一个 buffer 都还没碰过，
+        // 不会留下半映射。默认关闭时这里什么都不做。
+        // 解析一次并缓存：restore 路径（B4）读这个成员，避免在压力路径里重复解析
+        // env、也避免非法 env 在 restore 中途抛异常。
+        premap_watch_enabled = k8_premap_enabled();
+        if (premap_watch_enabled) {
+            premap_k8_backings();
+        }
+    }
+
+    /// 一次 premap 尝试的记账项（layer/group 只用于日志与回滚定位）。
+    struct k8_premap_entry {
+        size_t layer = 0;
+        size_t group = 0;
+        ggml_backend_buffer_t buf = nullptr;
+    };
+
+    /// 找到 backing 所属的 part（premap 记账用）。
+    /// 只按 **part 实例** 记账，不用 buffer 指针的全局集合（见 part::premap_backing）；
+    /// 这里按指针查找只在"该 backing 仍然存活、尚未被 release/restore 替换"时使用。
+    moe_window_arena::part * find_arena_part(ggml_backend_buffer_t buf) {
+        if (!buf) return nullptr;
+        for (auto & arena : window_arenas) {
+            if (!arena) continue;
+            for (auto & part : arena->parts) {
+                if (part.buf == buf) return &part;
+                // multi part 的 k8 peer 指向 leaf，不是 wrapper。
+                if (part_is_multi(part)) {
+                    for (ggml_backend_buffer_t leaf : part_leaf_buffers(part)) {
+                        if (leaf == buf) return &part;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    /// 回滚 premap 已尝试的 backing（逆序）。
+    /// - `ext_unmap` 成功（或 host 本来就未映射）→ state=unmapped：清掉 premap 标记，
+    ///   随后随 arena 正常 free 是安全的；
+    /// - `ext_unmap` 失败 → DSP unmap 结果不确定 → **保留** premap 标记，让构造 guard
+    ///   的 `free_arenas()` 在 teardown 再尝试一次；仍失败则由
+    ///   `extended_unmap_group(…, quarantine_premap=true)` 摘除（fail closed）。
+    /// 只回滚**尝试过**的 buffer；未尝试的 backing 仍是干净的未映射状态。
+    void k8_premap_rollback(const std::vector<k8_premap_entry> & tried) {
+        k8_premap_log("K8-PREMAP rollback begin tried=%zu", tried.size());
+        size_t unmapped = 0;
+        size_t uncertain = 0;
+        for (size_t i = tried.size(); i-- > 0;) {
+            const auto & e = tried[i];
+            const auto procs = lookup_fixedva_procs(e.buf);
+            const bool ok = procs.ext_unmap && procs.ext_unmap(e.buf);
+            if (ok) {
+                ++unmapped;
+                if (auto * p = find_arena_part(e.buf)) p->premap_backing = false;
+                k8_premap_log("K8-PREMAP rollback layer=%zu group=%zu state=unmapped", e.layer, e.group);
+                continue;
+            }
+            ++uncertain;
+            // 不在这里摘除：teardown 会再试一次 unmap（成功即可安全回收），
+            // 仍失败才摘除。避免"一次瞬时失败就把 16 MiB 终生 leak"。
+            k8_premap_log("K8-PREMAP rollback layer=%zu group=%zu state=uncertain deferred=teardown",
+                    e.layer, e.group);
+        }
+        k8_premap_log("K8-PREMAP rollback done unmapped=%zu uncertain=%zu", unmapped, uncertain);
+    }
+
+    /// LLAMA_MOE_K8_PREMAP=1 的第二遍：host 注册 + DSP HAP map 全部提前到 init。
+    ///
+    /// 复用 restore 路径验证过的 `procs.ext_prepare(buf)`（与 lazy 路径最终同一个
+    /// htp_mmap），不改 backend/IDL/skel，也不改 ext_prepare 本身。
+    /// 失败语义：先回滚已尝试的 backing，再抛异常让 `llama_init_from_model` 在
+    /// decode 之前干净失败；不静默降级、不做猜测重试。
+    /// 生命周期：成功的 backing 在各自 part 上留 `premap_backing` 标记，
+    /// 构造失败与正常析构都由 free_arenas() 的 fail-closed teardown 覆盖
+    /// （unmap 不确定 → 摘除不 free），见 extended_unmap_group()。
+    void premap_k8_backings() {
+        // ext_prepare 在 backend session 上做同步 map RPC（in-band 返回 err），不进
+        // dspqueue；它要求"此刻没有别人在同一 session 上提交/映射"。
+        // 唯一调用点是构造函数里的 init_k8_reclaim()（首次 graph build/submit 之前）：
+        // 此时 lookahead/IO worker 尚未启动、graph_epoch==0、dynamic claim 保证同一
+        // model 只有一个 live context。
+        // **N1 审查边界**：下面这行 if 只是 runtime 自己的计数器，**不是** backend/
+        // dspqueue 的同步查询，也不构成"队列已证明空闲"的证据。真正的保证是
+        //   (a) ctor 内、首次 submit 前；(b) `moe_claim_dynamic_context()`（per-model
+        //   单 live context）；(c) 调用方是**单 CLI session**（一个 model、一个
+        //   llama_context、无并发提交者）。
+        // 多 context / 多 model / 多线程共享同一 HTP session 时 (a)(c) 不成立；那种
+        // 场景必须先加 backend 级同步原语，不能靠这里的断言。
+        // 断言保留为防御：未来把调用点挪出 ctor 会立刻失败，而不是在队列非空时映射。
+        if (graph_epoch != 0 || n_decode_step != 0 || n_prefill_ubatch != 0 || cur.n_layers != 0) {
+            throw std::runtime_error("K8 premap requires ctor-time single-session ownership (init only)");
+        }
+        const size_t per_layer = (size_t) moe_k8_backings();
+        size_t expected_maps = 0;
+        uint64_t expected_bytes = 0;
+        for (size_t il : k8_reclaim_layers) {
+            auto & arena = *window_arenas[il];
+            for (size_t g = 0; g < per_layer; ++g) {
+                ggml_backend_buffer_t buf = arena.k8_entries[0].peers[g]->buffer;
+                if (!buf) {
+                    throw std::runtime_error(format("K8 premap layer %zu group %zu has no backing", il, g));
+                }
+                expected_bytes += (uint64_t) ggml_backend_buffer_get_size(buf);
+            }
+            expected_maps += per_layer;
+        }
+        // 口径提醒：expected_bytes 是 runtime 的 buffer 账本（ggml_backend_buffer_get_size）；
+        // 真正 host/DSP 映射的是 rpcmem 尺寸（含 2 MiB 对齐/guard），逐条见
+        // `ggml-hex: extended_prepare fd=… bytes=…`。两者不必逐字节相等。
+        // 不再打 `queue=quiescent`：那会把 runtime 计数器说成 backend 队列证据。
+        // 这里只声明"计数器口径 + 已验证的 ownership 范围"，不声明 backend 同步。
+        k8_premap_log("K8-PREMAP begin layers=%zu per_layer=%zu expected_maps=%zu expected_bytes=%llu "
+                "sync=ctor_runtime_counters_only scope=single_cli_session",
+                k8_reclaim_layers.size(), per_layer, expected_maps, (unsigned long long) expected_bytes);
+
+        std::vector<k8_premap_entry> tried;
+        tried.reserve(expected_maps);
+        size_t maps = 0;
+        uint64_t bytes = 0;
+        bool first_prepare = true;
+        for (size_t il : k8_reclaim_layers) {
+            auto & arena = *window_arenas[il];
+            for (size_t g = 0; g < per_layer; ++g) {
+                ggml_backend_buffer_t buf = arena.k8_entries[0].peers[g]->buffer;
+                const auto procs = lookup_fixedva_procs(buf);
+                if (!procs.ext_prepare) {
+                    // 第一遍校验已要求该 proc 存在；走到这里说明 backend 代次错配。
+                    // 本 buffer 没有调用 ext_prepare，所以不需要回滚（仍是干净未映射），
+                    // 只回滚此前真正尝试过的那些。
+                    k8_premap_log("K8-PREMAP FAIL layer=%zu group=%zu maps=%zu bytes=%llu reason=no_ext_prepare",
+                            il, g, maps, (unsigned long long) bytes);
+                    k8_premap_rollback(tried);
+                    throw std::runtime_error("K8 premap requires ggml_backend_extended_prepare_buffer");
+                }
+                const size_t size = ggml_backend_buffer_get_size(buf);
+                // 标记在 ext_prepare 之前置位：一旦开始 prepare，该 backing 的
+                // host 注册/DSP 映射状态就"不再确定"，teardown 必须按 premap 规则
+                // fail closed；只有 rollback 确认 unmap 成功才清标记。
+                auto * part = find_arena_part(buf);
+                if (!part) {
+                    k8_premap_log("K8-PREMAP FAIL layer=%zu group=%zu maps=%zu bytes=%llu reason=no_arena_part",
+                            il, g, maps, (unsigned long long) bytes);
+                    k8_premap_rollback(tried);
+                    throw std::runtime_error(format(
+                            "K8 premap layer %zu group %zu backing has no owning arena part", il, g));
+                }
+                // premap 的 fail-closed 只支持单 backing：multi part 的 wrapper 是
+                // 唯一 owner，teardown 无法只摘除失败的那一个 leaf。
+                if (part_is_multi(*part)) {
+                    k8_premap_log("K8-PREMAP FAIL layer=%zu group=%zu maps=%zu bytes=%llu reason=multi_buffer_backing",
+                            il, g, maps, (unsigned long long) bytes);
+                    k8_premap_rollback(tried);
+                    throw std::runtime_error(format(
+                            "K8 premap layer %zu group %zu backing is split into multi-buffer leaves; "
+                            "single backing required", il, g));
+                }
+                part->premap_backing = true;
+                // B3 注入标记：在**第一个 startup ext_prepare 之前**打一次，且只在
+                // LLAMA_MOE_TEST_FAIL_K8_MAP 与 backend 同 truthiness 置位时打。
+                // 它声明的是"注入环境已武装"，**不**证明这次失败一定来自注入：
+                //   - backend 可能在注入分支之前返回 false（!opt_dma64 / host 注册失败），
+                //     此时机器上看不到 `extended_prepare` 行，runner 不得据此判 PASS；
+                //   - env 未置位时永远不会打这行 → 真实 DSP 失败不会被标成注入。
+                // 真正的判据仍是 backend 自己打印的 `extended_prepare … err=0x…`。
+                if (first_prepare) {
+                    first_prepare = false;
+                    const char * inject = std::getenv("LLAMA_MOE_TEST_FAIL_K8_MAP");
+                    if (inject && *inject && *inject != '0' && !k8_premap_fault_marker_logged) {
+                        k8_premap_fault_marker_logged = true;
+                        k8_premap_log("K8-PREMAP fault_injection=first_map layer=0 group=0");
+                    }
+                }
+                const bool ok = procs.ext_prepare(buf);
+                tried.push_back({il, g, buf});
+                if (ok) {
+                    ++maps;
+                    bytes += (uint64_t) size;
+                }
+                k8_premap_log("K8-PREMAP layer=%zu group=%zu size=%zu result=%d maps=%zu bytes=%llu",
+                        il, g, size, (int) ok, maps, (unsigned long long) bytes);
+                if (!ok) {
+                    // ext_prepare 自己已在紧邻行打印 fd/size/DSP 返回码 err=0x…。
+                    k8_premap_log("K8-PREMAP FAIL layer=%zu group=%zu maps=%zu bytes=%llu reason=ext_prepare",
+                            il, g, maps, (unsigned long long) bytes);
+                    k8_premap_rollback(tried);
+                    throw std::runtime_error(format(
+                            "K8 premap failed at layer=%zu group=%zu after maps=%zu bytes=%llu",
+                            il, g, maps, (unsigned long long) bytes));
+                }
+            }
+        }
+        k8_premap_log("K8-PREMAP done maps=%zu bytes=%llu", maps, (unsigned long long) bytes);
+    }
+
+    // The owner has synchronized HTP and drained the writers before calling
+    // this. All fallible binding changes precede publication to the slot table.
+    static bool k8_change_peers(moe_window_arena & arena, size_t g,
+                                const std::array<ggml_tensor *, 3> & replacement) {
+        // Fixed-capacity storage: this runs under memory pressure, so the bind
+        // and rollback paths must not allocate (a throw after an earlier family
+        // was rebound would leave the arena pointing at a staging backing that
+        // the caller then frees).
+        static constexpr size_t kMaxBackings = 8;   // moe_k8_backings() range is [2,8]
+        auto bind = [&](size_t n, ggml_tensor * t) {
+            auto & ke = arena.k8_entries[n];
+            const size_t k = ke.peers.size();
+            GGML_ASSERT(k <= kMaxBackings);
+            std::array<ggml_tensor *, kMaxBackings> peers{};
+            std::copy_n(ke.peers.begin(), k, peers.begin());
+            peers[g] = t;
+            return k8_sparse_bind(ke.view)(ke.view, peers.data(), (int32_t) k);
+        };
+        for (size_t n = 0; n < replacement.size(); ++n) {
+            if (!bind(n, replacement[n])) {
+                while (n > 0) {
+                    --n;
+                    GGML_ASSERT(bind(n, arena.k8_entries[n].peers[g]));
+                }
+                return false;
+            }
+        }
+        for (size_t n = 0; n < replacement.size(); ++n) arena.k8_entries[n].peers[g] = replacement[n];
+        return true;
+    }
+
+    struct k8_retained_snapshot {
+        uint64_t digest = 1469598103934665603ull;
+        size_t bytes = 0;
+    };
+
+    static k8_retained_snapshot k8_snapshot(const layer_state & st, const moe_window_arena & arena, size_t skip) {
+        k8_retained_snapshot out;
+        const char * verify = std::getenv("LLAMA_MOE_VERIFY_SLAB_RELEASE");
+        if (!verify || !*verify || *verify == '0') return out;
+        for (const auto & ke : arena.k8_entries) {
+            auto buft = ggml_backend_buffer_get_type(ke.view->buffer);
+            auto dev = ggml_backend_buft_get_device(buft);
+            auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+            auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert") : nullptr;
+            GGML_ASSERT(pack);
+            const size_t stride = pack(nullptr, nullptr, ke.view->type, ke.view->ne[0], ke.view->ne[1]);
+            GGML_ASSERT(stride);
+            for (size_t g = 0; g < ke.peers.size(); ++g) {
+                if (g == skip || !ke.peers[g]) continue;
+                const int per = st.k8_group_width;
+                for (int s = 0; s < per; ++s) {
+                    if (st.slot_to_expert[g * per + s] < 0) continue;
+                    const auto * data = (const uint8_t *) ke.peers[g]->data + (size_t) s * stride;
+                    for (size_t b = 0; b < stride; ++b) {
+                        out.digest ^= data[b];
+                        out.digest *= 1099511628211ull;
+                    }
+                    out.bytes += stride;
+                }
+            }
+        }
+        return out;
+    }
+
+    static void k8_check_retained(const layer_state & st, const moe_window_arena & arena, size_t skip,
+                                  k8_retained_snapshot before, const char * action) {
+        if (!before.bytes) return;
+        const auto after = k8_snapshot(st, arena, skip);
+        const bool equal = before.bytes == after.bytes && before.digest == after.digest;
+        moe_log("K8-RETAIN action=%s group=%zu bytes=%zu equal=%d", action, skip, before.bytes, (int) equal);
+        GGML_ASSERT(equal);
+    }
+
+    struct k8_victim {
+        int group = -1;
+        int live = 0;
+        uint64_t stale = 0;
+    };
+
+    k8_victim k8_pick_victim(const layer_state & st) const {
+        const int per = st.k8_group_width;
+        int live = 0;
+        for (int g = 0; g < moe_k8_backings(); ++g) live += st.window_slot_backed(g * per);
+        const int pins = (int) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
+        const int floor = prefetch_slots + pins + std::min(n_expert - pins,
+                window_max_rows * (int) model.hparams.n_expert_used);
+        if ((live - 1) * per < floor) return {};
+        int victim = -1;
+        uint64_t coldest = UINT64_MAX;
+        // P1：跳过**所有** base chunk（rows>1 时不止 chunk 0），它们永不回收。
+        const int g_lo = pager ? pager->base_chunks() : 1;
+        for (int g = moe_k8_backings() - 1; g >= g_lo; --g) {
+            if (!st.window_slot_backed(g * per)) continue;
+            bool busy = false;
+            uint64_t newest = 0;
+            for (int s = g * per; s < (g + 1) * per; ++s) {
+                const int e = st.slot_to_expert[(size_t) s];
+                busy |= e == kSlotPending || (e >= 0 && st.pinned_experts[(size_t) e]);
+                if (e >= 0) newest = std::max(newest, st.slot_age[(size_t) s]);
+            }
+            if (!busy && newest < coldest) { victim = g; coldest = newest; }
+        }
+        return { victim, live, coldest == 0 ? UINT64_MAX : st.age - std::min(st.age, coldest) };
+    }
+
+    size_t k8_release_one() {
+        const bool timing = moe_timing_enabled();
+        const int64_t t_begin = timing ? now_ns() / 1000 : 0;
+        lookahead.drain();
+        const int64_t t_drain = timing ? now_ns() / 1000 : 0;
+        size_t il = 0;
+        k8_victim best;
+        for (size_t layer : k8_reclaim_layers) {
+            auto & st = layers[layer];
+            std::lock_guard<std::mutex> lock(st.mutex);
+            const auto candidate = k8_pick_victim(st);
+            if (candidate.group >= 0 && (best.group < 0 || candidate.stale > best.stale ||
+                    (candidate.stale == best.stale && candidate.live > best.live))) {
+                best = candidate;
+                il = layer;
+            }
+        }
+        if (best.group < 0) return 0;
+        const int64_t t_pick = timing ? now_ns() / 1000 : 0;
+        auto & st = layers[il];
+        auto & arena = *window_arenas[il];
+        std::lock_guard<std::mutex> lock(st.mutex);
+        const int per = st.k8_group_width;
+        const int victim = best.group;
+        const size_t g = (size_t) victim;
+        std::array<ggml_tensor *, 3> old;
+        for (size_t i = 0; i < old.size(); ++i) old[i] = arena.k8_entries[i].peers[g];
+        auto p = std::find_if(arena.parts.begin(), arena.parts.end(), [&](const moe_window_arena::part & part) {
+            return part.buf == old[0]->buffer;
+        });
+        GGML_ASSERT(p != arena.parts.end());
+        const auto retained = k8_snapshot(st, arena, g);
+        const int64_t t_snap = timing ? now_ns() / 1000 : 0;
+        if (!k8_change_peers(arena, g, {})) return 0;
+        const int64_t t_peers = timing ? now_ns() / 1000 : 0;
+        if (!lookup_fixedva_procs(p->buf).ext_unmap(p->buf)) {
+            GGML_ASSERT(k8_change_peers(arena, g, old));
+            return 0;
+        }
+        const int64_t t_unmap = timing ? now_ns() / 1000 : 0;
+        st.k8_missing |= (uint8_t) (1u << g);
+        int evicted = 0;
+        for (int s = victim * per; s < (victim + 1) * per; ++s) {
+            const int e = st.slot_to_expert[(size_t) s];
+            if (e >= 0) {
+                st.expert_to_slot[(size_t) e] = kSlotFree;
+                st.protected_experts[(size_t) e] = 0;
+                ++evicted;
+            }
+            st.slot_to_expert[(size_t) s] = kSlotFree;
+            st.slot_age[(size_t) s] = 0;
+        }
+        prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(), [&](const prewarm_place & v) {
+            return v.layer == (int32_t) il && v.slot / per == victim;
+        }), prewarm_placed.end());
+        const size_t bytes = ggml_backend_buffer_get_size(p->buf);
+        ggml_backend_buffer_free(p->buf);
+        ggml_free(p->ctx);
+        *p = {};   // 值初始化同时清掉 part::premap_backing（新 backing 不是 premap 实例）
+        const int64_t t_free = timing ? now_ns() / 1000 : 0;
+        arena.bytes -= bytes;
+        recompute_window_bytes();
+        k8_check_retained(st, arena, g, retained, "release");
+        const int64_t t_retain = timing ? now_ns() / 1000 : 0;
+        if (timing) {
+            moe_log("K8-TIME release layer=%zu group=%d bytes=%zu total_ms=%lld drain_ms=%lld "
+                    "pick_ms=%lld snap_ms=%lld peers_ms=%lld unmap_ms=%lld free_ms=%lld retain_ms=%lld",
+                    il, victim, bytes, (long long) ((t_retain - t_begin) / 1000),
+                    (long long) ((t_drain - t_begin) / 1000), (long long) ((t_pick - t_drain) / 1000),
+                    (long long) ((t_snap - t_pick) / 1000), (long long) ((t_peers - t_snap) / 1000),
+                    (long long) ((t_unmap - t_peers) / 1000), (long long) ((t_free - t_unmap) / 1000),
+                    (long long) ((t_retain - t_free) / 1000));
+        }
+        moe_log("K8-RECLAIM release layer=%zu group=%d bytes=%zu evicted=%d live=%d epoch=%llu",
+                il, victim, bytes, evicted, best.live - 1, (unsigned long long) window_generation);
+        return bytes;
+    }
+
+    size_t k8_restore_one() {
+        if (k8_restore_quarantined) return 0;
+        lookahead.drain();
+        for (size_t i = 0; i < k8_reclaim_layers.size(); ++i) {
+            const size_t index = (k8_restore_cursor + i) % k8_reclaim_layers.size();
+            const size_t il = k8_reclaim_layers[index];
+            if (!layers[il].k8_missing) continue;
+            const size_t bytes = k8_restore_layer(il);
+            k8_restore_cursor = (index + 1) % k8_reclaim_layers.size();
+            return bytes;
+        }
+        return 0;
+    }
+
+    size_t k8_restore_layer(size_t il) {
+        const bool timing = moe_timing_enabled();
+        const int64_t t_begin = timing ? now_ns() : 0;
+        auto & st = layers[il];
+        auto & arena = *window_arenas[il];
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!st.k8_missing) return 0;
+        size_t g = 1;
+        while (!(st.k8_missing & (1u << g))) ++g;
+        auto p = std::find_if(arena.parts.begin(), arena.parts.end(), [](const moe_window_arena::part & part) {
+            return !part.ctx && !part.buf;
+        });
+        GGML_ASSERT(p != arena.parts.end());
+        try {
+            const char * fail = std::getenv("LLAMA_MOE_TEST_FAIL_ARENA_RESIZE");
+            if (fail && *fail && *fail != '0') return 0;
+            moe_window_arena staging;
+            staging.parts.resize(1);
+            auto & part = staging.parts[0];
+            part.buft = ggml_backend_buffer_get_type(arena.k8_entries[0].view->buffer);
+            ggml_init_params params = { 3 * ggml_tensor_overhead(), nullptr, true };
+            part.ctx = ggml_init(params);
+            if (!part.ctx) return 0;
+            std::array<ggml_tensor *, 3> peers;
+            for (size_t i = 0; i < peers.size(); ++i) {
+                const ggml_tensor * src = arena.k8_entries[i].view;
+                peers[i] = ggml_new_tensor_3d(part.ctx, src->type, src->ne[0], src->ne[1], src->ne[2]);
+                ggml_set_name(peers[i], src->name);
+                part.tensors.push_back(peers[i]);
+                part.bytes += ggml_nbytes(peers[i]);
+            }
+            part.buf = ggml_backend_alloc_ctx_tensors_from_buft(part.ctx, part.buft);
+            if (!part.buf) return 0;
+            // K8 的 fail-closed 只支持单 backing；restore 若被 MBUF 拆成
+            // multi buffer，直接放弃这次 restore 并 free 掉 staging wrapper，
+            // 不把它发布进 arena（保持单 backing 不变量）。
+            if (part_is_multi(part)) {
+                moe_log("K8-RECLAIM restore layer=%zu group=%zu refused: split into multi-buffer leaves", il, g);
+                ggml_backend_buffer_free(part.buf);
+                part.buf = nullptr;
+                return 0;
+            }
+            ggml_backend_buffer_set_usage(part.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            const size_t bytes = ggml_backend_buffer_get_size(part.buf);
+            const int64_t t_alloc = timing ? now_ns() : 0;
+            const auto retained = k8_snapshot(st, arena, g);
+            if (!k8_change_peers(arena, g, peers)) return 0;
+            const int64_t t_peers = timing ? now_ns() : 0;
+            const auto procs = lookup_fixedva_procs(part.buf);
+            const bool prep_ok = procs.ext_prepare(part.buf);
+            const int64_t t_prep = timing ? now_ns() : 0;
+            if (!prep_ok) {
+                GGML_ASSERT(k8_change_peers(arena, g, {}));
+                if (!procs.ext_unmap(part.buf)) {
+                    // The RPC result is ambiguous: do not free a potentially
+                    // mapped buffer or keep allocating more failed candidates.
+                    // 本 part 是 staging 局部对象（不在 window_arenas 里），置空即
+                    // 进程级泄漏；teardown 不会碰它，所以这里不需要 premap 标记。
+                    k8_restore_quarantined = true;
+                    part.buf = nullptr;
+                    moe_log("K8-RECLAIM quarantine layer=%zu group=%zu after failed map cleanup", il, g);
+                }
+                k8_check_retained(st, arena, g, retained, "restore-rollback");
+                moe_log("K8-RECLAIM restore rollback layer=%zu group=%zu bytes=%zu", il, g, bytes);
+                return 0;
+            }
+            // B4：ext_prepare 成功的 restore backing 与 premap backing **同一条**
+            // per-instance fail-closed 规则：标记随 move 进入 arena part，teardown
+            // unmap 不确定时摘除而不 free。只在 premap=1 时置位；premap=0 时保持
+            // V2 之前的行为（默认路径零变化）。
+            // 失败分支仍走上面的既有逻辑（确认 unmap 后由 staging 析构 free；不确定则
+            // part.buf=nullptr 泄漏），本标记不改变那里的语义。
+            part.premap_backing = premap_watch_enabled;
+            *p = std::move(part);
+            part.buf = nullptr;
+            part.ctx = nullptr;
+            arena.bytes += bytes;
+            st.k8_missing &= (uint8_t) ~(1u << g);
+            recompute_window_bytes();
+            k8_check_retained(st, arena, g, retained, "restore");
+            if (timing) {
+                moe_log("K8-TIME restore layer=%zu group=%zu bytes=%zu total_us=%lld alloc_us=%lld peers_us=%lld prep_us=%lld retain_us=%lld",
+                        il, g, bytes, (long long) ((now_ns() - t_begin) / 1000),
+                        (long long) ((t_alloc - t_begin) / 1000),
+                        (long long) ((t_peers - t_alloc) / 1000),
+                        (long long) ((t_prep - t_peers) / 1000),
+                        (long long) ((now_ns() - t_prep) / 1000));
+            }
+            moe_log("K8-RECLAIM restore layer=%zu group=%zu bytes=%zu epoch=%llu",
+                    il, g, bytes, (unsigned long long) window_generation);
+            return bytes;
+        } catch (const std::exception & e) {
+            moe_log("K8-RECLAIM restore failed: %s", e.what());
+            return 0;
+        }
+    }
+
+    // ── LLAMA_MOE_CHUNK_PAGING：init / 状态刷新 / 边界事务 ────────────────────
+    //
+    // 设计：exps/chunk-paging-20261119/DESIGN.md §3；pager 契约见
+    // src/llama-moe-chunk-pager.h 顶部。要点：
+    //   - init 只建/映射每层 chunk 0（base），chunk 1..K-1 peer=nullptr（inactive）；
+    //   - alloc/free 只能在 decode 边界（队列静默）做，一次一个 chunk；
+    //   - 批内（process）绝不映射：只用 window_slot_backed 的 slot，容量不足记
+    //     shortage，留给下一个边界 tick；
+    //   - 事务失败回滚且不 apply_*（pager next() 幂等，下次边界重试同一动作）。
+
+    /// 解析 env + 在 build_arenas() 之前拒绝不兼容配置。
+    void chunk_paging_init_config() {
+        const char * paging_env = std::getenv("LLAMA_MOE_CHUNK_PAGING");
+        const char * packed = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+        // Select the qualified W80 + eight lookahead slots layout. Explicit
+        // paging and legacy experiments keep their own configuration semantics.
+        default_global = (!paging_env || !*paging_env) && dynamic_window &&
+                (model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) && packed && *packed &&
+                decode_window == 80 && prefetch_slots == 8 && window_max_rows <= 8 &&
+                model.hparams.n_expert_used <= 8 && ownership_group == 1 &&
+                !has_k8_split() && fixedva_layers.empty() && !slot_manager_enabled() &&
+                matmul_split == 0;
+        if (default_global) {
+            // Auto-selection must use the same geometry check as the hard
+            // validation below. In particular, a legacy LLAMA_MOE_K8_BACKINGS=4
+            // setup keeps the W80/D8 window but cannot page with 88 / 11 = 8
+            // peers; fall back to the per-layer window instead of throwing when
+            // the context is created. Explicit LLAMA_MOE_CHUNK_PAGING=1 still
+            // reaches the reject() path and reports the mismatch.
+            const int32_t auto_slots = moe_chunk_paging_slots(true);
+            const int32_t auto_k8 = moe_k8_backings();
+            const int32_t auto_rows = std::max<int32_t>(1, window_max_rows);
+            const int32_t auto_top = (int32_t) model.hparams.n_expert_used;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (!layers[il].enabled) continue;
+                if (il >= layer_width.size() || layer_width[il] != 88 ||
+                    layers[il].tiled.path.empty() ||
+                    !llama_moe::chunk_geometry_has_growth_page(layer_width[il], auto_slots,
+                            auto_k8, auto_rows, auto_top, n_expert, prefetch_slots)) {
+                    default_global = false;
+                    break;
+                }
+            }
+            for (const char * name : {"LLAMA_MOE_K8_RECLAIM", "LLAMA_MOE_K8_VIEW",
+                    "LLAMA_MOE_SLAB_LAYERS", "LLAMA_MOE_SLAB_LAYER", "LLAMA_MOE_SLAB_POOL",
+                    "LLAMA_MOE_SLAB_POOL_PREALLOC", "LLAMA_MOE_SLAB_POOL_BUDGET_MB",
+                    "LLAMA_MOE_SLAB_PROFILE", "LLAMA_MOE_SLAB_EXPERIMENT"}) {
+                if (std::getenv(name)) default_global = false;
+            }
+            if (default_global && !moe_chunk_paging_global_pool()) {
+                // P1: auto-selection must also fit the mapping envelope. This
+                // part is exact before the arenas: MAX_MAPS/reserve is
+                // independent of the physical layout. The byte budget is
+                // deliberately NOT checked here: the raw prefill nbytes are
+                // smaller than the HTP get_size (14,868,480 vs 17,301,504
+                // B/chunk on the 40-layer W80/D8 model), so it is checked
+                // against the actual arena bytes after build_arenas() in
+                // chunk_paging_auto_byte_gate(). An explicit
+                // LLAMA_MOE_GLOBAL_POOL=1 bypasses both gates and keeps the
+                // hard error in init_chunk_paging().
+                int32_t auto_layers = 0;
+                for (const auto & st : layers) {
+                    if (st.enabled) ++auto_layers;
+                }
+                const int32_t auto_max_maps = moe_chunk_paging_max_maps();
+                const int32_t auto_map_reserve = moe_chunk_paging_map_reserve();
+                const int32_t auto_pool_chunks = moe_chunk_paging_pool_chunks(true);
+                const int32_t auto_base_chunks = llama_moe::chunk_base_chunks_for(
+                        auto_slots, auto_rows, auto_top, n_expert, prefetch_slots);
+                if (auto_layers > 0 &&
+                        llama_moe::auto_paging_byte_gate_applies(
+                                default_global, moe_chunk_paging_global_pool()) &&
+                        !llama_moe::pool_auto_growth_capacity(auto_pool_chunks, auto_layers,
+                                auto_slots > 0 ? 88 / auto_slots : 0, /*budget_mb=*/0,
+                                /*chunk_bytes=*/1, auto_max_maps, auto_map_reserve,
+                                auto_base_chunks)) {
+                    default_global = false;
+                    moe_log("chunk-paging: auto selection disabled: MAX_MAPS=%d reserve=%d "
+                            "leave no growth map; keeping the per-layer window",
+                            (int) auto_max_maps, (int) auto_map_reserve);
+                }
+            }
+        }
+        chunk_paging = default_global || moe_chunk_paging_enabled();
+        if (!chunk_paging) {
+            return;
+        }
+        moe_chunk_paging_check_inline_map();
+        chunk_slots = moe_chunk_paging_slots(default_global);
+        chunk_paging_budget_mb = moe_chunk_paging_budget_mb();
+        chunk_paging_hot_age = moe_chunk_paging_hot_age();
+        chunk_paging_trace = moe_chunk_paging_trace();
+        moe_log("chunk-paging: init check window_mode=%d enabled=%d chunk_paging=%d",
+                (int) lookahead.window_mode, (int) lookahead.enabled, (int) chunk_paging);
+
+        auto reject = [](const std::string & why) {
+            throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING=1 rejected: " + why);
+        };
+        if (!dynamic_window) {
+            reject("requires a dynamic per-layer decode window (LLAMA_MOE_DECODE_WINDOW + dynamic arena)");
+        }
+        if (decode_window <= 0) {
+            reject("requires an active decode window");
+        }
+        if (ownership_group != 1) {
+            reject("requires LLAMA_MOE_OWNERSHIP_GROUP=1 (one arena per layer)");
+        }
+        if (!fixedva_layers.empty()) {
+            reject("incompatible with LLAMA_MOE_FIXEDVA_LAYERS");
+        }
+        if (matmul_split > 0) {
+            reject("incompatible with LLAMA_MOE_MATMUL_SPLIT");
+        }
+        if (slot_manager_enabled()) {
+            reject("incompatible with managed slots (LLAMA_MOE_EXPERT_READY=1)");
+        }
+        if (has_k8_split()) {
+            reject("incompatible with LLAMA_MOE_K8_SPLIT_LAYERS / LLAMA_MOE_K8_LAYER");
+        }
+        {
+            const char * kr = std::getenv("LLAMA_MOE_K8_RECLAIM");
+            if (kr && *kr && *kr != '0') {
+                reject("incompatible with LLAMA_MOE_K8_RECLAIM (legacy per-chunk reclaim)");
+            }
+            const char * kv = std::getenv("LLAMA_MOE_K8_VIEW");
+            if (kv && *kv && *kv != '0') {
+                reject("incompatible with LLAMA_MOE_K8_VIEW");
+            }
+            for (const char * name : { "LLAMA_MOE_SLAB_LAYERS", "LLAMA_MOE_SLAB_LAYER",
+                                       "LLAMA_MOE_SLAB_POOL", "LLAMA_MOE_SLAB_POOL_PREALLOC",
+                                       "LLAMA_MOE_SLAB_POOL_BUDGET_MB", "LLAMA_MOE_SLAB_PROFILE",
+                                       "LLAMA_MOE_SLAB_EXPERIMENT" }) {
+                const char * v = std::getenv(name);
+                if (v && *v && std::strcmp(v, "0") != 0) {
+                    reject(std::string("incompatible with ") + name);
+                }
+            }
+        }
+        if (model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) {
+            reject("requires the qwen35moe/qwen4exp decode layout (3 split families)");
+        }
+        // 批宽（P1）：paging v1 只服务单 token decode —— 因为每层**只有 chunk 0 常驻**，
+        // 而 base 只有 chunk_slots 个 slot，装不下 rows>1 时最坏 rows × top_k 的专家并集。
+        //
+        // P1 把"单 base chunk"推广为"base 容量 ≥ rows × n_expert_used"：
+        //   每层 base chunk 数 = ceil(min(rows × top_k, n_expert) / chunk_slots)，
+        //   于是 rows=1 → 1 个（与旧行为完全一致），rows=4 / top_k=8 / slots=10 → 4 个
+        //   （= 40 slot/层，见下面 chunk_paging_base_chunks 的赋值与日志）。
+        //
+        // 为什么选"多 base chunk"而不是把 chunk_slots 提到 32：
+        //   (a) chunk_slots 同时是 K = W / chunk_slots（每层 peer 数，须 ==
+        //       LLAMA_MOE_K8_BACKINGS，上限 8）；32 会让 W80 变成 K=2，几何被绑死；
+        //   (b) 粒度变粗 → 全窗 chunk 数从 320 掉到 100，LRU 分辨率下降；
+        //   (c) rows=1 时还得把 chunk_slots 降回去，等于两套几何。
+        //   多 base chunk 只动"哪些 chunk 常驻"，不动页表几何，rows=1 零变化。
+        const int32_t n_used = (int32_t) model.hparams.n_expert_used;
+        if (chunk_slots < n_used) {
+            reject(format("LLAMA_MOE_CHUNK_SLOTS=%d must be >= n_expert_used=%d "
+                          "(one decode row must fit in one chunk)", (int) chunk_slots, (int) n_used));
+        }
+        // 每个 chunk 一个 peer 段（slab_bind_sparse 的 n_weights）= W / chunk_slots，
+        // 必须与 LLAMA_MOE_K8_BACKINGS 一致（read/upload 路径按 moe_k8_backings()
+        // 校验 peer 表长度）。env 未设时默认 8 → W80/10 正好 8。
+        const int K = moe_k8_backings();
+        int32_t width_ref = 0;
+        chunk_paging_layers.clear();
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            const int32_t w = il < layer_width.size() ? layer_width[il] : 0;
+            if (w <= 0) {
+                reject(format("enabled MoE layer %zu has no decode window", il));
+            }
+            if (width_ref == 0) {
+                width_ref = w;
+            } else if (w != width_ref) {
+                reject("per-layer window widths (LLAMA_MOE_LAYER_WINDOWS) are not supported");
+            }
+            if (w % chunk_slots != 0) {
+                reject(format("window width %d must be a multiple of LLAMA_MOE_CHUNK_SLOTS=%d",
+                              (int) w, (int) chunk_slots));
+            }
+            const int chunks = w / chunk_slots;
+            if (chunks < 2) {
+                reject(format("window width %d / chunk slots %d = %d chunk(s): chunk paging needs >= 2",
+                              (int) w, (int) chunk_slots, chunks));
+            }
+            if (chunks > 8) {
+                reject(format("window width %d / chunk slots %d = %d chunks exceeds the "
+                              "HTP_OP_MAX_INPUTS-2 limit (8)", (int) w, (int) chunk_slots, chunks));
+            }
+            if (chunks != K) {
+                reject(format("window width %d / chunk slots %d = %d chunks, but "
+                              "LLAMA_MOE_K8_BACKINGS=%d; chunk paging requires them equal "
+                              "(set LLAMA_MOE_K8_BACKINGS=%d to match)",
+                              (int) w, (int) chunk_slots, chunks, K, chunks));
+            }
+            chunk_paging_layers.push_back((int32_t) il);
+        }
+        if (chunk_paging_layers.empty()) {
+            reject("no enabled MoE layer with a decode window");
+        }
+        // P1：每层 base 容量必须装得下"本批最坏并集" min(rows × top_k, n_expert)。
+        // rows == 1 也按同一公式（单行 = top_k 个 slot，不是 0），与
+        // chunk_pager::required_base_slots() 逐项一致 —— 两边曾经分叉：这里把
+        // rows==1 的 need 置 0，pager 也把 rows<=1 当"不需要容量"，于是 W80/11、
+        // top-8、rows=1 只保留 1 个 base chunk（11 slot）：同窗 8 个 pending 预读 +
+        // 本行 8 个互异专家 = 16 slot，首次增长前 demand 就抛容量不足。
+        //
+        // ★ 还必须为运行期保留位留余量（2026-12-02 真机崩溃后补）：
+        //   paging 下分配/淘汰只在 `window_slot_backed()` 为真的 slot 内挑，
+        //   而 paging 只把 **base chunk** 的 slot 标成 backed。所以"真正可用的 slot
+        //   数" == base_slots，不是整窗宽度。此时若 base 只按最坏并集算，
+        //   一旦有 slot 被 `kSlotPending`（预读 worker 认领中）占住 —— 主路径分配和
+        //   淘汰都会跳过它 —— 可用 slot 立刻不够，运行期抛
+        //   "layer N requires more than M unique experts in one graph"。
+        //   DEPTH>0 时预读在写，pending 必然出现；DEPTH=0 时不会，所以旧配置侥幸能跑。
+        //
+        //   这与 decode-cache 路径的既有 floor 公式一致（k8_pick_victim）：
+        //     floor = prefetch_slots + pins + min(rows*top_k, n_expert)
+        //   paging 下 pins 恒为 0（managed 被 reject），故保留位 = prefetch_slots。
+        {
+            const int32_t chunks_per_layer = width_ref / chunk_slots;
+            const int32_t rows = std::max<int32_t>(1, window_max_rows);
+            // 需求 = 最坏并集 + 预读暂存区（见上）。prefetch_unified 时预读也复用同一段
+            // 窗口，但它仍会把 slot 标成 kSlotPending 占住，所以两种模式都要留。
+            // 与自动选择共用同一组 helper，避免两边公式再次分叉。
+            const int64_t need_slots = llama_moe::chunk_required_base_slots(
+                    rows, n_used, n_expert, prefetch_slots);
+            const int64_t need = need_slots - (int64_t) prefetch_slots;
+            chunk_paging_base_chunks = llama_moe::chunk_base_chunks_for(
+                    chunk_slots, rows, n_used, n_expert, prefetch_slots);
+            if (chunk_paging_base_chunks > chunks_per_layer - 1) {
+                reject(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
+                              "(worst-case union %lld + prefetch reserve %d), but the window only has "
+                              "%d chunks × %d slots = %d slots; a base of %d chunk(s) would leave "
+                              "nothing to page. Increase LLAMA_MOE_DECODE_WINDOW or lower "
+                              "LLAMA_MOE_WINDOW_MAX_ROWS / LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
+                              (int) rows, (int) n_used, (long long) need_slots, (long long) need,
+                              (int) prefetch_slots, (int) chunks_per_layer, (int) chunk_slots,
+                              (int) (chunks_per_layer * chunk_slots),
+                              (int) chunk_paging_base_chunks));
+            }
+            // base 容量的硬校验：必须同时装下最坏并集**和**预读保留位。
+            const int64_t base_slots = (int64_t) chunk_paging_base_chunks * chunk_slots;
+            if (need_slots > base_slots) {
+                reject(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
+                              "(worst-case union %lld + prefetch reserve %d), base chunks give only "
+                              "%lld; chunk paging cannot cover this batch width",
+                              (int) rows, (int) n_used, (long long) need_slots, (long long) need,
+                              (int) prefetch_slots, (long long) base_slots));
+            }
+        }
+        chunk_paging_ops_max = moe_chunk_paging_ops_max(default_global);
+        chunk_paging_grow_burst = moe_chunk_paging_grow_burst(default_global);
+        chunk_paging_max_maps = moe_chunk_paging_max_maps();
+        chunk_paging_test_no_tick_grow = moe_chunk_paging_test_no_tick_grow();
+        chunk_paging_test_force_shortage = moe_chunk_paging_test_force_shortage();
+        chunk_paging_test_fail_pool_publish = moe_chunk_paging_test_fail_pool_publish();
+        chunk_paging_pool_chunks = moe_chunk_paging_pool_chunks(default_global);
+        chunk_paging_pool_churn = moe_chunk_paging_pool_churn();
+        chunk_paging_global_pool = default_global && !std::getenv("LLAMA_MOE_GLOBAL_POOL") ? chunk_paging_pool_chunks > 0 : moe_chunk_paging_global_pool();
+        const char * share = std::getenv("LLAMA_MOE_CHUNK_POOL_SHARE_SLOTS");
+        chunk_pool_share_slots = share ? std::strcmp(share, "1") == 0 : default_global && chunk_paging_global_pool;
+        if (default_global && chunk_pool_share_slots) global_spare_target = chunk_slots;
+        if (const char * value = std::getenv("LLAMA_MOE_GLOBAL_SPARE_SLOTS")) {
+            char * end = nullptr;
+            long slots = std::strtol(value, &end, 10);
+            if (end == value || *end || slots < 0 || slots > INT32_MAX || (slots && !chunk_pool_share_slots))
+                throw std::runtime_error("invalid LLAMA_MOE_GLOBAL_SPARE_SLOTS (requires shared slots)");
+            global_spare_target = (int32_t) slots;
+        }
+        const char * advance = std::getenv("LLAMA_MOE_ADVANCE_SPARE");
+        advance_spare = global_spare_target && advance && std::strcmp(advance, "1") == 0;
+        const char * audit = std::getenv("LLAMA_MOE_AUDIT_SPARE");
+        audit_spare = global_spare_target && audit && std::strcmp(audit, "1") == 0;
+        if (chunk_pool_share_slots && (!chunk_paging_global_pool || chunk_paging_pool_chunks <= 0))
+            throw std::runtime_error("chunk-pool: shared slots require a global pool with positive capacity");
+        chunk_paging_global_floor = moe_chunk_paging_global_floor();
+        if (chunk_paging_global_pool && chunk_paging_pool_chunks <= 0) {
+            reject("LLAMA_MOE_GLOBAL_POOL=1 requires LLAMA_MOE_CHUNK_POOL_CHUNKS>0");
+        }
+        // NOLOCK 只用于显式实验；churn 本身不再自动绕过 layer mutex（之前会把
+        // “自锁”误判成 worker 竞争，见 REVIEW-NOTES）。
+        chunk_paging_pool_debug = moe_chunk_paging_pool_debug();
+        chunk_paging_release_compact_plan = moe_chunk_paging_release_compact_plan();
+        chunk_paging_release_compact_budget = moe_chunk_paging_release_compact_budget();
+        chunk_paging_release_compact_hot_age = moe_chunk_paging_release_compact_hot_age();
+        chunk_paging_pool_trim = moe_chunk_paging_pool_trim() ||
+                (default_global && chunk_pool_share_slots && !std::getenv("LLAMA_MOE_CHUNK_POOL_TRIM"));
+        chunk_paging_pool_unmap_only = moe_chunk_paging_pool_unmap_only();
+        chunk_paging_pool_dormant = moe_chunk_paging_pool_dormant_trim();
+        chunk_paging_map_reserve = moe_chunk_paging_map_reserve();
+        chunk_pool_floor = moe_chunk_paging_pool_floor();
+        chunk_paging_tick_ms = moe_chunk_paging_tick_ms(default_global);
+        chunk_paging_grow_floor_kb = (int64_t) moe_chunk_paging_grow_floor_mb() * 1024;
+        chunk_paging_grow_headroom = moe_chunk_paging_grow_headroom();
+        if (chunk_paging_grow_headroom && chunk_paging_grow_floor_kb <= 0) {
+            reject("LLAMA_MOE_CHUNK_GROW_HEADROOM=1 requires LLAMA_MOE_CHUNK_GROW_FLOOR_MB>0 "
+                   "(headroom growth must know how much memory it may use)");
+        }
+        // P2 统一水位（增长/释放共用）：两个阈值必须组成非空滞回带。
+        {
+            const int32_t hi = moe_chunk_paging_grow_high_mb();
+            const int32_t lo = moe_chunk_paging_shrink_low_mb();
+            if (lo >= hi) {
+                reject(format("LLAMA_MOE_CHUNK_SHRINK_LOW_MB=%d must be < "
+                              "LLAMA_MOE_CHUNK_GROW_HIGH_MB=%d (hysteresis band would be empty)",
+                              (int) lo, (int) hi));
+            }
+            chunk_paging_watermarks.grow_high_kb  = (int64_t) hi * 1024;
+            chunk_paging_watermarks.shrink_low_kb = (int64_t) lo * 1024;
+            chunk_paging_watermarks.grow_needs_shortage = !chunk_paging_grow_headroom;
+        }
+    }
+
+    /// 半全局池：init 时创建 N 个 chunk（3 family），每个 buffer 只 map 一次；
+    /// 之后 alloc/free 只做 slab bind/unbind，不再做 HAP map/free。
+    bool make_pool_entry(chunk_pool_entry & pc) {
+        ggml_init_params ip = { 3 * ggml_tensor_overhead(), nullptr, true };
+        pc.ctx = ggml_init(ip);
+        if (!pc.ctx) return false;
+        for (size_t fi = 0; fi < pc.tensors.size(); ++fi) {
+            const ggml_tensor * src = chunk_pool_src[fi];
+            ggml_tensor * t = ggml_new_tensor_3d(pc.ctx, src->type,
+                    src->ne[0], src->ne[1], chunk_slots);
+            if (!t) {
+                ggml_free(pc.ctx);
+                pc.ctx = nullptr;
+                return false;
+            }
+            ggml_set_name(t, (std::string(ggml_get_name(src)) + ".pool").c_str());
+            pc.tensors[fi] = t;
+        }
+        pc.buf = ggml_backend_alloc_ctx_tensors_from_buft(pc.ctx, chunk_pool_buft);
+        if (!pc.buf || std::any_of(pc.tensors.begin(), pc.tensors.end(),
+                [&](const ggml_tensor * t) { return !t || t->buffer != pc.buf; })) {
+            if (pc.buf) ggml_backend_buffer_free(pc.buf);
+            pc.buf = nullptr;
+            ggml_free(pc.ctx);
+            pc.ctx = nullptr;
+            return false;
+        }
+        ggml_backend_buffer_set_usage(pc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        pc.bytes = ggml_backend_buffer_get_size(pc.buf);
+        const auto procs = lookup_fixedva_procs(pc.buf);
+        if (!procs.ext_prepare || !procs.ext_prepare(pc.buf)) {
+            // 与 k8_alloc_chunk 的 fail-closed 回滚一致：只有确认 DSP unmap 成功才释放；
+            // 否则 quarantine（进程级泄漏，无 UAF）。
+            const bool unmapped = procs.ext_unmap && procs.ext_unmap(pc.buf);
+            const auto act = llama_moe::classify_prepare(false, unmapped);
+            if (act == llama_moe::prepare_action::free_buffer) {
+                ggml_backend_buffer_free(pc.buf);
+                ggml_free(pc.ctx);
+                pc.buf = nullptr;
+                pc.ctx = nullptr;
+            } else {
+                moe_log("chunk-pool: ext_prepare failed and unmap unconfirmed; quarantine buffer (intentional leak)");
+                chunk_paging_alloc_blocked = true;
+                pc.unmap_failed = true;
+                // The backing stays mapped on the DSP; record it exactly once before
+                // dropping the staging pointers so mapped-bytes / bank-fallback
+                // guards see the quarantined bytes.
+                paging_quarantined_bytes += pc.bytes;
+                pc.buf = nullptr;   // 不释放，交给 quarantine
+                pc.ctx = nullptr;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /// 压力 release：把一个**空闲**池 chunk unmap+free，真正把内存还回 OS。
+    /// 只处理 owner==-1（已在 free 栈里）的 chunk；floor 以下不动。
+    size_t trim_chunk_pool_one() {
+        if (!chunk_paging_pool_trim || chunk_pool_ledger.free.empty()) return 0;
+        if (decode_active.load(std::memory_order_relaxed) != 0) return 0;
+        lookahead.drain();
+        if (chunk_pool_alive <= chunk_pool_floor) return 0;
+        const int32_t idx = chunk_pool_ledger.free.back();
+        auto & pc = chunk_pool[(size_t) idx];
+        if (!pc.buf || !pc.ctx) return 0;
+        if (pc.unmap_failed) return 0;
+        // The destination stack is only known after ext_unmap(). Reserve all
+        // three before taking the free index: a bad_alloc here leaves the free
+        // stack and the DSP mapping untouched, and the post-unmap commit below
+        // cannot allocate. Otherwise an unmapped/freed chunk could escape the
+        // ledger (and mapped-bytes recompute) under low memory.
+        if (!llama_moe::reserve_pool_trim_slots(chunk_pool_ledger.vacant,
+                    chunk_pool_ledger.quarantined, chunk_pool_ledger.unmapped)) {
+            moe_log("chunk-pool: trim ledger reserve failed pool=%d; keep free entry (no unmap)",
+                    (int) idx);
+            return 0;
+        }
+        chunk_pool_ledger.free.pop_back();
+        const size_t bytes = pc.bytes;
+        const auto procs = lookup_fixedva_procs(pc.buf);
+        const bool inject_fail = moe_chunk_paging_fail_pool_unmap();
+        const bool unmapped = !inject_fail && procs.ext_unmap && procs.ext_unmap(pc.buf);
+        if (inject_fail) {
+            moe_log("chunk-pool: TEST fault_injection pool unmap fail pool=%d", (int) idx);
+        }
+        const auto action = llama_moe::classify_trim(true, true, false, unmapped,
+                chunk_paging_pool_unmap_only);
+        if (action == llama_moe::trim_action::quarantine) {
+            // DSP unmap 未确认：不能 free（否则 UAF/设备 reboot 风险）。
+            // 从 free 栈摘掉并标 quarantine；mapped 账本保持不变。
+            pc.unmap_failed = true;
+            chunk_pool_ledger.push_quarantined(idx);
+            sync_pool_pager_budget();
+            moe_log("chunk-pool: trim unmap NOT confirmed pool=%d; quarantine (intentional leak, no UAF)", (int) idx);
+            return 0;
+        }
+        if (action == llama_moe::trim_action::unmap_only) {
+            // 诊断臂：只确认 DSP unmap，不 free host buffer/ctx；不可复用、不报 reclaim 字节。
+            pc.unmapped_only = true;
+            chunk_pool_ledger.push_unmapped(idx);
+            const bool accounted = llama_moe::release_pool_mapped_bytes(
+                    chunk_pool_bytes, chunk_pool_host_retained_bytes, bytes, true);
+            if (!accounted) {
+                moe_log("chunk-pool: unmap-only mapped ledger underflow pool=%d bytes=%zu "
+                        "mapped=%zu; clamped", (int) idx, bytes, chunk_pool_bytes);
+            }
+            sync_pool_pager_budget();
+            recompute_window_bytes();
+            pool_check_invariants("unmap-only");
+            moe_log("chunk-pool: unmap-only pool=%d mapped=%.2f MiB host_retained=%.2f MiB "
+                    "(DSP unmapped, host buffer retained; diagnostic)",
+                    (int) idx, chunk_pool_bytes / 1024.0 / 1024.0,
+                    chunk_pool_host_retained_bytes / 1024.0 / 1024.0);
+            if (chunk_paging_trace) {
+                moe_profile_log("{\"ev\":\"chunk-pool-unmap-only\",\"pool\":%d,"
+                        "\"bytes\":%zu,\"alive\":%d,\"mapped_bytes\":%zu,"
+                        "\"host_retained_bytes\":%zu}",
+                        (int) idx, bytes, (int) chunk_pool_alive, chunk_paging_mapped_bytes,
+                        chunk_pool_host_retained_bytes);
+            }
+            return 0;
+        }
+        ggml_backend_buffer_free(pc.buf);
+        ggml_free(pc.ctx);
+        pc.buf = nullptr;
+        pc.ctx = nullptr;
+        pc.tensors = {};
+        pc.bytes = 0;
+        if (!llama_moe::release_pool_mapped_bytes(
+                chunk_pool_bytes, chunk_pool_host_retained_bytes, bytes, false)) {
+            moe_log("chunk-pool: trim mapped ledger underflow pool=%d bytes=%zu mapped=%zu; "
+                    "clamped", (int) idx, bytes, chunk_pool_bytes);
+        }
+        --chunk_pool_alive;
+        chunk_pool_ledger.vacant.push_back(idx);
+        pool_check_invariants("trim");
+        sync_pool_pager_budget();
+        recompute_window_bytes();
+        if (chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"chunk-pool-trim\",\"pool\":%d,\"alive\":%d,"
+                    "\"bytes_freed\":%zu,\"mapped_bytes\":%zu,\"generation\":%llu}",
+                    (int) idx, (int) chunk_pool_alive, bytes, chunk_paging_mapped_bytes,
+                    (unsigned long long) window_generation);
+        }
+        return bytes;
+    }
+
+    /// 压力 restore：把 trim 掉的池 chunk 重新创建并 map 一次（只补到 target）。
+    size_t restore_chunk_pool_one(int64_t pressure_reserve_kib = 0) {
+        if (chunk_paging_alloc_blocked || chunk_pool_alive >= chunk_pool_target) return 0;
+        if (default_global && chunk_pool_share_slots) {
+            const int64_t reserve_kib = std::max({pressure_reserve_kib, chunk_paging_grow_floor_kb,
+                    (int64_t) moe_chunk_paging_grow_high_mb() * 1024});
+            if (pressure_read_avail_kb() < reserve_kib + (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024))
+                return 0;
+        }
+        int32_t idx = -1;
+        const bool reuse = !chunk_pool_ledger.vacant.empty();
+        if (reuse) idx = chunk_pool_ledger.vacant.back();
+        else idx = (int32_t) chunk_pool.size();
+        // Reserve the directory entry and the free-stack slot *before* creating
+        // the DSP mapping. Publishing must not allocate: otherwise a bad_alloc
+        // after make_pool_entry() would leave a mapped buffer outside the
+        // directory (no teardown, no quarantine accounting) under low memory.
+        // A failure here changes nothing: the vacant index is still on the stack
+        // and no mapping exists.
+        bool reserved = true;
+        if (chunk_paging_test_fail_pool_publish > 0) {
+            --chunk_paging_test_fail_pool_publish;
+            moe_log("chunk-pool: TEST fault_injection pool publish reserve fail (remaining %d) "
+                    "alive=%d entries=%zu free=%zu vacant=%zu mapped=%zu",
+                    (int) chunk_paging_test_fail_pool_publish, (int) chunk_pool_alive,
+                    chunk_pool.size(), chunk_pool_ledger.free.size(),
+                    chunk_pool_ledger.vacant.size(), chunk_paging_mapped_bytes);
+            reserved = false;
+        } else {
+            reserved = llama_moe::reserve_pool_publish_slot(
+                    chunk_pool, chunk_pool_ledger.free, !reuse);
+        }
+        if (!reserved) {
+            pool_check_invariants("pool-publish-fail");
+            return 0;
+        }
+        if (reuse) chunk_pool_ledger.vacant.pop_back();
+        chunk_pool_entry pc;
+        if (!make_pool_entry(pc)) {
+            if (reuse) chunk_pool_ledger.vacant.push_back(idx);
+            return 0;
+        }
+        // From here on the entry vector and free stack have capacity, and both
+        // chunk_pool_entry and int32_t are nothrow-movable/copyable. No
+        // allocation can escape between the mapping and its directory publish.
+        static_assert(std::is_nothrow_move_constructible<chunk_pool_entry>::value &&
+                      std::is_nothrow_move_assignable<chunk_pool_entry>::value,
+                      "chunk_pool_entry must stay nothrow-movable for atomic publish");
+        if (reuse) {
+            chunk_pool[(size_t) idx] = std::move(pc);
+        } else {
+            chunk_pool.push_back(std::move(pc));
+        }
+        chunk_pool_ledger.free.push_back(idx);
+        chunk_pool_bytes += chunk_pool[(size_t) idx].bytes;
+        ++chunk_pool_alive;
+        pool_check_invariants("restore");
+        sync_pool_pager_budget();
+        recompute_window_bytes();
+        if (chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"chunk-pool-restore\",\"pool\":%d,\"alive\":%d,"
+                    "\"bytes\":%zu,\"mapped_bytes\":%zu,\"generation\":%llu}",
+                    (int) idx, (int) chunk_pool_alive, chunk_pool[(size_t) idx].bytes,
+                    chunk_paging_mapped_bytes, (unsigned long long) window_generation);
+        }
+        return chunk_pool[(size_t) idx].bytes;
+    }
+
+    /// debug-only：检查 owner / free-list / vacant 的唯一性与索引范围。
+    void pool_check_invariants(const char * where) {
+        if (!chunk_paging_pool_debug) return;
+        if (!chunk_pool_ledger.check(nullptr, chunk_pool_share_slots)) {
+            moe_log("POOLDBG %s: ledger check failed", where);
+        }
+        std::vector<int32_t> mark(chunk_pool.size(), 0);
+        for (int32_t idx : chunk_pool_ledger.free) {
+            if (idx < 0 || (size_t) idx >= chunk_pool.size()) {
+                moe_log("POOLDBG %s: free idx out of range %d", where, (int) idx);
+                continue;
+            }
+            if (mark[(size_t) idx]++ != 0) {
+                moe_log("POOLDBG %s: duplicate free idx %d", where, (int) idx);
+            }
+        }
+        for (size_t il = 0; il < chunk_pool_ledger.owner.size(); ++il) {
+            for (size_t g = 0; g < chunk_pool_ledger.owner[il].size(); ++g) {
+                const int32_t idx = chunk_pool_ledger.owner[il][(size_t) g];
+                if (idx < 0) continue;
+                if ((size_t) idx >= chunk_pool.size()) {
+                    moe_log("POOLDBG %s: owner out of range layer=%zu g=%zu idx=%d", where, il, g, (int) idx);
+                    continue;
+                }
+                if (mark[(size_t) idx]++ != 0 && !chunk_pool_share_slots) {
+                    moe_log("POOLDBG %s: owner duplicates free/vacant/owner idx=%d layer=%zu g=%zu",
+                            where, (int) idx, il, g);
+                }
+                if (!chunk_pool[(size_t) idx].buf && !chunk_pool[(size_t) idx].slots) {
+                    moe_log("POOLDBG %s: owner points to empty entry idx=%d layer=%zu g=%zu",
+                            where, (int) idx, il, g);
+                }
+            }
+        }
+        for (int32_t idx : chunk_pool_ledger.vacant) {
+            if (idx < 0 || (size_t) idx >= chunk_pool.size()) {
+                moe_log("POOLDBG %s: vacant idx out of range %d", where, (int) idx);
+            } else if (mark[(size_t) idx]++ != 0) {
+                moe_log("POOLDBG %s: vacant duplicates free/owner idx=%d", where, (int) idx);
+            }
+        }
+    }
+
+    /// trim/restore 后让 pager 的逻辑 cap 跟随“可用池条目”，避免继续 offer 不可能的 alloc。
+    /// 不可用 = 已 trim 掉（vacant）或 unmap 未确认 quarantine 的条目。
+    void sync_pool_pager_budget() {
+        if (!pager || chunk_paging_pool_chunks_eff <= 0 || !chunk_paging_pool_churn) return;
+        // Shared backings grow on demand; physical entries and logical bindings
+        // have different budgets. Allocation enforces the physical pool limit.
+        if (chunk_pool_share_slots) return;
+        const int32_t base = pager->n_layers() * pager->base_chunks();
+        const int32_t cap = chunk_pool_budget_cap > 0 ? chunk_pool_budget_cap
+                                                      : base + chunk_pool_target;
+        const int32_t usable = std::max(0, chunk_pool_alive
+                - (int32_t) chunk_pool_ledger.quarantined.size()
+                - (int32_t) chunk_pool_ledger.unmapped.size());
+        int32_t want = std::min(cap, base + usable);
+        want = std::max(want, base);
+        pager->set_budget(want);
+        chunk_paging_budget_chunks = want;
+    }
+
+    void init_chunk_pool(int64_t pressure_reserve_kib = 0) {
+        if (!chunk_paging || chunk_paging_pool_chunks_eff <= 0) {
+            return;
+        }
+        if (chunk_paging_layers.empty()) {
+            return;
+        }
+        const size_t il0 = (size_t) chunk_paging_layers[0];
+        if (il0 >= window_arenas.size() || !window_arenas[il0]) {
+            throw std::runtime_error("chunk-pool: first paging layer has no arena");
+        }
+        auto & arena0 = *window_arenas[il0];
+        if (arena0.k8_entries.size() != 3) {
+            throw std::runtime_error("chunk-pool: requires the 3-family split layout");
+        }
+        // A pool entry carries the first layer's physical tensor layout. Each
+        // participating layer must address identical rows in all three families.
+        for (int32_t il : chunk_paging_layers) {
+            const auto & arena = window_arenas.at((size_t) il);
+            if (!arena || arena->k8_entries.size() != arena0.k8_entries.size()) {
+                throw std::runtime_error(format("chunk-pool: incompatible family count at layer %d", il));
+            }
+            for (size_t i = 0; i < arena0.k8_entries.size(); ++i) {
+                const auto & a = arena0.k8_entries[i];
+                const auto & b = arena->k8_entries[i];
+                if (a.fam != b.fam || !a.view || !b.view || a.view->type != b.view->type ||
+                    !ggml_are_same_shape(a.view, b.view) || !ggml_are_same_stride(a.view, b.view) ||
+                    ggml_backend_buffer_get_type(a.view->buffer) != ggml_backend_buffer_get_type(b.view->buffer)) {
+                    throw std::runtime_error(format("chunk-pool: incompatible weight layout at layer %d family %zu", il, i));
+                }
+            }
+        }
+        const int32_t n = chunk_paging_pool_chunks_eff;
+        // owner 的列数必须是 pager 的 chunks_per_layer()，不能假设等于 chunk_slots：
+        // W/chunk_slots 可以大于 chunk_slots（小 top-k 时 K 也可能大于它）。
+        chunk_pool_ledger.init(layers.size(), (size_t) pager->chunks_per_layer());
+        chunk_pool.clear();
+        chunk_pool_ledger.free.clear();
+        chunk_pool_ledger.vacant.clear();
+        // Shared mode first appends one descriptor per layer/base chunk, then
+        // growth chunks on demand. Reserve both groups up front: a later
+        // reallocation inside restore_chunk_pool_one() would otherwise be the
+        // only allocation between a DSP mapping and its directory entry.
+        const size_t base_entries = chunk_pool_share_slots
+                ? chunk_paging_layers.size() * (size_t) pager->base_chunks()
+                : 0;
+        chunk_pool.reserve(base_entries + (size_t) n);
+        chunk_pool_ledger.free.reserve((size_t) n);
+        chunk_pool_buft = ggml_backend_buffer_get_type(arena0.k8_entries[0].view->buffer);
+        for (size_t fi = 0; fi < chunk_pool_src.size(); ++fi) {
+            chunk_pool_src[fi] = arena0.k8_entries[fi].view;
+            if (chunk_pool_share_slots) {
+                const auto * src = chunk_pool_src[fi];
+                const auto dev = ggml_backend_buft_get_device(chunk_pool_buft);
+                const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+                const auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert") : nullptr;
+                const char * dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+                if (!pack || !dir || !*dir)
+                    throw std::runtime_error("chunk-pool: shared slots require offline tiled weights");
+                chunk_pool_slot_bytes[fi] = pack(nullptr, nullptr, src->type, src->ne[0], src->ne[1]);
+                if (!chunk_pool_slot_bytes[fi]) throw std::runtime_error("chunk-pool: unsupported shared weight layout");
+            }
+        }
+        const char * pressure_mode = std::getenv("LLAMA_MOE_GLOBAL_PRESSURE");
+        global_pressure = chunk_pool_share_slots && chunk_paging_pool_trim &&
+                          (pressure_mode ? std::strcmp(pressure_mode, "1") == 0 : default_global);
+        if (const char * mode = getenv("LLAMA_MOE_TEST_RECLAIM_MODE")) {
+            reclaim_experiment = mode;
+            if (!chunk_pool_share_slots || (reclaim_experiment != "mixed-drop" &&
+                reclaim_experiment != "mixed-keep" && reclaim_experiment != "temperature-drop"))
+                throw std::runtime_error("invalid reclaim experiment configuration");
+            const char * path = getenv("LLAMA_MOE_TEST_CLASSES");
+            FILE * f = path ? fopen(path, "rb") : nullptr;
+            reclaim_classes.resize(layers.size() * (size_t)n_expert);
+            if (!f) throw std::runtime_error("missing expert temperature classes");
+            const bool ok = fread(reclaim_classes.data(), 1, reclaim_classes.size(), f) == reclaim_classes.size() && fgetc(f) == EOF;
+            fclose(f);
+            if (!ok) throw std::runtime_error("incorrect expert class file size");
+        }
+        if (chunk_pool_share_slots) {
+            for (int32_t il : chunk_paging_layers) {
+                auto & st = layers[(size_t) il];
+                auto & arena = *window_arenas[(size_t) il];
+                if (st.dec_pack_order.size() != st.shared_pack_order.size())
+                    throw std::runtime_error("chunk-pool: missing packed family order");
+                for (size_t i = 0; i < st.shared_pack_order.size(); ++i) {
+                    const int fam = st.dec_bind_fams.at(st.dec_pack_order[i]);
+                    const auto & entries = arena.k8_entries;
+                    const auto entry = std::find_if(entries.begin(), entries.end(),
+                            [&](const auto & e) { return e.fam == fam; });
+                    if (entry == entries.end()) throw std::runtime_error("chunk-pool: missing packed family");
+                    st.shared_pack_order[i] = (size_t) (entry - entries.begin());
+                }
+                if (reclaim_experiment == "temperature-drop") st.placement_classes = &reclaim_classes[(size_t)il*n_expert];
+                // Preserve the worst simultaneous decode union and pending
+                // prefetch capacity while lending holes from any base group.
+                const int64_t floor = std::min<int64_t>(n_expert,
+                        (int64_t) window_max_rows * model.hparams.n_expert_used) + prefetch_slots;
+                st.spare_base_slots.store((int32_t) std::max<int64_t>(0, pager->base_slots() - floor));
+                for (int32_t g = 0; g < pager->base_chunks(); ++g) {
+                    chunk_pool_entry pc;
+                    for (size_t f = 0; f < pc.tensors.size(); ++f)
+                        pc.tensors[f] = arena.k8_entries[f].peers[(size_t) g];
+                    pc.slots.reset(new llama_moe::shared_chunk_slots(st.k8_group_width));
+                    pc.slots->primary = st.shared_binding_base + g;
+                    pc.slots->loan_budget = &st.spare_base_slots;
+                    pc.slots->bindings = 1;
+                    st.shared_chunks[(size_t) g] = pc.slots.get();
+                    chunk_pool_ledger.owner[(size_t) il][(size_t) g] = (int32_t) chunk_pool.size();
+                    // Arena owns the tensors and backing. Pool descriptor owns only slot metadata.
+                    chunk_pool.push_back(std::move(pc));
+                }
+            }
+        }
+        chunk_pool_target = n;
+        chunk_pool_alive = chunk_pool_share_slots ? 0 : n;
+        size_t total_bytes = 0;
+        for (int32_t i = 0; i < chunk_pool_alive; ++i) {
+            chunk_pool_entry pc;
+            if (!make_pool_entry(pc)) {
+                throw std::runtime_error("chunk-pool: entry creation failed");
+            }
+            total_bytes += pc.bytes;
+            chunk_pool_ledger.free.push_back(i);
+            chunk_pool.push_back(std::move(pc));
+        }
+        chunk_pool_bytes = total_bytes;
+        if (default_global && chunk_pool_share_slots) {
+            while (chunk_pool_alive < chunk_pool_target && restore_chunk_pool_one(pressure_reserve_kib) > 0) {
+                // Each allocation rechecks available memory before mapping the next chunk.
+            }
+        }
+        recompute_window_bytes();
+        moe_log("chunk-paging: pool chunks=%d bytes=%.2f MiB mapped=%.2f MiB host_retained=%.2f MiB "
+                "(base %d + pool %d maps)",
+                n, (double) chunk_pool_bytes / 1024.0 / 1024.0,
+                (double) chunk_paging_mapped_bytes / 1024.0 / 1024.0,
+                (double) chunk_pool_host_retained_bytes / 1024.0 / 1024.0,
+                (int) chunk_paging_layers.size(), chunk_pool_alive);
+        if (chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"chunk-paging-pool\",\"chunks\":%d,\"bytes\":%zu,"
+                    "\"mapped_bytes\":%zu,\"host_retained_bytes\":%zu,\"free\":%d,"
+                    "\"generation\":%llu}",
+                    n, chunk_pool_bytes, chunk_paging_mapped_bytes,
+                    chunk_pool_host_retained_bytes,
+                    (int) chunk_pool_ledger.free.size(),
+                    (unsigned long long) window_generation);
+        }
+    }
+
+    void free_chunk_pool() {
+        for (auto & pc : chunk_pool) {
+            if (pc.unmap_failed) {
+                paging_quarantined_bytes += pc.bytes;
+                continue;   // quarantine：不释放（进程退出时泄漏，但无 UAF）
+            }
+            if (pc.buf) {
+                if (!pc.unmapped_only) {
+                    const auto procs = lookup_fixedva_procs(pc.buf);
+                    const bool unmapped = procs.ext_unmap && procs.ext_unmap(pc.buf);
+                    if (!unmapped) {
+                        paging_quarantined_bytes += pc.bytes;
+                        continue;   // fail-closed
+                    }
+                }
+                ggml_backend_buffer_free(pc.buf);
+            }
+            if (pc.ctx) ggml_free(pc.ctx);
+        }
+        chunk_pool.clear();
+        chunk_pool_ledger.clear();
+        chunk_pool_bytes = 0;
+        chunk_pool_host_retained_bytes = 0;
+        chunk_pool_target = 0;
+        chunk_pool_alive = 0;
+        chunk_pool_budget_cap = 0;
+        chunk_pool_src = {};
+        chunk_pool_buft = nullptr;
+    }
+
+    /// 清掉所有与「哪些层参与分页」相关的运行期状态（不碰 pager / 池本身）。
+    /// 只用于 init 早期：pager 还没建出来的时候。
+    void clear_chunk_paging_state() {
+        chunk_paging_layers.clear();
+        chunk_paging_layer_slot.clear();
+        chunk_paging_base_chunks = 0;
+    }
+
+    /// decode 窗口丢了（arena 构建失败 / dec 绑定失败）之后的 paging 决策：
+    /// 分页依赖「每层一个活 arena + dec 绑定」，窗口一关就不能继续分页。
+    ///   - 显式 `LLAMA_MOE_CHUNK_PAGING=1`：用户要求的路径不可用 → 明确报错；
+    ///   - auto（default_global）：同步关掉 paging 并清空参与层列表，让
+    ///     init_chunk_paging()/init_chunk_pool() 直接返回，继续跑共享 bank。
+    /// 曾经的 bug：只 free_arenas() + decode_window=0，chunk_paging 仍为真、
+    /// chunk_paging_layers 非空，init_chunk_paging() 在空 window_arenas 上越界。
+    void disable_chunk_paging_after_window_loss(const std::string & why, const char * stage) {
+        if (!chunk_paging) {
+            return;
+        }
+        if (!default_global) {
+            throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING=1: " + why +
+                    " (the chunk pager needs one live arena per layer)");
+        }
+        chunk_paging = false;
+        clear_chunk_paging_state();
+        moe_log("chunk-paging: auto-selected paging disabled after %s; "
+                "continuing on the shared bank (window closed)", stage);
+    }
+
+    /// Sum of the real base arenas used by both init_chunk_paging() and the
+    /// auto byte gate. Returns 0 if any paging layer has no arena; callers let
+    /// the normal init path report the missing arena instead of silently
+    /// switching layouts.
+    size_t chunk_paging_base_bytes_from_arenas() const {
+        size_t base_bytes = 0;
+        for (const int32_t il : chunk_paging_layers) {
+            if (il < 0 || (size_t) il >= window_arenas.size() ||
+                    !window_arenas[(size_t) il]) {
+                return 0;
+            }
+            base_bytes += window_arenas[(size_t) il]->bytes;
+        }
+        return base_bytes;
+    }
+
+    /// P1: after build_arenas() the paging layout is physically known. Auto
+    /// selection must use the same per-chunk bytes as init_chunk_paging()
+    /// (base_bytes / n_pl / base_n over the real arena get_size values) before
+    /// it commits to the global pool. If MAX_MAPS/reserve and the byte budget
+    /// leave no growth chunk, the caller must rebuild the ordinary per-layer
+    /// window (construction) or stay on the shared bank (recovery) instead of
+    /// letting init_chunk_paging() throw on a zero-sized pool. Explicit
+    /// LLAMA_MOE_GLOBAL_POOL=1 is left alone so its original hard error stays.
+    /// Returns false when auto paging has no growth chunk.
+    bool chunk_paging_auto_byte_gate() {
+        if (!chunk_paging ||
+                !llama_moe::auto_paging_byte_gate_applies(
+                        default_global, moe_chunk_paging_global_pool())) {
+            return true;
+        }
+        if (ownership_group != 1) {
+            return true;
+        }
+        const int32_t n_pl = (int32_t) chunk_paging_layers.size();
+        if (n_pl <= 0 || chunk_slots <= 0 || window_arenas.empty()) {
+            return true;
+        }
+        const size_t il0 = (size_t) chunk_paging_layers[0];
+        if (il0 >= layer_width.size() || layer_width[il0] <= 0) {
+            return true;
+        }
+        // All auto layers have the same 88-slot width and the same chunk_slots;
+        // init_chunk_paging() likewise derives chunks from the first layer.
+        const int32_t chunks = layer_width[il0] / chunk_slots;
+        const int32_t base_n = std::max(1, chunk_paging_base_chunks);
+        const size_t base_bytes = chunk_paging_base_bytes_from_arenas();
+        if (base_bytes == 0) {
+            // Let init_chunk_paging() report the missing arena; do not silently
+            // rebuild a different layout here.
+            return true;
+        }
+        if (llama_moe::pool_auto_growth_capacity_from_base(
+                chunk_paging_pool_chunks, n_pl, chunks, chunk_paging_budget_mb,
+                base_bytes, chunk_paging_max_maps, chunk_paging_map_reserve, base_n)) {
+            return true;
+        }
+        moe_log("chunk-paging: auto selection disabled after arena build: "
+                "base_bytes=%zu chunk_bytes=%zu budget_mb=%d max_maps=%d reserve=%d "
+                "leave no growth chunk",
+                base_bytes,
+                llama_moe::pool_chunk_bytes_from_base(base_bytes, n_pl, base_n),
+                (int) chunk_paging_budget_mb, (int) chunk_paging_max_maps,
+                (int) chunk_paging_map_reserve);
+        return false;
+    }
+
+    /// arena / dec binding 就绪后：校验 chunk 拓扑、建 pager、只映射 base chunk。
+    void init_chunk_paging(bool restoring_at_boundary = false) {
+        if (!chunk_paging) {
+            return;
+        }
+        const int32_t K = (int32_t) moe_k8_backings();
+        const int32_t n_pl = (int32_t) chunk_paging_layers.size();
+        // 先校验再索引：配置阶段只覆盖「有 decode 窗口的启用层」，而 arena 只在
+        // decode_window>0 且绑定成功时才存在。任何一个分页层没有 arena（例如
+        // build_arenas() 失败后走了 free_arenas()）都在这里明确拒绝，不能先读
+        // chunk_paging_layers[0] / window_arenas[il]。
+        if (n_pl <= 0) {
+            throw std::runtime_error("chunk-paging: no layer is eligible for paging");
+        }
+        if (window_arenas.empty() || (size_t) chunk_paging_layers[0] >= layer_width.size()) {
+            throw std::runtime_error(
+                "chunk-paging: no decode-window arena (build_arenas() failed or the window was "
+                "closed); refusing to start the pager without per-layer arenas");
+        }
+        const int32_t width = layer_width[(size_t) chunk_paging_layers[0]];
+        // per = 每个 chunk 的 slot 数（= chunk_slots），不是 chunk 数。
+        // 2026-11-19 真机 D2 首次运行暴露：写成 width/chunk_slots 会把 8（chunk 数）
+        // 当成 slot 数去比对 base tensor 的 ne[2]（=10），init 直接拒绝。
+        const int32_t per = chunk_slots;
+        const int32_t chunks = width / chunk_slots;
+
+        chunk_paging_layer_slot.assign(layers.size(), -1);
+        for (int32_t pl = 0; pl < n_pl; ++pl) {
+            chunk_paging_layer_slot[(size_t) chunk_paging_layers[(size_t) pl]] = pl;
+        }
+
+        ggml_backend_buffer_type_t family_buft = nullptr;
+        for (int32_t pl = 0; pl < n_pl; ++pl) {
+            const size_t il = (size_t) chunk_paging_layers[(size_t) pl];
+            auto & st = layers[il];
+            if (il >= window_arenas.size()) {
+                throw std::runtime_error(format("chunk-paging: layer %zu has no arena slot "
+                        "(arenas=%zu)", il, window_arenas.size()));
+            }
+            auto & arena = window_arenas[il];   // ownership_group==1 → arena index == layer
+            if (!arena) {
+                throw std::runtime_error(format("chunk-paging: layer %zu has no arena", il));
+            }
+            if (arena->k8_view) {
+                throw std::runtime_error("chunk-paging: K8 view layout is not supported");
+            }
+            if (arena->k8_entries.size() != 3 || arena->parts.size() != (size_t) chunks) {
+                throw std::runtime_error(format(
+                    "chunk-paging: layer %zu requires the 3-family split layout with one part "
+                    "per chunk (entries=%zu parts=%zu chunks=%d)",
+                    il, arena->k8_entries.size(), arena->parts.size(), (int) chunks));
+            }
+            bool fam_seen[4] = { false, false, false, false };
+            for (const auto & ke : arena->k8_entries) {
+                if (ke.fam <= 0 || ke.fam >= 4 || fam_seen[ke.fam]) {
+                    throw std::runtime_error(format(
+                        "chunk-paging: layer %zu requires exactly families gate/up/down (fam=%d)",
+                        il, ke.fam));
+                }
+                fam_seen[ke.fam] = true;
+                if (!ke.view || !ke.view->buffer || ke.view->ne[2] != per) {
+                    throw std::runtime_error(format(
+                        "chunk-paging: layer %zu family %d base chunk is not a %d-slot backing",
+                        il, ke.fam, (int) per));
+                }
+                if (ke.peers.size() != (size_t) K || ke.peers[0] != ke.view) {
+                    throw std::runtime_error(format(
+                        "chunk-paging: layer %zu family %d peer table must have K=%d entries",
+                        il, ke.fam, (int) K));
+                }
+                // P1：base chunk 0..base-1 都必须已绑定（rows>1 时不止 chunk 0）。
+                const int32_t n_base_this = std::max(1, chunk_paging_base_chunks);
+                for (int32_t b = 0; b < n_base_this; ++b) {
+                    if (b >= (int32_t) ke.peers.size() || !ke.peers[(size_t) b] ||
+                        !ke.peers[(size_t) b]->buffer) {
+                        throw std::runtime_error(format(
+                            "chunk-paging: layer %zu family %d base chunk %d is not backed "
+                            "(base chunks=%d, K=%d)",
+                            il, ke.fam, (int) b, (int) n_base_this, (int) K));
+                    }
+                }
+                if (!moe_slab_bind_sparse_proc(ke.view)) {
+                    throw std::runtime_error(
+                        "chunk-paging: backend has no ggml_backend_slab_bind_sparse");
+                }
+                auto buft = ggml_backend_buffer_get_type(ke.view->buffer);
+                if (!family_buft) {
+                    family_buft = buft;
+                } else if (family_buft != buft) {
+                    throw std::runtime_error(
+                        "chunk-paging: the 3 families must share one buffer type "
+                        "(a chunk is a single backing)");
+                }
+            }
+            // P1：base part 张量数 = 3 family × base_chunks（rows==1 时仍是 3）。
+            if (arena->parts[0].tensors.size() != (size_t) (3 * std::max(1, chunk_paging_base_chunks))) {
+                throw std::runtime_error(format(
+                    "chunk-paging: layer %zu base part must hold exactly 3×%d tensors (got %zu)",
+                    il, (int) std::max(1, chunk_paging_base_chunks),
+                    arena->parts[0].tensors.size()));
+            }
+            const auto procs = lookup_fixedva_procs(arena->parts[0].buf);
+            if (!procs.ext_prepare || !procs.ext_unmap) {
+                throw std::runtime_error(
+                    "chunk-paging: requires ggml_backend_extended_prepare_buffer and "
+                    "ggml_backend_extended_unmap_buffer");
+            }
+            st.k8_group_width = per;
+            if (global_spare_target) st.global_clock = &global_access_age;
+            if (chunk_pool_share_slots) st.shared_binding_base = 1 + (int32_t) il * 8;
+            // 只常驻 base chunk（chunk 0..base-1）；其余 chunk 的 slot 在页表里标记为
+            // absent（inactive）。base 数见上面 P1 的公式（rows==1 时也要
+            // 覆盖 top_k + 预读保留位，不再恒为 1）。
+            const uint32_t base_mask = (1u << std::max(1, std::min(chunk_paging_base_chunks, K))) - 1u;
+            st.k8_missing = (uint8_t) (((1u << K) - 1u) & ~base_mask);
+        }
+
+        // 预算：默认 0 = 全窗（容量与今天一致，只是延迟分配 + 可逐 chunk 回收）。
+        llama_moe::chunk_pager::config cfg;
+        cfg.n_layers = n_pl;
+        cfg.slots_per_layer = width;
+        cfg.slots_per_chunk = chunk_slots;
+        cfg.max_resident_chunks = 0;
+        cfg.hot_age = chunk_paging_hot_age;
+        // P1：base chunk 数由批宽推导（rows × top_k + 预读保留位，rows==1 也计入）。
+        // 0 = 让 pager 按 required_base_slots() 自己推导（与这里的公式同源）。
+        // base_chunks_for() 推导装不下时会截到 chunks/layer-1，随后构造器的 base
+        // 容量校验会拒绝 —— 不允许"静默少 base、运行期再抛容量不足"。
+        cfg.base_chunks = 0;
+        cfg.rows = std::max<int32_t>(1, window_max_rows);
+        cfg.n_expert_used = (int32_t) model.hparams.n_expert_used;
+        cfg.n_expert = (int32_t) n_expert;
+        // 让 pager 的自动推导与上面的显式 base_chunks 用同一套规则（见 P1 的 base 容量）。
+        cfg.prefetch_slots = (int32_t) prefetch_slots;
+        cfg.grow_burst = chunk_paging_grow_burst;
+        // P2：内存富余门限（0 = 关闭，默认路径不读 /proc、行为不变）。
+        cfg.grow_floor_kb = chunk_paging_grow_floor_kb;
+
+        size_t base_bytes = 0;
+        for (int32_t pl = 0; pl < n_pl; ++pl) {
+            base_bytes += window_arenas[(size_t) chunk_paging_layers[(size_t) pl]]->bytes;
+        }
+        // P1：base_bytes 现在含 **base_chunks 个** chunk（rows>1 时 >1）。单 chunk 字节
+        // 必须按 base_chunks 均分，否则 rows=4 时全窗字节会被放大 4 倍（账本/预算/
+        // 压力目标全部失真）。
+        const size_t base_n = (size_t) std::max(1, chunk_paging_base_chunks);
+        // Keep this exact formula shared with chunk_paging_auto_byte_gate():
+        // both use the physical arena get_size bytes divided by n_pl/base_n.
+        // The auto gate must not use layer_window_bytes_per_slot()'s raw
+        // prefill estimate, which is ~16% smaller on the W80/D8 model.
+        const size_t chunk_bytes_one = llama_moe::pool_chunk_bytes_from_base(
+                base_bytes, n_pl, (int32_t) base_n);
+        // 账本口径（ROADMAP §4.3 / moe-window-resize / check-w80-pressure 依赖）：
+        // window_bytes 保持"配置全窗字节"不变；paging 自己的"当前映射字节"另记。
+        chunk_paging_full_bytes = base_bytes * (size_t) chunks / base_n;
+        chunk_paging_mapped_bytes = base_bytes;
+        chunk_paging_chunk_bytes = chunk_bytes_one;
+        window_bytes = chunk_paging_full_bytes;
+        if (chunk_paging_budget_mb > 0) {
+            const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, chunk_bytes_one);
+            int64_t want = ((int64_t) chunk_paging_budget_mb * 1024 * 1024) / chunk_bytes;
+            want = std::max<int64_t>((int64_t) n_pl * (int64_t) base_n, want);   // 不低于 base 下限
+            want = std::min<int64_t>((int64_t) n_pl * chunks, want);             // 不超过全窗
+            cfg.max_resident_chunks = (int32_t) want;
+        }
+        // 映射数上限（防 HAP/DSP 侧大量小映射卡死；见 DEVICE-RESULTS §11.2/§12）。
+        // 与显式预算取较小者；默认 224。
+        // Each layer's permanent chunks share parts[0]. Only a growth chunk
+        // consumes another mapping. The pager budget is in logical chunks.
+        if (chunk_paging_max_maps > 0) {
+            const int64_t base_total = (int64_t) n_pl * base_n;
+            const int64_t map_budget = (int64_t) chunk_paging_max_maps - chunk_paging_map_reserve;
+            const int64_t growth_maps = std::max<int64_t>(0, map_budget - n_pl);
+            const int64_t total = (int64_t) n_pl * chunks;
+            const int64_t eff = std::min(total, base_total + growth_maps);
+            if (n_pl > map_budget) {
+                moe_log("chunk-paging: %d permanent mappings exceed MAX_MAPS(%d)-reserve(%d); growth disabled",
+                        (int) n_pl, (int) chunk_paging_max_maps, (int) chunk_paging_map_reserve);
+            }
+            if (eff < total && (cfg.max_resident_chunks == 0 || eff < cfg.max_resident_chunks)) {
+                cfg.max_resident_chunks = (int32_t) eff;
+                moe_log("chunk-paging: resident maps capped at %d chunks (full window %d); "
+                        "set LLAMA_MOE_CHUNK_MAX_MAPS=0 to disable", (int) eff, (int) total);
+            }
+        }
+        // 半全局池：池 chunk 在 init 一次性映射；pager 的常驻上限 = base + 池大小，
+        // 池耗尽时 next() 会先 free（返回池 chunk）再 alloc（全局 churn）。
+        if (chunk_paging_pool_chunks > 0) {
+            const int64_t max_extra = (int64_t) n_pl * (int64_t) (chunks - base_n);
+            // P1：单 chunk 字节要除以 base_chunks（base_bytes 含 base_chunks 个 chunk）。
+            const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, chunk_bytes_one);
+            const auto plan = llama_moe::plan_chunk_pool(
+                    chunk_paging_pool_chunks, n_pl, chunks, chunk_paging_budget_mb,
+                    (size_t) chunk_bytes, chunk_paging_max_maps, chunk_paging_map_reserve,
+                    chunk_paging_pool_churn, base_n);
+            const int64_t eff = plan.pool_chunks;
+            chunk_paging_pool_chunks_eff = (int32_t) eff;
+            if (eff < chunk_paging_pool_chunks) {
+                moe_log("chunk-paging: pool chunks clamped %d -> %d (window extra=%d, "
+                        "max_maps=%d reserve=%d budget_mb=%d)",
+                        (int) chunk_paging_pool_chunks, (int) eff, (int) max_extra,
+                        (int) chunk_paging_max_maps, (int) chunk_paging_map_reserve,
+                        (int) chunk_paging_budget_mb);
+            }
+            if (eff <= 0) {
+                if (chunk_paging_global_pool) {
+                    throw std::runtime_error("LLAMA_MOE_GLOBAL_POOL=1 but pool chunks clamp to 0; "
+                                             "increase LLAMA_MOE_CHUNK_POOL_CHUNKS / MAX_MAPS");
+                }
+                moe_log("chunk-paging: pool disabled by clamps (request=%d)",
+                        (int) chunk_paging_pool_chunks);
+            } else if (chunk_pool_share_slots) {
+                chunk_pool_budget_cap = cfg.max_resident_chunks;
+                moe_log("chunk-paging: shared pool physical limit=%d base chunks=%d",
+                        (int) eff, n_pl * base_n);
+            } else if (chunk_paging_pool_churn) {
+                // 池满后允许 pager free→alloc（跨层重平衡）。pager 的 free 候选**优先空 chunk**，
+                // 但允许回收 occupied warm chunk；只有在 mutex 获取失败时才强制 empty-only。
+                cfg.max_resident_chunks = plan.resident_budget;
+                chunk_pool_budget_cap = cfg.max_resident_chunks;
+                moe_log("chunk-paging: pool enabled chunks=%d budget_chunks=%d (churn ON; pager prefers empty, lock-fail empty-only)",
+                        (int) eff, (int) cfg.max_resident_chunks);
+            } else {
+                // 固定池、贪心分配，池耗尽后停止增长（不做预算 churn）。
+                cfg.max_resident_chunks = 0;
+                moe_log("chunk-paging: pool enabled chunks=%d budget_chunks=unlimited "
+                        "(pool-exhausted => growth stops, no churn)", (int) eff);
+            }
+        }
+        pager.reset(new llama_moe::chunk_pager(cfg));
+        if (pager->base_chunks() != chunk_paging_base_chunks) {
+            throw std::runtime_error(format("chunk-paging: pager base_chunks=%d disagrees with "
+                    "runtime base_chunks=%d", (int) pager->base_chunks(),
+                    (int) chunk_paging_base_chunks));
+        }
+        chunk_paging_budget_chunks = cfg.max_resident_chunks;
+
+        // 只映射 base chunk（显式 host+DSP map），绝不在 init 映射其余 chunk。
+        premap_chunk_paging_base(restoring_at_boundary);
+
+        moe_log("chunk-paging: on layers=%d width=%d slots/chunk=%d chunks/layer=%d "
+                "base_chunks/layer=%d (total %.2f MiB = %.2f MiB/layer) full=%.2f MiB budget_chunks=%d max_maps=%d "
+                "hot_age=%lld grow_burst=%d no_tick_grow=%d grow_floor_kb=%lld headroom=%d "
+                "rows=%d trace=%s",
+                n_pl, (int) width, (int) chunk_slots, (int) chunks,
+                (int) pager->base_chunks(), base_bytes / 1024.0 / 1024.0,
+                base_bytes / 1024.0 / 1024.0 / (double) std::max(1, n_pl),
+                chunk_paging_full_bytes / 1024.0 / 1024.0,
+                (int) chunk_paging_budget_chunks, (int) chunk_paging_max_maps,
+                (long long) chunk_paging_hot_age, (int) chunk_paging_grow_burst,
+                chunk_paging_test_no_tick_grow ? 1 : 0,
+                (long long) chunk_paging_grow_floor_kb,
+                chunk_paging_grow_headroom ? 1 : 0,
+                (int) cfg.rows,
+                chunk_paging_trace ? "on" : "off");
+        if (chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"chunk-paging-init\",\"layers\":%d,\"width\":%d,"
+                    "\"slots_per_chunk\":%d,\"grow_burst\":%d,\"max_maps\":%d,\"chunks_per_layer\":%d,\"base_bytes\":%zu,"
+                    "\"full_bytes\":%zu,\"budget_chunks\":%d,\"hot_age\":%lld,"
+                    "\"config_window_bytes\":%zu,\"mapped_bytes\":%zu,\"generation\":%llu,"
+                    "\"base_chunks\":%d,\"base_slots\":%d,\"rows\":%d,"
+                    "\"grow_floor_kb\":%lld,\"headroom\":%d}",
+                    (int) n_pl, (int) width, (int) chunk_slots, (int) chunk_paging_grow_burst,
+                    (int) chunk_paging_max_maps, (int) chunks, base_bytes, chunk_paging_full_bytes,
+                    (int) chunk_paging_budget_chunks,
+                    (long long) chunk_paging_hot_age, window_bytes, chunk_paging_mapped_bytes,
+                    (unsigned long long) window_generation,
+                    (int) pager->base_chunks(), (int) pager->base_slots(), (int) cfg.rows,
+                    (long long) chunk_paging_grow_floor_kb, chunk_paging_grow_headroom ? 1 : 0);
+        }
+    }
+
+    /// 显式映射每层的 base chunk（chunk 0）。与 K8-PREMAP 同一条 fail-closed 规则：
+    /// 失败抛异常（init 失败），成功后在 part 上留 premap_backing 标记。
+    void premap_chunk_paging_base(bool restoring_at_boundary) {
+        // Restore is called from a synchronized pressure boundary with lookahead drained.
+        if (restoring_at_boundary && (decode_active.load() || suspended_layer_width.empty())) {
+            throw std::runtime_error("chunk-paging restore requires a quiescent bank-only context");
+        }
+        if (!restoring_at_boundary &&
+                (graph_epoch != 0 || n_decode_step != 0 || n_prefill_ubatch != 0 || cur.n_layers != 0)) {
+            throw std::runtime_error("chunk-paging base premap requires ctor-time ownership (init only)");
+        }
+        size_t maps = 0;
+        uint64_t bytes = 0;
+        // P1：base 可能是多个 chunk（rows>1）——它们各自是一个独立 backing，但都在
+        // **同一批 parts 的 buffer 里**（同一个 buft 共享一个 part）。所以按 part 做
+        // 一次 ext_prepare 就覆盖了该层所有 base chunk；这里只校验"该 part 确实是
+        // base backing"，不重复映射。
+        const size_t n_base = (size_t) std::max(1, chunk_paging_base_chunks);
+        for (int32_t pl = 0; pl < (int32_t) chunk_paging_layers.size(); ++pl) {
+            const size_t il = (size_t) chunk_paging_layers[(size_t) pl];
+            auto & arena = *window_arenas[il];
+            for (auto & part : arena.parts) {
+                if (!part.buf) {
+                    continue;
+                }
+                bool is_base = false;
+                int32_t base_chunk = -1;
+                for (const auto & ke : arena.k8_entries) {
+                    for (size_t b = 0; b < n_base && b < ke.peers.size(); ++b) {
+                        if (ke.peers[b] && ke.peers[b]->buffer == part.buf) {
+                            is_base = true;
+                            base_chunk = (int32_t) b;
+                        }
+                    }
+                }
+                if (!is_base) {
+                    continue;   // 只映射 base chunk 的 backing
+                }
+                const auto procs = lookup_fixedva_procs(part.buf);
+                if (!procs.ext_prepare) {
+                    throw std::runtime_error("chunk-paging: backend has no extended_prepare proc");
+                }
+                part.premap_backing = true;   // prepare 开始后 unmap 状态不再确定
+                const size_t size = ggml_backend_buffer_get_size(part.buf);
+                const bool ok = procs.ext_prepare(part.buf);
+                if (!ok) {
+                    throw std::runtime_error(format(
+                        "chunk-paging: base chunk premap failed at layer=%zu (size=%zu); "
+                        "no other chunk was mapped", il, size));
+                }
+                ++maps;
+                bytes += (uint64_t) size;
+                if (chunk_paging_trace) {
+                    moe_profile_log("{\"ev\":\"chunk-paging\",\"tick\":0,\"op\":\"premap-base\","
+                            "\"layer\":%zu,\"chunk\":%d,\"bytes\":%zu,\"class\":\"warm\",\"age\":0,"
+                            "\"mapped_bytes\":%zu,\"full_bytes\":%zu,\"window_bytes\":%zu,"
+                            "\"generation\":%llu,\"base_chunks\":%d}",
+                            il, base_chunk, size, chunk_paging_mapped_bytes, chunk_paging_full_bytes,
+                            window_bytes, (unsigned long long) window_generation,
+                            (int) n_base);
+                }
+            }
+        }
+        if (maps != chunk_paging_layers.size()) {
+            throw std::runtime_error(format(
+                "chunk-paging: expected %zu base chunk mappings, got %zu",
+                chunk_paging_layers.size(), maps));
+        }
+        k8_premap_log("CHUNK-PAGING premap maps=%zu bytes=%llu (base chunks only)",
+                maps, (unsigned long long) bytes);
+    }
+
+    /// pager layer 下标（-1 = 该层不参与分页）。
+    int32_t chunk_paging_pl(size_t il) const {
+        return il < chunk_paging_layer_slot.size() ? chunk_paging_layer_slot[il] : -1;
+    }
+
+    /// 一行 chunk 事件（LLAMA_MOE_CHUNK_TRACE=1；runner 按 JSONL 解析）。
+    // 冻结的 chunk 事件契约（P0-RUN / 设备验收解析；改动需同步 VERIFY/P0-RUN）：
+    //   {"ev":"chunk-paging","tick":N,"op":"alloc|free|alloc-rollback|premap-base",...}
+    //   alloc-rollback 额外带 uncertain/unmapped（成功回滚 = uncertain 0 / unmapped 1）。
+    // 字节口径一律是 **payload**（backend buffer 字节，不含 HAP size-class 放大/guard）；
+    // HAP 映射量由设备侧 `ggml-hex: extended_prepare ... bytes=` 行单独统计。
+    void chunk_paging_trace_line(const char * op, size_t il, int32_t chunk, size_t bytes,
+                                 const char * cls, int uncertain = -1, int unmapped = -1,
+                                 const char * reason = "-", int64_t elapsed_us = -1) {
+        if (!chunk_paging_trace || !pager) {
+            return;
+        }
+        const int32_t pl = chunk_paging_pl(il);
+        if (pl < 0 || chunk < 0 || chunk >= pager->chunks_per_layer()) {
+            return;
+        }
+        const auto inf = pager->info(pl, chunk, chunk_paging_age);
+        if (uncertain >= 0 || unmapped >= 0) {
+            moe_profile_log("{\"ev\":\"chunk-paging\",\"tick\":%lld,\"op\":\"%s\","
+                    "\"layer\":%zu,\"chunk\":%d,\"bytes\":%zu,\"class\":\"%s\","
+                    "\"age\":%lld,\"last_age\":%lld,\"live\":%d,\"resident\":%d,"
+                    "\"absent\":%d,\"pending\":%d,\"uncertain\":%d,\"unmapped\":%d,"
+                    "\"mapped_bytes\":%zu,\"full_bytes\":%zu,\"window_bytes\":%zu,"
+                    "\"generation\":%llu}",
+                    (long long) chunk_paging_tick_seq, op, il, chunk, bytes, cls,
+                    (long long) chunk_paging_age, (long long) inf.last_age, (int) inf.live_slots,
+                    (int) pager->resident_chunks_in_layer(pl),
+                    (int) pager->absent_chunks_in_layer(pl),
+                    (int) pager->pending_shortage(pl), uncertain, unmapped,
+                    chunk_paging_mapped_bytes, chunk_paging_full_bytes, window_bytes,
+                    (unsigned long long) window_generation);
+            return;
+        }
+        moe_profile_log("{\"ev\":\"chunk-paging\",\"tick\":%lld,\"op\":\"%s\","
+                "\"layer\":%zu,\"chunk\":%d,\"bytes\":%zu,\"class\":\"%s\","
+                "\"age\":%lld,\"last_age\":%lld,\"live\":%d,\"resident\":%d,"
+                "\"absent\":%d,\"pending\":%d,\"mapped_bytes\":%zu,\"full_bytes\":%zu,"
+                "\"window_bytes\":%zu,\"generation\":%llu,\"reason\":\"%s\","
+                "\"memavail_kb\":%lld,\"elapsed_us\":%lld}",
+                (long long) chunk_paging_tick_seq, op, il, chunk, bytes, cls,
+                (long long) chunk_paging_age, (long long) inf.last_age, (int) inf.live_slots,
+                (int) pager->resident_chunks_in_layer(pl),
+                (int) pager->absent_chunks_in_layer(pl),
+                (int) pager->pending_shortage(pl),
+                chunk_paging_mapped_bytes, chunk_paging_full_bytes, window_bytes,
+                (unsigned long long) window_generation, reason,
+                (long long) chunk_paging_memavail_kb, (long long) elapsed_us);
+    }
+
+    /// 回放 slot 状态到 pager：live_slots / protected。decode 边界调用（可加锁）。
+    void chunk_paging_refresh() {
+        if (!chunk_paging || !pager) {
+            return;
+        }
+        const int32_t per = pager->slots_per_chunk();
+        for (size_t pl = 0; pl < chunk_paging_layers.size(); ++pl) {
+            const size_t il = (size_t) chunk_paging_layers[pl];
+            auto & st = layers[il];
+            std::lock_guard<std::mutex> lock(st.mutex);
+            const int32_t win = st.window_width > 0 ? st.window_width : pager->slots_per_layer();
+            const int32_t hi = std::min<int32_t>(win, pager->slots_per_layer());
+            for (int32_t g = 0; g < pager->chunks_per_layer(); ++g) {
+                if (!pager->resident((int32_t) pl, g)) {
+                    continue;
+                }
+                int32_t live = 0;
+                bool prot = false;
+                const int32_t s_hi = std::min<int32_t>(hi, (g + 1) * per);
+                for (int32_t s = g * per; s < s_hi; ++s) {
+                    const int32_t e = st.slot_to_expert[(size_t) s];
+                    if (e >= 0) {
+                        ++live;
+                        if (st.pinned_experts[(size_t) e]) {
+                            prot = true;
+                        }
+                    } else if (e == kSlotPending) {
+                        prot = true;
+                    } else if (e == kSlotFree && st.shared_chunks[(size_t) g] &&
+                               st.shared_reservation[(size_t) g] != s % per + 1) {
+                        // An aborted load or a cache reset can leave a claimed
+                        // offset empty. Return just this layer's claim.
+                        st.shared_chunks[(size_t) g]->release((size_t) (s % per), st.shared_binding_base + g);
+                    }
+                }
+                pager->set_live_slots((int32_t) pl, g, live);
+                pager->set_protected((int32_t) pl, g, prot);
+            }
+        }
+    }
+
+    void chunk_paging_touch(int32_t layer, int32_t slot) {
+        if (!chunk_paging || !pager || layer < 0) {
+            return;
+        }
+        const int32_t pl = chunk_paging_pl((size_t) layer);
+        if (pl < 0) {
+            return;
+        }
+        pager->touch(pl, slot, chunk_paging_age);
+    }
+
+    /// 批内容量不足信号（发生了 slot 级淘汰）。只有该层确实还有 absent chunk 时
+    /// 才记账 —— 否则 shortage 永远消费不掉，next() 会在预算内反复 free/alloc 抖动。
+    uint64_t chunk_paging_shortage_notes = 0;
+    uint64_t chunk_paging_install_seen = 0;
+    uint64_t chunk_paging_install_no_evict = 0;
+    void chunk_paging_note_shortage(int32_t layer) {
+        if (!chunk_paging || !pager || chunk_paging_alloc_blocked || layer < 0) {
+            return;
+        }
+        const int32_t pl = chunk_paging_pl((size_t) layer);
+        if (pl < 0) return;
+        if (pager->absent_chunks_in_layer(pl) <= 0) {
+            if (chunk_pool_share_slots && layers[(size_t) layer].shared_shortages < 4)
+                ++layers[(size_t) layer].shared_shortages;
+            return;
+        }
+        pager->note_shortage(pl);
+        ++chunk_paging_shortage_notes;
+        if (chunk_paging_shortage_notes <= 8) {
+            moe_log("chunk-paging: shortage note layer=%d pl=%d count=%llu",
+                    (int) layer, pl, (unsigned long long) chunk_paging_shortage_notes);
+        }
+    }
+
+    /// 是否存在"有 shortage 且还有 absent chunk"的层：只有这种情况才值得先 free
+    /// 腾一个位置再 alloc（否则 next() 的 free-腾位置分支只会白降常驻量）。
+    bool chunk_paging_shortage_allocatable() const {
+        if (!pager) {
+            return false;
+        }
+        for (int32_t pl = 0; pl < pager->n_layers(); ++pl) {
+            if (pager->pending_shortage(pl) > 0 && pager->absent_chunks_in_layer(pl) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 分配一个 absent chunk（**一个操作只处理一个 chunk**）：
+    /// staging part（3 family）→ buffer → sparse bind 加 peer（其它段保持）
+    /// → ext_prepare（显式 host+DSP map）→ 发布。失败逆序回滚，pager 不 apply。
+    // ── 半全局池的 alloc/free：只做 slab bind/unbind，不做 HAP map/free ──────
+    void pool_clear_chunk_slots(layer_state & st, size_t il, int32_t chunk) {
+        const int32_t per = st.k8_group_width;
+        const int32_t win = st.window_width > 0 ? st.window_width : (pager ? pager->slots_per_layer() : 0);
+        const int32_t hi = std::min<int32_t>(win, (chunk + 1) * per);
+        for (int32_t s = chunk * per; s < hi; ++s) {
+            const int32_t e = st.slot_to_expert[(size_t) s];
+            if (e >= 0 && e < (int32_t) st.expert_to_slot.size()) {
+                st.expert_to_slot[(size_t) e] = kSlotFree;
+            }
+            if (e >= 0 && e < (int32_t) st.protected_experts.size()) {
+                st.protected_experts[(size_t) e] = 0;
+            }
+            st.slot_to_expert[(size_t) s] = kSlotFree;
+            st.slot_age[(size_t) s] = 0;
+        }
+        prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
+                [&](const prewarm_place & v) {
+                    return v.layer == (int32_t) il && v.slot / per == chunk;
+                }), prewarm_placed.end());
+    }
+
+    /// v1 全局池：free list 空时，从其它层挑一个可回收 chunk re-own。
+    /// 只做 slab unbind/bind + pager apply_free，不做 HAP remap（B 形态优点）。
+    /// 返回 true 表示 victim 已释放并进入 free list；false 表示没有安全 victim。
+    bool k8_steal_global_pool_chunk(size_t target_il) {
+        if (!chunk_paging_global_pool) return false;
+        int32_t best_il = -1, best_chunk = -1;
+        bool best_empty = false;
+        int64_t best_age = 0;
+        for (size_t il2 = 0; il2 < layers.size(); ++il2) {
+            if (il2 == target_il || il2 >= window_arenas.size() || !window_arenas[il2]) continue;
+            const int32_t vpl = chunk_paging_pl(il2);
+            if (vpl < 0) continue;
+            auto & st2 = layers[il2];
+            int32_t owned = 0;
+            for (int32_t c = 1; c < pager->chunks_per_layer(); ++c) {
+                if (chunk_pool_ledger.owner[il2][(size_t) c] >= 0) ++owned;
+            }
+            if (owned <= chunk_paging_global_floor) continue;
+            for (int32_t c = 1; c < pager->chunks_per_layer(); ++c) {
+                if (chunk_pool_ledger.owner[il2][(size_t) c] < 0) continue;
+                if (!pager->can_free(vpl, c, chunk_paging_age)) continue;
+                const auto info = pager->info(vpl, c, chunk_paging_age);
+                if (info.protected_) continue;
+                // empty 优先；non-empty warm 也可被 re-own（旧的")
+                // 内容会失效，但这是全局池的定义，不是只 steal 空页。
+                const bool empty = info.live_slots == 0;
+                if (best_il < 0 || (empty && !best_empty) ||
+                    (empty == best_empty && info.last_age < best_age) ||
+                    (empty == best_empty && info.last_age == best_age &&
+                     (il2 < (size_t) best_il || (il2 == (size_t) best_il && c < best_chunk)))) {
+                    best_il = (int32_t) il2;
+                    best_chunk = c;
+                    best_empty = empty;
+                    best_age = info.last_age;
+                }
+            }
+        }
+        if (best_il < 0) return false;
+        auto & vst = layers[(size_t) best_il];
+        std::unique_lock<std::mutex> vlock(vst.mutex, std::defer_lock);
+        if (!vlock.try_lock()) return false;
+        const size_t freed = k8_release_pool_chunk((size_t) best_il, best_chunk);
+        if (freed == 0) {
+            if (chunk_paging_trace) {
+                moe_profile_log("{\"ev\":\"global-pool-steal-fail\",\"from_layer\":%d,"
+                        "\"from_chunk\":%d,\"to_layer\":%zu,\"age\":%lld}",
+                        best_il, best_chunk, target_il, (long long) chunk_paging_age);
+            }
+            return false;
+        }
+        ++chunk_paging_global_steals;
+        if (chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"global-pool-steal\",\"from_layer\":%d,"
+                    "\"from_chunk\":%d,\"to_layer\":%zu,\"age\":%lld}",
+                    best_il, best_chunk, target_il, (long long) chunk_paging_age);
+        }
+        return true;
+    }
+
+    size_t k8_alloc_pool_chunk(size_t il, int32_t pl, int32_t chunk) {
+        std::lock_guard<std::recursive_mutex> pool_lock(chunk_pool_mutex);
+        auto & st = layers[il];
+        auto & arena = *window_arenas[il];
+        std::unique_lock<std::mutex> lock(st.mutex, std::defer_lock);
+        if (!lock.try_lock()) return 0;   // 竞争时不做任何 mutation；下个边界重试
+        if (!pager->can_alloc(pl, chunk)) return 0;
+        if (chunk_pool_ledger.owner[il][(size_t) chunk] >= 0) return 0;
+        int32_t idx = -1, reservation = 0;
+        const int32_t binding_id = st.shared_binding_base + chunk;
+        if (chunk_pool_share_slots) {
+            for (size_t i = 0; i < chunk_pool.size(); ++i) {
+                const auto & slots = chunk_pool[i].slots;
+                if (!slots || slots->bindings == 0 || slots->bindings >= st.k8_group_width) continue;
+                if (slots->loan_budget && (slots->loan_budget == &st.spare_base_slots ||
+                    slots->loan_budget->load() <= 0)) continue;
+                if (std::none_of(slots->owners.begin(), slots->owners.end(),
+                                 [](const std::atomic<int32_t> & owner) { return owner.load() != 0; })) continue;
+                for (size_t offset = 0; offset < slots->owners.size(); ++offset) {
+                    if (slots->claim(offset, binding_id)) {
+                        reservation = (int32_t) offset + 1;
+                        idx = (int32_t) i;
+                        break;
+                    }
+                }
+                if (idx >= 0) break;
+            }
+        }
+        if (global_spare_target && idx < 0 && chunk_pool_ledger.free.empty() &&
+                chunk_pool_alive >= chunk_pool_target && in_shared_tick) {
+            int off = 0;
+            if (borrow_cold_slot(il, chunk, idx, off)) reservation = off + 1;
+            else idx = -1;
+        }
+        const bool reuse = idx >= 0;
+        if (!reuse) {
+            if (chunk_pool_share_slots && chunk_pool_ledger.free.empty() && chunk_pool_alive < chunk_pool_target) {
+                if (!restore_chunk_pool_one()) return 0;
+            }
+            if (chunk_pool_ledger.free.empty() && !k8_steal_global_pool_chunk(il)) return 0;
+            if (chunk_pool_ledger.free.empty()) return 0;
+            idx = chunk_pool_ledger.free.back();
+        }
+        auto & pc = chunk_pool[(size_t) idx];
+        if (chunk_pool_share_slots && !pc.slots)
+            pc.slots.reset(new llama_moe::shared_chunk_slots(st.k8_group_width));
+        if (!k8_change_peers(arena, (size_t) chunk, pc.tensors)) {
+            if (reservation) pc.slots->release((size_t) reservation - 1, binding_id);
+            return 0;
+        }
+        st.shared_reservation[(size_t) chunk] = reservation;
+        if (!reuse) chunk_pool_ledger.free.pop_back();
+        if (pc.slots) {
+            if (chunk_paging_trace) moe_log("chunk-slot-bind layer=%zu chunk=%d physical=%d bindings=%d",
+                                            il, chunk, idx, pc.slots->bindings + 1);
+            ++pc.slots->bindings;
+            st.shared_chunks[(size_t) chunk] = pc.slots.get();
+        }
+        pool_clear_chunk_slots(st, il, chunk);
+        st.k8_missing &= (uint8_t) ~(1u << chunk);
+        chunk_pool_ledger.owner[il][(size_t) chunk] = idx;
+        pager->apply_alloc(pl, chunk, chunk_paging_age);
+        chunk_paging_alloc_failures = 0;
+        recompute_window_bytes();
+        pool_check_invariants("alloc");
+        return chunk_paging_chunk_bytes;
+    }
+
+    // Called only after DSP synchronization and prefetch drain. Per-base-layer
+    // lending limits apply across all of its chunks, not once per descriptor.
+    size_t global_spare_slots() const {
+        size_t spare = chunk_pool_ledger.free.size() * (size_t) chunk_slots;
+        size_t base_holes = 0;
+        const std::atomic<int32_t> * budget = nullptr;
+        for (const auto & pc : chunk_pool) {
+            if (!pc.slots || !pc.slots->bindings) continue;
+            const auto & slots = *pc.slots;
+            const size_t holes = std::count_if(slots.owners.begin(), slots.owners.end(),
+                    [](const auto & owner) { return owner.load() == 0; });
+            if (slots.loan_budget != budget) {
+                if (budget) spare += std::min(base_holes, (size_t) budget->load());
+                base_holes = 0;
+                budget = slots.loan_budget;
+            }
+            if (budget) base_holes += holes;
+            else spare += holes;
+        }
+        if (budget) spare += std::min(base_holes, (size_t) budget->load());
+        return spare;
+    }
+
+    // Transfer a single cold expert's physical offset at a quiescent boundary.
+    // An existing DSP peer can address only offsets in its own backing.
+    // The recipient claims the offset before the old cache entry is invalidated.
+    bool borrow_cold_slot(size_t il, int group, int & index, int & offset) {
+        auto & target = layers[il];
+        const int bound = chunk_pool_ledger.owner_at(il, group);
+        const int width = target.k8_group_width;
+        uint64_t oldest = UINT64_MAX;
+        int donor = -1, victim = -1;
+        for (int other : chunk_paging_layers) {
+            if ((size_t) other == il) continue;
+            auto & st = layers[(size_t) other];
+            for (int g = 0; g < pager->chunks_per_layer(); ++g) {
+                const int idx = chunk_pool_ledger.owner_at(other, g);
+                if (idx < 0 || (bound >= 0 && idx != bound)) continue;
+                auto * shared = st.shared_chunks[(size_t) g];
+                if (!shared || (shared->loan_budget && shared->loan_budget == &target.spare_base_slots)) continue;
+                for (int off = 0; off < width; ++off) {
+                    const int slot = g * width + off;
+                    const int e = st.slot_to_expert[(size_t) slot];
+                    if (e < 0 || st.expert_to_slot[(size_t) e] != slot ||
+                        st.pinned_experts[(size_t) e] || st.protected_experts[(size_t) e] ||
+                        st.shared_reservation[(size_t) g] == off + 1 ||
+                        shared->owners[(size_t) off].load() != st.shared_binding_base + g ||
+                        (shared->primary == st.shared_binding_base + g && shared->loan_budget->load() <= 0) ||
+                        st.slot_age[(size_t) slot] >= oldest) continue;
+                    oldest = st.slot_age[(size_t) slot];
+                    donor = other;
+                    victim = slot;
+                    index = idx;
+                    offset = off;
+                }
+            }
+        }
+        if (donor < 0) return false;
+        auto & st = layers[(size_t) donor];
+        const int g = victim / width;
+        auto & shared = *st.shared_chunks[(size_t) g];
+        const int owner = st.shared_binding_base + g;
+        if (!shared.transfer(offset, owner, target.shared_binding_base + group)) return false;
+        const int expert = st.slot_to_expert[(size_t) victim];
+        st.expert_to_slot[(size_t) expert] = kSlotFree;
+        st.slot_to_expert[(size_t) victim] = kSlotFree;
+        st.slot_age[(size_t) victim] = 0;
+        prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
+                [&](const prewarm_place & v) { return v.layer == donor && v.slot == victim; }), prewarm_placed.end());
+        if (chunk_paging_trace) moe_log("chunk-slot-steal from=%d to=%zu expert=%d physical=%d offset=%d",
+                                        donor, il, expert, index, offset);
+        return true;
+    }
+
+    // Publish offers only after all work using these bytes has completed.
+    // Age and both slot maps are checked again under the donor lock at use.
+    void publish_cold_offers() {
+        for (int il : chunk_paging_layers) {
+            auto & target = layers[(size_t) il];
+            auto & offers = target.cold_offers;
+            offers.clear();
+            for (int g = 0; g < pager->chunks_per_layer(); ++g) {
+                auto * shared = target.shared_chunks[(size_t) g];
+                if (!shared || shared->bindings < 2) continue;
+                for (int off = 0; off < target.k8_group_width; ++off) {
+                    const int id = shared->owners[(size_t) off].load();
+                    if (!id || (id - 1) / 8 == il) continue;
+                    const auto & donor = layers[(size_t) ((id - 1) / 8)];
+                    const int group = (id - 1) % 8;
+                    const int slot = group * donor.k8_group_width + off;
+                    const int e = donor.slot_to_expert[(size_t) slot];
+                    if (e < 0 || donor.shared_reservation[(size_t) group] == off + 1 ||
+                        donor.protected_experts[(size_t) e] || donor.pinned_experts[(size_t) e]) continue;
+                    offers.push_back({g, off, id, e, donor.slot_age[(size_t) slot]});
+                }
+            }
+            std::sort(offers.begin(), offers.end(), [](const auto & a, const auto & b) { return a.age > b.age; });
+        }
+    }
+
+    int take_cold_offer(int il, int lo, int hi, uint64_t local_age) {
+        auto & target = layers[(size_t) il];
+        auto & offers = target.cold_offers;
+        while (!offers.empty()) {
+            const auto offer = offers.back();
+            if (offer.age >= local_age) break;
+            offers.pop_back();
+            const int slot = offer.group * target.k8_group_width + offer.offset;
+            if (slot < lo || slot >= hi || target.slot_to_expert[(size_t) slot] != kSlotFree) continue;
+            auto * shared = target.shared_chunks[(size_t) offer.group];
+            const int from = (offer.owner - 1) / 8;
+            const int g = (offer.owner - 1) % 8;
+            auto & donor = layers[(size_t) from];
+            std::unique_lock<std::mutex> guard(donor.mutex, std::try_to_lock);
+            if (!guard || !shared || donor.shared_chunks[(size_t) g] != shared ||
+                donor.shared_reservation[(size_t) g] == offer.offset + 1) continue;
+            const int ds = g * donor.k8_group_width + offer.offset;
+            const int e = offer.expert;
+            if (donor.slot_to_expert[(size_t) ds] != e || donor.expert_to_slot[(size_t) e] != ds ||
+                donor.slot_age[(size_t) ds] != offer.age || donor.protected_experts[(size_t) e] ||
+                donor.pinned_experts[(size_t) e] ||
+                !shared->transfer(offer.offset, offer.owner, target.shared_binding_base + offer.group)) continue;
+            donor.expert_to_slot[(size_t) e] = kSlotFree;
+            donor.slot_to_expert[(size_t) ds] = kSlotFree;
+            donor.slot_age[(size_t) ds] = 0;
+            prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
+                    [&](const prewarm_place & v) { return v.layer == from && v.slot == ds; }), prewarm_placed.end());
+            if (chunk_paging_trace) moe_log("chunk-slot-demand-steal from=%d to=%d expert=%d slot=%d", from, il, e, slot);
+            return slot;
+        }
+        return -1;
+    }
+
+    // Reserve one directly addressable offset for a recently pressured layer.
+    // The borrower can consume it on the next callback without locking the donor.
+    bool prepare_spare(int il) {
+        auto & target = layers[(size_t) il];
+        if (!target.needs_spare || target.cold_offers.empty()) return false;
+        target.needs_spare = false;
+        uint64_t oldest = UINT64_MAX;
+        for (int slot = 0; slot < target.window_width; ++slot) {
+            if (!target.window_slot_backed(slot)) continue;
+            const int g = slot / target.k8_group_width;
+            const int off = slot % target.k8_group_width;
+            auto * shared = target.shared_chunks[(size_t) g];
+            if (!shared) continue;
+            const int e = target.slot_to_expert[(size_t) slot];
+            if (e >= 0 && !target.protected_experts[(size_t)e] && !target.pinned_experts[(size_t)e])
+                oldest = std::min(oldest, target.slot_age[(size_t) slot]);
+            if (e != kSlotFree) continue;
+            const int owner = shared->owners[(size_t) off].load();
+            const int id = target.shared_binding_base + g;
+            if (owner == id || (!owner && (id == shared->primary || !shared->loan_budget ||
+                                            shared->loan_budget->load() > 0))) return false;
+        }
+        const int slot = take_cold_offer(il, 0, target.window_width, oldest);
+        if (slot < 0) return false;
+        target.shared_reservation[(size_t)(slot / target.k8_group_width)] = slot % target.k8_group_width + 1;
+        if (audit_spare) moe_log("advance-reserved layer=%d slot=%d", il, slot);
+        return true;
+    }
+
+    // At a synchronized decode boundary, a layer with all peer entries
+    // bound can still be short of physical slots. Move its live rows together
+    // to a free backing. Keep the old binding until all copies are ready.
+    bool expand_shared_binding(size_t il) {
+        auto & st = layers[il];
+        if (st.shared_shortages < 4) return false;
+        std::lock_guard<std::recursive_mutex> pool_lock(chunk_pool_mutex);
+        std::unique_lock<std::mutex> lock(st.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        st.shared_shortages = 0;
+        for (int g = pager->base_chunks(); g < pager->chunks_per_layer(); ++g) {
+            auto * old = st.shared_chunks[(size_t) g];
+            if (!old || old->bindings < 2) continue;
+            const int32_t id = st.shared_binding_base + g;
+            int mine = 0, vacant = 0;
+            for (const auto & offset : old->owners) {
+                const int32_t owner = offset.load();
+                mine += owner == id;
+                vacant += owner == 0;
+            }
+            if (old->loan_budget) vacant = std::min(vacant, old->loan_budget->load());
+            if (mine + vacant >= st.k8_group_width / 2) continue;
+            if (global_spare_target && !vacant && chunk_pool_alive >= chunk_pool_target &&
+                    chunk_pool_ledger.free.empty()) {
+                int idx = -1, off = -1;
+                if (!borrow_cold_slot(il, g, idx, off)) continue;
+                st.shared_reservation[(size_t) g] = off + 1;
+                return true;
+            }
+            if (chunk_pool_ledger.free.empty() &&
+                (chunk_pool_alive >= chunk_pool_target || !restore_chunk_pool_one())) return false;
+            const int32_t next = chunk_pool_ledger.free.back();
+            auto & pc = chunk_pool[(size_t) next];
+            if (!pc.slots) pc.slots.reset(new llama_moe::shared_chunk_slots(st.k8_group_width));
+            auto & arena = *window_arenas[il];
+            int moved = 0;
+            const int64_t copy_start = chunk_paging_trace ? now_ns() : 0;
+            for (int offset = 0; offset < st.k8_group_width; ++offset) {
+                const int expert = st.slot_to_expert[(size_t) (g * st.k8_group_width + offset)];
+                if (expert == kSlotPending) return false;
+                if (expert < 0) continue;
+                ++moved;
+                GGML_ASSERT(old->owners[(size_t) offset].load() == id);
+                for (size_t f = 0; f < pc.tensors.size(); ++f) {
+                    auto * dst = pc.tensors[f];
+                    auto * src = arena.k8_entries[f].peers[(size_t) g];
+                    const size_t stride = chunk_pool_slot_bytes[f];
+                    std::memcpy((char *) dst->data + offset * stride, (char *) src->data + offset * stride, stride);
+                }
+                if (verify_slot_enabled()) {
+                    struct iovec weights[3];
+                    size_t packed_stride = 0;
+                    GGML_ASSERT(st.dec_pack_order.size() == 3);
+                    for (size_t i = 0; i < 3; ++i) {
+                        const size_t f = st.shared_pack_order[i];
+                        const size_t bytes = chunk_pool_slot_bytes[f];
+                        weights[i] = {(char *) pc.tensors[f]->data + offset * bytes, bytes};
+                        packed_stride += bytes;
+                    }
+                    const std::string path = std::string(std::getenv("LLAMA_MOE_HTP_PACKED_DIR")) + "/" +
+                            st.dec_pack_path.substr(st.dec_pack_path.find_last_of('/') + 1);
+                    if (!verify_slot_bytes(path, (size_t) expert * packed_stride, weights, 3))
+                        throw std::runtime_error("chunk-pool: migrated expert weight verification failed");
+                }
+            }
+            const int64_t copied = chunk_paging_trace ? now_ns() : 0;
+            if (!k8_change_peers(arena, (size_t) g, pc.tensors)) return false;
+            for (int offset = 0; offset < st.k8_group_width; ++offset) {
+                if (st.slot_to_expert[(size_t) (g * st.k8_group_width + offset)] >= 0)
+                    pc.slots->owners[(size_t) offset].store(id);
+                old->release((size_t) offset, id);
+            }
+            --old->bindings;
+            pc.slots->bindings = 1;
+            chunk_pool_ledger.free.pop_back();
+            chunk_pool_ledger.owner[il][(size_t) g] = next;
+            st.shared_chunks[(size_t) g] = pc.slots.get();
+            st.shared_reservation[(size_t) g] = 0;
+            if (chunk_paging_trace) moe_log("chunk-slot-expand layer=%zu chunk=%d physical=%d moved=%d copy_us=%.2f publish_us=%.2f",
+                    il, g, next, moved, (copied - copy_start) / 1000.0, (now_ns() - copied) / 1000.0);
+            return true;
+        }
+        return false;
+    }
+
+    /// 调用方必须已持有 layers[il].mutex（k8_release_chunk 的外层 lock_guard）。
+    /// 之前这里再 try_lock 同一把非递归 mutex，会“自锁”失败并被误判成 worker 竞争。
+    size_t k8_release_pool_chunk(size_t il, int32_t chunk) {
+        std::lock_guard<std::recursive_mutex> pool_lock(chunk_pool_mutex);
+        auto & st = layers[il];
+        auto & arena = *window_arenas[il];
+        const int32_t pl = chunk_paging_pl(il);
+        if (pl < 0) return 0;
+        if (chunk_paging_pool_debug) {
+            moe_log("POOLDBG release locked layer=%zu chunk=%d can_free=%d owner=%d age=%lld",
+                    il, (int) chunk, (int) pager->can_free(pl, chunk, chunk_paging_age),
+                    (int) chunk_pool_ledger.owner[il][(size_t) chunk], (long long) chunk_paging_age);
+        }
+        if (!pager->can_free(pl, chunk, chunk_paging_age)) return 0;
+        const int32_t idx = chunk_pool_ledger.owner[il][(size_t) chunk];
+        if (idx < 0) return 0;
+        // 防御：chunk 里还有 pending/pinned 就绝不回收（与文件路径一致）。
+        const int32_t per = st.k8_group_width;
+        const int32_t win = st.window_width > 0 ? st.window_width : pager->slots_per_layer();
+        const int32_t hi = std::min<int32_t>(win, (chunk + 1) * per);
+        for (int32_t s = chunk * per; s < hi; ++s) {
+            const int32_t e = st.slot_to_expert[(size_t) s];
+            if (e == kSlotPending || (e >= 0 && st.pinned_experts[(size_t) e])) {
+                return 0;
+            }
+        }
+        if (chunk_paging_release_compact_plan) {
+            std::vector<uint8_t> hot((size_t) n_expert, 0);
+            for (int32_t s = chunk * per; s < hi; ++s) {
+                const int32_t e = st.slot_to_expert[(size_t) s];
+                if (e >= 0 && e < n_expert) {
+                    hot[(size_t) e] = (chunk_paging_age - st.slot_age[(size_t) s]
+                                       <= chunk_paging_release_compact_hot_age) ? 1 : 0;
+                }
+            }
+            const auto moves = llama_moe::plan_release_moves(
+                    st.slot_to_expert.data(), hot.data(), st.slot_age.data(),
+                    (int32_t) st.slot_to_expert.size(), chunk * per, per,
+                    chunk_paging_release_compact_budget);
+            int hot_n = 0;
+            for (int32_t s = chunk * per; s < hi; ++s) {
+                const int32_t e = st.slot_to_expert[(size_t) s];
+                if (e >= 0 && e < n_expert && hot[(size_t) e]) ++hot_n;
+            }
+            moe_log("chunk-pool: RELEASE-COMPACT-PLAN layer=%zu chunk=%d hot=%d moves=%d budget=%d",
+                    il, (int) chunk, hot_n, (int) moves.size(),
+                    chunk_paging_release_compact_budget);
+        }
+        if (!k8_change_peers(arena, (size_t) chunk, {})) {
+            return 0;
+        }
+        st.k8_missing |= (uint8_t) (1u << chunk);
+        pool_clear_chunk_slots(st, il, chunk);
+        chunk_pool_ledger.owner[il][(size_t) chunk] = -1;
+        auto * shared = st.shared_chunks[(size_t) chunk];
+        if (shared) {
+            const int32_t id = st.shared_binding_base + chunk;
+            for (size_t offset = 0; offset < shared->owners.size(); ++offset) shared->release(offset, id);
+            --shared->bindings;
+            st.shared_reservation[(size_t) chunk] = 0;
+            st.shared_chunks[(size_t) chunk] = nullptr;
+        }
+        if (!shared || !shared->bindings) chunk_pool_ledger.free.push_back(idx);
+        if (chunk_paging_global_pool) {
+            moe_log("GLOBALDBG free victim_layer=%zu chunk=%d pool=%d free=%zu resident=%d",
+                    il, (int) chunk, idx, chunk_pool_ledger.free.size(), pager->resident_chunks());
+        }
+        pager->apply_free(pl, chunk, chunk_paging_age);
+        recompute_window_bytes();
+        chunk_paging_trace_line("free", il, chunk, chunk_paging_chunk_bytes, "warm");
+        pool_check_invariants("free");
+        return chunk_paging_chunk_bytes;
+    }
+
+    size_t k8_alloc_chunk(size_t il, int32_t chunk, const char * reason) {
+        if (!chunk_paging_trace) return k8_alloc_chunk_impl(il, chunk);
+        const int64_t start = now_ns();
+        const size_t bytes = k8_alloc_chunk_impl(il, chunk);
+        if (bytes) {
+            chunk_paging_trace_line("alloc", il, chunk, bytes, "warm", -1, -1,
+                                    reason, (now_ns() - start) / 1000);
+        }
+        return bytes;
+    }
+
+    size_t k8_alloc_chunk_impl(size_t il, int32_t chunk) {
+        if (!chunk_paging || !pager || chunk_paging_alloc_blocked) {
+            return 0;
+        }
+        const int32_t pl = chunk_paging_pl(il);
+        if (pl < 0 || chunk <= 0) {
+            return 0;
+        }
+        auto & st = layers[il];
+        if (il >= window_arenas.size() || !window_arenas[il]) {
+            return 0;
+        }
+        auto & arena = *window_arenas[il];
+        if (chunk >= pager->chunks_per_layer()) {
+            return 0;
+        }
+        // 事务前置断言（pager 决策与 runtime 页表必须一致）。
+        if (!pager->can_alloc(pl, chunk)) {
+            return 0;
+        }
+        if (arena.k8_entries.size() != 3) {
+            return 0;
+        }
+        if (chunk_paging_pool_chunks_eff > 0) {
+            return k8_alloc_pool_chunk(il, pl, chunk);
+        }
+        std::lock_guard<std::mutex> lock(st.mutex);
+        auto p = std::find_if(arena.parts.begin(), arena.parts.end(),
+                [](const moe_window_arena::part & part) { return !part.ctx && !part.buf; });
+        if (p == arena.parts.end()) {
+            arena.parts.push_back({});   // 防御：占位缺失时补一个空 part
+            p = arena.parts.end() - 1;
+        }
+        moe_window_arena staging;
+        staging.parts.resize(1);
+        auto & part = staging.parts[0];
+        part.buft = ggml_backend_buffer_get_type(arena.k8_entries[0].view->buffer);
+        ggml_init_params params = { 3 * ggml_tensor_overhead(), nullptr, true };
+        part.ctx = ggml_init(params);
+        if (!part.ctx) {
+            ++chunk_paging_alloc_failures;
+            return 0;
+        }
+        std::array<ggml_tensor *, 3> peers{};
+        for (size_t i = 0; i < peers.size(); ++i) {
+            const ggml_tensor * src = arena.k8_entries[i].view;
+            peers[i] = ggml_new_tensor_3d(part.ctx, src->type, src->ne[0], src->ne[1], src->ne[2]);
+            ggml_set_name(peers[i], src->name);
+            part.tensors.push_back(peers[i]);
+            part.bytes += ggml_nbytes(peers[i]);
+        }
+        part.buf = ggml_backend_alloc_ctx_tensors_from_buft(part.ctx, part.buft);
+        if (!part.buf || part_is_multi(part)) {
+            ++chunk_paging_alloc_failures;
+            return 0;
+        }
+        ggml_backend_buffer_set_usage(part.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const size_t bytes = ggml_backend_buffer_get_size(part.buf);
+        const auto procs = lookup_fixedva_procs(part.buf);
+        if (!procs.ext_prepare || !procs.ext_unmap) {
+            ++chunk_paging_alloc_failures;
+            return 0;   // staging 析构释放 buffer/ctx（尚未映射，安全）
+        }
+        // 先发布 peer（bump slab binding gen，cached op node 自动失效），再显式映射。
+        // 顺序与 k8_restore_layer 一致；失败时逆序回滚。
+        if (!k8_change_peers(arena, (size_t) chunk, peers)) {
+            ++chunk_paging_alloc_failures;
+            return 0;
+        }
+        bool inject = false;
+        if (moe_chunk_paging_fail_map() && !chunk_paging_fail_map_marker_logged) {
+            chunk_paging_fail_map_marker_logged = true;
+            inject = true;
+            k8_premap_log("CHUNK-PAGING fault_injection=chunk_map layer=%zu chunk=%d", il, chunk);
+        }
+        const bool prep_ok = !inject && procs.ext_prepare(part.buf);
+        if (!prep_ok) {
+            // 逆序回滚：先恢复 peer 表，再尝试确认 unmap。pager 状态不变（不 apply）。
+            // peer 回滚失败说明页表已不可恢复（arena 的 peer 仍指向 staging 张量，
+            // 释放 ctx/buffer 会 UAF）—— 与 k8_restore_layer 一样 fail-stop 中止。
+            const bool unbound = k8_change_peers(arena, (size_t) chunk, {});
+            GGML_ASSERT(unbound && "chunk-paging: peer rollback after failed map");
+            const bool unmapped = procs.ext_unmap(part.buf);
+            if (!unmapped) {
+                // fail-stop：DSP unmap 结果不确定 → 不释放这个 buffer（quarantine /
+                // 进程级泄漏，无 UAF）。staging 的 part 置空后与 arena 无关。
+                // 先把实际 backend buffer 字节计入隔离账本，再丢掉指针；否则公开
+                // mapped-bytes 会少报这块仍可能映射着的内存。
+                paging_quarantined_bytes += bytes;
+                part.buf = nullptr;
+                chunk_paging_alloc_blocked = true;
+                k8_premap_log("CHUNK-PAGING alloc rollback uncertain layer=%zu chunk=%d "
+                        "unmapped=%d; quarantine (intentional leak, no UAF)",
+                        il, chunk, (int) unmapped);
+            }
+            ++chunk_paging_alloc_failures;
+            if (chunk_paging_alloc_failures >= 3 && !chunk_paging_alloc_blocked) {
+                chunk_paging_alloc_blocked = true;
+                moe_log("chunk-paging: %d consecutive chunk map failures; pausing growth",
+                        (int) chunk_paging_alloc_failures);
+            }
+            // 冻结契约：成功回滚 = uncertain 0 / unmapped 1；unmap 结果不确定 =
+            // uncertain 1 / unmapped 0（此时 buffer quarantine，进程级泄漏，无 UAF）。
+            chunk_paging_trace_line("alloc-rollback", il, chunk, bytes, "cold",
+                    unmapped ? 0 : 1, unmapped ? 1 : 0);
+            return 0;
+        }
+        part.premap_backing = true;   // 与 K8-PREMAP 同一条 fail-closed teardown 规则
+        *p = std::move(part);
+        part.buf = nullptr;
+        part.ctx = nullptr;
+        arena.bytes += bytes;
+        st.k8_missing &= (uint8_t) ~(1u << chunk);
+        pager->apply_alloc(pl, chunk, chunk_paging_age);
+        chunk_paging_alloc_failures = 0;
+        recompute_window_bytes();
+        return bytes;
+    }
+
+    /// 回收一个 chunk（**一个操作只处理一个 chunk**）：
+    /// sparse bind 置 nullptr → ext_unmap → buffer free → 发布。
+    /// 失败按现有 fail-stop 语义回滚（重新 bind 回旧 peer，不 free），不 apply。
+    size_t k8_release_chunk(size_t il, int32_t chunk) {
+        if (!chunk_paging || !pager || chunk <= 0) {
+            return 0;
+        }
+        const int32_t pl = chunk_paging_pl(il);
+        if (pl < 0 || il >= window_arenas.size() || !window_arenas[il]) {
+            return 0;
+        }
+        auto & st = layers[il];
+        auto & arena = *window_arenas[il];
+        if (chunk >= pager->chunks_per_layer()) {
+            return 0;
+        }
+        lookahead.drain();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        // floor/protected/hot 检查都在 pager；这里再做一次防御，避免页表与账本漂移。
+        if (!pager->can_free(pl, chunk, chunk_paging_age)) {
+            return 0;
+        }
+        if (arena.k8_entries.size() != 3) {
+            return 0;
+        }
+        if (chunk_paging_pool_chunks_eff > 0) {
+            return k8_release_pool_chunk(il, chunk);
+        }
+        const int32_t per = st.k8_group_width;
+        std::array<ggml_tensor *, 3> old{};
+        for (size_t i = 0; i < old.size(); ++i) {
+            old[i] = arena.k8_entries[i].peers[(size_t) chunk];
+        }
+        if (!old[0] || !old[1] || !old[2]) {
+            return 0;
+        }
+        // 防御：chunk 里还有 pinned/pending 就绝不回收（pager 的 protected 本应挡住）。
+        const int32_t win = st.window_width > 0 ? st.window_width : pager->slots_per_layer();
+        const int32_t hi = std::min<int32_t>(win, (chunk + 1) * per);
+        for (int32_t s = chunk * per; s < hi; ++s) {
+            const int32_t e = st.slot_to_expert[(size_t) s];
+            if (e == kSlotPending || (e >= 0 && st.pinned_experts[(size_t) e])) {
+                return 0;
+            }
+        }
+        auto p = std::find_if(arena.parts.begin(), arena.parts.end(),
+                [&](const moe_window_arena::part & part) { return part.buf == old[0]->buffer; });
+        if (p == arena.parts.end()) {
+            return 0;
+        }
+        const auto retained = k8_snapshot(st, arena, (size_t) chunk);
+        if (!k8_change_peers(arena, (size_t) chunk, {})) {
+            return 0;
+        }
+        const size_t bytes = ggml_backend_buffer_get_size(p->buf);
+        const auto procs = lookup_fixedva_procs(p->buf);
+        const bool unmap_confirmed = procs.ext_unmap && procs.ext_unmap(p->buf);
+        if (!unmap_confirmed) {
+            // The RPC result is ambiguous: the DSP may already have dropped the
+            // mapping. Re-publishing the old peers would make the next decode
+            // touch a mapping the host can no longer prove valid. Keep the peers
+            // absent (they were cleared above), quarantine the backing and make
+            // the pager forget this resident chunk.
+            paging_quarantined_bytes += bytes;
+            p->buf = nullptr;             // intentionally leaked; no UAF
+            p->premap_backing = false;    // teardown must not touch it again
+            arena.bytes -= bytes;
+            chunk_paging_alloc_blocked = true;
+            moe_log("chunk-paging: free layer=%zu chunk=%d unmap unconfirmed; keeping peers "
+                    "absent and quarantining %zu bytes", il, chunk, bytes);
+        } else {
+            ggml_backend_buffer_free(p->buf);
+            ggml_free(p->ctx);
+            *p = {};   // 值初始化同时清掉 part::premap_backing
+            arena.bytes -= bytes;
+        }
+        st.k8_missing |= (uint8_t) (1u << chunk);
+        for (int32_t s = chunk * per; s < hi; ++s) {
+            const int32_t e = st.slot_to_expert[(size_t) s];
+            if (e >= 0) {
+                st.expert_to_slot[(size_t) e] = kSlotFree;
+                st.protected_experts[(size_t) e] = 0;
+            }
+            st.slot_to_expert[(size_t) s] = kSlotFree;
+            st.slot_age[(size_t) s] = 0;
+        }
+        prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
+                [&](const prewarm_place & v) { return v.layer == (int32_t) il && v.slot / per == chunk; }),
+                prewarm_placed.end());
+        const auto cls_before = pager->class_of(pl, chunk, chunk_paging_age);
+        pager->apply_free(pl, chunk, chunk_paging_age);
+        recompute_window_bytes();
+        k8_check_retained(st, arena, (size_t) chunk, retained,
+                unmap_confirmed ? "chunk-paging-free" : "chunk-paging-free-quarantine");
+        chunk_paging_trace_line(unmap_confirmed ? "free" : "free-quarantine", il, chunk, bytes,
+                cls_before == llama_moe::chunk_pager::cls::hot ? "hot" :
+                cls_before == llama_moe::chunk_pager::cls::warm ? "warm" : "cold");
+        return unmap_confirmed ? bytes : 0;
+    }
+
+    /// 选一个可回收 chunk 并 free（压力/释放路径）。一次一个。
+    size_t chunk_paging_free_next() {
+        if (!chunk_paging || !pager) {
+            return 0;
+        }
+        if (pager->resident_chunks() <= pager->n_layers() * pager->base_chunks()) {
+            return 0;   // 只剩 base chunk（rows>1 时每层多个）：不可回收
+        }
+        ++chunk_paging_age;
+        chunk_paging_refresh();
+        // 压力路径用"临时收紧预算一格"让 pager 按 cold/warm 选一个可回收 chunk；
+        // 决策仍只由 pager 做，runtime 只执行一个事务。
+        const int32_t orig_budget = pager->budget();
+        pager->set_budget(pager->resident_chunks() - 1);
+        const auto a = pager->next(chunk_paging_age);
+        pager->set_budget(orig_budget);
+        if (a.k != llama_moe::chunk_pager::kind::free) {
+            return 0;
+        }
+        return k8_release_chunk((size_t) chunk_paging_layers[(size_t) a.layer], a.chunk);
+    }
+
+    /// 轮转分配一个 absent chunk（压力回落/restore_window_slabs 用）。一次一个。
+    size_t chunk_paging_alloc_next() {
+        if (!chunk_paging || !pager || chunk_paging_alloc_blocked) {
+            return 0;
+        }
+        // 与 tick/free 一致：映射前先收工预读 worker（幂等；压力 restore 也在
+        // 队列静默时调用，这里只是不再依赖调用方）。
+        lookahead.drain();
+        const int32_t n = pager->n_layers();
+        const int32_t chunks = pager->chunks_per_layer();
+        if (n <= 0) {
+            return 0;
+        }
+        if (pager->budget() != 0 && pager->resident_chunks() >= pager->budget()) {
+            return 0;   // 预算已满：增长只由 shortage/tick 决定
+        }
+        for (int32_t k = 0; k < n; ++k) {
+            const int32_t pl = (int32_t) ((chunk_paging_restore_cursor + (size_t) k) % (size_t) n);
+            for (int32_t g = 1; g < chunks; ++g) {
+                if (pager->resident(pl, g)) {
+                    continue;
+                }
+                const size_t bytes = k8_alloc_chunk((size_t) chunk_paging_layers[(size_t) pl], g, "restore");
+                chunk_paging_restore_cursor = (size_t) (pl + 1) % (size_t) n;
+                if (bytes) {
+                    return bytes;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /// decode 边界 tick：队列已静默（调用方 synchronize()）、lookahead 已 drain。
+    /// 每个 op 只处理一个 chunk，但一个边界允许串行多个 op（ops/time env 有上限）。
+    /// 返回净字节 (>0 分配 / <0 释放 / 0 无动作)。
+    int64_t chunk_paging_tick(int64_t sync_us) {
+        if (!chunk_paging || !pager) {
+            return 0;
+        }
+        // 单调 decode 边界序号（trace 契约字段 `tick`）。即使本次无动作也递增。
+        ++chunk_paging_tick_seq;
+        // In bank mode slot_to_expert describes the prefill bank. Shared-pool
+        // decisions and ownership checks require decode-window mappings.
+        if (decode_active.load(std::memory_order_relaxed) != 0 || (chunk_pool_share_slots && !was_window)) {
+            return 0;
+        }
+        lookahead.drain();
+        struct tick_scope {
+            bool & active;
+            ~tick_scope() { active = false; }
+        } scope{in_shared_tick};
+        in_shared_tick = true;
+        const int64_t t_begin = now_ns();
+        const int64_t deadline = chunk_paging_tick_ms > 0
+                ? t_begin + (int64_t) chunk_paging_tick_ms * 1000000
+                : 0;
+        int64_t total = 0;
+        int32_t ops = 0;
+        if (chunk_paging_pool_debug) {
+            for (size_t pl = 0; pl < chunk_paging_layers.size(); ++pl) {
+                const size_t il = (size_t) chunk_paging_layers[pl];
+                auto & st = layers[il];
+                if (!st.mutex.try_lock()) {
+                    moe_log("POOLDBG tick=%lld layer=%zu mutex held after refresh (same thread)",
+                            (long long) chunk_paging_tick_seq, il);
+                } else {
+                    st.mutex.unlock();
+                }
+            }
+        }
+        size_t alloc_bytes = 0;
+        size_t free_bytes = 0;
+        // P2：本边界开始时的可用内存。只在门限开启时才读 /proc（默认路径零开销），
+        // 每 tick 读一次，每个 op 用同一份快照做门限判断（不额外增加 /proc 抖动）。
+        chunk_paging_memavail_kb = chunk_paging_grow_floor_kb > 0
+                ? moe_read_proc_value("/proc/meminfo", "MemAvailable")
+                : -1;
+        pager->set_memavail_kb(chunk_paging_memavail_kb);
+        pager->set_grow_floor_kb(chunk_paging_grow_floor_kb);
+        // headroom 增长：pager 只在"无 shortage + 内存富余"时走 headroom 分支。
+        // 关闭时把门限留在 pager 里（供 shortage 分支做内存门限），但没有 shortage
+        // 就不会有任何动作 —— 与旧实现一致。
+        int32_t alloc_shortage = 0;
+        int32_t alloc_headroom = 0;
+        // 同一个边界内所有 op 共享一个 age：pager 会拒绝回收"同 age 刚 alloc"的
+        // chunk，这正是防抖语义（pager 契约）。
+        ++chunk_paging_age;
+        std::vector<int32_t> skip_free_layers;
+        skip_free_layers.reserve(8);
+        int32_t skip_attempts = 0;
+        while (ops < chunk_paging_ops_max) {
+            if (deadline != 0 && now_ns() >= deadline) {
+                break;
+            }
+            // No readers or prefetch workers run between operations in this
+            // boundary. apply_alloc/apply_free update the only changed groups.
+            if (!chunk_pool_share_slots || (ops == 0 && skip_attempts == 0)) chunk_paging_refresh();
+            if (chunk_paging_test_force_shortage) {
+                for (int32_t pl2 = 0; pl2 < pager->n_layers(); ++pl2) pager->note_shortage(pl2);
+            }
+            if (chunk_paging_pool_debug) {
+                for (size_t pl = 0; pl < chunk_paging_layers.size(); ++pl) {
+                    const size_t il = (size_t) chunk_paging_layers[pl];
+                    auto & st = layers[il];
+                    if (!st.mutex.try_lock()) {
+                        moe_log("POOLDBG tick=%lld layer=%zu held after refresh-in-loop mutex=%p",
+                                (long long) chunk_paging_tick_seq, il, (void *) &st.mutex);
+                    } else {
+                        st.mutex.unlock();
+                        if (il == 0 || il == 26) {
+                            moe_log("POOLDBG tick=%lld layer=%zu probe free mutex=%p tid=%lu",
+                                    (long long) chunk_paging_tick_seq, il, (void *) &st.mutex,
+                                    (unsigned long) std::hash<std::thread::id>{}(std::this_thread::get_id()));
+                        }
+                    }
+                }
+            }
+            const auto a = pager->next(chunk_paging_age, skip_free_layers);
+            if (a.none()) {
+                break;
+            }
+            if (a.k == llama_moe::chunk_pager::kind::alloc) {
+                if (chunk_paging_alloc_blocked) {
+                    break;
+                }
+                if (chunk_paging_test_no_tick_grow) {
+                    break;   // test-only：冻结 tick 增长（pressure restore 仍可 alloc）
+                }
+                // headroom 增长总开关（P2）：关闭时只接受 shortage 驱动的 alloc。
+                if (a.why == llama_moe::chunk_pager::reason::headroom &&
+                    !chunk_paging_grow_headroom) {
+                    break;
+                }
+                // 内存门限的**精确**复核：pager 用的是 tick 开始时的快照，这里扣掉
+                // 本 tick 已经分配掉的字节和这一个 chunk 的字节。快照之后别的进程
+                // 也可能吃掉内存 —— 那个延迟由"下个 tick 重新读"兜住。
+                if (chunk_paging_grow_floor_kb > 0 && chunk_paging_memavail_kb >= 0) {
+                    const int64_t need_kb = (int64_t) (chunk_paging_chunk_bytes / 1024);
+                    if (!pager->memavail_allows(need_kb + (int64_t) (alloc_bytes / 1024))) {
+                        if (chunk_paging_trace) {
+                            moe_profile_log("{\"ev\":\"chunk-paging-gate\",\"tick\":%lld,"
+                                    "\"reason\":\"memavail\",\"memavail_kb\":%lld,\"need_kb\":%lld,"
+                                    "\"floor_kb\":%lld,\"ops\":%d}",
+                                    (long long) chunk_paging_tick_seq,
+                                    (long long) chunk_paging_memavail_kb, (long long) need_kb,
+                                    (long long) chunk_paging_grow_floor_kb, (int) ops);
+                        }
+                        break;
+                    }
+                }
+                const bool headroom = a.why == llama_moe::chunk_pager::reason::headroom;
+                const size_t previous_pool_bytes = chunk_pool_bytes;
+                const size_t bytes = k8_alloc_chunk(
+                        (size_t) chunk_paging_layers[(size_t) a.layer], a.chunk, headroom ? "headroom" : "shortage");
+                if (bytes == 0) {
+                    break;   // 事务失败：不 apply，下个边界重试同一动作
+                }
+                if (headroom) {
+                    ++alloc_headroom;
+                } else {
+                    ++alloc_shortage;
+                }
+                const size_t allocated = chunk_pool_share_slots ? chunk_pool_bytes - previous_pool_bytes : bytes;
+                alloc_bytes += allocated;
+                total += (int64_t) allocated;
+            } else {
+                // free：超预算时无条件执行；"腾位置"分支只在确实有层需要增长
+                // （shortage + absent）时执行，避免陈旧 shortage 造成 free/alloc 抖动。
+                // 内存紧张时也不腾位置：腾出来紧接着要 alloc，而 alloc 已被内存门限
+                // 挡住 → 白丢一个 chunk 的专家（pager 侧同样不会再给这种动作）。
+                const bool over = pager->budget() != 0 &&
+                        pager->resident_chunks() > pager->budget();
+                if (!over && (!chunk_paging_shortage_allocatable() || !pager->memavail_allows(0))) {
+                    break;
+                }
+                const size_t bytes = k8_release_chunk(
+                        (size_t) chunk_paging_layers[(size_t) a.layer], a.chunk);
+                if (bytes == 0) {
+                    // 池 churn：该层 mutex 被占时换一个可回收层再试（有界次数）。
+                    if (chunk_paging_pool_chunks_eff > 0 && skip_attempts < 8) {
+                        skip_free_layers.push_back(a.layer);
+                        ++skip_attempts;
+                        continue;
+                    }
+                    break;
+                }
+                // Detaching a layer keeps a pool backing mapped for reuse.
+                if (!chunk_pool_share_slots) {
+                    free_bytes += bytes;
+                    total -= (int64_t) bytes;
+                }
+            }
+            ++ops;
+        }
+        if (chunk_pool_share_slots) {
+            for (int32_t il : chunk_paging_layers) {
+                if (ops >= chunk_paging_ops_max || (deadline && now_ns() >= deadline) ||
+                    !pager->memavail_allows((chunk_paging_chunk_bytes + alloc_bytes) / 1024)) break;
+                const size_t before = chunk_pool_bytes;
+                if (expand_shared_binding((size_t) il)) ++ops;
+                alloc_bytes += chunk_pool_bytes - before;
+                total += (int64_t) (chunk_pool_bytes - before);
+            }
+        }
+        if (global_spare_target && !chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow) {
+            publish_cold_offers();
+            if (advance_spare && chunk_pool_alive >= chunk_pool_target) {
+                for (int il : chunk_paging_layers) {
+                    if (ops >= chunk_paging_ops_max || (deadline && now_ns() >= deadline)) break;
+                    if (prepare_spare(il)) ++ops;
+                }
+            }
+            // Count physical holes only when the pool can actually grow.
+            size_t spare = chunk_pool_alive < chunk_pool_target ? global_spare_slots() : global_spare_target;
+            while (spare < (size_t) global_spare_target && ops < chunk_paging_ops_max &&
+                   (!deadline || now_ns() < deadline) && chunk_pool_alive < chunk_pool_target &&
+                   pager->memavail_allows((alloc_bytes + chunk_paging_chunk_bytes) / 1024)) {
+                const size_t bytes = restore_chunk_pool_one();
+                if (!bytes) break;
+                alloc_bytes += bytes;
+                total += bytes;
+                ++ops;
+                spare += chunk_slots;
+                if (chunk_paging_trace) moe_log("chunk-slot-refill tick=%lld spare=%zu target=%d",
+                        (long long) chunk_paging_tick_seq, spare, global_spare_target);
+            }
+        }
+        const int64_t elapsed_us = (now_ns() - t_begin) / 1000;
+        // 慢 tick 看门狗：单个边界远超时间预算时明确报出来（设备卡死排查用）。
+        if (ops > 0 && chunk_paging_tick_ms > 0 &&
+            elapsed_us > (int64_t) chunk_paging_tick_ms * 4000) {
+            static int64_t last_warn_tick = -1000;
+            if (chunk_paging_tick_seq - last_warn_tick >= 32) {
+                last_warn_tick = chunk_paging_tick_seq;
+                moe_log("chunk-paging: slow tick=%lld elapsed_us=%lld ops=%d resident=%d mapped=%zu",
+                        (long long) chunk_paging_tick_seq, (long long) elapsed_us, (int) ops,
+                        (int) pager->resident_chunks(), chunk_paging_mapped_bytes);
+            }
+        }
+        if (chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"chunk-paging-tick\",\"tick\":%lld,\"sync_ms\":%.3f,"
+                    "\"ops\":%d,\"alloc_bytes\":%zu,\"free_bytes\":%zu,\"mapped_bytes\":%zu,"
+                    "\"full_bytes\":%zu,\"resident\":%d,\"budget\":%d,\"age\":%lld,"
+                    "\"elapsed_us\":%lld,\"window_bytes\":%zu,\"generation\":%llu,"
+                    "\"alloc_shortage\":%d,\"alloc_headroom\":%d,\"memavail_kb\":%lld,"
+                    "\"grow_floor_kb\":%lld}",
+                    (long long) chunk_paging_tick_seq, sync_us / 1000.0, (int) ops,
+                    alloc_bytes, free_bytes, chunk_paging_mapped_bytes, chunk_paging_full_bytes,
+                    (int) pager->resident_chunks(), (int) pager->budget(),
+                    (long long) chunk_paging_age, (long long) elapsed_us,
+                    window_bytes, (unsigned long long) window_generation,
+                    (int) alloc_shortage, (int) alloc_headroom,
+                    (long long) chunk_paging_memavail_kb, (long long) chunk_paging_grow_floor_kb);
+            if (chunk_pool_share_slots) {
+                int live = 0, mixed = 0, mixed_base = 0;
+                std::vector<int32_t> first(chunk_pool.size(), -1);
+                for (size_t il = 0; il < chunk_pool_ledger.owner.size(); ++il) {
+                    auto & st = layers[il];
+                    std::unique_lock<std::mutex> lock(st.mutex, std::try_to_lock);
+                    if (!lock.owns_lock()) continue;
+                    for (size_t g = 0; g < st.shared_chunks.size(); ++g) {
+                        const auto * shared = st.shared_chunks[g];
+                        if (!shared) continue;
+                        const int32_t idx = chunk_pool_ledger.owner[il][g];
+                        GGML_ASSERT(idx >= 0 && (size_t) idx < first.size());
+                        for (size_t offset = 0; offset < shared->owners.size(); ++offset) {
+                            const size_t slot = g * st.k8_group_width + offset;
+                            if (st.slot_to_expert[slot] < 0) continue;
+                            GGML_ASSERT(shared->owners[offset].load() == st.shared_binding_base + (int32_t) g);
+                            ++live;
+                            if (first[idx] == -1) first[idx] = (int32_t) il;
+                            else if (first[idx] >= 0 && first[idx] != (int32_t) il) {
+                                first[idx] = -2;
+                                ++mixed;
+                                if (shared->primary) ++mixed_base;
+                            }
+                        }
+                    }
+                }
+                moe_log("chunk-slot-live tick=%lld slots=%d mixed_backings=%d mixed_base=%d",
+                        (long long) chunk_paging_tick_seq, live, mixed, mixed_base);
+            }
+            // 冻结算账行：P0-RUN checker / 设备 runner 用它做账本闭合（累计值）。
+            const auto & cs = pager->counters();
+            moe_profile_log("{\"ev\":\"chunk-paging-done\",\"tick\":%lld,\"allocs\":%llu,"
+                    "\"frees\":%llu,\"resident\":%d,\"resident_chunks\":%d,"
+                    "\"mapped_bytes\":%zu,\"full_bytes\":%zu,\"window_bytes\":%zu,"
+                    "\"pool_free\":%d,\"pool_bytes\":%zu,\"pool_maps\":%d,"
+                    "\"pool_payload_bytes\":%zu,\"pool_host_retained_bytes\":%zu,"
+                    "\"generation\":%llu}",
+                    (long long) chunk_paging_tick_seq,
+                    (unsigned long long) cs.allocs, (unsigned long long) cs.frees,
+                    (int) pager->resident_chunks(), (int) pager->resident_chunks(),
+                    chunk_paging_mapped_bytes, chunk_paging_full_bytes, window_bytes,
+                    (int) chunk_pool_ledger.free.size(), chunk_pool_bytes,
+                    (int) (chunk_pool_alive - (int32_t) chunk_pool_ledger.unmapped.size()),
+                    chunk_pool_bytes, chunk_pool_host_retained_bytes,
+                    (unsigned long long) window_generation);
+        }
+        return total;
+    }
+
+    static bool slab_experiment_enabled() {
+        static const bool on = [] {
+            const char * v = std::getenv("LLAMA_MOE_SLAB_EXPERIMENT");
+            return v && *v && *v != '0';
+        }();
+        return on;
+    }
+
+    /// P2 fallback 池（`LLAMA_MOE_SLAB_POOL=1`，仅 G=1）：
+    /// 每层最多一个 active 小窗口 + 一个 restore 后缓存的小窗口；后续 release 复用，
+    /// 避免缩容时再次分配。
+    std::vector<std::unique_ptr<moe_window_arena>> fallback_active;
+    std::vector<std::unique_ptr<moe_window_arena>> fallback_pool;
+
+    /// P2 fallback-window 模式：把整组缩到小窗口（复用 P1b 局部 resize），
+    /// 净释放 = 旧组字节 − 新组字节；未选中组缓存保留。`LLAMA_MOE_SLAB_FALLBACK_W`
+    /// 是每层总 slot 数（cache+K）；0/未设 = 旧的 bank 释放路径。
+    int32_t fallback_width_profile = 0;
+
+    int32_t fallback_width_env() const {
+        if (fallback_width_profile > 0) {
+            return fallback_width_profile;
+        }
+        const char * e = std::getenv("LLAMA_MOE_SLAB_FALLBACK_W");
+        const int32_t w = (e && *e) ? std::atoi(e) : 0;
+        if (w <= prefetch_slots + 1) {
+            return 0;
+        }
+        return w;
+    }
+
+    bool pool_enabled() const {
+        if (ownership_group != 1) {
+            return false;
+        }
+        const char * e = std::getenv("LLAMA_MOE_SLAB_POOL");
+        return e && *e && *e != '0' && fallback_width_env() > 0;
+    }
+
+    static void arena_family_tensors(const moe_window_arena & a, ggml_tensor * ts[4]) {
+        for (int k = 0; k < 4; ++k) {
+            ts[k] = nullptr;
+        }
+        for (const auto & e : a.entries) {
+            if (e.fam >= 0 && e.fam < 4) {
+                ts[e.fam] = e.t;
+            }
+        }
+    }
+
+    void set_layer_dec_pointers(size_t il, const moe_window_arena & a) {
+        ggml_tensor * ts[4];
+        arena_family_tensors(a, ts);
+        auto & L = const_cast<llama_layer &>(model.layers[il]);
+        L.ffn_gate_up_exps_dec = ts[0];
+        L.ffn_gate_exps_dec    = ts[1];
+        L.ffn_up_exps_dec      = ts[2];
+        L.ffn_down_exps_dec    = ts[3];
+    }
+
+    /// 通用池 arena 复用到另一层时，张量名必须改成目标层的 prefill 名 ——
+    /// bind() 用 `moe_experts_entry(ggml_get_name(tensor))` 查每层专家文件，
+    /// 名字不对会读错的专家（这也是之前跨层池 hash 不一致的根因）。
+    void rename_arena_for_layer(moe_window_arena & a, size_t il) {
+        const auto & L = model.layers[il];
+        const ggml_tensor * pf[4] = { L.ffn_gate_up_exps, L.ffn_gate_exps,
+                                      L.ffn_up_exps, L.ffn_down_exps };
+        for (auto & e : a.entries) {
+            if (e.fam < 0 || e.fam >= 4 || !pf[e.fam] || !e.t) continue;
+            const std::string name = std::string(ggml_get_name(pf[e.fam])) + ".dec";
+            ggml_set_name(e.t, name.c_str());
+        }
+    }
+
+    size_t release_pool(size_t target_bytes) {
+        const int32_t fbw = fallback_width_env();
+        if (fbw <= 0 || !dynamic_window || decode_window <= 0) {
+            return 0;
+        }
+        lookahead.drain();
+        const int32_t full = decode_window + prefetch_slots;
+        std::vector<int32_t> cand;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled || !window_arenas[il] || fallback_active[il] ||
+                layer_width[il] < full) {
+                continue;
+            }
+            cand.push_back((int32_t) il);
+        }
+        if (cand.empty()) {
+            return 0;
+        }
+        auto occ_of = [&](int32_t il) {
+            int32_t n = 0;
+            for (int32_t slot : layers[(size_t) il].expert_to_slot) {
+                if (slot != kSlotFree) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        // 池是通用 free list（张量名在绑定前按目标层重命名），按冷度选层。
+        std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) {
+            const int32_t oa = occ_of(a), ob = occ_of(b);
+            return oa != ob ? oa < ob : a > b;
+        });
+        struct staged {
+            std::unique_ptr<moe_window_arena> active;
+            std::vector<binding> bindings;
+            std::vector<size_t> pack_order;
+            bool pack_ok = false;
+            size_t pack_base = 0, pack_stride = 0;
+            std::string pack_path;
+            std::unique_ptr<llama_moe::slot_manager> manager;
+            std::vector<int32_t> slot_to_expert;
+            std::vector<uint64_t> slot_age;
+            std::vector<llama_moe::slot_manager::result> requests;
+        };
+        struct saved {
+            std::vector<binding> bindings;
+            std::vector<size_t> pack_order;
+            bool pack_ok = false;
+            size_t pack_base = 0, pack_stride = 0;
+            std::string pack_path;
+            std::vector<int> dec_bind_fams;
+        };
+        std::map<size_t, staged> st;
+        std::map<size_t, saved> old;
+        size_t net_est = 0;
+        int warm_reused = 0;
+        try {
+            const int32_t rows_new = compute_window_max_rows_for(
+                    std::vector<int32_t>(layers.size(), fbw), prefetch_slots);
+            for (int32_t il : cand) {
+                if (net_est >= target_bytes && target_bytes > 0) break;
+                if (target_bytes == 0 && !st.empty()) break;
+                std::unique_ptr<moe_window_arena> a;
+                if (!fallback_pool.empty()) {
+                    ++warm_reused;
+                    a = std::move(fallback_pool.back());
+                    fallback_pool.pop_back();
+                } else {
+                    std::vector<int32_t> w(layers.size(), 0);
+                    w[(size_t) il] = fbw;
+                    a = moe_window_arena::create(model, w, prefetch_slots,
+                                                 (size_t) il, (size_t) il + 1, false, true);
+                }
+                if (!a) throw std::runtime_error("empty fallback arena");
+                rename_arena_for_layer(*a, (size_t) il);
+                ggml_tensor * ts[4];
+                arena_family_tensors(*a, ts);
+                auto & state = layers[(size_t) il];
+                old[(size_t) il] = saved{ state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
+                                          state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path , state.dec_bind_fams};
+                std::string why;
+                if (!bind_decode_layer_from((size_t) il, ts, fbw, why)) {
+                    throw std::runtime_error(why);
+                }
+                auto & sc = st[(size_t) il];
+                sc.active = std::move(a);
+                sc.bindings = state.dec_bindings;
+                sc.pack_order = state.dec_pack_order;
+                sc.pack_ok = state.dec_pack_ok;
+                sc.pack_base = state.dec_pack_base;
+                sc.pack_stride = state.dec_pack_stride;
+                sc.pack_path = state.dec_pack_path;
+                const size_t capacity = (size_t) std::max(n_slots, fbw);
+                sc.slot_to_expert.assign(capacity, kSlotFree);
+                sc.slot_age.assign(capacity, 0);
+                state.requests.resize((size_t) n_expert);
+                sc.requests = state.requests;
+                if (slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
+                    auto m = make_slot_manager((size_t) il, fbw, prefetch_slots, rows_new, why);
+                    if (!m) throw std::runtime_error(why);
+                    sc.manager = std::move(m);
+                }
+                net_est += window_arenas[(size_t) il]->bytes;
+            }
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: slab pool release failed: %s; keeping old window", e.what());
+            for (auto & kv : old) {
+                auto & state = layers[kv.first];
+                state.dec_bindings = std::move(kv.second.bindings);
+                state.dec_bind_fams = std::move(kv.second.dec_bind_fams);
+                state.dec_pack_order = std::move(kv.second.pack_order);
+                state.dec_pack_ok = kv.second.pack_ok;
+                state.dec_pack_base = kv.second.pack_base;
+                state.dec_pack_stride = kv.second.pack_stride;
+                state.dec_pack_path = std::move(kv.second.pack_path);
+            }
+            for (auto & kv : st) {
+                if (kv.second.active) {
+                    fallback_pool.push_back(std::move(kv.second.active));
+                }
+            }
+            return 0;
+        }
+        if (st.empty()) {
+            return 0;
+        }
+        const size_t before = window_bytes;
+        size_t freed = 0;
+        for (auto & kv : st) {
+            const size_t il = kv.first;
+            auto & sc = kv.second;
+            set_layer_dec_pointers(il, *sc.active);
+            drop_layer_state_locked(il);
+            auto & state = layers[il];
+            state.dec_bindings = std::move(sc.bindings);
+            state.dec_pack_order = std::move(sc.pack_order);
+            state.dec_pack_ok = sc.pack_ok;
+            state.dec_pack_base = sc.pack_base;
+            state.dec_pack_stride = sc.pack_stride;
+            state.dec_pack_path = std::move(sc.pack_path);
+            state.slot_to_expert = std::move(sc.slot_to_expert);
+            state.slot_age = std::move(sc.slot_age);
+            state.requests = std::move(sc.requests);
+            if (sc.manager) state.manager = std::move(sc.manager);
+            layer_width[il] = fbw;
+            state.window_width = fbw;
+            state.window_start = 0;
+            layer_arena[il] = -2;
+            freed += window_arenas[il] ? window_arenas[il]->bytes : 0;
+            window_arenas[il].reset();
+            fallback_active[il] = std::move(sc.active);
+            if (il < layer_generation.size()) ++layer_generation[il];
+        }
+        recompute_window_bytes();
+        ++window_generation;
+        compute_window_max_rows();
+        resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
+        lookahead.window_mode = prefetch_slots > 0;
+        moe_log("decode-cache: slab-pool release %d layer(s) (warm_reused=%d) to %d slots, %.2f MiB freed",
+                (int) st.size(), warm_reused, (int) fbw,
+                (before > window_bytes ? before - window_bytes : 0) / 1024.0 / 1024.0);
+        return before > window_bytes ? before - window_bytes : 0;
+    }
+
+    size_t restore_pool(size_t target_bytes = 0) {
+        const int32_t full = decode_window + prefetch_slots;
+        // 单层完整窗口字节数（用于 target_bytes 的“逐步恢复”切片）。
+        size_t unit = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (window_arenas[il]) { unit = window_arenas[il]->bytes; break; }
+        }
+        std::vector<size_t> todo;
+        size_t acc = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!fallback_active[il]) continue;
+            if (target_bytes > 0 && !todo.empty() && acc >= target_bytes) break;
+            todo.push_back(il);
+            acc += unit;
+        }
+        if (todo.empty()) {
+            return 0;
+        }
+        struct staged {
+            std::unique_ptr<moe_window_arena> full;
+            std::vector<binding> bindings;
+            std::vector<size_t> pack_order;
+            bool pack_ok = false;
+            size_t pack_base = 0, pack_stride = 0;
+            std::string pack_path;
+            std::unique_ptr<llama_moe::slot_manager> manager;
+            std::vector<int32_t> slot_to_expert;
+            std::vector<uint64_t> slot_age;
+            std::vector<llama_moe::slot_manager::result> requests;
+        };
+        struct saved_l {
+            std::vector<binding> bindings;
+            std::vector<size_t> pack_order;
+            bool pack_ok = false;
+            size_t pack_base = 0, pack_stride = 0;
+            std::string pack_path;
+            std::vector<int> dec_bind_fams;
+        };
+        std::map<size_t, staged> st;
+        std::map<size_t, saved_l> old;
+        try {
+            const int32_t rows_new = compute_window_max_rows_for(
+                    std::vector<int32_t>(layers.size(), decode_window), prefetch_slots);
+            for (size_t il : todo) {
+                std::vector<int32_t> w(layers.size(), 0);
+                w[il] = full;
+                auto a = moe_window_arena::create(model, w, prefetch_slots, il, il + 1, false, true);
+                if (!a) throw std::runtime_error("empty restore arena");
+                ggml_tensor * ts[4];
+                arena_family_tensors(*a, ts);
+                auto & state = layers[il];
+                old[il] = saved_l{ state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
+                                   state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path , state.dec_bind_fams};
+                std::string why;
+                if (!bind_decode_layer_from(il, ts, full, why)) throw std::runtime_error(why);
+                auto & sc = st[il];
+                sc.full = std::move(a);
+                sc.bindings = state.dec_bindings;
+                sc.pack_order = state.dec_pack_order;
+                sc.pack_ok = state.dec_pack_ok;
+                sc.pack_base = state.dec_pack_base;
+                sc.pack_stride = state.dec_pack_stride;
+                sc.pack_path = state.dec_pack_path;
+                const size_t capacity = (size_t) std::max(n_slots, full);
+                sc.slot_to_expert.assign(capacity, kSlotFree);
+                sc.slot_age.assign(capacity, 0);
+                state.requests.resize((size_t) n_expert);
+                sc.requests = state.requests;
+                if (slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
+                    auto m = make_slot_manager(il, full, prefetch_slots, rows_new, why);
+                    if (!m) throw std::runtime_error(why);
+                    sc.manager = std::move(m);
+                }
+            }
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: slab pool restore failed: %s; keeping fallback windows", e.what());
+            for (auto & kv : old) {
+                auto & state = layers[kv.first];
+                state.dec_bindings = std::move(kv.second.bindings);
+                state.dec_bind_fams = std::move(kv.second.dec_bind_fams);
+                state.dec_pack_order = std::move(kv.second.pack_order);
+                state.dec_pack_ok = kv.second.pack_ok;
+                state.dec_pack_base = kv.second.pack_base;
+                state.dec_pack_stride = kv.second.pack_stride;
+                state.dec_pack_path = std::move(kv.second.pack_path);
+            }
+            return 0;
+        }
+        const size_t before = window_bytes;
+        for (auto & kv : st) {
+            const size_t il = kv.first;
+            auto & sc = kv.second;
+            set_layer_dec_pointers(il, *sc.full);
+            drop_layer_state_locked(il);
+            auto & state = layers[il];
+            state.dec_bindings = std::move(sc.bindings);
+            state.dec_pack_order = std::move(sc.pack_order);
+            state.dec_pack_ok = sc.pack_ok;
+            state.dec_pack_base = sc.pack_base;
+            state.dec_pack_stride = sc.pack_stride;
+            state.dec_pack_path = std::move(sc.pack_path);
+            state.slot_to_expert = std::move(sc.slot_to_expert);
+            state.slot_age = std::move(sc.slot_age);
+            state.requests = std::move(sc.requests);
+            if (sc.manager) state.manager = std::move(sc.manager);
+            layer_width[il] = full;
+            state.window_width = full;
+            state.window_start = 0;
+            layer_arena[il] = (int32_t) il;
+            window_arenas[il] = std::move(sc.full);
+            fallback_pool.push_back(std::move(fallback_active[il]));
+            if (il < layer_generation.size()) ++layer_generation[il];
+        }
+        // 安全阀：pool 缓存总大小上限（默认 512 MiB），超了就把最久未用的缓存放掉。
+        size_t pool_bytes_total = 0;
+        for (auto & a : fallback_pool) if (a) pool_bytes_total += a->bytes;
+        const size_t pool_cap = (size_t) 512 << 20;
+        while (pool_bytes_total > pool_cap && !fallback_pool.empty()) {
+            pool_bytes_total -= fallback_pool.back()->bytes;
+            fallback_pool.pop_back();
+        }
+        // 池深度上限：避免多轮释放不同层时池无限增长（fds/mmaps）。
+        if (pool_target_depth > 0) {
+            while ((int32_t) fallback_pool.size() > pool_target_depth) {
+                fallback_pool.pop_back();
+            }
+        }
+        recompute_window_bytes();
+        ++window_generation;
+        compute_window_max_rows();
+        resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
+        lookahead.window_mode = prefetch_slots > 0;
+        moe_log("decode-cache: slab-pool restore %d layer(s), %.2f MiB active",
+                (int) st.size(), window_bytes / 1024.0 / 1024.0);
+        return before < window_bytes ? window_bytes - before : 0;
+    }
+
+    /// 运行期把池扩到 target 深度（用于压力接近前的预扩，避免首次 release 新分配）。
+    size_t grow_pool_to(int32_t target) {
+        if (!pool_enabled() || target <= (int32_t) fallback_pool.size()) return 0;
+        const int32_t fbw = fallback_width_env();
+        if (fbw <= 0) return 0;
+        int ref = -1;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].enabled) { ref = (int) il; break; }
+        }
+        if (ref < 0) return 0;
+        std::vector<int32_t> w(layers.size(), 0);
+        w[(size_t) ref] = fbw;
+        size_t added = 0;
+        while ((int32_t) fallback_pool.size() < target) {
+            try {
+                auto a = moe_window_arena::create(model, w, prefetch_slots,
+                                                  (size_t) ref, (size_t) ref + 1, false, true);
+                if (!a) break;
+                added += a->bytes;
+                fallback_pool.push_back(std::move(a));
+            } catch (...) { break; }
+        }
+        if (added) recompute_window_bytes();
+        return added;
+    }
+
+    /// 按预算（MB）自动计算池深度：先建 1 个测大小，再按 budget 建满。
+    void prealloc_pool_budget(int32_t budget_mb) {
+        if (budget_mb <= 0 || !pool_enabled()) return;
+        const int32_t fbw = fallback_width_env();
+        if (fbw <= 0) return;
+        int ref = -1;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].enabled) { ref = (int) il; break; }
+        }
+        if (ref < 0) return;
+        std::vector<int32_t> w(layers.size(), 0);
+        w[(size_t) ref] = fbw;
+        size_t one = 0;
+        try {
+            auto a = moe_window_arena::create(model, w, prefetch_slots,
+                                              (size_t) ref, (size_t) ref + 1, false, true);
+            if (!a) return;
+            one = a->bytes;
+            fallback_pool.push_back(std::move(a));
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: pool budget prealloc failed: %s", e.what());
+            return;
+        }
+        const size_t budget = (size_t) budget_mb << 20;
+        int32_t count = (int32_t) std::min<size_t>(64, std::max<size_t>(1, budget / std::max<size_t>(1, one)));
+        for (int32_t i = 1; i < count; ++i) {
+            try {
+                auto a = moe_window_arena::create(model, w, prefetch_slots,
+                                                  (size_t) ref, (size_t) ref + 1, false, true);
+                if (!a) break;
+                fallback_pool.push_back(std::move(a));
+            } catch (...) { break; }
+        }
+        recompute_window_bytes();
+        size_t pool_bytes = 0;
+        for (auto & a : fallback_pool) if (a) pool_bytes += a->bytes;
+        moe_log("decode-cache: slab pool budget %d MB -> %zu x %d slots, %.2f MiB",
+                (int) budget_mb, fallback_pool.size(), (int) fbw, pool_bytes / 1024.0 / 1024.0);
+    }
+
+    /// P2 pool 预分配（通用 free list）：初始化建 N 个 24-slot 通用 window；
+    /// 使用时按目标层重命名张量，bind() 就能查到正确的每层专家文件。
+    void prealloc_pool_generic(int32_t count) {
+        if (count <= 0 || !pool_enabled()) return;
+        const int32_t fbw = fallback_width_env();
+        if (fbw <= 0) return;
+        int ref = -1;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].enabled) { ref = (int) il; break; }
+        }
+        if (ref < 0) return;
+        auto fam_ptr = [&](size_t il, int k) -> const ggml_tensor * {
+            const auto & L = model.layers[il];
+            switch (k) {
+                case 0: return L.ffn_gate_up_exps;
+                case 1: return L.ffn_gate_exps;
+                case 2: return L.ffn_up_exps;
+                default: return L.ffn_down_exps;
+            }
+        };
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) continue;
+            for (int k = 0; k < 4; ++k) {
+                const ggml_tensor * a = fam_ptr((size_t) ref, k);
+                const ggml_tensor * b = fam_ptr(il, k);
+                if ((a == nullptr) != (b == nullptr)) {
+                    moe_log("decode-cache: pool disabled: layer %zu family %d presence differs", il, k);
+                    return;
+                }
+                if (!a) continue;
+                if (a->type != b->type || a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1]) {
+                    moe_log("decode-cache: pool disabled: layer %zu family %d shape differs", il, k);
+                    return;
+                }
+            }
+        }
+        std::vector<int32_t> w(layers.size(), 0);
+        w[(size_t) ref] = fbw;
+        try {
+            for (int32_t i = 0; i < count; ++i) {
+                auto a = moe_window_arena::create(model, w, prefetch_slots,
+                                                  (size_t) ref, (size_t) ref + 1, false, true);
+                if (!a) break;
+                fallback_pool.push_back(std::move(a));
+            }
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: pool prealloc failed: %s", e.what());
+        }
+        recompute_window_bytes();
+        size_t pool_bytes = 0;
+        for (auto & a : fallback_pool) if (a) pool_bytes += a->bytes;
+        moe_log("decode-cache: slab pool prealloc %zu x %d slots, %.2f MiB",
+                fallback_pool.size(), (int) fbw, pool_bytes / 1024.0 / 1024.0);
+    }
+
+    size_t release_with_fallback(size_t target_bytes) {
+        if (pool_enabled()) {
+            return release_pool(target_bytes);
+        }
+        const int32_t fbw = fallback_width_env();
+        if (fbw <= 0 || !dynamic_window || decode_window <= 0) {
+            return 0;
+        }
+        lookahead.drain();
+        const int32_t full = decode_window + prefetch_slots;
+        std::vector<int32_t> cand;
+        for (int32_t g = 0; g < (int32_t) window_arenas.size(); ++g) {
+            if (!window_arenas[(size_t) g]) {
+                continue;
+            }
+            bool any_fb = false;
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (layers[il].enabled && layer_width[il] >= full) {
+                    any_fb = true;
+                    break;
+                }
+            }
+            if (any_fb) {
+                cand.push_back(g);
+            }
+        }
+        if (cand.empty()) {
+            return 0;
+        }
+        auto occ_of = [&](int32_t g) {
+            int32_t n = 0;
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (!layers[il].enabled) {
+                    continue;
+                }
+                for (int32_t slot : layers[il].expert_to_slot) {
+                    if (slot != kSlotFree) {
+                        ++n;
+                    }
+                }
+            }
+            return n;
+        };
+        std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) {
+            const int32_t oa = occ_of(a), ob = occ_of(b);
+            if (oa != ob) {
+                return oa < ob;
+            }
+            return a > b;
+        });
+        std::vector<char> chosen(layers.size(), 0);
+        size_t net_est = 0;
+        int32_t n_groups = 0;
+        for (int32_t g : cand) {
+            if ((size_t) n_groups + 1 >= cand.size()) {
+                break;                       // 至少留一组满窗
+            }
+            if (target_bytes > 0 && net_est >= target_bytes) {
+                break;
+            }
+            if (target_bytes == 0 && n_groups >= 1) {
+                break;
+            }
+            const size_t ob = window_arenas[(size_t) g]->bytes;
+            size_t nb = 0;
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (!layers[il].enabled) {
+                    continue;
+                }
+                const double cur = std::max(1, layer_width[il]);
+                nb += (size_t) (ob * (double) std::min<int32_t>(fbw, (int32_t) cur) / cur);
+            }
+            net_est += ob > nb ? ob - nb : 0;
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (layers[il].enabled) {
+                    chosen[il] = 1;
+                }
+            }
+            ++n_groups;
+        }
+        if (n_groups == 0) {
+            return 0;
+        }
+        std::vector<int32_t> widths(layers.size(), 0);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            widths[il] = chosen[il] ? std::max(1, fbw - prefetch_slots)
+                                    : std::max(1, layer_width[il] - prefetch_slots);
+        }
+        const size_t before = window_bytes;
+        const bool ok = resize_decode_window_layers(widths);
+        if (!ok) {
+            moe_log("decode-cache: slab fallback shrink failed; keeping old window");
+            return 0;
+        }
+        const size_t after = window_bytes;
+        const size_t freed = before > after ? before - after : 0;
+        moe_log("decode-cache: slab-fallback release %d group(s) to %d slots, %.2f MiB freed",
+                (int) n_groups, (int) fbw, freed / 1024.0 / 1024.0);
+        if (moe_resize_profile()) {
+            moe_profile_log("{\"ev\":\"slab-fallback-release\",\"groups\":%d,\"fallback_width\":%d,"
+                            "\"bytes_freed\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
+                            (int) n_groups, (int) fbw, freed, window_bytes,
+                            (unsigned long long) window_generation);
+        }
+        return freed;
+    }
+
+    size_t restore_from_fallback(size_t target_bytes = 0) {
+        if (pool_enabled()) {
+            return restore_pool(target_bytes);
+        }
+        if (!dynamic_window || decode_window <= 0) {
+            return 0;
+        }
+        const int32_t full = decode_window + prefetch_slots;
+        std::vector<int32_t> widths(layers.size(), 0);
+        bool any = false;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled) {
+                continue;
+            }
+            widths[il] = decode_window;
+            if (layer_width[il] < full) {
+                any = true;
+            }
+        }
+        if (!any) {
+            return 0;
+        }
+        const size_t before = window_bytes;
+        const bool ok = resize_decode_window_layers(widths);
+        if (!ok) {
+            return 0;
+        }
+        const size_t after = window_bytes;
+        const size_t alloc = after > before ? after - before : 0;
+        moe_log("decode-cache: slab-fallback restore %.2f MiB allocated", alloc / 1024.0 / 1024.0);
+        if (moe_resize_profile()) {
+            moe_profile_log("{\"ev\":\"slab-fallback-restore\",\"bytes_alloc\":%zu,"
+                            "\"window_bytes\":%zu,\"generation\":%llu}",
+                            alloc, window_bytes, (unsigned long long) window_generation);
+        }
+        return alloc;
+    }
+
+    /// P3 控制器：应用层（Android onTrimMemory）每次回调调用一次。
+    /// low/high/need 单位 MB；返回 >0 = 释放字节，<0 = 新分配字节（取负），0 = 无动作。
+    /// 内部有 cooldown 与 hysteresis；失败/无需动作返回 0。
+    // Test-only: identical physical reduction at a synchronized pressure callback.
+    int64_t reclaim_growth_pages(int count, bool experimental) {
+        lookahead.drain();
+        chunk_paging_refresh();
+        const int before = chunk_pool_alive;
+        if (experimental && before != 24) throw std::runtime_error("expected 24 growth backings before pressure");
+        struct page {
+            int idx, hot = 0, warm = 0, live = 0;
+            uint64_t age = 0;
+            bool eligible = true;
+            std::vector<std::pair<int,int>> bindings;
+        };
+        std::vector<page> pages;
+        for (size_t i = 0; i < chunk_pool.size(); ++i) {
+            auto & pc = chunk_pool[i];
+            if (!pc.buf || !pc.slots || !pc.slots->bindings) continue;
+            page v{(int)i, 0, 0, 0, 0, true, {}};
+            for (int il : chunk_paging_layers) {
+                auto & st = layers[(size_t)il];
+                for (int g = pager->base_chunks(); g < pager->chunks_per_layer(); ++g) {
+                    if (chunk_pool_ledger.owner_at(il,g) != (int)i) continue;
+                    v.bindings.emplace_back(il,g);
+                    v.eligible &= pager->can_free(chunk_paging_pl(il), g, chunk_paging_age);
+                    for (int off = 0; off < st.k8_group_width; ++off) {
+                        const int slot = g*st.k8_group_width+off, e = st.slot_to_expert[(size_t)slot];
+                        if (e < 0) { if (e == kSlotPending) v.eligible = false; continue; }
+                        if (st.pinned_experts[(size_t)e]) v.eligible = false;
+                        const int c = reclaim_classes.empty() ? 0 : reclaim_classes[(size_t)il*n_expert+e];
+                        ++v.live; v.hot += c == 2; v.warm += c == 1; v.age += st.slot_age[(size_t)slot];
+                    }
+                }
+            }
+            if (v.eligible && !v.bindings.empty()) pages.push_back(std::move(v));
+        }
+        std::sort(pages.begin(),pages.end(),[](const page & a,const page & b) {
+            return std::tie(a.hot,a.warm,a.live,a.age,a.idx)<std::tie(b.hot,b.warm,b.live,b.age,b.idx);
+        });
+        if (experimental && pages.size() < (size_t)count) throw std::runtime_error("too few eligible physical growth backings");
+        int moved=0, dropped=0, hot=0, warm=0;
+        size_t freed=0;
+        for (int i=0;i<count && (size_t)i<pages.size();++i) {
+            auto & v=pages[(size_t)i];
+            hot+=v.hot; warm+=v.warm;
+            for (auto binding : v.bindings) {
+                int il=binding.first, g=binding.second;
+                auto & st=layers[(size_t)il];
+                std::lock_guard<std::mutex> lock(st.mutex);
+                for (int off=0;off<st.k8_group_width;++off) {
+                    int src=g*st.k8_group_width+off, e=st.slot_to_expert[(size_t)src];
+                    if (e<0) continue;
+                    if (reclaim_experiment!="mixed-keep" || !reclaim_classes[(size_t)il*n_expert+e]) {++dropped; continue;}
+                    // Use only base peers, so subsequent victim releases cannot undo the move.
+                    int dst=-1;
+                    for (int s=0;s<pager->base_slots();++s) {
+                        const int r=st.slot_to_expert[(size_t)s];
+                        if (r==kSlotFree && st.claim_physical_slot(s)) {dst=s; break;}
+                        if (r>=0 && !st.pinned_experts[(size_t)r] && !st.protected_experts[(size_t)r] &&
+                            !reclaim_classes[(size_t)il*n_expert+r] &&
+                            (dst<0 || st.slot_age[(size_t)s]<st.slot_age[(size_t)dst])) dst=s;
+                    }
+                    if (dst<0) {++dropped; continue;}
+                    int old=st.slot_to_expert[(size_t)dst];
+                    if (old>=0) {st.expert_to_slot[(size_t)old]=kSlotFree; ++dropped;}
+                    auto & ents=window_arenas[(size_t)il]->k8_entries;
+                    for (size_t f=0;f<ents.size();++f) {
+                        const auto stride=chunk_pool_slot_bytes[f];
+                        memcpy((char*)ents[f].peers[(size_t)(dst/st.k8_group_width)]->data+(dst%st.k8_group_width)*stride,
+                               (char*)ents[f].peers[(size_t)g]->data+off*stride,stride);
+                    }
+                    prewarm_placed.erase(std::remove_if(prewarm_placed.begin(),prewarm_placed.end(),
+                        [&](const prewarm_place & p){return p.layer==il && p.slot==dst;}),prewarm_placed.end());
+                    st.slot_to_expert[(size_t)dst]=e; st.expert_to_slot[(size_t)e]=dst;
+                    st.slot_age[(size_t)dst]=st.slot_age[(size_t)src]; st.slot_to_expert[(size_t)src]=kSlotFree;
+                    ++moved;
+                }
+                if (!k8_release_pool_chunk(il,g)) {
+                    if (experimental) throw std::runtime_error("experimental unbind failed");
+                    return freed;
+                }
+            }
+            if (chunk_pool_ledger.free.empty() || chunk_pool_ledger.free.back()!=v.idx)
+                throw std::runtime_error("wrong free backing");
+            const size_t n=trim_chunk_pool_one();
+            if (!n) {
+                if (experimental) throw std::runtime_error("experimental physical trim failed");
+                return freed;
+            }
+            freed+=n;
+        }
+        chunk_pool_target=chunk_pool_alive;
+        sync_pool_pager_budget();
+        reclaim_finished=experimental;
+        moe_log("reclaim-experiment mode=%s before=%d after=%d bytes=%zu moved=%d dropped=%d hot=%d warm=%d",
+                reclaim_experiment.c_str(),before,chunk_pool_alive,freed,moved,dropped,hot,warm);
+        return (int64_t)freed;
+    }
+
+    size_t current_pressure_target() const {
+        if (!chunk_paging) return window_bytes;
+        return llama_moe::pool_pressure_full_bytes(chunk_paging_pool_chunks_eff,
+                pager->n_layers() * pager->base_chunks(), chunk_pool_target,
+                chunk_paging_chunk_bytes, chunk_paging_full_bytes, chunk_paging_budget_chunks);
+    }
+
+    /// Restore the per-layer window metadata that drop_decode_window_locked()
+    /// zeroed while the shared bank was active.  The pager addresses slots by the
+    /// restored layer width, so both slot arrays must cover the whole window; a
+    /// zero window_width also makes prefill_warm_rows() compute a negative cache
+    /// capacity and silently disables prompt-tail warming.
+    void restore_layer_window_layout() {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            auto & st = layers[il];
+            if (!st.enabled || il >= layer_width.size()) {
+                continue;
+            }
+            const int32_t w = layer_width[il];
+            if (w <= 0) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(st.mutex);
+            st.window_start = 0;
+            st.window_width = w;
+            const size_t capacity = (size_t) std::max(n_slots, w);
+            st.slot_to_expert.assign(capacity, kSlotFree);
+            st.slot_age.assign(capacity, 0);
+        }
+    }
+
+    void init_global_slot_pool() {
+        if (!shared_bank || first_moe_layer < 0 || matmul_split || has_k8_split() ||
+                moe_chunk_paging_enabled() || model.moe_shared_decode()) {
+            throw std::runtime_error("baseless pool requires the shared bank and exclusive ownership of decode caching");
+        }
+        packed_stride = layers[first_moe_layer].tiled.stride;
+        for (const auto & layer : layers) {
+            if (layer.enabled && (!packed_stride || layer.tiled.stride != packed_stride))
+                throw std::runtime_error("baseless pool requires equal packed expert strides");
+        }
+        const uint32_t width = moe_chunk_paging_slots(true);
+        if (packed_stride > SIZE_MAX / width) throw std::runtime_error("expert chunk size overflow");
+        packed_chunk_bytes = packed_stride * width;
+        const char * reserve = std::getenv("LLAMA_MOE_BASELESS_RESERVE");
+        if (reserve && !strcmp(reserve, "1")) packed_reserve_slots = width;
+        packed_limit = moe_chunk_paging_pool_chunks(true);
+        const int budget_mb = moe_chunk_paging_budget_mb();
+        if (budget_mb) packed_limit = std::min(packed_limit, (size_t(budget_mb) << 20) / packed_chunk_bytes);
+        packed_target = packed_auto_target = packed_limit;
+        packed_high_mb = moe_chunk_paging_grow_high_mb();
+        packed_low_mb = moe_chunk_paging_shrink_low_mb();
+        if (packed_low_mb >= packed_high_mb) throw std::runtime_error("baseless pool needs distinct low and high memory watermarks");
+        global_slots = std::make_unique<llama_moe::global_slot_pool>(width);
+        const char * direct = std::getenv("LLAMA_MOE_BASELESS_DIRECT");
+        if (direct && !strcmp(direct, "1")) init_direct_chunks();
+        const char * pf = std::getenv("LLAMA_MOE_BASELESS_PREFETCH");
+        direct_prefetch = direct_buft && lookahead.enabled && pf && !strcmp(pf, "1");
+        if (!direct_prefetch) lookahead.stop();
+        lookahead.window_mode = direct_prefetch;
+        prefetch_slots = decode_window = 0;
+        window_max_rows = 1;
+        moe_log("baseless-pool: bank=%d slots/chunk=%u bytes/chunk=%zu limit=%zu", n_slots, width, packed_chunk_bytes, packed_limit);
+    }
+
+    void init_direct_chunks() {
+        if (!model.acquire_moe_shared_bank()) throw std::runtime_error("expert bank already in use");
+        shared_decode_owner.reset(&model);
+        for (auto & layer : layers) {
+            if (layer.enabled) for (auto & b : layer.bindings) route_tables.emplace(b.tensor, nullptr);
+        }
+        direct_buft = ggml_backend_buffer_get_type(layers[first_moe_layer].bindings.front().tensor->buffer);
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_buft_get_device(direct_buft));
+        auto bind = (bool (*)(ggml_tensor *, ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_chunk_routes_bind");
+        chunk_fd = (int (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_chunk_fd");
+        if (!bind || !chunk_fd) throw std::runtime_error("Hexagon chunk route backend required");
+        route_ctx.reset(ggml_init({ggml_tensor_overhead() * (1 + route_tables.size()), nullptr, true}));
+        if (!route_ctx) throw std::bad_alloc();
+        for (auto & kv : route_tables) {
+            kv.second = ggml_new_tensor_2d(route_ctx.get(), GGML_TYPE_I32, 2, std::min<int64_t>(kv.first->ne[2], 256));
+        }
+        route_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(route_ctx.get(), direct_buft));
+        if (!route_buf) throw std::bad_alloc();
+        for (auto & kv : route_tables) {
+            memset(kv.second->data, 0xff, ggml_nbytes(kv.second));
+            if (!bind(kv.first, kv.second)) throw std::runtime_error("expert bank route binding failed");
+        }
+        for (auto & layer : layers) {
+            if (!layer.enabled) continue;
+            for (auto & b : layer.bindings) b.chunk_routes = route_tables.at(b.tensor);
+        }
+    }
+
+    void release_graph_pins_locked() {
+        for (auto loc : graph_pins) global_slots->unpin(loc);
+        graph_pins.clear();
+    }
+
+    void begin_direct_layer(const layer_state & state, int rows, int experts_per_row) {
+        std::lock_guard<std::mutex> lock(packed_mutex);
+        release_graph_pins_locked();
+        const int route_slots = std::min<int>(256, n_slots);
+        direct_small = rows > 0 && rows <= 8 && (n_slots <= route_slots || experts_per_row <= route_slots / rows);
+        if (direct_small) {
+            // Top up one chunk at a layer boundary, before I/O workers reserve slots.
+            if (global_slots->available() < packed_reserve_slots) grow_packed_chunk(now_ns());
+            for (auto & b : state.bindings) {
+                auto * table = b.chunk_routes;
+                memset(table->data, 0xff, ggml_nbytes(table));
+            }
+        }
+    }
+
+    // Fill a directory node that the caller reserved *before* creating any DSP
+    // mapping. A failed map rollback only marks the node in place; the caller
+    // erases it when ext_unmap confirms the mapping is gone, and keeps it
+    // quarantined otherwise so packed_pressure() can retry.
+    bool allocate_packed_chunk(packed_chunk & chunk) {
+        if (!direct_buft) {
+            chunk.data.reset(new (std::nothrow) uint8_t[packed_chunk_bytes]);
+            return bool(chunk.data);
+        }
+        if (direct_growth_failed) return false;
+        chunk.buffer.reset(ggml_backend_buft_alloc_buffer(direct_buft, packed_chunk_bytes));
+        if (!chunk.buffer) {
+            ++packed_backing_failures;
+            return false;
+        }
+        ggml_backend_buffer_set_usage(chunk.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const auto procs = lookup_fixedva_procs(chunk.buffer.get());
+        if (procs.ext_prepare && procs.ext_prepare(chunk.buffer.get())) {
+            chunk.fd = chunk_fd(chunk.buffer.get());
+            if (chunk.fd >= 0) return true;
+            ++packed_fd_failures;
+        } else {
+            ++packed_mapping_failures;
+        }
+        if (!procs.ext_unmap || !procs.ext_unmap(chunk.buffer.get())) {
+            chunk.quarantined = true;
+            direct_growth_failed = true;
+            moe_log("baseless-direct: quarantined backing after unconfirmed map rollback");
+        }
+        return false;
+    }
+
+    // attach() publishes the slot directory only after all of its allocations
+    // succeeded, so a failure leaves an unattached backing here. Confirm that
+    // the DSP mapping is gone before freeing it; otherwise retain the allocation
+    // as quarantined so packed_pressure() can retry the unmap.
+    void discard_unattached_packed_chunk(std::unordered_map<uint32_t, packed_chunk>::iterator it) {
+        packed_chunk & chunk = it->second;
+        if (chunk.buffer) {
+            const auto procs = lookup_fixedva_procs(chunk.buffer.get());
+            if (!procs.ext_unmap || !procs.ext_unmap(chunk.buffer.get())) {
+                chunk.quarantined = true;
+                direct_growth_failed = true;
+                moe_log("baseless-direct: quarantined unattached chunk %u after pool attach failure", it->first);
+                return;
+            }
+        }
+        packed_chunks.erase(it);
+    }
+
+    void grow_packed_chunk(int64_t locked) {
+        if (packed_chunks.size() < std::min(packed_target, packed_auto_target) && locked >= packed_growth_retry_ns) {
+            const int64_t required_kib = int64_t(packed_high_mb) * 1024 +
+                                         int64_t((packed_chunk_bytes + 1023) / 1024);
+            const bool enough_memory = pressure_read_avail_kb() >= required_kib;
+            if (!enough_memory) {
+                ++packed_growth_low_memory;
+                // A persistent mapping limit can outlast many expert misses.
+                // Keep polling low-memory rejection at the normal 100 ms cadence.
+                packed_growth_retry_ns = now_ns() + 100000000LL;
+                return;
+            }
+            const int64_t start_us = ggml_time_us();
+            // Reserve the hash node before any DSP mapping. If this allocation
+            // fails there is no mapped backing to unwind: fall back to the bank
+            // and retry later, exactly like a normal allocation failure.
+            auto inserted = packed_chunks.end();
+            if (!llama_moe::reserve_packed_directory_node(packed_chunks, packed_next_id, inserted)) {
+                packed_growth_alloc_us += ggml_time_us() - start_us;
+                ++packed_growth_alloc_failures;
+                const unsigned shift = packed_allocation_backoff;
+                packed_growth_retry_ns = now_ns() + (100000000LL << shift);
+                packed_allocation_backoff = std::min(shift + 1, 3u);
+                return;
+            }
+            const uint32_t id = inserted->first;
+            bool allocated = false;
+            try {
+                allocated = allocate_packed_chunk(inserted->second);
+            } catch (...) {
+                // allocate_packed_chunk only throws on unexpected backend
+                // failures; quarantine any mapping it may have already created.
+                packed_growth_alloc_us += ggml_time_us() - start_us;
+                discard_unattached_packed_chunk(inserted);
+                throw;
+            }
+            packed_growth_alloc_us += ggml_time_us() - start_us;
+            if (allocated) {
+                packed_allocation_backoff = 0;
+                ++packed_next_id;
+                try {
+                    global_slots->attach(id);
+                } catch (const std::bad_alloc &) {
+                    // The backing is valid but the pool could not publish it.
+                    // Roll the directory entry back; a failed DSP unmap keeps it
+                    // quarantined instead of freeing mapped memory.
+                    ++packed_growth_alloc_failures;
+                    discard_unattached_packed_chunk(inserted);
+                    packed_growth_retry_ns = now_ns() + 100000000LL;
+                    packed_allocation_backoff = 1;
+                } catch (...) {
+                    discard_unattached_packed_chunk(inserted);
+                    throw;
+                }
+            } else {
+                ++packed_growth_alloc_failures;
+                if (inserted->second.quarantined) {
+                    // Keep the published node and its mapped bytes so
+                    // packed_pressure() can retry the unmap. Consume the id like
+                    // the old in-place quarantine path did.
+                    ++packed_next_id;
+                } else {
+                    packed_chunks.erase(inserted);
+                }
+                const unsigned shift = packed_allocation_backoff;
+                packed_growth_retry_ns = now_ns() + (100000000LL << shift);
+                packed_allocation_backoff = std::min(shift + 1, 3u);
+            }
+        }
+    }
+
+    bool acquire_packed_slot(llama_moe::global_slot_pool::location & loc, int64_t locked) {
+        if (!global_slots->available()) grow_packed_chunk(locked);
+        return global_slots->acquire(loc);
+    }
+
+    struct direct_read {
+        impl & owner;
+        llama_moe::global_slot_pool::location loc{};
+        bool pending = false;
+        ~direct_read() {
+            if (pending) {
+                std::lock_guard<std::mutex> lock(owner.packed_mutex);
+                owner.global_slots->cancel(loc);
+            }
+        }
+    };
+
+    bool reserve_direct_read(direct_read & read, struct iovec * iov, size_t count, bool allow_growth = true) {
+        size_t bytes = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (iov[i].iov_len > packed_stride - bytes) return false;
+            bytes += iov[i].iov_len;
+        }
+        std::lock_guard<std::mutex> lock(packed_mutex);
+        // Only demand callbacks may prepare a new DSP mapping. Prefetch can
+        // run concurrently with DSP execution and uses existing chunks.
+        if (allow_growth) {
+            if (!acquire_packed_slot(read.loc, now_ns())) return false;
+        } else if (!global_slots->acquire(read.loc)) {
+            return false;
+        }
+        read.pending = true;
+        auto & chunk = packed_chunks.at(read.loc.chunk);
+        auto * ptr = (uint8_t *) ggml_backend_buffer_get_base(chunk.buffer.get()) + packed_stride * read.loc.offset;
+        for (size_t i = 0; i < count; ++i) {
+            iov[i].iov_base = ptr;
+            ptr += iov[i].iov_len;
+        }
+        return true;
+    }
+
+    lookahead_expert_prefetch::read_result prefetch_direct_expert(int layer, int expert) {
+        using result = lookahead_expert_prefetch::read_result;
+        auto & state = layers.at(layer);
+        const auto & tiled = state.tiled;
+        if (expert < 0 || expert >= n_expert || !tiled.stride ||
+                (tiled.index && !tiled.index->materialized.empty() && !tiled.index->materialized.at(expert))) {
+            return result::skipped;
+        }
+        {
+            std::lock_guard<std::mutex> lock(packed_mutex);
+            if (global_slots->contains(layer, expert)) return result::skipped;
+        }
+        struct iovec spans[8];
+        const size_t count = state.pack_order.size();
+        if (!count || count > 8) return result::skipped;
+        for (size_t i = 0; i < count; ++i) spans[i] = {nullptr, state.bindings[state.pack_order[i]].tiled_bytes};
+        direct_read incoming{*this};
+        if (!reserve_direct_read(incoming, spans, count, false)) return result::skipped;
+        const size_t offset = size_t(expert) * tiled.stride;
+        readv_span(tiled.path, offset, spans, (int) count);
+        if (tiled.index && verify_crc_enabled()) {
+            uint32_t crc = 0;
+            for (size_t i = 0; i < count; ++i) crc = llama_moe_expert_crc32(crc, spans[i].iov_base, spans[i].iov_len);
+            if (crc != tiled.index->checksums.at(expert)) return result::discarded;
+        }
+        if (verify_slot_enabled() && !verify_slot_bytes(tiled.path, offset, spans, (int) count)) return result::discarded;
+        std::lock_guard<std::mutex> lock(packed_mutex);
+        if (global_slots->contains(layer, expert)) return result::discarded;
+        global_slots->publish(incoming.loc, layer, expert);
+        packed_chunks.at(incoming.loc.chunk).last_use = ++packed_clock;
+        incoming.pending = false;
+        ++packed_prefetched;
+        return result::published;
+    }
+
+    void publish_direct_route(int layer, int slot, uint32_t offset, const packed_chunk & chunk) {
+        auto & state = layers[layer];
+        for (size_t family : state.pack_order) {
+            const auto & binding = state.bindings[family];
+            auto * table = binding.chunk_routes;
+            if (slot < 0 || slot >= table->ne[1]) throw std::runtime_error("direct expert route out of bounds");
+            auto * pair = (int32_t *) table->data + 2 * slot;
+            pair[0] = chunk.fd;
+            pair[1] = (int32_t) offset;
+            offset += binding.tiled_bytes;
+        }
+    }
+
+    void route_resident_experts(int layer, std::vector<pending_install> & pending) {
+        const auto & state = layers[layer];
+        if (verify_slot_enabled() || (state.tiled.index && verify_crc_enabled())) return;
+        std::lock_guard<std::mutex> lock(packed_mutex);
+        graph_pins.reserve(graph_pins.size() + pending.size());
+        pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const pending_install & request) {
+            llama_moe::global_slot_pool::location loc;
+            if (!global_slots->find(layer, request.expert, loc)) return false;
+            auto & chunk = packed_chunks.at(loc.chunk);
+            global_slots->pin(loc);
+            graph_pins.push_back(loc);
+            chunk.last_use = ++packed_clock;
+            publish_direct_route(layer, request.slot, packed_stride * loc.offset, chunk);
+            ++direct_hits;
+            ++packed_hits;
+            return true;
+        }), pending.end());
+    }
+
+    void finish_direct_read(direct_read & read, int layer, int expert, int slot) {
+        std::lock_guard<std::mutex> lock(packed_mutex);
+        llama_moe::global_slot_pool::location resident;
+        if (direct_prefetch && global_slots->find(layer, expert, resident)) {
+            global_slots->cancel(read.loc);
+            read.loc = resident;
+        } else {
+            global_slots->publish(read.loc, layer, expert);
+        }
+        read.pending = false;
+        graph_pins.push_back(read.loc);
+        global_slots->pin(read.loc);
+        auto & chunk = packed_chunks.at(read.loc.chunk);
+        chunk.last_use = ++packed_clock;
+        publish_direct_route(layer, slot, packed_stride * read.loc.offset, chunk);
+    }
+
+    // Each slot stores all families in the tiled-file order. Miss I/O takes place
+    // outside the directory lock, and publication follows CRC verification.
+    bool packed_slot_copy(int layer, int expert, int bank_slot, struct iovec * iov, size_t count, bool store) {
+        const int64_t entered = now_ns();
+        std::unique_lock<std::mutex> lock(packed_mutex);
+        const int64_t locked = now_ns();
+        packed_wait_ns += locked - entered;
+        llama_moe::global_slot_pool::location loc;
+        bool hit = global_slots->find(layer, expert, loc);
+        if (!store) {
+            if (!hit) { ++packed_misses; return false; }
+            ++packed_hits;
+        } else {
+            if (hit) return true;
+            if (!acquire_packed_slot(loc, locked)) return false;
+        }
+        auto & chunk = packed_chunks.at(loc.chunk);
+        auto * base = chunk.buffer ? (uint8_t *) ggml_backend_buffer_get_base(chunk.buffer.get()) : chunk.data.get();
+        auto * dest = base + packed_stride * loc.offset;
+        size_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (iov[i].iov_len > packed_stride - total) {
+                if (store) global_slots->cancel(loc);
+                throw std::runtime_error("packed expert exceeds physical slot stride");
+            }
+            total += iov[i].iov_len;
+        }
+        if (!store) global_slots->pin(loc);
+        chunk.last_use = ++packed_clock;
+        if (!store && direct_buft && direct_small) {
+            graph_pins.push_back(loc);
+            publish_direct_route(layer, bank_slot, packed_stride * loc.offset, chunk);
+            for (size_t i = 0; i < count; ++i) {
+                iov[i].iov_base = dest;
+                dest += iov[i].iov_len;
+            }
+            ++direct_hits;
+            return true;
+        }
+        lock.unlock();
+        const int64_t copy_start = now_ns();
+        for (size_t i = 0; i < count; ++i) {
+            if (store) memcpy(dest, iov[i].iov_base, iov[i].iov_len);
+            else memcpy(iov[i].iov_base, dest, iov[i].iov_len);
+            dest += iov[i].iov_len;
+        }
+        const int64_t copy_end = now_ns();
+        lock.lock();
+        packed_wait_ns += now_ns() - copy_end;
+        (store ? packed_store_ns : packed_restore_ns) += copy_end - copy_start;
+        if (store) {
+            llama_moe::global_slot_pool::location other;
+            if (global_slots->find(layer, expert, other)) global_slots->cancel(loc);
+            else global_slots->publish(loc, layer, expert);
+        } else {
+            global_slots->unpin(loc);
+        }
+        return true;
+    }
+
+    int64_t packed_pressure(long avail_kb, int32_t low_mb, int64_t high_mb, size_t & target, bool synchronized = false) {
+        std::lock_guard<std::mutex> lock(packed_mutex);
+        if (synchronized) release_graph_pins_locked();
+        size_t released = 0;
+        if (direct_growth_failed && synchronized) {
+            direct_growth_failed = false;
+            for (auto it = packed_chunks.begin(); it != packed_chunks.end();) {
+                if (!it->second.quarantined) { ++it; continue; }
+                const auto buf = it->second.buffer.get();
+                const auto procs = lookup_fixedva_procs(buf);
+                if (procs.ext_unmap && procs.ext_unmap(buf)) {
+                    it = packed_chunks.erase(it);
+                    released += packed_chunk_bytes;
+                } else {
+                    direct_growth_failed = true;
+                    ++it;
+                }
+            }
+        }
+        if (avail_kb >= high_mb * 1024) target = packed_limit;
+        if (avail_kb >= int64_t(low_mb) * 1024) return released;
+        const size_t deficit = size_t(int64_t(low_mb) * 1024 - avail_kb) * 1024;
+        while (!packed_chunks.empty() && released < deficit) {
+            auto it = packed_chunks.end();
+            for (auto candidate = packed_chunks.begin(); candidate != packed_chunks.end(); ++candidate) {
+                if ((it == packed_chunks.end() || candidate->second.last_use < it->second.last_use) &&
+                        global_slots->can_detach(candidate->first)) it = candidate;
+            }
+            if (it == packed_chunks.end()) break;
+            if (it->second.buffer) {
+                auto buf = it->second.buffer.get();
+                const auto procs = lookup_fixedva_procs(buf);
+                if (!procs.ext_unmap || !procs.ext_unmap(buf)) {
+                    // Keep the allocation alive and invalidate every cache key
+                    // before returning. A partial unmap cannot serve any hits.
+                    direct_growth_failed = true;
+                    it->second.quarantined = true;
+                    global_slots->detach(it->first);
+                    moe_log("baseless-direct: quarantined chunk %u after unconfirmed unmap", it->first);
+                    continue;
+                }
+            }
+            global_slots->detach(it->first);
+            packed_chunks.erase(it);
+            released += packed_chunk_bytes;
+        }
+        if (released) {
+            packed_allocation_backoff = 0;
+            packed_growth_retry_ns = 0;
+        }
+        if (released) moe_log("baseless-pool: reclaimed_bytes=%zu remaining_chunks=%zu available_kib=%ld",
+                              released, packed_chunks.size(), avail_kb);
+        target = packed_chunks.size();
+        return released;
+    }
+
+    void sample_packed_pressure() {
+        const int64_t now = now_ns();
+        if (now < packed_next_sample_ns) return;
+        packed_next_sample_ns = now + 100000000;
+        const long avail = pressure_read_avail_kb();
+        if (avail >= 0) packed_pressure(avail, packed_low_mb, packed_high_mb, packed_auto_target);
+    }
+
+    int64_t pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
+        if (low_mb <= 0 || high_mb <= low_mb) {
+            return 0;
+        }
+        const long avail_kb = pressure_read_avail_kb();
+        if (avail_kb < 0) {
+            return 0;
+        }
+        if (global_slots) {
+            return packed_pressure(avail_kb, low_mb, int64_t(high_mb) + std::max(need_mb, 0), packed_target, true);
+        }
+        const int64_t now = pressure_now_us();
+        if (!suspended_layer_width.empty()) {
+            if (paging_quarantined_bytes) return 0;
+            const int64_t reserve_kb = std::max<int64_t>((int64_t) high_mb + std::max(0, need_mb),
+                    moe_chunk_paging_grow_high_mb()) * 1024;
+            if (avail_kb < std::max(reserve_kb, chunk_paging_grow_floor_kb) +
+                    (int64_t) ((suspended_base_bytes + 1023) / 1024)) {
+                pressure_high_since_us = 0;
+                return 0;
+            }
+            if (!pressure_high_since_us) pressure_high_since_us = now;
+            if (now - pressure_high_since_us < (int64_t) std::max(0, cooldown_ms) * 1000) return 0;
+            lookahead.drain();
+            layer_width = suspended_layer_width;
+            decode_window = suspended_decode_window;
+            prefetch_slots = suspended_prefetch;
+            window_max_rows = suspended_rows;
+            chunk_paging = true;
+            try {
+                restore_layer_window_layout();
+                build_arenas();
+                std::string why;
+                if (!bind_decode_tensors(why)) throw std::runtime_error(why);
+                init_chunk_paging(true);
+                init_chunk_pool(reserve_kb);
+            } catch (const std::exception & e) {
+                drop_decode_window_locked();
+                pager.reset();
+                chunk_paging = false;
+                pressure_high_since_us = 0;
+                moe_log("chunk-paging: bank retained after restore failure: %s", e.what());
+                return 0;
+            }
+            lookahead.enabled = suspended_prefetch > 0;
+            lookahead.window_mode = true;
+            suspended_layer_width.clear();
+            pressure_full_bytes = current_pressure_target();
+            pressure_restore_chunks = 0;
+            pressure_high_since_us = 0;
+            ++window_generation;
+            moe_log("chunk-paging: restored from shared bank, mapped=%zu", chunk_paging_mapped_bytes);
+            return -(int64_t) chunk_paging_mapped_bytes;
+        }
+        if (chunk_pool_share_slots && !was_window) return 0;
+        if (pressure_full_bytes == 0) pressure_full_bytes = current_pressure_target();
+        const long avail_mb = avail_kb / 1024;
+        if (!reclaim_experiment.empty()) {
+            if (reclaim_finished || avail_mb >= low_mb) return 0;
+            return was_window ? reclaim_growth_pages(4, true) : 0;
+        }
+        const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
+        if (global_pressure) {
+            // A quarantined backing remains mapped. Do not discard further
+            // residents in this context after the backend has refused an unmap.
+            if (!was_window || !chunk_pool_ledger.quarantined.empty() ||
+                    decode_active.load(std::memory_order_relaxed)) return 0;
+            if (avail_mb < low_mb) {
+                pressure_high_since_us = 0;
+                const int64_t deficit_kb = (int64_t) low_mb * 1024 - avail_kb;
+                const size_t reclaimable = (size_t) std::max(0, chunk_pool_alive - chunk_pool_floor) * chunk_paging_chunk_bytes;
+                if (default_global && shared_bank && deficit_kb > (int64_t) (reclaimable / 1024)) {
+                    const size_t mapped = chunk_paging_mapped_bytes;
+                    suspended_base_bytes = mapped - chunk_pool_bytes;
+                    suspended_layer_width = layer_width;
+                    suspended_decode_window = decode_window;
+                    suspended_prefetch = prefetch_slots;
+                    suspended_rows = window_max_rows;
+                    drop_decode_window_locked();
+                    lookahead.enabled = false;
+                    pager.reset();
+                    chunk_paging = false;
+                    was_window = false;
+                    chunk_paging_mapped_bytes = 0;
+                    moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
+                    return (int64_t) (mapped - std::min(mapped, paging_quarantined_bytes));
+                }
+                chunk_pool_target = chunk_pool_alive;
+                sync_pool_pager_budget();
+                if (now < pressure_next_release_us || chunk_pool_alive <= chunk_pool_floor) return 0;
+                pressure_next_release_us = now + cooldown_us;
+                const auto freed = chunk_pool_ledger.free.empty() ? reclaim_growth_pages(1, false) : trim_chunk_pool_one();
+                chunk_pool_target = chunk_pool_alive;
+                sync_pool_pager_budget();
+                if (freed) ++pressure_restore_chunks;
+                return freed;
+            }
+            if (avail_mb < (int64_t)high_mb + std::max(0, need_mb)) {
+                pressure_high_since_us = 0;
+                return 0;
+            }
+            if (chunk_pool_target >= chunk_paging_pool_chunks_eff) return 0;
+            if (!pressure_high_since_us) pressure_high_since_us = now;
+            if (now - pressure_high_since_us < cooldown_us || now < pressure_next_restore_us) return 0;
+            if (!pressure_restore_chunks) {
+                // Restore the ordinary demand-growth allowance without mapping
+                // spare pages that were never resident before pressure.
+                chunk_pool_target = chunk_paging_pool_chunks_eff;
+                sync_pool_pager_budget();
+                return 0;
+            }
+            ++chunk_pool_target;
+            const auto added = restore_chunk_pool_one(((int64_t) high_mb + std::max(0, need_mb)) * 1024);
+            if (!added) --chunk_pool_target;
+            else --pressure_restore_chunks;
+            sync_pool_pager_budget();
+            pressure_next_restore_us = now + cooldown_us;
+            return -(int64_t)added;
+        }
+        // paging：window_bytes 是配置全窗口径（不随 chunk 增删变），恢复判据要用电
+        // 当前实际映射字节，否则释放后永远看不到"低于满额"。
+        const size_t current_bytes = chunk_paging ? chunk_paging_mapped_bytes : window_bytes;
+        // 压力接近但还没到 low：若池深度不足，先在余量还在时预扩，保证真正
+        // release 时零新分配（否则第一次会退化成分配 small window）。
+        const long prelow = low_mb + pool_prelow_mb;
+        if (avail_mb >= low_mb && avail_mb < prelow && pool_target_depth > (int32_t) fallback_pool.size() &&
+            now >= pressure_next_pregrow_us) {
+            const size_t added = grow_pool_to(pool_target_depth);
+            if (added > 0) {
+                pressure_next_pregrow_us = now + cooldown_us;
+                if (moe_resize_profile()) {
+                    moe_profile_log("{\"ev\":\"slab-pool-pregrow\",\"bytes_alloc\":%zu,"
+                                    "\"pool\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
+                                    added, fallback_pool.size(), window_bytes,
+                                    (unsigned long long) window_generation);
+                }
+                return 0;
+            }
+        }
+        // ── P2 统一水位判定 ────────────────────────────────────────────────
+        // chunk paging 开时，**释放与增长共用 chunk_pager::decide()**（纯函数），
+        // 而不是这里各写一套阈值。这样：
+        //   - 不会"一边释放一边增长"（decide 里释放判定先于增长判定）；
+        //   - 外部 low_mb 保留为**覆盖口子**：它只抬高释放下限，不影响增长阈值；
+        //   - 内存紧张时即使有 shortage 也不增长（增长同样受 decide 管）。
+        // 非 paging 路径完全不变（还是走下面的 low_mb/high_mb）。
+        if (chunk_paging && pager) {
+            int32_t shortage_sum = 0;
+            for (int32_t pl = 0; pl < pager->n_layers(); ++pl) {
+                shortage_sum += pager->pending_shortage(pl);
+            }
+            llama_moe::chunk_pager::decide_input di;
+            di.memavail_kb  = avail_kb;
+            di.shortage_sum = shortage_sum;
+            di.resident     = pager->resident_chunks();
+            di.budget       = pager->budget();
+            di.base_total   = pager->n_layers() * pager->base_chunks();
+            di.can_grow     = pager->has_absent_any() && !chunk_paging_alloc_blocked;
+            di.override_low_kb = (int64_t) low_mb * 1024;   // 外部覆盖
+            di.last_dir     = chunk_paging_last_dir;
+            llama_moe::chunk_pager::watermarks wm = chunk_paging_watermarks;
+            if (!wm.valid()) {
+                wm = llama_moe::chunk_pager::watermarks{};
+            }
+            const auto d = llama_moe::chunk_pager::decide(di, wm);
+            const bool pool_mode = chunk_paging_pool_chunks_eff > 0;
+            const int64_t low_eff_kb = std::max(wm.shrink_low_kb, di.override_low_kb);
+            // P1：恢复必须同时满足内部增长水位和调用方保留量（high_mb + need_mb），
+            // 并给下一个 chunk 留出映射空间；全部用 64 位 KiB 计算。
+            const bool restore_watermark_ok = llama_moe::pressure_restore_watermark_ok(
+                    avail_kb, wm.grow_high_kb, high_mb, need_mb,
+                    (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024));
+            // P1：显式池的物理映射量与 pager 的逻辑常驻量不是一回事。初始池所有
+            // growth backing 都在 free 栈上时 resident == base_total，不能因此拒绝
+            // trim；反过来 trim 后逻辑预算缩到 base，也不能阻止物理池恢复。
+            llama_moe::pool_pressure_action pool_action = llama_moe::pool_pressure_action::hold;
+            if (pool_mode) {
+                llama_moe::pool_pressure_state ps;
+                ps.alive          = chunk_pool_alive;
+                ps.target         = chunk_pool_target;
+                ps.floor          = chunk_pool_floor;
+                ps.free_entries   = chunk_pool_ledger.free.size();
+                ps.trim_enabled   = chunk_paging_pool_trim;
+                ps.decode_active  = decode_active.load(std::memory_order_relaxed) != 0;
+                ps.alloc_blocked  = chunk_paging_alloc_blocked;
+                pool_action = llama_moe::decide_pool_pressure(avail_kb < low_eff_kb,
+                        restore_watermark_ok, ps);
+            }
+            // 可观测性：统一判据生效后，实际释放下限 = max(shrink_low, 调用方 low_mb)。
+            // 若两者不一致，说明**实际行为与调用方期望不同**（例如调用方传 800 MB
+            // 但 SHRINK_LOW_MB 是 1536 → 会在 1536 就释放，比调用方想的更早）。
+            // 这行只做解释，不改逻辑；每次 pressure_step 最多打一次，避免刷屏。
+            {
+                if (!chunk_paging_low_override_logged && low_eff_kb != di.override_low_kb) {
+                    chunk_paging_low_override_logged = true;
+                    moe_log("chunk-paging: release threshold uses max(SHRINK_LOW_MB=%lld, "
+                            "caller low_mb=%lld) = %lld MB; caller asked for %d MB but the "
+                            "unified watermark is stricter (set LLAMA_MOE_CHUNK_SHRINK_LOW_MB=%d "
+                            "to match the caller)",
+                            (long long) (wm.shrink_low_kb / 1024),
+                            (long long) (di.override_low_kb / 1024), (long long) (low_eff_kb / 1024),
+                            (int) low_mb, (int) low_mb);
+                }
+            }
+            if (chunk_paging_trace && d.v != llama_moe::chunk_pager::verdict::hold) {
+                moe_profile_log("{\"ev\":\"chunk-paging-watermark\",\"decision\":\"%s\","
+                        "\"memavail_kb\":%lld,\"shortage\":%d,\"resident\":%d,\"budget\":%d,"
+                        "\"base_total\":%d,\"grow_high_kb\":%lld,\"shrink_low_kb\":%lld,"
+                        "\"override_low_kb\":%lld}",
+                        d.name(), (long long) avail_kb, (int) shortage_sum, (int) di.resident,
+                        (int) di.budget, (int) di.base_total, (long long) wm.grow_high_kb,
+                        (long long) wm.shrink_low_kb, (long long) di.override_low_kb);
+            }
+            chunk_paging_last_dir = d.dir;
+            // 释放与恢复各自按自己的截止时间放行（llama_moe::pressure_time_gate）：
+            // 旧代码用 release 时钟放行释放、成功后却只推 restore 时钟 → 连续
+            // 低水位回调会在同一 cooldown 内反复释放；增长分支读的又是 release
+            // 时钟 → 刚收缩完就能绕过刚设置的恢复等待期。hold / 冷却中直接返回。
+            bool want_release = d.v == llama_moe::chunk_pager::verdict::free_one;
+            bool want_restore = d.v == llama_moe::chunk_pager::verdict::grow_one &&
+                    current_bytes < pressure_full_bytes && restore_watermark_ok;
+            if (pool_mode) {
+                // 物理池动作优先：free 栈还有空闲 backing 时只 trim，不需要解除
+                // 逻辑绑定；只有 free 栈耗尽才让 pager 选一个可回收的常驻 chunk。
+                if (pool_action == llama_moe::pool_pressure_action::trim_one) {
+                    want_release = true;
+                    want_restore = false;
+                } else if (pool_action == llama_moe::pool_pressure_action::restore_one) {
+                    want_release = false;
+                    want_restore = true;
+                } else if (pool_action == llama_moe::pool_pressure_action::unbind_logical) {
+                    want_release = d.v == llama_moe::chunk_pager::verdict::free_one;
+                    want_restore = false;
+                } else {
+                    want_release = false;
+                    want_restore = false;
+                }
+            }
+            llama_moe::pressure_gate_state gate_state;
+            gate_state.next_release_us = pressure_next_release_us;
+            gate_state.next_restore_us = pressure_next_restore_us;
+            const auto gate = llama_moe::pressure_time_gate(now, gate_state,
+                    want_release, want_restore);
+            if (gate == llama_moe::pressure_gate::release) {
+                pressure_high_since_us = 0;
+                size_t freed = 0;
+                if (pool_mode) {
+                    if (pool_action == llama_moe::pool_pressure_action::trim_one) {
+                        // target 保持不变：压力回落后 restore 分支要把这些 backing
+                        // 重新映射回来。trim_chunk_pool_one 自己会 sync 逻辑预算。
+                        freed = trim_chunk_pool_one();
+                    } else {
+                        if (!chunk_paging_pool_dormant) {
+                            (void) chunk_paging_free_next();
+                        }
+                        freed = trim_chunk_pool_one();
+                    }
+                } else {
+                    freed = chunk_paging_free_next();
+                }
+                if (freed > 0) {
+                    // 成功收缩：下一次释放要等 cooldown；恢复从"现在"起算等待期，
+                    // 不允许紧接着的增长绕过去。
+                    llama_moe::pressure_note_release(gate_state, now, cooldown_us);
+                    llama_moe::pressure_note_restore(gate_state, now, cooldown_us);
+                    pressure_next_release_us = gate_state.next_release_us;
+                    pressure_next_restore_us = gate_state.next_restore_us;
+                    if (moe_resize_profile()) {
+                        moe_profile_log("{\"ev\":\"chunk-paging-shrink\",\"reason\":\"shrink_lowmem\","
+                                "\"memavail_kb\":%lld,\"freed\":%zu,\"resident\":%d}",
+                                (long long) avail_kb, freed, (int) pager->resident_chunks());
+                    }
+                    return (int64_t) freed;
+                }
+                // 没有可释放的 chunk：释放尝试也算一次映射决策，按 cooldown 节流，
+                // 避免每个回调都去扫一遍页表；不动 restore 时钟。
+                llama_moe::pressure_note_release(gate_state, now, cooldown_us);
+                pressure_next_release_us = gate_state.next_release_us;
+                return 0;
+            }
+            if (gate == llama_moe::pressure_gate::hold) {
+                // 判据要求变更但仍在冷却：本轮**不做任何映射变更**（既不释放也不
+                // 增长）。只保留函数尾部的空闲池 trim（不动 chunk 常驻数）。
+                pressure_high_since_us = 0;
+            }
+            if (gate == llama_moe::pressure_gate::restore) {
+                // 恢复一个 chunk：只认 restore 时钟（上面的 gate 已校验）。
+                const size_t target = restore_step_mb > 0 ? ((size_t) restore_step_mb << 20) : 0;
+                size_t alloc = 0;
+                if (pool_mode) {
+                    // restore_watermark_ok 已同时核对内部水位和调用方 high+need；
+                    // 池恢复不再经过 pager 预算（trim 后预算可能已缩到 base）。
+                    alloc = restore_chunk_pool_one(
+                            ((int64_t) high_mb + std::max(0, need_mb)) * 1024);
+                } else {
+                    alloc = chunk_paging_alloc_next();
+                }
+                if (alloc > 0) {
+                    pressure_high_since_us = 0;
+                    const int64_t gap_us = (target > 0 ? (int64_t) restore_gap_ms : (int64_t) cooldown_ms) * 1000;
+                    // 刚恢复完：既不允许立刻再恢复，也不允许下一次低水位回调在
+                    // restore_gap 内把刚恢复的 chunk 又释放掉（旧实现会丢掉
+                    // next_release_us 的保护，导致反复 alloc/free）。
+                    llama_moe::pressure_note_restore(gate_state, now, gap_us);
+                    llama_moe::pressure_note_release(gate_state, now, gap_us);
+                    pressure_next_restore_us = gate_state.next_restore_us;
+                    pressure_next_release_us = gate_state.next_release_us;
+                    if (moe_resize_profile()) {
+                        moe_profile_log("{\"ev\":\"chunk-paging-grow\",\"reason\":\"%s\","
+                                "\"memavail_kb\":%lld,\"alloc\":%zu,\"resident\":%d}",
+                                d.name(), (long long) avail_kb, alloc,
+                                (int) pager->resident_chunks());
+                    }
+                    return -(int64_t) alloc;
+                }
+                return 0;
+            }
+            // d.v == hold：不改变 chunk 常驻数，继续走到池预扩/trim（只动空闲池）。
+            if (current_bytes >= pressure_full_bytes) {
+                return 0;
+            }
+        } else {
+        // 非 paging 路径：释放 / 恢复同样各自按自己的截止时间放行（与上面的 paging
+        // 分支共用 llama_moe::pressure_time_gate）。
+        // 旧代码的 bug：低水位只用 release 时钟放行，但释放成功后**只推 restore
+        // 时钟** → 连续低水位回调可在同一个 cooldown 内反复释放；增长分支读的却是
+        // release 时钟 → 刚收缩完的增长能绕过刚设置的恢复等待期。
+        {
+            const bool want_release = avail_mb < low_mb;
+            const bool want_restore = !want_release && current_bytes < pressure_full_bytes &&
+                    avail_mb - need_mb >= high_mb;
+            llama_moe::pressure_gate_state gate_state;
+            gate_state.next_release_us = pressure_next_release_us;
+            gate_state.next_restore_us = pressure_next_restore_us;
+            const auto gate = llama_moe::pressure_time_gate(now, gate_state, want_release, want_restore);
+            if (gate == llama_moe::pressure_gate::release) {
+                pressure_high_since_us = 0;
+                const size_t target = (size_t) (low_mb - avail_mb) << 20;
+                const size_t freed = !k8_reclaim_layers.empty() ? k8_release_one() : release_window_slabs(target);
+                if (freed > 0) {
+                    // 成功收缩：下一次释放要等 cooldown；恢复从"现在"起算等待期，
+                    // 不允许紧接着的增长绕过去。
+                    llama_moe::pressure_note_release(gate_state, now, cooldown_us);
+                    llama_moe::pressure_note_restore(gate_state, now, cooldown_us);
+                    pressure_next_release_us = gate_state.next_release_us;
+                    pressure_next_restore_us = gate_state.next_restore_us;
+                    return (int64_t) freed;
+                }
+                // 没有可释放的：只推进 release 冷却，避免每个回调都重扫一遍；
+                // 不动 restore 时钟。
+                pressure_next_release_us = now + cooldown_us;
+            } else if (gate == llama_moe::pressure_gate::restore) {
+                // 迟滞：压力回落需持续 restore_delay_ms 才恢复，避免"释放-恢复"抖动
+                // （反复受压时直接把 fallback 窗口留到压力真正结束）。迟滞计时中
+                // 不改任何映射。
+                bool settle = true;
+                if (restore_delay_ms > 0) {
+                    if (pressure_high_since_us == 0) {
+                        pressure_high_since_us = now;
+                    }
+                    settle = now - pressure_high_since_us >= (int64_t) restore_delay_ms * 1000;
+                }
+                if (settle) {
+                    const size_t target = restore_step_mb > 0 ? ((size_t) restore_step_mb << 20) : 0;
+                    const size_t alloc = !k8_reclaim_layers.empty() ? k8_restore_one()
+                                                                    : restore_window_slabs(target);
+                    if (alloc > 0) {
+                        pressure_high_since_us = 0;
+                        const int64_t gap_us = (target > 0 ? (int64_t) restore_gap_ms
+                                                           : (int64_t) cooldown_ms) * 1000;
+                        // 刚恢复完：既不允许立刻再恢复，也不允许在 restore_gap 内
+                        // 因再次低水位而释放刚恢复的窗口（非 paging 调用方同样受
+                        // 影响，旧实现这里丢了 next_release_us 的保护）。
+                        llama_moe::pressure_note_restore(gate_state, now, gap_us);
+                        llama_moe::pressure_note_release(gate_state, now, gap_us);
+                        pressure_next_restore_us = gate_state.next_restore_us;
+                        pressure_next_release_us = gate_state.next_release_us;
+                        return -(int64_t) alloc;
+                    }
+                }
+            }
+            // hold（冷却中）：不动映射，继续走到下面的池 trim（只动空闲池）。
+        }
+        }  // !(chunk_paging && pager)：分页 hold 不再落入旧的非分页压力控制器
+        // 压力回落且无 active fallback：把预扩出来的多余池缓存缩回基线深度，
+        // 降低下次无压时的常驻内存；下次接近压力仍可再 pre-grow。
+        // 池缓存是未被任何层引用的空闲窗口，压力回落后即使窗口还没全部恢复也可以 trim。
+        if (pool_base_depth >= 0 && (int32_t) fallback_pool.size() > pool_base_depth &&
+            avail_mb >= low_mb + pool_trim_mb && now >= pressure_next_trim_us) {
+            size_t trimmed = 0;
+            while ((int32_t) fallback_pool.size() > pool_base_depth) {
+                trimmed += fallback_pool.back()->bytes;
+                fallback_pool.pop_back();
+            }
+            if (trimmed > 0) {
+                recompute_window_bytes();
+                pressure_next_trim_us = now + cooldown_us;
+                if (moe_resize_profile()) {
+                    moe_profile_log("{\"ev\":\"slab-pool-trim\",\"bytes_freed\":%zu,"
+                                    "\"pool\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
+                                    trimmed, fallback_pool.size(), window_bytes,
+                                    (unsigned long long) window_generation);
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    /// P2（粗粒度 slab）：整组释放，只 free 不分配；至少保留一组以维持 window_mode。
+    /// **实验性、默认关闭**：释放后的层没有有效 decode 路径（bank 张量不是按 expert id
+    /// 直接索引的），见 exps/.../p2-feasibility.md；正确实现需要层内 slab（P2 正式版）。
+    size_t release_window_slabs(size_t target_bytes) {
+        if (chunk_pool_share_slots && !was_window) return 0;
+        if (chunk_paging) {
+            if (decode_active.load(std::memory_order_relaxed) != 0) {
+                return 0;
+            }
+            size_t released = 0;
+            for (;;) {
+                size_t one = 0;
+                if (chunk_paging_pool_chunks_eff > 0) {
+                    // 池模式：unassign 不还内存；公共 release 也只报物理 trim 字节。
+                    // dormant 模式不 unassign，只回收 free-list 空闲项。
+                    if (!chunk_paging_pool_dormant) {
+                        (void) chunk_paging_free_next();
+                    }
+                    one = trim_chunk_pool_one();
+                } else {
+                    one = chunk_paging_free_next();
+                }
+                if (one == 0) break;
+                released += one;
+                if (target_bytes == 0 || released >= target_bytes) break;
+            }
+            return released;
+        }
+        if (!k8_reclaim_layers.empty()) return k8_release_one();
+        if (has_k8_split()) return 0;
+        if (!slab_experiment_enabled()) {
+            return 0;
+        }
+        if (fallback_width_env() > 0) {
+            return release_with_fallback(target_bytes);
+        }
+        if (!dynamic_window || decode_window <= 0) {
+            return 0;
+        }
+        lookahead.drain();
+        std::vector<int32_t> cand;
+        for (int32_t g = 0; g < (int32_t) window_arenas.size(); ++g) {
+            if (window_arenas[(size_t) g]) {
+                cand.push_back(g);
+            }
+        }
+        if (cand.size() <= 1) {
+            return 0;
+        }
+        auto occ_of = [&](int32_t g) {
+            int32_t n = 0;
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (!layers[il].enabled) {
+                    continue;
+                }
+                for (int32_t slot : layers[il].expert_to_slot) {
+                    if (slot != kSlotFree) {
+                        ++n;
+                    }
+                }
+            }
+            return n;
+        };
+        std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) {
+            const int32_t oa = occ_of(a), ob = occ_of(b);
+            if (oa != ob) {
+                return oa < ob;      // 先释放最冷的组
+            }
+            return a > b;            // 同冷度优先释放后面的组
+        });
+        size_t released = 0;
+        int32_t n_groups = 0;
+        for (int32_t g : cand) {
+            if (target_bytes == 0) {
+                if (n_groups >= 1) {
+                    break;           // target=0 = 只释放一个回收单位（组）
+                }
+            } else if (released >= target_bytes) {
+                break;
+            }
+            if ((size_t) n_groups + 1 >= cand.size()) {
+                break;               // 至少留一组
+            }
+            // task-44：fixed 组必须在 free arena 之前撤销 DSP 固定 VA 映射
+            // （保留 reservation），否则 restore 用新 fd remap 同一 VA 会
+            // fastrpc_mmap err 0x1a。unmap 失败时保留该组（不释放），避免
+            // stale mapping；下一个安全点重试。
+            if (!fixedva_unmap_group(g)) {
+                moe_log("fixedva/release: group=%d unmap failed; keeping arena (no release)", (int) g);
+                continue;
+            }
+            // task-48：非 fixed extended 组也显式 unmap（旧 backend 时 no-op）。
+            extended_unmap_group(g);
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (!layers[il].enabled) {
+                    continue;
+                }
+                drop_layer_state_locked(il);
+                clear_layer_dec_pointers(il);
+                layer_width[il] = 0;
+                layers[il].window_width = 0;
+                layers[il].window_start = 0;
+                layer_arena[il] = -1;
+                layers[il].slab_released = true;
+                if (il < layer_generation.size()) {
+                    ++layer_generation[il];
+                }
+            }
+            // R1 严格顺序：lookahead.drain() 已在上方完成 → 不再有 load/prefetch；
+            // 这些层已标 slab_released + dec 指针清空 + width=0（loads 跳过）后才做
+            // 物理 unmap/free；free 失败不可回滚，必须保持 slab_released 并走 bank/
+            // 错误路径，绝不把任何 slot 重新绑到已释放的 backing。
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (layers[il].enabled && !layers[il].slab_released) {
+                    moe_log("fixedva/R1: group=%d layer=%zu released without slab_released marker",
+                            (int) g, il);
+                }
+            }
+            if (fixedva_res.count(g)) {
+                moe_log("fixedva[release]: group=%d va=0x%llx reservation kept (arena freed; restore remaps same VA)",
+                        (int) g, (unsigned long long) fixedva_res[g].va);
+            }
+            released += window_arenas[(size_t) g]->bytes;
+            window_arenas[(size_t) g].reset();
+            ++n_groups;
+        }
+        if (n_groups == 0) {
+            return 0;
+        }
+        recompute_window_bytes();
+        ++window_generation;
+        compute_window_max_rows();
+        resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
+        lookahead.window_mode = prefetch_slots > 0;
+        moe_log("decode-cache: slab-release %d group(s), %.2f MiB freed, window %.2f MiB left, generation %llu",
+                (int) n_groups, released / 1024.0 / 1024.0, window_bytes / 1024.0 / 1024.0,
+                (unsigned long long) window_generation);
+        if (moe_resize_profile()) {
+            moe_profile_log("{\"ev\":\"slab-release\",\"groups\":%d,\"bytes_freed\":%zu,"
+                            "\"window_bytes\":%zu,\"arena_buft\":\"%s\",\"generation\":%llu}",
+                            (int) n_groups, released, window_bytes, first_arena_buft_name(),
+                            (unsigned long long) window_generation);
+        }
+        return released;
+    }
+
+    /// P2（粗粒度 slab）：只创建缺失组；已有组原样保留（缓存/映射不动）。
+    size_t restore_window_slabs(size_t target_bytes) {
+        if (chunk_pool_share_slots && !was_window) return 0;
+        if (chunk_paging) {
+            if (decode_active.load(std::memory_order_relaxed) != 0) {
+                return 0;
+            }
+            size_t allocated = 0;
+            for (;;) {
+                size_t one = 0;
+                if (chunk_paging_pool_chunks_eff > 0) {
+                    // 池模式：恢复的物理内存 = 重新 map 的池 chunk 字节。
+                    one = restore_chunk_pool_one();
+                } else {
+                    one = chunk_paging_alloc_next();
+                }
+                if (one == 0) break;
+                allocated += one;
+                if (target_bytes == 0 || allocated >= target_bytes) break;
+            }
+            return allocated;
+        }
+        if (!k8_reclaim_layers.empty()) return k8_restore_one();
+        if (has_k8_split()) return 0;
+        if (!slab_experiment_enabled()) {
+            return 0;
+        }
+        if (fallback_width_env() > 0) {
+            return restore_from_fallback(target_bytes);
+        }
+        if (!dynamic_window || decode_window <= 0) {
+            return 0;
+        }
+        lookahead.drain();
+        std::vector<char> missing(layers.size(), 0);
+        bool any = false;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].enabled && layer_width[il] <= 0) {
+                missing[il] = 1;
+                any = true;
+            }
+        }
+        if (!any) {
+            return 0;
+        }
+        const int32_t target = decode_window + prefetch_slots;
+        std::vector<int32_t> neww = layer_width;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (missing[il]) {
+                neww[il] = target;
+            }
+        }
+        std::set<int32_t> groups;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (missing[il]) {
+                groups.insert((int32_t) (il / (size_t) std::max(1, (int) ownership_group)));
+            }
+        }
+        std::map<int32_t, std::unique_ptr<moe_window_arena>> created;
+        size_t allocated = 0;
+        try {
+            for (int32_t g : groups) {
+                if (target_bytes > 0 && allocated >= target_bytes) {
+                    break;
+                }
+                if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
+                    continue;
+                }
+                bool any_w = false;
+                for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                    if (layers[il].enabled && neww[il] > 0) { any_w = true; break; }
+                }
+                if (!any_w) {
+                    continue;
+                }
+                created[g] = moe_window_arena::create(model, neww, prefetch_slots,
+                        group_begin(g), group_end(g), false, /*is_resize=*/true);
+                if (!created[g]) {
+                    throw std::runtime_error("empty restore arena");
+                }
+                // R2：restore 前该组所有层必须已经处于 slab_released（backing 已释放、
+                // 没有 slot 仍绑定旧 backing）；否则不允许静默覆盖绑定，直接失败。
+                for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                    if (layers[il].enabled && missing[il] && !layers[il].slab_released) {
+                        moe_log("fixedva/R2: restore group=%d layer=%zu while slab not released", (int) g, il);
+                        throw std::runtime_error("restore requires released backing");
+                    }
+                }
+                // B fixed-VA：先固定 VA，再在下面 publish_dec_pointers() 之前完成；
+                // 任何失败都留在 bank-only（created 释放），绝不把 slot 绑到未发布的arena。
+                fixedva_apply_group(*created[g], g, "restore");
+                allocated += created[g]->bytes;
+            }
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: slab-restore allocation failed: %s; staying bank-only for missing groups",
+                    e.what());
+            return 0;
+        }
+        if (created.empty()) {
+            return 0;
+        }
+        std::vector<char> restored(layers.size(), 0);
+        for (auto & kv : created) {
+            kv.second->publish_dec_pointers(model);
+            const int32_t g = kv.first;
+            if ((size_t) g >= window_arenas.size()) {
+                window_arenas.resize((size_t) n_arena_groups);
+            }
+            window_arenas[(size_t) g] = std::move(kv.second);
+            for (size_t il = group_begin(g); il < group_end(g); ++il) {
+                if (!layers[il].enabled || !missing[il]) {
+                    continue;
+                }
+                layer_width[il] = target;
+                layers[il].window_width = target;
+                layers[il].window_start = 0;
+                layer_arena[il] = g;
+                layers[il].slab_released = false;
+                restored[il] = 1;
+                if (il < layer_generation.size()) {
+                    ++layer_generation[il];
+                }
+            }
+        }
+        // 恢复前把这些层的 slot/映射/pending 清干净（释放期间预读可能遗留 pending，
+        // 旧实现不清理会把 88 个槽占满，导致 restore 后第一次 window claim 失败）。
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (!layers[il].enabled || !restored[il]) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(layers[il].mutex);
+            layers[il].slot_to_expert.assign((size_t) std::max(n_slots, target), kSlotFree);
+            layers[il].slot_age.assign((size_t) std::max(n_slots, target), 0);
+            layers[il].expert_to_slot.assign(n_expert, kSlotFree);
+            layers[il].protected_experts.assign(n_expert, 0);
+            layers[il].requests.clear();
+        }
+        std::string fail;
+        if (!bind_decode_tensors(fail, &restored)) {
+            moe_log("decode-cache: slab-restore bind failed: %s; dropping window to bank-only", fail.c_str());
+            drop_decode_window_locked();
+            return 0;
+        }
+        try {
+            init_slot_managers(&restored);
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: slab-restore manager failed: %s; dropping window to bank-only", e.what());
+            drop_decode_window_locked();
+            return 0;
+        }
+        recompute_window_bytes();
+        ++window_generation;
+        compute_window_max_rows();
+        resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
+        lookahead.window_mode = prefetch_slots > 0;
+        moe_log("decode-cache: slab-restore %d group(s), %.2f MiB allocated, window %.2f MiB, generation %llu",
+                (int) created.size(), allocated / 1024.0 / 1024.0, window_bytes / 1024.0 / 1024.0,
+                (unsigned long long) window_generation);
+        if (moe_resize_profile()) {
+            moe_profile_log("{\"ev\":\"slab-restore\",\"groups\":%d,\"bytes_alloc\":%zu,"
+                            "\"window_bytes\":%zu,\"arena_buft\":\"%s\",\"generation\":%llu}",
+                            (int) created.size(), allocated, window_bytes, first_arena_buft_name(),
+                            (unsigned long long) window_generation);
+        }
+        return allocated;
+    }
+
+    /// Uniform convenience wrapper.
+    bool resize_decode_window(int32_t new_width) {
+        std::vector<int32_t> widths(layers.size(), new_width);
+        return resize_decode_window_layers(widths);
+    }
+
+    /// P1b：构造 slot_manager（含 pin/最坏选中预算校验），供 resize 预创建。
+    std::unique_ptr<llama_moe::slot_manager> make_slot_manager(size_t il, int32_t window_width,
+            int32_t prefetch, int32_t rows, std::string & why) const {
+        const auto & st = layers[il];
+        const int32_t persistent = (int32_t) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
+        const int32_t cache = window_width - prefetch;
+        const int32_t worst_selected = std::min(n_expert - persistent,
+                rows * (int32_t) model.hparams.n_expert_used);
+        // live-union 例外（与 init_slot_managers 的闸门一致）：批宽已按「最坏并集 +
+        // pins <= 物理宽度」夹过，且运行期会先淘汰 LRU、再让预读让位，所以 demand
+        // 合法地可以使用预读暂存区那 K 格 —— 闸门用 demand_capacity 而不是 cache。
+        // During staging st.window_width is still the OLD width; evaluate the
+        // staged width. Unified LRU uses the whole window (c+K), split uses c.
+        const int32_t cap = live_union_active && prefetch_unified ? window_width : cache;
+        if (persistent + worst_selected > cap) {
+            why = format("slot-manager: permanent pin budget %d plus worst selected %d exceeds %s %d",
+                         persistent, worst_selected,
+                         live_union_active && prefetch_unified ? "live-union capacity" : "cache", cap);
+            return nullptr;
+        }
+        std::unique_ptr<llama_moe::slot_manager> m(new llama_moe::slot_manager(
+                const_cast<std::mutex &>(st.mutex), n_expert, window_width, cache,
+                prefetch_unified, prefetch, pf_probation));
+        for (int32_t e = 0; e < n_expert; ++e) {
+            m->set_persistent(e, st.pinned_experts[(size_t) e] != 0);
+        }
+        return m;
+    }
+
+    void init_slot_managers(const std::vector<char> * only = nullptr) {
         pf_probation = pf_probation_enabled();
         if (pf_probation && (!slot_manager_enabled() || decode_window <= 0 || matmul_split > 0 || first_moe_layer < 0)) {
             throw std::runtime_error("LLAMA_MOE_PF_PROBATION requires LLAMA_MOE_EXPERT_READY=1, decode window and matmul_split=0");
         }
         if (!slot_manager_enabled() || decode_window <= 0 || matmul_split > 0) return;
-        for (auto & st : layers) {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            auto & st = layers[il];
             if (!st.enabled) continue;
+            if (only && !(*only)[il]) continue;
             if (st.window_start != 0) throw std::runtime_error("managed MoE requires layer-local window indices");
             const int32_t persistent = (int32_t) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
             const int32_t cache = st.window_width - prefetch_slots;
@@ -2384,6 +10608,11 @@ struct llama_moe_slot_runtime::impl {
         };
         lookahead.enqueue_unlocked_fn = [this](int layer, int expert, uint64_t epoch, uint64_t job, int rows) {
             auto & st = layers[(size_t) layer];
+            // P2 slab：被释放层没有 manager（bank 回退），预读不能入队。
+            // 调用方已持有 st.mutex（见 lookahead.enqueue_fn 与 lookahead worker）。
+            if (!st.manager) {
+                return llama_moe::slot_manager::result{};
+            }
             const auto r = st.manager->enqueue(expert, {epoch, job});
             const auto context = handoff_request({job, epoch, layer, rows, "prefetch", 0, "window"}, r.request);
             handoff_trace.emit(r.action == llama_moe::slot_manager::outcome::created ? "REQUEST_ENQUEUED" :
@@ -2400,6 +10629,9 @@ struct llama_moe_slot_runtime::impl {
         lookahead.cancel_fn = [this](int layer, llama_moe::slot_manager::ticket request) {
             auto & st = layers[(size_t) layer];
             std::lock_guard<std::mutex> lock(st.mutex);
+            if (!st.manager) {
+                return false;
+            }
             const bool cancelled = st.manager->cancel_queued(request);
             if (cancelled) handoff_trace.emit("REQUEST_CANCELLED",
                 handoff_request({0, 0, layer, 0, "control", 0, "window"}, request), request.expert, request.slot);
@@ -2704,6 +10936,10 @@ struct llama_moe_slot_runtime::impl {
     /// 返回 -1 = 该专家已在窗口里，或无处可放。
     int32_t claim_slot_in_window(layer_state & st, int32_t expert, bool cache_only,
                                  const moe_handoff_context * trace_context = nullptr) {
+        // P2 slab：被释放层没有窗口，任何 claim 都是错误的（调用方应先检查）。
+        if (st.slab_released) {
+            return -1;
+        }
         if (decode_window <= 0 || expert < 0 || expert >= n_expert) {
             return -1;
         }
@@ -2718,23 +10954,18 @@ struct llama_moe_slot_runtime::impl {
         const int32_t from = cache_only ? lo
                                         : (prefetch_unified ? lo : st.window_start + c_il);
 
-        int32_t slot = -1;
-        for (int32_t cand = from; cand < hi; ++cand) {
-            if (st.slot_to_expert[(size_t) cand] == kSlotFree) {
-                slot = cand;
-                break;
-            }
-        }
+        int32_t slot = st.first_free_slot(from, hi, true, expert);
         if (slot < 0) {
             uint64_t oldest = UINT64_MAX;
             for (int32_t cand = from; cand < hi; ++cand) {
-                if (st.slot_to_expert[(size_t) cand] == kSlotPending) {
+                if (!st.window_slot_backed(cand) || st.slot_to_expert[(size_t) cand] < 0) {
                     continue;
                 }
                 const int32_t resident = st.slot_to_expert[(size_t) cand];
                 if (resident >= 0 && (st.protected_experts[(size_t) resident] ||
                                       st.pinned_experts[(size_t) resident])) continue;
-                if (st.slot_age[(size_t) cand] < oldest) {
+                if (slot < 0 || (st.preferred_slot(cand, expert) != st.preferred_slot(slot, expert)
+                        ? st.preferred_slot(cand, expert) : st.slot_age[(size_t) cand] < oldest)) {
                     oldest = st.slot_age[(size_t) cand];
                     slot = cand;
                 }
@@ -2770,14 +11001,15 @@ struct llama_moe_slot_runtime::impl {
         }
         st.slot_to_expert[(size_t) slot] = expert;
         st.expert_to_slot[(size_t) expert] = slot;
-        st.slot_age[(size_t) slot] = ++st.age;
+        st.slot_age[(size_t) slot] = st.touch_age();
+        if (audit_spare && st.shared_binding_base) moe_log("spare-load layer=%d expert=%d", (st.shared_binding_base-1)/8, expert);
         st.n_prefetch_published++;
         return true;
     }
 
-    static int prefill_warm_rows() {
+    int prefill_warm_rows() const {
         const char * value = std::getenv("LLAMA_MOE_PREFILL_WARM_ROWS");
-        return value ? std::max(0, std::min(256, std::atoi(value))) : 0;
+        return value ? std::max(0, std::min(256, std::atoi(value))) : (default_global ? 8 : 0);
     }
 
     static int resolve_prefill_warm_threads(int env_threads, int io_threads, int n_rows, size_t n_jobs) {
@@ -2803,17 +11035,22 @@ struct llama_moe_slot_runtime::impl {
     // Called with the layer mutex held, after all shared-bank reads completed.
     void warm_from_prefill(layer_state & st, int layer, const std::vector<int32_t> & experts,
                            const std::vector<int32_t> & slots, int n_rows) {
+        const bool paging_layer = chunk_paging && pager && layer >= 0 && chunk_paging_pl((size_t) layer) >= 0;
+        if (st.k8_missing && !paging_layer) return;
         // Copying into overlapping decode views would corrupt live prefill weights.
         if (st.dec_overlaps_prefill) return;
         const int rows = std::min(prefill_warm_rows(), n_rows);
         if (rows <= 0 || !shared_bank || decode_window <= 0 || st.dec_bindings.empty()) return;
-        const int capacity = st.window_width - prefetch_slots;
+        // Non-manager placement starts at slot zero. Only the permanent base
+        // prefix is guaranteed to remain mapped until decode publishes it.
+        const int cache_capacity = st.window_width - prefetch_slots;
+        const int capacity = paging_layer ? std::min(cache_capacity, pager->base_slots()) : cache_capacity;
         const size_t ranks = experts.size() / n_rows;
         if (capacity <= 0 || ranks == 0 || experts.size() != slots.size()) return;
         if (st.manager && (st.manager->writers() || st.manager->pins())) return;
 
         using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
-        struct family_copy { const binding * src; const binding * dst; size_t bytes; };
+        struct family_copy { const binding * src; const binding * dst; size_t bytes; const std::vector<ggml_tensor *> * groups; };
         std::vector<family_copy> families;
         for (const auto & src : st.bindings) {
             auto dst = std::find_if(st.dec_bindings.begin(), st.dec_bindings.end(),
@@ -2839,7 +11076,15 @@ struct llama_moe_slot_runtime::impl {
                 dst_begin < src_begin + bytes * src.tensor->ne[2]) {
                 throw std::runtime_error("prefill and decode warm buffers overlap");
             }
-            families.push_back({ &src, &*dst, bytes });
+            const int fam = std::min<int>((int) std::distance(st.dec_bindings.begin(), dst),
+                                          (int) st.dec_bind_fams.size() - 1);
+            const int fam_id = fam >= 0 ? st.dec_bind_fams[(size_t) fam] : -1;
+            const std::vector<ggml_tensor *> * groups = nullptr;
+            for (auto & a : window_arenas) {
+                if (!a) continue;
+                for (auto & ke : a->k8_entries) if (ke.il == (size_t) layer && ke.fam == fam_id) groups = &ke.peers;
+            }
+            families.push_back({ &src, &*dst, bytes, groups });
         }
 
         const int64_t start = now_ns();
@@ -2858,6 +11103,7 @@ struct llama_moe_slot_runtime::impl {
         };
         std::vector<warm_job> jobs;
         jobs.reserve((size_t) capacity);
+        int32_t next_warm_slot = 0;
         // Slot selection only: required experts and routing weights are unchanged.
         // Default traversal preserves the previous reverse-row order exactly.
         for (size_t candidate = 0; candidate < (size_t) rows * ranks &&
@@ -2869,6 +11115,11 @@ struct llama_moe_slot_runtime::impl {
                 if (seen[(size_t) expert]) continue;
                 seen[(size_t) expert] = 1;
                 int dst_slot = (int) placed.size();
+                if (st.shared_binding_base) {
+                    while (next_warm_slot < capacity && !st.claim_physical_slot(next_warm_slot)) ++next_warm_slot;
+                    if (next_warm_slot >= capacity) break;
+                    dst_slot = next_warm_slot++;
+                }
                 llama_moe::slot_manager::result managed;
                 auto warm_context = handoff_thread.context; warm_context.source = "prewarm"; warm_context.domain = "window";
                 if (st.manager) {
@@ -2879,8 +11130,17 @@ struct llama_moe_slot_runtime::impl {
                     trace_managed_claim(st, managed, warm_context);
                 }
                 for (const auto & family : families) {
-                    if (slots[index] < 0 || slots[index] >= family.src->tensor->ne[2] ||
-                        dst_slot >= family.dst->tensor->ne[2]) {
+                    if (slots[index] < 0 || slots[index] >= family.src->tensor->ne[2]) {
+                        if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
+                        throw std::runtime_error("prefill warm slot out of range");
+                    }
+                    if (family.groups && family.groups->size() == (size_t) moe_k8_backings()) {
+                        const int per = (int) (*family.groups)[0]->ne[2];
+                        if (per <= 0 || dst_slot < 0 || (size_t) (dst_slot / per) >= family.groups->size()) {
+                            if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
+                            throw std::runtime_error("prefill warm slot out of range");
+                        }
+                    } else if (dst_slot < 0 || dst_slot >= family.dst->tensor->ne[2]) {
                         if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
                         throw std::runtime_error("prefill warm slot out of range");
                     }
@@ -2888,6 +11148,15 @@ struct llama_moe_slot_runtime::impl {
                 jobs.push_back({ expert, slots[index], dst_slot, managed, warm_context });
                 placed.push_back({ layer, expert, dst_slot });
         }
+
+        auto dst_ptr_for = [&](const family_copy & family, int slot_idx) -> uint8_t * {
+            if (family.groups && family.groups->size() == (size_t) moe_k8_backings()) {
+                const int per = (int) (*family.groups)[0]->ne[2];
+                return (uint8_t *) (*family.groups)[(size_t) (slot_idx / per)]->data +
+                       (size_t) (slot_idx % per) * family.bytes;
+            }
+            return (uint8_t *) family.dst->tensor->data + (size_t) slot_idx * family.bytes;
+        };
 
         const size_t n_jobs = jobs.size();
         const char * env_warm_th = std::getenv("LLAMA_MOE_PREFILL_WARM_THREADS");
@@ -2903,7 +11172,7 @@ struct llama_moe_slot_runtime::impl {
                     if (ji >= n_jobs) break;
                     const auto & job = jobs[ji];
                     for (const auto & family : families) {
-                        std::memcpy((uint8_t *) family.dst->tensor->data + (size_t) job.dst_slot * family.bytes,
+                        std::memcpy(dst_ptr_for(family, job.dst_slot),
                                     (uint8_t *) family.src->tensor->data + (size_t) job.src_slot * family.bytes,
                                     family.bytes);
                     }
@@ -2931,7 +11200,7 @@ struct llama_moe_slot_runtime::impl {
             for (auto & job : jobs) {
                 try {
                 for (const auto & family : families) {
-                    std::memcpy((uint8_t *) family.dst->tensor->data + (size_t) job.dst_slot * family.bytes,
+                    std::memcpy(dst_ptr_for(family, job.dst_slot),
                                 (uint8_t *) family.src->tensor->data + (size_t) job.src_slot * family.bytes,
                                 family.bytes);
                     copied += family.bytes;
@@ -2950,7 +11219,7 @@ struct llama_moe_slot_runtime::impl {
                         const auto family = std::find_if(families.begin(), families.end(),
                             [&](const family_copy & f) { return f.dst == &dst; });
                         if (family == families.end()) throw std::runtime_error("prefill warm verification family missing");
-                        iov[i] = { (uint8_t *) dst.tensor->data + (size_t) job.dst_slot * family->bytes, family->bytes };
+                        iov[i] = { dst_ptr_for(*family, job.dst_slot), family->bytes };
                         stride += family->bytes;
                     }
                     const size_t slash = st.dec_pack_path.find_last_of("/");
@@ -2991,6 +11260,11 @@ struct llama_moe_slot_runtime::impl {
         }
         auto & st = layers[(size_t) layer];
         if (!st.enabled || expert < 0 || expert >= n_expert) {
+            return lookahead_expert_prefetch::read_result::skipped;
+        }
+        // P2 实验：被整组释放的层没有窗口，预读必须跳过；否则会 claim 一个
+        // slot 再走 window 读路径 → 空 order 抛异常，worker 吞掉后遗留 pending。
+        if (st.slab_released) {
             return lookahead_expert_prefetch::read_result::skipped;
         }
 
@@ -3121,7 +11395,8 @@ struct llama_moe_slot_runtime::impl {
                 continue;
             }
             auto & st = layers[il];
-            if (!st.enabled) {
+            // PR: 已被整组释放的层（slab 实验）不再预热，否则会往已回收的窗口里写。
+            if (!st.enabled || st.slab_released) {
                 continue;
             }
             n_req += prewarm_table[il].size();
@@ -3235,13 +11510,19 @@ struct llama_moe_slot_runtime::impl {
                 continue;
             }
             auto do_pub = [&]() {
+                if (st.shared_binding_base) {
+                    const int32_t group = p.slot / st.k8_group_width;
+                    const auto * physical = st.shared_chunks.at((size_t) group);
+                    if (!physical || physical->owners[(size_t) (p.slot % st.k8_group_width)].load() !=
+                                     st.shared_binding_base + group) return;
+                }
                 // 刚清过映射（全部 kSlotFree），这里直接登记。
                 // 若该 slot/专家已被占用（理论上不会），跳过以免制造冲突。
                 if (st.slot_to_expert[(size_t) p.slot] == kSlotFree &&
                     st.expert_to_slot[(size_t) p.expert] < 0) {
                     st.slot_to_expert[(size_t) p.slot] = p.expert;
                     st.expert_to_slot[(size_t) p.expert] = p.slot;
-                    st.slot_age[(size_t) p.slot] = ++st.age;
+                    st.slot_age[(size_t) p.slot] = st.touch_age();
                 }
             };
             if ((int) p.layer == cur_layer) {
@@ -3293,6 +11574,9 @@ struct llama_moe_slot_runtime::impl {
         decode_window = want;
         // 预读暂存区大小 = 预读深度（K）。没开预读就是 0，等于退回「只有缓存区」。
         prefetch_slots = lookahead.enabled ? std::max(0, (int32_t) lookahead.depth) : 0;
+        if (dynamic_window) {
+            configured_prefetch = prefetch_slots;
+        }
         {
             // 默认统一 LRU：预读与主路径共用整个窗口 (c+K)。
             // `LLAMA_MOE_PREFETCH_UNIFIED=0` 退回分区模式（只作 A/B 用）。
@@ -3312,8 +11596,12 @@ struct llama_moe_slot_runtime::impl {
         {
             const std::vector<int32_t> per_layer_c = model.moe_layer_windows();
             layer_width.assign(layers.size(), 0);
+            int32_t max_c = 0;
             for (size_t il = 0; il < layers.size(); ++il) {
                 const int32_t c_il = il < per_layer_c.size() ? per_layer_c[il] : decode_window;
+                if (layers[il].enabled) {
+                    max_c = std::max(max_c, c_il);
+                }
                 const int32_t w = c_il + prefetch_slots;
                 layers[il].window_start = 0;
                 layers[il].window_width = w;
@@ -3331,6 +11619,14 @@ struct llama_moe_slot_runtime::impl {
             }
             moe_log("decode-cache: 按层宽度 %s（前几层 %s）",
                     (getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off（均匀）"), dist.c_str());
+            // Keep the public/runtime "window width" equal to the maximum cache
+            // width, not the env default, when LLAMA_MOE_LAYER_WINDOWS is used.
+            if (max_c > 0) {
+                decode_window = max_c;
+            }
+            moe_log("decode-cache: effective max window %d slot（c=%d K=%d）",
+                    (int) (decode_window + prefetch_slots), (int) decode_window,
+                    (int) prefetch_slots);
         }
 
         // ── 窗口覆盖多大的批宽 ──────────────────────────────────────────────
@@ -3401,10 +11697,11 @@ struct llama_moe_slot_runtime::impl {
         const int32_t n_moe_layers = model.moe_experts_layer_count();
         const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
         moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
-                "(%.0f MiB，与 %d-slot 的 prefill 共享 bank 同处一块 base)",
+                "(%.0f MiB，%s)",
                 (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
                 (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
-                (int) n_slots);
+                dynamic_window ? "独立 decode arena（prefill bank 常驻）"
+                               : format("与 %d-slot 的 prefill 共享 bank 同处一块 base", (int) n_slots).c_str());
     }
 
     /// 本批 demand 能用的槽数 —— 与 process() 里 `alloc_hi - alloc_lo` **同一条公式**：
@@ -3438,6 +11735,7 @@ struct llama_moe_slot_runtime::impl {
         // 因此 legacy 保持旧的保守夹紧（rows × top_k 原始位置数）。
         if (!moe_live_union_enabled() || !slot_manager_enabled() ||
             decode_window <= 0 || matmul_split > 0) {
+            live_union_active = false;
             return;
         }
         const char * rows_env = std::getenv("LLAMA_MOE_WINDOW_MAX_ROWS");
@@ -3453,13 +11751,30 @@ struct llama_moe_slot_runtime::impl {
             }
             any_layer = true;
             // 常驻 pin（PREWARM）永远不淘汰，必须先扣掉它们才谈得上最坏并集。
+            // 只有 unified 模型把 pins 从整窗容量里扣；split 模型仍用 cache 区，
+            // pin+worst 由 slot_manager 的 per-layer 闸门负责。
             const int32_t pins = (int32_t) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
-            cap_min  = std::min(cap_min, demand_capacity(st) - pins);
+            const int32_t capacity = prefetch_unified ? demand_capacity(st) - pins : demand_capacity(st);
+            cap_min  = std::min(cap_min, capacity);
             pins_max = std::max(pins_max, pins);
         }
-        if (!any_layer || cap_min <= 0) {
+        if (!any_layer) {
+            live_union_active = false;
+            return;
+        }
+        if (cap_min <= 0) {
+            if (prefetch_unified) {
+                // 例如被缩小的层全部是 pins：最坏并集只剩 0 个非 pin 槽，但 1 行
+                // 仍可安全跑（|U| 只由 pins 构成）；不能关掉 live-union，否则
+                // init 会按 cache 闸门拒绝并整窗掉到 bank-only。
+                window_max_rows = 1;
+                live_union_active = true;
+                moe_log("live-union: 1 row（min capacity=%d, pins=%d）", (int) cap_min, (int) pins_max);
+                return;
+            }
             moe_log("live-union: off（没有可用的窗口容量：min=%d, pins=%d）",
                     any_layer ? (int) cap_min : 0, (int) pins_max);
+            live_union_active = false;
             return;
         }
 
@@ -3467,10 +11782,19 @@ struct llama_moe_slot_runtime::impl {
         const int32_t rows = llama_moe::live_union_max_rows(rows_want, n_used, n_expert, cap_min);
         const int32_t prev = window_max_rows;
         if (rows <= prev) {
-            moe_log("live-union: off（物理容量 min=%d − pins=%d 只够 %d 行（最坏并集 %d），"
-                    "不比旧夹紧 %d 宽；保持原样）",
-                    (int) cap_min + (int) pins_max, (int) pins_max, (int) rows,
-                    (int) std::min(rows * n_used, n_expert), (int) prev);
+            if (live_union_active && rows < prev) {
+                // Capacity shrank after a release/pool resize and the pin-aware
+                // bound is now tighter than the freshly recomputed legacy cap:
+                // lower the published width instead of keeping stale rows.
+                window_max_rows = rows;
+                moe_log("live-union: lower 窗口批宽 %d -> %d（物理容量 min=%d − pins=%d）",
+                        (int) prev, (int) rows, (int) cap_min + (int) pins_max, (int) pins_max);
+            } else {
+                moe_log("live-union: off（物理容量 min=%d − pins=%d 只够 %d 行（最坏并集 %d），"
+                        "不比旧夹紧 %d 宽；保持原样）",
+                        (int) cap_min + (int) pins_max, (int) pins_max, (int) rows,
+                        (int) std::min(rows * n_used, n_expert), (int) prev);
+            }
             return;
         }
         window_max_rows = rows;
@@ -3487,6 +11811,7 @@ struct llama_moe_slot_runtime::impl {
     ~impl() {
         prefill_warm_stop();
         prefill_pf_stop();
+        if (direct_prefetch) lookahead.stop();
         if (cur.n_layers > 0) {
             flush_ubatch(cur.n_tokens <= 1 ? "decode" : "prefill",
                 cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
@@ -3499,7 +11824,27 @@ struct llama_moe_slot_runtime::impl {
                     (unsigned long long) prefill_pf_submitted.load(std::memory_order_relaxed),
                     (unsigned long long) prefill_pf_hits.load(std::memory_order_relaxed));
         }
+        if (dynamic_window) {
+            clear_model_dec_pointers();
+        }
         lookahead.report();
+        if (direct_buft) {
+            moe_log("baseless-direct: direct_hits=%zu prefetched=%zu", direct_hits, packed_prefetched);
+            for (auto & kv : packed_chunks) {
+                auto buf = kv.second.buffer.get();
+                if (!buf) continue;
+                auto procs = lookup_fixedva_procs(buf);
+                if (!procs.ext_unmap || !procs.ext_unmap(buf)) kv.second.buffer.release();
+            }
+        }
+        if (direct_buft) moe_log("baseless-backing: allocation_failures=%u mapping_failures=%u fd_failures=%u",
+                packed_backing_failures, packed_mapping_failures, packed_fd_failures);
+        if (global_slots) moe_log("baseless-growth: low_memory=%u allocation_failures=%u allocation_ms=%.1f target=%zu auto_target=%zu",
+                packed_growth_low_memory, packed_growth_alloc_failures, packed_growth_alloc_us / 1e3,
+                size_t(packed_target), size_t(packed_auto_target));
+        if (global_slots) moe_log("baseless-pool: chunks=%zu bytes=%zu hits=%llu misses=%llu restore_ms=%.1f store_ms=%.1f lock_wait_ms=%.1f", packed_chunks.size(),
+                packed_chunks.size() * packed_chunk_bytes, (unsigned long long) packed_hits, (unsigned long long) packed_misses,
+                packed_restore_ns / 1e6, packed_store_ns / 1e6, packed_wait_ns / 1e6);
         moe_log("cache-summary: scope=all_graphs_including_initialization "
                 "window_unique=%llu window_hit=%llu window_miss=%llu "
                 "bank_unique=%llu bank_miss=%llu",
@@ -3541,6 +11886,12 @@ struct llama_moe_slot_runtime::impl {
             }
         }
         lookahead.stop();
+        if (dynamic_window) {
+            // The claim must cover the whole lifetime: workers are joined and
+            // the arena is released before another context may claim the model.
+            free_arenas();
+            model.moe_release_dynamic_context();
+        }
         if (io_budget) io_budget->close();
         const auto admission = io_budget ? io_budget->snapshot() : llama_moe::io_admission::statistics{};
         moe_log("io-budget-summary: enabled=%d limit=%u scope=ready-window peak=%u grants=%llu releases=%llu cancelled=%llu "
@@ -3619,15 +11970,103 @@ struct llama_moe_slot_runtime::impl {
         if (!tensor) {
             return;
         }
+        auto k8it = k8_base.find(tensor);
+        if (k8it != k8_base.end()) {
+            tensor = k8it->second;
+        }
         const auto * entry = model.moe_experts_entry(ggml_get_name(tensor));
         if (!entry) {
             throw std::runtime_error(format("missing experts entry for tensor '%s'", ggml_get_name(tensor)));
         }
-        if (tensor->ne[2] != expect_slots ||
-            ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) expect_slots) {
-            throw std::runtime_error(format("invalid virtual slot tensor '%s'", ggml_get_name(tensor)));
+        // prefill/bank bind（out == nullptr）要求**精确相等**：bank 张量宽度必须等于
+        // n_slots。不能只判 ">=" —— 若 env 在 model load 与 context 之间被改过，
+        // 宽张量会被静默当成窄窗用（TOCTOU 静默窄窗）。
+        // decode bind（out != nullptr）才允许张量比 expect 宽（模型按 c+K 建、运行时
+        // 窗口只覆盖前 expect 个 slot），并打一次性 WINDOW-K-MISMATCH 诊断。
+        if (!k8_bind_active) {
+            const bool decode_bind = out != nullptr;
+            const int64_t ne2 = tensor->ne[2];
+            const size_t nbytes = ggml_nbytes(tensor);
+            const size_t want_bytes = entry->bytes_per_expert * (size_t) expect_slots;
+            const bool exact = ne2 == (int64_t) expect_slots && nbytes == want_bytes;
+            const bool wide_ok = decode_bind && ne2 > (int64_t) expect_slots && nbytes >= want_bytes;
+            if (!exact && !wide_ok) {
+                throw std::runtime_error(format("invalid virtual slot tensor '%s'", ggml_get_name(tensor)));
+            }
+            if (!exact) {
+                static std::atomic<bool> mismatch_logged{false};
+                if (!mismatch_logged.exchange(true, std::memory_order_relaxed)) {
+                    moe_log("WINDOW-K-MISMATCH tensor=%s ne2=%lld expect=%d nbytes=%zu want=%zu: "
+                            "decode window covers first %d slots only (model K vs runtime K mismatch?)",
+                            ggml_get_name(tensor), (long long) ne2, (int) expect_slots,
+                            nbytes, want_bytes, (int) expect_slots);
+                }
+            }
         }
-        (out ? *out : state.bindings).push_back({ tensor, entry });
+        size_t tiled_bytes = 0;
+        if (tensor->buffer) {
+            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+            auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            using slot_size_fn = size_t (*)(const ggml_tensor *);
+            auto slot_size = reg ? (slot_size_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_expert_slot_size") : nullptr;
+            if (slot_size) {
+                tiled_bytes = slot_size(tensor);
+            } else if (reg) {
+                using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+                auto pack = (pack_fn) ggml_backend_reg_get_proc_address(reg, entry->compact_q3k ?
+                    "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert");
+                if (pack) {
+                    tiled_bytes = pack(nullptr, nullptr, tensor->type, tensor->ne[0], tensor->ne[1]);
+                }
+            }
+        }
+        if (const char * dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR"); dir && *dir && !tiled_bytes) {
+            throw std::runtime_error(format("backend cannot bind offline tiled expert tensor '%s'", ggml_get_name(tensor)));
+        }
+        (out ? *out : state.bindings).push_back({ tensor, entry, tiled_bytes });
+    }
+
+    static tiled_span get_tiled_span(const std::vector<binding> & bindings, const std::vector<size_t> & order,
+                                     const std::string & raw_path) {
+        const char * dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+        if (!dir || !*dir || bindings.empty()) {
+            return {};
+        }
+        if (raw_path.empty() || bindings.size() > 8) {
+            throw std::runtime_error("invalid offline tiled expert families");
+        }
+        tiled_span result;
+        result.index = bindings.front().entry->packed.get();
+        for (const auto & b : bindings) {
+            if (b.entry->packed.get() != result.index) {
+                throw std::runtime_error("offline tiled expert families use different checksum indexes");
+            }
+            if (b.tiled_bytes > SIZE_MAX - result.stride) {
+                throw std::runtime_error("offline tiled expert stride overflows");
+            }
+            result.stride += b.tiled_bytes;
+        }
+        if (result.index) {
+            size_t offset = 0;
+            for (const size_t i : order) {
+                const auto & entry = *bindings[i].entry;
+                if (entry.offset != offset) {
+                    throw std::runtime_error("offline tiled expert families are not contiguous in the manifest");
+                }
+                offset += entry.bytes_per_expert;
+            }
+            if (offset != bindings.front().entry->expert_stride) {
+                throw std::runtime_error("offline tiled expert families do not cover the manifest record");
+            }
+            if (result.stride != result.index->stride) {
+                throw std::runtime_error("offline tiled expert stride disagrees with its checksum index");
+            }
+            result.path = raw_path;
+        } else {
+            const size_t slash = raw_path.find_last_of("/\\");
+            result.path = std::string(dir) + "/" + raw_path.substr(slash == std::string::npos ? 0 : slash + 1);
+        }
+        return result;
     }
 
     using pack_out = layer_state;
@@ -3728,6 +12167,23 @@ struct llama_moe_slot_runtime::impl {
         static const bool on = [] {
             const char * v = std::getenv("LLAMA_MOE_VERIFY_SLOT");
             return v && *v && *v != '0';
+        }();
+        return on;
+    }
+
+    static bool verify_crc_enabled() {
+        static const bool on = [] {
+            const char * v = std::getenv("LLAMA_MOE_VERIFY_CRC");
+            if (!v || !*v) {
+                return true;
+            }
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) {
+                return false;
+            }
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "true") != 0 && std::strcmp(v, "on") != 0) {
+                moe_log("LLAMA_MOE_VERIFY_CRC=%s: 只认 0/1/true/false/on/off，按开处理", v);
+            }
+            return true;
         }();
         return on;
     }
@@ -3902,6 +12358,13 @@ struct llama_moe_slot_runtime::impl {
         readv_span_buffered(fd, offset, iov, niov, out);
     }
 
+    int readv_span(const std::string & path, size_t offset, struct iovec * iov, int niov,
+                   llama_moe_io_span_timing * out = nullptr) {
+        const int fd = fd_for(path);
+        readv_span(fd, offset, iov, niov, out);
+        return fd;
+    }
+
     // Reads the packed gate|up|down span (one contiguous run in the experts) with a single preadv,
     // writing each family straight into its own slot. One syscall, one write per byte: no staging
     // buffer and no second copy into the device buffer.
@@ -3967,6 +12430,7 @@ struct llama_moe_slot_runtime::impl {
         const std::string          & path     = window_mode ? state.dec_pack_path : state.pack_path;
         const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
         const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
+        const tiled_span & tiled = window_mode ? state.dec_tiled  : state.tiled;
         if (expert < 0 || (size_t) expert >= state.expert_to_pos.size()) {
             throw std::runtime_error(format("MoE expert id %d is outside the order map", expert));
         }
@@ -3975,53 +12439,145 @@ struct llama_moe_slot_runtime::impl {
         if (expert_pos < 0) {
             throw std::runtime_error(format("MoE expert %d has a negative packed position", expert));
         }
+        const int32_t state_idx = (int32_t) (&state - layers.data());
+        const int32_t slot_use = slot;
+        auto tensor_for = [&](size_t i) -> ggml_tensor * {
+            {
+                const int fam0 = (order[i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[i]] : (int) order[i];
+                if (window_mode && fam0 >= 0 && fam0 < 4 && !k8_view_live((size_t) state_idx)) {
+                    auto * vp = k8_peers_live((size_t) state_idx, fam0);
+                    if (vp && vp->size() == (size_t) moe_k8_backings()) {
+                        auto & v = *vp;
+                        const int per = (int) v[0]->ne[2];
+                        const int g = per > 0 ? slot_use / per : 0;
+                        if (g >= 0 && g < moe_k8_backings() && v[(size_t) g] && v[(size_t) g]->buffer) return v[(size_t) g];
+                        throw std::runtime_error("K8 read targeted an absent backing");
+                    }
+                }
+            }
+            if (window_mode && k8_view_live((size_t) state_idx)) {
+                // VIEW 模式：graph 用 view0，但写/upload 必须落到 base（全宽，
+                // global slot 0..87）。view0 只有 11 slot，upload_moe_expert 会拒绝。
+                const ggml_tensor * bt = bindings[order[i]].tensor;
+                auto bit = k8_base.find(const_cast<ggml_tensor *>(bt));
+                if (bit != k8_base.end()) return bit->second;
+            }
+            ggml_tensor * tsel = bindings[order[i]].tensor;
+            auto kit = k8_base.find(tsel);
+            return kit != k8_base.end() ? kit->second : tsel;
+        };
+
+        auto k8_note = [&](size_t i, const void * ptr, size_t len, ggml_tensor * tf) {
+            if (!window_mode) return;
+            const int fam0 = (order[i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[i]] : (int) order[i];
+            auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) state_idx, fam0) : nullptr;
+            int per = 0, g = 0, local = 0;
+            if (!vp || vp->size() != (size_t) moe_k8_backings()) return;   // 只记录真正的 K8 层目标
+            if (!k8_view_live((size_t) state_idx)) {
+                per = (int) (*vp)[0]->ne[2];
+                g = per > 0 ? slot_use / per : 0;
+                local = per > 0 ? slot_use % per : slot_use;
+                if (g < 0 || g >= 8 || local < 0 || local >= per) {
+                    throw std::runtime_error(format("K8 target group/local out of range L=%d g=%d loc=%d per=%d slot=%d",
+                            (int) state_idx, g, local, per, slot_use));
+                }
+                if (tf && tf->buffer && ggml_backend_buffer_is_host_addressable(tf->buffer)) {
+                    const uintptr_t buf_base = (uintptr_t) ggml_backend_buffer_get_base(tf->buffer);
+                    const size_t sz = ggml_backend_buffer_get_size(tf->buffer);
+                    const uintptr_t a = (uintptr_t) ptr;
+                    if (a < buf_base || a + len > buf_base + sz) {
+                        throw std::runtime_error(format("K8 iov out of buffer L=%d addr=0x%llx len=%zu base=0x%llx size=%zu",
+                                (int) state_idx, (unsigned long long) a, len,
+                                (unsigned long long) buf_base, sz));
+                    }
+                }
+            }
+#if defined(__linux__)
+            k8_io_note((int) state_idx, expert, slot, slot_use, fam0, g, local, per, ptr, len, tf);
+#endif
+        };
+
+        auto slot_for = [&](size_t i) -> int32_t {
+            const int fam0 = (order[i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[i]] : (int) order[i];
+            if (window_mode && fam0 >= 0 && fam0 < 4 && !k8_view_live((size_t) state_idx)) {
+                auto * vp = k8_peers_live((size_t) state_idx, fam0);
+                if (vp && vp->size() == (size_t) moe_k8_backings() && (*vp)[0]->ne[2] > 0) {
+                    const int per = (int) (*vp)[0]->ne[2];
+                    return (int32_t) (slot_use % per);
+                }
+            }
+            return slot_use;
+        };
 
         // Optional offline tiled files: retain the raw manifest and compute the
         // backend strides independently. Never feed tiled bytes to raw upload.
-        const char * packed_dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
-        if (packed_dir && *packed_dir && mode == 0) {
-            using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+        if (tiled.stride && mode == 0) {
             struct iovec packed_iov[8];
-            size_t packed_stride = 0;
             if (order.empty() || order.size() > 8) throw std::runtime_error("invalid packed expert families");
             for (size_t i = 0; i < order.size(); ++i) {
+                // K8 split 时每个 backing 只有 per = width/K 个 slot，必须用局部下标，
+                // 否则 (slot=87) 会越过 per=11 的 backing 边界。
+                const bool shared = window_mode && state.shared_binding_base;
+                const int32_t local_slot = shared ? slot_use % state.k8_group_width : slot_for(i);
                 const binding & b = bindings[order[i]];
-                auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b.tensor->buffer));
-                auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, b.entry->compact_q3k ?
-                    "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert") : nullptr;
-                if (!pack) throw std::runtime_error("offline tiled experts require the Hexagon backend");
-                const size_t bytes = pack(nullptr, nullptr, b.tensor->type, b.tensor->ne[0], b.tensor->ne[1]);
-                if (!bytes) throw std::runtime_error("unsupported offline expert type");
-                packed_iov[i].iov_base = (uint8_t *) b.tensor->data + (size_t) slot * bytes;
-                packed_iov[i].iov_len = bytes;
-                packed_stride += bytes;
+                ggml_tensor * target = shared
+                    ? window_arenas[(size_t) state_idx]->k8_entries.at(state.shared_pack_order.at(i))
+                          .peers.at(slot_use / state.k8_group_width)
+                    : tensor_for(i);
+                if (!target) throw std::runtime_error("shared expert destination is unbound");
+                if (local_slot < 0 || local_slot >= target->ne[2]) {
+                    throw std::runtime_error("offline tiled expert destination slot out of range");
+                }
+                packed_iov[i] = { (uint8_t *) target->data + (size_t) local_slot * b.tiled_bytes, b.tiled_bytes };
+                // PR K8: 校验写入地址确实落在目标层该 family 的 backing 内。
+                if (!shared && window_mode && !state.dec_bind_fams.empty()) {
+                    k8_note(i, packed_iov[i].iov_base, packed_iov[i].iov_len, target);
+                }
             }
-            const size_t slash = path.find_last_of("/");
-            const std::string packed_path = std::string(packed_dir) + "/" + path.substr(slash == std::string::npos ? 0 : slash + 1);
-            const int64_t start = now_ns();
-            const int packed_fd = fd_for(packed_path);
-            const size_t packed_offset = (size_t) expert_pos * packed_stride;
-            readv_span(packed_fd, packed_offset, packed_iov, (int) order.size(), &io);
+            const size_t packed_offset = (size_t) expert_pos * tiled.stride;
+            const int64_t read_start = now_ns();
+            const bool cached = global_slots && packed_slot_copy(state_idx, expert, slot_use, packed_iov, order.size(), false);
+            direct_read incoming{*this};
+            const bool read_to_chunk = !cached && direct_buft && direct_small &&
+                    reserve_direct_read(incoming, packed_iov, order.size());
+            const int packed_fd = cached ? -1 : readv_span(tiled.path, packed_offset, packed_iov, (int) order.size(), &io);
+            const int64_t read_ns = now_ns() - read_start;
+            stats.pread_ns.fetch_add(read_ns, std::memory_order_relaxed);
+            if (!cached && tiled.index && verify_crc_enabled()) {
+                const int64_t crc_start = now_ns();
+                uint32_t checksum = 0;
+                for (size_t i = 0; i < order.size(); ++i) {
+                    checksum = llama_moe_expert_crc32(checksum, packed_iov[i].iov_base, packed_iov[i].iov_len);
+                }
+                stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                if (checksum != tiled.index->checksums.at((size_t) expert_pos)) {
+                    throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d", tiled.path.c_str(), expert));
+                }
+            }
             if (verify_slot_enabled() &&
-                !verify_slot_bytes(packed_path, packed_offset, packed_iov, (int) order.size())) {
+                !verify_slot_bytes(tiled.path, packed_offset, packed_iov, (int) order.size())) {
                 throw std::runtime_error("offline tiled expert slot verification failed");
             }
 #if defined(__linux__)
             // Once retained in a DSP cache slot, the same expert pages need not
             // occupy Linux page cache too. This advice changes no file bytes.
             const char * drop_pages = std::getenv("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES");
-            if (window_mode && drop_pages && *drop_pages != '0') {
-                const int advice_error = posix_fadvise(packed_fd, packed_offset, packed_stride, POSIX_FADV_DONTNEED);
+            if (!cached && packed_fd >= 0 && window_mode && drop_pages && *drop_pages != '0') {
+                const int advice_error = posix_fadvise(packed_fd, packed_offset, tiled.stride, POSIX_FADV_DONTNEED);
                 if (advice_error) moe_log("expert page-cache advice failed: %s", std::strerror(advice_error));
             }
 #endif
-            const int64_t elapsed = now_ns() - start;
+            GGML_UNUSED(packed_fd);
+            const int64_t elapsed = now_ns() - read_start;
             io.unit_total_ns = elapsed;
             if (io_out) *io_out = io;
-            stats.pread_ns.fetch_add(elapsed, std::memory_order_relaxed);
-            stats.n_bytes.fetch_add(packed_stride, std::memory_order_relaxed);
-            stats.n_miss.fetch_add(1, std::memory_order_relaxed);
+            if (!cached) {
+                if (read_to_chunk) finish_direct_read(incoming, state_idx, expert, slot_use);
+                else if (global_slots) packed_slot_copy(state_idx, expert, slot_use, packed_iov, order.size(), true);
+                stats.n_bytes.fetch_add(tiled.stride, std::memory_order_relaxed);
+                stats.n_miss.fetch_add(1, std::memory_order_relaxed);
+            }
             reader.complete();
             return elapsed;
         }
@@ -4033,14 +12589,36 @@ struct llama_moe_slot_runtime::impl {
         }
         using upload_fn = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
         std::vector<upload_fn> uploads((size_t) n, nullptr);
-        bool staging = false;
+        bool staging = (window_mode && k8_view_live((size_t) state_idx));
         for (int i = 0; i < n; ++i) {
-            const binding & b = bindings[order[(size_t) i]];
-            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b.tensor->buffer));
+            ggml_tensor * tf = tensor_for((size_t) i);
+            if (!tf || !tf->buffer) throw std::runtime_error("K8 target tensor/buffer null");
+            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tf->buffer));
             if (dev) {
                 auto reg = ggml_backend_dev_backend_reg(dev);
                 uploads[(size_t) i] = (upload_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_expert");
                 staging = staging || uploads[(size_t) i] != nullptr;
+            }
+            const int fami = (order[(size_t) i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[(size_t) i]] : (int) order[(size_t) i];
+            if (window_mode && k8_view_live((size_t) state_idx)) {
+                staging = true;
+                if (!uploads[(size_t) i]) {
+                    moe_log("K8-VIEW-UPLOAD-MISSING tensor=%s fam=%d", ggml_get_name(tf), fami);
+                    throw std::runtime_error("K8 view target has no upload proc");
+                }
+            }
+            auto * vpi = (fami >= 0 && fami < 4) ? k8_peers_live((size_t) state_idx, fami) : nullptr;
+            if (window_mode && vpi && vpi->size() == (size_t) moe_k8_backings()) {
+                staging = true;
+                if (!uploads[(size_t) i]) {
+                    moe_log("K8-UPLOAD-MISSING tensor=%s fam=%d", ggml_get_name(tf), fami);
+                    throw std::runtime_error("K8 group target has no upload proc");
+                }
+            } else if (!ggml_backend_buffer_is_host_addressable(tf->buffer)) {
+                staging = true;
+                if (!uploads[(size_t) i]) {
+                    throw std::runtime_error(format("target buffer not host-addressable and no upload proc: %s", ggml_get_name(tf)));
+                }
             }
         }
         size_t nbytes = 0;
@@ -4078,8 +12656,9 @@ struct llama_moe_slot_runtime::impl {
         } else {
             for (int i = 0; i < n; ++i) {
                 const binding & b = bindings[order[(size_t) i]];
-                iov[i].iov_base = (uint8_t *) b.tensor->data + (size_t) slot * b.entry->bytes_per_expert;
+                iov[i].iov_base = (uint8_t *) tensor_for(i)->data + (size_t) slot_for(i) * b.entry->bytes_per_expert;
                 iov[i].iov_len  = b.entry->bytes_per_expert;
+                k8_note(i, iov[i].iov_base, iov[i].iov_len, tensor_for(i));
                 nbytes += b.entry->bytes_per_expert;
             }
         }
@@ -4104,11 +12683,17 @@ struct llama_moe_slot_runtime::impl {
             for (int i = 0; i < n; ++i) {
                 const binding & b = bindings[order[(size_t) i]];
                 if (uploads[(size_t) i]) {
-                    if (!uploads[(size_t) i](b.tensor, slot, iov[i].iov_base, iov[i].iov_len)) {
-                        throw std::runtime_error(format("backend cannot upload MoE expert slot: %s", ggml_get_name(b.tensor)));
+                    if (window_mode) {
+                        ggml_tensor * ut = tensor_for((size_t) i);
+                        moe_log("K8-UPLOAD tf=%s ne2=%lld type=%d nb2=%zu slot=%d view=%d",
+                                ggml_get_name(ut), (long long) ut->ne[2], (int) ut->type,
+                                (size_t) ut->nb[2], slot_for((size_t) i), (int) (ut->view_src != nullptr));
+                    }
+                    if (!uploads[(size_t) i](tensor_for((size_t) i), slot_for((size_t) i), iov[i].iov_base, iov[i].iov_len)) {
+                        throw std::runtime_error(format("backend cannot upload MoE expert slot: %s", ggml_get_name(tensor_for((size_t) i))));
                     }
                 } else {
-                    memcpy((uint8_t *) b.tensor->data + (size_t) slot * b.entry->bytes_per_expert, iov[i].iov_base, iov[i].iov_len);
+                    memcpy((uint8_t *) tensor_for((size_t) i)->data + (size_t) slot_for((size_t) i) * b.entry->bytes_per_expert, iov[i].iov_base, iov[i].iov_len);
                 }
             }
             io.upload_ns += now_ns() - upload0;
@@ -4615,6 +13200,9 @@ struct llama_moe_slot_runtime::impl {
     /// 单专家读：与 lookahead.init 里的 read_fn 完全同构（mode=0 / 回退 / mode=1
     /// 都走它）。
     lookahead_expert_prefetch::read_result read_prefetch_one(const lookahead_expert_prefetch::task & t) {
+        if (direct_prefetch) {
+            return prefetch_direct_expert(t.layer, t.expert);
+        }
         auto & st = layers[(size_t) t.layer];
         if (t.to_window && st.manager) {
             return install_managed_prefetch(t.layer, t.expert, t.request);
@@ -4638,6 +13226,10 @@ struct llama_moe_slot_runtime::impl {
         std::vector<pf_result> results(tasks.size(), pf_result::skipped);
         const int n = (int) tasks.size();
         if (n <= 0) return results;
+        if (direct_prefetch) {
+            for (int i = 0; i < n; ++i) results[(size_t) i] = prefetch_direct_expert(tasks[(size_t) i].layer, tasks[(size_t) i].expert);
+            return results;
+        }
 
         // 预读合并的门控统一由纯函数给出：mode=0 / 单专家 / io_budget /
         // dummy-skip 都只走逐专家路径；mode=1 与「运行期被禁用」仍保留投影。
@@ -4876,6 +13468,32 @@ struct llama_moe_slot_runtime::impl {
         }
     }
 
+    void write_slab_ids(ggml_tensor * tensor, const std::vector<int32_t> & slots, int32_t half) const {
+        const int64_t n_ids = tensor->ne[0];
+        const int64_t n_tokens = tensor->ne[1];
+        if (tensor->ne[2] != 2) throw std::runtime_error("slab ids tensor must have 2 planes");
+        if (slots.size() != (size_t) (n_ids * n_tokens)) throw std::runtime_error("slab id count mismatch");
+        std::vector<int32_t> ids0((size_t) (n_ids * n_tokens)), ids1((size_t) (n_ids * n_tokens));
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const int32_t s = slots[i];
+            ids0[i] = s < half ? s : half;
+            ids1[i] = s >= half ? s - half : half;
+        }
+        if (uint8_t * dst = host_data(tensor)) {
+            const size_t row = (size_t) n_ids * sizeof(int32_t);
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                memcpy(dst + (size_t) t * tensor->nb[1], ids0.data() + t * n_ids, row);
+                memcpy(dst + (size_t) t * tensor->nb[1] + tensor->nb[2], ids1.data() + t * n_ids, row);
+            }
+            return;
+        }
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const size_t row = (size_t) n_ids * sizeof(int32_t);
+            ggml_backend_tensor_set(tensor, ids0.data() + t * n_ids, (size_t) t * tensor->nb[1], row);
+            ggml_backend_tensor_set(tensor, ids1.data() + t * n_ids, (size_t) t * tensor->nb[1] + tensor->nb[2], row);
+        }
+    }
+
     void write_i32_ids(ggml_tensor * tensor, const std::vector<int32_t> & ids) const {
         const int64_t n_ids = tensor->ne[0];
         const int64_t n_tokens = tensor->ne[1];
@@ -4896,6 +13514,17 @@ struct llama_moe_slot_runtime::impl {
                 (size_t) token * tensor->nb[1],
                 row_bytes);
         }
+    }
+
+    std::vector<int32_t> safe_slot_ids;
+
+    void write_safe_slot_ids(ggml_tensor * tensor) {
+        const size_t n = (size_t) tensor->ne[0] * (size_t) tensor->ne[1];
+        if (safe_slot_ids.size() != n) {
+            safe_slot_ids.resize(n);
+        }
+        std::fill(safe_slot_ids.begin(), safe_slot_ids.end(), 0);
+        write_i32_ids(tensor, safe_slot_ids);
     }
 
     // 统计 pending 的「物理连续段」结构，回答「合并相邻专家的读能省多少 syscall」。
@@ -5903,6 +14532,48 @@ struct llama_moe_slot_runtime::impl {
     ///   缓存区 [window_start, window_start + c)          跨 token LRU
     ///   预读区 [window_start + c, window_start + c + K)  每步重填，不参与 LRU 淘汰
     int32_t prefetch_slots = 0;
+    /// Dynamic-window mode: the decode tensors live in `window_arenas` (one per
+    /// ownership group), not in
+    /// the model's prefill-bank buffers.  `configured_prefetch` is the K to use
+    /// when the window is re-created after a shrink.
+    bool dynamic_window = false;
+    int32_t configured_prefetch = 0;
+    /// P1b：decode arena 按层组切分（LLAMA_MOE_OWNERSHIP_GROUP 层/组）。
+    /// 默认 ownership_group = 层数 → 整窗一个 arena（与 P0/P1a 行为一致）。
+    std::vector<std::unique_ptr<moe_window_arena>> window_arenas;
+    /// 层→组 index（-1 = 该层没有 arena/未启用）
+    std::vector<int32_t> layer_arena;
+    /// P1b：每层 generation。局部 resize 只递增被重建组内层的 generation，
+    /// harness 用它区分「合法重建」与「缓存丢失」。
+    std::vector<uint64_t> layer_generation;
+    /// 所有组 arena 的 backend 请求字节之和（llama_moe_window_bytes 的口径）
+    size_t window_bytes = 0;
+    int32_t ownership_group = 1;
+    int32_t n_arena_groups = 0;
+
+    // B fixed-VA（task-23，env-gated；默认空 = off）：
+    //   fixedva_layers：启用的层（layer id）；group=layer 时 group 的 arena 固定 VA。
+    //   fixedva_res：group -> 保留的 extended VA（bytes 必须与 arena buffer 一致）。
+    // release 只 free arena，reservation 保留；restore 的新 arena 复用同一 VA。
+    std::set<int32_t> fixedva_layers;
+    struct fixedva_reservation { uint64_t va = 0; uint64_t bytes = 0; };
+    std::map<int32_t, fixedva_reservation> fixedva_res;
+    uint64_t window_generation = 0;
+    // P3 控制器状态（llama_moe_pressure_step）
+    size_t   pressure_full_bytes = 0;
+    int32_t  pool_target_depth = 0;
+    int32_t  pool_base_depth = 0;
+    int64_t  pressure_next_pregrow_us = 0;
+    int32_t  pool_prelow_mb = 1024;
+    int32_t  pool_trim_mb = 768;
+    int32_t  restore_step_mb = 0;
+    int32_t  restore_gap_ms = 100;
+    int32_t  restore_delay_ms = 0;
+    int64_t  pressure_high_since_us = 0;
+    int64_t  pressure_next_trim_us = 0;
+    int64_t  pressure_next_release_us = 0;
+    int64_t  pressure_next_restore_us = 0;
+    std::mutex resize_mutex;
     /// 每层窗口的总宽度（c_il + K），下标 = layer index。见 layer_state::window_width。
     std::vector<int32_t> layer_width;
     /// 统一 LRU：预读与主路径共用**整个窗口**（不分区）。**默认开启**。
@@ -5922,6 +14593,10 @@ struct llama_moe_slot_runtime::impl {
     int last_moe_layer = -1;
     int first_moe_layer = -1;
     uint64_t graph_epoch = 0;
+    const bool near_fill = [] {
+        const char * value = std::getenv("LLAMA_MOE_CHUNK_NEAR_PREFETCH");
+        return value && std::strcmp(value, "1") == 0;
+    }();
     bool h1_front = false;
     uint64_t h1_front_eligible = 0, h1_front_attempted = 0, h1_front_candidate_ids = 0;
     uint64_t n_prefill_ubatch = 0;
@@ -5963,6 +14638,55 @@ struct llama_moe_slot_runtime::impl {
     std::vector<llama_moe::io_admission::key> io_needed_snapshot;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
+
+    std::unique_ptr<const llama_model, void (*)(const llama_model *)> shared_decode_owner{
+        nullptr, [](const llama_model * model) { model->release_moe_shared_bank(); }
+    };
+    std::unique_ptr<llama_moe::shared_slot_cache> shared_decode_cache;
+    bool shared_decode_active = false;
+    bool warned_multi_row_shared = false;
+
+    void init_shared_decode() {
+        if (!model.moe_shared_decode()) {
+            return;
+        }
+        if (lookahead.enabled || matmul_split > 0 || decode_window > 0) {
+            throw std::runtime_error("shared MoE decode requires window, lookahead and matmul split disabled");
+        }
+        if (first_moe_layer < 0 || !shared_bank) {
+            throw std::runtime_error("shared MoE decode requires an aliased expert bank");
+        }
+        const auto & reference = layers[first_moe_layer].bindings;
+        for (const auto & state : layers) {
+            if (!state.enabled) {
+                continue;
+            }
+            const auto same_storage = [](const binding & a, const binding & b) {
+                return a.tensor->buffer == b.tensor->buffer && a.tensor->data == b.tensor->data &&
+                       a.tensor->type == b.tensor->type && ggml_are_same_shape(a.tensor, b.tensor) &&
+                       a.tiled_bytes == b.tiled_bytes;
+            };
+            if (!state.tiled.index ||
+                    !std::equal(reference.begin(), reference.end(), state.bindings.begin(), state.bindings.end(), same_storage)) {
+                throw std::runtime_error("shared MoE decode requires one compatible indexed, packed expert bank");
+            }
+        }
+        reject_inert_slot_manager_env();
+        if (!model.acquire_moe_shared_bank()) {
+            throw std::runtime_error("the shared MoE expert bank is already used by another context");
+        }
+        shared_decode_owner.reset(&model);
+        shared_decode_cache = std::make_unique<llama_moe::shared_slot_cache>(
+            (int32_t) layers.size(), n_expert, n_slots);
+        moe_log("shared-decode: %d slots, %d routed layers, ClassLRU", n_slots, n_enabled);
+    }
+
+    void clear_shared_decode() noexcept {
+        if (shared_decode_active) {
+            shared_decode_cache->clear();
+            shared_decode_active = false;
+        }
+    }
 
     std::atomic<bool> parked{false};
     std::mutex park_mutex;
@@ -6530,6 +15254,22 @@ struct llama_moe_slot_runtime::impl {
     }
 };
 
+void llama_moe_slot_runtime::map_custom_slab(
+        ggml_tensor * dst,
+        const ggml_tensor * ids_unused,
+        const ggml_tensor * expert_ids,
+        int ith,
+        int nth,
+        void * userdata) {
+    GGML_UNUSED(nth);
+    GGML_UNUSED(ids_unused);
+    if (ith != 0) return;
+    auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
+    const int64_t t0 = now_ns();
+    data->runtime->process(data->layer, expert_ids, dst, data->deferred);
+    data->runtime->add_process_ns(now_ns() - t0);
+}
+
 void llama_moe_slot_runtime::map_custom(
         ggml_tensor * dst,
         const ggml_tensor * src,
@@ -6660,6 +15400,9 @@ void llama_moe_slot_runtime::discard_deferred() {
 bool llama_moe_slot_runtime::uses_layer(int layer) const {
     return layer >= 0 && layer < (int) pimpl->layers.size() && pimpl->layers[layer].enabled;
 }
+
+
+
 
 int llama_moe_slot_runtime::matmul_split() const {
     return pimpl->matmul_split;
@@ -6846,7 +15589,8 @@ int llama_moe_slot_runtime::lookahead_horizon() const {
 int llama_moe_slot_runtime::lookahead_prefetch_max_rows() const {
     const char * value = std::getenv("LLAMA_MOE_PREFETCH_MAX_ROWS");
     const int requested = value ? std::atoi(value) : 1;
-    return std::max(1, std::min(requested, (int) pimpl->window_max_rows));
+    const int capacity = pimpl->direct_prefetch ? 8 : (int) pimpl->window_max_rows;
+    return std::max(1, std::min(requested, capacity));
 }
 
 int llama_moe_slot_runtime::decode_window() const {
@@ -6857,12 +15601,182 @@ int llama_moe_slot_runtime::window_max_rows() const {
     return (int) pimpl->window_max_rows;
 }
 
+uint64_t llama_moe_slot_runtime::window_generation() const {
+    return pimpl->window_generation;
+}
+
+int64_t llama_moe_slot_runtime::total_unique() const {
+    return pimpl->unique_sum.load(std::memory_order_relaxed);
+}
+
+int64_t llama_moe_slot_runtime::total_miss() const {
+    return (int64_t) pimpl->stats.n_miss.load(std::memory_order_relaxed);
+}
+
+size_t llama_moe_slot_runtime::pool_bytes() const {
+    if (pimpl->global_slots) {
+        std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
+        return pimpl->packed_chunks.size() * pimpl->packed_chunk_bytes;
+    }
+    size_t n = 0;
+    for (const auto & a : pimpl->fallback_pool) if (a) n += a->bytes;
+    for (const auto & a : pimpl->fallback_active) if (a) n += a->bytes;
+    return n;
+}
+
+size_t llama_moe_slot_runtime::pressure_full_bytes() const {
+    if (pimpl->global_slots) return pimpl->packed_limit * pimpl->packed_chunk_bytes;
+    return pimpl->pressure_full_bytes;
+}
+
+bool llama_moe_slot_runtime::decode_in_flight() const {
+    return pimpl->decode_active.load(std::memory_order_relaxed) != 0;
+}
+
+int64_t llama_moe_slot_runtime::pressure_step(int32_t low_mb, int32_t high_mb,
+                                               int32_t need_mb, int32_t cooldown_ms) {
+    return pimpl->pressure_step(low_mb, high_mb, need_mb, cooldown_ms);
+}
+
+static bool moe_k8_view_active() {
+    const char * e = std::getenv("LLAMA_MOE_K8_VIEW");
+    return e && *e && *e != '0';
+}
+
+size_t llama_moe_slot_runtime::release_window_slabs(size_t target_bytes) {
+    if (moe_k8_view_active()) {
+        moe_log("K8-view MVP: release_window_slabs rejected（K8 层不支持 release）");
+        return 0;
+    }
+    return pimpl->release_window_slabs(target_bytes);
+}
+
+size_t llama_moe_slot_runtime::restore_window_slabs(size_t target_bytes) {
+    if (moe_k8_view_active()) {
+        moe_log("K8-view MVP: restore_window_slabs rejected（K8 层不支持 restore）");
+        return 0;
+    }
+    return pimpl->restore_window_slabs(target_bytes);
+}
+
+size_t llama_moe_slot_runtime::decode_window_bytes() const {
+    return pimpl->window_bytes;
+}
+
+bool llama_moe_slot_runtime::chunk_paging_enabled() const {
+    return pimpl->chunk_paging;
+}
+
+int64_t llama_moe_slot_runtime::chunk_paging_tick(int64_t sync_us) {
+    return pimpl->chunk_paging_tick(sync_us);
+}
+
+size_t llama_moe_slot_runtime::chunk_paging_mapped_bytes() const {
+    if (pimpl->direct_buft) {
+        std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
+        return pimpl->packed_chunks.size() * pimpl->packed_chunk_bytes;
+    }
+    // Quarantined payload remains mapped even after the window switches to the bank,
+    // so it must stay visible after chunk_paging is cleared and the mapped ledger
+    // is reset. The non-quarantined mapped ledger is only valid while paging is on;
+    // when paging was never enabled both terms are zero.
+    return (pimpl->chunk_paging ? pimpl->chunk_paging_mapped_bytes : 0) +
+           pimpl->paging_quarantined_bytes;
+}
+
+int32_t llama_moe_slot_runtime::chunk_paging_resident_chunks() const {
+    if (pimpl->global_slots) {
+        std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
+        return (int32_t) pimpl->global_slots->size();
+    }
+    // 契约（include/llama.h）：未启用 paging 返回 -1（0 是"paging 开但 0 常驻"）。
+    return pimpl->pager ? pimpl->pager->resident_chunks() : -1;
+}
+
+uint64_t llama_moe_slot_runtime::layer_generation(int32_t layer) const {
+    if (layer < 0 || (size_t) layer >= pimpl->layer_generation.size()) {
+        return 0;
+    }
+    return pimpl->layer_generation[(size_t) layer];
+}
+
+int32_t llama_moe_slot_runtime::layer_cached_experts(int32_t layer) const {
+    if (layer < 0 || (size_t) layer >= pimpl->layers.size()) {
+        return -1;
+    }
+    const auto & st = pimpl->layers[(size_t) layer];
+    if (!st.enabled) {
+        return -1;
+    }
+    int32_t n = 0;
+    for (int32_t slot : st.expert_to_slot) {
+        if (slot != kSlotFree) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+uint64_t llama_moe_slot_runtime::layer_cache_digest(int32_t layer) const {
+    if (layer < 0 || (size_t) layer >= pimpl->layers.size()) return 0;
+    const auto & st = pimpl->layers[(size_t) layer];
+    if (!st.enabled || st.dec_bindings.empty()) return 0;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t si = 0; si < st.expert_to_slot.size(); ++si) {
+        const int32_t slot = st.expert_to_slot[si];
+        if (slot == kSlotFree) continue;
+        for (const auto & b : st.dec_bindings) {
+            const ggml_tensor * t = b.tensor;
+            if (!t || !t->data || !t->buffer || !b.entry ||
+                !ggml_backend_buffer_is_host_addressable(t->buffer)) return 0;
+            if (slot < 0 || slot >= t->ne[2]) return 0;
+            const size_t bytes = b.entry->bytes_per_expert;
+            const size_t off = (size_t) slot * bytes;
+            if (off + bytes > ggml_nbytes(t)) return 0;
+            const uint8_t * p = (const uint8_t *) t->data + off;
+            for (size_t i = 0; i < bytes; ++i) {
+                h ^= p[i];
+                h *= 1099511628211ull;
+            }
+        }
+    }
+    return h == 0 ? 1 : h;
+}
+
+bool llama_moe_slot_runtime::resize_decode_window(int width) {
+    if (pimpl->chunk_paging || !pimpl->suspended_layer_width.empty()) {
+        moe_log("chunk-paging: geometry resize rejected (paging owns the chunk table)");
+        return false;
+    }
+    if (moe_k8_view_active() || pimpl->has_k8_split()) {
+        moe_log("K8 experiment: geometry resize rejected");
+        return false;
+    }
+    return pimpl->resize_decode_window(width);
+}
+
+bool llama_moe_slot_runtime::resize_decode_window_layers(const std::vector<int32_t> & widths) {
+    if (pimpl->chunk_paging || !pimpl->suspended_layer_width.empty()) {
+        moe_log("chunk-paging: geometry resize rejected (paging owns the chunk table)");
+        return false;
+    }
+    if (moe_k8_view_active() || pimpl->has_k8_split()) {
+        moe_log("K8 experiment: geometry resize rejected");
+        return false;
+    }
+    return pimpl->resize_decode_window_layers(widths);
+}
+
 void llama_moe_slot_runtime::park_expert_memory() {
     pimpl->park_expert_memory();
 }
 
 void llama_moe_slot_runtime::ensure_unparked() {
     pimpl->ensure_unparked();
+}
+
+int32_t llama_moe_slot_runtime::prefill_warm_rows() const {
+    return pimpl->prefill_warm_rows();
 }
 
 void llama_moe_slot_runtime::set_prefill_warm_enabled(bool enabled) {
@@ -6886,6 +15800,10 @@ llama_moe_slot_runtime::counters llama_moe_slot_runtime::counters_snapshot() con
 }
 
 void llama_moe_slot_runtime::set_lookahead_prefetch_depth(int depth) {
+    if (depth > 0 && pimpl->shared_decode_cache) {
+        moe_log("shared-decode: reject lookahead depth=%d", depth);
+        return;
+    }
     if (pimpl->managers_active()) {
         if (depth > 0 && (!pimpl->lookahead.window_mode || depth > pimpl->prefetch_slots)) {
             moe_log("slot-manager: reject depth=%d (reserved=%d window=%d); tensor layout rebuild required",
@@ -6918,6 +15836,8 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
     if (!uses_layer(layer)) {
         return expert_ids;
     }
+    // slab 层也只写一个逻辑 ids 数组（global slot 0..87）；后端间接表负责
+    // slab/local 解析，不再生成 3D 两 plane。
     ggml_tensor * pred = pimpl->lookahead_pending;
     pimpl->lookahead_pending = nullptr;
     if ((pimpl->lookahead.enabled || prefill_prefetch_enabled()) && pred) {
@@ -6940,7 +15860,18 @@ void llama_moe_slot_runtime::process(
         ggml_tensor * slot_ids,
         bool deferred,
         const ggml_tensor * lookahead_pred) {
-    pimpl->ensure_unparked();
+    // PR: 解码进行中禁止窗口释放/恢复；ensure_unparked 已在下方的安全写之后调用。
+    struct active_guard {
+        std::atomic<int> & a;
+        explicit active_guard(std::atomic<int> & v) : a(v) { a.fetch_add(1, std::memory_order_relaxed); }
+        ~active_guard() { a.fetch_sub(1, std::memory_order_relaxed); }
+    } guard_(pimpl->decode_active);
+    if (const char * bump = std::getenv("LLAMA_MOE_K8_BUMP_GEN")) {
+        if (*bump && *bump != '0') {
+            ++pimpl->window_generation;
+            moe_log("K8-GEN bump layer=%d gen=%llu", layer, (unsigned long long) pimpl->window_generation);
+        }
+    }
     if (!uses_layer(layer) ||
         expert_ids->type != GGML_TYPE_I32 ||
         slot_ids->type != GGML_TYPE_I32 ||
@@ -6957,7 +15888,16 @@ void llama_moe_slot_runtime::process(
             slot_ids ? (long long) slot_ids->ne[1] : -1));
     }
 
-    if (layer == pimpl->first_moe_layer) pimpl->graph_epoch++;
+    // 先把 slot_ids 写成全 0：下面任何一步 throw（run_graph_op 会吞掉异常、图继续跑）
+    // 都不能让 DSP 拿着上一个 token 的旧槽号去读 bank。形状已在上面校验过。
+    // ensure_unparked() 自己也会 throw（Metal unpark 失败），所以排在安全写之后。
+    pimpl->write_safe_slot_ids(slot_ids);
+    pimpl->ensure_unparked();
+
+    if (layer == pimpl->first_moe_layer) {
+        ++pimpl->graph_epoch;
+        if (pimpl->global_slots) pimpl->sample_packed_pressure();
+    }
     // 每张图的 I/O 计时窗口：从第一个 MoE 层进入 process() 到最后一个 MoE 层结束。
     // 只用于诊断，不改变任何读路径/调度。
     if (q4_io_timing_enabled() && layer == pimpl->first_moe_layer) {
@@ -7000,6 +15940,7 @@ void llama_moe_slot_runtime::process(
 
     const int32_t n_rows = (int32_t) expert_ids->ne[1];
 
+    if (pimpl->direct_buft) pimpl->begin_direct_layer(state, n_rows, (int) expert_ids->ne[0]);
     const bool decode = n_rows == 1;
     // 窗口也覆盖投机验证这类**小批次**（批宽 = n_max+1）：它们与单 token decode 走
     // 同一条 mul_mv_id 路径、同一套每层 `.dec` 张量，跨轮复用同一批专家。
@@ -7007,18 +15948,41 @@ void llama_moe_slot_runtime::process(
     //
     // 上限由 window_max_rows 按缓存区容量夹紧（见 resolve_decode_window），
     // 「并集装不下」的风险在那里就被消掉，不会落到这里的运行期。
-    const bool window_mode = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
+    const bool phase_window = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
+    // **静默降级告警**：批宽超过 window_max_rows 时，这批会整个走 bank 路径 ——
+    // chunk paging 的 install / touch / note_shortage 全部不执行，等于该批完全不使用
+    // 分页。用户若开了投机（批宽 = spec_n_max + 1）却忘了调 LLAMA_MOE_WINDOW_MAX_ROWS，
+    // 就会拿到"paging 开着却完全没生效"的静默降级（实测可差 ~49%），且日志里没有任何提示。
+    // 这里每个进程只打一次（避免每层每 token 刷屏），并给出可直接照做的修法。
+    if (pimpl->chunk_paging && pimpl->decode_window > 0 && n_rows > pimpl->window_max_rows) {
+        static std::atomic<bool> warned{false};   // 进程级，只报一次
+        bool expected = false;
+        if (warned.compare_exchange_strong(expected, true)) {
+            moe_log("chunk-paging: WARNING batch width %d > window_max_rows %d; "
+                    "chunk paging does NOT cover this batch (it falls back to the bank path, "
+                    "so paging gives no capacity/benefit for it). If this is speculative "
+                    "decoding, set LLAMA_MOE_WINDOW_MAX_ROWS=%d to enable paging for it.",
+                    (int) n_rows, (int) pimpl->window_max_rows, (int) n_rows);
+        }
+    }
+    bool window_mode = phase_window;
+    // P2 实验：被整组释放的层没有自己的窗口，强制走 bank 路径（把专家读进该层
+    // bank 张量并重映射 id），而不是跳过 process；bank 路径本来就是 W0 decode 的
+    // 合法路径，只是没有跨 token 缓存。
+    if (window_mode && pimpl->slab_experiment_enabled() && state.slab_released) {
+        window_mode = false;
+    }
     const bool managed = window_mode && state.manager != nullptr;
     const bool phase_reuse = pimpl->model.moe_phase_reuse();
     const bool lookahead_step = pimpl->lookahead.enabled && n_rows <= lookahead_prefetch_max_rows() &&
-                                (!phase_reuse || window_mode);
+                                (!phase_reuse || window_mode || pimpl->direct_prefetch);
 
     // **只在窗口模式下**需要在加锁之前等预读收工。
     //
     // 窗口模式里预读 worker 会锁**目标层**的 mutex 去写它的窗口；若本函数已持
     // state.mutex 再等 worker，就成了锁序反转 → 死锁（实际踩到过）。
     // 非窗口模式 worker 只写尾部乒乓区、不碰任何层锁，所以照旧在锁后 take 取结果。
-    if (lookahead_step && window_mode) {
+    if (lookahead_step && (window_mode || pimpl->direct_prefetch)) {
         std::vector<lookahead_expert_prefetch::hit> ignored;   // 窗口模式不返回 hit
         pimpl->lookahead.take(layer, ignored);
     }
@@ -7032,7 +15996,7 @@ void llama_moe_slot_runtime::process(
         pimpl->prefill_pf_drain(false);
     }
 
-    if (pimpl->managers_active() && window_mode != pimpl->was_window) {
+    if (pimpl->managers_active() && phase_window != pimpl->was_window) {
         pimpl->lookahead.reset(); pimpl->lookahead.drain();
         if (phase_reuse) {
             for (size_t il = 0; il < pimpl->layers.size(); ++il) {
@@ -7048,7 +16012,7 @@ void llama_moe_slot_runtime::process(
     const bool need_ram_cache_warm = !window_mode && !state.dec_overlaps_prefill &&
         pimpl->prefill_dec_ram_hit_enabled() && !state.dec_bindings.empty() &&
         n_rows > 8 && pimpl->prefill_warm_rows() > 0 && !state.dec_warmed_once;
-    if (!window_mode && (((pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) || phase_reuse) && pimpl->lookahead.enabled) {
+    if (!window_mode && !(pimpl->direct_prefetch && lookahead_step) && (((pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) || phase_reuse) && pimpl->lookahead.enabled) {
         // Drain before taking a layer lock: the worker also locks its target.
         pimpl->lookahead.reset();
         pimpl->lookahead.drain();
@@ -7088,7 +16052,15 @@ void llama_moe_slot_runtime::process(
     }
 
     pimpl->handoff_trace.emit("PROCESS_LOCK_WAIT", trace_context);
+    if (pimpl->chunk_paging_pool_debug) {
+        moe_log("POOLDBG process lock layer=%d thread=%zu", (int) layer,
+                (unsigned long) std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    }
     std::unique_lock<std::mutex> lock(state.mutex);
+    if (pimpl->chunk_paging_pool_debug) {
+        moe_log("POOLDBG process locked layer=%d thread=%zu", (int) layer,
+                (unsigned long) std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    }
     moe_handoff_lock_scope process_lock(pimpl->handoff_trace, lock, trace_context);
 
     // 阶段切换：prefill 用的是整块 bank / prefill 共享视图，与每层窗口在物理上可能
@@ -7097,7 +16069,7 @@ void llama_moe_slot_runtime::process(
     // 只清窗口内那 W 个 slot 是不够的：prefill 留下的 `expert_to_slot` 里还有大量
     // 指向**窗口之外**的陈旧映射，那些专家会被 process() 误判成「已在内存」而跳过安装，
     // 于是 matmul 读到的是别的专家权重 —— 输出错但不报错。（这是实际踩到的 bug。）
-    if (window_mode && !pimpl->was_window) {
+    if (phase_window && !pimpl->was_window) {
         for (auto & st : pimpl->layers) {
             if (!st.enabled) {
                 continue;
@@ -7135,10 +16107,20 @@ void llama_moe_slot_runtime::process(
     // 阶段判据必须是 `window_mode` 而不是 `decode`：投机验证（批宽 = n_max+1）与
     // 单 token decode 属于**同一个阶段**，它们之间不能清缓存 —— 否则窗口每步都被
     // 清空，跨轮复用无从谈起（实测那样会让窗口命中率归零）。
-    pimpl->was_window = window_mode;
+    pimpl->was_window = phase_window;
 
-    if (pimpl->shared_bank && !window_mode) {
+    auto * shared_decode = decode ? pimpl->shared_decode_cache.get() : nullptr;
+    if (shared_decode) {
+        pimpl->shared_decode_active = true;
+    } else if (pimpl->shared_bank && !window_mode) {
+        pimpl->clear_shared_decode();
         llama_moe_slot_runtime::impl::clear_layer_cache(state);
+        if (pimpl->shared_decode_cache && n_rows > 1 && !pimpl->warned_multi_row_shared) {
+            pimpl->warned_multi_row_shared = true;
+            moe_log("shared-decode: a %d-row batch clears the shared ClassLRU map; shared decode "
+                    "only caches single-row decode (prefill clears it once, --spec-type makes "
+                    "speculative verification clear it every decode step)", n_rows);
+        }
     }
 
     // 诊断：这个 token 里哪些**位置**会 miss（该位置还不在缓存里）。
@@ -7166,10 +16148,14 @@ void llama_moe_slot_runtime::process(
             }
             if (pimpl->handoff_trace.enabled()) {
                 const auto o = managed ? state.manager->lookup(experts[i]) : llama_moe::slot_manager::observation{};
-                const int32_t slot = pimpl->cached_slot(state, experts[i], window_mode);
+                const int32_t slot = shared_decode ? shared_decode->slot(layer, experts[i]) :
+                    pimpl->cached_slot(state, experts[i], window_mode);
                 const auto name = slot >= 0 ? "LOOKUP_READY" : managed && o.state == llama_moe::slot_manager::phase::queued ? "LOOKUP_QUEUED" :
                     managed && o.state == llama_moe::slot_manager::phase::loading ? "LOOKUP_LOADING" : "LOOKUP_MISS";
                 pimpl->handoff_trace.emit(name, handoff_request(trace_context, o.request), experts[i], slot >= 0 ? slot : o.request.slot);
+            }
+            if (shared_decode) {
+                shared_decode->touch(layer, experts[i]);
             }
         }
         requested[experts[i]] = 1;
@@ -7476,7 +16462,7 @@ void llama_moe_slot_runtime::process(
     }
     // 非窗口模式：在这里取预读结果（命中已在乒乓区，需搬到目标 slot）。
     // 窗口模式的结果由 worker 直接写进目标窗口了，这里无事可做。
-    if (lookahead_step && !window_mode) {
+    if (lookahead_step && !window_mode && !pimpl->direct_prefetch) {
         std::vector<lookahead_expert_prefetch::hit> hits;
         pimpl->lookahead.take(layer, hits);
         for (const auto & h : hits) {
@@ -7488,7 +16474,7 @@ void llama_moe_slot_runtime::process(
             }
             state.slot_to_expert[h.slot] = h.expert;
             state.expert_to_slot[h.expert] = h.slot;
-            state.slot_age[h.slot] = ++state.age;
+            state.slot_age[h.slot] = state.touch_age();
             pimpl->lookahead.n_hits.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -7558,6 +16544,9 @@ void llama_moe_slot_runtime::process(
     if (pending.capacity() < pending_cap) {
         pending.reserve(pending_cap);
     }
+    // chunk 分页：本次本层是否发生过 slot 级淘汰（= 已常驻 slot 不够用）。
+    // 批内绝不映射新 chunk；只把它记成 shortage，留给下一个 decode 边界 tick。
+    bool paging_evicted = false;
 
     // A2：按**名次**决定「现在读」还是「延后读」。末尾 matmul_split 个**名次**的
     // 缺失专家延后到 phase B —— 实测 miss 高度集中在尾部（名次 7 的 miss 是名次 0
@@ -7578,8 +16567,24 @@ void llama_moe_slot_runtime::process(
     const int32_t split_at   = n_used_row - pimpl->matmul_split;
     const bool defer_by_rank = window_mode && pimpl->matmul_split > 0 && split_at > 0;
 
+    if (shared_decode) {
+        for (int32_t expert = 0; expert < pimpl->n_expert; ++expert) {
+            if (requested[expert] && shared_decode->slot(layer, expert) < 0) {
+                const int32_t slot = shared_decode->claim(layer, expert, requested);
+                auto submitted = trace_context;
+                submitted.io_id = pimpl->handoff_trace.new_io_id();
+                pending.push_back({expert, slot, {}, submitted.io_id});
+                pimpl->handoff_trace.emit("DEMAND_READ_SUBMIT", submitted, expert, slot);
+            }
+        }
+    }
+
     for (size_t pos = 0; pos < count; ++pos) {
         const int32_t expert = experts[pos];
+        if (shared_decode) {
+            slots[pos] = shared_decode->slot(layer, expert);
+            continue;
+        }
         if (prefill_pf_mode) {
             // Identity slot mapping in Bank (layer % 2) when n_slots == n_expert.
             if (state.expert_to_slot[expert] >= 0) {
@@ -7625,13 +16630,7 @@ void llama_moe_slot_runtime::process(
             continue;
         }
 
-        int32_t slot = -1;
-        for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
-            if (state.slot_to_expert[candidate] == kSlotFree) {
-                slot = candidate;
-                break;
-            }
-        }
+        int32_t slot = state.first_free_slot(alloc_lo, alloc_hi, window_mode, expert);
         if (slot < 0) {
             // 淘汰时跳过 kSlotPending：那是预读 worker 正在写的 slot，
             // 动它会让 worker 把内容写到一个已经属于别人的位置。
@@ -7641,11 +16640,13 @@ void llama_moe_slot_runtime::process(
             for (int pass = 0; pass < 2 && slot < 0; ++pass) {
                 uint64_t oldest = UINT64_MAX;
                 for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
+                    if (window_mode && !state.window_slot_backed(candidate)) continue;
                     const int32_t resident = state.slot_to_expert[candidate];
                     if (resident == kSlotPending) {
                         continue;
                     }
                     if (resident == kSlotFree) {
+                        if (window_mode && !state.claim_physical_slot(candidate)) continue;
                         slot = candidate;
                         break;
                     }
@@ -7655,7 +16656,8 @@ void llama_moe_slot_runtime::process(
                     if (pass == 0 && has_keep && keep[(size_t) resident]) {
                         continue;   // 预测下一步要用，先不动它
                     }
-                    if (!requested[resident] && state.slot_age[candidate] < oldest) {
+                    if (!requested[resident] && (slot < 0 || (window_mode && state.preferred_slot(candidate, expert) != state.preferred_slot(slot, expert)
+                            ? state.preferred_slot(candidate, expert) : state.slot_age[candidate] < oldest))) {
                         oldest = state.slot_age[candidate];
                         slot = candidate;
                     }
@@ -7671,6 +16673,14 @@ void llama_moe_slot_runtime::process(
                 }
             }
         }
+        if (pimpl->global_spare_target && window_mode && (slot < 0 || state.slot_to_expert[(size_t) slot] >= 0) &&
+                !state.cold_offers.empty()) {
+            const int borrowed = pimpl->take_cold_offer(layer, alloc_lo, alloc_hi, slot < 0 ? UINT64_MAX : state.slot_age[(size_t) slot]);
+            if (borrowed >= 0) {
+                slot = borrowed;
+                paging_evicted = true;
+            }
+        }
         if (slot < 0) {
             throw std::runtime_error(format(
                 "layer %d requires more than %d unique experts in one graph; reduce ubatch or increase --moe-slot-bank",
@@ -7682,8 +16692,11 @@ void llama_moe_slot_runtime::process(
         if (evicted >= 0) {
             pimpl->handoff_trace.emit("LEGACY_SLOT_EVICT", submitted, evicted, slot);
             state.expert_to_slot[evicted] = kSlotFree;
+            if (pimpl->chunk_paging) {
+                paging_evicted = true;
+            }
         }
-        state.slot_age[slot] = ++state.age;
+        state.slot_age[slot] = state.touch_age();
         slots[pos] = slot;
         const bool defer_this = defer_by_rank &&
             (int32_t) (pos % (size_t) n_used_row) >= split_at;
@@ -7725,6 +16738,8 @@ void llama_moe_slot_runtime::process(
         }
     }
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
+
+    if (pimpl->direct_buft && pimpl->direct_small) pimpl->route_resident_experts(layer, pending);
 
     // Reading in expert-file order changes only the I/O schedule. Slot assignments
     // and router rank order remain untouched, so the matmul reduction is identical.
@@ -7768,7 +16783,62 @@ void llama_moe_slot_runtime::process(
         } else timing = pimpl->install_pending(state, pending, window_mode);
         loading.complete();
     }
+    if (pimpl->audit_spare && window_mode) {
+        moe_log("spare-install tick=%lld ns=%lld", (long long)pimpl->chunk_paging_tick_seq, (long long)timing.wall_ns);
+        for (const auto & entry : pending) moe_log("spare-load layer=%d expert=%d", (int)layer, entry.expert);
+    }
     pimpl->install_ns.fetch_add(timing.wall_ns, std::memory_order_relaxed);
+
+    // chunk 分页：把本层这次的 slot 访问回放到 pager（touch / note_shortage）。
+    // 只用已常驻 chunk 的 slot；批内不映射。默认 off 时这里什么都不做。
+    if (pimpl->chunk_paging && window_mode && !managed) {
+        ++pimpl->chunk_paging_install_seen;
+        if (!paging_evicted) {
+            ++pimpl->chunk_paging_install_no_evict;
+        }
+        if (pimpl->chunk_paging_install_seen <= 8) {
+            int32_t mn = 1 << 30, mx = -1;
+            for (size_t pos = 0; pos < count; ++pos) if (slots[pos] >= 0) { mn = std::min(mn, slots[pos]); mx = std::max(mx, slots[pos]); }
+            moe_log("chunk-paging: install seen=%llu layer=%zu count=%zu evicted=%d slots=[%d,%d] no_evict=%llu",
+                    (unsigned long long) pimpl->chunk_paging_install_seen, layer, count,
+                    (int) paging_evicted, mn, mx,
+                    (unsigned long long) pimpl->chunk_paging_install_no_evict);
+        }
+        for (size_t pos = 0; pos < count; ++pos) {
+            if (slots[pos] >= 0) {
+                pimpl->chunk_paging_touch((int32_t) layer, slots[pos]);
+            }
+        }
+        // Ask for an addressable peer while this layer still has slack.
+        // The safe boundary coalesces requests before publishing DSP peers.
+        bool low = false;
+        if (!paging_evicted && pimpl->global_spare_target && state.k8_missing) {
+            const int needed = std::min(pimpl->global_spare_target, state.k8_group_width);
+            int free = 0;
+            for (int slot = alloc_lo; slot < alloc_hi && free < needed; ++slot) {
+                if (!state.window_slot_backed(slot) || state.slot_to_expert[(size_t) slot] != kSlotFree) continue;
+                const int g = slot / state.k8_group_width;
+                auto * shared = state.shared_chunks[(size_t) g];
+                if (!shared) continue;
+                const int id = state.shared_binding_base + g;
+                const int owner = shared->owners[(size_t) (slot % state.k8_group_width)].load();
+                if (owner == id || (!owner && (id == shared->primary || !shared->loan_budget ||
+                                                shared->loan_budget->load() > 0))) ++free;
+            }
+            low = free < needed;
+        }
+        if (pimpl->advance_spare) state.needs_spare |= paging_evicted || low;
+        if (paging_evicted || low) {
+            pimpl->chunk_paging_note_shortage((int32_t) layer);
+        }
+        if (pimpl->chunk_paging_trace) {
+            moe_profile_log("{\"ev\":\"chunk-paging-path\",\"tick\":%lld,\"layer\":%zu,"
+                    "\"rows\":%zu,\"count\":%zu,\"evicted\":%d,\"window_mode\":1,"
+                    "\"managed\":0,\"generation\":%llu}",
+                    (long long) pimpl->chunk_paging_tick_seq, layer, (size_t) n_rows, count,
+                    (int) paging_evicted, (unsigned long long) pimpl->window_generation);
+        }
+    }
 
     // slots[] 已在分配循环里按位置填好（被延后的也有有效槽位地址）。这里趁仍持 state.mutex
     // 完成 LRU/slot_age 更新与非托管保护，随后在 window_mode 下立即释放 state.mutex，
@@ -7783,7 +16853,9 @@ void llama_moe_slot_runtime::process(
                 const auto request = state.manager->lookup(experts[i]).request;
                 pimpl->handoff_trace.emit("PF_PROBATION_PROMOTE", handoff_request(trace_context, request), experts[i], request.slot);
             }
-        } else state.slot_age[(size_t) slots[i]] = ++state.age;
+        } else if (!shared_decode) {
+            state.slot_age[(size_t) slots[i]] = state.touch_age();
+        }
         // 诊断：这个专家来自预读区吗？预读区每步重填，所以它**用完就没了** ——
         // 下次再需要就得重读。理想情况应该把它升格到缓存区。
         if (window_mode && pimpl->prefetch_slots > 0 &&
@@ -7936,6 +17008,9 @@ void llama_moe_slot_runtime::process(
             // keeps its read budget and still follows H1 in the existing loop.
             const bool refresh_far = pimpl->lookahead.refresh && horizon > 1 && kb + 1 == horizon && target < pimpl->last_moe_layer;
             const bool refresh_near = pimpl->lookahead.refresh && horizon > 1 && kb == 0 && target < pimpl->last_moe_layer;
+            const bool near_fill_arm = pimpl->near_fill && pimpl->chunk_pool_share_slots &&
+                !extra_h1_front && kb == 0 && horizon > 1;
+            const bool regular_arm = (kb + 1 == horizon || extra_h1_front);
             if (refresh_far || refresh_near) {
                 // An empty need_read still closes/refines the near stage. The
                 // manager is authoritative for coalesced/Loading/Resident IDs.
@@ -7945,7 +17020,7 @@ void llama_moe_slot_runtime::process(
                     std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
                     pimpl->predicted[(size_t) target].assign(armed.begin(), armed.end());
                 }
-            } else if (kb + 1 == horizon || extra_h1_front) {
+            } else if (near_fill_arm || regular_arm) {
                 // arm 前先去掉**目标层缓存里已有**的预测专家。
                 // 它们本来就不需要读（worker 也会查表跳过），但会让批次看起来更大、
                 // worker 跑得更久 —— 而队列满时 arm 是直接丢的。
@@ -7954,7 +17029,14 @@ void llama_moe_slot_runtime::process(
                 if (need_read.capacity() < pred.size()) {
                     need_read.reserve(pred.size());
                 }
-                {
+                if (pimpl->direct_prefetch) {
+                    std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
+                    for (int32_t e : pred) {
+                        if (!pimpl->global_slots->contains(target, e)) {
+                            need_read.push_back(e);
+                        }
+                    }
+                } else {
                     auto & tgt = pimpl->layers[(size_t) target];
                     std::lock_guard<std::mutex> lk(tgt.mutex);
                     for (int32_t e : pred) {
@@ -7965,7 +17047,21 @@ void llama_moe_slot_runtime::process(
                 }
                 pimpl->lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(),
                                                          std::memory_order_relaxed);
-                if (!need_read.empty()) {
+                if (near_fill_arm && !need_read.empty()) {
+                    // The far job may still be installing its experts. Admit only
+                    // candidates absent from that prediction, in near-gate order.
+                    {
+                        std::lock_guard<std::mutex> lock(pimpl->pred_mtx);
+                        const auto & far = pimpl->predicted[(size_t) target];
+                        need_read.erase(std::remove_if(need_read.begin(), need_read.end(), [&](int32_t e) {
+                            return std::find(far.begin(), far.end(), e) != far.end();
+                        }), need_read.end());
+                    }
+                    if (!need_read.empty()) {
+                        if (need_read.size() > 2) need_read.resize(2);
+                        pimpl->lookahead.arm(target, need_read, pimpl->graph_epoch, n_rows);
+                    }
+                } else if (regular_arm && !need_read.empty()) {
                     if (extra_h1_front) {
                         ++pimpl->h1_front_attempted;
                         pimpl->h1_front_candidate_ids += need_read.size();
@@ -8157,6 +17253,9 @@ void llama_moe_slot_runtime::process(
         const int64_t t0 = now_ns();
         pimpl->write_i32_ids(slot_ids, slots);
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    }
+    if (shared_decode) {
+        shared_decode->advance(layer);
     }
     const int last_prefill_layer = pimpl->last_moe_layer > pimpl->first_moe_layer
         ? (pimpl->last_moe_layer - 1) : pimpl->last_moe_layer;

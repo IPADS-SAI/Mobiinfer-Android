@@ -66,6 +66,12 @@ std::string htp_opnode::name() const {
         case HTP_OP_HADAMARD:      return "MUL_MAT_HADAMARD";
         case HTP_OP_MUL_MAT_NX:    return "MUL_MAT_NX";
         case HTP_OP_MUL_MAT_ID_NX: return "MUL_MAT_ID_NX";
+        case HTP_OP_MUL_MAT_ID_SLAB:      return "MUL_MAT_ID_SLAB";
+        case HTP_OP_MUL_MAT_ID_SLAB_NX:   return "MUL_MAT_ID_SLAB_NX";
+        case HTP_OP_MUL_MAT_ID_SLAB_N:    return "MUL_MAT_ID_SLAB_N";
+        case HTP_OP_MUL_MAT_ID_CHUNKS_NX: return "MUL_MAT_ID_CHUNKS_NX";
+        case HTP_OP_MUL_MAT_ID_CHUNKS:    return "MUL_MAT_ID_CHUNKS";
+        case HTP_OP_MUL_MAT_ID_REGISTRY:  return "MUL_MAT_ID_REGISTRY";
         case HTP_OP_ADD:
         case HTP_OP_SUB:
         case HTP_OP_MUL:
@@ -175,7 +181,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
 
     if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||
         node.opcode == HTP_OP_MUL_MAT_NX || node.opcode == HTP_OP_MUL_MAT_ID_NX ||
-        node.opcode == HTP_OP_MUL_MAT_ADD) {
+        node.opcode == HTP_OP_MUL_MAT_ADD || node.opcode == HTP_OP_MUL_MAT_ID_SLAB ||
+        node.opcode == HTP_OP_MUL_MAT_ID_SLAB_NX || node.opcode == HTP_OP_MUL_MAT_ID_SLAB_N ||
+        node.opcode == HTP_OP_MUL_MAT_ID_CHUNKS || node.opcode == HTP_OP_MUL_MAT_ID_CHUNKS_NX ||
+        node.opcode == HTP_OP_MUL_MAT_ID_REGISTRY) {
         const auto * kparams = node.kparams<htp_mm_kernel_params>();
         const char * path = "unknown";
         int32_t type = kparams->kernel_type;

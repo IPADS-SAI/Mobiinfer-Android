@@ -22,11 +22,13 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <fstream>
 #include <utility>
 
 // fix problem with std::min and std::max
@@ -39,6 +41,16 @@
 #endif
 
 using json = nlohmann::ordered_json;
+
+// P3 A2: app-registered MoE pressure callback, consumed on the decode-owner
+// thread at the top of update_slots().
+using llama_server_moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
+
+static std::atomic<llama_server_moe_pressure_owner_cb_t> g_moe_pressure_owner_cb{nullptr};
+
+extern "C" void llama_server_set_moe_pressure_owner_cb(llama_server_moe_pressure_owner_cb_t cb) {
+    g_moe_pressure_owner_cb.store(cb, std::memory_order_release);
+}
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -705,6 +717,18 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    // Opt-in auto window policy (runs only at update_slots() boundaries).
+    bool    auto_window_enabled = false;
+    int32_t auto_low_mb         = 2000;
+    int32_t auto_high_mb        = 3500;
+    int32_t auto_need_mb        = 5400;
+    int32_t auto_cooldown_ms    = 5000;
+    int32_t auto_check_ms       = 500;
+    int32_t auto_target_width   = 0;
+    int64_t auto_next_shrink_ms = 0;
+    int64_t auto_next_grow_ms   = 0;
+    int64_t auto_last_check_ms  = 0;
+
     llama_batch batch {};
 
     llama_model_ptr model_dft;
@@ -748,6 +772,83 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+
+    static int64_t steady_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static int32_t env_int(const char * name, int32_t fallback) {
+        const char * s = std::getenv(name);
+        if (!s || !*s) return fallback;
+        char * end = nullptr;
+        long v = std::strtol(s, &end, 10);
+        return end == s ? fallback : (int32_t) v;
+    }
+
+    static int32_t read_memavailable_mb() {
+        std::ifstream f("/proc/meminfo");
+        if (!f) return -1;
+        std::string key;
+        long kb = 0;
+        while (f >> key >> kb) {
+            if (key == "MemAvailable:") return (int32_t) (kb / 1024);
+            std::string rest;
+            std::getline(f, rest);
+        }
+        return -1;
+    }
+
+    void init_auto_window() {
+        const char * enable = std::getenv("LLAMA_MOE_AUTO_WINDOW");
+        auto_window_enabled = enable && *enable && std::strcmp(enable, "0") != 0;
+        if (!auto_window_enabled) return;
+        const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
+        if (!dyn || !*dyn || std::strcmp(dyn, "0") == 0) {
+            auto_window_enabled = false;
+            SRV_WRN("%s", "auto-window: disabled because LLAMA_MOE_DYNAMIC_WINDOW is off\n");
+            return;
+        }
+        auto_low_mb       = env_int("LLAMA_MOE_AUTO_LOW_MB", auto_low_mb);
+        auto_high_mb      = env_int("LLAMA_MOE_AUTO_HIGH_MB", auto_high_mb);
+        auto_need_mb      = env_int("LLAMA_MOE_AUTO_NEED_MB", auto_need_mb);
+        auto_cooldown_ms  = std::max<int32_t>(100, env_int("LLAMA_MOE_AUTO_COOLDOWN_MS", auto_cooldown_ms));
+        auto_check_ms     = std::max<int32_t>(50, env_int("LLAMA_MOE_AUTO_CHECK_MS", auto_check_ms));
+        auto_target_width = llama_moe_window_width(ctx_tgt);
+        if (auto_target_width <= 0) {
+            auto_target_width = env_int("LLAMA_MOE_AUTO_TARGET", 0);
+        }
+        SRV_INF("auto-window: enabled low=%d high=%d need=%d cooldown=%dms target=%d\n",
+                auto_low_mb, auto_high_mb, auto_need_mb, auto_cooldown_ms, auto_target_width);
+    }
+
+    void maybe_auto_resize_window() {
+        if (!auto_window_enabled || !ctx_tgt) return;
+        const int64_t now = steady_ms();
+        if (now - auto_last_check_ms < auto_check_ms) return;
+        auto_last_check_ms = now;
+
+        const int32_t avail = read_memavailable_mb();
+        if (avail < 0) return;
+        const int32_t width = llama_moe_window_width(ctx_tgt);
+
+        if (width > 0 && avail < auto_low_mb && now >= auto_next_shrink_ms) {
+            const int rc = llama_moe_resize_window(ctx_tgt, 0);
+            SRV_INF("auto-window: shrink W%d -> W0 (MemAvailable=%d MiB, rc=%d)\n",
+                    width, avail, rc);
+            auto_next_shrink_ms = now + auto_cooldown_ms;
+            auto_next_grow_ms   = now + auto_cooldown_ms;
+            return;
+        }
+        if (width == 0 && auto_target_width > 0 &&
+                avail - auto_need_mb >= auto_high_mb && now >= auto_next_grow_ms) {
+            const int rc = llama_moe_resize_window(ctx_tgt, auto_target_width);
+            SRV_INF("auto-window: grow W0 -> W%d (MemAvailable=%d MiB, rc=%d)\n",
+                    auto_target_width, avail, rc);
+            auto_next_grow_ms   = now + auto_cooldown_ms;
+            auto_next_shrink_ms = now + auto_cooldown_ms;
+        }
+    }
 
     void destroy() {
         spec.reset();
@@ -954,6 +1055,8 @@ private:
         vocab = llama_model_get_vocab(model_tgt);
 
         n_ctx = llama_n_ctx(ctx_tgt);
+
+        init_auto_window();
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -2639,6 +2742,12 @@ private:
     }
 
     void update_slots() {
+        const auto pressure_cb = g_moe_pressure_owner_cb.load(std::memory_order_acquire);
+        if (pressure_cb && ctx_tgt) {
+            pressure_cb(ctx_tgt);
+        }
+        maybe_auto_resize_window();
+
         // check if all slots are idle
         {
             bool all_idle = true;
@@ -3505,7 +3614,7 @@ private:
             // Warm at prompt completion or just before its checkpoint tail, while
             // experts can still be in the shared bank. Mixed sequences skip it.
             bool final_prefill = false;
-            if (prefill_warm_tail() > 0 && batch_view.n_tokens > 0) {
+            if (llama_moe_prefill_warm_rows(ctx_tgt) > 0 && batch_view.n_tokens > 0) {
                 for (const auto & slot : slots) {
                     const bool done_prompt = slot.state == SLOT_STATE_DONE_PROMPT &&
                         slot.i_batch >= i && slot.i_batch < i + n_tokens;
@@ -4004,6 +4113,10 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+}
+
+void server_context::wakeup() {
+    impl->queue_tasks.wakeup();
 }
 
 llama_context * server_context::get_llama_context() const {
