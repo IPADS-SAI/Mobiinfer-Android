@@ -16,6 +16,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <mutex>
+#include <unistd.h>
 
 // Defined in llama_jni.cpp: number of HTP sessions the device exposes
 // (1 on single-NSP SoCs, 2 where a second NSP is available).
@@ -140,15 +141,28 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     const bool qwen4 = std::filesystem::path(model).filename() == "qwen4-les-hexagon.gguf";
     const bool qwen4_bench_window = qwen4 && memory.cache_slots >= 80 && memory.prefetch >= 8;
     bool qwen4_q2k = false;
+    bool qwen4_q2k_16g = false;
     if (qwen4) {
         std::error_code ec;
         const auto l0 = std::filesystem::path(experts) / "layer_000.bin";
         const auto sz = std::filesystem::file_size(l0, ec);
         qwen4_q2k = !ec && sz > 0 && sz < 300ULL * 1024ULL * 1024ULL;
-        if (qwen4_q2k && qwen4_bench_window) {
-            // Q2_K experts are ~1.03 MB/slot (~41.3 MB across 40 layers) vs ~62.9 MB for Q3_K.
-            const int q2k_total = std::clamp((memory.budget_mb - 4650) / 42, 88, 156);
-            impl->cache_slots = std::min(q2k_total - 8, 148);
+        const long phys_pages = sysconf(_SC_PHYS_PAGES);
+        const long page_size  = sysconf(_SC_PAGE_SIZE);
+        const uint64_t phys_bytes = (phys_pages > 0 && page_size > 0)
+            ? (uint64_t) phys_pages * (uint64_t) page_size : 0;
+        const bool is_16g_device = phys_bytes >= 14ULL * 1024ULL * 1024ULL * 1024ULL;
+        qwen4_q2k_16g = qwen4_q2k && qwen4_bench_window &&
+            (memory.budget_mb >= 12000 || (is_16g_device && memory.budget_mb >= 10200));
+        if (qwen4_q2k_16g) {
+            // 16 GB+ balanced Q2_K profile (~9.6 GiB RSS, ~1+ GiB headroom below LMKD):
+            // W144/P8 + 2 prefill banks + u1024 + DFlash2 n_max=6 -> 500+ t/s long prefill,
+            // ~125 t/s short prefill, and ~26-30 t/s decode out-of-the-box with zero ZRAM thrashing.
+            impl->cache_slots = 144;
+        } else if (qwen4_q2k && qwen4_bench_window) {
+            // 12 GB-safe Q2_K profile (~7.5 GiB RSS): Q2_K experts are ~1.03 MB/slot across 40 layers.
+            const int q2k_total = std::clamp((memory.budget_mb - 4650) / 42, 88, 120);
+            impl->cache_slots = std::min(q2k_total - 8, 112);
         } else {
             impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
         }
@@ -157,12 +171,13 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int prefetch = default_prefetch;
     int io_threads = 8;
     int benchmark_cache_slots = -1;
-    int benchmark_ubatch = qwen4 && !qwen4_bench_window ? 4 : (qwen4_q2k && qwen4_bench_window ? 512 : memory.ubatch);
+    int benchmark_ubatch = qwen4 && !qwen4_bench_window
+        ? 4 : (qwen4_q2k_16g ? 1024 : (qwen4_q2k && qwen4_bench_window ? 256 : memory.ubatch));
     int benchmark_bank = qwen4 && !qwen4_bench_window ? 32 : memory.bank;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
     int cfg_draft_n_max = -1;
-    int cfg_batch       = (qwen4_q2k && qwen4_bench_window) ? 1024 : 0;
+    int cfg_batch       = qwen4_q2k_16g ? 2048 : ((qwen4_q2k && qwen4_bench_window) ? 512 : 0);
     int cfg_ctx_size    = 0;
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused    = 1;
@@ -171,7 +186,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_prefill_warm_rank_first = (qwen4 && qwen4_bench_window) ? 1 : 0;
     int cfg_mm_dense_hvx_max_rows = -1;
     int cfg_moe_hvx_first_max_nrows = -1;
-    int cfg_prefill_banks = (qwen4_q2k && qwen4_bench_window) ? 2 : 1;
+    int cfg_prefill_banks = qwen4_q2k_16g ? 2 : 1;
     int cfg_prefill_prefetch = (qwen4 && qwen4_bench_window) ? 1 : 0;
     int cfg_prefill_prefetch_topk = (qwen4 && qwen4_bench_window) ? 12 : 0;
     int cfg_prefill_prefetch_all_rows = 512;
@@ -436,12 +451,15 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             // and longer ones rarely land. An explicit runtime.json "draft_n_max"
             // still overrides this.
             const int default_n_max = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
-                ? (qwen4 ? (qwen4_q2k ? 5 : 3) : 5) : memory.draft;
+                ? (qwen4 ? (qwen4_q2k_16g ? 6 : (qwen4_q2k ? 5 : 3)) : 5) : memory.draft;
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
-            if (qwen4 && std::getenv("LLAMA_QWEN4_RS") == nullptr) {
-                setenv("LLAMA_QWEN4_RS", std::to_string(p.speculative.draft.n_max).c_str(), 1);
-                LOGi("MiniCPM47 runtime: auto-enabled LLAMA_QWEN4_RS=%d for Qwen4 speculative ring",
-                     p.speculative.draft.n_max);
+            if (qwen4) {
+                const char * cur_rs = std::getenv("LLAMA_QWEN4_RS");
+                if (cur_rs == nullptr || *cur_rs == '\0') {
+                    setenv("LLAMA_QWEN4_RS", std::to_string(p.speculative.draft.n_max).c_str(), 1);
+                    LOGi("MiniCPM47 runtime: auto-enabled LLAMA_QWEN4_RS=%d for Qwen4 speculative ring",
+                         p.speculative.draft.n_max);
+                }
             }
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
