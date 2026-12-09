@@ -511,7 +511,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             // and longer ones rarely land. An explicit runtime.json "draft_n_max"
             // still overrides this.
             const int default_n_max = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
-                ? (qwen4 ? (qwen4_q2k_16g ? 6 : (qwen4_q2k ? 5 : 3)) : 5) : memory.draft;
+                ? (qwen4 ? (qwen4_q2k ? 5 : 3) : 5) : memory.draft;
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
             if (qwen4) {
                 auto set_default_env = [](const char * name, const char * val) {
