@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "ggml.h"
 #include "htp/htp-tensor.h"
@@ -20,6 +21,9 @@ static inline bool htp_is_tiled_weight_type(enum ggml_type type) {
 }
 
 static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
+    if (!t || strncmp(t->name, "cache_", 6) == 0) {
+        return false;
+    }
     if (!htp_is_tiled_weight_type(t->type)) {
         return false;
     }
