@@ -304,11 +304,13 @@ struct htp_prof_desc {
 };
 
 struct htp_opbatch_req {
-    uint64_t seq;         // Sequence number
-    uint32_t n_bufs;      // Number of buffers
-    uint32_t n_tensors;   // Number of tensors
-    uint32_t n_ops;       // Number of ops
-    uint32_t n_traces;    // Number of trace descriptors per thread
+    uint64_t seq;            // Sequence number
+    uint32_t n_bufs;         // Number of buffers
+    uint32_t n_tensors;      // Number of tensors
+    uint32_t n_ops;          // Number of ops
+    uint32_t n_traces;       // Number of trace descriptors per thread
+    uint32_t dma_pace_ap;    // AP-guided DMA pacing (cycles/KiB per HVX thread)
+    uint32_t dma_pace_flags; // [1:0]=mode, [2]=single_flight, [23:8]=auto_thresh, [31:24]=auto_max/16
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
@@ -331,11 +333,14 @@ struct htp_opbatch_rsp {
     uint32_t abi_magic;      // HTP_OPBATCH_ABI_MAGIC
     uint32_t abi_reserved;   // 0
     struct htp_opbuf_stats opbuf;
+    struct htp_dma_stats   dma_stats;
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };
 
-HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbuf_stats) == 72, "htp_opbuf_stats ABI changed");
-HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_rsp) == 168, "htp_opbatch_rsp ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbuf_stats) == 72,  "htp_opbuf_stats ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_dma_stats)   == 24,  "htp_dma_stats ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_req) == 32,  "htp_opbatch_req ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_rsp) == 192, "htp_opbatch_rsp ABI changed");
 
 // Host-side ABI checks (T-0304).  A skel built before the counters were
 // appended writes a shorter response; a skel built from a different header

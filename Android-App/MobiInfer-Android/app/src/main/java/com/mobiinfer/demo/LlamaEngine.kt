@@ -106,6 +106,16 @@ class LlamaEngine private constructor(
         const val MAX_CONTEXT_SIZE = 16384
         const val CONTEXT_SIZE_STEP = 1024
 
+        // Adaptive DMA transfer pacing modes (P1-I.1):
+        //   0 = off (foreground active chat, zero overhead)
+        //   1 = host vddrbw sysfs + AP DSP slack
+        //   2 = pure DSP autonomous (zero sysfs)
+        //   3 = hybrid (host vddrbw + DSP autonomous fallback)
+        const val DMA_PACE_MODE_OFF = 0
+        const val DMA_PACE_MODE_HOST = 1
+        const val DMA_PACE_MODE_DSP_AUTO = 2
+        const val DMA_PACE_MODE_HYBRID = 3
+
         /**
          * Upper bound for the runtime memory budget on this device.
          *
@@ -2252,7 +2262,38 @@ class LlamaEngine private constructor(
     @Volatile
     private var _readyForSystemPrompt = false
 
+    private val dmaPaceLock = Any()
+    private var nativeLoaded = false
+    private var pendingDmaPaceMode = DMA_PACE_MODE_OFF
+
+    fun setDmaPaceMode(mode: Int) {
+        val clamped = mode.coerceIn(DMA_PACE_MODE_OFF, DMA_PACE_MODE_HYBRID)
+        synchronized(dmaPaceLock) {
+            pendingDmaPaceMode = clamped
+            if (nativeLoaded) {
+                try {
+                    setDmaPaceModeNative(clamped)
+                } catch (e: UnsatisfiedLinkError) {
+                    Log.w(TAG, "setDmaPaceModeNative unavailable", e)
+                }
+            }
+        }
+    }
+
+    fun getDmaPaceMode(): Int {
+        synchronized(dmaPaceLock) {
+            if (!nativeLoaded) return pendingDmaPaceMode
+            return try {
+                getDmaPaceModeNative()
+            } catch (e: UnsatisfiedLinkError) {
+                pendingDmaPaceMode
+            }
+        }
+    }
+
     private external fun init(nativeLibDir: String)
+    private external fun setDmaPaceModeNative(mode: Int)
+    private external fun getDmaPaceModeNative(): Int
     private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
@@ -2329,6 +2370,10 @@ class LlamaEngine private constructor(
 
                 System.loadLibrary("mobiinfer")
                 init(nativeLibDir)
+                synchronized(dmaPaceLock) {
+                    nativeLoaded = true
+                    setDmaPaceModeNative(pendingDmaPaceMode)
+                }
                 _state.value = LlamaState.Initialized
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
             } catch (e: LinkageError) {

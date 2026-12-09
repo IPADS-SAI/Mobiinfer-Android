@@ -173,6 +173,32 @@ static bool apply_q4_debug_property(const char * property, const char * name,
     return on;
 }
 
+static std::atomic<bool> g_dma_pace_prop_override{false};
+
+static void set_hexagon_dma_pace_mode(int mode) {
+    using set_mode_fn = void (*)(int);
+    const auto reg = ggml_backend_reg_by_name("HTP");
+    if (!reg) {
+        return;
+    }
+    auto fn = reinterpret_cast<set_mode_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_set_dma_pace_mode"));
+    if (fn) {
+        fn(mode);
+    }
+}
+
+static int get_hexagon_dma_pace_mode() {
+    using get_mode_fn = int (*)(void);
+    const auto reg = ggml_backend_reg_by_name("HTP");
+    if (!reg) {
+        return 0;
+    }
+    auto fn = reinterpret_cast<get_mode_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_hexagon_get_dma_pace_mode"));
+    return fn ? fn() : 0;
+}
+
 // Ask the Hexagon backend for the DSP architecture. Returns <= 0 when the
 // backend (or the arch query proc) is not available yet.
 static int query_hexagon_arch() {
@@ -577,6 +603,28 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
              q4trace::enabled() ? 1 : 0, q4trace::ckpt_enabled() ? 1 : 0,
              q4_spec_margin ? 1 : 0, q4_a4_hash ? 1 : 0,
              q4_rs_sync ? 1 : 0, q4_a4_force ? 1 : 0);
+        // Adaptive DMA transfer pacing (P1-I.1): foreground chat defaults to
+        // mode 0 (off, 0% speed regression); background / multi-window switches
+        // to mode 3 (hybrid). Setting debug.mobiinfer.dma_pace_mode pins the
+        // mode for benchmarking so Activity lifecycle callbacks do not override it.
+        char dma_pace_prop[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.dma_pace_mode", dma_pace_prop);
+        if (dma_pace_prop[0] != '\0') {
+            setenv("GGML_HEXAGON_DMA_PACE_MODE", dma_pace_prop, 1);
+            g_dma_pace_prop_override.store(true, std::memory_order_release);
+        } else {
+            unsetenv("GGML_HEXAGON_DMA_PACE_MODE");
+            g_dma_pace_prop_override.store(false, std::memory_order_release);
+        }
+        q4_env_property("debug.mobiinfer.dma_pace_l1", "GGML_HEXAGON_DMA_PACE_L1");
+        q4_env_property("debug.mobiinfer.dma_pace_l2", "GGML_HEXAGON_DMA_PACE_L2");
+        q4_env_property("debug.mobiinfer.dma_pace_force", "GGML_HEXAGON_DMA_PACE_FORCE");
+        q4_env_property("debug.mobiinfer.dma_pace_single_flight", "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT");
+        q4_env_property("debug.mobiinfer.dma_pace_auto_max", "GGML_HEXAGON_DMA_PACE_AUTO_MAX");
+        q4_env_property("debug.mobiinfer.dma_pace_auto_thresh", "GGML_HEXAGON_DMA_PACE_AUTO_THRESH");
+        LOGi("HTP adaptive DMA pacing: debug.mobiinfer.dma_pace_mode=%s (pinned=%d)",
+             dma_pace_prop[0] != '\0' ? dma_pace_prop : "(unset, lifecycle-managed)",
+             g_dma_pace_prop_override.load(std::memory_order_acquire) ? 1 : 0);
         if (profile) {
             // Keep detailed DSP records in common_log's runtime.log instead of
             // flooding logcat. Profiling runs are separate from speed runs.
@@ -2215,6 +2263,23 @@ Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv * /*env*/, jobject /*unused*/)
     g_minicpmv_version = 0;
     g_moe = false;
     g_experts_path.clear();
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setDmaPaceModeNative(JNIEnv * /*env*/, jobject /*unused*/, jint mode) {
+    if (g_dma_pace_prop_override.load(std::memory_order_acquire)) {
+        LOGi("HTP adaptive DMA pacing: ignoring lifecycle mode=%d (pinned by debug.mobiinfer.dma_pace_mode)", (int) mode);
+        return;
+    }
+    set_hexagon_dma_pace_mode((int) mode);
+    LOGi("HTP adaptive DMA pacing: lifecycle mode -> %d", get_hexagon_dma_pace_mode());
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_getDmaPaceModeNative(JNIEnv * /*env*/, jobject /*unused*/) {
+    return (jint) get_hexagon_dma_pace_mode();
 }
 
 extern "C"

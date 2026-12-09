@@ -112,6 +112,10 @@ struct htp_context {
     void *                 ddr_spad_base;
     size_t                 ddr_spad_size;
 
+    // P1-I.1: Adaptive DMA64 bus-master pacing state
+    uint32_t               dma_pace_ap_cyc_per_kb;
+    uint32_t               dma_pace_flags;
+
     struct htp_mdev_group  mdev;
     struct htp_ops_context octx;
 

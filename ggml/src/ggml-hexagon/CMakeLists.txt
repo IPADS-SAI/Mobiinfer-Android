@@ -54,6 +54,7 @@ set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon.cpp
     ggml-hexagon-graph-cache.h
+    htp-bw-controller.h
     htp-common.h
     htp-kparams.cpp
     htp-kparams.h

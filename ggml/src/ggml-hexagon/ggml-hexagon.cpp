@@ -61,6 +61,7 @@
 #include "ggml-hexagon-oppoll.h"
 #include "ggml-hexagon-rtt.h"
 #include "ggml-hexagon-graph-cache.h"
+#include "htp-bw-controller.h"
 #include "htp-repack.h"
 #include "htp-common.h"
 #include "htp-kparams.h"
@@ -186,6 +187,21 @@ static const char * opt_rtt_trace    = NULL;
 static int          opt_rtt_trace_v2 = 0;
 
 static std::regex* opt_opfilter = NULL; // regex of ops to not claim
+
+// P1-I.1: Adaptive DMA transfer / bus-master pacing configuration & runtime mode
+static htp_bw_config     opt_dma_bw_cfg;
+static std::atomic<int>  g_dma_pace_mode{0};
+static std::atomic<bool> g_dma_pace_mode_explicit{false};
+
+void ggml_hexagon_set_dma_pace_mode(int mode) {
+    const int clamped = std::clamp(mode, 0, 3);
+    g_dma_pace_mode.store(clamped, std::memory_order_release);
+    g_dma_pace_mode_explicit.store(true, std::memory_order_release);
+}
+
+int ggml_hexagon_get_dma_pace_mode(void) {
+    return g_dma_pace_mode.load(std::memory_order_acquire);
+}
 
 static const char * status_to_str(uint32_t status) {
     switch (status) {
@@ -490,6 +506,9 @@ struct ggml_hexagon_session {
     bool     poll_decode     = false;
     bool     open_batch_poll = false;
     std::unordered_map<uint64_t, uint8_t> batch_spin;
+
+    // P1-I.1: Per-session adaptive DMA transfer pacing controller
+    htp_bw_controller bw_ctrl;
 
     // Host-only RTT trace.  Everything is inert when rtt_enabled == false:
     // no FILE, no ring allocation, no clock_gettime, no fprintf.
@@ -2165,7 +2184,7 @@ void ggml_hexagon_session::flush_pending(bool all) {
         // possible for a batch submitted before this code existed) blocks,
         // which is the conservative side.
         bool batch_poll_decode = false;
-        if (opt_oppoll == 2) {
+        if (!this->batch_spin.empty()) {
             const uint64_t next_seq = this->batch_rsp_seq.load() + 1;
             const auto it = this->batch_spin.find(next_seq);
             batch_poll_decode = (it != this->batch_spin.end() && it->second != 0);
@@ -2225,7 +2244,17 @@ void ggml_hexagon_session::flush_pending(bool all) {
             ggml_hexagon_opbufstat_emit(rsp);
         }
 
-        if (opt_oppoll == 2) {
+        // P1-I.1: Update/calibrate adaptive DMA pacing ONLY on primary session decode batches
+        // (prefill guard prevents prefill chunks from poisoning the decode baseline;
+        // mdev sub-sessions receive pacing flags broadcast from the primary session).
+        if (this->mdev.idx == 0) {
+            this->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
+            if (this->bw_ctrl.is_active()) {
+                this->bw_ctrl.on_batch_complete(rsp.dma_stats, rsp.usecs, batch_poll_decode);
+            }
+        }
+
+        if (!this->batch_spin.empty()) {
             this->batch_spin.erase(rsp.seq);
         }
 
@@ -2258,11 +2287,13 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     const uint64_t seq = ++this->batch_req_seq;
 
-    // =2 auto: snapshot this batch's spin decision on the parent and on every
-    // sub-session that will dspqueue_read() the same seq.  Reading the hint
-    // later from the session would let a following decode graph turn a queued
-    // prefill batch into a spin.
-    if (opt_oppoll == 2) {
+    this->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
+    const bool bw_active    = this->bw_ctrl.is_active();
+    const bool track_decode = (opt_oppoll == 2) || bw_active;
+
+    // =2 auto / adaptive DMA pacing: snapshot this batch's decode classification
+    // on the parent and on every sub-session that will dspqueue_read() the same seq.
+    if (track_decode) {
         const uint8_t spin = this->poll_decode ? 1 : 0;
         this->batch_spin[seq] = spin;
         for (auto & sub : this->mdev.sessions) {
@@ -2270,12 +2301,17 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
         }
     }
 
+    const uint32_t pace_ap    = bw_active ? this->bw_ctrl.desired_pace_ap(this->poll_decode)    : 0u;
+    const uint32_t pace_flags = bw_active ? this->bw_ctrl.desired_pace_flags(this->poll_decode) : 0u;
+
     op_batch->update_mdev_group(this->mdev.idx);
 
     if (!op_queue->push(req, dbuf, op_batch, seq)) {
         flush_pending(false);
         op_queue->push(req, dbuf, op_batch, seq);
     }
+    req.dma_pace_ap    = pace_ap;
+    req.dma_pace_flags = pace_flags;
 
     for (auto & sub : this->mdev.sessions) {
         htp_opbatch_req sub_req {};
@@ -2288,6 +2324,8 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
             sub->flush_pending(false);
             sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq);
         }
+        sub_req.dma_pace_ap    = pace_ap;
+        sub_req.dma_pace_flags = pace_flags;
 
         HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", sub->c_name(), sub_dbuf.ptr, sub_dbuf.size);
 
@@ -3101,6 +3139,11 @@ ggml_hexagon_session::ggml_hexagon_session(const ggml_hexagon_device_config & co
     op_queue         = nullptr;
     fence_buf        = nullptr;
     fence_seq        = ((uintptr_t)this) & 0xFFFF;
+    {
+        htp_bw_config bw_cfg = opt_dma_bw_cfg;
+        bw_cfg.pace_mode     = g_dma_pace_mode.load(std::memory_order_acquire);
+        this->bw_ctrl.init(bw_cfg);
+    }
 
     try {
         allocate(config);
@@ -3280,11 +3323,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         }
     }
 
-    // =2 auto: decide before enqueue_op()/flush_batch() can submit the first
-    // batch.  The hint is per graph (and snapshot per batch in flush_batch),
-    // so a 4-row verify graph spins while a 128-token prefill blocks.  A graph
-    // with no compute nodes leaves the open batch state untouched.
-    if (opt_oppoll == 2 && !nodes_ptr->empty()) {
+    // =2 auto / adaptive DMA pacing: decide before enqueue_op()/flush_batch()
+    // can submit the first batch.  The hint is per graph (and snapshot per
+    // batch in flush_batch), so a 4-row verify graph is classified as decode
+    // while a 128-token prefill is classified as non-decode.  A graph with no
+    // compute nodes leaves the open batch state untouched.
+    sess->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
+    if ((opt_oppoll == 2 || sess->bw_ctrl.is_active()) && !nodes_ptr->empty()) {
         ggml_hexagon_oppoll_hint hint;
         for (const auto & node : *nodes_ptr) {
             ggml_hexagon_oppoll_add_htp_node(hint, node);
@@ -3298,8 +3343,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->poll_decode     = graph_poll;
         sess->open_batch_poll = graph_poll;
         sess->n_tokens        = hint.have_candidate ? (uint32_t) hint.n_tokens : 0;
-        HEX_VERBOSE("ggml-hex: oppoll=2 poll_decode=%d n_tokens=%d\n",
-                    sess->poll_decode ? 1 : 0, (int) sess->n_tokens);
+        HEX_VERBOSE("ggml-hex: oppoll=%d poll_decode=%d n_tokens=%d\n",
+                    opt_oppoll, sess->poll_decode ? 1 : 0, (int) sess->n_tokens);
     }
 
     for (const auto & node : *nodes_ptr) {
@@ -4257,6 +4302,12 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_hexagon_gdn_select") == 0) {
         return (void *) ggml_backend_hexagon_gdn_select;
     }
+    if (strcmp(name, "ggml_hexagon_set_dma_pace_mode") == 0) {
+        return (void *) ggml_hexagon_set_dma_pace_mode;
+    }
+    if (strcmp(name, "ggml_hexagon_get_dma_pace_mode") == 0) {
+        return (void *) ggml_hexagon_get_dma_pace_mode;
+    }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *) ggml_backend_hexagon_split_buffer_type;
     }
@@ -4605,6 +4656,18 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_rtt_trace = (str_rtt_trace && str_rtt_trace[0] != '\0') ? str_rtt_trace : NULL;
     // v2 is additive and opt-in; defaults to v1 even when a trace path is set.
     opt_rtt_trace_v2 = str_rtt_trace_v2 ? (atoi(str_rtt_trace_v2) != 0) : 0;
+
+    // P1-I.1: Adaptive DMA transfer pacing defaults (mode=0 unless env/API enabled)
+    opt_dma_bw_cfg = htp_bw_config_from_env();
+    if (!g_dma_pace_mode_explicit.load(std::memory_order_acquire)) {
+        g_dma_pace_mode.store(opt_dma_bw_cfg.pace_mode, std::memory_order_release);
+    }
+    if (opt_dma_bw_cfg.pace_mode > 0 || opt_dma_bw_cfg.pace_force > 0) {
+        GGML_LOG_INFO("ggml-hex: adaptive DMA pacing mode=%d l1=%u l2=%u force=%u sf=%d auto_max=%u\n",
+                      opt_dma_bw_cfg.pace_mode, opt_dma_bw_cfg.pace_l1, opt_dma_bw_cfg.pace_l2,
+                      opt_dma_bw_cfg.pace_force, opt_dma_bw_cfg.single_flight ? 1 : 0,
+                      opt_dma_bw_cfg.auto_max_pace);
+    }
 
     // Parse device configuration
     const char * str_devices  = getenv("GGML_HEXAGON_DEVICES");

@@ -1400,6 +1400,14 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     mdev_group_init(ctx, req);
 
+    // P1-I.1: Reset per-batch DMA64 hardware slack telemetry and apply pacing config.
+    ctx->dma_pace_ap_cyc_per_kb = req->dma_pace_ap;
+    ctx->dma_pace_flags         = req->dma_pace_flags;
+    for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+        dma_ring_reset_stats(ctx->dma[t]->ring0);
+        dma_ring_configure_pace(ctx->dma[t]->ring0, ctx->dma_pace_ap_cyc_per_kb, ctx->dma_pace_flags);
+    }
+
     work_queue_wakeup(ctx->hvx_queue);
     if (ctx->hmx_queue) {
         hmx_queue_wakeup(ctx->hmx_queue);
@@ -1436,6 +1444,34 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
     work_queue_suspend(ctx->hvx_queue);
 
+    // P1-I.1: Aggregate per-thread DMA64 slack telemetry into opbatch response.
+    struct htp_dma_stats dma_stats;
+    htp_dma_stats_zero(&dma_stats);
+    {
+        uint64_t sum_bytes       = 0;
+        uint64_t sum_wait_cyc    = 0;
+        uint32_t sum_pops        = 0;
+        uint32_t sum_stalled     = 0;
+        uint32_t max_pace_active = 0;
+        for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+            const dma_ring * r = ctx->dma[t]->ring0;
+            sum_bytes    += r->stat_bytes;
+            sum_wait_cyc += r->stat_wait_cyc;
+            sum_pops     += r->stat_pops;
+            sum_stalled  += r->stat_stalled_pops;
+            if (r->pace_active_cyc_per_kb > max_pace_active) {
+                max_pace_active = r->pace_active_cyc_per_kb;
+            }
+        }
+        const uint64_t batch_cyc = hex_get_cycles() - batch_prof.cycles_start;
+        dma_stats.bytes_kb     = (uint32_t) (sum_bytes >> 10);
+        dma_stats.wait_kcyc    = (uint32_t) (sum_wait_cyc >> 10);
+        dma_stats.pops         = sum_pops;
+        dma_stats.stalled_pops = sum_stalled;
+        dma_stats.batch_kcyc   = (uint32_t) (batch_cyc >> 10);
+        dma_stats.pace_applied = max_pace_active;
+    }
+
     // Flush remaining dirty tensors at the end of the batch
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
@@ -1458,6 +1494,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     rsp.abi_magic    = HTP_OPBATCH_ABI_MAGIC;
     rsp.abi_reserved = 0;
     rsp.opbuf        = opbuf_stats;
+    rsp.dma_stats    = dma_stats;
 
     if (ctx->profiler == HTP_PROF_TRACE) {
         for (uint32_t t = 0; t < ctx->n_threads; t++) {

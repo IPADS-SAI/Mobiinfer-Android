@@ -43,8 +43,26 @@
 
 // ABI magic carried in struct htp_opbatch_rsp.  Bump this whenever the
 // response layout changes; host and skel must be rebuilt together.
-#define HTP_OPBATCH_ABI_MAGIC 0x4f505331u // "OPS1"
-#define HTP_OPBUF_STATS_VERSION 1u
+#define HTP_OPBATCH_ABI_MAGIC 0x4f505332u // "OPS2"
+#define HTP_OPBUF_STATS_VERSION 2u
+
+struct htp_dma_stats {
+    uint32_t bytes_kb;      // total DMA bytes (>= 4 KiB) across threads, in KiB
+    uint32_t wait_kcyc;     // total DMA completion wait cycles (>> 10)
+    uint32_t pops;          // total dma_ring_pop calls
+    uint32_t stalled_pops;  // pops + single-flight drains that waited on DMA
+    uint32_t batch_kcyc;    // batch total cycles (>> 10)
+    uint32_t pace_applied;  // max active DMA pacing (cycles/KiB) across threads
+};
+
+static inline void htp_dma_stats_zero(struct htp_dma_stats * s) {
+    s->bytes_kb     = 0;
+    s->wait_kcyc    = 0;
+    s->pops         = 0;
+    s->stalled_pops = 0;
+    s->batch_kcyc   = 0;
+    s->pace_applied = 0;
+}
 
 struct htp_opbuf_stats {
     uint32_t n_bufs;
