@@ -445,12 +445,14 @@ class LlamaEngine private constructor(
         }
 
         /**
-         * Whether chat models are told about the generate_image tool. Off
-         * means the model never hears about image generation; the chat-side
-         * text-to-image switch (for image checkpoints) is unaffected.
+         * Whether chat models are told about the generate_image tool. Off by
+         * default so regular chat stays concise (~190 fewer system-prompt tokens
+         * and closer to speculative-draft training distribution); users can
+         * enable it in ModelManagerActivity. The chat-side text-to-image switch
+         * (for image checkpoints) is unaffected.
          */
         fun isImageToolEnabled(context: Context): Boolean =
-            prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, true)
+            prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, false)
 
         fun setImageToolEnabled(context: Context, enabled: Boolean) {
             prefs(context).edit().putBoolean(KEY_IMAGE_CHAT_TOOL, enabled).apply()
