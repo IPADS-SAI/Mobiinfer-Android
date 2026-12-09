@@ -982,7 +982,11 @@ int htp_moe_hvx_first_window(uint32_t n_hvx) {
 }
 
 static inline uint8_t htp_mm_disable_vec_dot_32x4() {
-    const char * env = getenv("GGML_HEXAGON_Q2K_4ROW");
+    const char * env = getenv("GGML_HEXAGON_4ROW");
+    if (env && *env) {
+        return atoi(env) == 0 ? 1 : 0;
+    }
+    env = getenv("GGML_HEXAGON_Q2K_4ROW");
     return (env && *env && atoi(env) == 0) ? 1 : 0;
 }
 

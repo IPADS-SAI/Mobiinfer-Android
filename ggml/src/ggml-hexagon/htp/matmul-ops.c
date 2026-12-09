@@ -103,7 +103,7 @@ struct htp_mm_context {
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const float * restrict sz0, const float * restrict sz1);
 
-    // Optional 4-row tiled dot (Q2_K): reuses weight unpack across four activation rows.
+    // Optional 4-row tiled dot (Q2_K, Q3_K, Q4_0, Q4_1/Q4_K, Q5_K): reuses weight unpack across four activation rows.
     // Default is NULL, in which case the 32x2 + 32x1 path is used.
     void (*vec_dot_32x4)(const uint32_t n,
          float * restrict s0, float * restrict s1, float * restrict s2, float * restrict s3,
@@ -2319,18 +2319,23 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
 }
 
 static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type type) {
+    const struct htp_mm_kernel_params * kparams =
+        (mmctx->octx != NULL) ? (const struct htp_mm_kernel_params *) mmctx->octx->kernel_params : NULL;
+    const bool enable_32x4 = !(kparams && kparams->disable_vec_dot_32x4);
     mmctx->vec_dot_32x4 = NULL;
     switch (type) {
         case HTP_TYPE_Q4_0:
             mmctx->type         = "q4_0_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q4_0_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q4_0_32x2;
+            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q4_0_32x4 : NULL;
             return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
             mmctx->type         = "q4_1_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q4_1_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q4_1_32x2;
+            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q4_1_32x4 : NULL;
             return 0;
         case HTP_TYPE_Q8_0:
             mmctx->type         = "q8_0_tiled-f32";
@@ -2341,6 +2346,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->type         = "q5_k_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q5_k_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q5_k_32x2;
+            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q5_k_32x4 : NULL;
             return 0;
         case HTP_TYPE_Q6_K:
             mmctx->type         = "q6_k_tiled-f32";
@@ -2351,16 +2357,14 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->type         = "q3_k_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q3_k_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q3_k_32x2;
+            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q3_k_32x4 : NULL;
             return 0;
-        case HTP_TYPE_Q2_K: {
-            const struct htp_mm_kernel_params * kparams =
-                (mmctx->octx != NULL) ? (const struct htp_mm_kernel_params *) mmctx->octx->kernel_params : NULL;
+        case HTP_TYPE_Q2_K:
             mmctx->type         = "q2_k_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q2_k_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q2_k_32x2;
-            mmctx->vec_dot_32x4 = (kparams && kparams->disable_vec_dot_32x4) ? NULL : tiled_vec_dot_q2_k_32x4;
+            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q2_k_32x4 : NULL;
             return 0;
-        }
         case HTP_TYPE_Q2_0:
             mmctx->type         = "q2_0_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q2_0_32x1;
