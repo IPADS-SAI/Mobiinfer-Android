@@ -951,6 +951,11 @@ int htp_moe_hvx_first_window(uint32_t n_hvx) {
     return n_hvx >= HTP_MOE_HVX_WINDOW_NHVX_PLATEAU ? HTP_MOE_HVX_WINDOW_PLATEAU : HTP_MM_MOE_HMX_MIN_NROWS;
 }
 
+static inline uint8_t htp_mm_disable_vec_dot_32x4() {
+    const char * env = getenv("GGML_HEXAGON_Q2K_4ROW");
+    return (env && *env && atoi(env) == 0) ? 1 : 0;
+}
+
 static bool htp_kparams_solve_matmul_impl(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
@@ -1037,11 +1042,12 @@ static bool htp_kparams_solve_matmul_impl(
     htp_kparams_solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, ne02, ne03, ne10, ne11, ne12, ne13, is_matmul_id, src2_row_size, vtcm_budget, kparams);
 
 finalize:
-    kparams->div_ne12_ne1 = init_fastdiv_values(ne12 * ne11);
-    kparams->div_ne1      = init_fastdiv_values(ne11);
-    kparams->div_r2       = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
-    kparams->div_ne12     = init_fastdiv_values(ne12);
+    kparams->div_ne12_ne1         = init_fastdiv_values(ne12 * ne11);
+    kparams->div_ne1              = init_fastdiv_values(ne11);
+    kparams->div_r2               = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
+    kparams->div_r3               = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_ne12             = init_fastdiv_values(ne12);
+    kparams->disable_vec_dot_32x4 = htp_mm_disable_vec_dot_32x4();
 
     if (kparams->kernel_type == HTP_MM_KERNEL_UNSUPPORTED || (size_t) kparams->vtcm_size > vtcm_budget) {
         HEX_VERBOSE("ggml-hex: %s supported %s VTCM size needed (%d) > budget (%zu)\n",
@@ -1301,11 +1307,12 @@ bool htp_kparams_solve_mmnx(
     }
 
 finalize:
-    kparams->div_ne12_ne1 = init_fastdiv_values(ne12 * ne11);
-    kparams->div_ne1      = init_fastdiv_values(ne11);
-    kparams->div_r2       = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
-    kparams->div_ne12     = init_fastdiv_values(ne12);
+    kparams->div_ne12_ne1         = init_fastdiv_values(ne12 * ne11);
+    kparams->div_ne1              = init_fastdiv_values(ne11);
+    kparams->div_r2               = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
+    kparams->div_r3               = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_ne12             = init_fastdiv_values(ne12);
+    kparams->disable_vec_dot_32x4 = htp_mm_disable_vec_dot_32x4();
     return (size_t) kparams->vtcm_size <= vtcm_budget;
 }
 
