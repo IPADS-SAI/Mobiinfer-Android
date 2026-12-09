@@ -13727,7 +13727,7 @@ struct llama_moe_slot_runtime::impl {
                     if (src == state.dec_bindings.end() || !dst.entry || !src->tensor || !dst.tensor ||
                         !src->tensor->data || !dst.tensor->data || !src->tensor->buffer || !dst.tensor->buffer ||
                         !ggml_backend_buffer_is_host_addressable(src->tensor->buffer) ||
-                        !ggml_backend_buffer_is_host_addressable(dst->tensor->buffer) ||
+                        !ggml_backend_buffer_is_host_addressable(dst.tensor->buffer) ||
                         src->tiled_bytes != dst.tiled_bytes) {
                         ok = false;
                         break;
