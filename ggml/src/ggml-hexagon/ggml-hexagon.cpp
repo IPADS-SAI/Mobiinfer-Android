@@ -60,6 +60,7 @@
 #include "htp-drv.h"
 #include "ggml-hexagon-oppoll.h"
 #include "ggml-hexagon-rtt.h"
+#include "ggml-hexagon-graph-cache.h"
 #include "htp-repack.h"
 #include "htp-common.h"
 #include "htp-kparams.h"
@@ -94,6 +95,7 @@ int    opt_etm        = 0;
 int    opt_verbose    = 0;
 int    opt_profile    = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
 int    opt_opbufstat  = 0; // GGML_HEXAGON_OPBUFSTAT: emit per-batch op-buffer JSONL
+int    opt_graph_cache_entries = (int) GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES; // GGML_HEXAGON_GRAPH_CACHE_ENTRIES: per-split-uid LRU capacity (default 64, 1 = legacy)
 bool   opt_hostbuf    = true;
 bool   opt_dma64      = false;
 int    opt_power_mode = HTP_POWER_MODE_BURST; // DCVS/HMX power profile requested at session start
@@ -524,8 +526,12 @@ struct ggml_hexagon_session {
     void rtt_note_poll(uint64_t seq);
     void rtt_note_done(const htp_opbatch_rsp & rsp, uint64_t t_done_ns);
 
-    uint64_t                cached_uid = 0;
-    std::vector<htp_opnode> cached_nodes;
+    // Per-split-uid prepared node cache. Capacity is fixed at session
+    // construction from GGML_HEXAGON_GRAPH_CACHE_ENTRIES (default 64, clamped
+    // 1..128; =1 reproduces legacy single-slot cached_uid behavior; mdev
+    // sub-sessions use 1). Bounded by both entry count and total cached nodes;
+    // not thread-safe (graph_compute is serial per session).
+    ggml_hexagon_graph_cache<std::vector<htp_opnode>> graph_cache;
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -2772,6 +2778,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                           this->n_hvx >= HTP_MOE_HVX_WINDOW_NHVX_PLATEAU ? ">=" : "<",
                           HTP_MOE_HVX_WINDOW_NHVX_PLATEAU);
         }
+
+        GGML_LOG_INFO("ggml-hex: %s split graph cache: entries=%zu max_nodes=%zu (GGML_HEXAGON_GRAPH_CACHE_ENTRIES=%d)\n",
+                      this->c_name(), this->graph_cache.capacity(), this->graph_cache.max_total_nodes(),
+                      opt_graph_cache_entries);
     }
 
     // Enable FastRPC QoS mode
@@ -3009,6 +3019,19 @@ void ggml_hexagon_session::rtt_note_done(const htp_opbatch_rsp & rsp, uint64_t t
 void ggml_hexagon_session::release() noexcept(true) {
     GGML_LOG_INFO("ggml-hex: releasing session: %s\n", this->name.c_str());
 
+    // Drop every cached split graph before the DSP queue / buffers go away.
+    // Entries hold non-owning ggml_tensor* pointers; clearing here keeps the
+    // cache lifetime strictly bounded by the session.
+    HEX_VERBOSE("ggml-hex: %s graph-cache stats: cap=%zu size=%zu nodes=%zu/%zu hits=%llu misses=%llu puts=%llu evictions=%llu oversized_skips=%llu\n",
+                this->name.c_str(), this->graph_cache.capacity(), this->graph_cache.size(),
+                this->graph_cache.total_nodes(), this->graph_cache.max_total_nodes(),
+                (unsigned long long) this->graph_cache.hits(),
+                (unsigned long long) this->graph_cache.misses(),
+                (unsigned long long) this->graph_cache.puts(),
+                (unsigned long long) this->graph_cache.evictions(),
+                (unsigned long long) this->graph_cache.oversized_skips());
+    this->graph_cache.clear();
+
     this->mdev.sessions.clear();
 
     int err;
@@ -3068,7 +3091,8 @@ void ggml_hexagon_session::release() noexcept(true) {
     }
 }
 
-ggml_hexagon_session::ggml_hexagon_session(const ggml_hexagon_device_config & config, ggml_backend_dev_t dev, uint32_t mdev_idx, uint32_t mdev_count) noexcept(false) {
+ggml_hexagon_session::ggml_hexagon_session(const ggml_hexagon_device_config & config, ggml_backend_dev_t dev, uint32_t mdev_idx, uint32_t mdev_count) noexcept(false)
+    : graph_cache(mdev_idx > 0 ? (size_t) 1 : (size_t) opt_graph_cache_entries) {
     this->dev        = dev;
     this->dev_ctx    = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     this->mdev.idx   = mdev_idx;
@@ -3180,10 +3204,14 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
 
-    const std::vector<htp_opnode> * nodes_ptr = nullptr;
     std::vector<htp_opnode> computed_nodes;
 
-    bool cache_hit = (graph->uid != 0 && sess->cached_uid == graph->uid);
+    // Look up the split uid before repack/fusion/kparams. The hit flag used by
+    // RTT v2 and the nodes actually enqueued come from the same lookup. With
+    // capacity 1 this reproduces the legacy `cached_uid == graph->uid` test;
+    // uid == 0 is never cached and always returns nullptr.
+    const std::vector<htp_opnode> * nodes_ptr = sess->graph_cache.get(graph->uid);
+    const bool cache_hit = (nodes_ptr != nullptr);
 
     // v2 graph attribution.  Only reached with the trace on and V2=1, so the
     // disabled path keeps its single `if (rtt_enabled)` checks and never calls
@@ -3203,9 +3231,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         }
     }
 
-    if (cache_hit) {
-        nodes_ptr = &sess->cached_nodes;
-    } else {
+    if (!cache_hit) {
         uint64_t rtt_prep_t0_ns = 0;
         if (rtt_graph_v2) {
             rtt_prep_t0_ns = ggml_hexagon_rtt_now_ns();
@@ -3215,7 +3241,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         htp_fusion_tag_graph(graph);
 
-        computed_nodes.reserve(graph->n_nodes);
+        size_t n_compute = 0;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            if (ggml_hexagon_op_is_compute(graph->nodes[i])) {
+                ++n_compute;
+            }
+        }
+        computed_nodes.reserve(n_compute);
 
         for (int i = 0; i < graph->n_nodes; ++i) {
             ggml_tensor * n = graph->nodes[i];
@@ -3235,10 +3267,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         }
 
         if (graph->uid != 0) {
-            sess->cached_uid   = graph->uid;
-            sess->cached_nodes = std::move(computed_nodes);
-            nodes_ptr = &sess->cached_nodes;
-        } else {
+            nodes_ptr = sess->graph_cache.put(graph->uid, std::move(computed_nodes));
+        }
+        if (nodes_ptr == nullptr) {
             nodes_ptr = &computed_nodes;
         }
 
@@ -4430,6 +4461,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
     const char * str_rtt_trace  = getenv("GGML_HEXAGON_RTT_TRACE");
     const char * str_rtt_trace_v2 = getenv("GGML_HEXAGON_RTT_TRACE_V2");
+    const char * str_graph_cache_entries = getenv("GGML_HEXAGON_GRAPH_CACHE_ENTRIES");
 
     // Init Arch first since it affects other defaults
     if (!str_arch) {
@@ -4490,6 +4522,23 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     if (opt_opbufstat) {
         ggml_hexagon_opbufstat_register();
         GGML_LOG_INFO("ggml-hex: opbuf stats enabled (GGML_HEXAGON_OPBUFSTAT=1): per-batch JSONL on stderr\n");
+    }
+    {
+        bool graph_cache_entries_invalid = false;
+        bool graph_cache_entries_clamped = false;
+        opt_graph_cache_entries = (int) ggml_hexagon_graph_cache_capacity(
+            str_graph_cache_entries, graph_cache_entries_invalid, graph_cache_entries_clamped);
+        if (graph_cache_entries_invalid) {
+            GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_GRAPH_CACHE_ENTRIES='%s' is not a positive integer, using %zu\n",
+                          str_graph_cache_entries ? str_graph_cache_entries : "",
+                          GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES);
+        } else if (graph_cache_entries_clamped) {
+            GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_GRAPH_CACHE_ENTRIES='%s' exceeds %zu, clamping to %zu\n",
+                          str_graph_cache_entries ? str_graph_cache_entries : "",
+                          GGML_HEXAGON_GRAPH_CACHE_MAX_ENTRIES, GGML_HEXAGON_GRAPH_CACHE_MAX_ENTRIES);
+        }
+        GGML_LOG_INFO("ggml-hex: split graph cache entries=%d (GGML_HEXAGON_GRAPH_CACHE_ENTRIES)\n",
+                      opt_graph_cache_entries);
     }
     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
     if (str_power_mode) {
