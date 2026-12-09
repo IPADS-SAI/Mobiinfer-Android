@@ -31,6 +31,7 @@ enum htp_fusion_flags {
     HTP_FUSE_WSUM_SHEXP          = (1 << 25), // 33554432
     HTP_FUSE_SCALE_UNARY         = (1 << 26), // 67108864
     HTP_FUSE_SIGMOID_HC_POST     = (1 << 27), // 134217728
+    HTP_FUSE_GDN_GATE_PREP       = (1 << 28), // 268435456
 };
 
 static inline bool htp_fusion_enabled(int flag) {

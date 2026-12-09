@@ -44,6 +44,15 @@ std::string htp_opnode::name() const {
     if (opcode == HTP_OP_GLU_SIGMOID && params[15] == HTP_GLU_VARIANT_RMS_SIGMOID && !fused.empty()) {
         return "RMS_NORM+SIGMOID+MUL";
     }
+    if (opcode == HTP_OP_UNARY_SOFTPLUS && params[15] == HTP_UNARY_VARIANT_ADD_SOFTPLUS && !fused.empty()) {
+        return "ADD+SOFTPLUS";
+    }
+    if (opcode == HTP_OP_UNARY_SOFTPLUS && params[15] == HTP_UNARY_VARIANT_GDN_GATE_PREP && !fused.empty()) {
+        return "GDN_GATE_PREP";
+    }
+    if (opcode == HTP_OP_UNARY_SOFTPLUS && params[15] == HTP_UNARY_VARIANT_GDN_GATE_BETA && !fused.empty()) {
+        return "GDN_GATE_BETA_PREP";
+    }
 
     switch (opcode) {
         case HTP_OP_MDEV_GROUP:    return "MDEV_GROUP";
