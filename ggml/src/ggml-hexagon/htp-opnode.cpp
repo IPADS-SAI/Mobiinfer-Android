@@ -53,6 +53,9 @@ std::string htp_opnode::name() const {
     if (opcode == HTP_OP_UNARY_SOFTPLUS && params[15] == HTP_UNARY_VARIANT_GDN_GATE_BETA && !fused.empty()) {
         return "GDN_GATE_BETA_PREP";
     }
+    if (opcode == HTP_OP_MUL_MAT_ID && params[15] == HTP_MM_VARIANT_SWIGLU_MMID && !fused.empty()) {
+        return "SWIGLU+MUL_MAT_ID";
+    }
 
     switch (opcode) {
         case HTP_OP_MDEV_GROUP:    return "MDEV_GROUP";
