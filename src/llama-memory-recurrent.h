@@ -123,6 +123,8 @@ public:
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
+    // optional FP16 rollback snapshot planes (1..n_rs_seq) when slot 0 stays FP32 in s_l
+    std::vector<ggml_tensor *> s_snap_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
 
@@ -185,6 +187,7 @@ public:
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
+    ggml_tensor * get_s_snap_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;

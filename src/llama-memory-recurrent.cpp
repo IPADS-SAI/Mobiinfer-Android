@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <regex>
 #include <stdexcept>
 
 // task-22 / A4 P0 instrumentation: log the GDN (recurrent) snapshot "generation" bookkeeping so the
@@ -23,6 +25,71 @@ static bool a4_gdn_dbg() {
         return v && *v && *v != '0';
     }();
     return on;
+}
+
+static bool env_is_zero(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+}
+
+// Mirrors htp_fusion_enabled(HTP_FUSE_GDN_CPY) in ggml/src/ggml-hexagon/htp-fusion.h:
+// unset -> default 1 (all enabled); <=0 -> off; 1 -> all; otherwise bit (1 << 6).
+static bool htp_opfusion_gdn_cpy_enabled() {
+    const char * v = std::getenv("GGML_HEXAGON_OPFUSION");
+    if (v == nullptr || *v == '\0') {
+        return true;
+    }
+    const int val = std::atoi(v);
+    if (val <= 0) {
+        return false;
+    }
+    return val == 1 || (val & (1 << 6)) != 0;
+}
+
+// Mirrors opt_opfilter in ggml/src/ggml-hexagon/ggml-hexagon.cpp (icase regex of ops to NOT claim).
+static bool htp_opfilter_excludes_gdn() {
+    const char * v = std::getenv("GGML_HEXAGON_OPFILTER");
+    if (v == nullptr || *v == '\0') {
+        return false;
+    }
+    try {
+        std::regex re(v, std::regex_constants::icase);
+        return std::regex_match("GATED_DELTA_NET", re) || std::regex_match("CPY", re);
+    } catch (...) {
+        return true;
+    }
+}
+
+static bool llama_gdn_fp16_snap_requested(
+        const llama_model & model,
+                ggml_type   type_s,
+                 uint32_t   mem_size,
+                 uint32_t   n_rs_seq,
+                     bool   offload) {
+    if (!offload || type_s != GGML_TYPE_F32 || n_rs_seq == 0 || mem_size != 1) {
+        return false;
+    }
+    if (env_is_zero("LLAMA_Q4_GDN_FP16_SNAP") ||
+        env_is_zero("LLAMA_Q4_GDN_DIRECT_SLOT") ||
+        !htp_opfusion_gdn_cpy_enabled() ||
+        env_is_zero("GGML_HEXAGON_GDN_SELECT") ||
+        htp_opfilter_excludes_gdn() ||
+        q4rsdump::enabled()) {
+        return false;
+    }
+    switch (model.arch) {
+        case LLM_ARCH_QWEN4EXP: {
+            // q4_fused_verify in delta-net-base.cpp requires n_seq_tokens < 8 (i.e. K <= 7 -> n_rs_seq < 7)
+            // and LLAMA_Q4_FUSED_RS_VERIFY=2 so q4_side_snapshots can never run against 1-row s_l[i].
+            const char * fused = std::getenv("LLAMA_Q4_FUSED_RS_VERIFY");
+            return n_rs_seq < 7 && fused != nullptr && fused[0] == '2' && fused[1] == '\0';
+        }
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+            return true;
+        default:
+            return false;
+    }
 }
 
 
@@ -68,8 +135,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer*ggml_tensor_overhead()),
+                // r, s, and optional s_snap per layer, plus the separate PLE conv row where the model has one
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 4u : 3u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -89,7 +156,11 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     r_l.resize(n_layer);
     s_l.resize(n_layer);
+    s_snap_l.resize(n_layer);
     p_l.resize(n_layer);
+
+    const bool fp16_snap_req = llama_gdn_fp16_snap_requested(model, type_s, mem_size, n_rs_seq, offload);
+    uint32_t n_fp16_snap_layers = 0;
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -139,11 +210,26 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
         const uint32_t n_rows = (uint32_t) n_rows64;
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
-        ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
-        s_l[i] = s;
+
+        const bool layer_fp16_snap = fp16_snap_req && offload && std::strncmp(dev_name, "HTP", 3) == 0;
+        if (layer_fp16_snap) {
+            // Slot 0 stays 100% FP32 in s_l[i]; rollback snapshot planes 1..n_rs_seq live in FP16 s_snap_l[i].
+            const uint32_t n_snap_rows = (uint32_t) ((uint64_t) mem_size * n_rs_seq);
+            ggml_tensor * s      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(), mem_size);
+            ggml_tensor * s_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, hparams.n_embd_s(), n_snap_rows);
+            ggml_format_name(s, "cache_s_l%d", i);
+            ggml_format_name(s_snap, "cache_s_snap_l%d", i);
+            s_l[i]      = s;
+            s_snap_l[i] = s_snap;
+            n_fp16_snap_layers++;
+        } else {
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+            ggml_format_name(s, "cache_s_l%d", i);
+            s_l[i]      = s;
+            s_snap_l[i] = nullptr;
+        }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -169,10 +255,11 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_s = size_s_bytes();
         const size_t memory_size_p = size_p_bytes();
 
+        const char * s_type_str = n_fp16_snap_layers > 0 ? "f32+f16_snap" : ggml_type_name(type_s);
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
-                ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
+                s_type_str, (float)memory_size_s / (1024.0f * 1024.0f),
                 ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
     }
 }
@@ -879,6 +966,11 @@ size_t llama_memory_recurrent::size_s_bytes() const {
             size_s_bytes += ggml_nbytes(s);
         }
     }
+    for (const auto & s_snap : s_snap_l) {
+        if (s_snap != nullptr) {
+            size_s_bytes += ggml_nbytes(s_snap);
+        }
+    }
 
     return size_s_bytes;
 }
@@ -1085,9 +1177,31 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
             for (const auto & range : cell_ranges) {
-                const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * s_size_row;
-                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                if (s_snap_l[il] != nullptr && range.second > size) {
+                    const size_t n_embd_s = hparams.n_embd_s();
+                    const size_t snap_row_bytes = ggml_row_size(s_snap_l[il]->type, n_embd_s);
+                    std::vector<ggml_fp16_t> tmp_f16;
+                    std::vector<float> tmp_f32;
+                    for (uint32_t row = range.first; row < range.second; ++row) {
+                        if (row < size) {
+                            io.write_tensor(s_l[il], (size_t) row * s_size_row, s_size_row);
+                        } else {
+                            const uint32_t snap_row = row - size;
+                            tmp_f16.resize(n_embd_s);
+                            tmp_f32.resize(n_embd_s);
+                            ggml_backend_tensor_get(s_snap_l[il], tmp_f16.data(),
+                                    (size_t) snap_row * snap_row_bytes, snap_row_bytes);
+                            for (size_t j = 0; j < n_embd_s; ++j) {
+                                tmp_f32[j] = ggml_fp16_to_fp32(tmp_f16[j]);
+                            }
+                            io.write(tmp_f32.data(), n_embd_s * sizeof(float));
+                        }
+                    }
+                } else {
+                    const size_t range_size = range.second - range.first;
+                    const size_t buf_size = range_size * s_size_row;
+                    io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                }
             }
         }
     } else {
@@ -1431,6 +1545,10 @@ ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
     return mem->s_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_snap_l(int32_t il) const {
+    return mem->s_snap_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {

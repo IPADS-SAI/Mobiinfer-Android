@@ -562,6 +562,39 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         (*fused_env == '1' || (*fused_env == '2' && mem_size == 1 && n_seqs == 1));
     const bool q4_side_snapshots = keep && arch == LLM_ARCH_QWEN4EXP && !q4_fused_verify;
     const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+    ggml_tensor * ssm_snaps_all = mctx_cur->get_s_snap_l(il);
+    GGML_ASSERT(ssm_snaps_all == nullptr || (cparams.fused_gdn_ar && cparams.fused_gdn_ch && n_seqs == 1));
+
+    // When FP16 rollback snapshots are enabled, ssm_states_all has only 1 row (slot 0, FP32)
+    // and rollback planes 1..n_rs_seq live in FP16 ssm_snaps_all. Wire gdn->src[5..7] directly
+    // during graph build so:
+    //   1. gallocr keeps inp->s_copy_main (and its HTP input_cpy) live through gdn on ALL layers
+    //      including the last GDN layer, and
+    //   2. the build_rs GET_ROWS node is never executed (preventing OOB on 1-row ssm_states_all).
+    auto wire_direct_fp16_snap = [&](ggml_tensor * gdn_node) {
+        if (ssm_snaps_all == nullptr || n_seqs != 1 || gdn_node == nullptr ||
+            gdn_node->op != GGML_OP_GATED_DELTA_NET || inp == nullptr || inp->s_copy_main == nullptr) {
+            return;
+        }
+        ggml_tensor * gr = nullptr;
+        if (s != nullptr) {
+            if (s->op == GGML_OP_GET_ROWS) {
+                gr = s;
+            } else if (s->op == GGML_OP_RESHAPE && s->view_src != nullptr &&
+                       s->view_offs == 0 && s->view_src->op == GGML_OP_GET_ROWS) {
+                gr = s->view_src;
+            }
+        }
+        if (gr != nullptr && gr->src[0] != nullptr && gr->src[1] == inp->s_copy_main &&
+            (gr->src[0] == ssm_states_all || gr->src[0]->view_src == ssm_states_all)) {
+            gdn_node->src[5] = ssm_states_all;
+            gdn_node->src[6] = inp->s_copy_main;
+            gdn_node->src[7] = ssm_snaps_all;
+            gr->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+        } else {
+            gdn_node->src[7] = ssm_snaps_all;
+        }
+    };
 
     if (!keep || q4_side_snapshots) {
         auto attn_out = build_delta_net(q, k, v, g, b, s, il);
@@ -569,6 +602,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor * new_state = attn_out.second;
         cb(output, "attn_output", il);
         cb(new_state, "new_state", il);
+
+        if (output != nullptr && output->op == GGML_OP_VIEW && output->view_src != nullptr) {
+            wire_direct_fp16_snap(output->view_src);
+        }
 
         // slot 0 is the current state and is written only by the K=1 op
         ggml_build_forward_expand(gf,
@@ -631,6 +668,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    wire_direct_fp16_snap(gdn_out);
     if (n_seq_tokens > 1) {
         cb(gdn_out, LLAMA_TENSOR_NAME_FGDN_CH, il);
     } else {
@@ -657,9 +695,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     // contiguous single-cell/single-sequence cache, so the existing GDN+CPY
     // backend fusion can write all states directly as it does for Qwen3.5.
     if (q4_fused_verify && mem_size == 1 && n_seqs == 1) {
-        for (int64_t plane = 0; plane < n_written; ++plane) {
-            q4gdnstate::add(ssm_states_all, (size_t)(kv_head + plane * mem_size) * row_size,
-                    row_size, il, (int32_t)plane);
+        if (ssm_snaps_all != nullptr) {
+            q4gdnstate::add(ssm_states_all, (size_t) kv_head * row_size, row_size, il, 0);
+        } else {
+            for (int64_t plane = 0; plane < n_written; ++plane) {
+                q4gdnstate::add(ssm_states_all, (size_t)(kv_head + plane * mem_size) * row_size,
+                        row_size, il, (int32_t)plane);
+            }
         }
     }
     if (q4_fused_verify && *fused_env == '1') {
@@ -671,6 +713,44 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
                 ssm_states_all->nb[1], (size_t) (kv_head + plane * mem_size) * row_size);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_plane, dst_plane));
         }
+        return output;
+    }
+
+    if (ssm_snaps_all != nullptr) {
+        // Split FP32 live slot 0 + FP16 rollback snapshot planes 1..n_written-1.
+        // Slot 0 remains 100% FP32 in ssm_states_all; HTP fuses both CPYs into GDN.
+        ggml_tensor * src0 = ggml_view_2d(ctx0, gdn_out,
+            D, n_seqs,
+            ggml_row_size(gdn_out->type, D),
+            ggml_row_size(gdn_out->type, attn_score_elems));
+
+        ggml_tensor * dst0 = ggml_view_2d(ctx0, ssm_states_all,
+            D, n_seqs,
+            ssm_states_all->nb[1],
+            (size_t) kv_head * row_size);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src0, dst0));
+
+        if (n_written > 1) {
+            const size_t snap_row_size = hparams.n_embd_s() * ggml_element_size(ssm_snaps_all);
+            // View as [S_v, S_v * H_v, n_written - 1] (row width S_v instead of D) so the unfused
+            // F32->F16 CPY passes htp_kparams_solve_cpy VTCM layout (1.5 MiB <= 8 MiB) during
+            // ggml_backend_sched op assignment before fuse_gdn_cpy() folds it into GDN.
+            ggml_tensor * src_snaps = ggml_view_3d(ctx0, gdn_out,
+                S_v, S_v * H_v, n_written - 1,
+                ggml_row_size(gdn_out->type, S_v),
+                ggml_row_size(gdn_out->type, state_size_per_snap),
+                ggml_row_size(gdn_out->type, attn_score_elems + state_size_per_snap));
+
+            ggml_tensor * dst_snaps = ggml_view_3d(ctx0, ssm_snaps_all,
+                S_v, S_v * H_v, n_written - 1,
+                ggml_row_size(ssm_snaps_all->type, S_v),
+                (size_t) mem_size * snap_row_size,
+                (size_t) kv_head * snap_row_size);
+
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_snaps, dst_snaps));
+        }
+
         return output;
     }
 

@@ -370,14 +370,14 @@ static bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & p
 
 static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     GGML_UNUSED(sess);
-    if (prev.opcode != HTP_OP_GATED_DELTA_NET || prev.outputs.size() != 1) return false;
+    if (prev.opcode != HTP_OP_GATED_DELTA_NET || prev.outputs.empty() || prev.outputs.size() > 2) return false;
 
-    const ggml_tensor * gdn_out  = prev.dst();
+    const ggml_tensor * gdn_out  = prev.outputs[0];
     const ggml_tensor * cpy_node = cur.node;
     const ggml_tensor * cpy_src  = cur.src0();
     const ggml_tensor * cpy_dst  = cur.dst();
 
-    if (gdn_out->type != GGML_TYPE_F32 || cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F32) return false;
+    if (gdn_out->type != GGML_TYPE_F32 || cpy_src->type != GGML_TYPE_F32) return false;
     if ((gdn_out->flags & GGML_TENSOR_FLAG_OUTPUT) || (cpy_node->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
 
     const ggml_tensor * v = prev.node->src[2];
@@ -392,17 +392,47 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
     const int64_t D         = S_v * S_v * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
-    if (cpy_src->op != GGML_OP_VIEW || !htp_same_tensor_data(cpy_src->view_src, gdn_out) ||
-        cpy_src->view_offs != tail_off || !ggml_is_contiguous(cpy_src)) {
-        return false;
+    if (prev.outputs.size() == 1) {
+        if (cpy_dst->type != GGML_TYPE_F32) return false;
+        if (cpy_src->op != GGML_OP_VIEW || !htp_same_tensor_data(cpy_src->view_src, gdn_out) ||
+            cpy_src->view_offs != tail_off || !ggml_is_contiguous(cpy_src)) {
+            return false;
+        }
+        const bool match_all   = (cpy_dst->ne[2] == n_written);
+        const bool match_slot0 = (cpy_dst->ne[2] == 1 && n_written > 1);
+        if (cpy_dst->ne[0] != D || cpy_dst->ne[1] != n_seqs || (!match_all && !match_slot0) ||
+            !ggml_is_contiguous(cpy_dst)) {
+            return false;
+        }
+        prev.outputs.push_back(cpy_dst);
+        prev.fused.push_back(cur.node);
+        return true;
     }
 
-    if (cpy_dst->ne[0] != D || cpy_dst->ne[1] != n_seqs || cpy_dst->ne[2] != n_written || !ggml_is_contiguous(cpy_dst)) {
+    // Second CPY fusion: FP16 rollback snapshot planes 1..n_written-1 -> dsts[2]
+    if (prev.outputs[1]->type != GGML_TYPE_F32 || prev.outputs[1]->ne[2] != 1 || n_written <= 1) {
+        return false;
+    }
+    if (cpy_dst->type != GGML_TYPE_F16) return false;
+
+    const size_t snap_src_off = tail_off + (size_t) D * (size_t) n_seqs * sizeof(float);
+    if (cpy_src->op != GGML_OP_VIEW || !htp_same_tensor_data(cpy_src->view_src, gdn_out) ||
+        cpy_src->view_offs != snap_src_off || !ggml_is_contiguous(cpy_src)) {
+        return false;
+    }
+    const bool shape_flat = (cpy_dst->ne[0] == D && cpy_dst->ne[1] == n_seqs &&
+                             cpy_dst->ne[2] == n_written - 1 && cpy_dst->ne[3] == 1);
+    const bool shape_sv   = (n_seqs == 1 && cpy_dst->ne[0] == S_v && cpy_dst->ne[1] == S_v * H &&
+                             cpy_dst->ne[2] == n_written - 1 && cpy_dst->ne[3] == 1);
+    if ((!shape_flat && !shape_sv) || !ggml_are_same_shape(cpy_src, cpy_dst) ||
+        !ggml_is_contiguous(cpy_dst)) {
         return false;
     }
 
     prev.outputs.push_back(cpy_dst);
     prev.fused.push_back(cur.node);
+    auto * kp = prev.kparams<htp_gdn_kernel_params>();
+    kp->flags |= HTP_GDN_FLAG_FP16_SNAP_OUT;
     return true;
 }
 
@@ -868,6 +898,172 @@ int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
     return f;
 }
 
+static void htp_fusion_elide_gdn_get_rows(struct ggml_cgraph * graph) {
+    if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_GDN_CPY)) {
+        return;
+    }
+    const char * env_direct = getenv("LLAMA_Q4_GDN_DIRECT_SLOT");
+    if (env_direct != nullptr && env_direct[0] == '0' && env_direct[1] == '\0') {
+        return;
+    }
+
+    for (int i_gdn = 0; i_gdn < graph->n_nodes; ++i_gdn) {
+        ggml_tensor * gdn = graph->nodes[i_gdn];
+        if (!gdn || gdn->op != GGML_OP_GATED_DELTA_NET ||
+            (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            gdn->src[6] != nullptr ||
+            strstr(gdn->name, "/q4_nf") != nullptr) {
+            continue;
+        }
+        const ggml_tensor * v = gdn->src[2];
+        if (!v || v->ne[3] != 1) {
+            continue;
+        }
+        const int64_t S_v = v->ne[0];
+        const int64_t H   = v->ne[1];
+        if (S_v <= 0 || S_v > 128 || H <= 0) {
+            continue;
+        }
+        const int64_t D = S_v * S_v * H;
+
+        ggml_tensor * state_in = gdn->src[5];
+        if (!state_in) {
+            continue;
+        }
+
+        ggml_tensor * res_node = nullptr;
+        ggml_tensor * gr       = nullptr;
+        if (state_in->op == GGML_OP_GET_ROWS) {
+            gr = state_in;
+        } else if (state_in->op == GGML_OP_RESHAPE &&
+                   state_in->view_src != nullptr &&
+                   state_in->view_offs == 0 &&
+                   state_in->view_src->op == GGML_OP_GET_ROWS) {
+            res_node = state_in;
+            gr       = state_in->view_src;
+        } else {
+            continue;
+        }
+
+        if (res_node != nullptr) {
+            if ((res_node->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                continue;
+            }
+            int i_res = -1;
+            for (int j = i_gdn - 1; j >= 0; --j) {
+                if (graph->nodes[j] == res_node) {
+                    i_res = j;
+                    break;
+                }
+            }
+            if (i_res < 0 || ggml_node_get_use_count(graph, i_res) != 1) {
+                continue;
+            }
+        }
+
+        int i_gr = -1;
+        for (int j = i_gdn - 1; j >= 0; --j) {
+            if (graph->nodes[j] == gr) {
+                i_gr = j;
+                break;
+            }
+        }
+        if (i_gr < 0 ||
+            (gr->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (gr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_node_get_use_count(graph, i_gr) != 1) {
+            continue;
+        }
+        if (gr->type != GGML_TYPE_F32 || gr->ne[0] != D ||
+            gr->ne[1] != 1 || gr->ne[2] != 1 || gr->ne[3] != 1 ||
+            !ggml_is_contiguous(gr)) {
+            continue;
+        }
+
+        ggml_tensor * cache_table = gr->src[0];
+        ggml_tensor * slot_idx    = gr->src[1];
+        if (!cache_table || !slot_idx ||
+            cache_table->type != GGML_TYPE_F32 || !ggml_is_contiguous(cache_table) ||
+            cache_table->ne[0] != D || cache_table->ne[1] < 1 ||
+            cache_table->ne[2] != 1 || cache_table->ne[3] != 1 ||
+            cache_table->data == nullptr) {
+            continue;
+        }
+        if (slot_idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(slot_idx) ||
+            ggml_nelements(slot_idx) != 1 || slot_idx->data == nullptr) {
+            continue;
+        }
+
+        ggml_tensor * snap_in = gdn->src[7];
+        if (snap_in != nullptr) {
+            if (snap_in->type != GGML_TYPE_F16 || !ggml_is_contiguous(snap_in) ||
+                snap_in->ne[0] != D || snap_in->ne[1] < 1 ||
+                snap_in->ne[2] != 1 || snap_in->ne[3] != 1 ||
+                snap_in->data == nullptr) {
+                continue;
+            }
+        }
+
+        bool hazard = false;
+        for (int m = i_gr + 1; m < i_gdn; ++m) {
+            const ggml_tensor * u = graph->nodes[m];
+            if (!u || u == res_node) {
+                continue;
+            }
+            if (ggml_op_is_empty(u->op) || ggml_is_empty(u) || (u->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+            if (htp_tensors_overlap(u, cache_table) ||
+                htp_tensors_overlap(u, slot_idx) ||
+                (snap_in && htp_tensors_overlap(u, snap_in)) ||
+                htp_tensors_overlap(u, gr)) {
+                hazard = true;
+                break;
+            }
+            if (u->op == GGML_OP_CPY && u->src[1] &&
+                (htp_tensors_overlap(u->src[1], cache_table) ||
+                 htp_tensors_overlap(u->src[1], slot_idx) ||
+                 (snap_in && htp_tensors_overlap(u->src[1], snap_in)) ||
+                 htp_tensors_overlap(u->src[1], gr))) {
+                hazard = true;
+                break;
+            }
+            for (int si = 0; si < GGML_MAX_SRC; ++si) {
+                if (u->src[si] && htp_tensors_overlap(u->src[si], gr)) {
+                    hazard = true;
+                    break;
+                }
+            }
+            if (hazard) {
+                break;
+            }
+        }
+        if (hazard) {
+            continue;
+        }
+
+        for (int si = 0; si < 5; ++si) {
+            const ggml_tensor * in = gdn->src[si];
+            if (in && (htp_tensors_overlap(in, cache_table) ||
+                       htp_tensors_overlap(in, slot_idx) ||
+                       (snap_in && htp_tensors_overlap(in, snap_in)))) {
+                hazard = true;
+                break;
+            }
+        }
+        if (hazard ||
+            htp_tensors_overlap(gdn, cache_table) ||
+            htp_tensors_overlap(gdn, slot_idx) ||
+            (snap_in && htp_tensors_overlap(gdn, snap_in))) {
+            continue;
+        }
+
+        gr->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+        gdn->src[5] = cache_table;
+        gdn->src[6] = slot_idx;
+    }
+}
+
 void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
@@ -962,6 +1158,8 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
             }
         }
     }
+
+    htp_fusion_elide_gdn_get_rows(graph);
 }
 
 bool htp_fusion_try_fuse_weighted_sum(const struct ggml_hexagon_session * sess, struct htp_opnode & mul_op, const struct htp_opnode & add_op) {
@@ -1209,7 +1407,7 @@ bool htp_fusion_try_fuse_l2_gdn(
     htp_opnode & gdn = ops[n_ops - 1];
     if (gdn.opcode != HTP_OP_GATED_DELTA_NET || op_flags[n_ops - 1] != 0) return false;
     if (gdn.node && strstr(gdn.node->name, "/q4_nf") != nullptr) return false;
-    if (gdn.inputs.size() != 6 || gdn.outputs.empty()) return false;
+    if (gdn.inputs.size() < 6 || gdn.inputs.size() > 8 || gdn.outputs.empty()) return false;
 
     const auto * kp = gdn.kparams<htp_gdn_kernel_params>();
     if (kp->kernel_type != HTP_GDN_KERNEL_HMX_CHUNKED || kp->S_v != 128 || kp->l2_norm_qk != 0) return false;

@@ -531,8 +531,10 @@ static bool htp_kparams_solve_gated_delta_net(
     const struct ggml_tensor * v     = op->src[2];
     const struct ggml_tensor * g     = op->src[3];
     const struct ggml_tensor * beta  = op->src[4];
-    const struct ggml_tensor * state = op->src[5];
-    const struct ggml_tensor * dst   = op;
+    const struct ggml_tensor * state    = op->src[5];
+    const struct ggml_tensor * slot_idx = op->src[6];
+    const struct ggml_tensor * snap_in  = op->src[7];
+    const struct ggml_tensor * dst      = op;
 
     if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
         g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 ||
@@ -563,9 +565,36 @@ static bool htp_kparams_solve_gated_delta_net(
     if ((g->ne[0] != 1 && g->ne[0] != S_v) || beta->ne[0] != 1) {
         return false;
     }
-    if (state->ne[0] != S_v || state->ne[1] != S_v || state->ne[2] != H || state->ne[3] != n_seqs) {
-        return false;
+
+    const int64_t D = S_v * S_v * H;
+    uint32_t gdn_flags = 0;
+    uint32_t state_seq_stride = 0;
+
+    if (slot_idx != nullptr) {
+        if (n_seqs != 1 || slot_idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(slot_idx) ||
+            ggml_nelements(slot_idx) != 1) {
+            return false;
+        }
+        if (state->ne[0] != D || state->ne[1] < 1 || state->ne[2] != 1 || state->ne[3] != 1) {
+            return false;
+        }
+        gdn_flags |= HTP_GDN_FLAG_DIRECT_SLOT;
+        state_seq_stride = (uint32_t) D;
+    } else {
+        if (state->ne[0] != S_v || state->ne[1] != S_v || state->ne[2] != H || state->ne[3] != n_seqs) {
+            return false;
+        }
+        state_seq_stride = (uint32_t) (state->nb[3] / sizeof(float));
     }
+
+    if (snap_in != nullptr) {
+        if (n_seqs != 1 || snap_in->type != GGML_TYPE_F16 || !ggml_is_contiguous(snap_in) ||
+            snap_in->ne[0] != D || snap_in->ne[1] < 1 || snap_in->ne[2] != 1 || snap_in->ne[3] != 1) {
+            return false;
+        }
+        gdn_flags |= HTP_GDN_FLAG_FP16_SNAP_IN;
+    }
+
     if (dst->ne[0] != S_v * H || dst->ne[1] != n_tokens * n_seqs + S_v * n_seqs * K ||
         dst->ne[2] != 1 || dst->ne[3] != 1) {
         return false;
@@ -614,9 +643,10 @@ static bool htp_kparams_solve_gated_delta_net(
     kparams->K                   = (uint32_t) K;
     kparams->total_rows          = total_rows;
     kparams->kda                 = (g->ne[0] == S_v) ? 1 : 0;
-    kparams->state_seq_stride    = (uint32_t) (state->nb[3] / sizeof(float));
+    kparams->state_seq_stride    = state_seq_stride;
     kparams->state_size_per_snap = (uint32_t) (S_v * S_v * H * n_seqs);
     kparams->scale               = 1.0f / sqrtf((float) S_v);
+    kparams->flags               = gdn_flags;
 
     if (H > 0)        kparams->div_H   = init_fastdiv_values((uint32_t) H);
     if (q->ne[1] > 0) kparams->div_q1  = init_fastdiv_values((uint32_t) q->ne[1]);
