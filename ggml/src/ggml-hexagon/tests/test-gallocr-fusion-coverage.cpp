@@ -945,13 +945,18 @@ static int test_safety_edge_cases() {
             ggml_free(ctx);
         };
 
-        bool b_fused = false, b_ov = false, a_fused = false, a_ov = false;
-        size_t b_bytes = 0, a_bytes = 0;
+        bool b_fused = false, b_ov = false, a_fused = false, a_ov = false, def_fused = false, def_ov = false;
+        size_t b_bytes = 0, a_bytes = 0, def_bytes = 0;
+        setenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "0", 1);
+        run_once("1", def_fused, def_ov, def_bytes);
+        setenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "1", 1);
         run_once("0", b_fused, b_ov, b_bytes);
         run_once("1", a_fused, a_ov, a_bytes);
-        std::printf("  ov_gate_up stress %-10s | BEFORE: ov=%d fused=%d (%.2f MiB) -> AFTER: ov=%d fused=%d (%.2f MiB)\n",
-                    label, (int) b_ov, (int) b_fused, b_bytes / (1024.0 * 1024.0),
+        std::printf("  ov_gate_up stress %-10s | DEF: fused=%d (%.2f MiB) | HMX=1 BEFORE: ov=%d fused=%d (%.2f MiB) -> AFTER: ov=%d fused=%d (%.2f MiB)\n",
+                    label, (int) def_fused, def_bytes / (1024.0 * 1024.0),
+                    (int) b_ov, (int) b_fused, b_bytes / (1024.0 * 1024.0),
                     (int) a_ov, (int) a_fused, a_bytes / (1024.0 * 1024.0));
+        check(!def_fused && def_bytes == b_bytes, "default HMX=0 skips HMX SWIGLU+MMID and avoids peak RAM inflation");
         check(b_ov && !b_fused, "baseline reproduces ov_gate_up HMX fusion miss");
         check(!a_ov && a_fused, "fusion layout eliminates ov_gate_up and unlocks HMX fusion");
     };
@@ -960,6 +965,7 @@ static int test_safety_edge_cases() {
     run_ov_stress("split_ov",  moe_mode::PREFILL_SPLIT_OVERLAP);
     run_ov_stress("merged_gu", moe_mode::MERGED_GATE_UP);
     run_ov_stress("silu_mul",  moe_mode::SILU_MUL);
+    unsetenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
 
     return fails;
 }
@@ -990,6 +996,31 @@ int main(int argc, char ** argv) {
         { "prefill T=1024 split_ov+hole", 1024, moe_mode::PREFILL_SPLIT_OVERLAP, false, true  },
     };
 
+    // First verify default mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=0):
+    // HVX decode/verify (T<=32) is 100% fused, HMX prefill (T>32) is unfused with +0.00 MiB gallocr delta,
+    // and DSV4_HC_POST+RMS_NORM+MUL is 100% fused across all scenarios.
+    unsetenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
+    std::printf("=== Default mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=0: HVX-only SWIGLU+MMID) ===\n");
+    for (const auto & sc : cases) {
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "0", 1);
+        fusion_stats b = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, false);
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+        fusion_stats a = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, false);
+        const int expected_fused = a.swiglu_mmid_total - a.swiglu_mmid_hmx_total;
+        if (!a.live_range_ok || a.swiglu_mmid_fused != expected_fused || a.swiglu_mmid_hmx_fused != 0 ||
+            a.hc_post_rms_mul_fused != a.hc_post_total || a.hc_post_res_partial_ov != 0 || a.hc_post_x_ov != 0 ||
+            (sc.nt > 32 && a.gallocr_bytes > b.gallocr_bytes)) {
+            std::printf("  FAIL default %s: swiglu=%d/%d (exp %d) hc=%d/%d bytes=%zu->%zu\n",
+                        sc.label, a.swiglu_mmid_fused, a.swiglu_mmid_total, expected_fused,
+                        a.hc_post_rms_mul_fused, a.hc_post_total, b.gallocr_bytes, a.gallocr_bytes);
+            failures++;
+        }
+    }
+    std::printf("  default mode checks complete (failures=%d)\n\n", failures);
+
+    // Next verify opt-in HMX mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1):
+    setenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "1", 1);
+    std::printf("=== Opt-in HMX mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1) ===\n");
     std::printf("%-29s | %-23s | %-24s | %-27s\n",
                 "Scenario", "gallocr buf (B -> A, d)", "SWIGLU+MMID HMX (B -> A)", "HC_POST+RMS+MUL (B -> A)");
     std::printf("------------------------------+-------------------------+--------------------------+----------------------------\n");

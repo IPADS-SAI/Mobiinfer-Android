@@ -2901,7 +2901,8 @@ typedef struct {
     const float                   * src_up;
     uint32_t                        n_tasks;
     uint32_t                        n_tot_chunks;
-    uint32_t                        n_chunks_per_task;
+    uint32_t                        pairs_base;
+    uint32_t                        pairs_rem;
     uint32_t                        k_block;
     uint32_t                        cur_a;
     uint32_t                        mapping_stride;
@@ -2922,7 +2923,8 @@ typedef struct {
     float                         * dst;
     uint32_t                        n_tasks;
     uint32_t                        n_tot_chunks;
-    uint32_t                        n_chunks_per_task;
+    uint32_t                        pairs_base;
+    uint32_t                        pairs_rem;
     uint32_t                        n_cols;
     uint32_t                        cur_a;
     uint32_t                        mapping_stride;
@@ -2932,20 +2934,44 @@ typedef struct {
     uint32_t                        cne1;
 } output_transfer_scattered_task_state_t;
 
+typedef struct {
+    activation_transfer_gathered_task_state_t act;
+    tiled_dequantize_state_t                  dq;
+} hmx_mmid_gather_dequant_state_t;
+
+static inline void hmx_mmid_pair_slice(uint32_t i, uint32_t pairs_base, uint32_t pairs_rem,
+                                       uint32_t * vtcm_start_row_out, uint32_t * max_rows_out) {
+    const uint32_t pair_start = (i < pairs_rem)
+        ? i * (pairs_base + 1u)
+        : pairs_rem * (pairs_base + 1u) + (i - pairs_rem) * pairs_base;
+    const uint32_t my_pairs = pairs_base + (i < pairs_rem ? 1u : 0u);
+    *vtcm_start_row_out = pair_start * 2u;
+    *max_rows_out       = my_pairs * 2u;
+}
+
 static void transfer_activation_chunk_gathered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
     const activation_transfer_gathered_task_state_t * st = data;
     struct htp_thread_trace * tr = th->trace;
-    const int vtcm_start_row = i * st->n_chunks_per_task;
-    const int start_row = st->start_row + vtcm_start_row;
-    const int remaining = MIN((int) st->cne1 - start_row, (int) st->n_tot_chunks - vtcm_start_row);
-    const int n_rows = MIN(remaining, (int) st->n_chunks_per_task);
-    if (n_rows <= 0) {
+    if (i >= st->n_tasks) {
         return;
     }
 
-    // Only the last active worker initializes padding in the shared activation tile.
-    const uint32_t write_rows = n_rows == remaining
-        ? hex_align_up(st->n_tot_chunks, HTP_MM_HMX_TILE_N_ROWS) - vtcm_start_row : (uint32_t) n_rows;
+    uint32_t vtcm_start_row_u = 0;
+    uint32_t max_rows_u = 0;
+    hmx_mmid_pair_slice(i, st->pairs_base, st->pairs_rem, &vtcm_start_row_u, &max_rows_u);
+    const int vtcm_start_row = (int) vtcm_start_row_u;
+    const int start_row = (int) st->start_row + vtcm_start_row;
+    const int remaining = MAX(0, MIN((int) st->cne1 - start_row, (int) st->n_tot_chunks - vtcm_start_row));
+    const int n_rows = MIN(remaining, (int) max_rows_u);
+    const bool is_last = (i + 1u == st->n_tasks);
+    if (n_rows <= 0 && !is_last) {
+        return;
+    }
+
+    // Only the last active worker initializes trailing padding rows in the shared activation tile.
+    const uint32_t padded_tot = hex_align_up(st->n_tot_chunks, HTP_MM_HMX_TILE_N_ROWS);
+    const uint32_t write_rows = is_last ? (padded_tot - (uint32_t) vtcm_start_row) : (uint32_t) n_rows;
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, i);
     if (st->src_up) {
@@ -2972,22 +2998,37 @@ static void transfer_activation_chunk_gathered_worker_fn(const htp_thread_t * th
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, i);
 }
 
+static void hmx_mmid_gather_and_dequant_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    hmx_mmid_gather_dequant_state_t * st = (hmx_mmid_gather_dequant_state_t *) data;
+    if (i < st->act.n_tasks) {
+        transfer_activation_chunk_gathered_worker_fn(th, st->act.n_tasks, i, &st->act);
+    }
+    if (i < st->dq.n_tasks) {
+        dequantize_tiled_worker_loop(th, n, i, &st->dq);
+    }
+}
+
 static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data) {
+    (void) n;
     output_transfer_scattered_task_state_t *st = data;
     struct htp_thread_trace * tr = th->trace;
-    int chunk_idx = i;
-    int chunk_size = st->n_chunks_per_task;
-    int vtcm_start_row = chunk_idx * chunk_size;
-    int start_row = st->start_row + vtcm_start_row;
+    if (i >= st->n_tasks) {
+        return;
+    }
+    uint32_t vtcm_start_row_u = 0;
+    uint32_t max_rows_u = 0;
+    hmx_mmid_pair_slice(i, st->pairs_base, st->pairs_rem, &vtcm_start_row_u, &max_rows_u);
+    const int vtcm_start_row = (int) vtcm_start_row_u;
+    const int start_row = (int) st->start_row + vtcm_start_row;
     const int remaining = MIN((int) st->cne1 - start_row, (int) st->n_tot_chunks - vtcm_start_row);
-    const int n_rows = MIN(remaining, chunk_size);
+    const int n_rows = MIN(remaining, (int) max_rows_u);
     if (n_rows > 0) {
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, chunk_idx);
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
         transfer_output_chunk_fp16_to_fp32_scattered(
             st->dst, st->vtcm_src, start_row, vtcm_start_row, n_rows, st->n_cols,
             st->matrix_rows, st->cur_a, st->mapping_stride,
             st->dst_nb1, st->dst_nb2, st->cne1);
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, chunk_idx);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
     }
 }
 
@@ -4074,6 +4115,60 @@ static int hmx_mm_batched(struct htp_context *ctx, const hmx_mm_batched_params_t
     return 0;
 }
 
+static inline void hmx_mmid_init_act_gather_state(
+            activation_transfer_gathered_task_state_t * state,
+            __fp16 *dst,
+            const float *src,
+            const float *src_up,
+            int start_row,
+            int n_rows,
+            int k_block,
+            const struct mmid_row_mapping *matrix_rows,
+            int cur_a,
+            int mapping_stride,
+            int ne11,
+            size_t nb11,
+            size_t nb12,
+            size_t up_nb1,
+            size_t up_nb2,
+            int cne1,
+            int n_hvx,
+            int k_valid) {
+    const int valid_rows = (start_row < cne1) ? MIN(n_rows, cne1 - start_row) : 0;
+    uint32_t actual_hvx = 1u;
+    uint32_t pairs_base = 0u;
+    uint32_t pairs_rem  = 0u;
+    if (valid_rows > 0) {
+        const uint32_t n_pairs = ((uint32_t) valid_rows + 1u) / 2u;
+        actual_hvx = MIN((uint32_t) n_hvx, n_pairs);
+        pairs_base = n_pairs / actual_hvx;
+        pairs_rem  = n_pairs % actual_hvx;
+    }
+
+    *state = (activation_transfer_gathered_task_state_t) {
+        .dst            = dst,
+        .src            = src,
+        .src_up         = src_up,
+        .n_tasks        = actual_hvx,
+        .n_tot_chunks   = (uint32_t) n_rows,
+        .pairs_base     = pairs_base,
+        .pairs_rem      = pairs_rem,
+        .k_block        = (uint32_t) k_block,
+        .matrix_rows    = matrix_rows,
+        .cur_a          = (uint32_t) cur_a,
+        .mapping_stride = (uint32_t) mapping_stride,
+        .ne11           = (uint32_t) ne11,
+        .ne11_div       = ne11 > 1 ? init_fastdiv_values(ne11) : (struct fastdiv_values){0, 0},
+        .nb11           = nb11,
+        .nb12           = nb12,
+        .up_nb1         = up_nb1,
+        .up_nb2         = up_nb2,
+        .start_row      = (uint32_t) start_row,
+        .cne1           = (uint32_t) cne1,
+        .k_valid        = (uint32_t) k_valid,
+    };
+}
+
 static void transfer_activation_chunk_gathered_threaded(
             struct htp_context *ctx,
             __fp16 *dst,
@@ -4094,34 +4189,11 @@ static void transfer_activation_chunk_gathered_threaded(
             int n_hvx,
             int k_valid) {
     if (n_rows <= 0) return;
-    int chunks_per_hvx = hmx_ceil_div(n_rows, n_hvx);
-    chunks_per_hvx = hex_align_up(chunks_per_hvx, 2);
-
-    int actual_hvx = hmx_ceil_div(n_rows, chunks_per_hvx);
-
-    activation_transfer_gathered_task_state_t state = {
-        .dst               = dst,
-        .src               = src,
-        .src_up            = src_up,
-        .n_tasks           = actual_hvx,
-        .n_tot_chunks      = n_rows,
-        .n_chunks_per_task = chunks_per_hvx,
-        .k_block           = k_block,
-        .matrix_rows       = matrix_rows,
-        .cur_a             = cur_a,
-        .mapping_stride    = mapping_stride,
-        .ne11              = ne11,
-        .ne11_div          = ne11 > 1 ? init_fastdiv_values(ne11) : (struct fastdiv_values){0, 0},
-        .nb11              = nb11,
-        .nb12              = nb12,
-        .up_nb1            = up_nb1,
-        .up_nb2            = up_nb2,
-        .start_row         = start_row,
-        .cne1              = cne1,
-        .k_valid           = k_valid,
-    };
-
-    work_queue_run(ctx->hvx_queue, transfer_activation_chunk_gathered_worker_fn, &state, actual_hvx);
+    activation_transfer_gathered_task_state_t state;
+    hmx_mmid_init_act_gather_state(&state, dst, src, src_up, start_row, n_rows, k_block,
+                                   matrix_rows, cur_a, mapping_stride, ne11, nb11, nb12, up_nb1, up_nb2,
+                                   cne1, n_hvx, k_valid);
+    work_queue_run(ctx->hvx_queue, transfer_activation_chunk_gathered_worker_fn, &state, state.n_tasks);
 }
 
 static void transfer_output_chunk_scattered_threaded(
@@ -4138,26 +4210,30 @@ static void transfer_output_chunk_scattered_threaded(
             size_t dst_nb2,
             int cne1,
             int n_hvx) {
-    if (n_rows <= 0) return;
-    int chunks_per_hvx = hmx_ceil_div(n_rows, n_hvx);
-    chunks_per_hvx = hex_align_up(chunks_per_hvx, 2);
+    if (n_rows <= 0 || start_row >= cne1) return;
+    const int valid_rows = MIN(n_rows, cne1 - start_row);
+    if (valid_rows <= 0) return;
 
-    int actual_hvx = hmx_ceil_div(n_rows, chunks_per_hvx);
+    const uint32_t n_pairs    = ((uint32_t) valid_rows + 1u) / 2u;
+    const uint32_t actual_hvx = MIN((uint32_t) n_hvx, n_pairs);
+    const uint32_t pairs_base = n_pairs / actual_hvx;
+    const uint32_t pairs_rem  = n_pairs % actual_hvx;
 
     output_transfer_scattered_task_state_t state = {
-        .vtcm_src          = vtcm_src,
-        .dst               = dst,
-        .n_tasks           = actual_hvx,
-        .n_tot_chunks      = n_rows,
-        .n_chunks_per_task = chunks_per_hvx,
-        .n_cols            = n_cols,
-        .matrix_rows       = matrix_rows,
-        .cur_a             = cur_a,
-        .mapping_stride    = mapping_stride,
-        .dst_nb1           = dst_nb1,
-        .dst_nb2           = dst_nb2,
-        .start_row         = start_row,
-        .cne1              = cne1,
+        .vtcm_src       = vtcm_src,
+        .dst            = dst,
+        .n_tasks        = actual_hvx,
+        .n_tot_chunks   = (uint32_t) n_rows,
+        .pairs_base     = pairs_base,
+        .pairs_rem      = pairs_rem,
+        .n_cols         = (uint32_t) n_cols,
+        .matrix_rows    = matrix_rows,
+        .cur_a          = (uint32_t) cur_a,
+        .mapping_stride = (uint32_t) mapping_stride,
+        .dst_nb1        = dst_nb1,
+        .dst_nb2        = dst_nb2,
+        .start_row      = (uint32_t) start_row,
+        .cne1           = (uint32_t) cne1,
     };
 
     work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state, actual_hvx);
@@ -4291,8 +4367,13 @@ static bool hmx_mmid_pipeline_init(
     }
 
     uint32_t max_m = 0;
+    uint32_t n_active_experts = 0;
     for (uint32_t expert = 0; expert < mmctx->n_as; ++expert) {
-        max_m = MAX(max_m, mmctx->matrix_row_counts[expert]);
+        const uint32_t cnt = mmctx->matrix_row_counts[expert];
+        if (cnt > 0) {
+            n_active_experts++;
+            max_m = MAX(max_m, cnt);
+        }
     }
     if (max_m == 0) {
         *pipe = (struct hmx_mmid_pipeline) { .ctx = ctx };
@@ -4318,6 +4399,36 @@ static bool hmx_mmid_pipeline_init(
                                           (size_t) max_n * HTP_MM_HMX_COST_W_DEQUANT,
                                           padded_m * HTP_MM_HMX_COST_A_CONVERT,
                                           &m_chunk, &n_chunk, &estimated_bytes);
+    size_t fallback_m_chunk = m_chunk;
+    size_t fallback_n_chunk = n_chunk;
+    bool tried_full_n_override = false;
+    // Prevent a single hot sink expert (max_m > mc_full_n) from splitting n_chunk across all
+    // active experts (which would 2x chunks/barriers for every expert). Keep full N when only
+    // a small fraction of experts overflow mc_full_n.
+    if (solved == 0 && n_chunk < max_n && n_active_experts > 1 && ctx->vtcm_size > overhead) {
+        const size_t usable = ctx->vtcm_size - overhead;
+        size_t n_fixed = 0, ncmn = 0, mc_denom = 0;
+        if (!hex_mul_overflow((size_t) max_n, per_n, &n_fixed) && n_fixed < usable &&
+            !hex_mul_overflow((size_t) max_n, per_mn, &ncmn) &&
+            !hex_add_overflow(overlap ? 2 * per_m : per_m, ncmn, &mc_denom) && mc_denom > 0) {
+            size_t mc_full = hex_align_down((usable - n_fixed) / mc_denom, HTP_MM_HMX_TILE_N_ROWS);
+            mc_full = hex_smin(mc_full, padded_m);
+            if (mc_full >= HTP_MM_HMX_TILE_N_ROWS) {
+                uint32_t extra_m_chunks = 0;
+                for (uint32_t expert = 0; expert < mmctx->n_as; ++expert) {
+                    const uint32_t cnt = mmctx->matrix_row_counts[expert];
+                    if (cnt > mc_full) {
+                        extra_m_chunks += (uint32_t) ((cnt + mc_full - 1u) / mc_full - 1u);
+                    }
+                }
+                if ((uint64_t) extra_m_chunks * 4u < (uint64_t) n_active_experts) {
+                    m_chunk = mc_full;
+                    n_chunk = max_n;
+                    tried_full_n_override = true;
+                }
+            }
+        }
+    }
     struct htp_mm_hmx_vtcm_layout layout;
     for (;;) {
         if (solved == 0) {
@@ -4329,6 +4440,12 @@ static bool hmx_mmid_pipeline_init(
                     dma_rows <= DMA_MAX_NROWS && layout.weight_area_bytes <= DMA_MAX_SIZE_24B) {
                 break;
             }
+        }
+        if (tried_full_n_override) {
+            m_chunk = fallback_m_chunk;
+            n_chunk = fallback_n_chunk;
+            tried_full_n_override = false;
+            continue;
         }
         if (!compact || overlap || (solved == 0 && m_chunk == HTP_MM_HMX_TILE_N_ROWS && n_chunk == HTP_MM_HMX_TILE_N_COLS)) {
             return false;
@@ -4382,30 +4499,80 @@ static void hmx_mmid_pipeline_store(struct hmx_mmid_pipeline * pipe) {
 static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned int slot) {
     struct htp_context * ctx = pipe->ctx;
     const struct hmx_mmid_chunk * chunk = &pipe->chunks[slot];
+    const uint32_t k_tiles = pipe->k / HTP_MM_HMX_TILE_N_COLS;
 
-    if (chunk->first_n_chunk) {
-        // Overlap HVX activation gather+FP16 convert with the in-flight weight DMA for this chunk.
-        // The previous HMX job can still be reading the previous activation block.
+    if (pipe->overlap && pipe->hmx_pending && chunk->first_n_chunk && pipe->dequant && chunk->m_rows > 0) {
+        // After the first chunk, weight DMA for this slot was submitted before the previous chunk's
+        // gather+dequant+scatter and is already complete. Merge activation gather and weight dequant
+        // into one work_queue_run to eliminate a barrier and hide DDR gather stragglers behind VTCM dequant.
+        void * raw = hmx_mmid_wait_dma(ctx, ctx->dma[0], slot);
+        if (!raw) {
+            return false;
+        }
         pipe->act_slot ^= pipe->overlap;
-        transfer_activation_chunk_gathered_threaded(
-            ctx, pipe->act_tiles[pipe->act_slot], (const float *) pipe->act->data,
+
+        hmx_mmid_gather_dequant_state_t gd_state;
+        hmx_mmid_init_act_gather_state(
+            &gd_state.act, pipe->act_tiles[pipe->act_slot], (const float *) pipe->act->data,
             pipe->act_up ? (const float *) pipe->act_up->data : NULL,
             chunk->m_start, chunk->m_rows, pipe->k,
             pipe->matrix_rows, chunk->expert, pipe->mapping_stride,
             pipe->act->ne[1], pipe->act->nb[1], pipe->act->nb[2],
             pipe->act_up ? pipe->act_up->nb[1] : 0, pipe->act_up ? pipe->act_up->nb[2] : 0,
             chunk->expert_rows, pipe->n_hvx, pipe->act->ne[0]);
-    }
 
-    void * raw = hmx_mmid_wait_dma(ctx, ctx->dma[0], slot);
-    if (!raw) {
-        return false;
-    }
+        const size_t n_col_tiles = hmx_ceil_div(chunk->n_cols, HTP_MM_HMX_TILE_N_COLS);
+        const bool compact = pipe->dequant == dequantize_compact_q3_k_to_fp16_task;
+        const uint32_t n_weight_tiles = (uint32_t) pipe->k / (compact ? 256u : htp_tensor_get_tile_k(pipe->weight_type));
+        const size_t n_tot_tiles = n_col_tiles * n_weight_tiles;
+        const size_t n_tiles_per_task = (pipe->n_hvx == 1) ? n_tot_tiles : hmx_ceil_div(n_tot_tiles, pipe->n_hvx);
+        const uint32_t dq_n_tasks = (uint32_t) ((n_tot_tiles + n_tiles_per_task - 1) / n_tiles_per_task);
 
-    const uint32_t k_tiles = pipe->k / HTP_MM_HMX_TILE_N_COLS;
-    dequantize_tiled_weight_chunk_to_fp16_tiles(
-        ctx, pipe->weight[slot], raw, chunk->n_cols, pipe->k, pipe->dequant_row_stride,
-        pipe->weight_type, k_tiles, pipe->div_k_tiles, pipe->dequant, pipe->n_hvx);
+        gd_state.dq = (tiled_dequantize_state_t) {
+            .dst               = pipe->weight[slot],
+            .src               = (const uint8_t *) raw,
+            .task_fn           = pipe->dequant,
+            .n_k_tiles_div     = pipe->div_k_tiles,
+            .n_k_tiles         = k_tiles,
+            .n_weight_tiles    = n_weight_tiles,
+            .n_tot_tiles       = (uint32_t) n_tot_tiles,
+            .n_tiles_per_task  = (uint32_t) n_tiles_per_task,
+            .tile_size         = htp_tensor_get_tile_size(pipe->weight_type),
+            .aligned_tile_size = htp_tensor_get_tile_padded_size(pipe->weight_type),
+            .n_tasks           = dq_n_tasks,
+            .n_cols            = (uint32_t) chunk->n_cols,
+            .k_block           = (uint32_t) pipe->k,
+            .row_stride        = pipe->dequant_row_stride,
+            .weight_type       = pipe->weight_type,
+        };
+
+        const int dq_threads = hex_smin((int) dq_n_tasks, pipe->n_hvx);
+        const int total_threads = MAX((int) gd_state.act.n_tasks, dq_threads);
+        work_queue_run(ctx->hvx_queue, hmx_mmid_gather_and_dequant_worker_fn, &gd_state, (unsigned int) total_threads);
+    } else {
+        if (chunk->first_n_chunk) {
+            // Overlap HVX activation gather+FP16 convert with the in-flight weight DMA for this chunk.
+            // The previous HMX job can still be reading the previous activation block.
+            pipe->act_slot ^= pipe->overlap;
+            transfer_activation_chunk_gathered_threaded(
+                ctx, pipe->act_tiles[pipe->act_slot], (const float *) pipe->act->data,
+                pipe->act_up ? (const float *) pipe->act_up->data : NULL,
+                chunk->m_start, chunk->m_rows, pipe->k,
+                pipe->matrix_rows, chunk->expert, pipe->mapping_stride,
+                pipe->act->ne[1], pipe->act->nb[1], pipe->act->nb[2],
+                pipe->act_up ? pipe->act_up->nb[1] : 0, pipe->act_up ? pipe->act_up->nb[2] : 0,
+                chunk->expert_rows, pipe->n_hvx, pipe->act->ne[0]);
+        }
+
+        void * raw = hmx_mmid_wait_dma(ctx, ctx->dma[0], slot);
+        if (!raw) {
+            return false;
+        }
+
+        dequantize_tiled_weight_chunk_to_fp16_tiles(
+            ctx, pipe->weight[slot], raw, chunk->n_cols, pipe->k, pipe->dequant_row_stride,
+            pipe->weight_type, k_tiles, pipe->div_k_tiles, pipe->dequant, pipe->n_hvx);
+    }
 
     hmx_matmul_job_init(&pipe->jobs[slot], pipe->output[slot], pipe->act_tiles[pipe->act_slot], pipe->weight[slot],
                         pipe->scales, hmx_ceil_div(chunk->m_rows, HTP_MM_HMX_TILE_N_ROWS),

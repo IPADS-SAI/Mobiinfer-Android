@@ -2971,6 +2971,16 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
 
     htp_mm_kernel_params kparams = *cur.kparams<htp_mm_kernel_params>();
     if (kparams.n_hmx > 0) {
+        // On HMX prefill (large T, e.g. u1024), fusing SWIGLU into scattered HMX activation
+        // gather doubles cold scattered DDR reads (gate+up vs swiglu_out), adds HVX transcendental
+        // compute on the HMX pipeline critical path, and requires +78 MiB peak compute RAM to keep
+        // gate/up alive across down. Unfused sequential DMA SWIGLU + HMX MUL_MAT_ID is ~500 ms
+        // faster on SM8850 v81 3.3K prefill. Default to HVX-only (decode/verify); opt-in for A/B
+        // via GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1.
+        const char * env_hmx_swiglu = getenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
+        if (!env_hmx_swiglu || env_hmx_swiglu[0] != '1') {
+            return false;
+        }
         if (kparams.kernel_type != HTP_MM_KERNEL_HMX_2D) {
             return false;
         }

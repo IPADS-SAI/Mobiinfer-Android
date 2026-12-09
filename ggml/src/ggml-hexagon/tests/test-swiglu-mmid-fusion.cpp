@@ -139,6 +139,10 @@ int64_t ggml_nelements(const struct ggml_tensor * t) {
     return t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3];
 }
 
+bool ggml_is_empty(const struct ggml_tensor * t) {
+    return !t || ggml_nelements(t) == 0;
+}
+
 size_t ggml_nbytes(const struct ggml_tensor * t) {
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         if (t->ne[i] <= 0) return 0;
@@ -393,6 +397,16 @@ static void test_hmx_and_hvx_fusion_cases() {
         down.src[1] = &glu;
         down.src[2] = &ids;
 
+        // Default (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX unset/0): HMX SWIGLU+MUL_MAT_ID is gated off
+        unsetenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
+        {
+            htp_opnode prev_def = make_glu_opnode(&glu, &gate, &up, /*collapse_2d=*/true);
+            htp_opnode cur_def  = make_mmid_opnode(&down, &w, &glu, &ids, /*use_hmx=*/true);
+            CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev_def, cur_def));
+        }
+
+        // Opt-in (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1): HMX SWIGLU+MUL_MAT_ID fuses cleanly
+        setenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "1", 1);
         htp_opnode prev = make_glu_opnode(&glu, &gate, &up, /*collapse_2d=*/true);
         htp_opnode cur  = make_mmid_opnode(&down, &w, &glu, &ids, /*use_hmx=*/true);
 

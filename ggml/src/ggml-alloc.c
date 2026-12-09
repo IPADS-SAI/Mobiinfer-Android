@@ -843,6 +843,16 @@ static int ggml_gallocr_swiglu_mmid_keep_alive(
     if (node->op != GGML_OP_MUL_MAT_ID) {
         return 0;
     }
+    // HMX SWIGLU+MUL_MAT_ID fusion is disabled by default on prefill (n_tokens > 32) because
+    // unfused sequential DMA SWIGLU + HMX MUL_MAT_ID is ~500 ms faster on SM8850 v81 and avoids
+    // holding gate/up live across down (~78 MiB peak compute RAM at u1024). Keep lifetime
+    // extension active for small-batch HVX (ne[2] <= 32) or when HMX fusion is explicitly opted in.
+    if (node->ne[2] > 32) {
+        const char * env_hmx_swiglu = getenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
+        if (!env_hmx_swiglu || env_hmx_swiglu[0] != '1') {
+            return 0;
+        }
+    }
     const int prev_idx = ggml_gallocr_find_prev_non_empty(graph, i);
     if (prev_idx < 0) {
         return 0;
