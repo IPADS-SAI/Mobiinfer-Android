@@ -17,6 +17,43 @@
 #define HTP_BINARY_VARIANT_WEIGHTED_SUM       3  // dst[D,T] = sum_k src0[D,K,T] * src1[1,K,T] (fused MoE MUL + ADD_NX)
 #define HTP_BINARY_VARIANT_MUL_SCALAR_ADD     4  // dst[D,T] = src0[D,T] + src1[D,T] * src2[1,T] (fused shared-expert gate + add)
 #define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T]
+#define HTP_BINARY_VARIANT_DFLASH2_CONV       6  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t])
+#define HTP_DFLASH2_CONV_MAX_KERNEL           8
+
+struct htp_dflash2_conv_vtcm_layout {
+    size_t off_base;
+    size_t off_dyn;
+    size_t off_x;
+    size_t off_y;
+    size_t dyn_row_bytes;
+    size_t dyn_row_aligned;
+    size_t row_bytes;
+    size_t total_bytes;
+};
+
+static inline void htp_dflash2_conv_vtcm_layout_build(
+        struct htp_dflash2_conv_vtcm_layout * L,
+        uint32_t H,
+        uint32_t n_groups,
+        uint32_t K,
+        uint32_t T) {
+    memset(L, 0, sizeof(*L));
+    const size_t row_bytes       = (size_t) H * sizeof(float);
+    const size_t base_bytes      = ((size_t) K * row_bytes + 255u) & ~255u;
+    const size_t dyn_row_bytes   = (size_t) K * n_groups * sizeof(float);
+    const size_t dyn_row_aligned = (dyn_row_bytes + 127u) & ~127u;
+    const size_t dyn_bytes       = ((size_t) T * dyn_row_aligned + 255u) & ~255u;
+    const size_t xy_bytes        = ((size_t) T * row_bytes + 255u) & ~255u;
+
+    L->row_bytes       = row_bytes;
+    L->dyn_row_bytes   = dyn_row_bytes;
+    L->dyn_row_aligned = dyn_row_aligned;
+    L->off_base        = 0;
+    L->off_dyn         = base_bytes;
+    L->off_x           = L->off_dyn + dyn_bytes;
+    L->off_y           = L->off_x + xy_bytes;
+    L->total_bytes     = L->off_y + xy_bytes;
+}
 
 enum htp_binary_kernel_type {
     HTP_BINARY_KERNEL_SAME_SHAPE = 0,

@@ -33,6 +33,7 @@ enum htp_fusion_flags {
     HTP_FUSE_SIGMOID_HC_POST     = (1 << 27), // 134217728
     HTP_FUSE_GDN_GATE_PREP       = (1 << 28), // 268435456
     HTP_FUSE_SWIGLU_MUL_MAT_ID   = (1 << 29), // 536870912
+    HTP_FUSE_DFLASH2_CONV        = (1 << 30), // 1073741824
 };
 
 static inline bool htp_fusion_enabled(int flag) {
@@ -55,5 +56,6 @@ bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * se
 bool htp_fusion_try_fuse_wsum_shexp(const struct ggml_hexagon_session * sess, struct htp_opnode & wsum_op, const struct htp_opnode & shexp_op);
 bool htp_fusion_try_fuse_l2_gdn(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int n_ops, const uint32_t * op_flags, unsigned int & rm_idx0, unsigned int & rm_idx1);
 bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_dflash2_conv(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 
 #endif // HTP_FUSION_H

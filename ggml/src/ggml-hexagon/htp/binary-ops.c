@@ -2551,6 +2551,309 @@ static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+// Fused DFlash2 dynamic grouped causal 1D convolution:
+//   dst[c, p, b] = sum_{tap=0}^{min(K-1, p)} (x[c, p-tap, b] * base[c, tap] + x[c, p-tap, b] * dyn[g, tap, t])
+// where c = g * group_size + j, t = b * block_size + p, H = group_size * n_groups, T = block_size * n_blocks.
+// Replaces the 10-op (K=2) or 4+6*(K-1)-op chain per conv site (20x per DFlash2 decode) with a single HTP op.
+struct binop_dflash2_conv_ctx {
+    struct htp_ops_context * octx;
+    const uint8_t *          vtcm_base;
+    const uint8_t *          vtcm_dyn;
+    const uint8_t *          vtcm_x;
+    uint8_t *                vtcm_y;
+    uint32_t                 H;
+    uint32_t                 T;
+    uint32_t                 group_size;
+    uint32_t                 n_groups;
+    uint32_t                 K;
+    uint32_t                 block_size;
+    size_t                   row_bytes;
+    size_t                   dyn_row_aligned;
+};
+
+static inline HVX_Vector dflash2_hvx_add_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ < 79
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#else
+    return Q6_Vsf_vadd_VsfVsf(a, b);
+#endif
+}
+
+static inline HVX_Vector dflash2_hvx_mul_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ < 79
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+#else
+    return Q6_Vsf_vmpy_VsfVsf(a, b);
+#endif
+}
+
+static inline HVX_Vector dflash2_pack_group_coeff(
+        const float * restrict dyn_tap,
+        uint32_t elem_start,
+        uint32_t group_size) {
+    float __attribute__((aligned(128))) cbuf[32];
+    uint32_t g   = elem_start / group_size;
+    uint32_t rem = group_size - (elem_start - g * group_size);
+    float val    = dyn_tap[g];
+    for (uint32_t j = 0; j < 32u; ++j) {
+        if (rem == 0u) {
+            ++g;
+            val = dyn_tap[g];
+            rem = group_size;
+        }
+        cbuf[j] = val;
+        --rem;
+    }
+    return *(const HVX_Vector *) cbuf;
+}
+
+static __attribute__((noinline)) void hvx_dflash2_conv_tok_k2_aligned(
+        HVX_Vector * restrict vd,
+        const HVX_Vector * restrict vx0,
+        const HVX_Vector * restrict vx1,
+        const HVX_Vector * restrict vb0,
+        const HVX_Vector * restrict vb1,
+        const float * restrict dyn0,
+        const float * restrict dyn1,
+        uint32_t n_groups,
+        uint32_t vecs_per_group) {
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t v0   = g * vecs_per_group;
+        const HVX_Vector c0 = hvx_vec_splat_f32(dyn0[g]);
+        const HVX_Vector c1 = hvx_vec_splat_f32(dyn1[g]);
+        const HVX_Vector * x0 = vx0 + v0;
+        const HVX_Vector * x1 = vx1 + v0;
+        const HVX_Vector * b0 = vb0 + v0;
+        const HVX_Vector * b1 = vb1 + v0;
+        HVX_Vector * out      = vd  + v0;
+        for (uint32_t j = 0; j < vecs_per_group; ++j) {
+            HVX_Vector p0b = dflash2_hvx_mul_f32(x0[j], b0[j]);
+            HVX_Vector p0d = dflash2_hvx_mul_f32(x0[j], c0);
+            HVX_Vector t0  = dflash2_hvx_add_f32(p0b, p0d);
+
+            HVX_Vector p1b = dflash2_hvx_mul_f32(x1[j], b1[j]);
+            HVX_Vector p1d = dflash2_hvx_mul_f32(x1[j], c1);
+            HVX_Vector t1  = dflash2_hvx_add_f32(p1b, p1d);
+
+            out[j] = dflash2_hvx_add_f32(t0, t1);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_dflash2_conv_tok_t0_aligned(
+        HVX_Vector * restrict vd,
+        const HVX_Vector * restrict vx0,
+        const HVX_Vector * restrict vb0,
+        const float * restrict dyn0,
+        uint32_t n_groups,
+        uint32_t vecs_per_group) {
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t v0   = g * vecs_per_group;
+        const HVX_Vector c0 = hvx_vec_splat_f32(dyn0[g]);
+        const HVX_Vector * x0 = vx0 + v0;
+        const HVX_Vector * b0 = vb0 + v0;
+        HVX_Vector * out      = vd  + v0;
+        for (uint32_t j = 0; j < vecs_per_group; ++j) {
+            HVX_Vector p0b = dflash2_hvx_mul_f32(x0[j], b0[j]);
+            HVX_Vector p0d = dflash2_hvx_mul_f32(x0[j], c0);
+            out[j] = dflash2_hvx_add_f32(p0b, p0d);
+        }
+    }
+}
+
+static void binop_dflash2_conv_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_dflash2_conv_ctx * c = (const struct binop_dflash2_conv_ctx *) data;
+    struct htp_ops_context * octx = c->octx;
+    const struct htp_tensor * dst = octx->dst;
+    struct htp_thread_trace * tr  = th->trace;
+
+    const uint32_t T          = c->T;
+    const uint32_t H          = c->H;
+    const uint32_t nvec       = H / 32u;
+    const uint32_t group_size = c->group_size;
+    const uint32_t n_groups   = c->n_groups;
+    const uint32_t K          = c->K;
+    const uint32_t block_size = c->block_size;
+    const size_t   row_bytes  = c->row_bytes;
+
+    const uint32_t per_hvx = (T + nth - 1u) / nth;
+    const uint32_t t0      = ith * per_hvx;
+    const uint32_t t1      = MIN(t0 + per_hvx, T);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const bool aligned_group = (group_size & 31u) == 0u;
+    const uint32_t vecs_per_group = group_size >> 5;
+    const HVX_Vector * vb0 = (const HVX_Vector *) (c->vtcm_base);
+    const HVX_Vector * vb1 = (const HVX_Vector *) (c->vtcm_base + row_bytes);
+
+    uint32_t p = t0 % block_size;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t0);
+    for (uint32_t tok = t0; tok < t1; ++tok) {
+        const HVX_Vector * vx0 = (const HVX_Vector *) (c->vtcm_x + (size_t) tok * row_bytes);
+        HVX_Vector       * vd  = (HVX_Vector *)       (c->vtcm_y + (size_t) tok * row_bytes);
+        const float * dyn_tok  = (const float *)      (c->vtcm_dyn + (size_t) tok * c->dyn_row_aligned);
+        const uint32_t active_taps = (p + 1u < K) ? (p + 1u) : K;
+
+        if (aligned_group) {
+            if (active_taps == 1u) {
+                hvx_dflash2_conv_tok_t0_aligned(vd, vx0, vb0, dyn_tok, n_groups, vecs_per_group);
+            } else if (active_taps == 2u) {
+                const HVX_Vector * vx1 = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - 1u) * row_bytes);
+                hvx_dflash2_conv_tok_k2_aligned(vd, vx0, vx1, vb0, vb1, dyn_tok, dyn_tok + n_groups, n_groups, vecs_per_group);
+            } else {
+                hvx_dflash2_conv_tok_t0_aligned(vd, vx0, vb0, dyn_tok, n_groups, vecs_per_group);
+                for (uint32_t tap = 1u; tap < active_taps; ++tap) {
+                    const HVX_Vector * vxt = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - tap) * row_bytes);
+                    const HVX_Vector * vbt = (const HVX_Vector *) (c->vtcm_base + (size_t) tap * row_bytes);
+                    const float * dynt     = dyn_tok + (size_t) tap * n_groups;
+                    for (uint32_t g = 0; g < n_groups; ++g) {
+                        const uint32_t v0   = g * vecs_per_group;
+                        const HVX_Vector ct = hvx_vec_splat_f32(dynt[g]);
+                        const HVX_Vector * xt = vxt + v0;
+                        const HVX_Vector * bt = vbt + v0;
+                        HVX_Vector * out      = vd  + v0;
+                        for (uint32_t j = 0; j < vecs_per_group; ++j) {
+                            HVX_Vector pb = dflash2_hvx_mul_f32(xt[j], bt[j]);
+                            HVX_Vector pd = dflash2_hvx_mul_f32(xt[j], ct);
+                            HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
+                            out[j]        = dflash2_hvx_add_f32(out[j], tm);
+                        }
+                    }
+                }
+            }
+        } else {
+            // General path for group_size not divisible by 32 (e.g., 1, 2, 4, 8, 16) with (H & 31) == 0.
+            for (uint32_t v = 0; v < nvec; ++v) {
+                const uint32_t elem = v * 32u;
+                HVX_Vector c0  = dflash2_pack_group_coeff(dyn_tok, elem, group_size);
+                HVX_Vector p0b = dflash2_hvx_mul_f32(vx0[v], vb0[v]);
+                HVX_Vector p0d = dflash2_hvx_mul_f32(vx0[v], c0);
+                HVX_Vector acc = dflash2_hvx_add_f32(p0b, p0d);
+                for (uint32_t tap = 1u; tap < active_taps; ++tap) {
+                    const HVX_Vector * vxt = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - tap) * row_bytes);
+                    const HVX_Vector * vbt = (const HVX_Vector *) (c->vtcm_base + (size_t) tap * row_bytes);
+                    HVX_Vector ct = dflash2_pack_group_coeff(dyn_tok + (size_t) tap * n_groups, elem, group_size);
+                    HVX_Vector pb = dflash2_hvx_mul_f32(vxt[v], vbt[v]);
+                    HVX_Vector pd = dflash2_hvx_mul_f32(vxt[v], ct);
+                    HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
+                    acc           = dflash2_hvx_add_f32(acc, tm);
+                }
+                vd[v] = acc;
+            }
+        }
+
+        if (++p == block_size) {
+            p = 0;
+        }
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t1);
+
+    const size_t out_off   = (size_t) t0 * row_bytes;
+    const size_t out_bytes = (size_t) (t1 - t0) * row_bytes;
+    dma_queue_push(th->dma_q, dma_make_data(dst->data + out_off, c->vtcm_y + out_off),
+                   (uint32_t) out_bytes, (uint32_t) out_bytes, (uint32_t) out_bytes, 1);
+    dma_queue_flush(th->dma_q);
+}
+
+static int op_binary_dflash2_conv(struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0]; // hidden [H, T]
+    const struct htp_tensor * src1 = octx->src[1]; // base_side [H, K]
+    const struct htp_tensor * src2 = octx->src[2]; // dyn_side [G, K, T] (strided in dim 2)
+    const struct htp_tensor * dst  = octx->dst;    // result [H, T] (or [group_size, G, T])
+
+    if (!src0 || !src1 || !src2 || !dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src0->type != HTP_TYPE_F32 || src1->type != HTP_TYPE_F32 ||
+        src2->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t H          = src0->ne[0];
+    const uint32_t T          = src0->ne[1];
+    const uint32_t group_size = (uint32_t) octx->op_params[0];
+    const uint32_t n_groups   = (uint32_t) octx->op_params[1];
+    const uint32_t K          = (uint32_t) octx->op_params[2];
+    const uint32_t block_size = (uint32_t) octx->op_params[3];
+    const uint32_t n_blocks   = (uint32_t) octx->op_params[4];
+
+    if (H == 0u || (H & 31u) != 0u || T == 0u ||
+        group_size == 0u || n_groups == 0u || group_size * n_groups != H ||
+        K < 2u || K > HTP_DFLASH2_CONV_MAX_KERNEL ||
+        block_size == 0u || n_blocks == 0u || block_size * n_blocks != T) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (src1->ne[0] != H || src1->ne[1] != K ||
+        src2->ne[0] != n_groups || src2->ne[1] != K || src2->ne[2] != T ||
+        src0->nb[0] != sizeof(float) || src0->nb[1] != (uint32_t) H * sizeof(float) ||
+        src1->nb[0] != sizeof(float) || src1->nb[1] != (uint32_t) H * sizeof(float) ||
+        src2->nb[0] != sizeof(float) || src2->nb[1] != (uint32_t) n_groups * sizeof(float) ||
+        src2->nb[2] < (uint32_t) K * n_groups * sizeof(float)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (dst->nb[0] != sizeof(float) ||
+        dst->nb[1] != (uint32_t) dst->ne[0] * sizeof(float) ||
+        dst->nb[2] != (uint32_t) dst->ne[1] * dst->nb[1] ||
+        dst->nb[3] != (uint32_t) dst->ne[2] * dst->nb[2]) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    const uint64_t dst_elems = (uint64_t) dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+    if (dst_elems != (uint64_t) H * T) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    struct htp_dflash2_conv_vtcm_layout L;
+    htp_dflash2_conv_vtcm_layout_build(&L, H, n_groups, K, T);
+    if (L.total_bytes == 0 || L.total_bytes > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const uint32_t max_hvx = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
+    const uint32_t n_hvx   = T < max_hvx ? T : max_hvx;
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint8_t * vtcm_root = (uint8_t *) octx->ctx->vtcm_base;
+    uint8_t * vtcm_base = vtcm_root + L.off_base;
+    uint8_t * vtcm_dyn  = vtcm_root + L.off_dyn;
+    uint8_t * vtcm_x    = vtcm_root + L.off_x;
+    uint8_t * vtcm_y    = vtcm_root + L.off_y;
+
+    const uint32_t base_bytes = (uint32_t) ((size_t) K * L.row_bytes);
+    const uint32_t x_bytes    = (uint32_t) ((size_t) T * L.row_bytes);
+
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_base, src1->data), base_bytes, base_bytes, base_bytes, 1);
+    dma_queue_push(dma0, dma_make_data(vtcm_dyn,  src2->data),
+                   (uint32_t) L.dyn_row_aligned, src2->nb[2], (uint32_t) L.dyn_row_bytes, T);
+    dma_queue_push(dma0, dma_make_data(vtcm_x,    src0->data), x_bytes, x_bytes, x_bytes, 1);
+    dma_queue_flush(dma0);
+
+    struct binop_dflash2_conv_ctx cctx;
+    cctx.octx            = octx;
+    cctx.vtcm_base       = vtcm_base;
+    cctx.vtcm_dyn        = vtcm_dyn;
+    cctx.vtcm_x          = vtcm_x;
+    cctx.vtcm_y          = vtcm_y;
+    cctx.H               = H;
+    cctx.T               = T;
+    cctx.group_size      = group_size;
+    cctx.n_groups        = n_groups;
+    cctx.K               = K;
+    cctx.block_size      = block_size;
+    cctx.row_bytes       = L.row_bytes;
+    cctx.dyn_row_aligned = L.dyn_row_aligned;
+
+    work_queue_run(octx->ctx->hvx_queue, binop_dflash2_conv_thread, &cctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_binary(struct htp_ops_context * octx) {
     // fused MoE weight normalisation (SUM_ROWS + CLAMP + DIV) - see htp-fusion.cpp
     if (octx->op_params[15] == HTP_BINARY_VARIANT_ROWNORM) {
@@ -2567,6 +2870,10 @@ int op_binary(struct htp_ops_context * octx) {
     // fused MoE weighted sum + shared-expert gate + add - see htp-fusion.cpp
     if (octx->op_params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP) {
         return op_binary_weighted_sum_shexp(octx);
+    }
+    // fused DFlash2 dynamic grouped causal 1D conv - see htp-fusion.cpp
+    if (octx->op_params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV) {
+        return op_binary_dflash2_conv(octx);
     }
 
     const uint32_t src0_type = octx->src[0]->type;

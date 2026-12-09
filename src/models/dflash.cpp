@@ -6,6 +6,7 @@
 #include "llama-ext.h" // T10 aux head channel: llama_set_aux_head / llama_get_aux_logits (C++ linkage)
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 // ===========================================================================
@@ -683,6 +684,10 @@ static ggml_tensor * build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+    // Emit hidden and dynamic (e.g., side-0 conv_proj MUL_MAT) before tap 0 so the
+    // conv tap ops stay contiguous in topological order for HTP DFLASH2_CONV fusion.
+    ggml_build_forward_expand(g.gf, hidden);
+    ggml_build_forward_expand(g.gf, dynamic);
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
 
@@ -722,7 +727,18 @@ static ggml_tensor * build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * logits_in) {
+// When pos_offset == 1, logits_in and embd_in contain only the active selector
+// positions [1 .. block_size - 1] per block (row 0 / anchor is never read).
+// When deferred_logit_scale > 0, positive f_logit_scale is applied to unary
+// logits after GET_ROWS (strictly order-preserving for TOP_K).
+static void build_dflash2_selector(
+        llm_graph_context & g,
+        const llama_model & model,
+        ggml_tensor * tokens,
+        ggml_tensor * logits_in,
+        ggml_tensor * embd_in,
+        int64_t pos_offset = 0,
+        float deferred_logit_scale = 0.0f) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -734,7 +750,6 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(logits_in != nullptr && logits_in->ne[1] == n_tokens);
     if (!tokens) {
         return;
     }
@@ -747,11 +762,17 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
+    GGML_ASSERT(pos_offset == 0 || (pos_offset == 1 && block_size > 1));
+    const int64_t sel_per_block = pos_offset > 0 ? (block_size - pos_offset) : tokens_per_block;
+    const int64_t n_sel_tokens  = sel_per_block * n_blocks;
+    GGML_ASSERT(logits_in != nullptr && logits_in->ne[1] == n_sel_tokens);
+    GGML_ASSERT(embd_in   != nullptr && embd_in->ne[1]   == n_sel_tokens);
+
     ggml_tensor * local_cand  = ggml_top_k(ctx0, logits_in, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_in, 1, logits_in->ne[0], n_tokens);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_in, 1, logits_in->ne[0], n_sel_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, local_cand), top_k, n_tokens);
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+            ggml_get_rows(ctx0, logits_rows, local_cand), top_k, n_sel_tokens);
+    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, embd_in);
 
     const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
     const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
@@ -763,29 +784,35 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         selector_cpu_begin = ggml_graph_n_nodes(g.gf);
     }
 
+    if (deferred_logit_scale != 0.0f) {
+        unary = ggml_scale(ctx0, unary, deferred_logit_scale);
+    }
+
     ggml_tensor * candidates = local_cand;
     if (model.dflash_shortlist_ids != nullptr) {
         ggml_tensor * sl_2d = ggml_reshape_2d(ctx0, model.dflash_shortlist_ids, 1, model.dflash_shortlist_ids->ne[0]);
         candidates = ggml_reshape_2d(ctx0,
-                ggml_get_rows(ctx0, sl_2d, ggml_reshape_1d(ctx0, local_cand, top_k * n_tokens)),
-                top_k, n_tokens);
+                ggml_get_rows(ctx0, sl_2d, ggml_reshape_1d(ctx0, local_cand, top_k * n_sel_tokens)),
+                top_k, n_sel_tokens);
     }
 
-    // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+    // Everything below indexes [.., sel_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
-    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, sel_per_block, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, sel_per_block, n_blocks);
+    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  sel_per_block, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
+        const int64_t sel_beg = beg_pos - pos_offset;
+        GGML_ASSERT(sel_beg >= 0 && sel_beg + n_pos <= sel_per_block);
         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
-                    cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
+                    cand_blk->nb[1], cand_blk->nb[2], sel_beg * cand_blk->nb[1]));
         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
-                    unary_blk->nb[1], unary_blk->nb[2], beg_pos * unary_blk->nb[1]));
+                    unary_blk->nb[1], unary_blk->nb[2], sel_beg * unary_blk->nb[1]));
         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
-                    gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
+                    gate_blk->nb[1], gate_blk->nb[2], sel_beg * gate_blk->nb[1]));
 
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
@@ -822,9 +849,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
     }
     if (block_size > 2) {
+        const int64_t prev_beg = 1 - pos_offset;
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                        cand_blk->nb[1], cand_blk->nb[2], prev_beg * cand_blk->nb[1])),
                 top_k * (block_size - 2) * n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
     }
@@ -1110,7 +1138,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             a4_state, params.a4_n_pool, params.a4_block_rows, params.a4_head_k, params.a4_aux_rows,
             /*pool_mode=*/ false);
 
-    ggml_tensor * selector_logits = nullptr;
+    ggml_tensor * selector_logits         = nullptr;
+    ggml_tensor * selector_embd           = res->t_embd;
+    int64_t       selector_pos_offset     = 0;
+    float         selector_deferred_scale = 0.0f;
     if (a4_arm) {
         inp_a4->idx_cand = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, params.a4_head_k);
         inp_a4->idx_aux  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, params.a4_aux_rows);
@@ -1148,13 +1179,51 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             ggml_build_forward_expand(gf, f2);
         }
     } else {
+        // Default-ON kill switch (set LLAMA_Q4_DFLASH_SLICE_OPT=0 to disable for A/B bisection).
+        const char * slice_opt_env = std::getenv("LLAMA_Q4_DFLASH_SLICE_OPT");
+        const bool dflash2_slice_opt = !(slice_opt_env && slice_opt_env[0] == '0' && slice_opt_env[1] == '\0');
+        const int64_t n_blocks = ubatch.n_seqs_unq;
+        const int64_t tokens_per_block = (n_blocks > 0 && n_tokens % n_blocks == 0) ? (n_tokens / n_blocks) : 0;
+        const int64_t dflash2_block_size = std::min<int64_t>(tokens_per_block, (int64_t) hparams.dflash_block_size);
+
+        // When DFlash2 runs selector-only (n_outputs == 0, the standard speculative decode path):
+        //  1. Row 0 (anchor) and any rows >= dflash_block_size are never read by the selector;
+        //     slice cur to active rows [1 .. dflash2_block_size - 1] per block before LM head / TOP_K.
+        //  2. Positive f_logit_scale (without final_logit_softcapping) is strictly order-preserving
+        //     for TOP_K, so defer scaling until after GET_ROWS (top_k * n_sel_tokens floats instead
+        //     of n_vocab * n_tokens floats).
+        const bool dflash2_slice_rows = model.dflash_selector_hidden != nullptr &&
+                dflash2_slice_opt && n_outputs == 0 && dflash2_block_size > 1;
+        const bool dflash2_defer_scale = model.dflash_selector_hidden != nullptr &&
+                dflash2_slice_opt && n_outputs == 0 &&
+                std::isfinite(hparams.f_logit_scale) && hparams.f_logit_scale > 0.0f &&
+                hparams.f_final_logit_softcapping == 0.0f;
+
+        ggml_tensor * head_inp = cur;
+        if (dflash2_slice_rows) {
+            const int64_t n_sel_pos = dflash2_block_size - 1;
+            if (n_blocks == 1) {
+                head_inp = ggml_view_2d(ctx0, cur, n_embd, n_sel_pos, cur->nb[1], cur->nb[1]);
+            } else {
+                ggml_tensor * cur_blk = ggml_reshape_3d(ctx0, cur, n_embd, tokens_per_block, n_blocks);
+                head_inp = ggml_cont_2d(ctx0,
+                        ggml_view_3d(ctx0, cur_blk, n_embd, n_sel_pos, n_blocks,
+                                cur_blk->nb[1], cur_blk->nb[2], cur_blk->nb[1]),
+                        n_embd, n_sel_pos * n_blocks);
+            }
+            selector_embd       = head_inp;
+            selector_pos_offset = 1;
+        }
+
         // keep the legacy (pre-A4) head for non-A4 decodes: adding output_s here would silently
         // change default dspark behaviour, so the scale stays an A4-only change.
-        cur = build_lora_mm(output, cur, model.dflash_selector_hidden ? output_s : nullptr);
+        cur = build_lora_mm(output, head_inp, model.dflash_selector_hidden ? output_s : nullptr);
         // DFlash2 feeds these logits to the selector, so they need the target's output
         // transforms; DFlash1 and DSpark read them through the sampler instead
         if (model.dflash_selector_hidden) {
-            if (hparams.f_logit_scale != 0.0f) {
+            if (dflash2_defer_scale) {
+                selector_deferred_scale = hparams.f_logit_scale;
+            } else if (hparams.f_logit_scale != 0.0f) {
                 cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
             }
             if (hparams.f_final_logit_softcapping > 0.0f) {
@@ -1165,7 +1234,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         }
         cb(cur, "result_output", -1);
         selector_logits = cur;
-        if (model.dflash_shortlist_ids == nullptr) {
+        if (!dflash2_slice_rows && !dflash2_defer_scale && model.dflash_shortlist_ids == nullptr) {
             res->t_logits = cur;
         }
         ggml_build_forward_expand(gf, cur);
@@ -1200,6 +1269,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (model.dflash_selector_hidden) {
         const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
         if (scope && scope[1] == '\0' && scope[0] >= '3' && scope[0] <= '6') q4_dflash_tag_graph(gf, "q4_nf/");
-        build_dflash2_selector(*this, model, inp_tokens, selector_logits ? selector_logits : res->t_logits);
+        build_dflash2_selector(*this, model, inp_tokens,
+                selector_logits ? selector_logits : res->t_logits,
+                selector_embd, selector_pos_offset, selector_deferred_scale);
     }
 }
