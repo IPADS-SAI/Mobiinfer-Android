@@ -29,6 +29,40 @@ extern "C" int mobiinfer_low_vmem_required();
 static const std::string kThinkOpen = "\x3Cthink\x3E";
 static const std::string kThinkClose = "\x3C/think\x3E";
 
+// Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
+// single-HTP text mode (W172/P16, phase_reuse=1, 2 prefill banks = 512 slots):
+//   - Exact same total decode cache slots: sum = 6,880 = 40 * 172 (ZERO extra RAM!)
+//   - Dispersed early/mid layers (0..21) boosted to 184..204 slots (200..220 w/ P16)
+//   - Concentrated late layers (24..36) trimmed to 132..148 slots (all >= 132 >> 64)
+//   - Tail layers (37..39) sized 156,156,152 -> view widths 172+172+168 = 512 EXACTLY,
+//     aligning tail-placed 2-bank phase_reuse [7008, 7520) cleanly on the layer 36/37
+//     boundary so all 37/40 layers (0..36) retain prefill-warm + prefill RAM-hit!
+static const char * kQwen4Q2k16gDefaultLayerWindows =
+    "0:204,1:204,2:204,3:204,"
+    "4:196,5:196,6:196,7:196,8:196,9:196,10:196,11:196,"
+    "12:192,13:192,14:192,15:192,16:192,17:192,18:192,19:192,"
+    "20:184,21:184,22:164,23:164,"
+    "24:148,25:148,26:148,27:148,"
+    "28:136,29:136,30:136,31:136,32:136,"
+    "33:132,34:132,35:132,36:132,"
+    "37:156,38:156,39:152";
+
+static std::string resolve_qwen4_default_layer_windows(
+        bool qwen4_q2k_16g, bool cfg_layer_windows_present, const std::string & cfg_layer_windows,
+        int benchmark_cache_slots, bool config_had_prefetch,
+        int cache_slots, int prefetch, int n_htp, bool allow_builtin) {
+    if (cfg_layer_windows_present) {
+        // Explicit runtime.json "layer_windows" (including "" for uniform) always wins.
+        return cfg_layer_windows;
+    }
+    if (allow_builtin && qwen4_q2k_16g && n_htp == 1 &&
+        benchmark_cache_slots == -1 && !config_had_prefetch &&
+        cache_slots == 172 && prefetch == 16) {
+        return kQwen4Q2k16gDefaultLayerWindows;
+    }
+    return {};
+}
+
 static bool split_thinking_content(const std::string & raw, std::string & reasoning, std::string & content) {
     const auto think_start = raw.find(kThinkOpen);
     if (think_start == std::string::npos) {
@@ -98,6 +132,7 @@ struct MiniCPM47Runtime::Impl {
     int cache_slots = 0;
     int vision_cache_slots = -1;
     int vision_prefetch = -1;
+    bool custom_layer_windows = false;
     int ready = 1;    // LLAMA_MOE_EXPERT_READY (runtime.json "ready")
     int refresh = 1;  // LLAMA_MOE_PREFETCH_REFRESH (runtime.json "refresh")
     bool context_truncated = false;
@@ -193,17 +228,20 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_hc_group_norm = 2;
     int cfg_prefill_warm_rows = (qwen4 && qwen4_bench_window) ? 512 : 0;
     int cfg_prefill_warm_rank_first = (qwen4 && qwen4_bench_window) ? 1 : 0;
+    int cfg_prefill_warm_threads = -1;
+    int cfg_prefill_warm_pace_us = 0;
     int cfg_mm_dense_hvx_max_rows = -1;
     int cfg_moe_hvx_first_max_nrows = -1;
     int cfg_prefill_banks = qwen4_q2k_16g ? 2 : 1;
     int cfg_prefill_prefetch = (qwen4 && qwen4_bench_window) ? 1 : 0;
     int cfg_prefill_prefetch_topk = (qwen4 && qwen4_bench_window) ? 12 : 0;
-    int cfg_prefill_prefetch_all_rows = 512;
+    int cfg_prefill_prefetch_all_rows = qwen4_q2k_16g ? 256 : 512;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
     int cfg_moe_hmx_pipeline = qwen4 ? 1 : 0;
     int cfg_dflash_sel_cpu = qwen4 ? 1 : 0;
     int cfg_ctx_checkpoints = 1;
+    bool cfg_layer_windows_present = false;
     std::string cfg_layer_windows;
     std::string cfg_prewarm;
     bool phase_reuse = qwen4_q2k_16g ? true : ((qwen4 && qwen4_bench_window) ? false : memory.phase_reuse);
@@ -225,6 +263,8 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         cfg_hc_group_norm = config.value("hc_group_norm", cfg_hc_group_norm);
         cfg_prefill_warm_rows = config.value("prefill_warm_rows", cfg_prefill_warm_rows);
         cfg_prefill_warm_rank_first = config.value("prefill_warm_rank_first", cfg_prefill_warm_rank_first);
+        cfg_prefill_warm_threads = config.value("prefill_warm_threads", cfg_prefill_warm_threads);
+        cfg_prefill_warm_pace_us = config.value("prefill_warm_pace_us", cfg_prefill_warm_pace_us);
         cfg_mm_dense_hvx_max_rows = config.value("mm_dense_hvx_max_rows", cfg_mm_dense_hvx_max_rows);
         cfg_moe_hvx_first_max_nrows = config.value("moe_hvx_first_max_nrows", cfg_moe_hvx_first_max_nrows);
         cfg_prefill_banks = config.value("prefill_banks", cfg_prefill_banks);
@@ -257,6 +297,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         if (impl->refresh && !impl->ready) {
             throw std::invalid_argument("runtime.json refresh=1 requires ready=1");
         }
+        cfg_layer_windows_present = config.contains("layer_windows");
         cfg_layer_windows = config.value("layer_windows", std::string());
         cfg_prewarm     = config.value("prewarm", std::string());
         phase_reuse    = config.value("phase_reuse", phase_reuse);
@@ -505,8 +546,18 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // Overrides the uniform DECODE_WINDOW above; needed to reallocate the same
     // RAM across layers (dispersed early layers need bigger windows than
     // concentrated late layers).
-    if (!cfg_layer_windows.empty()) {
-        setenv("LLAMA_MOE_LAYER_WINDOWS", cfg_layer_windows.c_str(), 1);
+    const char * env_default_lw = std::getenv("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
+    const bool allow_default_lw = !(env_default_lw && *env_default_lw == '0');
+    impl->custom_layer_windows = cfg_layer_windows_present && !cfg_layer_windows.empty();
+    const std::string resolved_layer_windows = resolve_qwen4_default_layer_windows(
+            qwen4_q2k_16g, cfg_layer_windows_present, cfg_layer_windows,
+            benchmark_cache_slots, config_had_prefetch,
+            impl->cache_slots, prefetch, n_htp, allow_default_lw);
+    if (!resolved_layer_windows.empty()) {
+        setenv("LLAMA_MOE_LAYER_WINDOWS", resolved_layer_windows.c_str(), 1);
+        LOGi("MiniCPM47 layer windows: %s (cache=%d prefetch=%d n_htp=%d)",
+             impl->custom_layer_windows ? "custom" : "qwen4-16g-nonuniform",
+             impl->cache_slots, prefetch, n_htp);
     } else {
         unsetenv("LLAMA_MOE_LAYER_WINDOWS");
     }
@@ -550,6 +601,16 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         setenv("LLAMA_MOE_PREFILL_WARM_RANK_FIRST", "1", 1);
     } else {
         unsetenv("LLAMA_MOE_PREFILL_WARM_RANK_FIRST");
+    }
+    if (cfg_prefill_warm_threads > 0) {
+        setenv("LLAMA_MOE_PREFILL_WARM_THREADS", std::to_string(cfg_prefill_warm_threads).c_str(), 1);
+    } else {
+        unsetenv("LLAMA_MOE_PREFILL_WARM_THREADS");
+    }
+    if (cfg_prefill_warm_pace_us > 0) {
+        setenv("LLAMA_MOE_PREFILL_WARM_PACE_US", std::to_string(cfg_prefill_warm_pace_us).c_str(), 1);
+    } else {
+        unsetenv("LLAMA_MOE_PREFILL_WARM_PACE_US");
     }
     if (cfg_mm_dense_hvx_max_rows >= 0) {
         setenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS", std::to_string(cfg_mm_dense_hvx_max_rows).c_str(), 1);
@@ -665,6 +726,10 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
             impl->cache_slots = impl->vision_cache_slots;
             setenv("LLAMA_MOE_DECODE_WINDOW", std::to_string(impl->vision_cache_slots).c_str(), 1);
             setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(impl->vision_prefetch).c_str(), 1);
+            if (!impl->custom_layer_windows) {
+                // Step back from the W172 non-uniform profile so vision reload truly frees RAM for mmproj.
+                unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+            }
             LOGi("MiniCPM47 vision reload: stepping MoE cache down to cache=%d prefetch=%d for mmproj headroom",
                  impl->vision_cache_slots, impl->vision_prefetch);
         }
