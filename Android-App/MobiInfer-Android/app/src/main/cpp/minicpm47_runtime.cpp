@@ -547,7 +547,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // RAM across layers (dispersed early layers need bigger windows than
     // concentrated late layers).
     const char * env_default_lw = std::getenv("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
-    const bool allow_default_lw = !(env_default_lw && *env_default_lw == '0');
+    const bool allow_default_lw = (env_default_lw && *env_default_lw == '1');
     impl->custom_layer_windows = cfg_layer_windows_present && !cfg_layer_windows.empty();
     const std::string resolved_layer_windows = resolve_qwen4_default_layer_windows(
             qwen4_q2k_16g, cfg_layer_windows_present, cfg_layer_windows,

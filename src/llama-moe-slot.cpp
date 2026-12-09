@@ -2787,11 +2787,11 @@ struct llama_moe_slot_runtime::impl {
         const int max_th = std::min(4, std::max(1, io_threads));
         int want = env_threads;
         if (want <= 0) {
-            // Auto: throttle to 1 worker on large prefill chunks (>= 256 tokens) so
-            // background RAM->RAM warm memcpy does not contend with HTP MUL_MAT_ID for
-            // LPDDR5X bandwidth (and avoids spawning 4 OS threads per layer); allow up
-            // to 2 threads on shorter prompts so prefill_warm_drain() does not stall.
-            want = (n_rows >= 256) ? 1 : 2;
+            // Auto: keep full warm parallelism (up to 4 threads) so warm_from_prefill
+            // never stalls prefill_warm_drain() on u512/u1024 chunks; callers can still
+            // throttle via LLAMA_MOE_PREFILL_WARM_THREADS=1..2 for A/B testing.
+            (void) n_rows;
+            want = max_th;
         }
         want = std::min(max_th, std::max(1, want));
         return (int) std::min<size_t>((size_t) want, n_jobs);
