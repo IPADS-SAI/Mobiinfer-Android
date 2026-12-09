@@ -28,6 +28,7 @@
 #include "htp-kparams.h"
 #include "htp/dsv4-hc-ops.h"
 #include "htp/matmul-ops.h"
+#include "htp/ssm-conv.h"
 #include "htp/unary-ops.h"
 
 #include <cstdint>
@@ -342,6 +343,17 @@ struct fusion_stats {
     int hc_post_res_disjoint      = 0;
     int hc_post_x_ov              = 0;
 
+    int concat_ssm_conv_total           = 0;
+    int concat_ssm_conv_fused           = 0;
+    int concat_ssm_conv_silu_fused      = 0;
+    int concat_ssm_conv_x_partial_ov    = 0;
+    int concat_ssm_conv_state_ov        = 0;
+    int concat_ssm_conv_x_exact_inplace = 0;
+    int concat_ssm_conv_x_disjoint      = 0;
+
+    int conv_snap_total                 = 0;
+    int conv_snap_fused                 = 0;
+
     size_t gallocr_bytes          = 0;
     bool   live_range_ok          = true;
 };
@@ -352,6 +364,7 @@ static fusion_stats run_qwen4_scenario(
         moe_mode mode,
         bool     final_layer_out_ids,
         bool     with_qsa_hole,
+        bool     with_dflash2,
         bool     verbose_misses) {
     // Qwen4-35B-A3B exact dimensions
     const int64_t n_embd        = 2048;
@@ -399,7 +412,7 @@ static fusion_stats run_qwen4_scenario(
     ggml_tensor * w_ba        = mk_w(GGML_TYPE_Q4_0, n_embd, ssm_dt_rank * 2);
     ggml_tensor * w_conv1d    = mk_w(GGML_TYPE_F32,  4, conv_dim);
     ggml_tensor * w_ssm_out   = mk_w(GGML_TYPE_Q4_0, value_dim, n_embd);
-    ggml_tensor * w_conv_st   = mk_w(GGML_TYPE_F32,  3, conv_dim);
+    ggml_tensor * w_conv_st   = mk_w(GGML_TYPE_F32,  3 * conv_dim, 6 * 16); // recurrent conv_states_all ring + rollback slots
     ggml_tensor * w_ple_key   = mk_w(GGML_TYPE_Q4_0, n_embd, hc_dim);
     ggml_tensor * w_ple_val   = mk_w(GGML_TYPE_Q4_0, n_embd, n_embd);
 
@@ -422,6 +435,8 @@ static fusion_stats run_qwen4_scenario(
 
     ggml_tensor * inpL = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_set_input(inpL);
+    ggml_tensor * inp_rs_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_set_input(inp_rs_idx);
     ggml_tensor * inp_out_ids = nullptr;
     if (final_layer_out_ids) {
         inp_out_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
@@ -461,6 +476,18 @@ static fusion_stats run_qwen4_scenario(
     };
 
     for (int il = 0; il < n_layers; ++il) {
+        // DFlash2 extract layers [20, 24, 28, 32, 36]: hc_stream_mean(res_hc) kept live as extra graph outputs
+        if (with_dflash2 && (il == 20 || il == 24 || il == 28 || il == 32 || il == 36)) {
+            ggml_tensor * acc = ggml_view_2d(ctx, res_hc, n_embd, n_tokens, res_hc->nb[2], 0);
+            for (int64_t s = 1; s < hc; ++s) {
+                acc = ggml_add(ctx, acc, ggml_view_2d(ctx, res_hc, n_embd, n_tokens, res_hc->nb[2], (size_t) s * res_hc->nb[1]));
+            }
+            ggml_tensor * layer_inp = ggml_scale(ctx, acc, 1.0f / (float) hc);
+            ggml_format_name(layer_inp, "layer_inp-%d", il);
+            ggml_set_output(layer_inp);
+            ggml_build_forward_expand(gf, layer_inp);
+        }
+
         // Layer 1 PLE block
         if (il == 1) {
             ggml_tensor * ple_emb = ggml_reshape_2d(ctx, inpL, n_embd, n_tokens);
@@ -480,12 +507,57 @@ static fusion_stats run_qwen4_scenario(
         ggml_build_forward_expand(gf, cur);
 
         if ((il + 1) % 4 != 0) {
-            ggml_tensor * qkv = ggml_mul_mat(ctx, w_wqkv, cur);
+            ggml_tensor * st_rows = ggml_get_rows(ctx, w_conv_st, inp_rs_idx);
+            ggml_tensor * state   = ggml_reshape_3d(ctx, st_rows, 3, conv_dim, 1);
+            ggml_format_name(state, "conv_state_at-%d", il);
+
+            ggml_tensor * qkv_raw   = ggml_mul_mat(ctx, w_wqkv, cur);
+            ggml_tensor * qkv_mixed = ggml_reshape_3d(ctx, qkv_raw, conv_dim, n_tokens, 1);
+            ggml_format_name(qkv_mixed, "linear_attn_qkv_mixed-%d", il);
             ggml_tensor * z   = ggml_mul_mat(ctx, w_z, cur);
             ggml_tensor * ba  = ggml_mul_mat(ctx, w_ba, cur);
-            ggml_tensor * qkv_t = ggml_transpose(ctx, qkv);
-            ggml_tensor * conv_in = ggml_concat(ctx, w_conv_st, qkv_t, 0);
-            ggml_tensor * conv_out = ggml_silu_inplace(ctx, ggml_ssm_conv(ctx, conv_in, w_conv1d));
+            ggml_build_forward_expand(gf, qkv_mixed);
+            ggml_build_forward_expand(gf, z);
+            ggml_build_forward_expand(gf, ba);
+
+            std::vector<ggml_tensor *> deferred_cpys;
+            if (n_tokens >= 16) {
+                // Mirror qwen4exp.cpp:1601-1622 prefill fast path: stage x_tail BEFORE CONCAT/SSM_CONV
+                ggml_tensor * x_tail = ggml_view_3d(ctx, qkv_mixed, conv_dim, 3, 1,
+                                                    qkv_mixed->nb[1], qkv_mixed->nb[2],
+                                                    (size_t) (n_tokens - 3) * qkv_mixed->nb[1]);
+                ggml_tensor * tail_cont = ggml_cont(ctx, ggml_transpose(ctx, x_tail));
+                ggml_build_forward_expand(gf, tail_cont);
+                ggml_tensor * dst_st = ggml_view_2d(ctx, w_conv_st, 3 * conv_dim, 1, w_conv_st->nb[1], 0);
+                deferred_cpys.push_back(ggml_cpy(ctx, tail_cont, dst_st));
+            }
+
+            ggml_tensor * qkv_t = ggml_transpose(ctx, qkv_mixed);
+            ggml_tensor * conv_in = ggml_concat(ctx, state, qkv_t, 0);
+            if (n_tokens >= 2 && n_tokens <= 15) {
+                // Mirror qwen4exp.cpp:1623-1646 verify defer_snaps rollback path (T <= 15)
+                const size_t row_size = ggml_row_size(w_conv_st->type, 3 * conv_dim);
+                for (int64_t s_slot = 0; s_slot < n_tokens; ++s_slot) {
+                    const int64_t s_idx = n_tokens - s_slot;
+                    ggml_tensor * tail = ggml_view_3d(ctx, conv_in, 3, conv_dim, 1,
+                                                      conv_in->nb[1], conv_in->nb[2],
+                                                      ggml_row_size(conv_in->type, s_idx));
+                    const size_t row = (size_t) s_slot * 6u * row_size;
+                    ggml_tensor * dst_st = ggml_view_2d(ctx, w_conv_st, 3 * conv_dim, 1, w_conv_st->nb[1], row);
+                    ggml_tensor * src_st = ggml_cont(ctx, tail);
+                    deferred_cpys.push_back(ggml_cpy(ctx, src_st, dst_st));
+                }
+            }
+            ggml_tensor * conv_proper = ggml_ssm_conv(ctx, conv_in, w_conv1d);
+            ggml_format_name(conv_proper, "conv_output_raw-%d", il);
+            ggml_tensor * conv_out = ggml_silu_inplace(ctx, conv_proper);
+            ggml_format_name(conv_out, "conv_output_silu-%d", il);
+            if (!deferred_cpys.empty()) {
+                ggml_build_forward_expand(gf, conv_out);
+                for (ggml_tensor * cpy : deferred_cpys) {
+                    ggml_build_forward_expand(gf, cpy);
+                }
+            }
             ggml_tensor * q_c = ggml_l2_norm(ctx, ggml_view_3d(ctx, conv_out, ssm_d_state, ssm_n_group, n_tokens,
                                                                (size_t) ssm_d_state * 4, conv_out->nb[1], 0), 1e-6f);
             ggml_tensor * k_c = ggml_l2_norm(ctx, ggml_view_3d(ctx, conv_out, ssm_d_state, ssm_n_group, n_tokens,
@@ -718,6 +790,53 @@ static fusion_stats run_qwen4_scenario(
             batch.back().kparams<htp_dsv4_hc_post_kernel_params>()->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS &&
             op.opcode == HTP_OP_MUL;
 
+        const bool is_concat_ssm_conv_cand =
+            !batch.empty() &&
+            batch.back().opcode == HTP_OP_CONCAT &&
+            op.opcode == HTP_OP_SSM_CONV &&
+            op.kparams<htp_ssm_conv_kernel_params>()->n_t >= 16;
+        const bool is_conv_snap_start =
+            !batch.empty() &&
+            batch.back().opcode == HTP_OP_CONCAT &&
+            op.opcode == HTP_OP_SSM_CONV &&
+            op.kparams<htp_ssm_conv_kernel_params>()->n_t >= 2 &&
+            op.kparams<htp_ssm_conv_kernel_params>()->n_t <= 15;
+        if (is_conv_snap_start) {
+            st.conv_snap_total++;
+        }
+        if (is_concat_ssm_conv_cand) {
+            st.concat_ssm_conv_total++;
+            const ggml_tensor * st_t = batch.back().inputs[0];
+            const ggml_tensor * xt   = batch.back().inputs[1];
+            const ggml_tensor * cdst = op.dst();
+            const bool inplace_x = (cdst->data == xt->data) && (cdst->nb[1] == xt->nb[0]);
+            if (inplace_x) {
+                st.concat_ssm_conv_x_exact_inplace++;
+            } else if (htp_tensors_overlap(cdst, xt)) {
+                st.concat_ssm_conv_x_partial_ov++;
+                if (verbose_misses) {
+                    std::printf("  MISS CONCAT+SSM_CONV (%s): dst=%p x_trans=%p diff=%td\n",
+                                n->name, cdst->data, xt->data,
+                                (ptrdiff_t) ((uintptr_t) cdst->data - (uintptr_t) xt->data));
+                }
+            } else {
+                st.concat_ssm_conv_x_disjoint++;
+            }
+            if (htp_tensors_overlap(cdst, st_t)) {
+                st.concat_ssm_conv_state_ov++;
+                if (verbose_misses) {
+                    std::printf("  MISS CONCAT+SSM_CONV state_ov (%s): dst=%p state=%p\n",
+                                n->name, cdst->data, st_t->data);
+                }
+            }
+        }
+
+        const bool is_direct_ssm_silu_cand =
+            !batch.empty() &&
+            batch.back().opcode == HTP_OP_SSM_CONV &&
+            batch.back().kparams<htp_ssm_conv_kernel_params>()->direct == 1 &&
+            op.opcode == HTP_OP_UNARY_SILU;
+
         const bool fused = !batch.empty() && htp_fusion_try_fuse(&sess, batch.back(), op);
         if (is_swiglu_mmid_cand) {
             if (fused) {
@@ -737,9 +856,23 @@ static fusion_stats run_qwen4_scenario(
         if (is_hc_rms_mul_cand && fused) {
             st.hc_post_rms_mul_fused++;
         }
+        if (is_concat_ssm_conv_cand && fused) {
+            st.concat_ssm_conv_fused++;
+        }
+        if (is_direct_ssm_silu_cand && fused) {
+            st.concat_ssm_conv_silu_fused++;
+        }
 
         if (!fused) {
             batch.push_back(std::move(op));
+            if (batch.size() >= 6 && batch.back().opcode == HTP_OP_CPY) {
+                std::vector<uint32_t> op_flags(batch.size(), 0);
+                unsigned int n_ops = (unsigned int) batch.size();
+                if (htp_fusion_try_fuse_conv_snap(&sess, batch.data(), n_ops, op_flags.data())) {
+                    batch.resize(n_ops);
+                    st.conv_snap_fused++;
+                }
+            }
         }
     }
 
@@ -967,6 +1100,287 @@ static int test_safety_edge_cases() {
     run_ov_stress("silu_mul",  moe_mode::SILU_MUL);
     unsetenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
 
+    // 5. CONCAT + SSM_CONV + SILU partial-overlap stress test & safety edge cases:
+    //    5a. Direct partial-overlap stress: allocate an 8 MiB `hole` right before `qkv_mixed` (32 MiB)
+    //        and free `hole` before `CONCAT`. With GGML_GALLOCR_FUSION_SSM_CONV=0, freeing `qkv_mixed`
+    //        at `CONCAT` coalesces with `hole` so `conv_out` lands at `x_trans - 8 MiB` (partial overlap ->
+    //        CONCAT+SSM_CONV+SILU REJECTED!). With GGML_GALLOCR_FUSION_SSM_CONV=1, `conv_out` reuses
+    //        `x_trans` at exact offset 0 (`inplace_x=1`), unlocking fusion with +0.00 MiB delta!
+    {
+        auto run_ssm_stress = [&](const char * env_ssm, bool & out_fused, bool & out_inplace, bool & out_part_ov, size_t & out_bytes) {
+            setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+            setenv("GGML_GALLOCR_FUSION_SSM_CONV", env_ssm, 1);
+            const int64_t C = 8192, T = 1024, n_embd = 2048;
+            ggml_init_params ip { 8u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            weight_arena wa;
+            auto mk = [&](ggml_type tp, int64_t a, int64_t b) {
+                ggml_tensor * t = ggml_new_tensor_2d(ctx, tp, a, b);
+                wa.assign_weight(t, ggml_is_quantized(tp));
+                return t;
+            };
+            ggml_tensor * w_hole   = mk(GGML_TYPE_Q4_0, n_embd, 2048); // 8 MiB at T=1024
+            ggml_tensor * w_qkv    = mk(GGML_TYPE_Q4_0, n_embd, C);    // 32 MiB at T=1024
+            ggml_tensor * w_conv1d = mk(GGML_TYPE_F32,  4, C);
+            ggml_tensor * w_st_all = mk(GGML_TYPE_F32,  3 * C, 6);
+
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T); ggml_set_input(x);
+            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);         ggml_set_input(idx);
+
+            ggml_tensor * hole     = ggml_mul_mat(ctx, w_hole, x); // 8 MiB sits right before qkv
+            ggml_tensor * qkv_raw  = ggml_mul_mat(ctx, w_qkv,  x); // 32 MiB immediately after hole
+            ggml_tensor * qkv      = ggml_reshape_3d(ctx, qkv_raw, C, T, 1);
+            ggml_build_forward_expand(gf, hole);
+            ggml_build_forward_expand(gf, qkv);
+
+            // Free `hole` before CONCAT while keeping a tiny summary output alive
+            ggml_tensor * hole_s = ggml_sum_rows(ctx, hole);
+            ggml_set_output(hole_s);
+            ggml_build_forward_expand(gf, hole_s);
+
+            // Stage x_tail BEFORE CONCAT/SSM_CONV (exact qwen4exp.cpp prefill order)
+            ggml_tensor * x_tail = ggml_view_3d(ctx, qkv, C, 3, 1, qkv->nb[1], qkv->nb[2], (size_t) (T - 3) * qkv->nb[1]);
+            ggml_tensor * tail_c = ggml_cont(ctx, ggml_transpose(ctx, x_tail));
+            ggml_build_forward_expand(gf, tail_c);
+
+            ggml_tensor * st_rows = ggml_get_rows(ctx, w_st_all, idx);
+            ggml_tensor * state   = ggml_reshape_3d(ctx, st_rows, 3, C, 1);
+            ggml_tensor * x_trans = ggml_transpose(ctx, qkv);
+            ggml_tensor * conv_in = ggml_concat(ctx, state, x_trans, 0);
+            ggml_tensor * conv_p  = ggml_ssm_conv(ctx, conv_in, w_conv1d);
+            ggml_tensor * conv_o  = ggml_silu_inplace(ctx, conv_p);
+            ggml_tensor * conv_s  = ggml_sum_rows(ctx, conv_o);
+            ggml_set_output(conv_s);
+            ggml_build_forward_expand(gf, conv_s);
+
+            ggml_tensor * st_dst = ggml_view_2d(ctx, w_st_all, 3 * C, 1, w_st_all->nb[1], 0);
+            ggml_tensor * cpy    = ggml_cpy(ctx, tail_c, st_dst);
+            ggml_set_output(cpy);
+            ggml_build_forward_expand(gf, cpy);
+
+            ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+            out_bytes = ggml_gallocr_get_buffer_size(galloc, 0);
+            GGML_ASSERT(verify_unfused_live_ranges(gf));
+            GGML_ASSERT(!htp_tensors_overlap(tail_c, conv_o));
+            GGML_ASSERT(!htp_tensors_overlap(tail_c, qkv_raw));
+
+            out_inplace = (conv_p->data == x_trans->data) && (conv_p->nb[1] == x_trans->nb[0]);
+            out_part_ov = !out_inplace && htp_tensors_overlap(conv_p, x_trans);
+
+            htp_fusion_tag_graph(gf);
+            ggml_hexagon_session sess {};
+            std::vector<htp_opnode> batch;
+            out_fused = false;
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                ggml_tensor * n = gf->nodes[i];
+                if (ggml_op_is_empty(n->op)) continue;
+                const htp_op_code oc = htp_op_remap(n);
+                if (oc == HTP_OP_INVALID) { batch.clear(); continue; }
+                htp_opnode op(oc, n);
+                if (!htp_kparams_solve(&sess, op)) { batch.clear(); continue; }
+                const bool f = !batch.empty() && htp_fusion_try_fuse(&sess, batch.back(), op);
+                if (!f) batch.push_back(std::move(op));
+                if (!batch.empty() && batch.back().opcode == HTP_OP_SSM_CONV &&
+                    batch.back().kparams<htp_ssm_conv_kernel_params>()->direct == 1 &&
+                    batch.back().kparams<htp_ssm_conv_kernel_params>()->silu == 1) {
+                    out_fused = true;
+                }
+            }
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+        };
+
+        bool b_f = false, b_in = false, b_po = false, a_f = false, a_in = false, a_po = false;
+        size_t b_b = 0, a_b = 0;
+        run_ssm_stress("0", b_f, b_in, b_po, b_b);
+        run_ssm_stress("1", a_f, a_in, a_po, a_b);
+        std::printf("  ssm_conv stress            | SSM=0: po=%d in=%d fused=%d (%.2f MiB) -> SSM=1: po=%d in=%d fused=%d (%.2f MiB)\n",
+                    (int) b_po, (int) b_in, (int) b_f, b_b / (1024.0 * 1024.0),
+                    (int) a_po, (int) a_in, (int) a_f, a_b / (1024.0 * 1024.0));
+        check(b_po && !b_f, "baseline SSM=0 reproduces x_trans partial-overlap miss on CONCAT+SSM_CONV+SILU");
+        check(a_in && !a_po && a_f, "SSM=1 unlocks exact inplace_x CONCAT+SSM_CONV+SILU [direct] fusion");
+        check(a_b <= b_b, "SSM=1 adds +0.00 MiB (zero peak compute RAM increase)");
+        unsetenv("GGML_GALLOCR_FUSION_SSM_CONV");
+    }
+
+    //    5b. Multi-consumer x_trans / qkv_mixed (extra consumer reads qkv AFTER SSM_CONV):
+    //        SSM_CONV must NOT overwrite qkv_mixed (and still fuses in disjoint mode!).
+    {
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+        const int64_t C = 256, T = 32, n_embd = 64;
+        ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        weight_arena wa;
+        ggml_tensor * w_qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, C); wa.assign_weight(w_qkv, true);
+        ggml_tensor * w_k   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  4, C);      wa.assign_weight(w_k, false);
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3 * C, 2); wa.assign_weight(w_st, false);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, T); ggml_set_input(x);
+        ggml_tensor * idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  1);         ggml_set_input(idx);
+
+        ggml_tensor * qkv_raw = ggml_mul_mat(ctx, w_qkv, x);
+        ggml_tensor * qkv     = ggml_reshape_3d(ctx, qkv_raw, C, T, 1);
+        ggml_tensor * st      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, w_st, idx), 3, C, 1);
+        ggml_tensor * conv_in = ggml_concat(ctx, st, ggml_transpose(ctx, qkv), 0);
+        ggml_tensor * conv_p  = ggml_ssm_conv(ctx, conv_in, w_k);
+        ggml_tensor * conv_o  = ggml_silu_inplace(ctx, conv_p);
+        // Second consumer reading qkv_raw AFTER SSM_CONV!
+        ggml_tensor * out     = ggml_add(ctx, conv_o, qkv_raw);
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+        check(!htp_tensors_overlap(conv_p, qkv_raw), "multi-consumer qkv_mixed is NOT overwritten by SSM_CONV");
+        check(!htp_tensors_overlap(conv_p, st), "multi-consumer qkv_mixed: SSM_CONV also avoids overlapping state");
+        check(verify_unfused_live_ranges(gf), "multi-consumer qkv_mixed live-range check");
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx);
+    }
+
+    //    5c. GGML_TENSOR_FLAG_OUTPUT on qkv_mixed: SSM_CONV must NOT overwrite qkv_mixed
+    {
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+        const int64_t C = 256, T = 32, n_embd = 64;
+        ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        weight_arena wa;
+        ggml_tensor * w_qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, C); wa.assign_weight(w_qkv, true);
+        ggml_tensor * w_k   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  4, C);      wa.assign_weight(w_k, false);
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3 * C, 2); wa.assign_weight(w_st, false);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, T); ggml_set_input(x);
+        ggml_tensor * idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  1);         ggml_set_input(idx);
+
+        ggml_tensor * qkv_raw = ggml_mul_mat(ctx, w_qkv, x);
+        ggml_set_output(qkv_raw);
+        ggml_tensor * qkv     = ggml_reshape_3d(ctx, qkv_raw, C, T, 1);
+        ggml_tensor * st      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, w_st, idx), 3, C, 1);
+        ggml_tensor * conv_in = ggml_concat(ctx, st, ggml_transpose(ctx, qkv), 0);
+        ggml_tensor * conv_p  = ggml_ssm_conv(ctx, conv_in, w_k);
+        ggml_set_output(conv_p);
+        ggml_build_forward_expand(gf, conv_p);
+
+        ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+        check(!htp_tensors_overlap(conv_p, qkv_raw), "GGML_TENSOR_FLAG_OUTPUT qkv_mixed is NOT overwritten by SSM_CONV");
+        check(verify_unfused_live_ranges(gf), "output qkv_mixed live-range check");
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx);
+    }
+
+    //    5d. Non-contiguous x_trans (strided slice of wider qkvz tensor, nb[0] > C*4 and/or view_offs > 0)
+    {
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+        const int64_t C = 256, Z = 128, T = 32, n_embd = 64;
+        ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        weight_arena wa;
+        ggml_tensor * w_qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, C + Z); wa.assign_weight(w_qkvz, true);
+        ggml_tensor * w_k    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  4, C);          wa.assign_weight(w_k, false);
+        ggml_tensor * w_st   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3 * C, 2);      wa.assign_weight(w_st, false);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, T);     ggml_set_input(x);
+        ggml_tensor * idx    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  1);             ggml_set_input(idx);
+
+        ggml_tensor * qkvz    = ggml_mul_mat(ctx, w_qkvz, x);
+        ggml_tensor * qkv_v   = ggml_view_3d(ctx, qkvz, C, T, 1, qkvz->nb[1], qkvz->nb[1] * T, (size_t) Z * sizeof(float));
+        ggml_tensor * st      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, w_st, idx), 3, C, 1);
+        ggml_tensor * conv_in = ggml_concat(ctx, st, ggml_transpose(ctx, qkv_v), 0);
+        ggml_tensor * conv_p  = ggml_ssm_conv(ctx, conv_in, w_k);
+        ggml_set_output(conv_p);
+        ggml_build_forward_expand(gf, conv_p);
+
+        ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+        check(verify_unfused_live_ranges(gf), "non-contiguous strided x_trans live-range check");
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx);
+    }
+
+    //    5e. Multi-buffer safety: qkv_mixed on CPU (buf 1), CONCAT+SSM_CONV on HTP0 (buf 0)
+    {
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+        const int64_t C = 256, T = 32, n_embd = 64;
+        ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        weight_arena wa;
+        ggml_tensor * w_qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, C); wa.assign_weight(w_qkv, true);
+        ggml_tensor * w_k   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  4, C);      wa.assign_weight(w_k, false);
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3 * C, 2); wa.assign_weight(w_st, false);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, T); ggml_set_input(x);
+        ggml_tensor * idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  1);         ggml_set_input(idx);
+
+        ggml_tensor * qkv_raw = ggml_mul_mat(ctx, w_qkv, x);
+        ggml_tensor * qkv     = ggml_reshape_3d(ctx, qkv_raw, C, T, 1);
+        ggml_tensor * st      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, w_st, idx), 3, C, 1);
+        ggml_tensor * conv_in = ggml_concat(ctx, st, ggml_transpose(ctx, qkv), 0);
+        ggml_tensor * conv_p  = ggml_ssm_conv(ctx, conv_in, w_k);
+        ggml_set_output(conv_p);
+        ggml_build_forward_expand(gf, conv_p);
+
+        ggml_backend_buffer_type_t bufts[2] = { &g_mock_buft_htp, &g_mock_buft_cpu };
+        std::vector<int> node_bufs(gf->n_nodes, 0);
+        std::vector<int> leaf_bufs(gf->n_leafs, 0);
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            if (gf->nodes[i] == qkv_raw) node_bufs[i] = 1;
+        }
+        ggml_gallocr_t galloc = ggml_gallocr_new_n(bufts, 2);
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc, gf, node_bufs.data(), leaf_bufs.data()));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+        check(qkv_raw->buffer != conv_p->buffer, "multi-buffer: SSM_CONV on HTP0 does NOT reuse qkv_mixed on CPU");
+        check(!htp_tensors_overlap(conv_p, qkv_raw), "multi-buffer: disjoint addresses across buffers for SSM_CONV");
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx);
+    }
+
+    //    5f. q4rsdump non-deferred snapshot mode (T=6, CONT+CPY expanded BEFORE SSM_CONV):
+    //        prev non-empty node before SSM_CONV is CPY (not CONCAT), so allocator skips reuse cleanly.
+    {
+        setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
+        const int64_t C = 256, T = 6, n_embd = 64;
+        ggml_init_params ip { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        weight_arena wa;
+        ggml_tensor * w_qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, n_embd, C); wa.assign_weight(w_qkv, true);
+        ggml_tensor * w_k   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  4, C);      wa.assign_weight(w_k, false);
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3 * C, 6 * 16); wa.assign_weight(w_st, false);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, T); ggml_set_input(x);
+        ggml_tensor * idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32,  1);         ggml_set_input(idx);
+
+        ggml_tensor * qkv_raw = ggml_mul_mat(ctx, w_qkv, x);
+        ggml_tensor * qkv     = ggml_reshape_3d(ctx, qkv_raw, C, T, 1);
+        ggml_tensor * st      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, w_st, idx), 3, C, 1);
+        ggml_tensor * conv_in = ggml_concat(ctx, st, ggml_transpose(ctx, qkv), 0);
+        const size_t row_size = ggml_row_size(w_st->type, 3 * C);
+        for (int64_t s = 0; s < T; ++s) {
+            ggml_tensor * tail = ggml_view_3d(ctx, conv_in, 3, C, 1, conv_in->nb[1], conv_in->nb[2],
+                                              ggml_row_size(conv_in->type, T - s));
+            ggml_tensor * dst_st = ggml_view_2d(ctx, w_st, 3 * C, 1, w_st->nb[1], (size_t) s * 6u * row_size);
+            ggml_tensor * cpy = ggml_cpy(ctx, ggml_cont(ctx, tail), dst_st);
+            ggml_set_output(cpy);
+            ggml_build_forward_expand(gf, cpy);
+        }
+        ggml_tensor * conv_o = ggml_silu_inplace(ctx, ggml_ssm_conv(ctx, conv_in, w_k));
+        ggml_set_output(conv_o);
+        ggml_build_forward_expand(gf, conv_o);
+
+        ggml_gallocr_t galloc = ggml_gallocr_new(&g_mock_buft_htp);
+        GGML_ASSERT(ggml_gallocr_reserve(galloc, gf));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf));
+        check(verify_unfused_live_ranges(gf), "q4rsdump non-deferred snapshot mode live-range check");
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx);
+    }
+
     return fails;
 }
 
@@ -980,69 +1394,115 @@ int main(int argc, char ** argv) {
         moe_mode     mode;
         bool         out_ids;
         bool         qsa_hole;
+        bool         dflash2;
     };
 
     const scenario cases[] = {
-        { "decode  T=1    separate",      1,    moe_mode::SEPARATE,              false, false },
-        { "verify  T=7    separate",      7,    moe_mode::SEPARATE,              false, false },
-        { "prefill T=512  separate",      512,  moe_mode::SEPARATE,              false, false },
-        { "prefill T=512  sep+qsa_hole",  512,  moe_mode::SEPARATE,              false, true  },
-        { "prefill T=512  split_ov",      512,  moe_mode::PREFILL_SPLIT_OVERLAP, false, false },
-        { "prefill T=512  split_ov+hole", 512,  moe_mode::PREFILL_SPLIT_OVERLAP, false, true  },
-        { "prefill T=512  split_ov+out",  512,  moe_mode::PREFILL_SPLIT_OVERLAP, true,  false },
-        { "prefill T=512  merged_gu",     512,  moe_mode::MERGED_GATE_UP,        false, false },
-        { "prefill T=512  silu_mul+hole", 512,  moe_mode::SILU_MUL,              false, true  },
-        { "prefill T=1024 separate",      1024, moe_mode::SEPARATE,              false, false },
-        { "prefill T=1024 split_ov+hole", 1024, moe_mode::PREFILL_SPLIT_OVERLAP, false, true  },
+        { "decode  T=1    separate",      1,    moe_mode::SEPARATE,              false, false, false },
+        { "verify  T=2    sep+dflash2",   2,    moe_mode::SEPARATE,              false, false, true  },
+        { "verify  T=3    sep+dflash2",   3,    moe_mode::SEPARATE,              false, false, true  },
+        { "verify  T=6    sep+dflash2",   6,    moe_mode::SEPARATE,              false, false, true  },
+        { "verify  T=7    separate",      7,    moe_mode::SEPARATE,              false, false, false },
+        { "prefill T=512  separate",      512,  moe_mode::SEPARATE,              false, false, false },
+        { "prefill T=512  sep+qsa_hole",  512,  moe_mode::SEPARATE,              false, true,  false },
+        { "prefill T=512  sep+dflash2",   512,  moe_mode::SEPARATE,              false, false, true  },
+        { "prefill T=512  split_ov",      512,  moe_mode::PREFILL_SPLIT_OVERLAP, false, false, false },
+        { "prefill T=512  split_ov+hole", 512,  moe_mode::PREFILL_SPLIT_OVERLAP, false, true,  false },
+        { "prefill T=512  split_ov+out",  512,  moe_mode::PREFILL_SPLIT_OVERLAP, true,  false, false },
+        { "prefill T=512  merged_gu",     512,  moe_mode::MERGED_GATE_UP,        false, false, false },
+        { "prefill T=512  silu_mul+hole", 512,  moe_mode::SILU_MUL,              false, true,  false },
+        { "prefill T=1024 separate",      1024, moe_mode::SEPARATE,              false, false, false },
+        { "prefill T=1024 sep+dflash2",   1024, moe_mode::SEPARATE,              false, false, true  },
+        { "prefill T=1024 split_ov+hole", 1024, moe_mode::PREFILL_SPLIT_OVERLAP, false, true,  false },
+        { "prefill T=1024 split+df2+hl",  1024, moe_mode::PREFILL_SPLIT_OVERLAP, false, true,  true  },
     };
 
     // First verify default mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=0):
-    // HVX decode/verify (T<=32) is 100% fused, HMX prefill (T>32) is unfused with +0.00 MiB gallocr delta,
-    // and DSV4_HC_POST+RMS_NORM+MUL is 100% fused across all scenarios.
+    // Compare isolated SSM_CONV A/B (GGML_GALLOCR_FUSION_SSM_CONV=0 vs =1 under LAYOUT=1):
+    //   - Proves exact +0.00 MiB delta on top of existing LAYOUT=1 across ALL scenarios (prefill + verify + dflash2)
+    //   - Proves CONCAT+SSM_CONV+SILU [direct] reaches 30/30 (100%) on all prefill scenarios (including dflash2)
+    //   - Proves CONCAT+SSM_CONV+SILU+SNAP [direct_snap] reaches 30/30 (100%) on all verify scenarios (T=2,3,6,7)
     unsetenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
-    std::printf("=== Default mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=0: HVX-only SWIGLU+MMID) ===\n");
+    std::printf("=== Default mode (isolated SSM_CONV=0 -> SSM_CONV=1 under LAYOUT=1, HMX=0) ===\n");
     for (const auto & sc : cases) {
         setenv("GGML_GALLOCR_FUSION_LAYOUT", "0", 1);
-        fusion_stats b = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, false);
+        unsetenv("GGML_GALLOCR_FUSION_SSM_CONV");
+        fusion_stats l0 = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, sc.dflash2, false);
+
         setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
-        fusion_stats a = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, false);
+        setenv("GGML_GALLOCR_FUSION_SSM_CONV", "0", 1);
+        fusion_stats b = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, sc.dflash2, false);
+
+        setenv("GGML_GALLOCR_FUSION_SSM_CONV", "1", 1);
+        fusion_stats a = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, sc.dflash2, verbose);
+
         const int expected_fused = a.swiglu_mmid_total - a.swiglu_mmid_hmx_total;
+        if (sc.nt >= 16) {
+            std::printf("  %-29s | buf %6.2f->%6.2f (%+6.2f MiB) | CONCAT+SSM_CONV+SILU %2d/%2d(po=%2d,st=%2d)->%2d/%2d(in=%2d,po=%2d,st=%2d)\n",
+                        sc.label,
+                        b.gallocr_bytes / (1024.0 * 1024.0),
+                        a.gallocr_bytes / (1024.0 * 1024.0),
+                        ((double) a.gallocr_bytes - (double) b.gallocr_bytes) / (1024.0 * 1024.0),
+                        b.concat_ssm_conv_silu_fused, b.concat_ssm_conv_total, b.concat_ssm_conv_x_partial_ov, b.concat_ssm_conv_state_ov,
+                        a.concat_ssm_conv_silu_fused, a.concat_ssm_conv_total, a.concat_ssm_conv_x_exact_inplace,
+                        a.concat_ssm_conv_x_partial_ov, a.concat_ssm_conv_state_ov);
+        } else if (sc.nt >= 2) {
+            std::printf("  %-29s | buf %6.2f->%6.2f (%+6.2f MiB) | CONV_SNAP [direct=2] %2d/%2d -> %2d/%2d\n",
+                        sc.label,
+                        b.gallocr_bytes / (1024.0 * 1024.0),
+                        a.gallocr_bytes / (1024.0 * 1024.0),
+                        ((double) a.gallocr_bytes - (double) b.gallocr_bytes) / (1024.0 * 1024.0),
+                        b.conv_snap_fused, b.conv_snap_total,
+                        a.conv_snap_fused, a.conv_snap_total);
+        }
+        const bool non_dflash2_ram_ok = sc.dflash2 || sc.nt <= 32 || (a.gallocr_bytes <= l0.gallocr_bytes);
         if (!a.live_range_ok || a.swiglu_mmid_fused != expected_fused || a.swiglu_mmid_hmx_fused != 0 ||
             a.hc_post_rms_mul_fused != a.hc_post_total || a.hc_post_res_partial_ov != 0 || a.hc_post_x_ov != 0 ||
-            (sc.nt > 32 && a.gallocr_bytes > b.gallocr_bytes)) {
-            std::printf("  FAIL default %s: swiglu=%d/%d (exp %d) hc=%d/%d bytes=%zu->%zu\n",
+            a.concat_ssm_conv_fused != a.concat_ssm_conv_total ||
+            a.concat_ssm_conv_silu_fused != a.concat_ssm_conv_total ||
+            a.concat_ssm_conv_x_partial_ov != 0 || a.concat_ssm_conv_state_ov != 0 ||
+            a.conv_snap_fused != a.conv_snap_total ||
+            a.gallocr_bytes > b.gallocr_bytes || !non_dflash2_ram_ok) {
+            std::printf("  FAIL default %s: swiglu=%d/%d (exp %d) hc=%d/%d ssm=%d/%d(po=%d,st=%d) snap=%d/%d bytes=%zu->%zu (l0=%zu)\n",
                         sc.label, a.swiglu_mmid_fused, a.swiglu_mmid_total, expected_fused,
-                        a.hc_post_rms_mul_fused, a.hc_post_total, b.gallocr_bytes, a.gallocr_bytes);
+                        a.hc_post_rms_mul_fused, a.hc_post_total,
+                        a.concat_ssm_conv_silu_fused, a.concat_ssm_conv_total,
+                        a.concat_ssm_conv_x_partial_ov, a.concat_ssm_conv_state_ov,
+                        a.conv_snap_fused, a.conv_snap_total,
+                        b.gallocr_bytes, a.gallocr_bytes, l0.gallocr_bytes);
             failures++;
         }
     }
+    unsetenv("GGML_GALLOCR_FUSION_SSM_CONV");
     std::printf("  default mode checks complete (failures=%d)\n\n", failures);
 
     // Next verify opt-in HMX mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1):
     setenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX", "1", 1);
     std::printf("=== Opt-in HMX mode (GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1) ===\n");
-    std::printf("%-29s | %-23s | %-24s | %-27s\n",
-                "Scenario", "gallocr buf (B -> A, d)", "SWIGLU+MMID HMX (B -> A)", "HC_POST+RMS+MUL (B -> A)");
-    std::printf("------------------------------+-------------------------+--------------------------+----------------------------\n");
+    std::printf("%-29s | %-23s | %-24s | %-27s | %-22s\n",
+                "Scenario", "gallocr buf (B -> A, d)", "SWIGLU+MMID HMX (B -> A)", "HC_POST+RMS+MUL (B -> A)", "SSM_CONV+SILU (B -> A)");
+    std::printf("------------------------------+-------------------------+--------------------------+-----------------------------+-----------------------\n");
 
     for (const auto & sc : cases) {
         setenv("GGML_GALLOCR_FUSION_LAYOUT", "0", 1);
-        fusion_stats b = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, false);
+        fusion_stats b = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, sc.dflash2, false);
 
         setenv("GGML_GALLOCR_FUSION_LAYOUT", "1", 1);
-        fusion_stats a = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, verbose);
+        fusion_stats a = run_qwen4_scenario(sc.nt, 40, sc.mode, sc.out_ids, sc.qsa_hole, sc.dflash2, verbose);
 
         const double b_mib = (double) b.gallocr_bytes / (1024.0 * 1024.0);
         const double a_mib = (double) a.gallocr_bytes / (1024.0 * 1024.0);
         const double d_mib = a_mib - b_mib;
 
-        std::printf("%-29s | %6.2f->%6.2f (%+6.2f) | %2d/%2d(ov=%2d)->%2d/%2d(ov=%2d) | %2d/%2d(p=%2d,x=%2d)->%2d/%2d(p=%2d,x=%2d)\n",
+        std::printf("%-29s | %6.2f->%6.2f (%+6.2f) | %2d/%2d(ov=%2d)->%2d/%2d(ov=%2d) | %2d/%2d(p=%2d,x=%2d)->%2d/%2d(p=%2d,x=%2d) | %2d/%2d -> %2d/%2d (po=%d)\n",
                     sc.label,
                     b_mib, a_mib, d_mib,
                     b.swiglu_mmid_fused, b.swiglu_mmid_total, b.swiglu_mmid_ov_gate_up,
                     a.swiglu_mmid_fused, a.swiglu_mmid_total, a.swiglu_mmid_ov_gate_up,
                     b.hc_post_rms_mul_fused, b.hc_post_total, b.hc_post_res_partial_ov, b.hc_post_x_ov,
-                    a.hc_post_rms_mul_fused, a.hc_post_total, a.hc_post_res_partial_ov, a.hc_post_x_ov);
+                    a.hc_post_rms_mul_fused, a.hc_post_total, a.hc_post_res_partial_ov, a.hc_post_x_ov,
+                    b.concat_ssm_conv_silu_fused, b.concat_ssm_conv_total,
+                    a.concat_ssm_conv_silu_fused, a.concat_ssm_conv_total, a.concat_ssm_conv_x_partial_ov);
 
         if (!a.live_range_ok) {
             std::printf("  FAIL %s: unfused live-range aliasing detected!\n", sc.label);
@@ -1061,6 +1521,15 @@ int main(int argc, char ** argv) {
             a.hc_post_x_ov != 0) {
             std::printf("  FAIL %s: DSV4_HC_POST+RMS_NORM+MUL fusion incomplete (%d/%d, part=%d, x_ov=%d)\n",
                         sc.label, a.hc_post_rms_mul_fused, a.hc_post_total, a.hc_post_res_partial_ov, a.hc_post_x_ov);
+            failures++;
+        }
+        if (a.concat_ssm_conv_fused != a.concat_ssm_conv_total ||
+            a.concat_ssm_conv_silu_fused != a.concat_ssm_conv_total ||
+            a.concat_ssm_conv_x_partial_ov != 0 ||
+            a.concat_ssm_conv_state_ov != 0) {
+            std::printf("  FAIL %s: CONCAT+SSM_CONV+SILU fusion incomplete (%d/%d, part_x=%d, st_ov=%d)\n",
+                        sc.label, a.concat_ssm_conv_silu_fused, a.concat_ssm_conv_total,
+                        a.concat_ssm_conv_x_partial_ov, a.concat_ssm_conv_state_ov);
             failures++;
         }
     }
