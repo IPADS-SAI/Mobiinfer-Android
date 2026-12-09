@@ -225,7 +225,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * ktype_str = kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_COMB ? "comb" :
                                  kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS_MUL ? "identity-rms-mul" :
                                  kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS ? "identity-rms" : "identity";
-        snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str,
+        snprintf(str, max_size, "%s%s nhvx %u vtcm %u", ktype_str,
+                 kparams->post_sigmoid ? "-sig" : "",
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
         const auto * kparams = node.kparams<htp_lid_kernel_params>();

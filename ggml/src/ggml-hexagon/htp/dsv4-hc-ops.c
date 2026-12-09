@@ -532,8 +532,53 @@ static inline void dsv4_hc_post_push_identity(
                    row_stride, residual->nb[1], row_size, 4);
     dma_queue_push(dma_q, dma_make_data(spad + 4*row_stride, x->data + (block->it*x->nb[1] + block->chunk*VLEN)),
                    row_stride, row_size, row_size, 1);
-    dma_queue_push(dma_q, dma_make_data(spad + 9*row_stride, post->data + (block->it*post->nb[1])),
-                   16, 16, 16, 1);
+    if (dctx->post_vtcm == NULL) {
+        dma_queue_push(dma_q, dma_make_data(spad + 9*row_stride, post->data + (block->it*post->nb[1])),
+                       16, 16, 16, 1);
+    }
+}
+
+static void dsv4_hc_post_apply_sigmoid_f32(
+        uint8_t * buf,
+        uint32_t n_elems,
+        float pre_scale,
+        float post_scale) {
+    HVX_Vector * restrict vbuf = (HVX_Vector *) buf;
+
+    const bool do_pre        = (pre_scale != 1.0f);
+    const bool do_post       = (post_scale != 1.0f);
+    const HVX_Vector v_pre   = hvx_vec_splat_f32(pre_scale);
+    const HVX_Vector v_post  = hvx_vec_splat_f32(post_scale);
+    const HVX_Vector zero    = hvx_vec_splat_f32(0.0f);
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+
+    const uint32_t nvec = n_elems / VLEN_FP32;
+    const uint32_t nloe = n_elems % VLEN_FP32;
+
+    for (uint32_t i = 0; i < nvec; ++i) {
+        HVX_Vector v = vbuf[i];
+        if (do_pre) {
+            v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v, v_pre), zero));
+        }
+        v = hvx_vec_fast_sigmoid_f32_guard(v, one, max_exp, min_exp);
+        if (do_post) {
+            v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v, v_post), zero));
+        }
+        vbuf[i] = v;
+    }
+    if (nloe) {
+        HVX_Vector v = vbuf[nvec];
+        if (do_pre) {
+            v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v, v_pre), zero));
+        }
+        v = hvx_vec_fast_sigmoid_f32_guard(v, one, max_exp, min_exp);
+        if (do_post) {
+            v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v, v_post), zero));
+        }
+        hvx_vec_store_a((void *) &vbuf[nvec], nloe * sizeof(float), v);
+    }
 }
 
 static inline void dsv4_hc_post_push_comb(
@@ -590,9 +635,13 @@ static void dsv4_hc_post_thread_identity_f32(const htp_thread_t * th, unsigned i
         dma_queue_pop(dma_q);
         dma_queue_pop(dma_q);
         dma_queue_pop(dma_q);
-        dma_queue_pop(dma_q);
+        if (dctx->post_vtcm == NULL) {
+            dma_queue_pop(dma_q);
+        }
 
-        const float * p      = (const float *) (spad[curr] + 9*row_stride);
+        const float * p      = dctx->post_vtcm
+                               ? (const float *) (dctx->post_vtcm + (size_t) (block.it - dctx->post_tok0) * 16u)
+                               : (const float *) (spad[curr] + 9*row_stride);
         uint8_t *     d_spad = spad[curr] + 5*row_stride;
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) block.it);
@@ -863,13 +912,15 @@ int op_dsv4_hc_post(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
-    const bool is_rms_fused = (kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS ||
-                               kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS_MUL);
+    const bool is_rms_fused     = (kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS ||
+                                   kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS_MUL);
+    const bool has_post_sigmoid = (kparams->post_sigmoid != 0);
+    const bool preload_post     = is_rms_fused || has_post_sigmoid;
     uint8_t * vtcm_work  = (uint8_t *) octx->ctx->vtcm_base;
     uint8_t * gamma_vtcm = NULL;
     uint8_t * post_vtcm  = NULL;
-    if (is_rms_fused) {
-        if (!octx->dsts[1]) {
+    if (preload_post) {
+        if (is_rms_fused && !octx->dsts[1]) {
             return HTP_STATUS_INVAL_PARAMS;
         }
         if (kparams->vtcm_size > octx->ctx->vtcm_size) {
@@ -900,6 +951,9 @@ int op_dsv4_hc_post(struct htp_ops_context * octx) {
                            row_stride, gamma->nb[1], row_size, 4);
         }
         dma_queue_flush(dma0);
+        if (has_post_sigmoid) {
+            dsv4_hc_post_apply_sigmoid_f32(post_vtcm, n_tokens * 4u, kparams->post_pre_scale, kparams->post_post_scale);
+        }
     }
 
     struct dsv4_hc_post_context dctx = {

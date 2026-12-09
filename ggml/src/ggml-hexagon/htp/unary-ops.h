@@ -6,6 +6,12 @@
 #include "htp-ops.h"
 #include "htp-vtcm.h"
 
+// Optional affine scale fusion flags carried in op_params[15] for UNARY_SILU / UNARY_SIGMOID:
+//   PRE_SCALE:  x' = pre_scale * x  (float in op_params[1])
+//   POST_SCALE: y' = post_scale * y (float in op_params[2])
+#define HTP_UNARY_FLAG_PRE_SCALE  (1 << 0)
+#define HTP_UNARY_FLAG_POST_SCALE (1 << 1)
+
 // Op-specific struct for precomputed unary params
 struct htp_unary_kernel_params {
     uint32_t  n_hvx;

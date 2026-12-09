@@ -64,6 +64,10 @@ struct htp_dsv4_hc_post_kernel_params {
     uint32_t vtcm_size;
     float    rms_eps;
 
+    uint32_t post_sigmoid;     // 0 = raw post weights, 1 = post_post_scale * sigmoid(post_pre_scale * post)
+    float    post_pre_scale;
+    float    post_post_scale;
+
     struct fastdiv_values div_n_chunks;
     struct fastdiv_values div_n_hvx;
 };

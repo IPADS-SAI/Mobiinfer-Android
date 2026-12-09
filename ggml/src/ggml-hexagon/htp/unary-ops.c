@@ -531,11 +531,114 @@ static void exp_f32(const void * restrict src,
     }
 }
 
+static inline void hvx_affine_sigmoid_f32_aa(uint8_t * restrict dst,
+                                             const uint8_t * restrict src,
+                                             uint32_t n,
+                                             uint32_t flags,
+                                             float pre_scale,
+                                             float post_scale) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const bool do_pre        = (flags & HTP_UNARY_FLAG_PRE_SCALE)  != 0;
+    const bool do_post       = (flags & HTP_UNARY_FLAG_POST_SCALE) != 0;
+    const HVX_Vector v_pre   = hvx_vec_splat_f32(pre_scale);
+    const HVX_Vector v_post  = hvx_vec_splat_f32(post_scale);
+    const HVX_Vector zero    = hvx_vec_splat_f32(0.0f);
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    uint32_t i = 0;
+    _Pragma("unroll(4)")
+    for (; i < nvec; i++) {
+        HVX_Vector x = vsrc[i];
+        if (do_pre) {
+            x = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x, v_pre), zero));
+        }
+        HVX_Vector y = hvx_vec_fast_sigmoid_f32_guard(x, one, max_exp, min_exp);
+        if (do_post) {
+            y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y, v_post), zero));
+        }
+        vdst[i] = y;
+    }
+    if (nloe) {
+        HVX_Vector x = vsrc[i];
+        if (do_pre) {
+            x = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x, v_pre), zero));
+        }
+        HVX_Vector y = hvx_vec_fast_sigmoid_f32_guard(x, one, max_exp, min_exp);
+        if (do_post) {
+            y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y, v_post), zero));
+        }
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), y);
+    }
+}
+
+static inline void hvx_prescale_silu_f32_aa(uint8_t * restrict dst,
+                                            const uint8_t * restrict src,
+                                            uint32_t n,
+                                            float pre_scale) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const HVX_Vector v_pre   = hvx_vec_splat_f32(pre_scale);
+    const HVX_Vector zero    = hvx_vec_splat_f32(0.0f);
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    uint32_t i = 0;
+    _Pragma("unroll(4)")
+    for (; i < nvec; i++) {
+        HVX_Vector sx  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[i], v_pre), zero));
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(sx, one, max_exp, min_exp);
+        vdst[i]        = hvx_vec_mul_f32_f32(sx, sig);
+    }
+    if (nloe) {
+        HVX_Vector sx  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[i], v_pre), zero));
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(sx, one, max_exp, min_exp);
+        HVX_Vector out = hvx_vec_mul_f32_f32(sx, sig);
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), out);
+    }
+}
+
 static void sigmoid_f32(const void * restrict src,
                         void * restrict dst,
                         const uint32_t num_rows,
                         const struct htp_unary_context * uctx) {
     htp_unary_op_preamble;
+    const uint32_t flags = (uint32_t) op_params[15];
+
+    if (flags & (HTP_UNARY_FLAG_PRE_SCALE | HTP_UNARY_FLAG_POST_SCALE)) {
+        float pre_scale  = 1.0f;
+        float post_scale = 1.0f;
+        if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+            memcpy(&pre_scale, &op_params[1], sizeof(float));
+        }
+        if (flags & HTP_UNARY_FLAG_POST_SCALE) {
+            memcpy(&post_scale, &op_params[2], sizeof(float));
+        }
+        for (uint32_t ir = 0; ir < num_rows; ir++) {
+            const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
+            uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
+
+            hvx_affine_sigmoid_f32_aa(dst_local, src_local, ne0, flags, pre_scale, post_scale);
+        }
+        return;
+    }
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
@@ -551,6 +654,19 @@ static void silu_f32(const void * restrict src,
                      const uint32_t num_rows,
                      const struct htp_unary_context * uctx) {
     htp_unary_op_preamble;
+    const uint32_t flags = (uint32_t) op_params[15];
+
+    if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+        float pre_scale = 1.0f;
+        memcpy(&pre_scale, &op_params[1], sizeof(float));
+        for (uint32_t ir = 0; ir < num_rows; ir++) {
+            const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
+            uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
+
+            hvx_prescale_silu_f32_aa(dst_local, src_local, ne0, pre_scale);
+        }
+        return;
+    }
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
@@ -1095,12 +1211,32 @@ static void tile_exp_f32(void * restrict dst, const void * restrict src, uint32_
 }
 
 static void tile_sigmoid_f32(void * restrict dst, const void * restrict src, uint32_t tw, const struct htp_unary_context * uctx) {
-    (void) uctx;
+    const int32_t * op_params = uctx->octx->op_params;
+    const uint32_t flags      = (uint32_t) op_params[15];
+    if (flags & (HTP_UNARY_FLAG_PRE_SCALE | HTP_UNARY_FLAG_POST_SCALE)) {
+        float pre_scale  = 1.0f;
+        float post_scale = 1.0f;
+        if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+            memcpy(&pre_scale, &op_params[1], sizeof(float));
+        }
+        if (flags & HTP_UNARY_FLAG_POST_SCALE) {
+            memcpy(&post_scale, &op_params[2], sizeof(float));
+        }
+        hvx_affine_sigmoid_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw, flags, pre_scale, post_scale);
+        return;
+    }
     hvx_sigmoid_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw);
 }
 
 static void tile_silu_f32(void * restrict dst, const void * restrict src, uint32_t tw, const struct htp_unary_context * uctx) {
-    (void) uctx;
+    const int32_t * op_params = uctx->octx->op_params;
+    const uint32_t flags      = (uint32_t) op_params[15];
+    if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+        float pre_scale = 1.0f;
+        memcpy(&pre_scale, &op_params[1], sizeof(float));
+        hvx_prescale_silu_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw, pre_scale);
+        return;
+    }
     hvx_sigmoid_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw);
     hvx_mul_f32_aaa((uint8_t *) dst, (const uint8_t *) src, (uint8_t *) dst, tw);
 }
