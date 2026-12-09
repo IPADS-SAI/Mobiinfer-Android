@@ -96,6 +96,8 @@ struct MiniCPM47Runtime::Impl {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int cache_slots = 0;
+    int vision_cache_slots = -1;
+    int vision_prefetch = -1;
     int ready = 1;    // LLAMA_MOE_EXPERT_READY (runtime.json "ready")
     int refresh = 1;  // LLAMA_MOE_PREFETCH_REFRESH (runtime.json "refresh")
     bool context_truncated = false;
@@ -155,31 +157,36 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         qwen4_q2k_16g = qwen4_q2k && qwen4_bench_window &&
             (memory.budget_mb >= 12000 || (is_16g_device && memory.budget_mb >= 10200));
         if (qwen4_q2k_16g) {
-            // 16 GB+ unified phase-reuse Q2_K profile (~9.6 GiB RSS, ~1+ GiB headroom below LMKD):
-            // Prefill 2-bank (512 slots = 504 MiB) overlaps only early layers (0..3) of the decode
-            // pool while the remaining 36/40 layers keep full prefill-warm + RAM-hit acceleration,
-            // letting us run W156/P12 + 2 prefill banks + u1024 + DFlash2 n_max=6 in the same RAM
-            // footprint as the old non-shared W144/P8 layout.
-            impl->cache_slots = 156;
+            // 16 GB+ unified phase-reuse Q2_K text profile (~9.7 GiB RSS, ~850 MiB headroom below LMKD):
+            // Using ubatch=512 (batch=1024) trims the non-swappable HTP compute buffer from ~1,171 MiB
+            // down to ~585 MiB, and tail-placed 2-bank phase-reuse saves another 504 MiB while
+            // overlapping only the concentrated final 3/40 layers (37..39). That unlocks W172/P16
+            // (188-slot) decode cache + 2-bank u512 prefill (~370-480 t/s) + DFlash2 n_max=6 (~31-33 t/s).
+            // Deferring mmproj speeds up startup; attaching an image steps down to vision-safe W156/P12.
+            impl->benchmark_eager_mmproj = false;
+            impl->cache_slots = 172;
+            impl->vision_cache_slots = 156;
+            impl->vision_prefetch = 12;
         } else if (qwen4_q2k && qwen4_bench_window) {
-            // 12 GB-safe Q2_K profile (~7.5 GiB RSS): Q2_K experts are ~1.03 MB/slot across 40 layers.
+            // 12 GB-safe Q2_K profile (~6.6 GiB text / ~7.5 GiB vision RSS): defer mmproj until image input.
+            impl->benchmark_eager_mmproj = false;
             const int q2k_total = std::clamp((memory.budget_mb - 4650) / 42, 88, 120);
             impl->cache_slots = std::min(q2k_total - 8, 112);
         } else {
             impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
         }
     }
-    const int default_prefetch = qwen4_q2k_16g ? 12 : (qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch);
+    const int default_prefetch = qwen4_q2k_16g ? 16 : (qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch);
     int prefetch = default_prefetch;
     int io_threads = 8;
     int benchmark_cache_slots = -1;
     int benchmark_ubatch = qwen4 && !qwen4_bench_window
-        ? 4 : (qwen4_q2k_16g ? 1024 : (qwen4_q2k && qwen4_bench_window ? 256 : memory.ubatch));
+        ? 4 : (qwen4_q2k_16g ? 512 : (qwen4_q2k && qwen4_bench_window ? 256 : memory.ubatch));
     int benchmark_bank = qwen4 && !qwen4_bench_window ? 32 : memory.bank;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
     int cfg_draft_n_max = -1;
-    int cfg_batch       = qwen4_q2k_16g ? 2048 : ((qwen4_q2k && qwen4_bench_window) ? 512 : 0);
+    int cfg_batch       = qwen4_q2k_16g ? 1024 : ((qwen4_q2k && qwen4_bench_window) ? 512 : 0);
     int cfg_ctx_size    = 0;
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused    = 1;
@@ -200,6 +207,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     std::string cfg_layer_windows;
     std::string cfg_prewarm;
     bool phase_reuse = qwen4_q2k_16g ? true : ((qwen4 && qwen4_bench_window) ? false : memory.phase_reuse);
+    bool config_had_prefetch = false;
     // Optional local benchmark overrides. Normal use defaults to HTP + DSpark.
     std::ifstream config_file(dir + "/runtime.json");
     if (config_file) {
@@ -208,7 +216,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         impl->dspark = config.value("dspark", impl->dspark);
         impl->label = config.value("label", std::string());
         impl->benchmark_max_tokens = config.value("max_tokens", 0);
-        impl->benchmark_eager_mmproj = config.value("eager_mmproj", true);
+        impl->benchmark_eager_mmproj = config.value("eager_mmproj", impl->benchmark_eager_mmproj);
         cfg_draft_n_max = config.value("draft_n_max", cfg_draft_n_max);
         cfg_batch       = config.value("batch", cfg_batch);
         cfg_ctx_size    = config.value("ctx_size", cfg_ctx_size);
@@ -252,6 +260,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         cfg_layer_windows = config.value("layer_windows", std::string());
         cfg_prewarm     = config.value("prewarm", std::string());
         phase_reuse    = config.value("phase_reuse", phase_reuse);
+        config_had_prefetch = config.contains("prefetch");
         prefetch = config.value("prefetch", prefetch);
         io_threads = config.value("io_threads", io_threads);
         benchmark_cache_slots = config.value("cache_slots", -1);
@@ -285,6 +294,14 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // Keep the total decode window within the selected memory budget when
     // comparing prefetch depths. Disabled prefetch returns its slots to cache.
     impl->cache_slots += default_prefetch - prefetch;
+    // If runtime.json explicitly forced eager_mmproj=true on 16 GB Qwen4 Q2_K without
+    // overriding cache/prefetch, step back to the vision-safe W156/P12 budget.
+    if (qwen4_q2k_16g && impl->benchmark_eager_mmproj &&
+        benchmark_cache_slots == -1 && !config_had_prefetch &&
+        impl->vision_cache_slots > 0 && impl->vision_prefetch >= 0) {
+        impl->cache_slots = impl->vision_cache_slots;
+        prefetch = impl->vision_prefetch;
+    }
     // Explicit local experiments may exceed the budget-derived slot estimate.
     if (benchmark_cache_slots != -1) {
         impl->cache_slots = benchmark_cache_slots;
@@ -456,12 +473,22 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 ? (qwen4 ? (qwen4_q2k_16g ? 6 : (qwen4_q2k ? 5 : 3)) : 5) : memory.draft;
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
             if (qwen4) {
-                const char * cur_rs = std::getenv("LLAMA_QWEN4_RS");
-                if (cur_rs == nullptr || *cur_rs == '\0') {
-                    setenv("LLAMA_QWEN4_RS", std::to_string(p.speculative.draft.n_max).c_str(), 1);
-                    LOGi("MiniCPM47 runtime: auto-enabled LLAMA_QWEN4_RS=%d for Qwen4 speculative ring",
-                         p.speculative.draft.n_max);
+                auto set_default_env = [](const char * name, const char * val) {
+                    const char * cur = std::getenv(name);
+                    if (cur == nullptr || *cur == '\0') {
+                        setenv(name, val, 1);
+                        LOGi("MiniCPM47 runtime: auto-enabled %s=%s for Qwen4", name, val);
+                    }
+                };
+                const std::string rs_str = std::to_string(p.speculative.draft.n_max);
+                set_default_env("LLAMA_QWEN4_RS", rs_str.c_str());
+                // Shipped Qwen4 DFlash2 / GDN decode fast defaults (all verified bit-exact) so
+                // stock devices without debug.mobiinfer.* props achieve full decode throughput.
+                if (cfg_dflash_sel_cpu) {
+                    set_default_env("LLAMA_Q4_DFLASH_SYNC_SCOPE", "1");
                 }
+                set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
+                set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
             }
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
@@ -634,6 +661,13 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
         impl->server.reset();
         impl->cache_prompt = false;
         impl->params.mmproj.path = impl->vision_path;
+        if (impl->vision_cache_slots > 0 && impl->vision_prefetch >= 0) {
+            impl->cache_slots = impl->vision_cache_slots;
+            setenv("LLAMA_MOE_DECODE_WINDOW", std::to_string(impl->vision_cache_slots).c_str(), 1);
+            setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(impl->vision_prefetch).c_str(), 1);
+            LOGi("MiniCPM47 vision reload: stepping MoE cache down to cache=%d prefetch=%d for mmproj headroom",
+                 impl->vision_cache_slots, impl->vision_prefetch);
+        }
         try {
             if (!start()) throw std::runtime_error("Failed to load vision runtime");
         } catch (const std::exception & e) {

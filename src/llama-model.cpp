@@ -3368,14 +3368,28 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 resident += ggml_nbytes(base);
                 n_grp++;
 
+                int64_t group_total = 0;
+                if (dec_enabled) {
+                    for (int il : members) {
+                        group_total += width_of(il);
+                    }
+                }
+                // Under phase_reuse, place prefill banks at the tail [group_total - prefill_total, group_total)
+                // when the decode pool is larger than prefill_total. Early MoE layers (0..3) have the widest
+                // expert dispersion and suffer the most from losing prefill-warm & cross-turn decode cache;
+                // overlapping only the concentrated tail layers keeps layers 0..(N-4) hot across turns.
+                const int64_t pf_base_slot = (phase_reuse && dec_enabled && group_total >= prefill_total)
+                    ? (group_total - prefill_total) : 0;
+
                 // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
                 // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
-                // n_pf_banks==2 时按层号奇偶分别指到 Bank 0 [0, prefill_cap) 或 Bank 1 [prefill_cap, 2*prefill_cap)。
+                // n_pf_banks==2 时按层号奇偶分别指到 Bank 0 / Bank 1（相对 pf_base_slot）。
                 for (size_t j = 1; j < members.size(); ++j) {
                     ggml_tensor * t = layers[members[j]].*fams[fi].pf;
                     if (t) {
                         const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
-                        ml.alias_expert_slot_tensor(t, base, (size_t) (bank_id * prefill_cap) * e->bytes_per_expert);
+                        ml.alias_expert_slot_tensor(
+                            t, base, (size_t) (pf_base_slot + bank_id * prefill_cap) * e->bytes_per_expert);
                     }
                 }
 
@@ -3388,14 +3402,13 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                         ggml_set_name(base, (orig + ".base").c_str());
                         const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
                         L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, bank_id * prefill_cap, prefill_cap, e->bytes_per_expert);
+                            orig.c_str(), base, pf_base_slot + bank_id * prefill_cap, prefill_cap, e->bytes_per_expert);
                     }
                     n_win++;
                     if (dec_enabled) {
                         const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                        // 偏移 = prefill 段之后 + 组内**前面各层**宽度之和
-                        // （各层宽度可能不同）。prefill 段固定占 [0, prefill_total)，
-                        // 与 decode 段物理隔离，见上面布局说明。
+                        // 偏移 = prefill 段之后（非复用时）或 0（复用时，prefill 段在尾部）
+                        // + 组内**前面各层**宽度之和（各层宽度可能不同）。
                         int64_t off = phase_reuse ? 0 : prefill_total;
                         for (size_t k2 = 0; k2 < j; ++k2) {
                             off += width_of(members[k2]);
@@ -3409,7 +3422,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         }
 
         if (phase_reuse && dec_enabled) {
-            LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill/decode storage overlaps; prefill warming disabled\n", __func__);
+            LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill banks placed at pool tail; disjoint layers retain prefill warming\n", __func__);
         }
         LLAMA_LOG_INFO(
             "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows (banks=%lld)%s\n",
