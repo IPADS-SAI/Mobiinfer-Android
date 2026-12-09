@@ -1827,6 +1827,11 @@ struct llama_moe_slot_runtime::impl {
         /// step), these are never evicted, so the resident hot set stays put.
         std::vector<uint8_t> pinned_experts;
         bool dec_warmed_once = false;
+        /// True when this layer's decode window physically overlaps the shared
+        /// prefill bank(s) in the same base buffer (only early layers under
+        /// phase_reuse=1). Non-overlapping layers retain prefill-warm and
+        /// prefill RAM-hit acceleration even when phase_reuse=1.
+        bool dec_overlaps_prefill = false;
         uint64_t age = 0;
         std::mutex mutex;
         std::unique_ptr<llama_moe::slot_manager> manager;
@@ -2228,6 +2233,48 @@ struct llama_moe_slot_runtime::impl {
                 moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
                         n_dec, (int) (decode_window + prefetch_slots), (int) decode_window,
                         (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
+
+                // Compute exact per-layer physical overlap between decode windows
+                // and prefill bank(s) in the same base buffer. Store per-tensor
+                // intervals (never merge across gaps between distinct families or
+                // quant groups sharing one ggml_backend_buffer_t).
+                std::unordered_map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> pf_ranges;
+                for (const auto & st : layers) {
+                    if (!st.enabled) continue;
+                    for (const auto & b : st.bindings) {
+                        if (!b.tensor || !b.tensor->buffer || !b.tensor->data) continue;
+                        const uintptr_t lo = (uintptr_t) b.tensor->data;
+                        const uintptr_t hi = lo + ggml_nbytes(b.tensor);
+                        auto & vec = pf_ranges[b.tensor->buffer];
+                        if (std::find(vec.begin(), vec.end(), std::make_pair(lo, hi)) == vec.end()) {
+                            vec.emplace_back(lo, hi);
+                        }
+                    }
+                }
+                int n_overlap = 0;
+                for (auto & st : layers) {
+                    if (!st.enabled) continue;
+                    st.dec_overlaps_prefill = false;
+                    for (const auto & db : st.dec_bindings) {
+                        if (!db.tensor || !db.tensor->buffer || !db.tensor->data) continue;
+                        auto it = pf_ranges.find(db.tensor->buffer);
+                        if (it == pf_ranges.end()) continue;
+                        const uintptr_t lo = (uintptr_t) db.tensor->data;
+                        const uintptr_t hi = lo + ggml_nbytes(db.tensor);
+                        for (const auto & iv : it->second) {
+                            if (lo < iv.second && hi > iv.first) {
+                                st.dec_overlaps_prefill = true;
+                                break;
+                            }
+                        }
+                        if (st.dec_overlaps_prefill) break;
+                    }
+                    if (st.dec_overlaps_prefill) n_overlap++;
+                }
+                if (n_overlap > 0) {
+                    moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint layers keep prefill-warm & RAM-hit)",
+                            n_overlap, n_dec, n_dec - n_overlap);
+                }
             }
         }
         sweep_init();
@@ -2694,7 +2741,7 @@ struct llama_moe_slot_runtime::impl {
     void warm_from_prefill(layer_state & st, int layer, const std::vector<int32_t> & experts,
                            const std::vector<int32_t> & slots, int n_rows) {
         // Copying into overlapping decode views would corrupt live prefill weights.
-        if (model.moe_phase_reuse()) return;
+        if (st.dec_overlaps_prefill) return;
         const int rows = std::min(prefill_warm_rows(), n_rows);
         if (rows <= 0 || !shared_bank || decode_window <= 0 || st.dec_bindings.empty()) return;
         const int capacity = st.window_width - prefetch_slots;
@@ -4857,7 +4904,7 @@ struct llama_moe_slot_runtime::impl {
     }
 
     bool prefill_pf_active() const {
-        if (!shared_bank || model.moe_phase_reuse() || model.moe_prefill_banks() < 2 || n_slots != n_expert) {
+        if (!shared_bank || model.moe_prefill_banks() < 2 || n_slots != n_expert) {
             return false;
         }
         const char * v = std::getenv("LLAMA_MOE_PREFILL_PREFETCH");
@@ -4943,7 +4990,7 @@ struct llama_moe_slot_runtime::impl {
             }
         } ram_hit_guard{ ram_hit_pool, ram_hit_overlapped };
 
-        if (!window_mode && !model.moe_phase_reuse() && !state.dec_bindings.empty() &&
+        if (!window_mode && !state.dec_overlaps_prefill && !state.dec_bindings.empty() &&
             prefill_dec_ram_hit_enabled() && state.bindings.size() == state.dec_bindings.size()) {
             hits.reserve((size_t) n);
             ssd_misses.reserve((size_t) n);
@@ -6607,8 +6654,8 @@ void llama_moe_slot_runtime::process_prefill_phase_b(int layer, ggml_tensor * id
         pimpl->write_i32_ids(ids_b, pbs.ids_b);
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
-    if (pbs.need_warm && pimpl->prefill_warm_rows() > 0) {
-        if (!pimpl->verify_slot_enabled() && !pimpl->model.moe_phase_reuse()) {
+    if (pbs.need_warm && pimpl->prefill_warm_rows() > 0 && !state.dec_overlaps_prefill) {
+        if (!pimpl->verify_slot_enabled()) {
             pimpl->prefill_warm_submit(layer, std::move(pbs.experts), std::move(pbs.full_slots), pbs.n_rows);
         } else {
             pimpl->warm_from_prefill(state, layer, pbs.experts, pbs.full_slots, pbs.n_rows);
@@ -6638,10 +6685,12 @@ bool llama_moe_slot_runtime::prefill_split_overlap_enabled() const {
 }
 
 bool llama_moe_slot_runtime::prefill_cache_warmed() const {
-    if (pimpl->first_moe_layer < 0 || (size_t) pimpl->first_moe_layer >= pimpl->layers.size()) {
-        return false;
+    for (const auto & st : pimpl->layers) {
+        if (st.enabled && !st.dec_overlaps_prefill) {
+            return st.dec_warmed_once;
+        }
     }
-    return pimpl->layers[(size_t) pimpl->first_moe_layer].dec_warmed_once;
+    return false;
 }
 
 void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
@@ -6659,6 +6708,24 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
     }
     pimpl->prefill_warm_drain();
     pimpl->prefill_pf_drain(true);
+    if (pimpl->protected_layer >= 0) {
+        auto & previous = pimpl->layers[(size_t) pimpl->protected_layer];
+        std::lock_guard<std::mutex> release(previous.mutex);
+        if (previous.manager) {
+            previous.manager->release_selected();
+        } else {
+            std::fill(previous.protected_experts.begin(), previous.protected_experts.end(), 0);
+        }
+        pimpl->protected_layer = -1;
+    }
+    if (pimpl->model.moe_phase_reuse()) {
+        for (auto & st : pimpl->layers) {
+            if (!st.enabled || !st.dec_overlaps_prefill) continue;
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.manager) st.manager->reset_binding();
+            llama_moe_slot_runtime::impl::clear_layer_cache(st);
+        }
+    }
     std::vector<int32_t> pf_all((size_t) pimpl->n_expert);
     for (int32_t e = 0; e < pimpl->n_expert; ++e) {
         pf_all[(size_t) e] = e;
@@ -6882,7 +6949,8 @@ void llama_moe_slot_runtime::process(
         pimpl->lookahead.reset(); pimpl->lookahead.drain();
         if (phase_reuse) {
             for (size_t il = 0; il < pimpl->layers.size(); ++il) {
-                auto & old = pimpl->layers[il]; if (!old.manager) continue;
+                auto & old = pimpl->layers[il];
+                if (!old.manager || !old.dec_overlaps_prefill) continue;
                 std::lock_guard<std::mutex> reset(old.mutex); old.manager->reset_binding();
                 auto c = trace_context; c.layer = (int32_t) il; c.binding = old.manager->binding_generation(); c.domain = "window";
                 pimpl->handoff_trace.emit("BINDING_RESET", c);
@@ -6890,7 +6958,7 @@ void llama_moe_slot_runtime::process(
         }
     }
 
-    const bool need_ram_cache_warm = !window_mode && !phase_reuse &&
+    const bool need_ram_cache_warm = !window_mode && !state.dec_overlaps_prefill &&
         pimpl->prefill_dec_ram_hit_enabled() && !state.dec_bindings.empty() &&
         n_rows > 8 && pimpl->prefill_warm_rows() > 0 && !state.dec_warmed_once;
     if (!window_mode && (((pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) || phase_reuse) && pimpl->lookahead.enabled) {
@@ -6900,10 +6968,17 @@ void llama_moe_slot_runtime::process(
     }
 
     if (phase_reuse && !window_mode) {
-        // Bank writes invalidate any placement snapshot, including one left by
-        // an initialization probe. Window entry will clear all live mappings.
-        pimpl->prewarm_ready = false;
-        pimpl->prewarm_placed.clear();
+        // Bank writes only invalidate placement snapshots for layers whose
+        // decode window physically overlaps the prefill bank(s). Never resurrect
+        // prewarm_ready once it has already been consumed by an earlier decode.
+        pimpl->prewarm_placed.erase(
+            std::remove_if(pimpl->prewarm_placed.begin(), pimpl->prewarm_placed.end(),
+                [&](const llama_moe_slot_runtime::impl::prewarm_place & p) {
+                    return p.layer < 0 || p.layer >= (int) pimpl->layers.size() ||
+                           pimpl->layers[(size_t) p.layer].dec_overlaps_prefill;
+                }),
+            pimpl->prewarm_placed.end());
+        pimpl->prewarm_ready = pimpl->prewarm_ready && !pimpl->prewarm_placed.empty();
     }
 
     pimpl->handoff_trace.emit("PROCESS_LOCK_WAIT", trace_context);
@@ -6949,6 +7024,7 @@ void llama_moe_slot_runtime::process(
         // evict these slots, so their placement snapshot must not be republished
         // after a later prefill (including the initialization seq-rm probe).
         pimpl->prewarm_ready = false;
+        pimpl->prewarm_placed.clear();
     }
     // 阶段判据必须是 `window_mode` 而不是 `decode`：投机验证（批宽 = n_max+1）与
     // 单 token decode 属于**同一个阶段**，它们之间不能清缓存 —— 否则窗口每步都被
@@ -7962,8 +8038,8 @@ void llama_moe_slot_runtime::process(
             }
         }
     }
-    if (!window_mode && (pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) {
-        if (!pimpl->verify_slot_enabled() && !pimpl->model.moe_phase_reuse()) {
+    if (!window_mode && !state.dec_overlaps_prefill && (pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) {
+        if (!pimpl->verify_slot_enabled()) {
             pimpl->prefill_warm_submit(layer, std::move(experts), std::move(slots), n_rows);
         } else {
             pimpl->warm_from_prefill(state, layer, experts, slots, n_rows);

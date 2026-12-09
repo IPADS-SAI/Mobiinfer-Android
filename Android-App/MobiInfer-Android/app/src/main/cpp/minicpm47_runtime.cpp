@@ -155,10 +155,12 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         qwen4_q2k_16g = qwen4_q2k && qwen4_bench_window &&
             (memory.budget_mb >= 12000 || (is_16g_device && memory.budget_mb >= 10200));
         if (qwen4_q2k_16g) {
-            // 16 GB+ balanced Q2_K profile (~9.6 GiB RSS, ~1+ GiB headroom below LMKD):
-            // W144/P8 + 2 prefill banks + u1024 + DFlash2 n_max=6 -> 500+ t/s long prefill,
-            // ~125 t/s short prefill, and ~26-30 t/s decode out-of-the-box with zero ZRAM thrashing.
-            impl->cache_slots = 144;
+            // 16 GB+ unified phase-reuse Q2_K profile (~9.6 GiB RSS, ~1+ GiB headroom below LMKD):
+            // Prefill 2-bank (512 slots = 504 MiB) overlaps only early layers (0..3) of the decode
+            // pool while the remaining 36/40 layers keep full prefill-warm + RAM-hit acceleration,
+            // letting us run W156/P12 + 2 prefill banks + u1024 + DFlash2 n_max=6 in the same RAM
+            // footprint as the old non-shared W144/P8 layout.
+            impl->cache_slots = 156;
         } else if (qwen4_q2k && qwen4_bench_window) {
             // 12 GB-safe Q2_K profile (~7.5 GiB RSS): Q2_K experts are ~1.03 MB/slot across 40 layers.
             const int q2k_total = std::clamp((memory.budget_mb - 4650) / 42, 88, 120);
@@ -167,7 +169,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
         }
     }
-    const int default_prefetch = qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch;
+    const int default_prefetch = qwen4_q2k_16g ? 12 : (qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch);
     int prefetch = default_prefetch;
     int io_threads = 8;
     int benchmark_cache_slots = -1;
@@ -197,7 +199,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_ctx_checkpoints = 1;
     std::string cfg_layer_windows;
     std::string cfg_prewarm;
-    bool phase_reuse = (qwen4 && qwen4_bench_window) ? false : memory.phase_reuse;
+    bool phase_reuse = qwen4_q2k_16g ? true : ((qwen4 && qwen4_bench_window) ? false : memory.phase_reuse);
     // Optional local benchmark overrides. Normal use defaults to HTP + DSpark.
     std::ifstream config_file(dir + "/runtime.json");
     if (config_file) {

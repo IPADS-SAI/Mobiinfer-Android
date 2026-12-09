@@ -2230,13 +2230,11 @@ int32_t llama_model::moe_experts_layer_count() const {
 
 bool llama_model::moe_phase_reuse() const {
     const char * value = std::getenv("LLAMA_MOE_PHASE_REUSE");
-    return arch == LLM_ARCH_QWEN35MOE && value && *value && *value != '0';
+    return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
+           value && *value && *value != '0';
 }
 
 int32_t llama_model::moe_prefill_banks() const {
-    if (moe_phase_reuse()) {
-        return 1;
-    }
     const char * value = std::getenv("LLAMA_MOE_PREFILL_BANKS");
     if (!value || !*value) {
         return 1;
@@ -3233,7 +3231,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 group_total += width_of(il);
             }
             group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (phase_reuse ? std::max(prefill_cap, group_total)
+                dec_enabled ? (phase_reuse ? std::max(prefill_total, group_total)
                                           : prefill_total + group_total) : prefill_total;
         }
     }
