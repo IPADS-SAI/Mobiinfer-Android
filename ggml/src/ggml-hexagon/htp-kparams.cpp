@@ -765,7 +765,7 @@ static bool htp_kparams_solve_hmx_mm(
             m_for_solver_padded = hex_round_up(std::max(m_for_solver, 32), 32);
         }
     }
-    const bool pipeline       = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
+    bool pipeline             = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
     const bool is_batched_val = is_matmul_id ? false : is_batched;
     const int  group_size     = (ne02 > 0 ? ne12 / ne02 : 1);
 
@@ -793,6 +793,14 @@ static bool htp_kparams_solve_hmx_mm(
             return false;
         }
     } else if (!use_grouped) {
+        // Enable double-buffered DMA/dequant/HMX/store pipelining for small-M dense HMX (T=5..32)
+        // when it fits VTCM, with automatic fallback to serial HMX if VTCM is insufficient.
+        if (!is_matmul_id && !pipeline) {
+            const char * env_smallm_pipe = getenv("GGML_HEXAGON_HMX_SMALLM_PIPELINE");
+            if (!env_smallm_pipe || !*env_smallm_pipe || atoi(env_smallm_pipe) != 0) {
+                pipeline = true;
+            }
+        }
         int m_id_rows = 0;
         if (dst && is_matmul_id) {
             const int n_experts = ne02 > 0 ? ne02 : 1;
@@ -805,7 +813,13 @@ static bool htp_kparams_solve_hmx_mm(
         }
         const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
         if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, src2_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            return false;
+            if (!pipeline || is_matmul_id || m_for_solver > 32) {
+                return false;
+            }
+            pipeline = false;
+            if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, false, is_matmul_id, aligned_tile_size, src2_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                return false;
+            }
         }
     }
 
