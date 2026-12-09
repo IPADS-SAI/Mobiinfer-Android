@@ -13695,6 +13695,7 @@ struct llama_moe_slot_runtime::impl {
         } ram_hit_guard{ ram_hit_pool, ram_hit_overlapped };
 
         if (!window_mode && !state.dec_overlaps_prefill && !state.dec_bindings.empty() &&
+            !state.shared_binding_base && !has_k8_split() &&
             prefill_dec_ram_hit_enabled() && state.bindings.size() == state.dec_bindings.size()) {
             hits.reserve((size_t) n);
             ssd_misses.reserve((size_t) n);
@@ -13723,13 +13724,30 @@ struct llama_moe_slot_runtime::impl {
                 for (const auto & dst : state.bindings) {
                     auto src = std::find_if(state.dec_bindings.begin(), state.dec_bindings.end(),
                         [&](const binding & b) { return b.entry == dst.entry; });
-                    if (src == state.dec_bindings.end() || !dst.entry || !src->tensor->data || !dst.tensor->data) {
+                    if (src == state.dec_bindings.end() || !dst.entry || !src->tensor || !dst.tensor ||
+                        !src->tensor->data || !dst.tensor->data || !src->tensor->buffer || !dst.tensor->buffer ||
+                        !ggml_backend_buffer_is_host_addressable(src->tensor->buffer) ||
+                        !ggml_backend_buffer_is_host_addressable(dst->tensor->buffer) ||
+                        src->tiled_bytes != dst.tiled_bytes) {
                         ok = false;
+                        break;
+                    }
+                    // Use tiled_bytes for HTP tiled expert buffers; using raw bytes_per_expert
+                    // misaligns slot offsets and truncates the tail of every tiled expert!
+                    const size_t copy_bytes = dst.tiled_bytes ? dst.tiled_bytes : dst.entry->bytes_per_expert;
+                    for (const auto & h : hits) {
+                        if (h.src_slot < 0 || h.src_slot >= src->tensor->ne[2] ||
+                            h.dst_slot < 0 || h.dst_slot >= dst.tensor->ne[2]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) {
                         break;
                     }
                     fams.push_back({ (const uint8_t *) src->tensor->data,
                                      (uint8_t *) dst.tensor->data,
-                                     dst.entry->bytes_per_expert });
+                                     copy_bytes });
                 }
                 if (ok) {
                     ram_hit_t0 = now_ns();
