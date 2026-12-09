@@ -69,12 +69,13 @@ class ModelManagerActivity : AppCompatActivity() {
             if (!granted) {
                 Toast.makeText(this, getString(R.string.toast_notification_denied), Toast.LENGTH_LONG).show()
             }
-            pendingDownloadModelId?.let { ModelDownloadService.start(this, it) }
+            pendingDownloadModelId?.let { startDownloadForModel(it) }
             pendingDownloadModelId = null
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val rootContent = findViewById<View>(android.R.id.content)
@@ -525,6 +526,8 @@ class ModelManagerActivity : AppCompatActivity() {
             val ui = when {
                 runningId == model.id ->
                     ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                LlamaEngine.hasBundleUpdate(this, model) ->
+                    ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
                 LlamaEngine.modelsExist(this, model) ->
                     ModelRowUi(ModelRowState.READY)
                 LlamaEngine.isPartial(this, model) ->
@@ -614,7 +617,8 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
-        if (LlamaEngine.modelsExist(this, model)) {
+        val hasUpdate = LlamaEngine.hasBundleUpdate(this, model)
+        if (LlamaEngine.modelsExist(this, model) && !hasUpdate) {
             Toast.makeText(this, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
             return
         }
@@ -628,7 +632,25 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
 
-        ModelDownloadService.start(this, model.id)
+        startDownloadForModel(model.id)
+    }
+
+    private fun startDownloadForModel(modelId: String) {
+        val model = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == modelId }
+        val shouldUnload = model != null &&
+            LlamaEngine.hasBundleUpdate(this, model) &&
+            LlamaEngine.loadedModelId == model.id &&
+            engine.state.value is LlamaState.ModelReady
+        if (shouldUnload) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { engine.unloadModel() }
+                withContext(Dispatchers.Main) {
+                    ModelDownloadService.start(this@ModelManagerActivity, modelId)
+                }
+            }
+            return
+        }
+        ModelDownloadService.start(this, modelId)
     }
 
     private fun confirmDelete(model: ModelInfo) {
@@ -648,9 +670,10 @@ class ModelManagerActivity : AppCompatActivity() {
                 ModelDownloadService.pause(applicationContext)
                 kotlinx.coroutines.delay(300)
             }
-            // Unload if this is the model currently held by the engine.
-            val selected = LlamaEngine.getSelectedModel(applicationContext)
-            if (selected.id == model.id && engine.state.value is LlamaState.ModelReady) {
+            // Unload if this is the model currently held by the engine
+            // (check loadedModelId, not selectedModelId, because the user may
+            // have lazily switched selection before deleting the loaded model).
+            if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
                 runCatching { engine.unloadModel() }
             }
             val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
@@ -687,8 +710,14 @@ class ModelManagerActivity : AppCompatActivity() {
         refreshStates()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
+    }
+
     companion object {
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
+        private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
     }
 }

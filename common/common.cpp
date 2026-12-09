@@ -6,6 +6,8 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "q4-diag.h"
+#include "q4-trace.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "unicode.h"
@@ -2071,6 +2073,8 @@ void common_prompt_checkpoint::update_tgt(
         return;
     }
 
+    const bool trace = q4trace::ckpt_enabled();
+    const int64_t t0 = trace ? ggml_time_us() : 0;
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     data_tgt.resize(ckpt_size);
@@ -2078,6 +2082,9 @@ void common_prompt_checkpoint::update_tgt(
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+    }
+    if (trace) {
+        q4trace::ckpt_update(ckpt_size, ggml_time_us() - t0, (int) llama_n_rs_seq(ctx));
     }
 }
 
@@ -2111,9 +2118,21 @@ void common_prompt_checkpoint::load_tgt(
         return;
     }
 
+    const bool trace = q4trace::ckpt_enabled();
+    const int64_t t0 = trace ? ggml_time_us() : 0;
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
     if (n != data_tgt.size()) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt.size(), n);
+    }
+    // Optional RS-sync diagnostic: make the restore observable-complete before
+    // the caller truncates the sequence.  The state API already synchronizes on
+    // entry; this second barrier only runs when the switch is on and the
+    // context is an RS ring, so the default path is untouched.
+    if (q4diag::should_sync_rs(llama_n_rs_seq(ctx), q4diag::env_rs_sync())) {
+        llama_synchronize(ctx);
+    }
+    if (trace) {
+        q4trace::ckpt_load(data_tgt.size(), ggml_time_us() - t0, (int) llama_n_rs_seq(ctx));
     }
 }
 

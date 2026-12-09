@@ -70,6 +70,15 @@ data class ModelInfo(
     /** Number of tiled expert layer files (`layer_NNN.bin`) in [expertsDirectory]. */
     val expertsLayerCount: Int = 40,
     /**
+     * Optional SHA-256 of `<expertsDirectory>/manifest.json` for bundles whose
+     * on-disk expert format changed in place under the same [id] (e.g. Qwen4
+     * Q3_K non-compact -> Q3_K Compact). When local files are complete and still
+     * runnable, a mismatch flags the row as update-available so existing users
+     * can keep running, delete cleanly, or tap Update to overwrite only the
+     * changed expert files while reusing matching dense/draft files.
+     */
+    val expertsManifestSha256: String? = null,
+    /**
      * On-disk name of the DSpark draft GGUF inside a bundle, relative to the
      * per-model directory. Bundle payloads are enumerated by [bundleManifestFile],
      * so this is only used to include the draft in the "is the model complete"
@@ -157,7 +166,11 @@ data class ModelInfo(
      * Qwen3-VL-4B-Instruct's template does not expose this switch.
      */
     val supportsThinking: Boolean
-        get() = id == "qwen35-35b-a3b" ||
+        get() = id == "qwen4-35b-a3b-q2k" ||
+            id == "qwen4-35b-a3b" ||
+            id == "qwen35-35b-a3b" ||
+            id == "qwen35-35b-a3b-q2k" ||
+            id == "qwen35-35b-a3b-q3km" ||
             id == "sage-a1.5" ||
             id == "qwen3-30b-a3b" ||
             id == "minicpm-v-4_7"
@@ -227,10 +240,43 @@ data class ModelInfo(
         const val DEFAULT_IMAGE_MODEL_ID = "sd-moss-image-q4"
 
         // This NPU branch ships the Qwen3-VL-4B demo model plus the Hexagon
-        // MoE bundles (MiniCPM-V 4.7, Qwen3.5-35B-A3B, Sage-A1.5, Qwen3-30B-A3B).
-        // The upstream demo's other variants (V-4, V-4.6, MiniCPM5-1B/2B,
-        // VoxCPM2) are intentionally not offered here.
+        // MoE bundles (Qwen4-35B-A3B, MiniCPM-V 4.7, Qwen3.5-35B-A3B,
+        // Sage-A1.5, Qwen3-30B-A3B). The upstream demo's other variants
+        // (V-4, V-4.6, MiniCPM5-1B/2B, VoxCPM2) are intentionally omitted.
         val AVAILABLE_MODELS = listOf(
+            // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-v6 dense, aligned
+            // DFlash2 Q4_0 draft). Default selection for new installs (~24.8 GB).
+            ModelInfo(
+                id = "qwen4-35b-a3b-q2k",
+                displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
+                descriptionResName = "model_desc_qwen4_q2k",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                totalBytes = 24_791_840_811L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea"
+            ),
+            // Qwen4-35B-A3B Q3_K Compact tier. Keeps the legacy `qwen4-35b-a3b`
+            // id so users with an earlier non-compact Q3_K download stay
+            // runnable, can delete it cleanly, or tap Update to overwrite only
+            // the expert layers (~3.7 GB smaller) while reusing the matching
+            // dense GGUF and DFlash2 draft.
+            ModelInfo(
+                id = "qwen4-35b-a3b",
+                displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
+                descriptionResName = "model_desc_qwen4",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
+                totalBytes = 28_318_754_061L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "98700c472e0e75e786293ffbaf00e06731ee93c078c28988e564dd9e23b0b82e"
+            ),
             // Full Q2_K expert pack uploaded by this project. Text-only bundle:
             // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
             ModelInfo(
@@ -251,9 +297,7 @@ data class ModelInfo(
                 // decimal GB, excluding the checksum manifest itself.
                 totalBytes = 12_085_731_803L
             ),
-            // MiniCPM-V 4.7 stays the default (DEFAULT_MODEL pins it by id); the
-            // Q2_K pack above is offered first because it is the smallest bundle
-            // this project publishes and the one existing devices already have.
+            // MiniCPM-V 4.7 Q3 multimodal bundle (vision + video + DSpark Q8_0).
             ModelInfo(
                 id = "minicpm-v-4_7",
                 displayName = "MiniCPM-V-4.7 35B-A3B (Q3, NPU)",
@@ -283,19 +327,6 @@ data class ModelInfo(
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
                 totalBytes = 24_632_376_251L
-            ),
-            ModelInfo(
-                id = "qwen4-35b-a3b",
-                displayName = "Qwen4-35B-A3B (NPU)",
-                descriptionResName = "model_desc_qwen4",
-                ggufFileName = "models/qwen4-les-hexagon.gguf",
-                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon",
-                bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
-                supplementalDraftSha256 = "80d1fb70b4f2cc7786656b3addcee8ed41cde9aafc96829719cd752a2fba6dfd",
-                totalBytes = 31_992_727_024L,
-                expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 40
             ),
             // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: text-only, same
             // tiled-expert layout as the MiniCPM 4.7 bundle.  Main GGUF and the
@@ -434,9 +465,8 @@ data class ModelInfo(
             )
         )
 
-        // The default selection is the MiniCPM-V 4.7 NPU bundle. Falls back to
-        // the first entry only if that model is ever removed from the lineup.
-        val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "minicpm-v-4_7" }
+        // The default selection is Qwen4-35B-A3B Q2_K (first in AVAILABLE_MODELS).
+        val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-q2k" }
             ?: AVAILABLE_MODELS.first()
     }
 }

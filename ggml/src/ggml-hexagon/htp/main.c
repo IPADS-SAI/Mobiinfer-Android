@@ -808,7 +808,7 @@ AEEResult htp_iface_capabilities(remote_handle64 handle, uint32_t * flags) {
         return AEE_EBADPARM;
     }
 
-    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM;
+    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS;
     return AEE_SUCCESS;
 }
 
@@ -1259,7 +1259,7 @@ static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_r
 }
 
 static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs, uint32_t n_bufs,
-                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op) {
+                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op, uint32_t * diagnostics) {
     memcpy(octx->op_params,     op->params, sizeof(octx->op_params));
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
     octx->flags     = op->flags;
@@ -1305,6 +1305,31 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     htp_mdev_group_barrier(octx);
 
     int status = execute_op(octx);
+
+    if (octx->flags & HTP_OPFLAGS_Q4_DSP_BOUNDARY) {
+        // Reproduce completion/cache visibility of an op-batch boundary
+        // without a host RPC round-trip. Default off, tagged DFlash only.
+        static bool announced = false;
+        if (!announced) {
+            FARF(ALWAYS, "q4-dsp-boundary active");
+            announced = true;
+        }
+        if (!(octx->flags & HTP_OPFLAGS_Q4_SKIP_HMX)) {
+            if (octx->ctx->hmx_queue) hmx_queue_flush(octx->ctx->hmx_queue);
+            *diagnostics |= HTP_PROF_Q4_BOUNDARY_HMX;
+        }
+        if (!(octx->flags & HTP_OPFLAGS_Q4_SKIP_CACHE)) {
+            if (octx->flags & HTP_OPFLAGS_Q4_RANGE_CACHE) {
+                htp_dcache_flush_dirty_ranges(octx->ctx);
+                *diagnostics |= HTP_PROF_Q4_BOUNDARY_RANGE;
+            } else {
+                qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+                memset(octx->ctx->dirty_ranges, 0, sizeof(octx->ctx->dirty_ranges));
+                *diagnostics |= HTP_PROF_Q4_BOUNDARY_CACHE;
+            }
+        }
+        *diagnostics |= HTP_PROF_Q4_BOUNDARY_APPLIED;
+    }
 
     htp_ops_context_set_status(octx, status);
 
@@ -1387,14 +1412,15 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
         profile_start(ctx->profiler, &prof);
 
-        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i]);
+        uint32_t diagnostics = 0;
+        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i], &diagnostics);
 
         profile_stop(ctx->profiler, &prof);
 
         htp_ops_context_set_status(octx, op_status);
 
         if (ctx->profiler) {
-            pds[i].opcode = ops[i].opcode;
+            pds[i].opcode = ops[i].opcode | diagnostics;
             pds[i].usecs  = prof.usecs;
             pds[i].cycles_start = prof.cycles_start;
             pds[i].cycles_stop = prof.cycles_stop;

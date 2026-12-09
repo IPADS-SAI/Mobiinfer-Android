@@ -217,6 +217,9 @@ struct llama_layer_nextn {
     struct ggml_tensor * shared_head_head_s    = nullptr;
     struct ggml_tensor * shared_head_head_in_s = nullptr;
     struct ggml_tensor * shared_head_norm      = nullptr;
+    struct ggml_tensor * hc_head_norm          = nullptr;
+    struct ggml_tensor * hc_head_down          = nullptr;
+    struct ggml_tensor * hc_head_up            = nullptr;
 };
 
 struct llama_layer {
@@ -628,6 +631,7 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_shortlist_ids   = nullptr;
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
@@ -698,6 +702,7 @@ struct llama_model {
     int32_t moe_decode_window() const;
     // Experimental Qwen3.5 MoE layout: overlap prefill and decode expert storage.
     bool moe_phase_reuse() const;
+    int32_t moe_prefill_banks() const;
     bool moe_shared_decode() const;
     bool acquire_moe_shared_bank() const;
     void release_moe_shared_bank() const;

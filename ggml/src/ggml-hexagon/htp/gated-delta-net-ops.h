@@ -44,6 +44,9 @@ struct htp_gdn_kernel_params {
 
     float    scale;
 
+    uint32_t l2_norm_qk;
+    float    l2_eps;
+
     struct fastdiv_values div_H;
     struct fastdiv_values div_q1;
     struct fastdiv_values div_k1;

@@ -9,6 +9,8 @@
 // sides or a host that supports one feature enables another.
 enum htp_capability {
     HTP_CAP_ROWNORM = (1u << 1),
+    HTP_CAP_Q4_DSP_BOUNDARY = (1u << 2),
+    HTP_CAP_Q4_BOUNDARY_STEPS = (1u << 3),
 };
 
 #endif // HTP_CAPS_H

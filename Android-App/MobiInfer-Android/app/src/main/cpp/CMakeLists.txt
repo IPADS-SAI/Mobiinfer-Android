@@ -57,7 +57,8 @@ add_library(minicpm47_core STATIC
         ${SERVER_CORE}/server-task.cpp
         ${SERVER_CORE}/server-queue.cpp
         ${SERVER_CORE}/server-common.cpp
-        ${SERVER_CORE}/server-context.cpp)
+        ${SERVER_CORE}/server-context.cpp
+        ${SERVER_CORE}/q4-rs-probe.cpp)
 set_target_properties(minicpm47_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(minicpm47_core PUBLIC ${SERVER_CORE}
         PRIVATE ${LLAMA_SRC} ${LLAMA_SRC}/vendor ${LLAMA_SRC}/common

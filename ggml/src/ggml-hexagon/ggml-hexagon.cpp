@@ -164,6 +164,8 @@ int    opt_opbatch   = 2048; // max number of ops in a batch
 int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // batch completion polling: 0=block, 1=spin, 2=auto (decode spin, prefill/load block)
+int    opt_q4_dsp_boundary = 0; // probe: tagged DFlash ops only
+int    opt_q4_boundary_op_mask = 0; // 0=all; CONT1 FILL2 CONCAT4 CPY8 PAD16 SET_ROWS32
 int    opt_opfusion  = 1;    // enable/disable op fusion
 // MoE top-k weight normalisation fusion (SUM_ROWS+CLAMP+DIV -> one op). Verified on op13 v79:
 // 3 ops -> 1 op per layer, output bit-identical to the unfused chain (exps/op-bench-20261120/
@@ -250,6 +252,27 @@ static const char * htp_event_name(uint16_t id) {
 
 static void ggml_hexagon_dump_op_prof(const char * sess_name, const htp_opnode & node, const htp_prof_desc & pd) {
     if (!opt_profile) return;
+
+    // Explicit investigation-only raw DSP records. Disabled unless the app
+    // bridge supplies a path; ordinary profiling behavior stays unchanged.
+    static FILE * q4_raw = []() -> FILE * {
+        const char * path = std::getenv("LLAMA_Q4_DSP_PROFILE_PATH");
+        if (!path || !*path) return nullptr;
+        FILE * file = std::fopen(path, "w");
+        if (file) std::setvbuf(file, nullptr, _IOLBF, 0);
+        return file;
+    }();
+    if (q4_raw) {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+        const std::string desc = htp_format_op(node, HTP_OPFMT_PROF);
+        std::fprintf(q4_raw, "%lld\t%u\t%s|q4_boundary_steps=%u|q4_boundary_applied=%u\n", (long long) ms,
+                pd.usecs, desc.c_str(),
+                ((pd.opcode & HTP_PROF_Q4_BOUNDARY_HMX) ? 1u : 0u) |
+                ((pd.opcode & HTP_PROF_Q4_BOUNDARY_CACHE) ? 2u : 0u) |
+                ((pd.opcode & HTP_PROF_Q4_BOUNDARY_RANGE) ? 4u : 0u),
+                (pd.opcode & HTP_PROF_Q4_BOUNDARY_APPLIED) ? 1u : 0u);
+    }
 
     uint32_t op_usec = pd.usecs;
     uint32_t op_cycles = pd.cycles_stop - pd.cycles_start;
@@ -1776,7 +1799,26 @@ struct ggml_hexagon_opbatch {
         GGML_ASSERT(n_ops <= n_ops_max);
 
         ops[n] = node;
-        h_ops[n].flags = 0;
+        const bool movement = node.node && (node.node->op == GGML_OP_CONT || node.node->op == GGML_OP_CPY ||
+            node.node->op == GGML_OP_CONCAT || node.node->op == GGML_OP_SET_ROWS ||
+            node.node->op == GGML_OP_PAD || node.node->op == GGML_OP_FILL);
+        h_ops[n].flags = opt_q4_dsp_boundary && node.node && strstr(node.node->name, "/q4_nf") &&
+            (opt_q4_dsp_boundary == 1 || (opt_q4_dsp_boundary == 2 && movement) ||
+             (opt_q4_dsp_boundary == 3 && node.node->op == GGML_OP_SET_ROWS) ||
+             (opt_q4_dsp_boundary >= 4 && movement && node.node->op != GGML_OP_SET_ROWS))
+            ? HTP_OPFLAGS_Q4_DSP_BOUNDARY : 0;
+        if (opt_q4_boundary_op_mask && (h_ops[n].flags & HTP_OPFLAGS_Q4_DSP_BOUNDARY)) {
+            const unsigned q4_move_bit = node.node ?
+                (node.node->op == GGML_OP_CONT ? 1u : node.node->op == GGML_OP_FILL ? 2u :
+                 node.node->op == GGML_OP_CONCAT ? 4u : node.node->op == GGML_OP_CPY ? 8u :
+                 node.node->op == GGML_OP_PAD ? 16u : node.node->op == GGML_OP_SET_ROWS ? 32u : 0u) : 0u;
+            if (!(q4_move_bit & (unsigned) opt_q4_boundary_op_mask)) h_ops[n].flags = 0;
+        }
+        if (h_ops[n].flags & HTP_OPFLAGS_Q4_DSP_BOUNDARY) {
+            if (opt_q4_dsp_boundary == 5) h_ops[n].flags |= HTP_OPFLAGS_Q4_SKIP_CACHE;
+            if (opt_q4_dsp_boundary == 6) h_ops[n].flags |= HTP_OPFLAGS_Q4_SKIP_HMX;
+            if (opt_q4_dsp_boundary == 7) h_ops[n].flags |= HTP_OPFLAGS_Q4_RANGE_CACHE;
+        }
 
         ggml_hexagon_dump_op_exec(sess->c_name(), ops[n], h_ops[n].flags);
         sync_op_desc(n);
@@ -1834,9 +1876,69 @@ struct ggml_hexagon_opbatch {
             return false;
         }
 
+        if (n_ops >= 2 && h_ops[n_ops - 2].flags == 0 && h_ops[n_ops - 1].flags == 0 &&
+            (htp_fusion_try_fuse_weighted_sum(sess, ops[n_ops - 2], ops[n_ops - 1]) ||
+             htp_fusion_try_fuse_rms_norm_sigmoid(sess, ops[n_ops - 2], ops[n_ops - 1]) ||
+             htp_fusion_try_fuse_wsum_shexp(sess, ops[n_ops - 2], ops[n_ops - 1]))) {
+            n_ops--;
+            sync_op_desc(n_ops - 1);
+            HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
+                        sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+            return true;
+        }
+
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
                     sess->c_name(), last_node.name().c_str(), last_node.fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_l2_gdn() {
+        if (n_ops < 3) return false;
+        uint32_t flags_buf[16];
+        const unsigned int start = n_ops > 16u ? (n_ops - 16u) : 0u;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int rm0 = 0, rm1 = 0;
+        if (!htp_fusion_try_fuse_l2_gdn(sess, &ops[start], count, flags_buf, rm0, rm1)) {
+            return false;
+        }
+        const unsigned int abs0 = start + rm0;
+        const unsigned int abs1 = start + rm1;
+        unsigned int dst_i = abs0;
+        for (unsigned int src_i = abs0; src_i < n_ops; ++src_i) {
+            if (src_i == abs0 || src_i == abs1) continue;
+            if (dst_i != src_i) {
+                ops[dst_i]   = std::move(ops[src_i]);
+                h_ops[dst_i] = h_ops[src_i];
+            }
+            ++dst_i;
+        }
+        n_ops = dst_i;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused l2-gdn %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_conv_snap() {
+        if (n_ops < 6) return false;
+        uint32_t flags_buf[64];
+        const unsigned int start = n_ops > 64 ? (n_ops - 64) : 0;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = count;
+        if (!htp_fusion_try_fuse_conv_snap(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused conv-snap %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
 };
@@ -2259,6 +2361,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     }
 
     op_batch->add_op(node);
+    if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
+        op_batch->try_fuse_conv_snap();
+    }
 }
 
 void ggml_hexagon_session::enqueue_mdev_group() {
@@ -2647,6 +2752,13 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
             this->vtcm_size          = opt_vtcm_size > 0 ? opt_vtcm_size : 8 * 1024 * 1024;
         }
 
+        // Qwen4 diagnostic: the effective GDN select (cached from the env at
+        // backend registration) and whether this session really has HMX.
+        GGML_LOG_INFO("ggml-hex: %s Q4 GDN select=%d (%s), HMX available=%s (n_hmx=%u, GGML_HEXAGON_NHMX=%d)\n",
+                      this->c_name(), opt_gdn_select,
+                      opt_gdn_select >= 2 ? "hmx->hvx" : (opt_gdn_select == 1 ? "hvx" : "cpu"),
+                      this->n_hmx > 0 ? "yes" : "no", this->n_hmx, opt_nhmx);
+
         // Logged here (not in ggml_hexagon_init) because llama.cpp installs its ggml log
         // callback only after backend registration, so init-time INFO lines are dropped.
         // Same policy function as the kparams solver -> the log states what will be used.
@@ -2734,6 +2846,15 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
     }
     this->valid_iface = true;
+    if (opt_q4_dsp_boundary) {
+        if (!(query_capabilities() & HTP_CAP_Q4_DSP_BOUNDARY)) {
+            throw std::runtime_error("Q4 DSP boundary probe requires matching skel capability");
+        }
+        if (opt_q4_dsp_boundary >= 5 && !(query_capabilities() & HTP_CAP_Q4_BOUNDARY_STEPS)) {
+            throw std::runtime_error("Q4 boundary step probe requires matching skel capability");
+        }
+        GGML_LOG_INFO("ggml-hex: Q4 DSP boundary skel capability confirmed\n");
+    }
     GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
 
     if (opt_profile) {
@@ -4089,10 +4210,21 @@ static int ggml_backend_hexagon_get_arch(ggml_backend_reg_t reg) {
     return opt_arch;
 }
 
+// Qwen4 diagnostic: report the GDN select value cached by ggml_hexagon_init().
+// The Android app uses this to prove that debug.mobiinfer.q4_gdn_select was
+// exported before backend registration.
+static int ggml_backend_hexagon_gdn_select(ggml_backend_reg_t reg) {
+    GGML_UNUSED(reg);
+    return opt_gdn_select;
+}
+
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_hexagon_get_arch") == 0) {
         return (void *) ggml_backend_hexagon_get_arch;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_gdn_select") == 0) {
+        return (void *) ggml_backend_hexagon_gdn_select;
     }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *) ggml_backend_hexagon_split_buffer_type;
@@ -4266,6 +4398,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
+    const char * str_q4_dsp_boundary = getenv("LLAMA_Q4_DSP_BOUNDARY");
+    const char * str_q4_boundary_op_mask = getenv("LLAMA_Q4_BOUNDARY_OP_MASK");
     const char * str_fuse_wnorm = getenv("GGML_HEXAGON_FUSE_WNORM");
     const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
@@ -4340,6 +4474,15 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         }
     }
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
+    opt_q4_dsp_boundary = str_q4_dsp_boundary && str_q4_dsp_boundary[1] == '\0' &&
+        str_q4_dsp_boundary[0] >= '1' && str_q4_dsp_boundary[0] <= '7' ? str_q4_dsp_boundary[0] - '0' : 0;
+    if (opt_q4_dsp_boundary) GGML_LOG_INFO("ggml-hex: Q4 DSP boundary probe mode=%d for tagged DFlash ops\n", opt_q4_dsp_boundary);
+    if (str_q4_boundary_op_mask && *str_q4_boundary_op_mask) {
+        char * end = nullptr;
+        const long mask = std::strtol(str_q4_boundary_op_mask, &end, 10);
+        if (*end || mask < 0 || mask > 63) throw std::invalid_argument("invalid Q4 boundary op mask");
+        opt_q4_boundary_op_mask = (int) mask;
+    }
     opt_fuse_wnorm = str_fuse_wnorm ? atoi(str_fuse_wnorm)                : opt_fuse_wnorm;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;

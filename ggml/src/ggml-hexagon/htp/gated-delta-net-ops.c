@@ -8,6 +8,7 @@
 #include "hvx-copy.h"
 #include "hvx-reduce.h"
 #include "hvx-exp.h"
+#include "hvx-norm.h"
 #include "dma-queue.h"
 #include "ggml-common.h"
 #include "htp-ctx.h"
@@ -29,6 +30,8 @@ struct htp_gdn_context {
     uint8_t * vtcm_base;
     uint32_t row_start;
     uint32_t nrows;
+    uint32_t dma_snap_max;
+    size_t   dma_snap_stride;
 };
 
 static inline HVX_Vector gdn_mul_dot_f32(float * restrict dst, const HVX_Vector * restrict mul, const HVX_Vector * restrict dot, uint32_t n) {
@@ -793,6 +796,130 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
     const uint64_t state_size_per_snap = (uint64_t) kparams->state_size_per_snap;
     const dma_addr_t state_out_dma_base = dst_cache ? dst_cache->data : (dst->data + S_v * H * n_tokens * n_seqs * sizeof(float));
 
+    struct htp_thread_trace * tr = th->trace;
+
+    if (gctx->dma_snap_max > 0) {
+        const size_t   sa         = layout->state_aligned;
+        const uint32_t max_snaps  = gctx->dma_snap_max;
+        const uint32_t state_vecs = (S_v * S_v) / (128u / sizeof(float));
+        uint8_t * th_vtcm         = (uint8_t *) octx->ctx->vtcm_base + (size_t) ith * gctx->dma_snap_stride;
+        float * s_work3[3] = {
+            (float *) (th_vtcm + 0 * sa),
+            (float *) (th_vtcm + 1 * sa),
+            (float *) (th_vtcm + 2 * sa),
+        };
+        uint8_t * snap_bank[2] = {
+            th_vtcm + 3 * sa,
+            th_vtcm + (3 + max_snaps) * sa,
+        };
+
+        uint32_t ir_prefetch = gctx->row_start + ith;
+        if (ir_prefetch < row_end) {
+            const uint32_t piv1 = fastmodulo(ir_prefetch, H, fd_H);
+            const uint32_t piv3 = fastdiv(ir_prefetch, fd_H);
+            dma_addr_t ps_in = state->data + ((uint64_t) piv3 * state_seq_stride + (uint64_t) piv1 * S_v * S_v) * sizeof(float);
+            dma_queue_push(dma_q, dma_make_data(s_work3[0], ps_in),
+                           S_v * sizeof(float), S_v * sizeof(float),
+                           S_v * sizeof(float), S_v);
+            ir_prefetch += nth;
+        }
+
+        uint32_t pending_writes[2] = { 0, 0 };
+        uint32_t head_idx = 0;
+
+        for (uint32_t ir = gctx->row_start + ith; ir < row_end; ir += nth, ++head_idx) {
+            const uint32_t bank = head_idx & 1u;
+            const uint32_t widx = head_idx % 3u;
+
+            if (head_idx >= 2u) {
+                for (uint32_t pw = 0; pw < pending_writes[bank]; ++pw) {
+                    dma_queue_pop(dma_q);
+                }
+                pending_writes[bank] = 0;
+            }
+
+            // Wait for input state fetch of this head
+            dma_queue_pop(dma_q);
+
+            // Prefetch next head into the free work slot (widx + 1) % 3
+            if (ir_prefetch < row_end) {
+                const uint32_t next_widx = (widx == 2u) ? 0u : (widx + 1u);
+                const uint32_t piv1 = fastmodulo(ir_prefetch, H, fd_H);
+                const uint32_t piv3 = fastdiv(ir_prefetch, fd_H);
+                dma_addr_t ps_in = state->data + ((uint64_t) piv3 * state_seq_stride + (uint64_t) piv1 * S_v * S_v) * sizeof(float);
+                dma_queue_push(dma_q, dma_make_data(s_work3[next_widx], ps_in),
+                               S_v * sizeof(float), S_v * sizeof(float),
+                               S_v * sizeof(float), S_v);
+                ir_prefetch += nth;
+            }
+
+            float * s_work_curr = s_work3[widx];
+
+            const uint32_t iv1 = fastmodulo(ir, H, fd_H);
+            const uint32_t iv3 = fastdiv(ir, fd_H);
+            const uint32_t iq1 = fastmodulo(iv1, q->ne[1], fd_q1);
+            const uint32_t ik1 = fastmodulo(iv1, k->ne[1], fd_k1);
+            const uint32_t iq3 = fastdiv(iv3, fd_rq3);
+            const uint32_t ik3 = fastdiv(iv3, fd_rk3);
+
+            const uint64_t head_elems = ((uint64_t) iv3 * H + iv1) * S_v * S_v;
+            dma_addr_t s_out = state_out_dma_base + head_elems * sizeof(float);
+            float * attn_data = dst_base + ((uint64_t) iv3 * n_tokens * H + iv1) * S_v;
+
+            uint32_t snap_used = 0;
+            uint32_t n_writes  = 0;
+
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                const float * q_t = (const float *) ((const uint8_t *) (uintptr_t) q->data +
+                        (uint64_t) iq3 * q->nb[3] + (uint64_t) t * q->nb[2] + (uint64_t) iq1 * q->nb[1]);
+                const float * k_t = (const float *) ((const uint8_t *) (uintptr_t) k->data +
+                        (uint64_t) ik3 * k->nb[3] + (uint64_t) t * k->nb[2] + (uint64_t) ik1 * k->nb[1]);
+                const float * v_t = (const float *) ((const uint8_t *) (uintptr_t) v->data +
+                        (uint64_t) iv3 * v->nb[3] + (uint64_t) t * v->nb[2] + (uint64_t) iv1 * v->nb[1]);
+                const float * g_t = (const float *) ((const uint8_t *) (uintptr_t) g->data +
+                        (uint64_t) iv3 * g->nb[3] + (uint64_t) t * g->nb[2] + (uint64_t) iv1 * g->nb[1]);
+                const float beta_val = *(const float *) ((const uint8_t *) (uintptr_t) beta->data +
+                        (uint64_t) iv3 * beta->nb[3] + (uint64_t) t * beta->nb[2] + (uint64_t) iv1 * beta->nb[1]);
+
+                if (kparams->kda) {
+                    gdn_step_kda_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
+                } else {
+                    gdn_step_scalar_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
+                }
+
+                const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) t;
+                if (target_slot > 0 && target_slot < (int64_t) K) {
+                    uint8_t * sdst = snap_bank[bank] + (size_t) snap_used * sa;
+                    const HVX_Vector * restrict sv = (const HVX_Vector *) s_work_curr;
+                    HVX_Vector * restrict dv = (HVX_Vector *) sdst;
+                    for (uint32_t v_i = 0; v_i < state_vecs; ++v_i) {
+                        dv[v_i] = sv[v_i];
+                    }
+                    dma_addr_t curr_state_dma = state_out_dma_base +
+                            ((uint64_t) target_slot * state_size_per_snap + head_elems) * sizeof(float);
+                    dma_queue_push(dma_q, dma_make_data(curr_state_dma, sdst),
+                                   S_v * sizeof(float), S_v * sizeof(float),
+                                   S_v * sizeof(float), S_v);
+                    snap_used++;
+                    n_writes++;
+                }
+
+                attn_data += (uint64_t) S_v * H;
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
+
+            // Final head state writeback (slot 0)
+            dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
+                           S_v * sizeof(float), S_v * sizeof(float),
+                           S_v * sizeof(float), S_v);
+            n_writes++;
+            pending_writes[bank] = n_writes;
+        }
+        dma_queue_flush(dma_q);
+        return;
+    }
+
     uint32_t ir_prefetch = gctx->row_start + ith;
     int spad_idx = 0;
 
@@ -816,8 +943,6 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         ir_prefetch += nth;
         spad_idx ^= 1;
     }
-
-    struct htp_thread_trace * tr = th->trace;
 
     int curr_spad_idx = 0;
     for (uint32_t ir = gctx->row_start + ith; ir < row_end; ir += nth) {
@@ -1756,6 +1881,14 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
     hvx_vmem(head->lambda_init + 32) = v_l1;
     hvx_vmem(head->lambda_init_f16)  = hvx_vec_f32_to_f16(v_l0, v_l1);
 
+    if (bctx->kparams->l2_norm_qk) {
+        const float eps = bctx->kparams->l2_eps;
+        for (uint32_t t = 0; t < valid_tokens; ++t) {
+            uint8_t * kp = (uint8_t *) (head->k_f32[curr_buf] + t * S_v);
+            hvx_fast_l2_norm_f32(kp, kp, (int) S_v, eps);
+        }
+    }
+
     gdn_f32_to_hmx_row_tiles_and_f16(head->k_row_tiles, head->k_prime_row_tiles, head->k_f16,
                                      head->k_f32[curr_buf], head->lambda_init_f16, 64, S_v);
     hmx_interleave_rows_to_tiles(head->k_col_tiles, head->k_f16, 64, S_v, S_v, 0, 64);
@@ -1773,6 +1906,16 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
     struct htp_gdn_head_ptrs * head = &bctx->heads[i];
     const uint32_t curr_buf = bctx->curr_buf;
     const uint32_t S_v = bctx->S_v;
+
+    if (bctx->kparams->l2_norm_qk) {
+        const float eps = bctx->kparams->l2_eps;
+        const uint32_t t_chunk = bctx->c * 64;
+        const uint32_t valid_tokens = hex_smin(64, bctx->kparams->n_tokens - t_chunk);
+        for (uint32_t t = 0; t < valid_tokens; ++t) {
+            uint8_t * qp = (uint8_t *) (head->q_f32[curr_buf] + t * S_v);
+            hvx_fast_l2_norm_f32(qp, qp, (int) S_v, eps);
+        }
+    }
 
     gdn_f32_to_hmx_row_tiles_and_f16(head->q_row_tiles, head->q_prime_row_tiles, NULL,
                                      head->q_f32[curr_buf], head->lambda_init_f16, 64, S_v);
@@ -2331,9 +2474,20 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
 
     htp_gdn_vtcm_layout_build(&gctx.layout, S_v, n_hvx);
     gctx.vtcm_base = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, gctx.layout.off_state);
+    gctx.dma_snap_max    = 0;
+    gctx.dma_snap_stride = 0;
 
     if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    if (kparams->K > 1 && n_tokens > 1 && ((S_v * S_v) % (128u / sizeof(float)) == 0)) {
+        const uint32_t max_snaps = MIN(kparams->K - 1, n_tokens - 1);
+        const size_t snap_stride = (size_t) (3u + 2u * max_snaps) * gctx.layout.state_aligned;
+        if (max_snaps > 0 && (size_t) n_hvx * snap_stride <= octx->ctx->vtcm_size) {
+            gctx.dma_snap_max    = max_snaps;
+            gctx.dma_snap_stride = snap_stride;
+        }
     }
 
     FARF(HIGH, "gated-delta-net-f32: q(%ux%ux%ux%u) k(%ux%ux%ux%u) v(%ux%ux%ux%u) state(%ux%ux%ux%u) -> (%ux%ux%ux%u) : "

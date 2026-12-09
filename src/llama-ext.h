@@ -109,6 +109,9 @@ LLAMA_API bool    llama_pre_norm_valid             (const struct llama_context *
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+// Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);

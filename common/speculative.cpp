@@ -542,6 +542,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
+        llama_sched_reserve(ctx_tgt);
 
         // turn on extraction of the draft model's pre-norm hidden state
         // (used both for the encoder output g_embd and the decoder pre-norm output).
@@ -1330,12 +1331,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
+        llama_sched_reserve(ctx_tgt);
 
         // A4 publishes aux hidden / z through the pre-norm channel for *all* block rows, but the copy
         // length of the masked mode is n_outputs (only the head_k rows request logits) -> use the
         // unmasked mode for A4 so every block row shows up in the channel.
         llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !a4_armed && !selector_top_k);
         llama_set_causal_attn(ctx_dft, false); // DFlash needs non-causal attention
+        llama_sched_reserve(ctx_dft);
 
         a4_guard.committed = true;
     }
@@ -1532,6 +1535,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 const float * inp_g = llama_get_embeddings_pre_norm(ctx_dft);
                 GGML_ASSERT(inp_g && "DFlash encoder produced no output.");
+
+                if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+                    const auto hash_row = [](const float * data, size_t count) {
+                        const auto * bytes = reinterpret_cast<const unsigned char *>(data);
+                        uint64_t hash = 14695981039346656037ULL;
+                        for (size_t byte = 0; byte < count * sizeof(float); ++byte) {
+                            hash = (hash ^ bytes[byte]) * 1099511628211ULL;
+                        }
+                        return hash;
+                    };
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t row = i_batch_beg[seq_id] + offset + i;
+                        if (batch_in.pos[row] < 271 || batch_in.pos[row] > 768) {
+                            continue;
+                        }
+                        LOG_INF("Q4RSROW seq=%d pos=%d token=%d target_rows=%d enc_rows=%d "
+                                "features=%016" PRIx64 " encoded=%016" PRIx64 "\n",
+                                seq_id, batch_in.pos[row], batch_in.token ? batch_in.token[row] : -1,
+                                n_tokens, n_chunk,
+                                hash_row(features_buf.data() + (size_t) i * n_embd_enc, n_embd_enc),
+                                hash_row(inp_g + (size_t) i * n_embd_dec, n_embd_dec));
+                    }
+                }
 
                 // inject the DFlash decoder K/V cache at the tokens' target positions
                 batch_inject.n_tokens = n_chunk;
@@ -2573,7 +2599,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd(llama_get_model(ctx_dft));
+        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
 
         LOG_INF("%s: adding speculative implementation 'draft-mtp'\n", __func__);
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);

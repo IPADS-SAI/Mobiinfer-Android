@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 
 #ifndef M_LOG2E
 #    define M_LOG2E 1.44269504088896340736
@@ -48,6 +49,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_SOFT_MAX:        return HTP_OP_SOFTMAX;
         case GGML_OP_SSM_CONV:        return HTP_OP_SSM_CONV;
         case GGML_OP_GATED_DELTA_NET: return HTP_OP_GATED_DELTA_NET;
+        case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
+        case GGML_OP_DSV4_HC_POST:    return HTP_OP_DSV4_HC_POST;
         case GGML_OP_ROPE:            return HTP_OP_ROPE;
         case GGML_OP_REPEAT:          return HTP_OP_REPEAT;
         case GGML_OP_CUMSUM:          return HTP_OP_CUMSUM;
@@ -283,6 +286,15 @@ static bool htp_flash_attn_is_hmx_eligible(
     const struct ggml_tensor * v,
     const struct ggml_tensor * sinks
 ) {
+    // Diagnostic: preserve prefill and all other shapes for byte-identical
+    // inputs at the first target layer-3 four-row attention capture.
+    const char * fa_num = std::getenv("LLAMA_Q4_FA_NUMERICS");
+    if (fa_num && std::strcmp(fa_num, "2") == 0 &&
+        std::strncmp(q->name, "Qcur-3 (", 8) == 0 &&
+        q->ne[0] == 256 && q->ne[1] == 4 && q->ne[2] == 16 && q->ne[3] == 1 &&
+        k->ne[0] == 256 && k->ne[1] == 512 && k->ne[2] == 2 && k->ne[3] == 1) {
+        return false;
+    }
     if (htp_session_n_hmx(sess) == 0 || opt_fa_select < 2) {
         return false;
     }
@@ -433,6 +445,17 @@ static bool htp_kparams_solve_flash_attn(
         size_t Br = 0, Bc = 0;
         int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, DK_pad, DV_pad, neq1, nek1, vtcm_size, n_hvx, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head, fa_team_size);
         if (ret == 0) {
+            const char * fixed_bc = std::getenv("LLAMA_Q4_FA_FIXED_BC");
+            if (fixed_bc && std::strcmp(fixed_bc, "128") == 0 &&
+                std::strncmp(q->name, "Qcur-", 5) == 0 && DK == 256 && DV == 256 &&
+                neq1 > 0 && neq1 <= 4 && q->ne[2] == 16 && k->ne[2] == 2 && nek1 >= 256) {
+                const size_t fixed = 128;
+                const bool pipeline = (nek1 + fixed - 1) / fixed >= 3 && n_hvx >= 2;
+                if (hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, fixed, n_hvx,
+                        pipeline, q->type == GGML_TYPE_F32, sinks != nullptr, n_head) <= vtcm_size) {
+                    Bc = fixed;
+                }
+            }
             kparams->kernel_type = HTP_FA_KERNEL_HMX;
             if (logit_softcap == 0.0f) {
                 kparams->scale         = scale * (float) M_LOG2E;
@@ -640,6 +663,17 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
+    // Default-off numerical probe: only the first attention layer's T4
+    // indexer score shape. Wide prefill and warmup T2 retain their dispatch.
+    static const bool q4_indexer_hvx = [] {
+        const char * p = std::getenv("LLAMA_Q4_INDEXER_NUMERICS");
+        return p && std::strcmp(p, "2") == 0;
+    }();
+    if (q4_indexer_hvx && !is_matmul_id && std::strcmp(src0->name, "indexer_k-3") == 0 &&
+            std::strncmp(src1->name, "indexer_q-3", 11) == 0 && ne00 == 128 && ne11 == 16) {
+        return false;
+    }
+
     const bool is_tiled = ggml_hexagon_tensor_will_tile(src0);
     if (ggml_is_quantized((ggml_type) wtype) && !is_tiled) {
         return false;
@@ -746,7 +780,9 @@ static bool htp_kparams_solve_hmx_mm(
     }
 
     kparams->n_hmx              = 1;
-    kparams->pipeline           = pipeline || (is_matmul_id && opt_moe_hmx_pipeline);
+    const char * env_moe_pipe   = getenv("GGML_HEXAGON_MOE_HMX_PIPELINE");
+    const bool moe_hmx_pipe     = (env_moe_pipe && *env_moe_pipe) ? (atoi(env_moe_pipe) != 0) : opt_moe_hmx_pipeline;
+    kparams->pipeline           = pipeline || (is_matmul_id && moe_hmx_pipe);
     // Opt-in only, default off: lets the DSP fall back to the legacy serial HMX
     // skeleton for compact Q3_K experts (GGML_HEXAGON_MOE_HMX_SERIAL=1).
     kparams->moe_hmx_serial     = (is_matmul_id && opt_moe_hmx_serial) ? 1 : 0;
@@ -809,7 +845,7 @@ static void htp_kparams_solve_hvx_mm(
             kparams->act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
 
             struct htp_mm_hvx_vtcm_layout L;
-            uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+            uint32_t max_prefetch    = (src1_nrows > 1024) ? 2 : 16;
             uint32_t best_n_prefetch = 2;
             for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                 htp_mm_hvx_vtcm_layout_build(
@@ -902,6 +938,13 @@ static void htp_kparams_solve_hvx_mm(
 // solver below and the session-open log in ggml-hexagon.cpp, so a device log always shows
 // the window the solver actually uses.
 int htp_moe_hvx_first_window(uint32_t n_hvx) {
+    if (const char * env = getenv("GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS"); env && *env) {
+        char * end = nullptr;
+        long v = strtol(env, &end, 10);
+        if (end && *end == '\0' && v >= 4 && v <= 4096) {
+            return (int) v;
+        }
+    }
     if (opt_mm_moe_hvx_first_max_nrows > 0) {
         return opt_mm_moe_hvx_first_max_nrows;
     }
@@ -970,8 +1013,10 @@ static bool htp_kparams_solve_matmul_impl(
     // (-1 = auto, 0 = never, >0 = explicit m limit). MUL_MAT_ID never takes this branch:
     // it has the MoE window above.
     const bool moe_hvx_first = is_matmul_id && ne12 <= moe_hvx_max;
+    const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
+    const int dense_hvx_override = (env_dense_hvx && *env_dense_hvx) ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
     const bool dense_hvx_first = !is_matmul_id && htp_mm_dispatch_dense_prefer_hvx(
-            (int) htp_session_n_hvx(sess), opt_mm_dense_hvx_max_rows, ne11,
+            (int) htp_session_n_hvx(sess), dense_hvx_override, ne11,
             (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
     if (hmx_eligible && (moe_hvx_first || dense_hvx_first)) {
         htp_kparams_solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, ne02, ne03, ne10, ne11, ne12, ne13,

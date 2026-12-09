@@ -189,8 +189,19 @@ struct htp_buf_desc {
     uint32_t fd;       // file descriptor
 };
 
+// Probe acknowledgement in the otherwise unused high bit of profiler opcode.
+// The low bits still identify the op. Set only after the DSP boundary executes.
+#define HTP_PROF_Q4_BOUNDARY_APPLIED (1U << 31)
+#define HTP_PROF_Q4_BOUNDARY_HMX (1U << 30)
+#define HTP_PROF_Q4_BOUNDARY_CACHE (1U << 29)
+#define HTP_PROF_Q4_BOUNDARY_RANGE (1U << 28)
+
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),
+    HTP_OPFLAGS_Q4_DSP_BOUNDARY = (1U << 1), // default-off DFlash dependency probe
+    HTP_OPFLAGS_Q4_SKIP_HMX = (1U << 2),
+    HTP_OPFLAGS_Q4_SKIP_CACHE = (1U << 3),
+    HTP_OPFLAGS_Q4_RANGE_CACHE = (1U << 4),
 };
 
 // Op descriptor

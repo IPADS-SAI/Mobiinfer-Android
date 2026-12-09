@@ -2,10 +2,14 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include <optional>
 #include <cstdlib>
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "q4-rs-probe.h"
+#include "q4-trace.h"
+#include "q4-diag.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -115,6 +119,10 @@ struct server_slot {
     bool has_new_line   = false;
     bool truncated      = false;
 
+    // q4trace: the next target graph follows a partial-accept checkpoint
+    // restore, i.e. it re-evaluates tokens that were already accepted.
+    bool q4_recompute_pending = false;
+
     stop_type stop;
 
     std::string stopping_word;
@@ -196,6 +204,8 @@ struct server_slot {
     // Speculative decoding stats
     int32_t n_draft_total = 0;      // Total draft tokens generated
     int32_t n_draft_accepted = 0;   // Draft tokens actually accepted
+    bool spec_decode_replacement = false;
+    std::optional<size_t> spec_replay_draft_prefix; // Original draft IDs in a checkpoint replay
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -213,6 +223,8 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_replay_draft_prefix.reset();
+            spec_decode_replacement = false;
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -223,6 +235,7 @@ struct server_slot {
         // clear speculative decoding stats
         n_draft_total = 0;
         n_draft_accepted = 0;
+        q4_recompute_pending = false;
 
         task_prev = std::move(task);
         task.reset();
@@ -667,6 +680,10 @@ public:
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
+        // Read once after the JNI/init environment is final.  The switch only
+        // inserts a synchronization for a live RS ring; it never changes which
+        // rollback path is chosen.
+        q4_rs_sync = q4diag::env_rs_sync();
     }
 
     ~server_context_impl() {
@@ -712,6 +729,9 @@ private:
     int trace = 0;
     int slots_debug = 0;
     int n_empty_consecutive = 0;
+
+    // debug.mobiinfer.q4_rs_sync -> LLAMA_Q4_RS_SYNC.  Diagnostic only.
+    bool q4_rs_sync = false;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -853,6 +873,14 @@ private:
 
                 auto mparams_dft = common_model_params_to_llama(params_dft);
                 auto cparams_dft = common_context_params_to_llama(params_dft);
+                // Cap draft batch/ubatch to 128 so large target prefill ubatches (288/512/1024)
+                // do not waste 200-900 MiB of HTP compute buffer on the draft context.
+                if (cparams_dft.n_ubatch > 128) {
+                    cparams_dft.n_ubatch = 128;
+                }
+                if (cparams_dft.n_batch > 128) {
+                    cparams_dft.n_batch = 128;
+                }
                 if (spec_mtp) {
                     cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
                     cparams_dft.type_k   = params_base.speculative.draft.cache_type_k;
@@ -991,6 +1019,12 @@ private:
             // note: for small models maybe we can set this to the maximum possible draft from all speculative types
             //       the extra memory for small models is likely negligible?
             cparams.n_rs_seq = 0;
+            if (cparams.n_ubatch > 128) {
+                cparams.n_ubatch = 128;
+            }
+            if (cparams.n_batch > 128) {
+                cparams.n_batch = 128;
+            }
             // a DFlash/DSpark draft ships no token embedding or lm head of its own and reads both
             // from the target model through this link
             cparams.ctx_other = ctx_tgt;
@@ -1096,6 +1130,22 @@ private:
             SRV_WRN("%s", "speculative decoding will use checkpoints\n");
         }
 
+        // Qwen4 diagnostic (debug.mobiinfer.q4_force_ckpt=1):
+        // force the target checkpoint path even when RS rollback is available.
+        // This separates ring/snapshot state from kernel/graph behaviour.
+        const bool q4_force_ckpt = q4diag::env_force_ckpt();
+        if (q4_force_ckpt) {
+            SRV_INF("%s", "Qwen4 diagnostic: force target checkpoints (LLAMA_Q4_FORCE_CKPT=1)\n");
+        }
+
+        // Qwen4 diagnostic (debug.mobiinfer.q4_rs_sync=1): add the per-cycle
+        // target synchronization that the RS=0/checkpoint path gets implicitly
+        // from update_tgt()/load_tgt().  It is a no-op when n_rs_seq == 0.
+        if (q4_rs_sync) {
+            SRV_INF("Qwen4 diagnostic: RS sync enabled (LLAMA_Q4_RS_SYNC=1, n_rs_seq=%u; "
+                    "synchronize after each target decode)\n", llama_n_rs_seq(ctx_tgt));
+        }
+
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
@@ -1110,6 +1160,14 @@ private:
             SRV_ERR("G2-A4 (--spec-pool-size %d) currently supports --parallel 1 only (n_parallel = %d) - "
                     "disabling speculative decoding\n", (int) params_base.speculative.draft.pool_size,
                     (int) params_base.n_parallel);
+        }
+
+        if (!is_resume) {
+            // q4-rs-probe (experimental, default off): run the rollback logits
+            // matrix on this target context before speculative state is created
+            // and before start_loop().  The probe restores seq 0 before
+            // returning; failures never fail model loading.
+            q4_rs_probe_run(model_tgt, ctx_tgt, params_base.model.path.c_str());
         }
 
         // try speculative decoding
@@ -1875,6 +1933,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        q4trace::summary("final_response");
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -2728,10 +2787,12 @@ private:
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
-                const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || q4diag::env_force_ckpt();
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.spec_decode_replacement ? 0 : slot.get_n_draft_max();
+                slot.spec_decode_replacement = false;
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -2773,6 +2834,13 @@ private:
         // generate the actual drafts (if any)
         {
             common_speculative_draft(spec.get());
+            if (q4trace::enabled() && !drafting.empty()) {
+                int n_draft = 0;
+                for (const auto * slot_ptr : drafting) {
+                    n_draft += (int) slot_ptr->spec_draft.size();
+                }
+                q4trace::draft_call(n_draft, (int) llama_n_rs_seq(ctx_tgt));
+            }
         }
 
         // make checkpoints if needed
@@ -2798,6 +2866,7 @@ private:
             if (!draft.empty()) {
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    q4diag::env_force_ckpt() ||
                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
 
                 const bool use_ckpt_dft =
@@ -3463,7 +3532,18 @@ private:
             llama_set_moe_prefill_final(ctx_tgt, final_prefill);
             const char * profile_target_env = getenv("LLAMA_PROFILE_TARGET");
             const bool profile_target = profile_target_env && strcmp(profile_target_env, "1") == 0;
-            const int64_t target_start = profile_target ? ggml_time_us() : 0;
+            const bool q4_trace = q4trace::enabled();
+            bool q4_recompute = false;
+            if (q4_trace) {
+                for (auto * slot_ptr : generating) {
+                    if (slot_ptr->q4_recompute_pending) {
+                        q4_recompute = true;
+                        slot_ptr->q4_recompute_pending = false;
+                    }
+                }
+            }
+            const char * q4_phase = generating.empty() ? "prompt" : "decode";
+            const int64_t target_start = (profile_target || q4_trace) ? ggml_time_us() : 0;
             const int ret = llama_decode(ctx_tgt, batch_view);
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed
@@ -3471,7 +3551,27 @@ private:
                 llama_synchronize(ctx_tgt);
                 SRV_INF("profile-target tokens=%d wall_us=%lld ret=%d\n", batch_view.n_tokens,
                         (long long) (ggml_time_us() - target_start), ret);
+            } else if (q4_trace) {
+                // Include the completed HTP work in the per-graph wall.  Only
+                // the explicitly enabled trace pays for the synchronization.
+                llama_synchronize(ctx_tgt);
             }
+            if (q4_trace) {
+                q4trace::target_graph(q4_phase, (int) batch_view.n_tokens,
+                        (int) llama_n_rs_seq(ctx_tgt), q4_recompute, ret,
+                        ggml_time_us() - target_start);
+            }
+
+            // Qwen4 diagnostic: the RS ring path never goes through
+            // common_prompt_checkpoint::update_tgt()/load_tgt(), whose
+            // llama_state_seq_*_ext() entry points synchronize the target
+            // context.  Add exactly that synchronization after the verify
+            // decode returns and before sampling/rollback can read state or
+            // reuse buffers.  No rollback decision or snapshot byte changes.
+            if (q4diag::should_sync_rs(llama_n_rs_seq(ctx_tgt), q4_rs_sync)) {
+                llama_synchronize(ctx_tgt);
+            }
+
             llama_set_moe_prefill_final(ctx_tgt, false);
 
             metrics.on_decoded(slots);
@@ -3711,6 +3811,40 @@ private:
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+                        const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                        const int32_t vocab_size = llama_vocab_n_tokens(vocab);
+                        const llama_pos start = slot.prompt.tokens.pos_next() - (llama_pos) n_draft - 1;
+                        for (size_t i = 0; i <= n_draft; ++i) {
+                            const llama_pos pos = start + (llama_pos) i;
+                            if (!(pos >= 271 && pos <= 768) || vocab_size < 2) {
+                                continue;
+                            }
+                            const float * logits = llama_get_logits_ith(slot.ctx_tgt, slot.spec_i_batch[i]);
+                            if (!logits) {
+                                continue;
+                            }
+                            llama_token best = logits[0] >= logits[1] ? 0 : 1;
+                            llama_token second = 1 - best;
+                            for (llama_token token = 2; token < vocab_size; ++token) {
+                                if (logits[token] > logits[best]) {
+                                    second = best;
+                                    best = token;
+                                } else if (logits[token] > logits[second]) {
+                                    second = token;
+                                }
+                            }
+                            const llama_token proposal = i < n_draft ? slot.spec_draft[i] : -1;
+                            const llama_token sampled = i < accepted.size() ? accepted[i] : -1;
+                            const float proposal_gap = proposal >= 0 && proposal < vocab_size
+                                ? logits[best] - logits[proposal] : -1.0f;
+                            const llama_token input = slot.prompt.tokens[slot.prompt.n_tokens() - n_draft - 1 + i];
+                            SLT_INF(slot, "Q4RSLOGIT start=%d pos=%d row=%zu input=%d proposal=%d sampled=%d "
+                                    "best=%d second=%d best_logit=%.9g margin=%.9g proposal_gap=%.9g\n",
+                                    start, pos, i, input, proposal, sampled, best, second, logits[best],
+                                    logits[best] - logits[second], proposal_gap);
+                        }
+                    }
                     slot.spec_i_batch.clear();
 
                     GGML_ASSERT(accepted.size() >= 1);
@@ -3723,7 +3857,15 @@ private:
 
                     const bool use_ckpt_tgt =
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                       (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
+                        q4diag::env_force_ckpt() ||
+                       (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                        (n_rollback > llama_n_rs_seq(ctx_tgt) || n_draft > llama_n_rs_seq(ctx_tgt)));
+
+                    if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+                        SLT_INF(slot, "Q4RSROLL end=%d drafts=%zu rollback=%u depth=%u path=%s\n",
+                                slot.prompt.tokens.pos_next(), n_draft, n_rollback, llama_n_rs_seq(ctx_tgt),
+                                n_rollback == 0 ? "none" : use_ckpt_tgt ? "checkpoint" : "rs");
+                    }
 
                     // check for partial draft acceptance
                     if (n_rollback > 0) {
@@ -3733,6 +3875,9 @@ private:
                             }
 
                             // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                            const size_t matched = accepted.size() - 1;
+                            slot.spec_replay_draft_prefix = std::min(
+                                    slot.spec_replay_draft_prefix.value_or(matched), matched);
                             slot.spec_draft = std::move(accepted);
 
                             const auto & ckpt = slot.spec_ckpt;
@@ -3743,6 +3888,10 @@ private:
                                 ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
 
                                 common_context_seq_rm(slot.ctx_tgt, slot.id, ckpt.pos_max + 1, -1);
+
+                                if (q4trace::enabled()) {
+                                    slot.q4_recompute_pending = true;
+                                }
                             }
 
                             if (slot.ctx_dft) {
@@ -3756,6 +3905,13 @@ private:
 
                             continue;
                         }
+                    }
+
+                    // Match the checkpoint cadence by decoding only the target-sampled
+                    // replacement after an RS rollback, without re-evaluating its prefix.
+                    if (n_rollback > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                        const char * align = std::getenv("LLAMA_Q4_RS_REPLACEMENT_STEP");
+                        slot.spec_decode_replacement = align && *align == '1';
                     }
 
                     if (trace > 0) {
@@ -3774,8 +3930,10 @@ private:
 
                 slot.t_token_generation = std::max<int64_t>(1, t_current - slot.t_start_generation) / 1e3;
 
-                // update how many tokens out of those tested were accepted
-                slot.n_draft_accepted += ids.size() - 1;
+                // A checkpoint replay contains a target-sampled ID after the original draft prefix.
+                const size_t matched = ids.size() - 1;
+                slot.n_draft_accepted += std::min(slot.spec_replay_draft_prefix.value_or(matched), matched);
+                slot.spec_replay_draft_prefix.reset();
 
                 // add accepted tokens to the prompt
                 slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);

@@ -9,7 +9,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 
-enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY }
+enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY, UPDATE_AVAILABLE }
 
 data class ModelRowUi(
     val state: ModelRowState = ModelRowState.NOT_DOWNLOADED,
@@ -77,6 +77,7 @@ class ModelAdapter(
         when (ui.state) {
             ModelRowState.NOT_DOWNLOADED -> {
                 holder.tvState.visibility = View.GONE
+                holder.btnDownload.setText(R.string.model_download_confirm)
                 holder.btnDownload.visibility = View.VISIBLE
                 holder.btnPause.visibility = View.GONE
                 holder.btnResume.visibility = View.GONE
@@ -105,6 +106,15 @@ class ModelAdapter(
                 holder.tvState.visibility = View.VISIBLE
                 holder.tvState.text = ctx.getString(R.string.model_ready_state)
                 holder.btnDownload.visibility = View.GONE
+                holder.btnPause.visibility = View.GONE
+                holder.btnResume.visibility = View.GONE
+                holder.btnDelete.visibility = View.VISIBLE
+            }
+            ModelRowState.UPDATE_AVAILABLE -> {
+                holder.tvState.visibility = View.VISIBLE
+                holder.tvState.text = ctx.getString(R.string.model_update_available_state)
+                holder.btnDownload.setText(R.string.model_update_confirm)
+                holder.btnDownload.visibility = View.VISIBLE
                 holder.btnPause.visibility = View.GONE
                 holder.btnResume.visibility = View.GONE
                 holder.btnDelete.visibility = View.VISIBLE

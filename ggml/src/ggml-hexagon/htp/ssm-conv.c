@@ -551,12 +551,449 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
          dst->ne[2], dst->ne[3]);
 }
 
+struct htp_ssm_conv_direct_ctx {
+    struct htp_ops_context * octx;
+    const float * w_T;      // [4][C] in VTCM
+    const float * st_T;     // [3][C] in VTCM
+    const uint8_t * bnd_vtcm; // (n_hvx - 1) * 3 * row_stride saved boundary rows in VTCM
+    uint8_t *     th_vtcm;  // n_hvx * 7 * row_stride
+    uint32_t      C;
+    uint32_t      n_t;
+    uint32_t      silu;
+    size_t        row_stride;
+};
+
+static void ssm_conv_thread_f32_direct(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_ssm_conv_direct_ctx * dctx = (const struct htp_ssm_conv_direct_ctx *) data;
+    const struct htp_tensor * src0 = dctx->octx->src[0]; // x_trans: nb[0] = token stride, nb[1] = 4
+    const struct htp_tensor * dst  = dctx->octx->dst;    // [C, T]
+
+    const uint32_t C    = dctx->C;
+    const uint32_t n_t  = dctx->n_t;
+    const bool     silu = dctx->silu != 0;
+    const uint32_t n_vecs = C / VLEN_FP32;
+    const size_t   row_bytes  = (size_t) C * sizeof(float);
+    const size_t   row_stride = dctx->row_stride;
+    const size_t   x_tok_stride   = src0->nb[0];
+    const size_t   dst_tok_stride = dst->nb[1];
+
+    const uint32_t per = (n_t + nth - 1) / nth;
+    const uint32_t t0  = ith * per;
+    const uint32_t t1  = MIN(t0 + per, n_t);
+    if (t0 >= t1) {
+        return;
+    }
+    const uint32_t nt = t1 - t0;
+
+    uint8_t * base = dctx->th_vtcm + (size_t) ith * 7u * row_stride;
+    float * r_buf[5] = {
+        (float *) (base + 0 * row_stride),
+        (float *) (base + 1 * row_stride),
+        (float *) (base + 2 * row_stride),
+        (float *) (base + 3 * row_stride),
+        (float *) (base + 4 * row_stride),
+    };
+    float * o_buf[2] = {
+        (float *) (base + 5 * row_stride),
+        (float *) (base + 6 * row_stride),
+    };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    // Prime the 3 history rows [t0 - 3, t0 - 2, t0 - 1] from VTCM (state or saved boundary rows)
+    for (uint32_t h = 0; h < 3; ++h) {
+        if (t0 + h < 3u) {
+            const HVX_Vector * src_v = (const HVX_Vector *) (dctx->st_T + (size_t) (t0 + h) * C);
+            HVX_Vector * dst_v = (HVX_Vector *) r_buf[h];
+            for (uint32_t v = 0; v < n_vecs; ++v) {
+                dst_v[v] = src_v[v];
+            }
+        } else {
+            const HVX_Vector * src_v = (const HVX_Vector *) (dctx->bnd_vtcm + (size_t) ((ith - 1u) * 3u + h) * row_stride);
+            HVX_Vector * dst_v = (HVX_Vector *) r_buf[h];
+            for (uint32_t v = 0; v < n_vecs; ++v) {
+                dst_v[v] = src_v[v];
+            }
+        }
+    }
+
+    // Prologue: push dummy writebacks + first 2 input token reads
+    if (nt >= 1u) {
+        dma_queue_push(dma_q, dma_make_data(dst->data, o_buf[0]), row_bytes, row_stride, row_bytes, 0);
+        dma_queue_push(dma_q, dma_make_data(r_buf[3], src0->data + (size_t) t0 * x_tok_stride),
+                       row_stride, row_bytes, row_bytes, 1);
+    }
+    if (nt >= 2u) {
+        dma_queue_push(dma_q, dma_make_data(dst->data, o_buf[1]), row_bytes, row_stride, row_bytes, 0);
+        dma_queue_push(dma_q, dma_make_data(r_buf[4], src0->data + (size_t) (t0 + 1u) * x_tok_stride),
+                       row_stride, row_bytes, row_bytes, 1);
+    }
+
+    const HVX_Vector * restrict w0 = (const HVX_Vector *) (dctx->w_T + 0 * (size_t) C);
+    const HVX_Vector * restrict w1 = (const HVX_Vector *) (dctx->w_T + 1 * (size_t) C);
+    const HVX_Vector * restrict w2 = (const HVX_Vector *) (dctx->w_T + 2 * (size_t) C);
+    const HVX_Vector * restrict w3 = (const HVX_Vector *) (dctx->w_T + 3 * (size_t) C);
+
+    uint32_t s0 = 0, s1 = 1, s2 = 2, s3 = 3;
+    for (uint32_t s = 0; s < nt; ++s) {
+        const uint32_t t = t0 + s;
+        const uint32_t ob = s & 1u;
+
+        dma_queue_pop(dma_q); // prev writeback of o_buf[ob]
+        dma_queue_pop(dma_q); // input read into r_buf[s3]
+
+        const HVX_Vector * restrict x0 = (const HVX_Vector *) r_buf[s0];
+        const HVX_Vector * restrict x1 = (const HVX_Vector *) r_buf[s1];
+        const HVX_Vector * restrict x2 = (const HVX_Vector *) r_buf[s2];
+        const HVX_Vector * restrict x3 = (const HVX_Vector *) r_buf[s3];
+        HVX_Vector * restrict ov = (HVX_Vector *) o_buf[ob];
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
+        #pragma unroll(2)
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0[v], w0[v]),
+                                                    Q6_Vqf32_vmpy_VsfVsf(x1[v], w1[v]));
+            HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2[v], w2[v]),
+                                                    Q6_Vqf32_vmpy_VsfVsf(x3[v], w3[v]));
+            ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+        }
+        if (silu) {
+            const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+            const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+            const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+            #pragma unroll(4)
+            for (uint32_t v = 0; v < n_vecs; ++v) {
+                const HVX_Vector xv  = ov[v];
+                const HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(xv, one, max_exp, min_exp);
+                ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv, sig));
+            }
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
+
+        dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) t * dst_tok_stride, o_buf[ob]),
+                       row_bytes, row_stride, row_bytes, 1);
+
+        if (s + 2u < nt) {
+            // r_buf[s0] is now dead and becomes the prefetch target for s + 2
+            dma_queue_push(dma_q, dma_make_data(r_buf[s0], src0->data + (size_t) (t + 2u) * x_tok_stride),
+                           row_stride, row_bytes, row_bytes, 1);
+        }
+
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = (s3 == 4u) ? 0u : (s3 + 1u);
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_ssm_conv_f32_direct(struct htp_ops_context * octx, const struct htp_ssm_conv_kernel_params * kparams) {
+    const struct htp_tensor * src0 = octx->src[0]; // x_trans: nb[0] = token stride, nb[1] = 4
+    const struct htp_tensor * src1 = octx->src[1]; // conv_kernel [4, C]
+    const struct htp_tensor * src2 = octx->src[2]; // state [3, C]
+
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t C     = kparams->d_inner;
+    const uint32_t n_t   = kparams->n_t;
+    const uint32_t n_hvx = octx->n_hvx;
+
+    const size_t w_raw_b    = hex_round_up((size_t) C * 4 * sizeof(float), 128) + 128;
+    const size_t w_T_b      = hex_round_up((size_t) 4 * C * sizeof(float), 128);
+    const size_t st_raw_b   = hex_round_up((size_t) 3 * C * sizeof(float), 128) + 128;
+    const size_t st_T_b     = hex_round_up((size_t) 3 * C * sizeof(float), 128);
+    const size_t row_stride = hex_round_up((size_t) C * sizeof(float), 128);
+    const size_t bnd_b      = (n_hvx > 1) ? (size_t) (n_hvx - 1) * 3u * row_stride : 0;
+    const size_t total_vtcm = w_raw_b + w_T_b + st_raw_b + st_T_b + bnd_b + (size_t) n_hvx * 7u * row_stride;
+
+    if (total_vtcm > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    uint8_t * base    = (uint8_t *) octx->ctx->vtcm_base;
+    float * w_raw     = (float *) base;
+    float * w_T       = (float *) (base + w_raw_b);
+    float * st_raw    = (float *) (base + w_raw_b + w_T_b);
+    float * st_T      = (float *) (base + w_raw_b + w_T_b + st_raw_b);
+    uint8_t * bnd_vtcm = base + w_raw_b + w_T_b + st_raw_b + st_T_b;
+    uint8_t * th_vtcm  = bnd_vtcm + bnd_b;
+
+    dma_queue * dma0 = octx->ctx->dma[0];
+    const size_t w_bytes  = (size_t) C * 4 * sizeof(float);
+    const size_t st_bytes = (size_t) C * 3 * sizeof(float);
+    const size_t row_bytes = (size_t) C * sizeof(float);
+    const size_t x_tok_stride = src0->nb[0];
+    dma_queue_push(dma0, dma_make_data((uint8_t *) w_raw,  src1->data), w_bytes,  w_bytes,  w_bytes,  1);
+    dma_queue_push(dma0, dma_make_data((uint8_t *) st_raw, src2->data), st_bytes, st_bytes, st_bytes, 1);
+
+    // Pre-fetch cross-thread boundary rows into VTCM before any thread starts writing dst (safe for in-place dst==src0)
+    const uint32_t per = (n_t + n_hvx - 1) / n_hvx;
+    for (uint32_t ith = 1; ith < n_hvx; ++ith) {
+        const uint32_t t0 = ith * per;
+        if (t0 >= n_t) {
+            break;
+        }
+        for (uint32_t h = 0; h < 3u; ++h) {
+            if (t0 + h >= 3u) {
+                const uint32_t hist_t = t0 + h - 3u;
+                uint8_t * bdst = bnd_vtcm + (size_t) ((ith - 1u) * 3u + h) * row_stride;
+                dma_queue_push(dma0, dma_make_data(bdst, src0->data + (size_t) hist_t * x_tok_stride),
+                               row_stride, row_bytes, row_bytes, 1);
+            }
+        }
+    }
+    dma_queue_flush(dma0);
+
+    hvx_ssm_conv_unpack_to_T_4(w_raw, w_T, C, C);
+    hvx_ssm_conv_unpack_to_T_gen(st_raw, st_T, C, C, 3);
+
+    struct htp_ssm_conv_direct_ctx dctx = {
+        .octx       = octx,
+        .w_T        = w_T,
+        .st_T       = st_T,
+        .bnd_vtcm   = bnd_vtcm,
+        .th_vtcm    = th_vtcm,
+        .C          = C,
+        .n_t        = n_t,
+        .silu       = kparams->silu,
+        .row_stride = row_stride,
+    };
+
+    work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_direct, &dctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
+struct htp_ssm_conv_direct_snap_ctx {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_base;
+    size_t    th_stride;
+    size_t    w_raw_b;
+    size_t    w_T_b;
+    size_t    st_raw_b;
+    size_t    seq_row_b;
+    size_t    dst_b;
+    size_t    snap_b;
+    uint32_t  C;
+    uint32_t  c_per_hvx;
+    uint32_t  n_t;
+    uint32_t  silu;
+    uint32_t  snap_slots;
+    uint32_t  snap_stride;
+};
+
+// Channel-parallel fused CONCAT + SSM_CONV (+ SiLU) + rollback snapshots for decode (2 <= n_t <= 15, d_conv == 4).
+static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    const struct htp_ssm_conv_direct_snap_ctx * dctx = (const struct htp_ssm_conv_direct_snap_ctx *) data;
+    const struct htp_tensor * src0     = dctx->octx->src[0]; // x_trans: [n_t, C], nb[0]=x_tok_stride, nb[1]=4
+    const struct htp_tensor * src1     = dctx->octx->src[1]; // conv_kernel: [4, C]
+    const struct htp_tensor * src2     = dctx->octx->src[2]; // state: [3, C]
+    const struct htp_tensor * dst      = dctx->octx->dst;    // conv_output(_silu): [C, n_t]
+    const struct htp_tensor * dst_snap = dctx->octx->dsts[1];
+
+    const uint32_t C     = dctx->C;
+    const uint32_t c0    = ith * dctx->c_per_hvx;
+    const uint32_t c1    = MIN(c0 + dctx->c_per_hvx, C);
+    if (c0 >= c1) {
+        return;
+    }
+    const uint32_t cn     = c1 - c0; // multiple of VLEN_FP32 (32)
+    const uint32_t n_vecs = cn / VLEN_FP32;
+    const uint32_t n_t    = dctx->n_t;
+    const bool     silu   = dctx->silu != 0;
+
+    uint8_t * base    = dctx->vtcm_base + (size_t) ith * dctx->th_stride;
+    float *   w_raw   = (float *) base;
+    float *   w_T     = (float *) (base + dctx->w_raw_b);
+    float *   st_raw  = (float *) (base + dctx->w_raw_b + dctx->w_T_b);
+    uint8_t * seq_T   = base + dctx->w_raw_b + dctx->w_T_b + dctx->st_raw_b;
+    uint8_t * dst_buf = seq_T + (size_t) (3u + n_t) * dctx->seq_row_b;
+    uint8_t * snap_buf[2] = {
+        dst_buf + dctx->dst_b,
+        dst_buf + dctx->dst_b + dctx->snap_b,
+    };
+
+    const size_t seq_row_b  = dctx->seq_row_b;
+    const size_t w_bytes    = (size_t) cn * 4u * sizeof(float);
+    const size_t st_bytes   = (size_t) cn * 3u * sizeof(float);
+    const size_t row_bytes  = (size_t) cn * sizeof(float);
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    // 1. Queue all 3 input DMAs together so DDR reads pipeline in parallel
+    dma_queue_push(dma_q, dma_make_data((uint8_t *) w_raw, src1->data + (size_t) c0 * 4u * sizeof(float)),
+                   w_bytes, w_bytes, w_bytes, 1);
+    dma_queue_push(dma_q, dma_make_data((uint8_t *) st_raw, src2->data + (size_t) c0 * 3u * sizeof(float)),
+                   st_bytes, st_bytes, st_bytes, 1);
+    dma_queue_push(dma_q, dma_make_data(seq_T + 3u * seq_row_b, src0->data + (size_t) c0 * sizeof(float)),
+                   seq_row_b, src0->nb[0], row_bytes, n_t);
+
+    // 2. Pop kernel weights and unpack [4, cn] -> w_T[4][cn]
+    dma_queue_pop(dma_q);
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) c0);
+    hvx_ssm_conv_unpack_to_T_4(w_raw, w_T, cn, cn);
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_PREP, (uint16_t) c0);
+
+    // 3. Pop conv state [3, cn] and gather-unpack into seq_T[0..2]
+    dma_queue_pop(dma_q);
+    const HVX_Vector v_off0 = hvx_vec_gather_offsets_w(3u * sizeof(float));
+    const HVX_Vector v_off1 = Q6_Vw_vadd_VwVw(v_off0, Q6_V_vsplat_R(4));
+    const HVX_Vector v_off2 = Q6_Vw_vadd_VwVw(v_off0, Q6_V_vsplat_R(8));
+    const uint32_t   mu3    = 32u * 3u * sizeof(float) - 1u;
+
+    HVX_Vector * seq0 = (HVX_Vector *) (seq_T + 0u * seq_row_b);
+    HVX_Vector * seq1 = (HVX_Vector *) (seq_T + 1u * seq_row_b);
+    HVX_Vector * seq2 = (HVX_Vector *) (seq_T + 2u * seq_row_b);
+    for (uint32_t v = 0; v < n_vecs; ++v) {
+        const size_t bsrc = (size_t) ((const uint8_t *) st_raw + (size_t) v * 32u * 3u * sizeof(float));
+        Q6_vgather_ARMVw(&seq0[v], bsrc, mu3, v_off0);
+        Q6_vgather_ARMVw(&seq1[v], bsrc, mu3, v_off1);
+        Q6_vgather_ARMVw(&seq2[v], bsrc, mu3, v_off2);
+    }
+    hvx_gather_sync(seq2);
+
+    // 4. Pop x rows [n_t, cn] already landed in seq_T[3 .. 3+n_t-1]
+    dma_queue_pop(dma_q);
+
+    // 5. Compute all n_t conv (+ SiLU) output rows in VTCM
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c0);
+    const HVX_Vector * restrict w0 = (const HVX_Vector *) (w_T + 0u * (size_t) cn);
+    const HVX_Vector * restrict w1 = (const HVX_Vector *) (w_T + 1u * (size_t) cn);
+    const HVX_Vector * restrict w2 = (const HVX_Vector *) (w_T + 2u * (size_t) cn);
+    const HVX_Vector * restrict w3 = (const HVX_Vector *) (w_T + 3u * (size_t) cn);
+
+    for (uint32_t t = 0; t < n_t; ++t) {
+        const HVX_Vector * restrict x0 = (const HVX_Vector *) (seq_T + (size_t) (t + 0u) * seq_row_b);
+        const HVX_Vector * restrict x1 = (const HVX_Vector *) (seq_T + (size_t) (t + 1u) * seq_row_b);
+        const HVX_Vector * restrict x2 = (const HVX_Vector *) (seq_T + (size_t) (t + 2u) * seq_row_b);
+        const HVX_Vector * restrict x3 = (const HVX_Vector *) (seq_T + (size_t) (t + 3u) * seq_row_b);
+        HVX_Vector * restrict       ov = (HVX_Vector *) (dst_buf + (size_t) t * seq_row_b);
+
+        #pragma unroll(2)
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0[v], w0[v]),
+                                                    Q6_Vqf32_vmpy_VsfVsf(x1[v], w1[v]));
+            HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2[v], w2[v]),
+                                                    Q6_Vqf32_vmpy_VsfVsf(x3[v], w3[v]));
+            ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+        }
+        if (silu) {
+            const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+            const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+            const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+            #pragma unroll(4)
+            for (uint32_t v = 0; v < n_vecs; ++v) {
+                const HVX_Vector xv  = ov[v];
+                const HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(xv, one, max_exp, min_exp);
+                ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv, sig));
+            }
+        }
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c0);
+
+    // 6. Push 2D DMA for dst output [cn, n_t]
+    dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) c0 * sizeof(float), dst_buf),
+                   dst->nb[1], seq_row_b, row_bytes, n_t);
+
+    // 7. Pack & async-DMA all rollback snapshots into dst_snap (double-buffered)
+    const uint32_t snap_slots  = dctx->snap_slots;
+    const size_t   snap_stride = dctx->snap_stride;
+    for (uint32_t s_slot = 0; s_slot < snap_slots; ++s_slot) {
+        if (s_slot >= 2u) {
+            dma_queue_pop(dma_q); // frees snap_buf[s_slot & 1]
+        }
+        uint8_t * sbuf = snap_buf[s_slot & 1u];
+        const uint32_t s_idx = n_t - s_slot;
+        const HVX_Vector * r0 = (const HVX_Vector *) (seq_T + (size_t) (s_idx + 0u) * seq_row_b);
+        const HVX_Vector * r1 = (const HVX_Vector *) (seq_T + (size_t) (s_idx + 1u) * seq_row_b);
+        const HVX_Vector * r2 = (const HVX_Vector *) (seq_T + (size_t) (s_idx + 2u) * seq_row_b);
+
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            const size_t bdst = (size_t) (sbuf + (size_t) v * 32u * 3u * sizeof(float));
+            Q6_vscatter_RMVwV(bdst, mu3, v_off0, r0[v]);
+            Q6_vscatter_RMVwV(bdst, mu3, v_off1, r1[v]);
+            Q6_vscatter_RMVwV(bdst, mu3, v_off2, r2[v]);
+        }
+        hvx_gather_sync(sbuf);
+
+        const dma_addr_t snap_ddr = dst_snap->data + (size_t) s_slot * snap_stride + (size_t) c0 * 3u * sizeof(float);
+        dma_queue_push(dma_q, dma_make_data(snap_ddr, sbuf), st_bytes, st_bytes, st_bytes, 1);
+
+        if (s_slot == 1u) {
+            dma_queue_pop(dma_q); // drain dst writeback so subsequent pops correspond to snap_buf[s_slot & 1]
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_ssm_conv_f32_direct_snap(struct htp_ops_context * octx, const struct htp_ssm_conv_kernel_params * kparams) {
+    if (!octx->src[2] || !octx->dsts[1]) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t C         = kparams->d_inner;
+    const uint32_t n_t       = kparams->n_t;
+    const uint32_t n_hvx     = octx->n_hvx;
+    const uint32_t c_per_hvx = hex_round_up((C + n_hvx - 1u) / n_hvx, VLEN_FP32);
+
+    const size_t w_raw_b    = hex_round_up((size_t) c_per_hvx * 4u * sizeof(float), 128) + 128;
+    const size_t w_T_b      = hex_round_up((size_t) 4u * c_per_hvx * sizeof(float), 128);
+    const size_t st_raw_b   = hex_round_up((size_t) c_per_hvx * 3u * sizeof(float), 128) + 128;
+    const size_t seq_row_b  = hex_round_up((size_t) c_per_hvx * sizeof(float), 128);
+    const size_t seq_T_b    = (size_t) (3u + n_t) * seq_row_b;
+    const size_t dst_b      = (size_t) n_t * seq_row_b;
+    const size_t snap_b     = hex_round_up((size_t) c_per_hvx * 3u * sizeof(float), 128);
+    const size_t th_stride  = w_raw_b + w_T_b + st_raw_b + seq_T_b + dst_b + 2u * snap_b;
+    const size_t total_vtcm = (size_t) n_hvx * th_stride;
+
+    if (total_vtcm > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    struct htp_ssm_conv_direct_snap_ctx dctx = {
+        .octx        = octx,
+        .vtcm_base   = (uint8_t *) octx->ctx->vtcm_base,
+        .th_stride   = th_stride,
+        .w_raw_b     = w_raw_b,
+        .w_T_b       = w_T_b,
+        .st_raw_b    = st_raw_b,
+        .seq_row_b   = seq_row_b,
+        .dst_b       = dst_b,
+        .snap_b      = snap_b,
+        .C           = C,
+        .c_per_hvx   = c_per_hvx,
+        .n_t         = n_t,
+        .silu        = kparams->silu,
+        .snap_slots  = kparams->snap_slots,
+        .snap_stride = kparams->snap_stride,
+    };
+
+    work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_direct_snap, &dctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_ssm_conv_f32(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
     const struct htp_tensor * dst  = octx->dst;
 
     const struct htp_ssm_conv_kernel_params * kparams = (const struct htp_ssm_conv_kernel_params *) octx->kernel_params;
+
+    if (kparams->direct == 2u) {
+        return op_ssm_conv_f32_direct_snap(octx, kparams);
+    }
+    if (kparams->direct) {
+        return op_ssm_conv_f32_direct(octx, kparams);
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;

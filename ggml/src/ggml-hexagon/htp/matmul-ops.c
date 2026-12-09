@@ -17,6 +17,7 @@
 #include "hvx-arith.h"
 #include "hvx-reduce.h"
 #include "hvx-copy.h"
+#include "hvx-sigmoid.h"
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -1347,48 +1348,83 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     uint8_t * restrict vtcm_src0_ptr = mmctx->vtcm_src0 + mmctx->vtcm_src0_size_per_hvx * ith;
     uint8_t * restrict act_data = mmctx->vtcm_act;
     const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src0, mmctx->vec_dot_32x1);
+    const bool use_32x2 = !(src0->flags & HTP_TENSOR_Q3K_COMPACT) && (mmctx->vec_dot_32x2 != NULL);
     const uint32_t ct_start = src0_start_row / 32;
     const uint32_t ct_end   = (src0_end_row + 31) / 32;
+    if (ct_start >= ct_end) {
+        return;
+    }
 
-    for (uint32_t cur_a = 0; cur_a < n_as; ++cur_a) {
-        const int32_t cne1 = matrix_row_counts[cur_a];
-        if (cne1 == 0) {
-            continue;
+    // Continuous cross-expert DMA streaming: keep n_prefetch tiles in flight across all active experts.
+    uint32_t p_a = 0;
+    while (p_a < n_as && matrix_row_counts[p_a] == 0) {
+        ++p_a;
+    }
+    if (p_a >= n_as) {
+        return;
+    }
+    uint32_t c_a  = p_a;
+    uint32_t p_ct = ct_start;
+    uint32_t c_ct = ct_start;
+
+    for (uint32_t d = 0; d < n_prefetch && p_a < n_as; ++d) {
+        const dma_addr_t src0_row = src0->data + p_a * nb02;
+        dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * w.vtcm_slab_bytes, src0_row + p_ct * w.slab_bytes),
+                       w.vtcm_tile_bytes, w.tile_bytes, w.tile_bytes, w.k_tiles);
+        if (++p_ct >= ct_end) {
+            p_ct = ct_start;
+            do { ++p_a; } while (p_a < n_as && matrix_row_counts[p_a] == 0);
         }
+    }
 
-        const dma_addr_t src0_row = src0->data + cur_a * nb02;
+    while (c_a < n_as) {
+        const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
 
-        uint32_t push_ct = ct_start;
-        for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
-            dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * w.vtcm_slab_bytes, src0_row + push_ct * w.slab_bytes),
+        int valid_rows = (int) ne0 - (int) (c_ct * 32);
+        valid_rows = MIN(32, MAX(0, valid_rows));
+
+        const uint32_t cne1 = matrix_row_counts[c_a];
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, c_ct);
+        uint32_t cid = 0;
+        if (use_32x2) {
+            for (; cid + 1 < cne1; cid += 2) {
+                struct mmid_row_mapping r0 = MMID_MATRIX_ROW(c_a, cid);
+                struct mmid_row_mapping r1 = MMID_MATRIX_ROW(c_a, cid + 1);
+                const uint32_t ir1_0 = fastmodulo(r0.i1, ne11, &mmctx->mm_div_ne11);
+                const uint32_t ir1_1 = fastmodulo(r1.i1, ne11, &mmctx->mm_div_ne11);
+                const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (ir1_0 + r0.i2 * ne11) * act_stride);
+                const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1_1 + r1.i2 * ne11) * act_stride);
+                float * restrict dst_row0 = (float *) (dst->data + (r0.i1 * nb1 + r0.i2 * nb2));
+                float * restrict dst_row1 = (float *) (dst->data + (r1.i1 * nb1 + r1.i2 * nb2));
+                mmctx->vec_dot_32x2(ne10, &dst_row0[c_ct * 32], &dst_row1[c_ct * 32], w_tile, act_col0, act_col1, valid_rows, NULL, NULL);
+            }
+        }
+        for (; cid < cne1; ++cid) {
+            struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(c_a, cid);
+            const int               rm1         = row_mapping.i1;  // expert idx
+            const int               rm2         = row_mapping.i2;  // token idx
+
+            const uint32_t ir1 = fastmodulo(rm1, ne11, &mmctx->mm_div_ne11);        // act row idx
+            const uint8_t * restrict act_col = (const uint8_t *) (act_data + (ir1 + rm2 * ne11) * act_stride);
+            float * restrict dst_row = (float *) (dst->data + (rm1 * nb1 + rm2 * nb2));
+
+            w.vec_dot(ne10, &dst_row[c_ct * 32], w_tile, act_col, valid_rows, NULL);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, c_ct);
+
+        if (p_a < n_as) {
+            const dma_addr_t src0_row = src0->data + p_a * nb02;
+            dma_queue_push(dma_q, dma_make_data(w_tile, src0_row + p_ct * w.slab_bytes),
                            w.vtcm_tile_bytes, w.tile_bytes, w.tile_bytes, w.k_tiles);
+            if (++p_ct >= ct_end) {
+                p_ct = ct_start;
+                do { ++p_a; } while (p_a < n_as && matrix_row_counts[p_a] == 0);
+            }
         }
 
-        for (uint32_t ct = ct_start; ct < ct_end; ct++) {
-            const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
-
-            int valid_rows = (int)ne0 - (int)(ct * 32);
-            valid_rows = MIN(32, MAX(0, valid_rows));
-
-            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
-            for (uint32_t cid = 0; cid < cne1; ++cid) {
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, cid);
-                const int               rm1         = row_mapping.i1;  // expert idx
-                const int               rm2         = row_mapping.i2;  // token idx
-
-                const uint32_t ir1 = fastmodulo(rm1, ne11, &mmctx->mm_div_ne11);        // act row idx
-                const uint8_t * restrict act_col = (const uint8_t *) (act_data + (ir1 + rm2 * ne11 + 0) * act_stride);
-                float * restrict dst_row = (float *) (dst->data + (rm1 * nb1 + rm2 * nb2 + 0));
-
-                w.vec_dot(ne10, &dst_row[ct * 32], w_tile, act_col, valid_rows, NULL);
-            }
-            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
-
-            if (push_ct < ct_end) {
-                dma_queue_push(dma_q, dma_make_data(w_tile, src0_row + push_ct * w.slab_bytes),
-                               w.vtcm_tile_bytes, w.tile_bytes, w.tile_bytes, w.k_tiles);
-                push_ct++;
-            }
+        if (++c_ct >= ct_end) {
+            c_ct = ct_start;
+            do { ++c_a; } while (c_a < n_as && matrix_row_counts[c_a] == 0);
         }
     }
 }
@@ -1563,74 +1599,144 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
     uint8_t * restrict vtcm_src0_ptr = mmctx->vtcm_src0 + mmctx->vtcm_src0_size_per_hvx * ith;
     uint8_t * restrict act_data = mmctx->vtcm_act;
+    dma_queue * dma_q = th->dma_q;
 
-    for (uint32_t cur_a = 0; cur_a < n_as; ++cur_a) {
-        const int32_t cne1 = matrix_row_counts[cur_a];
-        if (cne1 == 0) continue;
+    struct {
+        const struct htp_tensor * src_w;
+        const struct htp_tensor * dst;
+        struct htp_hvx_routed_weight_layout w;
+        uint32_t ct_start;
+        uint32_t ct_end;
+        bool     use_32x2;
+    } winfo[HTP_OP_MAX_OUTPUTS];
+    uint32_t n_valid_w = 0;
 
-        for (uint32_t p = 0; p < n_weights; ++p) {
-            const struct htp_tensor * restrict src_w = octx->src[p];
-            const struct htp_tensor * restrict dst   = octx->dsts[p];
-            if (!src_w || !dst) continue;
-            dma_queue * dma_q = th->dma_q;
+    for (uint32_t p = 0; p < n_weights && p < HTP_OP_MAX_OUTPUTS; ++p) {
+        const struct htp_tensor * restrict src_w = octx->src[p];
+        const struct htp_tensor * restrict dst   = octx->dsts[p];
+        if (!src_w || !dst) continue;
 
-            const uint32_t ne01 = src_w->ne[1];
-            uint32_t start_row = 0;
-            uint32_t end_row   = ne01;
-            if (octx->ctx->mdev.count > 1) {
-                const bool can_split = htp_tensor_can_row_partition(dst, sizeof(float));
-                const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(ne01, can_split ? 32 : 0, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
-                start_row = range.start;
-                end_row   = range.start + range.count;
+        const uint32_t ne01 = src_w->ne[1];
+        uint32_t start_row = 0;
+        uint32_t end_row   = ne01;
+        if (octx->ctx->mdev.count > 1) {
+            const bool can_split = htp_tensor_can_row_partition(dst, sizeof(float));
+            const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(ne01, can_split ? 32 : 0, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+            start_row = range.start;
+            end_row   = range.start + range.count;
+        }
+
+        const uint32_t nrows = end_row - start_row;
+        uint32_t src0_nrows_per_hvx = fastdiv(nrows + nth - 1, &octx->n_hvx_div);
+        src0_nrows_per_hvx = hex_round_up(src0_nrows_per_hvx, 32);
+
+        const uint32_t src0_start_row = start_row + src0_nrows_per_hvx * ith;
+        const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, end_row);
+        if (src0_start_row >= src0_end_row) continue;
+
+        const uint32_t ct_start = src0_start_row / 32;
+        const uint32_t ct_end   = (src0_end_row + 31) / 32;
+        if (ct_start >= ct_end) continue;
+
+        winfo[n_valid_w].src_w    = src_w;
+        winfo[n_valid_w].dst      = dst;
+        winfo[n_valid_w].w        = htp_hvx_routed_weight_layout(src_w, mmctx->vec_dot_32x1);
+        winfo[n_valid_w].ct_start = ct_start;
+        winfo[n_valid_w].ct_end   = ct_end;
+        winfo[n_valid_w].use_32x2 = !(src_w->flags & HTP_TENSOR_Q3K_COMPACT) && (mmctx->vec_dot_32x2 != NULL);
+        n_valid_w++;
+    }
+
+    if (n_valid_w == 0) {
+        return;
+    }
+
+    uint32_t p_a = 0;
+    while (p_a < n_as && matrix_row_counts[p_a] == 0) {
+        ++p_a;
+    }
+    if (p_a >= n_as) {
+        return;
+    }
+
+    const size_t slot_bytes = mmctx->vtcm_src0_size_per_hvx / n_prefetch;
+    uint32_t p_p = 0, p_ct = winfo[0].ct_start;
+    uint32_t c_a = p_a, c_p = 0, c_ct = winfo[0].ct_start;
+
+    // Continuous cross-expert & cross-weight DMA streaming: keep all n_prefetch slabs in flight.
+    for (uint32_t d = 0; d < n_prefetch && p_a < n_as; ++d) {
+        const struct htp_tensor * src_w = winfo[p_p].src_w;
+        const struct htp_hvx_routed_weight_layout * wl = &winfo[p_p].w;
+        const dma_addr_t src0_row = src_w->data + p_a * src_w->nb[2];
+        dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * slot_bytes, src0_row + p_ct * wl->slab_bytes),
+                       wl->vtcm_tile_bytes, wl->tile_bytes, wl->tile_bytes, wl->k_tiles);
+        if (++p_ct >= winfo[p_p].ct_end) {
+            if (++p_p >= n_valid_w) {
+                p_p = 0;
+                do { ++p_a; } while (p_a < n_as && matrix_row_counts[p_a] == 0);
             }
+            p_ct = winfo[p_p].ct_start;
+        }
+    }
 
-            const uint32_t nrows = end_row - start_row;
-            uint32_t src0_nrows_per_hvx = fastdiv(nrows + nth - 1, &octx->n_hvx_div);
-            src0_nrows_per_hvx = hex_round_up(src0_nrows_per_hvx, 32);
+    while (c_a < n_as) {
+        const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+        const struct htp_tensor * restrict dst = winfo[c_p].dst;
+        const struct htp_hvx_routed_weight_layout * wl = &winfo[c_p].w;
 
-            const uint32_t src0_start_row = start_row + src0_nrows_per_hvx * ith;
-            const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, end_row);
-            if (src0_start_row >= src0_end_row) continue;
+        int valid_rows = (int) dst->ne[0] - (int) (c_ct * 32);
+        valid_rows = MIN(32, MAX(0, valid_rows));
 
-            const dma_addr_t src0_row = src_w->data + cur_a * src_w->nb[2];
-
-            const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src_w, mmctx->vec_dot_32x1);
-
-            const uint32_t ct_start = src0_start_row / 32;
-            const uint32_t ct_end   = (src0_end_row + 31) / 32;
-
-            uint32_t push_ct = ct_start;
-            for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
-                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * w.vtcm_slab_bytes, src0_row + push_ct * w.slab_bytes),
-                               w.vtcm_tile_bytes, w.tile_bytes, w.tile_bytes, w.k_tiles);
+        const uint32_t cne1 = matrix_row_counts[c_a];
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, c_ct);
+        uint32_t cid = 0;
+        if (winfo[c_p].use_32x2) {
+            for (; cid + 1 < cne1; cid += 2) {
+                struct mmid_row_mapping r0 = MMID_MATRIX_ROW(c_a, cid);
+                struct mmid_row_mapping r1 = MMID_MATRIX_ROW(c_a, cid + 1);
+                const uint32_t ir1_0 = fastmodulo(r0.i1, act->ne[1], &mmctx->mm_div_ne11);
+                const uint32_t ir1_1 = fastmodulo(r1.i1, act->ne[1], &mmctx->mm_div_ne11);
+                const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (ir1_0 + r0.i2 * act->ne[1]) * act_stride);
+                const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1_1 + r1.i2 * act->ne[1]) * act_stride);
+                float * restrict dst_row0 = (float *) (dst->data + (r0.i1 * dst->nb[1] + r0.i2 * dst->nb[2]));
+                float * restrict dst_row1 = (float *) (dst->data + (r1.i1 * dst->nb[1] + r1.i2 * dst->nb[2]));
+                mmctx->vec_dot_32x2(act->ne[0], &dst_row0[c_ct * 32], &dst_row1[c_ct * 32], w_tile, act_col0, act_col1, valid_rows, NULL, NULL);
             }
+        }
+        for (; cid < cne1; ++cid) {
+            struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(c_a, cid);
+            const int rm1 = row_mapping.i1;
+            const int rm2 = row_mapping.i2;
 
-            for (uint32_t ct = ct_start; ct < ct_end; ct++) {
-                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
+            const uint32_t ir1 = fastmodulo(rm1, act->ne[1], &mmctx->mm_div_ne11);
+            const uint8_t * restrict act_col = (const uint8_t *) (act_data + (ir1 + rm2 * act->ne[1]) * act_stride);
+            float * restrict dst_row = (float *) (dst->data + (rm1 * dst->nb[1] + rm2 * dst->nb[2]));
 
-                int valid_rows = (int)dst->ne[0] - (int)(ct * 32);
-                valid_rows = MIN(32, MAX(0, valid_rows));
+            wl->vec_dot(act->ne[0], &dst_row[c_ct * 32], w_tile, act_col, valid_rows, NULL);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, c_ct);
 
-                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
-                for (uint32_t cid = 0; cid < (uint32_t) cne1; ++cid) {
-                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, cid);
-                    const int rm1 = row_mapping.i1;
-                    const int rm2 = row_mapping.i2;
-
-                    const uint32_t ir1 = fastmodulo(rm1, act->ne[1], &mmctx->mm_div_ne11);
-                    const uint8_t * restrict act_col = (const uint8_t *) (act_data + (ir1 + rm2 * act->ne[1]) * act_stride);
-                    float * restrict dst_row = (float *) (dst->data + (rm1 * dst->nb[1] + rm2 * dst->nb[2]));
-
-                    w.vec_dot(act->ne[0], &dst_row[ct * 32], w_tile, act_col, valid_rows, NULL);
+        if (p_a < n_as) {
+            const struct htp_tensor * p_src_w = winfo[p_p].src_w;
+            const struct htp_hvx_routed_weight_layout * p_wl = &winfo[p_p].w;
+            const dma_addr_t src0_row = p_src_w->data + p_a * p_src_w->nb[2];
+            dma_queue_push(dma_q, dma_make_data(w_tile, src0_row + p_ct * p_wl->slab_bytes),
+                           p_wl->vtcm_tile_bytes, p_wl->tile_bytes, p_wl->tile_bytes, p_wl->k_tiles);
+            if (++p_ct >= winfo[p_p].ct_end) {
+                if (++p_p >= n_valid_w) {
+                    p_p = 0;
+                    do { ++p_a; } while (p_a < n_as && matrix_row_counts[p_a] == 0);
                 }
-                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
-
-                if (push_ct < ct_end) {
-                    dma_queue_push(dma_q, dma_make_data(w_tile, src0_row + push_ct * w.slab_bytes),
-                                    w.vtcm_tile_bytes, w.tile_bytes, w.tile_bytes, w.k_tiles);
-                    push_ct++;
-                }
+                p_ct = winfo[p_p].ct_start;
             }
+        }
+
+        if (++c_ct >= winfo[c_p].ct_end) {
+            if (++c_p >= n_valid_w) {
+                c_p = 0;
+                do { ++c_a; } while (c_a < n_as && matrix_row_counts[c_a] == 0);
+            }
+            c_ct = winfo[c_p].ct_start;
         }
     }
 }
@@ -3665,18 +3771,20 @@ static void hmx_mmid_pipeline_store(struct hmx_mmid_pipeline * pipe) {
 static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned int slot) {
     struct htp_context * ctx = pipe->ctx;
     const struct hmx_mmid_chunk * chunk = &pipe->chunks[slot];
-    void * raw = hmx_mmid_wait_dma(ctx, ctx->dma[0], slot);
-    if (!raw) {
-        return false;
-    }
 
     if (chunk->first_n_chunk) {
+        // Overlap HVX activation gather+FP16 convert with the in-flight weight DMA for this chunk.
         // The previous HMX job can still be reading the previous activation block.
         pipe->act_slot ^= pipe->overlap;
         transfer_activation_chunk_gathered_threaded(
             ctx, pipe->act_tiles[pipe->act_slot], (const float *) pipe->act->data, chunk->m_start, chunk->m_rows, pipe->k,
             pipe->matrix_rows, chunk->expert, pipe->mapping_stride, pipe->act->ne[1], pipe->act->nb[1], pipe->act->nb[2],
             chunk->expert_rows, pipe->n_hvx, pipe->act->ne[0]);
+    }
+
+    void * raw = hmx_mmid_wait_dma(ctx, ctx->dma[0], slot);
+    if (!raw) {
+        return false;
     }
 
     const uint32_t k_tiles = pipe->k / HTP_MM_HMX_TILE_N_COLS;
@@ -3953,7 +4061,447 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
 
 // --- Dispatchers and Public Entry Points ---
 
+// ---------------------------------------------------------------------------
+// Fused MUL_MAT (hc_{attn,ffn}_up: [256, 8192] q2_K) + DSV4_HC_PRE (gated)
+// Eliminates the 32 MB FP32 intermediate write+read (64 MB DDR traffic/call)
+// and dequantizes the 688 KB Q2_K weights ONCE into VTCM for the entire chunk.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const __fp16 * vtcm_out;       // HMX output tiles for current stream: [ceil(n_rows/32), 64] tiles
+    float        * vtcm_acc;       // FP32 accumulator in VTCM: [n_rows, 2048]
+    uint8_t      * vtcm_x_dma;     // per-thread double-buffered 2-row x DMA (n_hvx * 32 KB)
+    uint8_t      * vtcm_d_dma;     // per-thread double-buffered 2-row dst DMA (n_hvx * 32 KB)
+    dma_addr_t     hc_x_addr;      // DDR base of hc_x [2048, 4, M]
+    dma_addr_t     dst_addr;       // DDR base of hc_mixed [2048, M]
+    uint32_t       mr;             // token start offset for current M block
+    uint32_t       n_rows;         // valid tokens in current M block
+    uint32_t       stream;         // stream index 0..3
+    uint32_t       n_pairs_total;  // (n_rows + 1) / 2
+    uint32_t       pairs_per_hvx;
+    float          scale;
+} hmx_hc_pre_epilogue_state_t;
+
+static inline void hmx_hc_pre_sigmoid_x4(
+        HVX_Vector g0, HVX_Vector g1, HVX_Vector g2, HVX_Vector g3,
+        HVX_Vector * s0, HVX_Vector * s1, HVX_Vector * s2, HVX_Vector * s3) {
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+    const HVX_Vector v_hl2   = hvx_vec_splat_f32(0.5f * 1.442695022f);
+    const HVX_Vector v_c2    = Q6_V_vsplat_R(FAST_SIGMOID_C2);
+    const HVX_Vector v_l2    = Q6_V_vsplat_R(FAST_SIGMOID_LOG2F);
+    const HVX_Vector v_c1    = Q6_V_vsplat_R(FAST_SIGMOID_C1);
+    const HVX_Vector v_magic = Q6_V_vsplat_R(0x7EEEEBB3);
+
+    g0 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(g0, min_exp), max_exp);
+    g1 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(g1, min_exp), max_exp);
+    g2 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(g2, min_exp), max_exp);
+    g3 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(g3, min_exp), max_exp);
+
+    g0 = Q6_Vqf32_vmpy_VsfVsf(g0, v_hl2);
+    g1 = Q6_Vqf32_vmpy_VsfVsf(g1, v_hl2);
+    g2 = Q6_Vqf32_vmpy_VsfVsf(g2, v_hl2);
+    g3 = Q6_Vqf32_vmpy_VsfVsf(g3, v_hl2);
+
+    HVX_Vector i0 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(g0));
+    HVX_Vector i1 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(g1));
+    HVX_Vector i2 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(g2));
+    HVX_Vector i3 = Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(g3));
+
+    HVX_Vector x0 = Q6_Vqf32_vsub_Vqf32Vsf(g0, Q6_Vsf_equals_Vw(i0));
+    HVX_Vector x1 = Q6_Vqf32_vsub_Vqf32Vsf(g1, Q6_Vsf_equals_Vw(i1));
+    HVX_Vector x2 = Q6_Vqf32_vsub_Vqf32Vsf(g2, Q6_Vsf_equals_Vw(i2));
+    HVX_Vector x3 = Q6_Vqf32_vsub_Vqf32Vsf(g3, Q6_Vsf_equals_Vw(i3));
+
+    HVX_Vector xx0 = Q6_Vqf32_vmpy_Vqf32Vqf32(x0, x0);
+    HVX_Vector xx1 = Q6_Vqf32_vmpy_Vqf32Vqf32(x1, x1);
+    HVX_Vector xx2 = Q6_Vqf32_vmpy_Vqf32Vqf32(x2, x2);
+    HVX_Vector xx3 = Q6_Vqf32_vmpy_Vqf32Vqf32(x3, x3);
+
+    HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(xx0), v_c2), v_l2);
+    HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(xx1), v_c2), v_l2);
+    HVX_Vector a2 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(xx2), v_c2), v_l2);
+    HVX_Vector a3 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(xx3), v_c2), v_l2);
+
+    HVX_Vector b0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(x0), v_c1), xx0), x0);
+    HVX_Vector b1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(x1), v_c1), xx1), x1);
+    HVX_Vector b2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(x2), v_c1), xx2), x2);
+    HVX_Vector b3 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(x3), v_c1), xx3), x3);
+
+    HVX_Vector p0 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(b0, a0)), i0, 24);
+    HVX_Vector p1 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(b1, a1)), i1, 24);
+    HVX_Vector p2 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(b2, a2)), i2, 24);
+    HVX_Vector p3 = Q6_Vw_vaslacc_VwVwR(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(b3, a3)), i3, 24);
+
+    HVX_Vector d0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(p0, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(b0, a0))));
+    HVX_Vector d1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(p1, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(b1, a1))));
+    HVX_Vector d2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(p2, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(b2, a2))));
+    HVX_Vector d3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(p3, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(b3, a3))));
+
+    HVX_Vector r0 = Q6_Vw_vsub_VwVw(v_magic, d0);
+    HVX_Vector r1 = Q6_Vw_vsub_VwVw(v_magic, d1);
+    HVX_Vector r2 = Q6_Vw_vsub_VwVw(v_magic, d2);
+    HVX_Vector r3 = Q6_Vw_vsub_VwVw(v_magic, d3);
+
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        HVX_Vector rv0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r0, d0));
+        HVX_Vector rv1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r1, d1));
+        HVX_Vector rv2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r2, d2));
+        HVX_Vector rv3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r3, d3));
+        r0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(r0, r0), Q6_Vqf32_vmpy_VsfVsf(r0, rv0)));
+        r1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(r1, r1), Q6_Vqf32_vmpy_VsfVsf(r1, rv1)));
+        r2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(r2, r2), Q6_Vqf32_vmpy_VsfVsf(r2, rv2)));
+        r3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(r3, r3), Q6_Vqf32_vmpy_VsfVsf(r3, rv3)));
+    }
+
+    *s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p0, r0));
+    *s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p1, r1));
+    *s2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p2, r2));
+    *s3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p3, r3));
+}
+
+static void hmx_hc_pre_epilogue_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
+    const hmx_hc_pre_epilogue_state_t * st = (const hmx_hc_pre_epilogue_state_t *) data;
+    const uint32_t p_start = ith * st->pairs_per_hvx;
+    const uint32_t p_end   = MIN(p_start + st->pairs_per_hvx, st->n_pairs_total);
+    if (p_start >= p_end) {
+        return;
+    }
+
+    const uint32_t row_bytes     = 2048u * sizeof(float); // 8192
+    const uint32_t pair_bytes    = 2u * row_bytes;        // 16384
+    const uint32_t hc_tok_stride = 4u * row_bytes;        // 32768
+    const uint32_t s             = st->stream;
+    const size_t   tile_vstride  = HTP_MM_HMX_TILE_N_ELMS / 64; // 16 HVX vectors per 32x32 fp16 tile
+    const size_t   tile_row_elms = 64u * HTP_MM_HMX_TILE_N_ELMS;
+
+    uint8_t * x_spad[2] = {
+        st->vtcm_x_dma + (size_t) ith * (2u * pair_bytes),
+        st->vtcm_x_dma + (size_t) ith * (2u * pair_bytes) + pair_bytes,
+    };
+    uint8_t * d_spad[2] = {
+        st->vtcm_d_dma + (size_t) ith * (2u * pair_bytes),
+        st->vtcm_d_dma + (size_t) ith * (2u * pair_bytes) + pair_bytes,
+    };
+
+    dma_queue * dma_q = th->dma_q;
+    const HVX_Vector one     = hvx_vec_splat_f16(1.0);
+    const HVX_Vector scale_v = hvx_vec_splat_f32(st->scale);
+
+    // Prime 2 DMA slots
+    for (uint32_t j = 0; j < 2 && p_start + j < p_end; ++j) {
+        const uint32_t p = p_start + j;
+        const uint32_t r = p * 2u;
+        const uint32_t h = (r + 1u < st->n_rows) ? 2u : 1u;
+        if (s == 3u) {
+            dma_queue_push(dma_q, dma_make_data(st->dst_addr, d_spad[j]), row_bytes, row_bytes, 0, 0);
+        }
+        const dma_addr_t x_addr = st->hc_x_addr + (uint64_t) (st->mr + r) * hc_tok_stride + (uint64_t) s * row_bytes;
+        dma_queue_push(dma_q, dma_make_data(x_spad[j], x_addr), row_bytes, hc_tok_stride, row_bytes, h);
+    }
+
+    uint32_t curr = 0;
+    for (uint32_t p = p_start; p < p_end; ++p) {
+        if (s == 3u) {
+            dma_queue_pop(dma_q); // previous dst writeback
+        }
+        dma_queue_pop(dma_q); // x_spad[curr] ready
+
+        const uint32_t r      = p * 2u;
+        const bool     has_r1 = (r + 1u < st->n_rows);
+        const size_t   r0     = r / HTP_MM_HMX_TILE_N_ROWS;
+        const size_t   r1     = (r % HTP_MM_HMX_TILE_N_ROWS) / 2u;
+
+        const HVX_Vector * restrict tile_ptr = (const HVX_Vector *) (st->vtcm_out + r0 * tile_row_elms) + r1;
+        const HVX_Vector * restrict vx0      = (const HVX_Vector *) x_spad[curr];
+        const HVX_Vector * restrict vx1      = (const HVX_Vector *) (x_spad[curr] + row_bytes);
+        HVX_Vector * restrict acc0           = (HVX_Vector *) (st->vtcm_acc + (size_t) r * 2048u);
+        HVX_Vector * restrict acc1           = (HVX_Vector *) (st->vtcm_acc + (size_t) (r + 1u) * 2048u);
+
+        if (s == 0u) {
+            if (has_r1) {
+                for (uint32_t c0 = 0; c0 < 64u; c0 += 2u) {
+                    HVX_VectorPair vp_a = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[0], one);
+                    HVX_VectorPair vp_b = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[tile_vstride], one);
+                    tile_ptr += 2u * tile_vstride;
+                    HVX_Vector s0, s1, s2, s3;
+                    hmx_hc_pre_sigmoid_x4(
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_a)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp_a)),
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_b)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp_b)),
+                        &s0, &s1, &s2, &s3);
+                    acc0[c0 + 0u] = hvx_vec_mul_f32_f32(vx0[c0 + 0u], s0);
+                    acc1[c0 + 0u] = hvx_vec_mul_f32_f32(vx1[c0 + 0u], s1);
+                    acc0[c0 + 1u] = hvx_vec_mul_f32_f32(vx0[c0 + 1u], s2);
+                    acc1[c0 + 1u] = hvx_vec_mul_f32_f32(vx1[c0 + 1u], s3);
+                }
+            } else {
+                for (uint32_t c0 = 0; c0 < 64u; c0 += 2u) {
+                    HVX_VectorPair vp_a = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[0], one);
+                    HVX_VectorPair vp_b = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[tile_vstride], one);
+                    tile_ptr += 2u * tile_vstride;
+                    HVX_Vector s0, s1, s2, s3;
+                    hmx_hc_pre_sigmoid_x4(
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_a)), Q6_V_vzero(),
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_b)), Q6_V_vzero(),
+                        &s0, &s1, &s2, &s3);
+                    acc0[c0 + 0u] = hvx_vec_mul_f32_f32(vx0[c0 + 0u], s0);
+                    acc0[c0 + 1u] = hvx_vec_mul_f32_f32(vx0[c0 + 1u], s2);
+                }
+            }
+        } else if (s < 3u) {
+            if (has_r1) {
+                for (uint32_t c0 = 0; c0 < 64u; c0 += 2u) {
+                    HVX_VectorPair vp_a = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[0], one);
+                    HVX_VectorPair vp_b = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[tile_vstride], one);
+                    tile_ptr += 2u * tile_vstride;
+                    HVX_Vector s0, s1, s2, s3;
+                    hmx_hc_pre_sigmoid_x4(
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_a)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp_a)),
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_b)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp_b)),
+                        &s0, &s1, &s2, &s3);
+                    acc0[c0 + 0u] = hvx_vec_add_f32_f32(acc0[c0 + 0u], hvx_vec_mul_f32_f32(vx0[c0 + 0u], s0));
+                    acc1[c0 + 0u] = hvx_vec_add_f32_f32(acc1[c0 + 0u], hvx_vec_mul_f32_f32(vx1[c0 + 0u], s1));
+                    acc0[c0 + 1u] = hvx_vec_add_f32_f32(acc0[c0 + 1u], hvx_vec_mul_f32_f32(vx0[c0 + 1u], s2));
+                    acc1[c0 + 1u] = hvx_vec_add_f32_f32(acc1[c0 + 1u], hvx_vec_mul_f32_f32(vx1[c0 + 1u], s3));
+                }
+            } else {
+                for (uint32_t c0 = 0; c0 < 64u; c0 += 2u) {
+                    HVX_VectorPair vp_a = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[0], one);
+                    HVX_VectorPair vp_b = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[tile_vstride], one);
+                    tile_ptr += 2u * tile_vstride;
+                    HVX_Vector s0, s1, s2, s3;
+                    hmx_hc_pre_sigmoid_x4(
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_a)), Q6_V_vzero(),
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_b)), Q6_V_vzero(),
+                        &s0, &s1, &s2, &s3);
+                    acc0[c0 + 0u] = hvx_vec_add_f32_f32(acc0[c0 + 0u], hvx_vec_mul_f32_f32(vx0[c0 + 0u], s0));
+                    acc0[c0 + 1u] = hvx_vec_add_f32_f32(acc0[c0 + 1u], hvx_vec_mul_f32_f32(vx0[c0 + 1u], s2));
+                }
+            }
+        } else {
+            HVX_Vector * restrict vd0 = (HVX_Vector *) d_spad[curr];
+            HVX_Vector * restrict vd1 = (HVX_Vector *) (d_spad[curr] + row_bytes);
+            if (has_r1) {
+                for (uint32_t c0 = 0; c0 < 64u; c0 += 2u) {
+                    HVX_VectorPair vp_a = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[0], one);
+                    HVX_VectorPair vp_b = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[tile_vstride], one);
+                    tile_ptr += 2u * tile_vstride;
+                    HVX_Vector s0, s1, s2, s3;
+                    hmx_hc_pre_sigmoid_x4(
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_a)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp_a)),
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_b)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp_b)),
+                        &s0, &s1, &s2, &s3);
+                    vd0[c0 + 0u] = hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(acc0[c0 + 0u], hvx_vec_mul_f32_f32(vx0[c0 + 0u], s0)), scale_v);
+                    vd1[c0 + 0u] = hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(acc1[c0 + 0u], hvx_vec_mul_f32_f32(vx1[c0 + 0u], s1)), scale_v);
+                    vd0[c0 + 1u] = hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(acc0[c0 + 1u], hvx_vec_mul_f32_f32(vx0[c0 + 1u], s2)), scale_v);
+                    vd1[c0 + 1u] = hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(acc1[c0 + 1u], hvx_vec_mul_f32_f32(vx1[c0 + 1u], s3)), scale_v);
+                }
+            } else {
+                for (uint32_t c0 = 0; c0 < 64u; c0 += 2u) {
+                    HVX_VectorPair vp_a = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[0], one);
+                    HVX_VectorPair vp_b = Q6_Wqf32_vmpy_VhfVhf(tile_ptr[tile_vstride], one);
+                    tile_ptr += 2u * tile_vstride;
+                    HVX_Vector s0, s1, s2, s3;
+                    hmx_hc_pre_sigmoid_x4(
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_a)), Q6_V_vzero(),
+                        Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp_b)), Q6_V_vzero(),
+                        &s0, &s1, &s2, &s3);
+                    vd0[c0 + 0u] = hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(acc0[c0 + 0u], hvx_vec_mul_f32_f32(vx0[c0 + 0u], s0)), scale_v);
+                    vd0[c0 + 1u] = hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(acc0[c0 + 1u], hvx_vec_mul_f32_f32(vx0[c0 + 1u], s2)), scale_v);
+                }
+            }
+            const dma_addr_t d_addr = st->dst_addr + (uint64_t) (st->mr + r) * row_bytes;
+            dma_queue_push(dma_q, dma_make_data(d_addr, d_spad[curr]), row_bytes, row_bytes, row_bytes, has_r1 ? 2u : 1u);
+        }
+
+        if (p + 2u < p_end) {
+            const uint32_t pn = p + 2u;
+            const uint32_t rn = pn * 2u;
+            const uint32_t hn = (rn + 1u < st->n_rows) ? 2u : 1u;
+            const dma_addr_t x_addr = st->hc_x_addr + (uint64_t) (st->mr + rn) * hc_tok_stride + (uint64_t) s * row_bytes;
+            dma_queue_push(dma_q, dma_make_data(x_spad[curr], x_addr), row_bytes, hc_tok_stride, row_bytes, hn);
+        }
+
+        curr ^= 1u;
+    }
+
+    dma_queue_flush(dma_q);
+    (void) n;
+}
+
+static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
+    struct htp_context * ctx = octx->ctx;
+    const struct htp_tensor * src0 = octx->src[0]; // weight [256, 8192] tiled
+    const struct htp_tensor * src1 = octx->src[1]; // act    [256, M] f32
+    const struct htp_tensor * src2 = octx->src[2]; // hc_x   [2048, 4, M] f32
+    const struct htp_tensor * dst  = octx->dst;    // dst    [2048, M] f32
+
+    const int k = (int) src0->ne[0]; // 256
+    const int n = (int) src0->ne[1]; // 8192
+    const int m = (int) src1->ne[1];
+    const int d_model = 2048;
+    const int n_hvx   = kparams->n_hvx;
+    const int m_chunk = kparams->m_chunk;
+    const int weight_type       = (int) src0->type;
+    const int tile_size         = kparams->tile_size;
+    const int aligned_tile_size = kparams->aligned_tile_size;
+    const size_t weight_stride  = src0->nb[1];
+
+    if (k != 256 || n != 8192 || tile_size <= 0 || m <= 0) {
+        return -1;
+    }
+
+    tiled_dequant_task_fn_t dequant_worker_fn = hmx_get_dequant_worker_fn(weight_type, true);
+    if (!dequant_worker_fn) {
+        return -1;
+    }
+    const size_t row_stride = htp_tensor_get_row_size(weight_type, k);
+    const int n_k_tiles     = k / HTP_MM_HMX_TILE_N_COLS; // 8
+    const int n_weight_tiles = k / htp_tensor_get_tile_k(weight_type);
+    const struct fastdiv_values n_k_tiles_div = init_fastdiv_values(n_k_tiles);
+
+    const size_t scales_bytes  = HTP_MM_HMX_TILE_SIZE;                        // 2 KB
+    const size_t stream_w_elms = (size_t) d_model * (size_t) k;               // 524,288 fp16
+    const size_t weights_bytes = 4u * stream_w_elms * sizeof(__fp16);         // 4 MB
+    const size_t act_bytes     = (size_t) m_chunk * (size_t) k * sizeof(__fp16);
+    const size_t out_bytes     = (size_t) m_chunk * (size_t) d_model * sizeof(__fp16);
+    const size_t acc_bytes     = (size_t) m_chunk * (size_t) d_model * sizeof(float);
+    const size_t x_dma_bytes   = (size_t) n_hvx * 2u * 2u * (size_t) d_model * sizeof(float);
+    const size_t d_dma_bytes   = x_dma_bytes;
+
+    size_t off = 0;
+    const size_t off_scales  = off; off += scales_bytes;
+    const size_t off_weights = off; off += weights_bytes;
+    const size_t off_act     = off; off += act_bytes;
+    const size_t off_out0    = off; off += out_bytes;
+    const size_t off_out1    = off; off += out_bytes;
+    const size_t off_acc     = off; off += acc_bytes;
+    const size_t off_x_dma   = off; off += x_dma_bytes;
+    const size_t off_d_dma   = off; off += d_dma_bytes;
+    if (off > ctx->vtcm_size) {
+        FARF(ERROR, "hmx-mm-hc-pre: VTCM overflow %zu > %zu\n", off, ctx->vtcm_size);
+        return -1;
+    }
+
+    uint8_t * const base        = (uint8_t *) ctx->vtcm_base;
+    __fp16  * vtcm_scales       = (__fp16 *) (base + off_scales);
+    __fp16  * vtcm_weights_f16  = (__fp16 *) (base + off_weights);
+    __fp16  * vtcm_f16_act      = (__fp16 *) (base + off_act);
+    __fp16  * vtcm_out[2]       = { (__fp16 *) (base + off_out0), (__fp16 *) (base + off_out1) };
+    float   * vtcm_acc          = (float *)   (base + off_acc);
+    uint8_t * vtcm_x_dma        = base + off_x_dma;
+    uint8_t * vtcm_d_dma        = base + off_d_dma;
+
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+
+    float scale = 0.25f;
+    memcpy(&scale, octx->op_params, sizeof(scale));
+
+    // Phase 0: DMA + dequantize all 4 streams (688 KB raw -> 4 MB FP16) ONCE into VTCM
+    dma_queue * weight_dma = ctx->dma[0];
+    const uint32_t stream_height = (uint32_t) (d_model / 32) * (uint32_t) n_weight_tiles;
+    dma_queue_push(weight_dma, dma_make_data(vtcm_out[0], src0->data + (uint64_t) (0 * d_model) * weight_stride),
+                   aligned_tile_size, tile_size, tile_size, stream_height);
+    dma_queue_push(weight_dma, dma_make_data(vtcm_out[1], src0->data + (uint64_t) (1 * d_model) * weight_stride),
+                   aligned_tile_size, tile_size, tile_size, stream_height);
+
+    for (int s = 0; s < 4; ++s) {
+        void * curr_raw = (void *) dma_queue_pop(weight_dma).dst;
+        dequantize_tiled_weight_chunk_to_fp16_tiles(
+            ctx, vtcm_weights_f16 + (size_t) s * stream_w_elms, curr_raw,
+            d_model, k, row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx);
+        if (s + 2 < 4) {
+            dma_queue_push(weight_dma, dma_make_data(vtcm_out[(s + 2) & 1], src0->data + (uint64_t) ((s + 2) * d_model) * weight_stride),
+                           aligned_tile_size, tile_size, tile_size, stream_height);
+        }
+    }
+
+    // Phase 1: Stream M blocks through HMX (4 streams) overlapped with HVX+DMA epilogue
+    hmx_matmul_job_t job_slots[2];
+    const int act_stride = (int) (src1->nb[1] / sizeof(float));
+
+    for (int mr = 0; mr < m; mr += m_chunk) {
+        const int n_rows      = MIN(m - mr, m_chunk);
+        const int n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
+
+        struct activation_transfer_params act_params = {
+            .ctx                = ctx,
+            .dst                = vtcm_f16_act,
+            .act_dma_addr       = src1->data + (size_t) mr * (size_t) act_stride * sizeof(float),
+            .n_rows             = n_rows,
+            .k_block            = k,
+            .k_stride           = act_stride,
+            .n_hvx              = kparams->n_act_hvx,
+            .act_hvx_div        = &kparams->div_n_act_hvx,
+            .k_div              = &kparams->div_ne00_padded,
+            .k_valid            = k,
+            .vtcm_f32_act       = (float *) vtcm_x_dma,
+            .vtcm_f32_act_bytes = x_dma_bytes,
+            .act_elem_size      = sizeof(float),
+        };
+        transfer_activation_chunk_threaded(&act_params);
+
+        const uint32_t n_pairs_total = (uint32_t) ((n_rows + 1) / 2);
+        const uint32_t pairs_per_hvx = (n_pairs_total + (uint32_t) n_hvx - 1u) / (uint32_t) n_hvx;
+
+        for (int s = 0; s < 4; ++s) {
+            hmx_matmul_job_init(&job_slots[s & 1], vtcm_out[s & 1], vtcm_f16_act,
+                                vtcm_weights_f16 + (size_t) s * stream_w_elms,
+                                vtcm_scales, n_row_tiles, d_model / HTP_MM_HMX_TILE_N_COLS, n_k_tiles);
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job_slots[s & 1]));
+
+            if (s > 0) {
+                hmx_queue_pop(ctx->hmx_queue);
+                hmx_hc_pre_epilogue_state_t ep = {
+                    .vtcm_out      = vtcm_out[(s - 1) & 1],
+                    .vtcm_acc      = vtcm_acc,
+                    .vtcm_x_dma    = vtcm_x_dma,
+                    .vtcm_d_dma    = vtcm_d_dma,
+                    .hc_x_addr     = src2->data,
+                    .dst_addr      = dst->data,
+                    .mr            = (uint32_t) mr,
+                    .n_rows        = (uint32_t) n_rows,
+                    .stream        = (uint32_t) (s - 1),
+                    .n_pairs_total = n_pairs_total,
+                    .pairs_per_hvx = pairs_per_hvx,
+                    .scale         = scale,
+                };
+                work_queue_run(ctx->hvx_queue, hmx_hc_pre_epilogue_worker_fn, &ep, n_hvx);
+            }
+        }
+
+        hmx_queue_pop(ctx->hmx_queue);
+        hmx_hc_pre_epilogue_state_t ep = {
+            .vtcm_out      = vtcm_out[1],
+            .vtcm_acc      = vtcm_acc,
+            .vtcm_x_dma    = vtcm_x_dma,
+            .vtcm_d_dma    = vtcm_d_dma,
+            .hc_x_addr     = src2->data,
+            .dst_addr      = dst->data,
+            .mr            = (uint32_t) mr,
+            .n_rows        = (uint32_t) n_rows,
+            .stream        = 3u,
+            .n_pairs_total = n_pairs_total,
+            .pairs_per_hvx = pairs_per_hvx,
+            .scale         = scale,
+        };
+        work_queue_run(ctx->hvx_queue, hmx_hc_pre_epilogue_worker_fn, &ep, n_hvx);
+    }
+
+    return 0;
+}
+
 static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
+    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_2D_HC_PRE) {
+        const int ret = hmx_mm_2d_hc_pre_f32(octx, kparams);
+        if (ret != 0) {
+            FARF(ERROR, "HMX matmul+hc_pre failed (ret=%d)\n", ret);
+            return HTP_STATUS_INTERNAL_ERR;
+        }
+        return HTP_STATUS_OK;
+    }
+
     htp_matmul_tensors_preamble;
 
     int k = (int) src0->ne[0];
@@ -4229,29 +4777,70 @@ static int hmx_mm_op_matmul_id(
         }
         if (m_start >= m_end) continue;
 
-        for (uint32_t p = 0; p < n_weights; ++p) {
-            const struct htp_tensor * restrict src_w = octx->src[p];
-            const struct htp_tensor * restrict dst   = octx->dsts[p];
-            if (!src_w || !dst) continue;
+        if (scheduled && n_weights > 1) {
+            // Reuse gathered/converted FP16 activation tiles in VTCM across all weights
+            // (e.g. MoE gate + up) for each M-block, avoiding redundant DDR gathers & FP16 conversion.
+            for (int mr = m_start; mr < m_end;) {
+                const int m_rows = MIN(pipeline.m_chunk, m_end - mr);
+                bool gathered = false;
+                for (uint32_t p = 0; p < n_weights; ++p) {
+                    const struct htp_tensor * restrict src_w = octx->src[p];
+                    const struct htp_tensor * restrict dst   = octx->dsts[p];
+                    if (!src_w || !dst) continue;
 
-            int ret = hmx_mm_id_2d_f32(octx->ctx, octx->ctx->dma[0], (float*) dst->data, (float*) act->data,
-                                       src_w->data + cur_a * src_w->nb[2],
-                                       cne1, src_w->ne[0], src_w->ne[1],
-                                       act->ne[0],
-                                       act->ne[1],
-                                       act->nb[1], act->nb[2],
-                                       dst->nb[1], dst->nb[2],
-                                       (int) src_w->nb[1], (int) src_w->type,
-                                       kparams->tile_size, kparams->aligned_tile_size,
-                                       matrix_rows, cur_a, mmctx->mapping_stride,
-                                       m_start, m_end, (int) octx->n_hvx, scheduled ? &pipeline : NULL,
-                                       (src_w->flags & HTP_TENSOR_Q3K_COMPACT) != 0);
-            if (ret != 0) {
-                FARF(ERROR, "HMX routed matmul failed for expert %u weight %u, error %d\n", cur_a, p, ret);
-                if (scheduled) {
-                    hmx_mmid_pipeline_abort(octx->ctx);
+                    const int n = (int) src_w->ne[1];
+                    const int weight_stride = (int) src_w->nb[1];
+                    const dma_addr_t weight = src_w->data + cur_a * src_w->nb[2];
+                    for (int nc = 0; nc < n;) {
+                        const int n_cols = MIN(pipeline.n_chunk, n - nc);
+                        const struct hmx_mmid_chunk chunk = {
+                            .weight        = weight + (size_t) nc * weight_stride,
+                            .dst           = (float *) dst->data + nc,
+                            .dst_nb1       = dst->nb[1],
+                            .dst_nb2       = dst->nb[2],
+                            .expert        = (int) cur_a,
+                            .expert_rows   = cne1,
+                            .m_start       = mr,
+                            .m_rows        = m_rows,
+                            .n_cols        = n_cols,
+                            .first_n_chunk = !gathered,
+                        };
+                        gathered = true;
+                        if (!hmx_mmid_pipeline_submit(&pipeline, &chunk)) {
+                            FARF(ERROR, "HMX routed matmul failed for expert %u weight %u\n", cur_a, p);
+                            hmx_mmid_pipeline_abort(octx->ctx);
+                            return HTP_STATUS_NO_SUPPORT;
+                        }
+                        nc += n_cols;
+                    }
                 }
-                return HTP_STATUS_NO_SUPPORT;
+                mr += m_rows;
+            }
+        } else {
+            for (uint32_t p = 0; p < n_weights; ++p) {
+                const struct htp_tensor * restrict src_w = octx->src[p];
+                const struct htp_tensor * restrict dst   = octx->dsts[p];
+                if (!src_w || !dst) continue;
+
+                int ret = hmx_mm_id_2d_f32(octx->ctx, octx->ctx->dma[0], (float*) dst->data, (float*) act->data,
+                                           src_w->data + cur_a * src_w->nb[2],
+                                           cne1, src_w->ne[0], src_w->ne[1],
+                                           act->ne[0],
+                                           act->ne[1],
+                                           act->nb[1], act->nb[2],
+                                           dst->nb[1], dst->nb[2],
+                                           (int) src_w->nb[1], (int) src_w->type,
+                                           kparams->tile_size, kparams->aligned_tile_size,
+                                           matrix_rows, cur_a, mmctx->mapping_stride,
+                                           m_start, m_end, (int) octx->n_hvx, scheduled ? &pipeline : NULL,
+                                           (src_w->flags & HTP_TENSOR_Q3K_COMPACT) != 0);
+                if (ret != 0) {
+                    FARF(ERROR, "HMX routed matmul failed for expert %u weight %u, error %d\n", cur_a, p, ret);
+                    if (scheduled) {
+                        hmx_mmid_pipeline_abort(octx->ctx);
+                    }
+                    return HTP_STATUS_NO_SUPPORT;
+                }
             }
         }
     }
@@ -4588,8 +5177,15 @@ int op_matmul_id(struct htp_ops_context * octx) {
         return map_status;
     }
 
-    if (n_skipped > 0) {
+    if (n_skipped > 0 && octx->op_params[0] == 0) {
         zero_skipped_dst_rows(octx, ids, n_ids, dst);
+    }
+    if (n_skipped == (uint32_t) n_ids * act_nrows) {
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+        if (mapping_buf && mapping_buf != octx->ctx->ddr_spad_base) {
+            free(mapping_buf);
+        }
+        return HTP_STATUS_OK;
     }
 
     mmctx->matrix_row_counts    = matrix_row_counts;
@@ -4697,13 +5293,20 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
         return map_status;
     }
 
-    if (n_skipped > 0) {
+    if (n_skipped > 0 && octx->op_params[0] == 0) {
         for (uint32_t p = 0; p < n_weights; ++p) {
             const struct htp_tensor * restrict d = octx->dsts[p];
             if (d) {
                 zero_skipped_dst_rows(octx, ids, n_ids, d);
             }
         }
+    }
+    if (n_skipped == (uint32_t) n_ids * act_nrows) {
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+        if (mapping_buf && mapping_buf != octx->ctx->ddr_spad_base) {
+            free(mapping_buf);
+        }
+        return HTP_STATUS_OK;
     }
 
     mmctx->matrix_row_counts    = matrix_row_counts;

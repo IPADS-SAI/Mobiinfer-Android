@@ -40,10 +40,14 @@ _Static_assert(sizeof(struct htp_dsv4_hc_pre_kernel_params) <= 128, "htp_dsv4_hc
 
 // dma buffer holds residual rows 0..3, x at row 4, dst rows 5..8, post/comb at row 9
 #define HTP_DSV4_HC_POST_ROWS 10
+// fused RMSNorm(+Mul) buffer holds residual 0..3, x at 4, dst 5..8, norm 9..12 (post preloaded in VTCM)
+#define HTP_DSV4_HC_POST_RMS_ROWS 13
 
 enum htp_dsv4_hc_post_kernel_type {
-    HTP_DSV4_HC_POST_KERNEL_IDENTITY = 0,
-    HTP_DSV4_HC_POST_KERNEL_COMB     = 1,
+    HTP_DSV4_HC_POST_KERNEL_IDENTITY         = 0,
+    HTP_DSV4_HC_POST_KERNEL_COMB             = 1,
+    HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS     = 2,
+    HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS_MUL = 3,
 };
 
 struct htp_dsv4_hc_post_kernel_params {
@@ -58,6 +62,7 @@ struct htp_dsv4_hc_post_kernel_params {
     uint32_t dma_row_stride;
     uint32_t dma_buffer_size;
     uint32_t vtcm_size;
+    float    rms_eps;
 
     struct fastdiv_values div_n_chunks;
     struct fastdiv_values div_n_hvx;

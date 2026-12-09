@@ -73,6 +73,13 @@ public:
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
     uint32_t n_rs_seq = 0;
 
+    // QWEN4EXP writes rollback snapshots only on verify-sized graphs (T <= K)
+    // and keeps the K=1 main path on prefill.  For those archs a prefill graph
+    // leaves only slot 0 valid; seq_rm must refuse a rollback instead of
+    // reading a stale snapshot.  Other archs keep the historical behaviour
+    // (their prefill still writes all K slots).
+    bool strict_snapshots = false;
+
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
@@ -90,6 +97,11 @@ public:
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
+
+        // number of valid rollback planes produced by the last graph for this
+        // sequence: slot r is readable when r < n_snapshots.  1 means only the
+        // current state (slot 0) is valid, so no rollback is possible.
+        uint32_t  n_snapshots = 0;
 
         std::set<llama_seq_id> seq_id;
 

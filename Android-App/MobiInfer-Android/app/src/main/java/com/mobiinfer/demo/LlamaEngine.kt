@@ -519,13 +519,20 @@ class LlamaEngine private constructor(
          */
         fun applyDefaultModelIfNeeded(context: Context) {
             val prefs = prefs(context)
-            if (prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null) == ModelInfo.DEFAULT_MODEL.id) return
+            val prevApplied = prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null)
+            if (prevApplied == ModelInfo.DEFAULT_MODEL.id) return
             val current = prefs.getString(KEY_SELECTED_MODEL, null)
             val editor = prefs.edit().putString(KEY_DEFAULT_MODEL_APPLIED, ModelInfo.DEFAULT_MODEL.id)
-            // No stored selection at all: a fresh install, take the default.
-            // Anything else is either this rollover's own bookkeeping or a
-            // manual pick (setSelectedModel() records it), which is kept.
-            if (current == null) {
+            // Roll forward to the new default on fresh installs, or when the
+            // user is still sitting on the previous auto-applied default and
+            // has not downloaded it yet. Any downloaded or manually picked
+            // model is preserved.
+            val currentModel = current?.let { id -> ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id } }
+            val untouchedDefault = current != null &&
+                prevApplied != null &&
+                current == prevApplied &&
+                (currentModel == null || !modelsExist(context, currentModel))
+            if (current == null || untouchedDefault) {
                 editor.putString(KEY_SELECTED_MODEL, ModelInfo.DEFAULT_MODEL.id)
             }
             editor.apply()
@@ -869,6 +876,21 @@ class LlamaEngine private constructor(
         /** True when some bytes are present but the model is still incomplete. */
         fun isPartial(context: Context, model: ModelInfo): Boolean =
             !modelsExist(context, model) && downloadedBytes(context, model) > 0L
+
+        /**
+         * True when [model] is fully present on disk (so it remains runnable
+         * and deletable) but its installed expert manifest differs from
+         * [ModelInfo.expertsManifestSha256] (for example, a legacy non-compact
+         * Qwen4 Q3_K download after switching to Q3_K Compact under the same id).
+         */
+        fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean {
+            val expected = model.expertsManifestSha256 ?: return false
+            val expertsDir = model.expertsDirectory ?: return false
+            if (!modelsExist(context, model)) return false
+            val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
+            if (!manifest.isFile || !manifest.canRead()) return false
+            return !computeDigest(manifest, "SHA-256").equals(expected, ignoreCase = true)
+        }
 
         private fun missingExpertFile(context: Context, model: ModelInfo): File? {
             // Bundle payloads are enumerated by the SHA256SUMS manifest, so the
@@ -1311,7 +1333,13 @@ class LlamaEngine private constructor(
                 val msBase = model.msRepo?.takeIf { it.isNotBlank() }
                     ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
                     ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
-                downloadBundle(context, dir, msBase, bundleManifest, sink)
+                val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
+                val clearingLegacyManifest = hasBundleUpdate(context, model)
+                downloadBundle(
+                    context, dir, msBase, bundleManifest, sink,
+                    deferManifestPath = manifestRelativePath,
+                    clearLegacyManifest = clearingLegacyManifest,
+                )
                 model.supplementalDraftSha256?.let { checksum ->
                     val draft = File(dir, requireNotNull(model.draftFileName))
                     val parent = requireNotNull(draft.parentFile)
@@ -2065,11 +2093,30 @@ class LlamaEngine private constructor(
             msBase: String,
             manifestName: String,
             sink: ProgressSink,
+            deferManifestPath: String? = null,
+            clearLegacyManifest: Boolean = false,
         ) {
             val manifestUrl = URL("$msBase/$manifestName")
             Log.i(TAG, "Fetching bundle manifest: $manifestUrl")
-            val entries = fetchChecksumManifest(manifestUrl)
-            if (entries.isEmpty()) throw RuntimeException("Empty bundle manifest: $manifestName")
+            val rawEntries = fetchChecksumManifest(manifestUrl)
+            if (rawEntries.isEmpty()) throw RuntimeException("Empty bundle manifest: $manifestName")
+            // Always commit `<expertsDir>/manifest.json` last so a paused
+            // mid-update download never leaves a mixed expert directory marked
+            // ready. Delete the legacy manifest only after the remote manifest
+            // fetch succeeded, so an offline Update tap preserves a runnable
+            // legacy bundle.
+            val entries = if (deferManifestPath != null) {
+                rawEntries.filterNot { it.second == deferManifestPath } +
+                    rawEntries.filter { it.second == deferManifestPath }
+            } else {
+                rawEntries
+            }
+            if (clearLegacyManifest && deferManifestPath != null) {
+                val oldManifest = File(dir, deferManifestPath)
+                if (oldManifest.exists() && oldManifest.delete()) {
+                    Log.i(TAG, "Cleared legacy $deferManifestPath before in-place bundle update")
+                }
+            }
             sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
             entries.forEachIndexed { index, (sha256, relativePath) ->
                 val target = File(dir, relativePath)

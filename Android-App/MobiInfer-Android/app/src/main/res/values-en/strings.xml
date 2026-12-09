@@ -223,6 +223,8 @@
     <string name="model_delete">Delete</string>
     <string name="model_paused_progress">Paused · %1$d%%</string>
     <string name="model_ready_state">Downloaded</string>
+    <string name="model_update_available_state">Legacy weights ready (update or delete)</string>
+    <string name="model_update_confirm">Update</string>
     <string name="model_not_downloaded_hint">This model is not downloaded yet; you will be prompted when sending</string>
     <string name="advanced_settings">Advanced settings</string>
     <string name="model_switched_lazy">Selected %1$s; it will load when you send a message</string>
@@ -231,6 +233,8 @@
     <string name="model_running">Running</string>
     <string name="eta_unknown">calculating…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DFlash draft and 40 expert layers</string>
+    <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q8_0 draft</string>
+    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-v6 + imatrix Q2_K 40-layer experts + aligned DFlash2 Q4_0 draft, ~24.8 GB)</string>
     <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B on-device MoE (qwen35moe); downloads main model, vision projector and 41 expert layers</string>
     <string name="eta_hours_minutes">%1$dh %2$dm</string>
     <string name="eta_minutes_seconds">%1$dm %2$ds</string>

@@ -12,8 +12,11 @@
 
 // Opt-in variants selected through the op's op_params[15] (ggml zeroes op_params for ADD/SUB/MUL/DIV,
 // so 0 always means "plain binary op"). Used by the MoE weight-normalisation fusion.
-#define HTP_BINARY_VARIANT_NONE     0
-#define HTP_BINARY_VARIANT_ROWNORM  2   // dst = src0 / clamp(sum_rows(src0)); min/max in op_params[0]/[1]
+#define HTP_BINARY_VARIANT_NONE          0
+#define HTP_BINARY_VARIANT_ROWNORM       2   // dst = src0 / clamp(sum_rows(src0)); min/max in op_params[0]/[1]
+#define HTP_BINARY_VARIANT_WEIGHTED_SUM       3  // dst[D,T] = sum_k src0[D,K,T] * src1[1,K,T] (fused MoE MUL + ADD_NX)
+#define HTP_BINARY_VARIANT_MUL_SCALAR_ADD     4  // dst[D,T] = src0[D,T] + src1[D,T] * src2[1,T] (fused shared-expert gate + add)
+#define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T]
 
 enum htp_binary_kernel_type {
     HTP_BINARY_KERNEL_SAME_SHAPE = 0,

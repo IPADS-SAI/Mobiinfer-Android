@@ -3,14 +3,17 @@
 #include "logging.h"
 #include "server-context.h"
 #include "speculative.h"
+#include "q4-diag.h"
 #include "chat.h"
 #include "log.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <chrono>
 #include <stdexcept>
 #include <mutex>
 
@@ -86,6 +89,8 @@ struct MiniCPM47Runtime::Impl {
     bool benchmark_eager_mmproj = true;
     std::string label;
     int benchmark_max_tokens = 0;
+    std::vector<std::string> benchmark_prompt_files;
+    size_t benchmark_turn_idx = 0;
     int memory_budget_mb = 6000;
     int image_min_tokens = -1;
     int image_max_tokens = -1;
@@ -134,22 +139,50 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     impl->cache_slots = memory.cache_slots;
     const bool qwen4 = std::filesystem::path(model).filename() == "qwen4-les-hexagon.gguf";
     const bool qwen4_bench_window = qwen4 && memory.cache_slots >= 80 && memory.prefetch >= 8;
+    bool qwen4_q2k = false;
     if (qwen4) {
-        impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
+        std::error_code ec;
+        const auto l0 = std::filesystem::path(experts) / "layer_000.bin";
+        const auto sz = std::filesystem::file_size(l0, ec);
+        qwen4_q2k = !ec && sz > 0 && sz < 300ULL * 1024ULL * 1024ULL;
+        if (qwen4_q2k && qwen4_bench_window) {
+            // Q2_K experts are ~1.03 MB/slot (~41.3 MB across 40 layers) vs ~62.9 MB for Q3_K.
+            const int q2k_total = std::clamp((memory.budget_mb - 4650) / 42, 88, 156);
+            impl->cache_slots = std::min(q2k_total - 8, 148);
+        } else {
+            impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
+        }
     }
     const int default_prefetch = qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch;
     int prefetch = default_prefetch;
     int io_threads = 8;
     int benchmark_cache_slots = -1;
-    int benchmark_ubatch = qwen4 && !qwen4_bench_window ? 4 : memory.ubatch;
+    int benchmark_ubatch = qwen4 && !qwen4_bench_window ? 4 : (qwen4_q2k && qwen4_bench_window ? 512 : memory.ubatch);
     int benchmark_bank = qwen4 && !qwen4_bench_window ? 32 : memory.bank;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
     int cfg_draft_n_max = -1;
-    int cfg_batch       = 0;
+    int cfg_batch       = (qwen4_q2k && qwen4_bench_window) ? 1024 : 0;
+    int cfg_ctx_size    = 0;
+    int cfg_lookahead_horizon = 2;
+    int cfg_hc_fused    = 1;
+    int cfg_hc_group_norm = 2;
+    int cfg_prefill_warm_rows = (qwen4 && qwen4_bench_window) ? 512 : 0;
+    int cfg_prefill_warm_rank_first = (qwen4 && qwen4_bench_window) ? 1 : 0;
+    int cfg_mm_dense_hvx_max_rows = -1;
+    int cfg_moe_hvx_first_max_nrows = -1;
+    int cfg_prefill_banks = (qwen4_q2k && qwen4_bench_window) ? 2 : 1;
+    int cfg_prefill_prefetch = (qwen4 && qwen4_bench_window) ? 1 : 0;
+    int cfg_prefill_prefetch_topk = (qwen4 && qwen4_bench_window) ? 12 : 0;
+    int cfg_prefill_prefetch_all_rows = 512;
+    int cfg_prefill_dec_ram_hit = 1;
+    int cfg_prefill_split = 0;
+    int cfg_moe_hmx_pipeline = qwen4 ? 1 : 0;
+    int cfg_dflash_sel_cpu = qwen4 ? 1 : 0;
+    int cfg_ctx_checkpoints = 1;
     std::string cfg_layer_windows;
     std::string cfg_prewarm;
-    bool phase_reuse = memory.phase_reuse;
+    bool phase_reuse = (qwen4 && qwen4_bench_window) ? false : memory.phase_reuse;
     // Optional local benchmark overrides. Normal use defaults to HTP + DSpark.
     std::ifstream config_file(dir + "/runtime.json");
     if (config_file) {
@@ -159,8 +192,35 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         impl->label = config.value("label", std::string());
         impl->benchmark_max_tokens = config.value("max_tokens", 0);
         impl->benchmark_eager_mmproj = config.value("eager_mmproj", true);
-        cfg_draft_n_max = config.value("draft_n_max", -1);
-        cfg_batch       = config.value("batch", 0);
+        cfg_draft_n_max = config.value("draft_n_max", cfg_draft_n_max);
+        cfg_batch       = config.value("batch", cfg_batch);
+        cfg_ctx_size    = config.value("ctx_size", cfg_ctx_size);
+        cfg_lookahead_horizon = config.value("lookahead_horizon", cfg_lookahead_horizon);
+        cfg_hc_fused    = config.value("hc_fused", cfg_hc_fused);
+        cfg_hc_group_norm = config.value("hc_group_norm", cfg_hc_group_norm);
+        cfg_prefill_warm_rows = config.value("prefill_warm_rows", cfg_prefill_warm_rows);
+        cfg_prefill_warm_rank_first = config.value("prefill_warm_rank_first", cfg_prefill_warm_rank_first);
+        cfg_mm_dense_hvx_max_rows = config.value("mm_dense_hvx_max_rows", cfg_mm_dense_hvx_max_rows);
+        cfg_moe_hvx_first_max_nrows = config.value("moe_hvx_first_max_nrows", cfg_moe_hvx_first_max_nrows);
+        cfg_prefill_banks = config.value("prefill_banks", cfg_prefill_banks);
+        cfg_prefill_prefetch = config.value("prefill_prefetch", cfg_prefill_prefetch);
+        cfg_prefill_prefetch_topk = config.value("prefill_prefetch_topk", cfg_prefill_prefetch_topk);
+        cfg_prefill_prefetch_all_rows = config.value("prefill_prefetch_all_rows", cfg_prefill_prefetch_all_rows);
+        cfg_prefill_dec_ram_hit = config.value("prefill_dec_ram_hit", cfg_prefill_dec_ram_hit);
+        cfg_prefill_split = config.value("prefill_split", cfg_prefill_split);
+        cfg_moe_hmx_pipeline = config.value("moe_hmx_pipeline", cfg_moe_hmx_pipeline);
+        cfg_dflash_sel_cpu = config.value("dflash_sel_cpu", cfg_dflash_sel_cpu);
+        cfg_ctx_checkpoints = config.value("ctx_checkpoints", cfg_ctx_checkpoints);
+        if (config.contains("benchmark_prompt_files") && config["benchmark_prompt_files"].is_array()) {
+            for (const auto & item : config["benchmark_prompt_files"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) {
+                    impl->benchmark_prompt_files.push_back(item.get<std::string>());
+                }
+            }
+        } else if (config.contains("benchmark_prompt_file") && config["benchmark_prompt_file"].is_string()) {
+            const auto pf = config["benchmark_prompt_file"].get<std::string>();
+            if (!pf.empty()) impl->benchmark_prompt_files.push_back(pf);
+        }
         impl->ready     = config.value("ready", 1);
         impl->refresh   = config.value("refresh", 1);
         if (impl->ready != 0 && impl->ready != 1) {
@@ -179,18 +239,24 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         io_threads = config.value("io_threads", io_threads);
         benchmark_cache_slots = config.value("cache_slots", -1);
         benchmark_ubatch = config.value("ubatch", benchmark_ubatch);
+        if (!config.contains("ubatch") && cfg_batch > 0 && benchmark_ubatch > cfg_batch) {
+            benchmark_ubatch = cfg_batch;
+        }
         benchmark_bank = config.value("bank", config.value("moe_slot_bank", benchmark_bank));
         if (benchmark_bank < 8 || benchmark_bank > 256) {
             throw std::invalid_argument("Benchmark bank must be 8..256");
         }
-        if (benchmark_ubatch < 1 || benchmark_ubatch > memory.batch) {
+        if (benchmark_ubatch < 1 || benchmark_ubatch > std::max(memory.batch, cfg_batch)) {
             throw std::invalid_argument("Benchmark ubatch must be 1..batch");
         }
-        if (benchmark_cache_slots != -1 && (benchmark_cache_slots < 8 || benchmark_cache_slots > 128)) {
-            throw std::invalid_argument("Benchmark cache_slots must be 8..128");
+        if (benchmark_cache_slots != -1 && (benchmark_cache_slots < 8 || benchmark_cache_slots > 256)) {
+            throw std::invalid_argument("Benchmark cache_slots must be 8..256");
         }
-        if (prefetch < 0 || prefetch > 16 || io_threads < 1 || io_threads > 8) {
-            throw std::invalid_argument("Benchmark prefetch must be 0..16 and io_threads 1..8");
+        if (cfg_lookahead_horizon < 0 || cfg_lookahead_horizon > 4) {
+            throw std::invalid_argument("Benchmark lookahead_horizon must be 0..4");
+        }
+        if (prefetch < 0 || prefetch > 16 || io_threads < 1 || io_threads > 32) {
+            throw std::invalid_argument("Benchmark prefetch must be 0..16 and io_threads 1..32");
         }
     }
     if (benchmark_bank < 256 && benchmark_ubatch > benchmark_bank / 8) {
@@ -222,10 +288,10 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.model.path = model;
     p.moe_experts = experts;
     p.moe_slot_bank = benchmark_bank;
-    p.n_ctx = context_size > 0 ? context_size : 4096;
+    p.n_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
     p.n_batch = cfg_batch > 0 ? cfg_batch : memory.batch;
     p.n_ubatch = benchmark_ubatch;
-    p.n_ctx_checkpoints = 1;
+    p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
     // One HTP device on single-NSP SoCs (8 Gen 5 / SM8850), two where the
@@ -252,6 +318,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.image_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
     p.enable_reasoning = 0;
     p.sampling.temp = 0.0f;
+    p.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
     p.sampling.seed = 42;
     p.sampling.no_perf = false;
     if (impl->dspark) {
@@ -275,7 +342,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         std::string spec_probe = spec_override;
         std::transform(spec_probe.begin(), spec_probe.end(), spec_probe.begin(),
                        [](unsigned char c) { return (char) std::tolower(c); });
-        const bool mtp_self = spec_probe.find("mtp") != std::string::npos;
+        const bool mtp_self = draft_path.empty() && spec_probe.find("mtp") != std::string::npos;
 
         if (mtp_self) {
             p.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
@@ -328,6 +395,35 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             p.speculative.types = {spec_type};
             LOGi("MiniCPM47 runtime: speculative type = %s",
                  common_speculative_type_to_str(spec_type).c_str());
+            // A4 force diagnostic (debug.mobiinfer.q4_a4_force=1).  The App has
+            // no block_rows/pool_size source, and A4 additionally requires a
+            // DSpark draft plus a qwen35moe target.  Rather than mutating the
+            // selected speculator/model shape and risking a load-time throw,
+            // log the exact condition and stay on the parent path.  This is
+            // intentional per the task's "record diagnostic, do not force"
+            // fallback.
+            if (q4diag::env_a4_force()) {
+                const bool shape_present = p.speculative.draft.block_rows > 0 &&
+                                           p.speculative.draft.pool_size > 0;
+                const bool type_compatible = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+                LOGi("MiniCPM47 runtime: A4 force diagnostic: spec_type=%s block_rows=%d "
+                     "proposal_k=%d head_k=%d aux_rows=%d pool_size=%d shape_present=%d "
+                     "type_compatible=%d",
+                     common_speculative_type_to_str(spec_type).c_str(),
+                     p.speculative.draft.block_rows, p.speculative.draft.proposal_k,
+                     p.speculative.draft.head_k, p.speculative.draft.aux_rows,
+                     p.speculative.draft.pool_size, shape_present ? 1 : 0,
+                     type_compatible ? 1 : 0);
+                if (!shape_present || !type_compatible) {
+                    LOGw("MiniCPM47 runtime: A4 force diagnostic: not arming A4 pool "
+                         "(App has no block_rows/pool_size source; A4 also requires "
+                         "draft-dspark + qwen35moe). Selected path stays %s.",
+                         common_speculative_type_to_str(spec_type).c_str());
+                } else {
+                    LOGi("MiniCPM47 runtime: A4 force diagnostic: A4 shape already "
+                         "present; existing selection left unchanged");
+                }
+            }
             p.speculative.draft.mparams.path = draft_path;
             p.speculative.draft.n_gpu_layers = 99;
             p.speculative.draft.devices = p.devices;
@@ -340,8 +436,13 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             // and longer ones rarely land. An explicit runtime.json "draft_n_max"
             // still overrides this.
             const int default_n_max = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
-                ? (qwen4 ? 3 : 5) : memory.draft;
+                ? (qwen4 ? (qwen4_q2k ? 5 : 3) : 5) : memory.draft;
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
+            if (qwen4 && std::getenv("LLAMA_QWEN4_RS") == nullptr) {
+                setenv("LLAMA_QWEN4_RS", std::to_string(p.speculative.draft.n_max).c_str(), 1);
+                LOGi("MiniCPM47 runtime: auto-enabled LLAMA_QWEN4_RS=%d for Qwen4 speculative ring",
+                     p.speculative.draft.n_max);
+            }
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
                 p.speculative.draft.n_max >= p.n_ubatch) {
@@ -380,14 +481,51 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // the App default to match the bench default, so enable the ready/refresh
     // pair here; it needs READY=1, H2, prefetch/read>0, window/depth>0 and
     // bank>=2*depth+8, all of which hold for the defaults above.
-    setenv("LLAMA_MOE_LOOKAHEAD_HORIZON", "2", 1);
+    setenv("LLAMA_MOE_LOOKAHEAD_HORIZON", std::to_string(cfg_lookahead_horizon).c_str(), 1);
+    setenv("LLAMA_Q4_HC_FUSED", cfg_hc_fused ? "1" : "0", 1);
+    setenv("LLAMA_Q4_HC_GROUP_NORM", std::to_string(cfg_hc_group_norm).c_str(), 1);
     setenv("LLAMA_MOE_PREFETCH_QUEUE", "4", 1);
     setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "8", 1);
     setenv("LLAMA_MOE_EXPERT_READY", impl->ready ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFETCH_REFRESH", impl->refresh ? "1" : "0", 1);
     LOGi("MiniCPM47 expert configuration: cache=%d prefetch=%d io_threads=%d",
          impl->cache_slots, prefetch, io_threads);
-    setenv("LLAMA_MOE_PREFILL_WARM_ROWS", "0", 1);
+    if (const char * trace=std::getenv("LLAMA_Q4_TRACE"); trace && std::strcmp(trace,"1")==0) {
+        const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        nlohmann::json config={{"version",1},{"cache_slots",impl->cache_slots},{"prefetch",prefetch},
+            {"io_threads",io_threads},{"ready",impl->ready},{"refresh",impl->refresh},{"configured_ms",ms},{"complete",true}};
+        std::ofstream config_file("/data/user/0/com.mobiinfer.demo/files/q4-expert-config.json",std::ios::trunc);
+        config_file << config.dump() << "\n";config_file.close();
+        if (!config_file)throw std::runtime_error("failed to persist traced expert configuration");
+    }
+    setenv("LLAMA_MOE_PREFILL_WARM_ROWS", std::to_string(cfg_prefill_warm_rows).c_str(), 1);
+    if (cfg_prefill_warm_rank_first) {
+        setenv("LLAMA_MOE_PREFILL_WARM_RANK_FIRST", "1", 1);
+    } else {
+        unsetenv("LLAMA_MOE_PREFILL_WARM_RANK_FIRST");
+    }
+    if (cfg_mm_dense_hvx_max_rows >= 0) {
+        setenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS", std::to_string(cfg_mm_dense_hvx_max_rows).c_str(), 1);
+    } else {
+        unsetenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
+    }
+    if (cfg_moe_hvx_first_max_nrows >= 4) {
+        setenv("GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS", std::to_string(cfg_moe_hvx_first_max_nrows).c_str(), 1);
+    } else {
+        unsetenv("GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS");
+    }
+    setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(cfg_prefill_banks).c_str(), 1);
+    setenv("LLAMA_MOE_PREFILL_PREFETCH", cfg_prefill_prefetch ? "1" : "0", 1);
+    if (cfg_prefill_prefetch_topk > 0) {
+        setenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK", std::to_string(cfg_prefill_prefetch_topk).c_str(), 1);
+    } else {
+        unsetenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
+    }
+    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(cfg_prefill_prefetch_all_rows).c_str(), 1);
+    setenv("LLAMA_MOE_PREFILL_DEC_RAM_HIT", cfg_prefill_dec_ram_hit ? "1" : "0", 1);
+    setenv("LLAMA_MOE_PREFILL_SPLIT", std::to_string(cfg_prefill_split).c_str(), 1);
+    setenv("GGML_HEXAGON_MOE_HMX_PIPELINE", cfg_moe_hmx_pipeline ? "1" : "0", 1);
+    setenv("LLAMA_Q4_DFLASH_SEL_CPU", cfg_dflash_sel_cpu ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFETCH_MAX_ROWS", "8", 1);
     setenv("LLAMA_MOE_PREFILL_SORT_READS", "1", 1);
     setenv("MB_MEDIA_EMBD_BATCH", "1", 1);
@@ -486,9 +624,27 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
             throw;
         }
     }
+    std::string effective_text = text;
+    if (!impl->benchmark_prompt_files.empty()) {
+        const size_t idx = std::min(impl->benchmark_turn_idx, impl->benchmark_prompt_files.size() - 1);
+        impl->benchmark_turn_idx++;
+        const std::string & pfile = impl->benchmark_prompt_files[idx];
+        const std::string full_path = (!pfile.empty() && pfile[0] == '/') ? pfile : (impl->directory + "/" + pfile);
+        std::ifstream ifs(full_path, std::ios::binary);
+        if (ifs) {
+            std::string loaded((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            while (!loaded.empty() && (loaded.back() == '\n' || loaded.back() == '\r')) loaded.pop_back();
+            if (!loaded.empty()) {
+                LOGi("MiniCPM47 benchmark_prompt_file[%zu]: %s (%zu bytes)", idx, full_path.c_str(), loaded.size());
+                effective_text = std::move(loaded);
+            }
+        } else {
+            LOGw("MiniCPM47 benchmark_prompt_file not found: %s", full_path.c_str());
+        }
+    }
     common_chat_msg msg;
     msg.role = "user";
-    msg.content = impl->pending_media + text;
+    msg.content = impl->pending_media + effective_text;
     impl->pending_media.clear();
     impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
     impl->context_truncated = false;

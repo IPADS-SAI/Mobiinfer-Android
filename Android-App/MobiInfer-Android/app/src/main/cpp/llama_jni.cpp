@@ -21,6 +21,8 @@
 #include "sampling.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "q4-trace.h"
+#include "q4-diag.h"
 #include "minicpm47_runtime.h"
 #include "minicpm47_memory.h"
 
@@ -139,6 +141,36 @@ static int detect_htp_sessions(std::string & soc_out) {
 // of HTP devices as the JNI layer.
 extern "C" int mobiinfer_htp_session_count() {
     return g_htp_sessions;
+}
+
+// Ask the Hexagon backend which GDN select value its one-time init cached.
+// Returns -1 when the backend is missing, -2 when the proc is missing.
+static int query_hexagon_gdn_select() {
+    using get_gdn_fn = int (*)(ggml_backend_reg_t);
+    const auto reg = ggml_backend_reg_by_name("HTP");
+    if (!reg) {
+        return -1;
+    }
+    auto get_gdn = reinterpret_cast<get_gdn_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_gdn_select"));
+    if (!get_gdn) {
+        return -2;
+    }
+    return get_gdn(reg);
+}
+
+// Default-off speculative-decoder property bridge.  The property is read once
+// in JNI init and the parse/apply decision is shared with the host unit test
+// (common/q4-diag.h).  Only "1" enables; unset/empty/"0"/invalid -> unsetenv,
+// so an unset property is byte-for-byte the pre-bridge path.
+static bool apply_q4_debug_property(const char * property, const char * name,
+                                    const char * label) {
+    char value[PROP_VALUE_MAX] = {0};
+    __system_property_get(property, value);
+    const bool on = q4diag::apply_debug_flag(value, name);
+    LOGi("%s: %s=%s -> %s=%s", label, property,
+         value[0] != '\0' ? value : "(unset)", name, on ? "1" : "(unset)");
+    return on;
 }
 
 // Ask the Hexagon backend for the DSP architecture. Returns <= 0 when the
@@ -380,6 +412,170 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const bool profile = std::strcmp(profile_property, "1") == 0;
         setenv("GGML_HEXAGON_PROFILE", profile ? "1" : "0", 1);
         setenv("LLAMA_PROFILE_TARGET", profile ? "1" : "0", 1);
+        // Qwen4 rollback experiment toggles.  Default: no property -> native
+        // llama_context forces n_rs_seq=0 (FULL-checkpoint path).  Set
+        //   adb shell setprop debug.mobiinfer.qwen4_rs 3
+        // and restart the App to select the bounded RS ring; 0 keeps the
+        // checkpoint path.  The native code also treats unset as 0.
+        char q4_rs_property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.qwen4_rs", q4_rs_property);
+        if (q4_rs_property[0] != '\0') {
+            setenv("LLAMA_QWEN4_RS", q4_rs_property, 1);
+        } else {
+            unsetenv("LLAMA_QWEN4_RS");
+        }
+        LOGi("Qwen4 RS switch: LLAMA_QWEN4_RS=%s", q4_rs_property[0] != '\0' ? q4_rs_property : "(unset)");
+        char q4_ckpt_property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.q4_ckpt_trace", q4_ckpt_property);
+        if (q4_ckpt_property[0] != '\0') {
+            setenv("LLAMA_Q4_CKPT_TRACE", q4_ckpt_property, 1);
+        } else {
+            unsetenv("LLAMA_Q4_CKPT_TRACE");
+        }
+        LOGi("Qwen4 ckpt trace: LLAMA_Q4_CKPT_TRACE=%s", q4_ckpt_property[0] != '\0' ? q4_ckpt_property : "(unset)");
+        // Device-reachable graph/recompute/checkpoint accounting.  Off by
+        // default; the trace lines go to logcat with tag "Qwen4Trace".
+        char q4_trace_property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.q4_trace", q4_trace_property);
+        if (q4_trace_property[0] != '\0') {
+            setenv("LLAMA_Q4_TRACE", q4_trace_property, 1);
+        } else {
+            unsetenv("LLAMA_Q4_TRACE");
+        }
+        LOGi("Qwen4 trace: LLAMA_Q4_TRACE=%s", q4_trace_property[0] != '\0' ? q4_trace_property : "(unset)");
+        q4trace::init_from_env();
+        // Logits rollback probe.  Off unless debug.mobiinfer.q4_probe is set.
+        // Optional companion properties select the matrix subset and attach the
+        // APK/model SHA-256 recorded by the device harness to every probe line.
+        auto q4_env_property = [](const char * property, const char * name) -> std::string {
+            char value[PROP_VALUE_MAX] = {0};
+            __system_property_get(property, value);
+            if (value[0] != '\0') {
+                setenv(name, value, 1);
+            } else {
+                unsetenv(name);
+            }
+            return std::string(value);
+        };
+        q4_env_property("debug.mobiinfer.q4_fused_rs_verify", "LLAMA_Q4_FUSED_RS_VERIFY");
+        q4_env_property("debug.mobiinfer.q4_hc_group_norm", "LLAMA_Q4_HC_GROUP_NORM");
+        const auto q4_target_sync=q4_env_property("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
+        if((q4_target_sync=="0" || q4_target_sync=="1" || q4_target_sync=="2") && q4_trace_property[0]=='1')
+            setenv("LLAMA_Q4_TARGET_SYNC_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        else unsetenv("LLAMA_Q4_TARGET_SYNC_DIR");
+        q4_env_property("debug.mobiinfer.q4_fa_fixed_bc", "LLAMA_Q4_FA_FIXED_BC");
+        const auto q4_fa_num=q4_env_property("debug.mobiinfer.q4_fa_numerics", "LLAMA_Q4_FA_NUMERICS");
+        if(q4_fa_num=="1" || q4_fa_num=="2")setenv("LLAMA_Q4_FA_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        else unsetenv("LLAMA_Q4_FA_NUMERICS_DIR");
+        const auto q4_hc_dump=q4_env_property("debug.mobiinfer.q4_hc_norm_dump", "LLAMA_Q4_HC_NORM_DUMP");
+        if(q4_hc_dump=="1")setenv("LLAMA_Q4_HC_NORM_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        else unsetenv("LLAMA_Q4_HC_NORM_DIR");
+        q4_env_property("debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
+        q4_env_property("debug.mobiinfer.q4_verify_slot", "LLAMA_MOE_VERIFY_SLOT");
+        q4_env_property("debug.mobiinfer.q4_dsp_boundary", "LLAMA_Q4_DSP_BOUNDARY");
+        q4_env_property("debug.mobiinfer.q4_boundary_op_mask", "LLAMA_Q4_BOUNDARY_OP_MASK");
+        q4_env_property("debug.mobiinfer.q4_rs_host_buffer", "LLAMA_Q4_RS_HOST_BUFFER");
+        const auto q4_indexer_num = q4_env_property("debug.mobiinfer.q4_indexer_numerics", "LLAMA_Q4_INDEXER_NUMERICS");
+        if (q4_indexer_num == "1" || q4_indexer_num == "2")
+            setenv("LLAMA_Q4_INDEXER_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        else unsetenv("LLAMA_Q4_INDEXER_NUMERICS_DIR");
+        const auto q4_state_dump = q4_env_property("debug.mobiinfer.q4_gdn_state_dump", "LLAMA_Q4_GDN_STATE_DUMP");
+        if (q4_state_dump == "1") setenv("LLAMA_Q4_GDN_STATE_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        else unsetenv("LLAMA_Q4_GDN_STATE_DIR");
+        q4_env_property("debug.mobiinfer.q4_fa_select", "GGML_HEXAGON_FA_SELECT");
+        q4_env_property("debug.mobiinfer.q4_io_timing", "LLAMA_Q4_IO_TIMING");
+        const std::string q4_dsp_profile = q4_env_property("debug.mobiinfer.q4_dsp_profile", "GGML_HEXAGON_PROFILE");
+        if (q4_dsp_profile == "1") {
+            setenv("LLAMA_Q4_DSP_PROFILE_PATH", "/data/user/0/com.mobiinfer.demo/files/q4-ops.tsv", 1);
+        } else {
+            unsetenv("LLAMA_Q4_DSP_PROFILE_PATH");
+        }
+        q4_env_property("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
+        q4_env_property("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
+        const std::string q4_probe       = q4_env_property("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
+        const std::string q4_probe_cases = q4_env_property("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
+        const std::string q4_probe_refs  = q4_env_property("debug.mobiinfer.q4_probe_refs",  "LLAMA_Q4_PROBE_REFS");
+        const std::string q4_probe_rep   = q4_env_property("debug.mobiinfer.q4_probe_repeat","LLAMA_Q4_PROBE_REPEAT");
+        const std::string q4_apk_sha     = q4_env_property("debug.mobiinfer.q4_apk_sha",     "LLAMA_Q4_APK_SHA256");
+        const std::string q4_model_sha   = q4_env_property("debug.mobiinfer.q4_model_sha",   "LLAMA_Q4_MODEL_SHA256");
+        LOGi("Qwen4 probe: LLAMA_Q4_PROBE=%s cases=%s refs=%s repeat=%s",
+             q4_probe.empty() ? "(unset)" : q4_probe.c_str(),
+             q4_probe_cases.empty() ? "(unset)" : q4_probe_cases.c_str(),
+             q4_probe_refs.empty() ? "(unset)" : q4_probe_refs.c_str(),
+             q4_probe_rep.empty() ? "(unset)" : q4_probe_rep.c_str());
+        if (!q4_apk_sha.empty()) {
+            LOGi("Qwen4 probe APK SHA-256: %s", q4_apk_sha.c_str());
+        }
+        if (!q4_model_sha.empty()) {
+            LOGi("Qwen4 probe model SHA-256: %s", q4_model_sha.c_str());
+        }
+        // Qwen4 rollback diagnostics.  All three switches are off by default.
+        // GDN select MUST be written to the environment before
+        // ggml_backend_load_all_from_path() below: ggml_hexagon_init() caches
+        // it once when the HTP backend registers.  Unset/invalid leaves the
+        // library default (2 = HMX -> HVX) in place.
+        char q4_gdn_select_property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.q4_gdn_select", q4_gdn_select_property);
+        const q4diag::gdn_select_decision q4_gdn = q4diag::resolve_gdn_select(q4_gdn_select_property);
+        std::string q4_gdn_env = "(unset, library default 2)";
+        if (q4_gdn.set_env) {
+            q4_gdn_env = std::to_string(q4_gdn.effective);
+            setenv("GGML_HEXAGON_GDN_SELECT", q4_gdn_env.c_str(), 1);
+        } else {
+            unsetenv("GGML_HEXAGON_GDN_SELECT");
+        }
+        LOGi("Qwen4 GDN select: debug.mobiinfer.q4_gdn_select=%s -> GGML_HEXAGON_GDN_SELECT=%s effective=%d (%s)%s",
+             q4_gdn_select_property[0] != '\0' ? q4_gdn_select_property : "(unset)",
+             q4_gdn_env.c_str(), q4_gdn.effective, q4diag::gdn_select_mode(q4_gdn.effective),
+             (q4_gdn_select_property[0] != '\0' && !q4_gdn.valid) ? " [invalid value, using library default]" : "");
+        // HMX availability needs a live HTP session; ggml-hex logs it right
+        // after htp_iface_hwinfo() at session open (search "Q4 GDN select").
+        char q4_force_ckpt_property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.q4_force_ckpt", q4_force_ckpt_property);
+        const bool q4_force_ckpt = q4diag::parse_force_ckpt(q4_force_ckpt_property);
+        if (q4_force_ckpt) {
+            setenv("LLAMA_Q4_FORCE_CKPT", "1", 1);
+        } else {
+            unsetenv("LLAMA_Q4_FORCE_CKPT");
+        }
+        LOGi("Qwen4 force checkpoint: debug.mobiinfer.q4_force_ckpt=%s -> LLAMA_Q4_FORCE_CKPT=%s",
+             q4_force_ckpt_property[0] != '\0' ? q4_force_ckpt_property : "(unset)",
+             q4_force_ckpt ? "1" : "(unset)");
+        // Default-off rollback-plane readback.  Native code reads the env once
+        // (src/q4-rs-dump.h); unset/0 leaves every dump path compiled but idle.
+        char q4_rs_dump_property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.q4_rs_dump", q4_rs_dump_property);
+        if (q4_rs_dump_property[0] != '\0' && std::strcmp(q4_rs_dump_property, "0") != 0) {
+            setenv("LLAMA_Q4_RS_DUMP", "1", 1);
+        } else {
+            unsetenv("LLAMA_Q4_RS_DUMP");
+        }
+        LOGi("Qwen4 RS dump: debug.mobiinfer.q4_rs_dump=%s -> LLAMA_Q4_RS_DUMP=%s",
+             q4_rs_dump_property[0] != '\0' ? q4_rs_dump_property : "(unset)",
+             (q4_rs_dump_property[0] != '\0' && std::strcmp(q4_rs_dump_property, "0") != 0) ? "1" : "(unset)");
+        // Default-off speculative-decoder diagnostics.  The env vars are read
+        // lazily by common/speculative.cpp (function-local static), so they
+        // must be exported here, before the first draft()/accept().  The
+        // combined line mirrors the "Q4TRACE init ..." format so one logcat
+        // grep shows every decode-side switch in effect.
+        const bool q4_spec_margin = apply_q4_debug_property(
+                "debug.mobiinfer.q4_spec_margin", "LLAMA_SPEC_MARGIN_DBG", "Qwen4 spec margin");
+        const bool q4_a4_hash = apply_q4_debug_property(
+                "debug.mobiinfer.q4_a4_hash", "LLAMA_A4_STATE_HASH", "Qwen4 A4 state hash");
+        // RS-ring-only synchronization.  Unset/0/invalid unsets the env var, so
+        // the server keeps exactly the parent APK decode path.
+        apply_q4_debug_property("debug.mobiinfer.q4_pin_kv_width", "LLAMA_Q4_PIN_KV_WIDTH", "Qwen4 KV width");
+        apply_q4_debug_property("debug.mobiinfer.q4_rs_rows", "LLAMA_Q4_RS_ROWS", "Qwen4 RS input rows");
+        const bool q4_rs_sync = apply_q4_debug_property(
+                "debug.mobiinfer.q4_rs_sync", "LLAMA_Q4_RS_SYNC", "Qwen4 RS sync");
+        // A4 arm diagnostic request.  The App only logs whether it can arm;
+        // it never changes block_rows/pool_size or the selected speculator.
+        const bool q4_a4_force = apply_q4_debug_property(
+                "debug.mobiinfer.q4_a4_force", "LLAMA_Q4_A4_FORCE", "Qwen4 A4 force");
+        LOGi("Q4TRACE init trace=%d ckpt_trace=%d spec_margin=%d a4_hash=%d rs_sync=%d a4_force=%d",
+             q4trace::enabled() ? 1 : 0, q4trace::ckpt_enabled() ? 1 : 0,
+             q4_spec_margin ? 1 : 0, q4_a4_hash ? 1 : 0,
+             q4_rs_sync ? 1 : 0, q4_a4_force ? 1 : 0);
         if (profile) {
             // Keep detailed DSP records in common_log's runtime.log instead of
             // flooding logcat. Profiling runs are separate from speed runs.
@@ -397,6 +593,17 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         }
 
         LOGi("%s: Backend count: %zu", __func__, ggml_backend_reg_count());
+
+        // Prove the property was written before backend registration: read the
+        // value ggml_hexagon_init() cached.  A mismatch is diagnostic only.
+        const int q4_backend_gdn = query_hexagon_gdn_select();
+        if (q4_backend_gdn >= 0) {
+            LOGi("Qwen4 GDN select: backend parsed=%d expected=%d%s",
+                 q4_backend_gdn, q4_gdn.effective,
+                 q4_backend_gdn == q4_gdn.effective ? " (match)" : " (MISMATCH)");
+        } else {
+            LOGw("Qwen4 GDN select: backend query unavailable (%d)", q4_backend_gdn);
+        }
 
         llama_backend_init();
         LOGi("Backend initiated; Log handler set.");

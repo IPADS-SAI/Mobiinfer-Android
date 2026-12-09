@@ -388,9 +388,337 @@ static inline void sort128_f32_hvx(uint8_t * values, uint8_t * indices, enum ggm
     bitonic_sort_generic_hvx(values, indices, 4, order == GGML_SORT_ORDER_ASC);
 }
 
+static void bitonic_sort_256_hvx(uint8_t * values, uint8_t * indices, bool asc_order) {
+    HVX_Vector V[8];
+    HVX_Vector I[8];
+
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
+
+    for (int v = 0; v < 8; v++) {
+        V[v] = *(HVX_Vector *)(values + v * 128);
+        I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
+    }
+
+    const HVX_VectorPred pred_all_1s = Q6_Q_vcmp_eq_VwVw(zero_vec, zero_vec);
+    const HVX_VectorPred pred_all_0s = Q6_Q_not_Q(pred_all_1s);
+
+    const HVX_VectorPred mleft[5] = {
+        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1)),  zero_vec),
+        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(2)),  zero_vec),
+        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(4)),  zero_vec),
+        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(8)),  zero_vec),
+        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(16)), zero_vec),
+    };
+    const HVX_VectorPred mright[5] = {
+        Q6_Q_not_Q(mleft[0]), Q6_Q_not_Q(mleft[1]), Q6_Q_not_Q(mleft[2]),
+        Q6_Q_not_Q(mleft[3]), Q6_Q_not_Q(mleft[4]),
+    };
+
+    #define BITONIC_CAS_32_FAST(Vv, Iv, stage_d, dir_mask) do { \
+        const int _rot_l = 4 << (stage_d); \
+        const int _rot_r = 128 - _rot_l; \
+        const HVX_VectorPred _ml = mleft[stage_d]; \
+        const HVX_VectorPred _mr = mright[stage_d]; \
+        HVX_Vector _vp = (_rot_l == 64) ? Q6_V_vror_VR((Vv), 64) : Q6_V_vmux_QVV(_ml, Q6_V_vror_VR((Vv), _rot_l), Q6_V_vror_VR((Vv), _rot_r)); \
+        HVX_Vector _ip = (_rot_l == 64) ? Q6_V_vror_VR((Iv), 64) : Q6_V_vmux_QVV(_ml, Q6_V_vror_VR((Iv), _rot_l), Q6_V_vror_VR((Iv), _rot_r)); \
+        HVX_VectorPred _gt1 = Q6_Q_vcmp_gt_VsfVsf((Vv), _vp); \
+        HVX_VectorPred _gt2 = Q6_Q_vcmp_gt_VsfVsf(_vp, (Vv)); \
+        HVX_VectorPred _qasc = Q6_Q_or_QQ(Q6_Q_and_QQ(_ml, _gt1), Q6_Q_and_QQ(_gt2, _mr)); \
+        HVX_VectorPred _qsw  = Q6_Q_or_QQ(Q6_Q_and_QQ((dir_mask), _qasc), Q6_Q_and_QQ(Q6_Q_not_Q(dir_mask), Q6_Q_not_Q(_qasc))); \
+        (Vv) = Q6_V_vmux_QVV(_qsw, _vp, (Vv)); \
+        (Iv) = Q6_V_vmux_QVV(_qsw, _ip, (Iv)); \
+    } while (0)
+
+    for (int s = 1; s <= 8; s++) {
+        for (int stage_d = s - 1; stage_d >= 0; stage_d--) {
+            if (stage_d >= 5) {
+                const int v_dist = 1 << (stage_d - 5);
+                for (int v1 = 0; v1 < 8; v1++) {
+                    if ((v1 & v_dist) == 0) {
+                        const int v2 = v1 + v_dist;
+                        const bool asc = (s < 8) ? ((((v1 * 32) >> s) & 1) == 0) : asc_order;
+                        vec_cas(&V[v1], &I[v1], &V[v2], &I[v2], asc);
+                    }
+                }
+            } else if (s < 5) {
+                const HVX_VectorPred dir_mask = mleft[s];
+                for (int v = 0; v < 8; v++) {
+                    BITONIC_CAS_32_FAST(V[v], I[v], stage_d, dir_mask);
+                }
+            } else {
+                for (int v = 0; v < 8; v++) {
+                    const bool asc = (s < 8) ? ((((v * 32) >> s) & 1) == 0) : asc_order;
+                    const HVX_VectorPred dir_mask = asc ? pred_all_1s : pred_all_0s;
+                    BITONIC_CAS_32_FAST(V[v], I[v], stage_d, dir_mask);
+                }
+            }
+        }
+    }
+
+    #undef BITONIC_CAS_32_FAST
+
+    for (int v = 0; v < 8; v++) {
+        *(HVX_Vector *)(values + v * 128)  = V[v];
+        *(HVX_Vector *)(indices + v * 128) = I[v];
+    }
+}
+
+static inline HVX_Vector hvx_vmax_uw(HVX_Vector a, HVX_Vector b) {
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VuwVuw(a, b), a, b);
+}
+
+static inline HVX_Vector hvx_vmin_uw(HVX_Vector a, HVX_Vector b) {
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VuwVuw(a, b), b, a);
+}
+
+// Pure HVX O(N) 32-bit monotonic radix-threshold select (descending) in VTCM for large TOP_K
+// (e.g. 3072 -> 2051). GGML_OP_TOP_K does not require output indices to be sorted.
+// Zero data-dependent branches in the search loop; immune to causal-mask (-INF) / tied-score worst cases.
+static void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
+    if (k == 0) {
+        return;
+    }
+    if (k >= n) {
+        init_indices_ramp(indices, n, 0);
+        return;
+    }
+
+    uint32_t * restrict keys = (uint32_t *) values;
+    const uint32_t n_full = n >> 5;
+    const uint32_t n_rem  = n & 31u;
+    const uint32_t n_vecs = (n + 31u) >> 5;
+
+    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_inf_bits = Q6_V_vsplat_R(0x7f800000);
+    const HVX_Vector v_ninf     = Q6_V_vsplat_R((int32_t) 0xff800000u);
+    const HVX_Vector v_signbit  = Q6_V_vsplat_R((int32_t) 0x80000000u);
+
+    HVX_Vector v_max = Q6_V_vzero();
+    HVX_Vector v_min = Q6_V_vsplat_R((int32_t) 0xffffffffu);
+
+    HVX_Vector * restrict kvecs = (HVX_Vector *) keys;
+    for (uint32_t j = 0; j < n_full; ++j) {
+        HVX_Vector v = kvecs[j];
+        HVX_Vector v_abs = Q6_V_vand_VV(v, v_abs_mask);
+        HVX_VectorPred q_nan = Q6_Q_vcmp_gt_VuwVuw(v_abs, v_inf_bits);
+        v = Q6_V_vmux_QVV(q_nan, v_ninf, v);
+        HVX_Vector v_mask = Q6_V_vor_VV(Q6_Vw_vasr_VwR(v, 31), v_signbit);
+        HVX_Vector kvec = Q6_V_vxor_VV(v, v_mask);
+        kvecs[j] = kvec;
+        v_max = hvx_vmax_uw(v_max, kvec);
+        v_min = hvx_vmin_uw(v_min, kvec);
+    }
+
+    v_max = hvx_vmax_uw(v_max, Q6_V_vror_VR(v_max, 64));
+    v_max = hvx_vmax_uw(v_max, Q6_V_vror_VR(v_max, 32));
+    v_max = hvx_vmax_uw(v_max, Q6_V_vror_VR(v_max, 16));
+    v_max = hvx_vmax_uw(v_max, Q6_V_vror_VR(v_max, 8));
+    v_max = hvx_vmax_uw(v_max, Q6_V_vror_VR(v_max, 4));
+    uint32_t max_key = (uint32_t) Q6_R_vextract_VR(v_max, 0);
+
+    v_min = hvx_vmin_uw(v_min, Q6_V_vror_VR(v_min, 64));
+    v_min = hvx_vmin_uw(v_min, Q6_V_vror_VR(v_min, 32));
+    v_min = hvx_vmin_uw(v_min, Q6_V_vror_VR(v_min, 16));
+    v_min = hvx_vmin_uw(v_min, Q6_V_vror_VR(v_min, 8));
+    v_min = hvx_vmin_uw(v_min, Q6_V_vror_VR(v_min, 4));
+    uint32_t min_key = (uint32_t) Q6_R_vextract_VR(v_min, 0);
+
+    if (n_rem > 0) {
+        const uint32_t base = n_full << 5;
+        for (uint32_t i = 0; i < n_rem; ++i) {
+            uint32_t u = keys[base + i];
+            if ((u & 0x7fffffffu) > 0x7f800000u) {
+                u = 0xff800000u;
+            }
+            uint32_t mask = (uint32_t) ((int32_t) u >> 31) | 0x80000000u;
+            uint32_t ku = u ^ mask;
+            keys[base + i] = ku;
+            if (ku > max_key) max_key = ku;
+            if (ku < min_key) min_key = ku;
+        }
+        // Zero-pad tail lanes up to 32-element boundary (0 < 0x007fffff = key(-INF))
+        for (uint32_t i = n_rem; i < 32u; ++i) {
+            keys[base + i] = 0u;
+        }
+    }
+
+    const uint32_t diff = max_key ^ min_key;
+    if (diff == 0u) {
+        init_indices_ramp(indices, k, 0);
+        return;
+    }
+
+    const int top_bit = 31 - __builtin_clz(diff);
+    uint32_t thr = (top_bit == 31) ? 0u : (min_key & ~((1u << (top_bit + 1)) - 1u));
+    const HVX_Vector v_one  = Q6_V_vsplat_R(1);
+    const HVX_Vector v_zero = Q6_V_vzero();
+    bool exact_match = false;
+
+    for (int bit = top_bit; bit >= 0; --bit) {
+        const uint32_t cand = thr | (1u << bit);
+        const HVX_Vector v_cm1 = Q6_V_vsplat_R((int32_t) (cand - 1u));
+        HVX_Vector v_cnt0 = v_zero;
+        HVX_Vector v_cnt1 = v_zero;
+        uint32_t j = 0;
+        for (; j + 1 < n_vecs; j += 2) {
+            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(kvecs[j],     v_cm1);
+            HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(kvecs[j + 1], v_cm1);
+            v_cnt0 = Q6_Vw_vadd_VwVw(v_cnt0, Q6_V_vmux_QVV(q0, v_one, v_zero));
+            v_cnt1 = Q6_Vw_vadd_VwVw(v_cnt1, Q6_V_vmux_QVV(q1, v_one, v_zero));
+        }
+        if (j < n_vecs) {
+            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(kvecs[j], v_cm1);
+            v_cnt0 = Q6_Vw_vadd_VwVw(v_cnt0, Q6_V_vmux_QVV(q0, v_one, v_zero));
+        }
+        HVX_Vector v_cnt = Q6_Vw_vadd_VwVw(v_cnt0, v_cnt1);
+        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 64));
+        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 32));
+        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 16));
+        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 8));
+        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 4));
+        const uint32_t cnt = (uint32_t) Q6_R_vextract_VR(v_cnt, 0);
+        if (cnt >= k) {
+            thr = cand;
+            if (cnt == k) {
+                exact_match = true;
+                break;
+            }
+        }
+    }
+
+    // L1-buffered HVX emission: avoids slow uncached scalar VTCM loads/stores.
+    uint32_t __attribute__((aligned(VLEN))) kbuf[32];
+    int32_t  __attribute__((aligned(VLEN))) ibuf[32];
+    HVX_Vector * restrict ivecs = (HVX_Vector *) indices;
+    uint32_t iv  = 0;
+    uint32_t ib  = 0;
+    uint32_t out = 0;
+
+    if (exact_match) {
+        for (uint32_t j = 0; j < n_vecs; ++j) {
+            *(HVX_Vector *) kbuf = kvecs[j];
+            const uint32_t base = j << 5;
+            const uint32_t lim  = MIN(32u, n - base);
+            for (uint32_t l = 0; l < lim; ++l) {
+                if (kbuf[l] >= thr) {
+                    ibuf[ib++] = (int32_t) (base + l);
+                    if (ib == 32u) {
+                        ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                        ib = 0;
+                    }
+                }
+            }
+        }
+        if (ib > 0u) {
+            hvx_vec_store_a((void *) &ivecs[iv], ib * sizeof(int32_t), *(const HVX_Vector *) ibuf);
+        }
+        return;
+    }
+
+    for (uint32_t j = 0; j < n_vecs; ++j) {
+        *(HVX_Vector *) kbuf = kvecs[j];
+        const uint32_t base = j << 5;
+        const uint32_t lim  = MIN(32u, n - base);
+        for (uint32_t l = 0; l < lim; ++l) {
+            if (kbuf[l] > thr) {
+                ibuf[ib++] = (int32_t) (base + l);
+                out++;
+                if (ib == 32u) {
+                    ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                    ib = 0;
+                }
+            }
+        }
+    }
+    if (out < k) {
+        for (uint32_t j = 0; j < n_vecs && out < k; ++j) {
+            *(HVX_Vector *) kbuf = kvecs[j];
+            const uint32_t base = j << 5;
+            const uint32_t lim  = MIN(32u, n - base);
+            for (uint32_t l = 0; l < lim && out < k; ++l) {
+                if (kbuf[l] == thr) {
+                    ibuf[ib++] = (int32_t) (base + l);
+                    out++;
+                    if (ib == 32u) {
+                        ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                        ib = 0;
+                    }
+                }
+            }
+        }
+    }
+    if (ib > 0u) {
+        hvx_vec_store_a((void *) &ivecs[iv], ib * sizeof(int32_t), *(const HVX_Vector *) ibuf);
+    }
+}
+
+// Register-resident HVX Top-K (descending, exact smallest-index tie-breaking) for 256-element rows, k <= 32.
+// ~13x faster than full 256-element bitonic sort for MoE router top-8/top-16/top-24/top-32 selection.
+static void top_k_small_256_hvx(const float * restrict values, int32_t * restrict indices, uint32_t k) {
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) values;
+    HVX_Vector V[8];
+    HVX_Vector I[8];
+    const HVX_Vector ramp = *(const HVX_Vector *) argsort_ramp_lut;
+    const HVX_Vector v_ninf = hvx_vec_splat_f32(-INFINITY);
+
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        V[b] = vsrc[b];
+        I[b] = Q6_Vw_vadd_VwVw(ramp, Q6_V_vsplat_R(b * 32));
+    }
+
+    int32_t __attribute__((aligned(VLEN))) out_buf[32];
+
+    #define HVX_MAX_PAIR(vo, io, va, ia, vb, ib) do { \
+        HVX_VectorPred _gt = Q6_Q_vcmp_gt_VsfVsf((vb), (va)); \
+        (vo) = Q6_V_vmux_QVV(_gt, (vb), (va)); \
+        (io) = Q6_V_vmux_QVV(_gt, (ib), (ia)); \
+    } while (0)
+
+    for (uint32_t t = 0; t < k; ++t) {
+        HVX_Vector v01, i01, v23, i23, v45, i45, v67, i67;
+        HVX_MAX_PAIR(v01, i01, V[0], I[0], V[1], I[1]);
+        HVX_MAX_PAIR(v23, i23, V[2], I[2], V[3], I[3]);
+        HVX_MAX_PAIR(v45, i45, V[4], I[4], V[5], I[5]);
+        HVX_MAX_PAIR(v67, i67, V[6], I[6], V[7], I[7]);
+
+        HVX_Vector v03, i03, v47, i47, vm, im;
+        HVX_MAX_PAIR(v03, i03, v01, i01, v23, i23);
+        HVX_MAX_PAIR(v47, i47, v45, i45, v67, i67);
+        HVX_MAX_PAIR(vm,  im,  v03, i03, v47, i47);
+
+        HVX_Vector vr, ir;
+        vr = Q6_V_vror_VR(vm, 64); ir = Q6_V_vror_VR(im, 64); HVX_MAX_PAIR(vm, im, vm, im, vr, ir);
+        vr = Q6_V_vror_VR(vm, 32); ir = Q6_V_vror_VR(im, 32); HVX_MAX_PAIR(vm, im, vm, im, vr, ir);
+        vr = Q6_V_vror_VR(vm, 16); ir = Q6_V_vror_VR(im, 16); HVX_MAX_PAIR(vm, im, vm, im, vr, ir);
+        vr = Q6_V_vror_VR(vm,  8); ir = Q6_V_vror_VR(im,  8); HVX_MAX_PAIR(vm, im, vm, im, vr, ir);
+        vr = Q6_V_vror_VR(vm,  4); ir = Q6_V_vror_VR(im,  4); HVX_MAX_PAIR(vm, im, vm, im, vr, ir);
+
+        const int32_t win_idx = Q6_R_vextract_VR(im, 0);
+        out_buf[t] = win_idx;
+
+        if (t + 1 < k) {
+            const HVX_Vector v_win = Q6_V_vsplat_R(win_idx);
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                V[b] = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(I[b], v_win), v_ninf, V[b]);
+            }
+        }
+    }
+
+    #undef HVX_MAX_PAIR
+
+    if (k == 32) {
+        *(HVX_Vector *) indices = *(const HVX_Vector *) out_buf;
+    } else {
+        hvx_vec_store_a((void *) indices, k * sizeof(int32_t), *(const HVX_Vector *) out_buf);
+    }
+}
+
 __attribute__((always_inline))
 static inline void sort256_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
-    bitonic_sort_generic_hvx(values, indices, 8, order == GGML_SORT_ORDER_ASC);
+    bitonic_sort_256_hvx(values, indices, order == GGML_SORT_ORDER_ASC);
 }
 
 __attribute__((always_inline))
@@ -685,6 +1013,10 @@ static inline void compute_row_sort(
         if (k > 1 && k <= 64 && ne00 > 1024) {
             float out_v[64];
             top_k_scan(cur_values, ne00, k, out_v, cur_indices);
+        } else if (k > 64 && ne00 > 1024 && k < ne00) {
+            top_k_hvx_threshold_desc(cur_values, cur_indices, ne00, k);
+        } else if (ne00 == 256 && k > 0 && k <= 32) {
+            top_k_small_256_hvx(cur_values, cur_indices, k);
         } else if (ne00 == 32 || ne00 == 64 || ne00 == 128 || ne00 == 256 || ne00 == 512 || ne00 == 1024) {
             switch (ne00) {
                 case 32:   sort32_f32_hvx((uint8_t *) cur_values, (uint8_t *) cur_indices, GGML_SORT_ORDER_DESC); break;

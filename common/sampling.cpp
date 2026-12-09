@@ -548,6 +548,22 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     gsmpl->set_logits(ctx, idx);
+    if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+        const llama_token_data * best = nullptr;
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            if (!best || cur_p.data[i].logit > best->logit) {
+                best = &cur_p.data[i];
+            }
+        }
+        LOG_INF("Q4SAMPLER idx=%d backend_id=%d backend_probs=%d backend_logits=%d "
+                "temp=%.9g repeat=%.9g frequency=%.9g presence=%.9g candidates=%zu best=%d logit=%.9g\n",
+                idx, llama_get_sampled_token_ith(ctx, idx),
+                llama_get_sampled_probs_ith(ctx, idx) != nullptr,
+                llama_get_sampled_logits_ith(ctx, idx) != nullptr,
+                gsmpl->params.temp, gsmpl->params.penalty_repeat, gsmpl->params.penalty_freq,
+                gsmpl->params.penalty_present, cur_p.size, best ? best->id : -1,
+                best ? best->logit : 0.0f);
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

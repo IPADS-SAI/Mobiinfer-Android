@@ -32,6 +32,18 @@ std::string htp_opnode::name() const {
     if (opcode == HTP_OP_DIV && params[15] == HTP_BINARY_VARIANT_ROWNORM && !fused.empty()) {
         return "SUM_ROWS+CLAMP+DIV";
     }
+    if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM && !fused.empty()) {
+        return "MUL+ADD_WSUM";
+    }
+    if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_MUL_SCALAR_ADD && !fused.empty()) {
+        return "MUL_SCALAR+ADD";
+    }
+    if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP && !fused.empty()) {
+        return "MUL+ADD_WSUM+SHEXP";
+    }
+    if (opcode == HTP_OP_GLU_SIGMOID && params[15] == HTP_GLU_VARIANT_RMS_SIGMOID && !fused.empty()) {
+        return "RMS_NORM+SIGMOID+MUL";
+    }
 
     switch (opcode) {
         case HTP_OP_MDEV_GROUP:    return "MDEV_GROUP";
@@ -155,7 +167,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_mm_kernel_params>();
         const char * path = "unknown";
         int32_t type = kparams->kernel_type;
-        if (type == HTP_MM_KERNEL_HMX_2D || type == HTP_MM_KERNEL_HMX_BATCHED) {
+        if (type == HTP_MM_KERNEL_HMX_2D_HC_PRE) {
+            path = "hmx-hc-pre";
+        } else if (type == HTP_MM_KERNEL_HMX_2D || type == HTP_MM_KERNEL_HMX_BATCHED) {
             path = (kparams->tile_size > 0) ? "hmx-tiled" : "hmx-flat";
         } else if (type == HTP_MM_KERNEL_HVX_F16_F16_VTCM || type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
                    type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM) {
@@ -173,7 +187,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
         } else if (type == HTP_FA_KERNEL_HVX) {
             path = "hvx";
         }
-        snprintf(str, max_size, "%s nhvx %u vtcm %u", path, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+        snprintf(str, max_size, "%s nhvx %u vtcm %u Br %u Bc %u blocks %u", path,
+                 (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size,
+                 (unsigned int) kparams->Br, (unsigned int) kparams->Bc, (unsigned int) kparams->n_kv_blocks);
     } else if (htp_op_is_unary(node.opcode)) {
         const auto * kparams = node.kparams<htp_unary_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->col_tile ? "wide-row" : "row-block",
@@ -186,7 +202,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         snprintf(str, max_size, "seq 0x%x -> 0x%x", (uint32_t) node.node->op_params[0], (uint32_t) node.node->op_params[1]);
     } else if (node.opcode == HTP_OP_SSM_CONV) {
         const auto * kparams = node.kparams<htp_ssm_conv_kernel_params>();
-        snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->n_t == 1 ? "decode" : "prefill",
+        const char * mode = kparams->direct ? "direct" : (kparams->n_t == 1 ? "decode" : "prefill");
+        snprintf(str, max_size, "%s nhvx %u vtcm %u", mode,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_SOFTMAX) {
         const auto * kparams = node.kparams<htp_softmax_kernel_params>();
@@ -195,7 +212,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
     } else if (node.opcode == HTP_OP_GATED_DELTA_NET) {
         const auto * kparams = node.kparams<htp_gdn_kernel_params>();
         const char * path = (kparams->kernel_type == HTP_GDN_KERNEL_HMX_CHUNKED) ? "hmx-chunked" : "hvx-recurrent";
-        snprintf(str, max_size, "%s-%s nhvx %u vtcm %u", path, kparams->kda ? "kda" : "scalar",
+        snprintf(str, max_size, "%s-%s%s nhvx %u vtcm %u", path, kparams->kda ? "kda" : "scalar",
+                 kparams->l2_norm_qk ? "-l2" : "",
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_DSV4_HC_PRE) {
         const auto * kparams = node.kparams<htp_dsv4_hc_pre_kernel_params>();
@@ -204,7 +222,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_DSV4_HC_POST) {
         const auto * kparams = node.kparams<htp_dsv4_hc_post_kernel_params>();
-        const char * ktype_str = kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_COMB ? "comb" : "identity";
+        const char * ktype_str = kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_COMB ? "comb" :
+                                 kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS_MUL ? "identity-rms-mul" :
+                                 kparams->kernel_type == HTP_DSV4_HC_POST_KERNEL_IDENTITY_RMS ? "identity-rms" : "identity";
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {

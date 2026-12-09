@@ -18,6 +18,9 @@ struct htp_ssm_conv_kernel_params {
 
     uint32_t vtcm_size;
     uint32_t silu;
+    uint32_t direct;
+    uint32_t snap_slots;
+    uint32_t snap_stride;
 
     struct fastdiv_values div_d_inner_tile;
 };

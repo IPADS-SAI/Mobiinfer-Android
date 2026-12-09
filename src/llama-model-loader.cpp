@@ -1386,7 +1386,7 @@ void llama_model_loader::virtualize_expert_tensor(        ggml_tensor * tensor,
         ggml_nbytes(tensor) / 1024.0 / 1024.0);
 }
 
-void llama_model_loader::alias_expert_slot_tensor(ggml_tensor * dst, ggml_tensor * src) {
+void llama_model_loader::alias_expert_slot_tensor(ggml_tensor * dst, ggml_tensor * src, size_t byte_offs) {
     if (!dst || !src) {
         throw std::runtime_error("cannot alias a null expert slot tensor");
     }
@@ -1401,8 +1401,8 @@ void llama_model_loader::alias_expert_slot_tensor(ggml_tensor * dst, ggml_tensor
         throw std::runtime_error(format(
             "expert tensor '%s' is already a view", ggml_get_name(dst)));
     }
-    // 允许 dst 是 src 的**子窗口**（ne[2] 更小，view_offs = 0）：
-    // 每层按 prefill 容量建张量、base 是更大的「prefill + 各层 decode」大块。
+    // 允许 dst 是 src 的**子窗口**（ne[2] 更小，view_offs = byte_offs）：
+    // 每层按 prefill 容量建张量、base 是更大的「prefill (1 or 2 banks) + 各层 decode」大块。
     if (dst->ne[0] != src->ne[0] || dst->ne[1] != src->ne[1] ||
         dst->ne[2] > src->ne[2]) {
         throw std::runtime_error(format(
@@ -1411,14 +1411,14 @@ void llama_model_loader::alias_expert_slot_tensor(ggml_tensor * dst, ggml_tensor
             (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2],
             (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2]));
     }
-    if (ggml_nbytes(dst) > ggml_nbytes(src)) {
+    if (byte_offs + ggml_nbytes(dst) > ggml_nbytes(src)) {
         throw std::runtime_error(format(
-            "cannot alias expert tensor '%s' (%.2f MiB) onto smaller base '%s' (%.2f MiB)",
-            ggml_get_name(dst), ggml_nbytes(dst) / 1024.0 / 1024.0,
+            "cannot alias expert tensor '%s' (%.2f MiB @ +%zu) onto smaller base '%s' (%.2f MiB)",
+            ggml_get_name(dst), ggml_nbytes(dst) / 1024.0 / 1024.0, byte_offs,
             ggml_get_name(src), ggml_nbytes(src) / 1024.0 / 1024.0));
     }
     dst->view_src  = src;
-    dst->view_offs = 0;
+    dst->view_offs = byte_offs;
     dst->data      = nullptr;
 }
 

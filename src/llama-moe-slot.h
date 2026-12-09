@@ -20,6 +20,10 @@ public:
 
     bool uses_layer(int layer) const;
     bool lookahead_prefetch_enabled() const;
+    bool prefill_prefetch_enabled() const;
+    bool prefill_split_overlap_enabled() const;
+    bool prefill_cache_warmed() const;
+    void prefetch_first_layer(int n_rows);
     int  lookahead_prefetch_depth() const;
     /// 提前**几层**提交 gate 预测（跨层流水的 horizon）。1 = 只预测下一层（旧行为）。
     /// 建图时按它插 horizon 个 gate，process() 时按它逐个 arm 目标层。
@@ -90,6 +94,10 @@ public:
     /// （前段专家的 matmul 输出）—— 保证它排在前段算完之后执行。
     ggml_tensor * build_deferred_trigger(ggml_context * ctx, ggml_tensor * slot_ids,
                                          ggml_tensor * dep, int layer);
+    ggml_tensor * build_prefill_phase_a(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
+    ggml_tensor * build_prefill_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
+                                        ggml_tensor * dep, int layer);
+    void process_prefill_phase_b(int layer, ggml_tensor * ids_b);
     /// 末尾保留多少个位置用于「延后读取」。0 = 关闭 A2。
     int  matmul_split() const;
 
@@ -112,6 +120,26 @@ private:
         int nth,
         void * userdata);
     static void map_custom_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_prefill_a(
+        ggml_tensor * dst,
+        const ggml_tensor * src,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_prefill_a_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_prefill_b(
         ggml_tensor * dst,
         const ggml_tensor * a,
         const ggml_tensor * b,

@@ -783,8 +783,10 @@ class MainActivity : AppCompatActivity() {
                         enableInput(false)
                     }
                     is LlamaState.Initialized -> {
+                        isModelReady = false
+                        loadedModelId = null
                         showLoading(false)
-                        if (!isModelReady) enableTextInput()
+                        enableTextInput()
                     }
                     is LlamaState.LoadingModel -> {
                         enableInput(false)
@@ -815,6 +817,8 @@ class MainActivity : AppCompatActivity() {
                         btnImage.isEnabled = false
                     }
                     is LlamaState.UnloadingModel -> {
+                        isModelReady = false
+                        loadedModelId = null
                         enableInput(false)
                     }
                     is LlamaState.Error -> {

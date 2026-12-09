@@ -68,6 +68,7 @@ enum htp_mm_kernel_type {
     // HMX paths
     HTP_MM_KERNEL_HMX_2D,
     HTP_MM_KERNEL_HMX_BATCHED,
+    HTP_MM_KERNEL_HMX_2D_HC_PRE,
 
     // HVX floating-point paths
     HTP_MM_KERNEL_HVX_F16_F16_VTCM,

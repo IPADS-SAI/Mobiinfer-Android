@@ -6,6 +6,10 @@
 #include "htp-vtcm.h"
 #include <stdint.h>
 
+// Opt-in variants selected through op_params[15] (ggml zeroes unused op_params for GLU).
+#define HTP_GLU_VARIANT_NONE        0
+#define HTP_GLU_VARIANT_RMS_SIGMOID 1  // dst = sigmoid(src0) * (rms_norm(src1, eps, scale) * src2)
+
 struct htp_glu_kernel_params {
     uint32_t n_hvx;
     uint32_t vtcm_row_per_hvx;
