@@ -235,7 +235,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_prefill_banks = qwen4_q2k_16g ? 2 : 1;
     int cfg_prefill_prefetch = (qwen4 && qwen4_bench_window) ? 1 : 0;
     int cfg_prefill_prefetch_topk = (qwen4 && qwen4_bench_window) ? 12 : 0;
-    int cfg_prefill_prefetch_all_rows = qwen4_q2k_16g ? 256 : 512;
+    int cfg_prefill_prefetch_all_rows = 512;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
     int cfg_moe_hmx_pipeline = qwen4 ? 1 : 0;
@@ -530,6 +530,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 }
                 set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
                 set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
+                set_default_env("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
             }
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
