@@ -461,6 +461,8 @@ struct hash_node {
     int buffer_id;
     struct buffer_address addr;
     bool allocated;
+    bool hc_post_reuse_res;
+    bool swiglu_keep_srcs;
 };
 
 struct tensor_alloc {
@@ -619,13 +621,71 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
     }
 }
 
-static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
+static bool ggml_gallocr_try_reuse_tensor(
+        ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id, struct ggml_tensor * parent) {
+    if (parent == NULL) {
+        return false;
+    }
+    if (parent->flags & GGML_TENSOR_FLAG_OUTPUT ||
+        (parent->view_src != NULL && parent->view_src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (!ggml_are_same_layout(node, parent)) {
+        return false;
+    }
+
+    struct hash_node * hn   = ggml_gallocr_hash_get(galloc, node);
+    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+    if (p_hn->n_children != 1 || p_hn->n_views != 0) {
+        return false;
+    }
+
+    if (ggml_impl_is_view(parent)) {
+        struct ggml_tensor * view_src = parent->view_src;
+        struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+        if (parent->view_offs != 0 || !view_src_hn->allocated || view_src_hn->buffer_id != buffer_id ||
+            view_src_hn->n_views != 1 || view_src_hn->n_children != 0) {
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
+        if (ggml_backend_buft_get_alloc_size(buft, view_src) < ggml_backend_buft_get_alloc_size(buft, node)) {
+            return false;
+        }
+        AT_PRINTF("reusing view tensor %s (%s) for %s\n", parent->name, view_src->name, node->name);
+        hn->buffer_id = view_src_hn->buffer_id;
+        hn->addr = view_src_hn->addr;
+        view_src_hn->allocated = false;
+        ggml_gallocr_free_extra_space(galloc, node, view_src);
+        return true;
+    }
+
+    if (!p_hn->allocated || p_hn->buffer_id != buffer_id) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
+    if (ggml_backend_buft_get_alloc_size(buft, parent) < ggml_backend_buft_get_alloc_size(buft, node)) {
+        return false;
+    }
+    AT_PRINTF("reusing tensor %s for %s\n", parent->name, node->name);
+    hn->buffer_id = p_hn->buffer_id;
+    hn->addr = p_hn->addr;
+    p_hn->allocated = false;
+    ggml_gallocr_free_extra_space(galloc, node, parent);
+    return true;
+}
+
+static void ggml_gallocr_allocate_node_ex(
+        ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id, struct ggml_tensor * preferred_reuse) {
     GGML_ASSERT(buffer_id >= 0);
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
 
     if (!ggml_gallocr_is_allocated(galloc, node) && !ggml_impl_is_view(node)) {
         hn->allocated = true;
         assert(hn->addr.offset == 0);
+
+        if (preferred_reuse != NULL && ggml_gallocr_try_reuse_tensor(galloc, node, buffer_id, preferred_reuse)) {
+            return;
+        }
 
         // try to reuse a parent's buffer (inplace)
         if (ggml_op_can_inplace(node->op)) {
@@ -687,6 +747,10 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
     }
 }
 
+static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
+    ggml_gallocr_allocate_node_ex(galloc, node, buffer_id, NULL);
+}
+
 static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * node) {
     // graph outputs are never freed
     if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -712,6 +776,149 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
 
 static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
+}
+
+static int ggml_gallocr_find_prev_non_empty(const struct ggml_cgraph * graph, int i) {
+    for (int k = i - 1; k >= 0; k--) {
+        if (!ggml_op_is_empty(graph->nodes[k]->op)) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// When RMS_NORM immediately consumes an identity DSV4_HC_POST, keeping DSV4_HC_POST's
+// residual (src[1]) alive until RMS_NORM lets RMS_NORM reuse residual's exact buffer
+// instead of partially overlapping it after free+coalesce (which blocks fused
+// DSV4_HC_POST+RMS_NORM+MUL on HTP without adding peak memory).
+static struct ggml_tensor * ggml_gallocr_hc_post_rms_residual(
+        const struct ggml_cgraph * graph, const int * node_buffer_ids, int i) {
+    struct ggml_tensor * node = graph->nodes[i];
+    if (node->op != GGML_OP_RMS_NORM || ggml_impl_is_view(node) ||
+        node->data != NULL || node->buffer != NULL || (node->flags & GGML_TENSOR_FLAG_INPUT)) {
+        return NULL;
+    }
+    const int prev_idx = ggml_gallocr_find_prev_non_empty(graph, i);
+    if (prev_idx < 0) {
+        return NULL;
+    }
+    struct ggml_tensor * hc = graph->nodes[prev_idx];
+    if (hc->op != GGML_OP_DSV4_HC_POST || node->src[0] != hc || hc->src[3] != NULL) {
+        return NULL;
+    }
+    if (get_node_buffer_id(node_buffer_ids, prev_idx) != get_node_buffer_id(node_buffer_ids, i)) {
+        return NULL;
+    }
+    struct ggml_tensor * res = hc->src[1];
+    if (res == NULL || !ggml_are_same_layout(node, res)) {
+        return NULL;
+    }
+    if (res->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) {
+        return NULL;
+    }
+    if (ggml_impl_is_view(res)) {
+        struct ggml_tensor * base = res->view_src;
+        if (base == NULL || res->view_offs != 0 ||
+            base->data != NULL || base->buffer != NULL ||
+            (base->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT))) {
+            return NULL;
+        }
+    } else if (res->data != NULL || res->buffer != NULL) {
+        return NULL;
+    }
+    return res;
+}
+
+// When MUL_MAT_ID immediately consumes a single-use SWIGLU (either GGML_OP_GLU(SWIGLU)
+// or an adjacent UNARY(SILU) -> MUL pair), keeping its gate/up inputs alive across
+// MUL_MAT_ID prevents MUL_MAT_ID's output from aliasing gate/up (which blocks HMX
+// SWIGLU+MUL_MAT_ID fusion).
+static int ggml_gallocr_swiglu_mmid_keep_alive(
+        ggml_gallocr_t galloc,
+        const struct ggml_cgraph * graph,
+        const int * node_buffer_ids,
+        int i,
+        struct ggml_tensor * out[2]) {
+    struct ggml_tensor * node = graph->nodes[i];
+    if (node->op != GGML_OP_MUL_MAT_ID) {
+        return 0;
+    }
+    const int prev_idx = ggml_gallocr_find_prev_non_empty(graph, i);
+    if (prev_idx < 0) {
+        return 0;
+    }
+    struct ggml_tensor * act = graph->nodes[prev_idx];
+    if (node->src[1] != act || (act->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    if (get_node_buffer_id(node_buffer_ids, prev_idx) != get_node_buffer_id(node_buffer_ids, i)) {
+        return 0;
+    }
+    struct hash_node * act_hn = ggml_gallocr_hash_get(galloc, act);
+    if (act_hn->n_children != 1 || act_hn->n_views != 0) {
+        return 0;
+    }
+
+    if (act->op == GGML_OP_GLU && ggml_get_glu_op(act) == GGML_GLU_OP_SWIGLU) {
+        int n = 0;
+        if (act->src[0] != NULL) {
+            out[n++] = act->src[0];
+        }
+        if (act->src[1] != NULL && act->src[1] != act->src[0]) {
+            out[n++] = act->src[1];
+        }
+        return n;
+    }
+
+    if (act->op == GGML_OP_MUL && act->src[0] != NULL && act->src[1] != NULL) {
+        const int prev2_idx = ggml_gallocr_find_prev_non_empty(graph, prev_idx);
+        if (prev2_idx < 0 ||
+            get_node_buffer_id(node_buffer_ids, prev2_idx) != get_node_buffer_id(node_buffer_ids, i)) {
+            return 0;
+        }
+        struct ggml_tensor * silu = graph->nodes[prev2_idx];
+        if (silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
+            (act->src[0] == silu || act->src[1] == silu) &&
+            (silu->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            struct hash_node * silu_hn = ggml_gallocr_hash_get(galloc, silu);
+            if (silu_hn->n_children == 1 && silu_hn->n_views == 0 && silu->src[0] != NULL) {
+                struct ggml_tensor * gate = silu->src[0];
+                struct ggml_tensor * up   = (act->src[0] == silu) ? act->src[1] : act->src[0];
+                int n = 0;
+                out[n++] = gate;
+                if (up != NULL && up != gate) {
+                    out[n++] = up;
+                }
+                return n;
+            }
+        }
+    }
+
+    return 0;
+}
+
+static void ggml_gallocr_release_parent(ggml_gallocr_t galloc, struct ggml_tensor * parent) {
+    struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+    p_hn->n_children -= 1;
+
+    AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
+        parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
+
+    if (p_hn->n_children == 0 && p_hn->n_views == 0) {
+        if (ggml_impl_is_view(parent)) {
+            struct ggml_tensor * view_src = parent->view_src;
+            struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+            view_src_hn->n_views -= 1;
+            AT_PRINTF("view_src %s: %d children, %d views\n",
+                view_src->name, view_src_hn->n_children, view_src_hn->n_views);
+            if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
+                ggml_gallocr_free_node(galloc, view_src);
+            }
+        }
+        else if (p_hn->allocated) {
+            ggml_gallocr_free_node(galloc, parent);
+        }
+    }
 }
 
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
@@ -759,10 +966,33 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
     }
 
+    // fusion-friendly lifetime extensions (opt-out via GGML_GALLOCR_FUSION_LAYOUT=0)
+    const char * fusion_layout_env = getenv("GGML_GALLOCR_FUSION_LAYOUT");
+    const bool fusion_layout = !fusion_layout_env || fusion_layout_env[0] != '0';
+    if (fusion_layout) {
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            struct ggml_tensor * hc_res = ggml_gallocr_hc_post_rms_residual(graph, node_buffer_ids, i);
+            if (hc_res != NULL) {
+                ggml_gallocr_hash_get(galloc, node)->hc_post_reuse_res = true;
+                ggml_gallocr_hash_get(galloc, hc_res)->n_children += 1;
+            }
+            struct ggml_tensor * keep[2] = { NULL, NULL };
+            const int n_keep = ggml_gallocr_swiglu_mmid_keep_alive(galloc, graph, node_buffer_ids, i, keep);
+            if (n_keep > 0) {
+                ggml_gallocr_hash_get(galloc, node)->swiglu_keep_srcs = true;
+                for (int k = 0; k < n_keep; k++) {
+                    ggml_gallocr_hash_get(galloc, keep[k])->n_children += 1;
+                }
+            }
+        }
+    }
+
     // allocate tensors
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+        struct hash_node * node_hn = ggml_gallocr_hash_get(galloc, node);
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -774,7 +1004,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
 
         // allocate node
-        ggml_gallocr_allocate_node(galloc, node, buffer_id);
+        struct ggml_tensor * preferred_reuse = node_hn->hc_post_reuse_res ? node->src[0]->src[1] : NULL;
+        ggml_gallocr_allocate_node_ex(galloc, node, buffer_id, preferred_reuse);
 
         AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -795,28 +1026,36 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             if (parent == NULL) {
                 continue;
             }
-            struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
-            p_hn->n_children -= 1;
+            ggml_gallocr_release_parent(galloc, parent);
+            AT_PRINTF("\n");
+        }
 
-            AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
-                parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
-
-            if (p_hn->n_children == 0 && p_hn->n_views == 0) {
-                if (ggml_impl_is_view(parent)) {
-                    struct ggml_tensor * view_src = parent->view_src;
-                    struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
-                    view_src_hn->n_views -= 1;
-                    AT_PRINTF("view_src %s: %d children, %d views\n",
-                        view_src->name, view_src_hn->n_children, view_src_hn->n_views);
-                    if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
-                        ggml_gallocr_free_node(galloc, view_src);
-                    }
-                }
-                else if (p_hn->allocated) {
-                    ggml_gallocr_free_node(galloc, parent);
+        // release virtual fusion-layout references
+        if (node_hn->hc_post_reuse_res) {
+            ggml_gallocr_release_parent(galloc, node->src[0]->src[1]);
+        }
+        if (node_hn->swiglu_keep_srcs) {
+            struct ggml_tensor * act = node->src[1];
+            struct ggml_tensor * s0 = NULL;
+            struct ggml_tensor * s1 = NULL;
+            if (act->op == GGML_OP_GLU) {
+                s0 = act->src[0];
+                s1 = act->src[1];
+            } else if (act->op == GGML_OP_MUL) {
+                const int prev_idx  = ggml_gallocr_find_prev_non_empty(graph, i);
+                const int prev2_idx = prev_idx >= 0 ? ggml_gallocr_find_prev_non_empty(graph, prev_idx) : -1;
+                if (prev2_idx >= 0) {
+                    struct ggml_tensor * silu = graph->nodes[prev2_idx];
+                    s0 = silu->src[0];
+                    s1 = (act->src[0] == silu) ? act->src[1] : act->src[0];
                 }
             }
-            AT_PRINTF("\n");
+            if (s0 != NULL) {
+                ggml_gallocr_release_parent(galloc, s0);
+            }
+            if (s1 != NULL && s1 != s0) {
+                ggml_gallocr_release_parent(galloc, s1);
+            }
         }
     }
 }
