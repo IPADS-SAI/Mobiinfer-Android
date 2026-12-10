@@ -1083,19 +1083,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             throw std::invalid_argument("DFlash2 requires the dflash speculative type");
         }
 
-        // read the trained block size from the dflash.block_size metadata key
+        // read the trained block size from GGUF metadata. Keep causal_attn=false
+        // by default because Hexagon HTP DFlash2 attention currently drops ~12 pp
+        // when causal_attn=true; opt in via LLAMA_DFLASH_CAUSAL=1 for diagnostics.
         block_size = 16;
+        bool causal_attn = false;
         {
             char buf[32] = {};
             if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
                 block_size = std::atoi(buf);
+            }
+            const char * causal_env = std::getenv("LLAMA_DFLASH_CAUSAL");
+            if (causal_env && *causal_env && std::strcmp(causal_env, "0") != 0) {
+                if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
+                    causal_attn = std::strcmp(buf, "true") == 0 || std::strcmp(buf, "1") == 0;
+                }
             }
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
-        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__, block_size, mask_token_id, target_layer_ids_n);
+        LOG_INF("%s: - block_size=%d, causal_attn=%d, mask_token_id=%d, n_extract=%u\n",
+                __func__, block_size, causal_attn ? 1 : 0, mask_token_id, target_layer_ids_n);
 
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
         // block_size-1 draft tokens, DSpark yield a full block_size draft tokens
@@ -1337,7 +1347,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // length of the masked mode is n_outputs (only the head_k rows request logits) -> use the
         // unmasked mode for A4 so every block row shows up in the channel.
         llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !a4_armed && !selector_top_k);
-        llama_set_causal_attn(ctx_dft, false); // DFlash needs non-causal attention
+        llama_set_causal_attn(ctx_dft, causal_attn);
         llama_sched_reserve(ctx_dft);
 
         a4_guard.committed = true;
@@ -2373,6 +2383,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             } else if (selector_top_k) {
                 const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+                const float eff_p_min = dp.p_min >= 0.0f ? std::max(params.p_min, dp.p_min) : params.p_min;
 
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -2381,13 +2392,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + selector_top_k));
-                    if (params.p_min > 0.0f) {
-                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
+                    if (eff_p_min > 0.0f && i >= 2) {
+                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max)).
+                        // Keep position 1 un-pruned so confidence truncation never collapses
+                        // a decode step to 0-draft autoregressive verification.
                         float sum = 0.0f;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
                             sum += std::exp(scores[k] - scores[predecessor]);
                         }
-                        if (1.0f / sum < params.p_min) {
+                        if (1.0f / sum < eff_p_min) {
                             break;
                         }
                     }
@@ -2397,12 +2410,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             } else if (is_dspark) {
                 // DSpark predicts the next token from position 0 and optionally truncates
                 // at the first position below the confidence threshold.
-                const float * conf = params.p_min > 0.0f ? llama_get_embeddings_pre_norm(ctx_dft) : nullptr;
+                const float eff_p_min = dp.p_min >= 0.0f ? std::max(params.p_min, dp.p_min) : params.p_min;
+                const float * conf = eff_p_min > 0.0f ? llama_get_embeddings_pre_norm(ctx_dft) : nullptr;
 
                 for (int32_t i = 0; i < n_block_tokens; ++i) {
                     const int32_t idx = beg + i;
 
-                    if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                    if (conf && conf[(size_t) idx * n_embd_dec] < eff_p_min) {
                         break;
                     }
 
@@ -2436,8 +2450,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
 
                     const llama_token id = cur_p->data[0].id;
+                    const float eff_p_min = dp.p_min >= 0.0f ? std::max(params.p_min, dp.p_min) : params.p_min;
 
-                    if (cur_p->data[0].p < params.p_min) {
+                    if (cur_p->data[0].p < eff_p_min) {
                         break;
                     }
 
