@@ -3026,12 +3026,18 @@ class LlamaEngine private constructor(
                         )
                     }.getOrNull()
                 } ?: continue
-                if (res.size >= 7 && res[0] != 0L) {
-                    lastWindowBytes = res[3]
-                    lastFullBytes = res[5]
-                    if (res[2] != 0L) {
-                        Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb " +
-                            "delta_bytes=${res[2]} window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
+                if (res.size >= 7) {
+                    if (res[0] != 0L) {
+                        lastWindowBytes = res[3]
+                        lastFullBytes = res[5]
+                        if (res[2] != 0L) {
+                            Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb " +
+                                "delta_bytes=${res[2]} window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
+                        }
+                    } else if (res[1] == 0L) {
+                        // executed=false && busy=false means the loaded runtime does not
+                        // support elastic resize (e.g. qwen3moe); stop polling.
+                        break
                     }
                 }
             }

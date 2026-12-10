@@ -2740,6 +2740,7 @@ struct moe_window_arena {
         const char * reclaim = std::getenv("LLAMA_MOE_K8_RECLAIM");
         const bool reclaim_enabled = reclaim && *reclaim && *reclaim != '0';
 
+        const int k8_k = moe_k8_backings();
         for (size_t il = il_begin; il < model.layers.size() && il < il_end; ++il) {
             const int32_t w_il = il < widths.size() ? widths[il] : 0;
             if (w_il <= 0) {
@@ -2748,27 +2749,27 @@ struct moe_window_arena {
             auto & L = const_cast<llama_layer &>(model.layers[il]);
             // task-47 split：目标层每 group 一个独立 part（1 backing = 3 family 张量），
             // 8 group -> 8 mappings/layer。其它层仍是共享 part。
-            const bool k8_view_this = k8_view && k8_view_layers[(size_t) il] && (w_il % moe_k8_backings()) == 0;
+            const bool k8_view_this = k8_view && k8_view_layers[(size_t) il] && (w_il % k8_k) == 0;
             // LLAMA_MOE_CHUNK_PAGING：每层只建 chunk 0（base）。每个 family 一个
             // per-slot 的 backing（= split 布局的单组），peers[0] 指向它，其余 peer
             // 为 nullptr → sparse bind 后 DSP 用 inactive 位图跳过 absent chunk。
             const bool paging_this = chunk_paging && !k8_view_this && chunk_slots > 0 &&
                     (w_il % chunk_slots) == 0 && (w_il / chunk_slots) >= 2 && (w_il / chunk_slots) <= 8;
             std::vector<size_t> k8_pidx;
-            if (!k8_view_this && !paging_this && split_layers && (*split_layers)[il] && (w_il % moe_k8_backings()) == 0) {
+            if (!k8_view_this && !paging_this && split_layers && (*split_layers)[il] && (w_il % k8_k) == 0) {
                 ggml_backend_buffer_type_t kbuft = nullptr;
                 for (int fk = 0; fk < 4 && !kbuft; ++fk) {
                     ggml_tensor * pf = (fk==0?L.ffn_gate_up_exps:(fk==1?L.ffn_gate_exps:(fk==2?L.ffn_up_exps:L.ffn_down_exps)));
                     if (pf && pf->buffer) kbuft = ggml_backend_buffer_get_type(pf->buffer);
                 }
                 if (kbuft) {
-                    const int extended_groups = moe_k8_backings() == 8 && !reclaim_enabled ?
+                    const int extended_groups = k8_k == 8 && !reclaim_enabled ?
                             moe_k8_extended_backings() : 0;
-                    for (int g = 0; g < moe_k8_backings(); ++g) {
+                    for (int g = 0; g < k8_k; ++g) {
                         arena->parts.push_back({});
                         auto & p = arena->parts.back();
                         p.buft = kbuft;
-                        p.evictable_mapping = moe_k8_backings() == 8 && !reclaim_enabled && g >= extended_groups;
+                        p.evictable_mapping = k8_k == 8 && !reclaim_enabled && g >= extended_groups;
                         ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
                         p.ctx = ggml_init(ip);
                         if (!p.ctx) throw std::runtime_error("K8 part ctx");
@@ -2813,7 +2814,7 @@ struct moe_window_arena {
                     arena->k8_entries.push_back(std::move(ke));
                 } else if (k8_view_this) {
                     part & p = get_part(buft);
-                    const int per = w_il / moe_k8_backings();
+                    const int per = w_il / k8_k;
                     ggml_tensor * base_t = ggml_new_tensor_3d(p.ctx, prefill->type,
                             prefill->ne[0], prefill->ne[1], w_il);
                     ggml_set_name(base_t, name.c_str());
@@ -2841,10 +2842,10 @@ struct moe_window_arena {
                     dec_t = base_t;   // 分配后（repack 后）再建 view
                     arena->k8_entries.push_back(std::move(ke));
                 } else if (!k8_pidx.empty()) {
-                    const int per = w_il / moe_k8_backings();
+                    const int per = w_il / k8_k;
                     k8_entry ke;
                     ke.il = il; ke.fam = fi;
-                    for (int g = 0; g < moe_k8_backings(); ++g) {
+                    for (int g = 0; g < k8_k; ++g) {
                         auto & gp = arena->parts[k8_pidx[(size_t) g]];
                         ggml_tensor * gt = ggml_new_tensor_3d(gp.ctx, prefill->type,
                                 prefill->ne[0], prefill->ne[1], per);
@@ -2956,7 +2957,7 @@ struct moe_window_arena {
                 ggml_context * cctx = nullptr;
                 for (auto & p : arena->parts) if (!p.tensors.empty() && p.buf == ke.base->buffer) cctx = p.ctx;
                 if (!cctx) throw std::runtime_error("K8 view: base part ctx missing");
-                const int per = (int) ke.base->ne[2] / moe_k8_backings();
+                const int per = (int) ke.base->ne[2] / k8_k;
                 uint64_t trow = 0, tslot = 0;
                 {
                     auto buft = ggml_backend_buffer_get_type(ke.base->buffer);
@@ -2978,7 +2979,7 @@ struct moe_window_arena {
                     ke.base->nb[2] = ke.raw_nb2;
                     ke.base->nb[3] = ke.raw_nb3;
                 }
-                for (int g = 0; g < moe_k8_backings(); ++g) {
+                for (int g = 0; g < k8_k; ++g) {
                     // Keep the logical strides contiguous for backend selection.
                     // Hexagon view_init translates the address to tiled storage;
                     // the HTP op serializer derives its own physical strides.
@@ -3825,7 +3826,7 @@ struct llama_moe_slot_runtime::impl {
             const int64_t available_kib = pressure_read_avail_kb();
             size_t base_bytes = 0;
             for (const int32_t il : chunk_paging_layers) {
-                const int32_t slots = layer_width[il] / moe_k8_backings() * chunk_paging_base_chunks;
+                const int32_t slots = layer_width[il] / k8_backings * chunk_paging_base_chunks;
                 base_bytes += layer_window_bytes_per_slot(il) * slots;
             }
             const int64_t reserve_kib = std::max<int64_t>(chunk_paging_grow_floor_kb,
@@ -4086,7 +4087,7 @@ struct llama_moe_slot_runtime::impl {
             if (k8_bind_active) {
                 if (k == 0 && !k8_view_live(il)) continue;   // split 时 gate_up 无 8 backing；view 可绑定
                 auto * vp = k8_peers_live(il, k);
-                if (!vp || vp->size() != (size_t) moe_k8_backings()) continue;
+                if (!vp || vp->size() != (size_t) k8_backings) continue;
             }
             try {
                 bind(state, ts[k], expect_width, &state.dec_bindings);
@@ -4148,7 +4149,7 @@ struct llama_moe_slot_runtime::impl {
                 if (k8_bind_active) {
                     if (k == 0 && !k8_view_live(il)) continue;   // split 时跳过；view 可绑定
                     auto * vp = k8_peers_live(il, k);
-                    if (!vp || vp->size() != (size_t) moe_k8_backings()) continue;
+                    if (!vp || vp->size() != (size_t) k8_backings) continue;
                 }
                 try {
                     const int32_t expect = layer_width[il] > 0 ? layer_width[il]
@@ -5665,11 +5666,11 @@ struct llama_moe_slot_runtime::impl {
             }
             const int32_t per = (int32_t) arena->k8_entries[0].view->ne[2];
             for (const auto & ke : arena->k8_entries) {
-                if (ke.peers.size() != (size_t) moe_k8_backings() || !k8_sparse_bind(ke.view)) {
+                if (ke.peers.size() != (size_t) k8_backings || !k8_sparse_bind(ke.view)) {
                     throw std::runtime_error("K8 reclaim requires sparse Hexagon bindings on every family");
                 }
             }
-            std::vector<ggml_backend_buffer_t> backings((size_t) moe_k8_backings());
+            std::vector<ggml_backend_buffer_t> backings((size_t) k8_backings);
             for (size_t g = 0; g < backings.size(); ++g) {
                 auto * buf = arena->k8_entries[0].peers[g]->buffer;
                 const auto procs = lookup_fixedva_procs(buf);
@@ -5785,7 +5786,7 @@ struct llama_moe_slot_runtime::impl {
         if (graph_epoch != 0 || n_decode_step != 0 || n_prefill_ubatch != 0 || cur.n_layers != 0) {
             throw std::runtime_error("K8 premap requires ctor-time single-session ownership (init only)");
         }
-        const size_t per_layer = (size_t) moe_k8_backings();
+        const size_t per_layer = (size_t) k8_backings;
         size_t expected_maps = 0;
         uint64_t expected_bytes = 0;
         for (size_t il : k8_reclaim_layers) {
@@ -5971,7 +5972,7 @@ struct llama_moe_slot_runtime::impl {
     k8_victim k8_pick_victim(const layer_state & st) const {
         const int per = st.k8_group_width;
         int live = 0;
-        for (int g = 0; g < moe_k8_backings(); ++g) live += st.window_slot_backed(g * per);
+        for (int g = 0; g < k8_backings; ++g) live += st.window_slot_backed(g * per);
         const int pins = (int) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
         const int floor = prefetch_slots + pins + std::min(n_expert - pins,
                 window_max_rows * (int) model.hparams.n_expert_used);
@@ -5980,7 +5981,7 @@ struct llama_moe_slot_runtime::impl {
         uint64_t coldest = UINT64_MAX;
         // P1：跳过**所有** base chunk（rows>1 时不止 chunk 0），它们永不回收。
         const int g_lo = pager ? pager->base_chunks() : 1;
-        for (int g = moe_k8_backings() - 1; g >= g_lo; --g) {
+        for (int g = k8_backings - 1; g >= g_lo; --g) {
             if (!st.window_slot_backed(g * per)) continue;
             bool busy = false;
             uint64_t newest = 0;
@@ -6213,7 +6214,7 @@ struct llama_moe_slot_runtime::impl {
             // the context is created. Explicit LLAMA_MOE_CHUNK_PAGING=1 still
             // reaches the reject() path and reports the mismatch.
             const int32_t auto_slots = moe_chunk_paging_slots(true);
-            const int32_t auto_k8 = moe_k8_backings();
+            const int32_t auto_k8 = k8_backings;
             const int32_t auto_rows = std::max<int32_t>(1, window_max_rows);
             const int32_t auto_top = (int32_t) model.hparams.n_expert_used;
             for (size_t il = 0; il < layers.size(); ++il) {
@@ -6343,7 +6344,7 @@ struct llama_moe_slot_runtime::impl {
         // 每个 chunk 一个 peer 段（slab_bind_sparse 的 n_weights）= W / chunk_slots，
         // 必须与 LLAMA_MOE_K8_BACKINGS 一致（read/upload 路径按 moe_k8_backings()
         // 校验 peer 表长度）。env 未设时默认 8 → W80/10 正好 8。
-        const int K = moe_k8_backings();
+        const int K = k8_backings;
         int32_t width_ref = 0;
         chunk_paging_layers.clear();
         for (size_t il = 0; il < layers.size(); ++il) {
@@ -7064,7 +7065,7 @@ struct llama_moe_slot_runtime::impl {
         if (!chunk_paging) {
             return;
         }
-        const int32_t K = (int32_t) moe_k8_backings();
+        const int32_t K = (int32_t) k8_backings;
         const int32_t n_pl = (int32_t) chunk_paging_layers.size();
         // 先校验再索引：配置阶段只覆盖「有 decode 窗口的启用层」，而 arena 只在
         // decode_window>0 且绑定成功时才存在。任何一个分页层没有 arena（例如
@@ -11379,7 +11380,7 @@ struct llama_moe_slot_runtime::impl {
                         if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
                         throw std::runtime_error("prefill warm slot out of range");
                     }
-                    if (family.groups && family.groups->size() == (size_t) moe_k8_backings()) {
+                    if (family.groups && family.groups->size() == (size_t) k8_backings) {
                         const int per = (int) (*family.groups)[0]->ne[2];
                         if (per <= 0 || dst_slot < 0 || (size_t) (dst_slot / per) >= family.groups->size()) {
                             if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
@@ -11395,7 +11396,7 @@ struct llama_moe_slot_runtime::impl {
         }
 
         auto dst_ptr_for = [&](const family_copy & family, int slot_idx) -> uint8_t * {
-            if (family.groups && family.groups->size() == (size_t) moe_k8_backings()) {
+            if (family.groups && family.groups->size() == (size_t) k8_backings) {
                 const int per = (int) (*family.groups)[0]->ne[2];
                 return (uint8_t *) (*family.groups)[(size_t) (slot_idx / per)]->data +
                        (size_t) (slot_idx % per) * family.bytes;
@@ -13992,7 +13993,7 @@ struct llama_moe_slot_runtime::impl {
                         if (il_idx < window_arenas.size() && window_arenas[il_idx]) {
                             for (auto & ke : window_arenas[il_idx]->k8_entries) {
                                 if (ke.il == il_idx && ke.fam == fam_id &&
-                                    ke.peers.size() == (size_t) moe_k8_backings() && ke.peers[0]) {
+                                    ke.peers.size() == (size_t) k8_backings && ke.peers[0]) {
                                     groups = &ke.peers;
                                     per = (int32_t) ke.peers[0]->ne[2];
                                     break;
@@ -17336,11 +17337,16 @@ void llama_moe_slot_runtime::process(
                 const int32_t base_slots = pimpl->pager
                     ? pimpl->pager->base_chunks() * pimpl->pager->slots_per_chunk()
                     : 0;
-                const int32_t backed_slots = tgt_st.manager
-                    ? tgt_st.manager->backed_slots()
-                    : (pimpl->pager
-                        ? pimpl->pager->resident_chunks_in_layer(target) * pimpl->pager->slots_per_chunk()
-                        : 0);
+                int32_t backed_slots = 0;
+                if (tgt_st.manager) {
+                    backed_slots = tgt_st.manager->backed_slots();
+                } else if (pimpl->pager) {
+                    const int32_t pl = pimpl->chunk_paging_pl((size_t) target);
+                    if (pl >= 0) {
+                        backed_slots = pimpl->pager->resident_chunks_in_layer(pl) *
+                                       pimpl->pager->slots_per_chunk();
+                    }
+                }
                 if (shrunk_pf_cap <= 0 || backed_slots <= base_slots) {
                     skip_shrunk_prefetch = true;
                 } else if ((int32_t) pred.size() > shrunk_pf_cap) {

@@ -207,7 +207,8 @@ struct MiniCPM47Runtime::Impl {
     bool chunk_paging_active = false;
     bool custom_cache_override = false;
     bool custom_prefetch_override = false;
-    bool custom_chunk_override = false;
+    bool custom_chunk_slots_override = false;
+    bool custom_k8_backings_override = false;
     MoeMemoryProbe memory_probe{};
     std::vector<std::string> auto_set_envs;
     bool benchmark_eager_mmproj = false;
@@ -312,44 +313,66 @@ static std::string probe_experts_bundle(const std::string & experts_dir, bool mt
 
 static bool apply_planned_window_envs(int & cache_slots, int & prefetch,
                                       const MoeChunkGeometry & chunk,
-                                      bool chunk_paging_on, bool custom_chunk_override) {
-    if (chunk_paging_on && custom_chunk_override) {
-        // Respect explicit LLAMA_MOE_CHUNK_SLOTS / LLAMA_MOE_K8_BACKINGS overrides:
-        // align total_w to the custom geometry so vision step-down never produces a
-        // window width that is not divisible by the pinned chunk size / backing count.
+                                      bool chunk_paging_on,
+                                      bool explicit_chunk_slots,
+                                      bool explicit_k8_backings) {
+    const bool any_chunk_override = explicit_chunk_slots || explicit_k8_backings;
+    if (chunk_paging_on && any_chunk_override) {
+        // Respect ONLY explicitly supplied overrides and stay within the planned
+        // total_w budget (falling back to disabling chunk_paging if both cs and K
+        // were explicitly pinned to a layout larger than the vision budget).
         const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
         const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
-        const int cs = (env_cs && *env_cs) ? std::atoi(env_cs) : 0;
-        const int k8 = (env_k8 && *env_k8) ? std::atoi(env_k8) : 0;
-        const int total_w = cache_slots + prefetch;
-        if (cs >= 8 && cs <= 64 && k8 >= 2 && k8 <= 8) {
-            const int fixed_w = cs * k8;
-            if (fixed_w - prefetch < 8) {
-                prefetch = 0;
+        const int cs = (explicit_chunk_slots && env_cs && *env_cs) ? std::atoi(env_cs) : 0;
+        const int k8 = (explicit_k8_backings && env_k8 && *env_k8) ? std::atoi(env_k8) : 0;
+        const int budget_w = cache_slots + prefetch;
+        if (explicit_chunk_slots && explicit_k8_backings) {
+            if (cs >= 8 && cs <= 64 && k8 >= 2 && k8 <= 8 && cs * k8 <= budget_w) {
+                const int adj_w = cs * k8;
+                if (adj_w - prefetch < 8) prefetch = 0;
+                cache_slots = std::max(8, adj_w - prefetch);
+            } else {
+                unsetenv("LLAMA_MOE_CHUNK_PAGING");
+                unsetenv("LLAMA_MOE_K8_BACKINGS");
+                unsetenv("LLAMA_MOE_CHUNK_SLOTS");
+                chunk_paging_on = false;
             }
-            cache_slots = std::max(8, fixed_w - prefetch);
-        } else if (cs >= 8 && cs <= 64) {
-            const int k = std::clamp(total_w / cs, 2, 8);
-            const int adj_w = k * cs;
-            if (adj_w - prefetch < 8) {
+        } else if (explicit_chunk_slots && cs >= 8 && cs <= 64) {
+            const int k = budget_w / cs;
+            if (k >= 2 && k <= 8 && k * cs - prefetch >= 8) {
+                cache_slots = k * cs - prefetch;
+                setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
+            } else if (k >= 2 && k <= 8 && k * cs >= 8) {
                 prefetch = 0;
+                cache_slots = k * cs;
+                setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
+            } else {
+                unsetenv("LLAMA_MOE_CHUNK_PAGING");
+                unsetenv("LLAMA_MOE_K8_BACKINGS");
+                unsetenv("LLAMA_MOE_CHUNK_SLOTS");
+                chunk_paging_on = false;
             }
-            cache_slots = std::max(8, adj_w - prefetch);
-            setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
-        } else if (k8 >= 2 && k8 <= 8) {
-            const int adj_cs = std::clamp(total_w / k8, 8, 64);
-            const int adj_w = k8 * adj_cs;
-            if (adj_w - prefetch < 8) {
+        } else if (explicit_k8_backings && k8 >= 2 && k8 <= 8) {
+            const int adj_cs = budget_w / k8;
+            if (adj_cs >= 8 && adj_cs <= 64 && k8 * adj_cs - prefetch >= 8) {
+                cache_slots = k8 * adj_cs - prefetch;
+                setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(adj_cs).c_str(), 1);
+            } else if (adj_cs >= 8 && adj_cs <= 64 && k8 * adj_cs >= 8) {
                 prefetch = 0;
+                cache_slots = k8 * adj_cs;
+                setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(adj_cs).c_str(), 1);
+            } else {
+                unsetenv("LLAMA_MOE_CHUNK_PAGING");
+                unsetenv("LLAMA_MOE_K8_BACKINGS");
+                unsetenv("LLAMA_MOE_CHUNK_SLOTS");
+                chunk_paging_on = false;
             }
-            cache_slots = std::max(8, adj_w - prefetch);
-            setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(adj_cs).c_str(), 1);
         }
     }
     setenv("LLAMA_MOE_DECODE_WINDOW", std::to_string(cache_slots).c_str(), 1);
     setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", prefetch > 0 ? "1" : "0", 1);
     setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(prefetch).c_str(), 1);
-    if (chunk_paging_on && !custom_chunk_override) {
+    if (chunk_paging_on && !any_chunk_override) {
         if (chunk.k > 0 && chunk.chunk_slots > 0) {
             setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(chunk.k).c_str(), 1);
             setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(chunk.chunk_slots).c_str(), 1);
@@ -968,9 +991,11 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         }
         const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
         const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
-        impl->custom_chunk_override = (env_cs && *env_cs) || (env_k8 && *env_k8);
+        impl->custom_chunk_slots_override = (env_cs && *env_cs);
+        impl->custom_k8_backings_override = (env_k8 && *env_k8);
+        const bool any_chunk_override = impl->custom_chunk_slots_override || impl->custom_k8_backings_override;
         const int total_w = impl->cache_slots + prefetch;
-        if (!impl->custom_chunk_override) {
+        if (!any_chunk_override) {
             const auto geom = moe_select_chunk_geometry(
                 total_w, prefetch, verify_rows, probe.n_expert_used, probe.n_expert);
             if (geom.k > 0 && geom.chunk_slots > 0) {
@@ -1173,7 +1198,8 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
             int vcache = vplan.cache_slots;
             int vpref = vplan.prefetch;
             impl->chunk_paging_active = apply_planned_window_envs(
-                vcache, vpref, vplan.chunk, impl->chunk_paging_active, impl->custom_chunk_override);
+                vcache, vpref, vplan.chunk, impl->chunk_paging_active,
+                impl->custom_chunk_slots_override, impl->custom_k8_backings_override);
             impl->cache_slots = vcache;
             impl->prefetch = vpref;
             if (impl->prefetch <= 0 && impl->refresh) {
@@ -1286,7 +1312,8 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
             int vcache = vplan.cache_slots;
             int vpref = vplan.prefetch;
             impl->chunk_paging_active = apply_planned_window_envs(
-                vcache, vpref, vplan.chunk, impl->chunk_paging_active, impl->custom_chunk_override);
+                vcache, vpref, vplan.chunk, impl->chunk_paging_active,
+                impl->custom_chunk_slots_override, impl->custom_k8_backings_override);
             impl->cache_slots = vcache;
             impl->prefetch = vpref;
             if (impl->prefetch <= 0 && impl->refresh) {
