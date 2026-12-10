@@ -1,0 +1,69 @@
+package com.mobiinfer.demo
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ModelInfoDualRepoTest {
+
+    @Test
+    fun hexagonNpuKeepsTiledReposAndDefaultModel() {
+        val def = ModelInfo.defaultModelFor(RuntimeBackend.NPU_HEXAGON)
+        assertEquals("qwen4-35b-a3b-q2k", def.id)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k", def.msRepo)
+        assertEquals("experts-htp-tiled", def.expertsDirectory)
+        assertEquals("qwen4-35b-a3b-q2k", def.effectiveDirName)
+        assertNotNull(def.bundleManifestFile)
+        assertNotNull(def.draftFileName)
+    }
+
+    @Test
+    fun vulkanGpuSwitchesMoeModelsToStandardUntiledRepos() {
+        val q4 = ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.GPU_VULKAN)
+        assertNotNull(q4)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-q2k", q4!!.msRepo)
+        assertEquals("Qwen4-35B-A3B-Q2_K.gguf", q4.ggufFileName)
+        assertEquals("fbdb0e4170eaae36177d1a0267c01c13", q4.ggufMd5)
+        assertEquals("qwen4-35b-a3b-q2k-std", q4.effectiveDirName)
+        assertNull(q4.expertsDirectory)
+        assertNull(q4.bundleManifestFile)
+        assertNull(q4.draftFileName)
+        assertTrue(q4.displayName.contains("GPU"))
+
+        val q35 = ModelInfo.findModelFor("qwen35-35b-a3b-q2k", RuntimeBackend.GPU_VULKAN)
+        assertNotNull(q35)
+        assertEquals("fengerhu1/Qwen3.5-35B-A3B-gguf-q2k", q35!!.msRepo)
+        assertEquals("Qwen3.5-35B-A3B-Q2_K.gguf", q35.ggufFileName)
+        assertEquals("8b1a05e45e893cd88d66dc43b85fe298", q35.ggufMd5)
+        assertEquals("qwen35-35b-a3b-q2k-std", q35.effectiveDirName)
+        assertNull(q35.expertsDirectory)
+    }
+
+    @Test
+    fun cpuFallbackLabelsModelsAndHidesNpuOnlyBundles() {
+        val def = ModelInfo.defaultModelFor(RuntimeBackend.CPU)
+        assertEquals("qwen3-vl-4b-instruct", def.id)
+        assertTrue(def.displayName.contains("CPU"))
+        assertEquals("Qwen/Qwen3-VL-4B-Instruct-GGUF", def.msRepo)
+
+        val models = ModelInfo.availableModelsFor(RuntimeBackend.CPU)
+        assertTrue(models.any { it.id == "qwen4-35b-a3b-q2k" })
+        assertTrue(models.any { it.id == "qwen35-35b-a3b-q2k" })
+        assertTrue(models.any { it.id == "qwen3-vl-4b-instruct" })
+        assertFalse(models.any { it.expertsDirectory != null })
+        assertFalse(models.any { it.isImage })
+        assertNull(ModelInfo.findModelFor("sage-a1.5", RuntimeBackend.CPU))
+    }
+
+    @Test
+    fun backendCodeParsingHandlesAllCases() {
+        assertEquals(RuntimeBackend.NPU_HEXAGON, RuntimeBackend.fromNativeCode("NPU_HEXAGON"))
+        assertEquals(RuntimeBackend.GPU_VULKAN, RuntimeBackend.fromNativeCode("GPU_VULKAN"))
+        assertEquals(RuntimeBackend.CPU, RuntimeBackend.fromNativeCode("CPU"))
+        assertEquals(RuntimeBackend.CPU, RuntimeBackend.fromNativeCode(null))
+        assertEquals(RuntimeBackend.CPU, RuntimeBackend.fromNativeCode("unknown"))
+    }
+}

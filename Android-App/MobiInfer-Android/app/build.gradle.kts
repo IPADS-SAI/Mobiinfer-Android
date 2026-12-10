@@ -2,6 +2,35 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
+// Cap native CMake/Ninja concurrency according to host RAM so 14-16 GiB
+// workstations do not OOM when clang++/ld.lld run in parallel.
+// Override with -PnativeBuildJobs=N or CMAKE_BUILD_PARALLEL_LEVEL=N.
+val nativeBuildJobs: Int = run {
+    val override = (project.findProperty("nativeBuildJobs") as String?)?.toIntOrNull()
+        ?: System.getenv("CMAKE_BUILD_PARALLEL_LEVEL")?.toIntOrNull()
+    if (override != null && override >= 1) {
+        override
+    } else {
+        val cpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val memGiB = runCatching {
+            File("/proc/meminfo").useLines { lines ->
+                lines.firstOrNull { it.startsWith("MemTotal:") }
+                    ?.split(Regex("\\s+"))
+                    ?.getOrNull(1)
+                    ?.toLongOrNull()
+                    ?.div(1024L * 1024L)
+            }
+        }.getOrNull()
+        val ramCap = when {
+            memGiB == null -> cpus.coerceAtMost(4)
+            memGiB <= 16L -> 2
+            memGiB <= 32L -> 4
+            else -> 8
+        }
+        cpus.coerceAtMost(ramCap).coerceAtLeast(1)
+    }
+}
+
 android {
     namespace = "com.mobiinfer.demo"
     compileSdk {
@@ -45,6 +74,9 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DCMAKE_BUILD_TYPE=Release"
+                arguments += "-DCMAKE_JOB_POOLS=compile=$nativeBuildJobs;link=1"
+                arguments += "-DCMAKE_JOB_POOL_COMPILE=compile"
+                arguments += "-DCMAKE_JOB_POOL_LINK=link"
                 arguments += "-DBUILD_SHARED_LIBS=ON"
                 arguments += "-DLLAMA_BUILD_COMMON=ON"
                 arguments += "-DLLAMA_BUILD_TOOLS=ON"
@@ -72,6 +104,62 @@ android {
                 // instead of letting FetchContent hit the network.
                 System.getenv("KLEIDIAI_SRC")?.let {
                     arguments += "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI_DOWNLOAD=$it"
+                }
+
+                // Mobile GPU (Vulkan) backend for non-Snapdragon devices (Mali /
+                // Immortalis / Xclipse / Maleoon) and Adreno fallback. Auto-enabled
+                // whenever a LunarG Vulkan SDK (providing glslc, vulkan.hpp and
+                // SPIRV-Headers) is available; disable via -PenableVulkan=false.
+                val enableVulkanProp = (project.findProperty("enableVulkan") as String?)
+                    ?.lowercase()
+                    ?.let { it != "0" && it != "false" && it != "no" && it != "off" }
+                    ?: true
+                val vulkanSdkDir: File? = if (!enableVulkanProp) {
+                    null
+                } else {
+                    val explicit = (project.findProperty("vulkanSdk") as String?)
+                        ?: System.getenv("VULKAN_SDK")
+                    val candidates = buildList {
+                        if (!explicit.isNullOrBlank()) {
+                            add(File(explicit))
+                            add(File(explicit, "x86_64"))
+                            add(File(explicit, "macOS"))
+                        }
+                        val homeVulkan = File(System.getProperty("user.home"), "env/vulkan-sdk")
+                        homeVulkan.listFiles { f -> f.isDirectory }
+                            ?.sortedByDescending { it.name }
+                            ?.forEach { ver ->
+                                add(File(ver, "x86_64"))
+                                add(File(ver, "macOS"))
+                            }
+                    }
+                    candidates.firstOrNull { dir ->
+                        File(dir, "bin/glslc").canExecute() &&
+                            File(dir, "include/vulkan/vulkan.hpp").isFile &&
+                            File(dir, "share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake").isFile
+                    }
+                }
+                if (vulkanSdkDir != null) {
+                    val androidSdkRoot = System.getenv("ANDROID_HOME")
+                        ?: file("../local.properties").takeIf { it.exists() }?.readLines()
+                            ?.firstOrNull { it.startsWith("sdk.dir=") }?.substringAfter("=")
+                    val vkLib = androidSdkRoot?.let { root ->
+                        File("$root/ndk/27.0.12077973/toolchains/llvm/prebuilt")
+                            .listFiles { f -> f.isDirectory }
+                            ?.map { hostDir ->
+                                File(hostDir, "sysroot/usr/lib/aarch64-linux-android/24/libvulkan.so")
+                            }
+                            ?.firstOrNull { it.isFile }
+                    }
+                    if (vkLib != null && vkLib.isFile) {
+                        arguments += "-DGGML_VULKAN=ON"
+                        arguments += "-DMOBIINFER_VULKAN_SDK=${vulkanSdkDir.absolutePath}"
+                        arguments += "-DVulkan_INCLUDE_DIR=${File(vulkanSdkDir, "include").absolutePath}"
+                        arguments += "-DVulkan_LIBRARY=${vkLib.absolutePath}"
+                        arguments += "-DVulkan_GLSLC_EXECUTABLE=${File(vulkanSdkDir, "bin/glslc").absolutePath}"
+                        arguments += "-DSPIRV-Headers_DIR=${File(vulkanSdkDir, "share/cmake/SPIRV-Headers").absolutePath}"
+                        logger.lifecycle("Enabled GGML_VULKAN using SDK at ${vulkanSdkDir.absolutePath}")
+                    }
                 }
             }
         }
@@ -239,7 +327,7 @@ tasks.register("buildGgmlCpu_v86") {
             cmake,
             "--build", bd.absolutePath,
             "--target", "ggml-cpu",
-            "-j", Runtime.getRuntime().availableProcessors().toString(),
+            "-j", nativeBuildJobs.toString(),
         )
 
         val builtSo = fileTree(bd).matching { include("**/libggml-cpu.so") }.singleFile
@@ -319,7 +407,7 @@ tasks.register("buildHtpSkels") {
             runCmd(
                 cmake,
                 "--build", bd.absolutePath,
-                "-j", Runtime.getRuntime().availableProcessors().toString(),
+                "-j", nativeBuildJobs.toString(),
             )
             val builtSo = fileTree(bd).matching { include("**/libggml-htp-$ver.so") }.singleFile
             val destSo = destDir.resolve("libggml-htp-$ver.so")

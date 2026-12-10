@@ -94,6 +94,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
         val toolbar = findViewById<Toolbar>(R.id.toolbar)
         toolbar.setNavigationOnClickListener { finish() }
+        updateBackendSubtitle(toolbar)
 
         val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
         toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
@@ -124,6 +125,50 @@ class ModelManagerActivity : AppCompatActivity() {
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
         applyMode()
         observeDownloads()
+        observeBackendChanges(toolbar)
+    }
+
+    private fun updateBackendSubtitle(toolbar: Toolbar) {
+        val desc = if (LlamaEngine.loadedModelId != null) {
+            LlamaEngine.getLoadedBackendDescription()
+        } else {
+            LlamaEngine.getActiveBackendDescription()
+        }
+        if (desc.isNotBlank()) {
+            toolbar.subtitle = desc
+        }
+    }
+
+    private fun refreshImageToolSwitch() {
+        val toolSwitch = findViewById<MaterialSwitch?>(R.id.switch_image_tool) ?: return
+        val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
+        toolSwitch.isEnabled = npuSupported
+        toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
+    }
+
+    private fun observeBackendChanges(toolbar: Toolbar) {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LlamaEngine.activeBackendFlow.collect {
+                    updateBackendSubtitle(toolbar)
+                    setupModelList()
+                    updateMemoryBudgetVisibility()
+                    refreshImageToolSwitch()
+                    refreshStates()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LlamaEngine.backendProbedFlow.collect {
+                    updateBackendSubtitle(toolbar)
+                    setupModelList()
+                    updateMemoryBudgetVisibility()
+                    refreshImageToolSwitch()
+                    refreshStates()
+                }
+            }
+        }
     }
 
     private fun setupDebugLogs() {
@@ -254,9 +299,11 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
-    /** Models belonging to the family currently shown. */
-    private fun modelsForMode(): List<ModelInfo> =
-        ModelInfo.AVAILABLE_MODELS.filter { it.isImage == imageMode }
+    /** Models belonging to the family currently shown for the active backend. */
+    private fun modelsForMode(): List<ModelInfo> {
+        if (!LlamaEngine.isBackendProbed()) return emptyList()
+        return ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend()).filter { it.isImage == imageMode }
+    }
 
     /** Selected model of the currently shown family, if any. */
     private fun selectedModelForMode(): ModelInfo? {
@@ -299,6 +346,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // place, so the explicit height freeze is enough.
         recyclerModels.isNestedScrollingEnabled = false
         recyclerModels.setHasFixedSize(false)
+        modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
     }
 
     /** Swap the list content when the language/image switch changes. */
@@ -465,8 +513,11 @@ class ModelManagerActivity : AppCompatActivity() {
         }
 
         // generate_image tool toggle: takes effect when the chat model reloads
-        // (see MainActivity.onResume).
+        // (see MainActivity.onResume). Disabled on non-Hexagon backends where
+        // MOSS-Image checkpoints are unavailable.
         val toolSwitch = findViewById<MaterialSwitch>(R.id.switch_image_tool)
+        val npuSupported = LlamaEngine.getActiveBackend().isHexagonNpu
+        toolSwitch.isEnabled = npuSupported
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
         toolSwitch.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setImageToolEnabled(this, enabled)
@@ -644,7 +695,8 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ModelDownloadController.busyEvents.collect { busy ->
-                    val running = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == busy.runningModelId }
+                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend())
+                        ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == busy.runningModelId }
                     Toast.makeText(
                         this@ModelManagerActivity,
                         getString(
@@ -664,9 +716,15 @@ class ModelManagerActivity : AppCompatActivity() {
             return
         }
         lifecycleScope.launch {
+            // Wait until native backend probing finishes so a non-Snapdragon phone
+            // never starts downloading an HTP-tiled bundle before switching to the
+            // standard GGUF repository.
+            LlamaEngine.awaitBackendProbed()
+            val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
+                ?: return@launch
             val (exists, hasUpdate) = withContext(Dispatchers.IO) {
-                LlamaEngine.modelsExist(this@ModelManagerActivity, model) to
-                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
+                LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
+                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
             }
             if (exists && !hasUpdate) {
                 Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
@@ -677,22 +735,20 @@ class ModelManagerActivity : AppCompatActivity() {
                 ContextCompat.checkSelfPermission(this@ModelManagerActivity, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                pendingDownloadModelId = model.id
+                pendingDownloadModelId = resolved.id
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 return@launch
             }
 
-            startDownloadForModel(model.id, knownHasUpdate = hasUpdate)
+            startDownloadForModel(resolved.id, knownHasUpdate = hasUpdate)
         }
     }
 
     private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
-        val model = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == modelId }
-        if (model == null) {
-            ModelDownloadService.start(this, modelId)
-            return
-        }
         lifecycleScope.launch {
+            LlamaEngine.awaitBackendProbed()
+            val model = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
+                ?: return@launch
             val hasUpdate = knownHasUpdate ?: withContext(Dispatchers.IO) {
                 LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
             }

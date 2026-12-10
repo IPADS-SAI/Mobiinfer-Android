@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.NonCancellable
@@ -69,6 +70,51 @@ class LlamaEngine private constructor(
         @Volatile
         var loadedModelId: String? = null
             private set
+
+        private val _activeBackend = MutableStateFlow(RuntimeBackend.NPU_HEXAGON)
+        val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
+
+        private val _backendProbed = MutableStateFlow(false)
+        val backendProbedFlow: StateFlow<Boolean> = _backendProbed.asStateFlow()
+
+        @Volatile
+        private var backendInitError: Throwable? = null
+
+        @Volatile
+        private var activeBackendDescription: String = ""
+
+        @Volatile
+        private var loadedBackend: RuntimeBackend? = null
+
+        @Volatile
+        private var loadedBackendDescription: String = ""
+
+        fun getActiveBackend(): RuntimeBackend = _activeBackend.value
+
+        fun getActiveBackendDescription(): String = activeBackendDescription
+
+        /** Actual backend executing the currently loaded model (may differ from probed after CPU fallback). */
+        fun getLoadedBackend(): RuntimeBackend? = loadedBackend
+
+        fun getLoadedBackendDescription(): String =
+            loadedBackendDescription.ifBlank { activeBackendDescription }
+
+        fun isBackendProbed(): Boolean = _backendProbed.value
+
+        /** Suspends until native backend probing completes so downloads never capture the wrong repo. */
+        suspend fun awaitBackendProbed() {
+            if (!_backendProbed.value) {
+                _backendProbed.first { it }
+            }
+            backendInitError?.let { throw IllegalStateException("Backend initialization failed: ${it.message}", it) }
+        }
+
+        internal fun setActiveBackendForTests(backend: RuntimeBackend, description: String = "") {
+            backendInitError = null
+            _activeBackend.value = backend
+            activeBackendDescription = description
+            _backendProbed.value = true
+        }
 
         // Per-turn token budget. iOS demo (MTMDParams.swift) uses 100 because
         // ANE makes generation fast enough that the cap is rarely hit; on
@@ -495,7 +541,7 @@ class LlamaEngine private constructor(
          * (for image checkpoints) is unaffected.
          */
         fun isImageToolEnabled(context: Context): Boolean =
-            prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, false)
+            getActiveBackend().isHexagonNpu && prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, false)
 
         fun setImageToolEnabled(context: Context, enabled: Boolean) {
             prefs(context).edit().putBoolean(KEY_IMAGE_CHAT_TOOL, enabled).apply()
@@ -539,8 +585,10 @@ class LlamaEngine private constructor(
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         fun getSelectedModel(context: Context): ModelInfo {
-            val modelId = prefs(context).getString(KEY_SELECTED_MODEL, ModelInfo.DEFAULT_MODEL.id) ?: ModelInfo.DEFAULT_MODEL.id
-            return ModelInfo.AVAILABLE_MODELS.find { it.id == modelId } ?: ModelInfo.DEFAULT_MODEL
+            val backend = getActiveBackend()
+            val defaultModel = ModelInfo.defaultModelFor(backend)
+            val modelId = prefs(context).getString(KEY_SELECTED_MODEL, defaultModel.id) ?: defaultModel.id
+            return ModelInfo.findModelFor(modelId, backend) ?: defaultModel
         }
 
         fun setSelectedModel(context: Context, modelId: String) {
@@ -552,33 +600,34 @@ class LlamaEngine private constructor(
         }
 
         /**
-         * Rolls the stored model selection forward to [ModelInfo.DEFAULT_MODEL]
-         * once, on the first launch of a build that ships it.
-         *
-         * Only a selection that was never made explicitly is overridden: a
-         * fresh install, or a choice rolled forward by an earlier rollover.
-         * A model the user picked by hand (in the toolbar or in the
-         * configuration page) is always preserved - otherwise every rebuild
-         * with a new default would silently switch the user, e.g. away from
-         * the text-to-image checkpoint they are working with.
+         * Rolls the stored model selection forward to [ModelInfo.defaultModelFor]
+         * once, on the first launch of a build that ships it, or when the stored
+         * selection is an NPU-only bundle on a non-Snapdragon device.
          */
         fun applyDefaultModelIfNeeded(context: Context) {
+            val backend = getActiveBackend()
+            val targetDefault = ModelInfo.defaultModelFor(backend)
             val prefs = prefs(context)
-            val prevApplied = prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null)
-            if (prevApplied == ModelInfo.DEFAULT_MODEL.id) return
             val current = prefs.getString(KEY_SELECTED_MODEL, null)
-            val editor = prefs.edit().putString(KEY_DEFAULT_MODEL_APPLIED, ModelInfo.DEFAULT_MODEL.id)
-            // Roll forward to the new default on fresh installs, or when the
-            // user is still sitting on the previous auto-applied default and
-            // has not downloaded it yet. Any downloaded or manually picked
-            // model is preserved.
-            val currentModel = current?.let { id -> ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id } }
+            val currentSupported = ModelInfo.findModelFor(current, backend)
+            if (_backendProbed.value && current != null && currentSupported == null) {
+                // Stored selection is NPU-only and unsupported on this device;
+                // fall back cleanly to the GPU/CPU default.
+                prefs.edit()
+                    .putString(KEY_SELECTED_MODEL, targetDefault.id)
+                    .putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
+                    .apply()
+                return
+            }
+            val prevApplied = prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null)
+            if (prevApplied == targetDefault.id) return
+            val editor = prefs.edit().putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
             val untouchedDefault = current != null &&
                 prevApplied != null &&
                 current == prevApplied &&
-                (currentModel == null || !modelsExist(context, currentModel))
+                (currentSupported == null || !modelsExist(context, currentSupported))
             if (current == null || untouchedDefault) {
-                editor.putString(KEY_SELECTED_MODEL, ModelInfo.DEFAULT_MODEL.id)
+                editor.putString(KEY_SELECTED_MODEL, targetDefault.id)
             }
             editor.apply()
         }
@@ -630,7 +679,7 @@ class LlamaEngine private constructor(
             File(context.filesDir, MODEL_SUBDIR).absolutePath
 
         fun modelDirFor(context: Context, model: ModelInfo): String =
-            File(modelDir(context), model.id).absolutePath
+            File(modelDir(context), model.effectiveDirName).absolutePath
 
         fun modelPath(context: Context): String = modelPath(context, getSelectedModel(context))
 
@@ -1346,11 +1395,13 @@ class LlamaEngine private constructor(
             context: Context,
             modelId: String,
             onProgress: (DownloadProgress) -> Unit
-        ) = downloadModels(
-            context,
-            ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == modelId } ?: getSelectedModel(context),
-            onProgress
-        )
+        ) {
+            awaitBackendProbed()
+            val backend = getActiveBackend()
+            val model = ModelInfo.findModelFor(modelId, backend)
+                ?: throw IllegalStateException("Model '$modelId' is not supported on backend $backend")
+            downloadModels(context, model, onProgress)
+        }
 
         suspend fun downloadModels(
             context: Context,
@@ -2380,6 +2431,8 @@ class LlamaEngine private constructor(
     }
 
     private external fun init(nativeLibDir: String)
+    private external fun nativeGetActiveBackend(): String
+    private external fun nativeGetBackendDescription(): String
     private external fun setDmaPaceModeNative(mode: Int)
     private external fun getDmaPaceModeNative(): Int
     private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
@@ -2471,6 +2524,16 @@ class LlamaEngine private constructor(
 
                 System.loadLibrary("mobiinfer")
                 init(nativeLibDir)
+                val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
+                    .getOrDefault(RuntimeBackend.CPU)
+                val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
+                backendInitError = null
+                activeBackendDescription = probedDesc
+                _activeBackend.value = probedBackend
+                _backendProbed.value = true
+                applyDefaultModelIfNeeded(context)
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($probedDesc)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$probedDesc")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)
@@ -2479,10 +2542,16 @@ class LlamaEngine private constructor(
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
             } catch (e: LinkageError) {
                 Log.e(TAG, "Native library is incompatible with this device", e)
-                _state.value = LlamaState.Error(RuntimeException(
-                    "无法加载本地推理库，请检查安装包与设备兼容性。", e))
+                val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
+                backendInitError = wrapped
+                _activeBackend.value = RuntimeBackend.CPU
+                _backendProbed.value = true
+                _state.value = LlamaState.Error(wrapped)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
+                backendInitError = e
+                _activeBackend.value = RuntimeBackend.CPU
+                _backendProbed.value = true
                 _state.value = LlamaState.Error(e)
             }
         }
@@ -2565,7 +2634,17 @@ class LlamaEngine private constructor(
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
                     if (it != 0) throw RuntimeException("Failed to prepare resources (code: $it)")
                 }
-                Log.i(TAG, "Model loaded!")
+                val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
+                    .getOrDefault(getActiveBackend())
+                val actualDesc = runCatching { nativeGetBackendDescription() }
+                    .getOrDefault(getActiveBackendDescription())
+                loadedBackend = actualBackend
+                loadedBackendDescription = actualDesc
+                Log.i(TAG, "Model loaded on $actualBackend ($actualDesc)!")
+                DebugLogBridge.dump(
+                    "backend",
+                    "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
+                )
                 loadedModelId = modelInfo.id
                 _readyForSystemPrompt = true
                 _cancelGeneration = false
@@ -2579,6 +2658,8 @@ class LlamaEngine private constructor(
                     unload()
                 }
                 loadedModelId = null
+                loadedBackend = null
+                loadedBackendDescription = ""
                 _mmprojLoaded = false
                 _state.value = LlamaState.Error(e)
                 throw e
@@ -3217,6 +3298,8 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.UnloadingModel
             unload()
             loadedModelId = null
+            loadedBackend = null
+            loadedBackendDescription = ""
             _state.value = LlamaState.Initialized
             Log.i(TAG, "Model unloaded")
         }

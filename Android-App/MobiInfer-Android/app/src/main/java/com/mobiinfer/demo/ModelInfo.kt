@@ -2,6 +2,49 @@ package com.mobiinfer.demo
 
 import android.content.Context
 
+/** Active inference accelerator selected at native backend init time. */
+enum class RuntimeBackend {
+    NPU_HEXAGON,
+    GPU_VULKAN,
+    CPU;
+
+    val isHexagonNpu: Boolean
+        get() = this == NPU_HEXAGON
+
+    companion object {
+        fun fromNativeCode(code: String?): RuntimeBackend = when (code?.uppercase()) {
+            "NPU_HEXAGON" -> NPU_HEXAGON
+            "GPU_VULKAN" -> GPU_VULKAN
+            else -> CPU
+        }
+    }
+}
+
+/**
+ * Un-tiled standard GGUF repository paired with a Hexagon-tiled NPU bundle.
+ *
+ * On devices without a Qualcomm Snapdragon Hexagon NPU (`HTP0`), [ModelInfo]
+ * resolves to this variant so the downloader pulls standard un-tiled weights
+ * usable by the mobile Vulkan GPU or ARM CPU backend instead of HTP-tiled
+ * expert packs.
+ */
+data class StandardWeightVariant(
+    val msRepo: String,
+    val hfRepo: String? = null,
+    val msBranch: String = "master",
+    val hfBranch: String = "main",
+    val ggufFileName: String,
+    val ggufBytes: Long? = null,
+    val ggufMd5: String? = null,
+    val mmprojFileName: String? = null,
+    val mmprojBytes: Long? = null,
+    val mmprojMd5: String? = null,
+    val totalBytes: Long = 0L,
+    val bundleManifestFile: String? = null,
+    val displayNameGpu: String? = null,
+    val displayNameCpu: String? = null,
+)
+
 /**
  * Metadata for a downloadable MiniCPM-V variant.
  *
@@ -147,8 +190,87 @@ data class ModelInfo(
      * Default CFG scale for a text-to-image checkpoint. Null keeps the
      * app-wide default.
      */
-    val defaultCfg: Float? = null
+    val defaultCfg: Float? = null,
+    /**
+     * Optional standard un-tiled GGUF variant for non-Snapdragon devices
+     * (mobile Vulkan GPU / ARM CPU fallback).
+     */
+    val standardVariant: StandardWeightVariant? = null,
+    /**
+     * Optional on-disk subdirectory override under `files/models/`. Null uses
+     * [id]. Standard un-tiled variants use `${id}-std` so toggling backends on
+     * a developer device never collides with an existing HTP-tiled bundle.
+     */
+    val storageDirName: String? = null,
 ) {
+    /** Effective subdirectory name under `files/models/`. */
+    val effectiveDirName: String
+        get() = storageDirName ?: id
+
+    /** True when this model can run on [backend] (either natively or via [standardVariant]). */
+    fun isSupportedOn(backend: RuntimeBackend): Boolean {
+        if (backend.isHexagonNpu) return true
+        if (isImage) return false
+        return expertsDirectory == null || standardVariant != null
+    }
+
+    /**
+     * Returns the variant of this model appropriate for [backend].
+     *
+     * On Snapdragon Hexagon NPU devices (`NPU_HEXAGON`) this returns `this`
+     * unchanged. On non-Snapdragon devices (`GPU_VULKAN` / `CPU`), models with
+     * a [standardVariant] automatically switch to their un-tiled GGUF repo and
+     * drop HTP-only `expertsDirectory` / `draftFileName` requirements.
+     */
+    fun resolvedForBackend(backend: RuntimeBackend): ModelInfo {
+        if (backend.isHexagonNpu) return this
+        val std = standardVariant
+        if (std != null) {
+            val resolvedName = when (backend) {
+                RuntimeBackend.GPU_VULKAN -> std.displayNameGpu
+                    ?: displayName.replace(", NPU)", ", GPU)")
+                RuntimeBackend.CPU -> std.displayNameCpu
+                    ?: displayName.replace(", NPU)", ", CPU)")
+                RuntimeBackend.NPU_HEXAGON -> displayName
+            }
+            return copy(
+                displayName = resolvedName,
+                ggufFileName = std.ggufFileName,
+                mmprojFileName = std.mmprojFileName,
+                hfRepo = std.hfRepo,
+                msRepo = std.msRepo,
+                hfBranch = std.hfBranch,
+                msBranch = std.msBranch,
+                ggufRemoteName = null,
+                mmprojRemoteName = null,
+                directGgufUrl = null,
+                directMmprojUrl = null,
+                ggufMd5 = std.ggufMd5,
+                mmprojMd5 = std.mmprojMd5,
+                ggufBytes = std.ggufBytes,
+                mmprojBytes = std.mmprojBytes,
+                expertsDirectory = null,
+                expertsLayerCount = 0,
+                expertsManifestSha256 = null,
+                draftFileName = null,
+                draftSha256 = null,
+                supplementalDraftSha256 = null,
+                totalBytes = if (std.totalBytes > 0L) std.totalBytes else (std.ggufBytes ?: 0L) + (std.mmprojBytes ?: 0L),
+                bundleManifestFile = std.bundleManifestFile,
+                storageDirName = "${id}-std",
+            )
+        }
+        if (expertsDirectory == null && !isImage) {
+            val tag = if (backend == RuntimeBackend.GPU_VULKAN) "GPU" else "CPU"
+            val labeledName = if (displayName.endsWith(")")) {
+                displayName.dropLast(1) + ", $tag)"
+            } else {
+                "$displayName ($tag)"
+            }
+            return copy(displayName = labeledName)
+        }
+        return this
+    }
     /** True for text-only models that have no vision projector. */
     val isTextOnly: Boolean
         get() = mmprojFileName == null && acousticFileName == null
@@ -266,7 +388,16 @@ data class ModelInfo(
                 totalBytes = 24_791_840_811L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea"
+                expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
+                standardVariant = StandardWeightVariant(
+                    msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-q2k",
+                    ggufFileName = "Qwen4-35B-A3B-Q2_K.gguf",
+                    ggufBytes = 23_787_228_384L,
+                    ggufMd5 = "fbdb0e4170eaae36177d1a0267c01c13",
+                    totalBytes = 23_787_228_384L,
+                    displayNameGpu = "Qwen4-35B-A3B (Q2_K, GPU)",
+                    displayNameCpu = "Qwen4-35B-A3B (Q2_K, CPU)",
+                )
             ),
             // Qwen4-35B-A3B Q3_K Compact tier. Keeps the legacy `qwen4-35b-a3b`
             // id so users with an earlier non-compact Q3_K download stay
@@ -373,7 +504,16 @@ data class ModelInfo(
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 15_056_594_884L
+                totalBytes = 15_056_594_884L,
+                standardVariant = StandardWeightVariant(
+                    msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-q2k",
+                    ggufFileName = "Qwen3.5-35B-A3B-Q2_K.gguf",
+                    ggufBytes = 13_247_182_592L,
+                    ggufMd5 = "8b1a05e45e893cd88d66dc43b85fe298",
+                    totalBytes = 13_247_182_592L,
+                    displayNameGpu = "Qwen3.5-35B-A3B (Q2_K, GPU)",
+                    displayNameCpu = "Qwen3.5-35B-A3B (Q2_K, CPU)",
+                )
             ),
             // Same Qwen3.5-35B-A3B Hexagon bundle at the mid quality tier: Q3_K_M
             // dense weights and experts, imatrix-weighted. 41 tiled layers, i.e.
@@ -477,5 +617,30 @@ data class ModelInfo(
         // The default selection is Qwen4-35B-A3B Q2_K (first in AVAILABLE_MODELS).
         val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-q2k" }
             ?: AVAILABLE_MODELS.first()
+
+        /** Models runnable on [backend], resolved to their backend-appropriate weight repos. */
+        fun availableModelsFor(backend: RuntimeBackend): List<ModelInfo> =
+            AVAILABLE_MODELS
+                .filter { it.isSupportedOn(backend) }
+                .map { it.resolvedForBackend(backend) }
+
+        /** Default model for [backend]. Non-Snapdragon devices start on compact Qwen3-VL-4B. */
+        fun defaultModelFor(backend: RuntimeBackend): ModelInfo {
+            val models = availableModelsFor(backend)
+            if (backend.isHexagonNpu) {
+                return models.firstOrNull { it.id == DEFAULT_MODEL.id } ?: models.first()
+            }
+            return models.firstOrNull { it.id == "qwen3-vl-4b-instruct" }
+                ?: models.firstOrNull { it.id == DEFAULT_MODEL.id }
+                ?: DEFAULT_MODEL.resolvedForBackend(backend)
+        }
+
+        /** Looks up [modelId] resolved for [backend], or null when unsupported on [backend]. */
+        fun findModelFor(modelId: String?, backend: RuntimeBackend): ModelInfo? {
+            if (modelId.isNullOrBlank()) return null
+            val raw = AVAILABLE_MODELS.firstOrNull { it.id == modelId } ?: return null
+            if (!raw.isSupportedOn(backend)) return null
+            return raw.resolvedForBackend(backend)
+        }
     }
 }

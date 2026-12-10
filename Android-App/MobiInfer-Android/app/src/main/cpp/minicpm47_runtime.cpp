@@ -882,6 +882,13 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
     p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
     p.mmproj_use_gpu = impl->vision_htp;
+    if (impl->vision_htp) {
+        // Pin vision explicitly to HTP0 so a co-registered Vulkan GPU never steals
+        // vision offloading away from Hexagon on Snapdragon devices.
+        setenv("MTMD_BACKEND_DEVICE", "HTP0", 1);
+    } else {
+        unsetenv("MTMD_BACKEND_DEVICE");
+    }
     if (impl->image_min_tokens > 0) p.image_min_tokens = impl->image_min_tokens;
     p.image_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
     p.enable_reasoning = 0;
