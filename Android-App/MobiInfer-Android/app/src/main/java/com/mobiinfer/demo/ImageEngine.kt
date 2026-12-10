@@ -78,6 +78,54 @@ class ImageEngine private constructor(
                 if (instance === engine) instance = null
             }
         }
+
+        private val DEFAULT_SHIPPED_IMAGE_SKELS = setOf("v79", "v81", "v85")
+
+        /**
+         * Resolves the `GGML_HEXAGON_ARCH` value to pass to the vendored
+         * sdcpp-hexagon backend, or `null` to leave it unset so the backend
+         * queries `htpdrv_get_arch()` directly from the DSP at runtime.
+         */
+        internal fun resolveHexagonArch(
+            soc: String,
+            availableSkels: Set<String> = DEFAULT_SHIPPED_IMAGE_SKELS,
+        ): Pair<String?, String> {
+            val mapped = when {
+                soc.contains("SM8975", true) -> "v85"   // Snapdragon 8 Elite Gen 6 / next-gen flagship
+                soc.contains("SM8850", true) -> "v81"   // 8 Elite Gen 5
+                soc.contains("SM8750", true) -> "v79"   // 8 Elite
+                soc.contains("SM8650", true) -> "v75"   // 8 Gen 3
+                soc.contains("SM8635", true) -> "v75"   // 8s Gen 3
+                soc.contains("SM7675", true) -> "v75"   // 7+ Gen 3
+                soc.contains("SM7550", true) -> "v75"   // 7 Gen 3
+                soc.contains("SM8550", true) -> "v73"   // 8 Gen 2
+                soc.contains("SM8475", true) -> "v73"   // 8+ Gen 1
+                soc.contains("SM8450", true) -> "v73"   // 8 Gen 1
+                else -> null
+            }
+            val shippedLabel = availableSkels.sorted().joinToString(",")
+            if (mapped == null) {
+                return null to "unrecognised SoC '$soc'; leaving GGML_HEXAGON_ARCH unset for DSP auto-detect (shipped skels: $shippedLabel)"
+            }
+            if (mapped in availableSkels) {
+                return mapped to "SoC '$soc' -> $mapped"
+            }
+            val targetNum = mapped.removePrefix("v").toIntOrNull()
+            val fallback = if (targetNum != null) {
+                availableSkels
+                    .mapNotNull { s -> s.removePrefix("v").toIntOrNull()?.let { it to s } }
+                    .filter { (num, _) -> num <= targetNum }
+                    .maxByOrNull { (num, _) -> num }
+                    ?.second
+            } else {
+                null
+            }
+            return if (fallback != null) {
+                fallback to "SoC '$soc' maps to $mapped, not in shipped skels ($shippedLabel); falling back to $fallback"
+            } else {
+                null to "SoC '$soc' maps to $mapped, no compatible skel in ($shippedLabel); leaving GGML_HEXAGON_ARCH unset for DSP auto-detect"
+            }
+        }
     }
 
     // Dedicated single thread: native work must stay serialised, but it must
@@ -251,7 +299,9 @@ class ImageEngine private constructor(
                 val hexArch = hexagonArchForDevice()
                 System.loadLibrary("imagegen")
                 nativeSetenv("GGML_HEXAGON_HOSTBUF", "1")
-                nativeSetenv("GGML_HEXAGON_ARCH", hexArch)
+                if (hexArch != null) {
+                    nativeSetenv("GGML_HEXAGON_ARCH", hexArch)
+                }
                 // Headroom on the device budget: the residency planner keeps this
                 // much headroom for scratch the graph does not declare. sdcpp's
                 // generic default is 512 MB, which on a 4 GiB DSP is more than
@@ -350,20 +400,29 @@ class ImageEngine private constructor(
         Log.i(TAG, "Image engine freed")
     }
 
-    // GGML_HEXAGON_ARCH: which DSP skel the HTP backend loads.
-    private fun hexagonArchForDevice(): String {
+    private fun discoverShippedImageSkels(): Set<String> {
+        val dir = File(context.applicationInfo.nativeLibraryDir)
+        val found = dir.listFiles()
+            ?.mapNotNull { file ->
+                val name = file.name
+                if (name.startsWith("libggml-htp-img-v") && name.endsWith(".so")) {
+                    name.removePrefix("libggml-htp-img-").removeSuffix(".so")
+                } else {
+                    null
+                }
+            }
+            ?.toSet()
+            .orEmpty()
+        return if (found.isNotEmpty()) found else DEFAULT_SHIPPED_IMAGE_SKELS
+    }
+
+    // GGML_HEXAGON_ARCH: which DSP skel the HTP backend loads, or null to let
+    // vendor/sdcpp-hexagon auto-detect via htpdrv_get_arch().
+    private fun hexagonArchForDevice(): String? {
         val soc = LlamaEngine.deviceSocModel
-        val arch = when (soc.take(6).uppercase()) {
-            "SM8550" -> "v73"
-            "SM8650" -> "v75"
-            "SM8750" -> "v79"
-            "SM8850" -> "v81"
-            "SM8975" -> "v85"
-            else -> null
-        }
-        check(arch != null && File(context.applicationInfo.nativeLibraryDir, "libggml-htp-img-$arch.so").isFile) {
-            context.getString(R.string.imagegen_unsupported_chipset, soc.ifBlank { "—" })
-        }
+        val availableSkels = discoverShippedImageSkels()
+        val (arch, reason) = resolveHexagonArch(soc, availableSkels)
+        CriticalLog.log("imagegen", reason)
         return arch
     }
 

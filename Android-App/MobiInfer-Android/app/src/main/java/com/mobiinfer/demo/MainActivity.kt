@@ -2691,6 +2691,7 @@ class MainActivity : AppCompatActivity() {
                 loadedModelId = model.id
             } catch (e: Exception) {
                 Log.e(TAG, "Error loading model", e)
+                runCatching { engine.unloadModel() }
                 engine.resetToInitialized()
                 hasAutoLoaded = false
                 withContext(Dispatchers.Main) {
@@ -3303,9 +3304,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // A different model may still be loaded (selection is lazy), so
-                // drop it before loading the newly selected one.
-                if (isModelReady) {
+                // A different model may still be loaded (selection is lazy), or a
+                // previous generation/load may have left the engine in Error with
+                // native resources still held. Drop them before loading fresh.
+                if (isModelReady ||
+                    engine.state.value is LlamaState.ModelReady ||
+                    engine.state.value is LlamaState.Error
+                ) {
                     runCatching { engine.unloadModel() }
                     isModelReady = false
                     loadedModelId = null
@@ -3340,6 +3345,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Inline model load failed", e)
+                runCatching { engine.unloadModel() }
                 withContext(Dispatchers.Main) {
                     isInlineModelLoad = false
                     chatAdapter.clearActiveAiMessage()
@@ -3846,7 +3852,9 @@ class MainActivity : AppCompatActivity() {
         enableInput(false)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                if (engine.state.value is LlamaState.ModelReady) {
+                if (engine.state.value is LlamaState.ModelReady ||
+                    engine.state.value is LlamaState.Error
+                ) {
                     engine.unloadModel()
                 }
             } catch (e: Exception) {

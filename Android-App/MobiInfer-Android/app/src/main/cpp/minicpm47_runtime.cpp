@@ -139,6 +139,7 @@ struct MiniCPM47Runtime::Impl {
     std::thread worker;
     std::mutex failure_mutex;
     std::string worker_failure;
+    std::string last_error;
 
     bool failed() {
         std::lock_guard<std::mutex> lock(failure_mutex);
@@ -857,12 +858,16 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
-    const int n_htp = mobiinfer_htp_session_count();
+    const int requested_htp = mobiinfer_htp_session_count();
     ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
-    ggml_backend_dev_t htp1 = n_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
-    if (!htp0 || (n_htp > 1 && !htp1)) {
-        throw std::runtime_error(std::string("MiniCPM-V 4.7 requires HTP0")
-                                 + (n_htp > 1 ? " and HTP1" : ""));
+    ggml_backend_dev_t htp1 = requested_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
+    if (!htp0) {
+        throw std::runtime_error("MoE runtime requires HTP0, but Hexagon backend did not expose HTP0");
+    }
+    int n_htp = requested_htp;
+    if (n_htp > 1 && !htp1) {
+        LOGw("MiniCPM47 runtime: requested %d HTP sessions but HTP1 is unavailable; falling back to single HTP0", n_htp);
+        n_htp = 1;
     }
     p.devices = {htp0, htp1, nullptr};
     if (n_htp > 1) {
@@ -1220,6 +1225,7 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
 }
 
 bool MiniCPM47Runtime::start() {
+    impl->last_error.clear();
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
     common_log_set_timestamps(common_log_main(), true);
     impl->server = std::make_unique<server_context>();
@@ -1229,18 +1235,37 @@ bool MiniCPM47Runtime::start() {
          impl->params.n_batch, impl->params.n_ubatch, impl->params.speculative.draft.n_max,
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
-    if (!impl->server->load_model(impl->params)) {
-        if (impl->dspark) {
-            LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
-                 "retrying without it (see preceding loader errors for cause)");
-            impl->dspark = false;
-            impl->params.speculative.types.clear();
-            impl->params.speculative.draft.mparams.path.clear();
-            impl->server = std::make_unique<server_context>();
-            if (!impl->server->load_model(impl->params)) return false;
-        } else {
-            return false;
-        }
+    bool loaded = impl->server->load_model(impl->params);
+    if (!loaded && impl->dspark) {
+        LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
+             "retrying without it (see preceding loader errors for cause)");
+        impl->server.reset();
+        impl->dspark = false;
+        impl->params.speculative.types.clear();
+        impl->params.speculative.draft.mparams.path.clear();
+        impl->server = std::make_unique<server_context>();
+        loaded = impl->server->load_model(impl->params);
+    }
+    if (!loaded && impl->vision_htp && !impl->params.mmproj.path.empty()) {
+        LOGw("MoE runtime: load_model failed with vision on HTP; retrying with vision projector on CPU");
+        impl->server.reset();
+        impl->vision_htp = false;
+        impl->params.mmproj_use_gpu = false;
+        impl->server = std::make_unique<server_context>();
+        loaded = impl->server->load_model(impl->params);
+    }
+    if (!loaded) {
+        impl->server.reset();
+        std::ostringstream oss;
+        oss << "server_context::load_model failed (model="
+            << std::filesystem::path(impl->params.model.path).filename().string()
+            << ", budget=" << impl->memory_budget_mb << "MB"
+            << ", cache=" << impl->cache_slots
+            << ", vision=" << (impl->params.mmproj.path.empty() ? "none" : (impl->vision_htp ? "HTP" : "CPU"))
+            << ", dspark=" << (impl->dspark ? 1 : 0) << ")";
+        impl->last_error = oss.str();
+        LOGe("MoE runtime: %s", impl->last_error.c_str());
+        return false;
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
     // Only register the worker-thread pressure hook when an elastic mode is
@@ -1266,6 +1291,8 @@ bool MiniCPM47Runtime::start() {
     });
     return true;
 }
+
+std::string MiniCPM47Runtime::lastError() const { return impl->last_error; }
 
 void MiniCPM47Runtime::setThinking(bool enabled) { impl->thinking = enabled; }
 

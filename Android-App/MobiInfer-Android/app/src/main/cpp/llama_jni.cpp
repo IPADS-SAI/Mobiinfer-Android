@@ -137,10 +137,73 @@ static int detect_htp_sessions(std::string & soc_out) {
         return fallback();
     }
 
+    int active_nsp = 0;
+    std::vector<htp_probe::domain> domains((size_t) req.sys.num_domains);
+    req.sys.domains     = domains.data();
+    req.sys.max_domains = (int) domains.size();
+    if (rsr(&req) == 0) {
+        const int count = std::min(req.sys.num_domains, (int) domains.size());
+        for (int i = 0; i < count; ++i) {
+            if (domains[i].type == htp_probe::FASTRPC_NSP && domains[i].status != 0) {
+                ++active_nsp;
+            }
+        }
+        LOGi("FastRPC reports %d active NSP domain(s) (total=%d)", active_nsp, count);
+        return active_nsp >= 2 ? 2 : 1;
+    }
+
     const int n = req.sys.num_domains;
-    LOGi("FastRPC reports %d NSP domain(s)", n);
+    LOGi("FastRPC reports %d NSP domain(s) (status detail unavailable)", n);
     return n >= 2 ? 2 : 1;
 }
+
+static std::mutex  g_last_error_mutex;
+static std::string g_last_error;
+static std::string g_last_log_error;
+static std::string g_soc_model;
+
+static int query_hexagon_arch();
+
+static void clear_last_error() {
+    std::lock_guard<std::mutex> lock(g_last_error_mutex);
+    g_last_error.clear();
+    g_last_log_error.clear();
+}
+
+static void set_last_error(const std::string & msg) {
+    std::lock_guard<std::mutex> lock(g_last_error_mutex);
+    g_last_error = msg;
+}
+
+static std::string format_last_error() {
+    std::string primary;
+    std::string log_err;
+    std::string soc;
+    {
+        std::lock_guard<std::mutex> lock(g_last_error_mutex);
+        primary = g_last_error;
+        log_err = g_last_log_error;
+        soc     = g_soc_model;
+    }
+    const int arch = query_hexagon_arch();
+    std::ostringstream oss;
+    oss << "[soc=" << (soc.empty() ? "unknown" : soc)
+        << ", arch=" << (arch > 0 ? ("v" + std::to_string(arch)) : "unavailable")
+        << ", htp=" << g_htp_sessions << "] ";
+    if (!primary.empty()) {
+        oss << primary;
+        if (!log_err.empty() && primary.find(log_err) == std::string::npos) {
+            oss << " | " << log_err;
+        }
+    } else if (!log_err.empty()) {
+        oss << log_err;
+    } else {
+        return {};
+    }
+    return oss.str();
+}
+
+static void unload_native_state();
 
 // Exposed to minicpm47_runtime.cpp so the MoE runtime picks the same number
 // of HTP devices as the JNI layer.
@@ -556,10 +619,22 @@ static void apply_minicpm5_thinking_suffix(std::string &prompt) {
 static std::atomic<bool> g_htp_load_rejected{false};
 
 static void llama_jni_log_callback(enum ggml_log_level level, const char * text, void * user) {
-    if (level == GGML_LOG_LEVEL_ERROR && text &&
-        std::strstr(text, "ggml-hex:") && std::strstr(text, "failed to open session") &&
-        std::strstr(text, "0x80000406")) {
-        g_htp_load_rejected.store(true);
+    if (level == GGML_LOG_LEVEL_ERROR && text && *text) {
+        if (std::strstr(text, "ggml-hex:") && std::strstr(text, "failed to open session") &&
+            std::strstr(text, "0x80000406")) {
+            g_htp_load_rejected.store(true);
+        }
+        std::string line(text);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            if (line.size() > 256) {
+                line.resize(256);
+            }
+            std::lock_guard<std::mutex> lock(g_last_error_mutex);
+            g_last_log_error = std::move(line);
+        }
     }
     if (user) {
         common_log_default_callback(level, text, nullptr);
@@ -580,7 +655,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
     g_allow_htp = allowHtp == JNI_TRUE;
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
-    mtmd_log_set(minicpm_android_log_callback, nullptr);
+    mtmd_log_set(llama_jni_log_callback, nullptr);
 
     try {
         const auto *native_path = env->GetStringUTFChars(nativeLibDir, 0);
@@ -595,9 +670,18 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // one on single-CDSP SoCs (8 Gen 5 / SM8850). Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
-        g_htp_sessions = g_allow_htp ? detect_htp_sessions(soc_model) : 0;
-        if (!g_allow_htp) {
+        if (g_allow_htp) {
+            g_htp_sessions = detect_htp_sessions(soc_model);
+        } else {
+            char soc_buf[PROP_VALUE_MAX] = {0};
+            __system_property_get("ro.soc.model", soc_buf);
+            soc_model = soc_buf;
+            g_htp_sessions = 0;
             LOGi("HTP disabled by Android chipset policy; using Standard GGUF");
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_last_error_mutex);
+            g_soc_model = soc_model;
         }
         setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
         LOGi("HTP sessions: %d (ro.soc.model=%s)", g_htp_sessions, soc_model.c_str());
@@ -901,10 +985,22 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, job
 }
 
 extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unused*/) {
+    const std::string err = format_last_error();
+    return env->NewStringUTF(err.c_str());
+}
+
+extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
                                                 jstring jexperts_path, jint memory_budget_mb, jint context_size) {
     g_htp_load_rejected.store(false);
+    clear_last_error();
+    if (g_moe_runtime || g_model || g_context || g_ctx_vision) {
+        LOGw("%s: cleaning up stale native state before loading new model", __func__);
+        unload_native_state();
+    }
     RuntimeBackend active_backend = refresh_runtime_backend();
     llama_model_params model_params = llama_model_default_params();
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
@@ -924,8 +1020,10 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     g_minicpmv_version = 0;
 
     if (g_moe && active_backend != RuntimeBackend::NPU_HEXAGON) {
-        LOGe("HTP tiled expert bundle cannot run on backend %s; switch to standard un-tiled GGUF",
-             runtime_backend_code(active_backend));
+        const std::string msg = std::string("HTP tiled expert bundle cannot run on backend ") +
+            runtime_backend_code(active_backend) + "; switch to standard un-tiled GGUF";
+        LOGe("%s", msg.c_str());
+        set_last_error(msg);
         return 3;
     }
 
@@ -954,6 +1052,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     FILE *f = fopen(model_path, "rb");
     if (!f) {
         LOGe("%s: Cannot open model file! Permission denied or file not found: %s", __func__, model_path);
+        set_last_error(std::string("Cannot open model file: ") + model_path);
         env->ReleaseStringUTFChars(jmodel_path, model_path);
         return 1;
     }
@@ -996,18 +1095,18 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         if (limit_dense_offload) {
             model_params.no_host = true;
         }
-        const bool dual_htp = g_moe && g_htp_sessions > 1;
+        bool dual_htp = g_moe && g_htp_sessions > 1;
         devices[0] = ggml_backend_dev_by_name("HTP0");
         devices[1] = dual_htp ? ggml_backend_dev_by_name("HTP1") : nullptr;
         if (!devices[0]) {
             LOGe("Hexagon backend did not expose HTP0");
+            set_last_error("Hexagon backend did not expose HTP0");
             env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 3;
         }
         if (dual_htp && !devices[1]) {
-            LOGe("Dual-CDSP tiled experts require HTP0 and HTP1");
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
-            return 3;
+            LOGw("Requested dual HTP sessions but HTP1 is unavailable; falling back to single HTP0");
+            dual_htp = false;
         }
         model_params.devices = devices;
         if (dual_htp) {
@@ -1075,6 +1174,12 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
         } catch (const std::exception & e) {
             LOGe("MoE runtime: configuration failed: %s", e.what());
+            set_last_error(std::string("MoE configuration failed: ") + e.what());
+            env->ReleaseStringUTFChars(jmodel_path, model_path);
+            return 4;
+        } catch (...) {
+            LOGe("MoE runtime: configuration failed: unknown native error");
+            set_last_error("MoE configuration failed: unknown native error");
             env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 4;
         }
@@ -1098,6 +1203,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     env->ReleaseStringUTFChars(jmodel_path, model_path);
     if (!model) {
         LOGe("%s: llama_model_load_from_file returned null! Check logcat for llama.cpp internal errors.", __func__);
+        set_last_error("llama_model_load_from_file returned null");
         return 2;
     }
     g_model = model;
@@ -1112,6 +1218,7 @@ JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
                                                         jstring jmmproj_path,
                                                         jint jimage_max_slice_nums) {
+    clear_last_error();
     if (g_moe_runtime) {
         const char *path = env->GetStringUTFChars(jmmproj_path, nullptr);
         g_moe_runtime->setVisionPath(path);
@@ -1120,6 +1227,7 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     }
     if (!g_model) {
         LOGe("%s: Base model must be loaded first!", __func__);
+        set_last_error("Base model must be loaded first");
         return 1;
     }
 
@@ -1184,6 +1292,7 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
 
     if (!g_ctx_vision) {
         LOGe("%s: Failed to load mmproj model!", __func__);
+        set_last_error("mtmd_init_from_file failed");
         return 2;
     }
     g_loaded_mmproj_path = std::move(loaded_mmproj);
@@ -1320,9 +1429,12 @@ extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/) {
     g_htp_load_rejected.store(false);
+    clear_last_error();
     if (g_moe_runtime) {
         try {
             if (!g_moe_runtime->start()) {
+                const std::string detail = g_moe_runtime->lastError();
+                set_last_error(detail.empty() ? "MoE runtime startup failed" : detail);
                 return 1;
             }
             LOGi("MoE window stats after prepare: %s",
@@ -1330,6 +1442,11 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
             return 0;
         } catch (const std::exception & e) {
             LOGe("MoE runtime: startup failed: %s", e.what());
+            set_last_error(std::string("MoE startup exception: ") + e.what());
+            return 1;
+        } catch (...) {
+            LOGe("MoE runtime: startup failed: unknown native exception");
+            set_last_error("MoE startup exception: unknown native error");
             return 1;
         }
     }
@@ -1379,13 +1496,17 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
                 g_ctx_vision = mtmd_init_from_file(g_loaded_mmproj_path.c_str(), g_model, mparams);
                 if (!g_ctx_vision) {
                     LOGe("%s: CPU fallback failed to reload mmproj", __func__);
+                    set_last_error("CPU fallback failed to reload mmproj");
                     return 1;
                 }
             }
             context = init_context(g_model, n_ctx);
         }
     }
-    if (!context) { return 1; }
+    if (!context) {
+        set_last_error("llama_init_from_model returned null");
+        return 1;
+    }
     g_context = context;
     g_n_ctx = n_ctx;
     g_batch = llama_batch_init(g_batch_size, 0, 1);
@@ -3008,9 +3129,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeMoeStats(JNIEnv * env, jobject /*unuse
     return env->NewStringUTF(g_moe_runtime->moeWindowStatsJson().c_str());
 }
 
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv * /*env*/, jobject /*unused*/) {
+static void unload_native_state() {
     if (g_moe_runtime) {
         g_moe_runtime.reset();
         g_moe = false;
@@ -3043,6 +3162,12 @@ Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv * /*env*/, jobject /*unused*/)
     g_experts_path.clear();
     g_loaded_model_path.clear();
     g_loaded_mmproj_path.clear();
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv * /*env*/, jobject /*unused*/) {
+    unload_native_state();
 }
 
 extern "C"
