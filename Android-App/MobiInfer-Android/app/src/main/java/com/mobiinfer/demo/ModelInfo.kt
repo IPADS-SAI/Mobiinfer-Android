@@ -91,6 +91,14 @@ data class ModelInfo(
      * decoding.
      */
     val draftFileName: String? = null,
+    /**
+     * Optional SHA-256 of [draftFileName] inside a bundle. When an already-
+     * downloaded bundle's draft is updated upstream without changing
+     * [expertsManifestSha256], a mismatch flags the row as update-available so
+     * existing users can tap Update to overwrite only the ~234 MB draft while
+     * reusing matching dense weights and expert layers.
+     */
+    val draftSha256: String? = null,
     /** Checksum for a draft uploaded separately from the bundle manifest. */
     val supplementalDraftSha256: String? = null,
     /**
@@ -254,6 +262,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "d3996833a50296515e98b41d0172da75cb0aeb71ad769df7f14fb0a4d09e5073",
                 totalBytes = 24_791_840_811L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,

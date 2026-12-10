@@ -3736,10 +3736,10 @@ class MainActivity : AppCompatActivity() {
         multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
     ) {
         if (!::engine.isInitialized) return
-        val mode = if (resumed && !multiWindow) {
-            LlamaEngine.DMA_PACE_MODE_OFF
-        } else {
+        val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || !resumed || multiWindow) {
             LlamaEngine.DMA_PACE_MODE_HYBRID
+        } else {
+            LlamaEngine.DMA_PACE_MODE_OFF
         }
         engine.setDmaPaceMode(mode)
     }

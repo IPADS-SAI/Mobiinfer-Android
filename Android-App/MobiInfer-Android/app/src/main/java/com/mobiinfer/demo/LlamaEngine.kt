@@ -91,6 +91,8 @@ class LlamaEngine private constructor(
         private const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
         private const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
         private const val KEY_CONTEXT_SIZE = "context_size_tokens"
+        private const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
+        private const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
         const val MIN_MEMORY_BUDGET_MB = 5200
         const val DEFAULT_MEMORY_BUDGET_MB = 10200
         const val ABSOLUTE_MAX_MEMORY_BUDGET_MB = 13000
@@ -189,6 +191,23 @@ class LlamaEngine private constructor(
             val editor = prefs(context).edit().putInt(KEY_CONTEXT_SIZE, value)
             if (value != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
             editor.apply()
+        }
+
+        fun isElasticResizeEnabled(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_ELASTIC_RESIZE, false)
+
+        fun setElasticResizeEnabled(context: Context, enabled: Boolean) {
+            val current = isElasticResizeEnabled(context)
+            val editor = prefs(context).edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
+            if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
+            editor.apply()
+        }
+
+        fun isForegroundDmaPacingEnabled(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_DMA_PACING, false)
+
+        fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) {
+            prefs(context).edit().putBoolean(KEY_DMA_PACING, enabled).apply()
         }
 
         /** Returns true once after a load-time setting changed. */
@@ -897,20 +916,58 @@ class LlamaEngine private constructor(
         fun isPartial(context: Context, model: ModelInfo): Boolean =
             !modelsExist(context, model) && downloadedBytes(context, model) > 0L
 
+        // Cache of (file length + mtime) -> SHA-256 so checking a ~234 MB draft
+        // for incremental updates does not re-hash the file on every UI refresh.
+        private val fileSha256Cache =
+            java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+
+        private fun cachedSha256(file: File): String {
+            val fingerprint = "${file.length()}:${file.lastModified()}"
+            val key = file.absolutePath
+            val cached = fileSha256Cache[key]
+            if (cached != null && cached.first == fingerprint) {
+                return cached.second
+            }
+            val digest = computeDigest(file, "SHA-256")
+            fileSha256Cache[key] = fingerprint to digest
+            return digest
+        }
+
         /**
-         * True when [model] is fully present on disk (so it remains runnable
-         * and deletable) but its installed expert manifest differs from
-         * [ModelInfo.expertsManifestSha256] (for example, a legacy non-compact
-         * Qwen4 Q3_K download after switching to Q3_K Compact under the same id).
+         * True when [model] is fully present on disk but its installed expert
+         * manifest differs from [ModelInfo.expertsManifestSha256] (for example,
+         * a legacy non-compact Qwen4 Q3_K download after switching to Q3_K Compact).
          */
-        fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean {
+        fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean {
             val expected = model.expertsManifestSha256 ?: return false
             val expertsDir = model.expertsDirectory ?: return false
             if (!modelsExist(context, model)) return false
             val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
             if (!manifest.isFile || !manifest.canRead()) return false
-            return !computeDigest(manifest, "SHA-256").equals(expected, ignoreCase = true)
+            return !cachedSha256(manifest).equals(expected, ignoreCase = true)
         }
+
+        /**
+         * True when [model] is fully present on disk but its installed draft
+         * differs from [ModelInfo.draftSha256] (e.g. an older DFlash2 draft
+         * before on-policy Q2_K fine-tuning).
+         */
+        fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean {
+            val expected = model.draftSha256 ?: return false
+            val draftName = model.draftFileName ?: return false
+            if (!modelsExist(context, model)) return false
+            val draft = File(modelDirFor(context, model), draftName)
+            if (!draft.isFile || !draft.canRead()) return false
+            return !cachedSha256(draft).equals(expected, ignoreCase = true)
+        }
+
+        /**
+         * True when [model] is fully present on disk (so it remains runnable
+         * and deletable) but either its expert manifest or its draft GGUF
+         * differs from the pinned upstream SHA-256.
+         */
+        fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
+            hasExpertsManifestUpdate(context, model) || hasDraftUpdate(context, model)
 
         private fun missingExpertFile(context: Context, model: ModelInfo): File? {
             // Bundle payloads are enumerated by the SHA256SUMS manifest, so the
@@ -1354,7 +1411,7 @@ class LlamaEngine private constructor(
                     ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
                     ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
                 val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
-                val clearingLegacyManifest = hasBundleUpdate(context, model)
+                val clearingLegacyManifest = hasExpertsManifestUpdate(context, model)
                 downloadBundle(
                     context, dir, msBase, bundleManifest, sink,
                     deferManifestPath = manifestRelativePath,
@@ -2313,6 +2370,7 @@ class LlamaEngine private constructor(
     private external fun getDmaPaceModeNative(): Int
     private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
+    private external fun setElasticResizeEnabledNative(enabled: Boolean)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
     // the semantics; the upper layer should pass MIN_IMAGE_SLICE..MAX_IMAGE_SLICE.
     private external fun loadMmproj(mmprojPath: String, imageMaxSliceNums: Int): Int
@@ -2450,6 +2508,7 @@ class LlamaEngine private constructor(
                     }
                 }
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
+                setElasticResizeEnabledNative(isElasticResizeEnabled(context))
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), getContextSize(context))
                 }.let {

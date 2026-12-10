@@ -28,6 +28,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -57,6 +58,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var refreshStatesJob: Job? = null
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -112,6 +114,8 @@ class ModelManagerActivity : AppCompatActivity() {
         setupModelList()
         setupImageScale()
         setupMemoryBudget()
+        setupElasticResize()
+        setupDmaPacing()
         setupContextSize()
         setupImageParameters()
         setupDebugLogs()
@@ -204,9 +208,42 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupElasticResize() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_elastic_resize)
+        toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setElasticResizeEnabled(this, enabled)
+            Toast.makeText(
+                this,
+                if (enabled) R.string.elastic_resize_enabled_toast else R.string.elastic_resize_disabled_toast,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateMemoryBudgetVisibility()
+    }
+
+    private fun setupDmaPacing() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_dma_pacing)
+        toggle.isChecked = LlamaEngine.isForegroundDmaPacingEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setForegroundDmaPacingEnabled(this, enabled)
+            engine.setDmaPaceMode(
+                if (enabled) LlamaEngine.DMA_PACE_MODE_HYBRID else LlamaEngine.DMA_PACE_MODE_OFF
+            )
+            Toast.makeText(
+                this,
+                if (enabled) R.string.dma_pacing_enabled_toast else R.string.dma_pacing_disabled_toast,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     private fun updateMemoryBudgetVisibility() {
+        val isMoe = LlamaEngine.getSelectedModel(this).expertsDirectory != null
         findViewById<View>(R.id.card_memory_budget).visibility =
-            if (LlamaEngine.getSelectedModel(this).expertsDirectory != null) View.VISIBLE else View.GONE
+            if (isMoe) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_elastic_resize).visibility =
+            if (isMoe) View.VISIBLE else View.GONE
         findViewById<Slider>(R.id.slider_context_size).let { slider ->
             val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
             if (slider.value > maxSize) slider.value = maxSize
@@ -522,22 +559,29 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun refreshStates() {
         val runningId = ModelDownloadController.runningModelId()
         val running = ModelDownloadController.status.value as? ModelDownloadController.Status.Running
-        val states = modelsForMode().associate { model ->
-            val ui = when {
-                runningId == model.id ->
-                    ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                LlamaEngine.hasBundleUpdate(this, model) ->
-                    ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
-                LlamaEngine.modelsExist(this, model) ->
-                    ModelRowUi(ModelRowState.READY)
-                LlamaEngine.isPartial(this, model) ->
-                    ModelRowUi(ModelRowState.PAUSED, fractionOf(model))
-                else ->
-                    ModelRowUi(ModelRowState.NOT_DOWNLOADED)
-            }.copy(running = LlamaEngine.loadedModelId == model.id)
-            model.id to ui
+        val models = modelsForMode()
+        val loadedId = LlamaEngine.loadedModelId
+        refreshStatesJob?.cancel()
+        refreshStatesJob = lifecycleScope.launch {
+            val states = withContext(Dispatchers.IO) {
+                models.associate { model ->
+                    val ui = when {
+                        runningId == model.id ->
+                            ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
+                        LlamaEngine.modelsExist(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.READY)
+                        LlamaEngine.isPartial(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.PAUSED, fractionOf(model))
+                        else ->
+                            ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                    }.copy(running = loadedId == model.id)
+                    model.id to ui
+                }
+            }
+            modelAdapter.setStates(states)
         }
-        modelAdapter.setStates(states)
     }
 
     private fun observeDownloads() {

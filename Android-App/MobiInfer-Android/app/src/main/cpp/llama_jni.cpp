@@ -380,6 +380,7 @@ Java_com_mobiinfer_demo_LlamaEngine_readPerformanceStatsNative(
 static int                                g_image_max_slice_nums = 9;
 static int                                g_image_min_tokens = -1;
 static int                                g_image_max_tokens = -1;
+static std::atomic<bool>                  g_elastic_resize_enabled{false};
 
 // Effective n_ctx used to create g_context.  Set by prepare(); reads by
 // the few stay-under-context guards scattered through this file.  Kept
@@ -752,7 +753,8 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         try {
             g_moe_runtime = std::make_unique<MiniCPM47Runtime>(
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
-                g_image_min_tokens, g_image_max_tokens);
+                g_image_min_tokens, g_image_max_tokens,
+                g_elastic_resize_enabled.load(std::memory_order_acquire));
         } catch (const std::exception & e) {
             LOGe("MiniCPM47 configuration failed: %s", e.what());
             env->ReleaseStringUTFChars(jmodel_path, model_path);
@@ -902,6 +904,15 @@ Java_com_mobiinfer_demo_LlamaEngine_setImageTokenLimitsNative(JNIEnv * /*env*/,
     g_image_min_tokens = (int) min_tokens;
     g_image_max_tokens = (int) max_tokens;
     LOGi("%s: image_tokens=%d..%d", __func__, g_image_min_tokens, g_image_max_tokens);
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_setElasticResizeEnabledNative(JNIEnv * /*env*/,
+                                                                  jobject,
+                                                                  jboolean enabled) {
+    g_elastic_resize_enabled.store(enabled != JNI_FALSE, std::memory_order_release);
+    LOGi("%s: elastic_resize=%d", __func__, enabled != JNI_FALSE ? 1 : 0);
 }
 
 static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT_CONTEXT_SIZE) {

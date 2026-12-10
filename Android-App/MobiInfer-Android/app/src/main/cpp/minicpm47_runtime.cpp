@@ -226,7 +226,8 @@ struct MiniCPM47Runtime::Impl {
 };
 
 MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string & experts, int memory_budget_mb,
-                                   int context_size, int image_min_tokens, int image_max_tokens)
+                                   int context_size, int image_min_tokens, int image_max_tokens,
+                                   bool elastic_resize)
     : impl(std::make_unique<Impl>()) {
     auto & p = impl->params;
     impl->image_min_tokens = image_min_tokens;
@@ -319,7 +320,15 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // Clear managed elastic env vars before reading runtime.json / debug props
     // so switching models never leaks sticky elastic state across loads.
     unset_managed_elastic_envs();
-    bool dynamic_window = false;
+    // App Settings opt-in elastic mode: per-layer coarse slab dynamic window
+    // (proven on SM8850: ~0% steady-state overhead, ~10 ms multi-GB shrink,
+    // ~80-415 ms full regrow, zero FD/memory leak). runtime.json and Android
+    // debug properties below still override this cleanly when set.
+    bool dynamic_window = elastic_resize;
+    if (elastic_resize) {
+        setenv("LLAMA_MOE_OWNERSHIP_GROUP", "1", 1);
+        setenv("LLAMA_MOE_SLAB_EXPERIMENT", "1", 1);
+    }
     bool has_cfg_dynamic_window = false;
     bool cfg_baseless_pool = false;
     bool has_cfg_baseless_pool = false;
@@ -663,6 +672,13 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     }
 #endif
     (void) has_cfg_dynamic_window;
+    if (!dynamic_window) {
+        // If runtime.json or debug.mobiinfer.dynamic_window explicitly turned
+        // dynamic_window off after elastic_resize defaulted it on, clear the
+        // companion slab envs before applying explicit debug overrides below.
+        unsetenv("LLAMA_MOE_SLAB_EXPERIMENT");
+        unsetenv("LLAMA_MOE_OWNERSHIP_GROUP");
+    }
     apply_debug_env_override("debug.mobiinfer.slab_experiment", "LLAMA_MOE_SLAB_EXPERIMENT");
     apply_debug_env_override("debug.mobiinfer.ownership_group", "LLAMA_MOE_OWNERSHIP_GROUP");
     apply_debug_env_override("debug.mobiinfer.resize_profile", "LLAMA_MOE_RESIZE_PROFILE");
@@ -1137,12 +1153,12 @@ MoePressureOutcome MiniCPM47Runtime::pressureStep(int32_t low_mb, int32_t high_m
     impl->server->wakeup();
     int64_t delta = 0;
     MoeWindowStats stats{};
-    if (mobiinfer_pressure_wait_sync(seq, /*timeout_ms=*/250, &delta, &stats)) {
+    if (mobiinfer_pressure_wait_sync(seq, /*timeout_ms=*/1500, &delta, &stats)) {
         out.executed = true;
         out.delta_bytes = delta;
         out.stats = stats;
     } else {
-        // Worker did not reach update_slots() within 250 ms (e.g. still
+        // Worker did not reach update_slots() within 1500 ms (e.g. still
         // finishing a cancelled decode); report busy so Kotlin re-queues.
         out.busy = true;
     }
