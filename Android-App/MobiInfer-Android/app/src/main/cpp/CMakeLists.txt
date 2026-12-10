@@ -47,6 +47,10 @@ if(NOT EXISTS ${LLAMA_SRC}/CMakeLists.txt)
 endif()
 message(STATUS "Using llama.cpp-omni source at: ${LLAMA_SRC}")
 
+if(DEFINED MOBIINFER_VULKAN_SDK AND NOT "${MOBIINFER_VULKAN_SDK}" STREQUAL "")
+    list(APPEND CMAKE_FIND_ROOT_PATH "${MOBIINFER_VULKAN_SDK}")
+endif()
+
 add_subdirectory(${LLAMA_SRC} ${CMAKE_BINARY_DIR}/build-llama)
 
 # Reuse the exact CLI inference core for MiniCPM 4.7 speculative decoding.

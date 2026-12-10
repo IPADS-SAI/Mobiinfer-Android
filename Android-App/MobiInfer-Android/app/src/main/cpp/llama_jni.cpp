@@ -334,6 +334,26 @@ static mtmd_context                     * g_ctx_vision;
 // 46/460/461 = V-4.6 (instruct/thinking)
 static int                                g_minicpmv_version = 0;
 
+// Runtime accelerator selection: Qualcomm Hexagon NPU -> Mobile Vulkan GPU -> CPU.
+enum class RuntimeBackend {
+    NPU_HEXAGON,
+    GPU_VULKAN,
+    CPU,
+};
+
+static std::mutex       g_backend_mu;
+static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
+static std::string      g_backend_description = "CPU";
+
+static const char * runtime_backend_code(RuntimeBackend b) {
+    switch (b) {
+        case RuntimeBackend::NPU_HEXAGON: return "NPU_HEXAGON";
+        case RuntimeBackend::GPU_VULKAN:  return "GPU_VULKAN";
+        case RuntimeBackend::CPU:         return "CPU";
+    }
+    return "CPU";
+}
+
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_resetPerformanceStatsNative(
@@ -360,6 +380,14 @@ Java_com_mobiinfer_demo_LlamaEngine_readPerformanceStatsNative(
         values[1] = perf.n_p_eval;
         values[2] = perf.t_eval_ms;
         values[3] = perf.n_eval;
+        const double pf_tps = (perf.t_p_eval_ms > 0.0 && perf.n_p_eval > 0)
+            ? perf.n_p_eval * 1000.0 / perf.t_p_eval_ms : 0.0;
+        const double dec_tps = (perf.t_eval_ms > 0.0 && perf.n_eval > 0)
+            ? perf.n_eval * 1000.0 / perf.t_eval_ms : 0.0;
+        LOGi("perf [%s]: prefill=%.1f t/s (%d tok / %.1f ms) | decode=%.2f t/s (%d tok / %.1f ms)",
+             runtime_backend_code(g_active_backend),
+             pf_tps, perf.n_p_eval, perf.t_p_eval_ms,
+             dec_tps, perf.n_eval, perf.t_eval_ms);
     }
     jdoubleArray result = env->NewDoubleArray(5);
     if (result) {
@@ -388,6 +416,121 @@ static std::atomic<bool>                  g_elastic_resize_enabled{false};
 // llama-side defaults when llama_context_default_params changes.
 static int                                g_n_ctx = DEFAULT_CONTEXT_SIZE;
 static int                                g_requested_context_size = DEFAULT_CONTEXT_SIZE;
+
+static ggml_backend_dev_t find_vulkan_gpu_device() {
+    ggml_backend_dev_t vk0 = ggml_backend_dev_by_name("Vulkan0");
+    if (vk0) return vk0;
+    const size_t n = ggml_backend_dev_count();
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) continue;
+        const char * name = ggml_backend_dev_name(dev);
+        const auto type = ggml_backend_dev_type(dev);
+        if (name && strncmp(name, "Vulkan", 6) == 0 &&
+            (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            return dev;
+        }
+    }
+    return nullptr;
+}
+
+static ggml_backend_dev_t g_cpu_only_devices[1] = { nullptr };
+static std::string g_loaded_model_path;
+static std::string g_loaded_mmproj_path;
+
+static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
+    if (!htp0) return false;
+    static std::mutex probe_mu;
+    static std::optional<bool> cached;
+    std::lock_guard<std::mutex> lk(probe_mu);
+    if (cached.has_value()) {
+        return *cached;
+    }
+    bool usable = false;
+    try {
+        ggml_backend_t b = ggml_backend_dev_init(htp0, nullptr);
+        if (b != nullptr) {
+            usable = true;
+            ggml_backend_free(b);
+        }
+    } catch (const std::exception & e) {
+        LOGw("Hexagon HTP0 session probe failed (%s); falling back to GPU/CPU", e.what());
+        usable = false;
+    } catch (...) {
+        LOGw("Hexagon HTP0 session probe failed (unknown exception); falling back to GPU/CPU");
+        usable = false;
+    }
+    cached = usable;
+    return usable;
+}
+
+static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
+    char force_prop[PROP_VALUE_MAX] = {0};
+    __system_property_get("debug.mobiinfer.force_backend", force_prop);
+    std::string force(force_prop);
+    std::transform(force.begin(), force.end(), force.begin(), [](unsigned char c) {
+        return (char) std::tolower(c);
+    });
+
+    ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
+    ggml_backend_dev_t vk0  = find_vulkan_gpu_device();
+
+    auto make_htp_desc = [&]() -> std::string {
+        const int arch = query_hexagon_arch();
+        const char * dev_desc = htp0 ? ggml_backend_dev_description(htp0) : nullptr;
+        if (arch > 0) {
+            return std::string("Hexagon NPU (v") + std::to_string(arch) + ")";
+        }
+        return (dev_desc && *dev_desc) ? std::string("Hexagon NPU (") + dev_desc + ")" : "Hexagon NPU";
+    };
+    auto make_vk_desc = [&]() -> std::string {
+        const char * dev_desc = vk0 ? ggml_backend_dev_description(vk0) : nullptr;
+        return (dev_desc && *dev_desc) ? std::string("Vulkan GPU (") + dev_desc + ")" : "Vulkan GPU";
+    };
+    auto make_cpu_desc = [&]() -> std::string {
+        return "CPU (ARM KleidiAI)";
+    };
+
+    if (force == "cpu") {
+        desc_out = make_cpu_desc();
+        return RuntimeBackend::CPU;
+    }
+    if (force == "vulkan" || force == "gpu") {
+        if (vk0) {
+            desc_out = make_vk_desc();
+            return RuntimeBackend::GPU_VULKAN;
+        }
+        LOGw("force_backend=%s requested, but no Vulkan GPU device is available; falling back to CPU", force.c_str());
+        desc_out = make_cpu_desc();
+        return RuntimeBackend::CPU;
+    }
+    if (force == "htp" || force == "npu") {
+        if (probe_hexagon_session_usable(htp0)) {
+            desc_out = make_htp_desc();
+            return RuntimeBackend::NPU_HEXAGON;
+        }
+        LOGw("force_backend=%s requested, but HTP0 session is unavailable; probing GPU/CPU", force.c_str());
+    }
+
+    if (probe_hexagon_session_usable(htp0)) {
+        desc_out = make_htp_desc();
+        return RuntimeBackend::NPU_HEXAGON;
+    }
+    if (vk0) {
+        desc_out = make_vk_desc();
+        return RuntimeBackend::GPU_VULKAN;
+    }
+    desc_out = make_cpu_desc();
+    return RuntimeBackend::CPU;
+}
+
+static RuntimeBackend refresh_runtime_backend() {
+    std::lock_guard<std::mutex> lk(g_backend_mu);
+    std::string desc;
+    g_active_backend = resolve_runtime_backend_locked(desc);
+    g_backend_description = desc;
+    return g_active_backend;
+}
 
 // MiniCPM5 / V-4.6 thinking toggle. Default off so the first reply is
 // not a long <think> dump.
@@ -686,6 +829,20 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         }
 
         llama_backend_init();
+        const size_t dev_count = ggml_backend_dev_count();
+        for (size_t i = 0; i < dev_count; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) continue;
+            size_t free_mem = 0, total_mem = 0;
+            ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+            LOGi("ggml device[%zu]: name=%s desc=%s type=%d free=%.0fMiB total=%.0fMiB",
+                 i, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev),
+                 (int) ggml_backend_dev_type(dev),
+                 free_mem / (1024.0 * 1024.0), total_mem / (1024.0 * 1024.0));
+        }
+        const RuntimeBackend resolved = refresh_runtime_backend();
+        LOGi("Active runtime backend: %s (%s)",
+             runtime_backend_code(resolved), g_backend_description.c_str());
         LOGi("Backend initiated; Log handler set.");
     } catch (const std::exception & e) {
         LOGe("Backend initialization failed: %s", e.what());
@@ -696,25 +853,53 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
 }
 
 extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeGetActiveBackend(JNIEnv *env, jobject) {
+    if (!g_model && !g_moe_runtime) {
+        refresh_runtime_backend();
+    }
+    std::lock_guard<std::mutex> lk(g_backend_mu);
+    return env->NewStringUTF(runtime_backend_code(g_active_backend));
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, jobject) {
+    if (!g_model && !g_moe_runtime) {
+        refresh_runtime_backend();
+    }
+    std::lock_guard<std::mutex> lk(g_backend_mu);
+    return env->NewStringUTF(g_backend_description.c_str());
+}
+
+extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
                                                 jstring jexperts_path, jint memory_budget_mb, jint context_size) {
+    RuntimeBackend active_backend = refresh_runtime_backend();
     llama_model_params model_params = llama_model_default_params();
-    const bool tight_vmem = tight_htp_vmem();
+    const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
     g_requested_context_size = context_size > 0 ? context_size : DEFAULT_CONTEXT_SIZE;
     if (tight_vmem && g_requested_context_size > TIGHT_VMEM_CONTEXT_SIZE) {
         // Keep the KV cache small enough for the single HTP mapping window.
         g_requested_context_size = TIGHT_VMEM_CONTEXT_SIZE;
     }
-    model_params.n_gpu_layers = 99;
 
     g_moe = jexperts_path != nullptr;
     g_experts_path.clear();
     g_batch_size = g_moe ? 8 : (tight_vmem ? TIGHT_VMEM_BATCH_SIZE : BATCH_SIZE);
-    LOGi("HTP layout: tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d",
+    LOGi("Runtime backend=%s (%s) tight_vmem=%d arch=v%d n_batch=%d n_ctx=%d moe_bundle=%d",
+         runtime_backend_code(active_backend), g_backend_description.c_str(),
          tight_vmem ? 1 : 0, query_hexagon_arch(), g_batch_size,
-         g_requested_context_size);
+         g_requested_context_size, g_moe ? 1 : 0);
     g_minicpmv_version = 0;
+
+    if (g_moe && active_backend != RuntimeBackend::NPU_HEXAGON) {
+        LOGe("HTP tiled expert bundle cannot run on backend %s; switch to standard un-tiled GGUF",
+             runtime_backend_code(active_backend));
+        return 3;
+    }
+
     if (g_moe) {
         const char *path = env->GetStringUTFChars(jexperts_path, nullptr);
         g_experts_path = path;
@@ -733,27 +918,6 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     } else {
         unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
     }
-    const bool dual_htp = g_moe && g_htp_sessions > 1;
-    ggml_backend_dev_t devices[] = {
-        ggml_backend_dev_by_name("HTP0"),
-        dual_htp ? ggml_backend_dev_by_name("HTP1") : nullptr,
-        nullptr,
-    };
-    if (!devices[0]) {
-        LOGe("Hexagon backend did not expose HTP0");
-        return 3;
-    }
-    if (dual_htp && !devices[1]) {
-        LOGe("MiniCPM-V 4.7 tiled experts require HTP0 and HTP1");
-        return 3;
-    }
-    const float tensor_split[] = {1.0f, 1.0f};
-    model_params.devices = devices;
-    if (dual_htp) {
-        // Two physical CDSP cores available: layer-split the MoE model.
-        model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
-        model_params.tensor_split = tensor_split;
-    }
 
     const auto *model_path = env->GetStringUTFChars(jmodel_path, 0);
     LOGi("%s: Loading model from: \n%s\n", __func__, model_path);
@@ -764,10 +928,109 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         env->ReleaseStringUTFChars(jmodel_path, model_path);
         return 1;
     }
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
+    fseeko(f, 0, SEEK_END);
+    const int64_t file_size = (int64_t) ftello(f);
     fclose(f);
-    LOGi("%s: Model file size: %ld bytes (%.2f GB)", __func__, file_size, file_size / (1024.0 * 1024.0 * 1024.0));
+    LOGi("%s: Model file size: %lld bytes (%.2f GB)",
+         __func__, (long long) file_size, file_size / (1024.0 * 1024.0 * 1024.0));
+
+    ggml_backend_dev_t devices[3] = { nullptr, nullptr, nullptr };
+    const float tensor_split[] = {1.0f, 1.0f};
+    uint64_t phys_ram = 0;
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_sz    = sysconf(_SC_PAGE_SIZE);
+    if (phys_pages > 0 && page_sz > 0) {
+        phys_ram = (uint64_t) phys_pages * (uint64_t) page_sz;
+    }
+    const bool large_file_mmap = phys_ram > 0 && file_size > 0 &&
+        (uint64_t) file_size >= (phys_ram * 50ULL) / 100ULL;
+
+    auto configure_cpu_params = [&](llama_model_params & p, bool pure_mmap) {
+        p.n_gpu_layers = 0;
+        p.devices = g_cpu_only_devices;
+        p.use_mmap = true;
+        if (pure_mmap) {
+            // Large standard MoE GGUFs (12-23 GiB) must stay clean file-backed mmap
+            // with weight repacking disabled; otherwise CPU_REPACK allocates a full
+            // anonymous copy on the heap and triggers Android lmkd OOM kills.
+            p.load_mode = LLAMA_LOAD_MODE_MMAP;
+            p.use_extra_bufts = false;
+            p.no_host = true;
+        }
+    };
+
+    if (active_backend == RuntimeBackend::NPU_HEXAGON) {
+        model_params.n_gpu_layers = 99;
+        const bool dual_htp = g_moe && g_htp_sessions > 1;
+        devices[0] = ggml_backend_dev_by_name("HTP0");
+        devices[1] = dual_htp ? ggml_backend_dev_by_name("HTP1") : nullptr;
+        if (!devices[0]) {
+            LOGe("Hexagon backend did not expose HTP0");
+            env->ReleaseStringUTFChars(jmodel_path, model_path);
+            return 3;
+        }
+        if (dual_htp && !devices[1]) {
+            LOGe("Dual-CDSP tiled experts require HTP0 and HTP1");
+            env->ReleaseStringUTFChars(jmodel_path, model_path);
+            return 3;
+        }
+        model_params.devices = devices;
+        if (dual_htp) {
+            // Two physical CDSP cores available: layer-split the MoE model.
+            model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            model_params.tensor_split = tensor_split;
+        }
+    } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
+        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        size_t free_mem = 0, total_mem = 0;
+        if (vk0) {
+            ggml_backend_dev_memory(vk0, &free_mem, &total_mem);
+        }
+        const uint64_t effective_budget = (phys_ram > 0 && free_mem > 0)
+            ? std::min<uint64_t>((uint64_t) free_mem, phys_ram)
+            : (phys_ram > 0 ? phys_ram : (uint64_t) free_mem);
+        const bool exceeds_gpu_budget = effective_budget > 0 && file_size > 0 &&
+            (uint64_t) file_size >= (effective_budget * 50ULL) / 100ULL;
+
+        if (!vk0 || exceeds_gpu_budget) {
+            // On mobile unified-memory GPUs, large 12-23 GiB MoE models cannot
+            // safely pin Vulkan device buffers alongside mmap'd experts (causes
+            // KGSL DMA-BUF exhaustion and per-layer GPU<->CPU sync overhead).
+            // Run directly on CPU with pure zero-copy file-backed mmap instead.
+            configure_cpu_params(model_params, large_file_mmap || exceeds_gpu_budget);
+            {
+                std::lock_guard<std::mutex> lk(g_backend_mu);
+                g_active_backend = RuntimeBackend::CPU;
+                g_backend_description = (large_file_mmap || exceeds_gpu_budget)
+                    ? "CPU (ARM KleidiAI, mmap)"
+                    : "CPU (ARM KleidiAI)";
+            }
+            active_backend = RuntimeBackend::CPU;
+            LOGi("Large-model CPU mmap dispatch: file=%.2fGiB vk_free=%.2fGiB phys_ram=%.2fGiB -> pure_mmap=%d (bypassing Vulkan unified-memory limit)",
+                 file_size / (1024.0 * 1024.0 * 1024.0),
+                 free_mem / (1024.0 * 1024.0 * 1024.0),
+                 phys_ram / (1024.0 * 1024.0 * 1024.0),
+                 (large_file_mmap || exceeds_gpu_budget) ? 1 : 0);
+        } else {
+            devices[0] = vk0;
+            model_params.devices = devices;
+            model_params.n_gpu_layers = 99;
+            model_params.use_mmap = true;
+            LOGi("Vulkan GPU full-offload mode: dev=%s file=%.2fGiB vk_free=%.2fGiB phys_ram=%.2fGiB ngl=%d",
+                 ggml_backend_dev_description(vk0),
+                 file_size / (1024.0 * 1024.0 * 1024.0),
+                 free_mem / (1024.0 * 1024.0 * 1024.0),
+                 phys_ram / (1024.0 * 1024.0 * 1024.0),
+                 model_params.n_gpu_layers);
+        }
+    } else {
+        // Pure CPU fallback (ARMv8.6 KleidiAI / NEON).
+        // Pass an explicit empty device list so llama.cpp excludes registered
+        // HTP/Vulkan accelerators rather than auto-initializing them.
+        configure_cpu_params(model_params, large_file_mmap);
+        LOGi("CPU fallback load: n_gpu_layers=0 use_mmap=1 pure_mmap=%d devices=CPU_ONLY",
+             large_file_mmap ? 1 : 0);
+    }
 
     if (g_moe) {
         try {
@@ -785,13 +1048,27 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     }
 
     auto *model = llama_model_load_from_file(model_path, model_params);
+    if (!model && active_backend == RuntimeBackend::GPU_VULKAN) {
+        LOGw("Vulkan GPU model load failed; retrying on CPU fallback");
+        llama_model_params cpu_params = llama_model_default_params();
+        configure_cpu_params(cpu_params, large_file_mmap);
+        model = llama_model_load_from_file(model_path, cpu_params);
+        if (model) {
+            std::lock_guard<std::mutex> lk(g_backend_mu);
+            g_active_backend = RuntimeBackend::CPU;
+            g_backend_description = large_file_mmap ? "CPU (ARM KleidiAI, mmap)" : "CPU (ARM KleidiAI)";
+        }
+    }
+    std::string loaded_path(model_path);
     env->ReleaseStringUTFChars(jmodel_path, model_path);
     if (!model) {
         LOGe("%s: llama_model_load_from_file returned null! Check logcat for llama.cpp internal errors.", __func__);
         return 2;
     }
     g_model = model;
-    LOGi("%s: Model loaded successfully!", __func__);
+    g_loaded_model_path = std::move(loaded_path);
+    g_loaded_mmproj_path.clear();
+    LOGi("%s: Model loaded successfully on %s!", __func__, runtime_backend_code(g_active_backend));
     return 0;
 }
 
@@ -817,14 +1094,30 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     mtmd_context_params mparams = mtmd_context_params_default();
     char architecture[64] = {};
     llama_model_meta_val_str(g_model, "general.architecture", architecture, sizeof(architecture));
-    // Qwen3-VL uses the registered Hexagon GPU device for vision by default.
-    // On tight-VMEM parts the projector's ~0.8 GiB would evict the main
-    // model's logits buffer from the single HTP session, so keep vision on the
-    // CPU there. The text model still runs fully on the NPU.
-    const bool tight_vmem = tight_htp_vmem();
-    mparams.use_gpu = (std::string(architecture) == "qwen3vl") && !tight_vmem;
-    LOGi("Vision backend request: architecture=%s tight_vmem=%d backend=%s",
-         architecture, tight_vmem ? 1 : 0, mparams.use_gpu ? "HTP" : "CPU");
+    const RuntimeBackend active_backend = g_active_backend;
+    const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
+    if (active_backend == RuntimeBackend::NPU_HEXAGON) {
+        mparams.use_gpu = (std::string(architecture) == "qwen3vl") && !tight_vmem;
+        if (mparams.use_gpu) {
+            setenv("MTMD_BACKEND_DEVICE", "HTP0", 1);
+        } else {
+            unsetenv("MTMD_BACKEND_DEVICE");
+        }
+    } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
+        ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
+        mparams.use_gpu = (vk0 != nullptr);
+        if (vk0) {
+            setenv("MTMD_BACKEND_DEVICE", ggml_backend_dev_name(vk0), 1);
+        } else {
+            unsetenv("MTMD_BACKEND_DEVICE");
+        }
+    } else {
+        mparams.use_gpu = false;
+        unsetenv("MTMD_BACKEND_DEVICE");
+    }
+    LOGi("Vision backend request: architecture=%s tight_vmem=%d active=%s use_gpu=%d",
+         architecture, tight_vmem ? 1 : 0, runtime_backend_code(active_backend),
+         mparams.use_gpu ? 1 : 0);
     mparams.print_timings = false;
 
     g_image_max_slice_nums       = (jint) jimage_max_slice_nums;
@@ -845,12 +1138,20 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     }
 
     g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
+    if (!g_ctx_vision && mparams.use_gpu && active_backend == RuntimeBackend::GPU_VULKAN) {
+        LOGw("%s: Vulkan vision init failed; retrying mmproj on CPU", __func__);
+        mparams.use_gpu = false;
+        unsetenv("MTMD_BACKEND_DEVICE");
+        g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
+    }
+    std::string loaded_mmproj(mmproj_path);
     env->ReleaseStringUTFChars(jmmproj_path, mmproj_path);
 
     if (!g_ctx_vision) {
         LOGe("%s: Failed to load mmproj model!", __func__);
         return 2;
     }
+    g_loaded_mmproj_path = std::move(loaded_mmproj);
 
     // mtmd_get_minicpmv_version() was a fork-only API that lived in the
     // demo-private mtmd-ios.h.  Upstream master mtmd does not expose the
@@ -951,9 +1252,15 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     }
     ctx_params.n_ctx = n_ctx;
     ctx_params.n_batch = g_batch_size;
-    ctx_params.n_ubatch = g_batch_size;
+    ctx_params.n_ubatch = (g_active_backend == RuntimeBackend::NPU_HEXAGON)
+        ? g_batch_size
+        : std::min(g_batch_size, 256);
+    if (g_active_backend != RuntimeBackend::NPU_HEXAGON) {
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    }
     ctx_params.n_threads = N_THREADS;
     ctx_params.n_threads_batch = N_THREADS;
+    ctx_params.no_perf = false;
     auto *context = llama_init_from_model(g_model, ctx_params);
     if (context == nullptr) {
         LOGe("%s: llama_new_context_with_model() returned null)", __func__);
@@ -1003,6 +1310,45 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
     LOGi("%s: minicpmv_version=%d -> n_ctx=%d", __func__, g_minicpmv_version, n_ctx);
 
     auto *context = init_context(g_model, n_ctx);
+    if (!context && g_active_backend == RuntimeBackend::GPU_VULKAN && !g_loaded_model_path.empty()) {
+        LOGw("%s: Vulkan context prepare failed (n_ctx=%d); reloading model on CPU fallback", __func__, n_ctx);
+        if (g_ctx_vision) {
+            mtmd_free(g_ctx_vision);
+            g_ctx_vision = nullptr;
+        }
+        if (g_model) {
+            llama_model_free(g_model);
+            g_model = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_backend_mu);
+            g_active_backend = RuntimeBackend::CPU;
+            g_backend_description = "CPU (ARM KleidiAI)";
+        }
+        llama_model_params cpu_params = llama_model_default_params();
+        cpu_params.n_gpu_layers = 0;
+        cpu_params.devices = g_cpu_only_devices;
+        cpu_params.use_mmap = true;
+        g_model = llama_model_load_from_file(g_loaded_model_path.c_str(), cpu_params);
+        if (g_model) {
+            if (!g_loaded_mmproj_path.empty()) {
+                mtmd_context_params mparams = mtmd_context_params_default();
+                mparams.use_gpu = false;
+                unsetenv("MTMD_BACKEND_DEVICE");
+                mparams.print_timings = false;
+                mparams.image_max_slice_nums = g_image_max_slice_nums;
+                mparams.n_threads = N_THREADS;
+                if (g_image_min_tokens > 0) mparams.image_min_tokens = g_image_min_tokens;
+                if (g_image_max_tokens > 0) mparams.image_max_tokens = g_image_max_tokens;
+                g_ctx_vision = mtmd_init_from_file(g_loaded_mmproj_path.c_str(), g_model, mparams);
+                if (!g_ctx_vision) {
+                    LOGe("%s: CPU fallback failed to reload mmproj", __func__);
+                    return 1;
+                }
+            }
+            context = init_context(g_model, n_ctx);
+        }
+    }
     if (!context) { return 1; }
     g_context = context;
     g_n_ctx = n_ctx;
@@ -1076,6 +1422,40 @@ static void shift_context() {
     LOGi("%s: Context shifting done! Current position: %d", __func__, current_position);
 }
 
+static common_chat_params safe_chat_templates_apply(
+        const struct common_chat_templates * tmpls,
+        common_chat_templates_inputs inputs) {
+    try {
+        return common_chat_templates_apply(tmpls, inputs);
+    } catch (const std::exception & e) {
+        if (inputs.use_jinja) {
+            LOGw("common_chat_templates_apply(jinja) failed (%s); falling back to legacy template", e.what());
+            inputs.use_jinja = false;
+            inputs.tools.clear();
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+            return common_chat_templates_apply(tmpls, inputs);
+        }
+        throw;
+    }
+}
+
+static std::string safe_chat_format_single(
+        const struct common_chat_templates * tmpls,
+        const std::vector<common_chat_msg> & past_msg,
+        const common_chat_msg & new_msg,
+        bool add_ass,
+        bool use_jinja) {
+    try {
+        return common_chat_format_single(tmpls, past_msg, new_msg, add_ass, use_jinja);
+    } catch (const std::exception & e) {
+        if (use_jinja) {
+            LOGw("common_chat_format_single(jinja) failed (%s); falling back to legacy template", e.what());
+            return common_chat_format_single(tmpls, past_msg, new_msg, add_ass, false);
+        }
+        throw;
+    }
+}
+
 static std::string chat_add_and_format(const std::string &role, const std::string &content,
                                        bool exclude_from_template = false) {
     common_chat_msg new_msg;
@@ -1121,7 +1501,7 @@ static std::string chat_add_and_format(const std::string &role, const std::strin
             inputs.messages = std::move(messages);
             inputs.add_generation_prompt = false;
         }
-        const auto applied = common_chat_templates_apply(g_chat_templates.get(), inputs);
+        const auto applied = safe_chat_templates_apply(g_chat_templates.get(), inputs);
         formatted = applied.prompt;
         LOGi("%s: system turn rendered with %zu tool(s), %zu history message(s); starts with: %.400s",
              __func__, inputs.tools.size(), inputs.messages.size(), formatted.c_str());
@@ -1162,11 +1542,11 @@ static std::string chat_add_and_format(const std::string &role, const std::strin
         } catch (const std::exception & e) {
             LOGe("%s: bad tool schema JSON: %s", __func__, e.what());
         }
-        formatted = common_chat_templates_apply(g_chat_templates.get(), inputs).prompt;
+        formatted = safe_chat_templates_apply(g_chat_templates.get(), inputs).prompt;
         LOGi("%s: user turn rendered with %zu tool(s) and %zu history message(s)",
              __func__, inputs.tools.size(), inputs.messages.size());
     } else {
-        formatted = common_chat_format_single(
+        formatted = safe_chat_format_single(
                 g_chat_templates.get(), chat_msgs, new_msg, role == ROLE_USER, true);
     }
     chat_msgs.push_back(new_msg);
@@ -1335,7 +1715,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
             LOGe("%s: bad tool schema JSON: %s", __func__, e.what());
         }
         if (!inputs.tools.empty()) {
-            const auto applied = common_chat_templates_apply(g_chat_templates.get(), inputs);
+            const auto applied = safe_chat_templates_apply(g_chat_templates.get(), inputs);
             if (applied.prompt.find(formatted_system_prompt) == 0) {
                 const std::string tail = applied.prompt.substr(formatted_system_prompt.size());
                 if (!tail.empty()) {
@@ -2625,6 +3005,8 @@ Java_com_mobiinfer_demo_LlamaEngine_unload(JNIEnv * /*env*/, jobject /*unused*/)
     g_minicpmv_version = 0;
     g_moe = false;
     g_experts_path.clear();
+    g_loaded_model_path.clear();
+    g_loaded_mmproj_path.clear();
 }
 
 extern "C"

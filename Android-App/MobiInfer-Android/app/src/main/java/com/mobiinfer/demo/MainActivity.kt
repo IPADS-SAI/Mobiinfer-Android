@@ -793,6 +793,8 @@ class MainActivity : AppCompatActivity() {
                         isModelReady = false
                         loadedModelId = null
                         showLoading(false)
+                        syncSelectedModelUi()
+                        updateUIForModelType()
                         enableTextInput()
                     }
                     is LlamaState.LoadingModel -> {
@@ -922,7 +924,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Toolbar dropdown that changes [selectedModelId] only (lazy loading). */
     private fun showModelSelector() {
-        val models = ModelInfo.AVAILABLE_MODELS
+        val models = ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
         val selectedId = LlamaEngine.getSelectedModel(this).id
         val labels = models.map { it.displayName }
         val popup = ListPopupWindow(this)
