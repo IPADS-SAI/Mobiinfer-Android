@@ -126,10 +126,10 @@ class LlamaEngine private constructor(
         // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
         const val PRESSURE_LOW_MB = 1400
         const val PRESSURE_HIGH_MB = 2600
-        const val PRESSURE_STANDALONE_LOW_MB = 450
-        const val PRESSURE_STANDALONE_HIGH_MB = 650
+        const val PRESSURE_STANDALONE_LOW_MB = 350
+        const val PRESSURE_STANDALONE_HIGH_MB = 480
         const val PRESSURE_NEED_MB = 400
-        const val PRESSURE_STANDALONE_NEED_MB = 150
+        const val PRESSURE_STANDALONE_NEED_MB = 70
         const val PRESSURE_COOLDOWN_MS = 500
 
         /**

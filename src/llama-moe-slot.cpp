@@ -7305,7 +7305,7 @@ struct llama_moe_slot_runtime::impl {
         if (chunk_paging_budget_mb == 0 && chunk_paging_pool_chunks_eff == 0 && !restoring_at_boundary) {
             const long avail_kb = pressure_read_avail_kb();
             if (avail_kb >= 0) {
-                static constexpr int64_t kRamSafetyReserveKiB = 1536ll * 1024;
+                static constexpr int64_t kRamSafetyReserveKiB = 1200ll * 1024;
                 const int64_t base_total = (int64_t) n_pl * (int64_t) base_n;
                 const int64_t total = (int64_t) max_total_chunks;
                 const int64_t usable_bytes = std::max<int64_t>(0, (avail_kb - kRamSafetyReserveKiB) * 1024);
@@ -7331,7 +7331,7 @@ struct llama_moe_slot_runtime::impl {
             int32_t pre_count = 0;
             size_t pre_bytes = 0;
             const int64_t chunk_kb = (int64_t) ((chunk_bytes_one + 1023) / 1024);
-            static constexpr int64_t kPreallocSafetyReserveKiB = 1536ll * 1024;
+            static constexpr int64_t kPreallocSafetyReserveKiB = 1200ll * 1024;
             bool ram_stopped = false;
             for (int32_t g = (int32_t) base_n; g < chunks && !chunk_paging_alloc_blocked && !ram_stopped; ++g) {
                 for (int32_t pl = 0; pl < n_pl && !chunk_paging_alloc_blocked; ++pl) {

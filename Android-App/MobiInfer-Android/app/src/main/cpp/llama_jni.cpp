@@ -2382,9 +2382,9 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     bool is_poll = false;
     uint64_t sync_seq = 0;
     const bool co_resident = g_pressure_co_resident.load(std::memory_order_acquire);
-    int32_t low = co_resident ? 1400 : 450;
-    int32_t high = co_resident ? 2600 : 650;
-    int32_t need = co_resident ? 400 : 150;
+    int32_t low = co_resident ? 1400 : 350;
+    int32_t high = co_resident ? 2600 : 480;
+    int32_t need = co_resident ? 400 : 70;
     int32_t cooldown = 500;
     int64_t requested = 0;
 
