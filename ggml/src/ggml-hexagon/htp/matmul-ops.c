@@ -2715,25 +2715,31 @@ static void transfer_activation_chunk_fp32_to_fp16_dma_pipelined_col_chunk(
     const uint32_t R = dma_step_rows;
     const uint32_t n_rows_padded = hex_align_up(n_rows, HTP_MM_HMX_TILE_N_ROWS);
 
-    const uint32_t n_valid_steps = (n_rows + R - 1u) >> dma_step_rows_shift;
+    const uint32_t n_steps = n_rows_padded >> dma_step_rows_shift;
 
     // Push step 0
-    if (n_valid_steps > 0) {
+    if (n_steps > 0 && n_rows > 0) {
         uint32_t nrows_to_fetch = hex_smin(n_rows, R);
         dma_queue_push(dma_q, dma_make_data(thread_f32_act, act_dma_addr + (size_t) c_first * sizeof(float)),
                        c_len * sizeof(float), k_stride * sizeof(float), k_chunk_valid * sizeof(float), nrows_to_fetch);
     }
     // Push step 1
-    if (n_valid_steps > 1) {
-        uint32_t next_r = R;
-        uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, R);
-        float *next_buf = thread_f32_act + R * c_len;
-        dma_queue_push(dma_q, dma_make_data(next_buf, act_dma_addr + ((size_t) next_r * k_stride + c_first) * sizeof(float)),
-                       c_len * sizeof(float), k_stride * sizeof(float), k_chunk_valid * sizeof(float), nrows_to_fetch);
+    if (n_steps > 1) {
+        uint32_t next_r = R * 1;
+        if (next_r < n_rows) {
+            uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, R);
+            float *next_buf = thread_f32_act + 1 * R * c_len;
+            dma_queue_push(dma_q, dma_make_data(next_buf, act_dma_addr + ((size_t) next_r * k_stride + c_first) * sizeof(float)),
+                           c_len * sizeof(float), k_stride * sizeof(float), k_chunk_valid * sizeof(float), nrows_to_fetch);
+        }
     }
-    for (uint32_t s = 0; s < n_valid_steps; ++s) {
+    for (uint32_t s = 0; s < n_steps; ++s) {
         uint32_t r = s << dma_step_rows_shift;
-        float *curr_buf = (float *) dma_queue_pop(dma_q).dst;
+        float *curr_buf = thread_f32_act;
+
+        if (r < n_rows) {
+            curr_buf = (float *) dma_queue_pop(dma_q).dst;
+        }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, r);
         for (uint32_t p = 0; p < (R >> 1); ++p) {
@@ -2749,15 +2755,13 @@ static void transfer_activation_chunk_fp32_to_fp16_dma_pipelined_col_chunk(
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, r);
 
         // Push step s + 2
-        uint32_t next_r = (s + 2u) << dma_step_rows_shift;
+        uint32_t next_s = s + 2;
+        uint32_t next_r = next_s << dma_step_rows_shift;
         if (next_r < n_rows) {
             uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, R);
             dma_queue_push(dma_q, dma_make_data(curr_buf, act_dma_addr + ((size_t) next_r * k_stride + c_first) * sizeof(float)),
                            c_len * sizeof(float), k_stride * sizeof(float), k_chunk_valid * sizeof(float), nrows_to_fetch);
         }
-    }
-    for (uint32_t r = n_valid_steps << dma_step_rows_shift; r < n_rows_padded; r += 2) {
-        zero_activation_row_pair_fp16_col_chunk(vtcm_dst, r, k_block, c_first, c_len);
     }
 }
 
@@ -2809,7 +2813,7 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
     const uint32_t R = dma_step_rows;
     const uint32_t n_rows_padded = hex_align_up(n_rows, HTP_MM_HMX_TILE_N_ROWS);
 
-    const uint32_t n_valid_steps = (n_rows + R - 1u) >> dma_step_rows_shift;
+    const uint32_t n_steps = n_rows_padded >> dma_step_rows_shift;
 
     const bool act_is_f16 = (act_elem_size == sizeof(__fp16));
     const size_t row_bytes = (size_t) k_block * act_elem_size;  // staging row (DMA dst stride)
@@ -2817,22 +2821,28 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
     const size_t width_bytes = (size_t) k_valid * act_elem_size;
 
     // Push step 0
-    if (n_valid_steps > 0) {
+    if (n_steps > 0 && n_rows > 0) {
         uint32_t nrows_to_fetch = hex_smin(n_rows, R);
         dma_queue_push(dma_q, dma_make_data(thread_act, act_dma_addr),
                        row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);
     }
     // Push step 1 (if valid)
-    if (n_valid_steps > 1) {
-        uint32_t next_r = R;
-        uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, R);
-        uint8_t *next_buf = thread_act + R * row_bytes;
-        dma_queue_push(dma_q, dma_make_data(next_buf, act_dma_addr + (size_t) next_r * src_row_bytes),
-                       row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);
+    if (n_steps > 1) {
+        uint32_t next_r = R * 1;
+        if (next_r < n_rows) {
+            uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, R);
+            uint8_t *next_buf = thread_act + 1 * R * row_bytes;
+            dma_queue_push(dma_q, dma_make_data(next_buf, act_dma_addr + (size_t) next_r * src_row_bytes),
+                           row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);
+        }
     }
-    for (uint32_t s = 0; s < n_valid_steps; ++s) {
+    for (uint32_t s = 0; s < n_steps; ++s) {
         uint32_t r = s << dma_step_rows_shift;
-        uint8_t *curr_buf = (uint8_t *) dma_queue_pop(dma_q).dst;
+        uint8_t *curr_buf = thread_act;
+
+        if (r < n_rows) {
+            curr_buf = (uint8_t *) dma_queue_pop(dma_q).dst;
+        }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, r);
         // Two copies of the pair loop so the type is resolved once per step and the
@@ -2859,15 +2869,13 @@ static void transfer_activation_chunk_to_fp16_dma_pipelined(
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, r);
 
         // Push step s + 2
-        uint32_t next_r = (s + 2u) << dma_step_rows_shift;
+        uint32_t next_s = s + 2;
+        uint32_t next_r = next_s << dma_step_rows_shift;
         if (next_r < n_rows) {
             uint32_t nrows_to_fetch = hex_smin(n_rows - next_r, R);
             dma_queue_push(dma_q, dma_make_data(curr_buf, act_dma_addr + (size_t) next_r * src_row_bytes),
                            row_bytes, src_row_bytes, width_bytes, nrows_to_fetch);
         }
-    }
-    for (uint32_t r = n_valid_steps << dma_step_rows_shift; r < n_rows_padded; r += 2) {
-        zero_activation_row_pair_fp16_col_chunk(vtcm_dst, r, k_block, 0, k_block);
     }
 }
 
