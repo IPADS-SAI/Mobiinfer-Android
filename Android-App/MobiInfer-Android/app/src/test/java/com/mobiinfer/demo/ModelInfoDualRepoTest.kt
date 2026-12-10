@@ -18,10 +18,17 @@ class ModelInfoDualRepoTest {
         assertEquals("qwen4-35b-a3b-q2k", def.effectiveDirName)
         assertNotNull(def.bundleManifestFile)
         assertNotNull(def.draftFileName)
+        assertEquals("6ed0de7ebe677e274b49ef488b6ae09e33260f4f680ed5b0cd93d88d6bcaa98b", def.draftSha256)
+        assertEquals(24_855_672_875L, def.totalBytes)
     }
 
     @Test
     fun vulkanGpuSwitchesMoeModelsToStandardUntiledRepos() {
+        val vkModels = ModelInfo.availableModelsFor(RuntimeBackend.GPU_VULKAN)
+        assertFalse(vkModels.any { it.expertsDirectory != null })
+        assertFalse(vkModels.any { it.isImage })
+        assertEquals("qwen3-vl-4b-instruct", ModelInfo.defaultModelFor(RuntimeBackend.GPU_VULKAN).id)
+
         val q4 = ModelInfo.findModelFor("qwen4-35b-a3b-q2k", RuntimeBackend.GPU_VULKAN)
         assertNotNull(q4)
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-q2k", q4!!.msRepo)
