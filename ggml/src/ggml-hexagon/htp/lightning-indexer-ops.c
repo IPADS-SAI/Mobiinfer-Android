@@ -1321,7 +1321,6 @@ static __attribute__((noinline)) void lid_hmx_q_tiles(const struct htp_lid_hmx_c
         }
     }
     hmx_interleave_rows_to_tiles(qw, (const __fp16 *) qh, nr, D, L->size_qh_row / sizeof(__fp16), 0, hex_round_up(nr, 2));
-    hvx_gather_sync(qw);
 }
 
 static inline uint32_t lid_hmx_find_valid_gc(const struct htp_lid_hmx_context * hctx, uint32_t gc, uint32_t gc1) {
