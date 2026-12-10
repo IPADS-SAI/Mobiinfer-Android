@@ -9,8 +9,8 @@
 **Running a 35B-class MoE locally on a phone**
 
 [![Release](https://img.shields.io/badge/release-v0.4.9-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
-[![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
-[![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
+[![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
+[![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
@@ -22,6 +22,9 @@
 
 ## News
 
+- [2026.12.11] 🌍 **`main` branch (upcoming release) — Universal Android Backend & Qwen4 DFlash2 `m2v13` Upgrade**:
+  - Added automatic **Vulkan Mobile GPU / ARM KleidiAI CPU fallback** (`Hexagon NPU → Vulkan GPU → ARM CPU`, Android 7.0+ `arm64-v8a`); non-Snapdragon phones automatically switch to un-tiled standard GGUF ModelScope repos (`Qwen4` / `Qwen3.5` / `Qwen3-VL-4B`), using file-backed `mmap` for large models that exceed physical-RAM thresholds to avoid full anonymous weight copies
+  - Upgraded the default **Qwen4-35B-A3B (Q2_K)** DFlash2 draft to **`m2v13-selQ8-Q4_0`** (6.1K bilingual on-policy Q2_K corpus + `Q4_0` STE QAT joint 81/81 training): **+5.37 pp micro / +6.23 pp macro** acceptance and **+13.0%** multi-domain decode speedup over `m2v10` on vivo Snapdragon 8 Elite Gen 5 (up to **79.2%** acceptance on C++ coding), delivered as an in-place 284 MB draft update (packaged APK coming in the next release)
 - [2026.12.10] 🚀 Released **MobiInfer-Android v0.4.9**: **Qwen4-35B-A3B (Q2_K)** becomes the default mainline model (**34.1 tok/s** decode, **253–509 tok/s** long-context prefill on Snapdragon 8 Elite Gen 5), adding **Elastic Expert Cache** and **Adaptive DMA Pacing**; Qwen3.5-35B-A3B (Q2_K imatrix) decode reaches **29.8 tok/s**
 - [2026.12.04] 📦 Released **MobiInfer-Android v0.4.8**: Qwen4-35B-A3B inference on device plus DFlash2 speculative decoding
 - [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app downloads and local inference on the Hexagon NPU
@@ -44,9 +47,9 @@
 
 ## Introduction
 
-> **A Snapdragon phone running a 35B-A3B-class MoE on the NPU**
+> **35B-A3B MoE on Snapdragon Hexagon NPU, plus automatic Vulkan Mobile GPU / ARM CPU fallback on Android 7.0+ (`arm64-v8a`) devices (upcoming release)**
 
-MobiInfer-Android brings the complete **Qualcomm Hexagon NPU backend** and covers the full **on-device large-MoE** path: expert weights remain in flash, stream into the NPU on demand, lookahead scheduling hides I/O latency, and **DFlash2 / DSpark speculative sampling** plus an **elastic expert cache** push speed higher while staying friendly to system RAM.
+MobiInfer-Android brings the complete **Qualcomm Hexagon NPU backend** together with automatic **Vulkan Mobile GPU** and **ARM KleidiAI CPU** fallback: on Snapdragon flagships it runs the full **on-device large-MoE** pipeline (external flash experts streamed into the NPU on demand, lookahead scheduling, **DFlash2 / DSpark speculative sampling**, and **elastic expert cache**); on non-Snapdragon Android 7.0+ (`arm64-v8a`) devices it automatically switches to un-tiled standard GGUF ModelScope repositories with Vulkan GPU or file-backed `mmap` CPU inference.
 
 The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) and source (`Android-App/`); install it and run directly on the phone.
 
@@ -58,13 +61,14 @@ The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Andro
 | Snapdragon 8 Elite | OnePlus 13, Redmi K80 Pro, Xiaomi 15 / Xiaomi 15 Ultra, realme GT7 Pro, iQOO 13, Red Magic 11S Pro, HONOR Magic7 series, iQOO Neo10 Pro+ |
 | Snapdragon 8 Gen 5 | OnePlus Ace 6T, iQOO Z11 Turbo, vivo S50 Pro mini, Redmi K100 Pro, realme GT8, Lenovo Legion Y70, STEPX Neo Pioneer Edition |
 | Snapdragon 8 Elite Gen 5 | Xiaomi 17 series (including Pro / Pro Max / Ultra), OnePlus 15, realme GT8 Pro, Redmi K90 Pro Max, iQOO 15, HONOR Magic8 series, Samsung Galaxy S26 series, Red Magic gaming phones, vivo X300 series |
+| Other Android phones (Dimensity / Exynos / Tensor, etc., Android 7.0+ `arm64-v8a`) | Automatic **Vulkan Mobile GPU → ARM CPU** fallback on `main` using standard un-tiled GGUF repos (defaults to Qwen3-VL-4B, also supports standard Qwen4 / Qwen3.5 35B-A3B) |
 
 ---
 
 ## Highlights
 
-- 🚀 **Native Hexagon NPU backend**
-  HVX/HMX tensor cores, Flash-Attention, Gated Delta Net, DMA queues and multi-device split
+- 🚀 **3-tier heterogeneous backend dispatch**
+  Automatic **Hexagon NPU (HTP HVX/HMX) → Vulkan Mobile GPU → ARM KleidiAI CPU** probing and fallback, with Flash-Attention, Gated Delta Net, DMA queues, and multi-device split
 
 - 🧠 **On-device large-MoE expert offload**
   Expert weights in external flash, streamed into the HTP on demand
@@ -90,8 +94,8 @@ The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Andro
 
 | Model | Scale | Weight size | Notes |
 |---|---|---|---|
-| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)** | 35B total / 3B active | ~24.8G / ~28.3G | Default mainline model, text, Q2_K (default) / Q3_K Compact, 40 tiled expert layers + LES + DFlash2 |
-| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)** | 35B total / 3B active | ~15.1G / ~20.4G / ~25.1G | Vision + text, Q2_K / Q3_K_M / Q4_K_M (imatrix), LES + DFlash |
+| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)** ([Standard GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k)) | 35B total / 3B active | ~24.9G / ~28.3G (std ~23.8G) | Default Snapdragon mainline model, text, Q2_K (default, DFlash2 `m2v13`) / Q3_K Compact (DFlash2 Q8_0), 40 tiled expert layers + LES; auto-switches to Q2_K standard GGUF off-Snapdragon |
+| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)** ([Standard GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-q2k)) | 35B total / 3B active | ~15.1G / ~20.4G / ~25.1G (std ~13.2G) | Vision + text, Q2_K / Q3_K_M / Q4_K_M (imatrix), LES + DFlash; auto-switches to standard GGUF off-Snapdragon |
 | **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~12.1G / ~19.3G | Multimodal (vision + text), Q2_K (text) / Q3, LES + DSpark |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B total / 3B active | ~20.3G | Text, LES + external experts |
 | **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B total / 3B active | ~24.6G | Vision + text (agentic), LES + external experts |
@@ -111,15 +115,17 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 
 | Model | Configuration | SoC | Prompt length | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
-| **Qwen4-35B-A3B** | Q2_K tiled, LES + DFlash2 (Q4_0) | 8 Elite Gen5 | 77 | 60.1 | **34.1** |
-| **Qwen4-35B-A3B** | as above, with Elastic Expert Cache (Dynamic Window + Slab) | 8 Elite Gen5 | 77 | — | **33.3–34.5** |
-| **Qwen4-35B-A3B** | Q2_K tiled, HMX chunked prefill (1.2K / 3.3K context) | 8 Elite Gen5 | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
-| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen5 | — | — | **29.8** |
-| MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen5 | 41 | 24.57 | **31.1–31.2** |
-| MiniCPM-V 4.7 35B-A3B | Q3 tiled, LES + DSpark | 8 Elite | 41 | 22.02 | 17.98 |
-| Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite | 512 | 1013.74 | 18.13 |
+| **Qwen4-35B-A3B** | Q2_K tiled, LES + DFlash2 (`m2v10`, v0.4.9) | 8 Elite Gen5 (NPU) | 77 | 60.1 | **34.1** |
+| **Qwen4-35B-A3B** | as above, with Elastic Expert Cache (Dynamic Window + Slab) | 8 Elite Gen5 (NPU) | 77 | — | **33.3–34.5** |
+| **Qwen4-35B-A3B** | Q2_K tiled, HMX chunked prefill (1.2K / 3.3K context) | 8 Elite Gen5 (NPU) | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
+| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen5 (NPU) | — | — | **29.8** |
+| **Qwen3.5-35B-A3B** | Q2_K standard GGUF (12.3 GiB, file-backed `mmap` fallback, `main`) | 16 GB phone (CPU) | — | 3.9 | **0.68–1.51** |
+| MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen5 (NPU) | 41 | 24.57 | **31.1–31.2** |
+| MiniCPM-V 4.7 35B-A3B | Q3 tiled, LES + DSpark | 8 Elite (NPU) | 41 | 22.02 | 17.98 |
+| Qwen3-VL-4B-Instruct | Q4_K_M (Hexagon NPU / Vulkan GPU / ARM CPU, `main`) | 8 Elite Gen5 | — | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
+| Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 | 1013.74 | 18.13 |
 
-> Notes: Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; MiniCPM-V 4.7 (Q2_K) sustains **29.2 tok/s** alongside foreground apps.
+> Notes: On vivo Snapdragon 8 Elite Gen 5 head-to-head multi-domain benchmarks, the `m2v13-selQ8-Q4_0` draft improves acceptance by **+5.37 pp micro / +6.23 pp macro** over `m2v10` (peaking at **79.2%** on C++ coding) for a **+13.0%** decode speedup; Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; MiniCPM-V 4.7 (Q2_K) sustains **29.2 tok/s** alongside foreground apps.
 
 ---
 

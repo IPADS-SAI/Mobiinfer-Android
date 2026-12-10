@@ -63,6 +63,8 @@ class ModelManagerActivity : AppCompatActivity() {
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
     private var imageMode = false
+    private var restoredStoredImageMode = false
+    private var userToggledMode = false
     private var sliderImageWidth: Slider? = null
     private var sliderImageHeight: Slider? = null
 
@@ -97,12 +99,23 @@ class ModelManagerActivity : AppCompatActivity() {
         updateBackendSubtitle(toolbar)
 
         val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
+        // Stored preference + backend probe are authoritative; prevent View state
+        // restoration from replaying a stale pre-probe LLM check on recreation.
+        toggle.isSaveEnabled = false
+        findViewById<View>(R.id.btn_mode_llm).isSaveEnabled = false
+        findViewById<View>(R.id.btn_mode_image).isSaveEnabled = false
         toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val target = checkedId == R.id.btn_mode_image
+            val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
+            if (target && !npuSupported) {
+                toggle.check(R.id.btn_mode_llm)
+                return@addOnButtonCheckedListener
+            }
             if (target != imageMode) {
+                userToggledMode = true
                 imageMode = target
-                applyMode()
+                applyMode(persist = true)
             }
         }
 
@@ -121,9 +134,14 @@ class ModelManagerActivity : AppCompatActivity() {
         setupImageParameters()
         setupDebugLogs()
 
-        imageMode = readStoredMode()
+        val probed = LlamaEngine.isBackendProbed()
+        val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
+        imageMode = npuSupported && readStoredMode()
+        restoredStoredImageMode = probed
+        toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
-        applyMode()
+        applyMode(persist = false)
+        refreshImageToolSwitch()
         observeDownloads()
         observeBackendChanges(toolbar)
     }
@@ -146,14 +164,35 @@ class ModelManagerActivity : AppCompatActivity() {
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
     }
 
+    private fun updateImageModeAvailability() {
+        val probed = LlamaEngine.isBackendProbed()
+        val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
+        val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
+        toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
+        if (probed && !restoredStoredImageMode) {
+            restoredStoredImageMode = true
+            if (npuSupported && !userToggledMode && readStoredMode() && !imageMode) {
+                imageMode = true
+                toggle.check(R.id.btn_mode_image)
+                applyMode(persist = false)
+            }
+        }
+        if (!npuSupported && imageMode) {
+            imageMode = false
+            toggle.check(R.id.btn_mode_llm)
+            applyMode(persist = probed)
+        }
+        refreshImageToolSwitch()
+    }
+
     private fun observeBackendChanges(toolbar: Toolbar) {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 LlamaEngine.activeBackendFlow.collect {
                     updateBackendSubtitle(toolbar)
+                    updateImageModeAvailability()
                     setupModelList()
                     updateMemoryBudgetVisibility()
-                    refreshImageToolSwitch()
                     refreshStates()
                 }
             }
@@ -162,9 +201,9 @@ class ModelManagerActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 LlamaEngine.backendProbedFlow.collect {
                     updateBackendSubtitle(toolbar)
+                    updateImageModeAvailability()
                     setupModelList()
                     updateMemoryBudgetVisibility()
-                    refreshImageToolSwitch()
                     refreshStates()
                 }
             }
@@ -285,12 +324,17 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun updateMemoryBudgetVisibility() {
-        val isMoe = LlamaEngine.getSelectedModel(this).expertsDirectory != null
+        val isHexagonNpu = LlamaEngine.isBackendProbed() &&
+            LlamaEngine.getActiveBackend().isHexagonNpu
+        val isMoe = isHexagonNpu &&
+            LlamaEngine.getSelectedModel(this).expertsDirectory != null
         val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
         findViewById<View>(R.id.card_elastic_resize).visibility =
             if (isMoe) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_memory_budget).visibility =
             if (isMoe && !elasticOn) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_dma_pacing).visibility =
+            if (isHexagonNpu) View.VISIBLE else View.GONE
         findViewById<Slider>(R.id.slider_context_size).let { slider ->
             val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
             if (slider.value > maxSize) slider.value = maxSize
@@ -390,8 +434,10 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun readStoredMode(): Boolean = modePrefs().getBoolean(KEY_CONFIG_MODE_IMAGE, false)
 
     /** Shows the groups and list rows that belong to the selected family. */
-    private fun applyMode() {
-        modePrefs().edit().putBoolean(KEY_CONFIG_MODE_IMAGE, imageMode).apply()
+    private fun applyMode(persist: Boolean = true) {
+        if (persist && LlamaEngine.isBackendProbed()) {
+            modePrefs().edit().putBoolean(KEY_CONFIG_MODE_IMAGE, imageMode).apply()
+        }
         findViewById<View>(R.id.group_llm_settings).visibility =
             if (imageMode) View.GONE else View.VISIBLE
         findViewById<View>(R.id.group_image_settings).visibility =

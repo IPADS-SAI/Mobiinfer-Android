@@ -9,8 +9,8 @@
 **在手机上本地运行 35B 级 MoE 大模型**
 
 [![Release](https://img.shields.io/badge/release-v0.4.9-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
-[![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
-[![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
+[![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
+[![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2B%20commercial%20terms-lightgrey)](LICENSE)
 
@@ -22,6 +22,9 @@
 
 ## 最新动态
 
+- [2026.12.11] 🌍 **`main` 分支（下个版本发布）— 全平台 Android 后端与 Qwen4 DFlash2 `m2v13` 草稿升级**：
+  - 新增 **Vulkan 移动 GPU / ARM KleidiAI CPU 自动回退**（`Hexagon NPU → Vulkan GPU → ARM CPU`，要求 Android 7.0+、`arm64-v8a`），非骁龙手机自动切换标准未重排 GGUF 仓库（`Qwen4` / `Qwen3.5` / `Qwen3-VL-4B`），超出物理内存比例的大模型自动走文件映射纯 `mmap` 避免整包匿名内存拷贝导致的 OOM
+  - **Qwen4-35B-A3B（Q2_K）** 默认 DFlash2 草稿升级为 **`m2v13-selQ8-Q4_0`**（6.1K 双语 on-policy Q2_K 轨迹 + `Q4_0` STE QAT 联合微调）：vivo 8 Elite Gen5 实机多领域同频对比接受率再提 **`+5.37 pp`（微平均）/ `+6.23 pp`（宏平均）**、解码再快 **`+13.0%`**（C++ 编码接受率最高达 `79.2%`），老用户支持 284 MB 增量更新（源码构建可用，正式 APK 将随下个 Release 发布）
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：**Qwen4-35B-A3B（Q2_K）**成为默认主线模型，骁龙 8 Elite Gen5 解码达 **34.1 tok/s**、长上下文 Prefill 达 **253–509 tok/s**；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
@@ -43,9 +46,9 @@
 
 ## 介绍
 
-> **一台骁龙手机，用 NPU 跑 35B-A3B 级 MoE 大模型**
+> **骁龙旗舰用 Hexagon NPU 跑 35B-A3B 级 MoE；`main` 分支（下个版本发布）新增 Android 7.0+（`arm64-v8a`）非骁龙手机 Vulkan 移动 GPU / ARM CPU 自动回退**
 
-MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**端侧大 MoE 模型**的完整链路：专家权重常驻闪存、按需流式加载到 NPU、用前瞻调度掩盖 I/O 延迟，再叠加 **DFlash2 / DSpark 投机采样**与**弹性专家缓存**进一步提速并兼顾系统内存。
+MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，并集成 **Vulkan 移动 GPU** 与 **ARM KleidiAI CPU** 自动回退链路：在骁龙手机上打通**端侧大 MoE 模型**完整路径（专家权重常驻闪存、按需流式加载进 NPU、LES 前瞻调度、**DFlash2 / DSpark 投机采样**与**弹性专家缓存**）；在非骁龙安卓设备上自动切换至标准未重排 GGUF 权重仓库与 Vulkan GPU / 零拷贝 `mmap` CPU 推理。
 
 仓库提供[Android 应用安装包](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)和源码（`Android-App/`），安装后即可在手机上直接使用。
 
@@ -57,6 +60,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**�
 | 骁龙8 Elite | 一加13、红米K80 Pro、小米15 / 小米15 Ultra、真我GT7 Pro、iQOO 13、红魔11S Pro、荣耀Magic7系列、iQOO Neo10 Pro+ |
 | 骁龙8 Gen5 | 一加Ace 6T、iQOO Z11 Turbo、vivo S50 Pro mini、Redmi K100 Pro、真我GT8、联想拯救者Y70、STEPX Neo 先行版 |
 | 骁龙8 Elite Gen5 | 小米17系列（含Pro/Pro Max/Ultra）、一加15、真我GT8 Pro、红米K90 Pro Max、iQOO 15、荣耀Magic8系列、三星Galaxy S26系列、红魔游戏手机、vivo X300系列 |
+| 其余安卓手机（天玑 / Exynos / Tensor 等，Android 7.0+ `arm64-v8a`） | `main` 分支自动回退 **Vulkan 移动 GPU → ARM CPU**，自动切换标准 GGUF 权重仓库（默认推荐 Qwen3-VL-4B，也支持标准版 Qwen4 / Qwen3.5 35B-A3B） |
 
 <p align="center">
   <a href="https://github.com/user-attachments/assets/04808bb8-9cc6-42f6-bc0f-78fcf0fc454e"><img src="https://github.com/user-attachments/assets/04808bb8-9cc6-42f6-bc0f-78fcf0fc454e" width="23%" alt="App 内文生图" /></a>
@@ -69,8 +73,8 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**�
 
 ## 核心
 
-- 🚀 **原生 Hexagon NPU 后端**
-  HVX/HMX 张量核、Flash-Attention、Gated Delta Net、DMA 队列与多设备切分
+- 🚀 **三级异构后端自动调度**
+  **Hexagon NPU（HTP HVX/HMX）→ Vulkan 移动 GPU → ARM KleidiAI CPU** 自动探测与回退，支持 Flash-Attention、Gated Delta Net、DMA 队列与多设备切分
 
 - 🧠 **端侧大 MoE 专家卸载**
   专家权重外置闪存、按需流式加载进 HTP
@@ -96,8 +100,8 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**�
 
 | 模型 / Model | 规模 / Scale | 权重大小 | 说明 / Notes |
 |---|---|---|---|
-| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)** | 35B 总参 / 3B 激活 | ~24.8G / ~28.3G | 默认主线模型，文本，Q2_K（默认）/ Q3_K Compact，40 层 tiled 专家 + LES + DFlash2 |
-| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)** | 35B 总参 / 3B 激活 | ~15.1G / ~20.4G / ~25.1G | 视觉 + 文本，Q2_K / Q3_K_M / Q4_K_M（imatrix），LES + DFlash |
+| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)**（[标准 GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-q2k)） | 35B 总参 / 3B 激活 | ~24.9G / ~28.3G（标准 ~23.8G） | 骁龙默认主线模型，文本，Q2_K（默认，配 DFlash2 `m2v13`）/ Q3_K Compact（配 DFlash2 Q8_0），40 层 tiled 专家 + LES；非骁龙自动切换 Q2_K 标准 GGUF |
+| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)**（[标准 GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-q2k)） | 35B 总参 / 3B 激活 | ~15.1G / ~20.4G / ~25.1G（标准 ~13.2G） | 视觉 + 文本，Q2_K / Q3_K_M / Q4_K_M（imatrix），LES + DFlash；非骁龙自动切换标准 GGUF |
 | **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~12.1G / ~19.3G | 多模态（视觉 + 文本），Q2_K（纯文本）/ Q3，LES + DSpark |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B 总参 / 3B 激活 | ~20.3G | 文本，LES + 外置专家 |
 | **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B 总参 / 3B 激活 | ~24.6G | 视觉 + 文本（agentic），LES + 外置专家 |
@@ -119,15 +123,17 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**�
 
 | 模型 | 配置 | SoC | Prompt长度 | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
-| **Qwen4-35B-A3B** | Q2_K tiled，LES + DFlash2 (Q4_0) | 8 Elite Gen5 | 77 | 60.1 | **34.1** |
-| **Qwen4-35B-A3B** | 同上，开启弹性专家缓存（Dynamic Window + Slab） | 8 Elite Gen5 | 77 | — | **33.3–34.5** |
-| **Qwen4-35B-A3B** | Q2_K tiled，HMX 分块 Prefill（1.2K / 3.3K 长上下文） | 8 Elite Gen5 | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
-| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix)，LES + DFlash | 8 Elite Gen5 | — | — | **29.8** |
-| MiniCPM-V 4.7 35B-A3B | Q2_K tiled，LES + DSpark | 8 Elite Gen5 | 41 | 24.57 | **31.1–31.2** |
-| MiniCPM-V 4.7 35B-A3B | Q3 tiled，LES + DSpark | 8 Elite | 41 | 22.02 | 17.98 |
-| Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite | 512 | 1013.74 | 18.13 |
+| **Qwen4-35B-A3B** | Q2_K tiled，LES + DFlash2（`m2v10`，v0.4.9） | 8 Elite Gen5 (NPU) | 77 | 60.1 | **34.1** |
+| **Qwen4-35B-A3B** | 同上，开启弹性专家缓存（Dynamic Window + Slab） | 8 Elite Gen5 (NPU) | 77 | — | **33.3–34.5** |
+| **Qwen4-35B-A3B** | Q2_K tiled，HMX 分块 Prefill（1.2K / 3.3K 长上下文） | 8 Elite Gen5 (NPU) | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
+| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix)，LES + DFlash | 8 Elite Gen5 (NPU) | — | — | **29.8** |
+| **Qwen3.5-35B-A3B** | Q2_K 标准 GGUF（12.3 GiB，文件映射纯 `mmap` 回退，`main`） | 16 GB 手机 (CPU) | — | 3.9 | **0.68–1.51** |
+| MiniCPM-V 4.7 35B-A3B | Q2_K tiled，LES + DSpark | 8 Elite Gen5 (NPU) | 41 | 24.57 | **31.1–31.2** |
+| MiniCPM-V 4.7 35B-A3B | Q3 tiled，LES + DSpark | 8 Elite (NPU) | 41 | 22.02 | 17.98 |
+| Qwen3-VL-4B-Instruct | Q4_K_M（Hexagon NPU / Vulkan GPU / ARM CPU，`main`） | 8 Elite Gen5 | — | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
+| Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 | 1013.74 | 18.13 |
 
-> 说明：Qwen4 弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；MiniCPM-V 4.7（Q2_K）在其他 App 前台并行时仍可保持 **29.2 tok/s**。
+> 说明：Qwen4 `m2v13-selQ8-Q4_0` 草稿在 vivo 8 Elite Gen5 多领域同频对比中，微/宏平均接受率较 `m2v10` 分别提升 **+5.37 pp / +6.23 pp**（C++ 编码接受率达 **79.2%**），端到端解码速度提升 **+13.0%**；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；MiniCPM-V 4.7（Q2_K）在其他 App 前台并行时仍可保持 **29.2 tok/s**。
 
 ---
 
