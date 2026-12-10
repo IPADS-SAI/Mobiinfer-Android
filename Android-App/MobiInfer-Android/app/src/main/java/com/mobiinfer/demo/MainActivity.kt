@@ -138,6 +138,7 @@ class MainActivity : AppCompatActivity() {
     private var createdWithLocale: String? = null
     private var isLocaleRestart = false
     private var isActivityResumed = false
+    private var isTopResumed = true
 
     // Self-update state: one silent check per process, at most one dialog, and
     // the downloaded APK kept while the user grants "install unknown apps".
@@ -3733,10 +3734,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateDmaPaceMode(
         resumed: Boolean,
-        multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode,
+        topResumed: Boolean = isTopResumed
     ) {
         if (!::engine.isInitialized) return
-        val coResident = !resumed || multiWindow
+        val coResident = !resumed || multiWindow || !topResumed
         val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || coResident) {
             LlamaEngine.DMA_PACE_MODE_HYBRID
         } else {
@@ -3833,6 +3835,12 @@ class MainActivity : AppCompatActivity() {
         isActivityResumed = false
         updateDmaPaceMode(resumed = false)
         super.onPause()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        isTopResumed = isTopResumedActivity
+        updateDmaPaceMode(resumed = isActivityResumed, topResumed = isTopResumedActivity)
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
