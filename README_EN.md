@@ -8,7 +8,7 @@
 
 **Running a 35B-class MoE locally on a phone**
 
-[![Release](https://img.shields.io/badge/release-v0.4.7-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.8-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,6 +22,7 @@
 
 ## News
 
+- [2026.12.10] 🚀 **Qwen4-35B-A3B (Q2_K) is now the default mainline model**: reaches **34.1 tok/s** decode and **253–509 tok/s** long-context prefill on Snapdragon 8 Elite Gen 5, adds **Elastic Expert Cache** (~10 ms multi-GB memory reclaim) and **Adaptive DMA Pacing**; Qwen3.5-35B-A3B (Q2_K imatrix) decode improves to **29.8 tok/s**
 - [2026.12.04] 📦 Released **MobiInfer-Android v0.4.8**: Qwen4-35B-A3B inference on device plus DFlash2 speculative decoding
 - [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app downloads and local inference on the Hexagon NPU
 - [2026.11.24] 📦 Released **MobiInfer-Android v0.4.7**: Qwen3.5-35B-A3B in three tiers, down to 15.1 GB
@@ -45,7 +46,7 @@
 
 > **A Snapdragon phone running a 35B-A3B-class MoE on the NPU**
 
-MobiInfer-Android brings the complete **Qualcomm Hexagon NPU backend** and covers the full **on-device large-MoE** path: expert weights remain in flash, stream into the NPU on demand, lookahead scheduling hides I/O latency, and **DSpark speculative sampling** further accelerates decoding.
+MobiInfer-Android brings the complete **Qualcomm Hexagon NPU backend** and covers the full **on-device large-MoE** path: expert weights remain in flash, stream into the NPU on demand, lookahead scheduling hides I/O latency, and **DFlash2 / DSpark speculative sampling** plus an **elastic expert cache** push speed higher while staying friendly to system RAM.
 
 The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Android/releases) and source (`Android-App/`); install it and run directly on the phone.
 
@@ -71,8 +72,11 @@ The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Andro
 - ⚡ **LES (Lookahead Expert Scheduling)**
   Cross-layer prediction prefetches the next layer's experts; hits compute first, misses load in parallel
 
-- 🎯 **DSpark speculative sampling**
-  DFlash + a semi-autoregressive Markov head and a confidence head, adapted on-device and coordinated with expert scheduling
+- 🎯 **DFlash2 / DSpark speculative sampling**
+  Block-parallel DFlash / DFlash2 drafts and semi-autoregressive DSpark, quantized on-device and coordinated with expert scheduling
+
+- 🔄 **Elastic Expert Cache & Anti-Jank**
+  Per-layer independent slab arenas shrink and regrow dynamically under Android memory pressure (reclaiming GBs in ~10 ms), paired with adaptive DMA pacing for smooth UI frame rates
 
 - 📦 **Expert packing toolchain**
   Packs expert weights and emits the HTP tiled layout.
@@ -86,29 +90,33 @@ The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Andro
 
 | Model | Scale | Weight size | Notes |
 |---|---|---|---|
-| **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~19.3G | Primary on-device MoE target, multimodal (vision + text) |
-| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~32G | Text, LES + 40 tiled expert layers + DFlash2 |
-| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~25.1G | Vision + text, LES + DFlash |
+| **[Qwen4-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k)** | 35B total / 3B active | ~24.8G / ~28.3G | Default mainline model, text, Q2_K (default) / Q3_K Compact, 40 tiled expert layers + LES + DFlash2 |
+| **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)** | 35B total / 3B active | ~15.1G / ~20.4G / ~25.1G | Vision + text, Q2_K / Q3_K_M / Q4_K_M (imatrix), LES + DFlash |
+| **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~12.1G / ~19.3G | Multimodal (vision + text), Q2_K (text) / Q3, LES + DSpark |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B total / 3B active | ~20.3G | Text, LES + external experts |
 | **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B total / 3B active | ~24.6G | Vision + text (agentic), LES + external experts |
 | **[Qwen3 series](https://www.modelscope.cn/models/Qwen/Qwen3-4B-GGUF)** | 0.6 / 1.7 / 4 B | 0.64 / 1.83 / 2.5 G | `qwen3`, text |
 | **[Qwen3-VL series](https://www.modelscope.cn/models/Qwen/Qwen3-VL-4B-Instruct-GGUF)** | 2 / 4 B | ~1.9 / 3.3 G | `qwen3vl`, vision + text |
-| DFlash / DSpark series | — | ~0.42–0.43 G | Speculative sampling (`dflash` / `dspark`) |
+| DFlash / DFlash2 / DSpark series | — | ~0.23–0.43 G | Speculative sampling (`dflash` / `dflash2` / `dspark`) |
 | **[MOSS-Image FP16 / Q4](https://www.modelscope.cn/models/fengerhu1/moss-image-hexagon)** | 5B DiT + 9B TE | ~3.6–9.6 G | text-to-image, fp16 / Q4_K_M, shares the text encoder with chat |
 
-Architecture coverage includes `qwen3`/`qwen3moe`/`qwen3next`, `qwen3vl`/`qwen3vlmoe`, `qwen35moe`, `dflash`, `minicpm` families, and other common architectures within llama.cpp.
+Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3next`, `qwen3vl`/`qwen3vlmoe`, `dflash`, `minicpm` families, and other common architectures within llama.cpp.
 
 ---
 
 ## Performance
 
-> 📱 Measured on OnePlus 13 (Snapdragon 8 Elite, HTP0 + HTP1), text-only, 128-token output.
-> 📱 iQOO 15 Ultra (Snapdragon 8 Elite Gen5, Hexagon v81), text-only, 260-token prompt, DSpark draft3.
-> 📱 iQOO 15 Ultra, Q2 tiled expert pack + LES, text-only, 41-token prompt, DSpark.
+> 📱 **Snapdragon 8 Elite Gen 5 (Hexagon v81)**: Qwen4-35B-A3B (Q2_K + DFlash2 Q4_0) and Qwen3.5-35B-A3B (Q2_K imatrix + DFlash) measured on a 16 GB vivo device (stock app defaults, single HTP0, text-only); MiniCPM-V 4.7 measured on iQOO 15 Ultra / vivo device.
+> 📱 **Snapdragon 8 Elite (Hexagon v79)**: measured on OnePlus 13 (HTP0 + HTP1), text-only, 128-token output.
 
 | Model | Configuration | SoC | Prompt length | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
-| MiniCPM-V 4.7 35B-A3B | Q2 tiled, LES + DSpark | 8 Elite Gen5 | 41 | 24.57 | **31.1** |
+| **Qwen4-35B-A3B** | Q2_K tiled, LES + DFlash2 (Q4_0) | 8 Elite Gen5 | 77 | 60.1 | **34.1** |
+| **Qwen4-35B-A3B** | as above, with Elastic Expert Cache (Dynamic Window + Slab) | 8 Elite Gen5 | 77 | — | **33.3–34.5** |
+| **Qwen4-35B-A3B** | Q2_K tiled, LES + HMX chunked prefill (cold) | 8 Elite Gen5 | 1224 | **253.1** | — |
+| **Qwen4-35B-A3B** | Q2_K tiled, HMX chunked prefill (long context) | 8 Elite Gen5 | 3340 | **462.9–509.0** | — |
+| **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen5 | — | — | **29.8** |
+| MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen5 | 41 | 24.57 | **31.1–31.2** |
 | MiniCPM-V 4.7 35B-A3B | as above, with other apps running | 8 Elite Gen5 | 41 | — | 29.2 |
 | MiniCPM-V 4.7 35B-A3B | Q3 tiled, H+2 pipeline + O_DIRECT + DSpark3 | 8 Elite Gen5 | 260 | 38.5 | 23.3 |
 | MiniCPM-V 4.7 35B-A3B | as above, with other apps running | 8 Elite Gen5 | 260 | — | 21.3–21.8 |
@@ -116,7 +124,7 @@ Architecture coverage includes `qwen3`/`qwen3moe`/`qwen3next`, `qwen3vl`/`qwen3v
 | MiniCPM-V 4.7 35B-A3B | Q3, LES + DSpark | 8 Elite | 512 | 94.28 | 13.65 |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite | 512 | 1013.74 | 18.13 |
 
-> Concurrency figures were re-measured with WeChat, the launcher and system services running (no force-stop); DSpark acceptance 83%.
+> Notes: Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; MiniCPM-V 4.7 concurrency figures were re-measured with WeChat, the launcher and system services running (no force-stop), DSpark acceptance 83%.
 
 ---
 
@@ -133,7 +141,7 @@ Architecture coverage includes `qwen3`/`qwen3moe`/`qwen3next`, `qwen3vl`/`qwen3v
 
 ## Quick Start
 
-Three steps: **install the app → download the model → run.** The app ships with the optimal NPU defaults (dual HTP sessions + HTP vision + Q8_0 DSpark speculation) — no extra setup.
+Three steps: **install the app → download the model → run.** The app ships with optimal Hexagon NPU defaults (auto-sized expert window per device RAM + DFlash2 / DSpark speculative decoding) — no extra setup. You can also toggle **Elastic Expert Cache** and **Adaptive DMA Pacing** in Settings.
 
 ### 1. Install the app
 
@@ -143,9 +151,9 @@ Download the latest Android APK from [Releases](https://github.com/IPADS-SAI/Mob
 adb install -r MobiInfer-Android-<version>.apk
 ```
 
-### 2. Download the model weights (~19 GB)
+### 2. Download the model weights (~24.8 GB)
 
-Open the app → **Model Manager** → select **MiniCPM-V 4.7 35B-A3B (Q3, NPU)** → **Download**. The app pulls the full bundle (main model + mmproj + DSpark draft + 40-layer tiled experts, ~**19 GB**) from ModelScope and verifies every file against `SHA256SUMS`. Use Wi‑Fi and keep ~19 GB free.
+Open the app → **Model Manager** → select the default **Qwen4-35B-A3B (Q2_K, NPU)** → **Download**. The app pulls the full bundle (main model + DFlash2 Q4_0 draft + 40-layer tiled experts, ~**24.8 GB**) from ModelScope and verifies every file against `SHA256SUMS`. Use Wi‑Fi and keep ~25 GB free (for vision/multimodal or a smaller footprint, you can also pick **Qwen3.5-35B-A3B** or **MiniCPM-V 4.7**).
 
 ### 3. Run
 
