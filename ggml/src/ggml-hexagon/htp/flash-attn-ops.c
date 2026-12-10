@@ -1600,6 +1600,9 @@ static inline void fa_softmax_impl(
             Q6_vscatter_QRMVhV(q_32_mask, (size_t) out_base, HMX_FP16_TILE_SIZE - 1, v_offsets, v_content);
         }
     }
+    if (vec_start < vec_end && args->n_row_tiles > 0) {
+        hvx_gather_sync(factx->vtcm_d_tiles[args->buf_idx]);
+    }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
 }
 
@@ -1719,6 +1722,9 @@ static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_contex
 
         __fp16 * out_base = factx->vtcm_d_inv_l + i * HMX_FP16_TILE_N_ELMS;
         Q6_vscatter_QRMVhV(q_32_mask, (size_t) out_base, HMX_FP16_TILE_SIZE - 1, v_offsets, v_content);
+    }
+    if (n_row_tiles > 0) {
+        hvx_gather_sync(factx->vtcm_d_inv_l);
     }
 }
 
