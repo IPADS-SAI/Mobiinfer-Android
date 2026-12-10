@@ -74,6 +74,7 @@ static void unset_managed_elastic_envs() {
         "LLAMA_MOE_EVICT",
         "LLAMA_MOE_PF_PROBATION",
         "LLAMA_MOE_SHRUNK_PF_CAP",
+        "LLAMA_MOE_CHUNK_EVICT_WEIGHTS",
     };
     for (const char * name : kManagedElasticEnvs) {
         unsetenv(name);
@@ -753,8 +754,12 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     apply_debug_env_override("debug.mobiinfer.moe_evict", "LLAMA_MOE_EVICT");
     apply_debug_env_override("debug.mobiinfer.pf_probation", "LLAMA_MOE_PF_PROBATION");
     apply_debug_env_override("debug.mobiinfer.shrunk_pf_cap", "LLAMA_MOE_SHRUNK_PF_CAP");
+    apply_debug_env_override("debug.mobiinfer.chunk_evict_weights", "LLAMA_MOE_CHUNK_EVICT_WEIGHTS");
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
-    const bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
+    bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
+    const int verify_rows = (!p.speculative.types.empty() && p.speculative.draft.n_max > 0)
+        ? std::clamp(p.speculative.draft.n_max + 1, 1, 8)
+        : 1;
     if (chunk_paging_on) {
         dynamic_window = true;
         // chunk_paging requires ownership_group=1 and is mutually exclusive with
@@ -769,16 +774,21 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         if (!std::getenv("LLAMA_MOE_PF_PROBATION")) {
             setenv("LLAMA_MOE_PF_PROBATION", "1", 1);
         }
+        if (qwen4 && !std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
+            setenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", kQwen4Q2k16gDefaultLayerWindows, 1);
+        }
         // Auto-select a safe chunk geometry (K, chunk_slots) that divides
         // window_width = cache_slots + prefetch, fits MUL_MAT_ID_SLAB_NX fusion
         // (K <= 4 -> 2*K + 2 <= HTP_OP_MAX_INPUTS=10 for full gate+up & SwiGLU+down
         // fusion parity with OOB), and keeps total DSP maps well below CDSP's ~256
         // limit (for 40 layers, K=4 with 2 base chunks uses 40 base + 80 growth =
-        // 120 expert maps while preserving 80 fine-grained ~46 MiB shrink chunks).
+        // 120 expert maps). Use actual verify_rows (draft n_max + 1, e.g. 4 for
+        // MiniCPM-4.7 W=88 and 6 for Qwen4 W=188) instead of hardcoded 8 so W=88
+        // gets K=4, chunk_slots=22, base_chunks=2 instead of failing init.
         const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
         const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
         const int total_w = impl->cache_slots + prefetch;
-        const int need_base = 8 * 8 + prefetch; // window_max_rows=8 * top_k=8 + prefetch
+        const int need_base = verify_rows * 8 + prefetch;
         if ((!env_cs || !*env_cs) && (!env_k8 || !*env_k8)) {
             int best_k = 0;
             int best_cs = 0;
@@ -799,8 +809,15 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 impl->cache_slots = adj_w - prefetch;
                 setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(best_k).c_str(), 1);
                 setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(best_cs).c_str(), 1);
-                LOGi("MiniCPM47 chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) K=%d chunk_slots=%d",
-                     adj_w, impl->cache_slots, prefetch, best_k, best_cs);
+                LOGi("MiniCPM47 chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) rows=%d K=%d chunk_slots=%d",
+                     adj_w, impl->cache_slots, prefetch, verify_rows, best_k, best_cs);
+            } else {
+                // Window is too narrow to hold base_chunks + >=1 growth chunk;
+                // disable chunk_paging cleanly instead of throwing during context init.
+                LOGw("MiniCPM47 chunk_paging: no valid K for W=%d (need_base=%d, rows=%d); falling back to standard dynamic window",
+                     total_w, need_base, verify_rows);
+                chunk_paging_on = false;
+                unsetenv("LLAMA_MOE_CHUNK_PAGING");
             }
         } else if (env_cs && *env_cs && (!env_k8 || !*env_k8)) {
             const int cs = std::atoi(env_cs);
@@ -896,7 +913,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     setenv("LLAMA_Q4_HC_FUSED", cfg_hc_fused ? "1" : "0", 1);
     setenv("LLAMA_Q4_HC_GROUP_NORM", std::to_string(cfg_hc_group_norm).c_str(), 1);
     setenv("LLAMA_MOE_PREFETCH_QUEUE", "4", 1);
-    setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "8", 1);
+    setenv("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(chunk_paging_on ? verify_rows : 8).c_str(), 1);
     setenv("LLAMA_MOE_EXPERT_READY", impl->ready ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFETCH_REFRESH", impl->refresh ? "1" : "0", 1);
     LOGi("MiniCPM47 expert configuration: cache=%d prefetch=%d io_threads=%d dynamic_window=%d baseless=%d chunk_paging=%d",

@@ -7293,6 +7293,43 @@ struct llama_moe_slot_runtime::impl {
         }
         chunk_paging_budget_chunks = cfg.max_resident_chunks;
 
+        // Optional entropy-aware layer eviction weights ("layer:target_width,..."):
+        // layers with smaller target width (more concentrated expert routing) receive
+        // higher eviction priority so memory-pressure shrink sheds them before dispersed
+        // early/mid layers, and prealloc fills dispersed layers first.
+        std::vector<int32_t> prealloc_order((size_t) n_pl);
+        for (int32_t pl = 0; pl < n_pl; ++pl) prealloc_order[(size_t) pl] = pl;
+        if (const char * w_env = std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS"); w_env && *w_env) {
+            std::vector<int32_t> prio((size_t) n_pl, 0);
+            bool any_weight = false;
+            const char * p_str = w_env;
+            while (*p_str) {
+                while (*p_str == ',' || *p_str == ' ' || *p_str == '\t') ++p_str;
+                if (!*p_str) break;
+                char * end1 = nullptr;
+                const long il = std::strtol(p_str, &end1, 10);
+                if (end1 == p_str || *end1 != ':') break;
+                char * end2 = nullptr;
+                const long wt = std::strtol(end1 + 1, &end2, 10);
+                if (end2 == end1 + 1) break;
+                const int32_t pl = (il >= 0 && (size_t) il < layers.size()) ? chunk_paging_pl((size_t) il) : -1;
+                if (pl >= 0 && pl < n_pl && wt > 0) {
+                    prio[(size_t) pl] = 1000 - (int32_t) wt;
+                    any_weight = true;
+                }
+                p_str = end2;
+            }
+            if (any_weight) {
+                pager->set_evict_priority(prio);
+                std::stable_sort(prealloc_order.begin(), prealloc_order.end(), [&](int32_t a, int32_t b) {
+                    return prio[(size_t) a] < prio[(size_t) b];
+                });
+                moe_log("chunk-paging: entropy-aware eviction priority enabled (first_evict=L%d, last_evict=L%d)",
+                        (int) chunk_paging_layers[(size_t) prealloc_order.back()],
+                        (int) chunk_paging_layers[(size_t) prealloc_order.front()]);
+            }
+        }
+
         // 只映射 base chunk（显式 host+DSP map），绝不在 init 映射其余 chunk。
         premap_chunk_paging_base(restoring_at_boundary);
 
@@ -7316,7 +7353,7 @@ struct llama_moe_slot_runtime::impl {
                     prealloc_cap_chunks = (int32_t) ram_cap;
                     pager->set_budget(prealloc_cap_chunks);
                     chunk_paging_budget_chunks = prealloc_cap_chunks;
-                    moe_log("chunk-paging: physical RAM init cap %d chunks (full %d, avail=%.1f MiB, reserve=1536 MiB)",
+                    moe_log("chunk-paging: physical RAM init cap %d chunks (full %d, avail=%.1f MiB, reserve=1200 MiB)",
                             (int) prealloc_cap_chunks, (int) chunk_paging_full_budget_chunks, avail_kb / 1024.0);
                 }
             }
@@ -7324,7 +7361,7 @@ struct llama_moe_slot_runtime::impl {
 
         // 可选 init 预分配（LLAMA_MOE_CHUNK_PREALLOC=1）：把预算内的 growth chunk 在 load 阶段
         // 跨层 round-robin 均匀分配映射，消除 Turn 1 冷启动 miss 与逐 token alloc 抖动；
-        // 每分 2 块（~92 MiB）实时复查 MemAvailable，若加载途中内存逼近 1.5 GiB 立刻刹车停手。
+        // 每分 2 块（~92 MiB）实时复查 MemAvailable，若加载途中内存逼近 1.2 GiB 立刻刹车停手。
         if (chunk_paging_prealloc && !restoring_at_boundary &&
             chunk_paging_pool_chunks_eff == 0 && !chunk_paging_alloc_blocked) {
             const int64_t t_pre_start = now_ns();
@@ -7334,7 +7371,8 @@ struct llama_moe_slot_runtime::impl {
             static constexpr int64_t kPreallocSafetyReserveKiB = 1200ll * 1024;
             bool ram_stopped = false;
             for (int32_t g = (int32_t) base_n; g < chunks && !chunk_paging_alloc_blocked && !ram_stopped; ++g) {
-                for (int32_t pl = 0; pl < n_pl && !chunk_paging_alloc_blocked; ++pl) {
+                for (int32_t oi = 0; oi < n_pl && !chunk_paging_alloc_blocked; ++oi) {
+                    const int32_t pl = prealloc_order[(size_t) oi];
                     if (pager->resident_chunks() >= prealloc_cap_chunks) {
                         ram_stopped = true;
                         break;
