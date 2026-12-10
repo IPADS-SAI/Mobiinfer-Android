@@ -2418,6 +2418,7 @@ class LlamaEngine private constructor(
     private var _readyForSystemPrompt = false
 
     private val dmaPaceLock = Any()
+    @Volatile
     private var nativeLoaded = false
     private var pendingDmaPaceMode = DMA_PACE_MODE_OFF
 
@@ -2607,6 +2608,9 @@ class LlamaEngine private constructor(
                 Log.w(TAG, "Recovering from previous Error state before loading model")
                 CriticalLog.log("llama", "recovering from Error state before loadModel")
                 unloadModelInner()
+            }
+            if (!nativeLoaded) {
+                (_state.value as? LlamaState.Error)?.exception?.let { throw it }
             }
             check(_state.value is LlamaState.Initialized) {
                 "Cannot load model in ${_state.value.javaClass.simpleName}!"
@@ -3246,7 +3250,9 @@ class LlamaEngine private constructor(
         nativeModelReady = false
         pressureEpoch = 0L
         startOrStopCoResidentWatcher()
-        runCatching { nativePressureCancel() }
+        if (nativeLoaded) {
+            runCatching { nativePressureCancel() }
+        }
         MoeMemoryPressure.detach(this)
     }
 
@@ -3420,10 +3426,15 @@ class LlamaEngine private constructor(
             detachPressureOwner()
             _readyForSystemPrompt = false
             _mmprojLoaded = false
-            when (_state.value) {
-                is LlamaState.Uninitialized -> {}
-                is LlamaState.Initialized -> shutdown()
-                else -> { unload(); shutdown() }
+            if (nativeLoaded) {
+                when (_state.value) {
+                    is LlamaState.Uninitialized -> {}
+                    is LlamaState.Initialized -> shutdown()
+                    else -> { unload(); shutdown() }
+                }
+                synchronized(dmaPaceLock) {
+                    nativeLoaded = false
+                }
             }
         }
         loadedModelId = null

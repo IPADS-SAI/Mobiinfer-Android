@@ -1228,41 +1228,91 @@ bool MiniCPM47Runtime::start() {
     impl->last_error.clear();
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
     common_log_set_timestamps(common_log_main(), true);
-    impl->server = std::make_unique<server_context>();
-    LOGi("MoE runtime: mmproj: %s", impl->params.mmproj.path.empty() ? "deferred until image input" : "loading");
+    // Keep serial load retries safely below LlamaEngine.PREPARE_TIMEOUT_SECONDS (120s)
+    // so a slow failure cannot exhaust the timeout and poison the engine until restart.
+    constexpr int64_t kStartRetryBudgetMs  = 60'000;
+    constexpr int64_t kStartMaxEstimatedMs = 95'000;
+    using steady_clock = std::chrono::steady_clock;
+    const auto start_tp = steady_clock::now();
+    const auto elapsed_ms_since = [](steady_clock::time_point since) -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - since).count();
+    };
+
+    const bool initial_dspark = impl->dspark;
+    const bool initial_vision_htp = impl->vision_htp;
+    const bool has_mmproj = !impl->params.mmproj.path.empty();
+    int attempts = 0;
+    bool retry_budget_exceeded = false;
+    std::string skipped_retry_reason;
+
+    auto run_attempt = [&]() -> std::pair<bool, int64_t> {
+        ++attempts;
+        const auto attempt_tp = steady_clock::now();
+        impl->server = std::make_unique<server_context>();
+        const bool ok = impl->server->load_model(impl->params);
+        return { ok, elapsed_ms_since(attempt_tp) };
+    };
+
+    auto within_retry_budget = [&](int64_t last_attempt_ms, const char * label) -> bool {
+        const int64_t total_ms = elapsed_ms_since(start_tp);
+        if (total_ms >= kStartRetryBudgetMs || total_ms + last_attempt_ms > kStartMaxEstimatedMs) {
+            retry_budget_exceeded = true;
+            skipped_retry_reason = label;
+            LOGw("MoE runtime: skipping %s retry (elapsed=%lldms, last_attempt=%lldms, budget=%lldms/%lldms)",
+                 label, (long long) total_ms, (long long) last_attempt_ms,
+                 (long long) kStartRetryBudgetMs, (long long) kStartMaxEstimatedMs);
+            return false;
+        }
+        return true;
+    };
+
+    LOGi("MoE runtime: mmproj: %s", has_mmproj ? "loading" : "deferred until image input");
     LOGi("MoE runtime: vision=%s dspark=%d bank=%d batch=%d ubatch=%d n_max=%d budget=%dMB cache=%d image_tokens=%d..%d temp=0 seed=42",
          impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
          impl->params.n_batch, impl->params.n_ubatch, impl->params.speculative.draft.n_max,
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
-    bool loaded = impl->server->load_model(impl->params);
-    if (!loaded && impl->dspark) {
+    auto [loaded, last_attempt_ms] = run_attempt();
+    if (!loaded && impl->dspark && within_retry_budget(last_attempt_ms, "no-draft")) {
         LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
              "retrying without it (see preceding loader errors for cause)");
         impl->server.reset();
         impl->dspark = false;
         impl->params.speculative.types.clear();
         impl->params.speculative.draft.mparams.path.clear();
-        impl->server = std::make_unique<server_context>();
-        loaded = impl->server->load_model(impl->params);
+        std::tie(loaded, last_attempt_ms) = run_attempt();
     }
-    if (!loaded && impl->vision_htp && !impl->params.mmproj.path.empty()) {
+    if (!loaded && impl->vision_htp && has_mmproj && within_retry_budget(last_attempt_ms, "vision-cpu")) {
         LOGw("MoE runtime: load_model failed with vision on HTP; retrying with vision projector on CPU");
         impl->server.reset();
         impl->vision_htp = false;
         impl->params.mmproj_use_gpu = false;
-        impl->server = std::make_unique<server_context>();
-        loaded = impl->server->load_model(impl->params);
+        std::tie(loaded, last_attempt_ms) = run_attempt();
     }
     if (!loaded) {
         impl->server.reset();
+        const int64_t total_ms = elapsed_ms_since(start_tp);
+        const char * init_vis  = !has_mmproj ? "none" : (initial_vision_htp ? "HTP" : "CPU");
+        const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp ? "HTP" : "CPU");
         std::ostringstream oss;
         oss << "server_context::load_model failed (model="
             << std::filesystem::path(impl->params.model.path).filename().string()
             << ", budget=" << impl->memory_budget_mb << "MB"
             << ", cache=" << impl->cache_slots
-            << ", vision=" << (impl->params.mmproj.path.empty() ? "none" : (impl->vision_htp ? "HTP" : "CPU"))
-            << ", dspark=" << (impl->dspark ? 1 : 0) << ")";
+            << ", vision=" << init_vis;
+        if (std::strcmp(init_vis, final_vis) != 0) {
+            oss << "->" << final_vis;
+        }
+        oss << ", dspark=" << (initial_dspark ? 1 : 0);
+        if (initial_dspark != impl->dspark) {
+            oss << "->" << (impl->dspark ? 1 : 0);
+        }
+        oss << ", attempts=" << attempts
+            << ", elapsed=" << (total_ms / 1000) << "." << ((total_ms % 1000) / 100) << "s";
+        if (retry_budget_exceeded) {
+            oss << ", retry_budget_exceeded=" << skipped_retry_reason;
+        }
+        oss << ")";
         impl->last_error = oss.str();
         LOGe("MoE runtime: %s", impl->last_error.c_str());
         return false;

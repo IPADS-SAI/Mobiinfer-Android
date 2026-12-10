@@ -30,6 +30,7 @@
 #include "q4-diag.h"
 #include "minicpm47_runtime.h"
 #include "minicpm47_memory.h"
+#include "jni_utf8.h"
 
 template<class T>
 static std::string join(const std::vector<T> &values, const std::string &delim) {
@@ -629,9 +630,7 @@ static void llama_jni_log_callback(enum ggml_log_level level, const char * text,
             line.pop_back();
         }
         if (!line.empty()) {
-            if (line.size() > 256) {
-                line.resize(256);
-            }
+            jni_utf8::truncate_utf8(line, 256);
             std::lock_guard<std::mutex> lock(g_last_error_mutex);
             g_last_log_error = std::move(line);
         }
@@ -655,7 +654,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
     g_allow_htp = allowHtp == JNI_TRUE;
     g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
-    mtmd_log_set(llama_jni_log_callback, nullptr);
+    mtmd_helper_log_set(llama_jni_log_callback, nullptr);
 
     try {
         const auto *native_path = env->GetStringUTFChars(nativeLibDir, 0);
@@ -988,7 +987,11 @@ extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unused*/) {
     const std::string err = format_last_error();
-    return env->NewStringUTF(err.c_str());
+    const std::vector<uint16_t> u16 = jni_utf8::utf8_to_utf16(err);
+    static const jchar kEmpty = 0;
+    return env->NewString(
+        u16.empty() ? &kEmpty : reinterpret_cast<const jchar *>(u16.data()),
+        static_cast<jsize>(u16.size()));
 }
 
 extern "C"

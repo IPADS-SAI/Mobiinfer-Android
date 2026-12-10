@@ -691,7 +691,7 @@ public:
     server_chat_params chat_params;
 
     server_context_impl() {
-        mtmd_helper_log_set(common_log_default_callback, nullptr);
+        mtmd_helper_log_set_default(common_log_default_callback, nullptr);
         // Read once after the JNI/init environment is final.  The switch only
         // inserts a synchronization for a live RS ring; it never changes which
         // rollback path is chosen.
@@ -1166,7 +1166,7 @@ private:
 
         if (has_mmproj) {
             if (!is_resume) {
-                mtmd_helper_log_set(common_log_default_callback, nullptr);
+                mtmd_helper_log_set_default(common_log_default_callback, nullptr);
             }
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);

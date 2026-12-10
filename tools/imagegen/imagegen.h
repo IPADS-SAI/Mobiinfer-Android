@@ -60,6 +60,11 @@ struct imagegen_params {
     // text encoder is pinned to the NPU while the diffusion weights stay in RAM.
     const char * params_backend;
 
+    // Optional Hexagon DSP arch (e.g. "v85", "v81", "v79") scoped exclusively
+    // to sdcpp's vendored ggml-hexagon backend so process-global
+    // GGML_HEXAGON_ARCH is not mutated. NULL or "" lets the DSP auto-detect.
+    const char * hexagon_arch;
+
     // Called while the weights are being loaded, so a UI can show the first
     // part of the run instead of a spinner. Same stage/step convention as
     // imagegen_step_cb, always with stage IMAGEGEN_STAGE_LOADING. Optional.

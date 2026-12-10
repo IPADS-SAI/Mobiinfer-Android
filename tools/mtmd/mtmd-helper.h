@@ -25,6 +25,10 @@ extern "C" {
 // Note: this also call mtmd_log_set() internally
 MTMD_API void mtmd_helper_log_set(ggml_log_callback log_callback, void * user_data);
 
+// Install log_callback only when no custom callback has been registered yet,
+// preserving any embedder-installed log handler (e.g. JNI error capture).
+MTMD_API void mtmd_helper_log_set_default(ggml_log_callback log_callback, void * user_data);
+
 // helper function to construct a mtmd_bitmap from a file
 // it calls mtmd_helper_bitmap_init_from_buf() internally
 // returns nullptr on failure

@@ -82,16 +82,17 @@ class ImageEngine private constructor(
         private val DEFAULT_SHIPPED_IMAGE_SKELS = setOf("v79", "v81", "v85")
 
         /**
-         * Resolves the `GGML_HEXAGON_ARCH` value to pass to the vendored
-         * sdcpp-hexagon backend, or `null` to leave it unset so the backend
-         * queries `htpdrv_get_arch()` directly from the DSP at runtime.
+         * Resolves the Hexagon DSP arch parameter to pass to the vendored
+         * sdcpp-hexagon backend (scoped to imagegen, without mutating
+         * process-global `GGML_HEXAGON_ARCH`), or `null` to let the backend
+         * query `htpdrv_get_arch()` directly from the DSP at runtime.
          */
         internal fun resolveHexagonArch(
             soc: String,
             availableSkels: Set<String> = DEFAULT_SHIPPED_IMAGE_SKELS,
         ): Pair<String?, String> {
             val mapped = when {
-                soc.contains("SM8975", true) -> "v85"   // Snapdragon 8 Elite Gen 6 / next-gen flagship
+                soc.contains("SM8975", true) -> "v85"   // Snapdragon 8 Elite Gen 6
                 soc.contains("SM8850", true) -> "v81"   // 8 Elite Gen 5
                 soc.contains("SM8750", true) -> "v79"   // 8 Elite
                 soc.contains("SM8650", true) -> "v75"   // 8 Gen 3
@@ -105,7 +106,7 @@ class ImageEngine private constructor(
             }
             val shippedLabel = availableSkels.sorted().joinToString(",")
             if (mapped == null) {
-                return null to "unrecognised SoC '$soc'; leaving GGML_HEXAGON_ARCH unset for DSP auto-detect (shipped skels: $shippedLabel)"
+                return null to "unrecognised SoC '$soc'; deferring to imagegen DSP auto-detect (shipped skels: $shippedLabel)"
             }
             if (mapped in availableSkels) {
                 return mapped to "SoC '$soc' -> $mapped"
@@ -123,7 +124,7 @@ class ImageEngine private constructor(
             return if (fallback != null) {
                 fallback to "SoC '$soc' maps to $mapped, not in shipped skels ($shippedLabel); falling back to $fallback"
             } else {
-                null to "SoC '$soc' maps to $mapped, no compatible skel in ($shippedLabel); leaving GGML_HEXAGON_ARCH unset for DSP auto-detect"
+                null to "SoC '$soc' maps to $mapped, no compatible skel in ($shippedLabel); deferring to imagegen DSP auto-detect"
             }
         }
     }
@@ -204,10 +205,16 @@ class ImageEngine private constructor(
     var modelVersion: String = "Unknown"
         private set
 
+    @Volatile
+    private var resolvedHexagonArch: String? = null
+
+    @Volatile
+    private var hexagonArchReason: String = ""
+
     private external fun nativeSetenv(key: String, value: String)
     private external fun nativeInit(
         diffusionModelPath: String, llmPath: String, vaePath: String,
-        tokenizerPath: String, nThreads: Int, backend: String
+        tokenizerPath: String, nThreads: Int, backend: String, hexagonArch: String
     ): Boolean
     // Returns the seed the image was drawn with (>= 0), or -1 on failure.
     private external fun nativeGenerate(
@@ -296,12 +303,14 @@ class ImageEngine private constructor(
                 // still in time. HOSTBUF=1 is required for mixed-backend
                 // scheduling (see sdcpp-hexagon devdocs 04-delivery §3).
                 Log.i(TAG, "Loading native library for image generation...")
-                val hexArch = hexagonArchForDevice()
                 System.loadLibrary("imagegen")
                 nativeSetenv("GGML_HEXAGON_HOSTBUF", "1")
-                if (hexArch != null) {
-                    nativeSetenv("GGML_HEXAGON_ARCH", hexArch)
-                }
+                // Keep Hexagon arch scoped to imagegen via nativeInit() rather
+                // than process-global setenv("GGML_HEXAGON_ARCH", ...) so the
+                // main llama/MoE engine's own DSP detection is never polluted.
+                val (hexArch, archReason) = hexagonArchForDevice()
+                resolvedHexagonArch = hexArch
+                hexagonArchReason = archReason
                 // Headroom on the device budget: the residency planner keeps this
                 // much headroom for scratch the graph does not declare. sdcpp's
                 // generic default is 512 MB, which on a 4 GiB DSP is more than
@@ -416,14 +425,14 @@ class ImageEngine private constructor(
         return if (found.isNotEmpty()) found else DEFAULT_SHIPPED_IMAGE_SKELS
     }
 
-    // GGML_HEXAGON_ARCH: which DSP skel the HTP backend loads, or null to let
-    // vendor/sdcpp-hexagon auto-detect via htpdrv_get_arch().
-    private fun hexagonArchForDevice(): String? {
+    // Resolves which DSP skel imagegen's vendored sdcpp-hexagon backend should
+    // load, or null to let it auto-detect via htpdrv_get_arch().
+    private fun hexagonArchForDevice(): Pair<String?, String> {
         val soc = LlamaEngine.deviceSocModel
         val availableSkels = discoverShippedImageSkels()
-        val (arch, reason) = resolveHexagonArch(soc, availableSkels)
-        CriticalLog.log("imagegen", reason)
-        return arch
+        val result = resolveHexagonArch(soc, availableSkels)
+        CriticalLog.log("imagegen", result.second)
+        return result
     }
 
     suspend fun loadModel(
@@ -461,10 +470,15 @@ class ImageEngine private constructor(
             CriticalLog.log("imagegen", "new_sd_ctx start (footprint ${estimatedFootprintBytes / (1024 * 1024)} MB)")
             val ok = nativeInit(
                 diffusionModelPath, llmPath ?: "", vaePath ?: "",
-                tokenizerPath ?: "", nThreads, backend
+                tokenizerPath ?: "", nThreads, backend, resolvedHexagonArch ?: ""
             )
             if (!ok) {
-                val e = RuntimeException("Imagegen init failed: ${nativeLastError()}")
+                val hint = if (resolvedHexagonArch == null && hexagonArchReason.isNotEmpty()) {
+                    " ($hexagonArchReason)"
+                } else {
+                    ""
+                }
+                val e = RuntimeException("Imagegen init failed: ${nativeLastError()}$hint")
                 lastError = e.message
                 _state.value = ImageState.Error(e)
                 return@withContext false

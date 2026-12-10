@@ -20,6 +20,9 @@
 #include "core/util.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
+#ifdef GGML_USE_HEXAGON
+#include "ggml-hexagon.h"
+#endif
 #include "stable-diffusion.h"
 
 static std::string trim_copy(const std::string& value) {
@@ -322,6 +325,14 @@ bool add_rpc_devices(const std::string& servers) {
 
 bool sd_add_rpc_servers(const char* servers) {
     return add_rpc_devices(servers ? servers : "");
+}
+
+void sd_set_hexagon_arch(const char* arch) {
+#ifdef GGML_USE_HEXAGON
+    ggml_backend_hexagon_set_arch(arch);
+#else
+    (void)arch;
+#endif
 }
 
 static void ggml_backend_load_all_once() {
