@@ -2382,9 +2382,9 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     bool is_poll = false;
     uint64_t sync_seq = 0;
     const bool co_resident = g_pressure_co_resident.load(std::memory_order_acquire);
-    int32_t low = co_resident ? 2500 : 450;
-    int32_t high = co_resident ? 3800 : 2600;
-    int32_t need = 600;
+    int32_t low = co_resident ? 1400 : 450;
+    int32_t high = co_resident ? 2600 : 2000;
+    int32_t need = 400;
     int32_t cooldown = 500;
     int64_t requested = 0;
 
@@ -2410,7 +2410,8 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
         cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
 
-        const size_t cur_bytes = llama_moe_window_bytes(ctx);
+        const size_t mapped_bytes = llama_moe_chunk_paging_mapped_bytes(ctx);
+        const size_t cur_bytes = mapped_bytes > 0 ? mapped_bytes : llama_moe_window_bytes(ctx);
         const size_t full_bytes = llama_moe_pressure_full_bytes(ctx);
         const bool want_shrink = (avail_mb < low) && (cur_bytes > 0);
         const bool want_grow = (avail_mb >= high + need) && (full_bytes > 0) && (cur_bytes < full_bytes);
@@ -2419,10 +2420,10 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         }
         is_poll = true;
     } else {
-        // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the full
-        // rescue watermark unless caller passed custom sync thresholds.
-        low = 2500;
-        high = 3800;
+        // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the
+        // co-resident watermark unless caller passed custom sync thresholds.
+        low = 1400;
+        high = 2600;
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         if (!g_pressure_sync_pending && g_pressure_async_ms <= 0) {
             g_pressure_pending.store(false, std::memory_order_release);
@@ -2457,7 +2458,8 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
     stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
     stats.width = llama_moe_window_width(ctx);
-    stats.window_bytes = llama_moe_window_bytes(ctx);
+    const size_t mapped_after = llama_moe_chunk_paging_mapped_bytes(ctx);
+    stats.window_bytes = mapped_after > 0 ? mapped_after : llama_moe_window_bytes(ctx);
     stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
     stats.pool_bytes = llama_moe_pool_bytes(ctx);
     stats.generation = llama_moe_window_generation(ctx);

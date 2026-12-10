@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <cstdint>
@@ -67,6 +68,7 @@ private:
         int32_t heap = -1, position = -1;
         int32_t region = 0;
         bool pf_unselected = false;
+        bool backed = true;
     };
     std::mutex & mutex;
     std::condition_variable changed;
@@ -89,6 +91,7 @@ private:
     uint64_t n_lfu_touch = 0, n_lfu_decay = 0;
     int32_t prefetch_limit;
     int32_t cache_slots;
+    int32_t backed_count;
     bool unified;
     bool pf_probation;
     probation_counters probation;
@@ -241,7 +244,8 @@ public:
     slot_manager(std::mutex & mutex, int32_t experts, int32_t count, int32_t cache, bool unified, int32_t pf_limit = -1,
                  bool pf_probation = false, evict_policy policy_ = evict_policy::lru, uint32_t decay_period_ = 0) :
         mutex(mutex), entries((size_t) experts), slots((size_t) count), selected((size_t) experts),
-        hinted((size_t) experts), prefetch_limit(pf_limit < 0 ? count : pf_limit), cache_slots(cache), unified(unified),
+        hinted((size_t) experts), prefetch_limit(pf_limit < 0 ? count : pf_limit), cache_slots(cache),
+        backed_count(count), unified(unified),
         pf_probation(pf_probation), policy(policy_), decay_period(decay_period_) {
         if (policy == evict_policy::lfu) freq.assign((size_t) experts, 0);
         if (experts <= 0 || count <= 0 || cache < 0 || cache > count) throw std::invalid_argument("invalid MoE slot-manager dimensions");
@@ -263,6 +267,51 @@ public:
         prefetch_limit = limit;
     }
     uint32_t pins() const { return pin_count; }
+    bool is_backed(int32_t s) const {
+        return s >= 0 && (size_t) s < slots.size() && slots[(size_t) s].backed;
+    }
+    int32_t backed_slots() const { return backed_count; }
+    bool is_pinned(int32_t expert) const {
+        return expert >= 0 && (size_t) expert < entries.size() &&
+               (entries[(size_t) expert].pins > 0 || entries[(size_t) expert].persistent);
+    }
+    bool range_releasable(int32_t first, int32_t last) const {
+        const int32_t lo = std::max<int32_t>(0, first);
+        const int32_t hi = std::min<int32_t>((int32_t) slots.size(), last);
+        for (int32_t s = lo; s < hi; ++s) {
+            const auto & o = slots[(size_t) s].owner;
+            if (!o) continue;
+            const auto & e = entries[(size_t) o.expert];
+            if (e.value.state == phase::loading || e.pins > 0 || e.persistent) return false;
+        }
+        return true;
+    }
+    // Cold / quiescent-boundary chunk backing transition. Unbacked slots are
+    // removed from all allocator heaps so choose() never hands them out.
+    void set_slot_backed_range(int32_t first, int32_t last, bool on) {
+        const int32_t lo = std::max<int32_t>(0, first);
+        const int32_t hi = std::min<int32_t>((int32_t) slots.size(), last);
+        if (on) {
+            for (int32_t s = lo; s < hi; ++s) {
+                if (!slots[(size_t) s].backed) {
+                    slots[(size_t) s].backed = true;
+                    ++backed_count;
+                    insert(s, slots[(size_t) s].region);
+                }
+            }
+        } else {
+            if (!range_releasable(lo, hi)) {
+                throw std::logic_error("cannot unback a live or pinned MoE slot range");
+            }
+            for (int32_t s = lo; s < hi; ++s) {
+                if (slots[(size_t) s].backed) {
+                    evict(s);
+                    slots[(size_t) s].backed = false;
+                    --backed_count;
+                }
+            }
+        }
+    }
     /// 供 live-union 准入统计用：`requested` 是本批并集位图（可为 null）。
     /// 只数状态，不移动任何堆/槽 —— 判定的后果仍由 acquire() 的 LRU 淘汰执行。
     occupancy occupancy_of(const uint8_t * requested) const {
@@ -399,7 +448,11 @@ public:
         for (auto & h : heaps) h.clear();
         for (auto & e : entries) { const bool persistent = e.persistent; e = {}; e.persistent = persistent; }
         for (size_t s = 0; s < slots.size(); ++s) {
-            slots[s] = {}; slots[s].region = (int32_t) s >= cache_slots; insert((int32_t) s, slots[s].region);
+            const bool was_backed = slots[s].backed;
+            slots[s] = {};
+            slots[s].region = (int32_t) s >= cache_slots;
+            slots[s].backed = was_backed;
+            if (was_backed) insert((int32_t) s, slots[s].region);
         }
         changed.notify_all();
     }

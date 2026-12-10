@@ -142,8 +142,13 @@ struct htp_mm_context {
     const struct mmid_row_mapping * matrix_rows;
     uint32_t mapping_stride;
 
-    // Indirect slab/chunk addressing: when non-NULL, expert bases come from slab_table.
+    // Indirect slab/chunk addressing:
+    // - slab_chunks_n > 0: O(K) inline chunk table for SLAB_N / SLAB_NX (avoids 8 KiB DDR table fill/memset).
+    // - otherwise when slab_table[wi] != NULL: per-slot address table (SLAB / CHUNKS / REGISTRY).
     const struct htp_slab_addr_entry * slab_table[2];
+    uint64_t slab_chunk_base[2][8];
+    uint32_t slab_chunk_end[8];
+    uint32_t slab_chunks_n;
     uint32_t n_as;
 
     // Dynamic VTCM pointers allocated sequentially
@@ -283,6 +288,32 @@ static int htp_mm_slab_table_publish(
     return HTP_STATUS_OK;
 }
 
+static int htp_mm_slab_chunks_fill(
+    struct htp_mm_context * mmctx,
+    uint32_t ti,
+    const struct htp_tensor * src0,
+    const struct htp_tensor * const * extra,
+    uint32_t n_weights,
+    uint32_t n_slots,
+    uint32_t inactive
+);
+
+static inline bool htp_mm_slab_chunk_slot_valid(
+    const struct htp_mm_context * mmctx,
+    uint32_t wi,
+    uint32_t slot
+) {
+    if (wi >= 2 || slot >= mmctx->n_as) {
+        return false;
+    }
+    for (uint32_t c = 0; c < mmctx->slab_chunks_n; ++c) {
+        if (slot < mmctx->slab_chunk_end[c]) {
+            return mmctx->slab_chunk_base[wi][c] != 0;
+        }
+    }
+    return false;
+}
+
 static int htp_mm_slab_table_publish_nx(
     struct htp_ops_context * octx,
     const struct htp_mm_kernel_params * kparams,
@@ -302,7 +333,67 @@ static int htp_mm_slab_table_publish_nx(
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    int st = htp_mm_slab_table_fill(ctx, 0, src0_a, src3_a, n_slots, n_local0);
+    int st = HTP_STATUS_OK;
+    if (kparams->slab_n_weights >= 2) {
+        // Multi-peer slab-N NX fusion (K = 2..4, 2*K + 2 <= HTP_OP_MAX_INPUTS):
+        // src[0]=w0_a, src[1]=w0_b, src[2]=act, src[3]=ids,
+        // src[4..4+K-2]=extra_a[0..K-2], src[4+K-1..4+2*K-3]=extra_b[0..K-2].
+        const uint32_t K = kparams->slab_n_weights;
+        if (2u * K + 2u > HTP_OP_MAX_INPUTS) {
+            FARF(ERROR, "slab-table: slab-nx-N K=%u exceeds HTP_OP_MAX_INPUTS=%u\n",
+                 (unsigned) K, (unsigned) HTP_OP_MAX_INPUTS);
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        const struct htp_tensor * extra_a[4] = {0};
+        const struct htp_tensor * extra_b[4] = {0};
+        for (uint32_t i = 0; i + 1 < K; ++i) {
+            extra_a[i] = octx->src[4u + i];
+            extra_b[i] = octx->src[4u + (K - 1u) + i];
+        }
+        st = htp_mm_slab_chunks_fill(mmctx, 0, src0_a, extra_a, K, n_slots, n_local0);
+        if (st == HTP_STATUS_OK) {
+            st = htp_mm_slab_chunks_fill(mmctx, 1, src0_b, extra_b, K, n_slots, n_local0_1);
+        }
+        if (st == HTP_STATUS_OK) {
+            mmctx->n_as = n_slots;
+        }
+        if (st == HTP_STATUS_OK && (n_local0 || n_local0_1)) {
+            const struct htp_tensor * ids = octx->src[3];
+            for (uint32_t r = 0; r < ids->ne[1]; ++r) {
+                for (uint32_t i = 0; i < ids->ne[0]; ++i) {
+                    const int32_t slot = *(const int32_t *) ((const uint8_t *) ids->data +
+                            r * (size_t) ids->nb[1] + i * (size_t) ids->nb[0]);
+                    if (slot >= 0 && (!htp_mm_slab_chunk_slot_valid(mmctx, 0, (uint32_t) slot) ||
+                            !htp_mm_slab_chunk_slot_valid(mmctx, 1, (uint32_t) slot))) {
+                        st = HTP_STATUS_INVAL_PARAMS;
+                        break;
+                    }
+                }
+                if (st != HTP_STATUS_OK) break;
+            }
+        }
+        if (st != HTP_STATUS_OK) {
+            mmctx->slab_chunks_n = 0;
+            ctx->slab_table_n = 0;
+            return st;
+        }
+        ctx->slab_table_n         = n_slots;
+        ctx->slab_last_base0      = src0_a->data;
+        ctx->slab_last_base1      = extra_a[0] ? extra_a[0]->data : 0;
+        ctx->slab_last_base0_1    = src0_b->data;
+        ctx->slab_last_base1_1    = extra_b[0] ? extra_b[0]->data : 0;
+        ctx->slab_last_n_slots    = n_slots;
+        ctx->slab_last_n_local0   = src0_a->ne[2];
+        ctx->slab_last_n_local0_1 = src0_b->ne[2];
+        ctx->slab_last_n_weights  = K;
+        ctx->slab_pub_count++;
+        htp_mm_slab_table_log_publish(ctx, "mul_mat_id_slab_nx_n");
+        mmctx->slab_table[0] = NULL;
+        mmctx->slab_table[1] = NULL;
+        return HTP_STATUS_OK;
+    }
+
+    st = htp_mm_slab_table_fill(ctx, 0, src0_a, src3_a, n_slots, n_local0);
     if (st == HTP_STATUS_OK) {
         st = htp_mm_slab_table_fill(ctx, 1, src0_b, src3_b, n_slots, n_local0_1);
     }
@@ -314,9 +405,9 @@ static int htp_mm_slab_table_publish_nx(
 
     ctx->slab_table_n         = n_slots;
     ctx->slab_last_base0      = src0_a->data;
-    ctx->slab_last_base1      = src3_a->data;
+    ctx->slab_last_base1      = src3_a ? src3_a->data : 0;
     ctx->slab_last_base0_1    = src0_b->data;
-    ctx->slab_last_base1_1    = src3_b->data;
+    ctx->slab_last_base1_1    = src3_b ? src3_b->data : 0;
     ctx->slab_last_n_slots    = n_slots;
     ctx->slab_last_n_local0   = n_local0;
     ctx->slab_last_n_local0_1 = n_local0_1;
@@ -330,18 +421,19 @@ static int htp_mm_slab_table_publish_nx(
     return HTP_STATUS_OK;
 }
 
-static int htp_mm_slab_table_fill_n(
-    struct htp_context * ctx,
+static int htp_mm_slab_chunks_fill(
+    struct htp_mm_context * mmctx,
+    uint32_t ti,
     const struct htp_tensor * src0,
     const struct htp_tensor * const * extra,
     uint32_t n_weights,
     uint32_t n_slots,
     uint32_t inactive
 ) {
-    if (!src0 || !extra || n_weights == 0 || n_weights + 2 > HTP_OP_MAX_INPUTS || n_slots == 0 ||
-        n_slots > HTP_SLAB_TABLE_MAX) {
-        FARF(ERROR, "slab-table-N: invalid params n_weights=%u n_slots=%u max=%u\n",
-             (unsigned) n_weights, (unsigned) n_slots, (unsigned) HTP_SLAB_TABLE_MAX);
+    if (ti >= 2 || !src0 || !extra || n_weights == 0 || n_weights > 8 || n_weights + 2 > HTP_OP_MAX_INPUTS ||
+        n_slots == 0 || n_slots > HTP_SLAB_TABLE_MAX) {
+        FARF(ERROR, "slab-table-N: invalid params ti=%u n_weights=%u n_slots=%u max=%u\n",
+             (unsigned) ti, (unsigned) n_weights, (unsigned) n_slots, (unsigned) HTP_SLAB_TABLE_MAX);
         return HTP_STATUS_INVAL_PARAMS;
     }
     if ((inactive & 1u) || (inactive >> n_weights)) return HTP_STATUS_INVAL_PARAMS;
@@ -362,22 +454,19 @@ static int htp_mm_slab_table_fill_n(
             return HTP_STATUS_INVAL_PARAMS;
         }
         total += w[i]->ne[2];
+        if (ti == 0) {
+            mmctx->slab_chunk_end[i] = total;
+        } else if (mmctx->slab_chunk_end[i] != total) {
+            FARF(ERROR, "slab-table-N: weight %u chunk boundary mismatch\n", (unsigned) i);
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        mmctx->slab_chunk_base[ti][i] = (inactive & (1u << i)) ? 0 : w[i]->data;
     }
     if (total != n_slots) {
         FARF(ERROR, "slab-table-N: sum ne2 %u != n_slots %u\n", (unsigned) total, (unsigned) n_slots);
         return HTP_STATUS_INVAL_PARAMS;
     }
-
-    memset(ctx->slab_table[0], 0, sizeof(ctx->slab_table[0]));
-    uint32_t slot = 0;
-    for (uint32_t i = 0; i < n_weights; ++i) {
-        for (uint32_t j = 0; j < w[i]->ne[2]; ++j) {
-            if (!(inactive & (1u << i))) {
-                htp_slab_entry_set(&ctx->slab_table[0][slot], w[i]->data, j, true);
-            }
-            ++slot;
-        }
-    }
+    mmctx->slab_chunks_n = n_weights;
     return HTP_STATUS_OK;
 }
 
@@ -392,7 +481,7 @@ static int htp_mm_slab_table_publish_n(
     const uint32_t n_weights = kparams->slab_n_weights;
     const uint32_t n_slots   = kparams->slab_n_slots;
 
-    const int st = htp_mm_slab_table_fill_n(ctx, src0, extra, n_weights, n_slots, kparams->slab_n_local0_1);
+    const int st = htp_mm_slab_chunks_fill(mmctx, 0, src0, extra, n_weights, n_slots, kparams->slab_n_local0_1);
     if (st != HTP_STATUS_OK) {
         return st;
     }
@@ -408,7 +497,7 @@ static int htp_mm_slab_table_publish_n(
     ctx->slab_pub_count++;
     htp_mm_slab_table_log_publish(ctx, "mul_mat_id_slab_n");
 
-    mmctx->slab_table[0] = ctx->slab_table[0];
+    mmctx->slab_table[0] = NULL;
     mmctx->slab_table[1] = NULL;
     mmctx->n_as          = n_slots;
     return HTP_STATUS_OK;
@@ -428,6 +517,23 @@ static void htp_mm_slab_table_release(struct htp_ops_context * octx) {
     memset(ctx->slab_table, 0, sizeof(ctx->slab_table));
 }
 
+static inline void htp_mm_slab_release_ctx(struct htp_ops_context * octx, struct htp_mm_context * mmctx) {
+    if (mmctx && mmctx->slab_chunks_n > 0) {
+        struct htp_context * ctx = octx->ctx;
+        if (ctx->slab_table_n != 0) {
+            if (ctx->slab_table_n_log < 4) {
+                FARF(ALWAYS, "slab-table: release n_weights=%u n_slots=%u valid=0\n",
+                     (unsigned) ctx->slab_last_n_weights, (unsigned) ctx->slab_table_n);
+            }
+            ctx->slab_table_n = 0;
+            ctx->slab_rel_count++;
+        }
+        mmctx->slab_chunks_n = 0;
+        return;
+    }
+    htp_mm_slab_table_release(octx);
+}
+
 static inline dma_addr_t htp_mm_expert_base(
     const struct htp_mm_context * mmctx,
     uint32_t wi,
@@ -435,7 +541,29 @@ static inline dma_addr_t htp_mm_expert_base(
     uint32_t slot,
     size_t nb02
 ) {
-    if (wi >= 2 || !mmctx->slab_table[wi]) {
+    if (wi >= 2) {
+        return src_w->data + (size_t) slot * nb02;
+    }
+    if (mmctx->slab_chunks_n > 0) {
+        uint32_t prev = 0;
+        for (uint32_t c = 0; c < mmctx->slab_chunks_n; ++c) {
+            const uint32_t end = mmctx->slab_chunk_end[c];
+            if (slot < end) {
+                const uint64_t base = mmctx->slab_chunk_base[wi][c];
+                if (!base) {
+                    FARF(ERROR, "slab-chunk: inactive logical slot %u weight %u (n_as %u)\n",
+                         (unsigned) slot, (unsigned) wi, (unsigned) mmctx->n_as);
+                    return 0;
+                }
+                return base + (size_t) (slot - prev) * nb02;
+            }
+            prev = end;
+        }
+        FARF(ERROR, "slab-chunk: invalid logical slot %u weight %u (n_as %u)\n",
+             (unsigned) slot, (unsigned) wi, (unsigned) mmctx->n_as);
+        return 0;
+    }
+    if (!mmctx->slab_table[wi]) {
         return src_w->data + (size_t) slot * nb02;
     }
     if (slot >= mmctx->n_as || !htp_slab_entry_valid(&mmctx->slab_table[wi][slot])) {
@@ -5972,8 +6100,9 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
 
     const struct htp_tensor * restrict ids = octx->src[2];
     const struct htp_tensor * restrict act_up = NULL;
-    if (octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID) {
-        if (slab) {
+    const bool swiglu_mmid = octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID;
+    if (swiglu_mmid) {
+        if (slab && octx->op != HTP_OP_MUL_MAT_ID_SLAB_N) {
             return HTP_STATUS_NO_SUPPORT;
         }
         act_up = octx->src[3];
@@ -6003,13 +6132,14 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
             mmctx->slab_table[1] = NULL;
             mmctx->n_as          = (uint32_t) kparams->slab_n_slots;
         } else if (n_weights > 0) {
-            if (n_weights + 2 > HTP_OP_MAX_INPUTS) {
+            const uint32_t extra_base = swiglu_mmid ? 4u : 3u;
+            if (extra_base + (n_weights - 1u) > HTP_OP_MAX_INPUTS) {
                 htp_mm_slab_table_release(octx);
                 return HTP_STATUS_INVAL_PARAMS;
             }
             const struct htp_tensor * extra[8] = {0};
             for (uint32_t i = 0; i + 1 < n_weights; ++i) {
-                extra[i] = octx->src[3 + i];
+                extra[i] = octx->src[extra_base + i];
             }
             const int st = htp_mm_slab_table_publish_n(octx, kparams, src0, extra, mmctx);
             if (st != HTP_STATUS_OK) {
@@ -6021,9 +6151,8 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
                     for (uint32_t i = 0; i < ids->ne[0]; ++i) {
                         const int32_t slot = *(const int32_t *) ((const uint8_t *) ids->data +
                                 r * (size_t) ids->nb[1] + i * (size_t) ids->nb[0]);
-                        if (slot >= 0 && ((uint32_t) slot >= mmctx->n_as ||
-                                !htp_slab_entry_valid(&mmctx->slab_table[0][slot]))) {
-                            htp_mm_slab_table_release(octx);
+                        if (slot >= 0 && !htp_mm_slab_chunk_slot_valid(mmctx, 0, (uint32_t) slot)) {
+                            htp_mm_slab_release_ctx(octx, mmctx);
                             return HTP_STATUS_INVAL_PARAMS;
                         }
                     }
@@ -6066,7 +6195,7 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
     if (map_status != HTP_STATUS_OK) {
         htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
         if (slab) {
-            htp_mm_slab_table_release(octx);
+            htp_mm_slab_release_ctx(octx, mmctx);
         }
         return map_status;
     }
@@ -6085,7 +6214,7 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
             free(mapping_buf);
         }
         if (slab) {
-            htp_mm_slab_table_release(octx);
+            htp_mm_slab_release_ctx(octx, mmctx);
         }
         return HTP_STATUS_OK;
     }
@@ -6138,7 +6267,7 @@ cleanup:
         free(mapping_buf);
     }
     if (slab) {
-        htp_mm_slab_table_release(octx);
+        htp_mm_slab_release_ctx(octx, mmctx);
     }
 
     return s;
@@ -6289,7 +6418,7 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     if (map_status != HTP_STATUS_OK) {
         htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
         if (slab) {
-            htp_mm_slab_table_release(octx);
+            htp_mm_slab_release_ctx(octx, mmctx);
         }
         return map_status;
     }
@@ -6308,7 +6437,7 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
             free(mapping_buf);
         }
         if (slab) {
-            htp_mm_slab_table_release(octx);
+            htp_mm_slab_release_ctx(octx, mmctx);
         }
         return HTP_STATUS_OK;
     }
@@ -6339,7 +6468,7 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
         free(mapping_buf);
     }
     if (slab) {
-        htp_mm_slab_table_release(octx);
+        htp_mm_slab_release_ctx(octx, mmctx);
     }
 
     return s;

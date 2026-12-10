@@ -521,6 +521,56 @@ static void refresh_budget_metadata_does_not_allocate() {
     count_allocations = false; CHECK(allocations == 0);
 }
 
+static void sparse_chunk_backed_ranges() {
+    // 12 slots total (cache=10, staging=2), chunk size=4 -> 3 chunks: [0,4), [4,8), [8,12).
+    fixture f(12, 10, /*unified=*/true);
+    std::lock_guard<std::mutex> lock(f.mutex);
+    CHECK(f.table.backed_slots() == 12);
+
+    // Unback chunks 1 and 2 ([4, 12)); only base chunk [0, 4) remains backed.
+    f.table.set_slot_backed_range(4, 12, false);
+    CHECK(f.table.backed_slots() == 4);
+    for (int s = 0; s < 12; ++s) CHECK(f.table.is_backed(s) == (s < 4));
+
+    // Acquire 6 experts: all must land inside [0, 4), triggering eviction of older ones.
+    for (int e = 0; e < 6; ++e) {
+        const auto r = f.table.acquire(e, {1, 0});
+        CHECK(r.owner && r.request.slot >= 0 && r.request.slot < 4);
+        CHECK((e >= 4) == (bool) r.victim);
+        CHECK(f.table.complete(r.request));
+    }
+
+    // Back chunk 1 ([4, 8)) and chunk 2 ([8, 12)), including staging region [10, 12).
+    f.table.set_slot_backed_range(4, 8, true);
+    CHECK(f.table.backed_slots() == 8);
+    const auto r6 = f.table.acquire(6, {1, 0});
+    CHECK(r6.owner && !r6.victim && r6.request.slot >= 4 && r6.request.slot < 8);
+    CHECK(f.table.complete(r6.request));
+
+    // Pinned expert in chunk 1 blocks unbacking chunk 1.
+    const int32_t sel[] = {6};
+    f.table.pin_selected(sel, 1);
+    CHECK(!f.table.range_releasable(4, 8));
+    throws([&] { f.table.set_slot_backed_range(4, 8, false); });
+    f.table.release_selected();
+    CHECK(f.table.range_releasable(4, 8));
+
+    // Unbacking chunk 1 evicts expert 6 cleanly.
+    f.table.set_slot_backed_range(4, 8, false);
+    CHECK(f.table.backed_slots() == 4);
+    CHECK(f.table.resident_slot(6) < 0);
+    CHECK(f.table.lookup(6).state == manager::phase::absent);
+
+    // reset_binding() preserves sparse backed mask (only [0, 4) re-entered into heaps).
+    f.table.reset_binding();
+    CHECK(f.table.backed_slots() == 4);
+    for (int e = 10; e < 16; ++e) {
+        const auto r = f.table.acquire(e, {2, 0});
+        CHECK(r.owner && r.request.slot >= 0 && r.request.slot < 4);
+        CHECK(f.table.complete(r.request));
+    }
+}
+
 int main() {
     struct test { const char * name; void (*run)(); };
     const test tests[] = {
@@ -545,6 +595,7 @@ int main() {
         {"probation failure ABA reset", probation_failure_aba_and_reset},
         {"probation heap allocation gate", probation_heap_allocation_gate},
         {"probation indexed allocator matches scan", probation_indexed_allocator_matches_scan},
+        {"sparse chunk backed ranges", sparse_chunk_backed_ranges},
     };
     for (const auto & t : tests) { t.run(); std::printf("PASS %s\n", t.name); }
     std::printf("%zu tests passed; ticket=%zu result=%zu\n", sizeof(tests) / sizeof(tests[0]), sizeof(manager::ticket), sizeof(manager::result));

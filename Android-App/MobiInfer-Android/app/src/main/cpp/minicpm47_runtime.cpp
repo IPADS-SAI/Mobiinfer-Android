@@ -66,6 +66,11 @@ static void unset_managed_elastic_envs() {
         "LLAMA_MOE_CHUNK_PAGING",
         "LLAMA_MOE_CHUNK_SLOTS",
         "LLAMA_MOE_CHUNK_BUDGET_MB",
+        "LLAMA_MOE_CHUNK_MAX_MAPS",
+        "LLAMA_MOE_CHUNK_PREALLOC",
+        "LLAMA_MOE_CHUNK_SHRINK_LOW_MB",
+        "LLAMA_MOE_CHUNK_GROW_HIGH_MB",
+        "LLAMA_MOE_K8_BACKINGS",
     };
     for (const char * name : kManagedElasticEnvs) {
         unsetenv(name);
@@ -313,6 +318,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_prefill_warm_pace_us = 0;
     int cfg_mm_dense_hvx_max_rows = -1;
     int cfg_moe_hvx_first_max_nrows = -1;
+    bool config_had_prefill_banks = false;
     int cfg_prefill_banks = qwen4_q2k_16g ? 2 : 1;
     int cfg_prefill_prefetch = (qwen4 && qwen4_scaled_window) ? 1 : 0;
     int cfg_prefill_prefetch_topk = (qwen4 && qwen4_scaled_window) ? 12 : 0;
@@ -329,14 +335,15 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // Clear managed elastic env vars before reading runtime.json / debug props
     // so switching models never leaks sticky elastic state across loads.
     unset_managed_elastic_envs();
-    // App Settings opt-in elastic mode: per-layer coarse slab dynamic window
-    // (proven on SM8850: ~0% steady-state overhead, ~10 ms multi-GB shrink,
-    // ~80-415 ms full regrow, zero FD/memory leak). runtime.json and Android
-    // debug properties below still override this cleanly when set.
+    // App Settings elastic mode: fine-grained per-chunk paging (K=4 ~46 MiB chunks,
+    // 1-3 ms/chunk shrink/regrow, live MemAvailable brake during cold-load prealloc,
+    // uniform hot-expert retention across all 40 layers, and -2.1% vs OOB at 34.1 t/s).
+    // runtime.json and Android debug properties below still override cleanly (e.g.
+    // debug.mobiinfer.chunk_paging=0 + debug.mobiinfer.slab_experiment=1 for A/B).
     bool dynamic_window = elastic_resize;
     if (elastic_resize) {
         setenv("LLAMA_MOE_OWNERSHIP_GROUP", "1", 1);
-        setenv("LLAMA_MOE_SLAB_EXPERIMENT", "1", 1);
+        setenv("LLAMA_MOE_CHUNK_PAGING", "1", 1);
     }
     bool has_cfg_dynamic_window = false;
     bool cfg_baseless_pool = false;
@@ -367,6 +374,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         cfg_prefill_warm_pace_us = config.value("prefill_warm_pace_us", cfg_prefill_warm_pace_us);
         cfg_mm_dense_hvx_max_rows = config.value("mm_dense_hvx_max_rows", cfg_mm_dense_hvx_max_rows);
         cfg_moe_hvx_first_max_nrows = config.value("moe_hvx_first_max_nrows", cfg_moe_hvx_first_max_nrows);
+        config_had_prefill_banks = config.contains("prefill_banks");
         cfg_prefill_banks = config.value("prefill_banks", cfg_prefill_banks);
         cfg_prefill_prefetch = config.value("prefill_prefetch", cfg_prefill_prefetch);
         cfg_prefill_prefetch_topk = config.value("prefill_prefetch_topk", cfg_prefill_prefetch_topk);
@@ -694,8 +702,9 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     if (!dynamic_window) {
         // If runtime.json or debug.mobiinfer.dynamic_window explicitly turned
         // dynamic_window off after elastic_resize defaulted it on, clear the
-        // companion slab envs before applying explicit debug overrides below.
+        // companion elastic envs before applying explicit debug overrides below.
         unsetenv("LLAMA_MOE_SLAB_EXPERIMENT");
+        unsetenv("LLAMA_MOE_CHUNK_PAGING");
         unsetenv("LLAMA_MOE_OWNERSHIP_GROUP");
     }
     apply_debug_env_override("debug.mobiinfer.slab_experiment", "LLAMA_MOE_SLAB_EXPERIMENT");
@@ -705,24 +714,98 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     apply_debug_env_override("debug.mobiinfer.baseless_direct", "LLAMA_MOE_BASELESS_DIRECT");
     apply_debug_env_override("debug.mobiinfer.baseless_prefetch", "LLAMA_MOE_BASELESS_PREFETCH");
     apply_debug_env_override("debug.mobiinfer.chunk_paging", "LLAMA_MOE_CHUNK_PAGING");
+    // Allow explicit debug.mobiinfer.slab_experiment=1 to switch back to coarse slab
+    // without also requiring debug.mobiinfer.chunk_paging=0.
+    if (env_flag_enabled("LLAMA_MOE_SLAB_EXPERIMENT") && !has_cfg_chunk_paging) {
+#ifdef __ANDROID__
+        char cp_prop[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.chunk_paging", cp_prop);
+        if (cp_prop[0] == '\0') {
+            unsetenv("LLAMA_MOE_CHUNK_PAGING");
+        }
+#else
+        unsetenv("LLAMA_MOE_CHUNK_PAGING");
+#endif
+    }
     apply_debug_env_override("debug.mobiinfer.chunk_slots", "LLAMA_MOE_CHUNK_SLOTS");
     apply_debug_env_override("debug.mobiinfer.chunk_budget_mb", "LLAMA_MOE_CHUNK_BUDGET_MB");
+    apply_debug_env_override("debug.mobiinfer.chunk_max_maps", "LLAMA_MOE_CHUNK_MAX_MAPS");
+    apply_debug_env_override("debug.mobiinfer.chunk_prealloc", "LLAMA_MOE_CHUNK_PREALLOC");
+    apply_debug_env_override("debug.mobiinfer.chunk_shrink_low_mb", "LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
+    apply_debug_env_override("debug.mobiinfer.chunk_grow_high_mb", "LLAMA_MOE_CHUNK_GROW_HIGH_MB");
+    apply_debug_env_override("debug.mobiinfer.k8_backings", "LLAMA_MOE_K8_BACKINGS");
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
     const bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
     if (chunk_paging_on) {
         dynamic_window = true;
+        // chunk_paging requires ownership_group=1 and is mutually exclusive with
+        // coarse slab_experiment; ensure clean out-of-the-box defaults.
+        unsetenv("LLAMA_MOE_SLAB_EXPERIMENT");
+        if (!std::getenv("LLAMA_MOE_OWNERSHIP_GROUP")) {
+            setenv("LLAMA_MOE_OWNERSHIP_GROUP", "1", 1);
+        }
+        if (!std::getenv("LLAMA_MOE_CHUNK_PREALLOC")) {
+            setenv("LLAMA_MOE_CHUNK_PREALLOC", "1", 1);
+        }
+        // Auto-select a safe chunk geometry (K, chunk_slots) that divides
+        // window_width = cache_slots + prefetch, fits MUL_MAT_ID_SLAB_NX fusion
+        // (K <= 4 -> 2*K + 2 <= HTP_OP_MAX_INPUTS=10 for full gate+up & SwiGLU+down
+        // fusion parity with OOB), and keeps total DSP maps well below CDSP's ~256
+        // limit (for 40 layers, K=4 with 2 base chunks uses 40 base + 80 growth =
+        // 120 expert maps while preserving 80 fine-grained ~46 MiB shrink chunks).
+        const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
+        const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
+        const int total_w = impl->cache_slots + prefetch;
+        const int need_base = 8 * 8 + prefetch; // window_max_rows=8 * top_k=8 + prefetch
+        if ((!env_cs || !*env_cs) && (!env_k8 || !*env_k8)) {
+            int best_k = 0;
+            int best_cs = 0;
+            for (int k : {4, 3, 2, 6, 5}) {
+                const int cs = total_w / k;
+                if (cs < 8 || cs > 64) continue;
+                const int adj_w = k * cs;
+                if (adj_w - prefetch < 8) continue;
+                const int base_c = (need_base + cs - 1) / cs;
+                if (base_c < k) {
+                    best_k = k;
+                    best_cs = cs;
+                    break;
+                }
+            }
+            if (best_k > 0 && best_cs > 0) {
+                const int adj_w = best_k * best_cs;
+                impl->cache_slots = adj_w - prefetch;
+                setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(best_k).c_str(), 1);
+                setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(best_cs).c_str(), 1);
+                LOGi("MiniCPM47 chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) K=%d chunk_slots=%d",
+                     adj_w, impl->cache_slots, prefetch, best_k, best_cs);
+            }
+        } else if (env_cs && *env_cs && (!env_k8 || !*env_k8)) {
+            const int cs = std::atoi(env_cs);
+            if (cs >= 8 && cs <= 64) {
+                int k = std::max(2, std::min(8, total_w / cs));
+                const int adj_w = k * cs;
+                if (adj_w - prefetch >= 8) {
+                    impl->cache_slots = adj_w - prefetch;
+                    setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
+                    LOGi("MiniCPM47 chunk_paging matched K=%d for chunk_slots=%d -> W=%d (cache=%d + prefetch=%d)",
+                         k, cs, adj_w, impl->cache_slots, prefetch);
+                }
+            }
+        }
     }
     impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
-    if (baseless_pool_on || chunk_paging_on) {
-        // READY/REFRESH slot-manager is incompatible with baseless direct pool and
-        // chunk paging; force both off cleanly instead of crashing at init.
+    if (baseless_pool_on) {
+        // READY/REFRESH slot-manager is incompatible with baseless direct pool;
+        // force both off cleanly instead of crashing at init.
+        // Note: chunk_paging now supports READY=1 / REFRESH=1 via sparse backed
+        // slot ranges in slot_manager.
         if (impl->ready || impl->refresh) {
-            LOGi("MiniCPM47 runtime: forcing READY=0 REFRESH=0 (baseless_pool=%d chunk_paging=%d)",
-                 baseless_pool_on ? 1 : 0, chunk_paging_on ? 1 : 0);
+            LOGi("MiniCPM47 runtime: forcing READY=0 REFRESH=0 (baseless_pool=1)");
             impl->ready = 0;
             impl->refresh = 0;
         }
-        if (baseless_pool_on && cfg_prefill_banks > 1) {
+        if (cfg_prefill_banks > 1) {
             LOGi("MiniCPM47 runtime: forcing single prefill bank for baseless_pool=1 (was %d)",
                  cfg_prefill_banks);
             cfg_prefill_banks = 1;
@@ -730,6 +813,16 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             cfg_prefill_dec_ram_hit = 0;
             cfg_prefill_split = 0;
         }
+    } else if (chunk_paging_on && !config_had_prefill_banks && cfg_prefill_banks > 1) {
+        // Under dynamic_window/chunk_paging, prefill banks cannot phase-reuse the decode pool.
+        // Using 1 prefill bank saves 252 MiB of permanent non-reclaimable DMA-BUF RAM (keeping
+        // MemAvailable comfortably above Android kswapd watermarks) while retaining full
+        // prefill RAM-hit acceleration from the chunked decode cache.
+        LOGi("MiniCPM47 runtime: using single prefill bank for chunk_paging=1 (was %d, saves 252 MiB)",
+             cfg_prefill_banks);
+        cfg_prefill_banks = 1;
+        cfg_prefill_prefetch = 0;
+        cfg_prefill_split = 0;
     }
     // Must be set before server_context::load_model(): the model captures the
     // dynamic-window mode once and allocates its own arena on that basis.
@@ -751,7 +844,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             qwen4_q2k_16g, cfg_layer_windows_present, cfg_layer_windows,
             benchmark_cache_slots, config_had_prefetch,
             impl->cache_slots, prefetch, n_htp, allow_default_lw);
-    if (!resolved_layer_windows.empty()) {
+    if (!resolved_layer_windows.empty() && !chunk_paging_on) {
         setenv("LLAMA_MOE_LAYER_WINDOWS", resolved_layer_windows.c_str(), 1);
         LOGi("MiniCPM47 layer windows: %s (cache=%d prefetch=%d n_htp=%d)",
              impl->custom_layer_windows ? "custom" : "qwen4-16g-nonuniform",
@@ -1196,7 +1289,8 @@ MoeWindowStats MiniCPM47Runtime::moeWindowStats() const {
     if (!ctx) return stats;
     stats.has_context = true;
     stats.width = llama_moe_window_width(ctx);
-    stats.window_bytes = llama_moe_window_bytes(ctx);
+    const size_t mapped = llama_moe_chunk_paging_mapped_bytes(ctx);
+    stats.window_bytes = mapped > 0 ? mapped : llama_moe_window_bytes(ctx);
     stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
     stats.pool_bytes = llama_moe_pool_bytes(ctx);
     stats.generation = llama_moe_window_generation(ctx);

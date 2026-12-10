@@ -2670,7 +2670,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     aux_guard.ok = true;
 
-    if (moe_slots && moe_slots->chunk_paging_enabled()) {
+    if (moe_slots && moe_slots->chunk_paging_needs_tick()) {
         const int64_t sync_t0 = ggml_time_us();
         synchronize();
         const int64_t sync_us = ggml_time_us() - sync_t0;
@@ -4551,6 +4551,10 @@ uint64_t llama_moe_window_generation(const llama_context * ctx) {
 
 size_t llama_moe_window_bytes(const llama_context * ctx) {
     return ctx ? ctx->moe_window_bytes() : 0;
+}
+
+size_t llama_moe_chunk_paging_mapped_bytes(const struct llama_context * ctx) {
+    return ctx ? ctx->moe_chunk_paging_mapped_bytes() : 0;
 }
 
 size_t llama_context::moe_chunk_paging_mapped_bytes() const {

@@ -124,11 +124,11 @@ class LlamaEngine private constructor(
 
         // MoE memory pressure thresholds (MB / ms); overridable via
         // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
-        const val PRESSURE_LOW_MB = 2500
-        const val PRESSURE_HIGH_MB = 3800
+        const val PRESSURE_LOW_MB = 1400
+        const val PRESSURE_HIGH_MB = 2600
         const val PRESSURE_STANDALONE_LOW_MB = 450
-        const val PRESSURE_STANDALONE_HIGH_MB = 2600
-        const val PRESSURE_NEED_MB = 600
+        const val PRESSURE_STANDALONE_HIGH_MB = 2000
+        const val PRESSURE_NEED_MB = 400
         const val PRESSURE_COOLDOWN_MS = 500
 
         /**
@@ -3053,9 +3053,23 @@ class LlamaEngine private constructor(
             if (!nativeModelReady || inferenceActive || !isElasticResizeEnabled(context)) return@launch
             val lowMb = if (coResident) PRESSURE_LOW_MB else PRESSURE_STANDALONE_LOW_MB
             val highMb = if (coResident) PRESSURE_HIGH_MB else PRESSURE_STANDALONE_HIGH_MB
-            val result = runCatching {
+            var result = runCatching {
                 nativePressureStep(lowMb, highMb, PRESSURE_NEED_MB, PRESSURE_COOLDOWN_MS, nowMs)
             }.getOrNull() ?: return@launch
+            // On foreground resume / post-generate, the first call above arms the
+            // sustained-high cooldown timer (pressure_high_since_us) and returns delta=0.
+            // Follow up once after PRESSURE_COOLDOWN_MS so standalone regrow completes
+            // immediately while idle without waiting for the next prompt.
+            if (!coResident && result.size >= 7 && result[2] == 0L && result[5] > 0L && result[3] < result[5]) {
+                delay(PRESSURE_COOLDOWN_MS + 100L)
+                if (!nativeModelReady || inferenceActive || elasticCoResident || !isElasticResizeEnabled(context)) {
+                    return@launch
+                }
+                val retryMs = System.nanoTime() / 1_000_000L
+                result = runCatching {
+                    nativePressureStep(lowMb, highMb, PRESSURE_NEED_MB, PRESSURE_COOLDOWN_MS, retryMs)
+                }.getOrNull() ?: return@launch
+            }
             if (result.size >= 7 && result[2] != 0L) {
                 Log.i(TAG, "MoE elastic check ($tag, coResident=$coResident): " +
                     "delta_bytes=${result[2]} window_bytes=${result[3]} full_bytes=${result[5]} gen=${result[6]}")
@@ -3143,6 +3157,9 @@ class LlamaEngine private constructor(
         } finally {
             inferenceActive = false
             runCatching { consumePendingPressure() }
+            if (nativeModelReady && isElasticResizeEnabled(context)) {
+                triggerElasticCheck(elasticCoResident, "post_generate")
+            }
         }
     }.flowOn(llamaDispatcher)
 
