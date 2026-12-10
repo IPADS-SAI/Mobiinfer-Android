@@ -1540,7 +1540,12 @@ void llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_t
             const int pf_k_raw = (env_pf_topk && *env_pf_topk && std::atoi(env_pf_topk) > 0)
                 ? std::atoi(env_pf_topk)
                 : (int) model.hparams.n_expert_used + 4;
-            const int pf_k = std::min<int>((int) model.hparams.n_expert, pf_k_raw);
+            // For short prompts (<128 tokens), avoid rank 9..12 false-positive inflation
+            // by keeping exact top-(n_expert_used) per token. Long prompts (>=128) unchanged.
+            const int pf_k_eff = (ubatch.n_tokens < 128 && pf_k_raw > (int) model.hparams.n_expert_used)
+                ? (int) model.hparams.n_expert_used
+                : pf_k_raw;
+            const int pf_k = std::min<int>((int) model.hparams.n_expert, pf_k_eff);
             ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k > 0 && pf_k <= 32)
                 ? ggml_top_k(ctx0, prefetch_router_logits, pf_k)
                 : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));

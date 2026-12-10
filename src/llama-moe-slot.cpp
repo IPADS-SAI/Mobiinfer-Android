@@ -17281,14 +17281,31 @@ void llama_moe_slot_runtime::process(
         if (lookahead_pred) {
             std::vector<int32_t> pf_ids;
             pimpl->read_i32_ids(lookahead_pred, pf_ids);
-            std::vector<uint8_t> pf_seen((size_t) pimpl->n_expert, 0);
+            std::vector<uint32_t> pf_freq((size_t) pimpl->n_expert, 0);
             std::vector<int32_t> pf_unique;
             pf_unique.reserve((size_t) pimpl->n_expert);
             for (int32_t e : pf_ids) {
-                if (e >= 0 && e < pimpl->n_expert && !pf_seen[(size_t) e]) {
-                    pf_seen[(size_t) e] = 1;
-                    pf_unique.push_back(e);
+                if (e >= 0 && e < pimpl->n_expert) {
+                    if (pf_freq[(size_t) e] == 0) {
+                        pf_unique.push_back(e);
+                    }
+                    pf_freq[(size_t) e]++;
                 }
+            }
+            // For short prefill chunks (<128 tokens), Layer L DSP compute takes only ~5-8 ms
+            // while speculative prefetch of 120+ experts stalls Layer L+1 on prefill_pf_drain
+            // with ~28% false-positive UFS reads. Prefetch only the 32 hottest predicted
+            // experts (overlapping DSP with >95% precision) and let Layer L+1 demand-load
+            // exact remaining misses with zero wasted UFS bandwidth.
+            if (n_rows < 128 && pf_unique.size() > 32) {
+                std::partial_sort(pf_unique.begin(), pf_unique.begin() + 32, pf_unique.end(),
+                    [&](int32_t a, int32_t b) {
+                        if (pf_freq[(size_t) a] != pf_freq[(size_t) b]) {
+                            return pf_freq[(size_t) a] > pf_freq[(size_t) b];
+                        }
+                        return a < b;
+                    });
+                pf_unique.resize(32);
             }
             if (!pf_unique.empty()) {
                 pimpl->prefill_pf_submit(layer + 1, std::move(pf_unique));
