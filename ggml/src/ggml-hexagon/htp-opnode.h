@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#define HTP_OP_MAX_FUSED 16
+#define HTP_OP_MAX_FUSED 36
 
 // local std::inplace_vector replacement
 template <typename T, size_t MAX_N>

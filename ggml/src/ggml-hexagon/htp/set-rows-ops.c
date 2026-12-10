@@ -187,6 +187,147 @@ SET_ROWS_THREAD_DMA_FN(f16,  int64_t, { hvx_copy_f16_f32_uu((uint8_t *)dst_spad,
 SET_ROWS_THREAD_DMA_FN(q8_0, int32_t, { hvx_quantize_row_q8_0_f32(dst_spad, (const float *)src_spad, ne00); })
 SET_ROWS_THREAD_DMA_FN(q8_0, int64_t, { hvx_quantize_row_q8_0_f32(dst_spad, (const float *)src_spad, ne00); })
 
+// Fast bulk VTCM-DMA path for scalar-element rows (ne00 == 1, e.g. sparse attention top-k masks).
+// Replaces millions of 2B/4B DMA descriptors with 3 bulk 1D DMAs per ci02 row (works with DMA64).
+// Uses 3 dst VTCM slots and 2 src0 VTCM slots so every writeback completes before its dst slot is reused.
+struct set_rows_bulk_context {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_base;
+    size_t    src0_slot_bytes;
+    size_t    dst_slot_bytes;
+    size_t    f16_tmp_bytes;
+    size_t    hvx_stride_bytes;
+};
+
+#define SET_ROWS_THREAD_BULK_SCALAR_FN(TYPE_NAME, DST_CTYPE, IDX_TYPE, IS_F16)                                   \
+static void set_rows_thread_bulk_scalar_##TYPE_NAME##_##IDX_TYPE(const htp_thread_t * th, unsigned int nth,      \
+                                                                 unsigned int ith, void * data) {                \
+    struct set_rows_bulk_context * bctx = (struct set_rows_bulk_context *) data;                                 \
+    struct htp_ops_context       * octx = bctx->octx;                                                            \
+    set_rows_preamble;                                                                                           \
+    const uint32_t c_per_hvx = (ne02 + nth - 1) / nth;                                                           \
+    const uint32_t c0 = c_per_hvx * ith;                                                                         \
+    if (c0 >= ne02) {                                                                                            \
+        return;                                                                                                  \
+    }                                                                                                            \
+    const uint32_t c1 = MIN(c0 + c_per_hvx, ne02);                                                               \
+    const uint32_t nc = c1 - c0;                                                                                 \
+    const uint32_t total_steps = ne03 * nc;                                                                      \
+    dma_queue * dma_q = th->dma_q;                                                                               \
+    uint8_t * hbase = bctx->vtcm_base + (size_t) ith * bctx->hvx_stride_bytes;                                   \
+    uint8_t * v_dst[3] = {                                                                                       \
+        hbase,                                                                                                   \
+        hbase + bctx->dst_slot_bytes,                                                                            \
+        hbase + 2 * bctx->dst_slot_bytes                                                                         \
+    };                                                                                                           \
+    uint8_t * v_src0[2] = {                                                                                      \
+        hbase + 3 * bctx->dst_slot_bytes,                                                                        \
+        hbase + 3 * bctx->dst_slot_bytes + bctx->src0_slot_bytes                                                 \
+    };                                                                                                           \
+    uint8_t * v_f16_tmp = hbase + 3 * bctx->dst_slot_bytes + 2 * bctx->src0_slot_bytes;                          \
+    const uint32_t src0_slice_bytes = ne01 * (uint32_t) sizeof(float);                                           \
+    const uint32_t dst_slice_bytes  = ne1  * (uint32_t) sizeof(DST_CTYPE);                                       \
+    const uint8_t * s1_root = (const uint8_t *) octx->src[1]->data;                                              \
+    const bool s1_contig = (nb10 == sizeof(IDX_TYPE));                                                           \
+    uint32_t p_ic = 0, p_i03 = 0;                                                                                \
+    for (uint32_t s = 0; s < total_steps && s < 2; ++s) {                                                        \
+        const uint32_t pi02 = c0 + p_ic;                                                                         \
+        const dma_addr_t d_ddr = octx->dst->data    + (size_t) pi02 * nb2  + (size_t) p_i03 * nb3;               \
+        const dma_addr_t s_ddr = octx->src[0]->data + (size_t) pi02 * nb02 + (size_t) p_i03 * nb03;              \
+        dma_queue_push(dma_q, dma_make_data(v_dst[s],  d_ddr), bctx->dst_slot_bytes,  dst_slice_bytes,  dst_slice_bytes,  1); \
+        dma_queue_push(dma_q, dma_make_data(v_src0[s], s_ddr), bctx->src0_slot_bytes, src0_slice_bytes, src0_slice_bytes, 1); \
+        if (++p_ic == nc) { p_ic = 0; p_i03++; }                                                                 \
+    }                                                                                                            \
+    uint32_t c_ic = 0, c_i03 = 0;                                                                                \
+    uint32_t ds = 0, next_ds = 2;                                                                                \
+    for (uint32_t step = 0; step < total_steps; ++step) {                                                        \
+        const uint32_t ss = step & 1;                                                                            \
+        dma_queue_pop(dma_q); /* dst read into v_dst[ds] */                                                      \
+        dma_queue_pop(dma_q); /* src0 read into v_src0[ss] */                                                    \
+        const uint32_t ci02 = c0 + c_ic;                                                                         \
+        const uint32_t ci11 = ci02 % ne11;                                                                       \
+        const uint32_t ci12 = c_i03 % ne12;                                                                      \
+        const uint8_t * s1_base = s1_root + (size_t) ci11 * nb11 + (size_t) ci12 * nb12;                         \
+        if (s1_contig) {                                                                                         \
+            hex_l2fetch_block(s1_base, (size_t) ne01 * sizeof(IDX_TYPE));                                        \
+        }                                                                                                        \
+        const DST_CTYPE * restrict ps0;                                                                          \
+        if (IS_F16) {                                                                                            \
+            hvx_copy_f16_f32_uu(v_f16_tmp, v_src0[ss], ne01);                                                    \
+            ps0 = (const DST_CTYPE *) v_f16_tmp;                                                                 \
+        } else {                                                                                                 \
+            ps0 = (const DST_CTYPE *) v_src0[ss];                                                                \
+        }                                                                                                        \
+        DST_CTYPE * restrict pd = (DST_CTYPE *) v_dst[ds];                                                       \
+        if (s1_contig) {                                                                                         \
+            const IDX_TYPE * restrict ps1 = (const IDX_TYPE *) s1_base;                                          \
+            if (IS_F16 && sizeof(IDX_TYPE) == sizeof(int32_t) && ne1 <= 32767u) {                                \
+                const uint32_t mu = dst_slice_bytes - 1u;                                                        \
+                const HVX_Vector v_ne1  = Q6_V_vsplat_R((int32_t) ne1);                                          \
+                const HVX_Vector v_one  = Q6_V_vsplat_R(1);                                                      \
+                const HVX_Vector v_zero = Q6_V_vzero();                                                          \
+                const HVX_Vector v_h1   = Q6_Vh_vsplat_R(1);                                                     \
+                uint32_t i = 0;                                                                                  \
+                for (; i + 64u <= ne01; i += 64u) {                                                              \
+                    HVX_Vector v_i0 = hvx_vmemu(ps1 + i);                                                        \
+                    HVX_Vector v_i1 = hvx_vmemu(ps1 + i + 32u);                                                  \
+                    HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(v_ne1, v_i0);                                        \
+                    HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(v_ne1, v_i1);                                        \
+                    HVX_Vector v_off = Q6_Vh_vpacke_VwVw(Q6_Vw_vasl_VwR(v_i1, 1), Q6_Vw_vasl_VwR(v_i0, 1));      \
+                    HVX_Vector v_val = *(const HVX_Vector *) (ps0 + i);                                          \
+                    HVX_Vector v_ok  = Q6_Vh_vpacke_VwVw(Q6_V_vmux_QVV(q1, v_one, v_zero),                       \
+                                                         Q6_V_vmux_QVV(q0, v_one, v_zero));                      \
+                    HVX_VectorPred q_ok = Q6_Q_vcmp_eq_VhVh(v_ok, v_h1);                                         \
+                    Q6_vscatter_QRMVhV(q_ok, (size_t) pd, mu, v_off, v_val);                                     \
+                }                                                                                                \
+                hvx_gather_sync(pd);                                                                             \
+                for (; i < ne01; ++i) {                                                                          \
+                    const IDX_TYPE i1 = ps1[i];                                                                  \
+                    if ((uint64_t) i1 < (uint64_t) ne1) {                                                        \
+                        pd[(uint32_t) i1] = ps0[i];                                                              \
+                    }                                                                                            \
+                }                                                                                                \
+            } else {                                                                                             \
+                for (uint32_t i = 0; i < ne01; ++i) {                                                            \
+                    const IDX_TYPE i1 = ps1[i];                                                                  \
+                    if ((uint64_t) i1 < (uint64_t) ne1) {                                                        \
+                        pd[(uint32_t) i1] = ps0[i];                                                              \
+                    }                                                                                            \
+                }                                                                                                \
+            }                                                                                                    \
+        } else {                                                                                                 \
+            for (uint32_t i = 0; i < ne01; ++i) {                                                                \
+                const IDX_TYPE i1 = *(const IDX_TYPE *)(s1_base + (size_t) i * nb10);                            \
+                if ((uint64_t) i1 < (uint64_t) ne1) {                                                            \
+                    pd[(uint32_t) i1] = ps0[i];                                                                  \
+                }                                                                                                \
+            }                                                                                                    \
+        }                                                                                                        \
+        if (step >= 1) {                                                                                         \
+            dma_queue_pop(dma_q); /* drain previous writeback W_{step-1} so v_dst[next_ds] is free */            \
+        }                                                                                                        \
+        const dma_addr_t w_ddr = octx->dst->data + (size_t) ci02 * nb2 + (size_t) c_i03 * nb3;                   \
+        dma_queue_push(dma_q, dma_make_data(w_ddr, v_dst[ds]), dst_slice_bytes, bctx->dst_slot_bytes, dst_slice_bytes, 1); \
+        if (step + 2 < total_steps) {                                                                            \
+            const uint32_t pi02 = c0 + p_ic;                                                                     \
+            const dma_addr_t d_ddr = octx->dst->data    + (size_t) pi02 * nb2  + (size_t) p_i03 * nb3;           \
+            const dma_addr_t s_ddr = octx->src[0]->data + (size_t) pi02 * nb02 + (size_t) p_i03 * nb03;          \
+            dma_queue_push(dma_q, dma_make_data(v_dst[next_ds], d_ddr), bctx->dst_slot_bytes,  dst_slice_bytes,  dst_slice_bytes,  1); \
+            dma_queue_push(dma_q, dma_make_data(v_src0[ss],     s_ddr), bctx->src0_slot_bytes, src0_slice_bytes, src0_slice_bytes, 1); \
+            if (++p_ic == nc) { p_ic = 0; p_i03++; }                                                             \
+        }                                                                                                        \
+        if (++c_ic == nc) { c_ic = 0; c_i03++; }                                                                 \
+        ds = (ds == 2) ? 0 : (ds + 1);                                                                           \
+        next_ds = (next_ds == 2) ? 0 : (next_ds + 1);                                                            \
+    }                                                                                                            \
+    dma_queue_flush(dma_q);                                                                                      \
+}
+
+SET_ROWS_THREAD_BULK_SCALAR_FN(f32, uint32_t, int32_t, 0)
+SET_ROWS_THREAD_BULK_SCALAR_FN(f32, uint32_t, int64_t, 0)
+SET_ROWS_THREAD_BULK_SCALAR_FN(f16, uint16_t, int32_t, 1)
+SET_ROWS_THREAD_BULK_SCALAR_FN(f16, uint16_t, int64_t, 1)
+
 int op_set_rows(struct htp_ops_context * octx) {
     const struct htp_set_rows_kernel_params * kparams = (const struct htp_set_rows_kernel_params *)octx->kernel_params;
     set_rows_preamble;
@@ -221,6 +362,44 @@ int op_set_rows(struct htp_ops_context * octx) {
     // l2fetch the src1 (indices) tensor in the main thread
     hex_l2fetch_block((const void *)octx->src[1]->data, octx->src[1]->ne[3] * octx->src[1]->nb[3]);
 
+    const bool is_i32 = (octx->src[1]->type == HTP_TYPE_I32);
+    const uint32_t bulk_n_hvx = (ne02 < n_hvx) ? ne02 : n_hvx;
+    const size_t dst_elem_size = (octx->dst->type == HTP_TYPE_F16) ? sizeof(uint16_t) : sizeof(uint32_t);
+    const size_t src0_slot_bytes  = ((size_t) ne01 * sizeof(float) + 255u) & ~255u;
+    const size_t dst_slot_bytes   = ((size_t) ne1  * dst_elem_size + 255u) & ~255u;
+    const size_t f16_tmp_bytes    = (octx->dst->type == HTP_TYPE_F16) ? (((size_t) ne01 * sizeof(uint16_t) + 255u) & ~255u) : 0u;
+    const size_t hvx_stride_bytes = 3 * dst_slot_bytes + 2 * src0_slot_bytes + f16_tmp_bytes;
+    const size_t bulk_vtcm_needed = (size_t) bulk_n_hvx * hvx_stride_bytes;
+
+    const bool use_bulk_scalar = (ne00 == 1) &&
+                                 (octx->ctx->mdev.count <= 1) &&
+                                 (bulk_n_hvx >= 1) &&
+                                 (ne01 > 0) && (ne1 > 0) &&
+                                 (nb01 == sizeof(float)) &&
+                                 (nb1 == dst_elem_size) &&
+                                 (nb2 >= (size_t) ne1 * dst_elem_size) &&
+                                 (octx->dst->type == HTP_TYPE_F16 || octx->dst->type == HTP_TYPE_F32) &&
+                                 (bulk_vtcm_needed <= octx->ctx->vtcm_size);
+
+    if (use_bulk_scalar) {
+        struct set_rows_bulk_context bctx;
+        bctx.octx             = octx;
+        bctx.vtcm_base        = (uint8_t *) octx->ctx->vtcm_base;
+        bctx.src0_slot_bytes  = src0_slot_bytes;
+        bctx.dst_slot_bytes   = dst_slot_bytes;
+        bctx.f16_tmp_bytes    = f16_tmp_bytes;
+        bctx.hvx_stride_bytes = hvx_stride_bytes;
+
+        work_queue_func_t q_func = NULL;
+        switch (octx->dst->type) {
+            case HTP_TYPE_F32: q_func = is_i32 ? set_rows_thread_bulk_scalar_f32_int32_t : set_rows_thread_bulk_scalar_f32_int64_t; break;
+            case HTP_TYPE_F16: q_func = is_i32 ? set_rows_thread_bulk_scalar_f16_int32_t : set_rows_thread_bulk_scalar_f16_int64_t; break;
+            default:           return HTP_STATUS_NO_SUPPORT;
+        }
+        work_queue_run(octx->ctx->hvx_queue, q_func, &bctx, bulk_n_hvx);
+        return HTP_STATUS_OK;
+    }
+
     struct set_rows_context srctx;
     srctx.octx = octx;
     srctx.kparams = kparams;
@@ -232,8 +411,6 @@ int op_set_rows(struct htp_ops_context * octx) {
     srctx.vtcm_base = (uint8_t *)octx->ctx->vtcm_base;
 
     work_queue_func_t q_func = NULL;
-    const bool is_i32 = (octx->src[1]->type == HTP_TYPE_I32);
-
     switch (octx->dst->type) {
         case HTP_TYPE_F32:  q_func = is_i32 ? set_rows_thread_dma_f32_int32_t  : set_rows_thread_dma_f32_int64_t;  break;
         case HTP_TYPE_F16:  q_func = is_i32 ? set_rows_thread_dma_f16_int32_t  : set_rows_thread_dma_f16_int64_t;  break;

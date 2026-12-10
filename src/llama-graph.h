@@ -127,7 +127,8 @@ public:
 // similar to llm_graph_input_embd but with an additional hidden state input
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
-    llm_graph_input_embd_h(int64_t n_embd) : n_embd(n_embd) {}
+    llm_graph_input_embd_h(int64_t n_embd, int64_t n_embd_h = 0)
+        : n_embd(n_embd), n_embd_h(n_embd_h > 0 ? n_embd_h : n_embd) {}
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -136,9 +137,10 @@ public:
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * h      = nullptr; // F32 [n_embd_h, n_batch]
 
-    const int64_t n_embd = 0;
+    const int64_t n_embd   = 0;
+    const int64_t n_embd_h = 0;
 };
 
 // Extra hidden rows fed straight to the output (LM) head, bypassing the batch/ubatch entirely.
@@ -660,6 +662,9 @@ struct llm_graph_params {
     // 张量指针 —— 那就会拿 prefill 的共享张量去跑 decode（窗口失效但不报错）。
     // n_tokens 不足以区分：单 token 的 prefill 与 decode 都是 1。
     bool moe_decode_phase = false;
+    int  moe_window_max_rows = 0;
+    bool moe_prefill_warmed = false;
+    uint64_t moe_window_generation = 0;
     const llama_cross            * cross;
 
     // target aux LM-head rows (see llm_graph_input_aux): extra rows concatenated to the verify
@@ -778,6 +783,9 @@ struct llm_graph_params {
             loras == other.loras &&
             moe_slots == other.moe_slots &&
             moe_decode_phase == other.moe_decode_phase &&
+            moe_window_max_rows == other.moe_window_max_rows &&
+            moe_prefill_warmed == other.moe_prefill_warmed &&
+            moe_window_generation == other.moe_window_generation &&
             aux_rows == other.aux_rows &&
             aux_hidden == other.aux_hidden &&
             aux_n_seq_max == other.aux_n_seq_max &&
@@ -965,6 +973,12 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // Per-layer MoE decode-window predicate matching llama_moe_slot_runtime::process():
+    // the final layer can be sliced by inp_out_ids to <= window_max_rows() rows even
+    // inside a large prefill ubatch, so graph tensor binding (.dec vs prefill bank)
+    // must check cur->ne[1] rather than ubatch.n_tokens.
+    bool use_moe_decode_window(const ggml_tensor * cur) const;
 
     //
     // common

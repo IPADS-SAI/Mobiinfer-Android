@@ -126,6 +126,14 @@ enum htp_op_code {
     HTP_OP_TOP_K_MASK,
     HTP_OP_LIGHTNING_INDEXER,
 
+    // M1: indirect slab addressing MUL_MAT_ID (appended after existing opcodes)
+    HTP_OP_MUL_MAT_ID_SLAB,
+    HTP_OP_MUL_MAT_ID_SLAB_NX,
+    HTP_OP_MUL_MAT_ID_SLAB_N,
+    HTP_OP_MUL_MAT_ID_REGISTRY,
+    HTP_OP_MUL_MAT_ID_CHUNKS,
+    HTP_OP_MUL_MAT_ID_CHUNKS_NX,
+
     HTP_OP_INVALID
 };
 
@@ -167,6 +175,8 @@ enum htp_tensor_flags {
 
 enum htp_buf_flags {
     HTP_BUF_EXTENDED = (1U << 0),
+    HTP_BUF_RESERVED = (1U << 1),   // registry tracking-slot reservation (fd=-2, size=1, not mapped)
+    HTP_BUF_LEAKED   = (1U << 2),   // cleanup-only entry: unmap retry failed at map time; never reuse
 };
 
 // Tensor descriptor
@@ -187,11 +197,33 @@ struct htp_buf_desc {
     uint64_t size;     // total size
     uint32_t flags;    // HTP_BUF_*
     uint32_t fd;       // file descriptor
+    uint64_t fixed_va; // test-only (B fixed-VA): nonzero = must map to this DSP VA (extended)
 };
+
+// Probe acknowledgement in the otherwise unused high bit of profiler opcode.
+// The low bits still identify the op. Set only after the DSP boundary executes.
+#define HTP_PROF_Q4_BOUNDARY_APPLIED (1U << 31)
+#define HTP_PROF_Q4_BOUNDARY_HMX (1U << 30)
+#define HTP_PROF_Q4_BOUNDARY_CACHE (1U << 29)
+#define HTP_PROF_Q4_BOUNDARY_RANGE (1U << 28)
 
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),
+    HTP_OPFLAGS_Q4_DSP_BOUNDARY = (1U << 1), // default-off DFlash dependency probe
+    HTP_OPFLAGS_Q4_SKIP_HMX = (1U << 2),
+    HTP_OPFLAGS_Q4_SKIP_CACHE = (1U << 3),
+    HTP_OPFLAGS_Q4_RANGE_CACHE = (1U << 4),
 };
+
+// Wire ABI version for host/skel pairing. Bump whenever *anything* about the
+// host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
+// Version 6: Mobiinfer-Android IDL (keeps capabilities() before mmap_stats/...)
+// + HTP_SLAB_TABLE_MAX=256 + opbuf stats in htp_opbatch_rsp.
+#define HTP_IFACE_ABI_VERSION 6
+
+// stop() returns this when compute/queue teardown succeeded but one or more DSP
+// mappings could not be unmapped; the context is kept for a close() retry.
+#define HTP_ERR_UNMAP_UNCONFIRMED 0x8000DEAD /* project-private, not an AEE transport code */
 
 // Op descriptor
 struct htp_op_desc {
@@ -293,11 +325,13 @@ struct htp_prof_desc {
 };
 
 struct htp_opbatch_req {
-    uint64_t seq;         // Sequence number
-    uint32_t n_bufs;      // Number of buffers
-    uint32_t n_tensors;   // Number of tensors
-    uint32_t n_ops;       // Number of ops
-    uint32_t n_traces;    // Number of trace descriptors per thread
+    uint64_t seq;            // Sequence number
+    uint32_t n_bufs;         // Number of buffers
+    uint32_t n_tensors;      // Number of tensors
+    uint32_t n_ops;          // Number of ops
+    uint32_t n_traces;       // Number of trace descriptors per thread
+    uint32_t dma_pace_ap;    // AP-guided DMA pacing (cycles/KiB per HVX thread)
+    uint32_t dma_pace_flags; // [1:0]=mode, [2]=single_flight, [23:8]=auto_thresh, [31:24]=auto_max/16
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
@@ -320,11 +354,14 @@ struct htp_opbatch_rsp {
     uint32_t abi_magic;      // HTP_OPBATCH_ABI_MAGIC
     uint32_t abi_reserved;   // 0
     struct htp_opbuf_stats opbuf;
+    struct htp_dma_stats   dma_stats;
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };
 
-HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbuf_stats) == 72, "htp_opbuf_stats ABI changed");
-HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_rsp) == 168, "htp_opbatch_rsp ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbuf_stats) == 72,  "htp_opbuf_stats ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_dma_stats)   == 24,  "htp_dma_stats ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_req) == 32,  "htp_opbatch_req ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_rsp) == 192, "htp_opbatch_rsp ABI changed");
 
 // Host-side ABI checks (T-0304).  A skel built before the counters were
 // appended writes a shorter response; a skel built from a different header

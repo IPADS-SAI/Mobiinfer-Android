@@ -15,6 +15,9 @@ add_library(${TARGET} STATIC
     server-common.h
     server-context.cpp
     server-context.h
+    q4-rs-probe.cpp
+    q4-rs-probe.h
+    q4-sha256.h
     server-tools.cpp
     server-tools.h
 )

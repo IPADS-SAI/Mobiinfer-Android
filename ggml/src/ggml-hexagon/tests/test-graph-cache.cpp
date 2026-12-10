@@ -1,0 +1,560 @@
+// Host-only unit test for ggml-hexagon-graph-cache.h (per-split-uid LRU).
+//
+// No Hexagon SDK, DSP, or device is touched; only a host C++17 compiler is
+// required. Build and run with:
+//   bash ggml/src/ggml-hexagon/tests/run-graph-cache-test.sh
+
+#include "ggml-hexagon-graph-cache.h"
+
+#include <cstdio>
+#include <memory>
+#include <utility>
+#include <vector>
+
+using intvec  = std::vector<int>;
+using cache_t = ggml_hexagon_graph_cache<intvec>;
+
+static int g_failures = 0;
+
+static void expect(bool got, bool want, const char * what) {
+    if (got != want) {
+        std::printf("FAIL %-64s got=%d want=%d\n", what, got ? 1 : 0, want ? 1 : 0);
+        ++g_failures;
+    } else {
+        std::printf("ok   %-64s %d\n", what, got ? 1 : 0);
+    }
+}
+
+static void expect_size(size_t got, size_t want, const char * what) {
+    if (got != want) {
+        std::printf("FAIL %-64s got=%zu want=%zu\n", what, got, want);
+        ++g_failures;
+    } else {
+        std::printf("ok   %-64s %zu\n", what, got);
+    }
+}
+
+static void expect_u64(uint64_t got, uint64_t want, const char * what) {
+    if (got != want) {
+        std::printf("FAIL %-64s got=%llu want=%llu\n", what,
+                    (unsigned long long) got, (unsigned long long) want);
+        ++g_failures;
+    } else {
+        std::printf("ok   %-64s %llu\n", what, (unsigned long long) got);
+    }
+}
+
+// 1. capacity=1 must reproduce exact legacy single-slot cached_uid behavior.
+static void test_capacity_one_legacy_parity() {
+    std::printf("\n[1] capacity=1: legacy single-slot parity\n");
+    cache_t cache(1);
+    expect_size(cache.capacity(), 1, "capacity=1 reports capacity 1");
+    expect(cache.empty(), true, "capacity=1 starts empty");
+
+    cache.put(10, intvec{ 1, 2 });
+    expect(cache.get(10) != nullptr, true, "capacity=1 immediate repeat hits");
+    expect_size(cache.total_nodes(), 2, "capacity=1 total_nodes is 2");
+
+    // Alternating target (10) <-> draft (11) causes 100% miss after cold fill.
+    cache.put(11, intvec{ 3, 4, 5 });
+    expect(cache.get(10) == nullptr, true, "capacity=1 get(target=10) misses after draft put");
+    const intvec * b = cache.get(11);
+    expect(b != nullptr, true, "capacity=1 get(draft=11) hits");
+    if (b != nullptr) {
+        expect_size(b->size(), 3, "capacity=1 draft node count");
+        expect((*b)[2] == 5, true, "capacity=1 draft content");
+    }
+    expect_size(cache.size(), 1, "capacity=1 size stays 1");
+    expect_size(cache.total_nodes(), 3, "capacity=1 total_nodes updated to 3");
+    expect_u64(cache.evictions(), 1, "capacity=1 second distinct uid evicted first");
+}
+
+// 2. capacity=2: LRU eviction order after recency refresh.
+static void test_capacity_two_lru() {
+    std::printf("\n[2] capacity=2: put A,B; get A; put C evicts B\n");
+    cache_t cache(2);
+
+    cache.put(1, intvec{ 1 });
+    cache.put(2, intvec{ 2 });
+    expect(cache.get(1) != nullptr, true, "capacity=2 get(A) hits and refreshes recency");
+
+    cache.put(3, intvec{ 3 });
+
+    expect(cache.get(1) != nullptr, true, "capacity=2 get(A) still hits (MRU)");
+    expect(cache.get(2) == nullptr, true, "capacity=2 get(B) misses (LRU evicted)");
+    expect(cache.get(3) != nullptr, true, "capacity=2 get(C) hits");
+    expect_size(cache.size(), 2, "capacity=2 size stays 2");
+    expect_size(cache.total_nodes(), 2, "capacity=2 total_nodes stays 2");
+    expect_u64(cache.evictions(), 1, "capacity=2 exactly one eviction");
+}
+
+// 3. Default capacity (64): 41 target MoE-SSD splits + 4 draft splits = 45-split ping-pong.
+static void test_default_45_split_speculative_pingpong() {
+    std::printf("\n[3] default capacity=64: 41 target + 4 draft (45-split) ping-pong\n");
+    cache_t cache; // default constructor -> capacity 64, max_total_nodes 32768
+    expect_size(cache.capacity(), GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES, "default capacity is 64");
+    expect_size(cache.max_total_nodes(), GGML_HEXAGON_GRAPH_CACHE_DEFAULT_MAX_NODES,
+                "default max_total_nodes is 32768");
+
+    constexpr size_t N_TARGET = 41;
+    constexpr size_t N_DRAFT  = 4;
+    constexpr size_t N_TOTAL  = N_TARGET + N_DRAFT; // 45 splits
+    constexpr size_t NODES_PER_TARGET_SPLIT = 80;   // 41 * 80 = 3280 nodes
+    constexpr size_t NODES_PER_DRAFT_SPLIT  = 120;  // 4 * 120 = 480 nodes
+
+    // Cold round: 45 misses, 45 puts.
+    bool cold_all_miss = true;
+    for (size_t i = 0; i < N_TARGET; ++i) {
+        const uint64_t uid = 1000 + i;
+        cold_all_miss = cold_all_miss && (cache.get(uid) == nullptr);
+        cache.put(uid, intvec(NODES_PER_TARGET_SPLIT, (int) uid));
+    }
+    for (size_t i = 0; i < N_DRAFT; ++i) {
+        const uint64_t uid = 2000 + i;
+        cold_all_miss = cold_all_miss && (cache.get(uid) == nullptr);
+        cache.put(uid, intvec(NODES_PER_DRAFT_SPLIT, (int) uid));
+    }
+    expect(cold_all_miss, true, "45-split cold round: all 45 splits miss");
+    expect_size(cache.size(), N_TOTAL, "45 unique splits cached");
+    expect_size(cache.total_nodes(),
+                N_TARGET * NODES_PER_TARGET_SPLIT + N_DRAFT * NODES_PER_DRAFT_SPLIT,
+                "total_nodes matches 45 cached splits");
+    expect_u64(cache.evictions(), 0, "0 evictions for 45 splits in default cap=64");
+
+    // Steady-state rounds 1..10: alternating 41 target <-> 4 draft must be 100% hits.
+    bool steady_all_hit = true;
+    for (int step = 0; step < 10; ++step) {
+        for (size_t i = 0; i < N_TARGET; ++i) {
+            const uint64_t uid = 1000 + i;
+            const intvec * v = cache.get(uid);
+            steady_all_hit = steady_all_hit &&
+                             (v != nullptr && v->size() == NODES_PER_TARGET_SPLIT && (*v)[0] == (int) uid);
+        }
+        for (size_t i = 0; i < N_DRAFT; ++i) {
+            const uint64_t uid = 2000 + i;
+            const intvec * v = cache.get(uid);
+            steady_all_hit = steady_all_hit &&
+                             (v != nullptr && v->size() == NODES_PER_DRAFT_SPLIT && (*v)[0] == (int) uid);
+        }
+    }
+    expect(steady_all_hit, true, "10 alternating 45-split target/draft rounds 100% hit");
+    expect_u64(cache.hits(), (uint64_t) (10 * N_TOTAL), "450 steady-state hits across 10 rounds");
+    expect_u64(cache.misses(), (uint64_t) N_TOTAL, "misses unchanged (only cold 45)");
+    expect_u64(cache.evictions(), 0, "still 0 evictions in steady state");
+}
+
+// 4. capacity=128 (max): fill 128, 129th evicts LRU, size never exceeds 128.
+static void test_capacity_max() {
+    std::printf("\n[4] capacity=128: fill 128, 129th evicts LRU, size <= 128\n");
+    {
+        cache_t cache(128);
+        for (uint64_t uid = 1; uid <= 128; ++uid) {
+            cache.put(uid, intvec{ (int) uid });
+        }
+        expect_size(cache.size(), 128, "capacity=128 size after 128 puts");
+        bool all_hit = true;
+        for (uint64_t uid = 1; uid <= 128; ++uid) {
+            all_hit = all_hit && (cache.get(uid) != nullptr);
+        }
+        expect(all_hit, true, "capacity=128 all 128 uids hit");
+        // Refreshing 1..128 in order leaves uid 1 as LRU and uid 128 as MRU.
+        cache.put(129, intvec{ 129 });
+        expect_size(cache.size(), 128, "capacity=128 size after 129th put");
+        expect(cache.get(1) == nullptr, true, "capacity=128 129th put evicted LRU uid 1");
+        expect(cache.get(128) != nullptr, true, "capacity=128 MRU uid 128 kept");
+        expect(cache.get(129) != nullptr, true, "capacity=128 new uid 129 hit");
+    }
+    {
+        // Touch uid 1 right before overflow: now uid 2 must be evicted.
+        cache_t cache(128);
+        for (uint64_t uid = 1; uid <= 128; ++uid) {
+            cache.put(uid, intvec{ (int) uid });
+        }
+        expect(cache.get(1) != nullptr, true, "capacity=128 refresh uid 1");
+        cache.put(129, intvec{ 129 });
+        expect(cache.get(1) != nullptr, true, "capacity=128 refreshed uid 1 survives");
+        expect(cache.get(2) == nullptr, true, "capacity=128 unrefreshed uid 2 evicted");
+        expect(cache.get(129) != nullptr, true, "capacity=128 uid 129 hit");
+        expect_size(cache.size(), 128, "capacity=128 size stays 128");
+    }
+}
+
+// 5. uid == 0 always bypasses the cache.
+static void test_uid_zero_bypass() {
+    std::printf("\n[5] uid=0: put ignored, get always null, no eviction\n");
+    cache_t cache(2);
+
+    intvec v0{ 7, 8 };
+    expect(cache.put(0, std::move(v0)) == nullptr, true, "put(0) returns null");
+    expect_size(v0.size(), 2, "put(0) does not move caller vector");
+    expect_size(cache.size(), 0, "put(0) does not create an entry");
+    expect(cache.get(0) == nullptr, true, "get(0) returns null");
+    expect_u64(cache.ignored_puts(), 1, "put(0) counted as ignored");
+    expect_u64(cache.misses(), 1, "get(0) counted as miss");
+
+    cache.put(5, intvec{ 5 });
+    cache.put(6, intvec{ 6 });
+    expect(cache.put(0, intvec{ 99 }) == nullptr, true, "put(0) on full cache returns null");
+    expect(cache.get(5) != nullptr, true, "put(0) does not evict uid 5");
+    expect(cache.get(6) != nullptr, true, "put(0) does not evict uid 6");
+    expect_u64(cache.evictions(), 0, "put(0) causes 0 evictions");
+    expect_u64(cache.ignored_puts(), 2, "second put(0) counted as ignored");
+}
+
+// 6. Duplicate/update behavior & move semantics.
+static void test_duplicate_update_and_move() {
+    std::printf("\n[6] duplicate put updates in place and refreshes LRU; move semantics\n");
+    cache_t cache(2);
+
+    intvec source{ 11, 22, 33, 44 };
+    const intvec * p1 = cache.put(42, std::move(source));
+    expect(source.empty(), true, "source vector is empty after move put");
+    expect(p1 != nullptr && p1->size() == 4 && (*p1)[3] == 44, true, "stored content preserved");
+
+    cache.put(43, intvec{ 1 });
+    expect_size(cache.total_nodes(), 5, "total_nodes is 4 + 1 = 5");
+
+    // Duplicate put on uid 42 replaces value and refreshes LRU stamp above uid 43.
+    const intvec * p1_updated = cache.put(42, intvec{ 99, 100 });
+    expect(p1_updated == p1, true, "duplicate put updates slot in place");
+    expect(p1_updated != nullptr && p1_updated->size() == 2 && (*p1_updated)[0] == 99, true,
+           "duplicate put replaced payload");
+    expect_size(cache.size(), 2, "duplicate put keeps size 2");
+    expect_size(cache.total_nodes(), 3, "duplicate put adjusts total_nodes to 2 + 1 = 3");
+    expect_u64(cache.evictions(), 0, "duplicate put does not increment evictions");
+
+    // Inserting uid 44 must now evict uid 43 (not refreshed uid 42).
+    cache.put(44, intvec{ 2 });
+    expect(cache.get(42) != nullptr, true, "refreshed uid 42 survives eviction");
+    expect(cache.get(43) == nullptr, true, "older uid 43 evicted");
+    expect(cache.get(44) != nullptr, true, "new uid 44 hits");
+    expect_size(cache.total_nodes(), 3, "total_nodes is 2 + 1 = 3 after eviction");
+}
+
+// 7. clear() drops everything and resets counters; cache remains usable afterwards.
+static void test_clear_and_reuse() {
+    std::printf("\n[7] clear: resets entries, total_nodes, and counters; cache reusable\n");
+    cache_t cache(4, 10);
+    cache.put(1, intvec{ 1, 2 });
+    cache.put(2, intvec{ 3, 4, 5 });
+    cache.get(1);
+    cache.put(0, intvec{ 0 });
+    cache.put(3, intvec(20, 9)); // oversized skip
+
+    cache.clear();
+    expect(cache.empty(), true, "empty() is true after clear");
+    expect_size(cache.size(), 0, "size is 0 after clear");
+    expect_size(cache.total_nodes(), 0, "total_nodes is 0 after clear");
+    expect_u64(cache.hits(), 0, "hits reset by clear");
+    expect_u64(cache.misses(), 0, "misses reset by clear");
+    expect_u64(cache.puts(), 0, "puts reset by clear");
+    expect_u64(cache.evictions(), 0, "evictions reset by clear");
+    expect_u64(cache.ignored_puts(), 0, "ignored_puts reset by clear");
+    expect_u64(cache.oversized_skips(), 0, "oversized_skips reset by clear");
+
+    expect(cache.get(1) == nullptr, true, "get(1) misses after clear");
+    expect(cache.get(2) == nullptr, true, "get(2) misses after clear");
+    expect_u64(cache.misses(), 2, "2 misses recorded after clear");
+
+    // Re-populating after clear works identically.
+    cache.put(1, intvec{ 7, 8 });
+    const intvec * v = cache.get(1);
+    expect(v != nullptr && v->size() == 2 && (*v)[1] == 8, true, "cache usable after clear");
+    expect_size(cache.total_nodes(), 2, "total_nodes tracks new entries after clear");
+}
+
+// 8. Hit/miss/put/eviction counters match exact LRU trace.
+static void test_stats() {
+    std::printf("\n[8] stats and LRU order accounting\n");
+    cache_t cache(3);
+
+    cache.put(1, intvec{ 1 });
+    cache.put(2, intvec{ 2 });
+    cache.put(3, intvec{ 3 });
+
+    expect(cache.get(1) != nullptr, true, "stats get(1) hit");
+    expect(cache.get(9) == nullptr, true, "stats get(9) miss");
+
+    cache.put(4, intvec{ 4 });       // evicts LRU uid 2
+    expect(cache.get(2) == nullptr, true, "stats uid 2 evicted");
+    cache.put(3, intvec{ 3, 3 });    // refresh existing uid 3
+    cache.put(5, intvec{ 5 });       // evicts LRU uid 1
+
+    expect(cache.get(1) == nullptr, true, "stats uid 1 evicted after refresh");
+    expect(cache.get(3) != nullptr, true, "stats uid 3 hit");
+    expect(cache.get(4) != nullptr, true, "stats uid 4 hit");
+    expect(cache.get(5) != nullptr, true, "stats uid 5 hit");
+    expect_size(cache.size(), 3, "stats size stays at capacity 3");
+    expect_size(cache.total_nodes(), 4, "stats total_nodes (uid3:2 + uid4:1 + uid5:1)");
+    expect_u64(cache.hits(), 4, "stats hits");
+    expect_u64(cache.misses(), 3, "stats misses (uid 9, uid 2, uid 1)");
+    expect_u64(cache.puts(), 6, "stats puts (3 fill + uid4 + uid3 refresh + uid5)");
+    expect_u64(cache.evictions(), 2, "stats evictions");
+}
+
+// 9. Total-node budget eviction & oversized-entry skip.
+static void test_node_budget_and_oversized() {
+    std::printf("\n[9] total-node budget eviction and oversized-entry skip\n");
+    // Entry cap = 16, total-node budget = 100.
+    cache_t cache(16, 100);
+    expect_size(cache.max_total_nodes(), 100, "max_total_nodes configured to 100");
+
+    // Insert 4 entries of 25 nodes each -> total_nodes == 100 (exact budget).
+    cache.put(1, intvec(25, 1));
+    cache.put(2, intvec(25, 2));
+    cache.put(3, intvec(25, 3));
+    cache.put(4, intvec(25, 4));
+    expect_size(cache.size(), 4, "4 entries fit within 100-node budget");
+    expect_size(cache.total_nodes(), 100, "total_nodes == 100");
+    expect_u64(cache.evictions(), 0, "0 evictions at exact budget");
+
+    // Touch uid 1 so LRU order (oldest -> newest) is: 2, 3, 4, 1.
+    expect(cache.get(1) != nullptr, true, "refresh uid 1 before budget eviction");
+
+    // Insert uid 5 with 60 nodes -> must evict 3 LRU entries (2, 3, 4 = 75 nodes)
+    // so remaining 1 (25) + 5 (60) = 85 <= 100.
+    const intvec * p5 = cache.put(5, intvec(60, 5));
+    expect(p5 != nullptr && p5->size() == 60, true, "uid 5 stored after node-budget eviction");
+    expect_size(cache.size(), 2, "size reduced to 2 by node budget");
+    expect_size(cache.total_nodes(), 85, "total_nodes == 25 + 60 = 85");
+    expect_u64(cache.evictions(), 3, "3 LRU entries evicted to satisfy node budget");
+    expect(cache.get(2) == nullptr, true, "LRU uid 2 evicted");
+    expect(cache.get(3) == nullptr, true, "LRU uid 3 evicted");
+    expect(cache.get(4) == nullptr, true, "LRU uid 4 evicted");
+    expect(cache.get(1) != nullptr, true, "refreshed uid 1 survived budget eviction");
+    expect(cache.get(5) != nullptr, true, "new uid 5 hits");
+
+    // Oversized new entry (> 100 nodes): must skip cleanly without moving caller's
+    // vector and without evicting existing entries.
+    intvec huge(101, 77);
+    const intvec * p_huge = cache.put(6, std::move(huge));
+    expect(p_huge == nullptr, true, "oversized new split returns nullptr");
+    expect_size(huge.size(), 101, "oversized split leaves caller vector intact");
+    expect(huge[0] == 77 && huge[100] == 77, true, "caller fallback payload preserved");
+    expect_u64(cache.oversized_skips(), 1, "oversized_skips incremented to 1");
+    expect_size(cache.size(), 2, "oversized skip does not evict existing entries");
+    expect_size(cache.total_nodes(), 85, "total_nodes unchanged after oversized skip");
+    expect(cache.get(1) != nullptr && cache.get(5) != nullptr, true,
+           "existing entries still hit after oversized skip");
+
+    // Duplicate-key growth beyond budget: growing uid 1 from 25 -> 80 nodes
+    // must evict peer uid 5 (60 nodes) so total_nodes == 80 <= 100.
+    const intvec * p1_big = cache.put(1, intvec(80, 11));
+    expect(p1_big != nullptr && p1_big->size() == 80 && (*p1_big)[0] == 11, true,
+           "duplicate-key growth succeeds");
+    expect_size(cache.size(), 1, "peer evicted on duplicate-key growth");
+    expect_size(cache.total_nodes(), 80, "total_nodes == 80 after duplicate growth");
+    expect(cache.get(5) == nullptr, true, "peer uid 5 evicted on uid 1 growth");
+    expect(cache.get(1) != nullptr, true, "grown uid 1 hits");
+
+    // Duplicate-key replaced by oversized entry: removes stale uid 1 so stale
+    // payload is never served, leaves caller vector intact, increments oversized_skips.
+    intvec huge_dup(150, 88);
+    expect(cache.put(1, std::move(huge_dup)) == nullptr, true,
+           "oversized duplicate put returns nullptr");
+    expect_size(huge_dup.size(), 150, "oversized duplicate put leaves caller vector intact");
+    expect(cache.get(1) == nullptr, true, "stale uid 1 removed on oversized duplicate put");
+    expect_size(cache.size(), 0, "size drops to 0 after removing stale uid 1");
+    expect_size(cache.total_nodes(), 0, "total_nodes drops to 0");
+    expect_u64(cache.oversized_skips(), 2, "oversized_skips incremented to 2");
+
+    // Exact budget boundary (single split == max_total_nodes) IS cached.
+    const intvec * p_exact = cache.put(7, intvec(100, 7));
+    expect(p_exact != nullptr && p_exact->size() == 100, true,
+           "split equal to max_total_nodes is cached");
+    expect_size(cache.total_nodes(), 100, "total_nodes == 100 at boundary");
+}
+
+// 10. Pointer & entry lifetime invariants:
+//     - Non-owning raw pointers (simulating ggml_tensor*) inside evicted/cleared
+//       entries are never dereferenced on destruction.
+//     - Owned resources (simulating htp_opnode::dummy shared_ptr) are destroyed
+//       exactly once on overwrite, eviction, clear(), or cache teardown.
+//     - Reserved storage keeps pointers to non-evicted entries stable across
+//       non-evicting puts up to capacity.
+struct mock_opnode {
+    const int *          non_owning_tensor = nullptr; // simulates const ggml_tensor *
+    std::shared_ptr<int> owned_dummy;                 // simulates std::shared_ptr<ggml_tensor>
+    int *                live_counter      = nullptr;
+
+    mock_opnode(const int * ext, std::shared_ptr<int> dummy, int * counter)
+        : non_owning_tensor(ext), owned_dummy(std::move(dummy)), live_counter(counter) {
+        if (live_counter) {
+            ++(*live_counter);
+        }
+    }
+    mock_opnode(const mock_opnode & o)
+        : non_owning_tensor(o.non_owning_tensor), owned_dummy(o.owned_dummy), live_counter(o.live_counter) {
+        if (live_counter) {
+            ++(*live_counter);
+        }
+    }
+    mock_opnode(mock_opnode && o) noexcept
+        : non_owning_tensor(o.non_owning_tensor),
+          owned_dummy(std::move(o.owned_dummy)),
+          live_counter(o.live_counter) {
+        o.live_counter = nullptr;
+    }
+    mock_opnode & operator=(const mock_opnode &) = delete;
+    mock_opnode & operator=(mock_opnode && o) noexcept {
+        if (this != &o) {
+            if (live_counter) {
+                --(*live_counter);
+            }
+            non_owning_tensor = o.non_owning_tensor;
+            owned_dummy       = std::move(o.owned_dummy);
+            live_counter      = o.live_counter;
+            o.live_counter    = nullptr;
+        }
+        return *this;
+    }
+    ~mock_opnode() {
+        // Deliberately never dereferences non_owning_tensor (may already be freed
+        // after a graph rebuild, mirroring ~htp_opnode()).
+        if (live_counter) {
+            --(*live_counter);
+        }
+    }
+};
+
+static void test_pointer_and_lifetime_invariants() {
+    std::printf("\n[10] pointer stability and entry lifetime invariants\n");
+    int live_nodes = 0;
+
+    {
+        ggml_hexagon_graph_cache<std::vector<mock_opnode>> cache(4);
+
+        // Simulate a graph whose external ggml_tensor storage is freed after rebuild.
+        auto ext_graph1 = std::make_unique<int>(12345);
+        std::weak_ptr<int> weak_dummy1;
+        {
+            auto dummy1 = std::make_shared<int>(77);
+            weak_dummy1 = dummy1;
+            std::vector<mock_opnode> nodes1;
+            nodes1.emplace_back(ext_graph1.get(), dummy1, &live_nodes);
+            const auto * ptr1 = cache.put(100, std::move(nodes1));
+
+            // Insert 3 more entries (filling capacity=4 without reallocation).
+            auto dummy2 = std::make_shared<int>(88);
+            std::vector<mock_opnode> nodes2;
+            nodes2.emplace_back(nullptr, dummy2, &live_nodes);
+            cache.put(101, std::move(nodes2));
+
+            std::vector<mock_opnode> nodes3;
+            nodes3.emplace_back(nullptr, std::make_shared<int>(89), &live_nodes);
+            cache.put(102, std::move(nodes3));
+
+            std::vector<mock_opnode> nodes4;
+            nodes4.emplace_back(nullptr, std::make_shared<int>(90), &live_nodes);
+            cache.put(103, std::move(nodes4));
+
+            // Reserved storage keeps ptr1 stable across non-evicting puts.
+            expect(cache.get(100) == ptr1, true, "reserved vector keeps non-evicted entry address stable");
+            expect(live_nodes == 4, true, "4 live mock_opnode instances in full cache");
+        }
+
+        // Destroy external "graph 1" tensor storage BEFORE uid 100 is evicted.
+        // Because graph rebuild assigns fresh UIDs (never 100 again), uid 100 is
+        // never looked up again; evicting or clearing it must cleanly free dummy1
+        // without dereferencing ext_graph1.
+        ext_graph1.reset();
+        expect(!weak_dummy1.expired(), true, "owned dummy alive while cached");
+
+        // Touch 101, 102, 103 so 100 becomes LRU, then evict 100 with uid 104.
+        cache.get(101);
+        cache.get(102);
+        cache.get(103);
+        std::vector<mock_opnode> nodes5;
+        nodes5.emplace_back(nullptr, std::make_shared<int>(91), &live_nodes);
+        cache.put(104, std::move(nodes5));
+
+        expect(weak_dummy1.expired(), true, "evicted entry destroyed owned dummy");
+        expect(live_nodes == 4, true, "live node count stays 4 after eviction");
+
+        cache.clear();
+        expect(live_nodes == 0, true, "clear() destroys all cached mock_opnode instances");
+
+        // Re-insert one entry and verify cache destructor cleans it up.
+        std::vector<mock_opnode> nodes6;
+        nodes6.emplace_back(nullptr, std::make_shared<int>(92), &live_nodes);
+        cache.put(200, std::move(nodes6));
+        expect(live_nodes == 1, true, "1 live mock_opnode before cache destruction");
+    }
+
+    expect(live_nodes == 0, true, "cache destructor destroys all remaining entries (0 leaks)");
+}
+
+// 11. Environment variable normalization.
+static void test_normalization() {
+    std::printf("\n[11] GGML_HEXAGON_GRAPH_CACHE_ENTRIES normalization\n");
+    bool invalid = false;
+    bool clamped = false;
+
+    expect_size(ggml_hexagon_graph_cache_capacity(nullptr, invalid, clamped), 64, "unset -> default 64");
+    expect(invalid || clamped, false, "unset sets no warning flags");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("", invalid, clamped), 64, "empty -> default 64");
+    expect(invalid || clamped, false, "empty sets no warning flags");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("1", invalid, clamped), 1, "1 -> legacy 1");
+    expect(invalid || clamped, false, "1 sets no warning flags");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("2", invalid, clamped), 2, "2 -> 2");
+    expect_size(ggml_hexagon_graph_cache_capacity("64", invalid, clamped), 64, "64 -> 64");
+    expect_size(ggml_hexagon_graph_cache_capacity("128", invalid, clamped), 128, "128 -> 128");
+    expect(invalid || clamped, false, "128 sets no warning flags");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("129", invalid, clamped), 128, "129 -> clamped 128");
+    expect(clamped, true, "129 sets clamped flag");
+    expect(invalid, false, "129 is not invalid");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("999999999999999999999999", invalid, clamped), 128,
+                "positive overflow -> clamped 128");
+    expect(clamped, true, "positive overflow sets clamped flag");
+    expect(invalid, false, "positive overflow is not invalid");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("-999999999999999999999999", invalid, clamped), 64,
+                "negative overflow -> fallback 64");
+    expect(invalid, true, "negative overflow sets invalid flag");
+    expect(clamped, false, "negative overflow is not clamped");
+
+    expect_size(ggml_hexagon_graph_cache_capacity("0", invalid, clamped), 64, "0 -> fallback 64");
+    expect(invalid, true, "0 sets invalid flag");
+    expect_size(ggml_hexagon_graph_cache_capacity("-3", invalid, clamped), 64, "negative -> fallback 64");
+    expect(invalid, true, "negative sets invalid flag");
+    expect_size(ggml_hexagon_graph_cache_capacity("abc", invalid, clamped), 64, "non-integer -> fallback 64");
+    expect(invalid, true, "non-integer sets invalid flag");
+    expect_size(ggml_hexagon_graph_cache_capacity("64x", invalid, clamped), 64, "trailing junk -> fallback 64");
+    expect(invalid, true, "trailing junk sets invalid flag");
+    expect_size(ggml_hexagon_graph_cache_capacity("   ", invalid, clamped), 64, "whitespace only -> fallback 64");
+    expect(invalid, true, "whitespace only sets invalid flag");
+
+    // Constructor defensive clamping.
+    cache_t def;
+    expect_size(def.capacity(), 64, "default constructor capacity is 64");
+    cache_t big(999);
+    expect_size(big.capacity(), 128, "constructor clamps capacity > 128 to 128");
+    cache_t zero(0);
+    expect_size(zero.capacity(), 1, "constructor clamps capacity 0 to 1");
+}
+
+int main() {
+    test_capacity_one_legacy_parity();
+    test_capacity_two_lru();
+    test_default_45_split_speculative_pingpong();
+    test_capacity_max();
+    test_uid_zero_bypass();
+    test_duplicate_update_and_move();
+    test_clear_and_reuse();
+    test_stats();
+    test_node_budget_and_oversized();
+    test_pointer_and_lifetime_invariants();
+    test_normalization();
+
+    if (g_failures != 0) {
+        std::printf("\n%d FAILURE(S)\n", g_failures);
+        return 1;
+    }
+    std::printf("\nall graph-cache tests passed (0 FAIL)\n");
+    return 0;
+}

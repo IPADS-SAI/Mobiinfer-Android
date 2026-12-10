@@ -28,6 +28,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -57,6 +58,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var refreshStatesJob: Job? = null
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -69,12 +71,13 @@ class ModelManagerActivity : AppCompatActivity() {
             if (!granted) {
                 Toast.makeText(this, getString(R.string.toast_notification_denied), Toast.LENGTH_LONG).show()
             }
-            pendingDownloadModelId?.let { ModelDownloadService.start(this, it) }
+            pendingDownloadModelId?.let { startDownloadForModel(it) }
             pendingDownloadModelId = null
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val rootContent = findViewById<View>(android.R.id.content)
@@ -111,6 +114,8 @@ class ModelManagerActivity : AppCompatActivity() {
         setupModelList()
         setupImageScale()
         setupMemoryBudget()
+        setupElasticResize()
+        setupDmaPacing()
         setupContextSize()
         setupImageParameters()
         setupDebugLogs()
@@ -118,7 +123,6 @@ class ModelManagerActivity : AppCompatActivity() {
         imageMode = readStoredMode()
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
         applyMode()
-        refreshStates()
         observeDownloads()
     }
 
@@ -203,9 +207,43 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupElasticResize() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_elastic_resize)
+        toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setElasticResizeEnabled(this, enabled)
+            Toast.makeText(
+                this,
+                if (enabled) R.string.elastic_resize_enabled_toast else R.string.elastic_resize_disabled_toast,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateMemoryBudgetVisibility()
+    }
+
+    private fun setupDmaPacing() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_dma_pacing)
+        toggle.isChecked = LlamaEngine.isForegroundDmaPacingEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setForegroundDmaPacingEnabled(this, enabled)
+            val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+            engine.setDmaPaceMode(
+                if (enabled || multiWindow) LlamaEngine.DMA_PACE_MODE_HYBRID else LlamaEngine.DMA_PACE_MODE_OFF
+            )
+            Toast.makeText(
+                this,
+                if (enabled) R.string.dma_pacing_enabled_toast else R.string.dma_pacing_disabled_toast,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     private fun updateMemoryBudgetVisibility() {
+        val isMoe = LlamaEngine.getSelectedModel(this).expertsDirectory != null
         findViewById<View>(R.id.card_memory_budget).visibility =
-            if (LlamaEngine.getSelectedModel(this).expertsDirectory != null) View.VISIBLE else View.GONE
+            if (isMoe) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_elastic_resize).visibility =
+            if (isMoe) View.VISIBLE else View.GONE
         findViewById<Slider>(R.id.slider_context_size).let { slider ->
             val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
             if (slider.value > maxSize) slider.value = maxSize
@@ -521,20 +559,29 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun refreshStates() {
         val runningId = ModelDownloadController.runningModelId()
         val running = ModelDownloadController.status.value as? ModelDownloadController.Status.Running
-        val states = modelsForMode().associate { model ->
-            val ui = when {
-                runningId == model.id ->
-                    ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                LlamaEngine.modelsExist(this, model) ->
-                    ModelRowUi(ModelRowState.READY)
-                LlamaEngine.isPartial(this, model) ->
-                    ModelRowUi(ModelRowState.PAUSED, fractionOf(model))
-                else ->
-                    ModelRowUi(ModelRowState.NOT_DOWNLOADED)
-            }.copy(running = LlamaEngine.loadedModelId == model.id)
-            model.id to ui
+        val models = modelsForMode()
+        val loadedId = LlamaEngine.loadedModelId
+        refreshStatesJob?.cancel()
+        refreshStatesJob = lifecycleScope.launch {
+            val states = withContext(Dispatchers.IO) {
+                models.associate { model ->
+                    val ui = when {
+                        runningId == model.id ->
+                            ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
+                        LlamaEngine.modelsExist(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.READY)
+                        LlamaEngine.isPartial(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.PAUSED, fractionOf(model))
+                        else ->
+                            ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                    }.copy(running = loadedId == model.id)
+                    model.id to ui
+                }
+            }
+            modelAdapter.setStates(states)
         }
-        modelAdapter.setStates(states)
     }
 
     private fun observeDownloads() {
@@ -614,21 +661,49 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
-        if (LlamaEngine.modelsExist(this, model)) {
-            Toast.makeText(this, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+                LlamaEngine.modelsExist(this@ModelManagerActivity, model) to
+                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
+            }
+            if (exists && !hasUpdate) {
+                Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this@ModelManagerActivity, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingDownloadModelId = model.id
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return@launch
+            }
+
+            startDownloadForModel(model.id, knownHasUpdate = hasUpdate)
+        }
+    }
+
+    private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
+        val model = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == modelId }
+        if (model == null) {
+            ModelDownloadService.start(this, modelId)
             return
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingDownloadModelId = model.id
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
+        lifecycleScope.launch {
+            val hasUpdate = knownHasUpdate ?: withContext(Dispatchers.IO) {
+                LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
+            }
+            val shouldUnload = hasUpdate &&
+                LlamaEngine.loadedModelId == model.id &&
+                engine.state.value is LlamaState.ModelReady
+            if (shouldUnload) {
+                withContext(Dispatchers.IO) {
+                    runCatching { engine.unloadModel() }
+                }
+            }
+            ModelDownloadService.start(this@ModelManagerActivity, modelId)
         }
-
-        ModelDownloadService.start(this, model.id)
     }
 
     private fun confirmDelete(model: ModelInfo) {
@@ -648,9 +723,10 @@ class ModelManagerActivity : AppCompatActivity() {
                 ModelDownloadService.pause(applicationContext)
                 kotlinx.coroutines.delay(300)
             }
-            // Unload if this is the model currently held by the engine.
-            val selected = LlamaEngine.getSelectedModel(applicationContext)
-            if (selected.id == model.id && engine.state.value is LlamaState.ModelReady) {
+            // Unload if this is the model currently held by the engine
+            // (check loadedModelId, not selectedModelId, because the user may
+            // have lazily switched selection before deleting the loaded model).
+            if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
                 runCatching { engine.unloadModel() }
             }
             val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
@@ -687,8 +763,14 @@ class ModelManagerActivity : AppCompatActivity() {
         refreshStates()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
+    }
+
     companion object {
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
+        private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
     }
 }

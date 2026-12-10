@@ -12,9 +12,17 @@
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
+#include "q4-rs-dump.h"
+#include "q4-gdn-state-probe.h"
+#include "q4-indexer-numerics.h"
+#include "q4-hc-norm-probe.h"
+#include "q4-fa-numerics.h"
 
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -31,11 +39,15 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// Marker for the automatic Qwen4 split fence; user/numerical callbacks
+// must never be removed by the narrow-decode experiment.
+static bool q4_target_split_fence(ggml_tensor *, bool, void *) { return false; }
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
     model(model),
-    moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
+    moe_slots((params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && model.moe_slot_bank_enabled()) ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
@@ -48,12 +60,39 @@ llama_context::llama_context(
 
     const auto & hparams = model.hparams;
 
+    if (!moe_slots) {
+        const char * paging = std::getenv("LLAMA_MOE_CHUNK_PAGING");
+        if (paging && *paging && std::strcmp(paging, "0") != 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CHUNK_PAGING=%s ignored: model has no MoE slot runtime (%s)\n",
+                    __func__, paging,
+                    hparams.n_expert == 0
+                        ? "dense model (n_expert == 0)"
+                        : "MoE experts runtime not enabled; paging requires the qwen35moe/qwen4exp "
+                          "decode layout with a dynamic per-layer window");
+        }
+    }
+
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+
+    // Qwen4 rollback experiment gate.  The default is deliberately 0: even
+    // though llm_arch_supports_rs_rollback(QWEN4EXP) is now true (the PLE/conv
+    // snapshot slots are written when the ring is enabled), the experimental
+    // RS path is only selected when the caller explicitly asks for it.  Any
+    // unset, empty, zero or negative value keeps the normal FULL-checkpoint
+    // path.  LLAMA_QWEN4_RS=3 selects the bounded per-token ring.
+    if (model.arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        const char * q4_rs = getenv("LLAMA_QWEN4_RS");
+        const int    n     = q4_rs != nullptr ? atoi(q4_rs) : 0;
+        cparams.n_rs_seq   = n > 0 ? (uint32_t) n : 0;
+        LLAMA_LOG_INFO("%s: Qwen4 RS switch: LLAMA_QWEN4_RS=%s -> n_rs_seq=%u\n",
+                       __func__, q4_rs != nullptr ? q4_rs : "(unset)", cparams.n_rs_seq);
+    }
+
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model arch does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -100,7 +139,33 @@ llama_context::llama_context(
     if (!cparams.cb_eval && hparams.dflash_selector_rank && std::any_of(model.devices.begin(), model.devices.end(), [](const auto & dev) {
             return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
         })) {
-        cparams.cb_eval = [](ggml_tensor *, bool, void *) { return true; };
+        const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
+        const bool body_batched = scope && scope[0] >= '1' && scope[0] <= '6' && scope[1] == '\0';
+        if (body_batched) {
+            // Keep the selector isolated node by node. The decoder body ends
+            // at result_output, which is fenced before its first selector op.
+            cparams.cb_eval_user_data = reinterpret_cast<void *>(static_cast<intptr_t>(scope[0] - '0'));
+            cparams.cb_eval = [](ggml_tensor * t, bool, void * data) {
+                const int mode = static_cast<int>(reinterpret_cast<intptr_t>(data));
+                const bool boundary = strcmp(t->name, "result_output") == 0 || strcmp(t->name, "result_output/q4_nf") == 0 ||
+                    strncmp(t->name, "q4_sel/", 7) == 0 || strncmp(t->name, "q4_enc/", 7) == 0;
+                if (boundary) return true;
+                if (mode == 4) {
+                    return strstr(t->name, "attn_conv_in-") || strstr(t->name, "attn_conv_out-") ||
+                        strstr(t->name, "ffn_conv_in-") || strstr(t->name, "ffn_conv_out-") ||
+                        strstr(t->name, "l_out-");
+                }
+                if (mode == 5) {
+                    return t->op == GGML_OP_CONT || t->op == GGML_OP_CPY || t->op == GGML_OP_CONCAT ||
+                        t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_PAD || t->op == GGML_OP_FILL;
+                }
+                return mode == 6 && t->op == GGML_OP_MUL_MAT;
+            };
+        } else {
+            cparams.cb_eval = [](ggml_tensor *, bool, void *) { return true; };
+        }
+        LLAMA_LOG_INFO("%s: DFlash2 sync scope = %s (%s)\n", __func__,
+                body_batched ? "body-batched/selector-per-node" : "all-per-node", scope ? scope : "0");
     }
 
     if (!cparams.cb_eval && model.arch == LLM_ARCH_QWEN4EXP && params.n_ubatch > 4 &&
@@ -110,7 +175,25 @@ llama_context::llama_context(
         // Asking for no individual node keeps each backend split batched.
         // The callback path fences each split before the scheduler reuses its
         // buffers; without this boundary, wide batches can abort on v81.
-        cparams.cb_eval = [](ggml_tensor *, bool, void *) { return false; };
+        cparams.cb_eval = q4_target_split_fence;
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP && q4indexernum::mode()) {
+        if (params.cb_eval) throw std::runtime_error("Q4 indexer capture conflicts with user callback");
+        cparams.cb_eval = q4indexernum::callback;
+        cparams.cb_eval_user_data = nullptr;
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP && q4hcnorm::enabled()) {
+        if (params.cb_eval || q4indexernum::mode()) throw std::runtime_error("HC norm probe conflicts with another callback");
+        cparams.cb_eval = q4hcnorm::callback;
+        cparams.cb_eval_user_data = nullptr;
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP && q4fanum::mode()) {
+        if (params.cb_eval || q4indexernum::mode() || q4hcnorm::enabled()) throw std::runtime_error("FA capture conflicts with another callback");
+        cparams.cb_eval = q4fanum::callback;
+        cparams.cb_eval_user_data = nullptr;
     }
 
     cparams.ctx_other = nullptr;
@@ -947,7 +1030,7 @@ float * llama_context::get_embeddings_pre_norm_ith(int32_t i) {
             throw std::runtime_error("no pre-norm embeddings");
         }
 
-        const uint32_t n_embd = model.hparams.n_embd;
+        const uint32_t n_embd = model.hparams.n_embd_out();
 
         if (!cparams.embeddings_pre_norm_masked) {
             // unmasked: pre-norm rows are stored densely, indexed by raw token position.
@@ -1709,7 +1792,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        q4rsdump::begin_graph();
+        {
+            q4gdnstate::graph_binding capture_binding(this);
+            gf = model.build_graph(gparams);
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1717,6 +1804,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        if (backend_cpu != nullptr && model.hparams.dflash_selector_rank > 0) {
+            const char * env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
+            if (env && *env && *env != '0') {
+                const int n_nodes = ggml_graph_n_nodes(gf);
+                for (int i = 0; i < n_nodes; ++i) {
+                    ggml_tensor * node = ggml_graph_node(gf, i);
+                    if (node->view_src == nullptr &&
+                        strncmp(node->name, "q4_sel_cpu/", 11) == 0 &&
+                        ggml_backend_supports_op(backend_cpu, node)) {
+                        ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
+                    }
+                }
+            }
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -1728,6 +1830,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
+        if (moe_slots && (ubatch.n_tokens >= 512 || (ubatch.n_tokens >= 128 && moe_slots->prefill_cache_warmed()))) {
+            moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
+        }
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
@@ -1736,11 +1842,52 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    // Optional plane-3 lifetime check (LLAMA_Q4_RS_DUMP=1): compare the
+    // rollback row seq_rm() selected against its current contents before this
+    // graph can touch it.  No-op when the env gate is off.
+    q4rsdump::check_pending("pre_compute");
+
+    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.cb_eval == q4_target_split_fence) {
+        const char * scope = std::getenv("LLAMA_Q4_TARGET_SYNC_SCOPE");
+        const int mode = scope && std::strcmp(scope, "3") == 0 ? 3 :
+                         scope && std::strcmp(scope, "2") == 0 ? 2 :
+                         scope && std::strcmp(scope, "1") == 0 ? 1 : 0;
+        const bool guarded = !((mode == 1 && ubatch.n_tokens <= 4) ||
+                               (mode == 2 && ubatch.n_tokens == 4) ||
+                               (mode == 3 && ubatch.n_tokens <= 8));
+        // Set this for every graph, including reuse and transitions back to
+        // wide prefill. Keep cparams (and all non-automatic callbacks) intact.
+        ggml_backend_sched_set_eval_callback(sched.get(), guarded ? cparams.cb_eval : nullptr,
+                                            cparams.cb_eval_user_data);
+        if (const char * dir = std::getenv("LLAMA_Q4_TARGET_SYNC_DIR"); dir && *dir) {
+            char path[1024];const int n = std::snprintf(path,sizeof(path),"%s/q4-target-sync.jsonl",dir);
+            if (n < 0 || size_t(n) >= sizeof(path)) throw std::runtime_error("target sync trace path too long");
+            FILE * f = std::fopen(path,"a");
+            if (!f) throw std::runtime_error("target sync trace open failed");
+            const int count=std::fprintf(f,"{\"tokens\":%u,\"mode\":%d,\"guarded\":%s,\"automatic_guard\":true,\"time_ms\":%lld}\n",
+                (unsigned int)ubatch.n_tokens,mode,guarded?"true":"false",(long long)(ggml_time_us()/1000));
+            const int closed=std::fclose(f);
+            if(count<0 || closed!=0)throw std::runtime_error("target sync trace write failed");
+        }
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    // Optional rollback snapshot readback (LLAMA_Q4_RS_DUMP=1).  The graph is
+    // submitted asynchronously, so sync before reading the cache planes back.
+    if (q4rsdump::enabled()) {
+        ggml_backend_sched_synchronize(sched.get());
+        q4rsdump::after_compute();
+    }
+
+    if (q4gdnstate::needs_readback(this)) {
+        ggml_backend_sched_synchronize(sched.get());
+        q4gdnstate::after_compute(this, ubatch.n_tokens, ubatch.pos ? ubatch.pos[0] : -1);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -1900,7 +2047,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
         ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_pre_norm);
         GGML_ASSERT(backend_h != nullptr);
 
-        const uint32_t n_embd = hparams.n_embd;
+        const uint32_t n_embd = hparams.n_embd_out();
         GGML_ASSERT(n_tokens*n_embd <= (int64_t) embd_pre_norm.size);
         ggml_backend_tensor_get_async(backend_h, t_h_pre_norm, embd_pre_norm.data, 0, n_tokens*n_embd*sizeof(float));
         embd_pre_norm_valid = true;
@@ -2106,7 +2253,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = hparams.n_embd_inp();
+    const int64_t n_embd  = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? hparams.n_embd_out() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -2250,9 +2397,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         ggml_status status;
 
-        if (moe_slots && moe_prefill_final && n_tokens_prev + ubatch.n_tokens == n_tokens_all) {
-            synchronize();
-            moe_slots->set_prefill_warm_enabled(true);
+        if (moe_slots) {
+            const bool is_final_chunk = (n_tokens_prev + ubatch.n_tokens == n_tokens_all);
+            const bool is_first_multi_chunk = (n_tokens_prev == 0 && !is_final_chunk && ubatch.n_tokens > 8);
+            const bool want_warm = (is_final_chunk && moe_prefill_final) || is_first_multi_chunk;
+            if (want_warm) {
+                synchronize();
+                moe_slots->set_prefill_warm_enabled(true);
+            } else if (!is_final_chunk && ubatch.n_tokens > 8) {
+                // Middle chunks of a long prompt: dec_bindings is already warmed by chunk 0;
+                // skip redundant warm_from_prefill while keeping dec_ram_hit active!
+                moe_slots->set_prefill_warm_enabled(false);
+            }
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
@@ -2433,7 +2589,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_pre_norm);
                 GGML_ASSERT(backend_h != nullptr);
 
-                const uint32_t n_embd = hparams.n_embd;
+                const uint32_t n_embd = hparams.n_embd_out();
                 float * embd_pre_norm_out = embd_pre_norm.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_pre_norm.size);
@@ -2513,6 +2669,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
     //synchronize();
 
     aux_guard.ok = true;
+
+    if (moe_slots && moe_slots->chunk_paging_enabled()) {
+        const int64_t sync_t0 = ggml_time_us();
+        synchronize();
+        const int64_t sync_us = ggml_time_us() - sync_t0;
+        moe_slots->chunk_paging_tick(sync_us);
+    }
+
     return 0;
 }
 
@@ -2553,12 +2717,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits.size        = has_logits        ? n_vocab*n_outputs_max     : 0;
     embd.size          = has_embd          ? n_embd_out*n_outputs_max  : 0;
-    embd_pre_norm.size = has_embd_pre_norm ? n_embd*n_outputs_max      : 0;
+    embd_pre_norm.size = has_embd_pre_norm ? n_embd_out*n_outputs_max  : 0;
 
     if (has_embd_pre_norm && !cparams.embeddings_pre_norm_masked) {
         // unmasked: pre-norm row exists for every token in the batch, not just
         // those flagged via batch.logits[i] -> size by token count instead.
-        embd_pre_norm.size = (size_t) n_embd * n_batch;
+        embd_pre_norm.size = (size_t) n_embd_out * n_batch;
     }
 
     for (bool enabled : cparams.embeddings_layer_inp) {
@@ -2832,8 +2996,9 @@ void llama_context::output_reorder() {
         }
 
         if (embd_pre_norm.size > 0) {
-            for (uint64_t k = 0; k < n_embd; k++) {
-                std::swap(embd_pre_norm.data[i0*n_embd + k], embd_pre_norm.data[i1*n_embd + k]);
+            const uint64_t n_embd_out = model.hparams.n_embd_out();
+            for (uint64_t k = 0; k < n_embd_out; k++) {
+                std::swap(embd_pre_norm.data[i0*n_embd_out + k], embd_pre_norm.data[i1*n_embd_out + k]);
             }
         }
 
@@ -2986,6 +3151,10 @@ llm_graph_params llama_context::graph_params(
         // 所以用运行期解析出来的同一个 window_max_rows。
         /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
                                 ubatch.n_tokens <= moe_slots->window_max_rows(),
+        /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
+                                   ? moe_slots->window_max_rows() : 0,
+        /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
+        /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.cross       =*/ &cross,
         // draft-pool A4: aux head rows. The rows are not part of the batch; the graph only needs
         // the row count and the stable host buffer pointer. Both are part of allow_reuse(), so
@@ -4247,6 +4416,14 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
     ctx->set_abort_callback(abort_callback, abort_callback_data);
 }
 
+int32_t llama_context::moe_prefill_warm_rows() const {
+    return moe_slots ? moe_slots->prefill_warm_rows() : 0;
+}
+
+int32_t llama_moe_prefill_warm_rows(const llama_context * ctx) {
+    return ctx ? ctx->moe_prefill_warm_rows() : 0;
+}
+
 void llama_set_moe_prefill_final(llama_context * ctx, bool value) {
     ctx->set_moe_prefill_final(value);
 }
@@ -4271,6 +4448,183 @@ void llama_moe_prewarm_experts(llama_context * ctx) {
     if (ctx) {
         ctx->prewarm_moe_experts();
     }
+}
+
+int32_t llama_context::moe_window_width() const {
+    return moe_slots ? moe_slots->decode_window() : 0;
+}
+
+uint64_t llama_context::moe_window_generation() const {
+    return moe_slots ? moe_slots->window_generation() : 0;
+}
+
+int64_t llama_context::moe_total_unique() const {
+    return moe_slots ? moe_slots->total_unique() : 0;
+}
+
+int64_t llama_context::moe_total_miss() const {
+    return moe_slots ? moe_slots->total_miss() : 0;
+}
+
+size_t llama_context::moe_pool_bytes() const {
+    return moe_slots ? moe_slots->pool_bytes() : 0;
+}
+
+size_t llama_context::moe_pressure_full_bytes() const {
+    return moe_slots ? moe_slots->pressure_full_bytes() : 0;
+}
+
+size_t llama_context::moe_window_bytes() const {
+    return moe_slots ? moe_slots->decode_window_bytes() : 0;
+}
+
+bool llama_context::moe_resize_window(int32_t width) {
+    return moe_slots && moe_slots->resize_decode_window((int) width);
+}
+
+bool llama_context::moe_resize_window_layers(const int32_t * widths, int32_t n_widths) {
+    if (!moe_slots || !widths || n_widths <= 0) {
+        return false;
+    }
+    return moe_slots->resize_decode_window_layers(
+        std::vector<int32_t>(widths, widths + n_widths));
+}
+
+int32_t llama_context::moe_layer_cached_experts(int32_t layer) const {
+    return moe_slots ? moe_slots->layer_cached_experts(layer) : -1;
+}
+
+size_t llama_context::moe_release_window_slabs(size_t target_bytes) {
+    if (!moe_slots || moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    synchronize();
+    return moe_slots->release_window_slabs(target_bytes);
+}
+
+size_t llama_context::moe_restore_window_slabs(size_t target_bytes) {
+    if (!moe_slots || moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    synchronize();
+    return moe_slots->restore_window_slabs(target_bytes);
+}
+
+int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
+    if (!moe_slots || moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    static const bool timing = [] {
+        const char * v = std::getenv("LLAMA_MOE_TIMING");
+        return v && *v && *v != '0';
+    }();
+    const int64_t t0 = timing ? (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
+    synchronize();
+    const int64_t t1 = timing ? (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
+    const int64_t rc = moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms);
+    if (timing) {
+        const int64_t t2 = (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        fprintf(stderr, "PRESSURE-TIME sync_ms=%.3f step_ms=%.3f total_ms=%.3f delta=%lld\n",
+                (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (t2 - t0) / 1000.0, (long long) rc);
+    }
+    return rc;
+}
+
+uint64_t llama_context::moe_layer_generation(int32_t layer) const {
+    return moe_slots ? moe_slots->layer_generation(layer) : 0;
+}
+
+uint64_t llama_context::moe_layer_cache_digest(int32_t layer) const {
+    return moe_slots ? moe_slots->layer_cache_digest(layer) : 0;
+}
+
+int32_t llama_moe_window_width(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_width() : 0;
+}
+
+uint64_t llama_moe_window_generation(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_generation() : 0;
+}
+
+size_t llama_moe_window_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_bytes() : 0;
+}
+
+size_t llama_context::moe_chunk_paging_mapped_bytes() const {
+    return moe_slots ? moe_slots->chunk_paging_mapped_bytes() : 0;
+}
+
+int32_t llama_context::moe_chunk_paging_resident_chunks() const {
+    return moe_slots ? moe_slots->chunk_paging_resident_chunks() : -1;
+}
+
+size_t llama_moe_chunk_mapped_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_chunk_paging_mapped_bytes() : 0;
+}
+
+int32_t llama_moe_chunk_resident_chunks(const llama_context * ctx) {
+    return ctx ? ctx->moe_chunk_paging_resident_chunks() : -1;
+}
+
+int64_t llama_moe_total_unique(const llama_context * ctx) {
+    return ctx ? ctx->moe_total_unique() : 0;
+}
+
+int64_t llama_moe_total_miss(const llama_context * ctx) {
+    return ctx ? ctx->moe_total_miss() : 0;
+}
+
+size_t llama_moe_pool_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_pool_bytes() : 0;
+}
+
+size_t llama_moe_pressure_full_bytes(const llama_context * ctx) {
+    return ctx ? ctx->moe_pressure_full_bytes() : 0;
+}
+
+int32_t llama_moe_resize_window(llama_context * ctx, int32_t width) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->moe_resize_window(width) ? 0 : -1;
+}
+
+int32_t llama_moe_resize_window_layers(
+        llama_context * ctx, const int32_t * widths, int32_t n_widths) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->synchronize();
+    return ctx->moe_resize_window_layers(widths, n_widths) ? 0 : -1;
+}
+
+int32_t llama_moe_layer_cached_experts(const llama_context * ctx, int32_t layer) {
+    return ctx ? ctx->moe_layer_cached_experts(layer) : -1;
+}
+
+uint64_t llama_moe_layer_generation(const llama_context * ctx, int32_t layer) {
+    return ctx ? ctx->moe_layer_generation(layer) : 0;
+}
+
+uint64_t llama_moe_layer_cache_digest(const llama_context * ctx, int32_t layer) {
+    return ctx ? ctx->moe_layer_cache_digest(layer) : 0;
+}
+
+size_t llama_moe_release_window_slabs(llama_context * ctx, size_t target_bytes) {
+    return ctx ? ctx->moe_release_window_slabs(target_bytes) : 0;
+}
+
+size_t llama_moe_restore_window_slabs(llama_context * ctx, size_t target_bytes) {
+    return ctx ? ctx->moe_restore_window_slabs(target_bytes) : 0;
+}
+
+int64_t llama_moe_pressure_step(llama_context * ctx, int32_t low_mb, int32_t high_mb,
+                                int32_t need_mb, int32_t cooldown_ms) {
+    return ctx ? ctx->moe_pressure_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
@@ -4359,6 +4713,10 @@ float * llama_get_embeddings_pre_norm_ith(llama_context * ctx, int32_t i) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_sched_reserve(llama_context * ctx) {
+    ctx->sched_reserve();
 }
 
 float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {

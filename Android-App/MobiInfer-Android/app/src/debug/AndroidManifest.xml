@@ -8,5 +8,14 @@
             android:label="@string/debug_log_viewer_title"
             android:parentActivityName=".ModelManagerActivity"
             android:windowSoftInputMode="adjustResize" />
+        <!-- P3 A3 debug-only injection entry: trigger a synthetic pressure
+             request from adb without UI automation. Debug builds only. -->
+        <receiver
+            android:name=".DebugPressureReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.mobiinfer.demo.DEBUG_PRESSURE" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

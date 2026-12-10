@@ -218,9 +218,19 @@
     <string name="tts_baselm_missing">BaseLM GGUF 文件不存在，请下载模型</string>
     <string name="tts_acoustic_missing">Acoustic GGUF 文件不存在，请下载模型</string>
     <string name="memory_budget_title">运行内存预算</string>
-    <string name="memory_budget_description">MiniCPM-V 4.7 专用，修改后会在下次发送消息时自动重新加载模型。默认预算为8.0 GB，调低预算会减少专家缓存；低 VMEM Hexagon 设备使用固定的紧凑缓存。1 GB = 10亿字节；实际占用随输入变化。上限为设备物理内存减去3 GB（为系统预留），最高21.0 GB；但每层只有256个专家，专家缓存窗口到约16 GB后即已填满，再往上调不会再加速。这不是操作系统强制的进程内存限制。</string>
+    <string name="memory_budget_description">Hexagon MoE 模型（Qwen4 / MiniCPM-V 4.7 / Qwen3.5 / Sage 等）通用，修改后会在下次发送消息时自动重新加载模型。默认预算为 10.2 GB，调低预算会减少专家缓存；低 VMEM 设备使用固定紧凑缓存。1 GB = 10 亿字节，上限随设备物理内存预留系统空间后自动确定，最高 13.0 GB；并非系统强制内存上限。</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">使用设备最大</string>
+    <string name="elastic_resize_title">弹性专家缓存扩缩容</string>
+    <string name="elastic_resize_toggle">启用弹性专家缓存扩缩容</string>
+    <string name="elastic_resize_description">MoE 模型专用，修改后会在下次发送消息时自动重新加载模型。开启后按层管理专家缓存，当系统内存紧张时可在约 10 ms 内自动释放数 GB 专家权重防止被杀后台，内存恢复后自动重新扩容。默认关闭。</string>
+    <string name="elastic_resize_enabled_toast">已开启弹性扩缩容，将在下次加载模型时生效</string>
+    <string name="elastic_resize_disabled_toast">已关闭弹性扩缩容，将在下次加载模型时生效</string>
+    <string name="dma_pacing_title">流畅防掉帧（自适应 DMA 限流）</string>
+    <string name="dma_pacing_toggle">启用流畅防掉帧模式</string>
+    <string name="dma_pacing_description">在 Hexagon NPU 推理期间动态调节 DMA 搬运速率以降低界面滑动卡顿。开启后前台立即生效，对生成速度影响极小；关闭时仅在应用切后台或分屏时限流，前台保持极速。默认关闭。</string>
+    <string name="dma_pacing_enabled_toast">已开启流畅防掉帧模式（前台立即生效）</string>
+    <string name="dma_pacing_disabled_toast">已切换为前台极速模式</string>
     <string name="context_size_title">上下文长度</string>
     <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096，越大越占内存；超出后会停止生成。</string>
     <string name="context_size_value">%1$d tokens</string>
@@ -230,6 +240,8 @@
     <string name="model_delete">删除</string>
     <string name="model_paused_progress">已暂停 · %1$d%%</string>
     <string name="model_ready_state">已下载</string>
+    <string name="model_update_available_state">旧版权重可用（可更新或删除）</string>
+    <string name="model_update_confirm">更新</string>
     <string name="model_not_downloaded_hint">该模型尚未下载，发送消息时会提示下载</string>
     <string name="advanced_settings">高级设置</string>
     <string name="model_switched_lazy">已选择 %1$s，发送消息时加载</string>
@@ -238,7 +250,8 @@
     <string name="model_running">运行中</string>
     <string name="eta_unknown">计算中…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B 端侧 MoE 模型；一键下载主模型、DFlash 草稿和 40 层专家</string>
-    <string name="model_desc_qwen4">千问四文本模型，包含 Hexagon 分层专家和 DFlash2 Q8_0 草稿模型。</string>
+    <string name="model_desc_qwen4">千问四 Q3_K Compact 文本模型，包含 Hexagon 紧凑分层专家和 DFlash2 Q8_0 草稿模型。</string>
+    <string name="model_desc_qwen4_q2k">千问四 Q2_K 端侧 MoE 低内存高速档（Fast-LES-v6 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 24.8 GB）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 端侧 MoE 低内存档；主模型与专家为 Q2_K，一键下载主模型、视觉投影、DFlash 草稿和 41 层专家</string>
     <string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B 端侧 MoE 中档精度；主模型与专家为 Q3_K_M（imatrix 加权），体积比 Q2_K 大约 33%，一键下载主模型、视觉投影、DFlash 草稿和 41 层专家</string>
     <string name="model_desc_qwen3_30b">Qwen3-30B-A3B 端侧 MoE 模型（qwen3moe）；一键下载主模型和 48 层专家</string>

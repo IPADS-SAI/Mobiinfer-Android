@@ -62,12 +62,17 @@ extern "C" {
 #define HTP_MM_DMA_ACT_ROWS_PER_STEP 2
 #define HTP_MM_DMA_ACT_MULTIPLIER    (2 * HTP_MM_DMA_ACT_ROWS_PER_STEP)
 
+// Opt-in variants selected through op_params[15] (ggml zeroes unused op_params for MUL_MAT_ID).
+#define HTP_MM_VARIANT_NONE        0
+#define HTP_MM_VARIANT_SWIGLU_MMID 1 // src0=down_exps, src1=gate, src2=ids, src3=up -> dst=down_exps @ swiglu(gate, up)
+
 enum htp_mm_kernel_type {
     HTP_MM_KERNEL_UNSUPPORTED = 0,
 
     // HMX paths
     HTP_MM_KERNEL_HMX_2D,
     HTP_MM_KERNEL_HMX_BATCHED,
+    HTP_MM_KERNEL_HMX_2D_HC_PRE,
 
     // HVX floating-point paths
     HTP_MM_KERNEL_HVX_F16_F16_VTCM,
@@ -107,6 +112,13 @@ struct htp_mm_kernel_params {
     struct fastdiv_values div_ne12;
     struct fastdiv_values div_n_act_hvx;
     struct fastdiv_values div_ne00_padded;
+
+    // Indirect slab/chunk addressing params (slab_n_slots == 0 for normal MUL_MAT_ID).
+    uint32_t slab_n_slots;
+    uint32_t slab_n_local0;    // weight 0 (src[0]) logical slot count
+    uint32_t slab_n_local0_1;  // SLAB_NX local count; SLAB_N inactive-group mask
+    uint32_t slab_n_weights;   // SLAB_N: merged weight count (N<=8)
+    uint8_t  disable_vec_dot_32x4; // 1 = disable 4-row HVX tiled dot (GGML_HEXAGON_4ROW=0 or GGML_HEXAGON_Q2K_4ROW=0)
 };
 
 #if defined(__cplusplus)
@@ -238,6 +250,26 @@ static inline size_t htp_mm_tiled_act_row_size(int weight_type, uint32_t ne) {
 
 static inline size_t htp_mm_act_raw_row_size(uint32_t ne) {
     return hex_round_up(ne, HTP_MM_ACT_BLOCK_K) * sizeof(float);
+}
+
+// VTCM staging bytes required in Group C (overlapping Group B weight buffers)
+// for fused SWIGLU + MUL_MAT_ID on the HVX path.
+// - Row-parallel (act_nrows >= n_hvx): each active HVX thread double-buffers
+//   (or single-buffers when it handles only 1 row) a (gate, up) row pair via its own DMA queue.
+// - Block-parallel (act_nrows < n_hvx): stages all act_nrows of both gate and up so
+//   SwiGLU finishes across full 256-elem super-blocks (Q2_K) before block-parallel quant.
+static inline size_t htp_mm_hvx_swiglu_stage_bytes(uint32_t ne10, uint32_t act_nrows, uint32_t n_hvx) {
+    if (act_nrows == 0 || n_hvx == 0) {
+        return 0;
+    }
+    const size_t raw_row_size = htp_mm_act_raw_row_size(ne10);
+    if (act_nrows < n_hvx) {
+        return hex_round_up((size_t) act_nrows * 2u * raw_row_size, 128);
+    }
+    const uint32_t n_quant_tasks = act_nrows < n_hvx ? act_nrows : n_hvx;
+    const uint32_t nrows_per_hvx = (act_nrows + n_quant_tasks - 1u) / n_quant_tasks;
+    const uint32_t slots_per_hvx = (nrows_per_hvx >= 2u) ? 2u : 1u;
+    return hex_round_up((size_t) n_quant_tasks * slots_per_hvx * 2u * raw_row_size, 128);
 }
 
 static inline size_t htp_mm_round_up(size_t n, size_t m) {

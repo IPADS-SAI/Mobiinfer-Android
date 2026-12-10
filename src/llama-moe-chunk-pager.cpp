@@ -1,0 +1,560 @@
+// Chunk 分页器实现（backend 无关）。契约与状态机见 llama-moe-chunk-pager.h
+// 与 exps/chunk-paging-20261119/DESIGN.md。
+
+#include "llama-moe-chunk-pager.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+
+namespace llama_moe {
+
+namespace {
+[[noreturn]] void fail(const std::string & msg) {
+    throw std::invalid_argument("chunk_pager: " + msg);
+}
+} // namespace
+
+int64_t chunk_pager::required_base_slots(const config & cfg) {
+    // rows == 1 也走同一公式（单行仍需要 top_k 个 slot），与 runtime 的
+    // chunk_required_base_slots() 同源。
+    return chunk_required_base_slots(cfg.rows, cfg.n_expert_used, cfg.n_expert,
+                                     cfg.prefetch_slots);
+}
+
+int32_t chunk_pager::base_chunks_for(const config & cfg, int32_t chunks_per_layer) {
+    if (cfg.slots_per_chunk <= 0) {
+        return 1;
+    }
+    int64_t chunks = chunk_base_chunks_for(cfg.slots_per_chunk, cfg.rows, cfg.n_expert_used,
+                                           cfg.n_expert, cfg.prefetch_slots);
+    // 不允许把整窗都当 base 推导：必须按 required_base_slots() 另行校验，
+    // 装不下就让构造函数拒绝，而不是这里静默截断成"能放下多少算多少"。
+    chunks = std::min<int64_t>(chunks, (int64_t) std::max(1, chunks_per_layer - 1));
+    return (int32_t) chunks;
+}
+
+chunk_pager::chunk_pager(const config & cfg) {
+    if (cfg.n_layers <= 0) fail("n_layers must be > 0");
+    if (cfg.slots_per_layer <= 0) fail("slots_per_layer must be > 0");
+    if (cfg.slots_per_chunk <= 0) fail("slots_per_chunk must be > 0");
+    if (cfg.rows < 1) fail("rows must be >= 1");
+    if (cfg.n_expert_used < 0) fail("n_expert_used must be >= 0");
+    if (cfg.n_expert < 0) fail("n_expert must be >= 0");
+    if (cfg.prefetch_slots < 0) fail("prefetch_slots must be >= 0");
+    if (cfg.base_chunks < 0) fail("base_chunks must be >= 0 (0 = derive from rows)");
+    if (cfg.max_resident_chunks < 0) fail("max_resident_chunks must be >= 0");
+    if (cfg.hot_age < 0) fail("hot_age must be >= 0");
+    if (cfg.grow_burst < 1) fail("grow_burst must be >= 1");
+    if (cfg.grow_burst > 8) fail("grow_burst must be <= 8");
+    if (cfg.grow_floor_kb < 0) fail("grow_floor_kb must be >= 0");
+
+    n_layers_        = cfg.n_layers;
+    slots_per_layer_ = cfg.slots_per_layer;
+    slots_per_chunk_ = cfg.slots_per_chunk;
+    chunks_per_layer_ = (cfg.slots_per_layer + cfg.slots_per_chunk - 1) / cfg.slots_per_chunk;
+    grow_burst_      = cfg.grow_burst;
+    max_resident_    = cfg.max_resident_chunks;
+    hot_age_         = cfg.hot_age;
+    grow_floor_kb_   = cfg.grow_floor_kb;
+    memavail_kb_     = cfg.memavail_kb;
+
+    // base chunk 数：显式值优先；0 = 按批宽自动推导（P1：投机解码）。
+    base_chunks_ = cfg.base_chunks > 0 ? cfg.base_chunks
+                                       : base_chunks_for(cfg, chunks_per_layer_);
+    if (base_chunks_ < 1) fail("base_chunks must be >= 1");
+    if ((int64_t) base_chunks_ * cfg.slots_per_chunk > cfg.slots_per_layer) {
+        fail("base_chunks exceeds slots_per_layer");
+    }
+    if (base_chunks_ >= chunks_per_layer_ && chunks_per_layer_ > 1) {
+        fail("base_chunks must leave at least one paged chunk");
+    }
+    // 每层 base 容量（slot）。b 个 chunk 是**连续**的 slot 段 [0, b*s)，最后一块
+    // 可能比 slots_per_chunk 短（非整除几何），所以按页表求和而不是直接相乘。
+    base_slots_ = 0;
+    for (int32_t chunk = 0; chunk < base_chunks_; ++chunk) {
+        const int32_t first = chunk * slots_per_chunk_;
+        base_slots_ += std::min(slots_per_chunk_, slots_per_layer_ - first);
+    }
+    // base 容量必须真的装得下最坏并集 + 预读保留位。自动推导已保证（推导装不下
+    // 时 base_chunks_for() 只能给到 chunks_per_layer-1，这里就会拒绝）；显式
+    // base_chunks 也可能不够 —— 这里**拒绝**而不是静默降级成单行。
+    // rows == 1 同样校验：单行请求的 top_k 个 slot 是硬需求，不能靠"窗口所有
+    // slot 都是 backed"的旧假设（paging 下只有 base chunk 是 backed）。
+    if (cfg.n_expert_used > 0) {
+        const int64_t need = required_base_slots(cfg);
+        if ((int64_t) base_slots_ < need) {
+            fail("base capacity too small: slots_per_layer=" +
+                 std::to_string(cfg.slots_per_layer) + " slots_per_chunk=" +
+                 std::to_string(cfg.slots_per_chunk) + " base_chunks=" +
+                 std::to_string(base_chunks_) + " gives " + std::to_string(base_slots_) +
+                 " base slots but rows=" + std::to_string(cfg.rows) + " x top_k=" +
+                 std::to_string(cfg.n_expert_used) + " + prefetch " +
+                 std::to_string(cfg.prefetch_slots) + " needs " + std::to_string(need));
+        }
+    }
+
+    const int32_t base_total = base_chunks_ * n_layers_;
+    if (max_resident_ != 0 && max_resident_ < base_total) {
+        fail("max_resident_chunks below base chunk floor");
+    }
+
+    chunks_.assign((size_t) n_layers_ * (size_t) chunks_per_layer_, {});
+    shortage_.assign((size_t) n_layers_, 0);
+
+    // base chunk 常驻，标记为 warm（未被访问过）。
+    for (int32_t layer = 0; layer < n_layers_; ++layer) {
+        for (int32_t chunk = 0; chunk < base_chunks_; ++chunk) {
+            auto & c = chunks_[index(layer, chunk)];
+            c.resident = true;
+            resident_total_ += 1;
+        }
+    }
+}
+
+size_t chunk_pager::index(int32_t layer, int32_t chunk) const {
+    return (size_t) layer * (size_t) chunks_per_layer_ + (size_t) chunk;
+}
+
+bool chunk_pager::valid_layer(int32_t layer) const {
+    return layer >= 0 && layer < n_layers_;
+}
+
+bool chunk_pager::valid_chunk(int32_t chunk) const {
+    return chunk >= 0 && chunk < chunks_per_layer_;
+}
+
+int32_t chunk_pager::chunk_of_slot(int32_t slot) const {
+    if (slot < 0 || slot >= slots_per_layer_) fail("slot out of range");
+    return slot / slots_per_chunk_;
+}
+
+int32_t chunk_pager::chunk_first_slot(int32_t chunk) const {
+    if (!valid_chunk(chunk)) fail("chunk out of range");
+    return chunk * slots_per_chunk_;
+}
+
+int32_t chunk_pager::chunk_slots(int32_t chunk) const {
+    if (!valid_chunk(chunk)) fail("chunk out of range");
+    const int32_t first = chunk_first_slot(chunk);
+    return std::min(slots_per_chunk_, slots_per_layer_ - first);
+}
+
+bool chunk_pager::resident(int32_t layer, int32_t chunk) const {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) return false;
+    return chunks_[index(layer, chunk)].resident;
+}
+
+chunk_pager::cls chunk_pager::class_of(int32_t layer, int32_t chunk, int64_t age) const {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    if (age < 0) fail("age must be >= 0");
+    const auto & c = chunks_[index(layer, chunk)];
+    if (!c.resident) return cls::cold;
+    if (c.protected_) return cls::hot;
+    if (hot_age_ > 0 && c.last_age > 0 && age >= c.last_age && age - c.last_age <= hot_age_) {
+        return cls::hot;
+    }
+    return cls::warm;
+}
+
+int32_t chunk_pager::resident_chunks_in_layer(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    int32_t n = 0;
+    for (int32_t chunk = 0; chunk < chunks_per_layer_; ++chunk) {
+        if (chunks_[index(layer, chunk)].resident) ++n;
+    }
+    return n;
+}
+
+int32_t chunk_pager::absent_chunks_in_layer(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    return chunks_per_layer_ - resident_chunks_in_layer(layer);
+}
+
+int32_t chunk_pager::pending_shortage(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    return shortage_[(size_t) layer];
+}
+
+chunk_pager::chunk_info chunk_pager::info(int32_t layer, int32_t chunk, int64_t age) const {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    if (age < 0) fail("age must be >= 0");
+    const auto & c = chunks_[index(layer, chunk)];
+    chunk_info out;
+    out.resident   = c.resident;
+    out.class_     = class_of(layer, chunk, age);
+    out.base       = chunk < base_chunks_;
+    out.protected_ = c.protected_;
+    out.live_slots = c.live_slots;
+    out.last_age   = c.last_age;
+    out.first_slot = chunk_first_slot(chunk);
+    out.n_slots    = chunk_slots(chunk);
+    return out;
+}
+
+bool chunk_pager::can_free(int32_t layer, int32_t chunk, int64_t age) const {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) return false;
+    if (age < 0) fail("age must be >= 0");
+    if (chunk < base_chunks_) return false;
+    const auto & c = chunks_[index(layer, chunk)];
+    if (!c.resident) return false;
+    if (c.protected_) return false;
+    // 同一边界刚 alloc 的 chunk 不回收（防 alloc/free 抖动；review P1-6）。
+    if (c.alloc_age == age) return false;
+    return class_of(layer, chunk, age) != cls::hot;
+}
+
+bool chunk_pager::can_alloc(int32_t layer, int32_t chunk) const {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) return false;
+    if (chunk < base_chunks_) return false;
+    return !chunks_[index(layer, chunk)].resident;
+}
+
+bool chunk_pager::touch(int32_t layer, int32_t slot, int64_t age) {
+    if (!valid_layer(layer)) fail("layer out of range");
+    if (age < 0) fail("age must be >= 0");
+    const int32_t chunk = chunk_of_slot(slot);
+    auto & c = chunks_[index(layer, chunk)];
+    if (!c.resident) return false;
+    c.last_age = std::max(c.last_age, age);
+    return true;
+}
+
+void chunk_pager::note_shortage(int32_t layer) {
+    if (!valid_layer(layer)) fail("layer out of range");
+    // 一次 shortage 信号按 grow_burst 记积压：tick 循环会连续 apply_alloc，
+    // 直到积压清空 / ops_max / 时间上限 / 没有 absent。apply_alloc 每次消费 1。
+    int32_t & s = shortage_[(size_t) layer];
+    const int64_t want = (int64_t) s + (int64_t) grow_burst_;
+    s = (int32_t) std::min<int64_t>(want, INT32_MAX);
+}
+
+void chunk_pager::set_protected(int32_t layer, int32_t chunk, bool on) {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    auto & c = chunks_[index(layer, chunk)];
+    if (on && !c.resident) fail("cannot protect an absent chunk");
+    c.protected_ = on;
+}
+
+void chunk_pager::set_live_slots(int32_t layer, int32_t chunk, int32_t n) {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    if (n < 0 || n > chunk_slots(chunk)) fail("live slot count out of range");
+    auto & c = chunks_[index(layer, chunk)];
+    if (!c.resident) {
+        if (n != 0) fail("absent chunk cannot hold live slots");
+        return;
+    }
+    c.live_slots = n;
+}
+
+void chunk_pager::set_budget(int32_t max_resident_chunks) {
+    if (max_resident_chunks < 0) fail("budget must be >= 0");
+    const int32_t base_total = base_chunks_ * n_layers_;
+    if (max_resident_chunks != 0 && max_resident_chunks < base_total) {
+        fail("budget below base chunk floor");
+    }
+    max_resident_ = max_resident_chunks;
+}
+
+void chunk_pager::set_hot_age(int64_t hot_age) {
+    if (hot_age < 0) fail("hot_age must be >= 0");
+    hot_age_ = hot_age;
+}
+
+bool chunk_pager::over_budget() const {
+    return max_resident_ != 0 && resident_total_ > max_resident_;
+}
+
+bool chunk_pager::has_absent(int32_t layer) const {
+    for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
+        if (!chunks_[index(layer, chunk)].resident) return true;
+    }
+    return false;
+}
+
+bool chunk_pager::pick_free(int64_t age, int32_t & out_layer, int32_t & out_chunk,
+                            const std::vector<int32_t> & skip_layers) const {
+    // 候选：can_free() 为真（常驻、非 base、非 protected、非 hot，且非同一 age 刚分配）。
+    // 全序（确定性 tie-break）：空 chunk（live_slots == 0）优先 → last_age 最小（最老）
+    // → (layer, chunk) 升序。遍历顺序固定，比较用全序，故结果与调用历史无关。
+    auto better = [](const chunk_state & a, int32_t al, int32_t ac,
+                     const chunk_state & b, int32_t bl, int32_t bc) {
+        const bool a_empty = a.live_slots == 0;
+        const bool b_empty = b.live_slots == 0;
+        if (a_empty != b_empty) return a_empty;
+        if (a.last_age != b.last_age) return a.last_age < b.last_age;
+        if (al != bl) return al < bl;
+        return ac < bc;
+    };
+
+    bool found = false;
+    int32_t best_layer = -1;
+    int32_t best_chunk = -1;
+    for (int32_t layer = 0; layer < n_layers_; ++layer) {
+        for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
+            if (!can_free(layer, chunk, age)) continue;
+            if (!skip_layers.empty() &&
+                std::find(skip_layers.begin(), skip_layers.end(), layer) != skip_layers.end()) {
+                continue;
+            }
+            if (!found) {
+                found = true;
+                best_layer = layer;
+                best_chunk = chunk;
+                continue;
+            }
+            const auto & c = chunks_[index(layer, chunk)];
+            const auto & b = chunks_[index(best_layer, best_chunk)];
+            if (better(c, layer, chunk, b, best_layer, best_chunk)) {
+                best_layer = layer;
+                best_chunk = chunk;
+            }
+        }
+    }
+    out_layer = best_layer;
+    out_chunk = best_chunk;
+    return found;
+}
+
+bool chunk_pager::pick_alloc(int32_t & out_layer, int32_t & out_chunk, bool by_shortage) const {
+    // 优先 shortage 最大者，或（headroom 增长时）常驻最少者；并列取小层号。
+    // 再取该层最小的 absent chunk。
+    bool found = false;
+    int32_t best_layer = -1;
+    int32_t best_shortage = 0;
+    int32_t best_resident = 0;
+    for (int32_t layer = 0; layer < n_layers_; ++layer) {
+        if (!has_absent(layer)) continue;
+        const int32_t resident = resident_chunks_in_layer(layer);
+        if (by_shortage) {
+            const int32_t s = shortage_[(size_t) layer];
+            if (s <= 0) continue;
+            if (!found || s > best_shortage) {
+                found = true;
+                best_layer = layer;
+                best_shortage = s;
+            }
+        } else {
+            if (!found || resident < best_resident) {
+                found = true;
+                best_layer = layer;
+                best_resident = resident;
+            }
+        }
+    }
+    if (!found) return false;
+    for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
+        if (!chunks_[index(best_layer, chunk)].resident) {
+            out_layer = best_layer;
+            out_chunk = chunk;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool chunk_pager::has_absent_any() const {
+    for (int32_t layer = 0; layer < n_layers_; ++layer) {
+        if (has_absent(layer)) return true;
+    }
+    return false;
+}
+
+bool chunk_pager::has_alloc_target() const {
+    for (int32_t layer = 0; layer < n_layers_; ++layer) {
+        if (shortage_[(size_t) layer] > 0 && has_absent(layer)) return true;
+    }
+    return false;
+}
+
+void chunk_pager::set_memavail_kb(int64_t kb) {
+    memavail_kb_ = kb;
+}
+
+void chunk_pager::set_grow_floor_kb(int64_t kb) {
+    if (kb < 0) fail("grow_floor_kb must be >= 0");
+    grow_floor_kb_ = kb;
+    // headroom 增长的"富余"门限就是 grow_floor：内存高于它才允许主动长。
+    // 0 = 关闭 headroom 增长（旧行为）。shrink_low 固定取 0：headroom 分支
+    // 只用来判断"够不够富余到可以主动长"，释放方向由 pressure_step 的
+    // decide() 统一负责，这里不重复判。
+    headroom_wm_.grow_high_kb = kb;
+    headroom_wm_.shrink_low_kb = 0;
+    headroom_wm_.grow_needs_shortage = false;
+}
+
+bool chunk_pager::memavail_allows(int64_t need_kb) const {
+    // 门限关闭（0）或内存未知（INT64_MIN）→ 不施加门限：这是"默认行为不变"的保证。
+    if (grow_floor_kb_ <= 0 || memavail_kb_ == INT64_MIN) return true;
+    // 未知的负值一律当"紧张"处理（fail-safe：宁可不长，也不要 OOM）。
+    if (memavail_kb_ < 0) return false;
+    if (need_kb < 0) need_kb = 0;
+    return memavail_kb_ - need_kb >= grow_floor_kb_;
+}
+
+chunk_pager::decision chunk_pager::decide(const decide_input & in, const watermarks & wm) {
+    decision d;
+    d.dir = in.last_dir;
+
+    // 1) 内存未知 → 不动。fail-safe：不知道水位时不要主动改映射。
+    if (in.memavail_kb == INT64_MIN || in.memavail_kb < 0) {
+        d.v = verdict::hold;
+        d.why = reason::none;
+        return d;
+    }
+
+    // 释放阈值：watermark 与外部覆盖取更**激进**的那个（更高的下限 = 更早释放）。
+    int64_t low_kb = wm.shrink_low_kb;
+    if (in.override_low_kb > low_kb) low_kb = in.override_low_kb;
+
+    // 2) 内存低于下限 → 释放，**不看 shortage**。先于增长判定，
+    //    否则会出现"同一个边界里一边分配一边回收"。
+    //    base 保护：常驻已经只剩 base 时无 chunk 可收，直接 hold。
+    if (in.memavail_kb < low_kb) {
+        if (in.resident <= in.base_total) {
+            d.v = verdict::hold;
+            d.why = reason::none;
+            d.dir = 0;
+            return d;
+        }
+        d.v = verdict::free_one;
+        d.why = reason::shrink_lowmem;
+        d.dir = -1;
+        return d;
+    }
+
+    // 3) 内存富余 → 增长。预算满时不长（不是不回收：腾位置只在规则 2 做）。
+    const bool budget_full = in.budget != 0 && in.resident >= in.budget;
+    if (in.memavail_kb > wm.grow_high_kb && in.can_grow && !budget_full) {
+        if (in.shortage_sum > 0) {
+            d.v = verdict::grow_one;
+            d.why = reason::grow_shortage;
+            d.dir = 1;
+            return d;
+        }
+        if (!wm.grow_needs_shortage) {
+            d.v = verdict::grow_one;
+            d.why = reason::grow_headroom;
+            d.dir = 1;
+            return d;
+        }
+    }
+
+    // 4) 滞回带（或本可增长但没有目标 / 有短缺但内存不够富余）→ 不动，方向沿用。
+    d.v = verdict::hold;
+    d.why = reason::hold_hysteresis;
+    return d;
+}
+
+chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & skip_free_layers) const {
+    if (age < 0) fail("age must be >= 0");
+    action a;
+    a.memavail_kb = memavail_kb_ == INT64_MIN ? -1 : memavail_kb_;
+
+    // 1) 超预算：先回收，绝不无界增长。
+    if (over_budget()) {
+        if (pick_free(age, a.layer, a.chunk, skip_free_layers)) a.k = kind::free;
+        return a;
+    }
+
+    // 2) 增长：预算未满时，两条增长路径**并列**判定，都受 decide() 的内存门限管辖。
+    //
+    //    这里曾有一个结构缺陷（pager-fairness-sim 实验 C1）：headroom 分支原本写在
+    //    `if (!shortage)` 之内，于是只要**任何**一层有 shortage（热层永远有），
+    //    公平抬升就永远不可达 —— 结果"总数 157/160 看着快满窗，却有层停在 base"，
+    //    且 200 token 后零改善。公平抬升本来就不该依赖"没有 shortage"，故移出。
+    //
+    //    仍然受门限约束（不能变成无脑长满）：
+    //      shortage 路径 → memavail_allows(0)（沿用原语义：门限关=恒真）
+    //      headroom 路径 → decide() 的 grow_high 判定
+    bool short_any = false;
+    for (int32_t s : shortage_) short_any = short_any || s > 0;
+    const bool budget_full = max_resident_ != 0 && resident_total_ >= max_resident_;
+    if (!budget_full) {
+        // 2a) 有短缺：优先喂最缺的层（by_shortage=true）。
+        if (short_any && memavail_allows(0) &&
+            pick_alloc(a.layer, a.chunk, /*by_shortage=*/true)) {
+            a.k = kind::alloc;
+            a.why = reason::shortage;
+            return a;
+        }
+        // 2b) 公平抬升（P2，默认关闭）：无论有没有 shortage，只要内存富余就照顾
+        //     **常驻最少**的层。故意用独立的 decide_input（shortage_sum=0）：
+        //     走的是 grow_headroom 分支，不与 shortage 抢配额。
+        if (headroom_wm_.valid() && headroom_wm_.grow_high_kb > 0) {
+            decide_input di;
+            di.memavail_kb = memavail_kb_;
+            di.shortage_sum = 0;
+            di.resident = resident_total_;
+            di.budget = max_resident_;
+            di.base_total = base_chunks_ * n_layers_;
+            di.can_grow = has_absent_any();
+            const auto d = decide(di, headroom_wm_);
+            if (d.v == verdict::grow_one && pick_alloc(a.layer, a.chunk, /*by_shortage=*/false)) {
+                a.k = kind::alloc;
+                a.why = reason::headroom;
+                return a;
+            }
+        }
+    }
+
+    // 3) 没有可分配目标（shortage 只落在已满层，或全窗已满）时，腾位置没有去处：不回收。
+    // 否则会白丢一个 chunk 的 slots_per_chunk 个专家，且下一次 next() 仍无法 alloc
+    // （review V12 的全窗已满情形 + V12b 的"有 absent 但无 shortage"情形）。
+    if (!has_alloc_target()) return a;
+
+    // 4) 预算已满 / 内存紧张时才走"free 腾位置"。**内存紧张时不要腾位置**：腾位是为了
+    // 紧接着 alloc，而 alloc 已被内存门限挡住 → 只会白丢一个 chunk 的专家。
+    if (budget_full && pick_free(age, a.layer, a.chunk, skip_free_layers)) {
+        a.k = kind::free;
+        return a;
+    }
+    return a;
+}
+
+void chunk_pager::apply_alloc(int32_t layer, int32_t chunk, int64_t age) {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    if (age < 0) fail("age must be >= 0");
+    auto & c = chunks_[index(layer, chunk)];
+    if (c.resident) fail("alloc on a resident chunk");
+    // 诊断：预算已满还提交 alloc = runtime 违约（不改变接受行为，只记账）。
+    if (max_resident_ != 0 && resident_total_ >= max_resident_) ++stats_.alloc_rejected_budget;
+    c.resident    = true;
+    c.live_slots  = 0;
+    c.last_age    = age;
+    c.alloc_age   = age;
+    c.protected_  = false;
+    ++resident_total_;
+    if (shortage_[(size_t) layer] > 0) --shortage_[(size_t) layer];
+    ++stats_.allocs;
+}
+
+void chunk_pager::apply_free(int32_t layer, int32_t chunk) {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    if (chunk < base_chunks_) fail("base chunk is not reclaimable");
+    auto & c = chunks_[index(layer, chunk)];
+    if (!c.resident) fail("free on an absent chunk");
+    if (c.protected_) fail("free on a protected chunk");
+    if (over_budget()) ++stats_.frees_while_over_budget; // 压力路径：先记账
+    c.resident   = false;
+    c.live_slots = 0;
+    c.protected_ = false;
+    c.last_age   = 0;
+    c.alloc_age  = -1;
+    --resident_total_;
+    ++stats_.frees;
+}
+
+void chunk_pager::apply_free(int32_t layer, int32_t chunk, int64_t age) {
+    if (!valid_layer(layer) || !valid_chunk(chunk)) fail("layer/chunk out of range");
+    if (age < 0) fail("age must be >= 0");
+    if (chunk < base_chunks_) fail("base chunk is not reclaimable");
+    const auto & c = chunks_[index(layer, chunk)];
+    if (!c.resident) fail("free on an absent chunk");
+    if (c.protected_) fail("free on a protected chunk");
+    if (c.alloc_age == age) fail("free on a chunk allocated at the same age");
+    if (class_of(layer, chunk, age) == cls::hot) fail("free on a hot chunk");
+    apply_free(layer, chunk); // 上述检查已全部通过；复用 2 参版本的提交路径
+}
+
+} // namespace llama_moe

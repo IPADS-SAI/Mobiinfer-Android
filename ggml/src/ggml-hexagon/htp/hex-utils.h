@@ -58,8 +58,8 @@ static inline void hex_l2fetch(const void * p, uint32_t width, uint32_t stride, 
 
 static inline void hex_l2fetch_block(const void * addr, size_t size) {
     if (size == 0) return;
-    const uint32_t width = 16384; // 16KB rows
-    const uint32_t height = (size + width - 1) / width;
+    const uint32_t width = (size < 16384u) ? (uint32_t) size : 16384u;
+    const uint32_t height = (uint32_t) ((size + width - 1u) / width);
     hex_l2fetch(addr, width, width, height);
 }
 

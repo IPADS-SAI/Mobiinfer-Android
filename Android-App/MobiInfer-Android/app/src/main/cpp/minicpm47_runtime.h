@@ -16,12 +16,34 @@ struct RestoreTurn {
     std::vector<std::vector<uint8_t>> images;
 };
 
+// Observable MoE window state (dynamic-window width/backing) and the result
+// of one pressure step. Kept POD so the JNI layer can log it directly.
+struct MoeWindowStats {
+    bool     has_context = false;
+    bool     dynamic_window_env = false;
+    int32_t  width = 0;
+    size_t   window_bytes = 0;
+    size_t   full_bytes = 0;
+    size_t   pool_bytes = 0;
+    uint64_t generation = 0;
+    int64_t  unique_experts = 0;
+    int64_t  miss_experts = 0;
+};
+
+struct MoePressureOutcome {
+    bool           executed = false;   // llama_moe_pressure_step actually ran on worker owner
+    bool           busy = false;       // worker did not complete within timeout or completion active
+    int64_t        delta_bytes = 0;    // >0 released, <0 allocated, 0 no action
+    MoeWindowStats stats{};            // post-step stats captured on sole owner thread
+};
+
 // In-process CLI core: owns target/draft contexts, media history, streaming
 // requests and the worker loop. No HTTP listener or external process.
 class MiniCPM47Runtime {
 public:
     MiniCPM47Runtime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
-                     int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1);
+                     int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
+                     bool elastic_resize = false);
     ~MiniCPM47Runtime();
     void setVisionPath(const std::string & path);
     bool start();
@@ -40,6 +62,14 @@ public:
     void resetPerformanceStats();
     std::array<double, 5> performanceStats() const;
     bool contextTruncated() const;
+    // Submit a pressure step to the sole context owner (impl->worker) via
+    // server_context::wakeup() and wait boundedly for completion. Never touches
+    // ctx_tgt directly from the caller thread. Returns immediately (no-op) when
+    // no elastic mode (dynamic_window / baseless_pool / chunk_paging) is active.
+    MoePressureOutcome pressureStep(int32_t low_mb, int32_t high_mb, int32_t need_mb,
+                                    int32_t cooldown_ms, int64_t requested_at_ms = 0);
+    MoeWindowStats moeWindowStats() const;
+    std::string moeWindowStatsJson() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

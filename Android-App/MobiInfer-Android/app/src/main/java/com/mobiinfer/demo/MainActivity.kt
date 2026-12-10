@@ -4,10 +4,12 @@ import android.content.ClipData
 import android.content.Context
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
@@ -135,6 +137,7 @@ class MainActivity : AppCompatActivity() {
     private val messages = mutableListOf<ChatMessage>()
     private var createdWithLocale: String? = null
     private var isLocaleRestart = false
+    private var isActivityResumed = false
 
     // Self-update state: one silent check per process, at most one dialog, and
     // the downloaded APK kept while the user grants "install unknown apps".
@@ -768,6 +771,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.Default) {
             engine = LlamaEngine.getInstance(applicationContext)
             withContext(Dispatchers.Main) {
+                updateDmaPaceMode(resumed = isActivityResumed)
                 observeEngineState()
                 observeDownloads()
             }
@@ -783,8 +787,10 @@ class MainActivity : AppCompatActivity() {
                         enableInput(false)
                     }
                     is LlamaState.Initialized -> {
+                        isModelReady = false
+                        loadedModelId = null
                         showLoading(false)
-                        if (!isModelReady) enableTextInput()
+                        enableTextInput()
                     }
                     is LlamaState.LoadingModel -> {
                         enableInput(false)
@@ -815,6 +821,8 @@ class MainActivity : AppCompatActivity() {
                         btnImage.isEnabled = false
                     }
                     is LlamaState.UnloadingModel -> {
+                        isModelReady = false
+                        loadedModelId = null
                         enableInput(false)
                     }
                     is LlamaState.Error -> {
@@ -3723,8 +3731,23 @@ class MainActivity : AppCompatActivity() {
         cm.isActiveNetworkMetered
     }.getOrDefault(false)
 
+    private fun updateDmaPaceMode(
+        resumed: Boolean,
+        multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+    ) {
+        if (!::engine.isInitialized) return
+        val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || !resumed || multiWindow) {
+            LlamaEngine.DMA_PACE_MODE_HYBRID
+        } else {
+            LlamaEngine.DMA_PACE_MODE_OFF
+        }
+        engine.setDmaPaceMode(mode)
+    }
+
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
+        updateDmaPaceMode(resumed = true)
         val currentTag = LocaleManager.currentLanguage(this).tag
         if (createdWithLocale != null && createdWithLocale != currentTag) {
             isLocaleRestart = true
@@ -3802,6 +3825,17 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         currentConversationId?.let { outState.putString(STATE_CURRENT_CONVERSATION, it) }
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        updateDmaPaceMode(resumed = false)
+        super.onPause()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        updateDmaPaceMode(resumed = isActivityResumed, multiWindow = isInMultiWindowMode)
     }
 
     override fun onStop() {

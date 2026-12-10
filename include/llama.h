@@ -1016,9 +1016,29 @@ extern "C" {
     // Must be called while no decode is in flight (e.g. after the vision encoder is unloaded).
     LLAMA_API void llama_moe_prewarm_experts(struct llama_context * ctx);
 
+    // Effective prompt-tail size requested by the expert window runtime.
+    LLAMA_API int32_t llama_moe_prefill_warm_rows(const struct llama_context * ctx);
+
     // Bracket the final prompt batch with true/false. Only its last microbatch
     // may copy trailing prompt experts into the decode window. Synchronizes on reset.
     LLAMA_API void llama_set_moe_prefill_final(struct llama_context * ctx, bool value);
+
+    // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
+    // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).
+    LLAMA_API int32_t llama_moe_resize_window(struct llama_context * ctx, int32_t width);
+    LLAMA_API int32_t llama_moe_window_width(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_resize_window_layers(
+            struct llama_context * ctx, const int32_t * widths, int32_t n_widths);
+    LLAMA_API size_t llama_moe_window_bytes(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_chunk_mapped_bytes(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
+    LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
+                                              int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    LLAMA_API int64_t llama_moe_total_unique(const struct llama_context * ctx);
+    LLAMA_API int64_t llama_moe_total_miss(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_pool_bytes(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
+    LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

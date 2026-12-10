@@ -397,3 +397,65 @@ target_include_directories(test-moe-merge-read-hardening PRIVATE ${PROJECT_SOURC
 llama_test(test-moe-merge-read-hardening)
 set_tests_properties(test-moe-merge-read-hardening PROPERTIES TIMEOUT 60)
 
+# DSP mmap reuse bitmap & indirect slab table contract tests (host-only).
+add_executable(test-htp-mmap-mask test-htp-mmap-mask.cpp)
+llama_test(test-htp-mmap-mask)
+set_tests_properties(test-htp-mmap-mask PROPERTIES TIMEOUT 30)
+
+add_executable(test-htp-slab-table test-htp-slab-table.cpp)
+llama_test(test-htp-slab-table)
+set_tests_properties(test-htp-slab-table PROPERTIES TIMEOUT 30)
+
+# Elastic window / HTP slab device harnesses.
+llama_build(moe-window-resize.cpp)
+llama_build(test-htp-many-mmaps.cpp)
+llama_build(test-htp-extmap-probe.cpp)
+llama_build(test-htp-indirect.cpp)
+llama_build(test-htp-fixedva-slab.cpp)
+llama_build(test-htp-hap-va.cpp)
+
+# Dynamic MoE pool / paging / slot state / cache / ledger / plan unit tests (host-only).
+add_executable(test-moe-slot-state test-moe-slot-state.cpp ../src/llama-moe-slot-state.cpp)
+target_include_directories(test-moe-slot-state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-slot-state)
+set_tests_properties(test-moe-slot-state PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-unmap-state test-moe-unmap-state.cpp)
+target_include_directories(test-moe-unmap-state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-unmap-state)
+set_tests_properties(test-moe-unmap-state PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-slot-cache test-moe-slot-cache.cpp ../src/llama-moe-slot-state.cpp ../src/llama-moe-slot-cache.cpp)
+target_include_directories(test-moe-slot-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-slot-cache)
+set_tests_properties(test-moe-slot-cache PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-global-slot-pool test-moe-global-slot-pool.cpp)
+llama_test(test-moe-global-slot-pool)
+set_tests_properties(test-moe-global-slot-pool PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-chunk-pager test-moe-chunk-pager.cpp ../src/llama-moe-chunk-pager.cpp)
+target_include_directories(test-moe-chunk-pager PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-chunk-pager)
+set_tests_properties(test-moe-chunk-pager PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-pool-plan test-moe-pool-plan.cpp)
+target_include_directories(test-moe-pool-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-pool-plan)
+set_tests_properties(test-moe-pool-plan PROPERTIES TIMEOUT 10)
+
+add_executable(test-moe-pool-ledger test-moe-pool-ledger.cpp)
+target_include_directories(test-moe-pool-ledger PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-pool-ledger)
+set_tests_properties(test-moe-pool-ledger PROPERTIES TIMEOUT 10)
+
+add_executable(test-moe-reclaim-policy test-moe-reclaim-policy.cpp)
+target_include_directories(test-moe-reclaim-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-reclaim-policy)
+set_tests_properties(test-moe-reclaim-policy PROPERTIES TIMEOUT 10)
+
+add_executable(test-moe-release-compaction test-moe-release-compaction.cpp)
+target_include_directories(test-moe-release-compaction PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-moe-release-compaction)
+set_tests_properties(test-moe-release-compaction PROPERTIES TIMEOUT 10)
+

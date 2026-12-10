@@ -211,9 +211,19 @@
     <string name="tts_baselm_missing">BaseLM GGUF file missing, please download</string>
     <string name="tts_acoustic_missing">Acoustic GGUF file missing, please download</string>
     <string name="memory_budget_title">Runtime memory budget</string>
-    <string name="memory_budget_description">For MiniCPM-V 4.7; applies on the next model load. Defaults to 8.0 GB; a lower budget reduces the expert cache. Low-VMEM Hexagon devices use a fixed compact cache. 1 GB = 1 billion bytes; actual usage varies with input. The upper limit depends on device RAM, with room reserved for the system, and cannot exceed 13.0 GB; this is not an OS-enforced process memory limit.</string>
+    <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Defaults to 10.2 GB; a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling reserves RAM for Android and cannot exceed 13.0 GB. This is not an OS-enforced process memory limit.</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">Use device maximum</string>
+    <string name="elastic_resize_title">Elastic expert cache resize</string>
+    <string name="elastic_resize_toggle">Enable elastic expert cache resize</string>
+    <string name="elastic_resize_description">For MoE models; applies on the next model load. Manages expert caches as per-layer elastic slabs that automatically release gigabytes in ~10 ms under memory pressure and regrow once RAM recovers. Off by default.</string>
+    <string name="elastic_resize_enabled_toast">Elastic resize enabled; applies on next model load</string>
+    <string name="elastic_resize_disabled_toast">Elastic resize disabled; applies on next model load</string>
+    <string name="dma_pacing_title">Anti-jank mode (adaptive DMA pacing)</string>
+    <string name="dma_pacing_toggle">Enable anti-jank adaptive DMA pacing</string>
+    <string name="dma_pacing_description">Dynamically paces Hexagon NPU DMA bursts to reduce UI frame drops while generating. Takes effect immediately in the foreground with minimal speed impact; when off, pacing only engages in background or split-screen for maximum foreground speed. Off by default.</string>
+    <string name="dma_pacing_enabled_toast">Anti-jank mode enabled (active immediately)</string>
+    <string name="dma_pacing_disabled_toast">Switched to maximum foreground speed</string>
     <string name="context_size_title">Context length</string>
     <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; larger values use more memory. Generation stops when the limit is reached.</string>
     <string name="context_size_value">%1$d tokens</string>
@@ -223,6 +233,8 @@
     <string name="model_delete">Delete</string>
     <string name="model_paused_progress">Paused · %1$d%%</string>
     <string name="model_ready_state">Downloaded</string>
+    <string name="model_update_available_state">Legacy weights ready (update or delete)</string>
+    <string name="model_update_confirm">Update</string>
     <string name="model_not_downloaded_hint">This model is not downloaded yet; you will be prompted when sending</string>
     <string name="advanced_settings">Advanced settings</string>
     <string name="model_switched_lazy">Selected %1$s; it will load when you send a message</string>
@@ -231,6 +243,8 @@
     <string name="model_running">Running</string>
     <string name="eta_unknown">calculating…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DFlash draft and 40 expert layers</string>
+    <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q8_0 draft</string>
+    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-v6 + imatrix Q2_K 40-layer experts + aligned DFlash2 Q4_0 draft, ~24.8 GB)</string>
     <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B on-device MoE (qwen35moe); downloads main model, vision projector and 41 expert layers</string>
     <string name="eta_hours_minutes">%1$dh %2$dm</string>
     <string name="eta_minutes_seconds">%1$dm %2$ds</string>

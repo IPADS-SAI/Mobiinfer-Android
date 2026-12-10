@@ -586,6 +586,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_DSV4_HC_PRE,
+        GGML_OP_DSV4_HC_POST,
+
         GGML_OP_COUNT,
     };
 
@@ -1446,6 +1449,15 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // In-place partial scatter variant: writes only non-negative ids rows into dst,
+    // skipping zeroing of negative ids rows (op_params[0] = 1).
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * dst);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2579,6 +2591,23 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             int64_t               K);
+
+    // Hyper-Connections pre-mix (collapse hc=4 streams with scalar or gated-sigmoid weights and scale)
+    // x: [D, 4, T], weights: [D, 4, T] (gated) or [4, T] (plain) -> dst: [D, T]
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weights,
+            float                 scale,
+            bool                  gated);
+
+    // Hyper-Connections post-combine (scatter x [D, T] with post [4, T] onto residual [D, 4, T], optional comb [4, 4, T])
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * comb);
 
     // custom operators
 

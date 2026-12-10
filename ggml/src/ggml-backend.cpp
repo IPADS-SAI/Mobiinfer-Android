@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-q4-split-timing.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -1752,11 +1753,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
 
+    const bool q4_split_timing = ggml_q4_split_timing_enabled();
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
+        const int64_t q4_h_start = q4_split_timing ? ggml_time_us() : 0;
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
@@ -1880,6 +1883,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t q4_h_ready = q4_split_timing ? ggml_time_us() : 0;
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -1916,6 +1920,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 j0 = j1;
+            }
+        }
+
+        if (q4_split_timing) {
+            const int64_t q4_h_end = ggml_time_us();
+            if (split->graph.n_nodes > 0) {
+                ggml_q4_split_timing_write(ggml_q4_split_timing_file(),
+                        ggml_q4_split_timing_now_ms(), ggml_backend_name(split_backend),
+                        split->graph.n_nodes, q4_h_ready - q4_h_start, q4_h_end - q4_h_ready,
+                        ggml_op_name(split->graph.nodes[0]->op), split->graph.nodes[0]->name);
             }
         }
 

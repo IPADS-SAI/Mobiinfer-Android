@@ -42,11 +42,22 @@ size_t pack_moe_expert(void * dst, const void * src, int type, int64_t ne0, int6
     return bytes;
 }
 
+size_t pack_moe_expert_compact(void * dst, const void * src, int type, int64_t ne0, int64_t ne1) {
+    if (type != GGML_TYPE_Q3_K) return pack_moe_expert(dst, src, type, ne0, ne1);
+    if (ne0 <= 0 || ne0 > UINT32_MAX || ne0 % 256 || ne1 <= 0) return 0;
+    const size_t slab = htp_q3k_compact_slab_size((uint32_t) ne0);
+    const uint64_t rows = ((uint64_t) ne1 + 31) / 32;
+    if (!slab || rows > SIZE_MAX / slab) return 0;
+    if (dst && src) htp_repack_q3k_compact(dst, src, ne0, ne1);
+    return rows * slab;
+}
+
 const char * reg_name(ggml_backend_reg_t) { return "hexagon-host-pack"; }
 size_t reg_device_count(ggml_backend_reg_t) { return 0; }
 ggml_backend_dev_t reg_device(ggml_backend_reg_t, size_t) { return nullptr; }
 void * reg_proc(ggml_backend_reg_t, const char * name) {
     if (std::strcmp(name, "ggml_backend_pack_moe_expert") == 0) return (void *) pack_moe_expert;
+    if (std::strcmp(name, "ggml_backend_pack_moe_expert_compact") == 0) return (void *) pack_moe_expert_compact;
     return nullptr;
 }
 ggml_backend_reg reg = {
@@ -57,3 +68,18 @@ ggml_backend_reg reg = {
 }
 
 extern "C" ggml_backend_reg_t ggml_backend_hexagon_reg(void) { return &reg; }
+
+// Host validation helper: recover the exact original GGUF bytes.
+extern "C" size_t ggml_host_unpack_q3k_compact(void * dst, const void * src, int64_t ne0, int64_t ne1) {
+    if (!pack_moe_expert_compact(nullptr, nullptr, GGML_TYPE_Q3_K, ne0, ne1)) return 0;
+    ggml_tensor tensor = {};
+    tensor.type = GGML_TYPE_Q3_K;
+    tensor.ne[0] = ne0; tensor.ne[1] = ne1; tensor.ne[2] = tensor.ne[3] = 1;
+    tensor.nb[0] = ggml_type_size(tensor.type);
+    tensor.nb[1] = ggml_row_size(tensor.type, ne0);
+    tensor.nb[2] = tensor.nb[3] = tensor.nb[1] * ne1;
+    tensor.data = const_cast<void *>(src);
+    const size_t bytes = tensor.nb[2];
+    if (dst && src) htp_unpack_q3k_compact(dst, &tensor, 0, bytes);
+    return bytes;
+}

@@ -9,6 +9,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1159,12 +1160,21 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     const uint32_t n_pad_cur = std::max(n_pad, 256u);
 
+    const char * pin = model.arch == LLM_ARCH_QWEN4EXP ? std::getenv("LLAMA_Q4_PIN_KV_WIDTH") : nullptr;
+    const uint32_t n_min = pin && *pin == '1' ? 768u : n_pad_cur;
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
+        result = std::max(std::min(cells.size(), std::max(n_min, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
     }
 
+    const char * probe = model.arch == LLM_ARCH_QWEN4EXP ? std::getenv("LLAMA_Q4_RS_ROWS") : nullptr;
+    if (probe && *probe == '1' && sinfo.n_stream() == 1) {
+        const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
+        if (used >= 506 && used <= 520) {
+            LLAMA_LOG_INFO("Q4KVWIDTH used=%u width=%u floor=%u\n", used, result, n_min);
+        }
+    }
     return result;
 }
 

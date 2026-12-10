@@ -161,7 +161,25 @@ struct llama_context {
     int32_t get_moe_lookahead_prefetch_depth() const;
     void park_moe_expert_memory();
     void prewarm_moe_experts();
+    int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
+    int32_t moe_window_width() const;
+    uint64_t moe_window_generation() const;
+    size_t moe_window_bytes() const;
+    size_t moe_chunk_paging_mapped_bytes() const;
+    int32_t moe_chunk_paging_resident_chunks() const;
+    size_t moe_pool_bytes() const;
+    int64_t moe_total_unique() const;
+    int64_t moe_total_miss() const;
+    size_t moe_pressure_full_bytes() const;
+    bool moe_resize_window(int32_t width);
+    bool moe_resize_window_layers(const int32_t * widths, int32_t n_widths);
+    int32_t moe_layer_cached_experts(int32_t layer) const;
+    uint64_t moe_layer_generation(int32_t layer) const;
+    uint64_t moe_layer_cache_digest(int32_t layer) const;
+    size_t moe_release_window_slabs(size_t target_bytes);
+    size_t moe_restore_window_slabs(size_t target_bytes);
+    int64_t moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
     // 0 restores hparams top-k. Clamped to [1, hparams.n_expert_used].
     void set_n_expert_used(int32_t n);
     int32_t n_expert_used() const;

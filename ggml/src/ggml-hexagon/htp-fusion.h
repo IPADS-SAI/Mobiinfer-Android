@@ -21,6 +21,19 @@ enum htp_fusion_flags {
     HTP_FUSE_CONCAT_COPY     = (1 << 15), // 32768
     HTP_FUSE_SUM_CLAMP       = (1 << 16), // 65536
     HTP_FUSE_ROWNORM_DIV     = (1 << 17), // 131072
+    HTP_FUSE_MOE_WEIGHTED_SUM = (1 << 18), // 262144
+    HTP_FUSE_CONCAT_SSM_CONV = (1 << 19), // 524288
+    HTP_FUSE_DSV4_HC_POST_RMS    = (1 << 20), // 1048576
+    HTP_FUSE_MUL_MAT_HC_PRE      = (1 << 21), // 2097152
+    HTP_FUSE_RMS_NORM_MUL_SIGMOID = (1 << 22), // 4194304
+    HTP_FUSE_MUL_SCALAR_ADD      = (1 << 23), // 8388608
+    HTP_FUSE_L2_NORM_GDN         = (1 << 24), // 16777216
+    HTP_FUSE_WSUM_SHEXP          = (1 << 25), // 33554432
+    HTP_FUSE_SCALE_UNARY         = (1 << 26), // 67108864
+    HTP_FUSE_SIGMOID_HC_POST     = (1 << 27), // 134217728
+    HTP_FUSE_GDN_GATE_PREP       = (1 << 28), // 268435456
+    HTP_FUSE_SWIGLU_MUL_MAT_ID   = (1 << 29), // 536870912
+    HTP_FUSE_DFLASH2_CONV        = (1 << 30), // 1073741824
 };
 
 static inline bool htp_fusion_enabled(int flag) {
@@ -38,5 +51,11 @@ bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor
 int  htp_fusion_max(const struct ggml_cgraph * graph, int idx);
 void htp_fusion_tag_graph(struct ggml_cgraph * graph);
 bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, const struct htp_opnode & cur);
+bool htp_fusion_try_fuse_weighted_sum(const struct ggml_hexagon_session * sess, struct htp_opnode & mul_op, const struct htp_opnode & add_op);
+bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * sess, struct htp_opnode & rms_op, const struct htp_opnode & glu_op);
+bool htp_fusion_try_fuse_wsum_shexp(const struct ggml_hexagon_session * sess, struct htp_opnode & wsum_op, const struct htp_opnode & shexp_op);
+bool htp_fusion_try_fuse_l2_gdn(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int n_ops, const uint32_t * op_flags, unsigned int & rm_idx0, unsigned int & rm_idx1);
+bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_dflash2_conv(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 
 #endif // HTP_FUSION_H

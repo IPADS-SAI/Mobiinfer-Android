@@ -5,12 +5,15 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "q4-rs-dump.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <regex>
 #include <stdexcept>
 
 // task-22 / A4 P0 instrumentation: log the GDN (recurrent) snapshot "generation" bookkeeping so the
@@ -22,6 +25,71 @@ static bool a4_gdn_dbg() {
         return v && *v && *v != '0';
     }();
     return on;
+}
+
+static bool env_is_zero(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+}
+
+// Mirrors htp_fusion_enabled(HTP_FUSE_GDN_CPY) in ggml/src/ggml-hexagon/htp-fusion.h:
+// unset -> default 1 (all enabled); <=0 -> off; 1 -> all; otherwise bit (1 << 6).
+static bool htp_opfusion_gdn_cpy_enabled() {
+    const char * v = std::getenv("GGML_HEXAGON_OPFUSION");
+    if (v == nullptr || *v == '\0') {
+        return true;
+    }
+    const int val = std::atoi(v);
+    if (val <= 0) {
+        return false;
+    }
+    return val == 1 || (val & (1 << 6)) != 0;
+}
+
+// Mirrors opt_opfilter in ggml/src/ggml-hexagon/ggml-hexagon.cpp (icase regex of ops to NOT claim).
+static bool htp_opfilter_excludes_gdn() {
+    const char * v = std::getenv("GGML_HEXAGON_OPFILTER");
+    if (v == nullptr || *v == '\0') {
+        return false;
+    }
+    try {
+        std::regex re(v, std::regex_constants::icase);
+        return std::regex_match("GATED_DELTA_NET", re) || std::regex_match("CPY", re);
+    } catch (...) {
+        return true;
+    }
+}
+
+static bool llama_gdn_fp16_snap_requested(
+        const llama_model & model,
+                ggml_type   type_s,
+                 uint32_t   mem_size,
+                 uint32_t   n_rs_seq,
+                     bool   offload) {
+    if (!offload || type_s != GGML_TYPE_F32 || n_rs_seq == 0 || mem_size != 1) {
+        return false;
+    }
+    if (env_is_zero("LLAMA_Q4_GDN_FP16_SNAP") ||
+        env_is_zero("LLAMA_Q4_GDN_DIRECT_SLOT") ||
+        !htp_opfusion_gdn_cpy_enabled() ||
+        env_is_zero("GGML_HEXAGON_GDN_SELECT") ||
+        htp_opfilter_excludes_gdn() ||
+        q4rsdump::enabled()) {
+        return false;
+    }
+    switch (model.arch) {
+        case LLM_ARCH_QWEN4EXP: {
+            // q4_fused_verify in delta-net-base.cpp requires n_seq_tokens < 8 (i.e. K <= 7 -> n_rs_seq < 7)
+            // and LLAMA_Q4_FUSED_RS_VERIFY=2 so q4_side_snapshots can never run against 1-row s_l[i].
+            const char * fused = std::getenv("LLAMA_Q4_FUSED_RS_VERIFY");
+            return n_rs_seq < 7 && fused != nullptr && fused[0] == '2' && fused[1] == '\0';
+        }
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+            return true;
+        default:
+            return false;
+    }
 }
 
 
@@ -45,6 +113,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
 
     this->n_rs_seq = n_rs_seq;
+    // QWEN4EXP: prefill graphs (T > K) write only slot 0, so rollback after a
+    // prefill must be refused instead of reading a stale snapshot.  Other
+    // archs still write all K slots in every graph.
+    this->strict_snapshots = n_rs_seq > 0 && model.arch == LLM_ARCH_QWEN4EXP;
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
@@ -63,8 +135,8 @@ llama_memory_recurrent::llama_memory_recurrent(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer*ggml_tensor_overhead()),
+                // r, s, and optional s_snap per layer, plus the separate PLE conv row where the model has one
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 4u : 3u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -84,7 +156,11 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     r_l.resize(n_layer);
     s_l.resize(n_layer);
+    s_snap_l.resize(n_layer);
     p_l.resize(n_layer);
+
+    const bool fp16_snap_req = llama_gdn_fp16_snap_requested(model, type_s, mem_size, n_rs_seq, offload);
+    uint32_t n_fp16_snap_layers = 0;
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -99,6 +175,22 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (offload) {
             auto * dev = model.dev_layer(i);
             buft = ggml_backend_dev_buffer_type(dev);
+
+            // Diagnostic: raw recurrent state is never a tiled model weight.
+            // The Hexagon HOST type uses the same DSP-accessible shared allocator
+            // while avoiding speculative weight-layout allocation padding.
+            const char * raw_state = std::getenv("LLAMA_Q4_RS_HOST_BUFFER");
+            if (model.arch == LLM_ARCH_QWEN4EXP &&
+                    raw_state && std::strcmp(raw_state, "1") == 0 &&
+                    std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0) {
+                auto host_buft = ggml_backend_dev_host_buffer_type(dev);
+                if (!host_buft || !ggml_backend_dev_supports_buft(dev, host_buft)) {
+                    throw std::runtime_error("HTP recurrent host buffer unavailable");
+                }
+                buft = host_buft;
+                LLAMA_LOG_INFO("%s: raw recurrent state layer %d uses %s\n",
+                        __func__, i, ggml_backend_buft_name(buft));
+            }
 
             dev_name = ggml_backend_dev_name(dev);
         }
@@ -119,11 +211,26 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
         const uint32_t n_rows = (uint32_t) n_rows64;
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
-        ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
-        s_l[i] = s;
+
+        const bool layer_fp16_snap = fp16_snap_req && offload && std::strncmp(dev_name, "HTP", 3) == 0;
+        if (layer_fp16_snap) {
+            // Slot 0 stays 100% FP32 in s_l[i]; rollback snapshot planes 1..n_rs_seq live in FP16 s_snap_l[i].
+            const uint32_t n_snap_rows = (uint32_t) ((uint64_t) mem_size * n_rs_seq);
+            ggml_tensor * s      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd_s(), mem_size);
+            ggml_tensor * s_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, hparams.n_embd_s(), n_snap_rows);
+            ggml_format_name(s, "cache_s_l%d", i);
+            ggml_format_name(s_snap, "cache_s_snap_l%d", i);
+            s_l[i]      = s;
+            s_snap_l[i] = s_snap;
+            n_fp16_snap_layers++;
+        } else {
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+            ggml_format_name(s, "cache_s_l%d", i);
+            s_l[i]      = s;
+            s_snap_l[i] = nullptr;
+        }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -149,10 +256,11 @@ llama_memory_recurrent::llama_memory_recurrent(
         const size_t memory_size_s = size_s_bytes();
         const size_t memory_size_p = size_p_bytes();
 
+        const char * s_type_str = n_fp16_snap_layers > 0 ? "f32+f16_snap" : ggml_type_name(type_s);
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq,
                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
-                ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
+                s_type_str, (float)memory_size_s / (1024.0f * 1024.0f),
                 ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
     }
 }
@@ -163,6 +271,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].seq_id.clear();
         cells[i].src = -1;
         cells[i].tail = -1;
+        cells[i].n_snapshots = 0;
     }
 
     head = 0;
@@ -208,20 +317,101 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
 
-            // partial rollback via per-token snapshot index (bounded by n_rs_seq)
+            // partial rollback via per-token snapshot index (bounded by n_rs_seq
+            // and by the snapshots the last graph actually wrote)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
-                const llama_pos rollback = cell.pos - (p0 - 1);
-                if (a4_gdn_dbg()) {
-                    LLAMA_LOG_INFO("%s: GDNROLL seq=%d rollback=%d n_rs_seq=%u rs_idx_before=%u pos_before=%d pos_after=%d ok=%d\n",
-                            __func__, (int) seq_id, (int) rollback, n_rs_seq,
-                            (seq_id >= 0 && (size_t) seq_id < rs_idx.size()) ? rs_idx[seq_id] : 0U,
-                            (int) cell.pos, (int) (p0 - 1),
-                            (rollback >= 1 && rollback <= (llama_pos) n_rs_seq) ? 1 : 0);
-                }
-                if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
-                    set_rs_idx(seq_id, (uint32_t) rollback);
+                const bool no_recr_layers =
+                    std::all_of(s_l.begin(), s_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
+                    std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; });
+                if (no_recr_layers && cell.seq_id.size() == 1) {
                     cell.pos = p0 - 1;
                     return true;
+                }
+                const llama_pos rollback = cell.pos - (p0 - 1);
+                const bool bounded = rollback >= 1 && rollback <= (llama_pos) n_rs_seq;
+                const bool valid   = bounded && (uint32_t) rollback < cell.n_snapshots;
+                if (a4_gdn_dbg()) {
+                    LLAMA_LOG_INFO("%s: GDNROLL seq=%d rollback=%d n_rs_seq=%u n_snapshots=%u rs_idx_before=%u pos_before=%d pos_after=%d ok=%d\n",
+                            __func__, (int) seq_id, (int) rollback, n_rs_seq,
+                            cell.n_snapshots,
+                            (seq_id >= 0 && (size_t) seq_id < rs_idx.size()) ? rs_idx[seq_id] : 0U,
+                            (int) cell.pos, (int) (p0 - 1), valid ? 1 : 0);
+                }
+                if (valid) {
+                    // s/r are allocated for every layer; p_l exists only for
+                    // the PLE layer (llama-memory-recurrent.cpp:134).  Reading
+                    // p_l[0] on a non-PLE layer used to print a bogus nan
+                    // because that row is never allocated.
+                    int32_t dump_il = -1;
+                    ggml_tensor * dump_s = nullptr;
+                    ggml_tensor * dump_r = nullptr;
+                    int32_t p_il = -1;
+                    ggml_tensor * dump_p = nullptr;
+                    if (q4rsdump::enabled()) {
+                        for (size_t i = 0; i < s_l.size(); ++i) {
+                            if (s_l[i] != nullptr) {
+                                dump_il = (int32_t) i;
+                                dump_s  = s_l[i];
+                                dump_r  = i < r_l.size() ? r_l[i] : nullptr;
+                                break;
+                            }
+                        }
+                        for (size_t i = 0; i < p_l.size(); ++i) {
+                            if (p_l[i] != nullptr) {
+                                p_il   = (int32_t) i;
+                                dump_p = p_l[i];
+                                break;
+                            }
+                        }
+                        const float nan = std::numeric_limits<float>::quiet_NaN();
+                        auto plane_off = [&](ggml_tensor * t) {
+                            return ((size_t) rollback * size + (size_t) tail_id) * t->nb[1];
+                        };
+                        auto first_plane = [&](ggml_tensor * t, float fallback) {
+                            if (t == nullptr) {
+                                return fallback;
+                            }
+                            float v = fallback;
+                            return q4rsdump::tensor_float_at(t, plane_off(t), v) ? v : fallback;
+                        };
+                        LLAMA_LOG_INFO("Qwen4 RS dump: seq_rm seq=%d rollback=%d plane=%d "
+                                "rs_idx_before=%u rs_idx_after=%u n_snapshots=%u mem_size=%u il=%d "
+                                "s_first=%.9g r_first=%.9g p_il=%d p_first=%.9g row=%zu\n",
+                                (int) seq_id, (int) rollback, (int) rollback,
+                                (seq_id >= 0 && (size_t) seq_id < rs_idx.size()) ? rs_idx[seq_id] : 0U,
+                                (uint32_t) std::min<llama_pos>(rollback, (llama_pos) n_rs_seq),
+                                cell.n_snapshots, size, (int) dump_il,
+                                (double) first_plane(dump_s, nan),
+                                (double) first_plane(dump_r, nan),
+                                (int) p_il,
+                                (double) first_plane(dump_p, nan),
+                                (size_t) rollback * size + (size_t) tail_id);
+                    }
+                    set_rs_idx(seq_id, (uint32_t) rollback);
+                    if (q4rsdump::enabled() && rollback == 3) {
+                        // Plane-3 lifetime probe: remember the row seq_rm just
+                        // selected (64 bytes of s/r/p) and compare it again
+                        // before/after the next graph compute.
+                        auto remember = [&](const char * kind, ggml_tensor * t, int32_t il) {
+                            if (t != nullptr) {
+                                q4rsdump::remember_plane(kind, t,
+                                        ((size_t) rollback * size + (size_t) tail_id) * t->nb[1],
+                                        std::min<size_t>(64, t->nb[1]), il, (int32_t) rollback);
+                            }
+                        };
+                        remember("s", dump_s, dump_il);
+                        remember("r", dump_r, dump_il);
+                        remember("p", dump_p, p_il);
+                    }
+                    cell.pos = p0 - 1;
+                    // A second partial rm without a new graph must not re-base
+                    // the rollback against the already truncated tail.
+                    cell.n_snapshots = 0;
+                    return true;
+                }
+                if (bounded) {
+                    LLAMA_LOG_DEBUG("%s: refusing partial rollback of %d tokens: last graph produced only %u valid snapshot(s)\n",
+                            __func__, (int) rollback, cell.n_snapshots);
                 }
                 return false;
             }
@@ -624,6 +814,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 auto & orig_cell = cells[seq_meta.tail];
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
+                empty_cell.n_snapshots = orig_cell.n_snapshots;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -655,6 +846,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
+            std::swap(dst_cell.n_snapshots, src_cell.n_snapshots);
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -682,6 +874,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
+        if (n_rs_seq == 0) {
+            cell.n_snapshots = 0;
+        } else if (strict_snapshots && n_seq_tokens > n_rs_seq + 1) {
+            // QWEN4EXP prefill keeps the K=1 graph and writes only slot 0.
+            cell.n_snapshots = 1;
+        } else {
+            // Verify-sized graphs write slots 0..min(T,K)-1.
+            cell.n_snapshots = std::min<uint32_t>(n_seq_tokens, n_rs_seq + 1);
+        }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -764,6 +965,11 @@ size_t llama_memory_recurrent::size_s_bytes() const {
     for (const auto & s : s_l) {
         if (s != nullptr) {
             size_s_bytes += ggml_nbytes(s);
+        }
+    }
+    for (const auto & s_snap : s_snap_l) {
+        if (s_snap != nullptr) {
+            size_s_bytes += ggml_nbytes(s_snap);
         }
     }
 
@@ -888,6 +1094,11 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         } else {
             set_rs_idx(seq_id, 0);
         }
+        // The serialized state is the logical current state, not the ring
+        // planes; never let a restore expose stale rollback slots.
+        for (auto & cell : cells) {
+            cell.n_snapshots = 0;
+        }
     }
 }
 
@@ -967,9 +1178,31 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
             for (const auto & range : cell_ranges) {
-                const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * s_size_row;
-                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                if (s_snap_l[il] != nullptr && range.second > size) {
+                    const size_t n_embd_s = hparams.n_embd_s();
+                    const size_t snap_row_bytes = ggml_row_size(s_snap_l[il]->type, n_embd_s);
+                    std::vector<ggml_fp16_t> tmp_f16;
+                    std::vector<float> tmp_f32;
+                    for (uint32_t row = range.first; row < range.second; ++row) {
+                        if (row < size) {
+                            io.write_tensor(s_l[il], (size_t) row * s_size_row, s_size_row);
+                        } else {
+                            const uint32_t snap_row = row - size;
+                            tmp_f16.resize(n_embd_s);
+                            tmp_f32.resize(n_embd_s);
+                            ggml_backend_tensor_get(s_snap_l[il], tmp_f16.data(),
+                                    (size_t) snap_row * snap_row_bytes, snap_row_bytes);
+                            for (size_t j = 0; j < n_embd_s; ++j) {
+                                tmp_f32[j] = ggml_fp16_to_fp32(tmp_f16[j]);
+                            }
+                            io.write(tmp_f32.data(), n_embd_s * sizeof(float));
+                        }
+                    }
+                } else {
+                    const size_t range_size = range.second - range.first;
+                    const size_t buf_size = range_size * s_size_row;
+                    io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                }
             }
         }
     } else {
@@ -1313,6 +1546,10 @@ ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
     return mem->s_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_s_snap_l(int32_t il) const {
+    return mem->s_snap_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {

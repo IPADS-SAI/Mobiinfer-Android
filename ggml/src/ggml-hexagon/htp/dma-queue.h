@@ -1,15 +1,24 @@
 #ifndef HTP_DMA_H
 #define HTP_DMA_H
 
-#include <HAP_farf.h>
-#include <hexagon_types.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef HTP_DMA_HOST_TEST
+#include <HAP_farf.h>
+#include <hexagon_types.h>
 #include "hex-utils.h"
-
 #include "htp-trace.h"
+#else
+struct htp_thread_trace;
+#ifndef htp_trace_event_start
+#define htp_trace_event_start(tr, id, info) ((void) (tr), (void) (id), (void) (info))
+#endif
+#ifndef htp_trace_event_stop
+#define htp_trace_event_stop(tr, id, info) ((void) (tr), (void) (id), (void) (info))
+#endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -127,6 +136,21 @@ struct dma_ring_s {
     uint32_t            capacity;
     uint32_t            idx_mask;
     struct htp_thread_trace * trace;
+
+    // P1-I.1: In-DSP DMA64 slack telemetry & microsecond bus-master pacing
+    uint64_t            stat_bytes;
+    uint64_t            stat_wait_cyc;
+    uint32_t            stat_pops;
+    uint32_t            stat_stalled_pops;
+    uint64_t            pace_next_cyc;
+    uint64_t            pace_win_bytes;
+    uint64_t            pace_win_wait_cyc;
+    uint32_t            pace_ap_cyc_per_kb;
+    uint32_t            pace_auto_cyc_per_kb;
+    uint32_t            pace_active_cyc_per_kb;
+    uint32_t            pace_flags;
+    uint8_t             pace_auto_up_streak;
+    uint8_t             pace_auto_down_streak;
 };
 
 typedef struct dma_queue_s dma_queue;
@@ -150,6 +174,7 @@ void        dma_queue_alias_free(dma_queue_t q);
 bool        dma_queue_push_fallback_2d(dma_queue * q, dma_data ddata, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows);
 bool        dma_queue_push_fallback_1d(dma_queue * q, dma_data ddata, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows);
 
+#ifndef HTP_DMA_HOST_TEST
 // TODO: technically we don't need these and could use Q6_dmstart/wait/etc instead
 // but those do not seem to always compiler properly.
 static inline void dmstart(void * next) {
@@ -173,6 +198,7 @@ static inline unsigned int dmwait(void) {
     asm volatile(" %0 = dmwait" : "=r"(ret) : : "memory");
     return ret;
 }
+#endif
 
 static inline dma_data dma_make_data_impl(dma_addr_t dst, dma_addr_t src)
 {
@@ -182,6 +208,123 @@ static inline dma_data dma_make_data_impl(dma_addr_t dst, dma_addr_t src)
 
 #define dma_make_data(dst, src) dma_make_data_impl((dma_addr_t) (dst), (dma_addr_t) (src))
 
+static inline void dma_ring_reset_stats(dma_ring * r) {
+    r->stat_bytes        = 0;
+    r->stat_wait_cyc     = 0;
+    r->stat_pops         = 0;
+    r->stat_stalled_pops = 0;
+    r->pace_next_cyc     = 0;
+}
+
+static inline void dma_ring_configure_pace(dma_ring * r, uint32_t ap_cyc_per_kb, uint32_t flags) {
+    const uint32_t prev_mode = r->pace_flags & 3u;
+    r->pace_ap_cyc_per_kb = ap_cyc_per_kb;
+    r->pace_flags         = flags;
+    const uint32_t mode   = flags & 3u;
+    if (mode < 2u || prev_mode < 2u) {
+        r->pace_auto_cyc_per_kb  = 0;
+        r->pace_win_bytes        = 0;
+        r->pace_win_wait_cyc     = 0;
+        r->pace_auto_up_streak   = 0;
+        r->pace_auto_down_streak = 0;
+    }
+    if (mode == 0u) {
+        r->pace_active_cyc_per_kb = 0;
+        r->pace_next_cyc          = 0;
+    } else {
+        r->pace_active_cyc_per_kb = ap_cyc_per_kb > r->pace_auto_cyc_per_kb
+                                  ? ap_cyc_per_kb : r->pace_auto_cyc_per_kb;
+    }
+}
+
+// P1-I.1: Microsecond token-bucket DMA bus-master shaping + autonomous DMA slack closed-loop.
+// Called before dmlink() ONLY for transfers >= 4 KiB so tiny control/bias DMAs are unaffected.
+static inline void dma_ring_pace_before_issue(dma_ring * r, size_t bytes) {
+    r->stat_bytes += bytes;
+
+    const uint32_t flags = r->pace_flags;
+    const uint32_t mode  = flags & 3u;
+    if (__builtin_expect(mode == 0u, 1)) {
+        return;
+    }
+
+    r->pace_win_bytes += bytes;
+
+    // DSP-autonomous closed loop (mode 2 = DSP-auto, mode 3 = Hybrid):
+    // Evaluate over a 4 MiB per-thread window (~3-5 ms) with 2-window Schmitt-trigger hysteresis
+    // so clean transient micro-spikes never false-trigger while real contention locks cleanly.
+    if (mode >= 2u && r->pace_win_bytes >= (4u << 20)) {
+        const uint32_t win_kb          = (uint32_t) (r->pace_win_bytes >> 10);
+        const uint32_t wait_cyc_per_kb = win_kb ? (uint32_t) (r->pace_win_wait_cyc / win_kb) : 0u;
+        const uint32_t thresh          = (flags >> 8) & 0xFFFFu;
+        const uint32_t decay_thresh    = (thresh * 3u) >> 2;
+        const uint32_t max_pace        = ((flags >> 24) & 0xFFu) << 4;
+        if (thresh > 0u && wait_cyc_per_kb > thresh) {
+            r->pace_auto_down_streak = 0;
+            if (++r->pace_auto_up_streak >= 2u) {
+                uint32_t next_auto = r->pace_auto_cyc_per_kb + 120u;
+                if (next_auto > max_pace) {
+                    next_auto = max_pace;
+                }
+                r->pace_auto_cyc_per_kb = next_auto;
+                r->pace_auto_up_streak  = 1u;
+            }
+        } else if (thresh == 0u || wait_cyc_per_kb < decay_thresh) {
+            r->pace_auto_up_streak = 0;
+            if (r->pace_auto_cyc_per_kb > 0u && ++r->pace_auto_down_streak >= 2u) {
+                r->pace_auto_cyc_per_kb  = r->pace_auto_cyc_per_kb > 60u ? (r->pace_auto_cyc_per_kb - 60u) : 0u;
+                r->pace_auto_down_streak = 1u;
+            }
+        } else {
+            // Inside hysteresis deadband [0.75*thresh, thresh]: hold pace steady.
+            r->pace_auto_up_streak   = 0;
+            r->pace_auto_down_streak = 0;
+        }
+        r->pace_win_bytes    = 0;
+        r->pace_win_wait_cyc = 0;
+    }
+
+    const uint32_t eff_pace = r->pace_ap_cyc_per_kb > r->pace_auto_cyc_per_kb
+                            ? r->pace_ap_cyc_per_kb : r->pace_auto_cyc_per_kb;
+    r->pace_active_cyc_per_kb = eff_pace;
+
+    // Single-flight shaping (bit 2): drain oldest in-flight descriptor BEFORE hex_pause()
+    // and account its stall cycles into stat_wait_cyc / pace_win_wait_cyc so the autonomous
+    // sensor never blinds itself and hex_pause() keeps the DDR bus genuinely quiet.
+    if ((flags & 4u) && eff_pace > 0u && r->push_idx != r->pop_idx) {
+        volatile dma_descriptor_2d * oldest = &r->desc[r->pop_idx];
+        if (!oldest->done) {
+            r->stat_stalled_pops++;
+            const uint64_t t0 = hex_get_cycles();
+            while (!oldest->done) {
+                dmpoll();
+            }
+            const uint64_t dt = hex_get_cycles() - t0;
+            r->stat_wait_cyc     += dt;
+            r->pace_win_wait_cyc += dt;
+        }
+    }
+
+    if (eff_pace > 0u) {
+        uint64_t cur = hex_get_cycles();
+        if (cur < r->pace_next_cyc) {
+            uint64_t target = r->pace_next_cyc;
+            if (target - cur > 3000000ULL) {
+                target = cur + 3000000ULL;
+            }
+            while ((cur = hex_get_cycles()) < target) {
+                hex_pause();
+            }
+        }
+        const uint64_t kb = (bytes + 1023u) >> 10;
+        uint64_t cost = kb * (uint64_t) eff_pace;
+        if (cost > 3000000ULL) {
+            cost = 3000000ULL;
+        }
+        r->pace_next_cyc = cur + cost;
+    }
+}
+
 static inline bool dma_ring_push_single_1d(dma_ring * r, dma_data ddata, size_t size) {
 #if __HVX_ARCH__ > 79
     assert(!((ddata.src | ddata.dst) >> 32) || size == 0);
@@ -189,6 +332,10 @@ static inline bool dma_ring_push_single_1d(dma_ring * r, dma_data ddata, size_t 
 
     if (((r->push_idx + 1) & r->idx_mask) == r->pop_idx) {
         return false;
+    }
+
+    if (size >= 4096u) {
+        dma_ring_pace_before_issue(r, size);
     }
 
     dma_descriptor_1d * desc = (dma_descriptor_1d *) &r->desc[r->push_idx];
@@ -229,6 +376,11 @@ static inline bool dma_ring_push_single_2d(dma_ring * r, dma_data ddata, size_t 
 
     if (((r->push_idx + 1) & r->idx_mask) == r->pop_idx) {
         return false;
+    }
+
+    const size_t total_bytes = row_size * nrows;
+    if (total_bytes >= 4096u) {
+        dma_ring_pace_before_issue(r, total_bytes);
     }
 
     dma_descriptor_2d * desc = &r->desc[r->push_idx];
@@ -307,12 +459,18 @@ static inline dma_data dma_ring_pop(dma_ring * r) {
 
     volatile dma_descriptor_2d * desc = &r->desc[r->pop_idx];
 
-    // Wait for desc to complete
+    // Wait for desc to complete (P1-I.1: hardware DMA64 slack probe on stall path)
+    r->stat_pops++;
     if (!desc->done) {
+        r->stat_stalled_pops++;
+        const uint64_t t0 = hex_get_cycles();
         // FARF(ALWAYS, "dma-poll: idx %u dst %p src %p", r->pop_idx, ddata.dst, ddata.src);
         while (!desc->done) {
             dmpoll();
         }
+        const uint64_t dt = hex_get_cycles() - t0;
+        r->stat_wait_cyc     += dt;
+        r->pace_win_wait_cyc += dt;
     }
 
     htp_trace_event_stop(r->trace, HTP_TRACE_EVT_DMA, r->pop_idx);

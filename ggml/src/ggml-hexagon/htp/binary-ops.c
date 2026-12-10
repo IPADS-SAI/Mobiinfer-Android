@@ -1497,10 +1497,1383 @@ static int op_binary_rows_norm(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+// --- Fused MoE weighted sum: dst[D, T] = sum_{k=0..K-1} src0[D, K, T] * src1[1, K, T] --------
+// Collapses MUL(ffn_moe_down, weights) + 7x ADD (ADD_NX) into a single DMA-pipelined HVX pass,
+// cutting DDR traffic from 200 MiB/layer to 72 MiB/layer (2.78x reduction) and working with DMA64.
+
+struct binop_weighted_sum_ctx {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_base;
+    const float * vtcm_w;
+    uint32_t tok_start;
+    uint32_t n_tokens;
+    uint32_t batch_toks;
+    size_t   in_slot_bytes;
+    size_t   out_slot_bytes;
+    size_t   hvx_stride_bytes;
+};
+
+static inline void hvx_weighted_sum_tok_f32(float * restrict out, const float * restrict in,
+                                            const float * restrict w, uint32_t D, uint32_t K) {
+    const uint32_t n_vecs = D / 32;
+    HVX_Vector * restrict vout = (HVX_Vector *) out;
+    if (K == 8) {
+        const HVX_Vector * restrict x0 = (const HVX_Vector *) (in + (size_t) 0 * D);
+        const HVX_Vector * restrict x1 = (const HVX_Vector *) (in + (size_t) 1 * D);
+        const HVX_Vector * restrict x2 = (const HVX_Vector *) (in + (size_t) 2 * D);
+        const HVX_Vector * restrict x3 = (const HVX_Vector *) (in + (size_t) 3 * D);
+        const HVX_Vector * restrict x4 = (const HVX_Vector *) (in + (size_t) 4 * D);
+        const HVX_Vector * restrict x5 = (const HVX_Vector *) (in + (size_t) 5 * D);
+        const HVX_Vector * restrict x6 = (const HVX_Vector *) (in + (size_t) 6 * D);
+        const HVX_Vector * restrict x7 = (const HVX_Vector *) (in + (size_t) 7 * D);
+
+        const HVX_Vector w0 = hvx_vec_splat_f32(w[0]);
+        const HVX_Vector w1 = hvx_vec_splat_f32(w[1]);
+        const HVX_Vector w2 = hvx_vec_splat_f32(w[2]);
+        const HVX_Vector w3 = hvx_vec_splat_f32(w[3]);
+        const HVX_Vector w4 = hvx_vec_splat_f32(w[4]);
+        const HVX_Vector w5 = hvx_vec_splat_f32(w[5]);
+        const HVX_Vector w6 = hvx_vec_splat_f32(w[6]);
+        const HVX_Vector w7 = hvx_vec_splat_f32(w[7]);
+
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0[v], w0),
+                                                     Q6_Vqf32_vmpy_VsfVsf(x1[v], w1));
+            HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2[v], w2),
+                                                     Q6_Vqf32_vmpy_VsfVsf(x3[v], w3));
+            HVX_Vector a2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x4[v], w4),
+                                                     Q6_Vqf32_vmpy_VsfVsf(x5[v], w5));
+            HVX_Vector a3 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x6[v], w6),
+                                                     Q6_Vqf32_vmpy_VsfVsf(x7[v], w7));
+            HVX_Vector s0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1);
+            HVX_Vector s1 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3);
+            vout[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, s1));
+        }
+    } else {
+        HVX_Vector wv[16];
+        for (uint32_t e = 0; e < K; ++e) {
+            wv[e] = hvx_vec_splat_f32(w[e]);
+        }
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *)(in + (size_t) v * 32), wv[0]);
+            for (uint32_t e = 1; e < K; ++e) {
+                const HVX_Vector xe = *(const HVX_Vector *)(in + (size_t) e * D + (size_t) v * 32);
+                acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(xe, wv[e]));
+            }
+            vout[v] = Q6_Vsf_equals_Vqf32(acc);
+        }
+    }
+}
+
+static void binop_weighted_sum_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_weighted_sum_ctx * c = (const struct binop_weighted_sum_ctx *) data;
+    const struct htp_tensor * src0 = c->octx->src[0];
+    const struct htp_tensor * dst  = c->octx->dst;
+
+    const uint32_t D = src0->ne[0];
+    const uint32_t K = src0->ne[1];
+    const uint32_t B = c->batch_toks;
+
+    const uint32_t per = (c->n_tokens + nth - 1) / nth;
+    const uint32_t t0  = c->tok_start + ith * per;
+    const uint32_t t1  = MIN(t0 + per, c->tok_start + c->n_tokens);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const uint32_t nt = t1 - t0;
+    const uint32_t n_steps = (nt + B - 1) / B;
+
+    const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const size_t out_tok_bytes = (size_t) D * sizeof(float);
+
+    uint8_t * hbase = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_in[2]  = { hbase, hbase + c->in_slot_bytes };
+    uint8_t * v_out[2] = { hbase + 2 * c->in_slot_bytes, hbase + 2 * c->in_slot_bytes + c->out_slot_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2; ++s) {
+        const uint32_t tok = t0 + s * B;
+        const uint32_t cb  = MIN(B, t1 - tok);
+        const size_t   in_b  = (size_t) cb * in_tok_bytes;
+        const size_t   out_b = (size_t) cb * out_tok_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data, v_out[s]), out_b, c->out_slot_bytes, out_b, 0);
+        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
+                       c->in_slot_bytes, in_b, in_b, 1);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1;
+        const uint32_t tok = t0 + step * B;
+        const uint32_t cb  = MIN(B, t1 - tok);
+
+        dma_queue_pop(dma_q); /* prev writeback of v_out[s] */
+        dma_queue_pop(dma_q); /* read of v_in[s] */
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+        for (uint32_t b = 0; b < cb; ++b) {
+            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * in_tok_bytes);
+            float       * out_ptr = (float *)       (v_out[s] + (size_t) b * out_tok_bytes);
+            const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
+            hvx_weighted_sum_tok_f32(out_ptr, in_ptr, w_ptr, D, K);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+
+        const size_t out_b = (size_t) cb * out_tok_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) tok * out_tok_bytes, v_out[s]),
+                       out_b, c->out_slot_bytes, out_b, 1);
+
+        if (step + 2 < n_steps) {
+            const uint32_t ntok = t0 + (step + 2) * B;
+            const uint32_t ncb  = MIN(B, t1 - ntok);
+            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
+            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
+                           c->in_slot_bytes, nin_b, nin_b, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+struct binop_weighted_sum_save_ctx {
+    struct htp_ops_context * octx;
+    uint8_t * vtcm_base;
+    uint8_t * vtcm_saved;
+    const float * vtcm_w;
+    uint32_t tok_start;
+    uint32_t n_tokens;
+    uint32_t batch_toks;
+    size_t   in_slot_bytes;
+    size_t   hvx_stride_bytes;
+};
+
+static void binop_weighted_sum_save_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_weighted_sum_save_ctx * c = (const struct binop_weighted_sum_save_ctx *) data;
+    const struct htp_tensor * src0 = c->octx->src[0];
+
+    const uint32_t D = src0->ne[0];
+    const uint32_t K = src0->ne[1];
+    const uint32_t B = c->batch_toks;
+
+    const uint32_t per = (c->n_tokens + nth - 1) / nth;
+    const uint32_t t0  = c->tok_start + ith * per;
+    const uint32_t t1  = MIN(t0 + per, c->tok_start + c->n_tokens);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const uint32_t nt = t1 - t0;
+    const uint32_t n_steps = (nt + B - 1) / B;
+
+    const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const size_t out_tok_bytes = (size_t) D * sizeof(float);
+
+    uint8_t * hbase   = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_in[2] = { hbase, hbase + c->in_slot_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2; ++s) {
+        const uint32_t tok  = t0 + s * B;
+        const uint32_t cb   = MIN(B, t1 - tok);
+        const size_t   in_b = (size_t) cb * in_tok_bytes;
+        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
+                       c->in_slot_bytes, in_b, in_b, 1);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1;
+        const uint32_t tok = t0 + step * B;
+        const uint32_t cb  = MIN(B, t1 - tok);
+
+        dma_queue_pop(dma_q); /* read of v_in[s] */
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+        for (uint32_t b = 0; b < cb; ++b) {
+            const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * in_tok_bytes);
+            float       * out_ptr = (float *)       (c->vtcm_saved + (size_t) (tok + b - c->tok_start) * out_tok_bytes);
+            const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
+            hvx_weighted_sum_tok_f32(out_ptr, in_ptr, w_ptr, D, K);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+
+        if (step + 2 < n_steps) {
+            const uint32_t ntok  = t0 + (step + 2) * B;
+            const uint32_t ncb   = MIN(B, t1 - ntok);
+            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
+            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
+                           c->in_slot_bytes, nin_b, nin_b, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_binary_weighted_sum_run_range(
+    struct htp_ops_context * octx,
+    uint8_t * vtcm_root,
+    size_t w_vtcm_size,
+    uint32_t tok_start,
+    uint32_t n_tokens,
+    size_t in_tok_b,
+    size_t out_tok_b
+) {
+    if (n_tokens == 0) {
+        return HTP_STATUS_OK;
+    }
+    const uint32_t max_hvx = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1;
+    const uint32_t n_hvx   = n_tokens < max_hvx ? n_tokens : max_hvx;
+    const size_t per_tok_2s = 2 * (in_tok_b + out_tok_b);
+
+    if (w_vtcm_size + (size_t) n_hvx * per_tok_2s > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const size_t avail_vtcm = octx->ctx->vtcm_size - w_vtcm_size;
+    uint32_t batch_toks = (uint32_t) (avail_vtcm / ((size_t) n_hvx * per_tok_2s));
+    if (batch_toks > 4) batch_toks = 4;
+    if (batch_toks < 1) batch_toks = 1;
+    const uint32_t max_per_hvx = (n_tokens + n_hvx - 1) / n_hvx;
+    if (batch_toks > max_per_hvx) batch_toks = max_per_hvx;
+
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    struct binop_weighted_sum_ctx ctx;
+    ctx.octx             = octx;
+    ctx.vtcm_w           = (const float *) vtcm_root;
+    ctx.vtcm_base        = vtcm_root + w_vtcm_size;
+    ctx.tok_start        = tok_start;
+    ctx.n_tokens         = n_tokens;
+    ctx.batch_toks       = batch_toks;
+    ctx.in_slot_bytes    = ((size_t) batch_toks * in_tok_b  + 255u) & ~255u;
+    ctx.out_slot_bytes   = ((size_t) batch_toks * out_tok_b + 255u) & ~255u;
+    ctx.hvx_stride_bytes = 2 * (ctx.in_slot_bytes + ctx.out_slot_bytes);
+
+    if (w_vtcm_size + (size_t) n_hvx * ctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    work_queue_run(octx->ctx->hvx_queue, binop_weighted_sum_thread, &ctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
+static int op_binary_weighted_sum(struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    const struct htp_tensor * dst  = octx->dst;
+
+    if (!src0 || !src1 || !dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (src0->type != HTP_TYPE_F32 || src1->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const uint32_t D = src0->ne[0];
+    const uint32_t K = src0->ne[1];
+    const uint32_t T = src0->ne[2];
+    if (D == 0 || (D & 31u) != 0 || K < 2 || K > 16 || T == 0 || src0->ne[3] != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src1->ne[0] != 1 || src1->ne[1] != K || src1->ne[2] != T || src1->ne[3] != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (dst->ne[0] != D || dst->ne[1] != T || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (!htp_tensor_is_contiguous(src0, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src1, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(dst,  (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    uint32_t tok_start = 0;
+    uint32_t n_tokens  = T;
+    if (octx->ctx->mdev.count > 1) {
+        uint32_t rows_per_chunk = 0;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(float), D * sizeof(float), &rows_per_chunk);
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(
+            T, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        tok_start = range.start;
+        n_tokens  = range.count;
+    }
+    if (n_tokens == 0) {
+        return HTP_STATUS_OK;
+    }
+
+    const size_t w_bytes     = (size_t) K * T * sizeof(float);
+    const size_t w_vtcm_size = (w_bytes + 255u) & ~255u;
+    const size_t in_tok_b    = (size_t) K * D * sizeof(float);
+    const size_t out_tok_b   = (size_t) D * sizeof(float);
+
+    if (w_vtcm_size >= octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    uint8_t * vtcm_root = (uint8_t *) octx->ctx->vtcm_base;
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_root, src1->data), w_vtcm_size, w_bytes, w_bytes, 1);
+    dma_queue_flush(dma0);
+
+    // Check if dst overlaps src0 (ggml buffer reuse). When it does, compute the overlapping
+    // src0 tokens (~T/K <= 129 tokens) into VTCM first, barrier, flush to dst, then stream the rest.
+    const uint64_t s0 = (uint64_t) src0->data;
+    const uint64_t s1 = s0 + (uint64_t) T * in_tok_b;
+    const uint64_t d0 = (uint64_t) dst->data;
+    const uint64_t d1 = d0 + (uint64_t) T * out_tok_b;
+    const bool overlaps = (d0 < s1) && (s0 < d1);
+
+    if (!overlaps) {
+        return op_binary_weighted_sum_run_range(octx, vtcm_root, w_vtcm_size, tok_start, n_tokens, in_tok_b, out_tok_b);
+    }
+
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint64_t ov0 = d0 > s0 ? (d0 - s0) : 0;
+    const uint64_t ov1 = d1 < s1 ? (d1 - s0) : (uint64_t) T * in_tok_b;
+    const uint32_t t_ov_start = (uint32_t) (ov0 / in_tok_b);
+    const uint32_t t_ov_end   = MIN(T, (uint32_t) ((ov1 + in_tok_b - 1) / in_tok_b));
+    const uint32_t n_ov       = (t_ov_end > t_ov_start) ? (t_ov_end - t_ov_start) : 0;
+
+    if (n_ov > 0) {
+        const size_t saved_bytes = ((size_t) n_ov * out_tok_b + 255u) & ~255u;
+        const uint32_t max_hvx   = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1;
+        const uint32_t n_hvx     = n_ov < max_hvx ? n_ov : max_hvx;
+        const size_t fixed_vtcm  = w_vtcm_size + saved_bytes;
+        const size_t per_tok_in2 = 2 * in_tok_b;
+        if (fixed_vtcm + (size_t) n_hvx * per_tok_in2 > octx->ctx->vtcm_size) {
+            return HTP_STATUS_VTCM_TOO_SMALL;
+        }
+        uint32_t batch_toks = (uint32_t) ((octx->ctx->vtcm_size - fixed_vtcm) / ((size_t) n_hvx * per_tok_in2));
+        if (batch_toks > 4) batch_toks = 4;
+        if (batch_toks < 1) batch_toks = 1;
+        const uint32_t max_per_hvx = (n_ov + n_hvx - 1) / n_hvx;
+        if (batch_toks > max_per_hvx) batch_toks = max_per_hvx;
+
+        if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+
+        struct binop_weighted_sum_save_ctx sctx;
+        sctx.octx             = octx;
+        sctx.vtcm_w           = (const float *) vtcm_root;
+        sctx.vtcm_saved       = vtcm_root + w_vtcm_size;
+        sctx.vtcm_base        = vtcm_root + fixed_vtcm;
+        sctx.tok_start        = t_ov_start;
+        sctx.n_tokens         = n_ov;
+        sctx.batch_toks       = batch_toks;
+        sctx.in_slot_bytes    = ((size_t) batch_toks * in_tok_b + 255u) & ~255u;
+        sctx.hvx_stride_bytes = 2 * sctx.in_slot_bytes;
+
+        if (fixed_vtcm + (size_t) n_hvx * sctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
+            return HTP_STATUS_VTCM_TOO_SMALL;
+        }
+
+        // Phase 1: compute all overlapping src0 tokens into VTCM before writing any dst byte
+        work_queue_run(octx->ctx->hvx_queue, binop_weighted_sum_save_thread, &sctx, n_hvx);
+
+        // Phase 2: flush saved overlapping outputs to dst
+        const size_t ov_out_b = (size_t) n_ov * out_tok_b;
+        dma_queue_push(dma0, dma_make_data(dst->data + (size_t) t_ov_start * out_tok_b, sctx.vtcm_saved),
+                       ov_out_b, saved_bytes, ov_out_b, 1);
+        dma_queue_flush(dma0);
+    }
+
+    // Phase 3: stream non-overlapping prefix and suffix tokens directly to dst
+    if (t_ov_start > 0) {
+        int rc = op_binary_weighted_sum_run_range(octx, vtcm_root, w_vtcm_size, 0, t_ov_start, in_tok_b, out_tok_b);
+        if (rc != HTP_STATUS_OK) return rc;
+    }
+    if (t_ov_end < T) {
+        int rc = op_binary_weighted_sum_run_range(octx, vtcm_root, w_vtcm_size, t_ov_end, T - t_ov_end, in_tok_b, out_tok_b);
+        if (rc != HTP_STATUS_OK) return rc;
+    }
+    return HTP_STATUS_OK;
+}
+
+// Fused shared-expert gate + residual add: dst[D, T] = src0[D, T] + src1[D, T] * src2[1, T]
+// Eliminates the intermediate [D, T] DDR write/read (~16 MB/layer on 1024t prefill).
+struct binop_mul_scalar_add_ctx {
+    struct htp_ops_context * octx;
+    const float *            vtcm_s;
+    uint8_t *                vtcm_base;
+    uint32_t                 tok_start;
+    uint32_t                 n_tokens;
+    uint32_t                 batch_rows;
+    size_t                   slot_bytes;
+    size_t                   hvx_stride_bytes;
+};
+
+static __attribute__((noinline)) void hvx_mul_scalar_add_row_f32(
+        HVX_Vector * restrict vd,
+        const HVX_Vector * restrict v0,
+        const HVX_Vector * restrict v1,
+        const HVX_Vector v_s,
+        const uint32_t nvec) {
+    #pragma unroll(4)
+    for (uint32_t j = 0; j < nvec; ++j) {
+        HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1[j], v_s));
+        vd[j]           = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v0[j], prod));
+    }
+}
+
+static void binop_mul_scalar_add_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_mul_scalar_add_ctx * c = (const struct binop_mul_scalar_add_ctx *) data;
+    struct htp_ops_context * octx = c->octx;
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    const struct htp_tensor * dst  = octx->dst;
+    struct htp_thread_trace * tr   = th->trace;
+
+    const uint32_t D         = src0->ne[0];
+    const uint32_t nvec      = D / 32u;
+    const size_t   row_bytes = (size_t) D * sizeof(float);
+
+    const uint32_t per_hvx = (c->n_tokens + nth - 1u) / nth;
+    const uint32_t t0      = c->tok_start + ith * per_hvx;
+    const uint32_t t1      = MIN(t0 + per_hvx, c->tok_start + c->n_tokens);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const uint32_t B       = c->batch_rows;
+    const uint32_t n_steps = (t1 - t0 + B - 1u) / B;
+
+    uint8_t * my_vtcm = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_s0[2]  = { my_vtcm + 0 * c->slot_bytes, my_vtcm + 1 * c->slot_bytes };
+    uint8_t * v_s1[2]  = { my_vtcm + 2 * c->slot_bytes, my_vtcm + 3 * c->slot_bytes };
+    uint8_t * v_dst[2] = { my_vtcm + 4 * c->slot_bytes, my_vtcm + 5 * c->slot_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+
+    for (uint32_t step = 0; step < 2 && step < n_steps; ++step) {
+        const uint32_t tok  = t0 + step * B;
+        const uint32_t cb   = MIN(B, t1 - tok);
+        const size_t   xfer = (size_t) cb * row_bytes;
+        const size_t   off  = (size_t) tok * row_bytes;
+        dma_queue_push(dma_q, dma_make_data(v_s0[step], src0->data + off), c->slot_bytes, xfer, xfer, 1);
+        dma_queue_push(dma_q, dma_make_data(v_s1[step], src1->data + off), c->slot_bytes, xfer, xfer, 1);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1u;
+        const uint32_t tok = t0 + step * B;
+        const uint32_t cb  = MIN(B, t1 - tok);
+
+        // Wait for both input chunks for this step (and wait for previous output DMA on same slot if step >= 2)
+        if (step >= 2) {
+            dma_queue_pop(dma_q);
+        }
+        const uint8_t * p0 = (const uint8_t *) dma_queue_pop(dma_q).dst;
+        const uint8_t * p1 = (const uint8_t *) dma_queue_pop(dma_q).dst;
+        uint8_t * pd       = v_dst[s];
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+        for (uint32_t r = 0; r < cb; ++r) {
+            const HVX_Vector v_s = hvx_vec_splat_f32(c->vtcm_s[tok + r]);
+            hvx_mul_scalar_add_row_f32(
+                (HVX_Vector *) (pd + (size_t) r * row_bytes),
+                (const HVX_Vector *) (p0 + (size_t) r * row_bytes),
+                (const HVX_Vector *) (p1 + (size_t) r * row_bytes),
+                v_s, nvec);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+
+        const size_t xfer = (size_t) cb * row_bytes;
+        const size_t off  = (size_t) tok * row_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data + off, pd), xfer, c->slot_bytes, xfer, 1);
+
+        if (step + 2 < n_steps) {
+            const uint32_t ntok  = t0 + (step + 2) * B;
+            const uint32_t ncb   = MIN(B, t1 - ntok);
+            const size_t   nxfer = (size_t) ncb * row_bytes;
+            const size_t   noff  = (size_t) ntok * row_bytes;
+            dma_queue_push(dma_q, dma_make_data(v_s0[s], src0->data + noff), c->slot_bytes, nxfer, nxfer, 1);
+            dma_queue_push(dma_q, dma_make_data(v_s1[s], src1->data + noff), c->slot_bytes, nxfer, nxfer, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_binary_mul_scalar_add(struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * src1 = octx->src[1];
+    const struct htp_tensor * src2 = octx->src[2];
+    const struct htp_tensor * dst  = octx->dst;
+
+    if (!src0 || !src1 || !src2 || !dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (src0->type != HTP_TYPE_F32 || src1->type != HTP_TYPE_F32 ||
+        src2->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const uint32_t D = src0->ne[0];
+    const uint32_t T = src0->ne[1];
+    if (D == 0 || (D & 31u) != 0 || T == 0 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src1->ne[0] != D || src1->ne[1] != T || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        src2->ne[0] != 1 || src2->ne[1] != T || src2->ne[2] != 1 || src2->ne[3] != 1 ||
+        dst->ne[0]  != D || dst->ne[1]  != T || dst->ne[2]  != 1 || dst->ne[3]  != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (!htp_tensor_is_contiguous(src0, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src1, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src2, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(dst,  (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    uint32_t tok_start = 0;
+    uint32_t n_tokens  = T;
+    if (octx->ctx->mdev.count > 1) {
+        uint32_t rows_per_chunk = 0;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(float), D * sizeof(float), &rows_per_chunk);
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(
+            T, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        tok_start = range.start;
+        n_tokens  = range.count;
+    }
+    if (n_tokens == 0) {
+        return HTP_STATUS_OK;
+    }
+
+    const size_t s_bytes     = (size_t) T * sizeof(float);
+    const size_t s_vtcm_size = (s_bytes + 255u) & ~255u;
+    const size_t row_bytes   = (size_t) D * sizeof(float);
+    const uint32_t max_hvx   = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
+    const uint32_t n_hvx     = n_tokens < max_hvx ? n_tokens : max_hvx;
+
+    const size_t per_row_6s  = 6u * row_bytes;
+    if (s_vtcm_size + (size_t) n_hvx * per_row_6s > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const size_t avail_vtcm = octx->ctx->vtcm_size - s_vtcm_size;
+    uint32_t batch_rows = (uint32_t) (avail_vtcm / ((size_t) n_hvx * per_row_6s));
+    if (batch_rows > 16u) batch_rows = 16u;
+    if (batch_rows < 1u)  batch_rows = 1u;
+    const uint32_t max_per_hvx = (n_tokens + n_hvx - 1u) / n_hvx;
+    if (batch_rows > max_per_hvx) batch_rows = max_per_hvx;
+
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint8_t * vtcm_root = (uint8_t *) octx->ctx->vtcm_base;
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_root, src2->data), s_vtcm_size, s_bytes, s_bytes, 1);
+    dma_queue_flush(dma0);
+
+    struct binop_mul_scalar_add_ctx ctx;
+    ctx.octx             = octx;
+    ctx.vtcm_s           = (const float *) vtcm_root;
+    ctx.vtcm_base        = vtcm_root + s_vtcm_size;
+    ctx.tok_start        = tok_start;
+    ctx.n_tokens         = n_tokens;
+    ctx.batch_rows       = batch_rows;
+    ctx.slot_bytes       = ((size_t) batch_rows * row_bytes + 255u) & ~255u;
+    ctx.hvx_stride_bytes = 6u * ctx.slot_bytes;
+
+    if (s_vtcm_size + (size_t) n_hvx * ctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    work_queue_run(octx->ctx->hvx_queue, binop_mul_scalar_add_thread, &ctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
+// Fused MoE weighted sum + shared-expert gate + add:
+//   dst[D, T] = sum_{e=0}^{K-1}(experts[D, e, t] * weights[e, t]) + shexp[D, t] * s_gate[t]
+// Eliminates the intermediate ffn_moe_out [D, T] DDR write/read (~16 MB/layer on 1024t prefill).
+struct binop_wsum_shexp_ctx {
+    struct htp_ops_context * octx;
+    uint8_t *                vtcm_base;
+    const float *            vtcm_w;
+    const float *            vtcm_sg;
+    uint32_t                 tok_start;
+    uint32_t                 n_tokens;
+    uint32_t                 batch_toks;
+    size_t                   in_slot_bytes;
+    size_t                   sh_slot_bytes;
+    size_t                   out_slot_bytes;
+    size_t                   hvx_stride_bytes;
+};
+
+static inline void hvx_wsum_shexp_tok_f32(
+        float * restrict out,
+        const float * restrict in,
+        const float * restrict w,
+        const float * restrict sh,
+        const float sg,
+        uint32_t D,
+        uint32_t K) {
+    const uint32_t n_vecs      = D / 32u;
+    HVX_Vector * restrict vout = (HVX_Vector *) out;
+    const HVX_Vector * restrict xsh = (const HVX_Vector *) sh;
+    const HVX_Vector v_sg      = hvx_vec_splat_f32(sg);
+
+    if (K == 8) {
+        const HVX_Vector * restrict x0 = (const HVX_Vector *) (in + (size_t) 0 * D);
+        const HVX_Vector * restrict x1 = (const HVX_Vector *) (in + (size_t) 1 * D);
+        const HVX_Vector * restrict x2 = (const HVX_Vector *) (in + (size_t) 2 * D);
+        const HVX_Vector * restrict x3 = (const HVX_Vector *) (in + (size_t) 3 * D);
+        const HVX_Vector * restrict x4 = (const HVX_Vector *) (in + (size_t) 4 * D);
+        const HVX_Vector * restrict x5 = (const HVX_Vector *) (in + (size_t) 5 * D);
+        const HVX_Vector * restrict x6 = (const HVX_Vector *) (in + (size_t) 6 * D);
+        const HVX_Vector * restrict x7 = (const HVX_Vector *) (in + (size_t) 7 * D);
+
+        const HVX_Vector w0 = hvx_vec_splat_f32(w[0]);
+        const HVX_Vector w1 = hvx_vec_splat_f32(w[1]);
+        const HVX_Vector w2 = hvx_vec_splat_f32(w[2]);
+        const HVX_Vector w3 = hvx_vec_splat_f32(w[3]);
+        const HVX_Vector w4 = hvx_vec_splat_f32(w[4]);
+        const HVX_Vector w5 = hvx_vec_splat_f32(w[5]);
+        const HVX_Vector w6 = hvx_vec_splat_f32(w[6]);
+        const HVX_Vector w7 = hvx_vec_splat_f32(w[7]);
+
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector a0   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0[v], w0),
+                                                       Q6_Vqf32_vmpy_VsfVsf(x1[v], w1));
+            HVX_Vector a1   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2[v], w2),
+                                                       Q6_Vqf32_vmpy_VsfVsf(x3[v], w3));
+            HVX_Vector a2   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x4[v], w4),
+                                                       Q6_Vqf32_vmpy_VsfVsf(x5[v], w5));
+            HVX_Vector a3   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x6[v], w6),
+                                                       Q6_Vqf32_vmpy_VsfVsf(x7[v], w7));
+            HVX_Vector s0   = Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1);
+            HVX_Vector s1   = Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3);
+            HVX_Vector moe  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, s1));
+            HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xsh[v], v_sg));
+            vout[v]         = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+        }
+    } else {
+        HVX_Vector wv[16];
+        for (uint32_t e = 0; e < K; ++e) {
+            wv[e] = hvx_vec_splat_f32(w[e]);
+        }
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *) (in + (size_t) v * 32), wv[0]);
+            for (uint32_t e = 1; e < K; ++e) {
+                const HVX_Vector xe = *(const HVX_Vector *) (in + (size_t) e * D + (size_t) v * 32);
+                acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(xe, wv[e]));
+            }
+            HVX_Vector moe  = Q6_Vsf_equals_Vqf32(acc);
+            HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xsh[v], v_sg));
+            vout[v]         = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+        }
+    }
+}
+
+static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_wsum_shexp_ctx * c = (const struct binop_wsum_shexp_ctx *) data;
+    const struct htp_tensor * src0 = c->octx->src[0];
+    const struct htp_tensor * src2 = c->octx->src[2];
+    const struct htp_tensor * dst  = c->octx->dst;
+
+    const uint32_t D = src0->ne[0];
+    const uint32_t K = src0->ne[1];
+    const uint32_t B = c->batch_toks;
+
+    const uint32_t per = (c->n_tokens + nth - 1u) / nth;
+    const uint32_t t0  = c->tok_start + ith * per;
+    const uint32_t t1  = MIN(t0 + per, c->tok_start + c->n_tokens);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const uint32_t nt      = t1 - t0;
+    const uint32_t n_steps = (nt + B - 1u) / B;
+
+    const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const size_t sh_tok_bytes  = (size_t) D * sizeof(float);
+    const size_t out_tok_bytes = (size_t) D * sizeof(float);
+
+    uint8_t * hbase    = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_in[2]  = { hbase, hbase + c->in_slot_bytes };
+    uint8_t * v_sh[2]  = { hbase + 2u * c->in_slot_bytes,
+                           hbase + 2u * c->in_slot_bytes + c->sh_slot_bytes };
+    uint8_t * v_out[2] = { hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes,
+                           hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes + c->out_slot_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
+        const uint32_t tok   = t0 + s * B;
+        const uint32_t cb    = MIN(B, t1 - tok);
+        const size_t   in_b  = (size_t) cb * in_tok_bytes;
+        const size_t   sh_b  = (size_t) cb * sh_tok_bytes;
+        const size_t   out_b = (size_t) cb * out_tok_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data, v_out[s]), out_b, c->out_slot_bytes, out_b, 0);
+        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
+                       c->in_slot_bytes, in_b, in_b, 1);
+        dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) tok * sh_tok_bytes),
+                       c->sh_slot_bytes, sh_b, sh_b, 1);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1u;
+        const uint32_t tok = t0 + step * B;
+        const uint32_t cb  = MIN(B, t1 - tok);
+
+        dma_queue_pop(dma_q); /* prev writeback of v_out[s] */
+        dma_queue_pop(dma_q); /* read of v_in[s] */
+        dma_queue_pop(dma_q); /* read of v_sh[s] */
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+        for (uint32_t b = 0; b < cb; ++b) {
+            const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * in_tok_bytes);
+            const float * sh_ptr  = (const float *) (v_sh[s]  + (size_t) b * sh_tok_bytes);
+            float       * out_ptr = (float *)       (v_out[s] + (size_t) b * out_tok_bytes);
+            const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
+            const float   sg_val  = c->vtcm_sg[tok + b];
+            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, sg_val, D, K);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+
+        const size_t out_b = (size_t) cb * out_tok_bytes;
+        dma_queue_push(dma_q, dma_make_data(dst->data + (size_t) tok * out_tok_bytes, v_out[s]),
+                       out_b, c->out_slot_bytes, out_b, 1);
+
+        if (step + 2u < n_steps) {
+            const uint32_t ntok  = t0 + (step + 2u) * B;
+            const uint32_t ncb   = MIN(B, t1 - ntok);
+            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
+            const size_t   nsh_b = (size_t) ncb * sh_tok_bytes;
+            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
+                           c->in_slot_bytes, nin_b, nin_b, 1);
+            dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) ntok * sh_tok_bytes),
+                           c->sh_slot_bytes, nsh_b, nsh_b, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+struct binop_wsum_shexp_save_ctx {
+    struct htp_ops_context * octx;
+    uint8_t *                vtcm_base;
+    uint8_t *                vtcm_saved;
+    const float *            vtcm_w;
+    const float *            vtcm_sg;
+    uint32_t                 tok_start;
+    uint32_t                 n_tokens;
+    uint32_t                 batch_toks;
+    size_t                   in_slot_bytes;
+    size_t                   sh_slot_bytes;
+    size_t                   hvx_stride_bytes;
+};
+
+static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_wsum_shexp_save_ctx * c = (const struct binop_wsum_shexp_save_ctx *) data;
+    const struct htp_tensor * src0 = c->octx->src[0];
+    const struct htp_tensor * src2 = c->octx->src[2];
+
+    const uint32_t D = src0->ne[0];
+    const uint32_t K = src0->ne[1];
+    const uint32_t B = c->batch_toks;
+
+    const uint32_t per = (c->n_tokens + nth - 1u) / nth;
+    const uint32_t t0  = c->tok_start + ith * per;
+    const uint32_t t1  = MIN(t0 + per, c->tok_start + c->n_tokens);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const uint32_t nt      = t1 - t0;
+    const uint32_t n_steps = (nt + B - 1u) / B;
+
+    const size_t in_tok_bytes  = (size_t) K * D * sizeof(float);
+    const size_t sh_tok_bytes  = (size_t) D * sizeof(float);
+    const size_t out_tok_bytes = (size_t) D * sizeof(float);
+
+    uint8_t * hbase   = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_in[2] = { hbase, hbase + c->in_slot_bytes };
+    uint8_t * v_sh[2] = { hbase + 2u * c->in_slot_bytes,
+                          hbase + 2u * c->in_slot_bytes + c->sh_slot_bytes };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
+        const uint32_t tok  = t0 + s * B;
+        const uint32_t cb   = MIN(B, t1 - tok);
+        const size_t   in_b = (size_t) cb * in_tok_bytes;
+        const size_t   sh_b = (size_t) cb * sh_tok_bytes;
+        dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) tok * in_tok_bytes),
+                       c->in_slot_bytes, in_b, in_b, 1);
+        dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) tok * sh_tok_bytes),
+                       c->sh_slot_bytes, sh_b, sh_b, 1);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1u;
+        const uint32_t tok = t0 + step * B;
+        const uint32_t cb  = MIN(B, t1 - tok);
+
+        dma_queue_pop(dma_q); /* read of v_in[s] */
+        dma_queue_pop(dma_q); /* read of v_sh[s] */
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+        for (uint32_t b = 0; b < cb; ++b) {
+            const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * in_tok_bytes);
+            const float * sh_ptr  = (const float *) (v_sh[s] + (size_t) b * sh_tok_bytes);
+            float       * out_ptr = (float *)       (c->vtcm_saved + (size_t) (tok + b - c->tok_start) * out_tok_bytes);
+            const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
+            const float   sg_val  = c->vtcm_sg[tok + b];
+            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, sg_val, D, K);
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
+
+        if (step + 2u < n_steps) {
+            const uint32_t ntok  = t0 + (step + 2u) * B;
+            const uint32_t ncb   = MIN(B, t1 - ntok);
+            const size_t   nin_b = (size_t) ncb * in_tok_bytes;
+            const size_t   nsh_b = (size_t) ncb * sh_tok_bytes;
+            dma_queue_push(dma_q, dma_make_data(v_in[s], src0->data + (size_t) ntok * in_tok_bytes),
+                           c->in_slot_bytes, nin_b, nin_b, 1);
+            dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) ntok * sh_tok_bytes),
+                           c->sh_slot_bytes, nsh_b, nsh_b, 1);
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_binary_wsum_shexp_run_range(
+        struct htp_ops_context * octx,
+        uint8_t * vtcm_root,
+        size_t w_vtcm_size,
+        size_t sg_vtcm_size,
+        uint32_t tok_start,
+        uint32_t n_tokens,
+        size_t in_tok_b,
+        size_t sh_tok_b,
+        size_t out_tok_b) {
+    if (n_tokens == 0) {
+        return HTP_STATUS_OK;
+    }
+    const size_t   hdr_vtcm   = w_vtcm_size + sg_vtcm_size;
+    const uint32_t max_hvx    = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
+    const uint32_t n_hvx      = n_tokens < max_hvx ? n_tokens : max_hvx;
+    const size_t   per_tok_2s = 2u * (in_tok_b + sh_tok_b + out_tok_b);
+
+    if (hdr_vtcm + (size_t) n_hvx * per_tok_2s > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const size_t avail_vtcm = octx->ctx->vtcm_size - hdr_vtcm;
+    uint32_t batch_toks = (uint32_t) (avail_vtcm / ((size_t) n_hvx * per_tok_2s));
+    if (batch_toks > 4u) batch_toks = 4u;
+    if (batch_toks < 1u) batch_toks = 1u;
+    const uint32_t max_per_hvx = (n_tokens + n_hvx - 1u) / n_hvx;
+    if (batch_toks > max_per_hvx) batch_toks = max_per_hvx;
+
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    struct binop_wsum_shexp_ctx ctx;
+    ctx.octx             = octx;
+    ctx.vtcm_w           = (const float *) vtcm_root;
+    ctx.vtcm_sg          = (const float *) (vtcm_root + w_vtcm_size);
+    ctx.vtcm_base        = vtcm_root + hdr_vtcm;
+    ctx.tok_start        = tok_start;
+    ctx.n_tokens         = n_tokens;
+    ctx.batch_toks       = batch_toks;
+    ctx.in_slot_bytes    = ((size_t) batch_toks * in_tok_b  + 255u) & ~255u;
+    ctx.sh_slot_bytes    = ((size_t) batch_toks * sh_tok_b  + 255u) & ~255u;
+    ctx.out_slot_bytes   = ((size_t) batch_toks * out_tok_b + 255u) & ~255u;
+    ctx.hvx_stride_bytes = 2u * (ctx.in_slot_bytes + ctx.sh_slot_bytes + ctx.out_slot_bytes);
+
+    if (hdr_vtcm + (size_t) n_hvx * ctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    work_queue_run(octx->ctx->hvx_queue, binop_wsum_shexp_thread, &ctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
+static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0]; // experts [D, K, T]
+    const struct htp_tensor * src1 = octx->src[1]; // weights [1, K, T]
+    const struct htp_tensor * src2 = octx->src[2]; // shexp   [D, T]
+    const struct htp_tensor * src3 = octx->src[3]; // s_gate  [1, T]
+    const struct htp_tensor * dst  = octx->dst;    // dst     [D, T]
+
+    if (!src0 || !src1 || !src2 || !src3 || !dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (src0->type != HTP_TYPE_F32 || src1->type != HTP_TYPE_F32 ||
+        src2->type != HTP_TYPE_F32 || src3->type != HTP_TYPE_F32 ||
+        dst->type  != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const uint32_t D = src0->ne[0];
+    const uint32_t K = src0->ne[1];
+    const uint32_t T = src0->ne[2];
+    if (D == 0 || (D & 31u) != 0 || K < 2 || K > 16 || T == 0 || src0->ne[3] != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src1->ne[0] != 1 || src1->ne[1] != K || src1->ne[2] != T || src1->ne[3] != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src2->ne[0] != D || src2->ne[1] != T || src2->ne[2] != 1 || src2->ne[3] != 1 ||
+        src3->ne[0] != 1 || src3->ne[1] != T || src3->ne[2] != 1 || src3->ne[3] != 1 ||
+        dst->ne[0]  != D || dst->ne[1]  != T || dst->ne[2]  != 1 || dst->ne[3]  != 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (!htp_tensor_is_contiguous(src0, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src1, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src2, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(src3, (uint32_t) sizeof(float)) ||
+        !htp_tensor_is_contiguous(dst,  (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    uint32_t tok_start = 0;
+    uint32_t n_tokens  = T;
+    if (octx->ctx->mdev.count > 1) {
+        uint32_t rows_per_chunk = 0;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(float), D * sizeof(float), &rows_per_chunk);
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(
+            T, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        tok_start = range.start;
+        n_tokens  = range.count;
+    }
+    if (n_tokens == 0) {
+        return HTP_STATUS_OK;
+    }
+
+    const size_t w_bytes      = (size_t) K * T * sizeof(float);
+    const size_t w_vtcm_size  = (w_bytes + 255u) & ~255u;
+    const size_t sg_bytes     = (size_t) T * sizeof(float);
+    const size_t sg_vtcm_size = (sg_bytes + 255u) & ~255u;
+    const size_t hdr_vtcm     = w_vtcm_size + sg_vtcm_size;
+    const size_t in_tok_b     = (size_t) K * D * sizeof(float);
+    const size_t sh_tok_b     = (size_t) D * sizeof(float);
+    const size_t out_tok_b    = (size_t) D * sizeof(float);
+
+    if (hdr_vtcm >= octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    uint8_t * vtcm_root = (uint8_t *) octx->ctx->vtcm_base;
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_root, src1->data), w_vtcm_size, w_bytes, w_bytes, 1);
+    dma_queue_push(dma0, dma_make_data(vtcm_root + w_vtcm_size, src3->data), sg_vtcm_size, sg_bytes, sg_bytes, 1);
+    dma_queue_flush(dma0);
+
+    const uint64_t s0 = (uint64_t) src0->data;
+    const uint64_t s1 = s0 + (uint64_t) T * in_tok_b;
+    const uint64_t d0 = (uint64_t) dst->data;
+    const uint64_t d1 = d0 + (uint64_t) T * out_tok_b;
+    const bool overlaps = (d0 < s1) && (s0 < d1);
+
+    if (!overlaps) {
+        return op_binary_wsum_shexp_run_range(
+            octx, vtcm_root, w_vtcm_size, sg_vtcm_size, tok_start, n_tokens, in_tok_b, sh_tok_b, out_tok_b);
+    }
+
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint64_t ov0        = d0 > s0 ? (d0 - s0) : 0;
+    const uint64_t ov1        = d1 < s1 ? (d1 - s0) : (uint64_t) T * in_tok_b;
+    const uint32_t t_ov_start = (uint32_t) (ov0 / in_tok_b);
+    const uint32_t t_ov_end   = MIN(T, (uint32_t) ((ov1 + in_tok_b - 1) / in_tok_b));
+    const uint32_t n_ov       = (t_ov_end > t_ov_start) ? (t_ov_end - t_ov_start) : 0;
+
+    if (n_ov > 0) {
+        const size_t   saved_bytes = ((size_t) n_ov * out_tok_b + 255u) & ~255u;
+        const uint32_t max_hvx     = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
+        const uint32_t n_hvx       = n_ov < max_hvx ? n_ov : max_hvx;
+        const size_t   fixed_vtcm  = hdr_vtcm + saved_bytes;
+        const size_t   per_tok_in2 = 2u * (in_tok_b + sh_tok_b);
+        if (fixed_vtcm + (size_t) n_hvx * per_tok_in2 > octx->ctx->vtcm_size) {
+            return HTP_STATUS_VTCM_TOO_SMALL;
+        }
+        uint32_t batch_toks = (uint32_t) ((octx->ctx->vtcm_size - fixed_vtcm) / ((size_t) n_hvx * per_tok_in2));
+        if (batch_toks > 4u) batch_toks = 4u;
+        if (batch_toks < 1u) batch_toks = 1u;
+        const uint32_t max_per_hvx = (n_ov + n_hvx - 1u) / n_hvx;
+        if (batch_toks > max_per_hvx) batch_toks = max_per_hvx;
+
+        if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+
+        struct binop_wsum_shexp_save_ctx sctx;
+        sctx.octx             = octx;
+        sctx.vtcm_w           = (const float *) vtcm_root;
+        sctx.vtcm_sg          = (const float *) (vtcm_root + w_vtcm_size);
+        sctx.vtcm_saved       = vtcm_root + hdr_vtcm;
+        sctx.vtcm_base        = vtcm_root + fixed_vtcm;
+        sctx.tok_start        = t_ov_start;
+        sctx.n_tokens         = n_ov;
+        sctx.batch_toks       = batch_toks;
+        sctx.in_slot_bytes    = ((size_t) batch_toks * in_tok_b + 255u) & ~255u;
+        sctx.sh_slot_bytes    = ((size_t) batch_toks * sh_tok_b + 255u) & ~255u;
+        sctx.hvx_stride_bytes = 2u * (sctx.in_slot_bytes + sctx.sh_slot_bytes);
+
+        if (fixed_vtcm + (size_t) n_hvx * sctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
+            return HTP_STATUS_VTCM_TOO_SMALL;
+        }
+
+        work_queue_run(octx->ctx->hvx_queue, binop_wsum_shexp_save_thread, &sctx, n_hvx);
+
+        const size_t ov_out_b = (size_t) n_ov * out_tok_b;
+        dma_queue_push(dma0, dma_make_data(dst->data + (size_t) t_ov_start * out_tok_b, sctx.vtcm_saved),
+                       ov_out_b, saved_bytes, ov_out_b, 1);
+        dma_queue_flush(dma0);
+    }
+
+    if (t_ov_start > 0) {
+        int rc = op_binary_wsum_shexp_run_range(
+            octx, vtcm_root, w_vtcm_size, sg_vtcm_size, 0, t_ov_start, in_tok_b, sh_tok_b, out_tok_b);
+        if (rc != HTP_STATUS_OK) return rc;
+    }
+    if (t_ov_end < T) {
+        int rc = op_binary_wsum_shexp_run_range(
+            octx, vtcm_root, w_vtcm_size, sg_vtcm_size, t_ov_end, T - t_ov_end, in_tok_b, sh_tok_b, out_tok_b);
+        if (rc != HTP_STATUS_OK) return rc;
+    }
+    return HTP_STATUS_OK;
+}
+
+// Fused DFlash2 dynamic grouped causal 1D convolution:
+//   dst[c, p, b] = sum_{tap=0}^{min(K-1, p)} (x[c, p-tap, b] * base[c, tap] + x[c, p-tap, b] * dyn[g, tap, t])
+// where c = g * group_size + j, t = b * block_size + p, H = group_size * n_groups, T = block_size * n_blocks.
+// Replaces the 10-op (K=2) or 4+6*(K-1)-op chain per conv site (20x per DFlash2 decode) with a single HTP op.
+struct binop_dflash2_conv_ctx {
+    struct htp_ops_context * octx;
+    const uint8_t *          vtcm_base;
+    const uint8_t *          vtcm_dyn;
+    const uint8_t *          vtcm_x;
+    uint8_t *                vtcm_y;
+    uint32_t                 H;
+    uint32_t                 T;
+    uint32_t                 group_size;
+    uint32_t                 n_groups;
+    uint32_t                 K;
+    uint32_t                 block_size;
+    size_t                   row_bytes;
+    size_t                   dyn_row_aligned;
+};
+
+static inline HVX_Vector dflash2_hvx_add_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ < 79
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+#else
+    return Q6_Vsf_vadd_VsfVsf(a, b);
+#endif
+}
+
+static inline HVX_Vector dflash2_hvx_mul_f32(HVX_Vector a, HVX_Vector b) {
+#if __HVX_ARCH__ < 79
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+#else
+    return Q6_Vsf_vmpy_VsfVsf(a, b);
+#endif
+}
+
+static inline HVX_Vector dflash2_pack_group_coeff(
+        const float * restrict dyn_tap,
+        uint32_t elem_start,
+        uint32_t group_size) {
+    float __attribute__((aligned(128))) cbuf[32];
+    uint32_t g   = elem_start / group_size;
+    uint32_t rem = group_size - (elem_start - g * group_size);
+    float val    = dyn_tap[g];
+    for (uint32_t j = 0; j < 32u; ++j) {
+        if (rem == 0u) {
+            ++g;
+            val = dyn_tap[g];
+            rem = group_size;
+        }
+        cbuf[j] = val;
+        --rem;
+    }
+    return *(const HVX_Vector *) cbuf;
+}
+
+static __attribute__((noinline)) void hvx_dflash2_conv_tok_k2_aligned(
+        HVX_Vector * restrict vd,
+        const HVX_Vector * restrict vx0,
+        const HVX_Vector * restrict vx1,
+        const HVX_Vector * restrict vb0,
+        const HVX_Vector * restrict vb1,
+        const float * restrict dyn0,
+        const float * restrict dyn1,
+        uint32_t n_groups,
+        uint32_t vecs_per_group) {
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t v0   = g * vecs_per_group;
+        const HVX_Vector c0 = hvx_vec_splat_f32(dyn0[g]);
+        const HVX_Vector c1 = hvx_vec_splat_f32(dyn1[g]);
+        const HVX_Vector * x0 = vx0 + v0;
+        const HVX_Vector * x1 = vx1 + v0;
+        const HVX_Vector * b0 = vb0 + v0;
+        const HVX_Vector * b1 = vb1 + v0;
+        HVX_Vector * out      = vd  + v0;
+        for (uint32_t j = 0; j < vecs_per_group; ++j) {
+            HVX_Vector p0b = dflash2_hvx_mul_f32(x0[j], b0[j]);
+            HVX_Vector p0d = dflash2_hvx_mul_f32(x0[j], c0);
+            HVX_Vector t0  = dflash2_hvx_add_f32(p0b, p0d);
+
+            HVX_Vector p1b = dflash2_hvx_mul_f32(x1[j], b1[j]);
+            HVX_Vector p1d = dflash2_hvx_mul_f32(x1[j], c1);
+            HVX_Vector t1  = dflash2_hvx_add_f32(p1b, p1d);
+
+            out[j] = dflash2_hvx_add_f32(t0, t1);
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_dflash2_conv_tok_t0_aligned(
+        HVX_Vector * restrict vd,
+        const HVX_Vector * restrict vx0,
+        const HVX_Vector * restrict vb0,
+        const float * restrict dyn0,
+        uint32_t n_groups,
+        uint32_t vecs_per_group) {
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t v0   = g * vecs_per_group;
+        const HVX_Vector c0 = hvx_vec_splat_f32(dyn0[g]);
+        const HVX_Vector * x0 = vx0 + v0;
+        const HVX_Vector * b0 = vb0 + v0;
+        HVX_Vector * out      = vd  + v0;
+        for (uint32_t j = 0; j < vecs_per_group; ++j) {
+            HVX_Vector p0b = dflash2_hvx_mul_f32(x0[j], b0[j]);
+            HVX_Vector p0d = dflash2_hvx_mul_f32(x0[j], c0);
+            out[j] = dflash2_hvx_add_f32(p0b, p0d);
+        }
+    }
+}
+
+static void binop_dflash2_conv_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct binop_dflash2_conv_ctx * c = (const struct binop_dflash2_conv_ctx *) data;
+    struct htp_ops_context * octx = c->octx;
+    const struct htp_tensor * dst = octx->dst;
+    struct htp_thread_trace * tr  = th->trace;
+
+    const uint32_t T          = c->T;
+    const uint32_t H          = c->H;
+    const uint32_t nvec       = H / 32u;
+    const uint32_t group_size = c->group_size;
+    const uint32_t n_groups   = c->n_groups;
+    const uint32_t K          = c->K;
+    const uint32_t block_size = c->block_size;
+    const size_t   row_bytes  = c->row_bytes;
+
+    const uint32_t per_hvx = (T + nth - 1u) / nth;
+    const uint32_t t0      = ith * per_hvx;
+    const uint32_t t1      = MIN(t0 + per_hvx, T);
+    if (t0 >= t1) {
+        return;
+    }
+
+    const bool aligned_group = (group_size & 31u) == 0u;
+    const uint32_t vecs_per_group = group_size >> 5;
+    const HVX_Vector * vb0 = (const HVX_Vector *) (c->vtcm_base);
+    const HVX_Vector * vb1 = (const HVX_Vector *) (c->vtcm_base + row_bytes);
+
+    uint32_t p = t0 % block_size;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t0);
+    for (uint32_t tok = t0; tok < t1; ++tok) {
+        const HVX_Vector * vx0 = (const HVX_Vector *) (c->vtcm_x + (size_t) tok * row_bytes);
+        HVX_Vector       * vd  = (HVX_Vector *)       (c->vtcm_y + (size_t) tok * row_bytes);
+        const float * dyn_tok  = (const float *)      (c->vtcm_dyn + (size_t) tok * c->dyn_row_aligned);
+        const uint32_t active_taps = (p + 1u < K) ? (p + 1u) : K;
+
+        if (aligned_group) {
+            if (active_taps == 1u) {
+                hvx_dflash2_conv_tok_t0_aligned(vd, vx0, vb0, dyn_tok, n_groups, vecs_per_group);
+            } else if (active_taps == 2u) {
+                const HVX_Vector * vx1 = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - 1u) * row_bytes);
+                hvx_dflash2_conv_tok_k2_aligned(vd, vx0, vx1, vb0, vb1, dyn_tok, dyn_tok + n_groups, n_groups, vecs_per_group);
+            } else {
+                hvx_dflash2_conv_tok_t0_aligned(vd, vx0, vb0, dyn_tok, n_groups, vecs_per_group);
+                for (uint32_t tap = 1u; tap < active_taps; ++tap) {
+                    const HVX_Vector * vxt = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - tap) * row_bytes);
+                    const HVX_Vector * vbt = (const HVX_Vector *) (c->vtcm_base + (size_t) tap * row_bytes);
+                    const float * dynt     = dyn_tok + (size_t) tap * n_groups;
+                    for (uint32_t g = 0; g < n_groups; ++g) {
+                        const uint32_t v0   = g * vecs_per_group;
+                        const HVX_Vector ct = hvx_vec_splat_f32(dynt[g]);
+                        const HVX_Vector * xt = vxt + v0;
+                        const HVX_Vector * bt = vbt + v0;
+                        HVX_Vector * out      = vd  + v0;
+                        for (uint32_t j = 0; j < vecs_per_group; ++j) {
+                            HVX_Vector pb = dflash2_hvx_mul_f32(xt[j], bt[j]);
+                            HVX_Vector pd = dflash2_hvx_mul_f32(xt[j], ct);
+                            HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
+                            out[j]        = dflash2_hvx_add_f32(out[j], tm);
+                        }
+                    }
+                }
+            }
+        } else {
+            // General path for group_size not divisible by 32 (e.g., 1, 2, 4, 8, 16) with (H & 31) == 0.
+            for (uint32_t v = 0; v < nvec; ++v) {
+                const uint32_t elem = v * 32u;
+                HVX_Vector c0  = dflash2_pack_group_coeff(dyn_tok, elem, group_size);
+                HVX_Vector p0b = dflash2_hvx_mul_f32(vx0[v], vb0[v]);
+                HVX_Vector p0d = dflash2_hvx_mul_f32(vx0[v], c0);
+                HVX_Vector acc = dflash2_hvx_add_f32(p0b, p0d);
+                for (uint32_t tap = 1u; tap < active_taps; ++tap) {
+                    const HVX_Vector * vxt = (const HVX_Vector *) (c->vtcm_x + (size_t) (tok - tap) * row_bytes);
+                    const HVX_Vector * vbt = (const HVX_Vector *) (c->vtcm_base + (size_t) tap * row_bytes);
+                    HVX_Vector ct = dflash2_pack_group_coeff(dyn_tok + (size_t) tap * n_groups, elem, group_size);
+                    HVX_Vector pb = dflash2_hvx_mul_f32(vxt[v], vbt[v]);
+                    HVX_Vector pd = dflash2_hvx_mul_f32(vxt[v], ct);
+                    HVX_Vector tm = dflash2_hvx_add_f32(pb, pd);
+                    acc           = dflash2_hvx_add_f32(acc, tm);
+                }
+                vd[v] = acc;
+            }
+        }
+
+        if (++p == block_size) {
+            p = 0;
+        }
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t1);
+
+    const size_t out_off   = (size_t) t0 * row_bytes;
+    const size_t out_bytes = (size_t) (t1 - t0) * row_bytes;
+    dma_queue_push(th->dma_q, dma_make_data(dst->data + out_off, c->vtcm_y + out_off),
+                   (uint32_t) out_bytes, (uint32_t) out_bytes, (uint32_t) out_bytes, 1);
+    dma_queue_flush(th->dma_q);
+}
+
+static int op_binary_dflash2_conv(struct htp_ops_context * octx) {
+    const struct htp_tensor * src0 = octx->src[0]; // hidden [H, T]
+    const struct htp_tensor * src1 = octx->src[1]; // base_side [H, K]
+    const struct htp_tensor * src2 = octx->src[2]; // dyn_side [G, K, T] (strided in dim 2)
+    const struct htp_tensor * dst  = octx->dst;    // result [H, T] (or [group_size, G, T])
+
+    if (!src0 || !src1 || !src2 || !dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src0->type != HTP_TYPE_F32 || src1->type != HTP_TYPE_F32 ||
+        src2->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t H          = src0->ne[0];
+    const uint32_t T          = src0->ne[1];
+    const uint32_t group_size = (uint32_t) octx->op_params[0];
+    const uint32_t n_groups   = (uint32_t) octx->op_params[1];
+    const uint32_t K          = (uint32_t) octx->op_params[2];
+    const uint32_t block_size = (uint32_t) octx->op_params[3];
+    const uint32_t n_blocks   = (uint32_t) octx->op_params[4];
+
+    if (H == 0u || (H & 31u) != 0u || T == 0u ||
+        group_size == 0u || n_groups == 0u || group_size * n_groups != H ||
+        K < 2u || K > HTP_DFLASH2_CONV_MAX_KERNEL ||
+        block_size == 0u || n_blocks == 0u || block_size * n_blocks != T) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (src1->ne[0] != H || src1->ne[1] != K ||
+        src2->ne[0] != n_groups || src2->ne[1] != K || src2->ne[2] != T ||
+        src0->nb[0] != sizeof(float) || src0->nb[1] != (uint32_t) H * sizeof(float) ||
+        src1->nb[0] != sizeof(float) || src1->nb[1] != (uint32_t) H * sizeof(float) ||
+        src2->nb[0] != sizeof(float) || src2->nb[1] != (uint32_t) n_groups * sizeof(float) ||
+        src2->nb[2] < (uint32_t) K * n_groups * sizeof(float)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (dst->nb[0] != sizeof(float) ||
+        dst->nb[1] != (uint32_t) dst->ne[0] * sizeof(float) ||
+        dst->nb[2] != (uint32_t) dst->ne[1] * dst->nb[1] ||
+        dst->nb[3] != (uint32_t) dst->ne[2] * dst->nb[2]) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    const uint64_t dst_elems = (uint64_t) dst->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3];
+    if (dst_elems != (uint64_t) H * T) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    struct htp_dflash2_conv_vtcm_layout L;
+    htp_dflash2_conv_vtcm_layout_build(&L, H, n_groups, K, T);
+    if (L.total_bytes == 0 || L.total_bytes > octx->ctx->vtcm_size) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    const uint32_t max_hvx = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
+    const uint32_t n_hvx   = T < max_hvx ? T : max_hvx;
+    if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint8_t * vtcm_root = (uint8_t *) octx->ctx->vtcm_base;
+    uint8_t * vtcm_base = vtcm_root + L.off_base;
+    uint8_t * vtcm_dyn  = vtcm_root + L.off_dyn;
+    uint8_t * vtcm_x    = vtcm_root + L.off_x;
+    uint8_t * vtcm_y    = vtcm_root + L.off_y;
+
+    const uint32_t base_bytes = (uint32_t) ((size_t) K * L.row_bytes);
+    const uint32_t x_bytes    = (uint32_t) ((size_t) T * L.row_bytes);
+
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_base, src1->data), base_bytes, base_bytes, base_bytes, 1);
+    dma_queue_push(dma0, dma_make_data(vtcm_dyn,  src2->data),
+                   (uint32_t) L.dyn_row_aligned, src2->nb[2], (uint32_t) L.dyn_row_bytes, T);
+    dma_queue_push(dma0, dma_make_data(vtcm_x,    src0->data), x_bytes, x_bytes, x_bytes, 1);
+    dma_queue_flush(dma0);
+
+    struct binop_dflash2_conv_ctx cctx;
+    cctx.octx            = octx;
+    cctx.vtcm_base       = vtcm_base;
+    cctx.vtcm_dyn        = vtcm_dyn;
+    cctx.vtcm_x          = vtcm_x;
+    cctx.vtcm_y          = vtcm_y;
+    cctx.H               = H;
+    cctx.T               = T;
+    cctx.group_size      = group_size;
+    cctx.n_groups        = n_groups;
+    cctx.K               = K;
+    cctx.block_size      = block_size;
+    cctx.row_bytes       = L.row_bytes;
+    cctx.dyn_row_aligned = L.dyn_row_aligned;
+
+    work_queue_run(octx->ctx->hvx_queue, binop_dflash2_conv_thread, &cctx, n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_binary(struct htp_ops_context * octx) {
     // fused MoE weight normalisation (SUM_ROWS + CLAMP + DIV) - see htp-fusion.cpp
     if (octx->op_params[15] == HTP_BINARY_VARIANT_ROWNORM) {
         return op_binary_rows_norm(octx);
+    }
+    // fused MoE weighted expert sum (MUL + ADD_NX) - see htp-fusion.cpp
+    if (octx->op_params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM) {
+        return op_binary_weighted_sum(octx);
+    }
+    // fused shared-expert gate + residual add (MUL scalar + ADD) - see htp-fusion.cpp
+    if (octx->op_params[15] == HTP_BINARY_VARIANT_MUL_SCALAR_ADD) {
+        return op_binary_mul_scalar_add(octx);
+    }
+    // fused MoE weighted sum + shared-expert gate + add - see htp-fusion.cpp
+    if (octx->op_params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP) {
+        return op_binary_weighted_sum_shexp(octx);
+    }
+    // fused DFlash2 dynamic grouped causal 1D conv - see htp-fusion.cpp
+    if (octx->op_params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV) {
+        return op_binary_dflash2_conv(octx);
     }
 
     const uint32_t src0_type = octx->src[0]->type;

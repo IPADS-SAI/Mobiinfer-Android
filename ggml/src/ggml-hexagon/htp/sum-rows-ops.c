@@ -85,19 +85,58 @@ static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsig
     struct htp_thread_trace * tr = th->trace;
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
 
-    for (uint32_t ir = 0; ir < n_rows; ir++) {
-        const float * restrict src_local = (const float *) ((const uint8_t *) src_th + ir * src_stride);
-        float       * restrict dst_local = (float *)       ((uint8_t *)       dst_th + ir * dst_stride);
-
-        if (ir + 1 < n_rows) {
-            hex_l2fetch((const uint8_t *) src_local + src_stride, src_stride, src_stride, 1);
+    if (ne00 <= 16 && src_stride == (size_t) ne00 * sizeof(float) && dst_stride == sizeof(float)) {
+        const bool  do_clamp = smctx->clamp != 0;
+        const float cmin     = smctx->cmin;
+        const float cmax     = smctx->cmax;
+        const uint32_t block_rows = 256;
+        for (uint32_t base = 0; base < n_rows; base += block_rows) {
+            const uint32_t cnt = MIN(block_rows, n_rows - base);
+            if (base + block_rows < n_rows) {
+                const uint32_t next_cnt = MIN(block_rows, n_rows - (base + block_rows));
+                hex_l2fetch_block((const uint8_t *) (src_th + (size_t)(base + block_rows) * ne00),
+                                  (size_t) next_cnt * src_stride);
+            }
+            const float * restrict s = src_th + (size_t) base * ne00;
+            float       * restrict d = dst_th + base;
+            if (ne00 == 4) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const float * r = s + (size_t) i * 4;
+                    float sum = (r[0] + r[1]) + (r[2] + r[3]);
+                    if (do_clamp) {
+                        sum = sum < cmin ? cmin : (sum > cmax ? cmax : sum);
+                    }
+                    d[i] = sum;
+                }
+            } else {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const float * r = s + (size_t) i * ne00;
+                    float sum = 0.0f;
+                    for (uint32_t k = 0; k < ne00; ++k) {
+                        sum += r[k];
+                    }
+                    if (do_clamp) {
+                        sum = sum < cmin ? cmin : (sum > cmax ? cmax : sum);
+                    }
+                    d[i] = sum;
+                }
+            }
         }
+    } else {
+        for (uint32_t ir = 0; ir < n_rows; ir++) {
+            const float * restrict src_local = (const float *) ((const uint8_t *) src_th + ir * src_stride);
+            float       * restrict dst_local = (float *)       ((uint8_t *)       dst_th + ir * dst_stride);
 
-        float sum = hvx_reduce_sum_f32((const uint8_t *) src_local, ne00);
-        if (smctx->clamp) {
-            sum = sum < smctx->cmin ? smctx->cmin : (sum > smctx->cmax ? smctx->cmax : sum);
+            if (ir + 1 < n_rows) {
+                hex_l2fetch((const uint8_t *) src_local + src_stride, src_stride, src_stride, 1);
+            }
+
+            float sum = hvx_reduce_sum_f32((const uint8_t *) src_local, ne00);
+            if (smctx->clamp) {
+                sum = sum < smctx->cmin ? smctx->cmin : (sum > smctx->cmax ? smctx->cmax : sum);
+            }
+            *dst_local = sum;
         }
-        *dst_local = sum;
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);

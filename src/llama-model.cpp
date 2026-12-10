@@ -1059,6 +1059,8 @@ struct llama_model::impl {
     std::unique_ptr<llama_moe_experts> moe_experts;
     bool moe_shared_decode = false;
     std::atomic<bool> moe_shared_bank_in_use{false};
+    size_t moe_prefill_bank_bytes = 0;
+    mutable std::atomic<int> moe_dynamic_contexts{0};
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1811,8 +1813,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
+    const buft_list_t * buft_list_out   = pimpl->dev_output.buft_list;
+    if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS) {
+        buft_list_out = &pimpl->cpu_buft_list;
+    } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
+        const char * env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
+        if (env && *env && *env != '0') {
+            buft_list_out = &pimpl->cpu_buft_list;
+        }
+    }
     return ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_out, buft_list_layer,
         tn, ne, flags);
 }
 
@@ -2215,13 +2226,54 @@ int32_t llama_model::moe_slot_bank_size() const {
     return pimpl->moe_experts ? params.moe_slot_bank : 0;
 }
 
+void llama_model::moe_set_prefill_bank_bytes(size_t bytes) const {
+    pimpl->moe_prefill_bank_bytes = bytes;
+}
+
+size_t llama_model::moe_prefill_bank_bytes() const {
+    return pimpl->moe_prefill_bank_bytes;
+}
+
 int32_t llama_model::moe_experts_layer_count() const {
     return pimpl->moe_experts ? pimpl->moe_experts->layer_count() : 0;
 }
 
 bool llama_model::moe_phase_reuse() const {
+    if (moe_dynamic_window()) {
+        return false;
+    }
     const char * value = std::getenv("LLAMA_MOE_PHASE_REUSE");
-    return arch == LLM_ARCH_QWEN35MOE && value && *value && *value != '0';
+    return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
+           value && *value && *value != '0';
+}
+
+bool llama_model::moe_dynamic_window() const {
+    if (!pimpl->moe_experts || (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP)) {
+        return false;
+    }
+    const char * value = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
+    return value && *value && *value != '0';
+}
+
+bool llama_model::moe_claim_dynamic_context() const {
+    int expected = 0;
+    return pimpl->moe_dynamic_contexts.compare_exchange_strong(expected, 1);
+}
+
+void llama_model::moe_release_dynamic_context() const {
+    pimpl->moe_dynamic_contexts.fetch_sub(1);
+}
+
+int32_t llama_model::moe_prefill_banks() const {
+    const char * value = std::getenv("LLAMA_MOE_PREFILL_BANKS");
+    if (!value || !*value) {
+        return 1;
+    }
+    const int v = std::atoi(value);
+    if (v >= 2 && moe_slot_bank_size() == (int32_t) hparams.n_expert) {
+        return 2;
+    }
+    return 1;
 }
 
 bool llama_model::moe_shared_decode() const {
@@ -2237,7 +2289,8 @@ void llama_model::release_moe_shared_bank() const {
 }
 
 int32_t llama_model::moe_decode_window() const {
-    if (!pimpl->moe_experts) {
+    const char * global = std::getenv("LLAMA_MOE_BASELESS_POOL");
+    if ((global && !strcmp(global, "1")) || !pimpl->moe_experts) {
         return 0;
     }
     const int32_t n_moe = pimpl->moe_experts->layer_count();
@@ -2459,12 +2512,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     } else if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) {
                         const uint32_t n_main = hparams.n_layer - hparams.nextn_predict_layers;
-                        filter_attn = [&, n_main](int32_t il) {
-                            return (uint32_t)il < n_main && !hparams.is_recurrent(il);
-                        };
-                        filter_recr = [&, n_main](int32_t il) {
-                            return (uint32_t)il < n_main && hparams.is_recurrent(il);
-                        };
+                        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_QWEN4EXP) {
+                            filter_attn = [&, n_main](int32_t il) {
+                                return (uint32_t)il >= n_main;
+                            };
+                            filter_recr = [](int32_t) {
+                                return false;
+                            };
+                        } else {
+                            filter_attn = [&, n_main](int32_t il) {
+                                return (uint32_t)il < n_main && !hparams.is_recurrent(il);
+                            };
+                            filter_recr = [&, n_main](int32_t il) {
+                                return (uint32_t)il < n_main && hparams.is_recurrent(il);
+                            };
+                        }
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             // QSA runs on the dense-attention layers only
@@ -3169,6 +3231,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     };
     const int64_t prefill_cap = moe_slot_bank_size();
     const bool phase_reuse = moe_phase_reuse();
+    const bool dynamic_window = moe_dynamic_window();
+    const int64_t n_pf_banks = moe_prefill_banks();
+    const int64_t prefill_total = prefill_cap * n_pf_banks;
 
     const llm_tensor fam_ids[4] = {
         LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
@@ -3198,8 +3263,10 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 group_total += width_of(il);
             }
             group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (phase_reuse ? std::max(prefill_cap, group_total)
-                                          : prefill_cap + group_total) : prefill_cap;
+                (dec_enabled && !dynamic_window)
+                    ? (phase_reuse ? std::max(prefill_total, group_total)
+                                   : prefill_total + group_total)
+                    : prefill_total;
         }
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
@@ -3335,12 +3402,28 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                 resident += ggml_nbytes(base);
                 n_grp++;
 
+                int64_t group_total = 0;
+                if (dec_enabled && !dynamic_window) {
+                    for (int il : members) {
+                        group_total += width_of(il);
+                    }
+                }
+                // Under phase_reuse, place prefill banks at the tail [group_total - prefill_total, group_total)
+                // when the decode pool is larger than prefill_total. Early MoE layers (0..3) have the widest
+                // expert dispersion and suffer the most from losing prefill-warm & cross-turn decode cache;
+                // overlapping only the concentrated tail layers keeps layers 0..(N-4) hot across turns.
+                const int64_t pf_base_slot = (phase_reuse && dec_enabled && !dynamic_window && group_total >= prefill_total)
+                    ? (group_total - prefill_total) : 0;
+
                 // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
                 // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
+                // n_pf_banks==2 时按层号奇偶分别指到 Bank 0 / Bank 1（相对 pf_base_slot）。
                 for (size_t j = 1; j < members.size(); ++j) {
                     ggml_tensor * t = layers[members[j]].*fams[fi].pf;
                     if (t) {
-                        ml.alias_expert_slot_tensor(t, base);
+                        const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
+                        ml.alias_expert_slot_tensor(
+                            t, base, (size_t) (pf_base_slot + bank_id * prefill_cap) * e->bytes_per_expert);
                     }
                 }
 
@@ -3351,16 +3434,16 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                     if (j == 0) {
                         const std::string orig = ggml_get_name(base);
                         ggml_set_name(base, (orig + ".base").c_str());
+                        const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
                         L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
+                            orig.c_str(), base, pf_base_slot + bank_id * prefill_cap, prefill_cap, e->bytes_per_expert);
                     }
                     n_win++;
-                    if (dec_enabled) {
+                    if (dec_enabled && !dynamic_window) {
                         const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                        // 偏移 = prefill 段之后 + 组内**前面各层**宽度之和
-                        // （各层宽度可能不同）。prefill 段固定占 [0, prefill_cap)，
-                        // 与 decode 段物理隔离，见上面布局说明。
-                        int64_t off = phase_reuse ? 0 : prefill_cap;
+                        // 偏移 = prefill 段之后（非复用时）或 0（复用时，prefill 段在尾部）
+                        // + 组内**前面各层**宽度之和（各层宽度可能不同）。
+                        int64_t off = phase_reuse ? 0 : prefill_total;
                         for (size_t k2 = 0; k2 < j; ++k2) {
                             off += width_of(members[k2]);
                         }
@@ -3372,16 +3455,18 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             }
         }
 
-        if (phase_reuse && dec_enabled) {
-            LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill/decode storage overlaps; prefill warming disabled\n", __func__);
+        moe_set_prefill_bank_bytes(resident);
+        if (phase_reuse && dec_enabled && !dynamic_window) {
+            LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill banks placed at pool tail; disjoint layers retain prefill warming\n", __func__);
         }
         LLAMA_LOG_INFO(
-            "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows%s\n",
-            __func__, n_grp, resident / 1024.0 / 1024.0, n_win,
-            dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
+            "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows (banks=%lld)%s\n",
+            __func__, n_grp, resident / 1024.0 / 1024.0, n_win, (long long) n_pf_banks,
+            dynamic_window ? " (dynamic decode arena: owned by slot runtime)"
+                           : (dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
                                  n_win, (int) dec_c,
                                  getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
-                        : " (no decode windows)");
+                                          : " (no decode windows)"));
     }
 }
 

@@ -531,11 +531,114 @@ static void exp_f32(const void * restrict src,
     }
 }
 
+static inline void hvx_affine_sigmoid_f32_aa(uint8_t * restrict dst,
+                                             const uint8_t * restrict src,
+                                             uint32_t n,
+                                             uint32_t flags,
+                                             float pre_scale,
+                                             float post_scale) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const bool do_pre        = (flags & HTP_UNARY_FLAG_PRE_SCALE)  != 0;
+    const bool do_post       = (flags & HTP_UNARY_FLAG_POST_SCALE) != 0;
+    const HVX_Vector v_pre   = hvx_vec_splat_f32(pre_scale);
+    const HVX_Vector v_post  = hvx_vec_splat_f32(post_scale);
+    const HVX_Vector zero    = hvx_vec_splat_f32(0.0f);
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    uint32_t i = 0;
+    _Pragma("unroll(4)")
+    for (; i < nvec; i++) {
+        HVX_Vector x = vsrc[i];
+        if (do_pre) {
+            x = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x, v_pre), zero));
+        }
+        HVX_Vector y = hvx_vec_fast_sigmoid_f32_guard(x, one, max_exp, min_exp);
+        if (do_post) {
+            y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y, v_post), zero));
+        }
+        vdst[i] = y;
+    }
+    if (nloe) {
+        HVX_Vector x = vsrc[i];
+        if (do_pre) {
+            x = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x, v_pre), zero));
+        }
+        HVX_Vector y = hvx_vec_fast_sigmoid_f32_guard(x, one, max_exp, min_exp);
+        if (do_post) {
+            y = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(y, v_post), zero));
+        }
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), y);
+    }
+}
+
+static inline void hvx_prescale_silu_f32_aa(uint8_t * restrict dst,
+                                            const uint8_t * restrict src,
+                                            uint32_t n,
+                                            float pre_scale) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;
+
+    const HVX_Vector v_pre   = hvx_vec_splat_f32(pre_scale);
+    const HVX_Vector zero    = hvx_vec_splat_f32(0.0f);
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    uint32_t i = 0;
+    _Pragma("unroll(4)")
+    for (; i < nvec; i++) {
+        HVX_Vector sx  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[i], v_pre), zero));
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(sx, one, max_exp, min_exp);
+        vdst[i]        = hvx_vec_mul_f32_f32(sx, sig);
+    }
+    if (nloe) {
+        HVX_Vector sx  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vsrc[i], v_pre), zero));
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(sx, one, max_exp, min_exp);
+        HVX_Vector out = hvx_vec_mul_f32_f32(sx, sig);
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), out);
+    }
+}
+
 static void sigmoid_f32(const void * restrict src,
                         void * restrict dst,
                         const uint32_t num_rows,
                         const struct htp_unary_context * uctx) {
     htp_unary_op_preamble;
+    const uint32_t flags = (uint32_t) op_params[15];
+
+    if (flags & (HTP_UNARY_FLAG_PRE_SCALE | HTP_UNARY_FLAG_POST_SCALE)) {
+        float pre_scale  = 1.0f;
+        float post_scale = 1.0f;
+        if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+            memcpy(&pre_scale, &op_params[1], sizeof(float));
+        }
+        if (flags & HTP_UNARY_FLAG_POST_SCALE) {
+            memcpy(&post_scale, &op_params[2], sizeof(float));
+        }
+        for (uint32_t ir = 0; ir < num_rows; ir++) {
+            const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
+            uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
+
+            hvx_affine_sigmoid_f32_aa(dst_local, src_local, ne0, flags, pre_scale, post_scale);
+        }
+        return;
+    }
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
@@ -551,6 +654,19 @@ static void silu_f32(const void * restrict src,
                      const uint32_t num_rows,
                      const struct htp_unary_context * uctx) {
     htp_unary_op_preamble;
+    const uint32_t flags = (uint32_t) op_params[15];
+
+    if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+        float pre_scale = 1.0f;
+        memcpy(&pre_scale, &op_params[1], sizeof(float));
+        for (uint32_t ir = 0; ir < num_rows; ir++) {
+            const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
+            uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
+
+            hvx_prescale_silu_f32_aa(dst_local, src_local, ne0, pre_scale);
+        }
+        return;
+    }
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
@@ -1095,12 +1211,32 @@ static void tile_exp_f32(void * restrict dst, const void * restrict src, uint32_
 }
 
 static void tile_sigmoid_f32(void * restrict dst, const void * restrict src, uint32_t tw, const struct htp_unary_context * uctx) {
-    (void) uctx;
+    const int32_t * op_params = uctx->octx->op_params;
+    const uint32_t flags      = (uint32_t) op_params[15];
+    if (flags & (HTP_UNARY_FLAG_PRE_SCALE | HTP_UNARY_FLAG_POST_SCALE)) {
+        float pre_scale  = 1.0f;
+        float post_scale = 1.0f;
+        if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+            memcpy(&pre_scale, &op_params[1], sizeof(float));
+        }
+        if (flags & HTP_UNARY_FLAG_POST_SCALE) {
+            memcpy(&post_scale, &op_params[2], sizeof(float));
+        }
+        hvx_affine_sigmoid_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw, flags, pre_scale, post_scale);
+        return;
+    }
     hvx_sigmoid_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw);
 }
 
 static void tile_silu_f32(void * restrict dst, const void * restrict src, uint32_t tw, const struct htp_unary_context * uctx) {
-    (void) uctx;
+    const int32_t * op_params = uctx->octx->op_params;
+    const uint32_t flags      = (uint32_t) op_params[15];
+    if (flags & HTP_UNARY_FLAG_PRE_SCALE) {
+        float pre_scale = 1.0f;
+        memcpy(&pre_scale, &op_params[1], sizeof(float));
+        hvx_prescale_silu_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw, pre_scale);
+        return;
+    }
     hvx_sigmoid_f32_aa((uint8_t *) dst, (const uint8_t *) src, tw);
     hvx_mul_f32_aaa((uint8_t *) dst, (const uint8_t *) src, (uint8_t *) dst, tw);
 }
@@ -2137,7 +2273,336 @@ static int execute_op_unary(struct htp_ops_context * octx) {
     return err;
 }
 
+// Fused GDN gate/beta prep:
+//   HTP_UNARY_VARIANT_ADD_SOFTPLUS  : dst0 = softplus(alpha + dt_bias)
+//   HTP_UNARY_VARIANT_GDN_GATE_PREP : dst0 = softplus(alpha + dt_bias) * ssm_a
+//   HTP_UNARY_VARIANT_GDN_GATE_BETA : dst0 = softplus(alpha + dt_bias) * ssm_a; dst1 = sigmoid(beta)
+static inline void hvx_gdn_gate_row_f32(uint8_t * restrict dst,
+                                        const uint8_t * restrict src,
+                                        const uint8_t * restrict bias,
+                                        const uint8_t * restrict scale,
+                                        uint32_t n) {
+    const HVX_Vector * restrict v_src   = (const HVX_Vector *) src;
+    const HVX_Vector * restrict v_bias  = (const HVX_Vector *) bias;
+    const HVX_Vector * restrict v_scale = (const HVX_Vector *) scale;
+    HVX_Vector * restrict v_dst         = (HVX_Vector *) dst;
+
+    const HVX_Vector twenty = hvx_vec_splat_f32(20.0f);
+    const HVX_Vector one    = hvx_vec_splat_f32(1.0f);
+
+    const uint32_t nvec = n / VLEN_FP32;
+    const uint32_t nloe = n % VLEN_FP32;
+
+    if (v_scale) {
+        #pragma unroll(4)
+        for (uint32_t i = 0; i < nvec; i++) {
+            HVX_Vector x             = hvx_vec_add_f32_f32(v_src[i], v_bias[i]);
+            HVX_VectorPred pred_gt20 = Q6_Q_vcmp_gt_VsfVsf(x, twenty);
+            HVX_Vector expx          = hvx_vec_exp_f32(x);
+            HVX_Vector logv          = hvx_vec_log_f32(hvx_vec_add_f32_f32(one, expx));
+            HVX_Vector sp            = Q6_V_vmux_QVV(pred_gt20, x, logv);
+            v_dst[i]                 = hvx_vec_mul_f32_f32(sp, v_scale[i]);
+        }
+        if (nloe > 0) {
+            HVX_Vector x             = hvx_vec_add_f32_f32(v_src[nvec], v_bias[nvec]);
+            HVX_VectorPred pred_gt20 = Q6_Q_vcmp_gt_VsfVsf(x, twenty);
+            HVX_Vector expx          = hvx_vec_exp_f32(x);
+            HVX_Vector logv          = hvx_vec_log_f32(hvx_vec_add_f32_f32(one, expx));
+            HVX_Vector sp            = Q6_V_vmux_QVV(pred_gt20, x, logv);
+            HVX_Vector out           = hvx_vec_mul_f32_f32(sp, v_scale[nvec]);
+            hvx_vec_store_a((void *) &v_dst[nvec], nloe * sizeof(float), out);
+        }
+    } else {
+        #pragma unroll(4)
+        for (uint32_t i = 0; i < nvec; i++) {
+            HVX_Vector x             = hvx_vec_add_f32_f32(v_src[i], v_bias[i]);
+            HVX_VectorPred pred_gt20 = Q6_Q_vcmp_gt_VsfVsf(x, twenty);
+            HVX_Vector expx          = hvx_vec_exp_f32(x);
+            HVX_Vector logv          = hvx_vec_log_f32(hvx_vec_add_f32_f32(one, expx));
+            v_dst[i]                 = Q6_V_vmux_QVV(pred_gt20, x, logv);
+        }
+        if (nloe > 0) {
+            HVX_Vector x             = hvx_vec_add_f32_f32(v_src[nvec], v_bias[nvec]);
+            HVX_VectorPred pred_gt20 = Q6_Q_vcmp_gt_VsfVsf(x, twenty);
+            HVX_Vector expx          = hvx_vec_exp_f32(x);
+            HVX_Vector logv          = hvx_vec_log_f32(hvx_vec_add_f32_f32(one, expx));
+            HVX_Vector sp            = Q6_V_vmux_QVV(pred_gt20, x, logv);
+            hvx_vec_store_a((void *) &v_dst[nvec], nloe * sizeof(float), sp);
+        }
+    }
+}
+
+struct htp_gdn_gate_prep_ctx {
+    dma_addr_t      alpha_data;
+    dma_addr_t      beta_src_data;
+    dma_addr_t      dst_gate_data;
+    dma_addr_t      dst_beta_data;
+    const uint8_t * vtcm_bias;
+    const uint8_t * vtcm_scale;
+    uint8_t       * vtcm_work;
+    size_t          alpha_stride;
+    size_t          beta_stride;
+    size_t          row_bytes;
+    size_t          row_aligned;
+    size_t          slot_bytes;
+    size_t          hvx_stride;
+    uint32_t        H;
+    uint32_t        nrows;
+    uint32_t        block_rows;
+    bool            has_beta;
+};
+
+static void gdn_gate_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    const struct htp_gdn_gate_prep_ctx * c = (const struct htp_gdn_gate_prep_ctx *) data;
+
+    const uint32_t rows_per_hvx = (c->nrows + nth - 1u) / nth;
+    const uint32_t r0 = ith * rows_per_hvx;
+    const uint32_t r1 = MIN(r0 + rows_per_hvx, c->nrows);
+    if (r0 >= r1) {
+        return;
+    }
+
+    const uint32_t B          = c->block_rows;
+    const uint32_t my_rows    = r1 - r0;
+    const uint32_t n_steps    = (my_rows + B - 1u) / B;
+    const size_t   row_bytes  = c->row_bytes;
+    const size_t   row_al     = c->row_aligned;
+    const size_t   slot_bytes = c->slot_bytes;
+    const bool     has_beta   = c->has_beta;
+
+    uint8_t * base       = c->vtcm_work + (size_t) ith * c->hvx_stride;
+    uint8_t * v_alpha[2] = { base + 0u * slot_bytes, base + 1u * slot_bytes };
+    uint8_t * v_gate[2]  = { base + 2u * slot_bytes, base + 3u * slot_bytes };
+    uint8_t * v_bin[2]   = { has_beta ? (base + 4u * slot_bytes) : NULL,
+                             has_beta ? (base + 5u * slot_bytes) : NULL };
+    uint8_t * v_bout[2]  = { has_beta ? (base + 6u * slot_bytes) : NULL,
+                             has_beta ? (base + 7u * slot_bytes) : NULL };
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t s = 0; s < n_steps && s < 2u; ++s) {
+        const uint32_t row = r0 + s * B;
+        const uint32_t cb  = MIN(B, r1 - row);
+
+        dma_queue_push(dma_q, dma_make_data(c->dst_gate_data, v_gate[s]), row_bytes, row_al, row_bytes, 0);
+        if (has_beta) {
+            dma_queue_push(dma_q, dma_make_data(c->dst_beta_data, v_bout[s]), row_bytes, row_al, row_bytes, 0);
+        }
+
+        dma_queue_push(dma_q, dma_make_data(v_alpha[s], c->alpha_data + (uint64_t) row * c->alpha_stride),
+                       row_al, c->alpha_stride, row_bytes, cb);
+        if (has_beta) {
+            dma_queue_push(dma_q, dma_make_data(v_bin[s], c->beta_src_data + (uint64_t) row * c->beta_stride),
+                           row_al, c->beta_stride, row_bytes, cb);
+        }
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t s   = step & 1u;
+        const uint32_t row = r0 + step * B;
+        const uint32_t cb  = MIN(B, r1 - row);
+
+        dma_queue_pop(dma_q);
+        if (has_beta) {
+            dma_queue_pop(dma_q);
+        }
+        dma_queue_pop(dma_q);
+        if (has_beta) {
+            dma_queue_pop(dma_q);
+        }
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
+        for (uint32_t r = 0; r < cb; ++r) {
+            const uint8_t * a_ptr = v_alpha[s] + (size_t) r * row_al;
+            uint8_t       * g_ptr = v_gate[s]  + (size_t) r * row_al;
+            hvx_gdn_gate_row_f32(g_ptr, a_ptr, c->vtcm_bias, c->vtcm_scale, c->H);
+            if (has_beta) {
+                const uint8_t * bi_ptr = v_bin[s]  + (size_t) r * row_al;
+                uint8_t       * bo_ptr = v_bout[s] + (size_t) r * row_al;
+                hvx_sigmoid_f32_aa(bo_ptr, bi_ptr, c->H);
+            }
+        }
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
+
+        dma_queue_push(dma_q, dma_make_data(c->dst_gate_data + (uint64_t) row * row_bytes, v_gate[s]),
+                       row_bytes, row_al, row_bytes, cb);
+        if (has_beta) {
+            dma_queue_push(dma_q, dma_make_data(c->dst_beta_data + (uint64_t) row * row_bytes, v_bout[s]),
+                           row_bytes, row_al, row_bytes, cb);
+        }
+
+        if (step + 2u < n_steps) {
+            const uint32_t nrow = r0 + (step + 2u) * B;
+            const uint32_t ncb  = MIN(B, r1 - nrow);
+            dma_queue_push(dma_q, dma_make_data(v_alpha[s], c->alpha_data + (uint64_t) nrow * c->alpha_stride),
+                           row_al, c->alpha_stride, row_bytes, ncb);
+            if (has_beta) {
+                dma_queue_push(dma_q, dma_make_data(v_bin[s], c->beta_src_data + (uint64_t) nrow * c->beta_stride),
+                               row_al, c->beta_stride, row_bytes, ncb);
+            }
+        }
+    }
+
+    dma_queue_flush(dma_q);
+}
+
+static int op_unary_gdn_gate_prep(struct htp_ops_context * octx) {
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const int32_t variant = octx->op_params[15];
+    if (variant != HTP_UNARY_VARIANT_ADD_SOFTPLUS &&
+        variant != HTP_UNARY_VARIANT_GDN_GATE_PREP &&
+        variant != HTP_UNARY_VARIANT_GDN_GATE_BETA) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const bool has_scale = (variant == HTP_UNARY_VARIANT_GDN_GATE_PREP ||
+                            variant == HTP_UNARY_VARIANT_GDN_GATE_BETA);
+    const bool has_beta  = (variant == HTP_UNARY_VARIANT_GDN_GATE_BETA);
+
+    const struct htp_tensor * alpha    = octx->src[0];
+    const struct htp_tensor * dt_bias  = octx->src[1];
+    const struct htp_tensor * ssm_a    = has_scale ? octx->src[2] : NULL;
+    const struct htp_tensor * beta_src = has_beta  ? octx->src[3] : NULL;
+    const struct htp_tensor * dst_gate = octx->dsts[0];
+    const struct htp_tensor * dst_beta = has_beta  ? octx->dsts[1] : NULL;
+
+    if (!alpha || !dt_bias || !dst_gate) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (has_scale && !ssm_a) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (has_beta && (!beta_src || !dst_beta)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    if (alpha->type != HTP_TYPE_F32 || dt_bias->type != HTP_TYPE_F32 || dst_gate->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (has_scale && ssm_a->type != HTP_TYPE_F32) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (has_beta && (beta_src->type != HTP_TYPE_F32 || dst_beta->type != HTP_TYPE_F32)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const uint32_t H = alpha->ne[0];
+    if (H == 0) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (dt_bias->ne[0] != H || dt_bias->ne[1] != 1 || dt_bias->ne[2] != 1 || dt_bias->ne[3] != 1 ||
+        !htp_tensor_is_contiguous(dt_bias, (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (has_scale &&
+        (ssm_a->ne[0] != H || ssm_a->ne[1] != 1 || ssm_a->ne[2] != 1 || ssm_a->ne[3] != 1 ||
+         !htp_tensor_is_contiguous(ssm_a, (uint32_t) sizeof(float)))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (dst_gate->ne[0] != alpha->ne[0] || dst_gate->ne[1] != alpha->ne[1] ||
+        dst_gate->ne[2] != alpha->ne[2] || dst_gate->ne[3] != alpha->ne[3] ||
+        !htp_tensor_is_contiguous(dst_gate, (uint32_t) sizeof(float))) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    uint32_t nrows = 0;
+    size_t alpha_stride = 0;
+    if (!htp_unary_gdn_extract_row_stride_f32(
+            alpha->ne[0], alpha->ne[1], alpha->ne[2], alpha->ne[3],
+            alpha->nb[0], alpha->nb[1], alpha->nb[2], alpha->nb[3],
+            &nrows, &alpha_stride)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    size_t beta_stride = 0;
+    if (has_beta) {
+        if (!htp_tensor_is_contiguous(dst_beta, (uint32_t) sizeof(float))) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        uint32_t beta_nrows = 0;
+        const bool beta_4d = (alpha->ne[3] == 1 &&
+                              beta_src->ne[0] == 1 && beta_src->ne[1] == H &&
+                              beta_src->ne[2] == alpha->ne[1] && beta_src->ne[3] == alpha->ne[2] &&
+                              dst_beta->ne[0] == 1 && dst_beta->ne[1] == H &&
+                              dst_beta->ne[2] == alpha->ne[1] && dst_beta->ne[3] == alpha->ne[2]);
+        const bool beta_3d = (beta_src->ne[0] == H && beta_src->ne[1] == alpha->ne[1] &&
+                              beta_src->ne[2] == alpha->ne[2] && beta_src->ne[3] == alpha->ne[3] &&
+                              dst_beta->ne[0] == H && dst_beta->ne[1] == alpha->ne[1] &&
+                              dst_beta->ne[2] == alpha->ne[2] && dst_beta->ne[3] == alpha->ne[3]);
+        if (beta_4d) {
+            if (!htp_unary_gdn_extract_row_stride_f32(
+                    beta_src->ne[1], beta_src->ne[2], beta_src->ne[3], 1,
+                    beta_src->nb[1], beta_src->nb[2], beta_src->nb[3], 0,
+                    &beta_nrows, &beta_stride)) {
+                return HTP_STATUS_NO_SUPPORT;
+            }
+        } else if (beta_3d) {
+            if (!htp_unary_gdn_extract_row_stride_f32(
+                    beta_src->ne[0], beta_src->ne[1], beta_src->ne[2], beta_src->ne[3],
+                    beta_src->nb[0], beta_src->nb[1], beta_src->nb[2], beta_src->nb[3],
+                    &beta_nrows, &beta_stride)) {
+                return HTP_STATUS_NO_SUPPORT;
+            }
+        } else {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        if (beta_nrows != nrows) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    }
+
+    const uint32_t max_hvx = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
+    struct htp_unary_gdn_layout L;
+    if (!htp_unary_gdn_solve_layout(&L, H, nrows, has_scale, has_beta, max_hvx, octx->ctx->vtcm_size)) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+    if (!htp_ops_context_set_n_hvx(octx, L.n_hvx)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    uint8_t * vtcm_root  = (uint8_t *) octx->ctx->vtcm_base;
+    uint8_t * vtcm_bias  = vtcm_root;
+    uint8_t * vtcm_scale = has_scale ? (vtcm_root + L.row_aligned) : NULL;
+
+    dma_queue * dma0 = octx->ctx->dma[0];
+    dma_queue_push(dma0, dma_make_data(vtcm_bias, dt_bias->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
+    if (has_scale) {
+        dma_queue_push(dma0, dma_make_data(vtcm_scale, ssm_a->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
+    }
+    dma_queue_flush(dma0);
+
+    struct htp_gdn_gate_prep_ctx ctx;
+    ctx.alpha_data    = alpha->data;
+    ctx.beta_src_data = has_beta ? beta_src->data : 0;
+    ctx.dst_gate_data = dst_gate->data;
+    ctx.dst_beta_data = has_beta ? dst_beta->data : 0;
+    ctx.vtcm_bias     = vtcm_bias;
+    ctx.vtcm_scale    = vtcm_scale;
+    ctx.vtcm_work     = vtcm_root + L.hdr_bytes;
+    ctx.alpha_stride  = alpha_stride;
+    ctx.beta_stride   = beta_stride;
+    ctx.row_bytes     = L.row_bytes;
+    ctx.row_aligned   = L.row_aligned;
+    ctx.slot_bytes    = L.slot_bytes;
+    ctx.hvx_stride    = L.hvx_stride;
+    ctx.H             = H;
+    ctx.nrows         = nrows;
+    ctx.block_rows    = L.block_rows;
+    ctx.has_beta      = has_beta;
+
+    work_queue_run(octx->ctx->hvx_queue, gdn_gate_prep_thread, &ctx, L.n_hvx);
+    return HTP_STATUS_OK;
+}
+
 int op_unary(struct htp_ops_context * octx) {
+    if (octx->op == HTP_OP_UNARY_SOFTPLUS && octx->op_params[15] != HTP_UNARY_VARIANT_NONE) {
+        return op_unary_gdn_gate_prep(octx);
+    }
+
     switch (octx->src[0]->type) {
         case HTP_TYPE_F32:
         case HTP_TYPE_F16:

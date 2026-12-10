@@ -286,11 +286,15 @@ static void sim_prep(sim_mmap (&tab)[kMaxMmaps], sim_buf * bufs, uint32_t n, uin
 
 static void test_opbuf_stats_contract() {
     // 0) ABI: sizes are pinned and a legacy/short response is rejected.  The
-    //    pre-T-0304 htp_opbatch_rsp was 88 bytes (no magic, no counters).
+    //    pre-T-0304 htp_opbatch_rsp was 88 bytes (no magic, no counters);
+    //    OPS1 was 168 bytes; OPS2 appends 24-byte htp_dma_stats -> 192 bytes.
     EXPECT_U64(sizeof(htp_opbuf_stats), 72);
-    EXPECT_U64(sizeof(htp_opbatch_rsp), 168);
+    EXPECT_U64(sizeof(htp_dma_stats), 24);
+    EXPECT_U64(sizeof(htp_opbatch_req), 32);
+    EXPECT_U64(sizeof(htp_opbatch_rsp), 192);
     EXPECT_TRUE(htp_opbatch_rsp_size_ok(sizeof(htp_opbatch_rsp), 1));
     EXPECT_TRUE(!htp_opbatch_rsp_size_ok(88, 1));
+    EXPECT_TRUE(!htp_opbatch_rsp_size_ok(168, 1));
     EXPECT_TRUE(!htp_opbatch_rsp_size_ok(sizeof(htp_opbatch_rsp), 2));
     EXPECT_TRUE(htp_opbatch_rsp_magic_ok(HTP_OPBATCH_ABI_MAGIC));
     EXPECT_TRUE(!htp_opbatch_rsp_magic_ok(0));

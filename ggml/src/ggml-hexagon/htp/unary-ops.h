@@ -1,10 +1,28 @@
 #ifndef HTP_UNARY_OPS_H
 #define HTP_UNARY_OPS_H
 
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+
 #include "hex-common.h"
 #include "hex-fastdiv.h"
 #include "htp-ops.h"
 #include "htp-vtcm.h"
+
+// Optional affine scale fusion flags carried in op_params[15] for UNARY_SILU / UNARY_SIGMOID:
+//   PRE_SCALE:  x' = pre_scale * x  (float in op_params[1])
+//   POST_SCALE: y' = post_scale * y (float in op_params[2])
+#define HTP_UNARY_FLAG_PRE_SCALE  (1 << 0)
+#define HTP_UNARY_FLAG_POST_SCALE (1 << 1)
+
+// Opt-in fused variants selected via op_params[15] for UNARY_SOFTPLUS
+// (ggml zeroes op_params[1..15] for GGML_OP_UNARY).
+#define HTP_UNARY_VARIANT_NONE           0
+#define HTP_UNARY_VARIANT_ADD_SOFTPLUS   1  // dst = softplus(src0 + src1_bcast)
+#define HTP_UNARY_VARIANT_GDN_GATE_PREP  2  // dst = softplus(src0 + src1_bcast) * src2_bcast
+#define HTP_UNARY_VARIANT_GDN_GATE_BETA  3  // dst0 = softplus(src0 + src1_bcast) * src2_bcast; dst1 = sigmoid(src3)
 
 // Op-specific struct for precomputed unary params
 struct htp_unary_kernel_params {
@@ -226,6 +244,155 @@ static inline void htp_unary_solve_layout(
 
     *out_col_tile = col_tile;
     *out_vtcm_row_per_hvx = (uint32_t) vtcm_row_per_hvx;
+}
+
+// Validate that a 4D F32 tensor is a flat 2D array of (ne1 * ne2 * ne3) rows of ne0 contiguous
+// floats with a single constant row stride <= 0xFFFF bytes (fits a single 2D DMA descriptor on
+// all Hexagon archs). Used by both host fusion matching and DSP execution for GDN gate/beta prep.
+static inline bool htp_unary_gdn_extract_row_stride_f32(
+    uint32_t ne0, uint32_t ne1, uint32_t ne2, uint32_t ne3,
+    size_t nb0, size_t nb1, size_t nb2, size_t nb3,
+    uint32_t * out_nrows, size_t * out_row_stride
+) {
+    if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) {
+        return false;
+    }
+    if (nb0 != sizeof(float)) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) ne0 * sizeof(float);
+    const uint64_t nrows64 = (uint64_t) ne1 * (uint64_t) ne2 * (uint64_t) ne3;
+    if (nrows64 == 0 || nrows64 > 0xFFFFFFFFu) {
+        return false;
+    }
+
+    size_t stride = row_bytes;
+    bool have_stride = false;
+    if (ne1 > 1) {
+        if (nb1 < row_bytes) {
+            return false;
+        }
+        stride = nb1;
+        have_stride = true;
+    }
+    if (ne2 > 1) {
+        if (have_stride) {
+            if (nb2 != stride * (size_t) ne1) {
+                return false;
+            }
+        } else {
+            if (nb2 < row_bytes) {
+                return false;
+            }
+            stride = nb2;
+            have_stride = true;
+        }
+    }
+    if (ne3 > 1) {
+        if (have_stride) {
+            if (nb3 != stride * (size_t) ne1 * (size_t) ne2) {
+                return false;
+            }
+        } else {
+            if (nb3 < row_bytes) {
+                return false;
+            }
+            stride = nb3;
+            have_stride = true;
+        }
+    }
+    if (stride > 0xFFFFu) {
+        return false;
+    }
+
+    *out_nrows      = (uint32_t) nrows64;
+    *out_row_stride = stride;
+    return true;
+}
+
+struct htp_unary_gdn_layout {
+    uint32_t n_hvx;
+    uint32_t block_rows;
+    size_t   row_bytes;
+    size_t   row_aligned;
+    size_t   hdr_bytes;
+    size_t   slot_bytes;
+    size_t   hvx_stride;
+    size_t   total_bytes;
+};
+
+static inline bool htp_unary_gdn_solve_layout(
+    struct htp_unary_gdn_layout * L,
+    uint32_t H,
+    uint32_t nrows,
+    bool     has_scale,
+    bool     has_beta,
+    uint32_t max_hvx,
+    size_t   vtcm_size
+) {
+    memset(L, 0, sizeof(*L));
+    if (H == 0 || nrows == 0 || max_hvx == 0) {
+        return false;
+    }
+
+    const size_t row_bytes   = (size_t) H * sizeof(float);
+    const size_t row_aligned = hex_round_up(row_bytes, 128);
+    if (row_aligned > 0xFFFFu) {
+        return false;
+    }
+
+    const size_t hdr_bytes     = row_aligned * (has_scale ? 2u : 1u);
+    const size_t bufs_per_slot = has_beta ? 4u : 2u;
+    if (vtcm_size <= hdr_bytes) {
+        return false;
+    }
+
+    // Require at least ~2048 bytes of work per HVX thread to amortize work_queue_run sync.
+    // For H=32 (128B rows), nrows < 16 runs inline on thread 0 (zero thread wakeups).
+    const uint32_t min_rows_per_hvx = (row_bytes >= 2048u) ? 1u : (uint32_t) ((2048u + row_bytes - 1u) / row_bytes);
+    uint32_t n_hvx = nrows / min_rows_per_hvx;
+    if (n_hvx < 1u)      n_hvx = 1u;
+    if (n_hvx > max_hvx) n_hvx = max_hvx;
+    if (n_hvx > nrows)   n_hvx = nrows;
+
+    const size_t avail = vtcm_size - hdr_bytes;
+    while (n_hvx > 1u && (size_t) n_hvx * 2u * bufs_per_slot * row_aligned > avail) {
+        n_hvx--;
+    }
+
+    const size_t max_block_vtcm = avail / ((size_t) n_hvx * 2u * bufs_per_slot * row_aligned);
+    if (max_block_vtcm == 0) {
+        return false;
+    }
+
+    const uint32_t rows_per_hvx = (nrows + n_hvx - 1u) / n_hvx;
+    uint32_t block_rows = rows_per_hvx;
+    if (rows_per_hvx > 16u) {
+        uint32_t half = rows_per_hvx / 2u;
+        if (half > 32u) {
+            half = 32u;
+        }
+        block_rows = half;
+    }
+    if ((size_t) block_rows > max_block_vtcm) {
+        block_rows = (uint32_t) max_block_vtcm;
+    }
+    if (block_rows > 0xFFFFu) {
+        block_rows = 0xFFFFu;
+    }
+    if (block_rows == 0) {
+        return false;
+    }
+
+    L->n_hvx       = n_hvx;
+    L->block_rows  = block_rows;
+    L->row_bytes   = row_bytes;
+    L->row_aligned = row_aligned;
+    L->hdr_bytes   = hdr_bytes;
+    L->slot_bytes  = (size_t) block_rows * row_aligned;
+    L->hvx_stride  = 2u * bufs_per_slot * L->slot_bytes;
+    L->total_bytes = hdr_bytes + (size_t) n_hvx * L->hvx_stride;
+    return L->total_bytes <= vtcm_size;
 }
 
 #endif /* HTP_UNARY_OPS_H */

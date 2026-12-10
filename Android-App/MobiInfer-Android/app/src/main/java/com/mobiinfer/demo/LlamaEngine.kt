@@ -33,6 +33,7 @@ import java.net.URL
 import java.nio.channels.FileLock
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
@@ -53,7 +54,7 @@ sealed class LlamaState {
 class LlamaEngine private constructor(
     private val context: Context,
     private val nativeLibDir: String
-) {
+) : MoeMemoryPressure.Owner {
 
     companion object {
         private val TAG = LlamaEngine::class.java.simpleName
@@ -90,6 +91,8 @@ class LlamaEngine private constructor(
         private const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
         private const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
         private const val KEY_CONTEXT_SIZE = "context_size_tokens"
+        private const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
+        private const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
         const val MIN_MEMORY_BUDGET_MB = 5200
         const val DEFAULT_MEMORY_BUDGET_MB = 10200
         const val ABSOLUTE_MAX_MEMORY_BUDGET_MB = 13000
@@ -105,6 +108,23 @@ class LlamaEngine private constructor(
         const val DEFAULT_CONTEXT_SIZE = 4096
         const val MAX_CONTEXT_SIZE = 16384
         const val CONTEXT_SIZE_STEP = 1024
+
+        // Adaptive DMA transfer pacing modes (P1-I.1):
+        //   0 = off (foreground active chat, zero overhead)
+        //   1 = host vddrbw sysfs + AP DSP slack
+        //   2 = pure DSP autonomous (zero sysfs)
+        //   3 = hybrid (host vddrbw + DSP autonomous fallback)
+        const val DMA_PACE_MODE_OFF = 0
+        const val DMA_PACE_MODE_HOST = 1
+        const val DMA_PACE_MODE_DSP_AUTO = 2
+        const val DMA_PACE_MODE_HYBRID = 3
+
+        // MoE memory pressure thresholds (MB / ms); overridable via
+        // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
+        const val PRESSURE_LOW_MB = 2500
+        const val PRESSURE_HIGH_MB = 3800
+        const val PRESSURE_NEED_MB = 600
+        const val PRESSURE_COOLDOWN_MS = 500
 
         /**
          * Upper bound for the runtime memory budget on this device.
@@ -171,6 +191,23 @@ class LlamaEngine private constructor(
             val editor = prefs(context).edit().putInt(KEY_CONTEXT_SIZE, value)
             if (value != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
             editor.apply()
+        }
+
+        fun isElasticResizeEnabled(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_ELASTIC_RESIZE, false)
+
+        fun setElasticResizeEnabled(context: Context, enabled: Boolean) {
+            val current = isElasticResizeEnabled(context)
+            val editor = prefs(context).edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
+            if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
+            editor.apply()
+        }
+
+        fun isForegroundDmaPacingEnabled(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_DMA_PACING, false)
+
+        fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) {
+            prefs(context).edit().putBoolean(KEY_DMA_PACING, enabled).apply()
         }
 
         /** Returns true once after a load-time setting changed. */
@@ -445,12 +482,14 @@ class LlamaEngine private constructor(
         }
 
         /**
-         * Whether chat models are told about the generate_image tool. Off
-         * means the model never hears about image generation; the chat-side
-         * text-to-image switch (for image checkpoints) is unaffected.
+         * Whether chat models are told about the generate_image tool. Off by
+         * default so regular chat stays concise (~190 fewer system-prompt tokens
+         * and closer to speculative-draft training distribution); users can
+         * enable it in ModelManagerActivity. The chat-side text-to-image switch
+         * (for image checkpoints) is unaffected.
          */
         fun isImageToolEnabled(context: Context): Boolean =
-            prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, true)
+            prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, false)
 
         fun setImageToolEnabled(context: Context, enabled: Boolean) {
             prefs(context).edit().putBoolean(KEY_IMAGE_CHAT_TOOL, enabled).apply()
@@ -519,13 +558,20 @@ class LlamaEngine private constructor(
          */
         fun applyDefaultModelIfNeeded(context: Context) {
             val prefs = prefs(context)
-            if (prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null) == ModelInfo.DEFAULT_MODEL.id) return
+            val prevApplied = prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null)
+            if (prevApplied == ModelInfo.DEFAULT_MODEL.id) return
             val current = prefs.getString(KEY_SELECTED_MODEL, null)
             val editor = prefs.edit().putString(KEY_DEFAULT_MODEL_APPLIED, ModelInfo.DEFAULT_MODEL.id)
-            // No stored selection at all: a fresh install, take the default.
-            // Anything else is either this rollover's own bookkeeping or a
-            // manual pick (setSelectedModel() records it), which is kept.
-            if (current == null) {
+            // Roll forward to the new default on fresh installs, or when the
+            // user is still sitting on the previous auto-applied default and
+            // has not downloaded it yet. Any downloaded or manually picked
+            // model is preserved.
+            val currentModel = current?.let { id -> ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id } }
+            val untouchedDefault = current != null &&
+                prevApplied != null &&
+                current == prevApplied &&
+                (currentModel == null || !modelsExist(context, currentModel))
+            if (current == null || untouchedDefault) {
                 editor.putString(KEY_SELECTED_MODEL, ModelInfo.DEFAULT_MODEL.id)
             }
             editor.apply()
@@ -869,6 +915,67 @@ class LlamaEngine private constructor(
         /** True when some bytes are present but the model is still incomplete. */
         fun isPartial(context: Context, model: ModelInfo): Boolean =
             !modelsExist(context, model) && downloadedBytes(context, model) > 0L
+
+        // Cache of (file length + mtime) -> SHA-256 plus per-path lock so
+        // concurrent UI refreshes coalesce on one hash pass and transient I/O
+        // races (concurrent delete/download) never crash the caller.
+        private val fileSha256Cache =
+            java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+        private val fileSha256Locks =
+            java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        private fun cachedSha256(file: File): String? {
+            val key = file.absolutePath
+            val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
+            synchronized(lock) {
+                if (!file.isFile || !file.canRead()) return null
+                val fingerprint = "${file.length()}:${file.lastModified()}"
+                val cached = fileSha256Cache[key]
+                if (cached != null && cached.first == fingerprint) {
+                    return cached.second
+                }
+                val digest = runCatching { computeDigest(file, "SHA-256") }.getOrNull()
+                    ?: return null
+                fileSha256Cache[key] = fingerprint to digest
+                return digest
+            }
+        }
+
+        /**
+         * True when [model] is fully present on disk but its installed expert
+         * manifest differs from [ModelInfo.expertsManifestSha256] (for example,
+         * a legacy non-compact Qwen4 Q3_K download after switching to Q3_K Compact).
+         */
+        fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean {
+            val expected = model.expertsManifestSha256 ?: return false
+            val expertsDir = model.expertsDirectory ?: return false
+            if (!modelsExist(context, model)) return false
+            val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
+            val digest = cachedSha256(manifest) ?: return false
+            return !digest.equals(expected, ignoreCase = true)
+        }
+
+        /**
+         * True when [model] is fully present on disk but its installed draft
+         * differs from [ModelInfo.draftSha256] (e.g. an older DFlash2 draft
+         * before on-policy Q2_K fine-tuning).
+         */
+        fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean {
+            val expected = model.draftSha256 ?: return false
+            val draftName = model.draftFileName ?: return false
+            if (!modelsExist(context, model)) return false
+            val draft = File(modelDirFor(context, model), draftName)
+            val digest = cachedSha256(draft) ?: return false
+            return !digest.equals(expected, ignoreCase = true)
+        }
+
+        /**
+         * True when [model] is fully present on disk (so it remains runnable
+         * and deletable) but either its expert manifest or its draft GGUF
+         * differs from the pinned upstream SHA-256.
+         */
+        fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
+            hasExpertsManifestUpdate(context, model) || hasDraftUpdate(context, model)
 
         private fun missingExpertFile(context: Context, model: ModelInfo): File? {
             // Bundle payloads are enumerated by the SHA256SUMS manifest, so the
@@ -1311,7 +1418,13 @@ class LlamaEngine private constructor(
                 val msBase = model.msRepo?.takeIf { it.isNotBlank() }
                     ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
                     ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
-                downloadBundle(context, dir, msBase, bundleManifest, sink)
+                val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
+                val clearingLegacyManifest = hasExpertsManifestUpdate(context, model)
+                downloadBundle(
+                    context, dir, msBase, bundleManifest, sink,
+                    deferManifestPath = manifestRelativePath,
+                    clearLegacyManifest = clearingLegacyManifest,
+                )
                 model.supplementalDraftSha256?.let { checksum ->
                     val draft = File(dir, requireNotNull(model.draftFileName))
                     val parent = requireNotNull(draft.parentFile)
@@ -2065,11 +2178,30 @@ class LlamaEngine private constructor(
             msBase: String,
             manifestName: String,
             sink: ProgressSink,
+            deferManifestPath: String? = null,
+            clearLegacyManifest: Boolean = false,
         ) {
             val manifestUrl = URL("$msBase/$manifestName")
             Log.i(TAG, "Fetching bundle manifest: $manifestUrl")
-            val entries = fetchChecksumManifest(manifestUrl)
-            if (entries.isEmpty()) throw RuntimeException("Empty bundle manifest: $manifestName")
+            val rawEntries = fetchChecksumManifest(manifestUrl)
+            if (rawEntries.isEmpty()) throw RuntimeException("Empty bundle manifest: $manifestName")
+            // Always commit `<expertsDir>/manifest.json` last so a paused
+            // mid-update download never leaves a mixed expert directory marked
+            // ready. Delete the legacy manifest only after the remote manifest
+            // fetch succeeded, so an offline Update tap preserves a runnable
+            // legacy bundle.
+            val entries = if (deferManifestPath != null) {
+                rawEntries.filterNot { it.second == deferManifestPath } +
+                    rawEntries.filter { it.second == deferManifestPath }
+            } else {
+                rawEntries
+            }
+            if (clearLegacyManifest && deferManifestPath != null) {
+                val oldManifest = File(dir, deferManifestPath)
+                if (oldManifest.exists() && oldManifest.delete()) {
+                    Log.i(TAG, "Cleared legacy $deferManifestPath before in-place bundle update")
+                }
+            }
             sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
             entries.forEachIndexed { index, (sha256, relativePath) ->
                 val target = File(dir, relativePath)
@@ -2139,6 +2271,15 @@ class LlamaEngine private constructor(
     private val llamaDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
 
+    // Context-owner pressure requests (serialized on llamaDispatcher).
+    private val pressureScheduled = AtomicBoolean(false)
+    @Volatile
+    private var pressureEpoch = 0L
+    @Volatile
+    private var inferenceActive = false
+    @Volatile
+    private var nativeModelReady = false
+
     private class NativeCallTimeoutException(
         message: String,
         cause: Throwable,
@@ -2203,9 +2344,41 @@ class LlamaEngine private constructor(
     @Volatile
     private var _readyForSystemPrompt = false
 
+    private val dmaPaceLock = Any()
+    private var nativeLoaded = false
+    private var pendingDmaPaceMode = DMA_PACE_MODE_OFF
+
+    fun setDmaPaceMode(mode: Int) {
+        val clamped = mode.coerceIn(DMA_PACE_MODE_OFF, DMA_PACE_MODE_HYBRID)
+        synchronized(dmaPaceLock) {
+            pendingDmaPaceMode = clamped
+            if (nativeLoaded) {
+                try {
+                    setDmaPaceModeNative(clamped)
+                } catch (e: UnsatisfiedLinkError) {
+                    Log.w(TAG, "setDmaPaceModeNative unavailable", e)
+                }
+            }
+        }
+    }
+
+    fun getDmaPaceMode(): Int {
+        synchronized(dmaPaceLock) {
+            if (!nativeLoaded) return pendingDmaPaceMode
+            return try {
+                getDmaPaceModeNative()
+            } catch (e: UnsatisfiedLinkError) {
+                pendingDmaPaceMode
+            }
+        }
+    }
+
     private external fun init(nativeLibDir: String)
+    private external fun setDmaPaceModeNative(mode: Int)
+    private external fun getDmaPaceModeNative(): Int
     private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
+    private external fun setElasticResizeEnabledNative(enabled: Boolean)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
     // the semantics; the upper layer should pass MIN_IMAGE_SLICE..MAX_IMAGE_SLICE.
     private external fun loadMmproj(mmprojPath: String, imageMaxSliceNums: Int): Int
@@ -2256,6 +2429,17 @@ class LlamaEngine private constructor(
     private external fun nativeCancelGeneration()
     private external fun unload()
     private external fun shutdown()
+    private external fun nativePressureStep(
+        lowMb: Int,
+        highMb: Int,
+        needMb: Int,
+        cooldownMs: Int,
+        requestedAtMs: Long
+    ): LongArray
+    private external fun nativePressureNotify(requestedAtMs: Long)
+    private external fun nativePressureHandledAtMs(): Long
+    private external fun nativePressureCancel()
+    private external fun nativeMoeStats(): String
 
     init {
         llamaScope.launch {
@@ -2280,6 +2464,10 @@ class LlamaEngine private constructor(
 
                 System.loadLibrary("mobiinfer")
                 init(nativeLibDir)
+                synchronized(dmaPaceLock) {
+                    nativeLoaded = true
+                    setDmaPaceModeNative(pendingDmaPaceMode)
+                }
                 _state.value = LlamaState.Initialized
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
             } catch (e: LinkageError) {
@@ -2328,6 +2516,7 @@ class LlamaEngine private constructor(
                     }
                 }
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
+                setElasticResizeEnabledNative(isElasticResizeEnabled(context))
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), getContextSize(context))
                 }.let {
@@ -2375,8 +2564,10 @@ class LlamaEngine private constructor(
                 _cancelGeneration = false
                 setEnableThinkingNative(getEnableThinking(context))
                 _state.value = LlamaState.ModelReady
+                attachPressureOwner()
             } catch (e: Exception) {
                 Log.e(TAG, (e.message ?: "Error loading model") + "\n" + pathToModel, e)
+                detachPressureOwner()
                 if (e !is NativeCallTimeoutException) {
                     unload()
                 }
@@ -2475,6 +2666,7 @@ class LlamaEngine private constructor(
             }
             Log.i(TAG, "System prompt processed! Awaiting user prompt...")
             _state.value = LlamaState.ModelReady
+            consumePendingPressure()
         }
 
     suspend fun prefillImage(imageData: ByteArray) =
@@ -2493,6 +2685,7 @@ class LlamaEngine private constructor(
             }
             Log.i(TAG, "Image prefilled!")
             _state.value = LlamaState.ModelReady
+            consumePendingPressure()
         }
 
     suspend fun resetPerformanceStats() = withContext(llamaDispatcher) {
@@ -2599,6 +2792,7 @@ class LlamaEngine private constructor(
                 setImageMaxSliceNumsNative(savedSliceCap)
             }
             _state.value = LlamaState.ModelReady
+            runCatching { consumePendingPressure() }
         }
     }
 
@@ -2619,6 +2813,7 @@ class LlamaEngine private constructor(
             }
             _readyForSystemPrompt = true
             Log.i(TAG, "Context fully reset - context recreated, ready for new conversation")
+            consumePendingPressure()
         }
 
     /**
@@ -2661,6 +2856,116 @@ class LlamaEngine private constructor(
             throw IllegalStateException("Failed to restore conversation (code: $result)")
         }
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${images.size} images")
+        consumePendingPressure()
+    }
+
+    // ------------------------------------------------------------------
+    // MoE memory pressure controller (owner callbacks & safe points).
+    // ------------------------------------------------------------------
+    override fun onPressureRequested(request: MoePressureRequest) {
+        if (!nativeModelReady) return
+        if (request.reason.actionable) {
+            runCatching { nativePressureNotify(request.requestedAtMs) }
+        }
+        if (!pressureScheduled.compareAndSet(false, true)) return
+        llamaScope.launch {
+            try {
+                consumePendingPressure()
+            } finally {
+                pressureScheduled.set(false)
+            }
+            // Close the narrow lost-wakeup window if another request arrived
+            // between takeIfCurrent() and finally.
+            val pending = MoeMemoryPressure.snapshot().pending
+            if (pending != null && nativeModelReady && !inferenceActive) {
+                onPressureRequested(pending)
+            }
+        }
+    }
+
+    private suspend fun consumePendingPressure() {
+        if (!nativeModelReady || inferenceActive) return
+        if (_state.value !is LlamaState.ModelReady) return
+        val epoch = pressureEpoch
+        if (epoch <= 0L) return
+        val request = MoeMemoryPressure.takeIfCurrent(epoch) ?: return
+        if (!request.reason.actionable) {
+            Log.i(TAG, "MoE pressure hint consumed without budget action: " +
+                "id=${request.id} reason=${request.reason} epoch=${request.epoch}")
+            return
+        }
+        if (!nativeModelReady || inferenceActive) {
+            MoeMemoryPressure.requeue(request)
+            return
+        }
+        val handled = runCatching { nativePressureHandledAtMs() }.getOrDefault(0L)
+        if (handled >= request.requestedAtMs) {
+            Log.i(TAG, "MoE pressure request id=${request.id} already handled on the " +
+                "decode-owner thread (handled_ms=$handled, requested_ms=${request.requestedAtMs})")
+            return
+        }
+        executePressureStep(request)
+    }
+
+    private fun executePressureStep(request: MoePressureRequest) {
+        val queuedMs = (System.nanoTime() / 1_000_000L) - request.requestedAtMs
+        val result = try {
+            nativePressureStep(
+                PRESSURE_LOW_MB,
+                PRESSURE_HIGH_MB,
+                PRESSURE_NEED_MB,
+                PRESSURE_COOLDOWN_MS,
+                request.requestedAtMs,
+            )
+        } catch (e: Throwable) {
+            Log.e(TAG, "MoE pressure step failed (id=${request.id})", e)
+            return
+        }
+        if (result.size < 7) {
+            Log.w(TAG, "MoE pressure step returned malformed result size=${result.size}")
+            return
+        }
+        val executed = result[0] == 1L
+        val busy = result[1] == 1L
+        val deltaBytes = result[2]
+        val windowBytes = result[3]
+        val poolBytes = result[4]
+        val fullBytes = result[5]
+        val generation = result[6]
+        Log.i(TAG, "MoE pressure step id=${request.id} epoch=${request.epoch} " +
+            "reason=${request.reason} attempts=${request.attempts} queued_ms=$queuedMs " +
+            "executed=$executed busy=$busy delta_bytes=$deltaBytes window_bytes=$windowBytes " +
+            "pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation")
+        if (busy) {
+            MoeMemoryPressure.requeue(request)
+        }
+    }
+
+    private fun logMoeStats(prefix: String) {
+        val stats = try {
+            nativeMoeStats()
+        } catch (e: Throwable) {
+            Log.w(TAG, "$prefix: nativeMoeStats failed", e)
+            return
+        }
+        Log.i(TAG, "$prefix: $stats")
+    }
+
+    private fun attachPressureOwner() {
+        nativeModelReady = true
+        pressureEpoch = MoeMemoryPressure.attach(this)
+        Log.i(TAG, "MoE pressure owner attached epoch=$pressureEpoch")
+        logMoeStats("MoE window stats after load")
+    }
+
+    private fun detachPressureOwner() {
+        if (nativeModelReady || pressureEpoch != 0L) {
+            Log.i(TAG, "MoE pressure owner detach; snapshot=${MoeMemoryPressure.snapshot()}")
+        }
+        nativeModelReady = false
+        pressureEpoch = 0L
+        runCatching { nativePressureCancel() }
+        MoeMemoryPressure.detach(this)
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
@@ -2680,6 +2985,7 @@ class LlamaEngine private constructor(
         }
 
         try {
+            inferenceActive = true
             _cancelGeneration = false
             Log.i(TAG, "Sending user prompt...")
             _readyForSystemPrompt = false
@@ -2716,6 +3022,9 @@ class LlamaEngine private constructor(
             runCatching { nativeCancelGeneration() }
             _state.value = LlamaState.Error(e)
             throw e
+        } finally {
+            inferenceActive = false
+            runCatching { consumePendingPressure() }
         }
     }.flowOn(llamaDispatcher)
 
@@ -2747,6 +3056,7 @@ class LlamaEngine private constructor(
             return
         }
         if (_state.value is LlamaState.ModelReady || _state.value is LlamaState.Error) {
+            detachPressureOwner()
             Log.i(TAG, "Unloading model...")
             _readyForSystemPrompt = false
             _mmprojLoaded = false
@@ -2759,6 +3069,7 @@ class LlamaEngine private constructor(
     }
 
     fun resetToInitialized() {
+        detachPressureOwner()
         loadedModelId = null
         _mmprojLoaded = false
         _readyForSystemPrompt = false
@@ -2780,6 +3091,7 @@ class LlamaEngine private constructor(
         runBlocking(llamaDispatcher) {
             when (val state = _state.value) {
                 is LlamaState.ModelReady -> {
+                    detachPressureOwner()
                     Log.i(TAG, "Unloading model and free resources...")
                     _readyForSystemPrompt = false
                     _mmprojLoaded = false
@@ -2790,6 +3102,7 @@ class LlamaEngine private constructor(
                     Log.i(TAG, "Model unloaded!")
                 }
                 is LlamaState.Error -> {
+                    detachPressureOwner()
                     Log.i(TAG, "Resetting error states...")
                     unload()
                     loadedModelId = null
@@ -2809,6 +3122,7 @@ class LlamaEngine private constructor(
             return
         }
         runBlocking(llamaDispatcher) {
+            detachPressureOwner()
             _readyForSystemPrompt = false
             _mmprojLoaded = false
             when (_state.value) {
