@@ -8,7 +8,7 @@
 
 **Running a 35B-class MoE locally on a phone**
 
-[![Release](https://img.shields.io/badge/release-v0.4.8-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.9-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,7 +22,7 @@
 
 ## News
 
-- [2026.12.10] 🚀 **Qwen4-35B-A3B (Q2_K) is now the default mainline model**: reaches **34.1 tok/s** decode and **253–509 tok/s** long-context prefill on Snapdragon 8 Elite Gen 5, adds **Elastic Expert Cache** (~10 ms multi-GB memory reclaim) and **Adaptive DMA Pacing**; Qwen3.5-35B-A3B (Q2_K imatrix) decode improves to **29.8 tok/s**
+- [2026.12.10] 🚀 Released **MobiInfer-Android v0.4.9**: **Qwen4-35B-A3B (Q2_K)** becomes the default mainline model (**34.1 tok/s** decode, **253–509 tok/s** long-context prefill on Snapdragon 8 Elite Gen 5), adding **Elastic Expert Cache** and **Adaptive DMA Pacing**; Qwen3.5-35B-A3B (Q2_K imatrix) decode reaches **29.8 tok/s**
 - [2026.12.04] 📦 Released **MobiInfer-Android v0.4.8**: Qwen4-35B-A3B inference on device plus DFlash2 speculative decoding
 - [2026.12.04] 🔥 **Day-0 support for Qwen4-35B-A3B** with in-app downloads and local inference on the Hexagon NPU
 - [2026.11.24] 📦 Released **MobiInfer-Android v0.4.7**: Qwen3.5-35B-A3B in three tiers, down to 15.1 GB
@@ -113,18 +113,13 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 |---|---|---|---|---:|---:|
 | **Qwen4-35B-A3B** | Q2_K tiled, LES + DFlash2 (Q4_0) | 8 Elite Gen5 | 77 | 60.1 | **34.1** |
 | **Qwen4-35B-A3B** | as above, with Elastic Expert Cache (Dynamic Window + Slab) | 8 Elite Gen5 | 77 | — | **33.3–34.5** |
-| **Qwen4-35B-A3B** | Q2_K tiled, LES + HMX chunked prefill (cold) | 8 Elite Gen5 | 1224 | **253.1** | — |
-| **Qwen4-35B-A3B** | Q2_K tiled, HMX chunked prefill (long context) | 8 Elite Gen5 | 3340 | **462.9–509.0** | — |
+| **Qwen4-35B-A3B** | Q2_K tiled, HMX chunked prefill (1.2K / 3.3K context) | 8 Elite Gen5 | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
 | **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen5 | — | — | **29.8** |
 | MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen5 | 41 | 24.57 | **31.1–31.2** |
-| MiniCPM-V 4.7 35B-A3B | as above, with other apps running | 8 Elite Gen5 | 41 | — | 29.2 |
-| MiniCPM-V 4.7 35B-A3B | Q3 tiled, H+2 pipeline + O_DIRECT + DSpark3 | 8 Elite Gen5 | 260 | 38.5 | 23.3 |
-| MiniCPM-V 4.7 35B-A3B | as above, with other apps running | 8 Elite Gen5 | 260 | — | 21.3–21.8 |
-| MiniCPM-V 4.7 35B-A3B | Q3, LES + DSpark | 8 Elite | 41 | 22.02 | 17.98 |
-| MiniCPM-V 4.7 35B-A3B | Q3, LES + DSpark | 8 Elite | 512 | 94.28 | 13.65 |
+| MiniCPM-V 4.7 35B-A3B | Q3 tiled, LES + DSpark | 8 Elite | 41 | 22.02 | 17.98 |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite | 512 | 1013.74 | 18.13 |
 
-> Notes: Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; MiniCPM-V 4.7 concurrency figures were re-measured with WeChat, the launcher and system services running (no force-stop), DSpark acceptance 83%.
+> Notes: Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; MiniCPM-V 4.7 (Q2_K) sustains **29.2 tok/s** alongside foreground apps.
 
 ---
 

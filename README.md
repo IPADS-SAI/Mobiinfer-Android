@@ -8,7 +8,7 @@
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.4.8-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.9-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20(HTP)-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,7 +22,7 @@
 
 ## 最新动态
 
-- [2026.12.10] 🚀 **Qwen4-35B-A3B（Q2_K）成为默认主线模型**：骁龙 8 Elite Gen5 实测解码达 **34.1 tok/s**、长上下文 Prefill 达 **253–509 tok/s**；新增**弹性专家缓存**（内存承压时 ~10 ms 回收 GB 级内存）与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
+- [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：**Qwen4-35B-A3B（Q2_K）**成为默认主线模型，骁龙 8 Elite Gen5 解码达 **34.1 tok/s**、长上下文 Prefill 达 **253–509 tok/s**；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
 - [2026.11.23] 🚀 发布 **MobiInfer-Android v0.4.6**，Q2 tiled 专家包让 35B-A3B 解码达到 31.1 tok/s
@@ -121,18 +121,13 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，打通了**�
 |---|---|---|---|---:|---:|
 | **Qwen4-35B-A3B** | Q2_K tiled，LES + DFlash2 (Q4_0) | 8 Elite Gen5 | 77 | 60.1 | **34.1** |
 | **Qwen4-35B-A3B** | 同上，开启弹性专家缓存（Dynamic Window + Slab） | 8 Elite Gen5 | 77 | — | **33.3–34.5** |
-| **Qwen4-35B-A3B** | Q2_K tiled，LES + HMX 分块 Prefill（冷启动） | 8 Elite Gen5 | 1224 | **253.1** | — |
-| **Qwen4-35B-A3B** | Q2_K tiled，HMX 分块 Prefill（长上下文） | 8 Elite Gen5 | 3340 | **462.9–509.0** | — |
+| **Qwen4-35B-A3B** | Q2_K tiled，HMX 分块 Prefill（1.2K / 3.3K 长上下文） | 8 Elite Gen5 | 1224 / 3340 | **253.1 / 462.9–509.0** | — |
 | **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix)，LES + DFlash | 8 Elite Gen5 | — | — | **29.8** |
 | MiniCPM-V 4.7 35B-A3B | Q2_K tiled，LES + DSpark | 8 Elite Gen5 | 41 | 24.57 | **31.1–31.2** |
-| MiniCPM-V 4.7 35B-A3B | 同上，App 前台运行时 | 8 Elite Gen5 | 41 | — | 29.2 |
-| MiniCPM-V 4.7 35B-A3B | Q3 tiled，H+2 跨层流水 + O_DIRECT + DSpark3 | 8 Elite Gen5 | 260 | 38.5 | 23.3 |
-| MiniCPM-V 4.7 35B-A3B | 同上，其他 App 前台运行时 | 8 Elite Gen5 | 260 | — | 21.3–21.8 |
-| MiniCPM-V 4.7 35B-A3B | Q3，LES + DSpark | 8 Elite | 41 | 22.02 | 17.98 |
-| MiniCPM-V 4.7 35B-A3B | Q3，LES + DSpark | 8 Elite | 512 | 94.28 | 13.65 |
+| MiniCPM-V 4.7 35B-A3B | Q3 tiled，LES + DSpark | 8 Elite | 41 | 22.02 | 17.98 |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite | 512 | 1013.74 | 18.13 |
 
-> 说明：Qwen4 弹性专家缓存可在系统内存紧张时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；MiniCPM-V 4.7 并发口径为微信、桌面、系统常驻服务运行中复测（未 force-stop），DSpark 接受率 83%。
+> 说明：Qwen4 弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；MiniCPM-V 4.7（Q2_K）在其他 App 前台并行时仍可保持 **29.2 tok/s**。
 
 ---
 
