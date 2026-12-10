@@ -180,7 +180,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             // The Hexagon HOST type uses the same DSP-accessible shared allocator
             // while avoiding speculative weight-layout allocation padding.
             const char * raw_state = std::getenv("LLAMA_Q4_RS_HOST_BUFFER");
-            if (raw_state && std::strcmp(raw_state, "1") == 0 &&
+            if (model.arch == LLM_ARCH_QWEN4EXP &&
+                    raw_state && std::strcmp(raw_state, "1") == 0 &&
                     std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0) {
                 auto host_buft = ggml_backend_dev_host_buffer_type(dev);
                 if (!host_buft || !ggml_backend_dev_supports_buft(dev, host_buft)) {

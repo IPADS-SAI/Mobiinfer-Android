@@ -123,7 +123,6 @@ class ModelManagerActivity : AppCompatActivity() {
         imageMode = readStoredMode()
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
         applyMode()
-        refreshStates()
         observeDownloads()
     }
 
@@ -227,8 +226,9 @@ class ModelManagerActivity : AppCompatActivity() {
         toggle.isChecked = LlamaEngine.isForegroundDmaPacingEnabled(this)
         toggle.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setForegroundDmaPacingEnabled(this, enabled)
+            val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
             engine.setDmaPaceMode(
-                if (enabled) LlamaEngine.DMA_PACE_MODE_HYBRID else LlamaEngine.DMA_PACE_MODE_OFF
+                if (enabled || multiWindow) LlamaEngine.DMA_PACE_MODE_HYBRID else LlamaEngine.DMA_PACE_MODE_OFF
             )
             Toast.makeText(
                 this,
@@ -661,40 +661,49 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
-        val hasUpdate = LlamaEngine.hasBundleUpdate(this, model)
-        if (LlamaEngine.modelsExist(this, model) && !hasUpdate) {
-            Toast.makeText(this, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
-            return
-        }
+        lifecycleScope.launch {
+            val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+                LlamaEngine.modelsExist(this@ModelManagerActivity, model) to
+                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
+            }
+            if (exists && !hasUpdate) {
+                Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingDownloadModelId = model.id
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
-        }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this@ModelManagerActivity, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingDownloadModelId = model.id
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return@launch
+            }
 
-        startDownloadForModel(model.id)
+            startDownloadForModel(model.id, knownHasUpdate = hasUpdate)
+        }
     }
 
-    private fun startDownloadForModel(modelId: String) {
+    private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
         val model = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == modelId }
-        val shouldUnload = model != null &&
-            LlamaEngine.hasBundleUpdate(this, model) &&
-            LlamaEngine.loadedModelId == model.id &&
-            engine.state.value is LlamaState.ModelReady
-        if (shouldUnload) {
-            lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { engine.unloadModel() }
-                withContext(Dispatchers.Main) {
-                    ModelDownloadService.start(this@ModelManagerActivity, modelId)
-                }
-            }
+        if (model == null) {
+            ModelDownloadService.start(this, modelId)
             return
         }
-        ModelDownloadService.start(this, modelId)
+        lifecycleScope.launch {
+            val hasUpdate = knownHasUpdate ?: withContext(Dispatchers.IO) {
+                LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
+            }
+            val shouldUnload = hasUpdate &&
+                LlamaEngine.loadedModelId == model.id &&
+                engine.state.value is LlamaState.ModelReady
+            if (shouldUnload) {
+                withContext(Dispatchers.IO) {
+                    runCatching { engine.unloadModel() }
+                }
+            }
+            ModelDownloadService.start(this@ModelManagerActivity, modelId)
+        }
     }
 
     private fun confirmDelete(model: ModelInfo) {

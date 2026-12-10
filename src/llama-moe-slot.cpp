@@ -596,11 +596,8 @@ static int moe_ssd_io_threads() {
 }
 
 static bool slot_manager_enabled() {
-    static const bool enabled = []() {
-        const char * value = std::getenv("LLAMA_MOE_EXPERT_READY");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
+    const char * value = std::getenv("LLAMA_MOE_EXPERT_READY");
+    return value && std::strcmp(value, "1") == 0;
 }
 
 static void moe_log(const char * fmt, ...);
@@ -687,13 +684,10 @@ static bool h1_front_enabled() {
 }
 
 static bool prefetch_refresh_enabled() {
-    static const bool enabled = []() {
-        const char * value = std::getenv("LLAMA_MOE_PREFETCH_REFRESH");
-        if (!value || !*value || std::strcmp(value, "0") == 0) return false;
-        if (std::strcmp(value, "1") != 0) throw std::runtime_error("LLAMA_MOE_PREFETCH_REFRESH must be 0 or 1");
-        return true;
-    }();
-    return enabled;
+    const char * value = std::getenv("LLAMA_MOE_PREFETCH_REFRESH");
+    if (!value || !*value || std::strcmp(value, "0") == 0) return false;
+    if (std::strcmp(value, "1") != 0) throw std::runtime_error("LLAMA_MOE_PREFETCH_REFRESH must be 0 or 1");
+    return true;
 }
 
 /// LLAMA_MOE_K8_PREMAP —— K8 reclaim 的**显式预映射**探针（默认关闭，严格 opt-in）。
@@ -1022,11 +1016,8 @@ static void k8_premap_log(const char * fmt, ...) {
 // 单独用 moe_profile_log 而不是 moe_log：后者会同时走 LLAMA_LOG_INFO，导致每行在
 // stderr 出现两次，机器解析容易重复计数。
 static bool moe_resize_profile() {
-    static const bool on = [] {
-        const char * v = std::getenv("LLAMA_MOE_RESIZE_PROFILE");
-        return v && *v && *v != '0';
-    }();
-    return on;
+    const char * v = std::getenv("LLAMA_MOE_RESIZE_PROFILE");
+    return v && *v && *v != '0';
 }
 
 static void moe_profile_log(const char * fmt, ...) {
@@ -8567,11 +8558,8 @@ struct llama_moe_slot_runtime::impl {
     }
 
     static bool slab_experiment_enabled() {
-        static const bool on = [] {
-            const char * v = std::getenv("LLAMA_MOE_SLAB_EXPERIMENT");
-            return v && *v && *v != '0';
-        }();
-        return on;
+        const char * v = std::getenv("LLAMA_MOE_SLAB_EXPERIMENT");
+        return v && *v && *v != '0';
     }
 
     /// P2 fallback 池（`LLAMA_MOE_SLAB_POOL=1`，仅 G=1）：
@@ -15987,7 +15975,7 @@ void llama_moe_slot_runtime::process(
     // P2 实验：被整组释放的层没有自己的窗口，强制走 bank 路径（把专家读进该层
     // bank 张量并重映射 id），而不是跳过 process；bank 路径本来就是 W0 decode 的
     // 合法路径，只是没有跨 token 缓存。
-    if (window_mode && pimpl->slab_experiment_enabled() && state.slab_released) {
+    if (window_mode && state.slab_released && pimpl->slab_experiment_enabled()) {
         window_mode = false;
     }
     const bool managed = window_mode && state.manager != nullptr;

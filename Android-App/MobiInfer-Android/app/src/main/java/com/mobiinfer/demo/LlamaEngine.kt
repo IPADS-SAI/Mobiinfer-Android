@@ -916,21 +916,29 @@ class LlamaEngine private constructor(
         fun isPartial(context: Context, model: ModelInfo): Boolean =
             !modelsExist(context, model) && downloadedBytes(context, model) > 0L
 
-        // Cache of (file length + mtime) -> SHA-256 so checking a ~234 MB draft
-        // for incremental updates does not re-hash the file on every UI refresh.
+        // Cache of (file length + mtime) -> SHA-256 plus per-path lock so
+        // concurrent UI refreshes coalesce on one hash pass and transient I/O
+        // races (concurrent delete/download) never crash the caller.
         private val fileSha256Cache =
             java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+        private val fileSha256Locks =
+            java.util.concurrent.ConcurrentHashMap<String, Any>()
 
-        private fun cachedSha256(file: File): String {
-            val fingerprint = "${file.length()}:${file.lastModified()}"
+        private fun cachedSha256(file: File): String? {
             val key = file.absolutePath
-            val cached = fileSha256Cache[key]
-            if (cached != null && cached.first == fingerprint) {
-                return cached.second
+            val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
+            synchronized(lock) {
+                if (!file.isFile || !file.canRead()) return null
+                val fingerprint = "${file.length()}:${file.lastModified()}"
+                val cached = fileSha256Cache[key]
+                if (cached != null && cached.first == fingerprint) {
+                    return cached.second
+                }
+                val digest = runCatching { computeDigest(file, "SHA-256") }.getOrNull()
+                    ?: return null
+                fileSha256Cache[key] = fingerprint to digest
+                return digest
             }
-            val digest = computeDigest(file, "SHA-256")
-            fileSha256Cache[key] = fingerprint to digest
-            return digest
         }
 
         /**
@@ -943,8 +951,8 @@ class LlamaEngine private constructor(
             val expertsDir = model.expertsDirectory ?: return false
             if (!modelsExist(context, model)) return false
             val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
-            if (!manifest.isFile || !manifest.canRead()) return false
-            return !cachedSha256(manifest).equals(expected, ignoreCase = true)
+            val digest = cachedSha256(manifest) ?: return false
+            return !digest.equals(expected, ignoreCase = true)
         }
 
         /**
@@ -957,8 +965,8 @@ class LlamaEngine private constructor(
             val draftName = model.draftFileName ?: return false
             if (!modelsExist(context, model)) return false
             val draft = File(modelDirFor(context, model), draftName)
-            if (!draft.isFile || !draft.canRead()) return false
-            return !cachedSha256(draft).equals(expected, ignoreCase = true)
+            val digest = cachedSha256(draft) ?: return false
+            return !digest.equals(expected, ignoreCase = true)
         }
 
         /**
@@ -2865,6 +2873,12 @@ class LlamaEngine private constructor(
                 consumePendingPressure()
             } finally {
                 pressureScheduled.set(false)
+            }
+            // Close the narrow lost-wakeup window if another request arrived
+            // between takeIfCurrent() and finally.
+            val pending = MoeMemoryPressure.snapshot().pending
+            if (pending != null && nativeModelReady && !inferenceActive) {
+                onPressureRequested(pending)
             }
         }
     }

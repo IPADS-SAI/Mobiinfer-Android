@@ -516,8 +516,12 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         else unsetenv("LLAMA_Q4_GDN_STATE_DIR");
         q4_env_property("debug.mobiinfer.q4_fa_select", "GGML_HEXAGON_FA_SELECT");
         q4_env_property("debug.mobiinfer.q4_io_timing", "LLAMA_Q4_IO_TIMING");
-        const std::string q4_dsp_profile = q4_env_property("debug.mobiinfer.q4_dsp_profile", "GGML_HEXAGON_PROFILE");
-        if (q4_dsp_profile == "1") {
+        char q4_dsp_profile_prop[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.q4_dsp_profile", q4_dsp_profile_prop);
+        if (q4_dsp_profile_prop[0] != '\0') {
+            setenv("GGML_HEXAGON_PROFILE", q4_dsp_profile_prop, 1);
+        }
+        if (std::strcmp(q4_dsp_profile_prop, "1") == 0) {
             setenv("LLAMA_Q4_DSP_PROFILE_PATH", "/data/user/0/com.mobiinfer.demo/files/q4-ops.tsv", 1);
         } else {
             unsetenv("LLAMA_Q4_DSP_PROFILE_PATH");

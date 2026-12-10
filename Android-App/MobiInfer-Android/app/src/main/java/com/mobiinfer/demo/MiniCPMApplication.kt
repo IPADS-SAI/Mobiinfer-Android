@@ -11,7 +11,7 @@ import android.util.Log
  * calling any llama/JNI API or blocking the UI thread. Actual context work is
  * serialized on LlamaEngine's single-threaded dispatcher at safe points.
  */
-class MiniCPMApplication : Application(), ComponentCallbacks2 {
+class MiniCPMApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         LocaleManager.applyOnAppStart(this)
@@ -19,11 +19,11 @@ class MiniCPMApplication : Application(), ComponentCallbacks2 {
         // Persistent pipeline trail: logcat is flooded by the DSP driver while
         // an image model runs, and process deaths must not erase the evidence.
         CriticalLog.install(this)
-        registerComponentCallbacks(this)
     }
 
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
         MoeMemoryPressure.onTrimMemory(level)
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
@@ -33,6 +33,7 @@ class MiniCPMApplication : Application(), ComponentCallbacks2 {
     }
 
     override fun onLowMemory() {
+        super.onLowMemory()
         MoeMemoryPressure.onLowMemory()
         Log.i(TAG, "onLowMemory enqueued; snapshot=${MoeMemoryPressure.snapshot()}")
     }

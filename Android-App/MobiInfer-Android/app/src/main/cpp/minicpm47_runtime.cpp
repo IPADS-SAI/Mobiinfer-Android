@@ -192,6 +192,7 @@ struct MiniCPM47Runtime::Impl {
     std::string vision_path;
     bool vision_loaded = false;
     bool elastic_active = false;
+    std::vector<std::string> auto_set_envs;
     bool benchmark_eager_mmproj = true;
     std::string label;
     int benchmark_max_tokens = 0;
@@ -621,10 +622,11 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 ? (qwen4 ? (qwen4_q2k ? 5 : 3) : 5) : memory.draft;
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
             if (qwen4) {
-                auto set_default_env = [](const char * name, const char * val) {
+                auto set_default_env = [&](const char * name, const char * val) {
                     const char * cur = std::getenv(name);
                     if (cur == nullptr || *cur == '\0') {
                         setenv(name, val, 1);
+                        impl->auto_set_envs.emplace_back(name);
                         LOGi("MiniCPM47 runtime: auto-enabled %s=%s for Qwen4", name, val);
                     }
                 };
@@ -829,6 +831,9 @@ MiniCPM47Runtime::~MiniCPM47Runtime() {
     if (impl->server) impl->server->terminate();
     if (impl->worker.joinable()) impl->worker.join();
     llama_server_set_moe_pressure_owner_cb(nullptr);
+    for (const auto & name : impl->auto_set_envs) {
+        unsetenv(name.c_str());
+    }
     unset_managed_elastic_envs();
 }
 
