@@ -2925,13 +2925,35 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
+                        int eff_draft_max = n_draft_max;
+                        float eff_draft_p_min = -1.0f;
+                        {
+                            const size_t full_b   = llama_moe_pressure_full_bytes(ctx_tgt);
+                            const size_t mapped_b = llama_moe_chunk_paging_mapped_bytes(ctx_tgt);
+                            if (full_b > 0 && mapped_b > 0 && mapped_b * 100 < full_b * 85) {
+                                if (const char * v = std::getenv("LLAMA_MOE_SHRUNK_DRAFT_PMIN"); v && *v) {
+                                    const float pm = std::strtof(v, nullptr);
+                                    if (pm > 0.0f && pm <= 1.0f) {
+                                        eff_draft_p_min = pm;
+                                    }
+                                }
+                                if (const char * v = std::getenv("LLAMA_MOE_SHRUNK_DRAFT_NMAX"); v && *v) {
+                                    const int nm = std::atoi(v);
+                                    if (nm > 0) {
+                                        eff_draft_max = std::min(eff_draft_max, nm);
+                                    }
+                                }
+                            }
+                        }
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
+                            /* .n_max    = */ eff_draft_max,
                             /* .n_past   = */ slot.prompt.n_tokens(),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
+                            /* .p_min    = */ eff_draft_p_min,
                         };
 
                         drafting.push_back(&slot);

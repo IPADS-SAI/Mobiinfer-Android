@@ -439,6 +439,11 @@ target_include_directories(test-moe-chunk-pager PRIVATE ${CMAKE_CURRENT_SOURCE_D
 llama_test(test-moe-chunk-pager)
 set_tests_properties(test-moe-chunk-pager PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
+target_include_directories(test-moe-memory-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+llama_test(test-moe-memory-plan)
+set_tests_properties(test-moe-memory-plan PROPERTIES TIMEOUT 10)
+
 add_executable(test-moe-pool-plan test-moe-pool-plan.cpp)
 target_include_directories(test-moe-pool-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 llama_test(test-moe-pool-plan)

@@ -44,6 +44,7 @@ public:
     int  window_max_rows() const;
     size_t decode_window_bytes() const;
     bool chunk_paging_enabled() const;
+    bool chunk_paging_needs_tick() const;
     int64_t chunk_paging_tick(int64_t sync_us = -1);
     size_t chunk_paging_mapped_bytes() const;
     int32_t chunk_paging_resident_chunks() const;

@@ -212,6 +212,7 @@ class ModelManagerActivity : AppCompatActivity() {
         toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
         toggle.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setElasticResizeEnabled(this, enabled)
+            updateMemoryBudgetVisibility()
             Toast.makeText(
                 this,
                 if (enabled) R.string.elastic_resize_enabled_toast else R.string.elastic_resize_disabled_toast,
@@ -240,10 +241,11 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun updateMemoryBudgetVisibility() {
         val isMoe = LlamaEngine.getSelectedModel(this).expertsDirectory != null
-        findViewById<View>(R.id.card_memory_budget).visibility =
-            if (isMoe) View.VISIBLE else View.GONE
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
         findViewById<View>(R.id.card_elastic_resize).visibility =
             if (isMoe) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_memory_budget).visibility =
+            if (isMoe && !elasticOn) View.VISIBLE else View.GONE
         findViewById<Slider>(R.id.slider_context_size).let { slider ->
             val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
             if (slider.value > maxSize) slider.value = maxSize
@@ -757,10 +759,24 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Keep the loaded model on standalone thresholds while Model Manager is
+        // foregrounded in full-screen, or co-resident when in split/multi-window.
+        val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        engine.updateElasticCoResidency(multiWindow)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
         refreshStates()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // If the user leaves the app directly from Model Manager (Home / recent
+        // apps / another app), MainActivity is already paused and will not get
+        // another pause callback; arm co-resident mode here so elastic shrink runs.
+        if (!isChangingConfigurations && !isFinishing) {
+            engine.updateElasticCoResidency(true)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

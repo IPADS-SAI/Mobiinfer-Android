@@ -363,6 +363,12 @@ public:
     // apply_alloc 的 chunk（与 can_free()/next() 完全一致）。
     void apply_free(int32_t layer, int32_t chunk, int64_t age);
 
+    // Optional per-layer eviction priority (higher value = evict first; empty = legacy
+    // tie-break order). Used so MoE models with non-uniform expert entropy (e.g. Qwen4)
+    // shed concentrated late layers before shrinking dispersed early/mid layers.
+    void set_evict_priority(std::vector<int32_t> priority);
+    const std::vector<int32_t> & evict_priority() const { return evict_priority_; }
+
     // ── 诊断 ────────────────────────────────────────────────────────────────
     struct stats {
         uint64_t allocs = 0;               // apply_alloc 次数
@@ -422,6 +428,7 @@ private:
 
     std::vector<chunk_state> chunks_;   // [layer * chunks_per_layer_ + chunk]
     std::vector<int32_t>     shortage_; // 每层待处理的容量不足信号计数
+    std::vector<int32_t>     evict_priority_; // 可选：每层回收优先级（越大越先回收）
     stats stats_;
 };
 

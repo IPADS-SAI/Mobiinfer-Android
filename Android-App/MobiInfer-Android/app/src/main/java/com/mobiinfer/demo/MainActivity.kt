@@ -138,6 +138,8 @@ class MainActivity : AppCompatActivity() {
     private var createdWithLocale: String? = null
     private var isLocaleRestart = false
     private var isActivityResumed = false
+    private var isTopResumed = true
+    private var navigatingInternalActivity = false
 
     // Self-update state: one silent check per process, at most one dialog, and
     // the downloaded APK kept while the user grants "install unknown apps".
@@ -590,6 +592,7 @@ class MainActivity : AppCompatActivity() {
         tvTitleModel.setOnClickListener { showModelSelector() }
         btnModelSelect.setOnClickListener { showModelSelector() }
         btnModelManager.setOnClickListener {
+            navigatingInternalActivity = true
             startActivity(Intent(this, ModelManagerActivity::class.java))
         }
         findViewById<ImageButton>(R.id.btn_menu).setOnClickListener {
@@ -3733,20 +3736,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateDmaPaceMode(
         resumed: Boolean,
-        multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode,
+        topResumed: Boolean = isTopResumed
     ) {
         if (!::engine.isInitialized) return
-        val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || !resumed || multiWindow) {
+        val inAppSettings = navigatingInternalActivity && !multiWindow
+        val coResident = !inAppSettings && (!resumed || multiWindow || !topResumed)
+        val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || coResident) {
             LlamaEngine.DMA_PACE_MODE_HYBRID
         } else {
             LlamaEngine.DMA_PACE_MODE_OFF
         }
         engine.setDmaPaceMode(mode)
+        engine.updateElasticCoResidency(coResident)
     }
 
     override fun onResume() {
         super.onResume()
+        val returningFromInternal = navigatingInternalActivity
+        navigatingInternalActivity = false
         isActivityResumed = true
+        if (returningFromInternal) {
+            isTopResumed = true
+        }
         updateDmaPaceMode(resumed = true)
         val currentTag = LocaleManager.currentLanguage(this).tag
         if (createdWithLocale != null && createdWithLocale != currentTag) {
@@ -3831,6 +3843,12 @@ class MainActivity : AppCompatActivity() {
         isActivityResumed = false
         updateDmaPaceMode(resumed = false)
         super.onPause()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        isTopResumed = isTopResumedActivity
+        updateDmaPaceMode(resumed = isActivityResumed, topResumed = isTopResumedActivity)
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {

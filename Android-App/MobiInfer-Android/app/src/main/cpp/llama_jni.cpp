@@ -431,6 +431,22 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         g_htp_sessions = detect_htp_sessions(soc_model);
         setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
         LOGi("HTP sessions: %d (ro.soc.model=%s)", g_htp_sessions, soc_model.c_str());
+        // Default OpenMP worker blocktime to 0 ms (passive wait) before libomp initializes.
+        // ggml-cpu otherwise defaults KMP_BLOCKTIME=200 ms, which makes 3 OpenMP worker threads
+        // busy-spin continuously across HTP+MoE decode (~1.6 CPU cores wasted), starving the
+        // MoE pread I/O pool and raising SoC thermals during co-resident workloads.
+        char kmp_bt[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.kmp_blocktime", kmp_bt);
+        const char * kmp_val = kmp_bt[0] != '\0' ? kmp_bt : "0";
+        setenv("KMP_BLOCKTIME", kmp_val, 1);
+        if (std::strcmp(kmp_val, "0") == 0) {
+            setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        }
+        using kmp_set_blocktime_fn = void (*)(int);
+        if (auto fn = reinterpret_cast<kmp_set_blocktime_fn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
+            fn(std::atoi(kmp_val));
+        }
+        LOGi("OpenMP wait: KMP_BLOCKTIME=%s", kmp_val);
         // Default to polling via the dedicated nonblocking DSP queue API.
         // Read before backend registration, which caches this setting once.
         // adb shell setprop debug.mobiinfer.htp_poll 0 disables polling; restart the App.
@@ -2287,6 +2303,29 @@ static int pressure_prop_int(const char * name, int fallback, bool allow_zero = 
 static std::atomic<bool>    g_pressure_elastic_active{false};
 static std::atomic<bool>    g_pressure_pending{false};
 static std::atomic<int64_t> g_pressure_handled_ms{0};
+static std::atomic<bool>    g_pressure_co_resident{false};
+static std::atomic<int64_t> g_pressure_last_poll_ms{0};
+
+static int32_t read_proc_memavailable_mb() {
+    FILE * f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[128];
+    int32_t avail_mb = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        long kb = 0;
+        if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
+            avail_mb = (int32_t) (kb / 1024);
+            break;
+        }
+    }
+    std::fclose(f);
+    return avail_mb;
+}
+
+static int64_t pressure_steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 static std::mutex              g_pressure_mtx;
 static std::condition_variable g_pressure_cv;
@@ -2307,6 +2346,7 @@ extern "C" void mobiinfer_pressure_set_elastic(int active) {
     {
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         g_pressure_elastic_active.store(on, std::memory_order_release);
+        g_pressure_last_poll_ms.store(0, std::memory_order_release);
         if (!on) {
             g_pressure_async_ms = 0;
             g_pressure_sync_pending = false;
@@ -2353,18 +2393,53 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     if (!g_pressure_elastic_active.load(std::memory_order_acquire) || !ctx) {
         return 0;
     }
-    if (!g_pressure_pending.load(std::memory_order_acquire)) {
-        return 0;
-    }
 
     bool is_sync = false;
+    bool is_poll = false;
     uint64_t sync_seq = 0;
-    int32_t low = 2500;
-    int32_t high = 3800;
-    int32_t need = 600;
+    const bool co_resident = g_pressure_co_resident.load(std::memory_order_acquire);
+    int32_t low = co_resident ? 1000 : 350;
+    int32_t high = co_resident ? 2200 : 480;
+    int32_t need = co_resident ? 400 : 70;
     int32_t cooldown = 500;
     int64_t requested = 0;
-    {
+
+    if (!g_pressure_pending.load(std::memory_order_acquire)) {
+        // Active throttled MemAvailable check (100 ms interval, ~40 us procfs read).
+        // Never calls llama_synchronize(ctx) unless a watermark is actually crossed,
+        // keeping steady-state decode overhead strictly near zero while still catching
+        // foreground co-residency pressure (e.g. Genshin) even if Android never sends
+        // onTrimMemory(), and regrowing automatically once RAM frees up.
+        const int64_t now_ms = pressure_steady_ms();
+        const int64_t last_ms = g_pressure_last_poll_ms.load(std::memory_order_relaxed);
+        if (last_ms > 0 && now_ms - last_ms < 100) {
+            return 0;
+        }
+        g_pressure_last_poll_ms.store(now_ms, std::memory_order_relaxed);
+
+        const int32_t avail_mb = read_proc_memavailable_mb();
+        if (avail_mb < 0) {
+            return 0;
+        }
+        low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
+        high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
+        need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
+        cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+
+        const size_t mapped_bytes = llama_moe_chunk_paging_mapped_bytes(ctx);
+        const size_t cur_bytes = mapped_bytes > 0 ? mapped_bytes : llama_moe_window_bytes(ctx);
+        const size_t full_bytes = llama_moe_pressure_full_bytes(ctx);
+        const bool want_shrink = (avail_mb < low) && (cur_bytes > 0);
+        const bool want_grow = (avail_mb >= high + need) && (full_bytes > 0) && (cur_bytes < full_bytes);
+        if (!want_shrink && !want_grow) {
+            return 0;
+        }
+        is_poll = true;
+    } else {
+        // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the
+        // co-resident watermark unless caller passed custom sync thresholds.
+        low = 1000;
+        high = 2200;
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         if (!g_pressure_sync_pending && g_pressure_async_ms <= 0) {
             g_pressure_pending.store(false, std::memory_order_release);
@@ -2385,12 +2460,12 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
             g_pressure_async_ms = 0;
         }
         g_pressure_pending.store(false, std::memory_order_release);
-    }
 
-    low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
-    high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
-    need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
-    cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+        low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
+        high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
+        need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
+        cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+    }
 
     llama_synchronize(ctx);
     const int64_t delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
@@ -2399,18 +2474,22 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
     stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
     stats.width = llama_moe_window_width(ctx);
-    stats.window_bytes = llama_moe_window_bytes(ctx);
+    const size_t mapped_after = llama_moe_chunk_paging_mapped_bytes(ctx);
+    stats.window_bytes = mapped_after > 0 ? mapped_after : llama_moe_window_bytes(ctx);
     stats.full_bytes = llama_moe_pressure_full_bytes(ctx);
     stats.pool_bytes = llama_moe_pool_bytes(ctx);
     stats.generation = llama_moe_window_generation(ctx);
     stats.unique_experts = llama_moe_total_unique(ctx);
     stats.miss_experts = llama_moe_total_miss(ctx);
 
-    LOGi("moe-pressure-worker: mode=%s requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
-         "executed=1 delta=%lld window=%zu pool=%zu full=%zu generation=%llu",
-         is_sync ? "sync" : "async", (long long) requested, low, high, need, cooldown,
-         (long long) delta, stats.window_bytes, stats.pool_bytes, stats.full_bytes,
-         (unsigned long long) stats.generation);
+    if (!is_poll || delta != 0) {
+        LOGi("moe-pressure-worker: mode=%s co_resident=%d requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
+             "executed=1 delta=%lld window=%zu pool=%zu full=%zu generation=%llu",
+             is_sync ? "sync" : (is_poll ? "poll" : "async"), co_resident ? 1 : 0,
+             (long long) requested, low, high, need, cooldown,
+             (long long) delta, stats.window_bytes, stats.pool_bytes, stats.full_bytes,
+             (unsigned long long) stats.generation);
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
@@ -2430,6 +2509,15 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         g_pressure_cv.notify_all();
     }
     return 1;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeSetElasticCoResident(
+        JNIEnv * /*env*/, jobject /*unused*/, jboolean co_resident) {
+    const bool on = co_resident != JNI_FALSE;
+    g_pressure_co_resident.store(on, std::memory_order_release);
+    g_pressure_last_poll_ms.store(0, std::memory_order_release);
 }
 
 extern "C"

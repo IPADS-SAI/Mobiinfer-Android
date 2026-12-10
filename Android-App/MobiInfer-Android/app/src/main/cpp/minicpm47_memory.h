@@ -79,3 +79,261 @@ inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
     return {budget_mb, bank, ubatch, prefetch, cache_slots - prefetch,
             fixed_bytes + (int64_t) cache_slots * MiniCPM47MemoryConfig::slot_bytes};
 }
+
+// Physical probe of an on-disk MoE bundle + device RAM used by moe_plan_memory()
+// to derive the decode cache window, prefetch depth, ubatch/batch, and chunk-paging
+// geometry from one unified formula across all models (Qwen4, Qwen3.5, MiniCPM-4.7,
+// Sage-A1.5, Qwen3-30B) and quantizations (Q2_K, Q3_K, Q3_K_M, Q4_K_M).
+struct MoeMemoryProbe {
+    int budget_mb = 10200;               // Slider / device budget (5200..13000)
+    int context_size = 4096;             // Target KV context length
+    int64_t phys_ram_bytes = 0;          // Device physical RAM in bytes (0 = unknown)
+    int n_active_layers = 40;            // Active MoE layers allocated in decode window
+    int n_expert = 256;                  // Experts per layer (from manifest.json)
+    int n_expert_used = 8;               // Top-k experts per token (from manifest.json)
+    int64_t total_expert_bytes = 0;      // Sum of active layer_NNN.bin bytes (0 = fallback)
+    int64_t layer0_bytes = 0;            // Single expert layer file size (0 = derive/fallback)
+    int64_t dense_bytes = 0;             // Main GGUF bytes (if >= 4 GB, experts are embedded and skipped)
+    int64_t draft_bytes = 0;             // Speculative draft GGUF bytes (0 if none)
+    int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
+    int draft_n_max = 0;                 // Speculative draft length (0 if no draft)
+    bool is_qwen4 = false;               // Qwen4 uses bounded RS ring + wider prefill ubatch on Q2_K
+    bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
+    bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
+    bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
+    bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
+};
+
+struct MoeChunkGeometry {
+    int k = 0;            // Number of chunks per layer (0 = chunk_paging cannot fit)
+    int chunk_slots = 0;  // Slots per chunk (8..64)
+    int base_chunks = 0;  // Minimum pinned chunks per layer (< k)
+    int total_slots = 0;  // Aligned total window width (k * chunk_slots)
+};
+
+struct MoeMemoryPlan {
+    int budget_mb = 0;
+    int bank = 256;
+    int batch = 512;
+    int ubatch = 128;
+    int prefill_banks = 1;
+    int prefetch = 0;
+    int cache_slots = 8;
+    int total_slots = 8;
+    int verify_rows = 1;
+    int n_expert = 256;
+    int n_expert_used = 8;
+    int n_active_layers = 40;
+    int64_t slot_bytes = 0;
+    int64_t fixed_bytes = 0;
+    int64_t pool_bytes = 0;
+    int64_t estimated_bytes = 0;
+    bool phase_reuse = true;
+    MoeChunkGeometry chunk{};
+};
+
+// Select a safe chunk_paging geometry (K, chunk_slots) that divides window_width,
+// satisfies MUL_MAT_ID_SLAB_NX fusion (K <= 4 preferred -> 2*K + 2 <= HTP_OP_MAX_INPUTS=10),
+// keeps chunk_slots in [8, 64], and leaves at least 1 shrinkable growth chunk
+// beyond need_base = min(verify_rows * n_expert_used, n_expert) + prefetch.
+inline MoeChunkGeometry moe_select_chunk_geometry(
+        int total_w, int prefetch, int verify_rows, int n_expert_used, int n_expert) {
+    MoeChunkGeometry best{};
+    const int eff_used = n_expert_used > 0 ? n_expert_used : 8;
+    const int eff_expert = n_expert > 0 ? n_expert : 256;
+    const int eff_rows = std::clamp(verify_rows, 1, 8);
+    const int need_base = std::min(eff_rows * eff_used, eff_expert) + std::max(0, prefetch);
+    static constexpr int kCandidates[] = {4, 3, 2, 6, 5};
+    for (int k : kCandidates) {
+        const int cs = total_w / k;
+        if (cs < 8 || cs > 64) {
+            continue;
+        }
+        const int adj_w = k * cs;
+        if (adj_w - prefetch < 8) {
+            continue;
+        }
+        const int base_c = (need_base + cs - 1) / cs;
+        if (base_c < k) {
+            best.k = k;
+            best.chunk_slots = cs;
+            best.base_chunks = base_c;
+            best.total_slots = adj_w;
+            return best;
+        }
+    }
+    return best;
+}
+
+inline int moe_prefetch_for_window(int total_w) {
+    if (total_w >= 172) return 16;
+    if (total_w >= 120) return 12;
+    if (total_w >= 80)  return 8;
+    return 0;
+}
+
+inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
+    if (probe.budget_mb < MiniCPM47MemoryConfig::min_mb ||
+        probe.budget_mb > MiniCPM47MemoryConfig::max_mb) {
+        throw std::invalid_argument("MoE memory budget must be 5200..13000 MB");
+    }
+
+    constexpr int64_t kMiB = 1024LL * 1024LL;
+    constexpr int64_t kGiB = 1024LL * kMiB;
+    constexpr int64_t kLegacyLayerBytes = 384LL * kMiB; // 402,653,184 B (Q3 fallback)
+
+    const int n_layers = probe.n_active_layers > 0 ? probe.n_active_layers : 40;
+    const int n_expert = probe.n_expert > 0 ? probe.n_expert : 256;
+    const int n_expert_used = probe.n_expert_used > 0
+        ? std::min(probe.n_expert_used, n_expert)
+        : std::min(8, n_expert);
+    const int64_t layer0_bytes = probe.layer0_bytes > 0
+        ? probe.layer0_bytes
+        : (probe.total_expert_bytes > 0 ? probe.total_expert_bytes / n_layers : kLegacyLayerBytes);
+    const int64_t total_expert_bytes = probe.total_expert_bytes > 0
+        ? probe.total_expert_bytes
+        : (int64_t) n_layers * layer0_bytes;
+    const int64_t slot_bytes = std::max<int64_t>(1, total_expert_bytes / n_expert);
+
+    MoeMemoryPlan plan{};
+    plan.budget_mb = probe.budget_mb;
+    plan.n_expert = n_expert;
+    plan.n_expert_used = n_expert_used;
+    plan.n_active_layers = n_layers;
+    plan.slot_bytes = slot_bytes;
+
+    // Low-VMEM (Hexagon v73 and older): 32-bit HAP_mmap ceiling dominates, not host RAM.
+    if (probe.low_vmem) {
+        plan.bank = 16;
+        plan.batch = 512;
+        plan.ubatch = 2;
+        plan.prefill_banks = 1;
+        plan.prefetch = 0;
+        plan.cache_slots = 8;
+        plan.total_slots = 8;
+        plan.verify_rows = 1;
+        plan.phase_reuse = true;
+        plan.fixed_bytes = 4650000000LL;
+        plan.pool_bytes = (int64_t) plan.total_slots * slot_bytes;
+        plan.estimated_bytes = plan.fixed_bytes + plan.pool_bytes;
+        return plan;
+    }
+
+    // Resident dense target weights: LES-stripped GGUFs (< 4 GB) are mapped directly;
+    // unstripped GGUFs (>= 4 GB, e.g. qwen4-les-hexagon.gguf where experts live in the
+    // file on disk but are skipped when moe_experts is provided) scale with quant density.
+    const int64_t dense_bytes = (probe.dense_bytes > 0 && probe.dense_bytes < 4000000000LL)
+        ? probe.dense_bytes
+        : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL);
+
+    const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
+    const bool is_q2k_layer = layer0_bytes < 300LL * kMiB;
+
+    // Prefill ubatch / batch / bank count:
+    // - Non-elastic Qwen4 Q2_K on 16 GB+ uses u512/b1024 (+ 2-bank phase-reuse)
+    //   for ~370-480 tok/s prefill.
+    // - Elastic Qwen4 Q2_K (chunk_paging=1) caps at u256/b512, saving ~302 MiB of
+    //   permanent non-reclaimable HTP compute buffer so co-resident workloads
+    //   (e.g. Genshin split-screen) retain ~7 more resident MoE chunks.
+    // - Other MoE models keep u128/b512 (low compute buffer overhead, ~151 MiB).
+    int ubatch = 128;
+    int batch = 512;
+    int prefill_banks = 1;
+    if (probe.is_qwen4) {
+        if (!probe.chunk_paging && is_q2k_layer &&
+            (probe.budget_mb >= 12000 || (is_16g_device && probe.budget_mb >= 10200))) {
+            ubatch = 512;
+            batch = 1024;
+            prefill_banks = 2;
+        } else if (is_q2k_layer && probe.budget_mb >= 8000) {
+            ubatch = 256;
+            batch = 512;
+            prefill_banks = 1;
+        } else {
+            ubatch = 128;
+            batch = 256;
+            prefill_banks = 1;
+        }
+    }
+
+    // Fixed (non-decode-window) memory accounting:
+    //   - dense weights + draft weights + optional eager mmproj
+    //   - dedicated prefill expert bank(s) when chunk_paging is on or phase_reuse is off
+    //   - HTP compute buffer (~1.18 MiB per ubatch token)
+    //   - RS rollback ring (Qwen4: ~46 MiB * n_max; GDN/MiniCPM/Qwen3.5: ~165 MiB)
+    //   - KV(4k) + HTP/Java runtime baseline (~420 MiB) + extra KV above 4096 ctx (~36 KB/tok)
+    const int eff_draft = std::max(0, probe.draft_n_max);
+    const int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
+        ? (layer0_bytes * (int64_t) prefill_banks)
+        : 0;
+    const int64_t compute_bytes = (int64_t) ubatch * 1237320LL;
+    const int64_t rs_bytes = probe.is_qwen4
+        ? ((int64_t) std::max(1, eff_draft) * 48234496LL)
+        : 173015040LL;
+    const int64_t extra_ctx_bytes = probe.context_size > 4096
+        ? (int64_t) (probe.context_size - 4096) * 36000LL
+        : 0;
+    const int64_t kv_rt_bytes = 440401920LL + extra_ctx_bytes;
+    const int64_t mm_bytes = probe.eager_mmproj ? std::max<int64_t>(0, probe.mmproj_bytes) : 0;
+    const int64_t fixed_bytes = dense_bytes
+        + std::max<int64_t>(0, probe.draft_bytes)
+        + mm_bytes
+        + bank_bytes
+        + compute_bytes
+        + rs_bytes
+        + kv_rt_bytes;
+
+    // Derive total window slots directly from remaining budget / exact slot_bytes.
+    // Match LlamaEngine.kt's decimal MB convention (1 MB = 1,000,000 B).
+    const int64_t budget_bytes = (int64_t) probe.budget_mb * 1000000LL;
+    const int64_t avail_bytes = budget_bytes - fixed_bytes;
+    const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
+    int raw_w = avail_bytes > 0 ? (int) (avail_bytes / slot_bytes) : min_slots;
+    raw_w = std::clamp(raw_w, min_slots, n_expert);
+
+    int prefetch = moe_prefetch_for_window(raw_w);
+    if (prefetch > raw_w - 8) {
+        prefetch = 0;
+    }
+
+    const int verify_rows = eff_draft > 0 ? std::clamp(eff_draft + 1, 1, 8) : 1;
+    int total_w = raw_w;
+    MoeChunkGeometry chunk{};
+    if (probe.chunk_paging) {
+        chunk = moe_select_chunk_geometry(raw_w, prefetch, verify_rows, n_expert_used, n_expert);
+        if (chunk.k == 0 && prefetch > 0) {
+            // If prefetch pushed need_base over the shrinkable threshold on a tight
+            // budget, retry with prefetch=0 before giving up on chunk_paging.
+            const auto retry = moe_select_chunk_geometry(raw_w, 0, verify_rows, n_expert_used, n_expert);
+            if (retry.k > 0) {
+                prefetch = 0;
+                chunk = retry;
+            }
+        }
+        if (chunk.k > 0) {
+            total_w = chunk.total_slots;
+        }
+    } else if (raw_w >= 16) {
+        // Align non-chunk-paging window down to a 4-slot boundary (clean DMA/tile
+        // alignment and exact W=188 (172+16) on 16 GB Qwen4 Q2_K).
+        const int aligned = (raw_w / 4) * 4;
+        if (aligned - prefetch >= 8) {
+            total_w = aligned;
+        }
+    }
+
+    plan.bank = 256;
+    plan.batch = batch;
+    plan.ubatch = ubatch;
+    plan.prefill_banks = prefill_banks;
+    plan.prefetch = prefetch;
+    plan.total_slots = total_w;
+    plan.cache_slots = total_w - prefetch;
+    plan.verify_rows = verify_rows;
+    plan.phase_reuse = probe.phase_reuse;
+    plan.fixed_bytes = fixed_bytes;
+    plan.pool_bytes = (int64_t) total_w * slot_bytes;
+    plan.estimated_bytes = fixed_bytes + plan.pool_bytes;
+    plan.chunk = chunk;
+    return plan;
+}

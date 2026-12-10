@@ -1030,6 +1030,7 @@ extern "C" {
     LLAMA_API int32_t llama_moe_resize_window_layers(
             struct llama_context * ctx, const int32_t * widths, int32_t n_widths);
     LLAMA_API size_t llama_moe_window_bytes(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_chunk_paging_mapped_bytes(const struct llama_context * ctx);
     LLAMA_API size_t llama_moe_chunk_mapped_bytes(const struct llama_context * ctx);
     LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,

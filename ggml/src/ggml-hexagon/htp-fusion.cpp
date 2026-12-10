@@ -369,12 +369,82 @@ static bool fuse_mul_mat_id_nx(const ggml_hexagon_session * sess, htp_opnode & p
     return true;
 }
 
-// M2 slab-NX: fuse two slab/chunk MUL_MAT_ID ops (gate/up sharing act/ids) into
+// M2 slab-NX: fuse two slab/chunk/slab-N MUL_MAT_ID ops (gate/up sharing act/ids) into
 // one HTP_OP_MUL_MAT_ID_SLAB_NX or HTP_OP_MUL_MAT_ID_CHUNKS_NX op (N=2).
 static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     const bool chunks = cur.opcode == HTP_OP_MUL_MAT_ID_CHUNKS;
-    if (prev.opcode != cur.opcode || (!chunks && cur.opcode != HTP_OP_MUL_MAT_ID_SLAB)) return false;
+    const bool slab_n = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB_N;
+    if (prev.opcode != cur.opcode ||
+        (!chunks && !slab_n && cur.opcode != HTP_OP_MUL_MAT_ID_SLAB)) return false;
     if (!ggml_hexagon_slab_nx_fuse_enabled()) return false;
+    if (slab_n) {
+        // Multi-peer slab-N NX: K peers per family -> 2*K + 2 inputs (K = 2..4 fits HTP_OP_MAX_INPUTS=10).
+        if (prev.inputs.size() != cur.inputs.size() || prev.inputs.size() < 4) return false;
+        const size_t K = prev.inputs.size() - 2;
+        if (2 * K + 2 > HTP_OP_MAX_INPUTS) return false;
+        if (prev.params[15] != HTP_MM_VARIANT_NONE || cur.params[15] != HTP_MM_VARIANT_NONE) return false;
+
+        const ggml_tensor * w0_a = prev.inputs[0];
+        const ggml_tensor * x    = prev.inputs[1];
+        const ggml_tensor * ids  = prev.inputs[2];
+        const ggml_tensor * w0_b = cur.inputs[0];
+        if (!w0_a || !w0_b || !x || !ids) return false;
+        const ggml_tensor * n_a = prev.node;
+        const ggml_tensor * n_b = cur.node;
+        if (!n_a || !n_b) return false;
+        if (n_a->src[1] != n_b->src[1] || n_a->src[2] != n_b->src[2]) return false;
+        if (w0_a->ne[0] != w0_b->ne[0] || w0_a->ne[1] != w0_b->ne[1] ||
+            w0_a->ne[2] != w0_b->ne[2] || w0_a->type != w0_b->type) return false;
+
+        ggml_hexagon_slab_meta ma;
+        ggml_hexagon_slab_meta mb;
+        if (!ggml_hexagon_slab_meta_get(w0_a, &ma) || !ggml_hexagon_slab_meta_get(w0_b, &mb)) return false;
+        if (ma.group.size() != K || mb.group.size() != K || ma.n_slots != mb.n_slots) return false;
+
+        uint32_t inactive_a = 0;
+        uint32_t inactive_b = 0;
+        for (size_t i = 1; i < K; ++i) {
+            if (!prev.inputs[2 + i] || !cur.inputs[2 + i]) return false;
+            if (!ma.group[i]) inactive_a |= 1u << i;
+            if (!mb.group[i]) inactive_b |= 1u << i;
+        }
+
+        struct htp_mm_kernel_params kparams {};
+        if (!htp_kparams_solve_mmidnx(sess, w0_a, x, n_b, 2, &kparams)) return false;
+        kparams.slab_n_slots    = ma.n_slots;
+        kparams.slab_n_weights  = (uint32_t) K;
+        kparams.slab_n_local0   = inactive_a;
+        kparams.slab_n_local0_1 = inactive_b;
+        if (!is_supported_mul_mat_id_nx_kernel(w0_a, &kparams)) return false;
+        if ((size_t) kparams.vtcm_size > htp_session_vtcm_size(sess)) {
+            HEX_VERBOSE("ggml-hex: %s skip slab-N ID NX fusion: VTCM needed (%d) > budget (%zu)\n",
+                        htp_session_name(sess), kparams.vtcm_size, htp_session_vtcm_size(sess));
+            return false;
+        }
+
+        const ggml_tensor * dst_0 = prev.dst();
+        const ggml_tensor * dst_1 = n_b;
+        const ggml_tensor * extra_a[8] = {};
+        for (size_t i = 1; i < K; ++i) extra_a[i] = prev.inputs[2 + i];
+        prev.inputs.clear();
+        prev.inputs.push_back(w0_a);
+        prev.inputs.push_back(w0_b);
+        prev.inputs.push_back(x);
+        prev.inputs.push_back(ids);
+        for (size_t i = 1; i < K; ++i) prev.inputs.push_back(extra_a[i]);
+        for (size_t i = 1; i < K; ++i) prev.inputs.push_back(cur.inputs[2 + i]);
+        prev.outputs.clear();
+        prev.outputs.push_back(dst_0);
+        prev.outputs.push_back(dst_1);
+        prev.fused.push_back(n_b);
+        prev.opcode = HTP_OP_MUL_MAT_ID_SLAB_NX;
+        prev.set_kparams(kparams);
+
+        ggml_hexagon_slab_note_nx_fusion(true);
+        HEX_VERBOSE("ggml-hex: %s fused MUL_MAT_ID_SLAB_NX (N=2, K=%zu) : n_slots %u inact 0x%x/0x%x\n",
+                    htp_session_name(sess), K, ma.n_slots, inactive_a, inactive_b);
+        return true;
+    }
     if (prev.inputs.size() != 4 || cur.inputs.size() != 4) return false;
 
     const ggml_tensor * w0_a = prev.inputs[0];
@@ -2869,8 +2939,10 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
     if (prev.opcode != HTP_OP_GLU_SWIGLU || prev.params[15] != HTP_GLU_VARIANT_NONE || prev.outputs.size() != 1) {
         return false;
     }
-    if (cur.opcode != HTP_OP_MUL_MAT_ID || cur.params[15] != HTP_MM_VARIANT_NONE ||
-        cur.inputs.size() != 3 || cur.outputs.size() != 1) {
+    const bool slab_n = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB_N;
+    if ((!slab_n && (cur.opcode != HTP_OP_MUL_MAT_ID || cur.inputs.size() != 3)) ||
+        (slab_n && (cur.inputs.size() < 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
+        cur.params[15] != HTP_MM_VARIANT_NONE || cur.outputs.size() != 1) {
         return false;
     }
 
@@ -3042,8 +3114,13 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
         up   = prev.add_dummy(up_dummy);
     }
 
-    prev.opcode  = HTP_OP_MUL_MAT_ID;
+    prev.opcode  = slab_n ? HTP_OP_MUL_MAT_ID_SLAB_N : HTP_OP_MUL_MAT_ID;
     prev.inputs  = { down_exps, gate, ids, up };
+    if (slab_n) {
+        for (size_t i = 3; i < cur.inputs.size(); ++i) {
+            prev.inputs.push_back(cur.inputs[i]);
+        }
+    }
     prev.outputs = { dst };
     memcpy(prev.params, cur.params, sizeof(prev.params));
     prev.params[15] = HTP_MM_VARIANT_SWIGLU_MMID;
@@ -3108,6 +3185,10 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
         case HTP_OP_MUL_MAT_ID_SLAB:
             return htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
                    fuse_mul_mat_id_slab_nx(sess, prev, cur);
+        case HTP_OP_MUL_MAT_ID_SLAB_N:
+            return (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
+                    fuse_mul_mat_id_slab_nx(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID) && fuse_swiglu_mul_mat_id(sess, prev, cur));
         case HTP_OP_DSV4_HC_PRE:
             return htp_fusion_enabled(HTP_FUSE_MUL_MAT_HC_PRE) && fuse_mul_mat_dsv4_hc_pre(sess, prev, cur);
         case HTP_OP_DSV4_HC_POST:

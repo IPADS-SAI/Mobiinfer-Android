@@ -261,6 +261,13 @@ void chunk_pager::set_hot_age(int64_t hot_age) {
     hot_age_ = hot_age;
 }
 
+void chunk_pager::set_evict_priority(std::vector<int32_t> priority) {
+    if (!priority.empty() && (int32_t) priority.size() != n_layers_) {
+        fail("evict_priority size must match n_layers");
+    }
+    evict_priority_ = std::move(priority);
+}
+
 bool chunk_pager::over_budget() const {
     return max_resident_ != 0 && resident_total_ > max_resident_;
 }
@@ -277,8 +284,15 @@ bool chunk_pager::pick_free(int64_t age, int32_t & out_layer, int32_t & out_chun
     // 候选：can_free() 为真（常驻、非 base、非 protected、非 hot，且非同一 age 刚分配）。
     // 全序（确定性 tie-break）：空 chunk（live_slots == 0）优先 → last_age 最小（最老）
     // → (layer, chunk) 升序。遍历顺序固定，比较用全序，故结果与调用历史无关。
-    auto better = [](const chunk_state & a, int32_t al, int32_t ac,
-                     const chunk_state & b, int32_t bl, int32_t bc) {
+    const bool has_prio = evict_priority_.size() == (size_t) n_layers_;
+    auto better = [&](const chunk_state & a, int32_t al, int32_t ac,
+                      const chunk_state & b, int32_t bl, int32_t bc) {
+        if (has_prio) {
+            const int32_t pa = evict_priority_[(size_t) al];
+            const int32_t pb = evict_priority_[(size_t) bl];
+            if (pa != pb) return pa > pb;
+            if (ac != bc) return ac > bc;
+        }
         const bool a_empty = a.live_slots == 0;
         const bool b_empty = b.live_slots == 0;
         if (a_empty != b_empty) return a_empty;

@@ -1992,6 +1992,38 @@ static void test_p2_headroom_respects_budget() {
     CHECK(p.counters().alloc_rejected_budget == 0);
 }
 
+static void test_evict_priority() {
+    SECTION("Z: set_evict_priority sheds higher-priority layers first");
+    chunk_pager::config c;
+    c.n_layers = 4; c.slots_per_layer = 40; c.slots_per_chunk = 10;
+    c.base_chunks = 2; c.max_resident_chunks = 0;
+    chunk_pager p(c);
+    // Reject mismatched size
+    CHECK_THROWS(p.set_evict_priority({1, 2}));
+    // Higher priority = evict first: L2 (100) > L3 (80) > L1 (40) > L0 (10)
+    p.set_evict_priority({10, 40, 100, 80});
+    int64_t age = 1;
+    for (int32_t g = 2; g < 4; ++g) {
+        for (int32_t l = 0; l < 4; ++l) {
+            p.apply_alloc(l, g, age++);
+            p.set_live_slots(l, g, 5);
+        }
+    }
+    CHECK(p.resident_chunks() == 16);
+    // Shrink 4 chunks: must evict L2 chunk 3, L2 chunk 2, L3 chunk 3, L3 chunk 2 (protecting L0/L1!)
+    const std::pair<int32_t, int32_t> expected[4] = {{2, 3}, {2, 2}, {3, 3}, {3, 2}};
+    for (int i = 0; i < 4; ++i) {
+        p.set_budget(p.resident_chunks() - 1);
+        const auto a = p.next(age++);
+        expect_action(a, chunk_pager::kind::free, expected[i].first, expected[i].second);
+        p.apply_free(a.layer, a.chunk);
+    }
+    CHECK(p.resident_chunks_in_layer(0) == 4);
+    CHECK(p.resident_chunks_in_layer(1) == 4);
+    CHECK(p.resident_chunks_in_layer(2) == 2);
+    CHECK(p.resident_chunks_in_layer(3) == 2);
+}
+
 int main() {
     test_grow_burst_default_one();
     test_grow_burst_accumulate();
@@ -2034,6 +2066,7 @@ int main() {
     test_p2_headroom_not_blocked_by_shortage();
     test_p2_headroom_still_gated_by_memory();
     test_p2_headroom_respects_budget();
+    test_evict_priority();
 
     std::fprintf(stderr, "MOE-CHUNK-PAGER %s (%d failure(s))\n",
                  g_failures == 0 ? "PASS" : "FAIL", g_failures);

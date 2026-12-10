@@ -1494,13 +1494,14 @@ static inline bool reuse_buf(struct htp_context *ctx, uint64_t m_reuse[HTP_MMAP_
 
     _Static_assert(HTP_MAX_MMAPS <= HTP_MMAP_MASK_BITS, "m_reuse bitmap must be widened");
 
-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        struct htp_mmap *m = ctx->mmap + i;
-        htp_opbuf_stats_scan(st, 1);
-        const uint32_t want_flags = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
+    const uint32_t want_flags = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
+    const int32_t hit = mmap_hash_find(ctx, (uint32_t) b->fd);
+    htp_opbuf_stats_scan(st, 1);
+    if (hit >= 0) {
+        struct htp_mmap *m = ctx->mmap + hit;
         if (m->size && !(m->flags & HTP_BUF_LEAKED) && m->fd == b->fd && m->flags == want_flags) {
             b->base   = m->base;
-            htp_mmap_mask_set(m_reuse, i);
+            htp_mmap_mask_set(m_reuse, (uint32_t) hit);
             htp_mmap_stats_on_reuse(&ctx->mmap_stats);
             htp_opbuf_stats_reuse(st);
             return true;
