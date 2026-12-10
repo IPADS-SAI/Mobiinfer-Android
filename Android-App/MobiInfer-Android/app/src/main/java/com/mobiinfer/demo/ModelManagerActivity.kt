@@ -759,10 +759,24 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Keep the loaded model on standalone thresholds while Model Manager is
+        // foregrounded in full-screen, or co-resident when in split/multi-window.
+        val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        engine.updateElasticCoResidency(multiWindow)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
         refreshStates()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // If the user leaves the app directly from Model Manager (Home / recent
+        // apps / another app), MainActivity is already paused and will not get
+        // another pause callback; arm co-resident mode here so elastic shrink runs.
+        if (!isChangingConfigurations && !isFinishing) {
+            engine.updateElasticCoResidency(true)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

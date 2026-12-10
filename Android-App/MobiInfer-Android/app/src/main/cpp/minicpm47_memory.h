@@ -284,7 +284,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         + kv_rt_bytes;
 
     // Derive total window slots directly from remaining budget / exact slot_bytes.
-    const int64_t budget_bytes = (int64_t) probe.budget_mb * kMiB;
+    // Match LlamaEngine.kt's decimal MB convention (1 MB = 1,000,000 B).
+    const int64_t budget_bytes = (int64_t) probe.budget_mb * 1000000LL;
     const int64_t avail_bytes = budget_bytes - fixed_bytes;
     const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
     int raw_w = avail_bytes > 0 ? (int) (avail_bytes / slot_bytes) : min_slots;

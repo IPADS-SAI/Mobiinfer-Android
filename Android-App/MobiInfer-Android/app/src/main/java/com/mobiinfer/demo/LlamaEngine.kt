@@ -2993,14 +2993,25 @@ class LlamaEngine private constructor(
         coResidentWatchJob = CoroutineScope(Dispatchers.IO).launch {
             var lastWindowBytes = -1L
             var lastFullBytes = -1L
+            var sawInferenceActive = false
             while (isActive && nativeModelReady && elasticCoResident && isElasticResizeEnabled(context)) {
                 delay(100L)
-                if (inferenceActive) continue
+                if (inferenceActive) {
+                    sawInferenceActive = true
+                    continue
+                }
+                if (sawInferenceActive) {
+                    // Refresh snapshot after decode finishes so idle regrowth can see
+                    // cache reductions performed on the decode worker thread.
+                    sawInferenceActive = false
+                    lastWindowBytes = -1L
+                    lastFullBytes = -1L
+                }
                 val availMb = readMemAvailableMb()
                 if (availMb < 0) continue
                 val needShrink = availMb < PRESSURE_LOW_MB && lastWindowBytes != 0L
                 val needGrow = availMb >= PRESSURE_HIGH_MB + PRESSURE_NEED_MB &&
-                    lastFullBytes > 0L && lastWindowBytes in 0L until lastFullBytes
+                    (lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
                 if (!needShrink && !needGrow) continue
                 val nowMs = System.nanoTime() / 1_000_000L
                 val res = withContext(llamaDispatcher) {
@@ -3015,7 +3026,7 @@ class LlamaEngine private constructor(
                         )
                     }.getOrNull()
                 } ?: continue
-                if (res.size >= 7) {
+                if (res.size >= 7 && res[0] != 0L) {
                     lastWindowBytes = res[3]
                     lastFullBytes = res[5]
                     if (res[2] != 0L) {

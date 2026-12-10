@@ -242,14 +242,15 @@ struct MiniCPM47Runtime::Impl {
     }
 };
 
-static void probe_experts_bundle(const std::string & experts_dir, bool mtp_self,
-                                 MoeMemoryProbe & probe) {
+static std::string probe_experts_bundle(const std::string & experts_dir, bool mtp_self,
+                                        MoeMemoryProbe & probe) {
+    std::string arch;
     std::error_code ec;
     const std::filesystem::path root(experts_dir);
     if (!std::filesystem::is_directory(root, ec)) {
-        return;
+        return arch;
     }
-    // 1. Read expert_count & expert_used_count from manifest.json if present.
+    // 1. Read arch, expert_count & expert_used_count from manifest.json if present.
     {
         std::ifstream mf(root / "manifest.json");
         if (mf) {
@@ -257,6 +258,9 @@ static void probe_experts_bundle(const std::string & experts_dir, bool mtp_self,
                 const auto j = nlohmann::json::parse(mf);
                 if (j.contains("model") && j["model"].is_object()) {
                     const auto & m = j["model"];
+                    if (m.contains("arch") && m["arch"].is_string()) {
+                        arch = m["arch"].get<std::string>();
+                    }
                     if (m.contains("expert_count") && m["expert_count"].is_number_integer()) {
                         probe.n_expert = m["expert_count"].get<int>();
                     }
@@ -303,11 +307,45 @@ static void probe_experts_bundle(const std::string & experts_dir, bool mtp_self,
         }
         probe.layer0_bytes = layer0_bytes > 0 ? layer0_bytes : (probe.total_expert_bytes / probe.n_active_layers);
     }
+    return arch;
 }
 
-static void apply_planned_window_envs(int cache_slots, int prefetch,
+static bool apply_planned_window_envs(int & cache_slots, int & prefetch,
                                       const MoeChunkGeometry & chunk,
                                       bool chunk_paging_on, bool custom_chunk_override) {
+    if (chunk_paging_on && custom_chunk_override) {
+        // Respect explicit LLAMA_MOE_CHUNK_SLOTS / LLAMA_MOE_K8_BACKINGS overrides:
+        // align total_w to the custom geometry so vision step-down never produces a
+        // window width that is not divisible by the pinned chunk size / backing count.
+        const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
+        const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
+        const int cs = (env_cs && *env_cs) ? std::atoi(env_cs) : 0;
+        const int k8 = (env_k8 && *env_k8) ? std::atoi(env_k8) : 0;
+        const int total_w = cache_slots + prefetch;
+        if (cs >= 8 && cs <= 64 && k8 >= 2 && k8 <= 8) {
+            const int fixed_w = cs * k8;
+            if (fixed_w - prefetch < 8) {
+                prefetch = 0;
+            }
+            cache_slots = std::max(8, fixed_w - prefetch);
+        } else if (cs >= 8 && cs <= 64) {
+            const int k = std::clamp(total_w / cs, 2, 8);
+            const int adj_w = k * cs;
+            if (adj_w - prefetch < 8) {
+                prefetch = 0;
+            }
+            cache_slots = std::max(8, adj_w - prefetch);
+            setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
+        } else if (k8 >= 2 && k8 <= 8) {
+            const int adj_cs = std::clamp(total_w / k8, 8, 64);
+            const int adj_w = k8 * adj_cs;
+            if (adj_w - prefetch < 8) {
+                prefetch = 0;
+            }
+            cache_slots = std::max(8, adj_w - prefetch);
+            setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(adj_cs).c_str(), 1);
+        }
+    }
     setenv("LLAMA_MOE_DECODE_WINDOW", std::to_string(cache_slots).c_str(), 1);
     setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", prefetch > 0 ? "1" : "0", 1);
     setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(prefetch).c_str(), 1);
@@ -319,8 +357,10 @@ static void apply_planned_window_envs(int cache_slots, int prefetch,
             unsetenv("LLAMA_MOE_CHUNK_PAGING");
             unsetenv("LLAMA_MOE_K8_BACKINGS");
             unsetenv("LLAMA_MOE_CHUNK_SLOTS");
+            return false;
         }
     }
+    return chunk_paging_on;
 }
 
 MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string & experts, int memory_budget_mb,
@@ -654,8 +694,6 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
-    probe.phase_reuse = phase_reuse;
-    probe.chunk_paging = chunk_paging_on;
     probe.low_vmem = low_vmem;
     {
         std::error_code ec;
@@ -666,7 +704,29 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             if (!ec && d_sz > 0) probe.draft_bytes = (int64_t) d_sz;
         }
     }
-    probe_experts_bundle(experts, mtp_self, probe);
+    const std::string expert_arch = probe_experts_bundle(experts, mtp_self, probe);
+    // Only qwen35moe and qwen4exp support llama_model::moe_dynamic_window() and
+    // llama_model::moe_phase_reuse() (qwen3moe rejects dynamic_window and would
+    // fail context init if LLAMA_MOE_CHUNK_PAGING were left enabled).
+    const bool arch_supports_elastic =
+        expert_arch.empty() || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    if (!arch_supports_elastic) {
+        if (dynamic_window || chunk_paging_on) {
+            LOGi("MiniCPM47 runtime: disabling elastic/chunk_paging for arch=%s (unsupported)",
+                 expert_arch.c_str());
+        }
+        dynamic_window = false;
+        chunk_paging_on = false;
+        phase_reuse = false;
+        unsetenv("LLAMA_MOE_DYNAMIC_WINDOW");
+        unsetenv("LLAMA_MOE_CHUNK_PAGING");
+        unsetenv("LLAMA_MOE_OWNERSHIP_GROUP");
+        unsetenv("LLAMA_MOE_SLAB_EXPERIMENT");
+    }
+    // Budget against the effective engine layout: llama_model::moe_phase_reuse()
+    // disables phase reuse whenever dynamic_window is active or arch is unsupported.
+    probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
+    probe.chunk_paging = chunk_paging_on;
     const bool is_q2k_layer = probe.layer0_bytes > 0 && probe.layer0_bytes < 300LL * 1024 * 1024;
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
@@ -900,7 +960,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         if (!std::getenv("LLAMA_MOE_CHUNK_PREALLOC")) {
             setenv("LLAMA_MOE_CHUNK_PREALLOC", "1", 1);
         }
-        if (!std::getenv("LLAMA_MOE_PF_PROBATION")) {
+        if (impl->ready && !std::getenv("LLAMA_MOE_PF_PROBATION")) {
             setenv("LLAMA_MOE_PF_PROBATION", "1", 1);
         }
         if (qwen4 && !std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
@@ -1109,21 +1169,23 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
             impl->memory_probe.mmproj_bytes > 0) {
             MoeMemoryProbe vp = impl->memory_probe;
             vp.eager_mmproj = true;
-            const MoeMemoryPlan vplan = moe_plan_memory(vp);
-            impl->cache_slots = vplan.cache_slots;
-            impl->prefetch = vplan.prefetch;
+            MoeMemoryPlan vplan = moe_plan_memory(vp);
+            int vcache = vplan.cache_slots;
+            int vpref = vplan.prefetch;
+            impl->chunk_paging_active = apply_planned_window_envs(
+                vcache, vpref, vplan.chunk, impl->chunk_paging_active, impl->custom_chunk_override);
+            impl->cache_slots = vcache;
+            impl->prefetch = vpref;
             if (impl->prefetch <= 0 && impl->refresh) {
                 impl->refresh = 0;
                 setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
             }
-            apply_planned_window_envs(vplan.cache_slots, vplan.prefetch, vplan.chunk,
-                                      impl->chunk_paging_active, impl->custom_chunk_override);
             if (!impl->custom_layer_windows) {
                 unsetenv("LLAMA_MOE_LAYER_WINDOWS");
             }
             LOGi("MiniCPM47 eager mmproj plan (%.1f MiB): W=%d (cache=%d + prefetch=%d) K=%d cs=%d",
-                 vp.mmproj_bytes / (1024.0 * 1024.0), vplan.total_slots,
-                 vplan.cache_slots, vplan.prefetch, vplan.chunk.k, vplan.chunk.chunk_slots);
+                 vp.mmproj_bytes / (1024.0 * 1024.0), vcache + vpref,
+                 vcache, vpref, vplan.chunk.k, vplan.chunk.chunk_slots);
         }
     }
 }
@@ -1220,20 +1282,22 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
                 if (!ec && mm_sz > 0) vp.mmproj_bytes = (int64_t) mm_sz;
             }
             vp.eager_mmproj = true;
-            const MoeMemoryPlan vplan = moe_plan_memory(vp);
-            impl->cache_slots = vplan.cache_slots;
-            impl->prefetch = vplan.prefetch;
+            MoeMemoryPlan vplan = moe_plan_memory(vp);
+            int vcache = vplan.cache_slots;
+            int vpref = vplan.prefetch;
+            impl->chunk_paging_active = apply_planned_window_envs(
+                vcache, vpref, vplan.chunk, impl->chunk_paging_active, impl->custom_chunk_override);
+            impl->cache_slots = vcache;
+            impl->prefetch = vpref;
             if (impl->prefetch <= 0 && impl->refresh) {
                 impl->refresh = 0;
                 setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
             }
-            apply_planned_window_envs(vplan.cache_slots, vplan.prefetch, vplan.chunk,
-                                      impl->chunk_paging_active, impl->custom_chunk_override);
             if (!impl->custom_layer_windows) {
                 unsetenv("LLAMA_MOE_LAYER_WINDOWS");
             }
             LOGi("MiniCPM47 vision reload: stepping MoE cache to W=%d (cache=%d + prefetch=%d, K=%d cs=%d) for mmproj headroom",
-                 vplan.total_slots, vplan.cache_slots, vplan.prefetch,
+                 vcache + vpref, vcache, vpref,
                  vplan.chunk.k, vplan.chunk.chunk_slots);
         }
         try {
