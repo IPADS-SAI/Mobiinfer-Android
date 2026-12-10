@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.LayoutInflater
 import android.view.View
@@ -30,6 +32,9 @@ class ChatAdapter(
         // Minimum gap between forced rebinds of an unbound image row. Matches
         // the Activity's preview throttle: frames do not arrive faster anyway.
         private const val REBIND_INTERVAL_MS = 500L
+        // Throttle streaming Markdown re-parses to ~15 FPS so high-rate token
+        // emission doesn't burn main-thread CPU during co-resident workloads.
+        private const val STREAM_RENDER_INTERVAL_MS = 66L
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -62,6 +67,19 @@ class ChatAdapter(
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
+    private val streamRenderHandler = Handler(Looper.getMainLooper())
+    private var lastStreamRenderAt = 0L
+    private var pendingStreamId = -1L
+    private var pendingStreamText: String? = null
+    private val flushStreamRender = Runnable {
+        val text = pendingStreamText
+        val id = pendingStreamId
+        pendingStreamText = null
+        if (text != null && id == activeAiId) {
+            lastStreamRenderAt = SystemClock.elapsedRealtime()
+            activeAiHolder?.updateText(text)
+        }
+    }
     private var activeDownloadHolder: DownloadPromptViewHolder? = null
     private var activeDownloadId: Long = -1L
     // Row currently showing an in-flight image; progress and preview frames
@@ -122,10 +140,18 @@ class ChatAdapter(
     }
 
     fun setActiveAiMessage(id: Long) {
+        streamRenderHandler.removeCallbacks(flushStreamRender)
+        pendingStreamText = null
+        pendingStreamId = -1L
+        lastStreamRenderAt = 0L
         activeAiId = id
     }
 
     fun clearActiveAiMessage() {
+        streamRenderHandler.removeCallbacks(flushStreamRender)
+        pendingStreamText = null
+        pendingStreamId = -1L
+        lastStreamRenderAt = 0L
         activeAiId = -1L
         activeAiHolder = null
     }
@@ -255,8 +281,22 @@ class ChatAdapter(
     }
 
     fun updateStreamingText(id: Long, text: String) {
-        if (id == activeAiId) {
+        if (id != activeAiId) return
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastStreamRenderAt
+        if (lastStreamRenderAt == 0L || elapsed >= STREAM_RENDER_INTERVAL_MS) {
+            streamRenderHandler.removeCallbacks(flushStreamRender)
+            pendingStreamText = null
+            pendingStreamId = -1L
+            lastStreamRenderAt = now
             activeAiHolder?.updateText(text)
+        } else {
+            val wasPending = pendingStreamText != null
+            pendingStreamId = id
+            pendingStreamText = text
+            if (!wasPending) {
+                streamRenderHandler.postDelayed(flushStreamRender, STREAM_RENDER_INTERVAL_MS - elapsed)
+            }
         }
     }
 

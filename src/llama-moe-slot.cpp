@@ -17277,7 +17277,36 @@ void llama_moe_slot_runtime::process(
             const bool near_fill_arm = pimpl->near_fill && pimpl->chunk_pool_share_slots &&
                 !extra_h1_front && kb == 0 && horizon > 1;
             const bool regular_arm = (kb + 1 == horizon || extra_h1_front);
-            if (refresh_far || refresh_near) {
+            // Under chunk_paging, adapt speculative lookahead to each target layer's live capacity:
+            //   - Full layer (k8_missing == 0): unchanged full lookahead.
+            //   - Base-only layer (e.g. 2/4 chunks = 94 slots): skip lookahead I/O completely
+            //     (keep zero-I/O pred_hint) so speculative reads cannot evict hot demand experts
+            //     or saturate UFS under tight co-resident RAM pressure.
+            //   - Partially shrunk layer (e.g. 3/4 chunks = 141 slots): keep lookahead active
+            //     with a bounded top-K prediction cap (default 8; LLAMA_MOE_SHRUNK_PF_CAP=0
+            //     disables prefetch on all shrunk layers) so the ~55% prefetch hit rate still
+            //     hides per-layer demand misses without flooding UFS.
+            bool skip_shrunk_prefetch = false;
+            if (pimpl->chunk_paging && target >= 0 && (size_t) target < pimpl->layers.size() &&
+                pimpl->layers[(size_t) target].k8_missing != 0) {
+                static const int32_t shrunk_pf_cap = []() {
+                    const char * s = std::getenv("LLAMA_MOE_SHRUNK_PF_CAP");
+                    return (s && *s) ? std::max(0, std::atoi(s)) : 8;
+                }();
+                const auto & tgt_st = pimpl->layers[(size_t) target];
+                const int32_t base_slots = pimpl->pager
+                    ? pimpl->pager->base_chunks() * pimpl->pager->slots_per_chunk()
+                    : 0;
+                const int32_t backed_slots = tgt_st.manager ? tgt_st.manager->backed_slots() : 0;
+                if (shrunk_pf_cap <= 0 || backed_slots <= base_slots) {
+                    skip_shrunk_prefetch = true;
+                } else if ((int32_t) pred.size() > shrunk_pf_cap) {
+                    pred.resize((size_t) shrunk_pf_cap);
+                }
+            }
+            if (skip_shrunk_prefetch) {
+                // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk.
+            } else if (refresh_far || refresh_near) {
                 // An empty need_read still closes/refines the near stage. The
                 // manager is authoritative for coalesced/Loading/Resident IDs.
                 if (pimpl->lookahead.arm_refreshed(target, pred, pimpl->graph_epoch, n_rows, refresh_near)) {

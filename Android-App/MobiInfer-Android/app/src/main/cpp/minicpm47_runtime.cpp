@@ -71,6 +71,9 @@ static void unset_managed_elastic_envs() {
         "LLAMA_MOE_CHUNK_SHRINK_LOW_MB",
         "LLAMA_MOE_CHUNK_GROW_HIGH_MB",
         "LLAMA_MOE_K8_BACKINGS",
+        "LLAMA_MOE_EVICT",
+        "LLAMA_MOE_PF_PROBATION",
+        "LLAMA_MOE_SHRUNK_PF_CAP",
     };
     for (const char * name : kManagedElasticEnvs) {
         unsetenv(name);
@@ -511,7 +514,18 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.fit_params = false;
     p.warmup = false;
     p.ctx_shift = false;
+    uint32_t cpu_poll = 0;
+#ifdef __ANDROID__
+    {
+        char prop[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.cpu_poll", prop);
+        if (prop[0] != '\0') {
+            cpu_poll = (uint32_t) std::max(0L, std::min(100L, std::strtol(prop, nullptr, 10)));
+        }
+    }
+#endif
     p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
+    p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
     p.mmproj_use_gpu = impl->vision_htp;
     if (impl->image_min_tokens > 0) p.image_min_tokens = impl->image_min_tokens;
     p.image_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
@@ -548,6 +562,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             p.speculative.draft.mparams.path.clear();
             p.speculative.draft.n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : memory.draft;
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
+            p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
             LOGi("MiniCPM47 runtime: speculative type = draft-mtp (target MTP head, no draft model, n_max=%d)",
                  p.speculative.draft.n_max);
         } else if (draft_path.empty()) {
@@ -672,6 +687,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 }
             }
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
+            p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
             LOGi("MiniCPM47 runtime: draft = %s", draft_path.c_str());
         }
     }
@@ -734,6 +750,9 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     apply_debug_env_override("debug.mobiinfer.chunk_shrink_low_mb", "LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
     apply_debug_env_override("debug.mobiinfer.chunk_grow_high_mb", "LLAMA_MOE_CHUNK_GROW_HIGH_MB");
     apply_debug_env_override("debug.mobiinfer.k8_backings", "LLAMA_MOE_K8_BACKINGS");
+    apply_debug_env_override("debug.mobiinfer.moe_evict", "LLAMA_MOE_EVICT");
+    apply_debug_env_override("debug.mobiinfer.pf_probation", "LLAMA_MOE_PF_PROBATION");
+    apply_debug_env_override("debug.mobiinfer.shrunk_pf_cap", "LLAMA_MOE_SHRUNK_PF_CAP");
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
     const bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
     if (chunk_paging_on) {
@@ -746,6 +765,9 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         }
         if (!std::getenv("LLAMA_MOE_CHUNK_PREALLOC")) {
             setenv("LLAMA_MOE_CHUNK_PREALLOC", "1", 1);
+        }
+        if (!std::getenv("LLAMA_MOE_PF_PROBATION")) {
+            setenv("LLAMA_MOE_PF_PROBATION", "1", 1);
         }
         // Auto-select a safe chunk geometry (K, chunk_slots) that divides
         // window_width = cache_slots + prefetch, fits MUL_MAT_ID_SLAB_NX fusion

@@ -431,6 +431,22 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         g_htp_sessions = detect_htp_sessions(soc_model);
         setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
         LOGi("HTP sessions: %d (ro.soc.model=%s)", g_htp_sessions, soc_model.c_str());
+        // Default OpenMP worker blocktime to 0 ms (passive wait) before libomp initializes.
+        // ggml-cpu otherwise defaults KMP_BLOCKTIME=200 ms, which makes 3 OpenMP worker threads
+        // busy-spin continuously across HTP+MoE decode (~1.6 CPU cores wasted), starving the
+        // MoE pread I/O pool and raising SoC thermals during co-resident workloads.
+        char kmp_bt[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.kmp_blocktime", kmp_bt);
+        const char * kmp_val = kmp_bt[0] != '\0' ? kmp_bt : "0";
+        setenv("KMP_BLOCKTIME", kmp_val, 1);
+        if (std::strcmp(kmp_val, "0") == 0) {
+            setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        }
+        using kmp_set_blocktime_fn = void (*)(int);
+        if (auto fn = reinterpret_cast<kmp_set_blocktime_fn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
+            fn(std::atoi(kmp_val));
+        }
+        LOGi("OpenMP wait: KMP_BLOCKTIME=%s", kmp_val);
         // Default to polling via the dedicated nonblocking DSP queue API.
         // Read before backend registration, which caches this setting once.
         // adb shell setprop debug.mobiinfer.htp_poll 0 disables polling; restart the App.
@@ -2382,8 +2398,8 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     bool is_poll = false;
     uint64_t sync_seq = 0;
     const bool co_resident = g_pressure_co_resident.load(std::memory_order_acquire);
-    int32_t low = co_resident ? 1400 : 350;
-    int32_t high = co_resident ? 2600 : 480;
+    int32_t low = co_resident ? 1000 : 350;
+    int32_t high = co_resident ? 2200 : 480;
     int32_t need = co_resident ? 400 : 70;
     int32_t cooldown = 500;
     int64_t requested = 0;
@@ -2422,8 +2438,8 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     } else {
         // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the
         // co-resident watermark unless caller passed custom sync thresholds.
-        low = 1400;
-        high = 2600;
+        low = 1000;
+        high = 2200;
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         if (!g_pressure_sync_pending && g_pressure_async_ms <= 0) {
             g_pressure_pending.store(false, std::memory_order_release);
