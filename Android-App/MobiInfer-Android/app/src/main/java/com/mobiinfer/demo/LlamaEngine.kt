@@ -127,8 +127,9 @@ class LlamaEngine private constructor(
         const val PRESSURE_LOW_MB = 1400
         const val PRESSURE_HIGH_MB = 2600
         const val PRESSURE_STANDALONE_LOW_MB = 450
-        const val PRESSURE_STANDALONE_HIGH_MB = 2000
+        const val PRESSURE_STANDALONE_HIGH_MB = 650
         const val PRESSURE_NEED_MB = 400
+        const val PRESSURE_STANDALONE_NEED_MB = 150
         const val PRESSURE_COOLDOWN_MS = 500
 
         /**
@@ -3053,8 +3054,9 @@ class LlamaEngine private constructor(
             if (!nativeModelReady || inferenceActive || !isElasticResizeEnabled(context)) return@launch
             val lowMb = if (coResident) PRESSURE_LOW_MB else PRESSURE_STANDALONE_LOW_MB
             val highMb = if (coResident) PRESSURE_HIGH_MB else PRESSURE_STANDALONE_HIGH_MB
+            val needMb = if (coResident) PRESSURE_NEED_MB else PRESSURE_STANDALONE_NEED_MB
             var result = runCatching {
-                nativePressureStep(lowMb, highMb, PRESSURE_NEED_MB, PRESSURE_COOLDOWN_MS, nowMs)
+                nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, nowMs)
             }.getOrNull() ?: return@launch
             // On foreground resume / post-generate, the first call above arms the
             // sustained-high cooldown timer (pressure_high_since_us) and returns delta=0.
@@ -3067,7 +3069,7 @@ class LlamaEngine private constructor(
                 }
                 val retryMs = System.nanoTime() / 1_000_000L
                 result = runCatching {
-                    nativePressureStep(lowMb, highMb, PRESSURE_NEED_MB, PRESSURE_COOLDOWN_MS, retryMs)
+                    nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, retryMs)
                 }.getOrNull() ?: return@launch
             }
             if (result.size >= 7 && result[2] != 0L) {
