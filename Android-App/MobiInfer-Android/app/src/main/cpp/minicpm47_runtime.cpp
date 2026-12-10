@@ -250,6 +250,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     impl->cache_slots = memory.cache_slots;
     const bool qwen4 = std::filesystem::path(model).filename() == "qwen4-les-hexagon.gguf";
     const bool qwen4_bench_window = qwen4 && memory.cache_slots >= 80 && memory.prefetch >= 8;
+    const bool qwen4_scaled_window = qwen4 && !low_vmem;
     bool qwen4_q2k = false;
     bool qwen4_q2k_16g = false;
     if (qwen4) {
@@ -275,39 +276,46 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             impl->cache_slots = 172;
             impl->vision_cache_slots = 156;
             impl->vision_prefetch = 12;
-        } else if (qwen4_q2k && qwen4_bench_window) {
-            // 12 GB-safe Q2_K profile (~6.6 GiB text / ~7.5 GiB vision RSS): defer mmproj until image input.
+        } else if (qwen4_q2k && qwen4_scaled_window) {
+            // Smooth Q2_K budget scaling across the full 5.2..10.1 GB slider range
+            // (also 12 GB devices up to 11.9 GB): ~42 MB/slot across 40 layers on top
+            // of ~3.0 GB fixed dense+draft+KV+1-bank compute overhead. Keeps ubatch >= 128
+            // so DFlash2 never trips "ubatch >= draft length + 1".
             impl->benchmark_eager_mmproj = false;
-            const int q2k_total = std::clamp((memory.budget_mb - 4650) / 42, 88, 120);
-            impl->cache_slots = std::min(q2k_total - 8, 112);
+            const int q2k_total = std::clamp((memory.budget_mb - 3000) / 42, 24, 148);
+            impl->cache_slots = std::max(16, q2k_total - 8);
+        } else if (qwen4_scaled_window) {
+            // Non-low-VMEM Qwen4 Q3_K: smooth scaling below 10.2 GB instead of dropping
+            // to ubatch=4 (which broke DFlash2 speculative decoding with code 4).
+            impl->cache_slots = qwen4_bench_window ? 80 : std::clamp(memory.cache_slots, 16, 72);
         } else {
-            impl->cache_slots = qwen4_bench_window ? 80 : std::min(memory.cache_slots, 12);
+            impl->cache_slots = std::min(memory.cache_slots, 12);
         }
     }
-    const int default_prefetch = qwen4_q2k_16g ? 16 : (qwen4 ? (qwen4_bench_window ? 8 : 0) : memory.prefetch);
+    const int default_prefetch = qwen4_q2k_16g ? 16 : (qwen4 ? (qwen4_scaled_window ? 8 : 0) : memory.prefetch);
     int prefetch = default_prefetch;
     int io_threads = 8;
     int benchmark_cache_slots = -1;
-    int benchmark_ubatch = qwen4 && !qwen4_bench_window
-        ? 4 : (qwen4_q2k_16g ? 512 : (qwen4_q2k && qwen4_bench_window ? 256 : memory.ubatch));
-    int benchmark_bank = qwen4 && !qwen4_bench_window ? 32 : memory.bank;
+    int benchmark_ubatch = qwen4 && !qwen4_scaled_window
+        ? 4 : (qwen4_q2k_16g ? 512 : (qwen4_q2k && qwen4_scaled_window ? (memory.budget_mb >= 8000 ? 256 : 128) : memory.ubatch));
+    int benchmark_bank = qwen4 && !qwen4_scaled_window ? 32 : memory.bank;
     const auto dir = model.substr(0, model.find_last_of('/'));
     impl->directory = dir;
     int cfg_draft_n_max = -1;
-    int cfg_batch       = qwen4_q2k_16g ? 1024 : ((qwen4_q2k && qwen4_bench_window) ? 512 : 0);
+    int cfg_batch       = qwen4_q2k_16g ? 1024 : ((qwen4_q2k && qwen4_scaled_window) ? (memory.budget_mb >= 8000 ? 512 : 256) : (qwen4 && qwen4_scaled_window ? 256 : 0));
     int cfg_ctx_size    = 0;
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused    = 1;
     int cfg_hc_group_norm = 2;
-    int cfg_prefill_warm_rows = (qwen4 && qwen4_bench_window) ? 512 : 0;
-    int cfg_prefill_warm_rank_first = (qwen4 && qwen4_bench_window) ? 1 : 0;
+    int cfg_prefill_warm_rows = (qwen4 && qwen4_scaled_window) ? 512 : 0;
+    int cfg_prefill_warm_rank_first = (qwen4 && qwen4_scaled_window) ? 1 : 0;
     int cfg_prefill_warm_threads = -1;
     int cfg_prefill_warm_pace_us = 0;
     int cfg_mm_dense_hvx_max_rows = -1;
     int cfg_moe_hvx_first_max_nrows = -1;
     int cfg_prefill_banks = qwen4_q2k_16g ? 2 : 1;
-    int cfg_prefill_prefetch = (qwen4 && qwen4_bench_window) ? 1 : 0;
-    int cfg_prefill_prefetch_topk = (qwen4 && qwen4_bench_window) ? 12 : 0;
+    int cfg_prefill_prefetch = (qwen4 && qwen4_scaled_window) ? 1 : 0;
+    int cfg_prefill_prefetch_topk = (qwen4 && qwen4_scaled_window) ? 12 : 0;
     int cfg_prefill_prefetch_all_rows = 512;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
@@ -317,7 +325,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     bool cfg_layer_windows_present = false;
     std::string cfg_layer_windows;
     std::string cfg_prewarm;
-    bool phase_reuse = qwen4_q2k_16g ? true : ((qwen4 && qwen4_bench_window) ? false : memory.phase_reuse);
+    bool phase_reuse = qwen4_q2k_16g ? true : ((qwen4 && qwen4_scaled_window) ? (qwen4_q2k || !qwen4_bench_window) : memory.phase_reuse);
     // Clear managed elastic env vars before reading runtime.json / debug props
     // so switching models never leaks sticky elastic state across loads.
     unset_managed_elastic_envs();
@@ -644,7 +652,16 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
                 p.speculative.draft.n_max >= p.n_ubatch) {
-                throw std::invalid_argument("Speculative decoding requires ubatch >= draft length + 1");
+                if (!low_vmem) {
+                    p.n_ubatch = std::max<int32_t>(p.n_ubatch, p.speculative.draft.n_max + 1);
+                    if (p.n_batch < p.n_ubatch) {
+                        p.n_batch = p.n_ubatch;
+                    }
+                    LOGw("MiniCPM47 runtime: bumped n_ubatch=%d to satisfy draft n_max=%d",
+                         p.n_ubatch, p.speculative.draft.n_max);
+                } else {
+                    throw std::invalid_argument("Speculative decoding requires ubatch >= draft length + 1");
+                }
             }
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
             LOGi("MiniCPM47 runtime: draft = %s", draft_path.c_str());

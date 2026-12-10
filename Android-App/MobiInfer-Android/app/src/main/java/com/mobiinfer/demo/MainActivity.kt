@@ -3736,12 +3736,14 @@ class MainActivity : AppCompatActivity() {
         multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
     ) {
         if (!::engine.isInitialized) return
-        val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || !resumed || multiWindow) {
+        val coResident = !resumed || multiWindow
+        val mode = if (LlamaEngine.isForegroundDmaPacingEnabled(this) || coResident) {
             LlamaEngine.DMA_PACE_MODE_HYBRID
         } else {
             LlamaEngine.DMA_PACE_MODE_OFF
         }
         engine.setDmaPaceMode(mode)
+        engine.updateElasticCoResidency(coResident)
     }
 
     override fun onResume() {

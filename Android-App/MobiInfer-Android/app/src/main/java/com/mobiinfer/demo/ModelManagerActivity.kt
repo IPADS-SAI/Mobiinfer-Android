@@ -212,6 +212,7 @@ class ModelManagerActivity : AppCompatActivity() {
         toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
         toggle.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setElasticResizeEnabled(this, enabled)
+            updateMemoryBudgetVisibility()
             Toast.makeText(
                 this,
                 if (enabled) R.string.elastic_resize_enabled_toast else R.string.elastic_resize_disabled_toast,
@@ -240,10 +241,11 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun updateMemoryBudgetVisibility() {
         val isMoe = LlamaEngine.getSelectedModel(this).expertsDirectory != null
-        findViewById<View>(R.id.card_memory_budget).visibility =
-            if (isMoe) View.VISIBLE else View.GONE
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
         findViewById<View>(R.id.card_elastic_resize).visibility =
             if (isMoe) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_memory_budget).visibility =
+            if (isMoe && !elasticOn) View.VISIBLE else View.GONE
         findViewById<Slider>(R.id.slider_context_size).let { slider ->
             val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
             if (slider.value > maxSize) slider.value = maxSize

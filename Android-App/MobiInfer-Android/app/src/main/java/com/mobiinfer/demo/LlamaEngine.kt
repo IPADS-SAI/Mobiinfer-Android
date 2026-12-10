@@ -9,9 +9,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -123,6 +126,8 @@ class LlamaEngine private constructor(
         // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
         const val PRESSURE_LOW_MB = 2500
         const val PRESSURE_HIGH_MB = 3800
+        const val PRESSURE_STANDALONE_LOW_MB = 450
+        const val PRESSURE_STANDALONE_HIGH_MB = 2600
         const val PRESSURE_NEED_MB = 600
         const val PRESSURE_COOLDOWN_MS = 500
 
@@ -2437,6 +2442,7 @@ class LlamaEngine private constructor(
         requestedAtMs: Long
     ): LongArray
     private external fun nativePressureNotify(requestedAtMs: Long)
+    private external fun nativeSetElasticCoResident(coResident: Boolean)
     private external fun nativePressureHandledAtMs(): Long
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
@@ -2951,11 +2957,122 @@ class LlamaEngine private constructor(
         Log.i(TAG, "$prefix: $stats")
     }
 
+    @Volatile
+    private var elasticCoResident: Boolean = false
+
+    @Volatile
+    private var coResidentWatchJob: Job? = null
+
+    private fun readMemAvailableMb(): Int {
+        return try {
+            java.io.BufferedReader(java.io.FileReader("/proc/meminfo")).use { br ->
+                repeat(8) {
+                    val line = br.readLine() ?: return -1
+                    if (line.startsWith("MemAvailable:")) {
+                        val parts = line.trim().split(Regex("\\s+"))
+                        val kb = parts.getOrNull(1)?.toLongOrNull() ?: return -1
+                        return (kb / 1024L).toInt()
+                    }
+                }
+                -1
+            }
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun startOrStopCoResidentWatcher() {
+        val shouldWatch = nativeModelReady && elasticCoResident && isElasticResizeEnabled(context)
+        if (!shouldWatch) {
+            coResidentWatchJob?.cancel()
+            coResidentWatchJob = null
+            return
+        }
+        if (coResidentWatchJob?.isActive == true) return
+        coResidentWatchJob = CoroutineScope(Dispatchers.IO).launch {
+            var lastWindowBytes = -1L
+            var lastFullBytes = -1L
+            while (isActive && nativeModelReady && elasticCoResident && isElasticResizeEnabled(context)) {
+                delay(100L)
+                if (inferenceActive) continue
+                val availMb = readMemAvailableMb()
+                if (availMb < 0) continue
+                val needShrink = availMb < PRESSURE_LOW_MB && lastWindowBytes != 0L
+                val needGrow = availMb >= PRESSURE_HIGH_MB + PRESSURE_NEED_MB &&
+                    lastFullBytes > 0L && lastWindowBytes in 0L until lastFullBytes
+                if (!needShrink && !needGrow) continue
+                val nowMs = System.nanoTime() / 1_000_000L
+                val res = withContext(llamaDispatcher) {
+                    if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
+                    runCatching {
+                        nativePressureStep(
+                            PRESSURE_LOW_MB,
+                            PRESSURE_HIGH_MB,
+                            PRESSURE_NEED_MB,
+                            PRESSURE_COOLDOWN_MS,
+                            nowMs,
+                        )
+                    }.getOrNull()
+                } ?: continue
+                if (res.size >= 7) {
+                    lastWindowBytes = res[3]
+                    lastFullBytes = res[5]
+                    if (res[2] != 0L) {
+                        Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb " +
+                            "delta_bytes=${res[2]} window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun updateElasticCoResidency(coResident: Boolean) {
+        val changed = elasticCoResident != coResident
+        elasticCoResident = coResident
+        if (nativeLoaded) {
+            runCatching { nativeSetElasticCoResident(coResident) }
+        }
+        startOrStopCoResidentWatcher()
+        if (!nativeModelReady || !isElasticResizeEnabled(context)) return
+        if (changed || coResident) {
+            triggerElasticCheck(coResident, if (coResident) "co_resident" else "foreground_resume")
+        }
+    }
+
+    private fun triggerElasticCheck(coResident: Boolean, tag: String) {
+        if (!nativeModelReady || !isElasticResizeEnabled(context)) return
+        val nowMs = System.nanoTime() / 1_000_000L
+        if (inferenceActive) {
+            // Active decode/prefill: notify the decode-owner worker safe point.
+            if (coResident) {
+                runCatching { nativePressureNotify(nowMs) }
+            }
+            return
+        }
+        llamaScope.launch {
+            if (!nativeModelReady || inferenceActive || !isElasticResizeEnabled(context)) return@launch
+            val lowMb = if (coResident) PRESSURE_LOW_MB else PRESSURE_STANDALONE_LOW_MB
+            val highMb = if (coResident) PRESSURE_HIGH_MB else PRESSURE_STANDALONE_HIGH_MB
+            val result = runCatching {
+                nativePressureStep(lowMb, highMb, PRESSURE_NEED_MB, PRESSURE_COOLDOWN_MS, nowMs)
+            }.getOrNull() ?: return@launch
+            if (result.size >= 7 && result[2] != 0L) {
+                Log.i(TAG, "MoE elastic check ($tag, coResident=$coResident): " +
+                    "delta_bytes=${result[2]} window_bytes=${result[3]} full_bytes=${result[5]} gen=${result[6]}")
+            }
+        }
+    }
+
     private fun attachPressureOwner() {
         nativeModelReady = true
         pressureEpoch = MoeMemoryPressure.attach(this)
-        Log.i(TAG, "MoE pressure owner attached epoch=$pressureEpoch")
+        runCatching { nativeSetElasticCoResident(elasticCoResident) }
+        Log.i(TAG, "MoE pressure owner attached epoch=$pressureEpoch coResident=$elasticCoResident")
         logMoeStats("MoE window stats after load")
+        startOrStopCoResidentWatcher()
+        if (elasticCoResident && isElasticResizeEnabled(context)) {
+            triggerElasticCheck(true, "post_load_co_resident")
+        }
     }
 
     private fun detachPressureOwner() {
@@ -2964,6 +3081,7 @@ class LlamaEngine private constructor(
         }
         nativeModelReady = false
         pressureEpoch = 0L
+        startOrStopCoResidentWatcher()
         runCatching { nativePressureCancel() }
         MoeMemoryPressure.detach(this)
     }
