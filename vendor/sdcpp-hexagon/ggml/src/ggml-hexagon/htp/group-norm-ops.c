@@ -161,7 +161,7 @@ static inline void group_norm_norm_row(float * y, const float * x, uint32_t ne0,
     if (i0 < ne0 && row_padded) {
         const uint32_t ntail = ne0 - i0;
         const HVX_Vector v = hvx_vmemu((const HVX_UVector *) (x + i0));
-        const HVX_Vector d = Q6_Vsf_vsub_VsfVsf(v, vmean);
+        const HVX_Vector d = hvx_vec_sub_f32_f32(v, vmean);
         HVX_Vector nv = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d, vscale));
         if (affine) {
             nv = group_norm_affine_vec(nv, w, b);
