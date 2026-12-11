@@ -212,7 +212,7 @@ struct MiniCPM47Runtime::Impl {
     }
 };
 
-static std::string probe_experts_bundle(const std::string & experts_dir, bool mtp_self,
+static std::string probe_experts_bundle(const std::string & experts_dir,
                                         MoeMemoryProbe & probe) {
     std::string arch;
     std::error_code ec;
@@ -247,7 +247,6 @@ static std::string probe_experts_bundle(const std::string & experts_dir, bool mt
     int n_files = 0;
     int64_t total_bytes = 0;
     int64_t layer0_bytes = 0;
-    int64_t layer40_bytes = 0;
     for (const auto & entry : std::filesystem::directory_iterator(root, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         const std::string name = entry.path().filename().string();
@@ -261,20 +260,14 @@ static std::string probe_experts_bundle(const std::string & experts_dir, bool mt
         total_bytes += sz;
         if (name == "layer_000.bin") {
             layer0_bytes = sz;
-        } else if (name == "layer_040.bin") {
-            layer40_bytes = sz;
         }
     }
     if (n_files > 0) {
-        // Qwen3.5 / Sage bundles store 40 active MoE layers + a 41st MTP layer (layer_040.bin).
-        // When not running self-MTP, only the 40 active blocks allocate decode window slots.
-        if (n_files == 41 && !mtp_self && layer40_bytes > 0) {
-            probe.n_active_layers = 40;
-            probe.total_expert_bytes = total_bytes - layer40_bytes;
-        } else {
-            probe.n_active_layers = n_files;
-            probe.total_expert_bytes = total_bytes;
-        }
+        // Every layer_NNN.bin in the bundle (including layer_040.bin on 41-layer
+        // Qwen3.5 / Sage bundles) allocates decode-window / chunk-paging backing in
+        // llama-moe-slot regardless of whether self-MTP is active.
+        probe.n_active_layers = n_files;
+        probe.total_expert_bytes = total_bytes;
         probe.layer0_bytes = layer0_bytes > 0 ? layer0_bytes : (probe.total_expert_bytes / probe.n_active_layers);
     }
     return arch;
@@ -724,7 +717,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             }
         }
     }
-    const std::string expert_arch = probe_experts_bundle(experts, mtp_self, probe);
+    const std::string expert_arch = probe_experts_bundle(experts, probe);
     // Only qwen35moe and qwen4exp support llama_model::moe_dynamic_window() and
     // llama_model::moe_phase_reuse() (qwen3moe rejects dynamic_window and would
     // fail context init if LLAMA_MOE_CHUNK_PAGING were left enabled).
