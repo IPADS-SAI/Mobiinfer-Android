@@ -2641,6 +2641,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showChatModelLoadError(error: Exception) {
+        val detail = getString(R.string.toast_model_load_failed, error.message)
+        if (error is LlamaEngine.HtpLoadException) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.htp_load_rejected_title)
+                .setMessage(getString(R.string.htp_load_rejected_message, detail))
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        } else {
+            Toast.makeText(this, detail, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun showChipsetSupport() {
         val soc = LlamaEngine.deviceSocModel
         val chip = when (soc.take(6).uppercase()) {
@@ -2649,7 +2662,7 @@ class MainActivity : AppCompatActivity() {
             "SM8750" -> "Snapdragon 8 Elite"
             "SM8850" -> "Snapdragon 8 Elite Gen 5"
             "SM8975" -> soc
-            else -> return
+            else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else return
         }
         val message = if (LlamaEngine.useStandardGgufOnDevice()) {
             R.string.home_chipset_standard
@@ -2696,7 +2709,7 @@ class MainActivity : AppCompatActivity() {
                 engine.resetToInitialized()
                 hasAutoLoaded = false
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_model_load_failed, e.message), Toast.LENGTH_LONG).show()
+                    showChatModelLoadError(e)
                 }
             }
         }
@@ -3342,7 +3355,7 @@ class MainActivity : AppCompatActivity() {
                     pendingMediaUri = null
                     pendingImageQuestion = null
                     enableInput(true)
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_model_load_failed, e.message), Toast.LENGTH_LONG).show()
+                    showChatModelLoadError(e)
                 }
             }
         }

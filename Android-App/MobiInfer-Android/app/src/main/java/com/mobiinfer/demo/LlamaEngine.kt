@@ -95,7 +95,14 @@ class LlamaEngine private constructor(
         internal val deviceSocModel: String
             get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
 
+        internal fun isMediaTekDevice(): Boolean =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (Build.SOC_MANUFACTURER.equals("MediaTek", ignoreCase = true) ||
+                    (deviceSocModel.startsWith("MT", ignoreCase = true) &&
+                        deviceSocModel.getOrNull(2)?.isDigit() == true))
+
         internal fun useStandardGgufOnDevice(): Boolean =
+            isMediaTekDevice() ||
             deviceSocModel.startsWith("SM8550", ignoreCase = true) ||
                 deviceSocModel.startsWith("SM8650", ignoreCase = true)
 
@@ -2567,6 +2574,13 @@ class LlamaEngine private constructor(
         }
     }
 
+    internal class HtpLoadException(message: String) : RuntimeException(message)
+
+    private external fun consumeHtpLoadRejection(): Boolean
+
+    private fun modelLoadFailure(message: String): RuntimeException =
+        if (consumeHtpLoadRejection()) HtpLoadException(message) else RuntimeException(message)
+
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null) =
         withContext(llamaDispatcher) {
             check(_state.value is LlamaState.Initialized) {
@@ -2606,7 +2620,7 @@ class LlamaEngine private constructor(
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), getContextSize(context))
                 }.let {
-                    if (it != 0) throw RuntimeException("Failed to load model (code: $it)")
+                    if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)")
                 }
 
                 if (pathToMmproj != null) {
@@ -2642,7 +2656,7 @@ class LlamaEngine private constructor(
                 }
 
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw RuntimeException("Failed to prepare resources (code: $it)")
+                    if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)")
                 }
                 val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
