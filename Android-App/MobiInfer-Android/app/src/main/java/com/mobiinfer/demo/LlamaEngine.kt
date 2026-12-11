@@ -72,13 +72,15 @@ class LlamaEngine private constructor(
         var loadedModelId: String? = null
             private set
 
-        private val _activeBackend = MutableStateFlow(
-            if (useStandardGgufOnDevice()) RuntimeBackend.CPU else RuntimeBackend.NPU_HEXAGON
-        )
+        private val _activeBackend = MutableStateFlow(RuntimeBackend.CPU)
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
         private val _backendProbed = MutableStateFlow(false)
         val backendProbedFlow: StateFlow<Boolean> = _backendProbed.asStateFlow()
+
+        @Volatile
+        internal var htpProbeLoadRejected = false
+            private set
 
         @Volatile
         private var backendInitError: Throwable? = null
@@ -100,11 +102,6 @@ class LlamaEngine private constructor(
                 (Build.SOC_MANUFACTURER.equals("MediaTek", ignoreCase = true) ||
                     (deviceSocModel.startsWith("MT", ignoreCase = true) &&
                         deviceSocModel.getOrNull(2)?.isDigit() == true))
-
-        internal fun useStandardGgufOnDevice(): Boolean =
-            isMediaTekDevice() ||
-            deviceSocModel.startsWith("SM8550", ignoreCase = true) ||
-                deviceSocModel.startsWith("SM8650", ignoreCase = true)
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
 
@@ -622,12 +619,13 @@ class LlamaEngine private constructor(
          * selection is an NPU-only bundle on a non-Snapdragon device.
          */
         fun applyDefaultModelIfNeeded(context: Context) {
+            if (!_backendProbed.value) return
             val backend = getActiveBackend()
             val targetDefault = ModelInfo.defaultModelFor(backend)
             val prefs = prefs(context)
             val current = prefs.getString(KEY_SELECTED_MODEL, null)
             val currentSupported = ModelInfo.findModelFor(current, backend)
-            if (_backendProbed.value && current != null && currentSupported == null) {
+            if (current != null && currentSupported == null) {
                 // Stored selection is NPU-only and unsupported on this device;
                 // fall back cleanly to the GPU/CPU default.
                 prefs.edit()
@@ -2540,12 +2538,13 @@ class LlamaEngine private constructor(
                 }
 
                 System.loadLibrary("mobiinfer")
-                init(nativeLibDir, allowHtp = !useStandardGgufOnDevice())
+                init(nativeLibDir, allowHtp = !isMediaTekDevice())
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
                 backendInitError = null
                 activeBackendDescription = probedDesc
+                htpProbeLoadRejected = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)

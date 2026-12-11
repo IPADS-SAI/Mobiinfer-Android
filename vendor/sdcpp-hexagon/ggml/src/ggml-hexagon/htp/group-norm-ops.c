@@ -108,7 +108,7 @@ static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
                 HVX_Vector acc = Q6_V_vzero();
                 uint32_t i0 = 0;
                 for (; i0 + 32 <= ne0; i0 += 32) {
-                    acc = Q6_Vsf_vadd_VsfVsf(acc, hvx_vmemu((const HVX_UVector *) (x + i0)));
+                    acc = hvx_vec_add_f32_f32(acc, hvx_vmemu((const HVX_UVector *) (x + i0)));
                 }
                 float tail = 0.0f;
                 for (; i0 < ne0; ++i0) {
@@ -138,7 +138,7 @@ static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
                 uint32_t i0 = 0;
                 for (; i0 + 32 <= ne0; i0 += 32) {
                     const HVX_Vector v = hvx_vmemu((const HVX_UVector *) (x + i0));
-                    const HVX_Vector d = Q6_Vsf_vsub_VsfVsf(v, hvx_vec_splat_f32(mean));
+                    const HVX_Vector d = hvx_vec_sub_f32_f32(v, hvx_vec_splat_f32(mean));
                     acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(d, d));
                 }
                 float tail = 0.0f;
@@ -169,7 +169,7 @@ static void group_norm_thread(unsigned int nth, unsigned int ith, void * data) {
                 uint32_t i0 = 0;
                 for (; i0 + 32 <= ne0; i0 += 32) {
                     const HVX_Vector v = hvx_vmemu((const HVX_UVector *) (x + i0));
-                    const HVX_Vector d = Q6_Vsf_vsub_VsfVsf(v, vmean);
+                    const HVX_Vector d = hvx_vec_sub_f32_f32(v, vmean);
                     hvx_vmemu((HVX_UVector *) (y + i0)) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(d, vscale));
                 }
                 for (; i0 < ne0; ++i0) {

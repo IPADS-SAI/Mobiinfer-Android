@@ -180,12 +180,12 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags, uint
 
     void * va = (void *)-1;
     for (int retry = 0; retry < 2; retry++) {
-#if __HVX_ARCH__ > 73
+#if __HVX_ARCH__ > 75
         va = HAP_mmap2(NULL, (size_t) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
             FARF(ERROR, "mmap failed : size %llu exceeds 2GB limit for HAP_mmap", (unsigned long long) size);
-            abort();
+            return 0;
         }
         va = HAP_mmap(NULL, (int) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #endif
@@ -211,7 +211,7 @@ static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
     }
 #endif
 
-#if __HVX_ARCH__ > 73
+#if __HVX_ARCH__ > 75
     return HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
     return HAP_munmap((void *) (uintptr_t) va, (int) size);

@@ -81,6 +81,8 @@
     <string name="htp_load_rejected_message">FastRPC refused to load the HTP inference library (0x80000406). Check NPU compatibility between the device firmware and this app version.\n\n%1$s</string>
     <string name="home_chipset_summary">Current chip %1$s · %2$s</string>
     <string name="home_chipset_standard">GPU / CPU (may be slower)</string>
+    <string name="home_chipset_htp_rejected">NPU load failed · GPU / CPU</string>
+    <string name="home_chipset_checking">Checking NPU</string>
     <string name="home_chipset_htp">✓ NPU supported</string>
     <string name="toast_model_load_failed">Failed to load model: %1$s</string>
     <string name="toast_image_failed">Failed to process image: %1$s</string>
@@ -382,4 +384,5 @@
     <string name="update_allow_install">Allow "install unknown apps" and come back; the install will continue.</string>
     <string name="update_install_failed">Could not open the system installer. Install the APK manually.</string>
     <string name="update_busy">Busy generating. Try again when it finishes.</string>
+    <string name="imagegen_unsupported_chipset">NPU image generation is unavailable on this device (%1$s).</string>
 </resources>

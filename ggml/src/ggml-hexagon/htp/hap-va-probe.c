@@ -9,6 +9,9 @@
 #include <string.h>
 #include <qurt.h>
 
+// Older CDSP firmware cannot resolve the extended HAP memory APIs.
+#if __HVX_ARCH__ > 79
+
 // 探针自带的 DMA queue：不借用 session 的 ctx->dma[*]（那属于 FastRPC 分发线程
 // 之外的 worker 线程，跨线程使用会 EBADSTATE）。DMA_COPY 只在探针里用，串行。
 // 注：dma_queue push 路径依赖 htp_trace_event()（不判空），且 dmlink/dmstart
@@ -450,3 +453,14 @@ int htp_hap_probe_exec(struct htp_hap_cmd * cmd, struct htp_context * ctx) {
          (unsigned long long) cmd->out_va, (unsigned long long) cmd->out_bad);
     return 0;
 }
+
+#else
+
+int htp_hap_probe_exec(struct htp_hap_cmd * cmd, struct htp_context * ctx) {
+    (void) ctx;
+    if (!cmd) return AEE_EBADPARM;
+    cmd->status = AEE_EUNSUPPORTED;
+    return AEE_EUNSUPPORTED;
+}
+
+#endif
