@@ -178,7 +178,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
-        showChipsetSupport()
 
         // Edge-to-edge: pad the root content for status/nav bars and the IME
         // so the bottom input bar follows the soft keyboard up. Without this,
@@ -2651,27 +2650,6 @@ class MainActivity : AppCompatActivity() {
                 .show()
         } else {
             Toast.makeText(this, detail, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun showChipsetSupport() {
-        val soc = LlamaEngine.deviceSocModel
-        val chip = when (soc.take(6).uppercase()) {
-            "SM8550" -> "Snapdragon 8 Gen 2"
-            "SM8650" -> "Snapdragon 8 Gen 3"
-            "SM8750" -> "Snapdragon 8 Elite"
-            "SM8850" -> "Snapdragon 8 Elite Gen 5"
-            "SM8975" -> soc
-            else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else return
-        }
-        val message = if (LlamaEngine.useStandardGgufOnDevice()) {
-            R.string.home_chipset_standard
-        } else {
-            R.string.home_chipset_htp
-        }
-        findViewById<TextView>(R.id.chipset_support).apply {
-            text = getString(message, chip)
-            visibility = View.VISIBLE
         }
     }
 

@@ -37,6 +37,16 @@
         android:layout_marginTop="8dp"
         android:layout_marginHorizontal="16dp" />
 
+    <TextView
+        android:id="@+id/tv_welcome_chipset"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
