@@ -20,10 +20,7 @@
         android:id="@+id/tv_welcome_chipset"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:background="@drawable/bg_welcome_chipset"
         android:gravity="center"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="8dp"
         android:textColor="?android:attr/textColorSecondary"
         android:textSize="14sp"
         android:visibility="gone" />
