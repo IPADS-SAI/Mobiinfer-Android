@@ -35,6 +35,7 @@ class ModelInfoDualRepoTest {
         assertEquals("Qwen4-35B-A3B-Q2_K.gguf", q4.ggufFileName)
         assertEquals("fbdb0e4170eaae36177d1a0267c01c13", q4.ggufMd5)
         assertEquals("qwen4-35b-a3b-q2k-std", q4.effectiveDirName)
+        assertEquals("model_desc_qwen4_q2k_std", q4.descriptionResName)
         assertNull(q4.expertsDirectory)
         assertNull(q4.bundleManifestFile)
         assertNull(q4.draftFileName)
@@ -46,6 +47,7 @@ class ModelInfoDualRepoTest {
         assertEquals("Qwen3.5-35B-A3B-Q2_K.gguf", q35.ggufFileName)
         assertEquals("8b1a05e45e893cd88d66dc43b85fe298", q35.ggufMd5)
         assertEquals("qwen35-35b-a3b-q2k-std", q35.effectiveDirName)
+        assertEquals("model_desc_qwen35_35b_q2k_std", q35.descriptionResName)
         assertNull(q35.expertsDirectory)
     }
 
