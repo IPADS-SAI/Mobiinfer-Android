@@ -189,12 +189,8 @@
     <string name="tts_preset_ref_label">Preset Voices</string>
     <string name="tts_preset_female">Female</string>
     <string name="tts_preset_male">Male</string>
-    <string name="tts_record">Record</string>
-    <string name="tts_stop_record">Stop</string>
     <string name="tts_play_ref">Play</string>
     <string name="tts_clear_ref">Clear</string>
-    <string name="tts_recording">Recording…</string>
-    <string name="tts_ref_recorded">Recorded %.1fs, %d KB</string>
     <string name="tts_params_label">Inference Parameters</string>
     <string name="tts_cfg_label">CFG Scale</string>
     <string name="tts_timesteps_label">Timesteps</string>
@@ -210,7 +206,6 @@
     <string name="tts_playback_label">Playback</string>
     <string name="tts_text_empty">Please enter text to synthesize</string>
     <string name="tts_play_failed">Playback failed: %1$s</string>
-    <string name="tts_record_permission_denied">Microphone permission needed for reference audio</string>
     <string name="tts_download_prompt_title">Missing Model Files</string>
     <string name="tts_download_prompt_message">Please download the VoxCPM2 model first</string>
     <string name="tts_model_load_failed">Model loading failed</string>
@@ -385,4 +380,12 @@
     <string name="update_install_failed">Could not open the system installer. Install the APK manually.</string>
     <string name="update_busy">Busy generating. Try again when it finishes.</string>
     <string name="imagegen_unsupported_chipset">NPU image generation is unavailable on this device (%1$s).</string>
+    <string name="tts_import_ref">Import reference audio</string>
+    <string name="tts_import_ref_failed">Could not import reference audio. Select an 8-bit or 16-bit PCM WAV file.</string>
+    <string name="tts_ref_audio_info">Reference audio: %1$.1f s, %2$d KB</string>
+    <string name="download_notification_title">Show background download progress</string>
+    <string name="download_notification_message">Allow notifications to see model download progress and completion while the app is in the background.</string>
+    <string name="download_notification_enable">Allow notifications</string>
+    <string name="download_notification_skip">Continue download</string>
+    <string name="model_paused_size">Paused · %1$s downloaded</string>
 </resources>

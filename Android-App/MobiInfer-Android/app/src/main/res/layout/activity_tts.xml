@@ -136,13 +136,12 @@
                         android:gravity="center_vertical">
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_record"
+                            android:id="@+id/btn_import_ref"
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="@string/tts_record"
-                            app:icon="@drawable/ic_play_arrow" />
+                            android:text="@string/tts_import_ref" />
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btn_play_ref"

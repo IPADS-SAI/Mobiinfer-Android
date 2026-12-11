@@ -196,12 +196,8 @@
     <string name="tts_preset_ref_label">预设参考音频</string>
     <string name="tts_preset_female">默认女声</string>
     <string name="tts_preset_male">默认男声</string>
-    <string name="tts_record">录制</string>
-    <string name="tts_stop_record">停止录制</string>
     <string name="tts_play_ref">试听</string>
     <string name="tts_clear_ref">清除</string>
-    <string name="tts_recording">正在录制…</string>
-    <string name="tts_ref_recorded">已录制 %.1f秒, %d KB</string>
     <string name="tts_params_label">推理参数</string>
     <string name="tts_cfg_label">CFG 引导强度</string>
     <string name="tts_timesteps_label">推理步数</string>
@@ -217,7 +213,6 @@
     <string name="tts_playback_label">播放</string>
     <string name="tts_text_empty">请输入合成文本</string>
     <string name="tts_play_failed">播放失败: %1$s</string>
-    <string name="tts_record_permission_denied">需要麦克风权限才能录制参考音频</string>
     <string name="tts_download_prompt_title">缺少模型文件</string>
     <string name="tts_download_prompt_message">请先下载 VoxCPM2 模型</string>
     <string name="tts_model_load_failed">模型加载失败</string>
@@ -396,4 +391,12 @@
     <string name="update_install_failed">无法拉起系统安装器，请手动安装</string>
     <string name="update_busy">正在生成，请稍后再更新</string>
     <string name="imagegen_unsupported_chipset">当前芯片 %1$s 暂不支持 NPU 文生图。</string>
+    <string name="tts_import_ref">导入参考音频</string>
+    <string name="tts_import_ref_failed">无法导入参考音频。请选择 8 位或 16 位 PCM WAV 文件。</string>
+    <string name="tts_ref_audio_info">参考音频 %1$.1f 秒，%2$d KB</string>
+    <string name="download_notification_title">显示后台下载进度</string>
+    <string name="download_notification_message">开启通知后，切到后台也能看到模型下载进度和完成提醒。</string>
+    <string name="download_notification_enable">开启通知</string>
+    <string name="download_notification_skip">继续下载</string>
+    <string name="model_paused_size">已暂停 · 已下载 %1$s</string>
 </resources>
