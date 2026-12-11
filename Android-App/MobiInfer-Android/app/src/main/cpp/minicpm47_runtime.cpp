@@ -185,7 +185,7 @@ struct MiniCPM47Runtime::Impl {
     void fail_worker(const char * detail) {
         std::lock_guard<std::mutex> lock(failure_mutex);
         worker_failure = std::string("Inference stopped; reload the model. ") + detail;
-        LOGe("MiniCPM47 worker failed: %s", worker_failure.c_str());
+        LOGe("MoE runtime: worker failed: %s", worker_failure.c_str());
     }
     std::vector<common_chat_msg> messages;
     std::vector<raw_buffer> files;
@@ -735,7 +735,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         expert_arch.empty() || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
     if (!arch_supports_elastic) {
         if (dynamic_window || chunk_paging_on) {
-            LOGi("MiniCPM47 runtime: disabling elastic/chunk_paging for arch=%s (unsupported)",
+            LOGi("MoE runtime: disabling elastic/chunk_paging for arch=%s (unsupported)",
                  expert_arch.c_str());
         }
         dynamic_window = false;
@@ -763,7 +763,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : MiniCPM47MemoryConfig::draft;
         } else if (resolved_draft_path.empty()) {
-            LOGw("MiniCPM47 runtime: no draft GGUF found in %s; disabling speculative decoding", dir.c_str());
+            LOGw("MoE runtime: no draft GGUF found in %s; disabling speculative decoding", dir.c_str());
             impl->dspark = false;
         } else {
             std::string spec_low = spec_override_cfg.empty() ? resolved_draft_path : spec_override_cfg;
@@ -817,7 +817,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         throw std::invalid_argument("Benchmark ubatch must be 1..batch");
     }
     if (benchmark_bank < 256 && benchmark_ubatch > benchmark_bank / 8) {
-        throw std::invalid_argument("MiniCPM47 ubatch exceeds the expert bank capacity");
+        throw std::invalid_argument("MoE runtime: ubatch exceeds the expert bank capacity");
     }
     if (benchmark_batch < 0 || (benchmark_batch > 0 && benchmark_batch < benchmark_ubatch)) {
         throw std::invalid_argument("Benchmark batch must be >= ubatch");
@@ -829,7 +829,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         phase_reuse = plan.phase_reuse;
     }
     if (prefetch <= 0 && impl->refresh) {
-        LOGi("MiniCPM47 refresh disabled: prefetch=%d (small-budget config)", prefetch);
+        LOGi("MoE runtime: refresh disabled: prefetch=%d (small-budget config)", prefetch);
         impl->refresh = 0;
     }
     if (!impl->ready && impl->refresh) {
@@ -904,17 +904,17 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             p.speculative.draft.n_max = resolved_n_max;
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
             p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
-            LOGi("MiniCPM47 runtime: speculative type = draft-mtp (target MTP head, no draft model, n_max=%d)",
+            LOGi("MoE runtime: speculative type = draft-mtp (target MTP head, no draft model, n_max=%d)",
                  p.speculative.draft.n_max);
         } else if (!resolved_draft_path.empty()) {
             p.speculative.types = {spec_type};
-            LOGi("MiniCPM47 runtime: speculative type = %s",
+            LOGi("MoE runtime: speculative type = %s",
                  common_speculative_type_to_str(spec_type).c_str());
             if (q4diag::env_a4_force()) {
                 const bool shape_present = p.speculative.draft.block_rows > 0 &&
                                            p.speculative.draft.pool_size > 0;
                 const bool type_compatible = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-                LOGi("MiniCPM47 runtime: A4 force diagnostic: spec_type=%s block_rows=%d "
+                LOGi("MoE runtime: A4 force diagnostic: spec_type=%s block_rows=%d "
                      "proposal_k=%d head_k=%d aux_rows=%d pool_size=%d shape_present=%d "
                      "type_compatible=%d",
                      common_speculative_type_to_str(spec_type).c_str(),
@@ -923,12 +923,12 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                      p.speculative.draft.pool_size, shape_present ? 1 : 0,
                      type_compatible ? 1 : 0);
                 if (!shape_present || !type_compatible) {
-                    LOGw("MiniCPM47 runtime: A4 force diagnostic: not arming A4 pool "
+                    LOGw("MoE runtime: A4 force diagnostic: not arming A4 pool "
                          "(App has no block_rows/pool_size source; A4 also requires "
                          "draft-dspark + qwen35moe). Selected path stays %s.",
                          common_speculative_type_to_str(spec_type).c_str());
                 } else {
-                    LOGi("MiniCPM47 runtime: A4 force diagnostic: A4 shape already "
+                    LOGi("MoE runtime: A4 force diagnostic: A4 shape already "
                          "present; existing selection left unchanged");
                 }
             }
@@ -945,7 +945,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                     if (cur == nullptr || *cur == '\0') {
                         setenv(name, val, 1);
                         impl->auto_set_envs.emplace_back(name);
-                        LOGi("MiniCPM47 runtime: auto-enabled %s=%s for Qwen4", name, val);
+                        LOGi("MoE runtime: auto-enabled %s=%s for Qwen4", name, val);
                     }
                 };
                 const std::string rs_str = std::to_string(p.speculative.draft.n_max);
@@ -965,7 +965,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                     if (p.n_batch < p.n_ubatch) {
                         p.n_batch = p.n_ubatch;
                     }
-                    LOGw("MiniCPM47 runtime: bumped n_ubatch=%d to satisfy draft n_max=%d",
+                    LOGw("MoE runtime: bumped n_ubatch=%d to satisfy draft n_max=%d",
                          p.n_ubatch, p.speculative.draft.n_max);
                 } else {
                     throw std::invalid_argument("Speculative decoding requires ubatch >= draft length + 1");
@@ -973,7 +973,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             }
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
             p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
-            LOGi("MiniCPM47 runtime: draft = %s (n_max=%d p_min=%.2f)",
+            LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f)",
                  resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min);
         }
     }
@@ -1009,12 +1009,12 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 impl->cache_slots = geom.total_slots - prefetch;
                 setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(geom.k).c_str(), 1);
                 setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(geom.chunk_slots).c_str(), 1);
-                LOGi("MiniCPM47 chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) rows=%d K=%d chunk_slots=%d base=%d",
+                LOGi("MoE runtime: chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) rows=%d K=%d chunk_slots=%d base=%d",
                      geom.total_slots, impl->cache_slots, prefetch, verify_rows,
                      geom.k, geom.chunk_slots, geom.base_chunks);
             } else {
                 const int need_base = std::min(verify_rows * probe.n_expert_used, probe.n_expert) + prefetch;
-                LOGw("MiniCPM47 chunk_paging: no valid K for W=%d (need_base=%d, rows=%d); falling back to standard dynamic window",
+                LOGw("MoE runtime: chunk_paging: no valid K for W=%d (need_base=%d, rows=%d); falling back to standard dynamic window",
                      total_w, need_base, verify_rows);
                 chunk_paging_on = false;
                 unsetenv("LLAMA_MOE_CHUNK_PAGING");
@@ -1027,7 +1027,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                 if (adj_w - prefetch >= 8) {
                     impl->cache_slots = adj_w - prefetch;
                     setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
-                    LOGi("MiniCPM47 chunk_paging matched K=%d for chunk_slots=%d -> W=%d (cache=%d + prefetch=%d)",
+                    LOGi("MoE runtime: chunk_paging matched K=%d for chunk_slots=%d -> W=%d (cache=%d + prefetch=%d)",
                          k, cs, adj_w, impl->cache_slots, prefetch);
                 }
             }
@@ -1042,12 +1042,12 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         // Note: chunk_paging now supports READY=1 / REFRESH=1 via sparse backed
         // slot ranges in slot_manager.
         if (impl->ready || impl->refresh) {
-            LOGi("MiniCPM47 runtime: forcing READY=0 REFRESH=0 (baseless_pool=1)");
+            LOGi("MoE runtime: forcing READY=0 REFRESH=0 (baseless_pool=1)");
             impl->ready = 0;
             impl->refresh = 0;
         }
         if (cfg_prefill_banks > 1) {
-            LOGi("MiniCPM47 runtime: forcing single prefill bank for baseless_pool=1 (was %d)",
+            LOGi("MoE runtime: forcing single prefill bank for baseless_pool=1 (was %d)",
                  cfg_prefill_banks);
             cfg_prefill_banks = 1;
             cfg_prefill_prefetch = 0;
@@ -1059,7 +1059,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         // Using 1 prefill bank saves 252 MiB of permanent non-reclaimable DMA-BUF RAM (keeping
         // MemAvailable comfortably above Android kswapd watermarks) while retaining full
         // prefill RAM-hit acceleration from the chunked decode cache.
-        LOGi("MiniCPM47 runtime: using single prefill bank for chunk_paging=1 (was %d, saves 252 MiB)",
+        LOGi("MoE runtime: using single prefill bank for chunk_paging=1 (was %d, saves 252 MiB)",
              cfg_prefill_banks);
         cfg_prefill_banks = 1;
         cfg_prefill_prefetch = 0;
@@ -1087,7 +1087,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             impl->cache_slots, prefetch, n_htp, allow_default_lw);
     if (!resolved_layer_windows.empty() && !chunk_paging_on) {
         setenv("LLAMA_MOE_LAYER_WINDOWS", resolved_layer_windows.c_str(), 1);
-        LOGi("MiniCPM47 layer windows: %s (cache=%d prefetch=%d n_htp=%d)",
+        LOGi("MoE runtime: layer windows: %s (cache=%d prefetch=%d n_htp=%d)",
              impl->custom_layer_windows ? "custom" : "qwen4-16g-nonuniform",
              impl->cache_slots, prefetch, n_htp);
     } else {
@@ -1118,7 +1118,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     setenv("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(chunk_paging_on ? verify_rows : 8).c_str(), 1);
     setenv("LLAMA_MOE_EXPERT_READY", impl->ready ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFETCH_REFRESH", impl->refresh ? "1" : "0", 1);
-    LOGi("MiniCPM47 expert configuration: cache=%d prefetch=%d io_threads=%d dynamic_window=%d baseless=%d chunk_paging=%d",
+    LOGi("MoE runtime: expert configuration: cache=%d prefetch=%d io_threads=%d dynamic_window=%d baseless=%d chunk_paging=%d",
          impl->cache_slots, prefetch, io_threads, dynamic_window ? 1 : 0,
          baseless_pool_on ? 1 : 0, chunk_paging_on ? 1 : 0);
     if (const char * trace=std::getenv("LLAMA_Q4_TRACE"); trace && std::strcmp(trace,"1")==0) {
@@ -1216,7 +1216,7 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
             if (!impl->custom_layer_windows) {
                 unsetenv("LLAMA_MOE_LAYER_WINDOWS");
             }
-            LOGi("MiniCPM47 eager mmproj plan (%.1f MiB): W=%d (cache=%d + prefetch=%d) K=%d cs=%d",
+            LOGi("MoE runtime: eager mmproj plan (%.1f MiB): W=%d (cache=%d + prefetch=%d) K=%d cs=%d",
                  vp.mmproj_bytes / (1024.0 * 1024.0), vcache + vpref,
                  vcache, vpref, vplan.chunk.k, vplan.chunk.chunk_slots);
         }
@@ -1227,15 +1227,15 @@ bool MiniCPM47Runtime::start() {
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
     common_log_set_timestamps(common_log_main(), true);
     impl->server = std::make_unique<server_context>();
-    LOGi("MiniCPM47 mmproj: %s", impl->params.mmproj.path.empty() ? "deferred until image input" : "loading");
-    LOGi("MiniCPM47 runtime: vision=%s dspark=%d bank=%d batch=%d ubatch=%d n_max=%d budget=%dMB cache=%d image_tokens=%d..%d temp=0 seed=42",
+    LOGi("MoE runtime: mmproj: %s", impl->params.mmproj.path.empty() ? "deferred until image input" : "loading");
+    LOGi("MoE runtime: vision=%s dspark=%d bank=%d batch=%d ubatch=%d n_max=%d budget=%dMB cache=%d image_tokens=%d..%d temp=0 seed=42",
          impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
          impl->params.n_batch, impl->params.n_ubatch, impl->params.speculative.draft.n_max,
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
     if (!impl->server->load_model(impl->params)) {
         if (impl->dspark) {
-            LOGw("MiniCPM47 runtime: load_model failed with draft; retrying without speculative decoding");
+            LOGw("MoE runtime: load_model failed with draft; retrying without speculative decoding");
             impl->dspark = false;
             impl->params.speculative.types.clear();
             impl->params.speculative.draft.mparams.path.clear();
@@ -1252,7 +1252,7 @@ bool MiniCPM47Runtime::start() {
     llama_server_set_moe_pressure_owner_cb(impl->elastic_active ? &mobiinfer_pressure_owner_cb : nullptr);
     {
         const auto window = moeWindowStats();
-        LOGi("MiniCPM47 MoE window: ready=%d dynamic_env=%d width=%d window_mib=%.1f "
+        LOGi("MoE runtime: expert window: ready=%d dynamic_env=%d width=%d window_mib=%.1f "
              "full_mib=%.1f pool_mib=%.1f generation=%llu",
              window.has_context ? 1 : 0, window.dynamic_window_env ? 1 : 0, window.width,
              window.window_bytes / 1024.0 / 1024.0, window.full_bytes / 1024.0 / 1024.0,
@@ -1299,7 +1299,7 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
         // Multimodal slots, positions and DSpark state are initialized together
         // by server_context. Recreate them before submitting any image tokens.
         // Release the text runtime first so two target/draft models never coexist.
-        LOGi("MiniCPM47 first image: switching to vision runtime; preserving chat history");
+        LOGi("MoE runtime: first image: switching to vision runtime; preserving chat history");
         mobiinfer_pressure_set_elastic(0);
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
@@ -1330,7 +1330,7 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
             if (!impl->custom_layer_windows) {
                 unsetenv("LLAMA_MOE_LAYER_WINDOWS");
             }
-            LOGi("MiniCPM47 vision reload: stepping MoE cache to W=%d (cache=%d + prefetch=%d, K=%d cs=%d) for mmproj headroom",
+            LOGi("MoE runtime: vision reload: stepping MoE cache to W=%d (cache=%d + prefetch=%d, K=%d cs=%d) for mmproj headroom",
                  vcache + vpref, vcache, vpref,
                  vplan.chunk.k, vplan.chunk.chunk_slots);
         }
@@ -1355,11 +1355,11 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
             std::string loaded((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
             while (!loaded.empty() && (loaded.back() == '\n' || loaded.back() == '\r')) loaded.pop_back();
             if (!loaded.empty()) {
-                LOGi("MiniCPM47 benchmark_prompt_file[%zu]: %s (%zu bytes)", idx, full_path.c_str(), loaded.size());
+                LOGi("MoE runtime: benchmark_prompt_file[%zu]: %s (%zu bytes)", idx, full_path.c_str(), loaded.size());
                 effective_text = std::move(loaded);
             }
         } else {
-            LOGw("MiniCPM47 benchmark_prompt_file not found: %s", full_path.c_str());
+            LOGw("MoE runtime: benchmark_prompt_file not found: %s", full_path.c_str());
         }
     }
     common_chat_msg msg;
@@ -1396,7 +1396,7 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
     if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
     impl->request_start = ggml_time_ms();
     impl->first_token = 0;
-    LOGi("MiniCPM47 request: vision=%s dspark=%d images=%zu max_tokens=%d",
+    LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d",
          impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict);
     impl->reader->post_task(std::move(task));
 }
@@ -1434,7 +1434,7 @@ std::string MiniCPM47Runtime::next(bool & done) {
             if (!chunk.empty()) {
                 if (!impl->first_token) {
                     impl->first_token = ggml_time_ms();
-                    LOGi("MiniCPM47 first_token_ms=%lld", (long long)(impl->first_token - impl->request_start));
+                    LOGi("MoE runtime: first_token_ms=%lld", (long long)(impl->first_token - impl->request_start));
                 }
                 return chunk;
             }
@@ -1458,7 +1458,7 @@ std::string MiniCPM47Runtime::next(bool & done) {
             };
             std::ofstream(impl->directory + "/benchmark.jsonl", std::ios::app) << record.dump() << '\n';
             common_log_flush(common_log_main());
-            LOGi("MiniCPM47 BENCH vision=%s dspark=%d wall_ms=%lld ttft_ms=%lld timings=%s",
+            LOGi("MoE runtime: BENCH vision=%s dspark=%d wall_ms=%lld ttft_ms=%lld timings=%s",
                  impl->vision_htp ? "HTP" : "CPU", impl->dspark,
                  (long long)(ggml_time_ms() - impl->request_start),
                  (long long)(impl->first_token ? impl->first_token - impl->request_start : -1),
@@ -1517,7 +1517,7 @@ void MiniCPM47Runtime::restore(const std::vector<RestoreTurn> & turns) {
     // Force the next submit() to evaluate the whole restored history instead
     // of trying to reuse a (now stale) KV prefix.
     impl->cache_prompt = false;
-    LOGi("MiniCPM47Runtime::restore: %zu turns, %zu images", turns.size(), impl->files.size());
+    LOGi("MoE runtime: restore: %zu turns, %zu images", turns.size(), impl->files.size());
 }
 
 void MiniCPM47Runtime::resetPerformanceStats() {

@@ -943,7 +943,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         setenv("LLAMA_MOE_PREFILL_WARM_ROWS", "0", 1);
         model_params.moe_experts_path = g_experts_path.c_str();
         model_params.moe_slot_bank = 64;
-        LOGi("MoE expert bundle: %s; using MiniCPM47 runtime", g_experts_path.c_str());
+        LOGi("MoE expert bundle: %s; using MoE runtime", g_experts_path.c_str());
     } else {
         unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
     }
@@ -1074,7 +1074,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
                 g_image_min_tokens, g_image_max_tokens,
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
         } catch (const std::exception & e) {
-            LOGe("MiniCPM47 configuration failed: %s", e.what());
+            LOGe("MoE runtime: configuration failed: %s", e.what());
             env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 4;
         }
@@ -1329,7 +1329,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
                  g_moe_runtime->moeWindowStatsJson().c_str());
             return 0;
         } catch (const std::exception & e) {
-            LOGe("MiniCPM47 startup failed: %s", e.what());
+            LOGe("MoE runtime: startup failed: %s", e.what());
             return 1;
         }
     }
