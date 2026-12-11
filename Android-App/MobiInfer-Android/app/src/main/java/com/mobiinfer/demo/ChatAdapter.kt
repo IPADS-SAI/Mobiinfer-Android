@@ -7,15 +7,20 @@ import android.graphics.drawable.BitmapDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.noties.markwon.Markwon
 
@@ -438,12 +443,50 @@ class ChatAdapter(
     inner class WelcomeViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvWelcomeTitle: TextView = itemView.findViewById(R.id.tv_welcome_title)
         private val tvWelcomeDesc: TextView = itemView.findViewById(R.id.tv_welcome_desc)
+        private val tvChipset: TextView = itemView.findViewById(R.id.tv_welcome_chipset)
         private val btnSuggestion1: MaterialButton = itemView.findViewById(R.id.btn_suggestion_1)
         private val btnSuggestion2: MaterialButton = itemView.findViewById(R.id.btn_suggestion_2)
 
         private val ivWelcomeIcon: ImageView = itemView.findViewById(R.id.iv_welcome_icon)
 
+        private fun bindChipset(isImageMode: Boolean) {
+            val soc = LlamaEngine.deviceSocModel
+            val chip = when (soc.take(6).uppercase()) {
+                "SM8550" -> "Snapdragon 8 Gen 2"
+                "SM8650" -> "Snapdragon 8 Gen 3"
+                "SM8750" -> "Snapdragon 8 Elite"
+                "SM8850" -> "Snapdragon 8 Elite Gen 5"
+                "SM8975" -> soc
+                else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else null
+            }
+            if (isImageMode || chip == null) {
+                tvChipset.visibility = View.GONE
+                return
+            }
+
+            val context = itemView.context
+            val standard = LlamaEngine.useStandardGgufOnDevice()
+            val status = context.getString(
+                if (standard) R.string.home_chipset_standard else R.string.home_chipset_htp
+            )
+            val text = SpannableString(context.getString(R.string.home_chipset_summary, chip, status))
+            val chipStart = text.indexOf(chip)
+            val statusStart = text.lastIndexOf(status)
+            text.setSpan(
+                ForegroundColorSpan(MaterialColors.getColor(tvChipset, com.google.android.material.R.attr.colorPrimary)),
+                chipStart, chipStart + chip.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            text.setSpan(
+                ForegroundColorSpan(ContextCompat.getColor(context,
+                    if (standard) R.color.welcome_chipset_standard else R.color.welcome_chipset_supported)),
+                statusStart, statusStart + status.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            tvChipset.text = text
+            tvChipset.visibility = View.VISIBLE
+        }
+
         fun bind(item: ChatMessage.WelcomeCard) {
+            bindChipset(item.isImageMode)
             val ctx = itemView.context
             ivWelcomeIcon.visibility = if (item.isImageMode) View.VISIBLE else View.GONE
             if (item.isImageMode) {

@@ -2640,6 +2640,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showChatModelLoadError(error: Exception) {
+        val detail = getString(R.string.toast_model_load_failed, error.message)
+        if (error is LlamaEngine.HtpLoadException) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.htp_load_rejected_title)
+                .setMessage(getString(R.string.htp_load_rejected_message, detail))
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        } else {
+            Toast.makeText(this, detail, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun loadDefaultModel() {
         val ctx = applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
@@ -2674,7 +2687,7 @@ class MainActivity : AppCompatActivity() {
                 engine.resetToInitialized()
                 hasAutoLoaded = false
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_model_load_failed, e.message), Toast.LENGTH_LONG).show()
+                    showChatModelLoadError(e)
                 }
             }
         }
@@ -3320,11 +3333,7 @@ class MainActivity : AppCompatActivity() {
                     pendingMediaUri = null
                     pendingImageQuestion = null
                     enableInput(true)
-                    Toast.makeText(
-                        this@MainActivity,
-                        getString(R.string.toast_model_load_failed, e.message),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    showChatModelLoadError(e)
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -71,7 +72,9 @@ class LlamaEngine private constructor(
         var loadedModelId: String? = null
             private set
 
-        private val _activeBackend = MutableStateFlow(RuntimeBackend.NPU_HEXAGON)
+        private val _activeBackend = MutableStateFlow(
+            if (useStandardGgufOnDevice()) RuntimeBackend.CPU else RuntimeBackend.NPU_HEXAGON
+        )
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
         private val _backendProbed = MutableStateFlow(false)
@@ -88,6 +91,20 @@ class LlamaEngine private constructor(
 
         @Volatile
         private var loadedBackendDescription: String = ""
+
+        internal val deviceSocModel: String
+            get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
+
+        internal fun isMediaTekDevice(): Boolean =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (Build.SOC_MANUFACTURER.equals("MediaTek", ignoreCase = true) ||
+                    (deviceSocModel.startsWith("MT", ignoreCase = true) &&
+                        deviceSocModel.getOrNull(2)?.isDigit() == true))
+
+        internal fun useStandardGgufOnDevice(): Boolean =
+            isMediaTekDevice() ||
+            deviceSocModel.startsWith("SM8550", ignoreCase = true) ||
+                deviceSocModel.startsWith("SM8650", ignoreCase = true)
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
 
@@ -2430,7 +2447,7 @@ class LlamaEngine private constructor(
         }
     }
 
-    private external fun init(nativeLibDir: String)
+    private external fun init(nativeLibDir: String, allowHtp: Boolean)
     private external fun nativeGetActiveBackend(): String
     private external fun nativeGetBackendDescription(): String
     private external fun setDmaPaceModeNative(mode: Int)
@@ -2523,7 +2540,7 @@ class LlamaEngine private constructor(
                 }
 
                 System.loadLibrary("mobiinfer")
-                init(nativeLibDir)
+                init(nativeLibDir, allowHtp = !useStandardGgufOnDevice())
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
@@ -2556,6 +2573,13 @@ class LlamaEngine private constructor(
             }
         }
     }
+
+    internal class HtpLoadException(message: String) : RuntimeException(message)
+
+    private external fun consumeHtpLoadRejection(): Boolean
+
+    private fun modelLoadFailure(message: String): RuntimeException =
+        if (consumeHtpLoadRejection()) HtpLoadException(message) else RuntimeException(message)
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null) =
         withContext(llamaDispatcher) {
@@ -2596,7 +2620,7 @@ class LlamaEngine private constructor(
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), getContextSize(context))
                 }.let {
-                    if (it != 0) throw RuntimeException("Failed to load model (code: $it)")
+                    if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)")
                 }
 
                 if (pathToMmproj != null) {
@@ -2632,7 +2656,7 @@ class LlamaEngine private constructor(
                 }
 
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw RuntimeException("Failed to prepare resources (code: $it)")
+                    if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)")
                 }
                 val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())

@@ -82,6 +82,11 @@
     <string name="toast_wait_video">请等待视频处理完成</string>
     <string name="toast_empty_input">请输入文字消息</string>
     <string name="toast_clear_chat_failed">清空对话失败: %1$s</string>
+    <string name="htp_load_rejected_title">NPU 加载兼容性</string>
+    <string name="htp_load_rejected_message">设备的 FastRPC 驱动拒绝加载 HTP 推理库（0x80000406）。请检查当前系统固件与应用版本的 NPU 兼容性。\n\n%1$s</string>
+    <string name="home_chipset_summary">当前芯片 %1$s · %2$s</string>
+    <string name="home_chipset_standard">GPU / CPU（可能较慢）</string>
+    <string name="home_chipset_htp">✓ 支持 NPU</string>
     <string name="toast_model_load_failed">模型加载失败: %1$s</string>
     <string name="toast_image_failed">处理图片失败: %1$s</string>
     <string name="toast_video_failed">处理视频失败: %1$s</string>
