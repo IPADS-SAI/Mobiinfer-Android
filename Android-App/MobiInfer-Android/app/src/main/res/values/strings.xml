@@ -251,8 +251,10 @@
     <string name="eta_unknown">计算中…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B 端侧 MoE 模型；一键下载主模型、DFlash 草稿和 40 层专家</string>
     <string name="model_desc_qwen4">千问四 Q3_K Compact 文本模型，包含 Hexagon 紧凑分层专家和 DFlash2 Q8_0 草稿模型。</string>
-    <string name="model_desc_qwen4_q2k">千问四 Q2_K 端侧 MoE 低内存高速档（Fast-LES-v6 + imatrix Q2_K 40 层专家 + DFlash2 Q4_0 草稿，约 24.8 GB）。</string>
+    <string name="model_desc_qwen4_q2k">千问四 Q2_K 端侧 MoE 低内存高速档（Fast-LES-v6 + imatrix Q2_K 40 层专家 + DFlash2 m2v13 草稿，约 24.9 GB）。</string>
+    <string name="model_desc_qwen4_q2k_std">千问四 35B-A3B Q2_K 标准单文件 GGUF（约 23.8 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B 端侧 MoE 低内存档；主模型与专家为 Q2_K，一键下载主模型、视觉投影、DFlash 草稿和 41 层专家</string>
+    <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5 35B-A3B Q2_K 标准单文件 GGUF（约 13.2 GB，适配非骁龙 Vulkan GPU / CPU 文件映射推理）。</string>
     <string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B 端侧 MoE 中档精度；主模型与专家为 Q3_K_M（imatrix 加权），体积比 Q2_K 大约 33%，一键下载主模型、视觉投影、DFlash 草稿和 41 层专家</string>
     <string name="model_desc_qwen3_30b">Qwen3-30B-A3B 端侧 MoE 模型（qwen3moe）；一键下载主模型和 48 层专家</string>
     <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B 端侧 MoE 模型（qwen35moe）；一键下载主模型、视觉投影和 41 层专家</string>

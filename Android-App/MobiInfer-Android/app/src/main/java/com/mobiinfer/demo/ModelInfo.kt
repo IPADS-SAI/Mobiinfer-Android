@@ -43,6 +43,7 @@ data class StandardWeightVariant(
     val bundleManifestFile: String? = null,
     val displayNameGpu: String? = null,
     val displayNameCpu: String? = null,
+    val descriptionResName: String? = null,
 )
 
 /**
@@ -235,6 +236,7 @@ data class ModelInfo(
             }
             return copy(
                 displayName = resolvedName,
+                descriptionResName = std.descriptionResName ?: descriptionResName,
                 ggufFileName = std.ggufFileName,
                 mmprojFileName = std.mmprojFileName,
                 hfRepo = std.hfRepo,
@@ -398,6 +400,7 @@ data class ModelInfo(
                     totalBytes = 23_787_228_384L,
                     displayNameGpu = "Qwen4-35B-A3B (Q2_K, GPU)",
                     displayNameCpu = "Qwen4-35B-A3B (Q2_K, CPU)",
+                    descriptionResName = "model_desc_qwen4_q2k_std",
                 )
             ),
             // Qwen4-35B-A3B Q3_K Compact tier. Keeps the legacy `qwen4-35b-a3b`
@@ -514,6 +517,7 @@ data class ModelInfo(
                     totalBytes = 13_247_182_592L,
                     displayNameGpu = "Qwen3.5-35B-A3B (Q2_K, GPU)",
                     displayNameCpu = "Qwen3.5-35B-A3B (Q2_K, CPU)",
+                    descriptionResName = "model_desc_qwen35_35b_q2k_std",
                 )
             ),
             // Same Qwen3.5-35B-A3B Hexagon bundle at the mid quality tier: Q3_K_M
