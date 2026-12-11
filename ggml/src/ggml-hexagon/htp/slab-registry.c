@@ -8,6 +8,7 @@
 #include "htp-mmap-stats.h"
 
 static int htp_registry_map_random(int32_t fd, uint64_t size, uint32_t flags, uint64_t * out_base) {
+#if __HVX_ARCH__ > 79
     HAP_mem_req_payload_t p;
     memset(&p, 0, sizeof(p));
     p.request_id = HAP_MEM_MAP;
@@ -20,15 +21,28 @@ static int htp_registry_map_random(int32_t fd, uint64_t size, uint32_t flags, ui
     if (err != 0) return err;
     *out_base = p.mmap.dsp_va;
     return 0;
+#else
+    (void) fd;
+    (void) size;
+    (void) flags;
+    (void) out_base;
+    return AEE_EUNSUPPORTED;
+#endif
 }
 
 static int htp_registry_unmap(uint64_t base, uint64_t size) {
+#if __HVX_ARCH__ > 79
     HAP_mem_req_payload_t p;
     memset(&p, 0, sizeof(p));
     p.request_id = HAP_MEM_UNMAP;
     p.munmap.dsp_va = base;
     p.munmap.len    = size;
     return HAP_mem_request(&p);
+#else
+    (void) base;
+    (void) size;
+    return AEE_EUNSUPPORTED;
+#endif
 }
 
 static inline void registry_slot_lock(struct htp_context * ctx) {

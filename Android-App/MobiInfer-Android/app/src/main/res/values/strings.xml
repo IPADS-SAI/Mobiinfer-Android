@@ -86,6 +86,8 @@
     <string name="htp_load_rejected_message">设备的 FastRPC 驱动拒绝加载 HTP 推理库（0x80000406）。请检查当前系统固件与应用版本的 NPU 兼容性。\n\n%1$s</string>
     <string name="home_chipset_summary">当前芯片 %1$s · %2$s</string>
     <string name="home_chipset_standard">GPU / CPU（可能较慢）</string>
+    <string name="home_chipset_htp_rejected">NPU 加载失败 · GPU / CPU</string>
+    <string name="home_chipset_checking">正在检测 NPU</string>
     <string name="home_chipset_htp">✓ 支持 NPU</string>
     <string name="toast_model_load_failed">模型加载失败: %1$s</string>
     <string name="toast_image_failed">处理图片失败: %1$s</string>
@@ -393,4 +395,5 @@
     <string name="update_allow_install">请允许“安装未知应用”后返回，安装将继续</string>
     <string name="update_install_failed">无法拉起系统安装器，请手动安装</string>
     <string name="update_busy">正在生成，请稍后再更新</string>
+    <string name="imagegen_unsupported_chipset">当前芯片 %1$s 暂不支持 NPU 文生图。</string>
 </resources>

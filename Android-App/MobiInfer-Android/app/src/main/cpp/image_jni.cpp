@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <string>
 
 #include "imagegen.h"
@@ -224,7 +225,17 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s",
           model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str());
 
-    g_ctx = imagegen_init(&params);
+    try {
+        g_ctx = imagegen_init(&params);
+    } catch (const std::exception & e) {
+        g_last_error = e.what();
+        LOG_E("imagegen initialization failed: %s", g_last_error.c_str());
+        return JNI_FALSE;
+    } catch (...) {
+        g_last_error = "unknown imagegen initialization error";
+        LOG_E("%s", g_last_error.c_str());
+        return JNI_FALSE;
+    }
     if (g_ctx == nullptr) {
         g_last_error = "new_sd_ctx failed";
         LOG_E("imagegen_init returned null");

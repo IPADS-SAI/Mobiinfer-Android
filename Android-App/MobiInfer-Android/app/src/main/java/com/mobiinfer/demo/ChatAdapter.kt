@@ -465,10 +465,14 @@ class ChatAdapter(
             }
 
             val context = itemView.context
-            val standard = LlamaEngine.useStandardGgufOnDevice()
-            val status = context.getString(
-                if (standard) R.string.home_chipset_standard else R.string.home_chipset_htp
-            )
+            val probing = !LlamaEngine.backendProbedFlow.value && !LlamaEngine.isMediaTekDevice()
+            val standard = !LlamaEngine.getActiveBackend().isHexagonNpu
+            val status = context.getString(when {
+                probing -> R.string.home_chipset_checking
+                standard && LlamaEngine.htpProbeLoadRejected -> R.string.home_chipset_htp_rejected
+                standard -> R.string.home_chipset_standard
+                else -> R.string.home_chipset_htp
+            })
             val text = SpannableString(context.getString(R.string.home_chipset_summary, chip, status))
             val chipStart = text.indexOf(chip)
             val statusStart = text.lastIndexOf(status)
@@ -476,11 +480,13 @@ class ChatAdapter(
                 ForegroundColorSpan(MaterialColors.getColor(tvChipset, com.google.android.material.R.attr.colorPrimary)),
                 chipStart, chipStart + chip.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
-            text.setSpan(
-                ForegroundColorSpan(ContextCompat.getColor(context,
-                    if (standard) R.color.welcome_chipset_standard else R.color.welcome_chipset_supported)),
-                statusStart, statusStart + status.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-            )
+            if (!probing) {
+                val statusColor = if (standard) R.color.welcome_chipset_standard else R.color.welcome_chipset_supported
+                text.setSpan(
+                    ForegroundColorSpan(ContextCompat.getColor(context, statusColor)),
+                    statusStart, statusStart + status.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
             tvChipset.text = text
             tvChipset.visibility = View.VISIBLE
         }
@@ -922,6 +928,9 @@ class ChatAdapter(
             val thinkEnd = contentAfterTag.indexOf("</think>")
 
             return if (thinkEnd < 0) {
+                if (!isGenerating) {
+                    return ParsedThinking(null, contentAfterTag.trimStart(), false)
+                }
                 ParsedThinking(
                     thinkingText = contentAfterTag.trim(),
                     responseText = "",

@@ -252,6 +252,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupRecyclerView() {
         chatAdapter = ChatAdapter(MarkdownRenderer.create(this))
+        lifecycleScope.launch {
+            LlamaEngine.backendProbedFlow.collect {
+                val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
+                if (index >= 0) chatAdapter.notifyItemChanged(index)
+            }
+        }
         chatAdapter.setOnStopClick {
             engine.cancelGeneration()
             // A draw is not part of the llama stream: without this the stop

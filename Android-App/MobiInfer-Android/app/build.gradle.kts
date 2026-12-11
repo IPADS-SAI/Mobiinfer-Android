@@ -429,16 +429,11 @@ tasks.register("buildHtpSkels") {
 // libggml-htp-v*.so skels, loaded independently at runtime.
 //
 // Requires HEXAGON_SDK_ROOT / HEXAGON_TOOLS_ROOT (same as the llama hexagon
-// build). Skels are built for the DSP versions we ship (v79 = SM8750, v81 =
-// SM8850, v85 = 下一代 SoC); the runtime picks the matching one via
-// GGML_HEXAGON_ARCH (libggml-htp-v<arch>.so).
+// build). The runtime loads the matching image skel for each DSP architecture.
 //
-// Note: vendor/sdcpp-hexagon is a separate ggml tree (its own HTP op set) and
-// still only knows DSP v73..v81. Its skels are staged as
-// libggml-htp-img-v<arch>.so, so the two families never collide:
-//   libggml-htp-v<arch>.so      <- buildHtpSkels (our ggml: llama + MoE)
-//   libggml-htp-img-v<arch>.so  <- buildImageGen (vendored ggml: text-to-image)
-// v85 therefore ships for the llama path only.
+// The two ggml trees use different HTP op sets and skel names:
+//   libggml-htp-v<arch>.so      <- buildHtpSkels (llama + MoE)
+//   libggml-htp-img-v<arch>.so  <- buildImageGen (text-to-image)
 //
 // -PskipImageGen=1 skips this task (and its vendored ggml build) entirely:
 // it is the slowest part of assembleDebug and MoE work does not need it.
@@ -460,7 +455,8 @@ val buildImageGen = tasks.register("buildImageGen") {
     val sdSrcDir = File(repoRoot, "vendor/sdcpp-hexagon")
     // imagegen builds its own skels from the vendored ggml; they are staged
     // under libggml-htp-img-v<arch>.so (see the note in doLast).
-    val imageGenTargets = listOf("imagegen", "htp-v79", "htp-v81", "htp-v85")
+    val imageGenSkels = listOf("v73", "v75", "v79", "v81", "v85")
+    val imageGenTargets = listOf("imagegen") + imageGenSkels.map { "htp-$it" }
 
     val hexagonSdk = System.getenv("HEXAGON_SDK_ROOT")
         ?: error("Set HEXAGON_SDK_ROOT to the Hexagon SDK installation directory")
@@ -477,13 +473,10 @@ val buildImageGen = tasks.register("buildImageGen") {
     inputs.property("hexagonSdk", File(hexagonSdk).canonicalPath)
     inputs.property("hexagonTools", File(hexagonTools).canonicalPath)
     inputs.property("ndkToolchain", "$sdkRoot/ndk/27.0.12077973")
-    outputs.files(listOf(
-        destDir.resolve("libimagegen.so"),
-        destDir.resolve("libstable-diffusion.so"),
-        destDir.resolve("libggml-htp-img-v79.so"),
-        destDir.resolve("libggml-htp-img-v81.so"),
-        destDir.resolve("libggml-htp-img-v85.so"),
-    ))
+    outputs.files(
+        listOf(destDir.resolve("libimagegen.so"), destDir.resolve("libstable-diffusion.so")) +
+            imageGenSkels.map { destDir.resolve("libggml-htp-img-$it.so") }
+    )
 
     onlyIf { !skipImageGen }
 
@@ -535,21 +528,11 @@ val buildImageGen = tasks.register("buildImageGen") {
         // top-k-mask), and its ggml-hexagon.cpp is patched to load
         // libggml-htp-img-v<arch>.so. The llama/MoE backend keeps loading
         // libggml-htp-v<arch>.so, which buildHtpSkels stages from our ggml.
-        for (name in listOf("v79", "v81", "v85")) {
+        for (name in imageGenSkels) {
             val f = fileTree(bd).matching { include("**/ggml-hexagon/libggml-htp-$name.so") }.files.firstOrNull()
                 ?: error("buildImageGen: missing skel libggml-htp-$name.so under ${bd.absolutePath}")
             f.copyTo(File(destDir, "libggml-htp-img-$name.so"), overwrite = true)
             logger.lifecycle("Copied imagegen skel libggml-htp-img-$name.so (${f.length() / 1024}K)")
-        }
-        // v73/v75 are optional: the Hexagon 21.0.04 linker intermittently aborts
-        // on them ("unable to execute command: Aborted"), so a skel that happens
-        // to exist is staged and its absence is not an error.
-        for (name in listOf("v73", "v75")) {
-            val f = fileTree(bd).matching { include("**/ggml-hexagon/libggml-htp-$name.so") }.files.firstOrNull()
-            if (f != null) {
-                f.copyTo(File(destDir, "libggml-htp-img-$name.so"), overwrite = true)
-                logger.lifecycle("Copied imagegen skel libggml-htp-img-$name.so (${f.length() / 1024}K)")
-            }
         }
         // Runtime dep: OpenMP (libstable-diffusion.so NEEDED). The wrapper and
         // sd lib use the NDK's static libc++ (no libc++_shared dependency), so

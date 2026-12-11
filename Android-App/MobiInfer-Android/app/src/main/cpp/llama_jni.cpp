@@ -578,6 +578,7 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp) {
     g_allow_htp = allowHtp == JNI_TRUE;
+    g_htp_load_rejected.store(false);
     llama_log_set(llama_jni_log_callback, nullptr);
     mtmd_log_set(minicpm_android_log_callback, nullptr);
 
@@ -988,7 +989,13 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     };
 
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
-        model_params.n_gpu_layers = 99;
+        // v73 shares a narrow IOVA window between weights, KV and scratch.
+        const int arch = query_hexagon_arch();
+        const bool limit_dense_offload = !g_moe && arch > 0 && arch <= 73;
+        model_params.n_gpu_layers = limit_dense_offload ? 16 : 99;
+        if (limit_dense_offload) {
+            model_params.no_host = true;
+        }
         const bool dual_htp = g_moe && g_htp_sessions > 1;
         devices[0] = ggml_backend_dev_by_name("HTP0");
         devices[1] = dual_htp ? ggml_backend_dev_by_name("HTP1") : nullptr;
