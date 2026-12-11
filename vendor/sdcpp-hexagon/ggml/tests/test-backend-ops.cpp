@@ -8000,6 +8000,7 @@ struct test_group_norm_mul_add : public test_case {
     const std::array<int64_t, 4> ne;
     int num_groups;
     float eps;
+    bool channel_affine;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -8009,24 +8010,26 @@ struct test_group_norm_mul_add : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, num_groups, eps);
+        return VARS_TO_STR5(type, ne, num_groups, eps, channel_affine);
     }
 
     test_group_norm_mul_add(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {128, 1, 1, 1},
             int num_groups = 4,
-            float eps = 1e-5f)
-        : type(type), ne(ne), num_groups(num_groups), eps(eps) {}
+            float eps = 1e-5f, bool channel_affine = false)
+        : type(type), ne(ne), num_groups(num_groups), eps(eps), channel_affine(channel_affine) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_tensor * w = ggml_new_tensor(ctx, type, 4, ne.data());
-        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+        const std::array<int64_t, 4> affine_ne = channel_affine ?
+            std::array<int64_t, 4>{1, 1, ne[2], 1} : ne;
+        ggml_tensor * w = ggml_new_tensor(ctx, type, 4, affine_ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, affine_ne.data());
         ggml_set_param(a); ggml_set_param(w); ggml_set_param(b);
         ggml_set_name(a, "a"); ggml_set_name(w, "w"); ggml_set_name(b, "b");
         ggml_tensor * n = ggml_group_norm(ctx, a, num_groups, eps);
-        ggml_tensor * m = ggml_mul(ctx, n, w);
-        ggml_tensor * out = ggml_add(ctx, m, b);
+        ggml_tensor * m = channel_affine ? ggml_mul_inplace(ctx, n, w) : ggml_mul(ctx, n, w);
+        ggml_tensor * out = channel_affine ? ggml_add_inplace(ctx, m, b) : ggml_add(ctx, m, b);
         ggml_set_name(out, "out");
         return out;
     }
@@ -9744,7 +9747,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
             for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
-                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP) {
+                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP || op == GGML_GLU_OP_SITU) {
                     continue;
                 }
 
@@ -9758,6 +9761,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    test_cases.emplace_back(new test_glu(GGML_GLU_OP_SITU, GGML_TYPE_F32, { 130, 2, 2, 2 }));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (int v : {0, 1}) {
@@ -10311,6 +10316,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {64, 16, 1, 1}, {1, 64, 16, 1}, {1, 2, 0, 3}, {0, 0, 0, 0}, false, {32, 64, 16, 1})); // permuted src, strided dst
 
     // CPY - different src/dst shapes (reshaping via CPY)
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {16, 64, 1, 1}, {32, 32, 1, 1},
+                                         {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     // Use permutations of {3, 5, 7, 32}. Total elements: 3*5*7*32 = 3360.
     // Each src permutation is tested against canonical sorted and reverse dst (skip self).
     {
@@ -11526,6 +11533,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
+    test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}, 32, 1e-5f, true));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 1, 1}, {256, 16, 1, 1}, -1));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {256, 16, 2, 3}, -1));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, -1));

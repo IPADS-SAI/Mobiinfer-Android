@@ -123,6 +123,11 @@ enum htp_op_code {
     HTP_OP_GROUP_NORM,
     HTP_OP_ROPE_APPLY,
     HTP_OP_CONV_2D,
+    HTP_OP_GLU_SITU,
+    HTP_OP_MOSS_MODULATE,
+    HTP_OP_GROUP_NORM_AFFINE,
+    HTP_OP_RMS_NORM_MUL_MODULATE,
+    HTP_OP_MOSS_GATE_RESIDUAL,
 
     HTP_OP_INVALID
 };
@@ -211,6 +216,7 @@ enum htp_power_mode {
     HTP_POWER_MODE_HIGH_PERFORMANCE           = 5,
     HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE = 6,
     HTP_POWER_MODE_BURST                      = 7,
+    HTP_POWER_MODE_SVS_FIXED                  = 8,
 
     HTP_POWER_MODE_COUNT
 };

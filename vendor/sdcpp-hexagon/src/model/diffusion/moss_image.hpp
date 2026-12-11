@@ -14,7 +14,12 @@
 #include "model/common/rope.hpp"
 #include "model/diffusion/dit.hpp"
 #include "model/diffusion/model.hpp"
+#include "model/diffusion/moss_qkv_probe.hpp"
 #include "model_loader.h"
+
+#ifdef GGML_USE_HEXAGON
+#include "ggml-hexagon.h"
+#endif
 
 namespace MOSSImage {
     struct MOSSImageConfig {
@@ -73,6 +78,27 @@ namespace MOSSImage {
         a      = ggml_mul(c, a, ggml_sigmoid(c, gate));
         auto b = ggml_scale(c, ggml_tanh(c, ggml_scale(c, hidden, 1.f / 25.f)), 25.f);
         return ggml_mul(c, a, b);
+    }
+
+    inline ggml_tensor* situ_up_gate(GGMLRunnerContext* ctx, ggml_tensor* up_gate, int64_t ffn_dim) {
+        auto c = ctx->ggml_ctx;
+#ifdef GGML_USE_HEXAGON
+        const char* fused = std::getenv("SD_MOSS_SITU_FUSED");
+        if ((!fused || std::strcmp(fused, "0") != 0) && ggml_backend_is_hexagon(ctx->backend) &&
+            up_gate->type == GGML_TYPE_F32 && up_gate->ne[0] == 2 * ffn_dim && ggml_is_contiguous(up_gate)) {
+            auto op = ggml_glu(c, up_gate, GGML_GLU_OP_SITU, false);
+            if (ggml_backend_supports_op(ctx->backend, op)) {
+                return op;
+            }
+        }
+#endif
+        return situ(c, ggml_ext_slice(c, up_gate, 0, 0, ffn_dim), ggml_ext_slice(c, up_gate, 0, ffn_dim, 2 * ffn_dim));
+    }
+
+    inline ggml_tensor* modulate_block(ggml_context* c, ggml_tensor* y, ggml_tensor* scale, ggml_tensor* shift) {
+        auto out = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, scale)), shift);
+        ggml_set_name(out, "moss_image.modulate");
+        return out;
     }
 
     struct TextBlock : public GGMLBlock {
@@ -134,7 +160,7 @@ namespace MOSSImage {
             auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
             auto part   = [&](int i) { return mod[i]; };
             auto y      = norm("norm1", x);
-            y           = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(1))), part(0));
+            y           = modulate_block(c, y, part(1), part(0));
             auto qkv    = linear("proj.qkv", y);
             if (config.qkv_interleaved_heads > 0) {
                 // [hd, nh, seq, batch] -> [seq, hd, nh, batch] -> [seq, dim, batch]
@@ -152,9 +178,9 @@ namespace MOSSImage {
             y            = ggml_mul(c, y, part(2));
             x            = ggml_add(c, x, y);
             y            = norm("norm2", x);
-            y            = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(4))), part(3));
+            y            = modulate_block(c, y, part(4), part(3));
             auto up_gate = linear("proj.ffn_up_gate", y);
-            y            = situ(c, ggml_ext_slice(c, up_gate, 0, 0, config.ffn_dim), ggml_ext_slice(c, up_gate, 0, config.ffn_dim, 2 * config.ffn_dim));
+            y            = situ_up_gate(ctx, up_gate, config.ffn_dim);
             y            = linear("proj.ffn_down", y);
             y            = ggml_mul(c, y, part(5));
             return ggml_add(c, x, y);
@@ -268,18 +294,16 @@ namespace MOSSImage {
             if (traits == nullptr || traits->to_float == nullptr) {
                 return 0;
             }
-            const int64_t n_rows = w->ne[1];
-            std::vector<uint8_t> raw((size_t) ggml_nbytes(w));
-            if (ggml_backend_buffer_is_host(w->buffer) && w->data != nullptr) {
-                std::memcpy(raw.data(), w->data, raw.size());
-            } else {
-                ggml_backend_tensor_get(w, raw.data(), 0, raw.size());
+            const char* probe_rows = std::getenv("SD_MOSS_QKV_PROBE_ROWS");
+            const bool sample_only = (!probe_rows || std::strcmp(probe_rows, "0") != 0) && can_sample_qkv_probe_rows(w);
+            const bool profile = std::getenv("SD_PROFILE_SEGMENTS") != nullptr;
+            const int64_t start = profile ? ggml_time_us() : 0;
+            const auto rows = read_qkv_probe_rows(w, *traits, sample_only);
+            if (profile) {
+                LOG_DEBUG("moss_image: qkv readback mode=%s buffer=%s elapsed_ms=%.3f",
+                          sample_only ? "rows" : "full", ggml_backend_buffer_name(w->buffer),
+                          (ggml_time_us() - start) / 1000.0);
             }
-            std::vector<float> dense((size_t) in_dim * n_rows);
-            traits->to_float(raw.data(), dense.data(), (int64_t) dense.size());
-            auto row = [&](int64_t r, std::vector<float>& out) {
-                out.assign(dense.begin() + r * in_dim, dense.begin() + (r + 1) * in_dim);
-            };
             auto corr = [](const std::vector<float>& a, const std::vector<float>& b) {
                 double n = 0.0, da = 0.0, db = 0.0;
                 for (size_t i = 0; i < a.size(); ++i) {
@@ -289,12 +313,8 @@ namespace MOSSImage {
                 }
                 return (da > 0.0 && db > 0.0) ? std::abs(n) / std::sqrt(da * db) : 0.0;
             };
-            std::vector<float> r0, r1, r_other;
-            row(0, r0);
-            row(1, r1);
-            row(n_rows - 1, r_other);
-            const double c_adj   = corr(r0, r1);
-            const double c_other = corr(r0, r_other);
+            const double c_adj   = corr(rows[0], rows[1]);
+            const double c_other = corr(rows[0], rows[2]);
             LOG_DEBUG("moss_image: qkv layout probe corr(adj) = %.4f corr(other) = %.4f", c_adj, c_other);
             if (c_adj < 0.5 * c_other) {
                 return n_head;

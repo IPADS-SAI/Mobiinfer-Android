@@ -428,6 +428,20 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
         .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
         .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
     },
+    [HTP_POWER_MODE_SVS_FIXED] = {
+        .dcvs_enable        = FALSE,
+        .bus_min_corner     = HAP_DCVS_VCORNER_SVS,
+        .bus_max_corner     = HAP_DCVS_VCORNER_SVS,
+        .bus_target_corner  = HAP_DCVS_VCORNER_SVS,
+        .core_min_corner    = HAP_DCVS_VCORNER_SVS,
+        .core_max_corner    = HAP_DCVS_VCORNER_SVS,
+        .core_target_corner = HAP_DCVS_VCORNER_SVS,
+        .sleep_disable      = TRUE,
+        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+    },
 };
 
 #undef HTP_POWER_PROFILE_ENTRY
@@ -918,11 +932,14 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_SUB:
         case HTP_OP_DIV:
         case HTP_OP_ADD_ID:
+        case HTP_OP_MOSS_MODULATE:
+        case HTP_OP_MOSS_GATE_RESIDUAL:
             return op_binary(octx);
 
         case HTP_OP_NORM:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
+        case HTP_OP_RMS_NORM_MUL_MODULATE:
         case HTP_OP_SCALE:
         case HTP_OP_CLAMP:
         case HTP_OP_LEAKY_RELU:
@@ -950,6 +967,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_GLU_GEGLU:
         case HTP_OP_GLU_GEGLU_QUICK:
         case HTP_OP_GLU_GEGLU_ERF:
+        case HTP_OP_GLU_SITU:
             return op_activations(octx);
 
         case HTP_OP_SOFTMAX:
@@ -1021,6 +1039,9 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_GROUP_NORM:
             return op_group_norm(octx);
+
+        case HTP_OP_GROUP_NORM_AFFINE:
+            return op_group_norm_affine(octx);
 
         case HTP_OP_ROPE_APPLY:
             return op_rope_apply(octx);
