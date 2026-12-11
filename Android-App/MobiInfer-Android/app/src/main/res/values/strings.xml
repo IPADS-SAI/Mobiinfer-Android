@@ -82,6 +82,8 @@
     <string name="toast_wait_video">请等待视频处理完成</string>
     <string name="toast_empty_input">请输入文字消息</string>
     <string name="toast_clear_chat_failed">清空对话失败: %1$s</string>
+    <string name="htp_compatibility_title">NPU 兼容性提示</string>
+    <string name="htp_compatibility_load_error">%1$s 上的部分设备或系统版本可能无法加载此 HTP 模型。你可以在模型列表选择 Standard（单文件 GGUF）版本，使用 GPU 或 CPU 推理。\n\n%2$s</string>
     <string name="toast_model_load_failed">模型加载失败: %1$s</string>
     <string name="toast_image_failed">处理图片失败: %1$s</string>
     <string name="toast_video_failed">处理视频失败: %1$s</string>

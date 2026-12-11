@@ -2640,6 +2640,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showChatModelLoadError(model: ModelInfo, error: Exception) {
+        val detail = getString(R.string.toast_model_load_failed, error.message)
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
+        val chip = when {
+            soc.contains("SM8550", ignoreCase = true) -> "Snapdragon 8 Gen 2 (SM8550)"
+            soc.contains("SM8650", ignoreCase = true) -> "Snapdragon 8 Gen 3 (SM8650)"
+            else -> null
+        }
+        if (model.expertsDirectory != null && chip != null) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.htp_compatibility_title)
+                .setMessage(getString(R.string.htp_compatibility_load_error, chip, detail))
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        } else {
+            Toast.makeText(this, detail, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun loadDefaultModel() {
         val ctx = applicationContext
         val model = LlamaEngine.getSelectedModel(ctx)
@@ -2674,7 +2693,7 @@ class MainActivity : AppCompatActivity() {
                 engine.resetToInitialized()
                 hasAutoLoaded = false
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, getString(R.string.toast_model_load_failed, e.message), Toast.LENGTH_LONG).show()
+                    showChatModelLoadError(model, e)
                 }
             }
         }
@@ -3235,6 +3254,7 @@ class MainActivity : AppCompatActivity() {
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
 
+        val model = LlamaEngine.getSelectedModel(applicationContext)
         val ggufFile = File(LlamaEngine.modelPath(applicationContext))
         val mmprojFile = LlamaEngine.mmprojPath(applicationContext)?.let { File(it) }
 
@@ -3320,11 +3340,7 @@ class MainActivity : AppCompatActivity() {
                     pendingMediaUri = null
                     pendingImageQuestion = null
                     enableInput(true)
-                    Toast.makeText(
-                        this@MainActivity,
-                        getString(R.string.toast_model_load_failed, e.message),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    showChatModelLoadError(model, e)
                 }
             }
         }

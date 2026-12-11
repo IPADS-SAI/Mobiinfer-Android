@@ -77,6 +77,8 @@
     <string name="toast_wait_video">Please wait for video processing to finish</string>
     <string name="toast_empty_input">Please enter a message</string>
     <string name="toast_clear_chat_failed">Failed to clear chat: %1$s</string>
+    <string name="htp_compatibility_title">NPU compatibility</string>
+    <string name="htp_compatibility_load_error">Some devices or system versions using %1$s may be unable to load this HTP model. Select the Standard (single-file GGUF) variant from the model list to use GPU or CPU inference.\n\n%2$s</string>
     <string name="toast_model_load_failed">Failed to load model: %1$s</string>
     <string name="toast_image_failed">Failed to process image: %1$s</string>
     <string name="toast_video_failed">Failed to process video: %1$s</string>
