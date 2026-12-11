@@ -3369,6 +3369,8 @@ class LlamaEngine private constructor(
     fun resetToInitialized() {
         detachPressureOwner()
         loadedModelId = null
+        loadedBackend = null
+        loadedBackendDescription = ""
         _mmprojLoaded = false
         _readyForSystemPrompt = false
         _cancelGeneration = false
@@ -3397,6 +3399,8 @@ class LlamaEngine private constructor(
                     _state.value = LlamaState.UnloadingModel
                     unload()
                     loadedModelId = null
+                    loadedBackend = null
+                    loadedBackendDescription = ""
                     _state.value = LlamaState.Initialized
                     Log.i(TAG, "Model unloaded!")
                 }
@@ -3408,6 +3412,8 @@ class LlamaEngine private constructor(
                         _state.value = LlamaState.Initialized
                     }
                     loadedModelId = null
+                    loadedBackend = null
+                    loadedBackendDescription = ""
                     _mmprojLoaded = false
                 }
                 else -> throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")

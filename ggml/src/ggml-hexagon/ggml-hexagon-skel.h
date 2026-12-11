@@ -65,11 +65,10 @@ static inline std::vector<int> ggml_hexagon_discover_skel_arches(const std::stri
         return arches;
     }
     std::error_code ec;
-    for (const auto & entry : std::filesystem::directory_iterator(lib_dir, ec)) {
-        if (ec) {
-            break;
-        }
-        const int arch = ggml_hexagon_parse_skel_filename(entry.path().filename().string());
+    for (auto it = std::filesystem::directory_iterator(lib_dir, ec);
+         !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec)) {
+        const int arch = ggml_hexagon_parse_skel_filename(it->path().filename().string());
         if (arch > 0) {
             arches.push_back(arch);
         }

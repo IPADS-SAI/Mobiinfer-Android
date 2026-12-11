@@ -3222,7 +3222,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     }
 
     if (err != AEE_SUCCESS) {
-        char err_buf[256];
+        char err_buf[512];
         snprintf(err_buf, sizeof(err_buf),
                  "ggml-hex: %s failed to open session (arch=v%d, err=0x%x, uri=%s)",
                  this->c_name(), opt_arch, (unsigned) err, session_uri.c_str());

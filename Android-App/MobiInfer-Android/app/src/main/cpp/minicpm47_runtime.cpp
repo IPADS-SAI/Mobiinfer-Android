@@ -1282,7 +1282,7 @@ bool MiniCPM47Runtime::start() {
         impl->params.speculative.draft.mparams.path.clear();
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
-    if (!loaded && impl->vision_htp && has_mmproj && within_retry_budget(last_attempt_ms, "vision-cpu")) {
+    if (!loaded && impl->vision_htp && has_mmproj && !retry_budget_exceeded && within_retry_budget(last_attempt_ms, "vision-cpu")) {
         LOGw("MoE runtime: load_model failed with vision on HTP; retrying with vision projector on CPU");
         impl->server.reset();
         impl->vision_htp = false;
@@ -1407,7 +1407,12 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
                  vplan.chunk.k, vplan.chunk.chunk_slots);
         }
         try {
-            if (!start()) throw std::runtime_error("Failed to load vision runtime");
+            if (!start()) {
+                const std::string detail = impl->last_error;
+                throw std::runtime_error(detail.empty()
+                    ? std::string("Failed to load vision runtime")
+                    : ("Failed to load vision runtime: " + detail));
+            }
         } catch (const std::exception & e) {
             impl->fail_worker(e.what());
             throw;
