@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -71,7 +72,9 @@ class LlamaEngine private constructor(
         var loadedModelId: String? = null
             private set
 
-        private val _activeBackend = MutableStateFlow(RuntimeBackend.NPU_HEXAGON)
+        private val _activeBackend = MutableStateFlow(
+            if (useStandardGgufOnDevice()) RuntimeBackend.CPU else RuntimeBackend.NPU_HEXAGON
+        )
         val activeBackendFlow: StateFlow<RuntimeBackend> = _activeBackend.asStateFlow()
 
         private val _backendProbed = MutableStateFlow(false)
@@ -88,6 +91,13 @@ class LlamaEngine private constructor(
 
         @Volatile
         private var loadedBackendDescription: String = ""
+
+        internal val deviceSocModel: String
+            get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else ""
+
+        internal fun useStandardGgufOnDevice(): Boolean =
+            deviceSocModel.startsWith("SM8550", ignoreCase = true) ||
+                deviceSocModel.startsWith("SM8650", ignoreCase = true)
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
 
@@ -2430,7 +2440,7 @@ class LlamaEngine private constructor(
         }
     }
 
-    private external fun init(nativeLibDir: String)
+    private external fun init(nativeLibDir: String, allowHtp: Boolean)
     private external fun nativeGetActiveBackend(): String
     private external fun nativeGetBackendDescription(): String
     private external fun setDmaPaceModeNative(mode: Int)
@@ -2523,7 +2533,7 @@ class LlamaEngine private constructor(
                 }
 
                 System.loadLibrary("mobiinfer")
-                init(nativeLibDir)
+                init(nativeLibDir, allowHtp = !useStandardGgufOnDevice())
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")

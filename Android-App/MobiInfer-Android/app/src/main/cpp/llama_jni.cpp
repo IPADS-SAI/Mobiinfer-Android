@@ -342,6 +342,7 @@ enum class RuntimeBackend {
 };
 
 static std::mutex       g_backend_mu;
+static bool             g_allow_htp = true;
 static RuntimeBackend   g_active_backend = RuntimeBackend::CPU;
 static std::string      g_backend_description = "CPU";
 
@@ -472,7 +473,7 @@ static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
         return (char) std::tolower(c);
     });
 
-    ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
+    ggml_backend_dev_t htp0 = g_allow_htp ? ggml_backend_dev_by_name("HTP0") : nullptr;
     ggml_backend_dev_t vk0  = find_vulkan_gpu_device();
 
     auto make_htp_desc = [&]() -> std::string {
@@ -554,7 +555,8 @@ static void apply_minicpm5_thinking_suffix(std::string &prompt) {
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir) {
+Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstring nativeLibDir, jboolean allowHtp) {
+    g_allow_htp = allowHtp == JNI_TRUE;
     llama_log_set(minicpm_android_log_callback, nullptr);
     mtmd_log_set(minicpm_android_log_callback, nullptr);
 
@@ -571,7 +573,10 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // one on single-CDSP SoCs (8 Gen 5 / SM8850). Dense models still
         // explicitly select only HTP0.
         std::string soc_model;
-        g_htp_sessions = detect_htp_sessions(soc_model);
+        g_htp_sessions = g_allow_htp ? detect_htp_sessions(soc_model) : 0;
+        if (!g_allow_htp) {
+            LOGi("HTP disabled by Android chipset policy; using Standard GGUF");
+        }
         setenv("GGML_HEXAGON_DEVICES", g_htp_sessions > 1 ? "2" : "1", 1);
         LOGi("HTP sessions: %d (ro.soc.model=%s)", g_htp_sessions, soc_model.c_str());
         // Default OpenMP worker blocktime to 0 ms (passive wait) before libomp initializes.
