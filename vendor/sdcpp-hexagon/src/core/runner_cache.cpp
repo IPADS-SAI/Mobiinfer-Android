@@ -68,6 +68,11 @@ namespace sd {
             std::vector<uint8_t> data(ggml_nbytes(source));
             ggml_backend_tensor_get(source, data.data(), 0, data.size());
             ggml_backend_tensor_set(entry->tensor, data.data(), 0, data.size());
+        } else if (ggml_backend_buffer_is_host(source->buffer) ||
+                   ggml_backend_buft_get_device(ggml_backend_buffer_get_type(source->buffer)) !=
+                       ggml_backend_get_device(backend)) {
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_copy(source, entry->tensor);
         } else {
             // Both tensors live in device buffers on this backend, so let the device
             // perform the copy (DMA) instead of bouncing the tensor through host

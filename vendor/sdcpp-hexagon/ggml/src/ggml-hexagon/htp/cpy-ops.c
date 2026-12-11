@@ -513,7 +513,7 @@ static bool cpy_transpose_solve(struct cpy_transpose_plan * plan,
     int n = 0;
     for (int d = 0; d < 4; d++) {
         const uint64_t sd = d_stride;
-        d_stride *= dst->ne[d];
+        d_stride *= src0->ne[d];
         if (src0->ne[d] == 1) {
             continue;
         }
@@ -662,7 +662,8 @@ static inline void cpy_transpose_push_in(dma_queue * q, const struct cpy_transpo
                                          const struct cpy_tile_cursor * c, uint8_t * buf) {
     const uint32_t a0  = c->ib0 * p->blk0;
     const uint32_t ak  = c->ibk * p->blkk;
-    const uint32_t off = a0 * p->src_nb[0] + ak * p->elem_size + c->i2 * p->src_nb[1] + c->i3 * p->src_nb[2];
+    const dma_addr_t off = (dma_addr_t) a0 * p->src_nb[0] + (dma_addr_t) ak * p->elem_size +
+                           (dma_addr_t) c->i2 * p->src_nb[1] + (dma_addr_t) c->i3 * p->src_nb[2];
     dma_queue_push(q, dma_make_data(buf, src + off), p->in_stride, p->src_nb[0],
                    MIN(p->blkk, p->ne[1] - ak) * p->elem_size, MIN(p->blk0, p->ne[0] - a0));
 }
@@ -752,7 +753,8 @@ static void cpy_thread_transpose(unsigned int nth, unsigned int ith, void * data
         hvx_gather_sync(out);
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) (t0 + i));
 
-        const uint32_t doff = a0 * es + ak * p->dst_nb[0] + cur.i2 * p->dst_nb[1] + cur.i3 * p->dst_nb[2];
+        const dma_addr_t doff = (dma_addr_t) a0 * es + (dma_addr_t) ak * p->dst_nb[0] +
+                                (dma_addr_t) cur.i2 * p->dst_nb[1] + (dma_addr_t) cur.i3 * p->dst_nb[2];
         dma_queue_push(dma_q, dma_make_data(dst + doff, out), p->dst_nb[0], p->out_stride, n0 * es, nk);
 
         cur = nxt;

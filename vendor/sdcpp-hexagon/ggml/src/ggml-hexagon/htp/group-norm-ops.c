@@ -325,13 +325,13 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
     // Pass 1: mean (streaming loads).
     float sum = 0.0f;
     for (uint32_t cc = 0; cc < nch; ++cc) {
-        const uint8_t * ch = (const uint8_t *) src->data + (size_t) i3 * nb3 + (size_t) (c0 + cc) * nb2;
+        const dma_addr_t ch = src->data + (dma_addr_t) i3 * nb3 + (dma_addr_t) (c0 + cc) * nb2;
         uint32_t pref = 0;
         int si = 0;
         for (uint32_t k = 0; k < 2 && pref < nb_blocks; ++k, ++pref) {
             const uint32_t st  = pref * B;
             const uint32_t nr  = MIN(B, ne1 - st);
-            dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (size_t) st * nb1),
+            dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (dma_addr_t) st * nb1),
                            row_al, nb1, row_b, nr);
             si ^= 1;
         }
@@ -346,7 +346,7 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
             if (pref < nb_blocks) {
                 const uint32_t st2 = pref * B;
                 const uint32_t nr2 = MIN(B, ne1 - st2);
-                dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (size_t) st2 * nb1),
+                dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (dma_addr_t) st2 * nb1),
                                row_al, nb1, row_b, nr2);
                 si ^= 1;
                 ++pref;
@@ -358,13 +358,13 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
     // Pass 2: variance (streaming loads).
     float sumsq = 0.0f;
     for (uint32_t cc = 0; cc < nch; ++cc) {
-        const uint8_t * ch = (const uint8_t *) src->data + (size_t) i3 * nb3 + (size_t) (c0 + cc) * nb2;
+        const dma_addr_t ch = src->data + (dma_addr_t) i3 * nb3 + (dma_addr_t) (c0 + cc) * nb2;
         uint32_t pref = 0;
         int si = 0;
         for (uint32_t k = 0; k < 2 && pref < nb_blocks; ++k, ++pref) {
             const uint32_t st  = pref * B;
             const uint32_t nr  = MIN(B, ne1 - st);
-            dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (size_t) st * nb1),
+            dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (dma_addr_t) st * nb1),
                            row_al, nb1, row_b, nr);
             si ^= 1;
         }
@@ -379,7 +379,7 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
             if (pref < nb_blocks) {
                 const uint32_t st2 = pref * B;
                 const uint32_t nr2 = MIN(B, ne1 - st2);
-                dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (size_t) st2 * nb1),
+                dma_queue_push(q, dma_make_data(src_spad_base + (size_t) si * src_half, ch + (dma_addr_t) st2 * nb1),
                                row_al, nb1, row_b, nr2);
                 si ^= 1;
                 ++pref;
@@ -395,8 +395,8 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
     // pushed and popped in the same global order (loads/L0,L1/S0,L2/S1,L3/...),
     // which keeps the FIFO descriptor queue consistent.
     for (uint32_t cc = 0; cc < nch; ++cc) {
-        const uint8_t * ch_s = (const uint8_t *) src->data + (size_t) i3 * nb3 + (size_t) (c0 + cc) * nb2;
-        const uint8_t * ch_d = (const uint8_t *) dst->data + (size_t) i3 * dnb3 + (size_t) (c0 + cc) * dnb2;
+        const dma_addr_t ch_s = src->data + (dma_addr_t) i3 * nb3 + (dma_addr_t) (c0 + cc) * nb2;
+        const dma_addr_t ch_d = dst->data + (dma_addr_t) i3 * dnb3 + (dma_addr_t) (c0 + cc) * dnb2;
         const float w = affine ? gctx->weight[c0 + cc] : 1.0f;
         const float b = affine ? gctx->bias[c0 + cc]   : 0.0f;
 
@@ -405,7 +405,7 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
         for (uint32_t k = 0; k < npre; ++k) {
             const uint32_t st = k * B;
             const uint32_t nr = MIN(B, ne1 - st);
-            dma_queue_push(q, dma_make_data(src_spad_base + (size_t) (k & 1) * src_half, ch_s + (size_t) st * nb1),
+            dma_queue_push(q, dma_make_data(src_spad_base + (size_t) (k & 1) * src_half, ch_s + (dma_addr_t) st * nb1),
                            row_al, nb1, row_b, nr);
         }
         for (uint32_t k = 0; k < nb_blocks; ++k) {
@@ -422,11 +422,11 @@ static void group_norm_dma_group(const struct htp_group_norm_context * gctx, uns
                                     (const float *) (ssp + (size_t) r * row_al),
                                     ne0, mean, scale, affine, w, b, true);
             }
-            dma_queue_push(q, dma_make_data(ch_d + (size_t) st * dnb1, dsp), dnb1, row_al, row_b, nr);
+            dma_queue_push(q, dma_make_data(ch_d + (dma_addr_t) st * dnb1, dsp), dnb1, row_al, row_b, nr);
             if (k + 2 < nb_blocks) {
                 const uint32_t st2 = (k + 2) * B;
                 const uint32_t nr2 = MIN(B, ne1 - st2);
-                dma_queue_push(q, dma_make_data(src_spad_base + (size_t) (k & 1) * src_half, ch_s + (size_t) st2 * nb1),
+                dma_queue_push(q, dma_make_data(src_spad_base + (size_t) (k & 1) * src_half, ch_s + (dma_addr_t) st2 * nb1),
                                row_al, nb1, row_b, nr2);
             }
         }
@@ -581,7 +581,8 @@ int op_group_norm_affine(struct htp_ops_context * octx) {
     const struct htp_tensor * w    = octx->src[1];
     const struct htp_tensor * b    = octx->src[2];
 
-    if (!w || !b || w->type != HTP_TYPE_F32 || b->type != HTP_TYPE_F32) {
+    if (!w || !b || w->type != HTP_TYPE_F32 || b->type != HTP_TYPE_F32 ||
+        htp_tensor_is_extended(w) || htp_tensor_is_extended(b)) {
         return HTP_STATUS_NO_SUPPORT;
     }
     if (src->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 || src->nb[0] != sizeof(float)) {
