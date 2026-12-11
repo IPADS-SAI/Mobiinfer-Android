@@ -130,6 +130,13 @@ class MainActivity : AppCompatActivity() {
     private var pendingPrompt: String? = null
     private var downloadPromptId: Long = -1L
     private var downloadModelId: String? = null
+    private var pendingImageRequest: ImageRequest? = null
+    private var onDownloadNotificationReady: ((Boolean) -> Unit)? = null
+    private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
+        val callback = onDownloadNotificationReady
+        onDownloadNotificationReady = null
+        callback?.invoke(proceed)
+    }
     private var isInlineDownloading = false
     private var isInlineModelLoad = false
     private var lastDownloadUiAt = 0L
@@ -282,7 +289,7 @@ class MainActivity : AppCompatActivity() {
             ModelDownloadService.pause(this)
         }
         chatAdapter.setOnDownloadResume {
-            resumeInlineDownload()
+            startInlineDownload()
         }
         chatAdapter.setOnSuggestionClick { suggestion ->
             if (isProcessingVideo) {
@@ -617,23 +624,6 @@ class MainActivity : AppCompatActivity() {
                 collapseAppBar()
                 scrollToBottom()
             }
-        }
-    }
-
-    /**
-     * Rotation restarts the Activity; the image draw lives in the Activity's
-     * scope and in a single native context, so a recreation would lose it.
-     * Pin the screen to its current orientation for the duration instead.
-     */
-    private fun lockOrientationWhileGenerating(lock: Boolean) {
-        requestedOrientation = if (lock) {
-            if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            } else {
-                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            }
-        } else {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -1208,6 +1198,16 @@ class MainActivity : AppCompatActivity() {
             updateAiStatus(statusMessageId, getString(R.string.image_model_paused_hint))
             return false
         }
+        val ready = withContext(Dispatchers.Main.immediate) {
+            if (isFinishing || isDestroyed || onDownloadNotificationReady != null) {
+                false
+            } else {
+                val decision = kotlinx.coroutines.CompletableDeferred<Boolean>(lifecycleScope.coroutineContext[kotlinx.coroutines.Job])
+                withDownloadNotification { decision.complete(it) }
+                decision.await() && !isFinishing && !isDestroyed
+            }
+        }
+        if (!ready) return false
         ModelDownloadService.start(applicationContext, imageModel.id)
         val outcome = try {
             var terminal = DownloadOutcome.Progress
@@ -1381,11 +1381,14 @@ class MainActivity : AppCompatActivity() {
         return seed
     }
 
-    private fun beginImageGeneration(prompt: String, requestOverride: ImageRequest? = null) {
+    private fun beginImageGeneration(
+        prompt: String,
+        requestOverride: ImageRequest? = null,
+        model: ModelInfo = requestOverride?.model ?: LlamaEngine.getSelectedModel(applicationContext)
+    ) {
         val ctx = applicationContext
-        val model = requestOverride?.model ?: LlamaEngine.getSelectedModel(ctx)
         if (!LlamaEngine.modelsExist(ctx, model)) {
-            beginModelFlow(prompt)
+            beginModelFlow(prompt, requestOverride)
             return
         }
         if (isInlineDownloading || isInlineModelLoad) {
@@ -1411,7 +1414,6 @@ class MainActivity : AppCompatActivity() {
         // inside the image job would cancel the job itself.
         cancelActiveGeneration()
 
-        lockOrientationWhileGenerating(true)
         // A redraw keeps the prompt already on screen: adding it a second time
         // would read as if the user had asked twice.
         if (requestOverride == null) {
@@ -1493,7 +1495,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 drawUi?.stop()
-                lockOrientationWhileGenerating(false)
                 imageEngine?.setProgressListener(token, null)
                 if (token == imageGenerationToken) {
                     enableInput(true)
@@ -2364,7 +2365,6 @@ class MainActivity : AppCompatActivity() {
         val imageModel = imageModelForTool()
         val prompt = call.prompt
         markAssistantWaitingForImage(aiMsgId, true)
-        lockOrientationWhileGenerating(true)
         // Picture first, the model's sentence under it: the bubble is inserted
         // ahead of the assistant message that asked for it.
         val resultId = addImageResultPlaceholder(
@@ -3048,7 +3048,7 @@ class MainActivity : AppCompatActivity() {
      * (download inline in the chat stream if not) and then load the model, all
      * without leaving the home screen and without any dialog.
      */
-    private fun beginModelFlow(userMsg: String) {
+    private fun beginModelFlow(userMsg: String, imageRequest: ImageRequest? = null) {
         if (isInlineDownloading || isInlineModelLoad) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
@@ -3061,6 +3061,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pendingPrompt = userMsg
+        pendingImageRequest = imageRequest
         pendingMediaUri = null
         etInput.text = null
         etInput.clearFocus()
@@ -3068,24 +3069,41 @@ class MainActivity : AppCompatActivity() {
             .hideSoftInputFromWindow(etInput.windowToken, 0)
         collapseAppBar()
 
-        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val model = imageRequest?.model ?: LlamaEngine.getSelectedModel(applicationContext)
         if (!LlamaEngine.modelsExist(applicationContext, model)) {
-            showDownloadPrompt()
+            showDownloadPrompt(model)
         } else {
             loadModelThenSend()
         }
     }
 
-    private fun showDownloadPrompt() {
+    private fun showDownloadPrompt(model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)) {
         removeDownloadPrompt()
-        val model = LlamaEngine.getSelectedModel(applicationContext)
         val id = messageIdCounter++
         downloadPromptId = id
         downloadModelId = model.id
         messages.add(ChatMessage.ModelDownloadPrompt(id = id, modelName = model.displayName))
-        chatAdapter.submitList(messages.toList()) {
-            scrollToBottom()
+        chatAdapter.submitList(messages.toList()) { scrollToBottom() }
+        lifecycleScope.launch {
+            val snapshot = withContext(Dispatchers.IO) {
+                LlamaEngine.partialDownloadProgress(applicationContext, model)
+            }
+            if (downloadPromptId != id || isInlineDownloading) return@launch
+            val paused = (ModelDownloadController.status.value as? ModelDownloadController.Status.Paused)
+                ?.takeIf { it.modelId == model.id }?.progress
+            (snapshot ?: paused)?.let(::showPausedDownload)
         }
+    }
+
+    private fun showPausedDownload(progress: LlamaEngine.Companion.DownloadProgress) {
+        isInlineDownloading = false
+        chatAdapter.clearActiveDownload()
+        updateDownloadPrompt(
+            downloading = true,
+            paused = true,
+            fraction = progress.fraction,
+            status = progress.message
+        )
     }
 
     private fun updateDownloadPrompt(
@@ -3121,6 +3139,7 @@ class MainActivity : AppCompatActivity() {
         removeDownloadPrompt()
         pendingPrompt?.let { etInput.setText(it) }
         pendingPrompt = null
+        pendingImageRequest = null
         pendingMediaUri = null
         pendingImageQuestion = null
         enableInput(true)
@@ -3128,37 +3147,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startInlineDownload() {
-        if (downloadPromptId < 0) return
-        val modelId = downloadModelId ?: LlamaEngine.getSelectedModel(applicationContext).id
+        val modelId = downloadModelId ?: return
         if (ModelDownloadController.isRunning && ModelDownloadController.runningModelId() != modelId) {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
-        isInlineDownloading = true
-        updateDownloadPrompt(
-            downloading = true,
-            fraction = 0f,
-            status = getString(R.string.download_preparing),
-            paused = false
-        )
-        chatAdapter.setActiveDownload(downloadPromptId)
-        enableInput(false)
-        ModelDownloadService.start(this, modelId)
+        val promptId = downloadPromptId
+        withDownloadNotification { proceed ->
+            if (!proceed || downloadPromptId != promptId || downloadModelId != modelId) return@withDownloadNotification
+            isInlineDownloading = true
+            updateDownloadPrompt(
+                downloading = true,
+                fraction = 0f,
+                status = getString(R.string.download_preparing),
+                paused = false
+            )
+            chatAdapter.setActiveDownload(downloadPromptId)
+            enableInput(false)
+            ModelDownloadService.start(this, modelId)
+        }
     }
 
-    private fun resumeInlineDownload() {
-        val modelId = downloadModelId ?: return
-        if (ModelDownloadController.isRunning) return
-        isInlineDownloading = true
-        updateDownloadPrompt(
-            downloading = true,
-            fraction = 0f,
-            status = getString(R.string.download_preparing),
-            paused = false
-        )
-        chatAdapter.setActiveDownload(downloadPromptId)
-        enableInput(false)
-        ModelDownloadService.start(this, modelId)
+    private fun withDownloadNotification(onReady: (Boolean) -> Unit) {
+        if (onDownloadNotificationReady != null) return
+        onDownloadNotificationReady = onReady
+        downloadNotificationPrompt.request()
     }
 
     /**
@@ -3188,18 +3201,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     is ModelDownloadController.Status.Paused -> {
                         if (status.modelId == modelId) {
-                            isInlineDownloading = false
-                            updateDownloadPrompt(
-                                downloading = true,
-                                paused = true,
-                                fraction = status.fraction,
-                                status = getString(
-                                    R.string.model_paused_progress,
-                                    (status.fraction * 100f).toInt().coerceIn(0, 100)
-                                )
-                            )
+                            showPausedDownload(status.progress)
                             Toast.makeText(this@MainActivity, R.string.download_paused, Toast.LENGTH_SHORT).show()
-                            ModelDownloadController.acknowledge()
                         }
                     }
                     is ModelDownloadController.Status.Completed -> {
@@ -3207,7 +3210,7 @@ class MainActivity : AppCompatActivity() {
                             isInlineDownloading = false
                             removeDownloadPrompt()
                             ModelDownloadController.acknowledge()
-                            loadModelThenSend()
+                            loadModelThenSend(modelId)
                         }
                     }
                     is ModelDownloadController.Status.Failed -> {
@@ -3243,8 +3246,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadModelThenSend() {
+    private fun loadModelThenSend(modelId: String? = null) {
         val pendingText = pendingPrompt
+        val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
+            ?: LlamaEngine.getSelectedModel(applicationContext)
+        if (imageModel.isImage && pendingText != null) {
+            val request = pendingImageRequest
+            pendingImageRequest = null
+            pendingPrompt = null
+            beginImageGeneration(pendingText, request, imageModel)
+            return
+        }
         val mediaUri = pendingMediaUri
         if (pendingText == null && mediaUri == null) return
         if (isInlineModelLoad) return
@@ -3539,11 +3551,7 @@ class MainActivity : AppCompatActivity() {
                 // a suspension point -- this is the "generating image" that
                 // never finishes. The image job owns its own parent.
                 imageJob = imageWorkScope.launch {
-                    val ok = try {
-                        runImageGenerationForTool(aiMsgId, call)
-                    } finally {
-                        lockOrientationWhileGenerating(false)
-                    }
+                    val ok = runImageGenerationForTool(aiMsgId, call)
                     Log.i(TAG, "Image tool finished: served=$ok")
                     CriticalLog.log("image", "tool flow finished: served=$ok")
                     imageJob = null

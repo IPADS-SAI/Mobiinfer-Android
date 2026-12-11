@@ -567,7 +567,6 @@ class ChatAdapter(
 
         /** In-place progress update; avoids rebinding / animation restart. */
         fun updateProgress(fraction: Float, status: String?) {
-            layoutButtons.visibility = View.GONE
             progress.visibility = View.VISIBLE
             progress.isIndeterminate = false
             progress.setProgressCompat((fraction * 100f).toInt().coerceIn(0, 100), false)

@@ -1,18 +1,14 @@
 package com.mobiinfer.demo
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
-import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -68,14 +64,11 @@ class ModelManagerActivity : AppCompatActivity() {
     private var sliderImageWidth: Slider? = null
     private var sliderImageHeight: Slider? = null
 
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (!granted) {
-                Toast.makeText(this, getString(R.string.toast_notification_denied), Toast.LENGTH_LONG).show()
-            }
-            pendingDownloadModelId?.let { startDownloadForModel(it) }
-            pendingDownloadModelId = null
-        }
+    private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
+        val modelId = pendingDownloadModelId
+        pendingDownloadModelId = null
+        if (proceed) modelId?.let { startDownloadForModel(it) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -643,21 +636,11 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun formatCfg(value: Float): String =
         String.format(java.util.Locale.getDefault(), "%.1f", value)
 
-    private fun fractionOf(model: ModelInfo): Float {
-        // Model-owned bytes only, on both sides of the ratio: the shared text
-        // encoder / VAE / tokenizer are excluded from the denominator by
-        // ownNeededBytes() and from the numerator by ownDownloadedBytes().
-        // Mixing in downloadedBytes() (which walks the shared dir too) made the
-        // row read 131% -> clamped to 100% as soon as the 6 GB TE was present.
-        val needed = LlamaEngine.ownNeededBytes(this, model)
-        if (needed <= 0L) return 0f
-        val own = LlamaEngine.ownDownloadedBytes(this, model)
-        return (own.toDouble() / needed.toDouble()).toFloat().coerceIn(0f, 1f)
-    }
-
     private fun refreshStates() {
         val runningId = ModelDownloadController.runningModelId()
-        val running = ModelDownloadController.status.value as? ModelDownloadController.Status.Running
+        val status = ModelDownloadController.status.value
+        val running = status as? ModelDownloadController.Status.Running
+        val paused = status as? ModelDownloadController.Status.Paused
         val models = modelsForMode()
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
@@ -671,10 +654,15 @@ class ModelManagerActivity : AppCompatActivity() {
                             ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
                         LlamaEngine.modelsExist(this@ModelManagerActivity, model) ->
                             ModelRowUi(ModelRowState.READY)
-                        LlamaEngine.isPartial(this@ModelManagerActivity, model) ->
-                            ModelRowUi(ModelRowState.PAUSED, fractionOf(model))
-                        else ->
-                            ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                        else -> {
+                            val progress = LlamaEngine.partialDownloadProgress(this@ModelManagerActivity, model)
+                                ?: paused?.takeIf { it.modelId == model.id }?.progress
+                            if (progress != null) {
+                                ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
+                            } else {
+                                ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                            }
+                        }
                     }.copy(running = loadedId == model.id)
                     model.id to ui
                 }
@@ -777,16 +765,10 @@ class ModelManagerActivity : AppCompatActivity() {
                 return@launch
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(this@ModelManagerActivity, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
+            if (pendingDownloadModelId == null) {
                 pendingDownloadModelId = resolved.id
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return@launch
+                downloadNotificationPrompt.request()
             }
-
-            startDownloadForModel(resolved.id, knownHasUpdate = hasUpdate)
         }
     }
 
@@ -843,6 +825,8 @@ class ModelManagerActivity : AppCompatActivity() {
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
             withContext(Dispatchers.Main) {
+                val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
+                if (paused?.modelId == model.id) ModelDownloadController.acknowledge()
                 refreshStates()
                 val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
                 Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
@@ -883,7 +867,9 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
+        if (downloadNotificationPrompt.awaitingSystemResult) {
+            pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
+        }
     }
 
     companion object {

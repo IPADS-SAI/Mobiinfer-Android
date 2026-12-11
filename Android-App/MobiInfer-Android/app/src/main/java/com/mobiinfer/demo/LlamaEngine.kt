@@ -870,6 +870,7 @@ class LlamaEngine private constructor(
                 if (extraOwners(context, name).isNotEmpty()) continue
                 val file = extraFilePath(context, name)
                 File(file.path + ".part").let { if (it.exists()) removed = it.delete() || removed }
+                File(file.path + ".tmp").let { if (it.exists()) removed = it.delete() || removed }
                 if (!file.exists()) continue
                 if (file.delete()) {
                     removed = true
@@ -967,24 +968,47 @@ class LlamaEngine private constructor(
             return total
         }
 
-        /** Bytes currently on disk for [model] (including partial `.tmp` files). */
-        fun downloadedBytes(context: Context, model: ModelInfo): Long {
-            val dir = File(modelDirFor(context, model))
-            var total = 0L
-            if (dir.exists()) dir.walkTopDown().forEach { if (it.isFile) total += it.length() }
-            // Shared bytes only count once this model has claimed them, so a
-            // sibling model's installed files do not make a partial download
-            // look complete.
-            for (name in model.extraFiles) {
-                if (!hasExtraFile(context, model, name)) continue
-                total += extraFilePath(context, name).length()
+        /**
+         * Includes unfinished image accessories under shared/, where their
+         * HTTP Range checkpoints live. An installed accessory owned only by
+         * another model does not turn a never-started row into a paused row.
+         */
+        private fun partialDownloadBytes(context: Context, model: ModelInfo): Long =
+            ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
+                val file = extraFilePath(context, name)
+                when {
+                    hasExtraFile(context, model, name) -> file.length()
+                    else -> File(file.path + ".tmp").length()
+                }
             }
-            return total
+
+        /** Download state recoverable from disk, including after a process restart. */
+        fun partialDownloadProgress(context: Context, model: ModelInfo): DownloadProgress? {
+            val partial = partialDownloadBytes(context, model)
+            if (partial <= 0L) return null
+
+            val bytes = if (model.isImage) {
+                // Match the running progress bar: fully available shared files
+                // contribute even when a sibling checkpoint installed them.
+                ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
+                    val file = extraFilePath(context, name)
+                    if (hasExtraFile(context, name)) file.length() else File(file.path + ".tmp").length()
+                }
+            } else {
+                partial
+            }
+            return pausedDownloadProgress(context, bytes, model.installedBytes)
         }
 
-        /** True when some bytes are present but the model is still incomplete. */
-        fun isPartial(context: Context, model: ModelInfo): Boolean =
-            !modelsExist(context, model) && downloadedBytes(context, model) > 0L
+        fun pausedDownloadProgress(context: Context, bytes: Long, totalBytes: Long): DownloadProgress =
+            DownloadProgress(
+                context.getString(
+                    R.string.model_paused_size,
+                    android.text.format.Formatter.formatShortFileSize(context, bytes)
+                ),
+                bytes,
+                totalBytes
+            )
 
         // Cache of (file length + mtime) -> SHA-256 plus per-path lock so
         // concurrent UI refreshes coalesce on one hash pass and transient I/O
@@ -1238,8 +1262,13 @@ class LlamaEngine private constructor(
         private class ProgressSink(
             private val context: Context,
             private val grandTotal: Long,
+            private val job: kotlinx.coroutines.Job?,
             private val emit: (DownloadProgress) -> Unit,
         ) {
+            fun checkCancelled() {
+                if (job?.isActive == false) throw CancellationException("Download cancelled")
+            }
+
             private var completedBytes = 0L
             private var lastSampleTime = 0L
             private var lastSampleBytes = 0L
@@ -1372,35 +1401,6 @@ class LlamaEngine private constructor(
         private class DownloadInterruptedException(val fileName: String) :
             java.io.InterruptedIOException("Download of $fileName interrupted by the user")
 
-        // The download job of the session this process is running, with the
-        // model it belongs to. The body-copy helpers run on blocking sockets
-        // and have no CoroutineScope of their own, so they poll this job after
-        // every 64 KB chunk: pausing must stop the transfer within one chunk
-        // rather than after the whole file.
-        @Volatile
-        private var downloadJobModelId: String? = null
-
-        @Volatile
-        private var downloadJob: kotlinx.coroutines.Job? = null
-
-        private fun checkCancelled() {
-            val job = downloadJob
-            if (job != null && !job.isActive) throw CancellationException("Download cancelled")
-        }
-
-        /**
-         * Drops the tracked job once its loop has unwound, but only if it
-         * still belongs to [modelId]. A paused session can outlive its
-         * successor by a few hundred milliseconds; clearing unconditionally
-         * would erase the job a newer session just registered and make that
-         * session un-pausable.
-         */
-        fun clearDownloadJob(modelId: String) {
-            if (downloadJobModelId != modelId) return
-            downloadJob = null
-            downloadJobModelId = null
-        }
-
         suspend fun downloadModels(
             context: Context,
             onProgress: (DownloadProgress) -> Unit
@@ -1451,16 +1451,13 @@ class LlamaEngine private constructor(
             // bar sat at full while the model was still downloading. Count the
             // reused bytes on both sides.
             val reused = installedReusedBytes(context, model, sharedExtra)
-            val sink = ProgressSink(context, model.downloadBytes(sharedExtra) + reused, onProgress)
-            // Reused accessory files are inside the installed footprint but not
-            // inside the bytes we are about to fetch, so the bar must start at
-            // what is already accounted for instead of at 0.
+            val sink = ProgressSink(
+                context, model.downloadBytes(sharedExtra) + reused,
+                coroutineContext[kotlinx.coroutines.Job], onProgress
+            )
+            // Reused files contribute to both the numerator and denominator.
             sink.preset(reused)
-            val job = coroutineContext[kotlinx.coroutines.Job]
-            downloadJobModelId = model.id
-            downloadJob = job
-            // The body-copy loops have no scope of their own and poll this job.
-            checkCancelled()
+            sink.checkCancelled()
 
             // Cross-process guard: two app processes (e.g. after the service is
             // restarted while a background download is still running) must never
@@ -1628,6 +1625,7 @@ class LlamaEngine private constructor(
             for (file in files) {
                 // Between files is the cheapest place to honour a pause: the
                 // current file is finished, the rest is left untouched.
+                sink.checkCancelled()
                 if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
                 if (!file.shared) {
                     downloadFileMultiSource(
@@ -1924,9 +1922,10 @@ class LlamaEngine private constructor(
                             var totalRead = effectiveStart
                             var lastProgressTime = 0L
                             while (true) {
-                                checkCancelled()
+                                sink.checkCancelled()
                                 val read = input.read(buffer)
                                 if (read == -1) break
+                                sink.checkCancelled()
                                 output.write(buffer, 0, read)
                                 totalRead += read
                                 val now = System.currentTimeMillis()
@@ -1948,6 +1947,7 @@ class LlamaEngine private constructor(
                     }
                 }
 
+                sink.checkCancelled()
                 if (targetFile.exists()) targetFile.delete()
                 if (!tmpFile.renameTo(targetFile)) {
                     tmpFile.copyTo(targetFile, overwrite = true)
@@ -2085,9 +2085,10 @@ class LlamaEngine private constructor(
                             var lastProgressTime = 0L
 
                             while (true) {
-                                checkCancelled()
+                                sink.checkCancelled()
                                 val read = input.read(buffer)
                                 if (read == -1) break
+                                sink.checkCancelled()
                                 output.write(buffer, 0, read)
                                 totalRead += read
 
@@ -2122,6 +2123,7 @@ class LlamaEngine private constructor(
                 // the write and here. Never let a missing .tmp throw
                 // NoSuchFileException - fall back to an already-complete target
                 // if one exists, else fail with a clear message.
+                sink.checkCancelled()
                 if (targetFile.exists()) targetFile.delete()
                 if (tmpFile.exists()) {
                     if (!tmpFile.renameTo(targetFile)) {

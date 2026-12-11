@@ -24,8 +24,6 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
-    <!-- TTS: recording reference audio for voice cloning. -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Self-update: lets the app hand a downloaded APK to the system installer.
          Android 8+ additionally requires the user to allow "install unknown
@@ -43,6 +41,9 @@
         android:supportsRtl="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.MiniCPMVdemo">
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+            android:value="true" />
         <!-- FastRPC driver for the Qualcomm Hexagon (HTP/NPU) backend. The app
              linker namespace does not see /vendor/lib64 by default, so without
              this declaration ggml-hexagon's dlopen("libcdsprpc.so") fails. -->
@@ -51,6 +52,7 @@
             android:required="false" />
         <activity
             android:name=".MainActivity"
+            android:screenOrientation="portrait"
             android:exported="true"
             android:configChanges="locale|layoutDirection"
             android:windowSoftInputMode="adjustResize">
@@ -62,6 +64,7 @@
         </activity>
         <activity
             android:name=".ModelManagerActivity"
+            android:screenOrientation="portrait"
             android:exported="false"
             android:configChanges="locale|layoutDirection"
             android:label="@string/model_management"
@@ -69,6 +72,7 @@
             android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".TtsActivity"
+            android:screenOrientation="portrait"
             android:exported="false"
             android:configChanges="locale|layoutDirection"
             android:label="@string/tts_title"
@@ -78,6 +82,7 @@
         <!-- Full-screen preview of a generated picture. Local only. -->
         <activity
             android:name=".ImageViewerActivity"
+            android:screenOrientation="portrait"
             android:exported="false"
             android:label="@string/image_result_desc"
             android:theme="@style/Theme.MiniCPMVdemo" />

@@ -3,6 +3,7 @@
     <application>
         <activity
             android:name=".DebugLogActivity"
+            android:screenOrientation="portrait"
             android:exported="false"
             android:configChanges="locale|layoutDirection"
             android:label="@string/debug_log_viewer_title"

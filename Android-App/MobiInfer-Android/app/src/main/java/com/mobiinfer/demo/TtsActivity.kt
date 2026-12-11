@@ -4,6 +4,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +13,7 @@ import android.view.View
 import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -34,11 +36,9 @@ class TtsActivity : AppCompatActivity() {
 
     companion object {
         private val TAG = TtsActivity::class.java.simpleName
-        private const val REQUEST_RECORD_AUDIO = 1001
     }
 
     private lateinit var etText: TextInputEditText
-    private lateinit var btnRecord: MaterialButton
     private lateinit var btnPlayRef: MaterialButton
     private lateinit var btnClearRef: MaterialButton
     private lateinit var tvRefInfo: TextView
@@ -59,7 +59,6 @@ class TtsActivity : AppCompatActivity() {
     private lateinit var btnPresetMale: MaterialButton
 
     private lateinit var engine: TtsEngine
-    private lateinit var recorder: AudioRecorder
     private var referenceWavFile: File? = null
     private var isGenerating = false
     private var generationJob: Job? = null
@@ -97,7 +96,6 @@ class TtsActivity : AppCompatActivity() {
 
     private fun initViews() {
         etText = findViewById(R.id.et_tts_text)
-        btnRecord = findViewById(R.id.btn_record)
         btnPlayRef = findViewById(R.id.btn_play_ref)
         btnClearRef = findViewById(R.id.btn_clear_ref)
         btnPresetFemale = findViewById(R.id.btn_preset_female)
@@ -135,12 +133,8 @@ class TtsActivity : AppCompatActivity() {
             tvTimestepsHint.visibility = if (steps > 8) View.VISIBLE else View.GONE
         }
 
-        btnRecord.setOnClickListener {
-            if (isRecording) {
-                stopRecording()
-            } else {
-                startRecording()
-            }
+        findViewById<MaterialButton>(R.id.btn_import_ref).setOnClickListener {
+            chooseReferenceAudio.launch(arrayOf("audio/*"))
         }
 
         btnPlayRef.setOnClickListener {
@@ -183,7 +177,6 @@ class TtsActivity : AppCompatActivity() {
     }
 
     private fun initEngine() {
-        recorder = AudioRecorder(this)
         lifecycleScope.launch(Dispatchers.Default) {
             engine = TtsEngine.getInstance(this@TtsActivity)
             withContext(Dispatchers.Main) {
@@ -301,46 +294,39 @@ class TtsActivity : AppCompatActivity() {
         }
     }
 
-    private var isRecording = false
-
-    private fun startRecording() {
-        if (!recorder.hasPermission) {
-            requestPermissions(
-                arrayOf(android.Manifest.permission.RECORD_AUDIO),
-                REQUEST_RECORD_AUDIO
-            )
-            return
+    private val chooseReferenceAudio =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importReferenceAudio(uri)
         }
-        referenceWavFile?.delete()
-        referenceWavFile = File(cacheDir, "ref_audio_${System.currentTimeMillis()}.wav")
-        if (recorder.startRecording(referenceWavFile!!)) {
-            isRecording = true
-            btnRecord.text = getString(R.string.tts_stop_record)
-            btnRecord.setIconResource(R.drawable.ic_pause)
-            tvRefInfo.visibility = View.VISIBLE
-            tvRefInfo.setText(R.string.tts_recording)
-            btnClearRef.visibility = View.GONE
-            btnPlayRef.visibility = View.GONE
+
+    private fun importReferenceAudio(uri: Uri) {
+        lifecycleScope.launch {
+            val destination = File.createTempFile("ref_audio_", ".wav", cacheDir)
+            try {
+                val durationMs = withContext(Dispatchers.IO) {
+                    val input = checkNotNull(contentResolver.openInputStream(uri))
+                    input.use { source ->
+                        destination.outputStream().use { target -> source.copyTo(target) }
+                    }
+                    getWavDurationMs(destination).also { require(it > 0) }
+                }
+                referenceWavFile?.delete()
+                referenceWavFile = destination
+                btnPresetMale.isChecked = false
+                btnPresetFemale.isChecked = false
+                showReferenceAudio(destination, durationMs)
+            } catch (e: Exception) {
+                destination.delete()
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w(TAG, "Could not import reference WAV", e)
+                Toast.makeText(this@TtsActivity, R.string.tts_import_ref_failed, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
-    private fun stopRecording() {
-        val size = recorder.stopRecording()
-        isRecording = false
-        btnRecord.text = getString(R.string.tts_record)
-        btnRecord.setIconResource(R.drawable.ic_play_arrow)
-
-        if (referenceWavFile != null && referenceWavFile!!.exists() && referenceWavFile!!.length() > 0) {
-            val durMs = recorder.getDurationMs(referenceWavFile!!)
-            tvRefInfo.visibility = View.VISIBLE
-            tvRefInfo.text = getString(R.string.tts_ref_recorded, durMs / 1000.0,
-                referenceWavFile!!.length() / 1024)
-            btnClearRef.visibility = View.VISIBLE
-            btnPlayRef.visibility = View.VISIBLE
-        } else {
-            tvRefInfo.visibility = View.GONE
-            referenceWavFile = null
-        }
+    private fun showReferenceAudio(file: File, durationMs: Int) {
+        tvRefInfo.visibility = View.VISIBLE
+        tvRefInfo.text = getString(R.string.tts_ref_audio_info, durationMs / 1000.0, file.length() / 1024)
         updateRefAudioUI()
     }
 
@@ -354,9 +340,6 @@ class TtsActivity : AppCompatActivity() {
     }
 
     private fun selectPresetRefAudio(assetName: String) {
-        // Stop recording if active
-        if (isRecording) stopRecording()
-
         // Clear previous reference
         referenceWavFile?.delete()
 
@@ -372,14 +355,10 @@ class TtsActivity : AppCompatActivity() {
                     }
                 }
 
-                val durMs = recorder.getDurationMs(destFile)
+                val durMs = getWavDurationMs(destFile)
                 withContext(Dispatchers.Main) {
                     referenceWavFile = destFile
-                    tvRefInfo.visibility = View.VISIBLE
-                    tvRefInfo.text = getString(R.string.tts_ref_recorded,
-                        durMs / 1000.0, destFile.length() / 1024)
-                    btnClearRef.visibility = View.VISIBLE
-                    btnPlayRef.visibility = View.VISIBLE
+                    showReferenceAudio(destFile, durMs)
 
                     // Highlight the selected preset (filename always uses Chinese characters)
                     val isFemale = assetName == "默认女声.wav"
@@ -637,36 +616,24 @@ class TtsActivity : AppCompatActivity() {
 
     private fun getWavDurationMs(file: File): Int {
         return try {
-            val raf = java.io.RandomAccessFile(file, "r")
             val header = ByteArray(44)
-            raf.readFully(header)
-            raf.close()
+            file.inputStream().use { java.io.DataInputStream(it).readFully(header) }
+            if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                String(header, 8, 8, Charsets.US_ASCII) != "WAVEfmt " ||
+                header[20].toInt() != 1 || header[21].toInt() != 0
+            ) return 0
             val sampleRate = ((header[27].toInt() and 0xFF) shl 24) or
                              ((header[26].toInt() and 0xFF) shl 16) or
                              ((header[25].toInt() and 0xFF) shl 8) or
                              (header[24].toInt() and 0xFF)
             val numChannels = ((header[23].toInt() and 0xFF) shl 8) or
                               (header[22].toInt() and 0xFF)
+            val bits = (header[34].toInt() and 0xFF) or ((header[35].toInt() and 0xFF) shl 8)
             val dataSize = file.length() - 44
-            if (dataSize <= 0 || sampleRate <= 0) 0
-            else ((dataSize * 1000) / (sampleRate * numChannels * 2)).toInt()
+            if (dataSize <= 0 || sampleRate <= 0 || numChannels !in 1..2 || bits !in listOf(8, 16)) 0
+            else ((dataSize * 1000) / (sampleRate.toLong() * numChannels * (bits / 8))).toInt()
         } catch (e: Exception) {
             0
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_RECORD_AUDIO) {
-            if (grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                startRecording()
-            } else {
-                Toast.makeText(this, R.string.tts_record_permission_denied, Toast.LENGTH_SHORT).show()
-            }
         }
     }
 
