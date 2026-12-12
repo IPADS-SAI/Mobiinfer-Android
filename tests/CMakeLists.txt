@@ -439,6 +439,18 @@ target_include_directories(test-moe-chunk-pager PRIVATE ${CMAKE_CURRENT_SOURCE_D
 llama_test(test-moe-chunk-pager)
 set_tests_properties(test-moe-chunk-pager PROPERTIES TIMEOUT 30)
 
+# WT-3 exercises Android's POSIX environment settings without a model or HTP device.
+if (UNIX)
+    add_executable(test-moe-wt3-opt test-moe-wt3-opt.cpp)
+    target_compile_features(test-moe-wt3-opt PRIVATE cxx_std_17)
+    target_include_directories(test-moe-wt3-opt PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-moe-wt3-opt PRIVATE Threads::Threads)
+    llama_test(test-moe-wt3-opt)
+    set_tests_properties(test-moe-wt3-opt PROPERTIES TIMEOUT 30)
+endif()
+
 add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
 target_include_directories(test-moe-memory-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
 llama_test(test-moe-memory-plan)

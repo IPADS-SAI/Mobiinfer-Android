@@ -11247,23 +11247,6 @@ struct llama_moe_slot_runtime::impl {
         return value ? std::max(0, std::min(256, std::atoi(value))) : (default_global ? 8 : 0);
     }
 
-    static int resolve_prefill_warm_threads(int env_threads, int io_threads, int n_rows, size_t n_jobs) {
-        if (n_jobs == 0) {
-            return 0;
-        }
-        const int max_th = std::min(4, std::max(1, io_threads));
-        int want = env_threads;
-        if (want <= 0) {
-            // Auto: keep full warm parallelism (up to 4 threads) so warm_from_prefill
-            // never stalls prefill_warm_drain() on u512/u1024 chunks; callers can still
-            // throttle via LLAMA_MOE_PREFILL_WARM_THREADS=1..2 for A/B testing.
-            (void) n_rows;
-            want = max_th;
-        }
-        want = std::min(max_th, std::max(1, want));
-        return (int) std::min<size_t>((size_t) want, n_jobs);
-    }
-
     // Preserve recently used prefill experts in the physically separate decode
     // window. The existing prewarm placement path republishes their mappings
     // when decode begins; no extra file reads or expert allocations are needed.
@@ -11407,7 +11390,7 @@ struct llama_moe_slot_runtime::impl {
         const size_t n_jobs = jobs.size();
         const char * env_warm_th = std::getenv("LLAMA_MOE_PREFILL_WARM_THREADS");
         const int req_warm_th = (env_warm_th && *env_warm_th) ? std::atoi(env_warm_th) : 0;
-        const int n_th = resolve_prefill_warm_threads(req_warm_th, moe_ssd_io_threads(), n_rows, n_jobs);
+        const int n_th = llama_moe::config::resolve_prefill_warm_threads(req_warm_th, moe_ssd_io_threads(), n_jobs);
         const char * env_warm_pace = std::getenv("LLAMA_MOE_PREFILL_WARM_PACE_US");
         const int warm_pace_us = (env_warm_pace && *env_warm_pace) ? std::max(0, std::atoi(env_warm_pace)) : 0;
         if (n_th > 1 && !verify) {

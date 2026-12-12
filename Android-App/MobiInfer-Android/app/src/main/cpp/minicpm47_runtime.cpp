@@ -1,5 +1,6 @@
 #include "minicpm47_runtime.h"
 #include "minicpm47_memory.h"
+#include "minicpm47_moe_config.h"
 #include "logging.h"
 #include "server-context.h"
 #include "speculative.h"
@@ -110,40 +111,6 @@ static void mobiinfer_pressure_owner_cb(llama_context * ctx) {
 
 static const std::string kThinkOpen = "\x3Cthink\x3E";
 static const std::string kThinkClose = "\x3C/think\x3E";
-
-// Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
-// single-HTP text mode (W172/P16, phase_reuse=1, 2 prefill banks = 512 slots):
-//   - Exact same total decode cache slots: sum = 6,880 = 40 * 172 (ZERO extra RAM!)
-//   - Dispersed early/mid layers (0..21) boosted to 184..204 slots (200..220 w/ P16)
-//   - Concentrated late layers (24..36) trimmed to 132..148 slots (all >= 132 >> 64)
-//   - Tail layers (37..39) sized 156,156,152 -> view widths 172+172+168 = 512 EXACTLY,
-//     aligning tail-placed 2-bank phase_reuse [7008, 7520) cleanly on the layer 36/37
-//     boundary so all 37/40 layers (0..36) retain prefill-warm + prefill RAM-hit!
-static const char * kQwen4Q2k16gDefaultLayerWindows =
-    "0:204,1:204,2:204,3:204,"
-    "4:196,5:196,6:196,7:196,8:196,9:196,10:196,11:196,"
-    "12:192,13:192,14:192,15:192,16:192,17:192,18:192,19:192,"
-    "20:184,21:184,22:164,23:164,"
-    "24:148,25:148,26:148,27:148,"
-    "28:136,29:136,30:136,31:136,32:136,"
-    "33:132,34:132,35:132,36:132,"
-    "37:156,38:156,39:152";
-
-static std::string resolve_qwen4_default_layer_windows(
-        bool qwen4_q2k_16g, bool cfg_layer_windows_present, const std::string & cfg_layer_windows,
-        int benchmark_cache_slots, bool config_had_prefetch,
-        int cache_slots, int prefetch, int n_htp, bool allow_builtin) {
-    if (cfg_layer_windows_present) {
-        // Explicit runtime.json "layer_windows" (including "" for uniform) always wins.
-        return cfg_layer_windows;
-    }
-    if (allow_builtin && qwen4_q2k_16g && n_htp == 1 &&
-        benchmark_cache_slots == -1 && !config_had_prefetch &&
-        cache_slots == 172 && prefetch == 16) {
-        return kQwen4Q2k16gDefaultLayerWindows;
-    }
-    return {};
-}
 
 static bool split_thinking_content(const std::string & raw, std::string & reasoning, std::string & content) {
     const auto think_start = raw.find(kThinkOpen);
@@ -436,14 +403,13 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_prefill_banks = -1;
     int cfg_prefill_prefetch = (qwen4 && !low_vmem) ? 1 : 0;
     int cfg_prefill_prefetch_topk = (qwen4 && !low_vmem) ? 12 : 0;
-    int cfg_prefill_prefetch_all_rows = 512;
+    int cfg_prefill_prefetch_all_rows = minicpm47::default_prefill_prefetch_all_rows;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
     int cfg_moe_hmx_pipeline = qwen4 ? 1 : 0;
     int cfg_dflash_sel_cpu = qwen4 ? 1 : 0;
     int cfg_ctx_checkpoints = 1;
-    bool cfg_layer_windows_present = false;
-    std::string cfg_layer_windows;
+    minicpm47::LayerWindows layer_windows;
     std::string cfg_prewarm;
     bool phase_reuse = true;
     bool config_had_phase_reuse = false;
@@ -504,7 +470,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         }
         cfg_prefill_prefetch = config.value("prefill_prefetch", cfg_prefill_prefetch);
         cfg_prefill_prefetch_topk = config.value("prefill_prefetch_topk", cfg_prefill_prefetch_topk);
-        cfg_prefill_prefetch_all_rows = config.value("prefill_prefetch_all_rows", cfg_prefill_prefetch_all_rows);
+        cfg_prefill_prefetch_all_rows = minicpm47::prefill_prefetch_all_rows(config);
         cfg_prefill_dec_ram_hit = config.value("prefill_dec_ram_hit", cfg_prefill_dec_ram_hit);
         cfg_prefill_split = config.value("prefill_split", cfg_prefill_split);
         cfg_moe_hmx_pipeline = config.value("moe_hmx_pipeline", cfg_moe_hmx_pipeline);
@@ -531,8 +497,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         if (impl->refresh && !impl->ready) {
             throw std::invalid_argument("runtime.json refresh=1 requires ready=1");
         }
-        cfg_layer_windows_present = config.contains("layer_windows");
-        cfg_layer_windows = config.value("layer_windows", std::string());
+        layer_windows = minicpm47::LayerWindows::from_config(config);
         cfg_prewarm = config.value("prewarm", std::string());
         if (config.contains("phase_reuse")) {
             config_had_phase_reuse = true;
@@ -994,7 +959,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             setenv("LLAMA_MOE_PF_PROBATION", "1", 1);
         }
         if (qwen4 && !std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
-            setenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", kQwen4Q2k16gDefaultLayerWindows, 1);
+            setenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", minicpm47::kQwen4Q2k16gDefaultLayerWindows, 1);
         }
         const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
         const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
@@ -1080,18 +1045,14 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     // concentrated late layers).
     const char * env_default_lw = std::getenv("LLAMA_MOE_DEFAULT_LAYER_WINDOWS");
     const bool allow_default_lw = (env_default_lw && *env_default_lw == '1');
-    impl->custom_layer_windows = cfg_layer_windows_present && !cfg_layer_windows.empty();
-    const std::string resolved_layer_windows = resolve_qwen4_default_layer_windows(
-            qwen4_q2k_16g, cfg_layer_windows_present, cfg_layer_windows,
-            benchmark_cache_slots, config_had_prefetch,
+    impl->custom_layer_windows = layer_windows.custom();
+    const std::string resolved_layer_windows = layer_windows.resolve(
+            qwen4_q2k_16g, benchmark_cache_slots, config_had_prefetch,
             impl->cache_slots, prefetch, n_htp, allow_default_lw);
-    if (!resolved_layer_windows.empty() && !chunk_paging_on) {
-        setenv("LLAMA_MOE_LAYER_WINDOWS", resolved_layer_windows.c_str(), 1);
+    if (minicpm47::apply_layer_windows(resolved_layer_windows, chunk_paging_on)) {
         LOGi("MoE runtime: layer windows: %s (cache=%d prefetch=%d n_htp=%d)",
              impl->custom_layer_windows ? "custom" : "qwen4-16g-nonuniform",
              impl->cache_slots, prefetch, n_htp);
-    } else {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
     }
     // Optional static hot-expert table (one layer per line, expert ids).
     // With the persistent-pin patch these stay resident (LRU never evicts them).
@@ -1162,7 +1123,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     } else {
         unsetenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
     }
-    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(cfg_prefill_prefetch_all_rows).c_str(), 1);
+    minicpm47::apply_prefetch_all_rows(cfg_prefill_prefetch_all_rows);
     setenv("LLAMA_MOE_PREFILL_DEC_RAM_HIT", cfg_prefill_dec_ram_hit ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFILL_SPLIT", std::to_string(cfg_prefill_split).c_str(), 1);
     setenv("GGML_HEXAGON_MOE_HMX_PIPELINE", cfg_moe_hmx_pipeline ? "1" : "0", 1);
@@ -1213,9 +1174,7 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
                 impl->refresh = 0;
                 setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
             }
-            if (!impl->custom_layer_windows) {
-                unsetenv("LLAMA_MOE_LAYER_WINDOWS");
-            }
+            minicpm47::reset_vision_layer_windows(impl->custom_layer_windows);
             LOGi("MoE runtime: eager mmproj plan (%.1f MiB): W=%d (cache=%d + prefetch=%d) K=%d cs=%d",
                  vp.mmproj_bytes / (1024.0 * 1024.0), vcache + vpref,
                  vcache, vpref, vplan.chunk.k, vplan.chunk.chunk_slots);
@@ -1327,9 +1286,7 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
                 impl->refresh = 0;
                 setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
             }
-            if (!impl->custom_layer_windows) {
-                unsetenv("LLAMA_MOE_LAYER_WINDOWS");
-            }
+            minicpm47::reset_vision_layer_windows(impl->custom_layer_windows);
             LOGi("MoE runtime: vision reload: stepping MoE cache to W=%d (cache=%d + prefetch=%d, K=%d cs=%d) for mmproj headroom",
                  vcache + vpref, vcache, vpref,
                  vplan.chunk.k, vplan.chunk.chunk_slots);

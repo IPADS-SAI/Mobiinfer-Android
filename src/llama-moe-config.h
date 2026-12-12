@@ -39,6 +39,21 @@ inline int normalize_prefetch_depth(int bank, int requested) {
     return bank >= 2 * depth + 8 ? depth : 0;
 }
 
+// LLAMA_MOE_PREFILL_WARM_THREADS: auto uses all available workers up to four.
+// Row count affects pacing, not the number of workers.
+inline int resolve_prefill_warm_threads(int env_threads, int io_threads, size_t n_jobs) {
+    if (n_jobs == 0) {
+        return 0;
+    }
+    const int max_th = std::min(4, std::max(1, io_threads));
+    int want = env_threads;
+    if (want <= 0) {
+        want = max_th;
+    }
+    want = std::min(max_th, std::max(1, want));
+    return (int) std::min<size_t>((size_t) want, n_jobs);
+}
+
 // ── LLAMA_MOE_LAYER_WINDOWS ───────────────────────────────────────────────
 //
 // 格式 `层:宽度[,...]`，未列出的层用 base（= 全局 decode window）。
