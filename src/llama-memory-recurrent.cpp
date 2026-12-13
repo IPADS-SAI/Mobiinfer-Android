@@ -113,10 +113,11 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
 
     this->n_rs_seq = n_rs_seq;
-    // QWEN4EXP: prefill graphs (T > K) write only slot 0, so rollback after a
+    // QWEN4EXP / QWEN35MOE: prefill graphs (T > K) write only slot 0, so rollback after a
     // prefill must be refused instead of reading a stale snapshot.  Other
     // archs still write all K slots in every graph.
-    this->strict_snapshots = n_rs_seq > 0 && model.arch == LLM_ARCH_QWEN4EXP;
+    this->strict_snapshots = n_rs_seq > 0 &&
+        (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35MOE);
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
@@ -877,7 +878,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (n_rs_seq == 0) {
             cell.n_snapshots = 0;
         } else if (strict_snapshots && n_seq_tokens > n_rs_seq + 1) {
-            // QWEN4EXP prefill keeps the K=1 graph and writes only slot 0.
+            // Strict-snapshot archs (QWEN4EXP / QWEN35MOE) keep the K=1 prefill graph and write only slot 0.
             cell.n_snapshots = 1;
         } else {
             // Verify-sized graphs write slots 0..min(T,K)-1.

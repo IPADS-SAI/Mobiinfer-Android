@@ -243,7 +243,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             ubatch = 1024;
             batch = 1024;
             prefill_banks = 2;
-        } else if (is_q2k_layer && probe.budget_mb >= 8000) {
+        } else if ((is_q2k_layer && probe.budget_mb >= 8000) || probe.budget_mb >= 10000) {
             ubatch = 256;
             batch = 512;
             prefill_banks = 1;

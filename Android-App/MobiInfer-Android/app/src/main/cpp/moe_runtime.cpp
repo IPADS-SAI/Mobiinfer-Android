@@ -1168,6 +1168,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         dft_in.qwen4       = qwen4;
         dft_in.qwen35      = qwen35;
         dft_in.sage        = sage;
+        dft_in.is_q2k_layer = is_q2k_layer;
         dft_in.cache_slots = impl->cache_slots;
         const float auto_p_min = minicpm47::default_draft_p_min(dft_in);
         const float eff_p_min  = minicpm47::resolve_draft_p_min(cfg_draft_p_min, auto_p_min);

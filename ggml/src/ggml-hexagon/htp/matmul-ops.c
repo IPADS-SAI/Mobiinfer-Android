@@ -2495,6 +2495,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->type         = "q6_k_tiled-f32";
             mmctx->vec_dot_32x1 = tiled_vec_dot_q6_k_32x1;
             mmctx->vec_dot_32x2 = tiled_vec_dot_q6_k_32x2;
+            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q6_k_32x4 : NULL;
             return 0;
         case HTP_TYPE_Q3_K:
             mmctx->type         = "q3_k_tiled-f32";
