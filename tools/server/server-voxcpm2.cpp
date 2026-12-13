@@ -6,6 +6,7 @@
 #include "common.h"
 #include "log.h"
 #include "arg.h"
+#include "server-listener.h"
 
 #include <mutex>
 #include <thread>
@@ -200,18 +201,17 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    auto svr_ptr = create_http_server(params);
+    if (!svr_ptr) {
+        return 1;
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 
     LOG_INF("VoxCPM2 TTS HTTP server starting...\n");
 
-    // HTTP server setup
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-    httplib::SSLServer svr(params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
-#else
-    httplib::Server svr;
-#endif
-
+    auto & svr = *svr_ptr;
     voxcpm2_server_state state;
 
     // ── Health ────────────────────────────────────────────────────────────
@@ -552,7 +552,8 @@ int main(int argc, char ** argv) {
     std::thread http_thread([&]() { svr.listen_after_bind(); });
     svr.wait_until_ready();
 
-    LOG_INF("VoxCPM2 TTS server is listening on http://%s:%d\n", params.hostname.c_str(), params.port);
+    LOG_INF("VoxCPM2 TTS server is listening on %s://%s:%d\n",
+            params.ssl_file_cert.empty() ? "http" : "https", params.hostname.c_str(), params.port);
 
     // ── Signal handling ───────────────────────────────────────────────────
 

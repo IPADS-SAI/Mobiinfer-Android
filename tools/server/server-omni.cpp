@@ -6,6 +6,7 @@
 #include "common.h"
 #include "log.h"
 #include "arg.h"
+#include "server-listener.h"
 #include "sampling.h"
 #include "session.h"
 #include "ws_handler.h"
@@ -15,7 +16,6 @@
 #include <queue>
 #include <condition_variable>
 #include <fstream>
-#include <memory>
 #include <string>
 
 #include "httplib.h"
@@ -104,27 +104,9 @@ int main(int argc, char ** argv) {
         params.n_parallel = 1;
     }
 
-    const bool has_ssl_cert = !params.ssl_file_cert.empty();
-    const bool has_ssl_key  = !params.ssl_file_key.empty();
-    std::unique_ptr<httplib::Server> svr_ptr;
-    if (has_ssl_cert != has_ssl_key) {
-        LOG_ERR("Both SSL cert and key files must be specified\n");
+    auto svr_ptr = create_http_server(params);
+    if (!svr_ptr) {
         return 1;
-    }
-    if (has_ssl_cert) {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-        svr_ptr = std::make_unique<httplib::SSLServer>(params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
-        if (!svr_ptr->is_valid()) {
-            LOG_ERR("Failed to initialize SSL server with cert '%s' and key '%s'\n",
-                    params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
-            return 1;
-        }
-#else
-        LOG_ERR("TLS/SSL was requested, but OpenSSL support is not enabled in this build\n");
-        return 1;
-#endif
-    } else {
-        svr_ptr = std::make_unique<httplib::Server>();
     }
 
     llama_backend_init();

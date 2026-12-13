@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise model-free CLI and service contracts using real executables.
+"""Exercise CLI and service contracts using real executables.
 
-The HTTP cases run in a private Linux network namespace. No models or
-third-party Python packages are needed.
-Model-backed synthesis and streaming remain separate integration tests.
+The HTTP cases run in a private Linux network namespace. The default tests
+need no models. Pass both VoxCPM2 paths to exercise synthesis and streaming.
 """
 import argparse
 import base64
@@ -12,6 +11,7 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -29,6 +29,7 @@ BIN = None
 ENV = None
 WORK = None
 TLS = False
+WEIGHTS = None
 
 
 def run(name, *args, env=None):
@@ -39,13 +40,12 @@ def run(name, *args, env=None):
 
 
 @contextlib.contextmanager
-def omni(*, plain=False):
+def service(name="llama-omni-server", *options, plain=False):
     with socket.socket() as bound:
         bound.bind(("127.0.0.1", 0))
         port = bound.getsockname()[1]
     with tempfile.TemporaryFile() as log:
-        command = [str(BIN / "llama-omni-server"), "--host", "127.0.0.1",
-                   "--port", str(port), "--offline"]
+        command = [str(BIN / name), "--host", "127.0.0.1", "--port", str(port), "--offline", *options]
         if TLS and not plain:
             command += ["--ssl-key-file", str(Path(WORK) / "key.pem"),
                         "--ssl-cert-file", str(Path(WORK) / "cert.pem")]
@@ -53,17 +53,17 @@ def omni(*, plain=False):
                                    cwd=WORK, env=ENV, stdin=subprocess.DEVNULL,
                                    stdout=log, stderr=log)
         try:
-            for _ in range(100):
+            for _ in range(2400 if options else 100):
                 if process.poll() is not None:
                     log.seek(0)
-                    raise RuntimeError(f"Omni exited {process.returncode}: " + log.read().decode(errors="replace"))
+                    raise RuntimeError(f"{name} exited {process.returncode}: " + log.read().decode(errors="replace"))
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=.1):
                         break
                 except OSError:
                     time.sleep(.05)
             else:
-                raise TimeoutError("Omni did not start")
+                raise TimeoutError(f"{name} did not start")
             yield port
         finally:
             process.terminate()
@@ -74,10 +74,14 @@ def omni(*, plain=False):
                 process.wait(timeout=5)
 
 
-def request(port, path, body=None, *, plain=False):
-    connection = (http.client.HTTPSConnection("127.0.0.1", port, timeout=3,
-                  context=ssl._create_unverified_context()) if TLS and not plain else
-                  http.client.HTTPConnection("127.0.0.1", port, timeout=3))
+def connect(port, plain, timeout):
+    return (http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout,
+                                        context=ssl._create_unverified_context()) if TLS and not plain else
+            http.client.HTTPConnection("127.0.0.1", port, timeout=timeout))
+
+
+def request(port, path, body=None, *, plain=False, timeout=3):
+    connection = connect(port, plain, timeout)
     try:
         data = None if body is None else json.dumps(body)
         connection.request("GET" if body is None else "POST", path, data,
@@ -141,7 +145,7 @@ class CLI(unittest.TestCase):
 
 class Omni(unittest.TestCase):
     def test_plain_http_and_listen_address(self):
-        with omni(plain=True) as port:
+        with service(plain=True) as port:
             self.assertEqual(request(port, "/health", plain=True)[0], 200)
             with socket.socket() as other:
                 # The server must honor --host, leaving the other address free.
@@ -159,13 +163,16 @@ class Omni(unittest.TestCase):
     def test_bad_tls_configuration(self):
         key = ["--ssl-key-file", "missing.key"]
         cert = ["--ssl-cert-file", "missing.crt"]
-        for options in (key, cert, key + cert):
-            with self.subTest(options=options):
-                code, output = run("llama-omni-server", "--offline", *options)
-                self.assertEqual(code, 1, output)
+        for name in ("llama-omni-server", "llama-tts-server"):
+            for options in (key, cert, key + cert):
+                with self.subTest(name=name, options=options):
+                    code, output = run(name, "--offline", *options)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("SSL", output)
+                    self.assertNotIn("No VoxCPM2 models specified", output)
 
     def test_no_model_routes_and_recovery(self):
-        with omni() as port:
+        with service() as port:
             for path in ("/health", "/v1/health"):
                 status, headers, data = request(port, path)
                 self.assertEqual(status, 200)
@@ -194,7 +201,7 @@ class Omni(unittest.TestCase):
                     self.assertEqual(request(port, "/health")[0], 200)
 
     def test_websocket_rejects_invalid_init_and_reconnects(self):
-        with omni() as port:
+        with service() as port:
             for _ in range(2):
                 raw = socket.create_connection(("127.0.0.1", port), timeout=3)
                 with (ssl._create_unverified_context().wrap_socket(raw, server_hostname="localhost")
@@ -220,23 +227,97 @@ class Omni(unittest.TestCase):
             self.assertEqual(request(port, "/health")[0], 200)
 
 
+class Speech(unittest.TestCase):
+    def check_wav(self, data, rate, *, streaming=False):
+        self.assertGreater(len(data), 44)
+        fields = struct.unpack_from("<4sI4s4sIHHIIHH4sI", data)
+        riff = 0x7fffffff if streaming else len(data) - 8
+        size = 0x7fffffff if streaming else len(data) - 44
+        self.assertEqual(fields, (b"RIFF", riff, b"WAVE", b"fmt ", 16, 1, 1,
+                                  rate, 2 * rate, 2, 16, b"data", size))
+        self.assertEqual(len(data) % 2, 0)
+        self.assertTrue(any(data[44:]), "silent PCM16 samples")
+
+    def test_speech(self):
+        base, acoustic = WEIGHTS
+        options = ("-t", "8", "--voxcpm2-base-lm", base, "--voxcpm2-acoustic", acoustic)
+        if TLS:
+            # A build with TLS support must also start without a certificate.
+            with service("llama-tts-server", *options, plain=True) as port:
+                self.assertEqual(request(port, "/health", plain=True)[0], 200)
+        with service("llama-tts-server", *options) as port:
+            def call(path, body=None, status=200, mime="application/json"):
+                code, headers, data = request(port, path, body, timeout=120)
+                self.assertEqual(code, status, data[:160])
+                self.assertEqual(headers["Content-Type"].split(";")[0], mime)
+                if path.endswith("/stream") and status == 200:
+                    self.assertEqual(headers["Transfer-Encoding"], "chunked")
+                return json.loads(data) if mime == "application/json" else data
+
+            for path in ("/health", "/v1/health"):
+                self.assertEqual(call(path), {"status": "ok", "engine": "voxcpm2"})
+
+            speech = "/v1/audio/speech"
+            stream = speech + "/stream"
+            models = speech + "/models"
+            init = "/v1/voxcpm2/init"
+            model, = call(models)["data"]
+            self.assertEqual(model["id"], "voxcpm")
+            rate = model["sample_rate"]
+            self.assertGreater(rate, 0)
+            self.assertIn("error", call(init, {"base_lm": "absent.gguf", "acoustic": acoustic}, 500))
+            loaded = call(init, {"base_lm": base, "acoustic": acoustic})
+            self.assertTrue(loaded["success"])
+            self.assertEqual(loaded["sample_rate"], rate)
+            self.assertEqual(call(models)["data"], [model])
+
+            args = {"input": "Hello.", "model": "voxcpm", "seed": 42,
+                    "max_steps": 8, "inference_timesteps": 2}
+            for path in (speech, stream):
+                for invalid in ({}, dict(args, input=""), dict(args, model="unknown")):
+                    self.assertIn("error", call(path, invalid, 500))
+            for invalid in (dict(args, response_format="ogg"), dict(args, reference_audio="YWJj")):
+                self.assertIn("error", call(speech, invalid, 500))
+
+            # Reuse generated speech as the reference so no recording is needed.
+            wav = call(speech, args, mime="audio/wav")
+            self.check_wav(wav, rate)
+            ref = dict(args, input="Good morning.", reference_audio=base64.b64encode(wav).decode())
+            for body in (ref, dict(ref, prompt_text=args["input"])):
+                self.check_wav(call(speech, body, mime="audio/wav"), rate)
+
+            pcm = call(speech, dict(args, response_format="pcm"), mime="audio/pcm")
+            self.assertTrue(any(pcm))
+            self.assertTrue(all(math.isfinite(x) for x, in struct.iter_unpack("=f", pcm)))
+            self.check_wav(call(stream, args, mime="audio/wav"), rate, streaming=True)
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--tls", action="store_true", help="Use TLS for builds with LLAMA_OPENSSL=ON (requires openssl)")
+    parser.add_argument("--voxcpm2-base-lm", type=Path, help="Enable speech tests with both VoxCPM2 model files")
+    parser.add_argument("--voxcpm2-acoustic", type=Path)
     parser.add_argument("--network-isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     directory = args.bin_dir.resolve()
     for name in ("llama-cli", "llama-omni-server", "llama-tts-server"):
         if not (directory / name).is_file():
             parser.error(f"missing binary {directory / name}")
+    global WEIGHTS
+    if args.voxcpm2_base_lm or args.voxcpm2_acoustic:
+        paths = (args.voxcpm2_base_lm, args.voxcpm2_acoustic)
+        if not all(p and p.is_file() for p in paths):
+            parser.error("supply both VoxCPM2 model files")
+        WEIGHTS = tuple(str(p.resolve()) for p in paths)
     if not args.network_isolated:
         if not shutil.which("unshare"):
             print("SKIP: private network namespace requires Linux unshare", file=sys.stderr)
             return 77
         return subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,
-                               str(Path(__file__).resolve()), "--bin-dir", str(directory),
-                               "--network-isolated", *(["--tls"] if args.tls else [])], timeout=120).returncode
+                               str(Path(__file__).resolve()), *sys.argv[1:], "--network-isolated"],
+                              timeout=900 if WEIGHTS else 120).returncode
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
         fcntl.ioctl(control, 0x8914, struct.pack("16sh", b"lo", 0x1 | 0x8 | 0x40))
     global BIN, ENV, WORK, TLS
@@ -254,6 +335,8 @@ def main():
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(CLI),
                                   unittest.defaultTestLoader.loadTestsFromTestCase(Omni)])
+        if WEIGHTS:
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(Speech))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
