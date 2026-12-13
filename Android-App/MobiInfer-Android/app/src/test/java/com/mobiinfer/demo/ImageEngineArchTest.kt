@@ -38,4 +38,10 @@ class ImageEngineArchTest {
         // If v75 skel IS present, it is selected directly.
         assertEquals("v75", ImageEngine.resolveHexagonArch("SM8650", defaultSkels + "v75").first)
     }
+
+    @Test
+    fun defaultShippedSkelsIncludeLegacyV73AndV75() {
+        assertEquals("v73", ImageEngine.resolveHexagonArch("SM8550").first)
+        assertEquals("v75", ImageEngine.resolveHexagonArch("SM8650").first)
+    }
 }

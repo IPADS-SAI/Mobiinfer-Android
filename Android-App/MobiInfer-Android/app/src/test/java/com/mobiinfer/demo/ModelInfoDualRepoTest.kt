@@ -37,7 +37,7 @@ class ModelInfoDualRepoTest {
         assertEquals("qwen4-35b-a3b-q2k", def.effectiveDirName)
         assertNotNull(def.bundleManifestFile)
         assertNotNull(def.draftFileName)
-        assertEquals("6ed0de7ebe677e274b49ef488b6ae09e33260f4f680ed5b0cd93d88d6bcaa98b", def.draftSha256)
+        assertEquals("40ae90499ae02551028e070c6df4d46e168c8dd59444f155f8ec6d1d7754b5ec", def.draftSha256)
         assertEquals(24_855_672_875L, def.totalBytes)
     }
 
