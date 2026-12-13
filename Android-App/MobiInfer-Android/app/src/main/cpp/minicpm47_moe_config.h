@@ -35,6 +35,24 @@ inline constexpr char kQwen4Q2k16gDefaultLayerWindows[] =
     "33:132,34:132,35:132,36:132,"
     "37:156,38:156,39:152";
 
+// Entropy-aware chunk_paging prealloc/eviction weights calibrated from SM8850/SM8975
+// 40-layer per-layer UFS miss profiles:
+//   - Qwen4 (Q2_K & Q3_K): L00-L04, L12-L14, L17-L18, L22, and L39 carry the highest
+//     routing entropy and UFS miss stalls; L24-L33 are concentrated and shed first.
+//   - Qwen3.5 (Q2_K): L00-L04 (4.4..2.5 ms/step), L05, L10-L11, and L39 (2.1 ms/step)
+//     dominate UFS misses; L13-L36 average ~0.7 ms/step and shed first.
+inline constexpr char kQwen4ChunkEvictWeights[] =
+    "0:236,1:220,2:232,3:212,4:204,5:180,6:152,7:148,8:148,9:160,"
+    "10:144,11:148,12:176,13:188,14:204,15:152,16:156,17:176,18:188,19:156,"
+    "20:136,21:136,22:184,23:152,24:132,25:128,26:160,27:144,28:132,29:140,"
+    "30:124,31:144,32:136,33:132,34:156,35:144,36:152,37:160,38:168,39:216";
+
+inline constexpr char kQwen35ChunkEvictWeights[] =
+    "0:244,1:240,2:236,3:228,4:224,5:188,6:168,7:160,8:164,9:152,"
+    "10:188,11:176,12:164,13:120,14:124,15:128,16:124,17:116,18:132,19:124,"
+    "20:112,21:140,22:120,23:144,24:136,25:112,26:136,27:124,28:128,29:116,"
+    "30:124,31:132,32:140,33:144,34:132,35:132,36:124,37:152,38:148,39:216";
+
 struct LayerWindows {
     bool specified = false;
     std::string value;

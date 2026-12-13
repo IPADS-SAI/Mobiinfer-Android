@@ -519,6 +519,12 @@ chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & 
 
     // 4) 预算已满 / 内存紧张时才走"free 腾位置"。**内存紧张时不要腾位置**：腾位是为了
     // 紧接着 alloc，而 alloc 已被内存门限挡住 → 只会白丢一个 chunk 的专家。
+    // 当启用了熵感知驱逐优先级（evict_priority_）时，prealloc 已按标定权重分配好满预算布局，
+    // 满预算时不做跨层抢占（既避免把冷层剥到 base=1，也避免 decode 期间无意义 unmap/map 抖动）；
+    // 压力超预算（步骤 1）仍按 evict_priority 从最冷层开始回收，压力缓解后（步骤 2）仍可按需恢复。
+    if (budget_full && evict_priority_.size() == (size_t) n_layers_) {
+        return a;
+    }
     if (budget_full && pick_free(age, a.layer, a.chunk, skip_free_layers)) {
         a.k = kind::free;
         return a;
