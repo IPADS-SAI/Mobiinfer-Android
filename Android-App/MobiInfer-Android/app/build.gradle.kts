@@ -488,7 +488,6 @@ val buildImageGen = tasks.register("buildImageGen") {
 
         val cmake = "$sdkRoot/cmake/4.1.2/bin/cmake"
         val toolchain = "$sdkRoot/ndk/27.0.12077973/build/cmake/android.toolchain.cmake"
-        val ndkLibs = "$sdkRoot/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/18/lib/linux/aarch64"
         val bd = File(project.layout.buildDirectory.asFile.get(), "imagegen-cmake/arm64-v8a")
         bd.mkdirs()
 
@@ -534,14 +533,23 @@ val buildImageGen = tasks.register("buildImageGen") {
             f.copyTo(File(destDir, "libggml-htp-img-$name.so"), overwrite = true)
             logger.lifecycle("Copied imagegen skel libggml-htp-img-$name.so (${f.length() / 1024}K)")
         }
-        // Runtime dep: OpenMP (libstable-diffusion.so NEEDED). The wrapper and
-        // sd lib use the NDK's static libc++ (no libc++_shared dependency), so
-        // we deliberately do NOT stage libc++_shared.so - it would only risk
-        // clashing with the main app's runtime.
-        File("$ndkLibs/libomp.so").takeIf { it.exists() }?.let {
-            it.copyTo(File(destDir, "libomp.so"), overwrite = true)
-            logger.lifecycle("Copied libomp.so from NDK")
-        }
+    }
+}
+
+// Both GGML CPU backends need OpenMP even when image generation is skipped.
+val stageOpenMP = tasks.register("stageOpenMP") {
+    group = "native"
+    val prebuilt = file("$sdkRoot/ndk/${android.ndkVersion}/toolchains/llvm/prebuilt")
+    val runtime = fileTree(prebuilt) { include("*/lib/clang/*/lib/linux/aarch64/libomp.so") }
+    val destSo = file("src/main/jniLibs/arm64-v8a/libomp.so")
+    inputs.files(runtime)
+    outputs.file(destSo)
+
+    doLast {
+        val srcSo = runtime.files.singleOrNull()
+            ?: error("Expected one arm64 libomp.so under $prebuilt, found ${runtime.files}")
+        destSo.parentFile.mkdirs()
+        srcSo.copyTo(destSo, overwrite = true)
     }
 }
 
@@ -549,6 +557,6 @@ afterEvaluate {
     listOf("Debug", "Release").forEach { buildType ->
         tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildGgmlCpu_v86")
         tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn("buildHtpSkels")
-        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(buildImageGen)
+        tasks.findByName("merge${buildType}JniLibFolders")?.dependsOn(buildImageGen, stageOpenMP)
     }
 }
