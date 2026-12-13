@@ -124,4 +124,11 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
     return auto_p_min > 0.0f ? auto_p_min : 0.0f;
 }
 
+// Chunk paging requires all three MoE expert tensor families to share one HTP buffer
+// type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
+// splits layers across two buffer types and must fall back to standard dynamic window.
+inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
+    return arch_supports_elastic && n_htp <= 1;
+}
+
 } // namespace minicpm47
