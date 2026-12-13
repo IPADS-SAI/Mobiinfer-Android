@@ -455,8 +455,9 @@ data class ModelInfo(
                 totalBytes = 19_315_173_512L
             ),
             // Sage-A1.5 35B-A3B (qwen35moe) Hexagon bundle: vision + text
-            // agentic MoE with a 41st MTP expert layer, no speculative draft.
-            // Same hexagon-tiled-v1 expert layout as the Qwen3.5 bundle.
+            // agentic MoE with a 41st MTP expert layer and fine-tuned Q4_0
+            // DSpark draft (soupEA, ~219 MiB). Same hexagon-tiled-v1 expert
+            // layout as the Qwen3.5 bundle.
             ModelInfo(
                 id = "sage-a1.5",
                 displayName = "Sage-A1.5 35B-A3B (Q4_K_M, NPU)",
@@ -465,12 +466,14 @@ data class ModelInfo(
                 mmprojFileName = "models/Sage-A1.5-mmproj.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 41,
+                draftFileName = "models/dspark-Sage-A1.5-Q4_0.gguf",
+                draftSha256 = "18a975aa78b09d7775910d1592519ce466f714f5e0572395d70efdc867b83373",
                 msRepo = "fengerhu1/Sage-A1.5-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 24_632_376_251L
+                totalBytes = 24_862_408_763L
             ),
             // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: text-only, same
             // tiled-expert layout as the MiniCPM 4.7 bundle.  Main GGUF and the
