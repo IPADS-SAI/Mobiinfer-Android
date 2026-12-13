@@ -4938,6 +4938,7 @@ static bool ggml_backend_hexagon_slab_bind(ggml_tensor * w0, ggml_tensor * w1, i
     if (!w1->buffer || !ggml_backend_buffer_is_hexagon(w1->buffer)) return false;
     if (w0->ne[3] != 1 || w1->ne[3] != 1) return false;
     if (w0->type != w1->type || w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1]) return false;
+    if (ggml_hexagon_tensor_is_q3k_compact(w0) != ggml_hexagon_tensor_is_q3k_compact(w1)) return false;
     if (n_local0 < 0 || n_local0 > w0->ne[2]) return false;
     const int64_t n_slots = (int64_t) n_local0 + w1->ne[2];
     if (n_slots <= 0 || n_slots > HTP_SLAB_TABLE_MAX) return false;
@@ -5043,6 +5044,7 @@ static bool ggml_backend_hexagon_slab_bind_n_impl(ggml_tensor * w0, ggml_tensor 
         }
         if (!t || !t->buffer || !ggml_backend_buffer_is_hexagon(t->buffer)) return false;
         if (t->ne[3] != 1 || t->type != ref->type || t->ne[0] != ref->ne[0] || t->ne[1] != ref->ne[1]) return false;
+        if (ggml_hexagon_tensor_is_q3k_compact(t) != ggml_hexagon_tensor_is_q3k_compact(ref)) return false;
         if (t->ne[2] <= 0 || (sparse && t->ne[2] != ref->ne[2])) return false;
         total += (uint32_t) t->ne[2];
     }
