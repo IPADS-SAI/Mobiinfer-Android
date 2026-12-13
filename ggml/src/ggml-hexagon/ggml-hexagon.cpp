@@ -408,7 +408,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
 int    opt_mm_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
-bool   opt_moe_hmx_pipeline = false;
+bool   opt_moe_hmx_pipeline = true;
 bool   opt_moe_hmx_serial   = false; // opt-in A/B escape hatch: legacy serial HMX skeleton for compact Q3_K experts
 // MUL_MAT_ID HVX-first window. 0 = auto: derive from the number of HVX contexts the
 // session reports (v81/SM8850: 8 -> 32, v79/SM8750: 6 -> 12, i.e. unchanged vs #27).
@@ -6030,7 +6030,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
-    opt_moe_hmx_pipeline = str_moe_hmx_pipeline && strcmp(str_moe_hmx_pipeline, "1") == 0;
+    opt_moe_hmx_pipeline = (!str_moe_hmx_pipeline || !*str_moe_hmx_pipeline) ? true : (atoi(str_moe_hmx_pipeline) != 0);
     opt_moe_hmx_serial   = str_moe_hmx_serial   && strcmp(str_moe_hmx_serial, "1") == 0;
     if (str_moe_hvx_max && str_moe_hvx_max[0] != '\0') {
         // strict parse: a typo must leave the auto policy in place, not silently pick a

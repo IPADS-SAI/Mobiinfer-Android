@@ -401,7 +401,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_prefill_prefetch_all_rows = minicpm47::default_prefill_prefetch_all_rows;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
-    int cfg_moe_hmx_pipeline = qwen4 ? 1 : 0;
+    int cfg_moe_hmx_pipeline = 1;
     int cfg_dflash_sel_cpu = qwen4 ? 1 : 0;
     int cfg_ctx_checkpoints = 1;
     minicpm47::LayerWindows layer_windows;
