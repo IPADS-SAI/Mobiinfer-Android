@@ -5,9 +5,25 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class ModelInfoDualRepoTest {
+    @get:Rule val bundleDir = TemporaryFolder()
+
+    @Test
+    fun existingSageBundleCanLoadBeforeDraftUpgrade() {
+        val root = bundleDir.root
+        for (id in listOf("sage-a1.5")) {
+            val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
+            assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
+            assertNull(model.missingRequiredDraftFile(root))
+        }
+
+        val qwen4 = ModelInfo.defaultModelFor(RuntimeBackend.NPU_HEXAGON)
+        assertEquals(root.resolve(requireNotNull(qwen4.draftFileName)), qwen4.missingRequiredDraftFile(root))
+    }
 
     @Test
     fun hexagonNpuKeepsTiledReposAndDefaultModel() {

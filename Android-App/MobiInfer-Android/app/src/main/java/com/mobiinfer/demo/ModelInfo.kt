@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import java.io.File
 
 /** Active inference accelerator selected at native backend init time. */
 enum class RuntimeBackend {
@@ -143,6 +144,8 @@ data class ModelInfo(
      * reusing matching dense weights and expert layers.
      */
     val draftSha256: String? = null,
+    /** Lets existing bundles continue running while a replacement draft is downloaded. */
+    val draftOptionalForInference: Boolean = false,
     /** Checksum for a draft uploaded separately from the bundle manifest. */
     val supplementalDraftSha256: String? = null,
     /**
@@ -256,6 +259,7 @@ data class ModelInfo(
                 expertsManifestSha256 = null,
                 draftFileName = null,
                 draftSha256 = null,
+                draftOptionalForInference = false,
                 supplementalDraftSha256 = null,
                 totalBytes = if (std.totalBytes > 0L) std.totalBytes else (std.ggufBytes ?: 0L) + (std.mmprojBytes ?: 0L),
                 bundleManifestFile = std.bundleManifestFile,
@@ -273,6 +277,13 @@ data class ModelInfo(
         }
         return this
     }
+    internal fun missingRequiredDraftFile(bundle: File): File? {
+        val name = draftFileName ?: return null
+        if (draftOptionalForInference) return null
+        val draft = File(bundle, name)
+        return draft.takeUnless { it.isFile && it.canRead() && it.length() > 0 }
+    }
+
     /** True for text-only models that have no vision projector. */
     val isTextOnly: Boolean
         get() = mmprojFileName == null && acousticFileName == null
@@ -468,6 +479,7 @@ data class ModelInfo(
                 expertsLayerCount = 41,
                 draftFileName = "models/dspark-Sage-A1.5-Q4_0.gguf",
                 draftSha256 = "18a975aa78b09d7775910d1592519ce466f714f5e0572395d70efdc867b83373",
+                draftOptionalForInference = true,
                 msRepo = "fengerhu1/Sage-A1.5-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
