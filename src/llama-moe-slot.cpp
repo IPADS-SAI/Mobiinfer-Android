@@ -481,6 +481,41 @@ static moe_slab_bind_sparse_fn moe_slab_bind_sparse_proc(ggml_tensor * t) {
     return reg ? (moe_slab_bind_sparse_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_slab_bind_sparse")
                : nullptr;
 }
+
+static bool moe_mark_compact_if_needed(ggml_backend_buffer_type_t buft, ggml_tensor * t, bool compact_q3k) {
+    if (!compact_q3k) {
+        return true;
+    }
+    if (!buft || !t) {
+        return false;
+    }
+    auto dev = ggml_backend_buft_get_device(buft);
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using mark_fn = bool (*)(ggml_backend_buffer_type_t, ggml_tensor *);
+    auto mark = reg ? (mark_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_mark_moe_expert_compact") : nullptr;
+    return mark && mark(buft, t);
+}
+
+static size_t moe_packed_slot_bytes(ggml_backend_buffer_type_t buft, const ggml_tensor * src, bool compact_q3k) {
+    if (!buft || !src) {
+        return 0;
+    }
+    auto dev = ggml_backend_buft_get_device(buft);
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return 0;
+    }
+    if (src->buffer) {
+        using slot_size_fn = size_t (*)(const ggml_tensor *);
+        if (auto slot_size = (slot_size_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_expert_slot_size")) {
+            return slot_size(src);
+        }
+    }
+    using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
+    auto pack = (pack_fn) ggml_backend_reg_get_proc_address(reg, compact_q3k ?
+        "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert");
+    return pack ? pack(nullptr, nullptr, src->type, src->ne[0], src->ne[1]) : 0;
+}
 } // namespace
 
 #if defined(__linux__)
@@ -2626,6 +2661,7 @@ struct moe_window_arena {
     struct k8_entry {
         size_t il;
         int fam;
+        bool compact_q3k = false;
         ggml_tensor * base = nullptr;
         ggml_tensor * view = nullptr;
         std::vector<ggml_tensor *> peers;
@@ -2812,6 +2848,8 @@ struct moe_window_arena {
                     continue;
                 }
                 ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(prefill->buffer);
+                const auto * entry = model.moe_experts_entry(ggml_get_name(prefill));
+                const bool compact_q3k = entry && entry->compact_q3k;
                 const std::string name = std::string(ggml_get_name(prefill)) + ".dec";
                 ggml_tensor * dec_t = nullptr;
                 if (paging_this) {
@@ -2825,13 +2863,16 @@ struct moe_window_arena {
                     const int n_chunks = w_il / chunk_slots;
                     const int per = w_il / n_chunks;
                     k8_entry ke;
-                    ke.il = il; ke.fam = fi;
+                    ke.il = il; ke.fam = fi; ke.compact_q3k = compact_q3k;
                     ke.peers.assign((size_t) n_chunks, nullptr);
                     for (int b = 0; b < n_base; ++b) {
                         const std::string bname = b == 0 ? name : format("%s.%d", name.c_str(), b);
                         ggml_tensor * gt = ggml_new_tensor_3d(p.ctx, prefill->type,
                                 prefill->ne[0], prefill->ne[1], per);
                         ggml_set_name(gt, bname.c_str());
+                        if (!moe_mark_compact_if_needed(p.buft, gt, compact_q3k)) {
+                            throw std::runtime_error(format("backend cannot allocate compact Q3_K expert tensor '%s'", bname.c_str()));
+                        }
                         p.tensors.push_back(gt);
                         p.bytes += ggml_nbytes(gt);
                         ke.peers[(size_t) b] = gt;
@@ -2846,6 +2887,9 @@ struct moe_window_arena {
                     ggml_tensor * base_t = ggml_new_tensor_3d(p.ctx, prefill->type,
                             prefill->ne[0], prefill->ne[1], w_il);
                     ggml_set_name(base_t, name.c_str());
+                    if (!moe_mark_compact_if_needed(p.buft, base_t, compact_q3k)) {
+                        throw std::runtime_error(format("backend cannot allocate compact Q3_K expert tensor '%s'", name.c_str()));
+                    }
                     const size_t raw_nb1 = base_t->nb[1], raw_nb2 = base_t->nb[2], raw_nb3 = base_t->nb[3];
                     // 关键：allocator 按 tensor nb 布局，必须在 alloc 前把 Q3_K base
                     // 改成 tiled nb，否则 3 个 family 各按 raw 39.6MB 排布而实际需 46.1MB。
@@ -2865,19 +2909,22 @@ struct moe_window_arena {
                     p.bytes += ggml_nbytes(base_t);
                     (void) per;
                     k8_entry ke;
-                    ke.il = il; ke.fam = fi; ke.base = base_t;
+                    ke.il = il; ke.fam = fi; ke.compact_q3k = compact_q3k; ke.base = base_t;
                     ke.raw_nb1 = raw_nb1; ke.raw_nb2 = raw_nb2; ke.raw_nb3 = raw_nb3;
                     dec_t = base_t;   // 分配后（repack 后）再建 view
                     arena->k8_entries.push_back(std::move(ke));
                 } else if (!k8_pidx.empty()) {
                     const int per = w_il / k8_k;
                     k8_entry ke;
-                    ke.il = il; ke.fam = fi;
+                    ke.il = il; ke.fam = fi; ke.compact_q3k = compact_q3k;
                     for (int g = 0; g < k8_k; ++g) {
                         auto & gp = arena->parts[k8_pidx[(size_t) g]];
                         ggml_tensor * gt = ggml_new_tensor_3d(gp.ctx, prefill->type,
                                 prefill->ne[0], prefill->ne[1], per);
                         ggml_set_name(gt, name.c_str());
+                        if (!moe_mark_compact_if_needed(gp.buft, gt, compact_q3k)) {
+                            throw std::runtime_error(format("backend cannot allocate compact Q3_K expert tensor '%s'", name.c_str()));
+                        }
                         gp.tensors.push_back(gt);
                         gp.bytes += ggml_nbytes(gt);
                         ke.peers.push_back(gt);
@@ -2890,6 +2937,9 @@ struct moe_window_arena {
                     ggml_tensor * t = ggml_new_tensor_3d(p.ctx, prefill->type,
                             prefill->ne[0], prefill->ne[1], w_il);
                     ggml_set_name(t, name.c_str());
+                    if (!moe_mark_compact_if_needed(p.buft, t, compact_q3k)) {
+                        throw std::runtime_error(format("backend cannot allocate compact Q3_K expert tensor '%s'", name.c_str()));
+                    }
                     p.tensors.push_back(t);
                     p.bytes += ggml_nbytes(t);
                     dec_t = t;
@@ -3249,6 +3299,7 @@ struct llama_moe_slot_runtime::impl {
     bool                             chunk_paging_pool_trim = true;
     int32_t                          chunk_paging_map_reserve = 8;   // MAX_MAPS 之外的 scoped 余量
     std::array<ggml_tensor *, 3>     chunk_pool_src{};
+    std::array<bool, 3>              chunk_pool_compact{};
     ggml_backend_buffer_type_t       chunk_pool_buft = nullptr;
     /// 当前实际映射的 chunk 字节和（账本口径：window_bytes 保持"配置全窗"不变，
     /// 这里是 paging 的独立统计；llama_moe_decode_window_bytes 仍是配置全窗）。
@@ -5939,12 +5990,7 @@ struct llama_moe_slot_runtime::impl {
         if (!verify || !*verify || *verify == '0') return out;
         for (const auto & ke : arena.k8_entries) {
             auto buft = ggml_backend_buffer_get_type(ke.view->buffer);
-            auto dev = ggml_backend_buft_get_device(buft);
-            auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
-            auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert") : nullptr;
-            GGML_ASSERT(pack);
-            const size_t stride = pack(nullptr, nullptr, ke.view->type, ke.view->ne[0], ke.view->ne[1]);
+            const size_t stride = moe_packed_slot_bytes(buft, ke.view, ke.compact_q3k);
             GGML_ASSERT(stride);
             for (size_t g = 0; g < ke.peers.size(); ++g) {
                 if (g == skip || !ke.peers[g]) continue;
@@ -6126,6 +6172,9 @@ struct llama_moe_slot_runtime::impl {
                 const ggml_tensor * src = arena.k8_entries[i].view;
                 peers[i] = ggml_new_tensor_3d(part.ctx, src->type, src->ne[0], src->ne[1], src->ne[2]);
                 ggml_set_name(peers[i], src->name);
+                if (!moe_mark_compact_if_needed(part.buft, peers[i], arena.k8_entries[i].compact_q3k)) {
+                    return 0;
+                }
                 part.tensors.push_back(peers[i]);
                 part.bytes += ggml_nbytes(peers[i]);
             }
@@ -6526,7 +6575,7 @@ struct llama_moe_slot_runtime::impl {
             const ggml_tensor * src = chunk_pool_src[fi];
             ggml_tensor * t = ggml_new_tensor_3d(pc.ctx, src->type,
                     src->ne[0], src->ne[1], chunk_slots);
-            if (!t) {
+            if (!t || !moe_mark_compact_if_needed(chunk_pool_buft, t, chunk_pool_compact[fi])) {
                 ggml_free(pc.ctx);
                 pc.ctx = nullptr;
                 return false;
@@ -6820,7 +6869,7 @@ struct llama_moe_slot_runtime::impl {
             for (size_t i = 0; i < arena0.k8_entries.size(); ++i) {
                 const auto & a = arena0.k8_entries[i];
                 const auto & b = arena->k8_entries[i];
-                if (a.fam != b.fam || !a.view || !b.view || a.view->type != b.view->type ||
+                if (a.fam != b.fam || a.compact_q3k != b.compact_q3k || !a.view || !b.view || a.view->type != b.view->type ||
                     !ggml_are_same_shape(a.view, b.view) || !ggml_are_same_stride(a.view, b.view) ||
                     ggml_backend_buffer_get_type(a.view->buffer) != ggml_backend_buffer_get_type(b.view->buffer)) {
                     throw std::runtime_error(format("chunk-pool: incompatible weight layout at layer %d family %zu", il, i));
@@ -6846,16 +6895,13 @@ struct llama_moe_slot_runtime::impl {
         chunk_pool_buft = ggml_backend_buffer_get_type(arena0.k8_entries[0].view->buffer);
         for (size_t fi = 0; fi < chunk_pool_src.size(); ++fi) {
             chunk_pool_src[fi] = arena0.k8_entries[fi].view;
+            chunk_pool_compact[fi] = arena0.k8_entries[fi].compact_q3k;
             if (chunk_pool_share_slots) {
                 const auto * src = chunk_pool_src[fi];
-                const auto dev = ggml_backend_buft_get_device(chunk_pool_buft);
-                const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
-                const auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pack_moe_expert") : nullptr;
                 const char * dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
-                if (!pack || !dir || !*dir)
+                if (!dir || !*dir)
                     throw std::runtime_error("chunk-pool: shared slots require offline tiled weights");
-                chunk_pool_slot_bytes[fi] = pack(nullptr, nullptr, src->type, src->ne[0], src->ne[1]);
+                chunk_pool_slot_bytes[fi] = moe_packed_slot_bytes(chunk_pool_buft, src, chunk_pool_compact[fi]);
                 if (!chunk_pool_slot_bytes[fi]) throw std::runtime_error("chunk-pool: unsupported shared weight layout");
             }
         }
@@ -6973,6 +7019,7 @@ struct llama_moe_slot_runtime::impl {
         chunk_pool_alive = 0;
         chunk_pool_budget_cap = 0;
         chunk_pool_src = {};
+        chunk_pool_compact = {};
         chunk_pool_buft = nullptr;
     }
 
@@ -8216,6 +8263,10 @@ struct llama_moe_slot_runtime::impl {
             const ggml_tensor * src = arena.k8_entries[i].view;
             peers[i] = ggml_new_tensor_3d(part.ctx, src->type, src->ne[0], src->ne[1], src->ne[2]);
             ggml_set_name(peers[i], src->name);
+            if (!moe_mark_compact_if_needed(part.buft, peers[i], arena.k8_entries[i].compact_q3k)) {
+                ++chunk_paging_alloc_failures;
+                return 0;
+            }
             part.tensors.push_back(peers[i]);
             part.bytes += ggml_nbytes(peers[i]);
         }

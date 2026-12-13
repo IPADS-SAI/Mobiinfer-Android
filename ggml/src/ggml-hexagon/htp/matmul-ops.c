@@ -77,6 +77,15 @@ static bool htp_matmul_has_extended_weight(const struct htp_ops_context * octx, 
 
 typedef void (*htp_vec_dot_32x1_t)(const uint32_t n, float * restrict s,
     const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const float * restrict sz);
+typedef void (*htp_vec_dot_32x2_t)(const uint32_t n, float * restrict s0, float * restrict s1,
+    const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
+    const float * restrict sz0, const float * restrict sz1);
+typedef void (*htp_vec_dot_32x4_t)(const uint32_t n,
+    float * restrict s0, float * restrict s1, float * restrict s2, float * restrict s3,
+    const void * restrict vx,
+    const void * restrict vy0, const void * restrict vy1, const void * restrict vy2, const void * restrict vy3,
+    uint32_t valid_rows,
+    const float * restrict sz0, const float * restrict sz1, const float * restrict sz2, const float * restrict sz3);
 
 struct htp_mm_context {
     const char * type;
@@ -1948,6 +1957,8 @@ static void hvx_mm_4d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
 
 struct htp_hvx_routed_weight_layout {
     htp_vec_dot_32x1_t vec_dot;
+    htp_vec_dot_32x2_t vec_dot_32x2;
+    htp_vec_dot_32x4_t vec_dot_32x4;
     uint32_t tile_bytes;
     uint32_t vtcm_tile_bytes;
     uint32_t k_tiles;
@@ -1956,12 +1967,15 @@ struct htp_hvx_routed_weight_layout {
 };
 
 static inline struct htp_hvx_routed_weight_layout htp_hvx_routed_weight_layout(
-        const struct htp_tensor * w, htp_vec_dot_32x1_t vec_dot) {
+        const struct htp_tensor * w, const struct htp_mm_context * mmctx) {
     if (w->flags & HTP_TENSOR_Q3K_COMPACT) {
         // The wire format describes one contiguous, padded slab of 32 output rows.
         const uint32_t slab_bytes = w->nb[1] * 32;
         return (struct htp_hvx_routed_weight_layout) {
-            tiled_vec_dot_q3_k_compact_32x1, slab_bytes, slab_bytes, 1, slab_bytes, slab_bytes,
+            tiled_vec_dot_q3_k_compact_32x1,
+            tiled_vec_dot_q3_k_compact_32x2,
+            mmctx->vec_dot_32x4 ? tiled_vec_dot_q3_k_compact_32x4 : NULL,
+            slab_bytes, slab_bytes, 1, slab_bytes, slab_bytes,
         };
     }
 
@@ -1969,7 +1983,8 @@ static inline struct htp_hvx_routed_weight_layout htp_hvx_routed_weight_layout(
     const uint32_t vtcm_tile_bytes = htp_tensor_get_tile_padded_size(w->type);
     const uint32_t k_tiles = w->ne[0] / htp_tensor_get_tile_k(w->type);
     return (struct htp_hvx_routed_weight_layout) {
-        vec_dot, tile_bytes, vtcm_tile_bytes, k_tiles, k_tiles * tile_bytes, k_tiles * vtcm_tile_bytes,
+        mmctx->vec_dot_32x1, mmctx->vec_dot_32x2, mmctx->vec_dot_32x4,
+        tile_bytes, vtcm_tile_bytes, k_tiles, k_tiles * tile_bytes, k_tiles * vtcm_tile_bytes,
     };
 }
 
@@ -1999,9 +2014,9 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     // Per-thread VTCMs for all tensors
     uint8_t * restrict vtcm_src0_ptr = mmctx->vtcm_src0 + mmctx->vtcm_src0_size_per_hvx * ith;
     uint8_t * restrict act_data = mmctx->vtcm_act;
-    const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src0, mmctx->vec_dot_32x1);
-    const bool use_32x2 = !(src0->flags & HTP_TENSOR_Q3K_COMPACT) && (mmctx->vec_dot_32x2 != NULL);
-    const bool use_32x4 = !(src0->flags & HTP_TENSOR_Q3K_COMPACT) && (mmctx->vec_dot_32x4 != NULL);
+    const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src0, mmctx);
+    const bool use_32x2 = (w.vec_dot_32x2 != NULL);
+    const bool use_32x4 = (w.vec_dot_32x4 != NULL);
     const uint32_t ct_start = src0_start_row / 32;
     const uint32_t ct_end   = (src0_end_row + 31) / 32;
     if (ct_start >= ct_end) {
@@ -2057,10 +2072,10 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                 float * restrict dst_row1 = (float *) (dst->data + ((size_t) r1.i1 * nb1 + (size_t) r1.i2 * nb2));
                 float * restrict dst_row2 = (float *) (dst->data + ((size_t) r2.i1 * nb1 + (size_t) r2.i2 * nb2));
                 float * restrict dst_row3 = (float *) (dst->data + ((size_t) r3.i1 * nb1 + (size_t) r3.i2 * nb2));
-                mmctx->vec_dot_32x4(ne10, &dst_row0[c_ct * 32], &dst_row1[c_ct * 32],
-                                    &dst_row2[c_ct * 32], &dst_row3[c_ct * 32], w_tile,
-                                    act_col0, act_col1, act_col2, act_col3, valid_rows,
-                                    NULL, NULL, NULL, NULL);
+                w.vec_dot_32x4(ne10, &dst_row0[c_ct * 32], &dst_row1[c_ct * 32],
+                               &dst_row2[c_ct * 32], &dst_row3[c_ct * 32], w_tile,
+                               act_col0, act_col1, act_col2, act_col3, valid_rows,
+                               NULL, NULL, NULL, NULL);
             }
         }
         if (use_32x2) {
@@ -2073,7 +2088,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                 const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1_1 + r1.i2 * ne11) * act_stride);
                 float * restrict dst_row0 = (float *) (dst->data + (r0.i1 * nb1 + r0.i2 * nb2));
                 float * restrict dst_row1 = (float *) (dst->data + (r1.i1 * nb1 + r1.i2 * nb2));
-                mmctx->vec_dot_32x2(ne10, &dst_row0[c_ct * 32], &dst_row1[c_ct * 32], w_tile, act_col0, act_col1, valid_rows, NULL, NULL);
+                w.vec_dot_32x2(ne10, &dst_row0[c_ct * 32], &dst_row1[c_ct * 32], w_tile, act_col0, act_col1, valid_rows, NULL, NULL);
             }
         }
         for (; cid < cne1; ++cid) {
@@ -2130,7 +2145,7 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     // Per-thread VTCMs for all tensors
     uint8_t * restrict vtcm_src0_ptr = mmctx->vtcm_src0 + mmctx->vtcm_src0_size_per_hvx * ith;
     uint8_t * restrict act_data = mmctx->vtcm_act;
-    const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src0, mmctx->vec_dot_32x1);
+    const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src0, mmctx);
     const uint32_t ct_start = src0_start_row / 32;
     const uint32_t ct_end   = (src0_end_row + 31) / 32;
 
@@ -2224,7 +2239,7 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
             const uint8_t * restrict act_col = (const uint8_t *) act_data;
             float * restrict dst_row = (float *) (dst->data + ie1 * dst->nb[1]);
 
-            const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src_w, mmctx->vec_dot_32x1);
+            const struct htp_hvx_routed_weight_layout w = htp_hvx_routed_weight_layout(src_w, mmctx);
 
             const uint32_t ct_start = src0_start_row / 32;
             const uint32_t ct_end   = (src0_end_row + 31) / 32;
@@ -2319,12 +2334,12 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
 
         winfo[n_valid_w].src_w    = src_w;
         winfo[n_valid_w].dst      = dst;
-        winfo[n_valid_w].w        = htp_hvx_routed_weight_layout(src_w, mmctx->vec_dot_32x1);
+        winfo[n_valid_w].w        = htp_hvx_routed_weight_layout(src_w, mmctx);
         winfo[n_valid_w].wi       = p;
         winfo[n_valid_w].ct_start = ct_start;
         winfo[n_valid_w].ct_end   = ct_end;
-        winfo[n_valid_w].use_32x2 = !(src_w->flags & HTP_TENSOR_Q3K_COMPACT) && (mmctx->vec_dot_32x2 != NULL);
-        winfo[n_valid_w].use_32x4 = !(src_w->flags & HTP_TENSOR_Q3K_COMPACT) && (mmctx->vec_dot_32x4 != NULL);
+        winfo[n_valid_w].use_32x2 = (winfo[n_valid_w].w.vec_dot_32x2 != NULL);
+        winfo[n_valid_w].use_32x4 = (winfo[n_valid_w].w.vec_dot_32x4 != NULL);
         n_valid_w++;
     }
 
@@ -2389,10 +2404,10 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 float * restrict dst_row1 = (float *) (dst->data + ((size_t) r1.i1 * dst->nb[1] + (size_t) r1.i2 * dst->nb[2]));
                 float * restrict dst_row2 = (float *) (dst->data + ((size_t) r2.i1 * dst->nb[1] + (size_t) r2.i2 * dst->nb[2]));
                 float * restrict dst_row3 = (float *) (dst->data + ((size_t) r3.i1 * dst->nb[1] + (size_t) r3.i2 * dst->nb[2]));
-                mmctx->vec_dot_32x4(act->ne[0], &dst_row0[c_ct * 32], &dst_row1[c_ct * 32],
-                                    &dst_row2[c_ct * 32], &dst_row3[c_ct * 32], w_tile,
-                                    act_col0, act_col1, act_col2, act_col3, valid_rows,
-                                    NULL, NULL, NULL, NULL);
+                wl->vec_dot_32x4(act->ne[0], &dst_row0[c_ct * 32], &dst_row1[c_ct * 32],
+                                 &dst_row2[c_ct * 32], &dst_row3[c_ct * 32], w_tile,
+                                 act_col0, act_col1, act_col2, act_col3, valid_rows,
+                                 NULL, NULL, NULL, NULL);
             }
         }
         if (winfo[c_p].use_32x2) {
@@ -2405,7 +2420,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                 const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1_1 + r1.i2 * act->ne[1]) * act_stride);
                 float * restrict dst_row0 = (float *) (dst->data + (r0.i1 * dst->nb[1] + r0.i2 * dst->nb[2]));
                 float * restrict dst_row1 = (float *) (dst->data + (r1.i1 * dst->nb[1] + r1.i2 * dst->nb[2]));
-                mmctx->vec_dot_32x2(act->ne[0], &dst_row0[c_ct * 32], &dst_row1[c_ct * 32], w_tile, act_col0, act_col1, valid_rows, NULL, NULL);
+                wl->vec_dot_32x2(act->ne[0], &dst_row0[c_ct * 32], &dst_row1[c_ct * 32], w_tile, act_col0, act_col1, valid_rows, NULL, NULL);
             }
         }
         for (; cid < cne1; ++cid) {
