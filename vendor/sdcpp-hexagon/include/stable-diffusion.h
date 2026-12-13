@@ -666,6 +666,11 @@ SD_API size_t sd_list_devices(char* buffer, size_t buffer_size);
 // Returns false if RPC is unavailable or an endpoint has no usable devices.
 SD_API bool sd_add_rpc_servers(const char* servers);
 
+// Scope an explicit Hexagon arch (e.g. "v85") to sdcpp's vendored ggml-hexagon
+// backend without mutating process-global GGML_HEXAGON_ARCH. Pass NULL or ""
+// to defer to DSP runtime auto-detection. Must be called before new_sd_ctx().
+SD_API void sd_set_hexagon_arch(const char* arch);
+
 // for C API, caller needs to call free_sd_images to free the memory after use
 // This helps avoid CRT problems on Windows when memory is allocated in the library but freed in the caller, which may use a different CRT.
 SD_API void free_sd_images(sd_image_t* result_images, int num_images);

@@ -7,7 +7,7 @@
 // llama ggml at link time. Kotlin loads "imagegen" separately from "mobiinfer".
 //
 // Exposes a minimal API to Kotlin (class com.mobiinfer.demo.ImageEngine):
-//   - nativeInit(diffusion, llm, vae, tokenizer, nThreads, backend) -> bool
+//   - nativeInit(diffusion, llm, vae, tokenizer, nThreads, backend, hexagonArch) -> bool
 //   - nativeGenerate(prompt, negative, w, h, steps, cfg, seed, outPng) -> seed
 //     (the seed actually used, or -1 on failure)
 //   - nativeLastError() -> String
@@ -187,7 +187,7 @@ JNIEXPORT jboolean JNICALL
 Java_com_mobiinfer_demo_ImageEngine_nativeInit(
         JNIEnv * env, jobject /*thiz*/,
         jstring diffusionModelPath, jstring llmPath, jstring vaePath,
-        jstring tokenizerPath, jint nThreads, jstring backend) {
+        jstring tokenizerPath, jint nThreads, jstring backend, jstring hexagonArch) {
     if (g_ctx != nullptr) {
         imagegen_free(g_ctx);
         g_ctx = nullptr;
@@ -198,6 +198,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     const std::string vae   = jstringToStdString(env, vaePath);
     const std::string tok   = jstringToStdString(env, tokenizerPath);
     const std::string be    = jstringToStdString(env, backend);
+    const std::string arch  = jstringToStdString(env, hexagonArch);
 
     if (model.empty()) {
         g_last_error = "diffusion model path is empty";
@@ -212,6 +213,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     params.tokenizer            = tok.empty() ? nullptr : tok.c_str();
     params.n_threads            = nThreads;
     params.backend              = be.empty() ? nullptr : be.c_str();
+    params.hexagon_arch         = arch.empty() ? nullptr : arch.c_str();
     params.enable_mmap          = true;
     // The encoder is released once the prompt is encoded and reloaded for the
     // next prompt: on this device the diffusion model cannot fit beside it on
@@ -222,8 +224,9 @@ Java_com_mobiinfer_demo_ImageEngine_nativeInit(
     params.on_load_step         = step_trampoline;
     params.on_load_step_user_data = nullptr;
 
-    LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s",
-          model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str());
+    LOG_I("imagegen init: dit=%s te=%s vae=%s tok=%s threads=%d backend=%s arch=%s",
+          model.c_str(), llm.c_str(), vae.c_str(), tok.c_str(), nThreads, be.c_str(),
+          arch.empty() ? "auto" : arch.c_str());
 
     try {
         g_ctx = imagegen_init(&params);

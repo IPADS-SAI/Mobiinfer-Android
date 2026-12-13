@@ -63,6 +63,7 @@
 #include "ggml-hexagon-oppoll.h"
 #include "ggml-hexagon-rtt.h"
 #include "ggml-hexagon-graph-cache.h"
+#include "ggml-hexagon-skel.h"
 #include "htp-bw-controller.h"
 #include "htp-repack.h"
 #include "htp-common.h"
@@ -407,7 +408,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
 int    opt_mm_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
-bool   opt_moe_hmx_pipeline = false;
+bool   opt_moe_hmx_pipeline = true;
 bool   opt_moe_hmx_serial   = false; // opt-in A/B escape hatch: legacy serial HMX skeleton for compact Q3_K experts
 // MUL_MAT_ID HVX-first window. 0 = auto: derive from the number of HVX contexts the
 // session reports (v81/SM8850: 8 -> 32, v79/SM8750: 6 -> 12, i.e. unchanged vs #27).
@@ -3221,8 +3222,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     }
 
     if (err != AEE_SUCCESS) {
-        GGML_LOG_ERROR("ggml-hex: %s failed to open session : uri %s error 0x%x\n", this->c_name(), session_uri.c_str(), err);
-        throw std::runtime_error("ggml-hex: failed to open session (see log for details)");
+        char err_buf[512];
+        snprintf(err_buf, sizeof(err_buf),
+                 "ggml-hex: %s failed to open session (arch=v%d, err=0x%x, uri=%s)",
+                 this->c_name(), opt_arch, (unsigned) err, session_uri.c_str());
+        GGML_LOG_ERROR("%s\n", err_buf);
+        throw std::runtime_error(err_buf);
     }
 
     this->valid_handle = true;
@@ -5926,12 +5931,28 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", err);
             opt_arch = 73;
         } else {
+            const int raw_arch = opt_arch;
             if (opt_arch < 73) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
                 opt_arch = 73;
             } else if (opt_arch > 85) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
                 opt_arch = 85;
+            }
+            const std::string lib_dir = htp_lib_dir();
+            const std::vector<int> avail_skels = ggml_hexagon_discover_skel_arches(lib_dir);
+            const int selected_arch = ggml_hexagon_select_skel_arch(opt_arch, avail_skels);
+            if (selected_arch != opt_arch) {
+                std::string avail_str;
+                for (size_t i = 0; i < avail_skels.size(); ++i) {
+                    if (i > 0) avail_str += ",";
+                    avail_str += "v" + std::to_string(avail_skels[i]);
+                }
+                GGML_LOG_WARN("ggml-hex: no skel for detected arch v%d (raw v%d) in '%s' (available: %s); falling back to v%d\n",
+                              opt_arch, raw_arch, lib_dir.c_str(), avail_str.c_str(), selected_arch);
+                opt_arch = selected_arch;
+            } else {
+                GGML_LOG_INFO("ggml-hex: detected Hexagon arch v%d (raw v%d)\n", opt_arch, raw_arch);
             }
         }
     } else {
@@ -6009,7 +6030,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
-    opt_moe_hmx_pipeline = str_moe_hmx_pipeline && strcmp(str_moe_hmx_pipeline, "1") == 0;
+    opt_moe_hmx_pipeline = (!str_moe_hmx_pipeline || !*str_moe_hmx_pipeline) ? true : (atoi(str_moe_hmx_pipeline) != 0);
     opt_moe_hmx_serial   = str_moe_hmx_serial   && strcmp(str_moe_hmx_serial, "1") == 0;
     if (str_moe_hvx_max && str_moe_hvx_max[0] != '\0') {
         // strict parse: a typo must leave the auto policy in place, not silently pick a

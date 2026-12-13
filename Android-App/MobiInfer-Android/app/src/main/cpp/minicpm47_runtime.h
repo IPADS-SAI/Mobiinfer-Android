@@ -47,6 +47,7 @@ public:
     ~MiniCPM47Runtime();
     void setVisionPath(const std::string & path);
     bool start();
+    std::string lastError() const;
     void setThinking(bool enabled);
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);

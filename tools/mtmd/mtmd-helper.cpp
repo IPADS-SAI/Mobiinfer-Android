@@ -49,7 +49,8 @@ struct mtmd_helper_logger {
     };
 
     ggml_log_callback log_callback = default_callback;
-    void * log_callback_user_data;
+    void * log_callback_user_data = nullptr;
+    bool is_custom = false;
 
     void log_v(enum ggml_log_level level, const char * format, va_list args) {
         if (format == NULL) {
@@ -84,12 +85,27 @@ struct mtmd_helper_logger {
 #define LOG_ERR(...) g_logger.log(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 
 void mtmd_helper_log_set(ggml_log_callback log_callback, void * user_data) {
+    const bool custom = (log_callback != nullptr);
     if (log_callback == nullptr) {
         log_callback = g_logger.default_callback;
     }
     g_logger.log_callback = log_callback;
     g_logger.log_callback_user_data = user_data;
-    mtmd_log_set(log_callback, user_data);
+    g_logger.is_custom = custom;
+    mtmd_log_set(custom ? log_callback : nullptr, user_data);
+}
+
+void mtmd_helper_log_set_default(ggml_log_callback log_callback, void * user_data) {
+    if (log_callback == nullptr) {
+        return;
+    }
+    if (!g_logger.is_custom) {
+        g_logger.log_callback = log_callback;
+        g_logger.log_callback_user_data = user_data;
+    }
+    if (!mtmd_log_has_custom_callback()) {
+        mtmd_log_set(log_callback, user_data);
+    }
 }
 
 //
