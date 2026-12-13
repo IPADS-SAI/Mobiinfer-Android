@@ -139,6 +139,7 @@ struct MiniCPM47Runtime::Impl {
     std::thread worker;
     std::mutex failure_mutex;
     std::string worker_failure;
+    std::string last_error;
 
     bool failed() {
         std::lock_guard<std::mutex> lock(failure_mutex);
@@ -211,7 +212,7 @@ struct MiniCPM47Runtime::Impl {
     }
 };
 
-static std::string probe_experts_bundle(const std::string & experts_dir, bool mtp_self,
+static std::string probe_experts_bundle(const std::string & experts_dir,
                                         MoeMemoryProbe & probe) {
     std::string arch;
     std::error_code ec;
@@ -246,7 +247,6 @@ static std::string probe_experts_bundle(const std::string & experts_dir, bool mt
     int n_files = 0;
     int64_t total_bytes = 0;
     int64_t layer0_bytes = 0;
-    int64_t layer40_bytes = 0;
     for (const auto & entry : std::filesystem::directory_iterator(root, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         const std::string name = entry.path().filename().string();
@@ -260,20 +260,14 @@ static std::string probe_experts_bundle(const std::string & experts_dir, bool mt
         total_bytes += sz;
         if (name == "layer_000.bin") {
             layer0_bytes = sz;
-        } else if (name == "layer_040.bin") {
-            layer40_bytes = sz;
         }
     }
     if (n_files > 0) {
-        // Qwen3.5 / Sage bundles store 40 active MoE layers + a 41st MTP layer (layer_040.bin).
-        // When not running self-MTP, only the 40 active blocks allocate decode window slots.
-        if (n_files == 41 && !mtp_self && layer40_bytes > 0) {
-            probe.n_active_layers = 40;
-            probe.total_expert_bytes = total_bytes - layer40_bytes;
-        } else {
-            probe.n_active_layers = n_files;
-            probe.total_expert_bytes = total_bytes;
-        }
+        // Every layer_NNN.bin in the bundle (including layer_040.bin on 41-layer
+        // Qwen3.5 / Sage bundles) allocates decode-window / chunk-paging backing in
+        // llama-moe-slot regardless of whether self-MTP is active.
+        probe.n_active_layers = n_files;
+        probe.total_expert_bytes = total_bytes;
         probe.layer0_bytes = layer0_bytes > 0 ? layer0_bytes : (probe.total_expert_bytes / probe.n_active_layers);
     }
     return arch;
@@ -723,7 +717,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             }
         }
     }
-    const std::string expert_arch = probe_experts_bundle(experts, mtp_self, probe);
+    const std::string expert_arch = probe_experts_bundle(experts, probe);
     // Only qwen35moe and qwen4exp support llama_model::moe_dynamic_window() and
     // llama_model::moe_phase_reuse() (qwen3moe rejects dynamic_window and would
     // fail context init if LLAMA_MOE_CHUNK_PAGING were left enabled).
@@ -857,12 +851,16 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
-    const int n_htp = mobiinfer_htp_session_count();
+    const int requested_htp = mobiinfer_htp_session_count();
     ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
-    ggml_backend_dev_t htp1 = n_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
-    if (!htp0 || (n_htp > 1 && !htp1)) {
-        throw std::runtime_error(std::string("MiniCPM-V 4.7 requires HTP0")
-                                 + (n_htp > 1 ? " and HTP1" : ""));
+    ggml_backend_dev_t htp1 = requested_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
+    if (!htp0) {
+        throw std::runtime_error("MoE runtime requires HTP0, but Hexagon backend did not expose HTP0");
+    }
+    int n_htp = requested_htp;
+    if (n_htp > 1 && !htp1) {
+        LOGw("MiniCPM47 runtime: requested %d HTP sessions but HTP1 is unavailable; falling back to single HTP0", n_htp);
+        n_htp = 1;
     }
     p.devices = {htp0, htp1, nullptr};
     if (n_htp > 1) {
@@ -1220,27 +1218,97 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
 }
 
 bool MiniCPM47Runtime::start() {
+    impl->last_error.clear();
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
     common_log_set_timestamps(common_log_main(), true);
-    impl->server = std::make_unique<server_context>();
-    LOGi("MoE runtime: mmproj: %s", impl->params.mmproj.path.empty() ? "deferred until image input" : "loading");
+    // Avoid starting a retry late in LlamaEngine's 120s prepare window.
+    // These admission limits do not interrupt a synchronous model load.
+    constexpr int64_t kStartRetryBudgetMs  = 60'000;
+    constexpr int64_t kStartMaxEstimatedMs = 95'000;
+    using steady_clock = std::chrono::steady_clock;
+    const auto start_tp = steady_clock::now();
+    const auto elapsed_ms_since = [](steady_clock::time_point since) -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - since).count();
+    };
+
+    const bool initial_dspark = impl->dspark;
+    const bool initial_vision_htp = impl->vision_htp;
+    const bool has_mmproj = !impl->params.mmproj.path.empty();
+    int attempts = 0;
+    bool retry_budget_exceeded = false;
+    std::string skipped_retry_reason;
+
+    auto run_attempt = [&]() -> std::pair<bool, int64_t> {
+        ++attempts;
+        const auto attempt_tp = steady_clock::now();
+        impl->server = std::make_unique<server_context>();
+        const auto mmproj_retry_until = impl->vision_htp
+            ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
+            : steady_clock::time_point{};
+        const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
+        if (ok && has_mmproj) {
+            impl->vision_htp = impl->params.mmproj_use_gpu;
+        }
+        return { ok, elapsed_ms_since(attempt_tp) };
+    };
+
+    auto within_retry_budget = [&](int64_t last_attempt_ms, const char * label) -> bool {
+        const int64_t total_ms = elapsed_ms_since(start_tp);
+        if (total_ms >= kStartRetryBudgetMs || total_ms + last_attempt_ms > kStartMaxEstimatedMs) {
+            retry_budget_exceeded = true;
+            skipped_retry_reason = label;
+            LOGw("MoE runtime: skipping %s retry (elapsed=%lldms, last_attempt=%lldms, budget=%lldms/%lldms)",
+                 label, (long long) total_ms, (long long) last_attempt_ms,
+                 (long long) kStartRetryBudgetMs, (long long) kStartMaxEstimatedMs);
+            return false;
+        }
+        return true;
+    };
+
+    LOGi("MoE runtime: mmproj: %s", has_mmproj ? "loading" : "deferred until image input");
     LOGi("MoE runtime: vision=%s dspark=%d bank=%d batch=%d ubatch=%d n_max=%d budget=%dMB cache=%d image_tokens=%d..%d temp=0 seed=42",
          impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->params.moe_slot_bank,
          impl->params.n_batch, impl->params.n_ubatch, impl->params.speculative.draft.n_max,
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
-    if (!impl->server->load_model(impl->params)) {
-        if (impl->dspark) {
-            LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
-                 "retrying without it (see preceding loader errors for cause)");
-            impl->dspark = false;
-            impl->params.speculative.types.clear();
-            impl->params.speculative.draft.mparams.path.clear();
-            impl->server = std::make_unique<server_context>();
-            if (!impl->server->load_model(impl->params)) return false;
-        } else {
-            return false;
+    auto [loaded, last_attempt_ms] = run_attempt();
+    if (!loaded && impl->dspark && !impl->server->mmproj_load_failed() &&
+        within_retry_budget(last_attempt_ms, "no-draft")) {
+        LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
+             "retrying without it (see preceding loader errors for cause)");
+        impl->server.reset();
+        impl->dspark = false;
+        impl->params.speculative.types.clear();
+        impl->params.speculative.draft.mparams.path.clear();
+        std::tie(loaded, last_attempt_ms) = run_attempt();
+    }
+    if (!loaded) {
+        impl->server.reset();
+        const int64_t total_ms = elapsed_ms_since(start_tp);
+        const char * init_vis  = !has_mmproj ? "none" : (initial_vision_htp ? "HTP" : "CPU");
+        const char * final_vis = !has_mmproj ? "none" : (impl->vision_htp ? "HTP" : "CPU");
+        std::ostringstream oss;
+        oss << "server_context::load_model failed (model="
+            << std::filesystem::path(impl->params.model.path).filename().string()
+            << ", budget=" << impl->memory_budget_mb << "MB"
+            << ", cache=" << impl->cache_slots
+            << ", vision=" << init_vis;
+        if (std::strcmp(init_vis, final_vis) != 0) {
+            oss << "->" << final_vis;
         }
+        oss << ", dspark=" << (initial_dspark ? 1 : 0);
+        if (initial_dspark != impl->dspark) {
+            oss << "->" << (impl->dspark ? 1 : 0);
+        }
+        oss << ", attempts=" << attempts
+            << ", elapsed=" << (total_ms / 1000) << "." << ((total_ms % 1000) / 100) << "s";
+        if (retry_budget_exceeded) {
+            oss << ", retry_budget_exceeded=" << skipped_retry_reason;
+        }
+        oss << ")";
+        impl->last_error = oss.str();
+        LOGe("MoE runtime: %s", impl->last_error.c_str());
+        return false;
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
     // Only register the worker-thread pressure hook when an elastic mode is
@@ -1266,6 +1334,8 @@ bool MiniCPM47Runtime::start() {
     });
     return true;
 }
+
+std::string MiniCPM47Runtime::lastError() const { return impl->last_error; }
 
 void MiniCPM47Runtime::setThinking(bool enabled) { impl->thinking = enabled; }
 
@@ -1330,7 +1400,12 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
                  vplan.chunk.k, vplan.chunk.chunk_slots);
         }
         try {
-            if (!start()) throw std::runtime_error("Failed to load vision runtime");
+            if (!start()) {
+                const std::string detail = impl->last_error;
+                throw std::runtime_error(detail.empty()
+                    ? std::string("Failed to load vision runtime")
+                    : ("Failed to load vision runtime: " + detail));
+            }
         } catch (const std::exception & e) {
             impl->fail_worker(e.what());
             throw;

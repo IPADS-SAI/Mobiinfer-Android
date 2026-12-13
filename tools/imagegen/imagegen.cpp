@@ -306,6 +306,10 @@ imagegen_ctx * imagegen_init(const imagegen_params * params) {
         return nullptr;
     }
 
+    // Before new_sd_ctx(): scope any Hexagon arch hint to sdcpp's vendored
+    // ggml-hexagon backend instead of mutating process-global GGML_HEXAGON_ARCH.
+    sd_set_hexagon_arch(params->hexagon_arch);
+
     // Before new_sd_ctx(): the weight accounting, the backend setup and the
     // tokenizer/version detection all log while the context is being built.
     sd_set_log_callback(sdcpp_log_bridge, nullptr);
