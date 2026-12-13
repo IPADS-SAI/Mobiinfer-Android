@@ -388,7 +388,7 @@ data class ModelInfo(
         // (V-4, V-4.6, MiniCPM5-1B/2B, VoxCPM2) are intentionally omitted.
         val AVAILABLE_MODELS = listOf(
             // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-v6 dense, Q4_0 STE QAT
-            // + 6.1K bilingual on-policy DFlash2 m2v13-selQ8-Q4_0 draft). Default
+            // + bilingual on-policy DFlash2 m2v14-selQ8-Q4_0 draft). Default
             // selection for new Snapdragon installs (~24.9 GB).
             ModelInfo(
                 id = "qwen4-35b-a3b-q2k",
@@ -398,7 +398,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "6ed0de7ebe677e274b49ef488b6ae09e33260f4f680ed5b0cd93d88d6bcaa98b",
+                draftSha256 = "40ae90499ae02551028e070c6df4d46e168c8dd59444f155f8ec6d1d7754b5ec",
                 totalBytes = 24_855_672_875L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
@@ -500,7 +500,7 @@ data class ModelInfo(
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
-                draftSha256 = "04d3d59a0b6f0592e1a61b460dcbc4183b98526f1afccf75d5471ad40a557f58",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
                 draftOptionalForInference = true,
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
@@ -521,7 +521,7 @@ data class ModelInfo(
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 41,
                 draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
-                draftSha256 = "04d3d59a0b6f0592e1a61b460dcbc4183b98526f1afccf75d5471ad40a557f58",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
                 draftOptionalForInference = true,
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
@@ -552,7 +552,7 @@ data class ModelInfo(
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 41,
                 draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
-                draftSha256 = "04d3d59a0b6f0592e1a61b460dcbc4183b98526f1afccf75d5471ad40a557f58",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
                 draftOptionalForInference = true,
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q3km",
                 bundleManifestFile = "SHA256SUMS",

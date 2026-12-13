@@ -79,7 +79,7 @@ class ImageEngine private constructor(
             }
         }
 
-        private val DEFAULT_SHIPPED_IMAGE_SKELS = setOf("v79", "v81", "v85")
+        private val DEFAULT_SHIPPED_IMAGE_SKELS = setOf("v73", "v75", "v79", "v81", "v85")
 
         /**
          * Resolves the Hexagon DSP arch parameter to pass to the vendored

@@ -257,7 +257,7 @@
     <string name="eta_unknown">calculating…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DSpark draft, vision projector and 40 expert layers</string>
     <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q8_0 draft</string>
-    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-v6 + imatrix Q2_K 40-layer experts + DFlash2 m2v13 draft, ~24.9 GB)</string>
+    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-v6 + imatrix Q2_K 40-layer experts + DFlash2 m2v14 draft, ~24.9 GB)</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B low-memory on-device MoE (Q2_K imatrix); downloads main model, vision projector, DSpark draft and 41 expert layers</string>
     <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5-35B-A3B Q2_K standard single-file GGUF (~13.2 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
