@@ -13,9 +13,12 @@ class ModelInfoDualRepoTest {
     @get:Rule val bundleDir = TemporaryFolder()
 
     @Test
-    fun existingSageBundleCanLoadBeforeDraftUpgrade() {
+    fun existingSageAndQwen35BundlesCanLoadBeforeDraftUpgrade() {
         val root = bundleDir.root
-        for (id in listOf("sage-a1.5")) {
+        val legacyDraft = root.resolve("models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf")
+        legacyDraft.parentFile?.mkdirs()
+        legacyDraft.writeText("legacy draft")
+        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km")) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
             assertNull(model.missingRequiredDraftFile(root))
