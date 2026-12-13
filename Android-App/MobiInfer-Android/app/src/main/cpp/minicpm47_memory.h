@@ -230,8 +230,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const bool is_q2k_layer = layer0_bytes < 300LL * kMiB;
 
     // Prefill ubatch / batch / bank count:
-    // - Non-elastic Qwen4 Q2_K on 16 GB+ uses u512/b1024 (+ 2-bank phase-reuse)
-    //   for ~370-480 tok/s prefill.
+    // - The high-budget non-elastic Qwen4 Q2_K tier reserves u1024/b1024
+    //   with two prefill banks. Short text requests use smaller batches.
     // - Elastic Qwen4 Q2_K (chunk_paging=1) caps at u256/b512, saving ~302 MiB of
     //   permanent non-reclaimable HTP compute buffer so co-resident workloads
     //   (e.g. Genshin split-screen) retain ~7 more resident MoE chunks.
@@ -242,7 +242,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     if (probe.is_qwen4) {
         if (!probe.chunk_paging && is_q2k_layer &&
             (probe.budget_mb >= 12000 || (is_16g_device && probe.budget_mb >= 10200))) {
-            ubatch = 512;
+            ubatch = 1024;
             batch = 1024;
             prefill_banks = 2;
         } else if (is_q2k_layer && probe.budget_mb >= 8000) {

@@ -8,6 +8,7 @@
 #include "log.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -692,18 +693,36 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     const bool mtp_self = impl->dspark && draft_path_cfg.empty() &&
                           spec_probe_low.find("mtp") != std::string::npos;
     std::string resolved_draft_path = draft_path_cfg;
+    bool draft_scan_failed = false;
     if (impl->dspark && !mtp_self && resolved_draft_path.empty()) {
         std::error_code ec;
-        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
+        std::filesystem::directory_iterator it(dir, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const auto & entry = *it;
             std::string low = entry.path().filename().string();
             std::transform(low.begin(), low.end(), low.begin(),
                            [](unsigned char c) { return (char) std::tolower(c); });
             if (low.size() > 5 && low.substr(low.size() - 5) == ".gguf" &&
                 (low.find("dspark") != std::string::npos || low.find("dflash") != std::string::npos)) {
+                std::error_code candidate_ec;
+                if (!entry.is_regular_file(candidate_ec)) {
+                    if (candidate_ec) {
+                        draft_scan_failed = true;
+                        LOGw("MoE runtime: cannot inspect draft candidate '%s': %s (code=%d)",
+                             entry.path().c_str(), candidate_ec.message().c_str(), candidate_ec.value());
+                    } else {
+                        LOGw("MoE runtime: draft candidate '%s' is not a regular file", entry.path().c_str());
+                    }
+                    continue;
+                }
                 resolved_draft_path = entry.path().filename().string();
                 break;
             }
+        }
+        if (ec) {
+            draft_scan_failed = true;
+            LOGw("MoE runtime: cannot scan draft directory '%s': %s (code=%d)",
+                 dir.c_str(), ec.message().c_str(), ec.value());
         }
     }
     if (!resolved_draft_path.empty() && resolved_draft_path.front() != '/') {
@@ -724,7 +743,19 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         if (!ec && m_sz > 0) probe.dense_bytes = (int64_t) m_sz;
         if (impl->dspark && !resolved_draft_path.empty()) {
             const auto d_sz = std::filesystem::file_size(resolved_draft_path, ec);
-            if (!ec && d_sz > 0) probe.draft_bytes = (int64_t) d_sz;
+            if (ec) {
+                LOGw("MoE runtime: cannot determine draft GGUF size '%s': %s (code=%d)",
+                     resolved_draft_path.c_str(), ec.message().c_str(), ec.value());
+            } else if (d_sz == 0) {
+                LOGw("MoE runtime: draft GGUF is empty: '%s'", resolved_draft_path.c_str());
+            } else {
+                probe.draft_bytes = (int64_t) d_sz;
+            }
+            if (access(resolved_draft_path.c_str(), R_OK) != 0) {
+                const int error = errno;
+                LOGw("MoE runtime: draft GGUF read-access check failed for '%s': %s (errno=%d)",
+                     resolved_draft_path.c_str(), std::strerror(error), error);
+            }
         }
     }
     const std::string expert_arch = probe_experts_bundle(experts, mtp_self, probe);
@@ -763,7 +794,8 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : MiniCPM47MemoryConfig::draft;
         } else if (resolved_draft_path.empty()) {
-            LOGw("MoE runtime: no draft GGUF found in %s; disabling speculative decoding", dir.c_str());
+            LOGw("MoE runtime: %s in %s; disabling speculative decoding",
+                 draft_scan_failed ? "draft GGUF scan failed" : "no matching draft GGUF found", dir.c_str());
             impl->dspark = false;
         } else {
             std::string spec_low = spec_override_cfg.empty() ? resolved_draft_path : spec_override_cfg;
@@ -851,6 +883,12 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     p.n_ctx = probe.context_size;
     p.n_batch = benchmark_batch > 0 ? benchmark_batch : MiniCPM47MemoryConfig::batch;
     p.n_ubatch = benchmark_ubatch;
+    impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
+    if (cfg_ubatch == -1 && benchmark_ubatch >= 128 &&
+            (benchmark_ubatch == 1024 || impl->elastic_active)) {
+        // Reuse the elastic memory plan's allocation ceiling (typically 256).
+        p.prefill_short_batch = benchmark_ubatch / 2;
+    }
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
@@ -1035,7 +1073,6 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     }
     impl->chunk_paging_active = chunk_paging_on;
     impl->memory_probe.chunk_paging = chunk_paging_on;
-    impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
     if (baseless_pool_on) {
         // READY/REFRESH slot-manager is incompatible with baseless direct pool;
         // force both off cleanly instead of crashing at init.
@@ -1235,7 +1272,8 @@ bool MiniCPM47Runtime::start() {
          impl->params.image_max_tokens);
     if (!impl->server->load_model(impl->params)) {
         if (impl->dspark) {
-            LOGw("MoE runtime: load_model failed with draft; retrying without speculative decoding");
+            LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
+                 "retrying without it (see preceding loader errors for cause)");
             impl->dspark = false;
             impl->params.speculative.types.clear();
             impl->params.speculative.draft.mparams.path.clear();
