@@ -771,9 +771,10 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             } else if (spec_low.find("simple") != std::string::npos) {
                 spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
             }
+            const bool sage = std::filesystem::path(model).filename() == "sage-a1.5-les-hexagon.gguf";
             const int default_n_max = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
                 ? (qwen4 ? (is_q2k_layer ? 5 : 3) : 5)
-                : MiniCPM47MemoryConfig::draft;
+                : (sage && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ? 5 : MiniCPM47MemoryConfig::draft);
             resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
         }
     }

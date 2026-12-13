@@ -1055,7 +1055,7 @@ class LlamaEngine private constructor(
             val draftName = model.draftFileName ?: return false
             if (!modelsExist(context, model)) return false
             val draft = File(modelDirFor(context, model), draftName)
-            val digest = cachedSha256(draft) ?: return false
+            val digest = cachedSha256(draft) ?: return model.draftOptionalForInference
             return !digest.equals(expected, ignoreCase = true)
         }
 
@@ -1071,12 +1071,7 @@ class LlamaEngine private constructor(
             // Bundle payloads are enumerated by the SHA256SUMS manifest, so the
             // draft GGUF (if any) is not otherwise tracked here; check it too,
             // otherwise a missing draft would look like a complete download.
-            model.draftFileName?.let { draft ->
-                val draftFile = File(modelDirFor(context, model), draft)
-                if (!draftFile.isFile || !draftFile.canRead() || draftFile.length() == 0L) {
-                    return draftFile
-                }
-            }
+            model.missingRequiredDraftFile(File(modelDirFor(context, model)))?.let { return it }
             val name = model.expertsDirectory ?: return null
             val dir = File(modelDirFor(context, model), name)
             return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
