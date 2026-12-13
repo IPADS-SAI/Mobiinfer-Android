@@ -1,12 +1,10 @@
-// Standalone host unit test for Roofline Wave-2 WT-3 MoE slot runtime optimizations:
-//  (a) Qwen4 16GB non-uniform 40-layer window profile: exact sum == 40 * 172 (ZERO extra RAM),
-//      valid per-layer bounds, live-union safety, and exact tail phase_reuse bank geometry;
-//  (b) Scratch vector reuse & pred_hist capacity stability: bit-exact equivalence to fresh
-//      allocations across 40 layers x 100 steps (1-row decode & 7-row verify) with zero
-//      reallocations after warmup, plus real slot_manager non-uniform + batched enqueue check,
-//      plus warm_from_prefill thread-throttling policy;
-//  (c) MiniCPM-V-4.7 & Qwen3.5 configuration isolation: 100% untouched defaults + gating rules.
+// WT-3 host regression tests for layer geometry, scratch reuse and MoE configuration.
+// Keep the checks (including slot-manager operations) active in Release builds.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 
+#include "minicpm47_moe_config.h"
 #include "../src/llama-moe-config.h"
 #include "../src/llama-moe-slot-manager.h"
 
@@ -14,19 +12,17 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <mutex>
-#include <numeric>
 #include <random>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace {
 
-// Must match kQwen4Q2k16gDefaultLayerWindows in minicpm47_runtime.cpp (verified below).
+// Pin the exact profile in addition to the total and bank-boundary invariants.
 static const char * kExpectedQwen4LayerWindows =
     "0:204,1:204,2:204,3:204,"
     "4:196,5:196,6:196,7:196,8:196,9:196,10:196,11:196,"
@@ -37,73 +33,6 @@ static const char * kExpectedQwen4LayerWindows =
     "33:132,34:132,35:132,36:132,"
     "37:156,38:156,39:152";
 
-static std::string resolve_qwen4_default_layer_windows(
-        bool qwen4_q2k_16g, bool cfg_layer_windows_present, const std::string & cfg_layer_windows,
-        int benchmark_cache_slots, bool config_had_prefetch,
-        int cache_slots, int prefetch, int n_htp, bool allow_builtin) {
-    if (cfg_layer_windows_present) {
-        return cfg_layer_windows;
-    }
-    if (allow_builtin && qwen4_q2k_16g && n_htp == 1 &&
-        benchmark_cache_slots == -1 && !config_had_prefetch &&
-        cache_slots == 172 && prefetch == 16) {
-        return kExpectedQwen4LayerWindows;
-    }
-    return {};
-}
-
-static int resolve_prefill_prefetch_all_rows(bool qwen4_q2k, bool qwen4_bench_window) {
-    return (qwen4_q2k && qwen4_bench_window) ? 256 : 512;
-}
-
-static int resolve_prefill_warm_threads(int env_threads, int io_threads, int n_rows, size_t n_jobs) {
-    if (n_jobs == 0) {
-        return 0;
-    }
-    const int max_th = std::min(4, std::max(1, io_threads));
-    int want = env_threads;
-    if (want <= 0) {
-        want = (n_rows >= 256) ? 1 : 2;
-    }
-    want = std::min(max_th, std::max(1, want));
-    return (int) std::min<size_t>((size_t) want, n_jobs);
-}
-
-// Verify kExpectedQwen4LayerWindows matches the exact literal in minicpm47_runtime.cpp
-// so the test can never drift from production code.
-static void verify_runtime_cpp_sync(const std::string & runtime_cpp_path) {
-    std::ifstream ifs(runtime_cpp_path);
-    assert(ifs && "failed to open minicpm47_runtime.cpp");
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string src = ss.str();
-
-    // Extract concatenated C++ string literal after kQwen4Q2k16gDefaultLayerWindows =
-    const std::string anchor = "kQwen4Q2k16gDefaultLayerWindows =";
-    const size_t pos = src.find(anchor);
-    assert(pos != std::string::npos && "kQwen4Q2k16gDefaultLayerWindows missing from minicpm47_runtime.cpp");
-    const size_t semi = src.find(';', pos);
-    assert(semi != std::string::npos);
-    std::string extracted;
-    bool in_quote = false;
-    for (size_t i = pos + anchor.size(); i < semi; ++i) {
-        if (src[i] == '"') {
-            in_quote = !in_quote;
-            continue;
-        }
-        if (in_quote) {
-            extracted.push_back(src[i]);
-        }
-    }
-    assert(extracted == kExpectedQwen4LayerWindows && "test window string drifted from minicpm47_runtime.cpp");
-
-    // Verify vision reload clears non-custom LLAMA_MOE_LAYER_WINDOWS
-    assert(src.find("if (!impl->custom_layer_windows)") != std::string::npos);
-    assert(src.find("unsetenv(\"LLAMA_MOE_LAYER_WINDOWS\")") != std::string::npos);
-    // Verify Qwen4 Q2_K default prefill_prefetch_all_rows = 256 while others stay 512
-    assert(src.find("int cfg_prefill_prefetch_all_rows = (qwen4_q2k && qwen4_bench_window) ? 256 : 512;") != std::string::npos);
-}
-
 static void test_nonuniform_windows_and_phase_reuse_geometry() {
     constexpr int32_t kLayers = 40;
     constexpr int32_t kUniformBase = 172;
@@ -113,7 +42,7 @@ static void test_nonuniform_windows_and_phase_reuse_geometry() {
     constexpr int32_t kWindowMaxRows = 8;
 
     const auto parsed = llama_moe::config::parse_layer_windows(
-            kExpectedQwen4LayerWindows, kLayers, kUniformBase, kTopK, 1024);
+            minicpm47::kQwen4Q2k16gDefaultLayerWindows, kLayers, kUniformBase, kTopK, 1024);
     assert(parsed.ignored.empty());
     assert((int32_t) parsed.widths.size() == kLayers);
 
@@ -382,7 +311,7 @@ static void run_step_scratch(
 
 static void test_scratch_reuse_and_slot_manager() {
     const auto parsed = llama_moe::config::parse_layer_windows(
-            kExpectedQwen4LayerWindows, 40, 172, 8, 1024);
+            minicpm47::kQwen4Q2k16gDefaultLayerWindows, 40, 172, 8, 1024);
     constexpr int kLayers = 40;
     constexpr int kExperts = 256;
     constexpr int kPrefetch = 16;
@@ -497,7 +426,8 @@ static void test_scratch_reuse_and_slot_manager() {
             const auto claim = mgr.start_queued(q);
             assert(claim.owner);
             assert(claim.request.slot >= 0 && claim.request.slot < test_c + kPrefetch);
-            assert(mgr.complete(claim.request));
+            const bool completed = mgr.complete(claim.request);
+            assert(completed);
         }
         // Demand step with 7 rows x 8 experts (56 experts) overlapping prefetched set
         std::vector<int32_t> demand(56);
@@ -516,7 +446,8 @@ static void test_scratch_reuse_and_slot_manager() {
                 }
             }
             for (const auto & req : to_load) {
-                assert(mgr.complete(req));
+                const bool completed = mgr.complete(req);
+                assert(completed);
             }
             for (int32_t e : demand) {
                 const auto obs = mgr.lookup(e);
@@ -532,66 +463,91 @@ static void test_scratch_reuse_and_slot_manager() {
 }
 
 static void test_warm_threads_policy() {
-    // Auto mode (env_threads <= 0): large prefill (>=256) throttled to 1 thread; short prompts use 2
-    assert(resolve_prefill_warm_threads(0, 8, 1024, 172) == 1);
-    assert(resolve_prefill_warm_threads(0, 8, 512, 172) == 1);
-    assert(resolve_prefill_warm_threads(0, 8, 256, 172) == 1);
-    assert(resolve_prefill_warm_threads(0, 8, 255, 172) == 2);
-    assert(resolve_prefill_warm_threads(0, 8, 128, 120) == 2);
-    assert(resolve_prefill_warm_threads(0, 1, 128, 120) == 1);
-    assert(resolve_prefill_warm_threads(0, 8, 128, 1) == 1);
-    assert(resolve_prefill_warm_threads(0, 8, 512, 0) == 0);
-    // Explicit override (1..4)
-    assert(resolve_prefill_warm_threads(4, 8, 512, 172) == 4);
-    assert(resolve_prefill_warm_threads(2, 8, 512, 172) == 2);
-    assert(resolve_prefill_warm_threads(8, 8, 512, 172) == 4); // capped at 4
-    assert(resolve_prefill_warm_threads(3, 2, 512, 172) == 2); // capped at io_threads
+    using llama_moe::config::resolve_prefill_warm_threads;
 
-    std::printf("[PASS] test_warm_threads_policy\n");
+    // Automatic selection is bounded by the IO pool, four workers and available jobs.
+    assert(resolve_prefill_warm_threads( 0, 8, 172) == 4);
+    assert(resolve_prefill_warm_threads(-1, 8, 172) == 4);
+    assert(resolve_prefill_warm_threads( 0, 2, 172) == 2);
+    assert(resolve_prefill_warm_threads( 0, 1, 120) == 1);
+    assert(resolve_prefill_warm_threads( 0, 0, 120) == 1);
+    assert(resolve_prefill_warm_threads( 0, 8,   1) == 1);
+    assert(resolve_prefill_warm_threads( 0, 8,   0) == 0);
+    assert(resolve_prefill_warm_threads( 2, 8, 172) == 2);
+    assert(resolve_prefill_warm_threads( 8, 8, 172) == 4);
+    assert(resolve_prefill_warm_threads( 3, 2, 172) == 2);
+    assert(resolve_prefill_warm_threads( 4, 8,   2) == 2);
+    assert(resolve_prefill_warm_threads( 4, 8,   0) == 0);
 }
 
 static void test_model_config_isolation() {
-    // 1. Qwen4 Q2_K 16GB single-HTP text default -> non-uniform windows + all_rows=256
-    assert(resolve_qwen4_default_layer_windows(true, false, "", -1, false, 172, 16, 1, true)
-           == kExpectedQwen4LayerWindows);
-    assert(resolve_prefill_prefetch_all_rows(true, true) == 256);
+    using minicpm47::LayerWindows;
+    using minicpm47::prefill_prefetch_all_rows;
+    using nlohmann::json;
 
-    // 2. Qwen4 Q2_K 16GB dual-HTP (SM8750) -> stays uniform (no per-DSP imbalance!)
-    assert(resolve_qwen4_default_layer_windows(true, false, "", -1, false, 172, 16, 2, true).empty());
+    const json defaults = json::object();
+    const json custom = {{"prefill_prefetch_all_rows", 256}, {"layer_windows", "0:180,39:140"}};
+    const json uniform = {{"prefill_prefetch_all_rows", 0}, {"layer_windows", ""}};
+    assert(prefill_prefetch_all_rows(defaults) == 512);
+    assert(prefill_prefetch_all_rows(custom) == 256);
+    assert(prefill_prefetch_all_rows(uniform) == 0);
 
-    // 3. Qwen4 Q2_K 16GB eager_mmproj / vision step-down (W156/P12) -> stays uniform
-    assert(resolve_qwen4_default_layer_windows(true, false, "", -1, false, 156, 12, 1, true).empty());
+    // Only the opt-in Qwen4 Q2_K 16 GB single-HTP text profile gets built-in windows.
+    const auto automatic = LayerWindows::from_config(defaults);
+    assert(automatic.resolve(true, -1, false, 172, 16, 1, true) == kExpectedQwen4LayerWindows);
+    assert(automatic.resolve(true, -1, false, 172, 16, 2, true).empty());
+    assert(automatic.resolve(true, -1, false, 156, 12, 1, true).empty());
+    assert(automatic.resolve(true, 160, false, 160, 16, 1, true).empty());
+    assert(automatic.resolve(true, -1, true, 172, 16, 1, true).empty());
+    assert(automatic.resolve(true, -1, false, 172, 16, 1, false).empty());
+    assert(automatic.resolve(false, -1, false, 112, 8, 1, true).empty());
+    assert(automatic.resolve(false, -1, false, 80, 8, 1, true).empty());
+    assert(automatic.resolve(false, -1, false, 172, 16, 1, true).empty());
+    assert(LayerWindows::from_config(uniform).resolve(true, -1, false, 172, 16, 1, true).empty());
+    assert(LayerWindows::from_config(custom).resolve(true, -1, false, 172, 16, 1, true) == "0:180,39:140");
 
-    // 4. Explicit runtime.json "layer_windows": "" forces uniform; custom string wins
-    assert(resolve_qwen4_default_layer_windows(true, true, "", -1, false, 172, 16, 1, true).empty());
-    assert(resolve_qwen4_default_layer_windows(true, true, "0:180,39:140", -1, false, 172, 16, 1, true)
-           == "0:180,39:140");
+    // Sequential model loads in this process must replace both environment values.
+    auto load = [](const json & config, bool qwen4, bool paging = false) {
+        const auto windows = LayerWindows::from_config(config);
+        const auto widths = windows.resolve(qwen4, -1, false, 172, 16, 1, true);
+        minicpm47::apply_layer_windows(widths, paging);
+        minicpm47::apply_prefetch_all_rows(prefill_prefetch_all_rows(config));
+        return windows.custom();
+    };
+    auto expect = [](const char * rows, const char * widths) {
+        const char * actual_rows = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+        const char * actual_widths = std::getenv("LLAMA_MOE_LAYER_WINDOWS");
+        assert(actual_rows && std::strcmp(actual_rows, rows) == 0);
+        assert(widths ? actual_widths && std::strcmp(actual_widths, widths) == 0 : !actual_widths);
+    };
 
-    // 5. Explicit cache_slots or prefetch override or env disable -> stays uniform
-    assert(resolve_qwen4_default_layer_windows(true, false, "", 160, false, 160, 16, 1, true).empty());
-    assert(resolve_qwen4_default_layer_windows(true, false, "", -1, true, 172, 16, 1, true).empty());
-    assert(resolve_qwen4_default_layer_windows(true, false, "", -1, false, 172, 16, 1, false).empty());
-
-    // 6. Qwen4 Q2_K 12GB -> stays uniform, all_rows=256
-    assert(resolve_qwen4_default_layer_windows(false, false, "", -1, false, 112, 8, 1, true).empty());
-    assert(resolve_prefill_prefetch_all_rows(true, true) == 256);
-
-    // 7. MiniCPM-V-4.7 & Qwen3.5 (qwen4=false -> qwen4_q2k=false, qwen4_q2k_16g=false) -> 100% untouched!
-    assert(resolve_qwen4_default_layer_windows(false, false, "", -1, false, 80, 8, 1, true).empty());
-    assert(resolve_qwen4_default_layer_windows(false, false, "", -1, false, 172, 16, 1, true).empty());
-    assert(resolve_prefill_prefetch_all_rows(false, false) == 512);
-    assert(resolve_prefill_prefetch_all_rows(false, true) == 512);
-
-    std::printf("[PASS] test_model_config_isolation (MiniCPM-V-4.7 & Qwen3.5 100%% untouched)\n");
+    const bool builtin_is_custom = load(defaults, true);
+    assert(!builtin_is_custom);
+    expect("512", kExpectedQwen4LayerWindows);
+    minicpm47::reset_vision_layer_windows(builtin_is_custom);
+    expect("512", nullptr);
+    const bool overridden = load(custom, true);
+    assert(overridden);
+    expect("256", "0:180,39:140");
+    minicpm47::reset_vision_layer_windows(overridden);
+    expect("256", "0:180,39:140");
+    const bool explicit_uniform = load(uniform, true);
+    assert(!explicit_uniform);
+    expect("0", nullptr);
+    load(custom, true);
+    load(defaults, false);
+    expect("512", nullptr);
+    load(custom, true);
+    expect("256", "0:180,39:140");
+    load(custom, true, true);
+    expect("256", nullptr);
+    load(defaults, true);
+    expect("512", kExpectedQwen4LayerWindows);
 }
 
 } // namespace
 
-int main(int argc, char ** argv) {
-    const std::string runtime_cpp = argc > 1
-        ? argv[1]
-        : "Android-App/MobiInfer-Android/app/src/main/cpp/minicpm47_runtime.cpp";
-    verify_runtime_cpp_sync(runtime_cpp);
+int main() {
     test_nonuniform_windows_and_phase_reuse_geometry();
     test_scratch_reuse_and_slot_manager();
     test_warm_threads_policy();

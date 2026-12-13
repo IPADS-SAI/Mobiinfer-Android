@@ -1,0 +1,81 @@
+#pragma once
+
+#include <nlohmann/json.hpp>
+
+#include <cstdlib>
+#include <string>
+
+namespace minicpm47 {
+
+inline constexpr int default_prefill_prefetch_all_rows = 512;
+
+inline int prefill_prefetch_all_rows(const nlohmann::json & config) {
+    return config.value("prefill_prefetch_all_rows", default_prefill_prefetch_all_rows);
+}
+
+inline void apply_prefetch_all_rows(int rows) {
+    setenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", std::to_string(rows).c_str(), 1);
+}
+
+// Default 40-layer non-uniform decode window profile for Qwen4-35B-A3B Q2_K 16GB+
+// single-HTP text mode (W172/P16, phase_reuse=1, 2 prefill banks = 512 slots):
+//   - Exact same total decode cache slots: sum = 6,880 = 40 * 172 (ZERO extra RAM!)
+//   - Dispersed early/mid layers (0..21) boosted to 184..204 slots (200..220 w/ P16)
+//   - Concentrated late layers (24..36) trimmed to 132..148 slots (all >= 132 >> 64)
+//   - Tail layers (37..39) sized 156,156,152 -> view widths 172+172+168 = 512 EXACTLY,
+//     aligning tail-placed 2-bank phase_reuse [7008, 7520) cleanly on the layer 36/37
+//     boundary so all 37/40 layers (0..36) retain prefill-warm + prefill RAM-hit!
+inline constexpr char kQwen4Q2k16gDefaultLayerWindows[] =
+    "0:204,1:204,2:204,3:204,"
+    "4:196,5:196,6:196,7:196,8:196,9:196,10:196,11:196,"
+    "12:192,13:192,14:192,15:192,16:192,17:192,18:192,19:192,"
+    "20:184,21:184,22:164,23:164,"
+    "24:148,25:148,26:148,27:148,"
+    "28:136,29:136,30:136,31:136,32:136,"
+    "33:132,34:132,35:132,36:132,"
+    "37:156,38:156,39:152";
+
+struct LayerWindows {
+    bool specified = false;
+    std::string value;
+
+    static LayerWindows from_config(const nlohmann::json & config) {
+        return {config.contains("layer_windows"), config.value("layer_windows", std::string())};
+    }
+
+    bool custom() const {
+        return specified && !value.empty();
+    }
+
+    std::string resolve(bool qwen4_q2k_16g, int benchmark_cache_slots, bool config_had_prefetch,
+                        int cache_slots, int prefetch, int n_htp, bool allow_builtin) const {
+        if (specified) {
+            // An explicit empty string requests uniform windows.
+            return value;
+        }
+        if (allow_builtin && qwen4_q2k_16g && n_htp == 1 &&
+            benchmark_cache_slots == -1 && !config_had_prefetch &&
+            cache_slots == 172 && prefetch == 16) {
+            return kQwen4Q2k16gDefaultLayerWindows;
+        }
+        return {};
+    }
+};
+
+inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
+    if (widths.empty() || chunk_paging) {
+        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+        return false;
+    }
+    setenv("LLAMA_MOE_LAYER_WINDOWS", widths.c_str(), 1);
+    return true;
+}
+
+// A vision budget change invalidates the text profile but keeps explicit widths.
+inline void reset_vision_layer_windows(bool custom) {
+    if (!custom) {
+        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+    }
+}
+
+} // namespace minicpm47

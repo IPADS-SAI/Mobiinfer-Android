@@ -7,22 +7,27 @@
 //
 // 覆盖：
 //   * O_DIRECT 对齐判据真值表（o_direct × offset%512 × total%512）；
-//   * 临时文件非对齐 O_DIRECT 读：O_DIRECT fd 直接读会 EINVAL，缓冲回退字节正确；
+//   * 独立探测文件系统的非对齐 O_DIRECT 行为，始终验证缓冲读、部分读推进和 EOF；
 //   * 注入「合并读抛异常」：非 managed 的 k 个专家各被读一次；
 //   * 注入「合并读返回 false」：同上；
 //   * managed 合并异常保持 fail-all + rethrow，不逐专家重读。
 
 #include "../src/llama-moe-merge-read-hardening.h"
 
+#include <cerrno>
 #include <cstdio>
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #ifndef _WIN32
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -74,101 +79,113 @@ static bool write_all(int fd, const uint8_t * data, size_t n) {
     size_t done = 0;
     while (done < n) {
         const ssize_t w = write(fd, data + done, n - done);
-        if (w <= 0) return false;
+        if (w <= 0) {
+            return false;
+        }
         done += (size_t) w;
     }
     return true;
 }
 
-static void test_nonaligned_odirect_file() {
-    char path[] = "/tmp/llama-moe-merge-hardening-XXXXXX";
-    const int wfd = mkstemp(path);
-    CHECK(wfd >= 0);
-    if (wfd < 0) return;
-    const size_t n = 8192;
-    std::vector<uint8_t> data(n);
-    for (size_t i = 0; i < n; ++i) {
-        data[i] = (uint8_t) ((i * 37u + 11u) & 0xffu);
-    }
-    CHECK(write_all(wfd, data.data(), data.size()));
-    CHECK(close(wfd) == 0);
+static constexpr size_t span_offset = 17;
+static constexpr size_t a_len = 1500;
+static constexpr size_t b_len = 2500;
 
-    // 生产路径会先用 O_DIRECT fd 尝试合并读；非对齐时退回缓冲实现。
-    // 这里先证明同一个 O_DIRECT fd **不能**直接做非对齐读（否则回退仍是坏的）。
 #ifdef O_DIRECT
-    const int dfd = open(path, O_RDONLY | O_DIRECT);
-    bool odirect_supported = dfd >= 0;
-    if (odirect_supported) {
-        const size_t offset = 17;
-        const size_t total  = 4000;
-        void * aligned = nullptr;
-        CHECK(posix_memalign(&aligned, 4096, total) == 0);
-        struct iovec iov;
-        iov.iov_base = aligned;
-        iov.iov_len  = total;
-        errno = 0;
-        const ssize_t r = preadv(dfd, &iov, 1, (off_t) offset);
-        CHECK(r < 0);   // O_DIRECT 要求 offset/长度对齐 -> EINVAL
-        CHECK(errno == EINVAL);
-        free(aligned);
-        close(dfd);
-    } else {
-        std::printf("skip O_DIRECT direct-read probe (open failed: %s)\n", std::strerror(errno));
-    }
-#else
-    const bool odirect_supported = false;
-    std::printf("skip O_DIRECT direct-read probe (O_DIRECT not defined)\n");
-#endif
-    (void) odirect_supported;
-
-    const size_t offset = 17;
-    const size_t a_len = 1500;
-    const size_t b_len = 2500;
-    CHECK(h::span_needs_buffered_fallback(true, offset, a_len + b_len));
-
-    // 缓冲回退使用无 O_DIRECT 的普通 fd；两个不相交 iovec，验证部分读推进。
-    const int bfd = open(path, O_RDONLY);
-    CHECK(bfd >= 0);
-    if (bfd < 0) {
-        unlink(path);
+// 文件系统可能拒绝非对齐请求，也可能直接返回数据。两者都不改变回退判据。
+static void probe_nonaligned_odirect(const char * path, const uint8_t * expected) {
+    const int fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == EINVAL || err == EOPNOTSUPP) {
+            std::printf("skip O_DIRECT probe: %s\n", std::strerror(err));
+        } else {
+            std::fprintf(stderr, "FAIL open O_DIRECT: %s\n", std::strerror(err));
+            ++failures;
+        }
         return;
     }
-    std::vector<uint8_t> a(a_len, 0), b(b_len, 0);
-    struct iovec iov[2];
-    iov[0].iov_base = a.data();
-    iov[0].iov_len  = a_len;
-    iov[1].iov_base = b.data();
-    iov[1].iov_len  = b_len;
+
+    alignas(4096) uint8_t bytes[a_len + b_len];
+    struct iovec iov = {bytes, sizeof(bytes)};
+    const ssize_t n = preadv(fd, &iov, 1, span_offset);
+    const int err = errno;
+    CHECK(close(fd) == 0);
+    if (n < 0 && err == EINVAL) {
+        std::printf("probe unaligned O_DIRECT rejected (EINVAL)\n");
+    } else if (n == static_cast<ssize_t>(sizeof(bytes))) {
+        CHECK(std::memcmp(bytes, expected, sizeof(bytes)) == 0);
+        std::printf("probe unaligned O_DIRECT returned %zd bytes\n", n);
+    } else {
+        std::fprintf(stderr, "FAIL O_DIRECT preadv returned %zd (%s)\n", n,
+                     n < 0 ? std::strerror(err) : "short read");
+        ++failures;
+    }
+}
+#endif
+
+static void test_buffered_fallback(int fd, const std::vector<uint8_t> & data) {
+    const int before = failures;
+    CHECK(h::span_needs_buffered_fallback(true, span_offset, a_len + b_len));
+    uint8_t a[a_len] = {};
+    uint8_t b[b_len] = {};
+    struct iovec iov[] = {{a, a_len}, {b, b_len}};
     std::vector<struct iovec> scratch;
     try {
-        h::readv_span_buffered_fd(bfd, offset, iov, 2, scratch);
+        h::readv_span_buffered_fd(fd, span_offset, iov, 2, scratch);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "FAIL buffered non-aligned read threw: %s\n", e.what());
         ++failures;
     }
-    CHECK(std::memcmp(a.data(), data.data() + offset, a_len) == 0);
-    CHECK(std::memcmp(b.data(), data.data() + offset + a_len, b_len) == 0);
-    close(bfd);
+    CHECK(std::memcmp(a, data.data() + span_offset, a_len) == 0);
+    CHECK(std::memcmp(b, data.data() + span_offset + a_len, b_len) == 0);
 
-    // 读到文件尾之外必须抛异常（不能静默留下半截数据）。
-    const int efd = open(path, O_RDONLY);
-    CHECK(efd >= 0);
-    if (efd >= 0) {
-        uint8_t tail[1024];
-        struct iovec tiov;
-        tiov.iov_base = tail;
-        tiov.iov_len  = sizeof(tail);
-        bool threw = false;
-        try {
-            h::readv_span_buffered_fd(efd, n - 100, &tiov, 1, scratch);
-        } catch (const std::runtime_error &) {
-            threw = true;
-        }
-        CHECK(threw);
-        close(efd);
+    // 只剩 100 字节。首读填满第一个 iovec，再写入第二个的前 36 字节。
+    // 重试应从第 101 字节开始，在 EOF 抛错，不能覆盖剩余空间。
+    uint8_t tail[1024] = {};
+    struct iovec parts[] = {{tail, 64}, {tail + 64, sizeof(tail) - 64}};
+    bool threw = false;
+    try {
+        h::readv_span_buffered_fd(fd, data.size() - 100, parts, 2, scratch);
+    } catch (const std::runtime_error &) {
+        threw = true;
     }
-    unlink(path);
-    std::printf("ok   non-aligned O_DIRECT buffered fallback (bytes + EOF)\n");
+    CHECK(threw);
+    CHECK(std::memcmp(tail, data.data() + data.size() - 100, 100) == 0);
+    const uint8_t untouched[sizeof(tail) - 100] = {};
+    CHECK(std::memcmp(tail + 100, untouched, sizeof(untouched)) == 0);
+    CHECK(!scratch.empty() && scratch[0].iov_base == tail + 100 && scratch[0].iov_len == sizeof(untouched));
+    if (failures == before) {
+        std::printf("ok   buffered fallback (bytes, partial iovec advance, EOF)\n");
+    }
+}
+
+static void test_nonaligned_file() {
+    const char * tmp = getenv("TMPDIR");
+    std::string path = std::string(tmp && *tmp ? tmp : "/tmp") + "/llama-moe-merge-hardening-XXXXXX";
+    const int fd = mkstemp(&path.front());
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+
+    std::vector<uint8_t> data(8192);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = (uint8_t) ((i * 37u + 11u) & 0xffu);
+    }
+    const bool written = write_all(fd, data.data(), data.size());
+    CHECK(written);
+    if (written) {
+#ifdef O_DIRECT
+        probe_nonaligned_odirect(path.c_str(), data.data() + span_offset);
+#else
+        std::printf("skip O_DIRECT probe (O_DIRECT not defined)\n");
+#endif
+        // mkstemp 的普通 fd 始终可用于缓冲读，preadv 不依赖写入后的文件位置。
+        test_buffered_fallback(fd, data);
+    }
+    CHECK(close(fd) == 0);
+    CHECK(unlink(path.c_str()) == 0);
 }
 
 static void test_merge_exception_fallback() {
@@ -284,7 +301,7 @@ static void test_single_and_merged_success() {
 
 int main() {
     test_truth_table();
-    test_nonaligned_odirect_file();
+    test_nonaligned_file();
     test_merge_exception_fallback();
     test_merge_false_fallback();
     test_managed_fail_all();
