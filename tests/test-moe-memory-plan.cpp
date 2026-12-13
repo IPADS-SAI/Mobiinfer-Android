@@ -184,8 +184,8 @@ static void test_16g_verified_profiles() {
     // Qwen4 Q3_K 16G elastic
     {
         const auto q3 = moe_plan_memory(make_qwen4_q3k(10200, 16, true));
-        CHECK(q3.total_slots >= 100 && q3.total_slots <= 120 && q3.chunk.k == 4,
-              "Qwen4 Q3_K 16G total=%d K=%d", q3.total_slots, q3.chunk.k);
+        CHECK(q3.ubatch == 256 && q3.batch == 512 && q3.total_slots >= 100 && q3.total_slots <= 120 && q3.chunk.k == 4,
+              "Qwen4 Q3_K 16G u=%d b=%d total=%d K=%d", q3.ubatch, q3.batch, q3.total_slots, q3.chunk.k);
         CHECK(q3.estimated_bytes <= 10200LL * kDecMB, "Qwen4 Q3_K 16G within decimal 10.2 GB");
     }
 }

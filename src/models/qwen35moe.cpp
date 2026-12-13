@@ -478,17 +478,26 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
 
-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
-
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
+    std::vector<ggml_tensor *> deferred_conv_cpys;
+    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed,
+            conv_kernel_size, conv_channels, il, &deferred_conv_cpys);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     cb(conv_output_proper, "conv_output_raw", il);
 
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+    ggml_tensor * conv_output_silu = ggml_silu_inplace(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+
+    if (!deferred_conv_cpys.empty()) {
+        ggml_build_forward_expand(gf, conv_output_silu);
+        for (ggml_tensor * cpy : deferred_conv_cpys) {
+            ggml_build_forward_expand(gf, cpy);
+        }
+    }
+
+    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    cb(state, "state_predelta", il);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 

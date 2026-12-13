@@ -111,8 +111,13 @@ inline float default_draft_p_min(const DraftDefaultsInput & in) {
     if (in.is_dspark && in.qwen35) {
         return 0.35f;
     }
-    if (in.is_dflash && in.qwen4 && in.cache_slots > 0 && in.cache_slots <= 64) {
-        return 0.20f;
+    if (in.is_dflash && in.qwen4 && in.cache_slots > 0) {
+        if (!in.is_q2k_layer && in.cache_slots <= 140) {
+            return 0.30f;
+        }
+        if (in.cache_slots <= 64) {
+            return 0.20f;
+        }
     }
     return 0.0f;
 }

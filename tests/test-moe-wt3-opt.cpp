@@ -694,15 +694,14 @@ static void test_speculative_defaults_policy() {
     using minicpm47::default_draft_p_min;
     using minicpm47::resolve_draft_p_min;
 
-    // Qwen4 DFlash2: Q2_K -> n_max=5, Q3_K -> n_max=3; narrow window (1..64) enables cum_p_sel 0.20.
+    // Qwen4 DFlash2: Q2_K -> n_max=5 (narrow window 1..64 enables cum_p_sel 0.20);
+    // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
     {
         DraftDefaultsInput in{};
         in.is_dflash = true;
         in.qwen4 = true;
         in.is_q2k_layer = true;
         assert(default_draft_n_max(in) == 5);
-        in.is_q2k_layer = false;
-        assert(default_draft_n_max(in) == 3);
         in.cache_slots = 172;
         assert(default_draft_p_min(in) == 0.0f);
         in.cache_slots = 65;
@@ -714,6 +713,19 @@ static void test_speculative_defaults_policy() {
         in.cache_slots = 0;
         assert(default_draft_p_min(in) == 0.0f);
         in.cache_slots = -1;
+        assert(default_draft_p_min(in) == 0.0f);
+
+        in.is_q2k_layer = false;
+        assert(default_draft_n_max(in) == 3);
+        in.cache_slots = 141;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 140;
+        assert(default_draft_p_min(in) == 0.30f);
+        in.cache_slots = 120;
+        assert(default_draft_p_min(in) == 0.30f);
+        in.cache_slots = 40;
+        assert(default_draft_p_min(in) == 0.30f);
+        in.cache_slots = 0;
         assert(default_draft_p_min(in) == 0.0f);
     }
 
