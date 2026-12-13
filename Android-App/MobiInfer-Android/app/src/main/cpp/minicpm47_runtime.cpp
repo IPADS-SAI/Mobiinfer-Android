@@ -660,6 +660,10 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     std::string resolved_draft_path = draft_path_cfg;
     bool draft_scan_failed = false;
     if (impl->dspark && !mtp_self && resolved_draft_path.empty()) {
+        // Prefer a DSpark draft over a legacy DFlash draft if both reside in
+        // `dir` (e.g., after an incremental upgrade from DFlash-Q8_0 to DSpark-Q4_0).
+        std::string dspark_candidate;
+        std::string dflash_candidate;
         std::error_code ec;
         std::filesystem::directory_iterator it(dir, ec), end;
         for (; !ec && it != end; it.increment(ec)) {
@@ -667,8 +671,10 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             std::string low = entry.path().filename().string();
             std::transform(low.begin(), low.end(), low.begin(),
                            [](unsigned char c) { return (char) std::tolower(c); });
+            const bool is_dspark_name = low.find("dspark") != std::string::npos;
+            const bool is_dflash_name = !is_dspark_name && low.find("dflash") != std::string::npos;
             if (low.size() > 5 && low.substr(low.size() - 5) == ".gguf" &&
-                (low.find("dspark") != std::string::npos || low.find("dflash") != std::string::npos)) {
+                (is_dspark_name || is_dflash_name)) {
                 std::error_code candidate_ec;
                 if (!entry.is_regular_file(candidate_ec)) {
                     if (candidate_ec) {
@@ -680,10 +686,14 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
                     }
                     continue;
                 }
-                resolved_draft_path = entry.path().filename().string();
-                break;
+                if (is_dspark_name && dspark_candidate.empty()) {
+                    dspark_candidate = entry.path().filename().string();
+                } else if (is_dflash_name && dflash_candidate.empty()) {
+                    dflash_candidate = entry.path().filename().string();
+                }
             }
         }
+        resolved_draft_path = !dspark_candidate.empty() ? dspark_candidate : dflash_candidate;
         if (ec) {
             draft_scan_failed = true;
             LOGw("MoE runtime: cannot scan draft directory '%s': %s (code=%d)",

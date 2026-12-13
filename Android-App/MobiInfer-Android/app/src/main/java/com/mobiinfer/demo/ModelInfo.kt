@@ -472,10 +472,11 @@ data class ModelInfo(
                 defaultImageScaleFactor = 1.0f,
                 totalBytes = 24_632_376_251L
             ),
-            // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: text-only, same
-            // tiled-expert layout as the MiniCPM 4.7 bundle.  Main GGUF and the
-            // DFlash draft live under `models/`, experts under
-            // `experts-htp-tiled/`; all enumerated by the SHA256SUMS manifest.
+            // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: vision + text, same
+            // tiled-expert layout as the MiniCPM 4.7 bundle. Main GGUF and the
+            // fine-tuned Q4_0 DSpark draft (soup1234, ~219 MiB) live under
+            // `models/`, experts under `experts-htp-tiled/`; all enumerated by
+            // the SHA256SUMS manifest.
             ModelInfo(
                 id = "qwen35-35b-a3b",
                 displayName = "Qwen3.5-35B-A3B (Q4_K_M, NPU)",
@@ -483,17 +484,18 @@ data class ModelInfo(
                 ggufFileName = "models/qwen35-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
-                draftFileName = "models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "04d3d59a0b6f0592e1a61b460dcbc4183b98526f1afccf75d5471ad40a557f58",
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 25_064_701_899L
+                totalBytes = 24_873_673_131L
             ),
             // Same Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
-            // dense weights and Q2_K/Q3_K experts, imatrix-weighted. 41 tiled
-            // layers, i.e. the 40 blocks plus the MTP layer.
+            // dense weights and Q2_K/Q3_K experts, imatrix-weighted, paired with
+            // the fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
             ModelInfo(
                 id = "qwen35-35b-a3b-q2k",
                 displayName = "Qwen3.5-35B-A3B (Q2_K, NPU)",
@@ -502,13 +504,14 @@ data class ModelInfo(
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 41,
-                draftFileName = "models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "04d3d59a0b6f0592e1a61b460dcbc4183b98526f1afccf75d5471ad40a557f58",
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 15_056_594_884L,
+                totalBytes = 14_865_566_116L,
                 standardVariant = StandardWeightVariant(
                     msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-q2k",
                     ggufFileName = "Qwen3.5-35B-A3B-Q2_K.gguf",
@@ -521,10 +524,8 @@ data class ModelInfo(
                 )
             ),
             // Same Qwen3.5-35B-A3B Hexagon bundle at the mid quality tier: Q3_K_M
-            // dense weights and experts, imatrix-weighted. 41 tiled layers, i.e.
-            // the 40 blocks plus the MTP layer. Higher precision than the Q2_K
-            // tier at ~33% more disk; measured draft acceptance is slightly lower
-            // than Q2_K on A100, so this tier trades size for fidelity, not speed.
+            // dense weights and experts, imatrix-weighted, paired with the
+            // fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
             ModelInfo(
                 id = "qwen35-35b-a3b-q3km",
                 displayName = "Qwen3.5-35B-A3B (Q3_K_M, NPU)",
@@ -533,13 +534,14 @@ data class ModelInfo(
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 41,
-                draftFileName = "models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "04d3d59a0b6f0592e1a61b460dcbc4183b98526f1afccf75d5471ad40a557f58",
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q3km",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 20_437_786_978L
+                totalBytes = 20_246_758_210L
             ),
             // Qwen3-30B-A3B (qwen3moe) Hexagon bundle: text-only MoE, no draft and
             // no mmproj. Same hexagon-tiled-v1 expert layout (48 layers).
