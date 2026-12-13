@@ -1,6 +1,7 @@
 // Pure decision helpers for pool reclaim / prepare rollback. Kept backend-agnostic
 // so host tests can cover failure branches without a Hexagon device.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace llama_moe {
@@ -71,6 +72,106 @@ inline void pressure_note_release(pressure_gate_state & st, int64_t now_us, int6
 
 inline void pressure_note_restore(pressure_gate_state & st, int64_t now_us, int64_t gap_us) {
     st.next_restore_us = now_us + (gap_us > 0 ? gap_us : 0);
+}
+
+// ── Non-paging memory pressure policy (Issue #28 B10) ─────────────────────
+// Consolidates watermark evaluation, release/restore cooldowns, restore settle
+// hysteresis, and idle fallback-pool trim checks for the !chunk_paging path.
+enum class non_paging_action {
+    hold,
+    release,
+    restore,
+};
+
+struct non_paging_pressure_input {
+    int64_t now_us = 0;
+    long avail_mb = 0;
+    int32_t low_mb = 0;
+    int32_t high_mb = 0;
+    int32_t need_mb = 0;
+    int32_t restore_delay_ms = 0;
+    int32_t restore_step_mb = 0;
+    size_t current_bytes = 0;
+    size_t full_bytes = 0;
+};
+
+struct non_paging_pressure_state {
+    pressure_gate_state gate;
+    int64_t high_since_us = 0;
+};
+
+struct non_paging_decision {
+    non_paging_action action = non_paging_action::hold;
+    size_t target_bytes = 0;
+};
+
+inline non_paging_decision decide_non_paging_pressure(
+        const non_paging_pressure_input & in,
+        non_paging_pressure_state & st) {
+    const bool want_release = in.avail_mb < in.low_mb;
+    const bool want_restore = !want_release && in.current_bytes < in.full_bytes &&
+            in.avail_mb - in.need_mb >= in.high_mb;
+    const auto g = pressure_time_gate(in.now_us, st.gate, want_release, want_restore);
+    if (g == pressure_gate::release) {
+        st.high_since_us = 0;
+        return { non_paging_action::release, (size_t) (in.low_mb - in.avail_mb) << 20 };
+    }
+    if (g == pressure_gate::restore) {
+        bool settle = true;
+        if (in.restore_delay_ms > 0) {
+            if (st.high_since_us == 0) {
+                st.high_since_us = in.now_us;
+            }
+            settle = in.now_us - st.high_since_us >= (int64_t) in.restore_delay_ms * 1000;
+        }
+        if (settle) {
+            const size_t target = in.restore_step_mb > 0 ? ((size_t) in.restore_step_mb << 20) : 0;
+            return { non_paging_action::restore, target };
+        }
+    }
+    return { non_paging_action::hold, 0 };
+}
+
+inline void note_non_paging_release_result(
+        non_paging_pressure_state & st,
+        int64_t now_us,
+        int64_t cooldown_us,
+        size_t freed_bytes) {
+    pressure_note_release(st.gate, now_us, cooldown_us);
+    if (freed_bytes > 0) {
+        pressure_note_restore(st.gate, now_us, cooldown_us);
+    }
+}
+
+inline void note_non_paging_restore_result(
+        non_paging_pressure_state & st,
+        int64_t now_us,
+        size_t target_bytes,
+        int32_t restore_gap_ms,
+        int32_t cooldown_ms,
+        size_t alloc_bytes) {
+    if (alloc_bytes == 0) {
+        return;
+    }
+    st.high_since_us = 0;
+    const int64_t gap_us = (target_bytes > 0 ? (int64_t) restore_gap_ms
+                                             : (int64_t) cooldown_ms) * 1000;
+    pressure_note_restore(st.gate, now_us, gap_us);
+    pressure_note_release(st.gate, now_us, gap_us);
+}
+
+inline bool should_trim_idle_fallback_pool(
+        int32_t pool_base_depth,
+        size_t pool_size,
+        long avail_mb,
+        int32_t low_mb,
+        int32_t pool_trim_mb,
+        int64_t now_us,
+        int64_t next_trim_us) {
+    return pool_base_depth >= 0 &&
+            (int32_t) pool_size > pool_base_depth &&
+            avail_mb >= (long) low_mb + (long) pool_trim_mb &&
+            now_us >= next_trim_us;
 }
 
 } // namespace llama_moe

@@ -1225,16 +1225,7 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
         if (reg) {
             auto * set_abort_callback_fn = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
             if (set_abort_callback_fn) {
-                if (moe_slots && backend.get() == backend_cpu) {
-                    // The CPU custom op reports an expert-load failure before the next split runs.
-                    set_abort_callback_fn(backend.get(), [](void * data) {
-                        auto & ctx = *static_cast<llama_context *>(data);
-                        return ctx.moe_slots->graph_failed() ||
-                            (ctx.abort_callback && ctx.abort_callback(ctx.abort_callback_data));
-                    }, this);
-                } else {
-                    set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
-                }
+                set_abort_callback_fn(backend.get(), this->abort_callback, this->abort_callback_data);
             }
         }
     }
@@ -3205,9 +3196,6 @@ ggml_status llama_context::graph_compute(
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-    if (moe_slots && moe_slots->clear_graph_error()) {
-        status = GGML_STATUS_FAILED;
-    }
     if (status != GGML_STATUS_SUCCESS) {
         if (moe_slots) {
             ggml_backend_sched_synchronize(sched.get());

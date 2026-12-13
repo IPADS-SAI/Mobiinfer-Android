@@ -81,8 +81,6 @@ public:
     void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
                  const ggml_tensor * lookahead_pred = nullptr);
 
-    bool graph_failed() const;
-    bool clear_graph_error();
     void discard_deferred();
 
     /// 累加「图执行期间的专家管理耗时」（`map_custom` 回调内）。
