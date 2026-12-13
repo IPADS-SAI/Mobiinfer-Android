@@ -224,7 +224,7 @@
     <string name="tts_baselm_missing">BaseLM GGUF file missing, please download</string>
     <string name="tts_acoustic_missing">Acoustic GGUF file missing, please download</string>
     <string name="memory_budget_title">Runtime memory budget</string>
-    <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Defaults to 10.2 GB; a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling reserves RAM for Android and cannot exceed 13.0 GB. This is not an OS-enforced process memory limit.</string>
+    <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Defaults to 10.2 GB; a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling is based on device RAM after reserving space for Android. This is not an OS-enforced process memory limit.</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">Use device maximum</string>
     <string name="elastic_resize_title">Elastic expert cache resize</string>

@@ -157,7 +157,6 @@ class LlamaEngine private constructor(
         private const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
         const val MIN_MEMORY_BUDGET_MB = 5200
         const val DEFAULT_MEMORY_BUDGET_MB = 10200
-        const val ABSOLUTE_MAX_MEMORY_BUDGET_MB = 13000
         private const val MEMORY_RESERVE_MB = 3072
 
         // Hard deadlines for the blocking native load path. Mapping the ~19 GB
@@ -205,9 +204,7 @@ class LlamaEngine private constructor(
             val totalMb = (info.totalMem / 1_000_000L).toInt()
             val reserveMb = maxOf(MEMORY_RESERVE_MB, totalMb / 5)
             val usableMb = ((totalMb - reserveMb) / 100) * 100
-            return usableMb
-                .coerceAtLeast(MIN_MEMORY_BUDGET_MB)
-                .coerceAtMost(ABSOLUTE_MAX_MEMORY_BUDGET_MB)
+            return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
         }
 
         fun getMemoryBudgetMb(context: Context): Int {
