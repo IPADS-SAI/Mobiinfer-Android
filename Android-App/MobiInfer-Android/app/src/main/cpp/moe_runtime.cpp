@@ -841,6 +841,31 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         unsetenv("LLAMA_MOE_OWNERSHIP_GROUP");
         unsetenv("LLAMA_MOE_SLAB_EXPERIMENT");
     }
+    const int requested_htp = mobiinfer_htp_session_count();
+    ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
+    ggml_backend_dev_t htp1 = requested_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
+    if (!htp0) {
+        throw std::runtime_error("MoE runtime requires HTP0, but Hexagon backend did not expose HTP0");
+    }
+    int n_htp = requested_htp;
+    if (n_htp > 1 && !htp1) {
+        LOGw("MiniCPM47 runtime: requested %d HTP sessions but HTP1 is unavailable; falling back to single HTP0", n_htp);
+        n_htp = 1;
+    }
+    // Chunk paging requires all three expert tensor families to share one HTP buffer
+    // type; dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1) splits layers across two
+    // buffer types, so force LLAMA_MOE_CHUNK_PAGING=0 (blocking llama-moe-slot's
+    // unset-env default_global auto-enable too) and fall back to standard dynamic window.
+    if (!minicpm47::supports_chunk_paging(arch_supports_elastic, n_htp)) {
+        if (chunk_paging_on) {
+            LOGw("MoE runtime: disabling chunk_paging on dual-HTP (n_htp=%d); falling back to standard dynamic window",
+                 n_htp);
+            chunk_paging_on = false;
+        }
+        setenv("LLAMA_MOE_CHUNK_PAGING", "0", 1);
+        unsetenv("LLAMA_MOE_K8_BACKINGS");
+        unsetenv("LLAMA_MOE_CHUNK_SLOTS");
+    }
     // Budget against the effective engine layout: llama_model::moe_phase_reuse()
     // disables phase reuse whenever dynamic_window is active or arch is unsupported.
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
@@ -962,17 +987,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
-    const int requested_htp = mobiinfer_htp_session_count();
-    ggml_backend_dev_t htp0 = ggml_backend_dev_by_name("HTP0");
-    ggml_backend_dev_t htp1 = requested_htp > 1 ? ggml_backend_dev_by_name("HTP1") : nullptr;
-    if (!htp0) {
-        throw std::runtime_error("MoE runtime requires HTP0, but Hexagon backend did not expose HTP0");
-    }
-    int n_htp = requested_htp;
-    if (n_htp > 1 && !htp1) {
-        LOGw("MiniCPM47 runtime: requested %d HTP sessions but HTP1 is unavailable; falling back to single HTP0", n_htp);
-        n_htp = 1;
-    }
     p.devices = {htp0, htp1, nullptr};
     if (n_htp > 1) {
         p.split_mode = LLAMA_SPLIT_MODE_LAYER;

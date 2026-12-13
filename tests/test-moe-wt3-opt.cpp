@@ -777,6 +777,18 @@ static void test_speculative_defaults_policy() {
     std::printf("[PASS] test_speculative_defaults_policy (Qwen4/Qwen3.5/Sage/MiniCPM n_max & p_min)\n");
 }
 
+static void test_chunk_paging_htp_policy() {
+    using minicpm47::supports_chunk_paging;
+
+    assert(supports_chunk_paging(true, 1));
+    assert(supports_chunk_paging(true, 0));
+    assert(!supports_chunk_paging(true, 2));
+    assert(!supports_chunk_paging(false, 1));
+    assert(!supports_chunk_paging(false, 2));
+
+    std::printf("[PASS] test_chunk_paging_htp_policy (single vs dual HTP chunk_paging guard)\n");
+}
+
 } // namespace
 
 int main() {
@@ -788,6 +800,7 @@ int main() {
     test_expand_predicted_experts_b08();
     test_layer_resize_validation_b09();
     test_speculative_defaults_policy();
+    test_chunk_paging_htp_policy();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }
