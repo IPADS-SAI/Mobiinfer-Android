@@ -1010,7 +1010,7 @@ static inline void compute_row_sort(
     uint32_t k
 ) {
     if (is_top_k) {
-        if (k > 1 && k <= 64 && ne00 > 1024) {
+        if (htp_sort_is_small_top_k_scan(is_top_k, ne00, k)) {
             float out_v[64];
             top_k_scan(cur_values, ne00, k, out_v, cur_indices);
         } else if (k > 64 && ne00 > 1024 && k < ne00) {
@@ -1213,13 +1213,15 @@ static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
     }
 
     struct htp_sort_vtcm_layout layout;
+    const bool compact_indices = total_rows > 1 && htp_sort_is_small_top_k_scan(is_top_k, ne00, k);
     htp_sort_vtcm_layout_build(&layout,
                                total_rows,
                                (uint32_t) kparams->chunk_elems,
                                (uint32_t) kparams->n_chunks,
                                (uint32_t) kparams->merge_elems,
                                (uint32_t) kparams->n_hvx,
-                               (uint32_t) kparams->n_slots);
+                               (uint32_t) kparams->n_slots,
+                               compact_indices);
 
     if (octx->ctx->vtcm_size < layout.total_bytes) {
         FARF(ERROR, "sort: VTCM size too small. Needed %zu, have %zu", layout.total_bytes, octx->ctx->vtcm_size);

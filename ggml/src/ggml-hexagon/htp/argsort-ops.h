@@ -35,6 +35,10 @@ struct htp_sort_vtcm_layout {
     uint32_t n_slots;
 };
 
+static inline bool htp_sort_is_small_top_k_scan(bool is_top_k, uint32_t ne00, uint32_t k) {
+    return is_top_k && k > 1 && k <= 64 && ne00 > 1024;
+}
+
 static inline void htp_sort_vtcm_layout_build(
     struct htp_sort_vtcm_layout * L,
     uint32_t total_rows,
@@ -42,7 +46,8 @@ static inline void htp_sort_vtcm_layout_build(
     uint32_t n_chunks,
     uint32_t merge_elems,
     uint32_t n_hvx,
-    uint32_t n_slots) {
+    uint32_t n_slots,
+    bool compact_indices) {
 
     memset(L, 0, sizeof(*L));
     L->chunk_elems = chunk_elems;
@@ -52,7 +57,7 @@ static inline void htp_sort_vtcm_layout_build(
     L->n_slots     = n_slots;
 
     const size_t values_size  = ((chunk_elems * sizeof(float)) + 127) & ~127;
-    const size_t indices_size = ((chunk_elems * sizeof(int32_t)) + 127) & ~127;
+    const size_t indices_size = compact_indices ? 256u : (((chunk_elems * sizeof(int32_t)) + 127) & ~127);
     L->phase1_slot_size       = ((values_size + indices_size) + 255) & ~255;
 
     size_t off = 0;
@@ -81,19 +86,34 @@ static inline bool htp_sort_solve_layout(
 
     if (total_rows > 1) {
         uint32_t n_hvx = total_rows < n_hvx_max ? total_rows : n_hvx_max;
+        const bool compact_indices = htp_sort_is_small_top_k_scan(is_top_k, ne00, k);
 
-        uint32_t n_vec = (ne00 + 31) / 32;
-        uint32_t n_vec_pow2 = 1;
-        while (n_vec_pow2 < n_vec) n_vec_pow2 <<= 1;
-        uint32_t ne00_padded = n_vec_pow2 * 32;
+        uint32_t ne00_padded;
+        if (compact_indices) {
+            // top_k_scan scans ne00 floats in 32-float HVX chunks and writes only k <= 64 indices.
+            ne00_padded = ((ne00 + 31u) / 32u) * 32u;
+        } else {
+            uint32_t n_vec = (ne00 + 31u) / 32u;
+            uint32_t n_vec_pow2 = 1;
+            while (n_vec_pow2 < n_vec) n_vec_pow2 <<= 1;
+            ne00_padded = n_vec_pow2 * 32u;
+        }
 
         size_t values_size  = ((ne00_padded * sizeof(float)) + 127) & ~127;
-        size_t indices_size = ((ne00_padded * sizeof(int32_t)) + 127) & ~127;
+        size_t indices_size = compact_indices ? 256u : (((ne00_padded * sizeof(int32_t)) + 127) & ~127);
         size_t spad_per_slot = ((values_size + indices_size) + 255) & ~255;
 
-        uint32_t n_slots = 2;
-        if (spad_per_slot * 2 > vtcm_budget) {
-            n_slots = 1;
+        // When total_rows <= n_hvx each HVX thread processes at most 1 row, so a second
+        // double-buffer slot is unused and would only waste VTCM / cap thread count.
+        uint32_t n_slots = (total_rows > n_hvx && spad_per_slot * 2 <= vtcm_budget) ? 2 : 1;
+        if (n_slots == 2 && spad_per_slot * 2 * n_hvx > vtcm_budget) {
+            const uint32_t nhvx_2slot = (uint32_t) (vtcm_budget / (spad_per_slot * 2));
+            const uint32_t nhvx_1slot = (uint32_t) (vtcm_budget / spad_per_slot);
+            const uint32_t cap_2slot = nhvx_2slot < n_hvx ? nhvx_2slot : n_hvx;
+            const uint32_t cap_1slot = nhvx_1slot < n_hvx ? nhvx_1slot : n_hvx;
+            if (cap_1slot > cap_2slot) {
+                n_slots = 1;
+            }
         }
 
         size_t spad_per_hvx = spad_per_slot * n_slots;
@@ -102,7 +122,7 @@ static inline bool htp_sort_solve_layout(
             n_hvx--;
         }
 
-        htp_sort_vtcm_layout_build(layout, total_rows, ne00_padded, 1, 0, n_hvx, n_slots);
+        htp_sort_vtcm_layout_build(layout, total_rows, ne00_padded, 1, 0, n_hvx, n_slots, compact_indices);
         return layout->total_bytes <= vtcm_budget;
     }
 
@@ -134,13 +154,13 @@ static inline bool htp_sort_solve_layout(
         }
     }
 
-    htp_sort_vtcm_layout_build(layout, 1, chunk_elems, n_chunks, merge_elems, n_chunks, 1);
+    htp_sort_vtcm_layout_build(layout, 1, chunk_elems, n_chunks, merge_elems, n_chunks, 1, false);
 
     if (layout->total_bytes > vtcm_budget && n_chunks > 1) {
         n_chunks    = 1;
         chunk_elems = n_vec_pow2 * 32;
         merge_elems = 0;
-        htp_sort_vtcm_layout_build(layout, 1, chunk_elems, n_chunks, merge_elems, 1, 1);
+        htp_sort_vtcm_layout_build(layout, 1, chunk_elems, n_chunks, merge_elems, 1, 1, false);
     }
 
     if (layout->total_bytes > vtcm_budget) {
@@ -148,7 +168,7 @@ static inline bool htp_sort_solve_layout(
     }
 
     if (n_chunks == 1 && layout->phase1_slot_size * 2 <= vtcm_budget) {
-        htp_sort_vtcm_layout_build(layout, 1, chunk_elems, 1, 0, 1, 2);
+        htp_sort_vtcm_layout_build(layout, 1, chunk_elems, 1, 0, 1, 2, false);
     }
 
     return true;
