@@ -1,5 +1,6 @@
 // Host-only unit tests for ggml-hexagon-skel.h (Hexagon skel discovery & fallback).
 #include "ggml-hexagon-skel.h"
+#include "../../../../vendor/sdcpp-hexagon/ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h"
 
 #include <cassert>
 #include <cstdio>
@@ -74,6 +75,13 @@ static void test_discover_skel_arches() {
 
     const std::vector<int> found = ggml_hexagon_discover_skel_arches(tmp.string());
     assert((found == std::vector<int>{ 79, 81, 85 }));
+
+    // Only image skels qualify. The packaged llama v81 must not satisfy this fallback.
+    assert(ggml_hexagon_select_image_skel(83, tmp) == 79);
+    std::ofstream(tmp / "libggml-htp-img-v81.so") << "stub";
+    assert(ggml_hexagon_select_image_skel(83, tmp) == 81);
+    assert(ggml_hexagon_select_image_skel(85, tmp) == 85);
+    assert(ggml_hexagon_select_image_skel(75, tmp) == 75);
 
     fs::remove_all(tmp, ec);
 }

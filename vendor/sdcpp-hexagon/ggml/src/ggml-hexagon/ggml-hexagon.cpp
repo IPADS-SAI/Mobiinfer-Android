@@ -57,6 +57,9 @@
 #include "ggml-alloc.h"
 #include "ggml-common.h"
 #include "ggml-hexagon.h"
+#ifdef __ANDROID__
+#include "ggml-hexagon-image-skel.h"
+#endif
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "htp-opnode.h"
@@ -11112,6 +11115,19 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
                 opt_arch = 85;
             }
+#ifdef __ANDROID__
+            // ImageEngine puts the app's nativeLibraryDir first in this list.
+            // Restrict discovery to that directory and to the image skel family.
+            const char * search_path = getenv("ADSP_LIBRARY_PATH");
+            if (search_path && *search_path) {
+                const auto lib_dir = std::string(search_path, strcspn(search_path, ";"));
+                const int selected = ggml_hexagon_select_image_skel(opt_arch, lib_dir);
+                if (selected != opt_arch) {
+                    GGML_LOG_WARN("ggml-hex: image skel v%d unavailable; falling back to v%d\n", opt_arch, selected);
+                    opt_arch = selected;
+                }
+            }
+#endif
         }
     } else {
         if (str_arch[0] == 'v' || str_arch[0] == 'V') {

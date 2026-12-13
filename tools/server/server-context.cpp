@@ -893,8 +893,11 @@ private:
 
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
-    bool load_model(common_params & params) {
+    bool mmproj_load_failed = false;
+
+    bool load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until = {}) {
         bool is_resume = sleeping;
+        mmproj_load_failed = false;
 
         SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
@@ -1170,7 +1173,17 @@ private:
             }
 
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            if (mctx == nullptr && mparams.use_gpu && std::chrono::steady_clock::now() < mmproj_retry_until) {
+                SRV_WRN("%s\n", "retrying multimodal projector on CPU with the loaded text and draft models");
+                mparams.use_gpu = false;
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+                if (mctx != nullptr) {
+                    params_base.mmproj_use_gpu = false;
+                    params.mmproj_use_gpu = false;
+                }
+            }
             if (mctx == nullptr) {
+                mmproj_load_failed = true;
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
             }
@@ -4137,8 +4150,12 @@ private:
 server_context::server_context() : impl(new server_context_impl()) {}
 server_context::~server_context() = default;
 
-bool server_context::load_model(common_params & params) {
-    return impl->load_model(params);
+bool server_context::load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until) {
+    return impl->load_model(params, mmproj_retry_until);
+}
+
+bool server_context::mmproj_load_failed() const {
+    return impl->mmproj_load_failed;
 }
 
 void server_context::start_loop() {

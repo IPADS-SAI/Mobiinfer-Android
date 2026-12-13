@@ -1221,8 +1221,8 @@ bool MiniCPM47Runtime::start() {
     impl->last_error.clear();
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
     common_log_set_timestamps(common_log_main(), true);
-    // Keep serial load retries safely below LlamaEngine.PREPARE_TIMEOUT_SECONDS (120s)
-    // so a slow failure cannot exhaust the timeout and poison the engine until restart.
+    // Avoid starting a retry late in LlamaEngine's 120s prepare window.
+    // These admission limits do not interrupt a synchronous model load.
     constexpr int64_t kStartRetryBudgetMs  = 60'000;
     constexpr int64_t kStartMaxEstimatedMs = 95'000;
     using steady_clock = std::chrono::steady_clock;
@@ -1242,7 +1242,13 @@ bool MiniCPM47Runtime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
-        const bool ok = impl->server->load_model(impl->params);
+        const auto mmproj_retry_until = impl->vision_htp
+            ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
+            : steady_clock::time_point{};
+        const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
+        if (ok && has_mmproj) {
+            impl->vision_htp = impl->params.mmproj_use_gpu;
+        }
         return { ok, elapsed_ms_since(attempt_tp) };
     };
 
@@ -1266,20 +1272,14 @@ bool MiniCPM47Runtime::start() {
          impl->memory_budget_mb, impl->cache_slots, impl->params.image_min_tokens,
          impl->params.image_max_tokens);
     auto [loaded, last_attempt_ms] = run_attempt();
-    if (!loaded && impl->dspark && within_retry_budget(last_attempt_ms, "no-draft")) {
+    if (!loaded && impl->dspark && !impl->server->mmproj_load_failed() &&
+        within_retry_budget(last_attempt_ms, "no-draft")) {
         LOGw("MoE runtime: model initialization failed with speculative decoding enabled; "
              "retrying without it (see preceding loader errors for cause)");
         impl->server.reset();
         impl->dspark = false;
         impl->params.speculative.types.clear();
         impl->params.speculative.draft.mparams.path.clear();
-        std::tie(loaded, last_attempt_ms) = run_attempt();
-    }
-    if (!loaded && impl->vision_htp && has_mmproj && !retry_budget_exceeded && within_retry_budget(last_attempt_ms, "vision-cpu")) {
-        LOGw("MoE runtime: load_model failed with vision on HTP; retrying with vision projector on CPU");
-        impl->server.reset();
-        impl->vision_htp = false;
-        impl->params.mmproj_use_gpu = false;
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
     if (!loaded) {
