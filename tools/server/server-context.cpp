@@ -2733,8 +2733,21 @@ private:
 
     int32_t prefill_batch_limit(const server_slot & slot, int32_t capacity) const {
         const int32_t remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
-        const int32_t tail = prefill_warm_tail();
+        int32_t tail = prefill_warm_tail();
         if (tail > 0) capacity = std::min(capacity, params_base.n_ubatch);
+        if (params_base.prefill_short_batch > 0 &&
+                slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->tokens.has_media()) {
+            const int32_t ubatch = llama_n_ubatch(ctx_tgt);
+            const int32_t uncached = slot.task->n_tokens() - slot.n_prompt_tokens_cache;
+            // Keep the choice for the full request, including the final prompt chunk.
+            const int32_t limit = uncached <= ubatch ? params_base.prefill_short_batch : ubatch;
+            if (slot.n_prompt_tokens_processed == 0) {
+                SLT_INF(slot, "adaptive prefill: uncached=%d cached=%d chunk_limit=%d\n",
+                        uncached, slot.n_prompt_tokens_cache, limit);
+            }
+            capacity = std::min({capacity, limit, ubatch});
+            tail = std::min(tail, capacity);
+        }
         if (tail > 0 && remaining > capacity && remaining - capacity < tail) {
             return remaining - tail;
         }

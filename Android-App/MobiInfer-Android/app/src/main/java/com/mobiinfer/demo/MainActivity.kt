@@ -47,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.onCompletion
@@ -260,7 +261,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupRecyclerView() {
         chatAdapter = ChatAdapter(MarkdownRenderer.create(this))
         lifecycleScope.launch {
-            LlamaEngine.backendProbedFlow.collect {
+            combine(LlamaEngine.backendProbedFlow, LlamaEngine.htpLoadRejectedFlow) { _, _ -> Unit }.collect {
                 val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
                 if (index >= 0) chatAdapter.notifyItemChanged(index)
             }

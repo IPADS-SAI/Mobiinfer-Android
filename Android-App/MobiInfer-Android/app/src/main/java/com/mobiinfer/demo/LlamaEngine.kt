@@ -78,9 +78,8 @@ class LlamaEngine private constructor(
         private val _backendProbed = MutableStateFlow(false)
         val backendProbedFlow: StateFlow<Boolean> = _backendProbed.asStateFlow()
 
-        @Volatile
-        internal var htpProbeLoadRejected = false
-            private set
+        private val _htpLoadRejected = MutableStateFlow(false)
+        internal val htpLoadRejectedFlow: StateFlow<Boolean> = _htpLoadRejected.asStateFlow()
 
         @Volatile
         private var backendInitError: Throwable? = null
@@ -2546,7 +2545,7 @@ class LlamaEngine private constructor(
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
                 backendInitError = null
                 activeBackendDescription = probedDesc
-                htpProbeLoadRejected = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
+                _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
@@ -2579,8 +2578,13 @@ class LlamaEngine private constructor(
 
     private external fun consumeHtpLoadRejection(): Boolean
 
-    private fun modelLoadFailure(message: String): RuntimeException =
-        if (consumeHtpLoadRejection()) HtpLoadException(message) else RuntimeException(message)
+    private fun modelLoadFailure(message: String): RuntimeException {
+        if (consumeHtpLoadRejection()) {
+            _htpLoadRejected.value = true
+            return HtpLoadException(message)
+        }
+        return RuntimeException(message)
+    }
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null) =
         withContext(llamaDispatcher) {
@@ -2665,6 +2669,7 @@ class LlamaEngine private constructor(
                     .getOrDefault(getActiveBackendDescription())
                 loadedBackend = actualBackend
                 loadedBackendDescription = actualDesc
+                if (actualBackend.isHexagonNpu) _htpLoadRejected.value = false
                 Log.i(TAG, "Model loaded on $actualBackend ($actualDesc)!")
                 DebugLogBridge.dump(
                     "backend",

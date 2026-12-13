@@ -111,14 +111,14 @@ static MoeMemoryProbe make_minicpm_q3(int budget_mb, int64_t ram_gb, bool elasti
 }
 
 static void test_16g_verified_profiles() {
-    // Qwen4 Q2_K non-elastic: decimal 10.2 GB -> W=176..180, u512/b1024, 2 prefill banks
+    // Qwen4 Q2_K non-elastic: account for u1024 within the same 10.2 GB budget.
     {
         const auto plan = moe_plan_memory(make_qwen4_q2k(10200, 16, /*elastic=*/false));
-        CHECK(plan.total_slots >= 176 && plan.total_slots <= 184,
+        CHECK(plan.total_slots == 160,
               "Qwen4 Q2_K 16G OOB total=%d", plan.total_slots);
-        CHECK(plan.prefetch == 16 && plan.cache_slots == plan.total_slots - 16,
+        CHECK(plan.prefetch == 12 && plan.cache_slots == plan.total_slots - 12,
               "Qwen4 Q2_K 16G OOB cache=%d pf=%d", plan.cache_slots, plan.prefetch);
-        CHECK(plan.ubatch == 512 && plan.batch == 1024 && plan.prefill_banks == 2,
+        CHECK(plan.ubatch == 1024 && plan.batch == 1024 && plan.prefill_banks == 2,
               "Qwen4 Q2_K 16G OOB ubatch=%d batch=%d banks=%d", plan.ubatch, plan.batch, plan.prefill_banks);
         CHECK(plan.estimated_bytes <= 10200LL * kDecMB,
               "Qwen4 Q2_K 16G OOB within decimal 10.2 GB");
