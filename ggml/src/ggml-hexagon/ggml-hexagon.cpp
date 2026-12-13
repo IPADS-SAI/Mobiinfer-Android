@@ -4882,6 +4882,15 @@ static bool ggml_backend_hexagon_mark_moe_expert_compact(ggml_backend_buffer_typ
     return true;
 }
 
+static void ggml_backend_hexagon_unmark_moe_expert_compact(ggml_backend_buffer_type_t buft, ggml_tensor * tensor) {
+    GGML_UNUSED(buft);
+    if (!tensor || !ggml_hexagon_tensor_is_pending_compact(tensor)) {
+        return;
+    }
+    ggml_hexagon_tensor_forget_pending_compact(tensor);
+    tensor->extra = nullptr;
+}
+
 static size_t ggml_backend_hexagon_moe_expert_slot_size(const ggml_tensor * tensor) {
     if (!tensor || !tensor->buffer || !ggml_backend_buffer_is_hexagon(tensor->buffer) ||
             tensor->ne[2] <= 0 || tensor->ne[3] != 1 || !htp_is_tiled_weight_type(tensor->type)) {
@@ -5684,6 +5693,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_mark_moe_expert_compact") == 0) {
         return (void *) ggml_backend_hexagon_mark_moe_expert_compact;
+    }
+    if (strcmp(name, "ggml_backend_unmark_moe_expert_compact") == 0) {
+        return (void *) ggml_backend_hexagon_unmark_moe_expert_compact;
     }
     if (strcmp(name, "ggml_backend_moe_expert_slot_size") == 0) {
         return (void *) ggml_backend_hexagon_moe_expert_slot_size;

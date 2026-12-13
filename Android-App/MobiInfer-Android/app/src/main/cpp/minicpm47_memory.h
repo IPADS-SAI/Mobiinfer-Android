@@ -164,6 +164,54 @@ inline MoeChunkGeometry moe_select_chunk_geometry(
     return best;
 }
 
+// Over-provisioned virtual chunk geometry (K=4, keeping MUL_MAT_ID_SLAB_NX fused)
+// paired with an exact physical resident chunk budget <= n_layers * phys_avg_w.
+// Unallocated chunks consume zero RAM and zero DSP mappings. Using a balanced
+// ~1.22x virtual ceiling guarantees every layer keeps a 3-chunk floor (120-156
+// slots, avoiding cold-layer cache starvation) while lifting the 8-18 hottest
+// high-entropy layers (L00-L04, L39, etc.) to 4 chunks (160-208 slots) within
+// the exact same physical RAM budget.
+inline MoeChunkGeometry moe_select_nonuniform_chunk_geometry(
+        int phys_avg_w, int prefetch, int verify_rows, int n_expert_used,
+        int n_expert, int n_layers, int & out_budget_chunks) {
+    out_budget_chunks = 0;
+    MoeChunkGeometry best{};
+    const int eff_used = n_expert_used > 0 ? n_expert_used : 8;
+    const int eff_expert = n_expert > 0 ? n_expert : 256;
+    const int eff_rows = std::clamp(verify_rows, 1, 8);
+    const int eff_layers = n_layers > 0 ? n_layers : 40;
+    if (eff_expert < 128 || phys_avg_w < 112 || phys_avg_w > 200) {
+        return best;
+    }
+    const int need_base = std::min(eff_rows * eff_used, eff_expert) + std::max(0, prefetch);
+    const int max_cs = std::min(64, eff_expert / 4);
+    const int total_phys_slots = eff_layers * phys_avg_w;
+    // Pick the largest 4-slot-aligned chunk size around ~1.22x phys_avg_w/4 that
+    // guarantees a 3-chunk floor for all layers plus >= 6 hot 4-chunk layers,
+    // while keeping base_chunks <= 2 (so elastic shrink still has >= 1-2 reclaimable chunks).
+    int target_cs = (((phys_avg_w * 124) / 400 + 2) / 4) * 4;
+    target_cs = std::clamp(target_cs, 32, max_cs);
+    for (int cs = target_cs; cs >= 32; cs -= 4) {
+        if (4 * cs <= phys_avg_w) {
+            break;
+        }
+        const int base_c = (need_base + cs - 1) / cs;
+        if (base_c > 2) {
+            continue;
+        }
+        const int budget_chunks = total_phys_slots / cs;
+        if (budget_chunks >= 3 * eff_layers + 6 && budget_chunks < 4 * eff_layers) {
+            best.k = 4;
+            best.chunk_slots = cs;
+            best.base_chunks = base_c;
+            best.total_slots = 4 * cs;
+            out_budget_chunks = budget_chunks;
+            return best;
+        }
+    }
+    return best;
+}
+
 inline int moe_prefetch_for_window(int total_w) {
     if (total_w >= 172) return 16;
     if (total_w >= 120) return 12;

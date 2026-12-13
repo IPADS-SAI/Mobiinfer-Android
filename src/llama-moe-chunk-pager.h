@@ -368,6 +368,7 @@ public:
     // shed concentrated late layers before shrinking dispersed early/mid layers.
     void set_evict_priority(std::vector<int32_t> priority);
     const std::vector<int32_t> & evict_priority() const { return evict_priority_; }
+    bool has_evict_priority() const { return evict_priority_.size() == (size_t) n_layers_; }
 
     // ── 诊断 ────────────────────────────────────────────────────────────────
     struct stats {

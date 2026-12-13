@@ -71,6 +71,7 @@ static void unset_managed_elastic_envs() {
         "LLAMA_MOE_CHUNK_PAGING",
         "LLAMA_MOE_CHUNK_SLOTS",
         "LLAMA_MOE_CHUNK_BUDGET_MB",
+        "LLAMA_MOE_CHUNK_BUDGET_CHUNKS",
         "LLAMA_MOE_CHUNK_MAX_MAPS",
         "LLAMA_MOE_CHUNK_PREALLOC",
         "LLAMA_MOE_CHUNK_SHRINK_LOW_MB",
@@ -181,6 +182,7 @@ struct MoeRuntime::Impl {
     bool custom_prefetch_override = false;
     bool custom_chunk_slots_override = false;
     bool custom_k8_backings_override = false;
+    bool custom_budget_chunks_override = false;
     bool auto_prefill_banks_eligible = false;
     int min_quant_group_layers = 0;
     int prefill_banks = 1;
@@ -297,9 +299,13 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
         }
     }
     // 2. Measure actual on-disk layer_NNN.bin sizes (handles Q2_K/Q3_K/Q4_K_M & mixed quant).
+    // llama-moe-slot skips trailing nextn_predict_layers (e.g. layer_040.bin on 41-layer
+    // Qwen3.5 / Sage MTP bundles) in non-MTP contexts, so exclude that unused MTP file
+    // from active layer count and expert RAM accounting.
     int n_files = 0;
     int64_t total_bytes = 0;
     int64_t layer0_bytes = 0;
+    int64_t layer40_bytes = 0;
     for (const auto & entry : std::filesystem::directory_iterator(root, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         const std::string name = entry.path().filename().string();
@@ -313,14 +319,19 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
         total_bytes += sz;
         if (name == "layer_000.bin") {
             layer0_bytes = sz;
+        } else if (name == "layer_040.bin") {
+            layer40_bytes = sz;
         }
     }
     if (n_files > 0) {
-        // Every layer_NNN.bin in the bundle (including layer_040.bin on 41-layer
-        // Qwen3.5 / Sage bundles) allocates decode-window / chunk-paging backing in
-        // llama-moe-slot regardless of whether self-MTP is active.
-        probe.n_active_layers = n_files;
-        probe.total_expert_bytes = total_bytes;
+        int active_files = n_files;
+        int64_t active_bytes = total_bytes;
+        if (n_files == 41 && layer40_bytes > 0 && (arch == "qwen35moe" || arch == "qwen4exp")) {
+            active_files = 40;
+            active_bytes = std::max<int64_t>(layer0_bytes, total_bytes - layer40_bytes);
+        }
+        probe.n_active_layers = active_files;
+        probe.total_expert_bytes = active_bytes;
         probe.layer0_bytes = layer0_bytes > 0 ? layer0_bytes : (probe.total_expert_bytes / probe.n_active_layers);
     }
     return arch;
@@ -330,7 +341,11 @@ static bool apply_planned_window_envs(int & cache_slots, int & prefetch,
                                       const MoeChunkGeometry & chunk,
                                       bool chunk_paging_on,
                                       bool explicit_chunk_slots,
-                                      bool explicit_k8_backings) {
+                                      bool explicit_k8_backings,
+                                      bool explicit_budget_chunks = false) {
+    if (!explicit_budget_chunks) {
+        unsetenv("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
+    }
     const bool any_chunk_override = explicit_chunk_slots || explicit_k8_backings;
     if (chunk_paging_on && any_chunk_override) {
         // Respect ONLY explicitly supplied overrides and stay within the planned
@@ -705,6 +720,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     apply_debug_env_override("debug.mobiinfer.chunk_slots", "LLAMA_MOE_CHUNK_SLOTS");
     apply_debug_env_override("debug.mobiinfer.chunk_budget_mb", "LLAMA_MOE_CHUNK_BUDGET_MB");
+    apply_debug_env_override("debug.mobiinfer.chunk_budget_chunks", "LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     apply_debug_env_override("debug.mobiinfer.chunk_max_maps", "LLAMA_MOE_CHUNK_MAX_MAPS");
     apply_debug_env_override("debug.mobiinfer.chunk_prealloc", "LLAMA_MOE_CHUNK_PREALLOC");
     apply_debug_env_override("debug.mobiinfer.chunk_shrink_low_mb", "LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
@@ -865,6 +881,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         setenv("LLAMA_MOE_CHUNK_PAGING", "0", 1);
         unsetenv("LLAMA_MOE_K8_BACKINGS");
         unsetenv("LLAMA_MOE_CHUNK_SLOTS");
+        unsetenv("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     }
     // Budget against the effective engine layout: llama_model::moe_phase_reuse()
     // disables phase reuse whenever dynamic_window is active or arch is unsupported.
@@ -1107,6 +1124,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const int verify_rows = (!p.speculative.types.empty() && p.speculative.draft.n_max > 0)
         ? std::clamp(p.speculative.draft.n_max + 1, 1, 8)
         : 1;
+    int physical_cache_slots = impl->cache_slots;
     if (chunk_paging_on) {
         dynamic_window = true;
         unsetenv("LLAMA_MOE_SLAB_EXPERIMENT");
@@ -1119,31 +1137,61 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (impl->ready && !std::getenv("LLAMA_MOE_PF_PROBATION")) {
             setenv("LLAMA_MOE_PF_PROBATION", "1", 1);
         }
-        if (qwen4 && !std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
-            setenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", minicpm47::kQwen4Q2k16gDefaultLayerWindows, 1);
+        if (!std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
+            if (qwen4) {
+                setenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", minicpm47::kQwen4ChunkEvictWeights, 1);
+            } else if (qwen35) {
+                setenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS", minicpm47::kQwen35ChunkEvictWeights, 1);
+            }
         }
         const char * env_cs = std::getenv("LLAMA_MOE_CHUNK_SLOTS");
         const char * env_k8 = std::getenv("LLAMA_MOE_K8_BACKINGS");
+        const char * env_bmb = std::getenv("LLAMA_MOE_CHUNK_BUDGET_MB");
+        const char * env_bch = std::getenv("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
         impl->custom_chunk_slots_override = (env_cs && *env_cs);
         impl->custom_k8_backings_override = (env_k8 && *env_k8);
+        impl->custom_budget_chunks_override = (env_bch && *env_bch);
         const bool any_chunk_override = impl->custom_chunk_slots_override || impl->custom_k8_backings_override;
+        const bool any_budget_override = (env_bmb && *env_bmb) || impl->custom_budget_chunks_override;
+        const char * env_ew = std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS");
         const int total_w = impl->cache_slots + prefetch;
         if (!any_chunk_override) {
-            const auto geom = moe_select_chunk_geometry(
-                total_w, prefetch, verify_rows, probe.n_expert_used, probe.n_expert);
-            if (geom.k > 0 && geom.chunk_slots > 0) {
+            int nonunif_budget_chunks = 0;
+            MoeChunkGeometry geom{};
+            const bool allow_nonunif = (qwen4 || qwen35) && !any_budget_override &&
+                                       (env_ew && *env_ew);
+            if (allow_nonunif) {
+                geom = moe_select_nonuniform_chunk_geometry(
+                    total_w, prefetch, verify_rows, probe.n_expert_used,
+                    probe.n_expert, probe.n_active_layers, nonunif_budget_chunks);
+            }
+            if (geom.k > 0 && geom.chunk_slots > 0 && nonunif_budget_chunks > 0) {
+                physical_cache_slots = std::max(8, total_w - prefetch);
                 impl->cache_slots = geom.total_slots - prefetch;
                 setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(geom.k).c_str(), 1);
                 setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(geom.chunk_slots).c_str(), 1);
-                LOGi("MoE runtime: chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) rows=%d K=%d chunk_slots=%d base=%d",
-                     geom.total_slots, impl->cache_slots, prefetch, verify_rows,
-                     geom.k, geom.chunk_slots, geom.base_chunks);
+                setenv("LLAMA_MOE_CHUNK_BUDGET_CHUNKS", std::to_string(nonunif_budget_chunks).c_str(), 1);
+                LOGi("MoE runtime: chunk_paging non-uniform geometry: virt_W=%d (cache=%d + prefetch=%d) phys_avg_W=%d rows=%d K=%d chunk_slots=%d base=%d budget_chunks=%d",
+                     geom.total_slots, impl->cache_slots, prefetch, total_w, verify_rows,
+                     geom.k, geom.chunk_slots, geom.base_chunks, nonunif_budget_chunks);
             } else {
-                const int need_base = std::min(verify_rows * probe.n_expert_used, probe.n_expert) + prefetch;
-                LOGw("MoE runtime: chunk_paging: no valid K for W=%d (need_base=%d, rows=%d); falling back to standard dynamic window",
-                     total_w, need_base, verify_rows);
-                chunk_paging_on = false;
-                unsetenv("LLAMA_MOE_CHUNK_PAGING");
+                geom = moe_select_chunk_geometry(
+                    total_w, prefetch, verify_rows, probe.n_expert_used, probe.n_expert);
+                if (geom.k > 0 && geom.chunk_slots > 0) {
+                    impl->cache_slots = geom.total_slots - prefetch;
+                    physical_cache_slots = impl->cache_slots;
+                    setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(geom.k).c_str(), 1);
+                    setenv("LLAMA_MOE_CHUNK_SLOTS", std::to_string(geom.chunk_slots).c_str(), 1);
+                    LOGi("MoE runtime: chunk_paging auto-geometry: W=%d (cache=%d + prefetch=%d) rows=%d K=%d chunk_slots=%d base=%d",
+                         geom.total_slots, impl->cache_slots, prefetch, verify_rows,
+                         geom.k, geom.chunk_slots, geom.base_chunks);
+                } else {
+                    const int need_base = std::min(verify_rows * probe.n_expert_used, probe.n_expert) + prefetch;
+                    LOGw("MoE runtime: chunk_paging: no valid K for W=%d (need_base=%d, rows=%d); falling back to standard dynamic window",
+                         total_w, need_base, verify_rows);
+                    chunk_paging_on = false;
+                    unsetenv("LLAMA_MOE_CHUNK_PAGING");
+                }
             }
         } else if (env_cs && *env_cs && (!env_k8 || !*env_k8)) {
             const int cs = std::atoi(env_cs);
@@ -1152,6 +1200,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 const int adj_w = k * cs;
                 if (adj_w - prefetch >= 8) {
                     impl->cache_slots = adj_w - prefetch;
+                    physical_cache_slots = impl->cache_slots;
                     setenv("LLAMA_MOE_K8_BACKINGS", std::to_string(k).c_str(), 1);
                     LOGi("MoE runtime: chunk_paging matched K=%d for chunk_slots=%d -> W=%d (cache=%d + prefetch=%d)",
                          k, cs, adj_w, impl->cache_slots, prefetch);
@@ -1169,13 +1218,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         dft_in.qwen35      = qwen35;
         dft_in.sage        = sage;
         dft_in.is_q2k_layer = is_q2k_layer;
-        dft_in.cache_slots = impl->cache_slots;
+        dft_in.cache_slots = physical_cache_slots;
         const float auto_p_min = minicpm47::default_draft_p_min(dft_in);
         const float eff_p_min  = minicpm47::resolve_draft_p_min(cfg_draft_p_min, auto_p_min);
         if (eff_p_min != p.speculative.draft.p_min) {
             p.speculative.draft.p_min = eff_p_min;
             LOGi("MoE runtime: auto draft_p_min=%.2f (cache_slots=%d)",
-                 p.speculative.draft.p_min, impl->cache_slots);
+                 p.speculative.draft.p_min, physical_cache_slots);
         }
     }
     if (baseless_pool_on) {
@@ -1367,7 +1416,8 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     int vpref = out_plan.prefetch;
     chunk_paging_active = apply_planned_window_envs(
         vcache, vpref, out_plan.chunk, chunk_paging_active,
-        custom_chunk_slots_override, custom_k8_backings_override);
+        custom_chunk_slots_override, custom_k8_backings_override,
+        custom_budget_chunks_override);
     cache_slots = vcache;
     prefetch = vpref;
     if (auto_prefill_banks_eligible) {

@@ -2022,6 +2022,58 @@ static void test_evict_priority() {
     CHECK(p.resident_chunks_in_layer(1) == 4);
     CHECK(p.resident_chunks_in_layer(2) == 2);
     CHECK(p.resident_chunks_in_layer(3) == 2);
+
+    // Budget-full with evict_priority configured: prealloc has already placed the calibrated
+    // non-uniform distribution, so budget-full shortages must NOT steal chunks across layers
+    // (preventing cold-layer cannibalization and mid-decode unmap/map churn).
+    p.set_budget(p.resident_chunks());
+    p.note_shortage(2);
+    expect_action(p.next(age++), chunk_pager::kind::none, -1, -1);
+    p.note_shortage(3);
+    expect_action(p.next(age++), chunk_pager::kind::none, -1, -1);
+    // Even if L0 (hot) has shortage while budget is full and L2 has a growth chunk, no steal:
+    p.set_budget(p.resident_chunks() + 1);
+    p.apply_alloc(2, 2, age++);
+    p.apply_free(0, 3);
+    p.set_budget(p.resident_chunks()); // full at 12: L0=3, L1=4, L2=3, L3=2
+    p.note_shortage(0);
+    expect_action(p.next(age + 5), chunk_pager::kind::none, -1, -1);
+    // Raising budget (regrow) still allocates to the shortage layer cleanly:
+    p.set_budget(p.resident_chunks() + 1);
+    const auto regrow = p.next(age + 5);
+    expect_action(regrow, chunk_pager::kind::alloc, 0, 3);
+    p.apply_alloc(regrow.layer, regrow.chunk, age + 5);
+
+    // Production non-uniform geometry with base_chunks=1 and equal-priority layers:
+    // pressure shrink sheds down to base_chunks=1 in evict_priority order, while budget-full
+    // keeps the 2-chunk safety floor intact (zero cannibalization to 1 chunk).
+    chunk_pager::config c1;
+    c1.n_layers = 4; c1.slots_per_layer = 240; c1.slots_per_chunk = 60;
+    c1.base_chunks = 1; c1.max_resident_chunks = 10;
+    chunk_pager p1(c1);
+    p1.set_evict_priority({10, 40, 100, 100}); // L2 & L3 equal coldest priority
+    int64_t a1 = 1;
+    // Non-uniform layout: L0=4, L1=2, L2=2, L3=2 (total 10 = budget)
+    for (int32_t g = 1; g < 4; ++g) p1.apply_alloc(0, g, a1++);
+    p1.apply_alloc(1, 1, a1++);
+    p1.apply_alloc(2, 1, a1++);
+    p1.apply_alloc(3, 1, a1++);
+    CHECK(p1.resident_chunks() == 10);
+    p1.note_shortage(1);
+    p1.note_shortage(2);
+    expect_action(p1.next(a1 + 5), chunk_pager::kind::none, -1, -1);
+    CHECK(p1.resident_chunks_in_layer(2) == 2);
+    CHECK(p1.resident_chunks_in_layer(3) == 2);
+    // Pressure shrink (over_budget) still sheds L2 chunk 1 then L3 chunk 1 down to base=1:
+    p1.set_budget(8);
+    auto sh1 = p1.next(a1 + 5);
+    expect_action(sh1, chunk_pager::kind::free, 2, 1);
+    p1.apply_free(sh1.layer, sh1.chunk);
+    auto sh2 = p1.next(a1 + 6);
+    expect_action(sh2, chunk_pager::kind::free, 3, 1);
+    p1.apply_free(sh2.layer, sh2.chunk);
+    CHECK(p1.resident_chunks_in_layer(2) == 1);
+    CHECK(p1.resident_chunks_in_layer(3) == 1);
 }
 
 int main() {
