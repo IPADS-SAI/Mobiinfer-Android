@@ -2611,10 +2611,24 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
 
     // Exact hc_{attn,ffn}_up + DSV4_HC_PRE gated shape: W=[256, 8192] tiled quant, act=[256, M] f32, x=[2048, 4, M] f32 -> dst=[2048, M] f32
     if (weight->ne[0] != 256 || weight->ne[1] != 8192 || weight->ne[2] != 1 || weight->ne[3] != 1) return false;
-    if (weight->type != GGML_TYPE_Q2_K && weight->type != GGML_TYPE_Q4_0 && weight->type != GGML_TYPE_Q8_0) return false;
+    if (ggml_hexagon_tensor_is_q3k_compact(weight)) return false;
+    switch (weight->type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            break;
+        default:
+            return false;
+    }
+    if (pk->aligned_tile_size <= 0) return false;
     if (act->type != GGML_TYPE_F32 || act->ne[0] != 256 || act->ne[2] != 1 || act->ne[3] != 1) return false;
     const int64_t nt = act->ne[1];
-    if (nt < 32) return false;
+    // pk->kernel_type == HTP_MM_KERNEL_HMX_2D already enforces the HMX small-M threshold
+    // (nt >= 4 on v81/v85, nt >= 5 on v79), so speculative decode batches fuse automatically.
+    if (nt < 1) return false;
     if (hc_x->type != GGML_TYPE_F32 || hc_x->ne[0] != 2048 || hc_x->ne[1] != 4 || hc_x->ne[2] != nt || hc_x->ne[3] != 1) return false;
     if (hc_dst->type != GGML_TYPE_F32 || hc_dst->ne[0] != 2048 || hc_dst->ne[1] != nt || hc_dst->ne[2] != 1 || hc_dst->ne[3] != 1) return false;
     if (!ggml_is_contiguous(act) || !ggml_is_contiguous(hc_x) || !ggml_is_contiguous(hc_dst) || !ggml_is_contiguous(g_mm)) return false;
@@ -2627,11 +2641,13 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
     const uint32_t n_hvx   = std::min<uint32_t>(max_hvx > 0 ? max_hvx : 1u, 8u);
     const size_t vtcm_cap  = htp_session_vtcm_size(sess);
 
-    // Choose m_chunk in {128, 64} that fits in VTCM and covers raw 1-stream weight DMA in out_bytes.
+    // Choose m_chunk in {64, 128} (preferring 64 when nt <= 64 to trim VTCM footprint,
+    // and 128 on wider prefill batches) that fits in VTCM and covers raw 1-stream weight DMA in out_bytes.
     const size_t raw_stream_bytes = 64u * 8u * (size_t) pk->aligned_tile_size;
+    const int32_t mc_order[2] = { nt <= 64 ? 64 : 128, nt <= 64 ? 128 : 64 };
     int32_t chosen_mc = 0;
     size_t  chosen_vtcm = 0;
-    for (int32_t mc : { 128, 64 }) {
+    for (int32_t mc : mc_order) {
         const size_t out_bytes = (size_t) mc * 2048u * sizeof(uint16_t);
         if (out_bytes < raw_stream_bytes) continue;
         const size_t vtcm_need =

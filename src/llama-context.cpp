@@ -1849,7 +1849,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const int mode = scope && std::strcmp(scope, "3") == 0 ? 3 :
                          scope && std::strcmp(scope, "2") == 0 ? 2 :
                          scope && std::strcmp(scope, "1") == 0 ? 1 : 0;
-        const bool guarded = !((mode == 1 && ubatch.n_tokens <= 4) ||
+        const char * ple_hoist = std::getenv("LLAMA_QWEN4_PLE_HOIST");
+        const int ple_mode = (!ple_hoist || !*ple_hoist) ? 1 :
+                             (ple_hoist[0] == '0') ? 0 :
+                             (ple_hoist[0] == '2') ? 2 : 1;
+        const int64_t ple_rows_total = (int64_t) model.hparams.ple_n_heads * ubatch.n_tokens;
+        const bool ple_hoisted = (ple_mode == 2) || (ple_mode == 1 && ple_rows_total <= 256);
+        // Unguarded narrow decode assumes PLE GET_ROWS is hoisted into Split 0;
+        // if PLE stays at Layer 1 (e.g. LLAMA_QWEN4_PLE_HOIST=0 or >256 rows), keep the fence.
+        const bool guarded = !ple_hoisted || !((mode == 1 && ubatch.n_tokens <= 4) ||
                                (mode == 2 && ubatch.n_tokens == 4) ||
                                (mode == 3 && ubatch.n_tokens <= 8));
         // Set this for every graph, including reuse and transitions back to
