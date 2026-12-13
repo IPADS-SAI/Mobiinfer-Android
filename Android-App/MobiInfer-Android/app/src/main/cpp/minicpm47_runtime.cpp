@@ -15,8 +15,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <chrono>
 #include <stdexcept>
 #include <mutex>
@@ -178,7 +181,23 @@ struct MiniCPM47Runtime::Impl {
     bool custom_prefetch_override = false;
     bool custom_chunk_slots_override = false;
     bool custom_k8_backings_override = false;
+    bool auto_prefill_banks_eligible = false;
+    int min_quant_group_layers = 0;
+    int prefill_banks = 1;
     MoeMemoryProbe memory_probe{};
+
+    int resolve_auto_prefill_banks(int base_banks, int total_w) const {
+        // Under phase_reuse=1 (!dynamic_window, !chunk_paging, !baseless_pool, n_htp=1),
+        // llama-model.cpp allocates max(prefill_total, group_total) per quant group.
+        // 2 prefill banks (2 * n_expert slots) add zero extra RAM iff every quant group
+        // spans at least 2 * n_expert slots (min_quant_group_layers * total_w >= 2 * n_expert).
+        if (auto_prefill_banks_eligible && !chunk_paging_active &&
+            min_quant_group_layers > 0 && memory_probe.n_expert == 256 &&
+            (int64_t) min_quant_group_layers * total_w >= 2LL * memory_probe.n_expert) {
+            return std::max(base_banks, 2);
+        }
+        return base_banks;
+    }
     std::vector<std::string> auto_set_envs;
     bool benchmark_eager_mmproj = false;
     std::string label;
@@ -213,14 +232,16 @@ struct MiniCPM47Runtime::Impl {
 };
 
 static std::string probe_experts_bundle(const std::string & experts_dir,
-                                        MoeMemoryProbe & probe) {
+                                        MoeMemoryProbe & probe,
+                                        int & min_quant_group_layers) {
     std::string arch;
+    min_quant_group_layers = 0;
     std::error_code ec;
     const std::filesystem::path root(experts_dir);
     if (!std::filesystem::is_directory(root, ec)) {
         return arch;
     }
-    // 1. Read arch, expert_count & expert_used_count from manifest.json if present.
+    // 1. Read arch, expert_count, expert_used_count & quant-group sizes from manifest.json if present.
     {
         std::ifstream mf(root / "manifest.json");
         if (mf) {
@@ -236,6 +257,33 @@ static std::string probe_experts_bundle(const std::string & experts_dir,
                     }
                     if (m.contains("expert_used_count") && m["expert_used_count"].is_number_integer()) {
                         probe.n_expert_used = m["expert_used_count"].get<int>();
+                    }
+                }
+                if (j.contains("entries") && j["entries"].is_array()) {
+                    // Mirror llama-model.cpp quant grouping: (tensor_family, bytes_per_expert, quant_type).
+                    using group_key = std::tuple<std::string, int64_t, std::string>;
+                    std::map<group_key, std::set<int>> group_layers;
+                    for (const auto & item : j["entries"]) {
+                        if (!item.is_object()) continue;
+                        const std::string fam = item.value("tensor_family", std::string());
+                        if (fam != "ffn_gate_up_exps" && fam != "ffn_gate_exps" &&
+                            fam != "ffn_up_exps" && fam != "ffn_down_exps") {
+                            continue;
+                        }
+                        const int layer = item.value("layer", -1);
+                        const int64_t bpe = item.value("bytes_per_expert", int64_t(0));
+                        const std::string qtype = item.value("quant_type", std::string());
+                        if (layer < 0 || bpe <= 0 || qtype.empty()) continue;
+                        group_layers[{fam, bpe, qtype}].insert(layer);
+                    }
+                    if (!group_layers.empty()) {
+                        int min_cnt = INT32_MAX;
+                        for (const auto & kv : group_layers) {
+                            min_cnt = std::min(min_cnt, (int) kv.second.size());
+                        }
+                        if (min_cnt != INT32_MAX && min_cnt > 0) {
+                            min_quant_group_layers = min_cnt;
+                        }
                     }
                 }
             } catch (...) {
@@ -388,6 +436,8 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused = 1;
     int cfg_hc_group_norm = 2;
+    bool config_had_prefill_warm_rows = false;
+    bool config_had_prefill_warm_rank_first = false;
     int cfg_prefill_warm_rows = (qwen4 && !low_vmem) ? 512 : 0;
     int cfg_prefill_warm_rank_first = (qwen4 && !low_vmem) ? 1 : 0;
     int cfg_prefill_warm_threads = -1;
@@ -396,8 +446,11 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     int cfg_moe_hvx_first_max_nrows = -1;
     bool config_had_prefill_banks = false;
     int cfg_prefill_banks = -1;
+    bool config_had_prefill_prefetch = false;
+    bool config_had_prefill_prefetch_topk = false;
+    bool config_had_prefill_prefetch_all_rows = false;
     int cfg_prefill_prefetch = (qwen4 && !low_vmem) ? 1 : 0;
-    int cfg_prefill_prefetch_topk = (qwen4 && !low_vmem) ? 12 : 0;
+    int cfg_prefill_prefetch_topk = (qwen4 && !low_vmem) ? 8 : 0;
     int cfg_prefill_prefetch_all_rows = minicpm47::default_prefill_prefetch_all_rows;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
@@ -453,8 +506,14 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
         cfg_lookahead_horizon = config.value("lookahead_horizon", cfg_lookahead_horizon);
         cfg_hc_fused = config.value("hc_fused", cfg_hc_fused);
         cfg_hc_group_norm = config.value("hc_group_norm", cfg_hc_group_norm);
-        cfg_prefill_warm_rows = config.value("prefill_warm_rows", cfg_prefill_warm_rows);
-        cfg_prefill_warm_rank_first = config.value("prefill_warm_rank_first", cfg_prefill_warm_rank_first);
+        if (config.contains("prefill_warm_rows")) {
+            config_had_prefill_warm_rows = true;
+            cfg_prefill_warm_rows = config.value("prefill_warm_rows", cfg_prefill_warm_rows);
+        }
+        if (config.contains("prefill_warm_rank_first")) {
+            config_had_prefill_warm_rank_first = true;
+            cfg_prefill_warm_rank_first = config.value("prefill_warm_rank_first", cfg_prefill_warm_rank_first);
+        }
         cfg_prefill_warm_threads = config.value("prefill_warm_threads", cfg_prefill_warm_threads);
         cfg_prefill_warm_pace_us = config.value("prefill_warm_pace_us", cfg_prefill_warm_pace_us);
         cfg_mm_dense_hvx_max_rows = config.value("mm_dense_hvx_max_rows", cfg_mm_dense_hvx_max_rows);
@@ -463,9 +522,18 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             config_had_prefill_banks = true;
             cfg_prefill_banks = config.value("prefill_banks", 1);
         }
-        cfg_prefill_prefetch = config.value("prefill_prefetch", cfg_prefill_prefetch);
-        cfg_prefill_prefetch_topk = config.value("prefill_prefetch_topk", cfg_prefill_prefetch_topk);
-        cfg_prefill_prefetch_all_rows = minicpm47::prefill_prefetch_all_rows(config);
+        if (config.contains("prefill_prefetch")) {
+            config_had_prefill_prefetch = true;
+            cfg_prefill_prefetch = config.value("prefill_prefetch", cfg_prefill_prefetch);
+        }
+        if (config.contains("prefill_prefetch_topk")) {
+            config_had_prefill_prefetch_topk = true;
+            cfg_prefill_prefetch_topk = config.value("prefill_prefetch_topk", cfg_prefill_prefetch_topk);
+        }
+        if (config.contains("prefill_prefetch_all_rows")) {
+            config_had_prefill_prefetch_all_rows = true;
+            cfg_prefill_prefetch_all_rows = minicpm47::prefill_prefetch_all_rows(config);
+        }
         cfg_prefill_dec_ram_hit = config.value("prefill_dec_ram_hit", cfg_prefill_dec_ram_hit);
         cfg_prefill_split = config.value("prefill_split", cfg_prefill_split);
         cfg_moe_hmx_pipeline = config.value("moe_hmx_pipeline", cfg_moe_hmx_pipeline);
@@ -727,7 +795,26 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
             }
         }
     }
-    const std::string expert_arch = probe_experts_bundle(experts, probe);
+    int min_quant_group_layers = 0;
+    const std::string expert_arch = probe_experts_bundle(experts, probe, min_quant_group_layers);
+    const bool prefill_accel_arch = qwen4 || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
+    if (prefill_accel_arch && !low_vmem) {
+        if (!config_had_prefill_warm_rows) {
+            cfg_prefill_warm_rows = 512;
+        }
+        if (!config_had_prefill_warm_rank_first) {
+            cfg_prefill_warm_rank_first = 1;
+        }
+        if (!config_had_prefill_prefetch) {
+            cfg_prefill_prefetch = 1;
+        }
+        if (!config_had_prefill_prefetch_topk) {
+            cfg_prefill_prefetch_topk = 8;
+        }
+        if (!config_had_prefill_prefetch_all_rows && expert_arch == "qwen35moe") {
+            cfg_prefill_prefetch_all_rows = 0;
+        }
+    }
     // Only qwen35moe and qwen4exp support llama_model::moe_dynamic_window() and
     // llama_model::moe_phase_reuse() (qwen3moe rejects dynamic_window and would
     // fail context init if LLAMA_MOE_CHUNK_PAGING were left enabled).
@@ -1162,6 +1249,22 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     } else {
         unsetenv("GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS");
     }
+    impl->min_quant_group_layers = min_quant_group_layers;
+    impl->auto_prefill_banks_eligible =
+        !config_had_prefill_banks && !impl->custom_layer_windows &&
+        prefill_accel_arch && !low_vmem &&
+        phase_reuse && !dynamic_window && !chunk_paging_on && !baseless_pool_on &&
+        n_htp == 1 && probe.n_expert == 256 && min_quant_group_layers > 0;
+    const int resolved_prefill_banks =
+        impl->resolve_auto_prefill_banks(cfg_prefill_banks, impl->cache_slots + prefetch);
+    if (resolved_prefill_banks != cfg_prefill_banks) {
+        cfg_prefill_banks = resolved_prefill_banks;
+        LOGi("MoE runtime: enabling %d-bank phase-reuse prefill prefetch for arch=%s "
+             "(W=%d, min_group_layers=%d, 0 extra RAM)",
+             cfg_prefill_banks, expert_arch.empty() ? "qwen4" : expert_arch.c_str(),
+             impl->cache_slots + prefetch, min_quant_group_layers);
+    }
+    impl->prefill_banks = cfg_prefill_banks;
     setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(cfg_prefill_banks).c_str(), 1);
     setenv("LLAMA_MOE_PREFILL_PREFETCH", cfg_prefill_prefetch ? "1" : "0", 1);
     if (cfg_prefill_prefetch_topk > 0) {
@@ -1216,6 +1319,15 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
                 impl->custom_chunk_slots_override, impl->custom_k8_backings_override);
             impl->cache_slots = vcache;
             impl->prefetch = vpref;
+            if (impl->auto_prefill_banks_eligible) {
+                const int vbanks = impl->resolve_auto_prefill_banks(vplan.prefill_banks, vcache + vpref);
+                if (vbanks != impl->prefill_banks) {
+                    impl->prefill_banks = vbanks;
+                    setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(vbanks).c_str(), 1);
+                    LOGi("MoE runtime: eager mmproj updated LLAMA_MOE_PREFILL_BANKS=%d (W=%d, min_group_layers=%d)",
+                         vbanks, vcache + vpref, impl->min_quant_group_layers);
+                }
+            }
             if (impl->prefetch <= 0 && impl->refresh) {
                 impl->refresh = 0;
                 setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
@@ -1401,6 +1513,15 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
                 impl->custom_chunk_slots_override, impl->custom_k8_backings_override);
             impl->cache_slots = vcache;
             impl->prefetch = vpref;
+            if (impl->auto_prefill_banks_eligible) {
+                const int vbanks = impl->resolve_auto_prefill_banks(vplan.prefill_banks, vcache + vpref);
+                if (vbanks != impl->prefill_banks) {
+                    impl->prefill_banks = vbanks;
+                    setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(vbanks).c_str(), 1);
+                    LOGi("MoE runtime: vision reload updated LLAMA_MOE_PREFILL_BANKS=%d (W=%d, min_group_layers=%d)",
+                         vbanks, vcache + vpref, impl->min_quant_group_layers);
+                }
+            }
             if (impl->prefetch <= 0 && impl->refresh) {
                 impl->refresh = 0;
                 setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);

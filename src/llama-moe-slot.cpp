@@ -768,6 +768,23 @@ static bool moe_o_direct() {
     return g_o_direct_ok.load(std::memory_order_relaxed) && o_direct_mode() == 1;
 }
 
+static double moe_prefill_pf_budget_mult() {
+    static const double mult = []() {
+        const char * v = std::getenv("LLAMA_MOE_PREFILL_PF_BUDGET");
+        if (!v || !*v) return 1.15;
+        if (std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
+            std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) {
+            return 0.0;
+        }
+        char * end = nullptr;
+        const double parsed = std::strtod(v, &end);
+        if (end == v) return 1.15;
+        if (parsed == 0.0) return 0.0;
+        return (parsed > 0.0 && parsed <= 8.0) ? parsed : 1.15;
+    }();
+    return mult;
+}
+
 
 // 跨层流水的 horizon：一次提交几层的 gate 预测。
 // 1 = 旧行为（只预测下一层）；默认 2；上限 8 —— 再远用 h_il 近似 h_{il+k} 精度会崩，
@@ -832,9 +849,21 @@ class moe_io_pool {
 public:
     explicit moe_io_pool(int cap = 0) : max_threads_cap(cap) {}
     ~moe_io_pool() { stop(); }
+    static bool pool_enabled() {
+        static const bool on = []() {
+            const char * enabled = std::getenv("LLAMA_MOE_IO_POOL");
+            if (!enabled || !*enabled) return true;
+            if (std::strcmp(enabled, "0") == 0 ||
+                std::strcmp(enabled, "off") == 0 || std::strcmp(enabled, "OFF") == 0 ||
+                std::strcmp(enabled, "false") == 0 || std::strcmp(enabled, "FALSE") == 0) {
+                return false;
+            }
+            return true;
+        }();
+        return on;
+    }
     bool run(int count, const std::function<void()> & fn) {
-        const char * enabled = std::getenv("LLAMA_MOE_IO_POOL");
-        if (!enabled || *enabled != '1') return false;
+        if (!pool_enabled()) return false;
         std::lock_guard<std::mutex> caller(call_mutex);
         if (unavailable || !ensure_threads()) return false;
         const int n = std::min(count, (int) threads.size());
@@ -850,8 +879,7 @@ public:
     }
     // Non-blocking launch paired with wait() — single caller only (holds call_mutex until wait()).
     bool start(int count, const std::function<void()> & fn) {
-        const char * enabled = std::getenv("LLAMA_MOE_IO_POOL");
-        if (!enabled || *enabled != '1') return false;
+        if (!pool_enabled()) return false;
         call_mutex.lock();
         if (unavailable || !ensure_threads()) {
             call_mutex.unlock();
@@ -3371,6 +3399,7 @@ struct llama_moe_slot_runtime::impl {
         std::vector<binding> bindings;
         std::vector<size_t> pack_order; // bindings sorted by file offset, i.e. experts packed order
         tiled_span tiled;
+        mutable std::atomic<int> tiled_fd{-1};
 
         // decode 专用的一套（每层独立窗口，ne[2] = c）。prefill 用上面那套。
         bool dec_pack_ok = false;
@@ -3381,6 +3410,7 @@ struct llama_moe_slot_runtime::impl {
         std::vector<size_t> dec_pack_order;
         std::vector<int> dec_bind_fams; // binding index -> family
         tiled_span dec_tiled;
+        mutable std::atomic<int> dec_tiled_fd{-1};
 
         /// 预读成功发布进本窗口的次数（诊断用；与 n_hits 的区别是后者统计的是
         /// 主路径命中，这里统计 worker 的产出）。
@@ -4133,6 +4163,7 @@ struct llama_moe_slot_runtime::impl {
             state.dec_pack_order.clear();
             state.dec_bind_fams.clear();
             state.dec_pack_ok = false;
+            state.dec_tiled_fd.store(-1, std::memory_order_release);
             k8_bind_active = false;
             for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
             const auto & layer = model.layers[il];
@@ -4873,6 +4904,7 @@ struct llama_moe_slot_runtime::impl {
         st.dec_bindings.clear();
         st.dec_pack_order.clear();
         st.dec_pack_ok = false;
+        st.dec_tiled_fd.store(-1, std::memory_order_release);
         st.dec_pack_base = 0;
         st.dec_pack_stride = 0;
         st.dec_pack_path.clear();
@@ -4906,10 +4938,11 @@ struct llama_moe_slot_runtime::impl {
 
     void drop_decode_window_locked(resize_phase_acc * prof = nullptr) {
         int64_t t_phase = prof ? now_ns() : 0;
-        // Always drain: lookahead workers may be writing into the arena even
-        // when the managed slot-manager path is disabled.  Releasing the
-        // backing buffer before they stop is a use-after-free.
+        // Always drain: lookahead and prefill workers may be touching dec_bindings
+        // or the arena even when the managed slot-manager path is disabled.
+        // Releasing the backing buffer before they stop is a use-after-free.
         lookahead.drain();
+        drain_prefill_workers(true);
         if (prof) {
             prof->drain_ns = now_ns() - t_phase;
             t_phase = now_ns();
@@ -5093,6 +5126,7 @@ struct llama_moe_slot_runtime::impl {
         }
         const int64_t t_drain = now_ns();
         lookahead.drain();
+        drain_prefill_workers(true);
         const int64_t drain_ns = now_ns() - t_drain;
 
         // target[il] = cache 宽度 + K；只重建受影响层所在的组，未受影响的组
@@ -5999,6 +6033,7 @@ struct llama_moe_slot_runtime::impl {
         const bool timing = moe_timing_enabled();
         const int64_t t_begin = timing ? now_ns() / 1000 : 0;
         lookahead.drain();
+        drain_prefill_workers(true);
         const int64_t t_drain = timing ? now_ns() / 1000 : 0;
         size_t il = 0;
         k8_victim best;
@@ -6076,6 +6111,7 @@ struct llama_moe_slot_runtime::impl {
     size_t k8_restore_one() {
         if (k8_restore_quarantined) return 0;
         lookahead.drain();
+        drain_prefill_workers(true);
         for (size_t i = 0; i < k8_reclaim_layers.size(); ++i) {
             const size_t index = (k8_restore_cursor + i) % k8_reclaim_layers.size();
             const size_t il = k8_reclaim_layers[index];
@@ -6567,6 +6603,7 @@ struct llama_moe_slot_runtime::impl {
         if (!chunk_paging_pool_trim || chunk_pool_ledger.free.empty()) return 0;
         if (decode_active.load(std::memory_order_relaxed) != 0) return 0;
         lookahead.drain();
+        drain_prefill_workers(true);
         if (chunk_pool_alive <= chunk_pool_floor) return 0;
         const int32_t idx = chunk_pool_ledger.free.back();
         auto & pc = chunk_pool[(size_t) idx];
@@ -8297,6 +8334,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         lookahead.drain();
+        drain_prefill_workers(true);
         std::lock_guard<std::mutex> lock(st.mutex);
         // floor/protected/hot 检查都在 pager；这里再做一次防御，避免页表与账本漂移。
         if (!pager->can_free(pl, chunk, chunk_paging_age)) {
@@ -8419,6 +8457,7 @@ struct llama_moe_slot_runtime::impl {
         // 与 tick/free 一致：映射前先收工预读 worker（幂等；压力 restore 也在
         // 队列静默时调用，这里只是不再依赖调用方）。
         lookahead.drain();
+        drain_prefill_workers(true);
         const int32_t n = pager->n_layers();
         const int32_t chunks = pager->chunks_per_layer();
         if (n <= 0) {
@@ -8481,6 +8520,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         lookahead.drain();
+        drain_prefill_workers(true);
         struct tick_scope {
             bool & active;
             ~tick_scope() { active = false; }
@@ -8813,6 +8853,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         lookahead.drain();
+        drain_prefill_workers(true);
         const int32_t full = decode_window + prefetch_slots;
         std::vector<int32_t> cand;
         for (size_t il = 0; il < layers.size(); ++il) {
@@ -9238,6 +9279,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         lookahead.drain();
+        drain_prefill_workers(true);
         const int32_t full = decode_window + prefetch_slots;
         std::vector<int32_t> cand;
         for (int32_t g = 0; g < (int32_t) window_arenas.size(); ++g) {
@@ -9383,6 +9425,7 @@ struct llama_moe_slot_runtime::impl {
     // Test-only: identical physical reduction at a synchronized pressure callback.
     int64_t reclaim_growth_pages(int count, bool experimental) {
         lookahead.drain();
+        drain_prefill_workers(true);
         chunk_paging_refresh();
         const int before = chunk_pool_alive;
         if (experimental && before != 24) throw std::runtime_error("expected 24 growth backings before pressure");
@@ -9986,6 +10029,7 @@ struct llama_moe_slot_runtime::impl {
             if (!pressure_high_since_us) pressure_high_since_us = now;
             if (now - pressure_high_since_us < (int64_t) std::max(0, cooldown_ms) * 1000) return 0;
             lookahead.drain();
+            drain_prefill_workers(true);
             layer_width = suspended_layer_width;
             decode_window = suspended_decode_window;
             prefetch_slots = suspended_prefetch;
@@ -10468,6 +10512,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         lookahead.drain();
+        drain_prefill_workers(true);
         std::vector<int32_t> cand;
         for (int32_t g = 0; g < (int32_t) window_arenas.size(); ++g) {
             if (window_arenas[(size_t) g]) {
@@ -10608,6 +10653,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         lookahead.drain();
+        drain_prefill_workers(true);
         std::vector<char> missing(layers.size(), 0);
         bool any = false;
         for (size_t il = 0; il < layers.size(); ++il) {
@@ -11773,6 +11819,7 @@ struct llama_moe_slot_runtime::impl {
             return;
         }
         if (managers_active()) lookahead.drain();
+        drain_prefill_workers(true);
         prewarm_windows(-1);   // -1 = 不持任何层锁，全部自取
     }
 
@@ -12769,7 +12816,16 @@ struct llama_moe_slot_runtime::impl {
             direct_read incoming{*this};
             const bool read_to_chunk = !cached && direct_buft && direct_small &&
                     reserve_direct_read(incoming, packed_iov, order.size());
-            const int packed_fd = cached ? -1 : readv_span(tiled.path, packed_offset, packed_iov, (int) order.size(), &io);
+            int packed_fd = -1;
+            if (!cached) {
+                auto & cached_fd = window_mode ? state.dec_tiled_fd : state.tiled_fd;
+                packed_fd = cached_fd.load(std::memory_order_acquire);
+                if (packed_fd < 0) {
+                    packed_fd = fd_for(tiled.path);
+                    cached_fd.store(packed_fd, std::memory_order_release);
+                }
+                readv_span(packed_fd, packed_offset, packed_iov, (int) order.size(), &io);
+            }
             const int64_t read_ns = now_ns() - read_start;
             stats.pread_ns.fetch_add(read_ns, std::memory_order_relaxed);
             if (!cached && tiled.index && verify_crc_enabled()) {
@@ -14071,11 +14127,13 @@ struct llama_moe_slot_runtime::impl {
         }
 
         const int n_ssd = (int) ssd_list->size();
+        int64_t ssd_wall_ns = 0;
         for (int offset = 0; offset < n_ssd; offset += kMoeSsdIoChunk) {
             const int n_wave = std::min(kMoeSsdIoChunk, n_ssd - offset);
             std::vector<pending_install> wave(
                 ssd_list->begin() + offset, ssd_list->begin() + offset + n_wave);
             const install_timing t = install_packed_wave(state, wave, window_mode, pf_ready_dst);
+            ssd_wall_ns += t.wall_ns;
             total.n += t.n;
             total.n_th = std::max(total.n_th, t.n_th);
             total.pack = true;
@@ -14096,6 +14154,12 @@ struct llama_moe_slot_runtime::impl {
             total.direct_ok += t.direct_ok;
             total.direct_fallback += t.direct_fallback;
             total.units += t.units;
+        }
+        if (!window_mode && pf_ready_dst != nullptr && n_ssd >= 8 && ssd_wall_ns > 0) {
+            const int64_t cur_npe = ssd_wall_ns / n_ssd;
+            const int64_t prev = pf_ema_ns_per_exp.load(std::memory_order_relaxed);
+            const int64_t next = (prev <= 0) ? cur_npe : (int64_t) (0.65 * (double) prev + 0.35 * (double) cur_npe);
+            pf_ema_ns_per_exp.store(next, std::memory_order_relaxed);
         }
         if (ram_hit_overlapped) {
             ram_hit_pool.wait();
@@ -15020,6 +15084,142 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<uint64_t> prefill_split_phase_b_slots{0};
     std::atomic<int64_t>  prefill_split_wait_a_ns{0};
     std::atomic<int64_t>  prefill_split_wait_b_ns{0};
+    std::atomic<int64_t>  prefill_pf_wait_ns{0};
+    int64_t               pf_prev_exit_ns = 0;
+    int                   pf_prev_layer = -1;
+    int                   pf_prev_nrows = 0;
+    double                pf_ema_htp_ns = 0.0;
+    std::atomic<int64_t>  pf_ema_ns_per_exp{0};
+    bool                  prefill_pf_first_layer_primed = false;
+
+    void drain_prefill_workers(bool invalidate_pf = true) {
+        prefill_warm_drain();
+        prefill_pf_drain(invalidate_pf);
+    }
+
+    std::vector<int32_t> build_prefill_pf_request(
+            int target,
+            const ggml_tensor * lookahead_pred,
+            int n_used_row,
+            int n_rows,
+            size_t pack_bytes,
+            bool sort_by_hotness) {
+        std::vector<int32_t> req;
+        if (lookahead_pred) {
+            std::vector<int32_t> pf_ids;
+            read_i32_ids(lookahead_pred, pf_ids);
+            const int pf_k = std::max(1, (int) lookahead_pred->ne[0]);
+            const int pf_rows = std::max(1, (int) lookahead_pred->ne[1]);
+            std::vector<uint32_t> pf_score((size_t) n_expert, 0);
+            for (int r = 0; r < pf_rows; ++r) {
+                const size_t base = (size_t) r * (size_t) pf_k;
+                for (int k = 0; k < pf_k && base + (size_t) k < pf_ids.size(); ++k) {
+                    const int32_t e = pf_ids[base + (size_t) k];
+                    if (e >= 0 && e < n_expert) {
+                        const uint32_t w = (k < n_used_row) ? (uint32_t) (n_used_row - k) : 1u;
+                        pf_score[(size_t) e] += w;
+                    }
+                }
+            }
+
+            // Separate predicted experts already resident in target's decode window
+            // (RAM hits copied at ~25 GB/s in parallel with UFS via ram_hit_pool, costing
+            // zero UFS bandwidth) from true UFS-miss candidates. Exempting RAM hits from
+            // the UFS shadow budget keeps UFS 100% utilized on warm multi-chunk prefills!
+            std::vector<int32_t> ram_hits;
+            std::vector<int32_t> ufs_cands;
+            ufs_cands.reserve((size_t) n_expert);
+            bool check_ram_hit = false;
+            if (target >= 0 && target < (int) layers.size()) {
+                const auto & tgt = layers[(size_t) target];
+                check_ram_hit = tgt.enabled && !tgt.dec_overlaps_prefill &&
+                    !tgt.dec_bindings.empty() && !tgt.shared_binding_base &&
+                    !has_k8_split() && prefill_dec_ram_hit_enabled() &&
+                    tgt.bindings.size() == tgt.dec_bindings.size() && tgt.dec_warmed_once;
+            }
+            if (check_ram_hit) {
+                auto & tgt = layers[(size_t) target];
+                std::lock_guard<std::mutex> lk(tgt.mutex);
+                ram_hits.reserve((size_t) n_expert);
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    if (pf_score[(size_t) e] == 0) continue;
+                    bool is_hit = false;
+                    if (tgt.manager) {
+                        const auto o = tgt.manager->lookup(e);
+                        is_hit = (o.state == llama_moe::slot_manager::phase::resident && o.request.slot >= 0);
+                    } else {
+                        is_hit = (cached_slot(tgt, e, true) >= 0);
+                    }
+                    if (is_hit) {
+                        ram_hits.push_back(e);
+                    } else {
+                        ufs_cands.push_back(e);
+                    }
+                }
+            } else {
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    if (pf_score[(size_t) e] > 0) {
+                        ufs_cands.push_back(e);
+                    }
+                }
+            }
+
+            const double mult = moe_prefill_pf_budget_mult();
+            int pf_cap = (int) ufs_cands.size();
+            if (mult > 0.0) {
+                // Estimate how many UFS experts can load in the shadow of Layer L's HTP
+                // compute. Capping UFS candidates to the highest-confidence experts covering
+                // that shadow keeps HTP 100% overlapped while slashing false-positive UFS reads.
+                const double htp_ns = (pf_ema_htp_ns > 0.0)
+                    ? pf_ema_htp_ns
+                    : ((double) n_rows * 40000.0);
+                const int64_t npe_raw = pf_ema_ns_per_exp.load(std::memory_order_relaxed);
+                const double npe_ns = (npe_raw > 0)
+                    ? (double) npe_raw
+                    : std::max(50000.0, (double) (pack_bytes ? pack_bytes : 1048576u) / 3.5);
+                const double max_cap = (double) std::max<size_t>(16, ufs_cands.size());
+                const double raw_cap = (htp_ns / std::max(npe_ns, 10000.0)) * mult;
+                const double clamped_cap = std::clamp(raw_cap, 16.0, max_cap);
+                pf_cap = (int) std::ceil(clamped_cap);
+                if (n_rows < 128) {
+                    pf_cap = std::min(pf_cap, 32);
+                }
+            } else if (n_rows < 128) {
+                pf_cap = std::min(pf_cap, 32);
+            }
+            if ((int) ufs_cands.size() > pf_cap) {
+                std::partial_sort(ufs_cands.begin(), ufs_cands.begin() + pf_cap, ufs_cands.end(),
+                    [&](int32_t a, int32_t b) {
+                        if (pf_score[(size_t) a] != pf_score[(size_t) b]) {
+                            return pf_score[(size_t) a] > pf_score[(size_t) b];
+                        }
+                        return a < b;
+                    });
+                ufs_cands.resize((size_t) pf_cap);
+            }
+            req.reserve(ram_hits.size() + ufs_cands.size());
+            req.insert(req.end(), ram_hits.begin(), ram_hits.end());
+            req.insert(req.end(), ufs_cands.begin(), ufs_cands.end());
+            if (sort_by_hotness) {
+                std::sort(req.begin(), req.end(), [&](int32_t a, int32_t b) {
+                    if (pf_score[(size_t) a] != pf_score[(size_t) b]) {
+                        return pf_score[(size_t) a] > pf_score[(size_t) b];
+                    }
+                    return a < b;
+                });
+            }
+        } else {
+            const char * env_pf_all = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+            const int pf_all_rows = (env_pf_all && *env_pf_all) ? std::atoi(env_pf_all) : 512;
+            if (pf_all_rows > 0 && n_rows >= pf_all_rows) {
+                req.resize((size_t) n_expert);
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    req[(size_t) e] = e;
+                }
+            }
+        }
+        return req;
+    }
 
     void prefill_pf_ensure_started() {
         if (prefill_pf_worker.joinable()) {
@@ -15081,18 +15281,26 @@ struct llama_moe_slot_runtime::impl {
                             }
                         }
                         if (!pf_pending.empty()) {
-                            if (!is_extra && pf_pending.size() > 64) {
+                            auto & tgt_state = layers[(size_t) target];
+                            if (!is_extra && prefill_split_active() && pf_pending.size() > 64) {
                                 const size_t mid = pf_pending.size() / 2;
                                 std::vector<pending_install> w1(pf_pending.begin(), pf_pending.begin() + (ptrdiff_t) mid);
                                 std::vector<pending_install> w2(pf_pending.begin() + (ptrdiff_t) mid, pf_pending.end());
-                                install_pending(layers[(size_t) target], w1, /*window_mode=*/false, &bp);
+                                install_pending(tgt_state, w1, /*window_mode=*/false, &bp);
                                 {
                                     std::lock_guard<std::mutex> lk(prefill_pf_mtx);
                                     prefill_pf_cv.notify_all();
                                 }
-                                install_pending(layers[(size_t) target], w2, /*window_mode=*/false, &bp);
+                                install_pending(tgt_state, w2, /*window_mode=*/false, &bp);
                             } else {
-                                install_pending(layers[(size_t) target], pf_pending, /*window_mode=*/false, &bp);
+                                if (pf_pending.size() > 1) {
+                                    std::sort(pf_pending.begin(), pf_pending.end(),
+                                        [&](const pending_install & a, const pending_install & b) {
+                                            return tgt_state.expert_to_pos[(size_t) a.expert] <
+                                                   tgt_state.expert_to_pos[(size_t) b.expert];
+                                        });
+                                }
+                                install_pending(tgt_state, pf_pending, /*window_mode=*/false, &bp);
                             }
                         }
                     } catch (const std::exception & ex) {
@@ -15138,7 +15346,15 @@ struct llama_moe_slot_runtime::impl {
                                     }
                                 }
                                 if (!ep.empty()) {
-                                    install_pending(layers[(size_t) target], ep, /*window_mode=*/false, &bp);
+                                    auto & tgt_state = layers[(size_t) target];
+                                    if (ep.size() > 1) {
+                                        std::sort(ep.begin(), ep.end(),
+                                            [&](const pending_install & a, const pending_install & b) {
+                                                return tgt_state.expert_to_pos[(size_t) a.expert] <
+                                                       tgt_state.expert_to_pos[(size_t) b.expert];
+                                            });
+                                    }
+                                    install_pending(tgt_state, ep, /*window_mode=*/false, &bp);
                                 }
                             } catch (const std::exception & ex) {
                                 moe_log("prefill-pf-extra-error: target=%d what=%s", target, ex.what());
@@ -15163,21 +15379,28 @@ struct llama_moe_slot_runtime::impl {
 
     void prefill_pf_drain(bool invalidate_done) {
         if (!prefill_pf_has_state.load(std::memory_order_acquire)) {
+            if (invalidate_done) {
+                prefill_pf_first_layer_primed = false;
+            }
             return;
         }
         std::unique_lock<std::mutex> lk(prefill_pf_mtx);
         prefill_pf_cv.wait(lk, [&]() {
-            return !prefill_pf_busy &&
-                   prefill_pf_target < 0 &&
-                   (prefill_pf_extra_layer < 0 || prefill_pf_extra.empty()) &&
-                   (prefill_pf_next_target < 0 || prefill_pf_next_req.empty());
+            return prefill_pf_stop_flag ||
+                   (!prefill_pf_busy &&
+                    prefill_pf_target < 0 &&
+                    (prefill_pf_extra_layer < 0 || prefill_pf_extra.empty()) &&
+                    (prefill_pf_next_target < 0 || prefill_pf_next_req.empty()));
         });
         if (invalidate_done) {
+            prefill_pf_next_target = -1;
+            prefill_pf_next_req.clear();
             prefill_pf_done_layer = -1;
             bank_pf[0].layer = -1;
             bank_pf[0].complete = false;
             bank_pf[1].layer = -1;
             bank_pf[1].complete = false;
+            prefill_pf_first_layer_primed = false;
             prefill_pf_has_state.store(false, std::memory_order_release);
         }
     }
@@ -15191,11 +15414,15 @@ struct llama_moe_slot_runtime::impl {
         {
             std::unique_lock<std::mutex> lk(prefill_pf_mtx);
             prefill_pf_cv.wait(lk, [&]() {
-                return !prefill_pf_busy &&
-                       prefill_pf_target < 0 &&
-                       (prefill_pf_extra_layer < 0 || prefill_pf_extra.empty()) &&
-                       (prefill_pf_next_target < 0 || prefill_pf_next_req.empty());
+                return prefill_pf_stop_flag ||
+                       (!prefill_pf_busy &&
+                        prefill_pf_target < 0 &&
+                        (prefill_pf_extra_layer < 0 || prefill_pf_extra.empty()) &&
+                        (prefill_pf_next_target < 0 || prefill_pf_next_req.empty()));
             });
+            if (prefill_pf_stop_flag) {
+                return;
+            }
             auto & bp = bank_pf[target & 1];
             bp.reset_for_layer(target, n_expert);
             for (int32_t e : experts) {
@@ -15846,6 +16073,7 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
         pf_all[(size_t) e] = e;
     }
     pimpl->prefill_pf_submit(l0, std::move(pf_all));
+    pimpl->prefill_pf_first_layer_primed = true;
 }
 
 int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
@@ -16276,12 +16504,36 @@ void llama_moe_slot_runtime::process(
         pimpl->lookahead.take(layer, ignored);
     }
 
+    const int64_t t_enter_ns = now_ns();
     pimpl->prefill_warm_drain();
-    const bool prefill_pf_mode = !window_mode && pimpl->prefill_pf_active();
+    const bool is_shared_decode = decode && pimpl->shared_decode_cache != nullptr;
+    const bool prefill_pf_mode = !window_mode && !is_shared_decode &&
+        n_rows > lookahead_prefetch_max_rows() && pimpl->prefill_pf_active();
     const bool prefill_split_mode = deferred && prefill_pf_mode && pimpl->prefill_split_active();
-    if (window_mode) {
+    const bool prefill_pf_chained = prefill_pf_mode && !prefill_split_mode && pimpl->n_expert <= 512;
+    if (prefill_pf_mode) {
+        if (layer == pimpl->first_moe_layer) {
+            if (!pimpl->prefill_pf_first_layer_primed) {
+                // Chunk started without prefetch_first_layer() (e.g. ubatch < 512): drain and
+                // invalidate any stale bank_pf / prefill_pf_next_target from a prior/aborted chunk.
+                pimpl->prefill_pf_drain(true);
+            }
+            pimpl->prefill_pf_first_layer_primed = false;
+        }
+        if (pimpl->pf_prev_layer == layer - 1 && pimpl->pf_prev_nrows == n_rows && pimpl->pf_prev_exit_ns > 0) {
+            // Cap single-sample HTP delta at 2s so OS suspend/preemption spikes cannot poison the EMA.
+            const double htp_dt = std::min(
+                (double) std::max<int64_t>(0, t_enter_ns - pimpl->pf_prev_exit_ns), 2.0e9);
+            pimpl->pf_ema_htp_ns = (pimpl->pf_ema_htp_ns <= 0.0)
+                ? htp_dt
+                : (0.6 * pimpl->pf_ema_htp_ns + 0.4 * htp_dt);
+        } else if (layer == pimpl->first_moe_layer || pimpl->pf_prev_nrows != n_rows) {
+            pimpl->pf_ema_htp_ns = 0.0;
+        }
+    }
+    if (window_mode || !prefill_pf_mode) {
         pimpl->prefill_pf_drain(true);
-    } else if (prefill_pf_mode && !prefill_split_mode) {
+    } else if (!prefill_split_mode && !prefill_pf_chained) {
         pimpl->prefill_pf_drain(false);
     }
 
@@ -16477,41 +16729,14 @@ void llama_moe_slot_runtime::process(
             ? (pimpl->last_moe_layer - 1) : pimpl->last_moe_layer;
         int next_target = -1;
         std::vector<int32_t> next_req;
-        if (layer + 1 <= last_prefill_layer) {
-            if (lookahead_pred) {
-                std::vector<int32_t> pf_ids;
-                pimpl->read_i32_ids(lookahead_pred, pf_ids);
-                std::vector<uint32_t> pf_freq((size_t) pimpl->n_expert, 0);
-                for (int32_t e : pf_ids) {
-                    if (e >= 0 && e < pimpl->n_expert) {
-                        pf_freq[(size_t) e]++;
-                    }
-                }
-                next_req.reserve((size_t) pimpl->n_expert);
-                for (int32_t e = 0; e < pimpl->n_expert; ++e) {
-                    if (pf_freq[(size_t) e] > 0) {
-                        next_req.push_back(e);
-                    }
-                }
-                std::sort(next_req.begin(), next_req.end(), [&](int32_t a, int32_t b) {
-                    if (pf_freq[(size_t) a] != pf_freq[(size_t) b]) {
-                        return pf_freq[(size_t) a] > pf_freq[(size_t) b];
-                    }
-                    return a < b;
-                });
-                if (!next_req.empty()) {
-                    next_target = layer + 1;
-                }
-            } else {
-                const char * env_pf_all = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
-                const int pf_all_rows = (env_pf_all && *env_pf_all) ? std::atoi(env_pf_all) : 512;
-                if (pf_all_rows > 0 && n_rows >= pf_all_rows) {
-                    next_req.resize((size_t) pimpl->n_expert);
-                    for (int32_t e = 0; e < pimpl->n_expert; ++e) {
-                        next_req[(size_t) e] = e;
-                    }
-                    next_target = layer + 1;
-                }
+        if (layer + 1 <= last_prefill_layer &&
+            layer + 1 < (int) pimpl->layers.size() &&
+            pimpl->layers[(size_t) (layer + 1)].enabled) {
+            next_req = pimpl->build_prefill_pf_request(
+                layer + 1, lookahead_pred, (int) expert_ids->ne[0], n_rows,
+                pimpl->layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/true);
+            if (!next_req.empty()) {
+                next_target = layer + 1;
             }
         }
 
@@ -16524,17 +16749,18 @@ void llama_moe_slot_runtime::process(
             std::unique_lock<std::mutex> lk(pimpl->prefill_pf_mtx);
             if (pimpl->prefill_pf_next_target == layer) {
                 pimpl->prefill_pf_cv.wait(lk, [&]() {
-                    return bp.layer == layer || pimpl->prefill_pf_next_target != layer || pimpl->prefill_pf_stop_flag;
+                    return pimpl->prefill_pf_next_target != layer || pimpl->prefill_pf_stop_flag;
                 });
             }
             if (bp.layer != layer) {
                 // No prefetch was started for this layer yet: wait for any stale work, then submit
                 // requested experts sorted by descending hotness so Wave 1 feeds Phase A immediately.
                 pimpl->prefill_pf_cv.wait(lk, [&]() {
-                    return !pimpl->prefill_pf_busy &&
-                           pimpl->prefill_pf_target < 0 &&
-                           (pimpl->prefill_pf_extra_layer < 0 || pimpl->prefill_pf_extra.empty()) &&
-                           (pimpl->prefill_pf_next_target < 0 || pimpl->prefill_pf_next_req.empty());
+                    return pimpl->prefill_pf_stop_flag ||
+                           (!pimpl->prefill_pf_busy &&
+                            pimpl->prefill_pf_target < 0 &&
+                            (pimpl->prefill_pf_extra_layer < 0 || pimpl->prefill_pf_extra.empty()) &&
+                            (pimpl->prefill_pf_next_target < 0 || pimpl->prefill_pf_next_req.empty()));
                 });
                 bp.reset_for_layer(layer, pimpl->n_expert);
                 std::vector<int32_t> req_now;
@@ -16552,10 +16778,14 @@ void llama_moe_slot_runtime::process(
                     return a < b;
                 });
                 n_miss = (int) req_now.size();
-                pimpl->prefill_pf_target = layer;
-                pimpl->prefill_pf_req = std::move(req_now);
-                pimpl->prefill_pf_busy = true;
-                pimpl->prefill_pf_has_state.store(true, std::memory_order_release);
+                if (req_now.empty() || pimpl->prefill_pf_stop_flag) {
+                    bp.complete = true;
+                } else {
+                    pimpl->prefill_pf_target = layer;
+                    pimpl->prefill_pf_req = std::move(req_now);
+                    pimpl->prefill_pf_busy = true;
+                    pimpl->prefill_pf_has_state.store(true, std::memory_order_release);
+                }
             } else {
                 // Prefetch already running or done for `layer`: enqueue any unpredicted misses into extra queue.
                 std::vector<int32_t> extra;
@@ -16589,6 +16819,9 @@ void llama_moe_slot_runtime::process(
                 pimpl->prefill_pf_next_req = std::move(next_req);
                 pimpl->prefill_pf_busy = true;
                 pimpl->prefill_pf_has_state.store(true, std::memory_order_release);
+            } else {
+                pimpl->prefill_pf_next_target = -1;
+                pimpl->prefill_pf_next_req.clear();
             }
             pimpl->prefill_pf_cv.notify_one();
 
@@ -16669,6 +16902,179 @@ void llama_moe_slot_runtime::process(
                     (unsigned long long) sa, (unsigned long long) sb,
                     (double) wa / 1e6, (double) wb / 1e6);
         }
+        pimpl->pf_prev_exit_ns = now_ns();
+        pimpl->pf_prev_layer = layer;
+        pimpl->pf_prev_nrows = n_rows;
+        callback.complete();
+        return;
+    }
+
+    if (prefill_pf_chained) {
+        // Zero-bubble chained 2-bank prefill prefetch (non-split):
+        // 1. Read lookahead_pred BEFORE locking prefill_pf_mtx so HTP readback overlaps
+        //    with the tail of Layer L's in-flight UFS prefetch.
+        // 2. Append any unpredicted misses for Layer L into prefill_pf_extra AND chain
+        //    Layer L+1 into prefill_pf_next_target (Bank[(L+1)%2] == Bank[(L-1)%2] is
+        //    already free because Layer L-1 finished on HTP and prefill_warm_drain ran).
+        // 3. The microsecond Layer L completes, the worker wakes us AND immediately starts
+        //    Layer L+1 with zero inter-layer UFS idle bubble.
+        process_lock.release();
+
+        int n_unique = 0;
+        for (int32_t e = 0; e < pimpl->n_expert; ++e) {
+            if (requested[(size_t) e]) {
+                n_unique++;
+            }
+        }
+        pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
+        pimpl->bank_unique += (uint64_t) n_unique;
+
+        const int last_prefill_layer = pimpl->last_moe_layer > pimpl->first_moe_layer
+            ? (pimpl->last_moe_layer - 1) : pimpl->last_moe_layer;
+        int next_target = -1;
+        std::vector<int32_t> next_req;
+        if (layer + 1 <= last_prefill_layer &&
+            layer + 1 < (int) pimpl->layers.size() &&
+            pimpl->layers[(size_t) (layer + 1)].enabled) {
+            next_req = pimpl->build_prefill_pf_request(
+                layer + 1, lookahead_pred, (int) expert_ids->ne[0], n_rows,
+                pimpl->layers[(size_t) (layer + 1)].pack_bytes, /*sort_by_hotness=*/false);
+            if (!next_req.empty()) {
+                next_target = layer + 1;
+            }
+        }
+
+        pimpl->prefill_pf_ensure_started();
+        const int bank = layer & 1;
+        auto & bp = pimpl->bank_pf[bank];
+        int n_miss = 0;
+        int64_t wait_ns = 0;
+        {
+            const int64_t tw0 = now_ns();
+            std::unique_lock<std::mutex> lk(pimpl->prefill_pf_mtx);
+            if (pimpl->prefill_pf_next_target == layer) {
+                pimpl->prefill_pf_cv.wait(lk, [&]() {
+                    return pimpl->prefill_pf_next_target != layer || pimpl->prefill_pf_stop_flag;
+                });
+            }
+            if (bp.layer != layer) {
+                pimpl->prefill_pf_cv.wait(lk, [&]() {
+                    return pimpl->prefill_pf_stop_flag ||
+                           (!pimpl->prefill_pf_busy &&
+                            pimpl->prefill_pf_target < 0 &&
+                            (pimpl->prefill_pf_extra_layer < 0 || pimpl->prefill_pf_extra.empty()) &&
+                            (pimpl->prefill_pf_next_target < 0 || pimpl->prefill_pf_next_req.empty()));
+                });
+                bp.reset_for_layer(layer, pimpl->n_expert);
+                std::vector<int32_t> req_now;
+                req_now.reserve((size_t) n_unique);
+                for (int32_t e = 0; e < pimpl->n_expert; ++e) {
+                    if (requested[(size_t) e]) {
+                        req_now.push_back(e);
+                        bp.planned[(size_t) e] = 1;
+                    }
+                }
+                n_miss = (int) req_now.size();
+                if (req_now.empty() || pimpl->prefill_pf_stop_flag) {
+                    bp.complete = true;
+                } else {
+                    pimpl->prefill_pf_target = layer;
+                    pimpl->prefill_pf_req = std::move(req_now);
+                    pimpl->prefill_pf_busy = true;
+                    pimpl->prefill_pf_has_state.store(true, std::memory_order_release);
+                }
+            } else {
+                std::vector<int32_t> extra;
+                for (int32_t e = 0; e < pimpl->n_expert; ++e) {
+                    if (!requested[(size_t) e]) continue;
+                    if ((size_t) e < bp.planned.size() && bp.planned[(size_t) e]) {
+                        pimpl->prefill_pf_hits.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        if ((size_t) e < bp.planned.size()) bp.planned[(size_t) e] = 1;
+                        extra.push_back(e);
+                    }
+                }
+                n_miss = (int) extra.size();
+                if (!extra.empty()) {
+                    bp.complete = false;
+                    if (pimpl->prefill_pf_extra_layer != layer) {
+                        pimpl->prefill_pf_extra.clear();
+                        pimpl->prefill_pf_extra_layer = layer;
+                    }
+                    pimpl->prefill_pf_extra.insert(pimpl->prefill_pf_extra.end(), extra.begin(), extra.end());
+                    pimpl->prefill_pf_busy = true;
+                    pimpl->prefill_pf_has_state.store(true, std::memory_order_release);
+                }
+            }
+
+            if (next_target >= 0 && !next_req.empty()) {
+                pimpl->prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
+                pimpl->prefill_pf_next_target = next_target;
+                pimpl->prefill_pf_next_req = std::move(next_req);
+                pimpl->prefill_pf_busy = true;
+                pimpl->prefill_pf_has_state.store(true, std::memory_order_release);
+            } else {
+                pimpl->prefill_pf_next_target = -1;
+                pimpl->prefill_pf_next_req.clear();
+            }
+            pimpl->prefill_pf_cv.notify_one();
+
+            if (!bp.complete) {
+                pimpl->prefill_pf_cv.wait(lk, [&]() {
+                    return bp.complete || pimpl->prefill_pf_stop_flag;
+                });
+            }
+            wait_ns = now_ns() - tw0;
+            pimpl->prefill_pf_wait_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+        }
+
+        // Defensive fallback if any requested expert failed on the worker thread.
+        std::vector<llama_moe_slot_runtime::impl::pending_install> fallback_missing;
+        for (int32_t e = 0; e < pimpl->n_expert; ++e) {
+            if (requested[(size_t) e] && !bp.ready[(size_t) e].load(std::memory_order_acquire)) {
+                fallback_missing.push_back({ e, e, {}, 0 });
+            }
+        }
+        if (!fallback_missing.empty()) {
+            pimpl->install_pending(state, fallback_missing, /*window_mode=*/false, &bp);
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            slots[i] = experts[i];
+        }
+        pimpl->bank_miss += (uint64_t) n_miss;
+        pimpl->install_ns.fetch_add(wait_ns, std::memory_order_relaxed);
+
+        {
+            const int64_t t0 = now_ns();
+            pimpl->write_i32_ids(slot_ids, slots);
+            pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        }
+
+        if (layer == last_prefill_layer && n_rows > 8) {
+            const int64_t wp = pimpl->prefill_pf_wait_ns.exchange(0, std::memory_order_relaxed);
+            moe_log("prefill-accel-chunk: tok=%d dec_ram_hits=%llu (%.1f MiB) pf_submitted=%llu pf_hits=%llu wait_pf=%.1fms htp_ema=%.2fms npe_ema=%.3fms",
+                    n_rows,
+                    (unsigned long long) pimpl->prefill_ram_hits.load(std::memory_order_relaxed),
+                    (double) pimpl->prefill_ram_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
+                    (unsigned long long) pimpl->prefill_pf_submitted.load(std::memory_order_relaxed),
+                    (unsigned long long) pimpl->prefill_pf_hits.load(std::memory_order_relaxed),
+                    (double) wp / 1e6,
+                    pimpl->pf_ema_htp_ns / 1e6,
+                    (double) pimpl->pf_ema_ns_per_exp.load(std::memory_order_relaxed) / 1e6);
+        }
+
+        if (!state.dec_overlaps_prefill && (pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) {
+            if (!pimpl->verify_slot_enabled()) {
+                pimpl->prefill_warm_submit(layer, std::move(experts), std::move(slots), n_rows);
+            } else {
+                pimpl->warm_from_prefill(state, layer, experts, slots, n_rows);
+                state.dec_warmed_once = true;
+            }
+        }
+        pimpl->pf_prev_exit_ns = now_ns();
+        pimpl->pf_prev_layer = layer;
+        pimpl->pf_prev_nrows = n_rows;
         callback.complete();
         return;
     }
