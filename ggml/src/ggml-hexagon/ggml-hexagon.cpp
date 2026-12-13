@@ -2317,6 +2317,9 @@ struct ggml_hexagon_opbatch {
         if (last_node.opcode == HTP_OP_ADD && try_fuse_dflash2_conv()) {
             return true;
         }
+        if (last_node.opcode == HTP_OP_SSM_CONV && try_fuse_concat_cpy_ssm_conv()) {
+            return true;
+        }
 
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
@@ -2325,7 +2328,7 @@ struct ggml_hexagon_opbatch {
     }
 
     bool try_fuse_l2_gdn() {
-        if (n_ops < 3) return false;
+        if (n_ops < 3 || n_tens + 2u > n_tens_max) return false;
         uint32_t flags_buf[16];
         const unsigned int start = n_ops > 16u ? (n_ops - 16u) : 0u;
         const unsigned int count = n_ops - start;
@@ -2350,6 +2353,36 @@ struct ggml_hexagon_opbatch {
         n_ops = dst_i;
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused l2-gdn %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_concat_cpy_ssm_conv() {
+        if (n_ops < 3 || n_tens + 3u > n_tens_max) return false;
+        uint32_t flags_buf[16];
+        const unsigned int start = n_ops > 16u ? (n_ops - 16u) : 0u;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int rm0 = 0, rm1 = 0;
+        if (!htp_fusion_try_fuse_concat_cpy_ssm_conv(sess, &ops[start], count, flags_buf, rm0, rm1)) {
+            return false;
+        }
+        const unsigned int abs0 = start + rm0;
+        const unsigned int abs1 = start + rm1;
+        unsigned int dst_i = abs0;
+        for (unsigned int src_i = abs0; src_i < n_ops; ++src_i) {
+            if (src_i == abs0 || src_i == abs1) continue;
+            if (dst_i != src_i) {
+                ops[dst_i]   = std::move(ops[src_i]);
+                h_ops[dst_i] = h_ops[src_i];
+            }
+            ++dst_i;
+        }
+        n_ops = dst_i;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused concat-cpy-ssm-conv %s (N=%zu, #%u)\n",
                     sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
@@ -2866,7 +2899,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     }
 
     op_batch->add_op(node);
-    if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
+    if (opt_opfusion && node.opcode == HTP_OP_GATED_DELTA_NET) {
+        op_batch->try_fuse_l2_gdn();
+    } else if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
         op_batch->try_fuse_conv_snap();
     } else if (opt_opfusion && node.opcode == HTP_OP_ADD) {
         op_batch->try_fuse_dflash2_conv();

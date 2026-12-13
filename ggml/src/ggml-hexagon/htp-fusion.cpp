@@ -1334,6 +1334,45 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
             }
         }
 
+        // Prefill SSM conv + tail-state CPY pattern (Qwen3.5 / Sage-A1.5):
+        // CONCAT(state[3,C], transpose(x)[T,C]) -> conv_input[3+T,C] (T >= 16),
+        // consumed by exactly 1 single-use non-output VIEW[3,C] -> CPY strictly BEFORE 1 SSM_CONV
+        // (cpy_idx < ssm_idx guarantees CONCAT and SSM_CONV are non-adjacent, so only the
+        // 3-op htp_fusion_try_fuse_concat_cpy_ssm_conv rule can elide CONCAT together with CPY).
+        if (op == GGML_OP_CONCAT && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[0] >= 19 && (node->ne[1] & 31) == 0 &&
+            ggml_node_get_use_count(graph, i) == 2) {
+            int ssm_uses = 0;
+            int cpy_view_uses = 0;
+            int ssm_idx = -1;
+            int cpy_idx = -1;
+            const int scan_end = std::min(graph->n_nodes, i + 24);
+            for (int j = i + 1; j < scan_end; ++j) {
+                const ggml_tensor * u = graph->nodes[j];
+                if (u->op == GGML_OP_SSM_CONV && u->src[0] == node) {
+                    ssm_uses++;
+                    ssm_idx = j;
+                } else if (u->op == GGML_OP_VIEW && u->view_src == node &&
+                           (u->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                           u->ne[0] == 3 && u->ne[1] == node->ne[1] &&
+                           ggml_node_get_use_count(graph, j) == 1) {
+                    const int cpy_end = std::min(graph->n_nodes, j + 8);
+                    for (int k = j + 1; k < cpy_end; ++k) {
+                        const ggml_tensor * v = graph->nodes[k];
+                        if (v->op == GGML_OP_CPY && v->src[0] == u) {
+                            cpy_view_uses++;
+                            cpy_idx = k;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ssm_uses == 1 && cpy_view_uses == 1 && cpy_idx > i && ssm_idx > cpy_idx) {
+                ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+            }
+        }
+
         // DFlash2 dynamic-conv intermediate CONT:
         //   CONT(view_2d(coeffs)) -> single-use non-output RESHAPE -> MUL (coeff_tap)
         if (op == GGML_OP_CONT && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
@@ -1457,7 +1496,8 @@ bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * se
     if ((rms_op.node && strstr(rms_op.node->name, "/q4_nf") != nullptr) ||
         (glu_op.node && strstr(glu_op.node->name, "/q4_nf") != nullptr)) return false;
 
-    if (rms_op.opcode != HTP_OP_RMS_NORM_MUL || glu_op.opcode != HTP_OP_GLU_SIGMOID) return false;
+    if (rms_op.opcode != HTP_OP_RMS_NORM_MUL ||
+        (glu_op.opcode != HTP_OP_GLU_SIGMOID && glu_op.opcode != HTP_OP_GLU_SWIGLU)) return false;
     if (glu_op.params[15] != HTP_GLU_VARIANT_NONE) return false;
     if (rms_op.inputs.size() != 2 || rms_op.outputs.size() != 1) return false;
     if (glu_op.inputs.size() != 2 || glu_op.outputs.size() != 1) return false;
@@ -1472,6 +1512,7 @@ bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * se
     if (!src || !weight || !rms_out || !z || !up || !dst) return false;
     if (!ggml_hexagon_tensor_is_fuseable(rms_out)) return false;
     if (!htp_same_tensor_data(up, rms_out)) return false;
+    if (!ggml_are_same_shape(up, rms_out) || !ggml_are_same_stride(up, rms_out)) return false;
 
     if (src->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
         z->type != GGML_TYPE_F32   || dst->type != GGML_TYPE_F32) {
@@ -1508,7 +1549,7 @@ bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * se
     const int32_t eps_p   = rms_op.params[0];
     const int32_t scale_p = rms_op.params[1];
 
-    rms_op.opcode  = HTP_OP_GLU_SIGMOID;
+    rms_op.opcode  = glu_op.opcode;
     rms_op.inputs  = { z, src, weight };
     rms_op.outputs = { dst };
     memset(rms_op.params, 0, sizeof(rms_op.params));
@@ -1622,6 +1663,7 @@ bool htp_fusion_try_fuse_l2_gdn(
     for (int j = (int) n_ops - 2; j >= (int) min_scan; --j) {
         const htp_opnode & cand = ops[j];
         if (cand.opcode != HTP_OP_L2_NORM || op_flags[j] != 0) continue;
+        if (cand.params[15] != 0 || !cand.fused.empty()) continue;
         if (cand.inputs.size() != 1 || cand.outputs.size() != 1) continue;
         if (cand.node && strstr(cand.node->name, "/q4_nf") != nullptr) continue;
         const ggml_tensor * dst = cand.outputs[0];
@@ -1644,6 +1686,8 @@ bool htp_fusion_try_fuse_l2_gdn(
 
     if (q_raw->type != GGML_TYPE_F32 || k_raw->type != GGML_TYPE_F32) return false;
     if (!ggml_are_same_shape(q_raw, gdn_q) || !ggml_are_same_shape(k_raw, gdn_k)) return false;
+    if (!ggml_are_same_stride(q_dst, gdn_q) || !ggml_are_same_stride(k_dst, gdn_k)) return false;
+    if (htp_tensors_overlap(q_dst, k_raw) || htp_tensors_overlap(k_dst, q_raw)) return false;
     if (q_raw->nb[0] != sizeof(float) || k_raw->nb[0] != sizeof(float)) return false;
     if (q_raw->nb[1] != 128u * sizeof(float) || k_raw->nb[1] != 128u * sizeof(float)) return false;
     if (q_raw->nb[2] >= (1u << 24) || k_raw->nb[2] >= (1u << 24)) return false;
@@ -1683,6 +1727,150 @@ bool htp_fusion_try_fuse_l2_gdn(
 
     rm_idx0 = first_rm;
     rm_idx1 = second_rm;
+    return true;
+}
+
+// Fuse non-adjacent CONCAT + CPY(last 3 cols -> conv_state_update) + ... + SSM_CONV(+SILU)
+// into a single direct SSM_CONV(+SILU) op with dsts[1] = conv_state_update.
+// Matches Qwen3.5 / Sage-A1.5 prefill where CPY(conv_state_last) and SCALE(cache_s) sit
+// between CONCAT and SSM_CONV.
+bool htp_fusion_try_fuse_concat_cpy_ssm_conv(
+        const struct ggml_hexagon_session * sess,
+        struct htp_opnode * ops,
+        unsigned int n_ops,
+        const uint32_t * op_flags,
+        unsigned int & rm_idx0,
+        unsigned int & rm_idx1) {
+    if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) return false;
+    if (htp_session_mdev_count(sess) > 1) return false;
+    if (n_ops < 3) return false;
+
+    htp_opnode & conv = ops[n_ops - 1];
+    if (conv.opcode != HTP_OP_SSM_CONV || op_flags[n_ops - 1] != 0) return false;
+    if (conv.node && strstr(conv.node->name, "/q4_nf") != nullptr) return false;
+    if (conv.inputs.size() != 2 || conv.outputs.size() != 1) return false;
+
+    const auto * sk = conv.kparams<htp_ssm_conv_kernel_params>();
+    if (sk->direct != 0 || sk->d_conv != 4 || sk->n_s != 1 || sk->n_t < 16 || (sk->d_inner & 31u) != 0) {
+        return false;
+    }
+
+    const ggml_tensor * conv_in = conv.inputs[0];
+    const ggml_tensor * kernel  = conv.inputs[1];
+    const ggml_tensor * dst     = conv.outputs[0];
+    if (!conv_in || !kernel || !dst) return false;
+    if (kernel->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(kernel) || !ggml_is_contiguous(dst)) return false;
+
+    const int64_t C = sk->d_inner;
+    const int64_t T = sk->n_t;
+
+    int idx_cat = -1;
+    const unsigned int min_scan = n_ops > 8u ? (n_ops - 8u) : 0u;
+    for (int j = (int) n_ops - 2; j >= (int) min_scan; --j) {
+        const htp_opnode & cand = ops[j];
+        if (cand.opcode != HTP_OP_CONCAT || op_flags[j] != 0 || !cand.fused.empty()) continue;
+        if (cand.inputs.size() != 2 || cand.outputs.size() != 1) continue;
+        if (cand.node && strstr(cand.node->name, "/q4_nf") != nullptr) continue;
+        const auto * ck = cand.kparams<htp_concat_kernel_params>();
+        if (ck->dim != 0) continue;
+        const ggml_tensor * cat_dst = cand.outputs[0];
+        if (!cat_dst || !ggml_hexagon_tensor_is_fuseable(cat_dst)) continue;
+        if (htp_same_tensor_data(cat_dst, conv_in)) {
+            idx_cat = j;
+            break;
+        }
+    }
+    if (idx_cat < 0) return false;
+
+    const ggml_tensor * state   = ops[idx_cat].inputs[0];
+    const ggml_tensor * x_trans = ops[idx_cat].inputs[1];
+    const ggml_tensor * cat_dst = ops[idx_cat].outputs[0];
+    if (!state || !x_trans || !cat_dst) return false;
+    if (state->type != GGML_TYPE_F32 || x_trans->type != GGML_TYPE_F32) return false;
+    if (state->ne[0] != 3 || state->ne[1] != C || state->ne[2] != 1 || state->ne[3] != 1 || !ggml_is_contiguous(state)) {
+        return false;
+    }
+    if (x_trans->ne[0] != T || x_trans->ne[1] != C || x_trans->ne[2] != 1 || x_trans->ne[3] != 1) {
+        return false;
+    }
+    if (x_trans->nb[1] != sizeof(float) || x_trans->nb[0] < (size_t) C * sizeof(float)) {
+        return false;
+    }
+
+    int idx_cpy = -1;
+    for (unsigned int j = (unsigned int) idx_cat + 1; j < n_ops - 1; ++j) {
+        const htp_opnode & cand = ops[j];
+        if (cand.opcode != HTP_OP_CPY || op_flags[j] != 0 || !cand.fused.empty() || !cand.node || cand.node->op != GGML_OP_CPY) continue;
+        if (cand.inputs.size() != 2 || cand.outputs.size() != 1) continue;
+        if (strstr(cand.node->name, "/q4_nf") != nullptr) continue;
+        const ggml_tensor * cpy_src = cand.inputs[0];
+        const ggml_tensor * cpy_dst = cand.outputs[0];
+        if (!cpy_src || !cpy_dst) continue;
+        if (cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F32) continue;
+        if (cpy_src->ne[0] != 3 || cpy_src->ne[1] != C || cpy_src->ne[2] != 1 || cpy_src->ne[3] != 1) continue;
+        if (cpy_src->nb[0] != sizeof(float) || cpy_src->nb[1] != cat_dst->nb[1]) continue;
+        if ((uintptr_t) cpy_src->data != (uintptr_t) cat_dst->data + (size_t) T * sizeof(float)) continue;
+        if (ggml_nelements(cpy_dst) != 3 * C || !ggml_is_contiguous(cpy_dst)) continue;
+        idx_cpy = (int) j;
+        break;
+    }
+    if (idx_cpy < 0) return false;
+
+    const ggml_tensor * cpy_dst = ops[idx_cpy].outputs[0];
+    const bool inplace_x = (dst->data == x_trans->data) && (dst->nb[1] == x_trans->nb[0]);
+    // In direct==1 mode, op_ssm_conv_f32_direct copies all of src2 (state) into VTCM and flushes
+    // dma0 before any HVX worker writes dst or dsts[1], so dst overlapping state is safe.
+    if ((!inplace_x && htp_tensors_overlap(dst, x_trans)) ||
+        htp_tensors_overlap(dst, kernel) ||
+        htp_tensors_overlap(cpy_dst, dst) || htp_tensors_overlap(cpy_dst, x_trans) ||
+        htp_tensors_overlap(cpy_dst, kernel)) {
+        return false;
+    }
+
+    // Verify no intervening op reads/writes cat_dst or cpy_dst, or overwrites our inputs.
+    for (unsigned int m = (unsigned int) idx_cat + 1; m < n_ops - 1; ++m) {
+        if ((int) m == idx_cpy) continue;
+        for (const auto * in : ops[m].inputs) {
+            if (!in) continue;
+            if (htp_tensors_overlap(in, cat_dst) || htp_tensors_overlap(in, cpy_dst)) return false;
+        }
+        for (const auto * out : ops[m].outputs) {
+            if (!out) continue;
+            if (htp_tensors_overlap(out, cat_dst) || htp_tensors_overlap(out, cpy_dst) ||
+                htp_tensors_overlap(out, x_trans) || htp_tensors_overlap(out, state) ||
+                htp_tensors_overlap(out, kernel)) {
+                return false;
+            }
+        }
+    }
+
+    const uint32_t max_hvx = htp_session_n_hvx(sess);
+    const uint32_t n_hvx   = (uint32_t) std::min<int64_t>(max_hvx > 0 ? max_hvx : 1, T);
+    const size_t w_raw_b   = ((size_t) C * 4 * sizeof(float) + 127u) & ~127u;
+    const size_t w_T_b     = ((size_t) 4 * C * sizeof(float) + 127u) & ~127u;
+    const size_t st_raw_b  = ((size_t) 3 * C * sizeof(float) + 127u) & ~127u;
+    const size_t st_T_b    = ((size_t) 3 * C * sizeof(float) + 127u) & ~127u;
+    const size_t row_b     = ((size_t) C * sizeof(float) + 127u) & ~127u;
+    const size_t bnd_b     = (n_hvx > 1) ? (size_t) (n_hvx - 1) * 3u * row_b : 0;
+    const size_t total_vtcm = (w_raw_b + 128u) + w_T_b + (st_raw_b + 128u) + st_T_b + bnd_b + (size_t) n_hvx * 7u * row_b;
+    if (total_vtcm > htp_session_vtcm_size(sess)) {
+        return false;
+    }
+
+    htp_ssm_conv_kernel_params new_kp = *sk;
+    new_kp.n_hvx     = n_hvx;
+    new_kp.direct    = 1;
+    new_kp.vtcm_size = (uint32_t) total_vtcm;
+
+    conv.inputs  = { x_trans, kernel, state };
+    conv.outputs = { dst, cpy_dst };
+    conv.set_kparams(new_kp);
+    if (ops[idx_cat].node) conv.fused.push_back(ops[idx_cat].node);
+    if (ops[idx_cpy].node) conv.fused.push_back(ops[idx_cpy].node);
+
+    rm_idx0 = (unsigned int) idx_cat;
+    rm_idx1 = (unsigned int) idx_cpy;
     return true;
 }
 
