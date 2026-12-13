@@ -15,6 +15,7 @@
 #include <queue>
 #include <condition_variable>
 #include <fstream>
+#include <memory>
 #include <string>
 
 #include "httplib.h"
@@ -103,6 +104,29 @@ int main(int argc, char ** argv) {
         params.n_parallel = 1;
     }
 
+    const bool has_ssl_cert = !params.ssl_file_cert.empty();
+    const bool has_ssl_key  = !params.ssl_file_key.empty();
+    std::unique_ptr<httplib::Server> svr_ptr;
+    if (has_ssl_cert != has_ssl_key) {
+        LOG_ERR("Both SSL cert and key files must be specified\n");
+        return 1;
+    }
+    if (has_ssl_cert) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+        svr_ptr = std::make_unique<httplib::SSLServer>(params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
+        if (!svr_ptr->is_valid()) {
+            LOG_ERR("Failed to initialize SSL server with cert '%s' and key '%s'\n",
+                    params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
+            return 1;
+        }
+#else
+        LOG_ERR("TLS/SSL was requested, but OpenSSL support is not enabled in this build\n");
+        return 1;
+#endif
+    } else {
+        svr_ptr = std::make_unique<httplib::Server>();
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 
@@ -113,12 +137,7 @@ int main(int argc, char ** argv) {
         LOG_INF("Using explicit omni model paths from args\n");
     }
 
-    // HTTP server setup
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-    httplib::SSLServer svr(params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
-#else
-    httplib::Server svr;
-#endif
+    auto & svr = *svr_ptr;
 
     omni_server_state state;
 
@@ -411,7 +430,10 @@ int main(int argc, char ** argv) {
     });
 
     // start server
-    svr.listen("0.0.0.0", params.port);
+    const bool listen_ok = svr.listen(params.hostname, params.port);
+    if (!listen_ok) {
+        LOG_ERR("Failed to listen on %s:%d\n", params.hostname.c_str(), params.port);
+    }
 
     // cleanup
     {
@@ -423,5 +445,5 @@ int main(int argc, char ** argv) {
     }
     llama_backend_free();
 
-    return 0;
+    return listen_ok ? 0 : 1;
 }

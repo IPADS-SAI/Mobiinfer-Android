@@ -78,6 +78,7 @@ endif()
 
 set(OMNI_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/omni.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/tts-condition-graph.h
     )
 
 set_target_properties(omni
