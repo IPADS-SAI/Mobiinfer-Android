@@ -2386,21 +2386,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min = dp.p_min >= 0.0f ? std::max(params.p_min, dp.p_min) : params.p_min;
 
                 int32_t predecessor = 0;
+                float cum_p = 1.0f;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                     const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
 
                     predecessor = (int32_t) std::distance(scores,
                             std::max_element(scores, scores + selector_top_k));
-                    if (eff_p_min > 0.0f && i >= 2) {
-                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max)).
-                        // Keep position 1 un-pruned so confidence truncation never collapses
-                        // a decode step to 0-draft autoregressive verification.
+                    if (eff_p_min > 0.0f) {
+                        // Cumulative joint survival probability prod_{j=1..i} softmax(scores_j)[argmax].
+                        // Token i is only accepted if tokens 1..i-1 are also accepted, so gating on the
+                        // running product yields higher acceptance rate at matched accepted length than
+                        // marginal per-step p_sel. Keep position 1 un-pruned so confidence truncation
+                        // never collapses a decode step to 0-draft verification.
                         float sum = 0.0f;
                         for (int32_t k = 0; k < selector_top_k; ++k) {
                             sum += std::exp(scores[k] - scores[predecessor]);
                         }
-                        if (1.0f / sum < eff_p_min) {
+                        cum_p *= 1.0f / sum;
+                        if (i >= 2 && cum_p < eff_p_min) {
                             break;
                         }
                     }

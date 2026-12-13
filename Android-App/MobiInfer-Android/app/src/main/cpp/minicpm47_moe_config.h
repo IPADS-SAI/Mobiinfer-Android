@@ -78,4 +78,50 @@ inline void reset_vision_layer_windows(bool custom) {
     }
 }
 
+// Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
+// calibrated from SM8850/SM8975 real-device sweeps:
+//   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
+//     (cache_slots <= 64) enables cumulative p_min=0.20 to suppress wasted expert misses.
+//   - Qwen3.5 DSpark (qwen35-les-hexagon.gguf): n_max=5 + p_min=0.35 beats n_max=3 on both
+//     full window (27.63 vs 26.68 t/s) and W=48 shrunk window (+21.8% vs old DFlash).
+//   - Sage-A1.5 DSpark (sage-a1.5-les-hexagon.gguf): n_max=5, p_min=0.0.
+//   - MiniCPM-V-4.7 (also arch=qwen35moe): stays on fallback_draft (3) and p_min=0.0.
+struct DraftDefaultsInput {
+    bool is_dflash = false;
+    bool is_dspark = false;
+    bool qwen4 = false;
+    bool qwen35 = false;
+    bool sage = false;
+    bool is_q2k_layer = false;
+    int  cache_slots = 0;
+    int  fallback_draft = 3;
+};
+
+inline int default_draft_n_max(const DraftDefaultsInput & in) {
+    if (in.is_dflash) {
+        return in.qwen4 ? (in.is_q2k_layer ? 5 : 3) : 5;
+    }
+    if (in.is_dspark && (in.sage || in.qwen35)) {
+        return 5;
+    }
+    return in.fallback_draft;
+}
+
+inline float default_draft_p_min(const DraftDefaultsInput & in) {
+    if (in.is_dspark && in.qwen35) {
+        return 0.35f;
+    }
+    if (in.is_dflash && in.qwen4 && in.cache_slots > 0 && in.cache_slots <= 64) {
+        return 0.20f;
+    }
+    return 0.0f;
+}
+
+inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
+    if (cfg_draft_p_min >= 0.0f && cfg_draft_p_min <= 1.0f) {
+        return cfg_draft_p_min;
+    }
+    return auto_p_min > 0.0f ? auto_p_min : 0.0f;
+}
+
 } // namespace minicpm47

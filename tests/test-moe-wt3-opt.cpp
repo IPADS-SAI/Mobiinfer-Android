@@ -688,6 +688,95 @@ static void test_layer_resize_validation_b09() {
     std::printf("[PASS] test_layer_resize_validation_b09 (validation, clamping, atomic/bank recovery)\n");
 }
 
+static void test_speculative_defaults_policy() {
+    using minicpm47::DraftDefaultsInput;
+    using minicpm47::default_draft_n_max;
+    using minicpm47::default_draft_p_min;
+    using minicpm47::resolve_draft_p_min;
+
+    // Qwen4 DFlash2: Q2_K -> n_max=5, Q3_K -> n_max=3; narrow window (1..64) enables cum_p_sel 0.20.
+    {
+        DraftDefaultsInput in{};
+        in.is_dflash = true;
+        in.qwen4 = true;
+        in.is_q2k_layer = true;
+        assert(default_draft_n_max(in) == 5);
+        in.is_q2k_layer = false;
+        assert(default_draft_n_max(in) == 3);
+        in.cache_slots = 172;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 65;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 64;
+        assert(default_draft_p_min(in) == 0.20f);
+        in.cache_slots = 40;
+        assert(default_draft_p_min(in) == 0.20f);
+        in.cache_slots = 0;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = -1;
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Qwen3.5 DSpark (qwen35-les-hexagon.gguf): n_max=5 + p_min=0.35 on both full and narrow windows.
+    {
+        DraftDefaultsInput in{};
+        in.is_dspark = true;
+        in.qwen35 = true;
+        in.cache_slots = 160;
+        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_p_min(in) == 0.35f);
+        in.cache_slots = 40;
+        assert(default_draft_p_min(in) == 0.35f);
+    }
+
+    // Qwen3.5 legacy DFlash: n_max=5, p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.is_dflash = true;
+        in.qwen35 = true;
+        in.cache_slots = 40;
+        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Sage-A1.5 DSpark: n_max=5, p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.is_dspark = true;
+        in.sage = true;
+        in.cache_slots = 160;
+        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // MiniCPM-V-4.7 DSpark (even though its expert arch is qwen35moe, filename is neither
+    // qwen35-les-hexagon.gguf nor sage-a1.5-les-hexagon.gguf): retains fallback n_max=3 and p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.is_dspark = true;
+        in.cache_slots = 40;
+        assert(default_draft_n_max(in) == 3);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Non-DFlash / non-DSpark spec types (EAGLE3 / MTP): fallback n_max and p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.qwen35 = true;
+        in.cache_slots = 40;
+        assert(default_draft_n_max(in) == 3);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Explicit cfg_draft_p_min (including 0.0f) overrides auto_p_min; negative falls back to auto.
+    assert(resolve_draft_p_min(-1.0f, 0.35f) == 0.35f);
+    assert(resolve_draft_p_min(0.0f, 0.35f) == 0.0f);
+    assert(resolve_draft_p_min(0.45f, 0.35f) == 0.45f);
+    assert(resolve_draft_p_min(1.5f, 0.20f) == 0.20f);
+
+    std::printf("[PASS] test_speculative_defaults_policy (Qwen4/Qwen3.5/Sage/MiniCPM n_max & p_min)\n");
+}
+
 } // namespace
 
 int main() {
@@ -698,6 +787,7 @@ int main() {
     test_prefill_prefetch_all_rows_policy();
     test_expand_predicted_experts_b08();
     test_layer_resize_validation_b09();
+    test_speculative_defaults_policy();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

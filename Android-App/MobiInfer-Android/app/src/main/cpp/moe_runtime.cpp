@@ -421,7 +421,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         impl->dspark = false;
     }
 
-    const bool qwen4 = std::filesystem::path(model).filename() == "qwen4-les-hexagon.gguf";
+    const std::string model_filename = std::filesystem::path(model).filename().string();
+    const bool qwen4  = model_filename == "qwen4-les-hexagon.gguf";
+    const bool qwen35 = model_filename == "qwen35-les-hexagon.gguf";
+    const bool sage   = model_filename == "sage-a1.5-les-hexagon.gguf";
 
     // Read device physical RAM and main GGUF size.
     const long phys_pages = sysconf(_SC_PHYS_PAGES);
@@ -873,10 +876,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             } else if (spec_low.find("simple") != std::string::npos) {
                 spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
             }
-            const bool sage = std::filesystem::path(model).filename() == "sage-a1.5-les-hexagon.gguf";
-            const int default_n_max = spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH
-                ? (qwen4 ? (is_q2k_layer ? 5 : 3) : 5)
-                : (sage && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ? 5 : MiniCPM47MemoryConfig::draft);
+            minicpm47::DraftDefaultsInput dft_in{};
+            dft_in.is_dflash      = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+            dft_in.is_dspark      = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+            dft_in.qwen4          = qwen4;
+            dft_in.qwen35         = qwen35;
+            dft_in.sage           = sage;
+            dft_in.is_q2k_layer   = is_q2k_layer;
+            dft_in.fallback_draft = MiniCPM47MemoryConfig::draft;
+            const int default_n_max = minicpm47::default_draft_n_max(dft_in);
             resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
         }
     }
@@ -1139,6 +1147,22 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     impl->chunk_paging_active = chunk_paging_on;
     impl->memory_probe.chunk_paging = chunk_paging_on;
+    if (impl->dspark && !mtp_self && !resolved_draft_path.empty()) {
+        minicpm47::DraftDefaultsInput dft_in{};
+        dft_in.is_dflash   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        dft_in.is_dspark   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+        dft_in.qwen4       = qwen4;
+        dft_in.qwen35      = qwen35;
+        dft_in.sage        = sage;
+        dft_in.cache_slots = impl->cache_slots;
+        const float auto_p_min = minicpm47::default_draft_p_min(dft_in);
+        const float eff_p_min  = minicpm47::resolve_draft_p_min(cfg_draft_p_min, auto_p_min);
+        if (eff_p_min != p.speculative.draft.p_min) {
+            p.speculative.draft.p_min = eff_p_min;
+            LOGi("MoE runtime: auto draft_p_min=%.2f (cache_slots=%d)",
+                 p.speculative.draft.p_min, impl->cache_slots);
+        }
+    }
     if (baseless_pool_on) {
         // READY/REFRESH slot-manager is incompatible with baseless direct pool;
         // force both off cleanly instead of crashing at init.
