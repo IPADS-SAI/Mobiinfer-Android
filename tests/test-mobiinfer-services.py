@@ -291,6 +291,14 @@ class Speech(unittest.TestCase):
             self.assertTrue(all(math.isfinite(x) for x, in struct.iter_unpack("=f", pcm)))
             self.check_wav(call(stream, args, mime="audio/wav"), rate, streaming=True)
 
+            # Disconnect after the first audio samples, then reuse the same process.
+            with contextlib.closing(connect(port, False, 120)) as conn:
+                body = json.dumps(dict(args, input="A longer speech synthesis request.", max_steps=32))
+                conn.request("POST", stream, body, {"Content-Type": "application/json"})
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.check_wav(response.read(44 + 2048), rate, streaming=True)
+            self.check_wav(call(speech, args, mime="audio/wav"), rate)
 
 
 def main():

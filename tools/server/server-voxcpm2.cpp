@@ -8,6 +8,7 @@
 #include "arg.h"
 #include "server-listener.h"
 
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <fstream>
@@ -173,7 +174,8 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
 // ─── Server state ─────────────────────────────────────────────────────────
 
 struct voxcpm2_server_state {
-    VoxCPM2Runtime * runtime = nullptr;
+    // A deferred stream owns its runtime until the provider finishes.
+    std::shared_ptr<VoxCPM2Runtime> runtime;
     std::mutex mutex;
 };
 
@@ -243,25 +245,15 @@ int main(int argc, char ** argv) {
             return;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            if (state.runtime) {
-                state.runtime->free();
-                delete state.runtime;
-                state.runtime = nullptr;
-            }
-
-            auto * rt = new VoxCPM2Runtime();
-            if (!rt->init(base_lm, acoustic, n_gpu_layers, /*use_gpu_backend=*/true)) {
-                std::string err = rt->last_error();
-                rt->free();
-                delete rt;
-                res_error(res, format_error_response("VoxCPM2 init failed: " + err, "server_error"));
-                return;
-            }
-            rt->set_n_threads(params.cpuparams.n_threads);
-            state.runtime = rt;
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.runtime.reset();
+        auto rt = std::make_shared<VoxCPM2Runtime>();
+        if (!rt->init(base_lm, acoustic, n_gpu_layers, /*use_gpu_backend=*/true)) {
+            res_error(res, format_error_response("VoxCPM2 init failed: " + rt->last_error(), "server_error"));
+            return;
         }
+        rt->set_n_threads(params.cpuparams.n_threads);
+        state.runtime = rt;
 
         json ack = {
             {"success", true},
@@ -303,11 +295,8 @@ int main(int argc, char ** argv) {
         gen_params.max_steps           = json_value(data, "max_steps", 200);
         gen_params.temperature         = json_value(data, "temperature", 1.0f);
 
-        VoxCPM2Runtime * rt = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            rt = state.runtime;
-        }
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto & rt = state.runtime;
         if (!rt || !rt->initialized()) {
             res_error(res, format_error_response("VoxCPM2 not initialized. Call /v1/voxcpm2/init first or provide --voxcpm2-base-lm at startup."));
             return;
@@ -386,11 +375,8 @@ int main(int argc, char ** argv) {
         gen_params.max_steps           = json_value(data, "max_steps", 200);
         gen_params.temperature         = json_value(data, "temperature", 1.0f);
 
-        VoxCPM2Runtime * rt = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            rt = state.runtime;
-        }
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto rt = state.runtime;
         if (!rt || !rt->initialized()) {
             res_error(res, format_error_response("VoxCPM2 not initialized. Call /v1/voxcpm2/init first or provide --voxcpm2-base-lm at startup."));
             return;
@@ -400,7 +386,9 @@ int main(int argc, char ** argv) {
 
         res.set_chunked_content_provider(
             "audio/wav",
-            [rt, input, gen_params, sr, data](size_t /*offset*/, httplib::DataSink & sink) -> bool {
+            [&state, rt, input, gen_params, sr, data](size_t /*offset*/, httplib::DataSink & sink) -> bool {
+                // A client can issue its next request before a disconnected stream unwinds.
+                std::lock_guard<std::mutex> generation_lock(state.mutex);
                 // Write WAV header first (with unknown data size)
                 {
                     std::string header;
@@ -437,7 +425,6 @@ int main(int argc, char ** argv) {
                 // Full text in → true streaming audio out (incl. clone / continuation).
                 // Clone uses the same prefill as generate_with_* then patch-wise
                 // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
-                VoxCPM2Runtime * mutable_rt = const_cast<VoxCPM2Runtime *>(rt);
                 if (has_clone) {
                     std::string ref_b64 = data.at("reference_audio").get<std::string>();
                     std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
@@ -449,14 +436,14 @@ int main(int argc, char ** argv) {
                     auto p = gen_params;
                     p.reference_sample_rate = ref_sr;
                     const bool ok = prompt_text.empty()
-                        ? mutable_rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, p)
-                        : mutable_rt->generate_with_continuation_streaming(
+                        ? rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, p)
+                        : rt->generate_with_continuation_streaming(
                               input, prompt_text, ref_pcm, chunk_callback, p);
                     if (!ok) {
                         return false;
                     }
                 } else {
-                    if (!mutable_rt->generate_streaming(input, chunk_callback, gen_params)) {
+                    if (!rt->generate_streaming(input, chunk_callback, gen_params)) {
                         return false;
                     }
                 }
@@ -471,11 +458,8 @@ int main(int argc, char ** argv) {
 
     svr.Get("/v1/audio/speech/models", [&](const httplib::Request &, httplib::Response & res) {
         json models = json::array();
-        VoxCPM2Runtime * rt = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            rt = state.runtime;
-        }
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto & rt = state.runtime;
         if (rt && rt->initialized()) {
             models.push_back({
                 {"id", "voxcpm"},
@@ -504,11 +488,10 @@ int main(int argc, char ** argv) {
     LOG_INF("  Acoustic: %s\n", params.voxcpm2_acoustic.c_str());
 
     {
-        auto * rt = new VoxCPM2Runtime();
+        auto rt = std::make_shared<VoxCPM2Runtime>();
         if (!rt->init(params.voxcpm2_base_lm, params.voxcpm2_acoustic, params.voxcpm2_n_gpu_layers, /*use_gpu_backend=*/true)) {
             LOG_ERR("VoxCPM2 init failed: %s\n", rt->last_error().c_str());
-            rt->free();
-            delete rt;
+            rt.reset();
             llama_backend_free();
             return 1;
         }
@@ -541,10 +524,7 @@ int main(int argc, char ** argv) {
 
     if (!was_bound) {
         LOG_ERR("Couldn't bind HTTP server socket, hostname: %s, port: %d\n", params.hostname.c_str(), params.port);
-        if (state.runtime) {
-            state.runtime->free();
-            delete state.runtime;
-        }
+        state.runtime.reset();
         llama_backend_free();
         return 1;
     }
@@ -588,10 +568,7 @@ int main(int argc, char ** argv) {
         http_thread.join();
     }
 
-    if (state.runtime) {
-        state.runtime->free();
-        delete state.runtime;
-    }
+    state.runtime.reset();
 
     llama_backend_free();
     return 0;
