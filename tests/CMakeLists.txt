@@ -243,7 +243,8 @@ endif()
 llama_build_and_test(test-gguf.cpp)
 llama_build_and_test(test-backend-ops.cpp)
 
-llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
+llama_build_and_test(test-model-load-cancel.cpp LABEL "model" ARGS "${MODEL_DEST}")
+set_tests_properties(test-model-load-cancel PROPERTIES FIXTURES_REQUIRED test-download-model)
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
 
@@ -295,10 +296,12 @@ if (TARGET cpp-httplib)
     endif()
 endif()
 
-# dummy executable - not installed
+# Use only the public C interface and the repository vocabulary fixture.
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
+target_compile_features(${TEST_TARGET} PRIVATE c_std_11)
+llama_test(${TEST_TARGET} ARGS ${CMAKE_CURRENT_SOURCE_DIR}/../models/ggml-vocab-llama-spm.gguf)
 
 llama_build_and_test(test-alloc.cpp)
 target_include_directories(test-alloc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
