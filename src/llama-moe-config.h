@@ -54,6 +54,22 @@ inline int resolve_prefill_warm_threads(int env_threads, int io_threads, size_t 
     return (int) std::min<size_t>((size_t) want, n_jobs);
 }
 
+// LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS: threshold at which prefill prefetches all
+// experts for the next layer instead of running the lookahead router. <= 0 disables.
+inline constexpr int default_prefill_prefetch_all_rows = 512;
+
+inline int parse_prefill_prefetch_all_rows(const char * env_value) {
+    return (env_value && *env_value) ? std::atoi(env_value) : default_prefill_prefetch_all_rows;
+}
+
+inline int prefill_prefetch_all_rows_threshold() {
+    return parse_prefill_prefetch_all_rows(std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"));
+}
+
+inline bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
+    return threshold > 0 && n_rows >= threshold;
+}
+
 // ── LLAMA_MOE_LAYER_WINDOWS ───────────────────────────────────────────────
 //
 // 格式 `层:宽度[,...]`，未列出的层用 base（= 全局 decode window）。

@@ -545,6 +545,50 @@ static void test_model_config_isolation() {
     expect("512", kExpectedQwen4LayerWindows);
 }
 
+static void test_prefill_prefetch_all_rows_policy() {
+    using llama_moe::config::default_prefill_prefetch_all_rows;
+    using llama_moe::config::parse_prefill_prefetch_all_rows;
+    using llama_moe::config::prefill_prefetch_all_rows_threshold;
+    using llama_moe::config::should_prefill_prefetch_all;
+
+    static_assert(minicpm47::default_prefill_prefetch_all_rows == default_prefill_prefetch_all_rows,
+                  "app and runtime prefill_prefetch_all_rows defaults must stay in sync");
+
+    assert(parse_prefill_prefetch_all_rows(nullptr) == 512);
+    assert(parse_prefill_prefetch_all_rows("") == 512);
+    assert(parse_prefill_prefetch_all_rows("512") == 512);
+    assert(parse_prefill_prefetch_all_rows("256") == 256);
+    assert(parse_prefill_prefetch_all_rows("0") == 0);
+    assert(parse_prefill_prefetch_all_rows("-1") == -1);
+    assert(parse_prefill_prefetch_all_rows("abc") == 0);
+
+    // Default 512 boundary: 511 stays router-guided, 512 and 513 prefetch all experts.
+    assert(!should_prefill_prefetch_all(511, 512));
+    assert(should_prefill_prefetch_all(512, 512));
+    assert(should_prefill_prefetch_all(513, 512));
+    // Non-positive thresholds or row counts disable prefetch-all.
+    assert(!should_prefill_prefetch_all(512, 0));
+    assert(!should_prefill_prefetch_all(1024, 0));
+    assert(!should_prefill_prefetch_all(1024, -1));
+    assert(!should_prefill_prefetch_all(0, 512));
+    assert(!should_prefill_prefetch_all(-1, 512));
+
+    // Round-trip through the Android runtime env setter.
+    unsetenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+    assert(prefill_prefetch_all_rows_threshold() == 512);
+    minicpm47::apply_prefetch_all_rows(256);
+    assert(prefill_prefetch_all_rows_threshold() == 256);
+    assert(!should_prefill_prefetch_all(255, prefill_prefetch_all_rows_threshold()));
+    assert(should_prefill_prefetch_all(256, prefill_prefetch_all_rows_threshold()));
+    minicpm47::apply_prefetch_all_rows(0);
+    assert(prefill_prefetch_all_rows_threshold() == 0);
+    assert(!should_prefill_prefetch_all(512, prefill_prefetch_all_rows_threshold()));
+    minicpm47::apply_prefetch_all_rows(512);
+    assert(prefill_prefetch_all_rows_threshold() == 512);
+
+    std::printf("[PASS] test_prefill_prefetch_all_rows_policy (511/512/513 & disable boundaries)\n");
+}
+
 } // namespace
 
 int main() {
@@ -552,6 +596,7 @@ int main() {
     test_scratch_reuse_and_slot_manager();
     test_warm_threads_policy();
     test_model_config_isolation();
+    test_prefill_prefetch_all_rows_policy();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

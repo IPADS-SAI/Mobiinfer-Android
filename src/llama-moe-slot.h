@@ -134,6 +134,18 @@ public:
     int32_t prefill_warm_rows() const;
     void set_prefill_warm_enabled(bool enabled);
 
+    static constexpr int default_prefill_prefetch_all_rows =
+            llama_moe::config::default_prefill_prefetch_all_rows;
+    static int parse_prefill_prefetch_all_rows(const char * env_value) {
+        return llama_moe::config::parse_prefill_prefetch_all_rows(env_value);
+    }
+    static int prefill_prefetch_all_rows_threshold() {
+        return llama_moe::config::prefill_prefetch_all_rows_threshold();
+    }
+    static bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
+        return llama_moe::config::should_prefill_prefetch_all(n_rows, threshold);
+    }
+
 private:
     static void map_custom_slab(
             ggml_tensor * dst,
