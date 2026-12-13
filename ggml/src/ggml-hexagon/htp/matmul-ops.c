@@ -5352,9 +5352,9 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
 // --- Dispatchers and Public Entry Points ---
 
 // ---------------------------------------------------------------------------
-// Fused MUL_MAT (hc_{attn,ffn}_up: [256, 8192] q2_K) + DSV4_HC_PRE (gated)
-// Eliminates the 32 MB FP32 intermediate write+read (64 MB DDR traffic/call)
-// and dequantizes the 688 KB Q2_K weights ONCE into VTCM for the entire chunk.
+// Fused MUL_MAT (hc_{attn,ffn}_up: [256, 8192] tiled quant) + DSV4_HC_PRE (gated)
+// Eliminates the FP32 intermediate write+read DDR traffic and dequantizes
+// the tiled weights ONCE into VTCM for the entire chunk.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -5368,15 +5368,16 @@ typedef struct {
     uint32_t       n_rows;         // valid tokens in current M block
     uint32_t       stream;         // stream index 0..3
     uint32_t       n_pairs_total;  // (n_rows + 1) / 2
-    uint32_t       pairs_per_hvx;
     float          scale;
 } hmx_hc_pre_epilogue_state_t;
 
 static inline void hmx_hc_pre_sigmoid_x4(
         HVX_Vector g0, HVX_Vector g1, HVX_Vector g2, HVX_Vector g3,
         HVX_Vector * s0, HVX_Vector * s1, HVX_Vector * s2, HVX_Vector * s3) {
-    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+    // Clamp to [-85, 85] to match dsv4-hc-ops.c: Q6_Vw_equals_Vsf rounds to nearest, so
+    // g in (86.6434, 87.0] yields round(g*0.5*log2(e))==63 -> biased exp 253 -> subnormal NR seed flushed to 0 by HVX FTZ.
+    const HVX_Vector max_exp = hvx_vec_splat_f32(85.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-85.0f);
     const HVX_Vector v_hl2   = hvx_vec_splat_f32(0.5f * 1.442695022f);
     const HVX_Vector v_c2    = Q6_V_vsplat_R(FAST_SIGMOID_C2);
     const HVX_Vector v_l2    = Q6_V_vsplat_R(FAST_SIGMOID_LOG2F);
@@ -5453,8 +5454,15 @@ static inline void hmx_hc_pre_sigmoid_x4(
 
 static void hmx_hc_pre_epilogue_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
     const hmx_hc_pre_epilogue_state_t * st = (const hmx_hc_pre_epilogue_state_t *) data;
-    const uint32_t p_start = ith * st->pairs_per_hvx;
-    const uint32_t p_end   = MIN(p_start + st->pairs_per_hvx, st->n_pairs_total);
+    if (n == 0u || st->n_pairs_total == 0u) {
+        return;
+    }
+    const uint32_t p_base  = st->n_pairs_total / (uint32_t) n;
+    const uint32_t p_rem   = st->n_pairs_total % (uint32_t) n;
+    const uint32_t p_start = (ith < p_rem)
+        ? (ith * (p_base + 1u))
+        : (p_rem * (p_base + 1u) + (ith - p_rem) * p_base);
+    const uint32_t p_end   = p_start + p_base + (ith < p_rem ? 1u : 0u);
     if (p_start >= p_end) {
         return;
     }
@@ -5617,7 +5625,6 @@ static void hmx_hc_pre_epilogue_worker_fn(const htp_thread_t * th, unsigned int 
     }
 
     dma_queue_flush(dma_q);
-    (void) n;
 }
 
 static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
@@ -5638,7 +5645,8 @@ static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_
     const int aligned_tile_size = kparams->aligned_tile_size;
     const size_t weight_stride  = src0->nb[1];
 
-    if (k != 256 || n != 8192 || tile_size <= 0 || m <= 0) {
+    if (k != 256 || n != 8192 || tile_size <= 0 || aligned_tile_size <= 0 ||
+        m <= 0 || m_chunk <= 0 || (m_chunk % HTP_MM_HMX_TILE_N_ROWS) != 0) {
         return -1;
     }
 
@@ -5688,9 +5696,14 @@ static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_
     float scale = 0.25f;
     memcpy(&scale, octx->op_params, sizeof(scale));
 
-    // Phase 0: DMA + dequantize all 4 streams (688 KB raw -> 4 MB FP16) ONCE into VTCM
+    // Phase 0: DMA + dequantize all 4 streams raw -> 4 MB FP16 ONCE into VTCM
     dma_queue * weight_dma = ctx->dma[0];
     const uint32_t stream_height = (uint32_t) (d_model / 32) * (uint32_t) n_weight_tiles;
+    if ((size_t) stream_height * (size_t) aligned_tile_size > out_bytes) {
+        FARF(ERROR, "hmx-mm-hc-pre: raw stream %zu > out_bytes %zu\n",
+             (size_t) stream_height * (size_t) aligned_tile_size, out_bytes);
+        return -1;
+    }
     dma_queue_push(weight_dma, dma_make_data(vtcm_out[0], src0->data + (uint64_t) (0 * d_model) * weight_stride),
                    aligned_tile_size, tile_size, tile_size, stream_height);
     dma_queue_push(weight_dma, dma_make_data(vtcm_out[1], src0->data + (uint64_t) (1 * d_model) * weight_stride),
@@ -5733,7 +5746,7 @@ static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_
         transfer_activation_chunk_threaded(&act_params);
 
         const uint32_t n_pairs_total = (uint32_t) ((n_rows + 1) / 2);
-        const uint32_t pairs_per_hvx = (n_pairs_total + (uint32_t) n_hvx - 1u) / (uint32_t) n_hvx;
+        const uint32_t ep_threads    = MIN(n_pairs_total, (uint32_t) n_hvx);
 
         for (int s = 0; s < 4; ++s) {
             hmx_matmul_job_init(&job_slots[s & 1], vtcm_out[s & 1], vtcm_f16_act,
@@ -5754,10 +5767,9 @@ static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_
                     .n_rows        = (uint32_t) n_rows,
                     .stream        = (uint32_t) (s - 1),
                     .n_pairs_total = n_pairs_total,
-                    .pairs_per_hvx = pairs_per_hvx,
                     .scale         = scale,
                 };
-                work_queue_run(ctx->hvx_queue, hmx_hc_pre_epilogue_worker_fn, &ep, n_hvx);
+                work_queue_run(ctx->hvx_queue, hmx_hc_pre_epilogue_worker_fn, &ep, ep_threads);
             }
         }
 
@@ -5773,10 +5785,9 @@ static int hmx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_
             .n_rows        = (uint32_t) n_rows,
             .stream        = 3u,
             .n_pairs_total = n_pairs_total,
-            .pairs_per_hvx = pairs_per_hvx,
             .scale         = scale,
         };
-        work_queue_run(ctx->hvx_queue, hmx_hc_pre_epilogue_worker_fn, &ep, n_hvx);
+        work_queue_run(ctx->hvx_queue, hmx_hc_pre_epilogue_worker_fn, &ep, ep_threads);
     }
 
     return 0;
