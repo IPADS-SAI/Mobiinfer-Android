@@ -57,6 +57,9 @@
 #include "ggml-alloc.h"
 #include "ggml-common.h"
 #include "ggml-hexagon.h"
+#ifdef __ANDROID__
+#include "ggml-hexagon-image-skel.h"
+#endif
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "htp-opnode.h"
@@ -11030,6 +11033,18 @@ static void ggml_hexagon_discover_devices() {
     }
 }
 
+static std::mutex  g_arch_override_mutex;
+static std::string g_arch_override;
+
+void ggml_backend_hexagon_set_arch(const char * arch) {
+    std::lock_guard<std::mutex> lock(g_arch_override_mutex);
+    if (arch != nullptr && arch[0] != '\0') {
+        g_arch_override = arch;
+    } else {
+        g_arch_override.clear();
+    }
+}
+
 static void ggml_hexagon_init(ggml_backend_reg * reg) {
     // Basic sanity checks to make sure definitions match
     static_assert((unsigned int) HTP_TYPE_Q4_0 == (unsigned int) GGML_TYPE_Q4_0,
@@ -11073,7 +11088,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_ar_select = getenv("GGML_HEXAGON_AR_SELECT");
     const char * str_ar_scatter = getenv("GGML_HEXAGON_AR_SCATTER");
     const char * str_ndev     = getenv("GGML_HEXAGON_NDEV");
-    const char * str_arch     = getenv("GGML_HEXAGON_ARCH");
+    std::string arch_override;
+    {
+        std::lock_guard<std::mutex> lock(g_arch_override_mutex);
+        arch_override = g_arch_override;
+    }
+    const char * str_arch     = !arch_override.empty() ? arch_override.c_str() : getenv("GGML_HEXAGON_ARCH");
     const char * str_vmem     = getenv("GGML_HEXAGON_VMEM");
     const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
     const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
@@ -11095,6 +11115,19 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
                 opt_arch = 85;
             }
+#ifdef __ANDROID__
+            // ImageEngine puts the app's nativeLibraryDir first in this list.
+            // Restrict discovery to that directory and to the image skel family.
+            const char * search_path = getenv("ADSP_LIBRARY_PATH");
+            if (search_path && *search_path) {
+                const auto lib_dir = std::string(search_path, strcspn(search_path, ";"));
+                const int selected = ggml_hexagon_select_image_skel(opt_arch, lib_dir);
+                if (selected != opt_arch) {
+                    GGML_LOG_WARN("ggml-hex: image skel v%d unavailable; falling back to v%d\n", opt_arch, selected);
+                    opt_arch = selected;
+                }
+            }
+#endif
         }
     } else {
         if (str_arch[0] == 'v' || str_arch[0] == 'V') {

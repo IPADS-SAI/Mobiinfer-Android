@@ -157,7 +157,6 @@ class LlamaEngine private constructor(
         private const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
         const val MIN_MEMORY_BUDGET_MB = 5200
         const val DEFAULT_MEMORY_BUDGET_MB = 10200
-        const val ABSOLUTE_MAX_MEMORY_BUDGET_MB = 13000
         private const val MEMORY_RESERVE_MB = 3072
 
         // Hard deadlines for the blocking native load path. Mapping the ~19 GB
@@ -205,9 +204,7 @@ class LlamaEngine private constructor(
             val totalMb = (info.totalMem / 1_000_000L).toInt()
             val reserveMb = maxOf(MEMORY_RESERVE_MB, totalMb / 5)
             val usableMb = ((totalMb - reserveMb) / 100) * 100
-            return usableMb
-                .coerceAtLeast(MIN_MEMORY_BUDGET_MB)
-                .coerceAtMost(ABSOLUTE_MAX_MEMORY_BUDGET_MB)
+            return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
         }
 
         fun getMemoryBudgetMb(context: Context): Int {
@@ -1058,7 +1055,7 @@ class LlamaEngine private constructor(
             val draftName = model.draftFileName ?: return false
             if (!modelsExist(context, model)) return false
             val draft = File(modelDirFor(context, model), draftName)
-            val digest = cachedSha256(draft) ?: return false
+            val digest = cachedSha256(draft) ?: return model.draftOptionalForInference
             return !digest.equals(expected, ignoreCase = true)
         }
 
@@ -1074,12 +1071,7 @@ class LlamaEngine private constructor(
             // Bundle payloads are enumerated by the SHA256SUMS manifest, so the
             // draft GGUF (if any) is not otherwise tracked here; check it too,
             // otherwise a missing draft would look like a complete download.
-            model.draftFileName?.let { draft ->
-                val draftFile = File(modelDirFor(context, model), draft)
-                if (!draftFile.isFile || !draftFile.canRead() || draftFile.length() == 0L) {
-                    return draftFile
-                }
-            }
+            model.missingRequiredDraftFile(File(modelDirFor(context, model)))?.let { return it }
             val name = model.expertsDirectory ?: return null
             val dir = File(modelDirFor(context, model), name)
             return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
@@ -2418,6 +2410,7 @@ class LlamaEngine private constructor(
     private var _readyForSystemPrompt = false
 
     private val dmaPaceLock = Any()
+    @Volatile
     private var nativeLoaded = false
     private var pendingDmaPaceMode = DMA_PACE_MODE_OFF
 
@@ -2472,6 +2465,7 @@ class LlamaEngine private constructor(
     // Used by [isVideoUnderstandingSupported] to gate the video path.
     private external fun getMinicpmvVersionNative(): Int
     private external fun prepare(): Int
+    private external fun lastErrorNative(): String
     private external fun systemInfo(): String
     // The active chat template (Jinja or built-in), or null when the model
     // ships none. Used to expose the generate_image tool in a shape the
@@ -2517,6 +2511,12 @@ class LlamaEngine private constructor(
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
 
+    private fun nativeErrorSuffix(): String {
+        if (!nativeLoaded) return ""
+        val detail = runCatching { lastErrorNative() }.getOrNull()?.trim().orEmpty()
+        return if (detail.isNotEmpty()) ": $detail" else ""
+    }
+
     init {
         llamaScope.launch {
             try {
@@ -2556,9 +2556,11 @@ class LlamaEngine private constructor(
                     setDmaPaceModeNative(pendingDmaPaceMode)
                 }
                 _state.value = LlamaState.Initialized
+                CriticalLog.log("llama", "native init ok (sdk=${android.os.Build.VERSION.SDK_INT})")
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
             } catch (e: LinkageError) {
                 Log.e(TAG, "Native library is incompatible with this device", e)
+                CriticalLog.log("llama", "native init LinkageError: ${e.message}")
                 val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
                 backendInitError = wrapped
                 _activeBackend.value = RuntimeBackend.CPU
@@ -2566,6 +2568,7 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.Error(wrapped)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
+                CriticalLog.log("llama", "native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 backendInitError = e
                 _activeBackend.value = RuntimeBackend.CPU
                 _backendProbed.value = true
@@ -2588,12 +2591,23 @@ class LlamaEngine private constructor(
 
     suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null) =
         withContext(llamaDispatcher) {
-            check(_state.value is LlamaState.Initialized) {
-                "Cannot load model in ${_state.value.javaClass.simpleName}!"
-            }
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
+            if (_state.value is LlamaState.Error && nativeLoaded) {
+                // Recover from a previous load or generation failure by tearing down
+                // any leftover native context/runtime before starting a fresh load.
+                Log.w(TAG, "Recovering from previous Error state before loading model")
+                CriticalLog.log("llama", "recovering from Error state before loadModel")
+                unloadModelInner()
+            }
+            if (!nativeLoaded) {
+                (_state.value as? LlamaState.Error)?.exception?.let { throw it }
+            }
+            check(_state.value is LlamaState.Initialized) {
+                "Cannot load model in ${_state.value.javaClass.simpleName}!"
+            }
+            val modelInfo = getSelectedModel(context)
             try {
                 Log.i(TAG, "Checking access to model file... \n$pathToModel")
                 File(pathToModel).let {
@@ -2605,7 +2619,6 @@ class LlamaEngine private constructor(
                 Log.i(TAG, "Loading model... \n$pathToModel")
                 _readyForSystemPrompt = false
                 _state.value = LlamaState.LoadingModel
-                val modelInfo = getSelectedModel(context)
                 val missingExpert = missingExpertFile(context, modelInfo)
                 require(missingExpert == null) { "Missing or unreadable expert file: $missingExpert" }
                 // Experts live under the per-model root (not necessarily next to
@@ -2625,7 +2638,7 @@ class LlamaEngine private constructor(
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), getContextSize(context))
                 }.let {
-                    if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)")
+                    if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
 
                 if (pathToMmproj != null) {
@@ -2642,8 +2655,8 @@ class LlamaEngine private constructor(
                         loadMmproj(pathToMmproj, sliceCap)
                     }.let {
                         if (it != 0) {
-                            if (modelInfo.mmprojFileName != null) throw RuntimeException("Failed to load ${modelInfo.displayName} vision weights (code: $it)")
-                            Log.w(TAG, "Failed to load mmproj (code: $it), continuing without vision support")
+                            if (modelInfo.mmprojFileName != null) throw RuntimeException("Failed to load ${modelInfo.displayName} vision weights (code: $it)${nativeErrorSuffix()}")
+                            Log.w(TAG, "Failed to load mmproj (code: $it)${nativeErrorSuffix()}, continuing without vision support")
                         } else {
                             _mmprojLoaded = true
                             // Upstream master mtmd dropped mtmd_get_minicpmv_version, so the
@@ -2661,7 +2674,7 @@ class LlamaEngine private constructor(
                 }
 
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
-                    if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)")
+                    if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
                 }
                 val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
@@ -2671,6 +2684,7 @@ class LlamaEngine private constructor(
                 loadedBackendDescription = actualDesc
                 if (actualBackend.isHexagonNpu) _htpLoadRejected.value = false
                 Log.i(TAG, "Model loaded on $actualBackend ($actualDesc)!")
+                CriticalLog.log("llama", "model ready: ${modelInfo.id} ($actualBackend)")
                 DebugLogBridge.dump(
                     "backend",
                     "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
@@ -2683,9 +2697,11 @@ class LlamaEngine private constructor(
                 attachPressureOwner()
             } catch (e: Exception) {
                 Log.e(TAG, (e.message ?: "Error loading model") + "\n" + pathToModel, e)
+                CriticalLog.log("llama", "loadModel failed (${modelInfo.id}): ${e.message}")
                 detachPressureOwner()
-                if (e !is NativeCallTimeoutException) {
-                    unload()
+                if (e !is NativeCallTimeoutException && nativeLoaded) {
+                    runCatching { unload() }
+                        .onFailure { Log.w(TAG, "unload after loadModel failure failed", it) }
                 }
                 loadedModelId = null
                 loadedBackend = null
@@ -3226,7 +3242,9 @@ class LlamaEngine private constructor(
         nativeModelReady = false
         pressureEpoch = 0L
         startOrStopCoResidentWatcher()
-        runCatching { nativePressureCancel() }
+        if (nativeLoaded) {
+            runCatching { nativePressureCancel() }
+        }
         MoeMemoryPressure.detach(this)
     }
 
@@ -3281,6 +3299,7 @@ class LlamaEngine private constructor(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error during generation!", e)
+            CriticalLog.log("llama", "generation failed (model=$loadedModelId): ${e.message}")
             runCatching { nativeCancelGeneration() }
             _state.value = LlamaState.Error(e)
             throw e
@@ -3320,6 +3339,10 @@ class LlamaEngine private constructor(
             Log.w(TAG, "Skipping unload after native timeout; restart the app")
             return
         }
+        if (!nativeLoaded) {
+            Log.w(TAG, "Skipping unload because native library is not loaded")
+            return
+        }
         if (_state.value is LlamaState.ModelReady || _state.value is LlamaState.Error) {
             detachPressureOwner()
             Log.i(TAG, "Unloading model...")
@@ -3338,14 +3361,17 @@ class LlamaEngine private constructor(
     fun resetToInitialized() {
         detachPressureOwner()
         loadedModelId = null
+        loadedBackend = null
+        loadedBackendDescription = ""
         _mmprojLoaded = false
         _readyForSystemPrompt = false
         _cancelGeneration = false
-        _state.value = if (_nativeCallTimedOut) {
-            LlamaState.Error(RuntimeException(
+        _state.value = when {
+            _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
                 "A native call timed out. Restart the app before loading a model."))
-        } else {
-            LlamaState.Initialized
+            !nativeLoaded -> LlamaState.Error(RuntimeException(
+                "Native library failed to initialize. Restart the app."))
+            else -> LlamaState.Initialized
         }
     }
 
@@ -3365,16 +3391,22 @@ class LlamaEngine private constructor(
                     _state.value = LlamaState.UnloadingModel
                     unload()
                     loadedModelId = null
+                    loadedBackend = null
+                    loadedBackendDescription = ""
                     _state.value = LlamaState.Initialized
                     Log.i(TAG, "Model unloaded!")
                 }
                 is LlamaState.Error -> {
                     detachPressureOwner()
                     Log.i(TAG, "Resetting error states...")
-                    unload()
+                    if (nativeLoaded) {
+                        unload()
+                        _state.value = LlamaState.Initialized
+                    }
                     loadedModelId = null
+                    loadedBackend = null
+                    loadedBackendDescription = ""
                     _mmprojLoaded = false
-                    _state.value = LlamaState.Initialized
                 }
                 else -> throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
             }
@@ -3392,10 +3424,15 @@ class LlamaEngine private constructor(
             detachPressureOwner()
             _readyForSystemPrompt = false
             _mmprojLoaded = false
-            when (_state.value) {
-                is LlamaState.Uninitialized -> {}
-                is LlamaState.Initialized -> shutdown()
-                else -> { unload(); shutdown() }
+            if (nativeLoaded) {
+                when (_state.value) {
+                    is LlamaState.Uninitialized -> {}
+                    is LlamaState.Initialized -> shutdown()
+                    else -> { unload(); shutdown() }
+                }
+                synchronized(dmaPaceLock) {
+                    nativeLoaded = false
+                }
             }
         }
         loadedModelId = null

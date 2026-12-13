@@ -299,11 +299,14 @@ static void test_monotonicity_and_special_models() {
               plan.bank, plan.ubatch, plan.cache_slots, plan.prefetch);
     }
 
-    // Out-of-range budgets throw
-    bool threw_lo = false, threw_hi = false;
+    bool threw_lo = false;
     try { (void) moe_plan_memory(make_minicpm_q2k(5100, 16, true)); } catch (const std::invalid_argument &) { threw_lo = true; }
-    try { (void) moe_plan_memory(make_minicpm_q2k(13100, 16, true)); } catch (const std::invalid_argument &) { threw_hi = true; }
-    CHECK(threw_lo && threw_hi, "out-of-range budgets throw");
+    CHECK(threw_lo, "below-minimum budget throws");
+
+    // Android reports 24,000 MB: reserve 20% and pass 19,200 MB to the planner.
+    const auto plan = moe_plan_memory(make_qwen4_q2k(19200, 24, false));
+    CHECK(plan.budget_mb == 19200, "24 GB device budget preserved, got %d MB", plan.budget_mb);
+    CHECK(plan.cache_slots + plan.prefetch <= plan.n_expert, "expert window must fit the model");
 }
 
 int main() {

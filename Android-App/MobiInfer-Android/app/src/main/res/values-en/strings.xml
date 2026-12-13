@@ -224,7 +224,7 @@
     <string name="tts_baselm_missing">BaseLM GGUF file missing, please download</string>
     <string name="tts_acoustic_missing">Acoustic GGUF file missing, please download</string>
     <string name="memory_budget_title">Runtime memory budget</string>
-    <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Defaults to 10.2 GB; a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling reserves RAM for Android and cannot exceed 13.0 GB. This is not an OS-enforced process memory limit.</string>
+    <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Defaults to 10.2 GB; a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling is based on device RAM after reserving space for Android. This is not an OS-enforced process memory limit.</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">Use device maximum</string>
     <string name="elastic_resize_title">Elastic expert cache resize</string>
@@ -263,7 +263,7 @@
     <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5-35B-A3B Q2_K standard single-file GGUF (~13.2 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B on-device MoE, mid-tier precision; main model and experts at Q3_K_M (imatrix-weighted), ~33% larger than Q2_K; downloads main model, vision projector, DSpark draft and 41 expert layers</string>
     <string name="model_desc_qwen3_30b">Qwen3-30B-A3B on-device MoE model (qwen3moe); downloads main model and 48 expert layers</string>
-    <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B on-device MoE (qwen35moe); downloads main model, vision projector and 41 expert layers</string>
+    <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B on-device MoE (qwen35moe); downloads main model, DSpark draft, vision projector and 41 expert layers</string>
     <string name="eta_hours_minutes">%1$dh %2$dm</string>
     <string name="eta_minutes_seconds">%1$dm %2$ds</string>
     <string name="eta_seconds">%1$ds</string>

@@ -98,7 +98,7 @@ The repo provides the [Android APK](https://github.com/IPADS-SAI/Mobiinfer-Andro
 | **[Qwen3.5-35B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k)** ([Standard GGUF](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-35B-A3B-gguf-q2k)) | 35B total / 3B active | ~14.9G / ~20.2G / ~24.9G (std ~13.2G) | Vision + text, Q2_K / Q3_K_M / Q4_K_M (imatrix), LES + DSpark (Q4_0); auto-switches to standard GGUF off-Snapdragon |
 | **[MiniCPM-V 4.7 35B-A3B](https://www.modelscope.cn/models/fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon)** | 35B total / 3B active | ~12.1G / ~19.3G | Multimodal (vision + text), Q2_K (text) / Q3, LES + DSpark |
 | **[Qwen3-30B-A3B](https://www.modelscope.cn/models/fengerhu1/Qwen3-30B-A3B-gguf-hexagon)** | 30B total / 3B active | ~20.3G | Text, LES + external experts |
-| **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B total / 3B active | ~24.6G | Vision + text (agentic), LES + external experts |
+| **[Sage-A1.5 35B-A3B](https://www.modelscope.cn/models/fengerhu1/Sage-A1.5-gguf-hexagon)** | 35B total / 3B active | ~24.9G | Vision + text (agentic), LES + DSpark (Q4_0) |
 | **[Qwen3 series](https://www.modelscope.cn/models/Qwen/Qwen3-4B-GGUF)** | 0.6 / 1.7 / 4 B | 0.64 / 1.83 / 2.5 G | `qwen3`, text |
 | **[Qwen3-VL series](https://www.modelscope.cn/models/Qwen/Qwen3-VL-4B-Instruct-GGUF)** | 2 / 4 B | ~1.9 / 3.3 G | `qwen3vl`, vision + text |
 | DFlash / DFlash2 / DSpark series | — | ~0.23–0.43 G | Speculative sampling (`dflash` / `dflash2` / `dspark`) |

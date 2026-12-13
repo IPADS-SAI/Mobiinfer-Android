@@ -8,7 +8,6 @@
 // Decimal MB/GB; this is not an allocator-enforced process limit.
 struct MiniCPM47MemoryConfig {
     static constexpr int min_mb = 5200;
-    static constexpr int max_mb = 13000;
     static constexpr int batch = 512;
     static constexpr int draft = 3;
     static constexpr bool phase_reuse = true;
@@ -27,8 +26,8 @@ struct MiniCPM47MemoryConfig {
 };
 
 inline MiniCPM47MemoryConfig minicpm47_memory_config(int budget_mb) {
-    if (budget_mb < MiniCPM47MemoryConfig::min_mb || budget_mb > MiniCPM47MemoryConfig::max_mb) {
-        throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be 5200..13000 MB");
+    if (budget_mb < MiniCPM47MemoryConfig::min_mb) {
+        throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be at least 5200 MB");
     }
     // Keep the graph/bank profile fixed so every additional 62.9 decimal MB
     // buys one slot per layer. Changing profiles at 5.9 GB previously made
@@ -66,8 +65,8 @@ inline MiniCPM47MemoryConfig minicpm47_memory_config(int budget_mb) {
 // run vision on the CPU and disable speculative decoding (ubatch=1..2 conflicts
 // with the draft-length assertion); see minicpm47_runtime.cpp.
 inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
-    if (budget_mb < MiniCPM47MemoryConfig::min_mb || budget_mb > MiniCPM47MemoryConfig::max_mb) {
-        throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be 5200..13000 MB");
+    if (budget_mb < MiniCPM47MemoryConfig::min_mb) {
+        throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be at least 5200 MB");
     }
     // Small fixed bank: the DSP mapping is the constraint here, not host RAM.
     // bank=16 with ubatch=2 keeps the published `ubatch <= bank / 8` rule.
@@ -85,7 +84,7 @@ inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
 // geometry from one unified formula across all models (Qwen4, Qwen3.5, MiniCPM-4.7,
 // Sage-A1.5, Qwen3-30B) and quantizations (Q2_K, Q3_K, Q3_K_M, Q4_K_M).
 struct MoeMemoryProbe {
-    int budget_mb = 10200;               // Slider / device budget (5200..13000)
+    int budget_mb = 10200;               // Slider / device budget (minimum 5200 MB)
     int context_size = 4096;             // Target KV context length
     int64_t phys_ram_bytes = 0;          // Device physical RAM in bytes (0 = unknown)
     int n_active_layers = 40;            // Active MoE layers allocated in decode window
@@ -173,9 +172,8 @@ inline int moe_prefetch_for_window(int total_w) {
 }
 
 inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
-    if (probe.budget_mb < MiniCPM47MemoryConfig::min_mb ||
-        probe.budget_mb > MiniCPM47MemoryConfig::max_mb) {
-        throw std::invalid_argument("MoE memory budget must be 5200..13000 MB");
+    if (probe.budget_mb < MiniCPM47MemoryConfig::min_mb) {
+        throw std::invalid_argument("MoE memory budget must be at least 5200 MB");
     }
 
     constexpr int64_t kMiB = 1024LL * 1024LL;
@@ -288,8 +286,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int64_t budget_bytes = (int64_t) probe.budget_mb * 1000000LL;
     const int64_t avail_bytes = budget_bytes - fixed_bytes;
     const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
-    int raw_w = avail_bytes > 0 ? (int) (avail_bytes / slot_bytes) : min_slots;
-    raw_w = std::clamp(raw_w, min_slots, n_expert);
+    const int raw_w = int(std::clamp<int64_t>(avail_bytes / slot_bytes, min_slots, n_expert));
 
     int prefetch = moe_prefetch_for_window(raw_w);
     if (prefetch > raw_w - 8) {

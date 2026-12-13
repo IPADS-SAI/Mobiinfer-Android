@@ -1734,6 +1734,11 @@ mtmd_input_chunks * mtmd_test_create_input_chunks() {
 void mtmd_log_set(ggml_log_callback log_callback, void * user_data) {
     g_logger_state.log_callback = log_callback ? log_callback : clip_log_callback_default;
     g_logger_state.log_callback_user_data = user_data;
+    g_logger_state.is_custom = (log_callback != nullptr);
+}
+
+bool mtmd_log_has_custom_callback(void) {
+    return g_logger_state.is_custom;
 }
 
 struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
@@ -1860,10 +1865,11 @@ std::map<ggml_backend_dev_t, size_t> mtmd_get_memory_usage(const char * mmproj_f
     mtmd::context_ptr ctx;
     auto saved_log_callback = g_logger_state.log_callback;
     auto saved_log_user_data = g_logger_state.log_callback_user_data;
+    auto saved_log_is_custom = g_logger_state.is_custom;
     try {
         mtmd_log_set(stub_log_callback, nullptr); // suppress logging
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params));
-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
+        mtmd_log_set(saved_log_is_custom ? saved_log_callback : nullptr, saved_log_user_data); // restore log callback
         std::map<ggml_backend_dev_t, size_t> total_mem;
         auto merge = [&](const struct clip_ctx * c) {
             for (auto & [dev, size] : clip_get_mem_usage(c)) {
@@ -1878,7 +1884,7 @@ std::map<ggml_backend_dev_t, size_t> mtmd_get_memory_usage(const char * mmproj_f
         }
         return total_mem;
     } catch (const std::exception & e) {
-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
+        mtmd_log_set(saved_log_is_custom ? saved_log_callback : nullptr, saved_log_user_data); // restore log callback
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return {};
     }

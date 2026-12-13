@@ -6,6 +6,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <set>
@@ -60,7 +61,9 @@ struct server_context {
 
     // load the model and initialize llama_context
     // returns true on success
-    bool load_model(common_params & params);
+    // Embedded callers can allow a projector-only CPU retry until this deadline.
+    bool load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until = {});
+    bool mmproj_load_failed() const;
 
     // this function will block main thread until termination
     void start_loop();
