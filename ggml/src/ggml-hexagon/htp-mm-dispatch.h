@@ -44,23 +44,31 @@
 // n_hvx         : HVX-capable threads reported by the DSP (hwinfo)
 // env_override  : -1 = derive from arch/n_hvx, 0 = never prefer HVX, >0 = explicit value
 //
-// On SM8975 / Hexagon v85 (8 HVX, 12 MB VTCM), HMX dense + fused MUL_MAT_NX/ADD beats HVX
-// across every dense shape at m = 5 (measured on PYB110: Qwen4-35B-A3B m=5 HMX 60.39 ms vs
-// HVX 65.42 ms, -7.7%; Sage-A1.5 m=5 HMX 69.63 ms vs HVX 73.29 ms, -5.0%), so arch >= 85
-// keeps the rule inactive (returns HTP_MM_DISPATCH_HMX_MIN_NROWS) unless overridden.
+// On SM8850 / Hexagon v81 and SM8975 / Hexagon v85 (8 HVX), HMX dense + fused MUL_MAT_NX/ADD
+// (with widest-weight n_chunk solving) beats HVX starting at m = 4 while HVX still wins at
+// m <= 3:
+//   - vivo V2546A (v81) Qwen3.5-35B-A3B: mr=3 beats mr=4 and mr=2 across 3/3 prompts
+//     (zh_fib 41.69 vs 41.50/41.89, agent_json 32.52 vs 31.73/30.20, zh_qa 24.44 vs 23.71/22.36)
+//   - PYB110 (v85) Qwen4-35B-A3B Q3_K: mr=3 beats mr=4 and mr=2 across 3/3 prompts
+//     (zh_fib 18.34 vs 18.28/17.59, agent_json 16.90 vs 16.52/15.40, zh_qa 14.20 vs 13.90)
+// So arch >= 81 defaults to max_rows = 3 (HVX for m <= 3, HMX for m >= 4) unless overridden.
 //
-// Returns a value in [HTP_MM_DISPATCH_HMX_MIN_NROWS, 8]; m <= 4 is HVX anyway, so returning
-// 4 is equivalent to "rule inactive".
+// Returns a value in [1, 8]. When env_override == 0, disables the m >= 5 HVX-first rule
+// (returns HTP_MM_DISPATCH_HMX_MIN_NROWS = 4) for backwards compatibility; explicit positive
+// values in [1, 8] allow sweeping the dense HVX/HMX crossover down to m = 2 on a single binary.
 static inline int htp_mm_dispatch_dense_hvx_max_rows_for_arch(int arch, int n_hvx, int env_override) {
-    if (env_override >= 0) {
+    if (env_override == 0) {
+        return HTP_MM_DISPATCH_HMX_MIN_NROWS;  // 0 = disable m>=5 HVX-first rule (legacy semantics)
+    }
+    if (env_override > 0) {
         int max_rows = env_override;
         if (max_rows > 8) {
             max_rows = 8;
         }
-        return max_rows < HTP_MM_DISPATCH_HMX_MIN_NROWS ? HTP_MM_DISPATCH_HMX_MIN_NROWS : max_rows;
+        return max_rows;
     }
-    if (arch >= 85) {
-        return HTP_MM_DISPATCH_HMX_MIN_NROWS;  // Hexagon v85: HMX + fused MUL_MAT_NX/ADD wins at m >= 5
+    if (arch >= 81) {
+        return 3;                              // Hexagon v81/v85 (8 HVX): HMX + fusion wins at m >= 4
     }
     if (n_hvx <= 0) {
         return HTP_MM_DISPATCH_HMX_MIN_NROWS;  // no HVX threads: never prefer HVX
@@ -73,8 +81,16 @@ static inline int htp_mm_dispatch_dense_hvx_max_rows_for_arch(int arch, int n_hv
     return max_rows > 8 ? 8 : max_rows;
 }
 
+// Minimum activation row count threshold (exclusive) for dense HMX eligibility:
+// dense MUL_MAT / MUL_MAT_NX is HMX-eligible when m > htp_mm_dispatch_dense_hmx_min_rows_for_arch(...).
+// Always <= HTP_MM_DISPATCH_HMX_MIN_NROWS (4) and >= 1 (m == 1 stays HVX).
+static inline int htp_mm_dispatch_dense_hmx_min_rows_for_arch(int arch, int n_hvx, int env_override) {
+    const int max_rows = htp_mm_dispatch_dense_hvx_max_rows_for_arch(arch, n_hvx, env_override);
+    return max_rows < HTP_MM_DISPATCH_HMX_MIN_NROWS ? max_rows : HTP_MM_DISPATCH_HMX_MIN_NROWS;
+}
+
 static inline int htp_mm_dispatch_dense_hvx_max_rows(int n_hvx, int env_override) {
-    return htp_mm_dispatch_dense_hvx_max_rows_for_arch(81, n_hvx, env_override);
+    return htp_mm_dispatch_dense_hvx_max_rows_for_arch(79, n_hvx, env_override);
 }
 
 // Should the dense HVX path be attempted (and, if it fits VTCM, preferred over HMX)?
@@ -89,7 +105,7 @@ static inline bool htp_mm_dispatch_dense_prefer_hvx_for_arch(int arch, int n_hvx
 }
 
 static inline bool htp_mm_dispatch_dense_prefer_hvx(int n_hvx, int env_override, int m, int n_row_tiles) {
-    return htp_mm_dispatch_dense_prefer_hvx_for_arch(81, n_hvx, env_override, m, n_row_tiles);
+    return htp_mm_dispatch_dense_prefer_hvx_for_arch(79, n_hvx, env_override, m, n_row_tiles);
 }
 
 #endif  // HTP_MM_DISPATCH_H

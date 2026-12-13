@@ -772,6 +772,213 @@ static inline void gdn_step_kda_f32(
     }
 }
 
+static inline HVX_Vector gdn_mul_scalar_dot8_128a_f32(
+    HVX_Vector * restrict row0, HVX_Vector * restrict row1,
+    HVX_Vector * restrict row2, HVX_Vector * restrict row3,
+    HVX_Vector * restrict row4, HVX_Vector * restrict row5,
+    HVX_Vector * restrict row6, HVX_Vector * restrict row7,
+    HVX_Vector vmul, const HVX_Vector * restrict dot
+) {
+    HVX_Vector vdot = dot[0];
+    HVX_Vector o0 = hvx_vec_mul_f32_f32(row0[0], vmul);
+    HVX_Vector o1 = hvx_vec_mul_f32_f32(row1[0], vmul);
+    HVX_Vector o2 = hvx_vec_mul_f32_f32(row2[0], vmul);
+    HVX_Vector o3 = hvx_vec_mul_f32_f32(row3[0], vmul);
+    HVX_Vector o4 = hvx_vec_mul_f32_f32(row4[0], vmul);
+    HVX_Vector o5 = hvx_vec_mul_f32_f32(row5[0], vmul);
+    HVX_Vector o6 = hvx_vec_mul_f32_f32(row6[0], vmul);
+    HVX_Vector o7 = hvx_vec_mul_f32_f32(row7[0], vmul);
+    row0[0] = o0; row1[0] = o1; row2[0] = o2; row3[0] = o3;
+    row4[0] = o4; row5[0] = o5; row6[0] = o6; row7[0] = o7;
+    HVX_Vector acc0 = hvx_vec_mul_f32_f32(o0, vdot);
+    HVX_Vector acc1 = hvx_vec_mul_f32_f32(o1, vdot);
+    HVX_Vector acc2 = hvx_vec_mul_f32_f32(o2, vdot);
+    HVX_Vector acc3 = hvx_vec_mul_f32_f32(o3, vdot);
+    HVX_Vector acc4 = hvx_vec_mul_f32_f32(o4, vdot);
+    HVX_Vector acc5 = hvx_vec_mul_f32_f32(o5, vdot);
+    HVX_Vector acc6 = hvx_vec_mul_f32_f32(o6, vdot);
+    HVX_Vector acc7 = hvx_vec_mul_f32_f32(o7, vdot);
+
+    for (uint32_t i = 1u; i < 4u; ++i) {
+        vdot = dot[i];
+        o0 = hvx_vec_mul_f32_f32(row0[i], vmul);
+        o1 = hvx_vec_mul_f32_f32(row1[i], vmul);
+        o2 = hvx_vec_mul_f32_f32(row2[i], vmul);
+        o3 = hvx_vec_mul_f32_f32(row3[i], vmul);
+        o4 = hvx_vec_mul_f32_f32(row4[i], vmul);
+        o5 = hvx_vec_mul_f32_f32(row5[i], vmul);
+        o6 = hvx_vec_mul_f32_f32(row6[i], vmul);
+        o7 = hvx_vec_mul_f32_f32(row7[i], vmul);
+        row0[i] = o0; row1[i] = o1; row2[i] = o2; row3[i] = o3;
+        row4[i] = o4; row5[i] = o5; row6[i] = o6; row7[i] = o7;
+        acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(o0, vdot));
+        acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(o1, vdot));
+        acc2 = hvx_vec_add_f32_f32(acc2, hvx_vec_mul_f32_f32(o2, vdot));
+        acc3 = hvx_vec_add_f32_f32(acc3, hvx_vec_mul_f32_f32(o3, vdot));
+        acc4 = hvx_vec_add_f32_f32(acc4, hvx_vec_mul_f32_f32(o4, vdot));
+        acc5 = hvx_vec_add_f32_f32(acc5, hvx_vec_mul_f32_f32(o5, vdot));
+        acc6 = hvx_vec_add_f32_f32(acc6, hvx_vec_mul_f32_f32(o6, vdot));
+        acc7 = hvx_vec_add_f32_f32(acc7, hvx_vec_mul_f32_f32(o7, vdot));
+    }
+
+    HVX_Vector_x4 accA = { .v = { acc0, acc1, acc2, acc3 } };
+    HVX_Vector_x4 accB = { .v = { acc4, acc5, acc6, acc7 } };
+    HVX_Vector rA = hvx_vec_reduce_sum_f32x4(accA);
+    HVX_Vector rB = hvx_vec_reduce_sum_f32x4(accB);
+    HVX_VectorPred q16 = Q6_Q_vsetq2_R(16);
+    return Q6_V_vmux_QVV(q16, rA, Q6_V_vror_VR(rB, 128 - 16));
+}
+
+static inline HVX_Vector gdn_add_scaled_dot8_128a_f32(
+    HVX_Vector * restrict row0, HVX_Vector * restrict row1,
+    HVX_Vector * restrict row2, HVX_Vector * restrict row3,
+    HVX_Vector * restrict row4, HVX_Vector * restrict row5,
+    HVX_Vector * restrict row6, HVX_Vector * restrict row7,
+    const HVX_Vector * restrict src,
+    HVX_Vector vdelta,
+    const HVX_Vector * restrict dot,
+    uint8_t * restrict snap_f16_rows
+) {
+    const HVX_Vector s0 = hvx_vec_repl4(vdelta);
+    const HVX_Vector s1 = hvx_vec_repl4(Q6_V_vror_VR(vdelta,  4));
+    const HVX_Vector s2 = hvx_vec_repl4(Q6_V_vror_VR(vdelta,  8));
+    const HVX_Vector s3 = hvx_vec_repl4(Q6_V_vror_VR(vdelta, 12));
+    const HVX_Vector s4 = hvx_vec_repl4(Q6_V_vror_VR(vdelta, 16));
+    const HVX_Vector s5 = hvx_vec_repl4(Q6_V_vror_VR(vdelta, 20));
+    const HVX_Vector s6 = hvx_vec_repl4(Q6_V_vror_VR(vdelta, 24));
+    const HVX_Vector s7 = hvx_vec_repl4(Q6_V_vror_VR(vdelta, 28));
+
+    HVX_Vector acc0 = Q6_V_vzero();
+    HVX_Vector acc1 = Q6_V_vzero();
+    HVX_Vector acc2 = Q6_V_vzero();
+    HVX_Vector acc3 = Q6_V_vzero();
+    HVX_Vector acc4 = Q6_V_vzero();
+    HVX_Vector acc5 = Q6_V_vzero();
+    HVX_Vector acc6 = Q6_V_vzero();
+    HVX_Vector acc7 = Q6_V_vzero();
+
+    if (snap_f16_rows != NULL) {
+        const HVX_Vector vf16_min = hvx_vec_splat_f32(-65504.0f);
+        const HVX_Vector vf16_max = hvx_vec_splat_f32( 65504.0f);
+        HVX_Vector * restrict sn0 = (HVX_Vector *) (snap_f16_rows + 0u * 256u);
+        HVX_Vector * restrict sn1 = (HVX_Vector *) (snap_f16_rows + 1u * 256u);
+        HVX_Vector * restrict sn2 = (HVX_Vector *) (snap_f16_rows + 2u * 256u);
+        HVX_Vector * restrict sn3 = (HVX_Vector *) (snap_f16_rows + 3u * 256u);
+        HVX_Vector * restrict sn4 = (HVX_Vector *) (snap_f16_rows + 4u * 256u);
+        HVX_Vector * restrict sn5 = (HVX_Vector *) (snap_f16_rows + 5u * 256u);
+        HVX_Vector * restrict sn6 = (HVX_Vector *) (snap_f16_rows + 6u * 256u);
+        HVX_Vector * restrict sn7 = (HVX_Vector *) (snap_f16_rows + 7u * 256u);
+
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            const uint32_t i0 = 2u * p + 0u;
+            const uint32_t i1 = 2u * p + 1u;
+            const HVX_Vector vs0 = src[i0], vs1 = src[i1];
+            const HVX_Vector vd0 = dot[i0], vd1 = dot[i1];
+
+            #define GDN_UPDATE_PAIR_SNAP(ROW, SN, SC, ACC) do {                                   \
+                HVX_Vector _a = hvx_vec_add_f32_f32((ROW)[i0], hvx_vec_mul_f32_f32(vs0, (SC)));   \
+                HVX_Vector _b = hvx_vec_add_f32_f32((ROW)[i1], hvx_vec_mul_f32_f32(vs1, (SC)));   \
+                (ROW)[i0] = _a;                                                                   \
+                (ROW)[i1] = _b;                                                                   \
+                (ACC) = hvx_vec_add_f32_f32((ACC), hvx_vec_add_f32_f32(                           \
+                            hvx_vec_mul_f32_f32(_a, vd0), hvx_vec_mul_f32_f32(_b, vd1)));         \
+                (SN)[p] = hvx_vec_f32_to_f16(                                                     \
+                    Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(_a, vf16_min), vf16_max),               \
+                    Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(_b, vf16_min), vf16_max));              \
+            } while (0)
+
+            GDN_UPDATE_PAIR_SNAP(row0, sn0, s0, acc0);
+            GDN_UPDATE_PAIR_SNAP(row1, sn1, s1, acc1);
+            GDN_UPDATE_PAIR_SNAP(row2, sn2, s2, acc2);
+            GDN_UPDATE_PAIR_SNAP(row3, sn3, s3, acc3);
+            GDN_UPDATE_PAIR_SNAP(row4, sn4, s4, acc4);
+            GDN_UPDATE_PAIR_SNAP(row5, sn5, s5, acc5);
+            GDN_UPDATE_PAIR_SNAP(row6, sn6, s6, acc6);
+            GDN_UPDATE_PAIR_SNAP(row7, sn7, s7, acc7);
+            #undef GDN_UPDATE_PAIR_SNAP
+        }
+    } else {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const HVX_Vector vs   = src[i];
+            const HVX_Vector vdot = dot[i];
+
+            HVX_Vector o0 = hvx_vec_add_f32_f32(row0[i], hvx_vec_mul_f32_f32(vs, s0));
+            HVX_Vector o1 = hvx_vec_add_f32_f32(row1[i], hvx_vec_mul_f32_f32(vs, s1));
+            HVX_Vector o2 = hvx_vec_add_f32_f32(row2[i], hvx_vec_mul_f32_f32(vs, s2));
+            HVX_Vector o3 = hvx_vec_add_f32_f32(row3[i], hvx_vec_mul_f32_f32(vs, s3));
+            HVX_Vector o4 = hvx_vec_add_f32_f32(row4[i], hvx_vec_mul_f32_f32(vs, s4));
+            HVX_Vector o5 = hvx_vec_add_f32_f32(row5[i], hvx_vec_mul_f32_f32(vs, s5));
+            HVX_Vector o6 = hvx_vec_add_f32_f32(row6[i], hvx_vec_mul_f32_f32(vs, s6));
+            HVX_Vector o7 = hvx_vec_add_f32_f32(row7[i], hvx_vec_mul_f32_f32(vs, s7));
+
+            row0[i] = o0; row1[i] = o1; row2[i] = o2; row3[i] = o3;
+            row4[i] = o4; row5[i] = o5; row6[i] = o6; row7[i] = o7;
+
+            acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(o0, vdot));
+            acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(o1, vdot));
+            acc2 = hvx_vec_add_f32_f32(acc2, hvx_vec_mul_f32_f32(o2, vdot));
+            acc3 = hvx_vec_add_f32_f32(acc3, hvx_vec_mul_f32_f32(o3, vdot));
+            acc4 = hvx_vec_add_f32_f32(acc4, hvx_vec_mul_f32_f32(o4, vdot));
+            acc5 = hvx_vec_add_f32_f32(acc5, hvx_vec_mul_f32_f32(o5, vdot));
+            acc6 = hvx_vec_add_f32_f32(acc6, hvx_vec_mul_f32_f32(o6, vdot));
+            acc7 = hvx_vec_add_f32_f32(acc7, hvx_vec_mul_f32_f32(o7, vdot));
+        }
+    }
+
+    HVX_Vector_x4 accA = { .v = { acc0, acc1, acc2, acc3 } };
+    HVX_Vector_x4 accB = { .v = { acc4, acc5, acc6, acc7 } };
+    HVX_Vector rA = hvx_vec_reduce_sum_f32x4(accA);
+    HVX_Vector rB = hvx_vec_reduce_sum_f32x4(accB);
+    HVX_VectorPred q16 = Q6_Q_vsetq2_R(16);
+    return Q6_V_vmux_QVV(q16, rA, Q6_V_vror_VR(rB, 128 - 16));
+}
+
+static inline void gdn_step_scalar_128_f32(
+    float * restrict s_work,
+    float * restrict attn_out,
+    const float * restrict q_t,
+    const float * restrict k_t,
+    const float * restrict v_t,
+    const float * restrict g_t,
+    float beta_val,
+    float scale,
+    uint8_t * restrict snap_f16_dst
+) {
+    assert(((uintptr_t) s_work & 127u) == 0);
+    assert(snap_f16_dst == NULL || ((uintptr_t) snap_f16_dst & 127u) == 0);
+
+    HVX_Vector vq[4], vk[4], vv[4];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        vq[i] = hvx_vmemu(q_t + i * 32u);
+        vk[i] = hvx_vmemu(k_t + i * 32u);
+        vv[i] = hvx_vmemu(v_t + i * 32u);
+    }
+
+    const HVX_Vector vgate  = hvx_vec_exp_f32(hvx_vec_splat_f32(g_t[0]));
+    const HVX_Vector vbeta  = hvx_vec_splat_f32(beta_val);
+    const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+
+    for (uint32_t j = 0u; j < 128u; j += 8u) {
+        HVX_Vector * row0 = (HVX_Vector *) (s_work + (uint64_t) (j + 0u) * 128u);
+        HVX_Vector * row1 = (HVX_Vector *) (s_work + (uint64_t) (j + 1u) * 128u);
+        HVX_Vector * row2 = (HVX_Vector *) (s_work + (uint64_t) (j + 2u) * 128u);
+        HVX_Vector * row3 = (HVX_Vector *) (s_work + (uint64_t) (j + 3u) * 128u);
+        HVX_Vector * row4 = (HVX_Vector *) (s_work + (uint64_t) (j + 4u) * 128u);
+        HVX_Vector * row5 = (HVX_Vector *) (s_work + (uint64_t) (j + 5u) * 128u);
+        HVX_Vector * row6 = (HVX_Vector *) (s_work + (uint64_t) (j + 6u) * 128u);
+        HVX_Vector * row7 = (HVX_Vector *) (s_work + (uint64_t) (j + 7u) * 128u);
+
+        HVX_Vector vsums  = gdn_mul_scalar_dot8_128a_f32(row0, row1, row2, row3, row4, row5, row6, row7, vgate, vk);
+        HVX_Vector vv_j   = Q6_V_vror_VR(vv[j >> 5], (j & 31u) * sizeof(float));
+        HVX_Vector vdelta = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_j, vsums), vbeta);
+
+        uint8_t * snap_rows = snap_f16_dst ? (snap_f16_dst + (uint64_t) j * 128u * sizeof(__fp16)) : NULL;
+        HVX_Vector vattn = gdn_add_scaled_dot8_128a_f32(row0, row1, row2, row3, row4, row5, row6, row7,
+                                                        vk, vdelta, vq, snap_rows);
+        hvx_vec_store_u(attn_out + j, 8u * sizeof(float), hvx_vec_mul_f32_f32(vattn, vscale));
+    }
+}
+
 static inline void gdn_step_scalar_f32(
     float * restrict s_work,
     float * restrict attn_out,
@@ -783,6 +990,10 @@ static inline void gdn_step_scalar_f32(
     float scale,
     uint32_t S_v
 ) {
+    if (S_v == 128u && ((uintptr_t) s_work & 127u) == 0) {
+        gdn_step_scalar_128_f32(s_work, attn_out, q_t, k_t, v_t, g_t, beta_val, scale, NULL);
+        return;
+    }
     const uint32_t epv  = 128 / sizeof(float);
     const uint32_t nvec = S_v / epv;
     const uint32_t nloe = S_v % epv;
@@ -984,17 +1195,27 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                 const float beta_val = *(const float *) ((const uint8_t *) (uintptr_t) beta->data +
                         (uint64_t) iv3 * beta->nb[3] + (uint64_t) t * beta->nb[2] + (uint64_t) iv1 * beta->nb[1]);
 
+                const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) t;
+                const bool save_snap = (target_slot > 0 && target_slot < (int64_t) K);
+                uint8_t * sdst = save_snap ? (snap_bank[bank] + (size_t) snap_used * snap_sa) : NULL;
+                const bool fused_f16_snap = save_snap && gctx->snap_out_is_f16 &&
+                                            !kparams->kda && S_v == 128u &&
+                                            ((uintptr_t) s_work_curr & 127u) == 0 &&
+                                            ((uintptr_t) sdst & 127u) == 0;
+
                 if (kparams->kda) {
                     gdn_step_kda_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
+                } else if (fused_f16_snap) {
+                    gdn_step_scalar_128_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, sdst);
                 } else {
                     gdn_step_scalar_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
                 }
 
-                const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) t;
-                if (target_slot > 0 && target_slot < (int64_t) K) {
-                    uint8_t * sdst = snap_bank[bank] + (size_t) snap_used * snap_sa;
+                if (save_snap) {
                     if (gctx->snap_out_is_f16) {
-                        gdn_convert_f32_to_f16_clamped_a(sdst, s_work_curr, S_v * S_v);
+                        if (!fused_f16_snap) {
+                            gdn_convert_f32_to_f16_clamped_a(sdst, s_work_curr, S_v * S_v);
+                        }
                         dma_addr_t curr_state_dma = snap_out_dma_base +
                                 ((uint64_t) (target_slot - 1) * state_size_per_snap + head_elems) * sizeof(__fp16);
                         dma_queue_push(dma_q, dma_make_data(curr_state_dma, sdst),

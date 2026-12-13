@@ -656,12 +656,18 @@ static bool htp_kparams_solve_gated_delta_net(
     return true;
 }
 
+static int htp_matmul_dense_hvx_override() {
+    const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
+    return (env_dense_hvx && *env_dense_hvx) ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
+}
+
 static bool htp_matmul_is_hmx_eligible(
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
     const struct ggml_tensor * dst,
     bool is_matmul_id,
-    bool is_batched
+    bool is_batched,
+    int dense_hmx_min_rows = HTP_MM_HMX_MIN_NROWS
 ) {
     if (src1->type != GGML_TYPE_F32 && (src1->type != GGML_TYPE_F16 || is_matmul_id)) {
         return false;
@@ -717,18 +723,12 @@ static bool htp_matmul_is_hmx_eligible(
     }
 
     const int m = is_matmul_id ? ne12 : ne11;
-    if (m <= HTP_MM_HMX_MIN_NROWS) {
+    const int min_rows = is_matmul_id ? HTP_MM_HMX_MIN_NROWS : dense_hmx_min_rows;
+    if (m <= min_rows) {
         return false;
     }
 
     return true;
-}
-
-// Dense (MUL_MAT / MUL_MAT+ADD) narrow-batch dispatch: try HVX before HMX.
-// The decision logic (including the measured anchors and the device-dependent crossover)
-// lives in htp-mm-dispatch.h so that it can be unit tested on the host.
-static int htp_matmul_dense_hvx_max_rows(const struct ggml_hexagon_session * sess) {
-    return htp_mm_dispatch_dense_hvx_max_rows_for_arch(opt_arch, (int) htp_session_n_hvx(sess), opt_mm_dense_hvx_max_rows);
 }
 
 static bool htp_kparams_solve_hmx_mm(
@@ -1035,8 +1035,12 @@ static bool htp_kparams_solve_matmul_impl(
     const bool   is_batched   = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
     const size_t vtcm_budget  = htp_session_vtcm_size(sess);
 
+    const int dense_hvx_override = htp_matmul_dense_hvx_override();
+    const int dense_hmx_min_rows = htp_mm_dispatch_dense_hmx_min_rows_for_arch(
+            opt_arch, (int) htp_session_n_hvx(sess), dense_hvx_override);
     const bool hmx_enabled  = (htp_session_n_hmx(sess) > 0) && (opt_mm_select >= 2);
-    const bool hmx_eligible = hmx_enabled && htp_matmul_is_hmx_eligible(src0, src1, dst, is_matmul_id, is_batched);
+    const bool hmx_eligible = hmx_enabled && htp_matmul_is_hmx_eligible(
+            src0, src1, dst, is_matmul_id, is_batched, dense_hmx_min_rows);
 
     // MoE (MUL_MAT_ID) small-batch preference.
     //
@@ -1060,14 +1064,12 @@ static bool htp_kparams_solve_matmul_impl(
     // verdict still falls through to the HMX solve below, so that fallback stays intact.
     const int moe_hvx_max = htp_moe_hvx_first_window(htp_session_n_hvx(sess));
     // Dense (MUL_MAT / MUL_MAT+ADD) narrow-batch preference: for 5 <= m <= max_rows,
-    // try HVX before HMX. max_rows is derived from n_hvx by htp-mm-dispatch.h
-    // (v81 / 8 HVX -> 5; v79 / 6 HVX -> 4, i.e. the rule stays inactive there), and the
+    // try HVX before HMX. max_rows is derived from arch/n_hvx by htp-mm-dispatch.h
+    // (v81/v85 / 8 HVX -> 3, i.e. HMX from m >= 4; v79 / 6 HVX -> 4), and the
     // same binary can sweep it with GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS
-    // (-1 = auto, 0 = never, >0 = explicit m limit). MUL_MAT_ID never takes this branch:
+    // (-1 = auto, 0 = legacy m>=5 HMX, 1..8 = explicit m limit). MUL_MAT_ID never takes this branch:
     // it has the MoE window above.
     const bool moe_hvx_first = is_matmul_id && ne12 <= moe_hvx_max;
-    const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
-    const int dense_hvx_override = (env_dense_hvx && *env_dense_hvx) ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
     const bool dense_hvx_first = !is_matmul_id && htp_mm_dispatch_dense_prefer_hvx_for_arch(
             opt_arch, (int) htp_session_n_hvx(sess), dense_hvx_override, ne11,
             (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
@@ -1301,8 +1303,15 @@ bool htp_kparams_solve_mmnx(
     const int  ne01_tiled  = hex_round_up(ne01, 32);
     const bool is_batched  = (ne02 * ne03 > 1 || ne12 * ne13 > 1);
 
+    const int dense_hvx_override = htp_matmul_dense_hvx_override();
+    const int dense_hmx_min_rows = htp_mm_dispatch_dense_hmx_min_rows_for_arch(
+            opt_arch, n_hvx, dense_hvx_override);
+    const bool dense_hvx_first = htp_mm_dispatch_dense_prefer_hvx_for_arch(
+            opt_arch, n_hvx, dense_hvx_override, ne11,
+            (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
     const bool hmx_enabled = (n_hmx > 0) && (opt_mm_select >= 2);
-    if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched)) {
+    if (hmx_enabled && !dense_hvx_first &&
+            htp_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched, dense_hmx_min_rows)) {
         if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
             kparams->n_weights = n_weights;
             goto finalize;

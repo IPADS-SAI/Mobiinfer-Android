@@ -35,8 +35,8 @@ static int g_failures = 0;
     } while (0)
 
 int main() {
-    // --- derived crossover ---------------------------------------------------------------
-    // vivo v81 (hvx 8): measured crossover 6, one row of margin -> 5
+    // --- derived crossover (legacy arch=79 formula wrapper) ------------------------------
+    // Hypothetical pre-v81 8-HVX session: crossover 6, one row of margin -> 5
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(8, -1), 5);
     // v79 with 6 HVX threads (P0110 / OnePlus 13 class): crossover 4 -> rule inactive
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, -1), 4);
@@ -65,7 +65,8 @@ int main() {
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, 5), 5);  // lets the v79 arm sweep the crossover
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, 8), 8);
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, 12), 8); // clamped
-    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, 3), 4);  // clamped up
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, 3), 3);  // explicit sweep below 4
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, 1), 1);  // explicit sweep down to m >= 2
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows(6, -2), 4); // any negative = derive
 
     // --- full predicate ------------------------------------------------------------------
@@ -84,14 +85,23 @@ int main() {
     CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx(6, 5, 5, 12));
     CHECK_TRUE (!htp_mm_dispatch_dense_prefer_hvx(6, 5, 6, 7755));  // m above the override
 
-    // PYB110 / SM8975 (Hexagon v85, hvx 8): HMX + fused MUL_MAT_NX/ADD wins at m >= 5
-    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(85, 8, -1), 4);
+    // SM8975 (v85) & SM8850 (v81) with 8 HVX: HMX + fused MUL_MAT_NX/ADD wins at m >= 4 (mr=3)
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(85, 8, -1), 3);
+    CHECK_EQ(htp_mm_dispatch_dense_hmx_min_rows_for_arch(85, 8, -1), 3);
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(85, 8, 5), 5);  // explicit env override still respected
-    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(81, 8, -1), 5); // v81 unchanged
+    CHECK_EQ(htp_mm_dispatch_dense_hmx_min_rows_for_arch(85, 8, 5), 4);
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(85, 8, 1), 1);  // explicit sweep down to m >= 2
+    CHECK_EQ(htp_mm_dispatch_dense_hmx_min_rows_for_arch(85, 8, 1), 1);
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(81, 8, -1), 3);
+    CHECK_EQ(htp_mm_dispatch_dense_hmx_min_rows_for_arch(81, 8, -1), 3);
     CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(79, 6, -1), 4); // v79 unchanged
-    CHECK_TRUE (!htp_mm_dispatch_dense_prefer_hvx_for_arch(85, 8, -1, 5, 7755));
+    CHECK_EQ(htp_mm_dispatch_dense_hmx_min_rows_for_arch(79, 6, -1), 4);
+    CHECK_TRUE (!htp_mm_dispatch_dense_prefer_hvx_for_arch(85, 8, -1, 4, 7755));
+    CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(85, 8, -1, 3, 7755));
     CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(85, 8, 5, 5, 7755));
-    CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(81, 8, -1, 5, 7755));
+    CHECK_TRUE (!htp_mm_dispatch_dense_prefer_hvx_for_arch(81, 8, -1, 4, 7755));
+    CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(81, 8, -1, 3, 7755));
+    CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(81, 8, 5, 5, 7755));
 
     if (g_failures) {
         std::printf("%d check(s) FAILED\n", g_failures);
