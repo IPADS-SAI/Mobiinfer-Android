@@ -27,6 +27,10 @@
 #include <limits>
 #include <stdexcept>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 //
 // llama_context
 //
@@ -1889,6 +1893,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch & batch_inp) {
+    dflash_sel.valid = false;
+
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -2219,6 +2225,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return encode(batch_inp);
     }
 
+    dflash_sel.valid = false;
+
     if (batch_inp.n_tokens == 0) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2229,7 +2237,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
     struct aux_decode_guard {
         llama_context * ctx;
         bool ok = false;
-        ~aux_decode_guard() { if (!ok) ctx->aux_decode_abort(); }
+        ~aux_decode_guard() {
+            if (!ok) {
+                ctx->aux_decode_abort();
+                ctx->dflash_sel.valid = false;
+            }
+        }
     } aux_guard{this};
 
     embd_pre_norm_valid = false;
@@ -2588,6 +2601,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_pre_norm.size);
                 ggml_backend_tensor_get_async(backend_h, t_h_pre_norm, embd_pre_norm_out, 0, n_rows*n_embd*sizeof(float));
                 embd_pre_norm_valid = true;
+            }
+        }
+
+        if (res->get_dflash_sel_cand() != nullptr) {
+            if (!extract_dflash_sel(res, ubatch, n_tokens_prev)) {
+                LLAMA_LOG_ERROR("%s: failed to extract DFlash2 host selector outputs\n", __func__);
+                return -1;
             }
         }
 
@@ -2966,6 +2986,244 @@ void llama_context::extract_aux_top_k(const llm_graph_result * res, const llama_
 
     aux_head.top_k_valid[seq_id] = 1;
     aux_head.hidden_valid[seq_id] = 0;
+}
+
+bool llama_context::extract_dflash_sel(const llm_graph_result * res, const llama_ubatch & ubatch, size_t n_tokens_prev) {
+    ggml_tensor * t_cand  = res->get_dflash_sel_cand();
+    ggml_tensor * t_unary = res->get_dflash_sel_unary();
+    ggml_tensor * t_gate  = res->get_dflash_sel_gate();
+    if (t_cand == nullptr || t_unary == nullptr || t_gate == nullptr) {
+        dflash_sel.valid = false;
+        return false;
+    }
+    if (ubatch.n_seqs_unq == 0) {
+        dflash_sel.valid = false;
+        return false;
+    }
+
+    const int32_t top_k = (int32_t) model.hparams.dflash_selector_top_k;
+    const int32_t rank  = (int32_t) model.hparams.dflash_selector_rank;
+    const int32_t n_blocks = (int32_t) ubatch.n_seqs_unq;
+    if (top_k <= 0 || rank <= 0 || n_blocks <= 0 || (ubatch.n_tokens % n_blocks) != 0) {
+        dflash_sel.valid = false;
+        return false;
+    }
+
+    const int32_t tokens_per_block = (int32_t) ubatch.n_tokens / n_blocks;
+    const int32_t pos_offset = res->dflash_sel_pos_offset;
+    const int32_t block_size = res->dflash_sel_block_size;
+    const int32_t sel_per_block = pos_offset > 0 ? (block_size - pos_offset) : tokens_per_block;
+    const int32_t n_sel_tokens  = sel_per_block * n_blocks;
+
+    if (sel_per_block <= 0 || n_sel_tokens <= 0 ||
+        t_cand->type != GGML_TYPE_I32 || t_unary->type != GGML_TYPE_F32 || t_gate->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(t_cand) || !ggml_is_contiguous(t_unary) || !ggml_is_contiguous(t_gate) ||
+        t_cand->ne[0] != top_k || t_cand->ne[1] != n_sel_tokens ||
+        ggml_nelements(t_unary) != (int64_t) top_k * n_sel_tokens ||
+        t_gate->ne[0] != rank || t_gate->ne[1] != n_sel_tokens) {
+        dflash_sel.valid = false;
+        return false;
+    }
+
+    ggml_backend_t b_cand  = sched_tensor_backend(sched.get(), t_cand);
+    ggml_backend_t b_unary = sched_tensor_backend(sched.get(), t_unary);
+    ggml_backend_t b_gate  = sched_tensor_backend(sched.get(), t_gate);
+    if (b_cand == nullptr || b_unary == nullptr || b_gate == nullptr) {
+        dflash_sel.valid = false;
+        return false;
+    }
+
+    // Drain any prior unconsumed async readback before writing or resizing host vectors.
+    if (dflash_sel.async_pending) {
+        synchronize();
+        dflash_sel.async_pending = false;
+    }
+
+    size_t sel_offset = 0;
+    if (n_tokens_prev > 0) {
+        if (!dflash_sel.valid ||
+            dflash_sel.sel_per_block != sel_per_block ||
+            dflash_sel.block_size    != block_size ||
+            dflash_sel.pos_offset    != pos_offset ||
+            dflash_sel.logit_scale   != res->dflash_sel_logit_scale) {
+            dflash_sel.valid = false;
+            return false;
+        }
+        sel_offset = (size_t) dflash_sel.n_sel_tokens;
+    } else {
+        dflash_sel.n_sel_tokens  = 0;
+        dflash_sel.n_blocks      = 0;
+        dflash_sel.sel_per_block = sel_per_block;
+        dflash_sel.block_size    = block_size;
+        dflash_sel.pos_offset    = pos_offset;
+        dflash_sel.logit_scale   = res->dflash_sel_logit_scale;
+    }
+
+    const size_t new_sel_tokens = sel_offset + (size_t) n_sel_tokens;
+    dflash_sel.cand .resize(new_sel_tokens * (size_t) top_k);
+    dflash_sel.unary.resize(new_sel_tokens * (size_t) top_k);
+    dflash_sel.gate .resize(new_sel_tokens * (size_t) rank);
+
+    ggml_backend_tensor_get_async(b_cand,  t_cand,  dflash_sel.cand .data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(int32_t));
+    ggml_backend_tensor_get_async(b_unary, t_unary, dflash_sel.unary.data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(float));
+    ggml_backend_tensor_get_async(b_gate,  t_gate,  dflash_sel.gate .data() + sel_offset * (size_t) rank,  0, (size_t) rank  * n_sel_tokens * sizeof(float));
+
+    dflash_sel.n_sel_tokens  = (int32_t) new_sel_tokens;
+    dflash_sel.n_blocks     += n_blocks;
+    dflash_sel.valid         = true;
+    dflash_sel.async_pending = true;
+    return true;
+}
+
+static const float * dflash_sel_dequant_row(const ggml_tensor * t, int32_t row_idx, std::vector<float> & scratch) {
+    const uint8_t * raw = (const uint8_t *) t->data + (size_t) row_idx * t->nb[1];
+    if (t->type == GGML_TYPE_F32) {
+        return reinterpret_cast<const float *>(raw);
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    GGML_ASSERT(traits != nullptr && traits->to_float != nullptr);
+    traits->to_float(raw, scratch.data(), (int64_t) t->ne[0]);
+    return scratch.data();
+}
+
+static float dflash_sel_dot_f32(const float * a, const float * b, int32_t n) {
+    int32_t d = 0;
+#if defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; d + 8 <= n; d += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + d + 0), vld1q_f32(b + d + 0));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + d + 4), vld1q_f32(b + d + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float sum = 0.0f;
+#endif
+    for (; d < n; ++d) {
+        sum += a[d] * b[d];
+    }
+    return sum;
+}
+
+int32_t llama_context::dflash_selector_decode_chain(
+        int32_t       block_idx,
+        llama_token   anchor_token,
+        float         p_min,
+        llama_token * out_tokens,
+        int32_t       max_tokens) {
+    synchronize();
+    dflash_sel.async_pending = false;
+
+    if (!dflash_sel.valid) {
+        return -1;
+    }
+    if (out_tokens == nullptr || max_tokens <= 0) {
+        return 0;
+    }
+    if (block_idx < 0 || block_idx >= dflash_sel.n_blocks) {
+        return -1;
+    }
+
+    const ggml_tensor * prev_t = model.dflash_selector_prev;
+    const ggml_tensor * next_t = model.dflash_selector_next;
+    if (prev_t == nullptr || next_t == nullptr ||
+        prev_t->data == nullptr || next_t->data == nullptr ||
+        prev_t->extra != nullptr || next_t->extra != nullptr) {
+        return -1;
+    }
+
+    const int32_t top_k = (int32_t) model.hparams.dflash_selector_top_k;
+    const int32_t rank  = (int32_t) model.hparams.dflash_selector_rank;
+    if (top_k <= 0 || rank <= 0 || prev_t->ne[0] != rank || next_t->ne[0] != rank) {
+        return -1;
+    }
+    if (anchor_token < 0 || anchor_token >= prev_t->ne[1]) {
+        return -1;
+    }
+
+    const int32_t * shortlist = nullptr;
+    int64_t n_shortlist = 0;
+    if (model.dflash_shortlist_ids != nullptr) {
+        if (model.dflash_shortlist_ids->data == nullptr ||
+            model.dflash_shortlist_ids->extra != nullptr ||
+            model.dflash_shortlist_ids->type != GGML_TYPE_I32) {
+            return -1;
+        }
+        shortlist   = (const int32_t *) model.dflash_shortlist_ids->data;
+        n_shortlist = model.dflash_shortlist_ids->ne[0];
+    }
+
+    auto & prev_buf = dflash_sel.prev_buf;
+    auto & next_buf = dflash_sel.next_buf;
+    auto & cond_buf = dflash_sel.cond_buf;
+    auto & scores   = dflash_sel.scores_buf;
+    auto & cands    = dflash_sel.cands_buf;
+    prev_buf.resize(rank);
+    next_buf.resize(rank);
+    cond_buf.resize(rank);
+    scores  .resize(top_k);
+    cands   .resize(top_k);
+
+    const float scale = dflash_sel.logit_scale != 0.0f ? dflash_sel.logit_scale : 1.0f;
+    llama_token pred_tok = anchor_token;
+    float cum_p = 1.0f;
+    int32_t n_out = 0;
+
+    for (int32_t i = 1; i < dflash_sel.block_size && n_out < max_tokens; ++i) {
+        const int32_t rel = i - dflash_sel.pos_offset;
+        if (rel < 0 || rel >= dflash_sel.sel_per_block) {
+            break;
+        }
+        const size_t sel_idx = (size_t) block_idx * dflash_sel.sel_per_block + (size_t) rel;
+        const int32_t * cand_row  = dflash_sel.cand .data() + sel_idx * (size_t) top_k;
+        const float   * unary_row = dflash_sel.unary.data() + sel_idx * (size_t) top_k;
+        const float   * gate_row  = dflash_sel.gate .data() + sel_idx * (size_t) rank;
+
+        if (pred_tok < 0 || pred_tok >= prev_t->ne[1]) {
+            return -1;
+        }
+        const float * prev_f32 = dflash_sel_dequant_row(prev_t, (int32_t) pred_tok, prev_buf);
+        for (int32_t d = 0; d < rank; ++d) {
+            cond_buf[d] = prev_f32[d] * gate_row[d];
+        }
+
+        int32_t best_k = 0;
+        for (int32_t k = 0; k < top_k; ++k) {
+            int32_t tok_id = cand_row[k];
+            if (shortlist != nullptr) {
+                if (tok_id < 0 || tok_id >= n_shortlist) {
+                    return -1;
+                }
+                tok_id = shortlist[tok_id];
+            }
+            if (tok_id < 0 || tok_id >= next_t->ne[1]) {
+                return -1;
+            }
+            cands[k] = (llama_token) tok_id;
+
+            const float * next_f32 = dflash_sel_dequant_row(next_t, tok_id, next_buf);
+            scores[k] = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
+            if (k > 0 && scores[k] > scores[best_k]) {
+                best_k = k;
+            }
+        }
+
+        if (p_min > 0.0f) {
+            float sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                sum += std::exp(scores[k] - scores[best_k]);
+            }
+            cum_p *= 1.0f / sum;
+            if (i >= 2 && cum_p < p_min) {
+                break;
+            }
+        }
+
+        pred_tok = cands[best_k];
+        out_tokens[n_out++] = pred_tok;
+    }
+
+    return n_out;
 }
 
 void llama_context::output_reorder() {
@@ -4749,6 +5007,19 @@ const int32_t * llama_aux_top_k_ids(llama_context * ctx, llama_seq_id seq_id) {
 
 const float * llama_aux_top_k_vals(llama_context * ctx, llama_seq_id seq_id) {
     return ctx->get_aux_top_k_vals(seq_id);
+}
+
+int32_t llama_dflash_selector_decode_chain(
+        llama_context * ctx,
+        int32_t         block_idx,
+        llama_token     anchor_token,
+        float           p_min,
+        llama_token   * out_tokens,
+        int32_t         max_tokens) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+    return ctx->dflash_selector_decode_chain(block_idx, anchor_token, p_min, out_tokens, max_tokens);
 }
 
 uint32_t llama_n_aux_rows(const llama_context * ctx) {

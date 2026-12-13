@@ -2381,34 +2381,45 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     a4_last_draft_end_us = ggml_time_us();
                 }
             } else if (selector_top_k) {
-                const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
-                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
                 const float eff_p_min = dp.p_min >= 0.0f ? std::max(params.p_min, dp.p_min) : params.p_min;
-
-                int32_t predecessor = 0;
-                float cum_p = 1.0f;
-                for (int32_t i = 1; i < n_block_tokens; ++i) {
-                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                    const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
-
-                    predecessor = (int32_t) std::distance(scores,
-                            std::max_element(scores, scores + selector_top_k));
-                    if (eff_p_min > 0.0f) {
-                        // Cumulative joint survival probability prod_{j=1..i} softmax(scores_j)[argmax].
-                        // Token i is only accepted if tokens 1..i-1 are also accepted, so gating on the
-                        // running product yields higher acceptance rate at matched accepted length than
-                        // marginal per-step p_sel. Keep position 1 un-pruned so confidence truncation
-                        // never collapses a decode step to 0-draft verification.
-                        float sum = 0.0f;
-                        for (int32_t k = 0; k < selector_top_k; ++k) {
-                            sum += std::exp(scores[k] - scores[predecessor]);
-                        }
-                        cum_p *= 1.0f / sum;
-                        if (i >= 2 && cum_p < eff_p_min) {
-                            break;
-                        }
+                std::vector<llama_token> chain_out(std::max<int32_t>(0, n_block_tokens - 1));
+                const int32_t n_chain = llama_dflash_selector_decode_chain(
+                        ctx_dft, a4_block_idx[seq_id], dp.id_last, eff_p_min,
+                        chain_out.data(), (int32_t) chain_out.size());
+                if (n_chain >= 0) {
+                    result.insert(result.end(), chain_out.begin(), chain_out.begin() + n_chain);
+                } else {
+                    const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
+                    if (!lattice || !llama_pre_norm_valid(ctx_dft)) {
+                        LOG_WRN("%s: DFlash2 selector produced neither host chain nor valid lattice; skipping draft\n", __func__);
+                        continue;
                     }
-                    result.push_back((llama_token) row[predecessor]);
+
+                    int32_t predecessor = 0;
+                    float cum_p = 1.0f;
+                    for (int32_t i = 1; i < n_block_tokens; ++i) {
+                        const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                        const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
+
+                        predecessor = (int32_t) std::distance(scores,
+                                std::max_element(scores, scores + selector_top_k));
+                        if (eff_p_min > 0.0f) {
+                            // Cumulative joint survival probability prod_{j=1..i} softmax(scores_j)[argmax].
+                            // Token i is only accepted if tokens 1..i-1 are also accepted, so gating on the
+                            // running product yields higher acceptance rate at matched accepted length than
+                            // marginal per-step p_sel. Keep position 1 un-pruned so confidence truncation
+                            // never collapses a decode step to 0-draft verification.
+                            float sum = 0.0f;
+                            for (int32_t k = 0; k < selector_top_k; ++k) {
+                                sum += std::exp(scores[k] - scores[predecessor]);
+                            }
+                            cum_p *= 1.0f / sum;
+                            if (i >= 2 && cum_p < eff_p_min) {
+                                break;
+                            }
+                        }
+                        result.push_back((llama_token) row[predecessor]);
+                    }
                 }
 
             } else if (is_dspark) {
