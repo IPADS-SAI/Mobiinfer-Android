@@ -63,7 +63,7 @@ inline MiniCPM47MemoryConfig minicpm47_memory_config(int budget_mb) {
 // vision 0.39 G + decode window 0.40 G + KV/RS 0.29 G) and fails to map.
 // This variant shrinks the expert bank and ubatch. The caller must additionally
 // run vision on the CPU and disable speculative decoding (ubatch=1..2 conflicts
-// with the draft-length assertion); see minicpm47_runtime.cpp.
+// with the draft-length assertion); see moe_runtime.cpp.
 inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
     if (budget_mb < MiniCPM47MemoryConfig::min_mb) {
         throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be at least 5200 MB");

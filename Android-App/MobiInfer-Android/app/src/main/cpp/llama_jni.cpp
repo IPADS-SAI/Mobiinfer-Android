@@ -28,7 +28,7 @@
 #include "mtmd-helper.h"
 #include "q4-trace.h"
 #include "q4-diag.h"
-#include "minicpm47_runtime.h"
+#include "moe_runtime.h"
 #include "minicpm47_memory.h"
 #include "jni_utf8.h"
 
@@ -206,7 +206,7 @@ static std::string format_last_error() {
 
 static void unload_native_state();
 
-// Exposed to minicpm47_runtime.cpp so the MoE runtime picks the same number
+// Exposed to moe_runtime.cpp so the MoE runtime picks the same number
 // of HTP devices as the JNI layer.
 extern "C" int mobiinfer_htp_session_count() {
     return g_htp_sessions;
@@ -370,7 +370,7 @@ constexpr float DEFAULT_SAMPLER_TEMP    = 0.7f;
 static llama_model                      * g_model;
 static llama_context                    * g_context;
 static bool                               g_moe = false;
-static std::unique_ptr<MiniCPM47Runtime>    g_moe_runtime;
+static std::unique_ptr<MoeRuntime>          g_moe_runtime;
 static std::string                        g_experts_path;
 static int                                g_batch_size = BATCH_SIZE;
 static llama_batch                        g_batch;
@@ -1171,7 +1171,7 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
 
     if (g_moe) {
         try {
-            g_moe_runtime = std::make_unique<MiniCPM47Runtime>(
+            g_moe_runtime = std::make_unique<MoeRuntime>(
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
