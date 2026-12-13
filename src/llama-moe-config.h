@@ -70,6 +70,136 @@ inline bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
     return threshold > 0 && n_rows >= threshold;
 }
 
+// ── Predicted expert candidate expansion (Issue #28 B08) ──────────────────
+//
+// `all_ids` is column-major [ranks_total, rows] where entry (row, j) lives at
+// `row * ranks_total + j`, and block `kb` occupies ranks `[kb * width, (kb+1) * width)`.
+//   - Single-row (`rows == 1`): preserves rank order AND retains duplicates (no `seen` work).
+//   - Multi-row (`rows > 1`): interleaves by rank across rows, deduplicating via caller-owned
+//     `seen` scratch so steady-state decode allocates zero bytes.
+inline void expand_predicted_experts(
+        const int32_t * all_ids,
+        int32_t rows,
+        int32_t ranks_total,
+        int32_t kb,
+        int32_t width,
+        int32_t n_expert,
+        std::vector<int32_t> & pred,
+        std::vector<uint8_t> & seen) {
+    pred.clear();
+    if (!all_ids || rows <= 0 || width <= 0 || ranks_total <= 0 || kb < 0 || n_expert <= 0) {
+        return;
+    }
+    if ((uint64_t) kb + 1 > (uint64_t) ranks_total / (uint64_t) width) {
+        return;
+    }
+    const size_t pred_cap = (size_t) width * (size_t) rows;
+    if (pred.capacity() < pred_cap) {
+        pred.reserve(pred_cap);
+    }
+    const size_t base = (size_t) kb * (size_t) width;
+    if (rows == 1) {
+        for (int32_t rank = 0; rank < width; ++rank) {
+            const int32_t expert = all_ids[base + (size_t) rank];
+            if (expert >= 0 && expert < n_expert) {
+                pred.push_back(expert);
+            }
+        }
+        return;
+    }
+    if (seen.size() != (size_t) n_expert) {
+        seen.resize((size_t) n_expert);
+    }
+    std::memset(seen.data(), 0, seen.size());
+    for (int32_t rank = 0; rank < width; ++rank) {
+        for (int32_t row = 0; row < rows; ++row) {
+            const int32_t expert = all_ids[(size_t) row * (size_t) ranks_total + base + (size_t) rank];
+            if (expert >= 0 && expert < n_expert && !seen[(size_t) expert]) {
+                seen[(size_t) expert] = 1;
+                pred.push_back(expert);
+            }
+        }
+    }
+}
+
+// ── Per-layer resize width validation & clamping (Issue #28 B09) ──────────
+enum class layer_resize_status {
+    ok_positive,
+    ok_bank_only,
+    err_size_mismatch,
+    err_negative,
+    err_mixed_zero,
+};
+
+struct layer_resize_plan {
+    layer_resize_status status = layer_resize_status::ok_bank_only;
+    size_t bad_layer = 0;
+    int32_t bad_width = 0;
+    std::vector<int32_t> clamped;
+    int32_t max_w = 0;
+};
+
+inline layer_resize_plan validate_layer_resize_widths(
+        const std::vector<int32_t> & widths,
+        const std::vector<uint8_t> & enabled,
+        int32_t min_width,
+        int32_t max_width = 1024) {
+    layer_resize_plan plan;
+    if (widths.size() != enabled.size()) {
+        plan.status = layer_resize_status::err_size_mismatch;
+        return plan;
+    }
+    int n_positive = 0;
+    int n_zero = 0;
+    for (size_t il = 0; il < enabled.size(); ++il) {
+        if (!enabled[il]) {
+            continue;
+        }
+        if (widths[il] < 0) {
+            plan.status = layer_resize_status::err_negative;
+            plan.bad_layer = il;
+            plan.bad_width = widths[il];
+            return plan;
+        }
+        if (widths[il] == 0) {
+            ++n_zero;
+        } else {
+            ++n_positive;
+        }
+    }
+    if (n_positive > 0 && n_zero > 0) {
+        plan.status = layer_resize_status::err_mixed_zero;
+        return plan;
+    }
+    if (n_positive == 0) {
+        plan.status = layer_resize_status::ok_bank_only;
+        return plan;
+    }
+    plan.status = layer_resize_status::ok_positive;
+    plan.clamped.assign(enabled.size(), 0);
+    for (size_t il = 0; il < enabled.size(); ++il) {
+        if (!enabled[il]) {
+            continue;
+        }
+        int32_t w = std::max<int32_t>(widths[il], min_width);
+        w = std::min<int32_t>(w, max_width);
+        plan.clamped[il] = w;
+        plan.max_w = std::max(plan.max_w, w);
+    }
+    return plan;
+}
+
+enum class resize_failure_recovery {
+    keep_old_window,      // atomic local replacement failed -> preserve existing window
+    fallback_shared_bank, // non-atomic full rebuild failed after release -> drop to shared bank
+};
+
+inline resize_failure_recovery classify_resize_failure_recovery(bool allow_atomic) {
+    return allow_atomic
+            ? resize_failure_recovery::keep_old_window
+            : resize_failure_recovery::fallback_shared_bank;
+}
+
 // ── LLAMA_MOE_LAYER_WINDOWS ───────────────────────────────────────────────
 //
 // 格式 `层:宽度[,...]`，未列出的层用 base（= 全局 decode window）。

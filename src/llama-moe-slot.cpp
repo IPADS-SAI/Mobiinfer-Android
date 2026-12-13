@@ -5032,79 +5032,60 @@ struct llama_moe_slot_runtime::impl {
             moe_log("decode-cache: resize rejected (decode state is active)");
             return false;
         }
-        if (widths.size() != layers.size()) {
-            moe_log("decode-cache: resize rejected (got %zu widths, expected %zu)",
-                    widths.size(), layers.size());
-            return false;
-        }
-
-        int n_positive = 0;
-        int n_zero = 0;
+        std::vector<uint8_t> enabled_layers(layers.size(), 0);
         for (size_t il = 0; il < layers.size(); ++il) {
-            if (!layers[il].enabled) {
-                continue;
-            }
-            if (widths[il] < 0) {
-                moe_log("decode-cache: resize rejected (negative width %d at layer %zu)",
-                        (int) widths[il], il);
+            enabled_layers[il] = layers[il].enabled ? 1 : 0;
+        }
+        const int32_t n_used = (int32_t) model.hparams.n_expert_used;
+        const auto plan = llama_moe::config::validate_layer_resize_widths(widths, enabled_layers, n_used, 1024);
+        switch (plan.status) {
+            case llama_moe::config::layer_resize_status::err_size_mismatch:
+                moe_log("decode-cache: resize rejected (got %zu widths, expected %zu)",
+                        widths.size(), layers.size());
                 return false;
-            }
-            if (widths[il] == 0) {
-                ++n_zero;
-            } else {
-                ++n_positive;
-            }
-        }
-        if (n_positive > 0 && n_zero > 0) {
-            moe_log("decode-cache: resize rejected (mixed zero/non-zero layer widths)");
-            return false;
-        }
-        if (n_positive == 0) {
-            if (decode_window == 0) {
+            case llama_moe::config::layer_resize_status::err_negative:
+                moe_log("decode-cache: resize rejected (negative width %d at layer %zu)",
+                        (int) plan.bad_width, plan.bad_layer);
+                return false;
+            case llama_moe::config::layer_resize_status::err_mixed_zero:
+                moe_log("decode-cache: resize rejected (mixed zero/non-zero layer widths)");
+                return false;
+            case llama_moe::config::layer_resize_status::ok_bank_only: {
+                if (decode_window == 0) {
+                    return true;
+                }
+                resize_phase_acc prof;
+                const bool prof_on = moe_resize_profile();
+                if (prof_on) {
+                    prof.begin_ns = now_ns();
+                    prof.from_w = decode_window;
+                }
+                moe_log("decode-cache: resize %d -> 0 (bank-only)", (int) decode_window);
+                drop_decode_window_locked(prof_on ? &prof : nullptr);
+                const int64_t t_pub = prof_on ? now_ns() : 0;
+                moe_log("decode-cache: bank-only published (generation %llu)",
+                        (unsigned long long) window_generation);
+                if (prof_on) {
+                    prof.publish_ns = now_ns() - t_pub;
+                    prof.to_w = 0;
+                    prof.total_ns = now_ns() - prof.begin_ns;
+                    log_resize_profile("resize", "shrink-bank-only", prof);
+                }
                 return true;
             }
-            resize_phase_acc prof;
-            const bool prof_on = moe_resize_profile();
-            if (prof_on) {
-                prof.begin_ns = now_ns();
-                prof.from_w = decode_window;
-            }
-            moe_log("decode-cache: resize %d -> 0 (bank-only)", (int) decode_window);
-            drop_decode_window_locked(prof_on ? &prof : nullptr);
-            const int64_t t_pub = prof_on ? now_ns() : 0;
-            moe_log("decode-cache: bank-only published (generation %llu)",
-                    (unsigned long long) window_generation);
-            if (prof_on) {
-                prof.publish_ns = now_ns() - t_pub;
-                prof.to_w = 0;
-                prof.total_ns = now_ns() - prof.begin_ns;
-                log_resize_profile("resize", "shrink-bank-only", prof);
-            }
-            return true;
+            case llama_moe::config::layer_resize_status::ok_positive:
+                break;
         }
 
-        const int32_t n_used = (int32_t) model.hparams.n_expert_used;
-        std::vector<int32_t> want(layers.size(), 0);
-        int32_t max_w = 0;
-        bool changed = false;
-        for (size_t il = 0; il < layers.size(); ++il) {
-            if (!layers[il].enabled) {
-                continue;
-            }
-            int32_t w = std::max<int32_t>(widths[il], n_used);
-            w = std::min<int32_t>(w, 1024);
-            want[il] = w;
-            max_w = std::max(max_w, w);
-        }
+        const std::vector<int32_t> & want = plan.clamped;
+        const int32_t max_w = plan.max_w;
         if (configured_prefetch <= 0) {
             configured_prefetch = model.moe_prefetch_slots();
         }
         const int32_t K = std::max(0, configured_prefetch);
-        if (decode_window != max_w || prefetch_slots != K) {
-            changed = true;
-        }
+        bool changed = (int32_t) decode_window != max_w || prefetch_slots != K;
         for (size_t il = 0; il < layers.size() && !changed; ++il) {
-            if (layers[il].enabled && layer_width[il] != want[il] + K) {
+            if (layers[il].enabled && il < layer_width.size() && layer_width[il] != want[il] + K) {
                 changed = true;
             }
         }
@@ -5116,14 +5097,6 @@ struct llama_moe_slot_runtime::impl {
         // 旧实现靠 drop_decode_window_locked() 里的 lookahead.drain() 保证没有
         // 预读 worker 还在写 arena；P1b 不再整窗 drop，必须在改动任何 arena 前
         // 自己 drain，否则可能在释放/重绑定时与在飞 I/O 竞争（UAF）。
-        const bool needs_change = (int32_t) decode_window != max_w || prefetch_slots != K ||
-            std::any_of(layers.begin(), layers.end(), [&](const layer_state & st) {
-                const size_t il = (size_t) (&st - layers.data());
-                return st.enabled && il < layer_width.size() && layer_width[il] != want[il] + K;
-            });
-        if (!needs_change) {
-            return true;
-        }
         const int64_t t_drain = now_ns();
         lookahead.drain();
         drain_prefill_workers(true);
@@ -5301,12 +5274,14 @@ struct llama_moe_slot_runtime::impl {
                 fixedva_apply_group(*new_arenas[g], g, "resize");
             }
         } catch (const std::exception & e) {
+            const auto recovery = llama_moe::config::classify_resize_failure_recovery(allow_atomic);
             moe_log("decode-cache: resize allocation failed: %s (%s)", e.what(),
-                    allow_atomic ? "keeping old window" : "old window already released");
+                    recovery == llama_moe::config::resize_failure_recovery::keep_old_window
+                        ? "keeping old window" : "old window already released");
             if (prof_on) {
                 prof.alloc_ns = now_ns() - t_alloc;
             }
-            if (allow_atomic) {
+            if (recovery == llama_moe::config::resize_failure_recovery::keep_old_window) {
                 // 两阶段发布：create(publish=false) 没有改 model->.dec / runtime 状态，
                 // 旧窗口的指针、映射、缓存全部原样保留。
                 if (prof_on) {
@@ -10385,73 +10360,55 @@ struct llama_moe_slot_runtime::impl {
                 return 0;
             }
         } else {
-        // 非 paging 路径：释放 / 恢复同样各自按自己的截止时间放行（与上面的 paging
-        // 分支共用 llama_moe::pressure_time_gate）。
-        // 旧代码的 bug：低水位只用 release 时钟放行，但释放成功后**只推 restore
-        // 时钟** → 连续低水位回调可在同一个 cooldown 内反复释放；增长分支读的却是
-        // release 时钟 → 刚收缩完的增长能绕过刚设置的恢复等待期。
-        {
-            const bool want_release = avail_mb < low_mb;
-            const bool want_restore = !want_release && current_bytes < pressure_full_bytes &&
-                    avail_mb - need_mb >= high_mb;
-            llama_moe::pressure_gate_state gate_state;
-            gate_state.next_release_us = pressure_next_release_us;
-            gate_state.next_restore_us = pressure_next_restore_us;
-            const auto gate = llama_moe::pressure_time_gate(now, gate_state, want_release, want_restore);
-            if (gate == llama_moe::pressure_gate::release) {
-                pressure_high_since_us = 0;
-                const size_t target = (size_t) (low_mb - avail_mb) << 20;
-                const size_t freed = !k8_reclaim_layers.empty() ? k8_release_one() : release_window_slabs(target);
+            // 非 paging 路径：统一走 llama_moe::decide_non_paging_pressure +
+            // note_non_paging_{release,restore}_result，保持与 paging 同源的双向冷却语义。
+            llama_moe::non_paging_pressure_input in;
+            in.now_us           = now;
+            in.avail_mb         = avail_mb;
+            in.low_mb           = low_mb;
+            in.high_mb          = high_mb;
+            in.need_mb          = need_mb;
+            in.restore_delay_ms = restore_delay_ms;
+            in.restore_step_mb  = restore_step_mb;
+            in.current_bytes    = current_bytes;
+            in.full_bytes       = pressure_full_bytes;
+
+            llama_moe::non_paging_pressure_state pst;
+            pst.gate.next_release_us = pressure_next_release_us;
+            pst.gate.next_restore_us = pressure_next_restore_us;
+            pst.high_since_us        = pressure_high_since_us;
+
+            const auto dec = llama_moe::decide_non_paging_pressure(in, pst);
+            pressure_high_since_us = pst.high_since_us;
+            if (dec.action == llama_moe::non_paging_action::release) {
+                const size_t freed = !k8_reclaim_layers.empty()
+                        ? k8_release_one() : release_window_slabs(dec.target_bytes);
+                llama_moe::note_non_paging_release_result(pst, now, cooldown_us, freed);
+                pressure_next_release_us = pst.gate.next_release_us;
+                pressure_next_restore_us = pst.gate.next_restore_us;
                 if (freed > 0) {
-                    // 成功收缩：下一次释放要等 cooldown；恢复从"现在"起算等待期，
-                    // 不允许紧接着的增长绕过去。
-                    llama_moe::pressure_note_release(gate_state, now, cooldown_us);
-                    llama_moe::pressure_note_restore(gate_state, now, cooldown_us);
-                    pressure_next_release_us = gate_state.next_release_us;
-                    pressure_next_restore_us = gate_state.next_restore_us;
                     return (int64_t) freed;
                 }
-                // 没有可释放的：只推进 release 冷却，避免每个回调都重扫一遍；
-                // 不动 restore 时钟。
-                pressure_next_release_us = now + cooldown_us;
-            } else if (gate == llama_moe::pressure_gate::restore) {
-                // 迟滞：压力回落需持续 restore_delay_ms 才恢复，避免"释放-恢复"抖动
-                // （反复受压时直接把 fallback 窗口留到压力真正结束）。迟滞计时中
-                // 不改任何映射。
-                bool settle = true;
-                if (restore_delay_ms > 0) {
-                    if (pressure_high_since_us == 0) {
-                        pressure_high_since_us = now;
-                    }
-                    settle = now - pressure_high_since_us >= (int64_t) restore_delay_ms * 1000;
-                }
-                if (settle) {
-                    const size_t target = restore_step_mb > 0 ? ((size_t) restore_step_mb << 20) : 0;
-                    const size_t alloc = !k8_reclaim_layers.empty() ? k8_restore_one()
-                                                                    : restore_window_slabs(target);
-                    if (alloc > 0) {
-                        pressure_high_since_us = 0;
-                        const int64_t gap_us = (target > 0 ? (int64_t) restore_gap_ms
-                                                           : (int64_t) cooldown_ms) * 1000;
-                        // 刚恢复完：既不允许立刻再恢复，也不允许在 restore_gap 内
-                        // 因再次低水位而释放刚恢复的窗口（非 paging 调用方同样受
-                        // 影响，旧实现这里丢了 next_release_us 的保护）。
-                        llama_moe::pressure_note_restore(gate_state, now, gap_us);
-                        llama_moe::pressure_note_release(gate_state, now, gap_us);
-                        pressure_next_restore_us = gate_state.next_restore_us;
-                        pressure_next_release_us = gate_state.next_release_us;
-                        return -(int64_t) alloc;
-                    }
+            } else if (dec.action == llama_moe::non_paging_action::restore) {
+                const size_t alloc = !k8_reclaim_layers.empty()
+                        ? k8_restore_one() : restore_window_slabs(dec.target_bytes);
+                if (alloc > 0) {
+                    llama_moe::note_non_paging_restore_result(
+                            pst, now, dec.target_bytes, restore_gap_ms, cooldown_ms, alloc);
+                    pressure_high_since_us   = pst.high_since_us;
+                    pressure_next_restore_us = pst.gate.next_restore_us;
+                    pressure_next_release_us = pst.gate.next_release_us;
+                    return -(int64_t) alloc;
                 }
             }
-            // hold（冷却中）：不动映射，继续走到下面的池 trim（只动空闲池）。
-        }
+            // hold（冷却中/迟滞等待）：不动映射，继续走到下面的池 trim（只动空闲池）。
         }  // !(chunk_paging && pager)：分页 hold 不再落入旧的非分页压力控制器
         // 压力回落且无 active fallback：把预扩出来的多余池缓存缩回基线深度，
         // 降低下次无压时的常驻内存；下次接近压力仍可再 pre-grow。
         // 池缓存是未被任何层引用的空闲窗口，压力回落后即使窗口还没全部恢复也可以 trim。
-        if (pool_base_depth >= 0 && (int32_t) fallback_pool.size() > pool_base_depth &&
-            avail_mb >= low_mb + pool_trim_mb && now >= pressure_next_trim_us) {
+        if (llama_moe::should_trim_idle_fallback_pool(
+                pool_base_depth, fallback_pool.size(), avail_mb, low_mb,
+                pool_trim_mb, now, pressure_next_trim_us)) {
             size_t trimmed = 0;
             while ((int32_t) fallback_pool.size() > pool_base_depth) {
                 trimmed += fallback_pool.back()->bytes;
@@ -15891,17 +15848,6 @@ llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
 
 llama_moe_slot_runtime::~llama_moe_slot_runtime() = default;
 
-// Compatibility shims for the A2 graph-error hooks merged from main. The
-// branch records failures through its own deferred/list path; keep the public
-// contract (never report a stale error) and drop any pending deferred reads.
-bool llama_moe_slot_runtime::graph_failed() const {
-    return false;
-}
-
-bool llama_moe_slot_runtime::clear_graph_error() {
-    return false;
-}
-
 void llama_moe_slot_runtime::discard_deferred() {
     for (auto & pending : pimpl->deferred) {
         pending.clear();
@@ -17631,38 +17577,9 @@ void llama_moe_slot_runtime::process(
                 }
             }
             auto & pred = state.scratch_pred_out;
-            pred.clear();
-            const size_t pred_cap = (size_t) width * (size_t) rows;
-            if (pred.capacity() < pred_cap) {
-                pred.reserve(pred_cap);
-            }
-            // all_ids 是 [ranks_total, rows] 的列主序：index = row*ranks_total + j。
-            if (rows > 1) {
-                // 多行（投机验证）按 rank 交替，去掉重复，让有限的读深度先服务多个候选 token。
-                auto & seen = state.scratch_pred_seen;
-                if (seen.size() != (size_t) pimpl->n_expert) {
-                    seen.resize((size_t) pimpl->n_expert);
-                }
-                if (!seen.empty()) {
-                    std::memset(seen.data(), 0, seen.size());
-                }
-                for (int32_t rank = 0; rank < width; ++rank) {
-                    for (int32_t row = 0; row < rows; ++row) {
-                        const int32_t expert = all_ids[(size_t) row * ranks_total + kb * width + rank];
-                        if (expert >= 0 && expert < pimpl->n_expert && !seen[(size_t) expert]) {
-                            seen[(size_t) expert] = 1;
-                            pred.push_back(expert);
-                        }
-                    }
-                }
-            } else {
-                for (int32_t rank = 0; rank < width; ++rank) {
-                    const int32_t expert = all_ids[(size_t) kb * width + rank];
-                    if (expert >= 0 && expert < pimpl->n_expert) {
-                        pred.push_back(expert);
-                    }
-                }
-            }
+            llama_moe::config::expand_predicted_experts(
+                    all_ids.data(), rows, ranks_total, kb, width, pimpl->n_expert,
+                    pred, state.scratch_pred_seen);
             if (pred.empty()) {
                 continue;
             }

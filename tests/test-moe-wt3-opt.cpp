@@ -589,6 +589,105 @@ static void test_prefill_prefetch_all_rows_policy() {
     std::printf("[PASS] test_prefill_prefetch_all_rows_policy (511/512/513 & disable boundaries)\n");
 }
 
+static void test_expand_predicted_experts_b08() {
+    using llama_moe::config::expand_predicted_experts;
+
+    std::vector<int32_t> pred;
+    std::vector<uint8_t> seen;
+
+    // Single-row input MUST retain duplicates in rank order and drop out-of-range ids,
+    // without touching/allocating `seen`.
+    const std::vector<int32_t> single_row = { 99, 5, 3, 5, -1, 16, 3, 7 };
+    expand_predicted_experts(single_row.data(), /*rows=*/1, /*ranks_total=*/8,
+                             /*kb=*/0, /*width=*/8, /*n_expert=*/16, pred, seen);
+    assert((pred == std::vector<int32_t>{ 5, 3, 5, 3, 7 }));
+    assert(seen.empty());
+
+    // Multi-row input interleaves by rank across rows, deduplicates, preserves order,
+    // and respects `kb` slice offset.
+    // Layout: [ranks_total=6, rows=3], horizon=2 -> width=3.
+    // kb=1 uses columns 3, 4, 5 for each row:
+    //   row 0: [10, 2, 7]
+    //   row 1: [2, 10, -1]
+    //   row 2: [5, 16, 7]
+    // Expected rank-major deduplicated order:
+    //   rank 0: 10 (r0), 2 (r1), 5 (r2)
+    //   rank 1: 2 (dup), 10 (dup), 16 (oob)
+    //   rank 2: 7 (r0), -1 (oob), 7 (dup)
+    // -> { 10, 2, 5, 7 }
+    const std::vector<int32_t> multi_row = {
+        0, 0, 0,  10,  2,  7,
+        0, 0, 0,   2, 10, -1,
+        0, 0, 0,   5, 16,  7,
+    };
+    expand_predicted_experts(multi_row.data(), /*rows=*/3, /*ranks_total=*/6,
+                             /*kb=*/1, /*width=*/3, /*n_expert=*/16, pred, seen);
+    assert((pred == std::vector<int32_t>{ 10, 2, 5, 7 }));
+
+    // Steady-state zero-reallocation invariant across repeated calls.
+    const size_t pred_cap_0 = pred.capacity();
+    const size_t seen_cap_0 = seen.capacity();
+    for (int step = 0; step < 100; ++step) {
+        expand_predicted_experts(multi_row.data(), 3, 6, 1, 3, 16, pred, seen);
+        assert((pred == std::vector<int32_t>{ 10, 2, 5, 7 }));
+        assert(pred.capacity() == pred_cap_0);
+        assert(seen.capacity() == seen_cap_0);
+    }
+
+    // Empty / invalid / out-of-slice inputs clear pred cleanly without OOB reads.
+    expand_predicted_experts(nullptr, 1, 4, 0, 4, 16, pred, seen);
+    assert(pred.empty());
+    expand_predicted_experts(multi_row.data(), 3, 6, /*kb=*/2, /*width=*/3, 16, pred, seen);
+    assert(pred.empty());
+    expand_predicted_experts(multi_row.data(), 1, 6, /*kb=*/0, /*width=*/7, 16, pred, seen);
+    assert(pred.empty());
+
+    std::printf("[PASS] test_expand_predicted_experts_b08 (single-row dupes, multi-row dedup, 0 steady-state allocs)\n");
+}
+
+static void test_layer_resize_validation_b09() {
+    using llama_moe::config::classify_resize_failure_recovery;
+    using llama_moe::config::layer_resize_status;
+    using llama_moe::config::resize_failure_recovery;
+    using llama_moe::config::validate_layer_resize_widths;
+
+    const std::vector<uint8_t> enabled = { 1, 0, 1, 1 };
+
+    // Size mismatch rejected.
+    {
+        const auto p = validate_layer_resize_widths({ 16, 16 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::err_size_mismatch);
+    }
+    // Negative width on enabled layer rejected; negative/zero on disabled layer ignored.
+    {
+        const auto p = validate_layer_resize_widths({ 16, -99, -4, 32 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::err_negative);
+        assert(p.bad_layer == 2 && p.bad_width == -4);
+    }
+    // Mixed zero and non-zero on enabled layers rejected.
+    {
+        const auto p = validate_layer_resize_widths({ 16, 0, 0, 32 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::err_mixed_zero);
+    }
+    // All-zero enabled layers -> ok_bank_only (disabled layer value ignored).
+    {
+        const auto p = validate_layer_resize_widths({ 0, 999, 0, 0 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::ok_bank_only);
+    }
+    // Positive widths clamped to [min_width, max_width] with exact max_w; disabled stays 0.
+    {
+        const auto p = validate_layer_resize_widths({ 3, -5, 160, 2048 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::ok_positive);
+        assert((p.clamped == std::vector<int32_t>{ 8, 0, 160, 1024 }));
+        assert(p.max_w == 1024);
+    }
+    // Failure recovery policy: atomic local replacement keeps old window; full rebuild falls back to bank.
+    assert(classify_resize_failure_recovery(/*allow_atomic=*/true) == resize_failure_recovery::keep_old_window);
+    assert(classify_resize_failure_recovery(/*allow_atomic=*/false) == resize_failure_recovery::fallback_shared_bank);
+
+    std::printf("[PASS] test_layer_resize_validation_b09 (validation, clamping, atomic/bank recovery)\n");
+}
+
 } // namespace
 
 int main() {
@@ -597,6 +696,8 @@ int main() {
     test_warm_threads_policy();
     test_model_config_isolation();
     test_prefill_prefetch_all_rows_policy();
+    test_expand_predicted_experts_b08();
+    test_layer_resize_validation_b09();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }
