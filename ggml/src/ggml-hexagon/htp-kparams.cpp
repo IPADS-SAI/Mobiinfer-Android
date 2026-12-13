@@ -728,7 +728,7 @@ static bool htp_matmul_is_hmx_eligible(
 // The decision logic (including the measured anchors and the device-dependent crossover)
 // lives in htp-mm-dispatch.h so that it can be unit tested on the host.
 static int htp_matmul_dense_hvx_max_rows(const struct ggml_hexagon_session * sess) {
-    return htp_mm_dispatch_dense_hvx_max_rows((int) htp_session_n_hvx(sess), opt_mm_dense_hvx_max_rows);
+    return htp_mm_dispatch_dense_hvx_max_rows_for_arch(opt_arch, (int) htp_session_n_hvx(sess), opt_mm_dense_hvx_max_rows);
 }
 
 static bool htp_kparams_solve_hmx_mm(
@@ -1068,8 +1068,8 @@ static bool htp_kparams_solve_matmul_impl(
     const bool moe_hvx_first = is_matmul_id && ne12 <= moe_hvx_max;
     const char * env_dense_hvx = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
     const int dense_hvx_override = (env_dense_hvx && *env_dense_hvx) ? atoi(env_dense_hvx) : opt_mm_dense_hvx_max_rows;
-    const bool dense_hvx_first = !is_matmul_id && htp_mm_dispatch_dense_prefer_hvx(
-            (int) htp_session_n_hvx(sess), dense_hvx_override, ne11,
+    const bool dense_hvx_first = !is_matmul_id && htp_mm_dispatch_dense_prefer_hvx_for_arch(
+            opt_arch, (int) htp_session_n_hvx(sess), dense_hvx_override, ne11,
             (ne01 + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS);
     if (hmx_eligible && (moe_hvx_first || dense_hvx_first)) {
         htp_kparams_solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, ne02, ne03, ne10, ne11, ne12, ne13,

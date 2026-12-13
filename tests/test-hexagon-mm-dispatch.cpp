@@ -84,6 +84,15 @@ int main() {
     CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx(6, 5, 5, 12));
     CHECK_TRUE (!htp_mm_dispatch_dense_prefer_hvx(6, 5, 6, 7755));  // m above the override
 
+    // PYB110 / SM8975 (Hexagon v85, hvx 8): HMX + fused MUL_MAT_NX/ADD wins at m >= 5
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(85, 8, -1), 4);
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(85, 8, 5), 5);  // explicit env override still respected
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(81, 8, -1), 5); // v81 unchanged
+    CHECK_EQ(htp_mm_dispatch_dense_hvx_max_rows_for_arch(79, 6, -1), 4); // v79 unchanged
+    CHECK_TRUE (!htp_mm_dispatch_dense_prefer_hvx_for_arch(85, 8, -1, 5, 7755));
+    CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(85, 8, 5, 5, 7755));
+    CHECK_TRUE (htp_mm_dispatch_dense_prefer_hvx_for_arch(81, 8, -1, 5, 7755));
+
     if (g_failures) {
         std::printf("%d check(s) FAILED\n", g_failures);
         return EXIT_FAILURE;

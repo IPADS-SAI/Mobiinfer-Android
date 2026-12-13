@@ -47,6 +47,9 @@ std::string htp_opnode::name() const {
     if (opcode == HTP_OP_GLU_SIGMOID && params[15] == HTP_GLU_VARIANT_RMS_SIGMOID && !fused.empty()) {
         return "RMS_NORM+SIGMOID+MUL";
     }
+    if (opcode == HTP_OP_GLU_SWIGLU && params[15] == HTP_GLU_VARIANT_RMS_SIGMOID && !fused.empty()) {
+        return "RMS_NORM+SILU+MUL";
+    }
     if (opcode == HTP_OP_UNARY_SOFTPLUS && params[15] == HTP_UNARY_VARIANT_ADD_SOFTPLUS && !fused.empty()) {
         return "ADD+SOFTPLUS";
     }

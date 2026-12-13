@@ -38,23 +38,29 @@
 // Rows per weight tile in the hexagon-tiled layout (HTP_TENSOR_TILE_N_ROWS).
 #define HTP_MM_DISPATCH_TILE_N_ROWS 32
 
-// Largest m for which the dense HVX path should be tried before HMX.
+// Largest m for which the dense HVX path should be tried before HMX (arch-aware).
 //
+// arch          : Hexagon ISA version (73, 75, 79, 81, 85, ...)
 // n_hvx         : HVX-capable threads reported by the DSP (hwinfo)
-// env_override  : -1 = derive from n_hvx, 0 = never prefer HVX, >0 = explicit value
+// env_override  : -1 = derive from arch/n_hvx, 0 = never prefer HVX, >0 = explicit value
+//
+// On SM8975 / Hexagon v85 (8 HVX, 12 MB VTCM), HMX dense + fused MUL_MAT_NX/ADD beats HVX
+// across every dense shape at m = 5 (measured on PYB110: Qwen4-35B-A3B m=5 HMX 60.39 ms vs
+// HVX 65.42 ms, -7.7%; Sage-A1.5 m=5 HMX 69.63 ms vs HVX 73.29 ms, -5.0%), so arch >= 85
+// keeps the rule inactive (returns HTP_MM_DISPATCH_HMX_MIN_NROWS) unless overridden.
 //
 // Returns a value in [HTP_MM_DISPATCH_HMX_MIN_NROWS, 8]; m <= 4 is HVX anyway, so returning
-// 4 is equivalent to "rule inactive". Clamping to the minimum is deliberate: on devices with
-// fewer HVX threads than the 8 that were measured, the predicted crossover is <= 4 and the
-// rule must stay out of the way until a measurement says otherwise (the env override exists
-// exactly for that measurement).
-static inline int htp_mm_dispatch_dense_hvx_max_rows(int n_hvx, int env_override) {
+// 4 is equivalent to "rule inactive".
+static inline int htp_mm_dispatch_dense_hvx_max_rows_for_arch(int arch, int n_hvx, int env_override) {
     if (env_override >= 0) {
         int max_rows = env_override;
         if (max_rows > 8) {
             max_rows = 8;
         }
         return max_rows < HTP_MM_DISPATCH_HMX_MIN_NROWS ? HTP_MM_DISPATCH_HMX_MIN_NROWS : max_rows;
+    }
+    if (arch >= 85) {
+        return HTP_MM_DISPATCH_HMX_MIN_NROWS;  // Hexagon v85: HMX + fused MUL_MAT_NX/ADD wins at m >= 5
     }
     if (n_hvx <= 0) {
         return HTP_MM_DISPATCH_HMX_MIN_NROWS;  // no HVX threads: never prefer HVX
@@ -67,15 +73,23 @@ static inline int htp_mm_dispatch_dense_hvx_max_rows(int n_hvx, int env_override
     return max_rows > 8 ? 8 : max_rows;
 }
 
+static inline int htp_mm_dispatch_dense_hvx_max_rows(int n_hvx, int env_override) {
+    return htp_mm_dispatch_dense_hvx_max_rows_for_arch(81, n_hvx, env_override);
+}
+
 // Should the dense HVX path be attempted (and, if it fits VTCM, preferred over HMX)?
 //
 // m            : activation rows (src1->ne[1] collapsed, i.e. n_tokens of the batch)
 // n_row_tiles  : weight row tiles = ceil(N / 32), N = src0->ne[1]
-static inline bool htp_mm_dispatch_dense_prefer_hvx(int n_hvx, int env_override, int m, int n_row_tiles) {
-    if (m > htp_mm_dispatch_dense_hvx_max_rows(n_hvx, env_override)) {
+static inline bool htp_mm_dispatch_dense_prefer_hvx_for_arch(int arch, int n_hvx, int env_override, int m, int n_row_tiles) {
+    if (m > htp_mm_dispatch_dense_hvx_max_rows_for_arch(arch, n_hvx, env_override)) {
         return false;
     }
     return n_row_tiles >= 2 * n_hvx;
+}
+
+static inline bool htp_mm_dispatch_dense_prefer_hvx(int n_hvx, int env_override, int m, int n_row_tiles) {
+    return htp_mm_dispatch_dense_prefer_hvx_for_arch(81, n_hvx, env_override, m, n_row_tiles);
 }
 
 #endif  // HTP_MM_DISPATCH_H
