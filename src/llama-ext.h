@@ -228,6 +228,17 @@ LLAMA_API void llama_dflash_a4_clear_decode(struct llama_context * ctx_dft);
 
 LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
 
+// Direct host chain decode for DFlash2 selector when LLAMA_Q4_DFLASH_SEL_CPU=1 avoids the
+// 35-node CPU graph split. Returns number of drafted tokens written to out_tokens (>= 0),
+// or -1 if this decode produced a full lattice on t_h_pre_norm instead.
+LLAMA_API int32_t llama_dflash_selector_decode_chain(
+        struct llama_context * ctx,
+        int32_t                block_idx,
+        llama_token            anchor_token,
+        float                  p_min,
+        llama_token          * out_tokens,
+        int32_t                max_tokens);
+
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model

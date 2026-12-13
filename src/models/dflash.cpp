@@ -770,12 +770,60 @@ static void build_dflash2_selector(
 
     ggml_tensor * local_cand  = ggml_top_k(ctx0, logits_in, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_in, 1, logits_in->ne[0], n_sel_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, local_cand), top_k, n_sel_tokens);
+    ggml_tensor * unary_raw   = ggml_get_rows(ctx0, logits_rows, local_cand);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, embd_in);
 
+    auto host_table_ok = [](const ggml_tensor * t) {
+        if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->extra != nullptr) {
+            return false;
+        }
+        if (!ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        if (t->type == GGML_TYPE_F32) {
+            return true;
+        }
+        const auto * traits = ggml_get_type_traits(t->type);
+        return traits != nullptr && traits->to_float != nullptr;
+    };
     const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
     const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
+    const bool shortlist_ok = model.dflash_shortlist_ids == nullptr ||
+            (model.dflash_shortlist_ids->buffer != nullptr &&
+             model.dflash_shortlist_ids->data != nullptr &&
+             model.dflash_shortlist_ids->extra == nullptr &&
+             model.dflash_shortlist_ids->type == GGML_TYPE_I32 &&
+             ggml_is_contiguous(model.dflash_shortlist_ids) &&
+             ggml_backend_buffer_is_host(model.dflash_shortlist_ids->buffer));
+    const bool host_chain_ok = sel_cpu &&
+            host_table_ok(model.dflash_selector_prev) &&
+            host_table_ok(model.dflash_selector_next) &&
+            shortlist_ok;
+    if (host_chain_ok) {
+        // Direct host chain selector: keep only TOP_K + GET_ROWS + selector_hidden on the
+        // device graph (zero HTP->CPU 35-node graph split), and evaluate the greedy predecessor
+        // chain directly on host (~5 prev-row lookups instead of 65).
+        ggml_build_forward_expand(g.gf, local_cand);
+        ggml_build_forward_expand(g.gf, unary_raw);
+        ggml_build_forward_expand(g.gf, gate);
+        res->t_dflash_sel_cand      = local_cand;
+        res->t_dflash_sel_unary     = unary_raw;
+        res->t_dflash_sel_gate      = gate;
+        res->dflash_sel_pos_offset  = (int32_t) pos_offset;
+        res->dflash_sel_block_size  = (int32_t) block_size;
+        res->dflash_sel_logit_scale = deferred_logit_scale;
+        res->t_h_pre_norm           = nullptr;
+        if (tag_selector) {
+            for (int i = selector_begin; i < ggml_graph_n_nodes(g.gf); ++i) {
+                ggml_tensor * node = ggml_graph_node(g.gf, i);
+                const std::string original = node->name;
+                ggml_format_name(node, "q4_sel/%s", original.c_str());
+            }
+        }
+        return;
+    }
+
+    ggml_tensor * unary = ggml_reshape_2d(ctx0, unary_raw, top_k, n_sel_tokens);
     int selector_cpu_begin = selector_begin;
     if (sel_cpu) {
         ggml_build_forward_expand(g.gf, local_cand);

@@ -15,6 +15,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
 template<typename T>
@@ -121,6 +125,8 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    bool fast_greedy = false;
+
     void reset() {
         prev.clear();
 
@@ -167,6 +173,86 @@ struct common_sampler {
 
     mutable int64_t t_total_us = 0;
 };
+
+static bool common_sampler_compute_fast_greedy(
+        const common_params_sampling & params,
+        const struct llama_sampler   * grmr,
+        const struct llama_sampler   * rbudget) {
+    if (grmr != nullptr || rbudget != nullptr) {
+        return false;
+    }
+    if (params.has_logit_bias() || params.mirostat != 0 || params.n_probs > 0) {
+        return false;
+    }
+    if (params.dry_multiplier != 0.0f) {
+        return false;
+    }
+    if (params.penalty_last_n != 0 &&
+        (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+        return false;
+    }
+    if (params.xtc_probability > 0.0f || params.top_n_sigma >= 0.0f || !(params.typ_p >= 1.0f)) {
+        return false;
+    }
+
+    bool has_temp = false;
+    bool has_top1 = false;
+    for (const auto & cnstr : params.samplers) {
+        if (cnstr == COMMON_SAMPLER_TYPE_INFILL || cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+            return false;
+        }
+        if (cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE) {
+            has_temp = true;
+        }
+        if (cnstr == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1) {
+            has_top1 = true;
+        }
+    }
+
+    const bool greedy_temp = has_temp && params.temp <= 0.0f && params.dynatemp_range <= 0.0f;
+    return greedy_temp || has_top1;
+}
+
+static llama_token common_sampler_fast_argmax_f32(const float * logits, int32_t n_vocab, float * out_max) {
+    GGML_ASSERT(n_vocab > 0);
+
+    llama_token best_id  = 0;
+    float       best_val = logits[0];
+
+    int32_t i = 1;
+#if defined(__aarch64__)
+    for (; i + 16 <= n_vocab; i += 16) {
+        float32x4_t v0 = vld1q_f32(logits + i +  0);
+        float32x4_t v1 = vld1q_f32(logits + i +  4);
+        float32x4_t v2 = vld1q_f32(logits + i +  8);
+        float32x4_t v3 = vld1q_f32(logits + i + 12);
+        float32x4_t m01 = vmaxnmq_f32(v0, v1);
+        float32x4_t m23 = vmaxnmq_f32(v2, v3);
+        float       cmax = vmaxnmvq_f32(vmaxnmq_f32(m01, m23));
+        if (cmax > best_val) {
+            for (int32_t j = 0; j < 16; ++j) {
+                const float v = logits[i + j];
+                if (v > best_val) {
+                    best_val = v;
+                    best_id  = i + j;
+                }
+            }
+        }
+    }
+#endif
+    for (; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v > best_val) {
+            best_val = v;
+            best_id  = i;
+        }
+    }
+
+    if (out_max) {
+        *out_max = best_val;
+    }
+    return best_id;
+}
 
 std::string common_params_sampling::print() const {
     char result[1024];
@@ -399,13 +485,14 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
     }
 
     auto * result = new common_sampler {
-        /* .params  = */ params,
-        /* .grmr    = */ grmr,
-        /* .rbudget = */ rbudget,
-        /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .params      = */ params,
+        /* .grmr        = */ grmr,
+        /* .rbudget     = */ rbudget,
+        /* .chain       = */ chain,
+        /* .prev        = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur         = */ {},
+        /* .cur_p       = */ {},
+        /* .fast_greedy = */ common_sampler_compute_fast_greedy(params, grmr, rbudget),
     };
 
     return result;
@@ -470,15 +557,25 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
-        /* .params  = */ gsmpl->params,
-        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
-        /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+    auto * res = new common_sampler {
+        /* .params      = */ gsmpl->params,
+        /* .grmr        = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget     = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain       = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev        = */ gsmpl->prev,
+        /* .cur         = */ gsmpl->cur,
+        /* .cur_p       = */ gsmpl->cur_p,
+        /* .fast_greedy = */ gsmpl->fast_greedy,
     };
+    if (!res->cur.empty() && gsmpl->cur_p.data != nullptr) {
+        const ptrdiff_t off = gsmpl->cur_p.data - gsmpl->cur.data();
+        if (off >= 0 && (size_t) off <= gsmpl->cur.size()) {
+            res->cur_p.data = res->cur.data() + off;
+        } else {
+            res->cur_p.data = res->cur.data();
+        }
+    }
+    return res;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -546,6 +643,27 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    if (gsmpl->fast_greedy &&
+        llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        llama_get_sampled_logits_ith(ctx, idx) == nullptr &&
+        llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        const char * probe = std::getenv("LLAMA_Q4_RS_ROWS");
+        const bool q4_rs_rows_probe = probe && *probe == '1';
+        if (!q4_rs_rows_probe) {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            GGML_ASSERT(logits != nullptr);
+            const llama_model * model = llama_get_model(ctx);
+            const llama_vocab * vocab = llama_model_get_vocab(model);
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            float best_logit = 0.0f;
+            id = common_sampler_fast_argmax_f32(logits, n_vocab, &best_logit);
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ id, best_logit, 1.0f };
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return id;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
     if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {

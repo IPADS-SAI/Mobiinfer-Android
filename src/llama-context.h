@@ -155,6 +155,14 @@ struct llama_context {
     llama_dflash_a4_state       & dflash_a4()       { return dflash_a4_state; }
     const llama_dflash_a4_state & dflash_a4() const { return dflash_a4_state; }
 
+    // DFlash2 direct host chain selector
+    int32_t dflash_selector_decode_chain(
+            int32_t       block_idx,
+            llama_token   anchor_token,
+            float         p_min,
+            llama_token * out_tokens,
+            int32_t       max_tokens);
+
     void set_causal_attn(bool value);
     void set_warmup(bool value);
     void set_moe_lookahead_prefetch_depth(int32_t depth);
@@ -305,6 +313,8 @@ private:
     void extract_aux_logits(const llm_graph_result * res, const llama_ubatch & ubatch);
     // T20: async-copy the per-row aux top-k ids and the shared-pool candidate values
     void extract_aux_top_k(const llm_graph_result * res, const llama_ubatch & ubatch);
+    // DFlash2 direct host chain selector readback
+    bool extract_dflash_sel(const llm_graph_result * res, const llama_ubatch & ubatch, size_t n_tokens_prev);
 
     //
     // graph
@@ -409,6 +419,27 @@ private:
 
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;
+
+    struct dflash_sel_info {
+        std::vector<int32_t> cand;
+        std::vector<float>   unary;
+        std::vector<float>   gate;
+        std::vector<float>   prev_buf;
+        std::vector<float>   next_buf;
+        std::vector<float>   cond_buf;
+        std::vector<float>   scores_buf;
+        std::vector<llama_token> cands_buf;
+        int32_t n_sel_tokens  = 0;
+        int32_t sel_per_block = 0;
+        int32_t n_blocks      = 0;
+        int32_t block_size    = 0;
+        int32_t pos_offset    = 0;
+        float   logit_scale   = 0.0f;
+        bool    valid         = false;
+        bool    async_pending = false;
+    };
+
+    dflash_sel_info dflash_sel;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

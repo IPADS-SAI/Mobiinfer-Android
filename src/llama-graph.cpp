@@ -950,6 +950,12 @@ void llm_graph_result::reset() {
     t_aux_logits  = nullptr;
     t_aux_top_k_ids  = nullptr;
     t_aux_top_k_vals = nullptr;
+    t_dflash_sel_cand  = nullptr;
+    t_dflash_sel_unary = nullptr;
+    t_dflash_sel_gate  = nullptr;
+    dflash_sel_pos_offset  = 0;
+    dflash_sel_block_size  = 0;
+    dflash_sel_logit_scale = 0.0f;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
@@ -997,6 +1003,15 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_aux_top_k_vals != nullptr) {
         ggml_set_output(t_aux_top_k_vals);
+    }
+    if (t_dflash_sel_cand != nullptr) {
+        ggml_set_output(t_dflash_sel_cand);
+    }
+    if (t_dflash_sel_unary != nullptr) {
+        ggml_set_output(t_dflash_sel_unary);
+    }
+    if (t_dflash_sel_gate != nullptr) {
+        ggml_set_output(t_dflash_sel_gate);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);

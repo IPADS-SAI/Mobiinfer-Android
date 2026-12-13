@@ -817,6 +817,9 @@ public:
     ggml_tensor * get_aux_logits()  const { return t_aux_logits; }
     ggml_tensor * get_aux_top_k_ids () const { return t_aux_top_k_ids; }
     ggml_tensor * get_aux_top_k_vals() const { return t_aux_top_k_vals; }
+    ggml_tensor * get_dflash_sel_cand () const { return t_dflash_sel_cand; }
+    ggml_tensor * get_dflash_sel_unary() const { return t_dflash_sel_unary; }
+    ggml_tensor * get_dflash_sel_gate () const { return t_dflash_sel_gate; }
     ggml_tensor * get_embd()        const { return t_embd; }
     // [诊断] 输入 embedding（token 路径是 get_rows(tok_embd)，embedding 路径就是喂进来的张量）。
     // 供 llama_model_token_embd() 的等值性测试取真值用，默认不参与任何正常路径。
@@ -854,6 +857,12 @@ public:
     ggml_tensor * t_aux_logits  = nullptr; // [n_vocab, n_aux_total] rows of the head matrix after the verify rows
     ggml_tensor * t_aux_top_k_ids  = nullptr; // I32 [3*k]   (T20 device top-k ids per aux row)
     ggml_tensor * t_aux_top_k_vals = nullptr; // F32 [4*k]   (T20 shared-pool candidate values)
+    ggml_tensor * t_dflash_sel_cand  = nullptr; // I32 [top_k, n_sel_tokens] (DFlash2 direct host chain selector)
+    ggml_tensor * t_dflash_sel_unary = nullptr; // F32 [1, top_k, n_sel_tokens]
+    ggml_tensor * t_dflash_sel_gate  = nullptr; // F32 [rank, n_sel_tokens]
+    int32_t       dflash_sel_pos_offset  = 0;
+    int32_t       dflash_sel_block_size  = 0;
+    float         dflash_sel_logit_scale = 0.0f;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm
