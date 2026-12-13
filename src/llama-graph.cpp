@@ -1495,29 +1495,49 @@ ggml_tensor * llm_graph_context::build_ffn(
 
 // Predict future layers from the current router input. The slot manager uses
 // these predictions only for I/O; actual routing still uses each layer's gate.
-void llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer) {
+// When cur_gate_inp is provided and at least one lookahead router runs on the
+// same router_input, we emit cur_gate_inp and the lookahead router matmuls
+// back-to-back before TOP_K so HTP fuse_mul_mat_nx merges all router projections
+// into a single MUL_MAT_NX op, returning the precomputed current-layer logits.
+ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp) {
     ggml_tensor * lookahead_next = nullptr;
+    ggml_tensor * cur_logits     = nullptr;
     if (moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
         const int horizon = moe_slots->lookahead_horizon();
-        std::vector<ggml_tensor *> preds;
-        preds.reserve((size_t) horizon);
+        std::vector<ggml_tensor *> pf_weights;
+        pf_weights.reserve((size_t) horizon);
         for (int k = 1; k <= horizon && il + k < end_layer; ++k) {
             if (model.layers[il + k].ffn_gate_inp == nullptr) {
                 break;
             }
-            ggml_tensor * prefetch_router_logits =
-                build_lora_mm(model.layers[il + k].ffn_gate_inp, router_input);
-            cb(prefetch_router_logits, "prefetch_router_logits", il);
-            const int pf_depth = moe_slots->lookahead_prefetch_depth();
-            ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
-                ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
-                : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
-            cb(top, "prefetch_topk", il);
-            ggml_build_forward_expand(gf, top);
-            preds.push_back(top);
+            pf_weights.push_back(model.layers[il + k].ffn_gate_inp);
         }
-        if (!preds.empty()) {
+        if (!pf_weights.empty()) {
+            if (cur_gate_inp != nullptr) {
+                cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                cb(cur_logits, "ffn_moe_logits", il);
+                ggml_build_forward_expand(gf, cur_logits);
+            }
+            std::vector<ggml_tensor *> pf_logits;
+            pf_logits.reserve(pf_weights.size());
+            for (ggml_tensor * w : pf_weights) {
+                ggml_tensor * prefetch_router_logits = build_lora_mm(w, router_input);
+                cb(prefetch_router_logits, "prefetch_router_logits", il);
+                ggml_build_forward_expand(gf, prefetch_router_logits);
+                pf_logits.push_back(prefetch_router_logits);
+            }
+            const int pf_depth = moe_slots->lookahead_prefetch_depth();
+            std::vector<ggml_tensor *> preds;
+            preds.reserve(pf_logits.size());
+            for (ggml_tensor * prefetch_router_logits : pf_logits) {
+                ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
+                    ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
+                    : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
+                cb(top, "prefetch_topk", il);
+                ggml_build_forward_expand(gf, top);
+                preds.push_back(top);
+            }
             lookahead_next = preds[0];
             for (size_t i = 1; i < preds.size(); ++i) {
                 lookahead_next = ggml_cont(ctx0, ggml_concat(ctx0, lookahead_next, preds[i], 0));
@@ -1533,9 +1553,15 @@ void llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_t
             llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows) &&
             moe_slots->prefill_cache_warmed();
         if (!use_all) {
+            if (cur_gate_inp != nullptr) {
+                cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                cb(cur_logits, "ffn_moe_logits", il);
+                ggml_build_forward_expand(gf, cur_logits);
+            }
             ggml_tensor * prefetch_router_logits =
                 build_lora_mm(model.layers[il + 1].ffn_gate_inp, router_input);
             cb(prefetch_router_logits, "prefill_pf_logits", il);
+            ggml_build_forward_expand(gf, prefetch_router_logits);
             const char * env_pf_topk = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
             const int pf_k_raw = (env_pf_topk && *env_pf_topk && std::atoi(env_pf_topk) > 0)
                 ? std::atoi(env_pf_topk)
@@ -1557,6 +1583,7 @@ void llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_t
     if (moe_slots) {
         moe_slots->set_lookahead_pred(lookahead_next);
     }
+    return cur_logits;
 }
 
 ggml_tensor * llm_graph_context::build_moe_ffn(

@@ -406,7 +406,8 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
         if (!n_a || !n_b) return false;
         if (n_a->src[1] != n_b->src[1] || n_a->src[2] != n_b->src[2]) return false;
         if (w0_a->ne[0] != w0_b->ne[0] || w0_a->ne[1] != w0_b->ne[1] ||
-            w0_a->ne[2] != w0_b->ne[2] || w0_a->type != w0_b->type) return false;
+            w0_a->ne[2] != w0_b->ne[2] || w0_a->type != w0_b->type ||
+            ggml_hexagon_tensor_is_q3k_compact(w0_a) != ggml_hexagon_tensor_is_q3k_compact(w0_b)) return false;
 
         ggml_hexagon_slab_meta ma;
         ggml_hexagon_slab_meta mb;
@@ -471,7 +472,8 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
     const ggml_tensor * n_b = cur.node;
     if (!n_a || !n_b) return false;
     if (n_a->src[1] != n_b->src[1] || n_a->src[2] != n_b->src[2]) return false;
-    if (w0_a->ne[0] != w0_b->ne[0] || w0_a->ne[2] != w0_b->ne[2] || w0_a->type != w0_b->type) return false;
+    if (w0_a->ne[0] != w0_b->ne[0] || w0_a->ne[2] != w0_b->ne[2] || w0_a->type != w0_b->type ||
+        ggml_hexagon_tensor_is_q3k_compact(w0_a) != ggml_hexagon_tensor_is_q3k_compact(w0_b)) return false;
     if (w1_a->type != w1_b->type || w1_a->ne[0] != w1_b->ne[0] ||
         w1_a->ne[1] != w1_b->ne[1] || w1_a->ne[2] != w1_b->ne[2]) return false;
 

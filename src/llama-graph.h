@@ -1035,7 +1035,7 @@ struct llm_graph_context {
                      int   il) const;
 
     // build MoE FFN without bias tensors
-    void build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer);
+    ggml_tensor * build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp = nullptr);
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
