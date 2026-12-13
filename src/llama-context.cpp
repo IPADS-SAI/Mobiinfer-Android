@@ -1830,8 +1830,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
-        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
-        if (moe_slots && (ubatch.n_tokens >= 512 || (ubatch.n_tokens >= 128 && moe_slots->prefill_cache_warmed()))) {
+        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention.
+        // Only for large chunks (>=512) where Layer 0 activates most experts; smaller chunks
+        // (e.g. ubatch=128) only need ~50% of experts so prefetching all 256 wastes UFS bandwidth.
+        if (moe_slots && ubatch.n_tokens >= 512) {
             moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
         }
         //const auto t_start_us = ggml_time_us();
