@@ -229,6 +229,11 @@ struct MiniCPM47Runtime::Impl {
         reasoning_closed = false;
         reader.reset();
     }
+
+    bool apply_vision_memory_budget(const char * reason,
+                                    bool require_known_mmproj_bytes,
+                                    MoeMemoryProbe & out_probe,
+                                    MoeMemoryPlan & out_plan);
 };
 
 static std::string probe_experts_bundle(const std::string & experts_dir,
@@ -1298,6 +1303,51 @@ MiniCPM47Runtime::~MiniCPM47Runtime() {
     unset_managed_elastic_envs();
 }
 
+bool MiniCPM47Runtime::Impl::apply_vision_memory_budget(
+        const char * reason,
+        bool require_known_mmproj_bytes,
+        MoeMemoryProbe & out_probe,
+        MoeMemoryPlan & out_plan) {
+    if (custom_cache_override || custom_prefetch_override) {
+        return false;
+    }
+    if (require_known_mmproj_bytes && memory_probe.mmproj_bytes <= 0) {
+        return false;
+    }
+    out_probe = memory_probe;
+    if (!require_known_mmproj_bytes && out_probe.mmproj_bytes <= 0 && !vision_path.empty()) {
+        std::error_code ec;
+        const auto mm_sz = std::filesystem::file_size(vision_path, ec);
+        if (!ec && mm_sz > 0) {
+            out_probe.mmproj_bytes = (int64_t) mm_sz;
+        }
+    }
+    out_probe.eager_mmproj = true;
+    out_plan = moe_plan_memory(out_probe);
+    int vcache = out_plan.cache_slots;
+    int vpref = out_plan.prefetch;
+    chunk_paging_active = apply_planned_window_envs(
+        vcache, vpref, out_plan.chunk, chunk_paging_active,
+        custom_chunk_slots_override, custom_k8_backings_override);
+    cache_slots = vcache;
+    prefetch = vpref;
+    if (auto_prefill_banks_eligible) {
+        const int vbanks = resolve_auto_prefill_banks(out_plan.prefill_banks, cache_slots + prefetch);
+        if (vbanks != prefill_banks) {
+            prefill_banks = vbanks;
+            setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(vbanks).c_str(), 1);
+            LOGi("MoE runtime: %s updated LLAMA_MOE_PREFILL_BANKS=%d (W=%d, min_group_layers=%d)",
+                 reason, vbanks, cache_slots + prefetch, min_quant_group_layers);
+        }
+    }
+    if (prefetch <= 0 && refresh) {
+        refresh = 0;
+        setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
+    }
+    minicpm47::reset_vision_layer_windows(custom_layer_windows);
+    return true;
+}
+
 void MiniCPM47Runtime::setVisionPath(const std::string & path) {
     impl->vision_path = path;
     std::error_code ec;
@@ -1307,35 +1357,12 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
     }
     if (impl->benchmark_eager_mmproj) {
         impl->params.mmproj.path = path;
-        if (!impl->custom_cache_override && !impl->custom_prefetch_override &&
-            impl->memory_probe.mmproj_bytes > 0) {
-            MoeMemoryProbe vp = impl->memory_probe;
-            vp.eager_mmproj = true;
-            MoeMemoryPlan vplan = moe_plan_memory(vp);
-            int vcache = vplan.cache_slots;
-            int vpref = vplan.prefetch;
-            impl->chunk_paging_active = apply_planned_window_envs(
-                vcache, vpref, vplan.chunk, impl->chunk_paging_active,
-                impl->custom_chunk_slots_override, impl->custom_k8_backings_override);
-            impl->cache_slots = vcache;
-            impl->prefetch = vpref;
-            if (impl->auto_prefill_banks_eligible) {
-                const int vbanks = impl->resolve_auto_prefill_banks(vplan.prefill_banks, vcache + vpref);
-                if (vbanks != impl->prefill_banks) {
-                    impl->prefill_banks = vbanks;
-                    setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(vbanks).c_str(), 1);
-                    LOGi("MoE runtime: eager mmproj updated LLAMA_MOE_PREFILL_BANKS=%d (W=%d, min_group_layers=%d)",
-                         vbanks, vcache + vpref, impl->min_quant_group_layers);
-                }
-            }
-            if (impl->prefetch <= 0 && impl->refresh) {
-                impl->refresh = 0;
-                setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
-            }
-            minicpm47::reset_vision_layer_windows(impl->custom_layer_windows);
+        MoeMemoryProbe vp{};
+        MoeMemoryPlan vplan{};
+        if (impl->apply_vision_memory_budget("eager mmproj", /*require_known_mmproj_bytes=*/true, vp, vplan)) {
             LOGi("MoE runtime: eager mmproj plan (%.1f MiB): W=%d (cache=%d + prefetch=%d) K=%d cs=%d",
-                 vp.mmproj_bytes / (1024.0 * 1024.0), vcache + vpref,
-                 vcache, vpref, vplan.chunk.k, vplan.chunk.chunk_slots);
+                 vp.mmproj_bytes / (1024.0 * 1024.0), impl->cache_slots + impl->prefetch,
+                 impl->cache_slots, impl->prefetch, vplan.chunk.k, vplan.chunk.chunk_slots);
         }
     }
 }
@@ -1497,38 +1524,11 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
         impl->server.reset();
         impl->cache_prompt = false;
         impl->params.mmproj.path = impl->vision_path;
-        if (!impl->custom_cache_override && !impl->custom_prefetch_override) {
-            MoeMemoryProbe vp = impl->memory_probe;
-            if (vp.mmproj_bytes <= 0) {
-                std::error_code ec;
-                const auto mm_sz = std::filesystem::file_size(impl->vision_path, ec);
-                if (!ec && mm_sz > 0) vp.mmproj_bytes = (int64_t) mm_sz;
-            }
-            vp.eager_mmproj = true;
-            MoeMemoryPlan vplan = moe_plan_memory(vp);
-            int vcache = vplan.cache_slots;
-            int vpref = vplan.prefetch;
-            impl->chunk_paging_active = apply_planned_window_envs(
-                vcache, vpref, vplan.chunk, impl->chunk_paging_active,
-                impl->custom_chunk_slots_override, impl->custom_k8_backings_override);
-            impl->cache_slots = vcache;
-            impl->prefetch = vpref;
-            if (impl->auto_prefill_banks_eligible) {
-                const int vbanks = impl->resolve_auto_prefill_banks(vplan.prefill_banks, vcache + vpref);
-                if (vbanks != impl->prefill_banks) {
-                    impl->prefill_banks = vbanks;
-                    setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(vbanks).c_str(), 1);
-                    LOGi("MoE runtime: vision reload updated LLAMA_MOE_PREFILL_BANKS=%d (W=%d, min_group_layers=%d)",
-                         vbanks, vcache + vpref, impl->min_quant_group_layers);
-                }
-            }
-            if (impl->prefetch <= 0 && impl->refresh) {
-                impl->refresh = 0;
-                setenv("LLAMA_MOE_PREFETCH_REFRESH", "0", 1);
-            }
-            minicpm47::reset_vision_layer_windows(impl->custom_layer_windows);
+        MoeMemoryProbe vp{};
+        MoeMemoryPlan vplan{};
+        if (impl->apply_vision_memory_budget("vision reload", /*require_known_mmproj_bytes=*/false, vp, vplan)) {
             LOGi("MoE runtime: vision reload: stepping MoE cache to W=%d (cache=%d + prefetch=%d, K=%d cs=%d) for mmproj headroom",
-                 vcache + vpref, vcache, vpref,
+                 impl->cache_slots + impl->prefetch, impl->cache_slots, impl->prefetch,
                  vplan.chunk.k, vplan.chunk.chunk_slots);
         }
         try {

@@ -1528,10 +1528,10 @@ void llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_t
     } else if (moe_slots && moe_slots->prefill_prefetch_enabled() &&
                ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
                il + 1 < end_layer - 1 && model.layers[il + 1].ffn_gate_inp != nullptr) {
-        const char * env_pf_all = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
-        const int pf_all_rows = (env_pf_all && *env_pf_all) ? std::atoi(env_pf_all) : 512;
-        const bool use_all = pf_all_rows > 0 && ubatch.n_tokens >= (uint32_t) pf_all_rows &&
-                             moe_slots->prefill_cache_warmed();
+        const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+        const bool use_all =
+            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows) &&
+            moe_slots->prefill_cache_warmed();
         if (!use_all) {
             ggml_tensor * prefetch_router_logits =
                 build_lora_mm(model.layers[il + 1].ffn_gate_inp, router_input);

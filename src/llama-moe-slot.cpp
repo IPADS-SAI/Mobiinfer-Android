@@ -15209,9 +15209,8 @@ struct llama_moe_slot_runtime::impl {
                 });
             }
         } else {
-            const char * env_pf_all = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
-            const int pf_all_rows = (env_pf_all && *env_pf_all) ? std::atoi(env_pf_all) : 512;
-            if (pf_all_rows > 0 && n_rows >= pf_all_rows) {
+            const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+            if (llama_moe_slot_runtime::should_prefill_prefetch_all(n_rows, pf_all_rows)) {
                 req.resize((size_t) n_expert);
                 for (int32_t e = 0; e < n_expert; ++e) {
                     req[(size_t) e] = e;
@@ -18026,9 +18025,8 @@ void llama_moe_slot_runtime::process(
                 pimpl->prefill_pf_submit(layer + 1, std::move(pf_unique));
             }
         } else {
-            const char * env_pf_all = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
-            const int pf_all_rows = (env_pf_all && *env_pf_all) ? std::atoi(env_pf_all) : 512;
-            if (pf_all_rows > 0 && n_rows >= pf_all_rows) {
+            const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+            if (llama_moe_slot_runtime::should_prefill_prefetch_all(n_rows, pf_all_rows)) {
                 std::vector<int32_t> pf_unique((size_t) pimpl->n_expert);
                 for (int32_t e = 0; e < pimpl->n_expert; ++e) {
                     pf_unique[(size_t) e] = e;
