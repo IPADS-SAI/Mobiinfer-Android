@@ -75,7 +75,7 @@ endif()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
         llama_jni.cpp
-        minicpm47_runtime.cpp
+        moe_runtime.cpp
         omni_jni.cpp)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE

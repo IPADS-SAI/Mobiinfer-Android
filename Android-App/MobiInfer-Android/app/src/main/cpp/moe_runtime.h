@@ -39,12 +39,12 @@ struct MoePressureOutcome {
 
 // In-process CLI core: owns target/draft contexts, media history, streaming
 // requests and the worker loop. No HTTP listener or external process.
-class MiniCPM47Runtime {
+class MoeRuntime {
 public:
-    MiniCPM47Runtime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
-                     int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
-                     bool elastic_resize = false);
-    ~MiniCPM47Runtime();
+    MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
+               int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
+               bool elastic_resize = false);
+    ~MoeRuntime();
     void setVisionPath(const std::string & path);
     bool start();
     std::string lastError() const;
@@ -75,3 +75,5 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
+
+using MiniCPM47Runtime = MoeRuntime;

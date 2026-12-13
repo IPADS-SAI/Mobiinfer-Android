@@ -57,12 +57,12 @@ ssh vivo 'cd ~/csm/moe-exp && touch .appbench-<token>.release'   # 只结束本�
 
 ## 2. 与 `bench/bench.sh` 的口径对照
 
-| 项 | `bench.sh`（Termux CLI） | app（`MiniCPM47Runtime`） |
+| 项 | `bench.sh`（Termux CLI） | app（`MoeRuntime`） |
 |---|---|---|
 | prompt 文本 | `-p` / `-f`（默认 rain 句） | 同一段文本；`bench/prompts/rain.txt` 两边共用 |
 | chat template | `--single-turn --reasoning off`，无 system prompt | 同一份 gguf 模板，无 system prompt；`enable_thinking` 由 UI「深度思考」决定 |
 | prompt token | rain = **22**（`prompt eval ... / 22 tokens`） | rain = **22**（`benchmark.jsonl.prompt_n`） |
-| 采样 | `--seed 42 --temp 0` | `seed 42, temp 0`（`minicpm47_runtime.cpp`） |
+| 采样 | `--seed 42 --temp 0` | `seed 42, temp 0`（`moe_runtime.cpp`） |
 | 投机 | `--spec-type draft-dspark -n_max 3` | DSpark，`n_max=3` |
 | 生成长度 | `-n 64/128` | 固定 `n_predict=1024`（遇 EOG 提前停） |
 | 上下文 | `-c 2048` | `n_ctx=4096` |
@@ -80,7 +80,7 @@ ssh vivo 'cd ~/csm/moe-exp && touch .appbench-<token>.release'   # 只结束本�
 
 ## 3. 把 app 配置对齐到 CLI（可选）
 
-app 从模型目录下的 `runtime.json` 读配置（`minicpm47_runtime.cpp`）。脚本支持：
+app 从模型目录下的 `runtime.json` 读配置（`moe_runtime.cpp`）。脚本支持：
 
 ```sh
 RUNTIME_JSON=/path/to/runtime.json ./app_bench.sh -t rain-cli-parity -r 3 -f ../prompts/rain.txt

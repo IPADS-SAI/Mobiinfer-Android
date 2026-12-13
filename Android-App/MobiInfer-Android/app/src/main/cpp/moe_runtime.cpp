@@ -1,4 +1,4 @@
-#include "minicpm47_runtime.h"
+#include "moe_runtime.h"
 #include "minicpm47_memory.h"
 #include "minicpm47_moe_config.h"
 #include "logging.h"
@@ -135,7 +135,7 @@ static bool split_thinking_content(const std::string & raw, std::string & reason
     return true;
 }
 
-struct MiniCPM47Runtime::Impl {
+struct MoeRuntime::Impl {
     common_params params;
     std::unique_ptr<server_context> server;
     std::unique_ptr<server_response_reader> reader;
@@ -401,7 +401,7 @@ static bool apply_planned_window_envs(int & cache_slots, int & prefetch,
     return chunk_paging_on;
 }
 
-MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string & experts, int memory_budget_mb,
+MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb,
                                    int context_size, int image_min_tokens, int image_max_tokens,
                                    bool elastic_resize)
     : impl(std::make_unique<Impl>()) {
@@ -1289,7 +1289,7 @@ MiniCPM47Runtime::MiniCPM47Runtime(const std::string & model, const std::string 
     setenv("LLAMA_DSPARK_TARGET_POSITIONS", "1", 1);
 }
 
-MiniCPM47Runtime::~MiniCPM47Runtime() {
+MoeRuntime::~MoeRuntime() {
     // Disarm pressure first (waking any waiter) and stop the decode owner
     // before unregistering the callback or clearing elastic env vars.
     mobiinfer_pressure_set_elastic(0);
@@ -1303,7 +1303,7 @@ MiniCPM47Runtime::~MiniCPM47Runtime() {
     unset_managed_elastic_envs();
 }
 
-bool MiniCPM47Runtime::Impl::apply_vision_memory_budget(
+bool MoeRuntime::Impl::apply_vision_memory_budget(
         const char * reason,
         bool require_known_mmproj_bytes,
         MoeMemoryProbe & out_probe,
@@ -1348,7 +1348,7 @@ bool MiniCPM47Runtime::Impl::apply_vision_memory_budget(
     return true;
 }
 
-void MiniCPM47Runtime::setVisionPath(const std::string & path) {
+void MoeRuntime::setVisionPath(const std::string & path) {
     impl->vision_path = path;
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(path, ec);
@@ -1367,7 +1367,7 @@ void MiniCPM47Runtime::setVisionPath(const std::string & path) {
     }
 }
 
-bool MiniCPM47Runtime::start() {
+bool MoeRuntime::start() {
     impl->last_error.clear();
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
     common_log_set_timestamps(common_log_main(), true);
@@ -1485,24 +1485,24 @@ bool MiniCPM47Runtime::start() {
     return true;
 }
 
-std::string MiniCPM47Runtime::lastError() const { return impl->last_error; }
+std::string MoeRuntime::lastError() const { return impl->last_error; }
 
-void MiniCPM47Runtime::setThinking(bool enabled) { impl->thinking = enabled; }
+void MoeRuntime::setThinking(bool enabled) { impl->thinking = enabled; }
 
-void MiniCPM47Runtime::setSystemPrompt(const std::string & text) {
+void MoeRuntime::setSystemPrompt(const std::string & text) {
     common_chat_msg msg;
     msg.role = "system";
     msg.content = text;
     impl->messages.push_back(std::move(msg));
 }
 
-void MiniCPM47Runtime::addImage(const uint8_t * data, size_t size) {
+void MoeRuntime::addImage(const uint8_t * data, size_t size) {
     if (impl->reader) throw std::runtime_error("Cannot attach an image during generation");
     impl->files.emplace_back(data, data + size);
     impl->pending_media += get_media_marker();
 }
 
-void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
+void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->check_worker();
     if (impl->reader) throw std::runtime_error("A completion is already active");
     if (!impl->files.empty() && !impl->vision_loaded) {
@@ -1603,7 +1603,7 @@ void MiniCPM47Runtime::submit(const std::string & text, int n_predict) {
     impl->reader->post_task(std::move(task));
 }
 
-std::string MiniCPM47Runtime::next(bool & done) {
+std::string MoeRuntime::next(bool & done) {
     done = false;
     if (!impl->reader) { done = true; return {}; }
     impl->check_worker();
@@ -1676,9 +1676,9 @@ std::string MiniCPM47Runtime::next(bool & done) {
     return {};
 }
 
-void MiniCPM47Runtime::cancel() { impl->finish(); }
+void MoeRuntime::cancel() { impl->finish(); }
 
-void MiniCPM47Runtime::reset() {
+void MoeRuntime::reset() {
     cancel();
     impl->messages.clear();
     impl->files.clear();
@@ -1688,7 +1688,7 @@ void MiniCPM47Runtime::reset() {
     impl->cache_prompt = false;
 }
 
-void MiniCPM47Runtime::restore(const std::vector<RestoreTurn> & turns) {
+void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
     cancel();
     impl->messages.clear();
     impl->files.clear();
@@ -1722,19 +1722,19 @@ void MiniCPM47Runtime::restore(const std::vector<RestoreTurn> & turns) {
     LOGi("MoE runtime: restore: %zu turns, %zu images", turns.size(), impl->files.size());
 }
 
-void MiniCPM47Runtime::resetPerformanceStats() {
+void MoeRuntime::resetPerformanceStats() {
     impl->last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
 }
 
-std::array<double, 5> MiniCPM47Runtime::performanceStats() const {
+std::array<double, 5> MoeRuntime::performanceStats() const {
     return impl->last_performance_stats;
 }
 
-bool MiniCPM47Runtime::contextTruncated() const {
+bool MoeRuntime::contextTruncated() const {
     return impl->context_truncated;
 }
 
-MoePressureOutcome MiniCPM47Runtime::pressureStep(int32_t low_mb, int32_t high_mb,
+MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
                                                   int32_t need_mb, int32_t cooldown_ms,
                                                   int64_t requested_at_ms) {
     MoePressureOutcome out;
@@ -1769,7 +1769,7 @@ MoePressureOutcome MiniCPM47Runtime::pressureStep(int32_t low_mb, int32_t high_m
     return out;
 }
 
-MoeWindowStats MiniCPM47Runtime::moeWindowStats() const {
+MoeWindowStats MoeRuntime::moeWindowStats() const {
     MoeWindowStats stats;
     const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
     stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
@@ -1788,7 +1788,7 @@ MoeWindowStats MiniCPM47Runtime::moeWindowStats() const {
     return stats;
 }
 
-std::string MiniCPM47Runtime::moeWindowStatsJson() const {
+std::string MoeRuntime::moeWindowStatsJson() const {
     const MoeWindowStats stats = moeWindowStats();
     std::ostringstream out;
     out << "{\"ready\":" << (stats.has_context ? "true" : "false")
