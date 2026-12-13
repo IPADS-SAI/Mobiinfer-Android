@@ -537,8 +537,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_ffn_inject, model.layers[il].hc_ffn_down_inject,
                 &inject, il);
 
-        build_expert_lookahead(model, cur, il, n_main);
-        cur = build_layer_ffn(cur, il);
+        ggml_tensor * router_logits = build_expert_lookahead(model, cur, il, n_main, model.layers[il].ffn_gate_inp);
+        cur = build_layer_ffn(cur, il, router_logits);
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, inject, il);
@@ -1243,7 +1243,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * router_logits) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
     const auto & L = model.layers[il];
@@ -1290,7 +1290,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, p_gu,
+            router_logits, p_gu,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
