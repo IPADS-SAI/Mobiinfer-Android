@@ -307,16 +307,28 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
     const bool collapse = htp_matmul_can_collapse(w0, x_orig, prev.node) && htp_matmul_can_collapse(w_in, x_in, d_in);
     if ((x_orig->ne[2] > 1 || x_orig->ne[3] > 1) && !collapse) return false;
 
-    if (prev.opcode == HTP_OP_MUL_MAT_NX) {
-        orig_kparams->n_weights = curr_n + 1;
-    } else {
+    const ggml_tensor * w_max = w0;
+    for (uint32_t i = 1; i < curr_n; ++i) {
+        if (prev.inputs[i]->ne[1] > w_max->ne[1]) {
+            w_max = prev.inputs[i];
+        }
+    }
+    const bool need_resolve = (prev.opcode != HTP_OP_MUL_MAT_NX) || (w_in->ne[1] > w_max->ne[1]);
+    if (w_in->ne[1] > w_max->ne[1]) {
+        w_max = w_in;
+    }
+
+    if (need_resolve) {
         struct htp_mm_kernel_params kparams;
         const ggml_tensor x_collapsed = collapse ? htp_tensor_collapse_rows(x_orig) : *x_orig;
-        if (!htp_kparams_solve_mmnx(sess, w0, &x_collapsed, curr_n + 1, &kparams)) return false;
-        if (!is_supported_mul_mat_nx_kernel(w0, &kparams)) return false;
+        if (!htp_kparams_solve_mmnx(sess, w_max, &x_collapsed, curr_n + 1, &kparams)) return false;
+        if (!is_supported_mul_mat_nx_kernel(w_max, &kparams)) return false;
+        if (kparams.n_hmx != orig_kparams->n_hmx) return false;
 
         prev.set_kparams(kparams);
         prev.opcode = HTP_OP_MUL_MAT_NX;
+    } else {
+        orig_kparams->n_weights = curr_n + 1;
     }
 
     prev.inputs.insert(prev.inputs.begin() + curr_n, w_in);
