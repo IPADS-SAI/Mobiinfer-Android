@@ -3284,27 +3284,61 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // and missing experts stream through reclaimable delta chunks freed on Decode.
     bool shared_pf_stub = false;
     if (moe_shared_pf_dec_pool() && dynamic_window && dec_enabled) {
-        bool all_wide_supported = true;
+        const char * cp_env = std::getenv("LLAMA_MOE_CHUNK_PAGING");
+        const char * bl_env = std::getenv("LLAMA_MOE_BASELESS_POOL");
+        const char * pk_env = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+        const bool chunk_paging_on = cp_env && std::strcmp(cp_env, "1") == 0;
+        const bool baseless_on     = bl_env && std::strcmp(bl_env, "1") == 0;
+        const bool has_packed_dir  = pk_env && *pk_env;
+        const char * reject_reason = nullptr;
+
+        if (phase_reuse) {
+            reject_reason = "incompatible with phase_reuse";
+        } else if (!chunk_paging_on) {
+            reject_reason = "requires LLAMA_MOE_CHUNK_PAGING=1";
+        } else if (baseless_on) {
+            reject_reason = "incompatible with LLAMA_MOE_BASELESS_POOL=1";
+        } else if (!has_packed_dir) {
+            reject_reason = "requires offline tiled weights (LLAMA_MOE_HTP_PACKED_DIR)";
+        } else if (prefill_cap <= 0 || prefill_cap > 256 || prefill_cap < (int64_t) hparams.n_expert) {
+            reject_reason = "prefill slot bank must cover all experts in 1..256";
+        }
+
+        bool all_wide_supported = (reject_reason == nullptr);
         bool saw_group = false;
         for (int fi = 0; fi < 4 && all_wide_supported; ++fi) {
             for (const auto & kv : groups[fi]) {
                 saw_group = true;
+                if (std::get<0>(kv.first) == 0) {
+                    all_wide_supported = false;
+                    reject_reason = "zero bytes_per_expert in manifest";
+                    break;
+                }
                 ggml_backend_dev_t dev = std::get<2>(kv.first);
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
                 using wide_ok_fn = bool (*)(ggml_backend_buffer_type_t);
                 auto wide_ok = reg ? (wide_ok_fn) ggml_backend_reg_get_proc_address(
                         reg, "ggml_backend_chunk_routes_wide_supported") : nullptr;
+                auto bind_w  = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_routes_bind_wide") : nullptr;
+                auto unbind  = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_routes_unbind") : nullptr;
+                auto cfd     = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_fd") : nullptr;
+                auto bsync   = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_buffer_sync") : nullptr;
                 ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
-                if (!wide_ok || !buft || !wide_ok(buft)) {
+                if (!wide_ok || !buft || !wide_ok(buft) || !bind_w || !unbind || !cfd || !bsync) {
                     all_wide_supported = false;
+                    reject_reason = "backend lacks wide chunk-routes / buffer-sync procs";
                     break;
                 }
             }
         }
         shared_pf_stub = saw_group && all_wide_supported;
         if (!shared_pf_stub) {
-            LLAMA_LOG_WARN("%s: LLAMA_MOE_SHARED_PF_DEC_POOL=1 requested, but backend lacks wide chunk-routes support; keeping full %lld-slot prefill bank(s)\n",
-                           __func__, (long long) prefill_cap);
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_SHARED_PF_DEC_POOL=1 requested, falling back to full %lld-slot prefill bank(s) (%s)\n",
+                           __func__, (long long) prefill_cap, reject_reason ? reject_reason : "no MoE groups");
         }
     }
     const int64_t prefill_alloc_cap = shared_pf_stub ? 1 : prefill_cap;

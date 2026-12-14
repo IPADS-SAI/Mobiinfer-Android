@@ -6688,7 +6688,7 @@ static bool chunk_routes_fit(const struct htp_tensor * ids, uint32_t n_slots, ui
 
 int op_matmul_id_chunks(struct htp_ops_context * octx) {
     const struct htp_tensor * ids = octx->src[2];
-    if (!ids) return HTP_STATUS_INVAL_PARAMS;
+    if (!ids || !octx->src[0]) return HTP_STATUS_INVAL_PARAMS;
     const struct htp_mm_kernel_params * kp = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const uint32_t n = kp->slab_n_slots;
     const uint32_t flags = kp->slab_n_local0;
@@ -6755,6 +6755,9 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     const struct htp_tensor * restrict src0 = octx->src[0];
     const struct htp_tensor * restrict act  = octx->src[n_weights];
     const struct htp_tensor * restrict ids  = octx->src[n_weights + 1];
+    if (!src0 || !act || !ids) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     if (htp_tensor_is_extended(ids) || htp_tensor_is_extended(act)) {
         return HTP_STATUS_NO_SUPPORT;
     }

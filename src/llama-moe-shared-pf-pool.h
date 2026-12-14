@@ -159,24 +159,65 @@ inline shared_pf_route_plan plan_shared_prefill_layer(
     return plan;
 }
 
+// Initialize a per-family (fd, byte_offset) wide chunk route table.
+// In stub_mode (1-slot prefill bank), unpopulated entries MUST use fd=-2, off=-1
+// so ALL logical slots 0..n_slots-1 (including slot 0!) fail closed on the DSP
+// instead of silently reading slot 0 of the 1-slot stub.
+// In non-stub full-bank mode, (-1, -1) selects legacy identity indexing into the bank.
+inline void reset_pf_route_pairs(int32_t * pairs, size_t n_slots, bool stub_mode) {
+    if (!pairs || n_slots == 0) return;
+    const int32_t empty_fd  = stub_mode ? -2 : -1;
+    const int32_t empty_off = -1;
+    for (size_t s = 0; s < n_slots; ++s) {
+        pairs[2 * s]     = empty_fd;
+        pairs[2 * s + 1] = empty_off;
+    }
+}
+
+// Decide whether a layer entry should release the Prefill delta pool.
+// Gated strictly to first_moe_layer entering window/decode mode while delta chunks
+// are active, preventing Qwen4's last-layer inp_out_ids slice (Layer 39, n_rows==1)
+// from thrashing delta allocation/unmap on every prefill chunk while still
+// guaranteeing release at Decode Step 1 Layer 0 even if Layer 39 flipped was_window.
+inline bool should_release_pf_delta_on_layer(
+        int32_t layer, int32_t first_moe_layer, bool phase_window, bool pf_delta_in_use) {
+    return pf_delta_in_use && phase_window && first_moe_layer >= 0 && layer == first_moe_layer;
+}
+
 // Reclaimable delta-chunk pool ledger (backend-agnostic state machine).
 // Tracks chunks borrowed from Decode's free chunk_pool list vs chunks allocated
-// dynamically for Prefill, guaranteeing 0 retained delta chunks during Decode.
+// dynamically for Prefill, isolated per (bank_id, quant_group) and guaranteeing
+// 0 retained delta chunks during Decode.
 struct pf_delta_bank_ledger {
     struct chunk_ref {
         bool    borrowed = false; // true = borrowed from chunk_pool_ledger.free; false = temp-owned
         int32_t pool_idx = -1;    // index in chunk_pool (when borrowed) or temp list (when owned)
+        int32_t group_id = 0;     // quant/layout group id (PR #63 chunk_pool_groups isolation)
     };
 
     int32_t                active_layer = -1;
+    uint64_t               active_epoch = 0;
     int32_t                cursor       = 0;
     std::vector<chunk_ref> chunks;
 
-    void begin_layer(int32_t layer) {
-        if (active_layer != layer) {
+    // Begin routing for `(layer, epoch)`. Resets `cursor = 0` whenever either
+    // `layer` or `epoch` changes (fixing same-layer re-entry across chunks/graphs).
+    // Returns true if a new layer/epoch started (caller should reset route tables).
+    bool begin_layer(int32_t layer, uint64_t epoch = 0) {
+        if (active_layer != layer || active_epoch != epoch) {
             active_layer = layer;
+            active_epoch = epoch;
             cursor = 0;
+            return true;
         }
+        return false;
+    }
+
+    // Reset layer/cursor state without releasing allocated/borrowed chunks (e.g. chunk boundary).
+    void reset_cursor() {
+        active_layer = -1;
+        active_epoch = 0;
+        cursor = 0;
     }
 
     // Number of chunks required to back `slot_idx` (0-based) with `chunk_slots` per chunk.
@@ -187,6 +228,7 @@ struct pf_delta_bank_ledger {
 
     void reset_all() {
         active_layer = -1;
+        active_epoch = 0;
         cursor = 0;
         chunks.clear();
     }

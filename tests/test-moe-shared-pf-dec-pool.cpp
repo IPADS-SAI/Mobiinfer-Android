@@ -1,3 +1,4 @@
+#include "llama-moe-pool-ledger.h"
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-slot-manager.h"
 #include "minicpm47_memory.h"
@@ -300,6 +301,212 @@ static void test_memory_plan_shared_pf_dec_pool() {
             }
         }
     }
+
+    // [P1-5] low_vmem (Hexagon v73/32-bit HAP_mmap) must gate off shared_pf_dec_pool
+    // and report decode_estimated_bytes == estimated_bytes.
+    {
+        auto p = make_probe(10200, 16, 264241152LL, true, true);
+        p.low_vmem = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(!plan.shared_pf_dec_pool, "low_vmem disables shared_pf_dec_pool");
+        CHECK(plan.decode_estimated_bytes == plan.estimated_bytes && plan.decode_estimated_bytes > 0,
+              "low_vmem decode_estimated_bytes=%lld == estimated_bytes=%lld",
+              (long long) plan.decode_estimated_bytes, (long long) plan.estimated_bytes);
+    }
+
+    // [P1-5] Tight budget where stub + delta >= legacy_bank_bytes must gracefully fall back to legacy.
+    {
+        auto p = make_probe(5200, 12, 402653184LL, true, true);
+        const auto base   = moe_plan_memory([&]() { auto q = p; q.shared_pf_dec_pool = false; return q; }());
+        const auto shared = moe_plan_memory(p);
+        CHECK(shared.estimated_bytes <= 5200LL * kDecMB || shared.total_slots == base.total_slots,
+              "tight 5200 MB fallback peak=%.2f GB shared=%d",
+              shared.estimated_bytes / 1e9, (int) shared.shared_pf_dec_pool);
+        CHECK(shared.total_slots >= base.total_slots,
+              "tight 5200 MB never regresses slots: %d >= %d", shared.total_slots, base.total_slots);
+    }
+}
+
+static void test_p1_1_shared_slots_cold_fill_and_rollback() {
+    // [P1-1 + P0-4] Android chunk_pool_share_slots=true: claim_physical_slot + rollback on I/O error.
+    constexpr int32_t kWidth = 44;
+    constexpr int32_t kBindingBase = 1 + 3 * 8; // layer 3, chunk 0
+    std::atomic<int32_t> loan_budget{8};
+    llama_moe::shared_chunk_slots base_chunk(kWidth);
+    base_chunk.primary = kBindingBase;
+    base_chunk.loan_budget = &loan_budget;
+
+    // Pre-occupy slot 0..3 by another borrower layer so cold-fill must skip them.
+    const int32_t other_id = 1 + 7 * 8;
+    for (int32_t s = 0; s < 4; ++s) {
+        CHECK(base_chunk.claim((size_t) s, other_id), "borrower claims slot %d", s);
+    }
+    CHECK(loan_budget.load() == 4, "loan_budget decremented to 4");
+
+    // Primary layer claims slots 4..7 for cold-fill, then rolls back slots 6..7 on simulated SSD failure.
+    for (int32_t s = 4; s < 8; ++s) {
+        CHECK(base_chunk.claim((size_t) s, kBindingBase), "primary claims cold-fill slot %d", s);
+    }
+    CHECK(!base_chunk.claim(0, kBindingBase), "primary cannot steal borrower-owned slot 0");
+    // Rollback slots 6 and 7
+    base_chunk.release(6, kBindingBase);
+    base_chunk.release(7, kBindingBase);
+    CHECK(base_chunk.owners[4].load() == kBindingBase && base_chunk.owners[5].load() == kBindingBase,
+          "committed slots 4..5 keep primary ownership");
+    CHECK(base_chunk.owners[6].load() == 0 && base_chunk.owners[7].load() == 0,
+          "rolled-back slots 6..7 released back to 0");
+    // Borrower can now reuse released slot 6 cleanly.
+    CHECK(base_chunk.claim(6, other_id), "borrower can reuse rolled-back slot 6");
+    CHECK(loan_budget.load() == 3, "loan_budget tracks borrow accurately");
+}
+
+static void test_p0_5_p1_2_mixed_quant_groups_and_ledger() {
+    // [P0-5 + P1-2] PR #63 mixed-quant chunk_pool_groups isolation + pool_ledger::pf_borrowed checks.
+    llama_moe::pool_ledger ledger;
+    ledger.init(/*n_layers=*/40, /*chunks_per_layer=*/4);
+    // Pool indices 0..3 belong to group 0 (Q3_K compact), 4..7 belong to group 1 (Q2_K).
+    std::vector<int32_t> pool_group = { 0, 0, 0, 0, 1, 1, 1, 1 };
+    for (int32_t i = 0; i < 8; ++i) ledger.push_free(i);
+    std::string err;
+    CHECK(ledger.check(&err, false), "initial ledger valid: %s", err.c_str());
+
+    // Borrow ONLY group-0 chunks for group-0 delta ledger, and group-1 chunks for group-1 delta ledger.
+    llama_moe::pf_delta_bank_ledger g0_b0, g1_b0;
+    auto borrow_for_group = [&](llama_moe::pf_delta_bank_ledger & dl, int32_t gid) -> int32_t {
+        for (size_t fi = ledger.free.size(); fi > 0; --fi) {
+            const int32_t idx = ledger.free[fi - 1];
+            if (pool_group[(size_t) idx] == gid) {
+                ledger.free.erase(ledger.free.begin() + (ptrdiff_t) (fi - 1));
+                ledger.push_pf_borrowed(idx);
+                dl.chunks.push_back({ true, idx, gid });
+                return idx;
+            }
+        }
+        return -1;
+    };
+
+    const int32_t b_g0 = borrow_for_group(g0_b0, 0);
+    const int32_t b_g1 = borrow_for_group(g1_b0, 1);
+    CHECK(b_g0 >= 0 && pool_group[(size_t) b_g0] == 0, "group 0 borrowed idx=%d (gid=0)", b_g0);
+    CHECK(b_g1 >= 0 && pool_group[(size_t) b_g1] == 1, "group 1 borrowed idx=%d (gid=1)", b_g1);
+    CHECK(ledger.pf_borrowed.size() == 2 && ledger.free.size() == 6,
+          "ledger tracks 2 pf_borrowed + 6 free");
+    CHECK(ledger.check(&err, false), "ledger valid while borrowed: %s", err.c_str());
+
+    // Duplicate index in both free and pf_borrowed must be caught by ledger.check()!
+    ledger.push_free(b_g0);
+    CHECK(!ledger.check(&err, false), "duplicate in free+pf_borrowed rejected");
+    ledger.free.pop_back();
+    CHECK(ledger.check(&err, false), "ledger valid after removing duplicate");
+
+    // Release back to free list on Prefill -> Decode transition.
+    for (auto * dl : { &g0_b0, &g1_b0 }) {
+        for (const auto & ref : dl->chunks) {
+            CHECK(ledger.remove_pf_borrowed(ref.pool_idx), "removed idx=%d from pf_borrowed", ref.pool_idx);
+            ledger.push_free(ref.pool_idx);
+        }
+        dl->reset_all();
+    }
+    CHECK(ledger.pf_borrowed.empty() && ledger.free.size() == 8,
+          "all borrowed chunks returned cleanly");
+    CHECK(ledger.check(&err, false), "ledger valid after release: %s", err.c_str());
+}
+
+static void test_p1_3_qwen4_layer39_no_thrash() {
+    // [P1-3] Qwen4 multi-chunk prefill: Layer 39 has n_rows==1 (phase_window==true) on EVERY chunk,
+    // which must NOT release the delta pool; Decode Step 1 Layer 0 MUST release it exactly once!
+    constexpr int32_t kFirstMoe = 0;
+    bool delta_in_use = false;
+    int releases = 0;
+
+    // 3 prefill chunks (e.g. pp3072 = 3 x u1024)
+    for (int chunk = 0; chunk < 3; ++chunk) {
+        for (int32_t layer = 0; layer < 40; ++layer) {
+            const bool phase_window = (layer == 39); // inp_out_ids slice at L39 -> n_rows == 1
+            if (llama_moe::should_release_pf_delta_on_layer(layer, kFirstMoe, phase_window, delta_in_use)) {
+                ++releases;
+                delta_in_use = false;
+            }
+            if (!phase_window) {
+                delta_in_use = true;
+            }
+        }
+    }
+    CHECK(releases == 0 && delta_in_use,
+          "Qwen4 Layer 39 n_rows=1 caused 0 premature delta releases across 3 chunks (releases=%d)", releases);
+
+    // Decode Steps 1..4: all layers have phase_window == true.
+    for (int step = 0; step < 4; ++step) {
+        for (int32_t layer = 0; layer < 40; ++layer) {
+            if (llama_moe::should_release_pf_delta_on_layer(layer, kFirstMoe, /*phase_window=*/true, delta_in_use)) {
+                ++releases;
+                delta_in_use = false;
+            }
+        }
+    }
+    CHECK(releases == 1 && !delta_in_use,
+          "Decode Step 1 Layer 0 released delta pool exactly once (releases=%d)", releases);
+}
+
+static void test_p1_6_same_layer_reentry_epoch_reset() {
+    // [P1-6] Same-layer re-entry on a new graph/chunk must reset cursor to 0,
+    // while multi-wave / fallback_missing on the SAME (layer, epoch) keeps cursor advancing.
+    llama_moe::pf_delta_bank_ledger ledger;
+    CHECK(ledger.begin_layer(/*layer=*/0, /*epoch=*/1), "first entry (L0, E1) resets");
+    ledger.cursor = 40;
+    // Wave 2 / fallback_missing on same (L0, E1): must NOT reset cursor!
+    CHECK(!ledger.begin_layer(/*layer=*/0, /*epoch=*/1), "same (L0, E1) preserves cursor");
+    CHECK(ledger.cursor == 40, "cursor preserved at 40");
+    ledger.cursor = 72;
+    // Next chunk re-entering SAME layer 0 with epoch=2: MUST reset cursor to 0!
+    CHECK(ledger.begin_layer(/*layer=*/0, /*epoch=*/2), "same layer L0 with new epoch E2 resets");
+    CHECK(ledger.cursor == 0, "cursor reset to 0 on new epoch");
+    ledger.cursor = 30;
+    // Explicit reset_cursor() (e.g. prefill_pf_drain(true)) resets cursor while keeping chunks!
+    ledger.chunks.push_back({ false, 0, 0 });
+    ledger.reset_cursor();
+    CHECK(ledger.cursor == 0 && ledger.active_layer == -1 && ledger.chunks.size() == 1,
+          "reset_cursor resets layer/cursor without dropping chunks");
+    CHECK(ledger.begin_layer(/*layer=*/0, /*epoch=*/2), "re-entry after reset_cursor resets");
+}
+
+static void test_p1_7_fail_closed_route_table() {
+    // [P1-7] Stub mode fills EVERY pair (including slot 0!) with (-2, -1) so unpopulated
+    // slot 0 fails closed on DSP instead of silently reading slot 0 of the 1-slot stub.
+    std::vector<int32_t> pairs(256 * 2, 0);
+    llama_moe::reset_pf_route_pairs(pairs.data(), 256, /*stub_mode=*/true);
+    for (size_t s = 0; s < 256; ++s) {
+        CHECK(pairs[2 * s] == -2 && pairs[2 * s + 1] == -1,
+              "stub slot %zu fail-closed pair=(%d,%d)", s, pairs[2 * s], pairs[2 * s + 1]);
+    }
+    llama_moe::reset_pf_route_pairs(pairs.data(), 256, /*stub_mode=*/false);
+    for (size_t s = 0; s < 256; ++s) {
+        CHECK(pairs[2 * s] == -1 && pairs[2 * s + 1] == -1,
+              "full-bank slot %zu identity pair=(%d,%d)", s, pairs[2 * s], pairs[2 * s + 1]);
+    }
+}
+
+static void test_p2_1_acquire_free_no_evict_prefetch_balance() {
+    // [P2-1] acquire_free_no_evict with origin::prefetch must enforce prefetch_limit
+    // and balance prefetch_loading on complete() / fail() without underflow.
+    std::mutex mu;
+    llama_moe::slot_manager mgr(mu, /*experts=*/32, /*count=*/16, /*cache=*/12, /*unified=*/false, /*pf_limit=*/2);
+    std::lock_guard<std::mutex> lk(mu);
+    const auto r0 = mgr.acquire_free_no_evict(0, {1, 0}, llama_moe::slot_manager::origin::prefetch, true);
+    const auto r1 = mgr.acquire_free_no_evict(1, {1, 0}, llama_moe::slot_manager::origin::prefetch, true);
+    const auto r2 = mgr.acquire_free_no_evict(2, {1, 0}, llama_moe::slot_manager::origin::prefetch, true);
+    CHECK(r0.owner && r1.owner, "first 2 prefetch acquires succeed");
+    CHECK(!r2.owner && r2.action == llama_moe::slot_manager::outcome::writer_limit,
+          "3rd prefetch acquire hits writer_limit=%d", (int) r2.action);
+    CHECK(mgr.complete(r0.request), "complete r0");
+    CHECK(mgr.fail(r1.request, std::make_exception_ptr(std::runtime_error("io"))), "fail r1");
+    // After 1 complete + 1 fail, prefetch_loading must be back to 0 so 2 more acquires succeed!
+    const auto r3 = mgr.acquire_free_no_evict(3, {1, 0}, llama_moe::slot_manager::origin::prefetch, true);
+    const auto r4 = mgr.acquire_free_no_evict(4, {1, 0}, llama_moe::slot_manager::origin::prefetch, true);
+    const auto r5 = mgr.acquire_free_no_evict(5, {1, 0}, llama_moe::slot_manager::origin::prefetch, true);
+    CHECK(r3.owner && r4.owner && !r5.owner && r5.action == llama_moe::slot_manager::outcome::writer_limit,
+          "prefetch_loading balanced cleanly with zero underflow");
+    CHECK(mgr.complete(r3.request) && mgr.complete(r4.request), "complete r3/r4");
 }
 
 int main() {
@@ -308,6 +515,12 @@ int main() {
     test_slot_manager_acquire_free_no_evict();
     test_delta_ledger_2bank_and_reclaim();
     test_memory_plan_shared_pf_dec_pool();
+    test_p1_1_shared_slots_cold_fill_and_rollback();
+    test_p0_5_p1_2_mixed_quant_groups_and_ledger();
+    test_p1_3_qwen4_layer39_no_thrash();
+    test_p1_6_same_layer_reentry_epoch_reset();
+    test_p1_7_fail_closed_route_table();
+    test_p2_1_acquire_free_no_evict_prefetch_balance();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

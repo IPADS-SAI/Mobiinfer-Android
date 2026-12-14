@@ -5852,6 +5852,26 @@ static int ggml_backend_chunk_fd(ggml_backend_buffer_t buffer) {
     return sbuf && sbuf->mapped ? sbuf->fd() : -1;
 }
 
+static bool ggml_backend_hexagon_buffer_sync(ggml_backend_buffer_t buffer) {
+    if (!buffer || !ggml_backend_buffer_is_hexagon(buffer)) return false;
+    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
+    if (!sbuf || !sbuf->sess) return false;
+    auto * sess = sbuf->sess;
+    std::vector<ggml_hexagon_session *> peers;
+    {
+        std::lock_guard<std::mutex> lk(sess->flush_mtx);
+        peers.assign(sess->phys_peers.begin(), sess->phys_peers.end());
+        sess->flush_sync(true);
+    }
+    for (auto * peer : peers) {
+        if (peer && peer != sess) {
+            std::lock_guard<std::mutex> plk(peer->flush_mtx);
+            peer->flush_sync(true);
+        }
+    }
+    return true;
+}
+
 static bool ggml_backend_slab_registry_bind(ggml_tensor * w0, uint64_t id, int64_t family, int64_t slots) {
     if (!w0 || id == 0 || slots <= 0) return false;
     {
@@ -6039,6 +6059,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_chunk_fd") == 0) {
         return (void *) ggml_backend_chunk_fd;
+    }
+    if (strcmp(name, "ggml_backend_buffer_sync") == 0) {
+        return (void *) ggml_backend_hexagon_buffer_sync;
     }
     if (strcmp(name, "ggml_backend_slab_registry_bind") == 0) {
         return (void *) ggml_backend_slab_registry_bind;
