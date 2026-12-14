@@ -351,6 +351,136 @@ std::string write_synthetic_qwen4_gguf(
     return path;
 }
 
+// Synthesize a tiny 1-layer DFlash2 selector draft GGUF compatible with write_synthetic_qwen4_gguf()
+// (same vocab=128, n_embd=64, target_layers=[0, 2], selector_top_k=4, selector_rank=16, block_size=8).
+std::string write_synthetic_dflash2_gguf(
+        const std::string & path,
+        uint32_t n_layer,
+        uint32_t n_ctx_train,
+        size_t seed) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_DFLASH, gguf.get());
+
+    const uint32_t n_embd      = 64;
+    const uint32_t n_head      = 4;
+    const uint32_t n_head_kv   = 2;
+    const uint32_t n_embd_head = n_embd / n_head; // 16
+    const uint32_t n_ff        = 64;
+    const uint32_t sel_rank    = 16;
+    const uint32_t sel_top_k   = 4;
+    const uint32_t vocab_size  = 128;
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_DFLASH));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         n_ff);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,        n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,      n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,        n_embd_head);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,     std::vector<uint32_t>({n_embd_head / 2, 0, 0, 0}));
+    ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE,           static_cast<uint32_t>(8));
+    ms.add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE,     static_cast<uint32_t>(3));
+    ms.add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE,      static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_DFLASH_SELECTOR_RANK,        sel_rank);
+    ms.add_kv(LLM_KV_DFLASH_SELECTOR_TOP_K,       sel_top_k);
+    const std::vector<int32_t> target_layers = { 0, 2 };
+    gguf_set_arr_data(gguf.get(), "dflash.target_layers", GGUF_TYPE_INT32, target_layers.data(), target_layers.size());
+    populate_spm_vocab_and_chat_template(gguf.get(), ms);
+    ms.add_kv(LLM_KV_TOKENIZER_MASK_ID,           static_cast<uint32_t>(0));
+
+    // Build all DFlash2 selector tensors directly in a host ggml_context and serialize to GGUF.
+    const uint32_t n_embd_inp  = 2 * n_embd; // 2 extracted target layers [0, 2]
+    const uint32_t n_embd_gqa  = n_embd_head * n_head_kv;
+    const uint32_t conv_k      = 3;
+    const uint32_t conv_g      = 4;
+    const uint32_t conv_proj   = 2 * conv_k * (n_embd / conv_g);
+
+    const size_t ctx_bytes = 8u * 1024u * 1024u;
+    std::vector<uint8_t> mem_buf(ctx_bytes);
+    ggml_init_params gip = { /*mem_size=*/ ctx_bytes, /*mem_buffer=*/ mem_buf.data(), /*no_alloc=*/ false };
+    ggml_context * gctx = ggml_init(gip);
+    REQUIRE(gctx != nullptr, "ggml_init for synthetic dflash2 tensors failed");
+
+    auto add_tensor_1d = [&](const char * name, int64_t ne0, bool is_norm) {
+        ggml_tensor * t = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name);
+        float * data = static_cast<float *>(t->data);
+        if (is_norm) {
+            std::fill(data, data + ne0, 1.0f);
+        } else {
+            std::hash<std::string> h;
+            std::mt19937 gen(static_cast<uint32_t>(h(name) + seed));
+            std::normal_distribution<float> dis(0.0f, 0.12f);
+            for (int64_t i = 0; i < ne0; ++i) {
+                data[i] = dis(gen);
+            }
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+    auto add_tensor_2d = [&](const char * name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name);
+        float * data = static_cast<float *>(t->data);
+        std::hash<std::string> h;
+        std::mt19937 gen(static_cast<uint32_t>(h(name) + seed));
+        std::normal_distribution<float> dis(0.0f, 0.12f);
+        for (int64_t i = 0; i < ne0 * ne1; ++i) {
+            data[i] = dis(gen);
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+    auto add_tensor_3d = [&](const char * name, int64_t ne0, int64_t ne1, int64_t ne2) {
+        ggml_tensor * t = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_set_name(t, name);
+        float * data = static_cast<float *>(t->data);
+        std::hash<std::string> h;
+        std::mt19937 gen(static_cast<uint32_t>(h(name) + seed));
+        std::normal_distribution<float> dis(0.0f, 0.12f);
+        for (int64_t i = 0; i < ne0 * ne1 * ne2; ++i) {
+            data[i] = dis(gen);
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+
+    add_tensor_2d("output.weight",               n_embd,     vocab_size);
+    add_tensor_2d("selector_predecessor.weight", sel_rank,   vocab_size);
+    add_tensor_2d("selector_successor.weight",   sel_rank,   vocab_size);
+    add_tensor_2d("selector_hidden.weight",      n_embd,     sel_rank);
+    add_tensor_2d("fc.weight",                   n_embd_inp, n_embd);
+    add_tensor_1d("enc.output_norm.weight",      n_embd,     true);
+    add_tensor_1d("output_norm.weight",          n_embd,     true);
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_tensor_1d((p + "attn_norm.weight").c_str(),      n_embd,      true);
+        add_tensor_2d((p + "attn_q.weight").c_str(),         n_embd,      n_embd_head * n_head);
+        add_tensor_2d((p + "attn_k.weight").c_str(),         n_embd,      n_embd_gqa);
+        add_tensor_2d((p + "attn_v.weight").c_str(),         n_embd,      n_embd_gqa);
+        add_tensor_2d((p + "attn_output.weight").c_str(),    n_embd_head * n_head, n_embd);
+        add_tensor_1d((p + "attn_q_norm.weight").c_str(),    n_embd_head, true);
+        add_tensor_1d((p + "attn_k_norm.weight").c_str(),    n_embd_head, true);
+        add_tensor_1d((p + "ffn_norm.weight").c_str(),       n_embd,      true);
+        add_tensor_2d((p + "ffn_gate.weight").c_str(),       n_embd,      n_ff);
+        add_tensor_2d((p + "ffn_down.weight").c_str(),       n_ff,        n_embd);
+        add_tensor_2d((p + "ffn_up.weight").c_str(),         n_embd,      n_ff);
+        add_tensor_3d((p + "attn_conv_base").c_str(),        n_embd,      conv_k, 2);
+        add_tensor_2d((p + "attn_conv_proj.weight").c_str(), n_embd,      conv_proj);
+        add_tensor_3d((p + "ffn_conv_base").c_str(),         n_embd,      conv_k, 2);
+        add_tensor_2d((p + "ffn_conv_proj.weight").c_str(),  n_embd,      conv_proj);
+    }
+
+    REQUIRE(gguf_write_to_file(gguf.get(), path.c_str(), false), "gguf_write_to_file failed for synthetic dflash2");
+    ggml_free(gctx);
+
+    const size_t sz = get_file_size_bytes(path);
+    REQUIRE(sz > 0 && sz < 2u * 1024u * 1024u, "synthetic dflash2 GGUF must be < 2 MiB");
+    return path;
+}
+
 std::vector<char *> to_argv(std::vector<std::string> & args) {
     std::vector<char *> out;
     out.reserve(args.size());
@@ -1844,6 +1974,123 @@ void test_case5_loopback_http_lifecycle_and_security(
     std::printf("  Loopback HTTP lifecycle, security, port-conflict, in-flight stop & IDLE_EVICT PASS\n");
 }
 
+// ============================================================================
+// Case 6: Server-Context E2E Stage-3 DDTree + DFlash2 (Qwen4Exp Hybrid Target)
+// ============================================================================
+void test_case6_ddtree_dflash2_server_e2e(
+        const std::string & qwen4_gguf,
+        const std::string & dflash2_gguf) {
+    std::printf("\n[Case 6] server_context E2E Stage-3 DDTree + DFlash2 (host-sel, lattice, chain-fastpath, coexistence)...\n");
+
+    struct ScopedEnv {
+        std::string name;
+        bool        had_old = false;
+        std::string old_val;
+        ScopedEnv(const char * n, const char * v) : name(n) {
+            if (const char * prev = std::getenv(n)) {
+                had_old = true;
+                old_val = prev;
+            }
+            if (v != nullptr) {
+                ::setenv(n, v, 1);
+            } else {
+                ::unsetenv(n);
+            }
+        }
+        ~ScopedEnv() {
+            if (had_old) {
+                ::setenv(name.c_str(), old_val.c_str(), 1);
+            } else {
+                ::unsetenv(name.c_str());
+            }
+        }
+    };
+
+    const std::string prompt = "alpha beta gamma delta spec smoke server check ";
+    constexpr int kPredict = 18;
+
+    auto run_one_mode = [&](const char * label,
+                            const char * ddtree_env,
+                            const char * ddtree_temp,
+                            const char * sel_cpu_env,
+                            const char * adapt_len_env,
+                            const char * ngram_env,
+                            double temp,
+                            int seed) -> std::vector<int32_t> {
+        ScopedEnv e_rs("LLAMA_QWEN4_RS", "5");
+        ScopedEnv e_dd("LLAMA_SPEC_DDTREE", ddtree_env);
+        ScopedEnv e_rows("LLAMA_SPEC_DDTREE_ROWS", "6");
+        ScopedEnv e_temp("LLAMA_SPEC_DDTREE_TEMP", ddtree_temp);
+        ScopedEnv e_topk("LLAMA_SPEC_DDTREE_TOPK", "4");
+        ScopedEnv e_sel("LLAMA_Q4_DFLASH_SEL_CPU", sel_cpu_env);
+        ScopedEnv e_ad("LLAMA_SPEC_ADAPTIVE_LEN", adapt_len_env);
+        ScopedEnv e_ng("LLAMA_SPEC_NGRAM_PREMATCH", ngram_env);
+
+        EmbeddedHttpServer srv({
+            "llama-server",
+            "-m", qwen4_gguf,
+            "--spec-draft-model", dflash2_gguf,
+            "--spec-type", "draft-dflash",
+            "--spec-draft-n-max", "5",
+            "--spec-draft-n-min", "1",
+            "--spec-draft-p-min", "0.0",
+            "-c", "256",
+            "--parallel", "1",
+            "-b", "64",
+            "-ub", "64",
+            "-fa", "on",
+            "--no-warmup",
+            "-ngl", "0",
+            "-t", "1",
+        });
+
+        auto cli = srv.make_client();
+        int st = 0;
+        json resp = http_post_json(cli, "/completion", {
+            {"prompt", prompt},
+            {"n_predict", kPredict},
+            {"temperature", temp},
+            {"top_k", 40},
+            {"top_p", 0.9},
+            {"seed", seed},
+            {"cache_prompt", false},
+            {"return_tokens", true},
+            {"ignore_eos", true},
+            {"id_slot", 0},
+        }, &st);
+        CHECK_MSG(st == 200, std::string(label) + ": HTTP status=" + std::to_string(st));
+        const int draft_n = resp["timings"].value("draft_n", 0);
+        CHECK_MSG(draft_n > 0, std::string(label) + ": expected draft_n > 0");
+        const auto toks = extract_tokens(resp);
+        CHECK_MSG(static_cast<int>(toks.size()) == kPredict,
+                  std::string(label) + ": expected " + std::to_string(kPredict) + " tokens, got " + std::to_string(toks.size()));
+        return toks;
+    };
+
+    // 6A. Greedy (temp=0.0): baseline vs host-selector DDTree, device-lattice DDTree,
+    //     sharp-temp pure-chain fast-path (T=0.05 -> n_leaves==1), and #1/#2 coexistence
+    const auto g_base  = run_one_mode("greedy-base",         "0", "1.30", "1", "0", "0", 0.0, 42);
+    const auto g_host  = run_one_mode("greedy-ddtree-host",  "1", "1.30", "1", "0", "0", 0.0, 42);
+    const auto g_lat   = run_one_mode("greedy-ddtree-lat",   "1", "1.30", "0", "0", "0", 0.0, 42);
+    const auto g_chain = run_one_mode("greedy-ddtree-chain", "1", "0.05", "1", "0", "0", 0.0, 42);
+    const auto g_coex  = run_one_mode("greedy-ddtree-coex",  "1", "1.30", "1", "1", "1", 0.0, 42);
+
+    CHECK_MSG(g_host  == g_base, "DDTree host-selector greedy tokens diverged from baseline");
+    CHECK_MSG(g_lat   == g_base, "DDTree device-lattice greedy tokens diverged from baseline");
+    CHECK_MSG(g_chain == g_base, "DDTree pure-chain fastpath greedy tokens diverged from baseline");
+    CHECK_MSG(g_coex  == g_base, "DDTree + adaptive-len + ngram coexistence greedy tokens diverged");
+
+    // 6B. Stochastic (temp=0.7, seed=42): exact seed-for-seed lossless trajectory
+    const auto s_base = run_one_mode("stoch-base",        "0", "1.30", "1", "0", "0", 0.7, 42);
+    const auto s_host = run_one_mode("stoch-ddtree-host", "1", "1.30", "1", "0", "0", 0.7, 42);
+    const auto s_lat  = run_one_mode("stoch-ddtree-lat",  "1", "1.30", "0", "0", "0", 0.7, 42);
+
+    CHECK_MSG(s_host == s_base, "DDTree host-selector stochastic tokens diverged from baseline");
+    CHECK_MSG(s_lat  == s_base, "DDTree device-lattice stochastic tokens diverged from baseline");
+
+    std::printf("  Case 6 PASS: server_context DDTree (host-sel + lattice + chain-fastpath + #1/#2 coex, greedy & stochastic) 100%% exact parity\n");
+}
+
 } // namespace
 
 int main() {
@@ -1870,20 +2117,23 @@ int main() {
     ::mkdir(offload_dir.c_str(), 0700);
 
     try {
-        const std::string target_gguf = write_synthetic_llama_gguf(tmp_root + "/tiny-llama-target.gguf", /*n_layer=*/2, /*n_ctx_train=*/2048, /*seed=*/42);
-        const std::string draft_gguf  = write_synthetic_llama_gguf(tmp_root + "/tiny-llama-draft.gguf",  /*n_layer=*/1, /*n_ctx_train=*/2048, /*seed=*/99);
-        const std::string qwen4_gguf  = write_synthetic_qwen4_gguf(tmp_root + "/tiny-qwen4-hybrid.gguf", /*n_layer=*/4, /*n_ctx_train=*/512,  /*seed=*/2026);
+        const std::string target_gguf  = write_synthetic_llama_gguf(tmp_root + "/tiny-llama-target.gguf", /*n_layer=*/2, /*n_ctx_train=*/2048, /*seed=*/42);
+        const std::string draft_gguf   = write_synthetic_llama_gguf(tmp_root + "/tiny-llama-draft.gguf",  /*n_layer=*/1, /*n_ctx_train=*/2048, /*seed=*/99);
+        const std::string qwen4_gguf   = write_synthetic_qwen4_gguf(tmp_root + "/tiny-qwen4-hybrid.gguf", /*n_layer=*/4, /*n_ctx_train=*/512,  /*seed=*/2026);
+        const std::string dflash2_gguf = write_synthetic_dflash2_gguf(tmp_root + "/tiny-dflash2-sel.gguf", /*n_layer=*/1, /*n_ctx_train=*/512, /*seed=*/777);
 
-        std::printf("Synthesized tiny GGUF fixtures: target=%zu KiB, draft=%zu KiB, qwen4=%zu KiB\n",
+        std::printf("Synthesized tiny GGUF fixtures: target=%zu KiB, draft=%zu KiB, qwen4=%zu KiB, dflash2=%zu KiB\n",
                     get_file_size_bytes(target_gguf) / 1024,
                     get_file_size_bytes(draft_gguf) / 1024,
-                    get_file_size_bytes(qwen4_gguf) / 1024);
+                    get_file_size_bytes(qwen4_gguf) / 1024,
+                    get_file_size_bytes(dflash2_gguf) / 1024);
 
         test_case1_multiturn_prefix_cache_and_determinism(target_gguf, slot_dir);
         test_case2_kv_paged_growth_and_idle_trim(target_gguf, qwen4_gguf, slot_dir, offload_dir);
         test_case3_speculative_decoding_equivalence(target_gguf, draft_gguf);
         test_case4_edge_cases_errors_and_cancellation(target_gguf, slot_dir);
         test_case5_loopback_http_lifecycle_and_security(target_gguf, offload_dir);
+        test_case6_ddtree_dflash2_server_e2e(qwen4_gguf, dflash2_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

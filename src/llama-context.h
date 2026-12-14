@@ -171,6 +171,15 @@ struct llama_context {
             int32_t       n_base = 0,
             float         p_min_ext = 0.0f);
 
+    // DFlash2 direct host conditional step scorer (for DDTree Best-First expansion)
+    int32_t dflash_selector_score_step(
+            int32_t       block_idx,
+            int32_t       step_pos,
+            llama_token   pred_token,
+            llama_token * out_tokens,
+            float       * out_scores,
+            int32_t       max_k);
+
     void set_dflash_fused_inject(bool enable) { dflash_fused_inject = enable; }
     bool get_dflash_fused_inject() const { return dflash_fused_inject; }
 

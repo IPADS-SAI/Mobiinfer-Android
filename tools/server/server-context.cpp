@@ -100,6 +100,9 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    common_speculative_ddtree spec_tree;
+    bool                      spec_tree_armed      = false;
+    llama_pos                 spec_tree_anchor_pos = -1;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -236,6 +239,9 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_tree.clear();
+            spec_tree_armed = false;
+            spec_tree_anchor_pos = -1;
             spec_replay_draft_prefix.reset();
             spec_decode_replacement = false;
             spec_i_batch.clear();
@@ -367,6 +373,24 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
+        if (spec_tree_armed) {
+            GGML_ASSERT(spec_i_batch.empty());
+            GGML_ASSERT(spec_tree.size() >= 2 && spec_tree.size() <= 8);
+            GGML_ASSERT(batch.n_tokens == 0);
+
+            spec_tree_anchor_pos = prompt.tokens.pos_next();
+            for (int32_t u = 0; u < spec_tree.size(); ++u) {
+                const auto & node = spec_tree.nodes[(size_t) u];
+                spec_i_batch.push_back(batch.n_tokens);
+                common_batch_add(batch, node.token, spec_tree_anchor_pos + node.depth, { this->id }, true);
+            }
+
+            SLT_DBG(*this, "generate_draft (DDTree): id=%d, #nodes=%d, #leaves=%d, anchor_pos=%d\n",
+                    sampled, spec_tree.size(), spec_tree.n_leaves(), spec_tree_anchor_pos);
+            // Winning path tokens [root, acc_1, ..., acc_d] are pushed into prompt.tokens after tree verify.
+            return;
+        }
+
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.n_tokens;
@@ -3187,6 +3211,10 @@ private:
                             }
                         }
 
+                        slot.spec_tree.clear();
+                        slot.spec_tree_armed = false;
+                        slot.spec_tree_anchor_pos = -1;
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting               = */ true,
                             /* .n_max                  = */ eff_draft_max,
@@ -3197,6 +3225,7 @@ private:
                             /* .p_min                  = */ eff_draft_p_min,
                             /* .eff_window_slots       = */ eff_window_slots,
                             /* .window_pressure_shrunk = */ window_pressure_shrunk,
+                            /* .ddtree_result          = */ &slot.spec_tree,
                         };
 
                         drafting.push_back(&slot);
@@ -3214,6 +3243,46 @@ private:
                     n_draft += (int) slot_ptr->spec_draft.size();
                 }
                 q4trace::draft_call(n_draft, (int) llama_n_rs_seq(ctx_tgt));
+            }
+        }
+
+        // Decide whether a single generating slot can run single-sequence DDTree verification
+        // in this batch. Requires an exclusive single-slot decode (no other active slots sharing
+        // the batch), n_leaves() > 1 (pure chains already took the zero-overhead linear path),
+        // valid tree dimensions, and no forced checkpoint rollback.
+        server_slot * tree_verify_slot = nullptr;
+        {
+            int n_active_slots = 0;
+            for (const auto & s : slots) {
+                if (s.state != SLOT_STATE_IDLE) {
+                    ++n_active_slots;
+                }
+            }
+            const int32_t max_tree_batch = std::min<int32_t>({ 8, (int32_t) llama_n_batch(ctx_tgt), (int32_t) llama_n_ubatch(ctx_tgt) });
+            for (auto * slot_ptr : drafting) {
+                auto & slot = *slot_ptr;
+                slot.spec_tree_armed = false;
+                if (slot.spec_tree.n_leaves() <= 1) {
+                    slot.spec_tree.clear();
+                    continue;
+                }
+                const bool can_arm_tree =
+                    generating.size() == 1 &&
+                    n_active_slots == 1 &&
+                    !q4diag::env_force_ckpt() &&
+                    slot.spec_tree.size() >= 2 &&
+                    slot.spec_tree.size() <= max_tree_batch &&
+                    slot.spec_draft.size() == (size_t) slot.spec_tree.n_draft_nodes() &&
+                    common_speculative_ddtree::can_use_single_seq_tree(model_tgt, ctx_tgt, slot.spec_tree.size());
+                if (can_arm_tree) {
+                    slot.spec_tree_armed = true;
+                    tree_verify_slot = &slot;
+                } else {
+                    // Multi-slot or constrained context fallback: demote branching tree to its primary linear chain.
+                    slot.spec_draft = slot.spec_tree.extract_primary_chain();
+                    slot.spec_tree.clear();
+                    common_speculative_set_verified(spec.get(), slot.id, (uint16_t) slot.spec_draft.size());
+                }
             }
         }
 
@@ -3237,7 +3306,7 @@ private:
                 common_context_seq_rm(ctx_dft.get(), slot.id, ckpt.pos_max + 1, -1);
             }
 
-            if (!draft.empty()) {
+            if (!draft.empty() && !slot.spec_tree_armed) {
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     q4diag::env_force_ckpt() ||
@@ -3281,7 +3350,7 @@ private:
         size_t alora_disabled_id = 0;
 
         // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.n_tokens == 0) {
+        if (!tree_verify_slot && (params_base.cont_batching || batch.n_tokens == 0)) {
             for (auto & slot : slots) {
                 if (!slot.is_processing()) {
                     continue;
@@ -3939,7 +4008,16 @@ private:
             }
             const char * q4_phase = generating.empty() ? "prompt" : "decode";
             const int64_t target_start = (profile_target || q4_trace) ? ggml_time_us() : 0;
-            const int ret = llama_decode(ctx_tgt, batch_view);
+            bool armed_tree_this_decode = false;
+            if (tree_verify_slot != nullptr && i == 0 && n_tokens == batch.n_tokens) {
+                armed_tree_this_decode = tree_verify_slot->spec_tree.arm_tree_verify(ctx_tgt);
+                if (!armed_tree_this_decode) {
+                    SRV_ERR("%s", "failed to arm DDTree verify topology before llama_decode\n");
+                }
+            }
+            const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
+                ? llama_decode(ctx_tgt, batch_view)
+                : -1;
             if (profile_target) {
                 // Diagnostic synchronization makes this inclusive of completed
                 // device work. Do not use this run for normal throughput claims.
@@ -4015,6 +4093,15 @@ private:
                     n_batch /= 2;
                 }
 
+                if (tree_verify_slot != nullptr && n_batch < tree_verify_slot->spec_tree.size()) {
+                    SRV_ERR("failed to find free KV space for %d-node DDTree verify batch; aborting slot\n",
+                            tree_verify_slot->spec_tree.size());
+                    send_error(*tree_verify_slot, "Context size has been exceeded.");
+                    tree_verify_slot->release();
+                    tree_verify_slot->prompt_clear(false);
+                    break;
+                }
+
                 SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, i = %d, n_batch = %d, ret = %d\n", i, n_batch, ret);
 
                 continue; // continue loop of n_batch
@@ -4070,7 +4157,11 @@ private:
             // common_speculative_process() until after sample_and_accept_n() so we only encode and
             // inject the accepted prefix rows (and skip completely on checkpoint rollback).
             server_slot * deferred_spec_slot = nullptr;
-            if (spec && common_speculative_can_defer_process(spec.get()) &&
+            if (tree_verify_slot != nullptr && i == 0 && n_tokens == batch.n_tokens) {
+                // Branching tree batches have duplicate positions across siblings; ALWAYS defer
+                // common_speculative_process_rows() until after tree verification selects vr.path_nodes.
+                deferred_spec_slot = tree_verify_slot;
+            } else if (spec && common_speculative_can_defer_process(spec.get()) &&
                 i == 0 && n_tokens == batch.n_tokens &&
                 batch_view.token != nullptr && batch_view.embd == nullptr) {
                 int n_spec_slots = 0;
@@ -4232,8 +4323,110 @@ private:
 
                 GGML_ASSERT(n_draft > 0);
 
-                // verify and try to accept the draft
-                {
+                const bool was_tree_verify = slot.spec_tree_armed;
+                if (was_tree_verify) {
+                    slot.spec_tree_armed = false;
+                    GGML_ASSERT(slot.spec_i_batch.size() == (size_t) slot.spec_tree.size());
+
+                    const auto vr = slot.spec_tree.verify_sampler([&](int32_t node_idx) -> llama_token {
+                        const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch[(size_t) node_idx]);
+                        common_sampler_accept(slot.smpl.get(), id, true);
+                        return id;
+                    });
+                    slot.spec_i_batch.clear();
+
+                    if (spec_probe_on()) {
+                        fprintf(stderr, "[spec] draft=%zu acc=%d\n", n_draft, vr.n_accepted);
+                    }
+
+                    if (trace > 0) {
+                        SLT_INF(slot, "DDTree accepted %2d/%2zu draft nodes (leaves=%d, kv_moves=%zu)\n",
+                                vr.n_accepted, n_draft, slot.spec_tree.n_leaves(), vr.kv_moves.size());
+                    }
+
+                    if (!slot.spec_tree.commit_tree_single_seq(
+                            llama_get_memory(slot.ctx_tgt), slot.id, slot.spec_tree_anchor_pos, vr)) {
+                        SRV_ERR("%s", "failed to commit DDTree winning path; aborting slot\n");
+                        slot.spec_tree.clear();
+                        slot.spec_draft.clear();
+                        slot.spec_tree_anchor_pos = -1;
+                        if (slot.ctx_dft) {
+                            common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
+                        }
+                        send_error(slot, "failed to commit speculative tree state", ERROR_TYPE_SERVER);
+                        slot.prompt_clear(false);
+                        slot.release();
+                        continue;
+                    }
+
+                    if (vr.win_node + 1 < slot.spec_tree.size()) {
+                        // Only demote missed experts strictly beyond the winning node index so
+                        // experts used by a winning non-primary branch are never demoted.
+                        llama_moe_spec_feedback(slot.ctx_tgt, vr.win_node);
+                    }
+
+                    // Gather winning-path target hidden states via vr.path_nodes and inject contiguous
+                    // accepted rows [anchor_pos .. anchor_pos + vr.n_accepted] into ctx_dft.
+                    if (spec) {
+                        const int32_t path_len = (int32_t) vr.path_nodes.size();
+                        GGML_ASSERT(path_len >= 1 && path_len <= 8);
+                        llama_token  acc_tokens[8];
+                        llama_pos    acc_pos[8];
+                        int32_t      acc_n_seq[8];
+                        llama_seq_id acc_seq_storage[8];
+                        llama_seq_id * acc_seq_ptrs[8];
+                        int8_t       acc_logits[8];
+                        for (int32_t k = 0; k < path_len; ++k) {
+                            const int32_t nid = vr.path_nodes[(size_t) k];
+                            acc_tokens[k]      = slot.spec_tree.nodes[(size_t) nid].token;
+                            acc_pos[k]         = slot.spec_tree_anchor_pos + k;
+                            acc_n_seq[k]       = 1;
+                            acc_seq_storage[k] = slot.id;
+                            acc_seq_ptrs[k]    = &acc_seq_storage[k];
+                            acc_logits[k]      = 0;
+                        }
+                        llama_batch batch_acc = {
+                            /* .n_tokens = */ path_len,
+                            /* .token    = */ acc_tokens,
+                            /* .embd     = */ nullptr,
+                            /* .pos      = */ acc_pos,
+                            /* .n_seq_id = */ acc_n_seq,
+                            /* .seq_id   = */ acc_seq_ptrs,
+                            /* .logits   = */ acc_logits,
+                        };
+                        if (!common_speculative_process_rows(spec.get(), batch_acc, vr.path_nodes.data())) {
+                            SRV_ERR("%s", "failed to process gathered DDTree winning-path batch; aborting slot\n");
+                            slot.spec_tree.clear();
+                            slot.spec_draft.clear();
+                            slot.spec_tree_anchor_pos = -1;
+                            if (slot.ctx_dft) {
+                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
+                            }
+                            send_error(slot, "failed to process speculative tree batch", ERROR_TYPE_SERVER);
+                            slot.prompt_clear(false);
+                            slot.release();
+                            continue;
+                        }
+                    }
+
+                    if (!vr.kv_moves.empty()) {
+                        common_speculative_ddtree_record_branch_win(spec.get());
+                    }
+
+                    common_speculative_set_verified(spec.get(), slot.id, (uint16_t) n_draft);
+                    common_speculative_accept(spec.get(), slot.id, (uint16_t) vr.n_accepted);
+
+                    // Commit winning path tokens to slot.prompt.tokens (which did not push the tree nodes).
+                    slot.prompt.tokens.push_back(slot.spec_tree.nodes[0].token);
+                    slot.prompt.tokens.insert(vr.accepted_tokens);
+
+                    llama_tokens accepted = vr.accepted_tokens;
+                    accepted.push_back(vr.bonus_token);
+                    slot.spec_draft = std::move(accepted);
+                    slot.spec_tree.clear();
+                    slot.spec_tree_anchor_pos = -1;
+                } else {
+                    // verify and try to accept the draft (linear chain path)
                     // save the sampler sampler state in case we need to restore it
                     common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
@@ -4388,14 +4581,18 @@ private:
                 slot.n_draft_accepted += std::min(slot.spec_replay_draft_prefix.value_or(matched), matched);
                 slot.spec_replay_draft_prefix.reset();
 
-                // add accepted tokens to the prompt
-                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-                slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                if (!was_tree_verify) {
+                    // add accepted tokens to the prompt (tree verify already committed exact winning path)
+                    slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+                    slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                }
 
                 slot.sampled = ids.back(); // last accepted token
                 SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-                common_context_seq_rm(slot.ctx_tgt, slot.id, slot.prompt.tokens.pos_next(), -1);
+                if (!was_tree_verify) {
+                    common_context_seq_rm(slot.ctx_tgt, slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
                 if (slot.ctx_dft) {
                     common_context_seq_rm(slot.ctx_dft, slot.id, slot.prompt.tokens.pos_next(), -1);
                 }

@@ -671,6 +671,48 @@ bool llama_kv_cache::can_commit_tree(
         if (nid < 0 || nid >= m) {
             return false;
         }
+        if (k > 0 && nid <= path_nodes[k - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::can_compact_tree() const {
+    const bool do_flash_inval = flash_streaming.load(std::memory_order_acquire) && flash_streamer != nullptr;
+    return !do_flash_inval && !get_has_shift() && get_alloc_size() > 0;
+}
+
+bool llama_kv_cache::can_compact_tree(
+        llama_seq_id seq_id,
+        const int32_t * path_nodes,
+        int32_t      path_len) const {
+    if (!can_compact_tree() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || path_nodes == nullptr || path_len <= 0) {
+        return false;
+    }
+    const int32_t m = (int32_t) last_tree_cells.size();
+    if (m <= 0 || path_len > m) {
+        return false;
+    }
+    const uint32_t strm        = seq_to_stream[seq_id];
+    const auto &   cells       = v_cells[strm];
+    const uint32_t alloc_cells = get_alloc_size();
+    for (int32_t k = 0; k < path_len; ++k) {
+        const int32_t src_node = path_nodes[k];
+        if (src_node < 0 || src_node >= m) {
+            return false;
+        }
+        if (src_node == k) {
+            continue;
+        }
+        const uint32_t src_c = last_tree_cells[src_node];
+        const uint32_t dst_c = last_tree_cells[k];
+        if (src_c >= cells.size() || dst_c >= cells.size() ||
+            src_c >= alloc_cells  || dst_c >= alloc_cells  ||
+            !cells.seq_has(src_c, seq_id) || cells.seq_count(src_c) != 1 ||
+            (!cells.is_empty(dst_c) && (!cells.seq_has(dst_c, seq_id) || cells.seq_count(dst_c) != 1))) {
+            return false;
+        }
     }
     return true;
 }
@@ -680,34 +722,122 @@ bool llama_kv_cache::seq_commit_tree(
         llama_pos    anchor_pos,
         const int32_t * path_nodes,
         int32_t      path_len) {
+    return seq_commit_tree_ex(seq_id, anchor_pos, path_nodes, path_len, /*allow_compact=*/ true);
+}
+
+bool llama_kv_cache::seq_commit_tree_ex(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len,
+        bool         allow_compact) {
     if (!can_commit_tree(seq_id, anchor_pos, path_nodes, path_len)) {
         return false;
     }
 
     const int32_t m = (int32_t) last_tree_cells.size();
-    bool keep_node[8] = {};
-    for (int32_t k = 0; k < path_len; ++k) {
-        keep_node[path_nodes[k]] = true;
-    }
-
     const uint32_t strm = seq_to_stream[seq_id];
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
     const bool do_flash_inval = flash_streaming.load(std::memory_order_acquire) && flash_streamer != nullptr;
+    const uint32_t alloc_cells = get_alloc_size();
     uint32_t new_head = cells.size();
 
-    for (int32_t u = 0; u < m; ++u) {
-        if (keep_node[u]) {
-            continue;
-        }
-        const uint32_t c = last_tree_cells[u];
-        if (c < cells.size() && cells.seq_has(c, seq_id) && cells.seq_rm(c, seq_id)) {
-            if (new_head == cells.size() || c < new_head) {
-                new_head = c;
+    // When KV rows are resident (not flash-streamed and no pending RoPE shift) and callers
+    // allow compaction (e.g. hybrid-idx keeps mem_attn and mem_idx in lockstep), compact
+    // non-contiguous winning-path cells in-place into last_tree_cells[0..path_len-1] via
+    // ascending-order kv_moves. Because path_nodes is strictly increasing (path_nodes[k] >= k),
+    // every move satisfies src_idx > dst_idx and never clobbers an unread winning cell.
+    // This eliminates interior holes and preserves exact linear-order VKQ16 softmax accumulation.
+    const bool can_compact = allow_compact && can_compact_tree(seq_id, path_nodes, path_len);
+    std::vector<std::pair<uint32_t, uint32_t>> kv_moves; // (src_cell, dst_cell)
+    if (can_compact) {
+        kv_moves.reserve((size_t) path_len);
+        for (int32_t k = 0; k < path_len; ++k) {
+            const int32_t src_node = path_nodes[k];
+            if (src_node == k) {
+                continue;
             }
-            if (do_flash_inval) {
-                flash_streamer->invalidate_tokens_all_layers(c, 1u);
+            kv_moves.emplace_back(last_tree_cells[src_node], last_tree_cells[k]);
+        }
+    }
+
+    if (can_compact) {
+        if (!kv_moves.empty()) {
+            // Synchronize any async backend work (e.g. Hexagon DSP) before mutating physical KV buffers.
+            if (sync_cb) {
+                sync_cb();
+            }
+
+            std::vector<uint8_t> staging;
+            for (const auto & [src_c, dst_c] : kv_moves) {
+                if (!hparams.no_alloc) {
+                    for (const auto & layer : layers) {
+                        if (layer.k) {
+                            const size_t row_bytes = ggml_row_size(layer.k->type, layer.n_embd_k_gqa);
+                            const size_t base_off  = (size_t) strm * alloc_cells * row_bytes;
+                            kv_copy_tensor_bytes(layer.k, base_off + (size_t) dst_c * row_bytes,
+                                                 layer.k, base_off + (size_t) src_c * row_bytes,
+                                                 row_bytes, row_bytes, staging);
+                        }
+                        if (layer.v) {
+                            if (!v_trans) {
+                                const size_t row_bytes = ggml_row_size(layer.v->type, layer.n_embd_v_gqa);
+                                const size_t base_off  = (size_t) strm * alloc_cells * row_bytes;
+                                kv_copy_tensor_bytes(layer.v, base_off + (size_t) dst_c * row_bytes,
+                                                     layer.v, base_off + (size_t) src_c * row_bytes,
+                                                     row_bytes, row_bytes, staging);
+                            } else {
+                                const size_t el_size = ggml_type_size(layer.v->type);
+                                for (uint32_t j = 0; j < layer.n_embd_v_gqa; ++j) {
+                                    const size_t row_base = ((size_t) strm * layer.n_embd_v_gqa + j) * alloc_cells * el_size;
+                                    kv_copy_tensor_bytes(layer.v, row_base + (size_t) dst_c * el_size,
+                                                         layer.v, row_base + (size_t) src_c * el_size,
+                                                         el_size, el_size, staging);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Move cell metadata src_c -> dst_c and free src_c.
+                auto tmp = cells.cp(src_c, 1);
+                cells.set(dst_c, tmp);
+                cells.rm(src_c);
+            }
+        }
+
+        // Winning nodes now occupy last_tree_cells[0..path_len-1]; free all trailing tree slots [path_len..m-1].
+        for (int32_t u = path_len; u < m; ++u) {
+            const uint32_t c = last_tree_cells[u];
+            if (c < cells.size()) {
+                if (cells.seq_has(c, seq_id)) {
+                    cells.seq_rm(c, seq_id);
+                }
+                if (cells.is_empty(c) && (new_head == cells.size() || c < new_head)) {
+                    new_head = c;
+                }
+            }
+        }
+    } else {
+        bool keep_node[8] = {};
+        for (int32_t k = 0; k < path_len; ++k) {
+            keep_node[path_nodes[k]] = true;
+        }
+
+        for (int32_t u = 0; u < m; ++u) {
+            if (keep_node[u]) {
+                continue;
+            }
+            const uint32_t c = last_tree_cells[u];
+            if (c < cells.size() && cells.seq_has(c, seq_id) && cells.seq_rm(c, seq_id)) {
+                if (new_head == cells.size() || c < new_head) {
+                    new_head = c;
+                }
+                if (do_flash_inval) {
+                    flash_streamer->invalidate_tokens_all_layers(c, 1u);
+                }
             }
         }
     }

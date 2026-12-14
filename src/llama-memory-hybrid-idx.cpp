@@ -195,14 +195,23 @@ bool llama_memory_hybrid_idx::seq_commit_tree(
         llama_pos    anchor_pos,
         const int32_t * path_nodes,
         int32_t      path_len) {
-    if (!get_mem_recr()->can_commit_tree(seq_id, path_nodes, path_len) ||
-        !get_mem_attn()->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len) ||
+    auto * attn = get_mem_attn();
+    auto * recr = get_mem_recr();
+    if (!recr->can_commit_tree(seq_id, path_nodes, path_len) ||
+        !attn->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len) ||
         (mem_idx && !mem_idx->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len))) {
         return false;
     }
-    const bool ok_base = llama_memory_hybrid::seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
-    const bool ok_idx  = !mem_idx || mem_idx->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
-    return ok_base && ok_idx;
+    // Keep mem_attn and mem_idx in strict 1:1 physical cell lockstep: when mem_attn uses
+    // KV flash streaming while mem_idx stays resident in RAM (or either cache cannot compact),
+    // both caches must either compact together or fall back to hole-preserving removal together.
+    const bool allow_compact =
+        attn->can_compact_tree(seq_id, path_nodes, path_len) &&
+        (!mem_idx || mem_idx->can_compact_tree(seq_id, path_nodes, path_len));
+    const bool ok_attn = attn->seq_commit_tree_ex(seq_id, anchor_pos, path_nodes, path_len, allow_compact);
+    const bool ok_recr = recr->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    const bool ok_idx  = !mem_idx || mem_idx->seq_commit_tree_ex(seq_id, anchor_pos, path_nodes, path_len, allow_compact);
+    return ok_attn && ok_recr && ok_idx;
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {

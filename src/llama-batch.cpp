@@ -789,7 +789,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.data         =*/ std::move(udata),
     };
 
-    if (tree_n_nodes > 0 && n_tokens == tree_n_nodes && n_seqs == 1) {
+    if (tree_n_nodes > 0 && n_tokens == tree_n_nodes && res.n_seqs_unq == 1) {
         bool identity_order = true;
         for (uint32_t i = 0; i < n_tokens; ++i) {
             if (idxs[i] != (int32_t) i) {

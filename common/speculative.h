@@ -78,6 +78,12 @@ struct common_speculative_draft_params {
 
     // true when elastic chunk paging has shrunk the window below its full budget under pressure
     bool window_pressure_shrunk = false;
+
+    // optional DDTree output: when non-null and DDTree is enabled + supported on ctx_tgt,
+    // populated by draft() when the expanded tree has n_leaves() > 1 (genuine branching tree).
+    // When n_leaves() == 1 (pure chain), draft() leaves ddtree_result empty and writes the chain
+    // directly into *result so callers take the zero-overhead linear verify fast path.
+    common_speculative_ddtree * ddtree_result = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -87,6 +93,16 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch);
+
+// process a gathered subset of rows from the most recent target llama_decode() batch
+// (e.g., winning DDTree path rows mapped via src_rows[0 .. batch.n_tokens - 1]).
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        const llama_batch  & batch,
+        const int32_t      * src_rows);
+
+// record a non-primary DDTree branch win for statistics reporting
+void common_speculative_ddtree_record_branch_win(common_speculative * spec);
 
 // true if every active speculative implementation supports deferring process() until
 // after target verify sampling so only the accepted prefix rows are encoded/injected.

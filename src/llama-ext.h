@@ -251,6 +251,20 @@ LLAMA_API int32_t llama_dflash_selector_decode_chain_ex(
         llama_token          * out_tokens,
         int32_t                max_tokens);
 
+// Score one conditional step of the DFlash2 host selector (when LLAMA_Q4_DFLASH_SEL_CPU=1).
+// Given 1-based `step_pos` within the draft block (1 = direct child of anchor) and `pred_token`,
+// writes up to `max_k` candidate (token_id, raw conditional logit) pairs into out_tokens/out_scores.
+// Returns number of candidates written (> 0), 0 if step_pos is out of block range, or -1 if the
+// host selector buffer is unavailable (caller falls back to device lattice on t_h_pre_norm).
+LLAMA_API int32_t llama_dflash_selector_score_step(
+        struct llama_context * ctx,
+        int32_t                block_idx,
+        int32_t                step_pos,
+        llama_token            pred_token,
+        llama_token          * out_tokens,
+        float                * out_scores,
+        int32_t                max_k);
+
 // Enable/disable fused target-feature encode + KV cache injection inside llama_decode()
 // for LLM_ARCH_DFLASH embd batches (eliminates the separate llama_encode RPC & D2H/H2D roundtrip).
 LLAMA_API void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable);

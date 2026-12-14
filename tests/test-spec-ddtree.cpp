@@ -24,10 +24,14 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "llama.h"
+#include "sampling.h"
 #include "speculative-ddtree.h"
 #include "speculative.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-memory-hybrid-idx.h"
+#include "../src/llama-memory.h"
 #include "../src/llama-model-saver.h"
 
 #include <algorithm>
@@ -37,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -1582,6 +1587,690 @@ void test_cpu_expansion_latency() {
               "DDTree expansion median latency exceeded 50 us SLA: " + std::to_string(median_us) + " us");
 }
 
+// ============================================================================
+// Test 7: Stage-3 In-Place KV Compaction (kv_moves) Hole-Free + ULP Check
+// ============================================================================
+void test_kv_moves_compaction_hole_free_and_ulp_zero() {
+    std::printf("[Test 7] Stage-3 seq_commit_tree() in-place kv_moves compaction (hole-free, FA ON/OFF, Transformer + Qwen4 Hybrid)...\n");
+
+    const std::vector<llama_token> prompt = { 1, 9, 18, 27, 36, 45, 54, 63 };
+    constexpr int32_t kGenTokens = 20;
+
+    auto verify_hole_free_model = [&](llama_model * model, const char * label, bool flash_attn, uint32_t n_rs_seq) {
+        struct Q4RsGuard {
+            bool active = false;
+            bool had_old = false;
+            std::string old_val;
+            explicit Q4RsGuard(uint32_t rs) {
+                if (rs > 0) {
+                    active = true;
+                    if (const char * prev = std::getenv("LLAMA_QWEN4_RS")) {
+                        had_old = true;
+                        old_val = prev;
+                    }
+                    const std::string val = std::to_string(rs);
+#ifdef _WIN32
+                    _putenv_s("LLAMA_QWEN4_RS", val.c_str());
+#else
+                    setenv("LLAMA_QWEN4_RS", val.c_str(), 1);
+#endif
+                }
+            }
+            ~Q4RsGuard() {
+                if (active) {
+#ifdef _WIN32
+                    _putenv_s("LLAMA_QWEN4_RS", had_old ? old_val.c_str() : "");
+#else
+                    if (had_old) {
+                        setenv("LLAMA_QWEN4_RS", old_val.c_str(), 1);
+                    } else {
+                        unsetenv("LLAMA_QWEN4_RS");
+                    }
+#endif
+                }
+            }
+        } rs_guard(n_rs_seq);
+
+        const RefTrajectory ref = run_pure_target_greedy(model, prompt, kGenTokens);
+        const std::vector<llama_token> ref_gen(
+            ref.tokens.begin() + static_cast<std::ptrdiff_t>(prompt.size()),
+            ref.tokens.end());
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 1;
+        cparams.n_rs_seq        = n_rs_seq;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+        cparams.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        llama_context_ptr ctx(llama_init_from_model(model, cparams));
+        REQUIRE(ctx != nullptr, std::string("ctx init failed for ") + label);
+
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        // Prefill prompt[0..P-2]
+        llama_batch b = llama_batch_init(64, 0, 1);
+        b.n_tokens = 0;
+        for (size_t i = 0; i + 1 < prompt.size(); ++i) {
+            b.token[b.n_tokens]     = prompt[i];
+            b.pos[b.n_tokens]       = static_cast<llama_pos>(i);
+            b.n_seq_id[b.n_tokens]  = 1;
+            b.seq_id[b.n_tokens][0] = 0;
+            b.logits[b.n_tokens]    = 0;
+            ++b.n_tokens;
+        }
+        REQUIRE(llama_decode(ctx.get(), b) == 0, std::string("prefill failed for ") + label);
+
+        llama_pos anchor_pos = static_cast<llama_pos>(prompt.size() - 1);
+        llama_token anchor_tok = prompt.back();
+        std::vector<llama_token> generated;
+        int32_t n_nonzero_kv_moves = 0;
+        float max_diff = 0.0f;
+
+        common_speculative_ddtree_config cfg{};
+        cfg.enabled  = true;
+        cfg.max_rows = 6;
+        cfg.temp     = 1.3f;
+        cfg.top_k    = 4;
+
+        bool tested_invalid_path = false;
+        while (static_cast<int32_t>(generated.size()) < kGenTokens) {
+            const int32_t gen_idx = static_cast<int32_t>(generated.size());
+            common_speculative_ddtree tree;
+            // Always place the true token at rank-2 on odd depths so vr.kv_moves is guaranteed non-empty!
+            tree.expand_conditional(anchor_tok, cfg,
+                [&](int32_t depth, llama_token parent_tok, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                    const int32_t ref_pos = static_cast<int32_t>(prompt.size()) + gen_idx + depth - 1;
+                    const llama_token truth = (ref_pos < static_cast<int32_t>(ref.tokens.size()))
+                        ? ref.tokens[static_cast<size_t>(ref_pos)]
+                        : static_cast<llama_token>(3 + (parent_tok + depth) % 100);
+                    const llama_token decoy1 = static_cast<llama_token>(3 + ((truth + 7 + depth * 11) % (kSynthVocabSize - 3)));
+                    const llama_token decoy2 = static_cast<llama_token>(3 + ((truth + 23 + parent_tok * 3) % (kSynthVocabSize - 3)));
+                    out.push_back({ decoy1, std::log(0.46f) });
+                    out.push_back({ truth,  std::log(0.44f) });
+                    out.push_back({ decoy2, std::log(0.06f) });
+                });
+
+            REQUIRE(tree.n_leaves() > 1, "expected branching tree in compaction test");
+            REQUIRE(tree.fill_verify_batch_single_seq(b, anchor_pos, 0), "fill_verify_batch_single_seq failed");
+            REQUIRE(tree.arm_tree_verify(ctx.get()), "arm_tree_verify failed");
+            REQUIRE(llama_decode(ctx.get(), b) == 0, "decode failed in compaction test");
+
+            if (!tested_invalid_path) {
+                // Negative check: non-strictly-increasing path_nodes must be rejected atomically
+                // without clearing last_tree_cells or corrupting memory.
+                const int32_t bad_dup[3] = { 0, 1, 1 };
+                const int32_t bad_dec[3] = { 0, 3, 2 };
+                CHECK_MSG(!llama_memory_seq_commit_tree(mem, 0, anchor_pos, bad_dup, 3),
+                          "duplicate path_nodes must be rejected");
+                CHECK_MSG(!llama_memory_seq_commit_tree(mem, 0, anchor_pos, bad_dec, 3),
+                          "non-increasing path_nodes must be rejected");
+                tested_invalid_path = true;
+            }
+
+            const auto vr = tree.verify_greedy(
+                [&](int32_t node_idx) -> const float * {
+                    return llama_get_logits_ith(ctx.get(), node_idx);
+                },
+                n_vocab);
+            if (!vr.kv_moves.empty()) {
+                ++n_nonzero_kv_moves;
+            }
+
+            for (size_t k = 0; k < vr.path_nodes.size(); ++k) {
+                const int32_t step_i = gen_idx + static_cast<int32_t>(k);
+                if (step_i < kGenTokens) {
+                    const float * lg = llama_get_logits_ith(ctx.get(), vr.path_nodes[k]);
+                    const auto & lg_ref = ref.step_logits[static_cast<size_t>(step_i)];
+                    for (int32_t v = 0; v < n_vocab; ++v) {
+                        max_diff = std::max(max_diff, std::fabs(lg[v] - lg_ref[static_cast<size_t>(v)]));
+                    }
+                }
+            }
+
+            REQUIRE(tree.commit_tree_single_seq(mem, 0, anchor_pos, vr), "commit_tree_single_seq failed");
+            const llama_pos expected_pos_max = anchor_pos + vr.n_accepted;
+            CHECK_MSG(llama_memory_seq_pos_max(mem, 0) == expected_pos_max,
+                      std::string(label) + ": pos_max mismatch after compaction");
+
+            // KEY STAGE-3 HOLE-FREE INVARIANT: after in-place kv_moves compaction, the highest
+            // occupied physical cell + 1 MUST equal expected_pos_max + 1 (zero interior holes!).
+            const uint32_t used_max_p1 = mem->get_used_cells_max_p1();
+            CHECK_MSG(used_max_p1 == static_cast<uint32_t>(expected_pos_max + 1),
+                      std::string(label) + ": KV hole detected! used_max_p1=" + std::to_string(used_max_p1) +
+                      " expected=" + std::to_string(expected_pos_max + 1));
+
+            for (llama_token tok : vr.accepted_tokens) {
+                if (static_cast<int32_t>(generated.size()) < kGenTokens) {
+                    generated.push_back(tok);
+                }
+            }
+            if (static_cast<int32_t>(generated.size()) < kGenTokens) {
+                generated.push_back(vr.bonus_token);
+            }
+            anchor_pos += vr.n_accepted + 1;
+            anchor_tok  = vr.bonus_token;
+        }
+
+        llama_batch_free(b);
+        CHECK_MSG(n_nonzero_kv_moves > 0, std::string(label) + ": expected non-empty kv_moves");
+        CHECK_MSG(generated == ref_gen, std::string(label) + ": token mismatch after kv_moves compaction");
+        // Note: run_pure_target_greedy uses default FA (OFF on CPU), so FA=ON differs by ~1.5e-4 FP16 FA tolerance,
+        // while matching-FA (FA=OFF) hits FP32 machine epsilon (< 1e-5).
+        const float diff_tol = flash_attn ? 5e-4f : 1e-5f;
+        CHECK_MSG(max_diff < diff_tol, std::string(label) + ": max logit diff exceeded tol: " + std::to_string(max_diff));
+        std::printf("  %s: %d kv_moves steps, 0 KV holes, 100%% token match, max_diff=%.2e\n",
+                    label, n_nonzero_kv_moves, max_diff);
+    };
+
+    auto llama_m = make_synthetic_llama_model(2, 256, 42);
+    verify_hole_free_model(llama_m.get(), "Transformer (FA=ON,  v_trans=0)", /*flash_attn=*/true,  /*n_rs_seq=*/0);
+    verify_hole_free_model(llama_m.get(), "Transformer (FA=OFF, v_trans=1)", /*flash_attn=*/false, /*n_rs_seq=*/0);
+
+    auto qwen4_r1 = make_synthetic_qwen4_model(4, 256, 2026, /*with_ple=*/true, /*compress_ratio=*/1);
+    verify_hole_free_model(qwen4_r1.get(), "Qwen4 Hybrid r=1 (FA=ON,  v_trans=0)", /*flash_attn=*/true,  /*n_rs_seq=*/5);
+    verify_hole_free_model(qwen4_r1.get(), "Qwen4 Hybrid r=1 (FA=OFF, v_trans=1)", /*flash_attn=*/false, /*n_rs_seq=*/5);
+}
+
+// ============================================================================
+// Test 8: Pure-Chain n_leaves()==1 Fast Path & Exact verify_sampler() Parity
+// ============================================================================
+void test_pure_chain_fastpath_and_verify_sampler() {
+    std::printf("[Test 8] Stage-3 n_leaves()==1 pure-chain fast path & verify_sampler() seed-exact parity...\n");
+
+    // 8A. Verify expand_conditional() populates leaf_nodes immediately without build_leaf_seq_map().
+    {
+        common_speculative_ddtree_config cfg{};
+        cfg.enabled  = true;
+        cfg.max_rows = 6;
+        cfg.temp     = 1.3f;
+        cfg.top_k    = 4;
+
+        // Sharp low-entropy distribution -> must collapse to pure chain (n_leaves() == 1).
+        common_speculative_ddtree chain_tree;
+        chain_tree.expand_conditional(10, cfg,
+            [](int32_t depth, llama_token, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                out.push_back({ static_cast<llama_token>(100 + depth), std::log(0.97f) });
+                out.push_back({ static_cast<llama_token>(200 + depth), std::log(0.02f) });
+                out.push_back({ static_cast<llama_token>(300 + depth), std::log(0.01f) });
+            });
+        CHECK_MSG(chain_tree.size() == 6, "pure chain should fill all 6 rows");
+        CHECK_MSG(chain_tree.n_leaves() == 1, "low-entropy tree must have n_leaves() == 1 immediately after expand_conditional");
+        const auto linear = chain_tree.extract_primary_chain();
+        CHECK_MSG(linear.size() == 5, "primary chain should have 5 draft tokens");
+        for (int32_t d = 1; d <= 5; ++d) {
+            CHECK_MSG(linear[static_cast<size_t>(d - 1)] == 100 + d, "primary chain token order mismatch");
+        }
+
+        // High-entropy distribution -> must branch (n_leaves() > 1).
+        common_speculative_ddtree branch_tree;
+        branch_tree.expand_conditional(10, cfg,
+            [](int32_t depth, llama_token parent, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                out.push_back({ static_cast<llama_token>(10 + depth * 10 + (parent % 3)),     std::log(0.42f) });
+                out.push_back({ static_cast<llama_token>(10 + depth * 10 + (parent % 3) + 3), std::log(0.38f) });
+                out.push_back({ static_cast<llama_token>(10 + depth * 10 + (parent % 3) + 6), std::log(0.15f) });
+            });
+        CHECK_MSG(branch_tree.size() == 6, "branching tree should fill all 6 rows");
+        CHECK_MSG(branch_tree.n_leaves() > 1, "high-entropy tree must have n_leaves() > 1 immediately after expand_conditional");
+        const auto fallback_chain = branch_tree.extract_primary_chain();
+        CHECK_MSG(!fallback_chain.empty() && fallback_chain.size() < 5,
+                  "branching tree primary chain should be strictly shorter than m-1");
+
+        // Verify canonical DFS pre-order isomorphism invariance & minimal GDN state reloads:
+        // Two isomorphic trees built with different PQ pop orders MUST produce the exact same
+        // parent[] array, and the number of non-sequential edges (parent[t] != t - 1) MUST equal n_leaves() - 1.
+        auto make_iso_tree = [&](float branch_p) {
+            common_speculative_ddtree t;
+            t.expand_conditional(1, cfg,
+                [branch_p](int32_t depth, llama_token parent, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                    if (depth == 1) {
+                        out.push_back({ 10, std::log(0.95f) });
+                        out.push_back({ 20, std::log(branch_p) });
+                    } else if (parent == 10 || parent == 11 || parent == 12) {
+                        out.push_back({ static_cast<llama_token>(parent + 1), std::log(0.85f) });
+                    }
+                });
+            return t;
+        };
+        // branch_p = 0.90 (pops early at step 2) vs 0.55 (pops late at step 5): both have identical
+        // shape (4-node spine + 1 leaf off root), so canonical DFS pre-order MUST give identical parent[].
+        const auto iso_a = make_iso_tree(0.90f);
+        const auto iso_b = make_iso_tree(0.55f);
+        CHECK_MSG(iso_a.size() == 6 && iso_b.size() == 6, "isomorphic trees should both have size 6");
+        CHECK_MSG(iso_a.n_leaves() == 2 && iso_b.n_leaves() == 2, "isomorphic trees should both have 2 leaves");
+        int32_t reloads_a = 0;
+        for (int32_t i = 0; i < 6; ++i) {
+            CHECK_MSG(iso_a.nodes[static_cast<size_t>(i)].parent == iso_b.nodes[static_cast<size_t>(i)].parent,
+                      "isomorphic trees must map to the identical canonical parent[] array");
+            if (i > 0 && iso_a.nodes[static_cast<size_t>(i)].parent != i - 1) {
+                ++reloads_a;
+            }
+        }
+        CHECK_MSG(reloads_a == iso_a.n_leaves() - 1,
+                  "DFS pre-order must achieve minimal GDN state reloads == n_leaves() - 1");
+    }
+
+    // 8B. Seed-for-seed bit-exact parity of verify_sampler() with real common_sampler (temp=0.8, top_k=40, top_p=0.9, seed=1337).
+    {
+        bool had_old_rs = false;
+        std::string old_rs;
+        if (const char * prev = std::getenv("LLAMA_QWEN4_RS")) {
+            had_old_rs = true;
+            old_rs = prev;
+        }
+#ifdef _WIN32
+        _putenv_s("LLAMA_QWEN4_RS", "5");
+#else
+        setenv("LLAMA_QWEN4_RS", "5", 1);
+#endif
+        struct RestoreRs {
+            bool had;
+            std::string val;
+            ~RestoreRs() {
+#ifdef _WIN32
+                _putenv_s("LLAMA_QWEN4_RS", had ? val.c_str() : "");
+#else
+                if (had) { setenv("LLAMA_QWEN4_RS", val.c_str(), 1); } else { unsetenv("LLAMA_QWEN4_RS"); }
+#endif
+            }
+        } restore_rs{ had_old_rs, old_rs };
+
+        auto qwen4 = make_synthetic_qwen4_model(4, 256, 2026, /*with_ple=*/true, /*compress_ratio=*/1);
+        const std::vector<llama_token> prompt = { 1, 9, 18, 27, 36, 45, 54, 63 };
+        constexpr int32_t kGenTokens = 24;
+
+        common_params_sampling sparams{};
+        sparams.seed  = 1337;
+        sparams.temp  = 0.8f;
+        sparams.top_k = 40;
+        sparams.top_p = 0.9f;
+
+        // Baseline: sequential 1-token decode with common_sampler
+        std::vector<llama_token> ref_gen;
+        {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx = 256; cparams.n_batch = 64; cparams.n_ubatch = 64;
+            cparams.n_seq_max = 1; cparams.n_rs_seq = 5; cparams.n_threads = 2; cparams.n_threads_batch = 2;
+            llama_context_ptr ctx(llama_init_from_model(qwen4.get(), cparams));
+            REQUIRE(ctx != nullptr, "ref stochastic ctx init failed");
+            common_sampler_ptr smpl(common_sampler_init(qwen4.get(), sparams));
+            REQUIRE(smpl != nullptr, "ref stochastic sampler init failed");
+
+            llama_batch b = llama_batch_init(64, 0, 1);
+            b.n_tokens = 0;
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                b.token[b.n_tokens] = prompt[i];
+                b.pos[b.n_tokens] = static_cast<llama_pos>(i);
+                b.n_seq_id[b.n_tokens] = 1;
+                b.seq_id[b.n_tokens][0] = 0;
+                b.logits[b.n_tokens] = (i + 1 == prompt.size()) ? 1 : 0;
+                ++b.n_tokens;
+                common_sampler_accept(smpl.get(), prompt[i], false);
+            }
+            REQUIRE(llama_decode(ctx.get(), b) == 0, "ref stochastic prefill failed");
+            for (int32_t step = 0; step < kGenTokens; ++step) {
+                const llama_token tok = common_sampler_sample(smpl.get(), ctx.get(), b.n_tokens - 1);
+                common_sampler_accept(smpl.get(), tok, true);
+                ref_gen.push_back(tok);
+                if (step + 1 < kGenTokens) {
+                    b.n_tokens = 1;
+                    b.token[0] = tok;
+                    b.pos[0] = static_cast<llama_pos>(prompt.size()) + step;
+                    b.n_seq_id[0] = 1;
+                    b.seq_id[0][0] = 0;
+                    b.logits[0] = 1;
+                    REQUIRE(llama_decode(ctx.get(), b) == 0, "ref stochastic decode failed");
+                }
+            }
+            llama_batch_free(b);
+        }
+
+        // DDTree verify_sampler() with identical sampler seed=1337, mixing pure-chain fast-path steps
+        // (n_leaves()==1 -> linear decode, tree_verify=false) and branching tree steps (n_leaves()>1)!
+        std::vector<llama_token> tree_gen;
+        int32_t chain_fastpath_steps = 0;
+        int32_t branch_tree_steps = 0;
+        {
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx = 256; cparams.n_batch = 64; cparams.n_ubatch = 64;
+            cparams.n_seq_max = 1; cparams.n_rs_seq = 5; cparams.n_threads = 2; cparams.n_threads_batch = 2;
+            llama_context_ptr ctx(llama_init_from_model(qwen4.get(), cparams));
+            REQUIRE(ctx != nullptr, "tree stochastic ctx init failed");
+            common_sampler_ptr smpl(common_sampler_init(qwen4.get(), sparams));
+            REQUIRE(smpl != nullptr, "tree stochastic sampler init failed");
+            llama_memory_t mem = llama_get_memory(ctx.get());
+
+            llama_batch b = llama_batch_init(64, 0, 1);
+            b.n_tokens = 0;
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                common_sampler_accept(smpl.get(), prompt[i], false);
+                if (i + 1 < prompt.size()) {
+                    b.token[b.n_tokens] = prompt[i];
+                    b.pos[b.n_tokens] = static_cast<llama_pos>(i);
+                    b.n_seq_id[b.n_tokens] = 1;
+                    b.seq_id[b.n_tokens][0] = 0;
+                    b.logits[b.n_tokens] = 0;
+                    ++b.n_tokens;
+                }
+            }
+            REQUIRE(llama_decode(ctx.get(), b) == 0, "tree stochastic prefill failed");
+
+            llama_pos anchor_pos = static_cast<llama_pos>(prompt.size() - 1);
+            llama_token anchor_tok = prompt.back();
+            int32_t step_idx = 0;
+            common_speculative_ddtree_config cfg{};
+            cfg.enabled = true; cfg.max_rows = 6; cfg.temp = 1.3f; cfg.top_k = 4;
+
+            while (static_cast<int32_t>(tree_gen.size()) < kGenTokens) {
+                const int32_t gen_idx = static_cast<int32_t>(tree_gen.size());
+                const bool make_chain = (step_idx % 2 == 0);
+                common_speculative_ddtree tree;
+                tree.expand_conditional(anchor_tok, cfg,
+                    [&](int32_t depth, llama_token parent_tok, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                        const int32_t idx = gen_idx + depth - 1;
+                        const llama_token hint = (idx < kGenTokens)
+                            ? ref_gen[static_cast<size_t>(idx)]
+                            : static_cast<llama_token>(3 + (parent_tok + depth) % 100);
+                        const llama_token alt = static_cast<llama_token>(3 + ((hint + 13 + depth * 5) % (kSynthVocabSize - 3)));
+                        if (make_chain) {
+                            out.push_back({ hint, std::log(0.98f) });
+                        } else {
+                            out.push_back({ alt,  std::log(0.46f) });
+                            out.push_back({ hint, std::log(0.44f) });
+                        }
+                    });
+
+                if (tree.n_leaves() == 1) {
+                    // Pure-chain linear fast path (tree_verify = false!)
+                    ++chain_fastpath_steps;
+                    const auto draft = tree.extract_primary_chain();
+                    b.n_tokens = 0;
+                    std::vector<int> idxs;
+                    idxs.push_back(0);
+                    b.token[b.n_tokens] = anchor_tok; b.pos[b.n_tokens] = anchor_pos;
+                    b.n_seq_id[b.n_tokens] = 1; b.seq_id[b.n_tokens][0] = 0; b.logits[b.n_tokens] = 1; ++b.n_tokens;
+                    for (size_t d = 0; d < draft.size(); ++d) {
+                        idxs.push_back(b.n_tokens);
+                        b.token[b.n_tokens] = draft[d]; b.pos[b.n_tokens] = anchor_pos + 1 + static_cast<llama_pos>(d);
+                        b.n_seq_id[b.n_tokens] = 1; b.seq_id[b.n_tokens][0] = 0; b.logits[b.n_tokens] = 1; ++b.n_tokens;
+                    }
+                    REQUIRE(llama_decode(ctx.get(), b) == 0, "linear fastpath decode failed");
+                    const auto accepted = common_sampler_sample_and_accept_n(smpl.get(), ctx.get(), idxs, draft);
+                    const int32_t n_acc = static_cast<int32_t>(accepted.size()) - 1;
+                    llama_memory_seq_rm(mem, 0, anchor_pos + n_acc + 1, -1);
+                    for (llama_token tok : accepted) {
+                        if (static_cast<int32_t>(tree_gen.size()) < kGenTokens) {
+                            tree_gen.push_back(tok);
+                        }
+                    }
+                    anchor_pos += n_acc + 1;
+                    anchor_tok  = accepted.back();
+                } else {
+                    // Branching tree path (tree_verify = true!)
+                    ++branch_tree_steps;
+                    REQUIRE(tree.fill_verify_batch_single_seq(b, anchor_pos, 0), "stochastic fill batch failed");
+                    REQUIRE(tree.arm_tree_verify(ctx.get()), "stochastic arm failed");
+                    REQUIRE(llama_decode(ctx.get(), b) == 0, "stochastic tree decode failed");
+                    const auto vr = tree.verify_sampler([&](int32_t node_idx) -> llama_token {
+                        const llama_token tok = common_sampler_sample(smpl.get(), ctx.get(), node_idx);
+                        common_sampler_accept(smpl.get(), tok, true);
+                        return tok;
+                    });
+                    REQUIRE(tree.commit_tree_single_seq(mem, 0, anchor_pos, vr), "stochastic commit failed");
+                    CHECK_MSG(mem->get_used_cells_max_p1() == static_cast<uint32_t>(anchor_pos + vr.n_accepted + 1),
+                              "stochastic tree commit left KV hole");
+                    for (llama_token tok : vr.accepted_tokens) {
+                        if (static_cast<int32_t>(tree_gen.size()) < kGenTokens) {
+                            tree_gen.push_back(tok);
+                        }
+                    }
+                    if (static_cast<int32_t>(tree_gen.size()) < kGenTokens) {
+                        tree_gen.push_back(vr.bonus_token);
+                    }
+                    anchor_pos += vr.n_accepted + 1;
+                    anchor_tok  = vr.bonus_token;
+                }
+                ++step_idx;
+            }
+            llama_batch_free(b);
+        }
+
+        CHECK_MSG(chain_fastpath_steps > 0 && branch_tree_steps > 0,
+                  "expected both pure-chain fast-path and branching tree steps");
+        CHECK_MSG(tree_gen == ref_gen,
+                  "verify_sampler() stochastic trajectory diverged from sequential common_sampler!");
+        std::printf("  Mixed pure-chain (%d steps) + DDTree (%d steps) verify_sampler(seed=1337, T=0.8): 100%% seed-exact match (%zu tokens)\n",
+                    chain_fastpath_steps, branch_tree_steps, tree_gen.size());
+    }
+}
+
+// ============================================================================
+// Test 9: Hybrid-Idx (QSA) Lockstep Compaction Guard Under Flash KV Streaming
+// ============================================================================
+void test_flash_streaming_hybrid_idx_lockstep() {
+    std::printf("[Test 9] Hybrid-Idx (QSA) mem_attn flash-streaming + resident mem_idx cell lockstep...\n");
+    ScopedEnvVar rs_guard("LLAMA_QWEN4_RS", "5");
+
+    // 16-layer Qwen4Exp has 4 full-attention/QSA layers (il = 3, 7, 11, 15), meeting the
+    // layers.size() >= 4 precondition for enable_flash_streaming() on mem_attn while mem_idx
+    // remains resident in RAM.
+    auto qwen4 = make_synthetic_qwen4_model(16, 512, 2026, /*with_ple=*/true, /*compress_ratio=*/1);
+    const std::vector<llama_token> prompt = { 1, 9, 18, 27, 36, 45, 54, 63 };
+    constexpr int32_t kGenTokens = 20;
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(qwen4.get()));
+
+    // Reference: pure autoregressive target decode with matching FA=ON (v_trans=false).
+    std::vector<llama_token> ref_gen;
+    std::vector<std::vector<float>> ref_logits;
+    {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 512;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 1;
+        cparams.n_rs_seq        = 5;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+        cparams.type_k          = GGML_TYPE_F16;
+        cparams.type_v          = GGML_TYPE_F16;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+        llama_context_ptr ctx_ref(llama_init_from_model(qwen4.get(), cparams));
+        REQUIRE(ctx_ref != nullptr, "flash-streaming lockstep ref ctx init failed");
+
+        llama_batch b = llama_batch_init(64, 0, 1);
+        b.n_tokens = 0;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            b.token[b.n_tokens]     = prompt[i];
+            b.pos[b.n_tokens]       = static_cast<llama_pos>(i);
+            b.n_seq_id[b.n_tokens]  = 1;
+            b.seq_id[b.n_tokens][0] = 0;
+            b.logits[b.n_tokens]    = (i + 1 == prompt.size()) ? 1 : 0;
+            ++b.n_tokens;
+        }
+        REQUIRE(llama_decode(ctx_ref.get(), b) == 0, "flash-streaming lockstep ref prefill failed");
+
+        for (int32_t step = 0; step < kGenTokens; ++step) {
+            const float * lg = llama_get_logits_ith(ctx_ref.get(), b.n_tokens - 1);
+            REQUIRE(lg != nullptr, "flash-streaming lockstep ref logits null");
+            ref_logits.emplace_back(lg, lg + n_vocab);
+            const llama_token tok = argmax_logits(lg, n_vocab);
+            ref_gen.push_back(tok);
+            if (step + 1 < kGenTokens) {
+                b.n_tokens     = 1;
+                b.token[0]     = tok;
+                b.pos[0]       = static_cast<llama_pos>(prompt.size()) + step;
+                b.n_seq_id[0]  = 1;
+                b.seq_id[0][0] = 0;
+                b.logits[0]    = 1;
+                REQUIRE(llama_decode(ctx_ref.get(), b) == 0, "flash-streaming lockstep ref decode failed");
+            }
+        }
+        llama_batch_free(b);
+    }
+
+    // DDTree context: enable KV flash streaming ONLY on mem_attn, leaving mem_idx resident in RAM.
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path backing_path =
+        std::filesystem::temp_directory_path() / ("ddtree_flash_lockstep_" + std::to_string(now_ns) + ".kv");
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } backing_guard{ backing_path };
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = 512;
+    cparams.n_batch         = 64;
+    cparams.n_ubatch        = 64;
+    cparams.n_seq_max       = 1;
+    cparams.n_rs_seq        = 5;
+    cparams.n_threads       = 2;
+    cparams.n_threads_batch = 2;
+    cparams.type_k          = GGML_TYPE_F16;
+    cparams.type_v          = GGML_TYPE_F16;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    llama_context_ptr ctx(llama_init_from_model(qwen4.get(), cparams));
+    REQUIRE(ctx != nullptr, "flash-streaming lockstep tree ctx init failed");
+
+    llama_memory_t mem = llama_get_memory(ctx.get());
+    auto * hmem = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    REQUIRE(hmem != nullptr && hmem->get_mem_attn() != nullptr && hmem->get_mem_idx() != nullptr,
+            "expected llama_memory_hybrid_idx with both mem_attn and mem_idx");
+    auto * mem_attn = hmem->get_mem_attn();
+    auto * mem_idx  = hmem->get_mem_idx();
+
+    llama_batch b = llama_batch_init(64, 0, 1);
+    b.n_tokens = 0;
+    for (size_t i = 0; i + 1 < prompt.size(); ++i) {
+        b.token[b.n_tokens]     = prompt[i];
+        b.pos[b.n_tokens]       = static_cast<llama_pos>(i);
+        b.n_seq_id[b.n_tokens]  = 1;
+        b.seq_id[b.n_tokens][0] = 0;
+        b.logits[b.n_tokens]    = 0;
+        ++b.n_tokens;
+    }
+    REQUIRE(llama_decode(ctx.get(), b) == 0, "flash-streaming lockstep prefill failed");
+
+    const size_t saved = mem_attn->enable_flash_streaming(backing_path.string());
+    REQUIRE(saved > 0, "enable_flash_streaming() on 16L Qwen4Exp mem_attn must save RAM");
+    CHECK_MSG(mem_attn->is_flash_streaming(), "mem_attn must be flash streaming");
+    CHECK_MSG(!mem_idx->is_flash_streaming(), "mem_idx must remain resident in RAM");
+
+    llama_pos anchor_pos = static_cast<llama_pos>(prompt.size() - 1);
+    llama_token anchor_tok = prompt.back();
+    std::vector<llama_token> generated;
+    int32_t n_lockstep_hole_steps = 0;
+    float max_diff = 0.0f;
+
+    common_speculative_ddtree_config cfg{};
+    cfg.enabled  = true;
+    cfg.max_rows = 6;
+    cfg.temp     = 1.3f;
+    cfg.top_k    = 4;
+
+    while (static_cast<int32_t>(generated.size()) < kGenTokens) {
+        const int32_t gen_idx = static_cast<int32_t>(generated.size());
+        common_speculative_ddtree tree;
+        // Place truth at rank-2 so winning paths are non-contiguous and vr.kv_moves is non-empty.
+        tree.expand_conditional(anchor_tok, cfg,
+            [&](int32_t depth, llama_token parent_tok, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                const int32_t idx = gen_idx + depth - 1;
+                const llama_token truth = (idx < kGenTokens)
+                    ? ref_gen[static_cast<size_t>(idx)]
+                    : static_cast<llama_token>(3 + (parent_tok + depth) % 100);
+                const llama_token decoy1 = static_cast<llama_token>(3 + ((truth + 7 + depth * 11) % (kSynthVocabSize - 3)));
+                const llama_token decoy2 = static_cast<llama_token>(3 + ((truth + 23 + parent_tok * 3) % (kSynthVocabSize - 3)));
+                out.push_back({ decoy1, std::log(0.46f) });
+                out.push_back({ truth,  std::log(0.44f) });
+                out.push_back({ decoy2, std::log(0.06f) });
+            });
+
+        REQUIRE(tree.n_leaves() > 1, "expected branching tree in flash-streaming lockstep test");
+        REQUIRE(tree.fill_verify_batch_single_seq(b, anchor_pos, 0), "fill_verify_batch_single_seq failed");
+        REQUIRE(tree.arm_tree_verify(ctx.get()), "arm_tree_verify failed");
+        REQUIRE(llama_decode(ctx.get(), b) == 0, "flash-streaming tree llama_decode failed");
+
+        const auto vr = tree.verify_greedy(
+            [&](int32_t node_idx) -> const float * {
+                return llama_get_logits_ith(ctx.get(), node_idx);
+            },
+            n_vocab);
+
+        for (size_t k = 0; k < vr.path_nodes.size(); ++k) {
+            const int32_t step_i = gen_idx + static_cast<int32_t>(k);
+            if (step_i < kGenTokens) {
+                const float * lg_tree = llama_get_logits_ith(ctx.get(), vr.path_nodes[k]);
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    max_diff = std::max(max_diff, std::fabs(lg_tree[v] - ref_logits[static_cast<size_t>(step_i)][static_cast<size_t>(v)]));
+                }
+            }
+        }
+
+        const int32_t path_len = static_cast<int32_t>(vr.path_nodes.size());
+        // Pre-commit precondition: mem_attn refuses compaction (flash streaming) while mem_idx
+        // would compact alone unless llama_memory_hybrid_idx intersects allow_compact.
+        CHECK_MSG(!mem_attn->can_compact_tree(0, vr.path_nodes.data(), path_len),
+                  "flash-streaming mem_attn must report can_compact_tree == false");
+        CHECK_MSG(mem_idx->can_compact_tree(0, vr.path_nodes.data(), path_len),
+                  "resident mem_idx must report can_compact_tree == true");
+        const auto attn_cells_pre = mem_attn->get_last_tree_cells();
+        const auto idx_cells_pre  = mem_idx->get_last_tree_cells();
+        CHECK_MSG(attn_cells_pre == idx_cells_pre,
+                  "mem_attn and mem_idx must allocate identical physical tree cells before commit");
+
+        uint32_t max_win_cell = 0;
+        for (int32_t nid : vr.path_nodes) {
+            if (nid >= 0 && static_cast<size_t>(nid) < attn_cells_pre.size()) {
+                max_win_cell = std::max(max_win_cell, attn_cells_pre[static_cast<size_t>(nid)]);
+            }
+        }
+
+        REQUIRE(tree.commit_tree_single_seq(mem, 0, anchor_pos, vr), "flash-streaming lockstep commit failed");
+
+        const uint32_t attn_used = mem_attn->get_used_cells_max_p1();
+        const uint32_t idx_used  = mem_idx->get_used_cells_max_p1();
+        CHECK_MSG(attn_used == idx_used,
+                  "mem_attn and mem_idx physical cell occupancy diverged after tree commit under flash streaming!");
+        CHECK_MSG(mem_attn->seq_pos_max(0) == anchor_pos + vr.n_accepted &&
+                  mem_idx->seq_pos_max(0)  == anchor_pos + vr.n_accepted,
+                  "mem_attn and mem_idx seq_pos_max diverged after commit");
+
+        if (!vr.kv_moves.empty()) {
+            ++n_lockstep_hole_steps;
+            // Neither cache may compact unilaterally: both must retain the winning cell at max_win_cell.
+            CHECK_MSG(attn_used >= max_win_cell + 1 && idx_used >= max_win_cell + 1,
+                      "expected hole-preserving lockstep fallback in both mem_attn and mem_idx");
+        }
+
+        for (llama_token tok : vr.accepted_tokens) {
+            if (static_cast<int32_t>(generated.size()) < kGenTokens) {
+                generated.push_back(tok);
+            }
+        }
+        if (static_cast<int32_t>(generated.size()) < kGenTokens) {
+            generated.push_back(vr.bonus_token);
+        }
+        anchor_pos += vr.n_accepted + 1;
+        anchor_tok  = vr.bonus_token;
+    }
+
+    llama_batch_free(b);
+    CHECK_MSG(n_lockstep_hole_steps > 0, "expected >= 1 non-contiguous lockstep fallback step");
+    CHECK_MSG(generated == ref_gen, "flash-streaming hybrid-idx token trajectory diverged from reference!");
+    CHECK_MSG(max_diff < 5e-4f, "flash-streaming hybrid-idx max logit diff exceeded tolerance: " + std::to_string(max_diff));
+    std::printf("  16L Qwen4Exp (mem_attn flash_streaming saved=%zu B, mem_idx resident): %d lockstep hole steps, 100%% cell parity & token match, max_diff=%.2e\n",
+                saved, n_lockstep_hole_steps, max_diff);
+}
+
 } // namespace
 
 int main() {
@@ -1596,6 +2285,9 @@ int main() {
         test_hybrid_gdn_safety_gate(llama_model.get());
         test_cpu_expansion_latency();
         test_qwen4_hybrid_gdn_e2e_ddtree();
+        test_kv_moves_compaction_hole_free_and_ulp_zero();
+        test_pure_chain_fastpath_and_verify_sampler();
+        test_flash_streaming_hybrid_idx_lockstep();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;
