@@ -2,8 +2,20 @@
 
 #include "llama.h"
 #include "common.h"
+#include "speculative-ddtree.h"
 
 struct common_speculative;
+
+// Resolve effective Conditional Dynamic DDTree config from draft params + LLAMA_SPEC_DDTREE* env vars.
+common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
+        const common_params_speculative_draft & params);
+
+// True iff the target model + context can safely execute Stage-1 unified-KV DDTree verification
+// (full-attention / non-recurrent, non-hybrid architecture with sufficient n_seq_max).
+bool common_speculative_ddtree_supported(
+        const struct llama_model * model_tgt,
+        const struct llama_context * ctx_tgt,
+        int32_t max_rows);
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);

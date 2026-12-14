@@ -4109,6 +4109,21 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         return nullptr;
     }
 
+    const auto ddtree_cfg = common_speculative_resolve_ddtree_config(params.draft);
+    if (ddtree_cfg.enabled) {
+        const llama_model * model_tgt = params.draft.ctx_tgt ? llama_get_model(params.draft.ctx_tgt) : nullptr;
+        if (common_speculative_ddtree_supported(model_tgt, params.draft.ctx_tgt, ddtree_cfg.effective_max_rows())) {
+            LOG_INF("%s: Conditional Dynamic DDTree enabled: max_rows=%d, temp=%.2f, top_k=%d\n",
+                    __func__, ddtree_cfg.effective_max_rows(), (double) ddtree_cfg.effective_temp(),
+                    ddtree_cfg.effective_top_k());
+        } else {
+            LOG_WRN("%s: LLAMA_SPEC_DDTREE=1 requested, but target context does not satisfy Stage-1 unified-KV "
+                    "tree verification requirements (non-recurrent/non-hybrid model with n_seq_max >= %d); "
+                    "keeping lossless chain verification\n",
+                    __func__, std::max<int32_t>(1, ddtree_cfg.effective_max_rows() - 1));
+        }
+    }
+
     auto * result = new common_speculative {
         /* .dparams   = */ common_speculative_draft_params_vec(n_seq),
         /* .impls     = */ std::move(impls),
@@ -4116,6 +4131,23 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     };
 
     return result;
+}
+
+common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
+        const common_params_speculative_draft & params) {
+    common_speculative_ddtree_config cfg{};
+    cfg.enabled  = params.ddtree_enabled;
+    cfg.max_rows = params.ddtree_max_rows;
+    cfg.temp     = params.ddtree_temp;
+    cfg.top_k    = params.ddtree_top_k;
+    return common_speculative_ddtree_apply_env(cfg);
+}
+
+bool common_speculative_ddtree_supported(
+        const struct llama_model * model_tgt,
+        const struct llama_context * ctx_tgt,
+        int32_t max_rows) {
+    return common_speculative_ddtree::can_use_unified_kv_tree(model_tgt, ctx_tgt, max_rows);
 }
 
 void common_speculative_free(common_speculative * spec) {

@@ -3836,6 +3836,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-ddtree"},
+        {"--no-spec-ddtree"},
+        string_format("enable Conditional Dynamic DDTree speculative draft expansion (default: %s)",
+                      params.speculative.draft.ddtree_enabled ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.ddtree_enabled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE"));
+    add_opt(common_arg(
+        {"--spec-ddtree-rows"}, "N",
+        string_format("Conditional Dynamic DDTree total verify rows m (1 root + m-1 draft slots, default: %d)",
+                      params.speculative.draft.ddtree_max_rows),
+        [](common_params & params, int value) {
+            if (value < 2 || value > 16) {
+                throw std::invalid_argument("expected value in [2, 16]");
+            }
+            params.speculative.draft.ddtree_max_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE_ROWS"));
+    add_opt(common_arg(
+        {"--spec-ddtree-temp"}, "T",
+        string_format("Conditional Dynamic DDTree Best-First softmax temperature (default: %.2f)",
+                      (double)params.speculative.draft.ddtree_temp),
+        [](common_params & params, const std::string & value) {
+            const float t = std::stof(value);
+            if (!(t > 0.0f)) {
+                throw std::invalid_argument("expected positive temperature");
+            }
+            params.speculative.draft.ddtree_temp = t;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE_TEMP"));
+    add_opt(common_arg(
+        {"--spec-ddtree-top-k"}, "K",
+        string_format("Conditional Dynamic DDTree max branching factor per node (default: %d)",
+                      params.speculative.draft.ddtree_top_k),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 16) {
+                throw std::invalid_argument("expected value in [1, 16]");
+            }
+            params.speculative.draft.ddtree_top_k = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE_TOPK"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",

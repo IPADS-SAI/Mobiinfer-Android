@@ -351,6 +351,14 @@ struct common_params_speculative_draft {
     float   p_min_ext = -1.0f; // cumulative confidence cutoff for extension positions > n_base (< 0 = auto)
     bool    adaptive  = false;
 
+    // Conditional Dynamic DDTree (Best-First Heap speculative draft tree; default OFF).
+    // Enable via --spec-ddtree or LLAMA_SPEC_DDTREE=1. Only activates on full-attention /
+    // unified-KV target models; hybrid/recurrent GDN models safely fall back to chain verify.
+    bool    ddtree_enabled  = false;
+    int32_t ddtree_max_rows = 6;     // total target verify rows m (1 root + m-1 draft slots; 6 or 8)
+    float   ddtree_temp     = 1.3f;  // Best-First softmax temperature T
+    int32_t ddtree_top_k    = 4;     // max branching factor expanded per tree node
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     common_params_model mparams;
