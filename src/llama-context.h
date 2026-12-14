@@ -210,6 +210,8 @@ struct llama_context {
     size_t moe_release_window_slabs(size_t target_bytes);
     size_t moe_restore_window_slabs(size_t target_bytes);
     int64_t moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    bool    moe_progressive_boot_pending() const;
+    int64_t moe_progressive_boot_step(int32_t max_chunks, int32_t max_ms);
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
     llama_pressure_stats get_pressure_stats() const;

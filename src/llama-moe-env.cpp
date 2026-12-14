@@ -470,6 +470,9 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     cfg.chunk_ops_max_raw       = str("LLAMA_MOE_CHUNK_OPS_MAX");
     cfg.chunk_max_maps_raw      = str("LLAMA_MOE_CHUNK_MAX_MAPS");
     cfg.chunk_prealloc          = flag("LLAMA_MOE_CHUNK_PREALLOC", false);
+    cfg.chunk_progressive_boot  = flag("LLAMA_MOE_PROGRESSIVE_BOOT", false);
+    cfg.chunk_boot_window_raw   = str("LLAMA_MOE_BOOT_WINDOW");
+    cfg.chunk_boot_step_chunks_raw = str("LLAMA_MOE_BOOT_STEP_CHUNKS");
     cfg.chunk_grow_burst_raw    = str("LLAMA_MOE_CHUNK_GROW_BURST");
     cfg.chunk_tick_ms_raw       = str("LLAMA_MOE_CHUNK_TICK_MS");
     cfg.chunk_grow_floor_mb_raw = str("LLAMA_MOE_CHUNK_GROW_FLOOR_MB");
@@ -728,6 +731,18 @@ int32_t llama_moe_env_config::chunk_grow_floor_mb() const {
     return llama_moe::env::parse_strict_int32(
         chunk_grow_floor_mb_raw, 0, 0, 65536,
         "LLAMA_MOE_CHUNK_GROW_FLOOR_MB must be an integer in [0,65536] (0 = off)");
+}
+
+int32_t llama_moe_env_config::chunk_boot_window() const {
+    return llama_moe::env::parse_strict_int32(
+        chunk_boot_window_raw, 64, 16, 256,
+        "LLAMA_MOE_BOOT_WINDOW must be an integer in [16,256]");
+}
+
+int32_t llama_moe_env_config::chunk_boot_step_chunks() const {
+    return llama_moe::env::parse_strict_int32(
+        chunk_boot_step_chunks_raw, 8, 1, 32,
+        "LLAMA_MOE_BOOT_STEP_CHUNKS must be an integer in [1,32]");
 }
 
 int32_t llama_moe_env_config::chunk_grow_high_mb() const {

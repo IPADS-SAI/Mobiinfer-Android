@@ -1,5 +1,7 @@
 #include "moe_runtime.h"
+#include "moe_kvsnap.h"
 #include "android_env_guard.h"
+#include "src/llama-thread-affinity.h"
 #include "minicpm47_memory.h"
 #include "minicpm47_moe_config.h"
 #include "logging.h"
@@ -25,8 +27,10 @@
 #include <thread>
 #include <tuple>
 #include <chrono>
+#include <condition_variable>
 #include <stdexcept>
 #include <mutex>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__
@@ -175,6 +179,8 @@ extern "C" int mobiinfer_low_vmem_required();
 extern "C" void mobiinfer_pressure_set_elastic(int active);
 extern "C" void mobiinfer_pressure_set_kv_paged(int active);
 extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
+extern "C" size_t mobiinfer_get_cache_dir(char * buf, size_t cap);
+extern "C" void mobiinfer_progressive_boot_kick();
 extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx);
 extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
                                                    int32_t need_mb, int32_t cooldown_ms,
@@ -222,6 +228,14 @@ struct MoeRuntime::Impl {
     std::atomic<int> api_port{0};
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
+    std::thread boot_pacer;
+    std::mutex boot_pacer_mutex;
+    std::condition_variable boot_pacer_cv;
+    bool boot_pacer_stop = false;
+    std::atomic<bool> request_active{false};
+    std::atomic<int> api_active_requests{0};
+    std::atomic<uint64_t> slot_external_seq{0};
+    std::atomic<bool> cancel_requested{false};
     std::mutex failure_mutex;
     std::string worker_failure;
     std::string last_error;
@@ -248,7 +262,7 @@ struct MoeRuntime::Impl {
     std::string reasoning;
     bool reasoning_started = false;
     bool reasoning_closed = false;
-    bool thinking = false;
+    std::atomic<bool> thinking{false};
     bool vision_htp = true;
     bool dspark = true;
     bool cache_prompt = false;
@@ -300,7 +314,313 @@ struct MoeRuntime::Impl {
     bool context_truncated = false;
     std::array<double, 5> last_performance_stats = {0.0, 0.0, 0.0, 0.0, 0.0};
 
+    // Persisted System Prompt `.kvsnap` state (Feature #3A).
+    bool kvsnap_enabled = true;
+    size_t kvsnap_max_entries = 3;
+    uint64_t kvsnap_max_bytes = 256ULL * 1024ULL * 1024ULL;
+    std::string kvsnap_dir_override;
+    std::unique_ptr<mobiinfer::KvSnapStore> kvsnap_store;
+    uint64_t model_file_size = 0;
+    int64_t model_file_mtime_ns = 0;
+    uint64_t draft_file_size = 0;
+    int64_t draft_file_mtime_ns = 0;
+    bool kvsnap_fresh_conversation = true;
+    std::string kvsnap_preloaded_key;
+    std::string kvsnap_preloaded_prefix;
+    uint64_t kvsnap_preloaded_ext_seq = 0;
+
+    bool init_kvsnap_store() {
+        if (!kvsnap_enabled) {
+            kvsnap_store.reset();
+            return false;
+        }
+        std::string root = kvsnap_dir_override;
+        if (root.empty()) {
+            if (const char * env_dir = std::getenv("LLAMA_KVSNAP_DIR"); env_dir && *env_dir) {
+                root = env_dir;
+            }
+        }
+        if (root.empty()) {
+            char buf[1024];
+            if (mobiinfer_get_cache_dir(buf, sizeof(buf)) > 0) {
+                root = std::string(buf) + "/kvsnap";
+            }
+        }
+        if (root.empty()) {
+            kvsnap_store.reset();
+            return false;
+        }
+        mobiinfer::KvSnapConfig cfg{};
+        cfg.max_entries = kvsnap_max_entries;
+        cfg.max_total_bytes = kvsnap_max_bytes;
+        kvsnap_store = std::make_unique<mobiinfer::KvSnapStore>(root, cfg);
+        kvsnap_store->sweep_temp_files();
+        (void) kvsnap_store->evict_to_quota();
+        const auto st = kvsnap_store->stats();
+        LOGi("MoE runtime: kvsnap store ready: dir=%s entries=%zu/%zu bytes=%.2f/%.1f MiB",
+             root.c_str(), st.entry_count, cfg.max_entries,
+             st.total_bytes / (1024.0 * 1024.0), cfg.max_total_bytes / (1024.0 * 1024.0));
+        return true;
+    }
+
+    bool is_cancelled_or_failed() {
+        return cancel_requested.load(std::memory_order_acquire) || failed();
+    }
+
+    bool build_sysprompt_kvsnap_key(const std::string & sys_text,
+                                    bool enable_thinking,
+                                    std::string & out_sys_prefix,
+                                    std::string & out_key) const {
+        if (sys_text.empty() || !server || !worker.joinable() || vision_loaded) {
+            return false;
+        }
+        llama_context * ctx = server->get_llama_context();
+        if (!ctx) {
+            return false;
+        }
+        const auto meta = server->get_meta();
+        common_chat_msg sys_msg;
+        sys_msg.role = "system";
+        sys_msg.content = sys_text;
+        common_chat_templates_inputs inputs;
+        inputs.messages = {sys_msg};
+        inputs.use_jinja = meta.chat_params.use_jinja;
+        inputs.add_generation_prompt = false;
+        inputs.enable_thinking = enable_thinking;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        common_chat_params formatted{};
+        try {
+            formatted = common_chat_templates_apply(meta.chat_params.tmpls.get(), inputs);
+        } catch (const std::exception & e) {
+            LOGw("MoE runtime: kvsnap chat template apply failed (%s); falling back to normal prefill",
+                 e.what());
+            return false;
+        }
+        if (formatted.prompt.empty()) {
+            return false;
+        }
+        out_sys_prefix = formatted.prompt;
+
+        const char * tmpl_raw = llama_model_chat_template(llama_get_model(ctx), nullptr);
+        std::string tmpl_material;
+        if (tmpl_raw) {
+            tmpl_material.assign(tmpl_raw);
+        }
+        tmpl_material.push_back('\0');
+        tmpl_material.append(out_sys_prefix);
+        tmpl_material.push_back('\0');
+        tmpl_material.push_back(enable_thinking ? '1' : '0');
+
+        std::string spec_sig;
+        spec_sig.reserve(48);
+        spec_sig.append(dspark ? "d1:" : "d0:");
+        spec_sig.append(std::to_string(params.speculative.draft.n_max));
+        spec_sig.push_back(':');
+        for (const auto stype : params.speculative.types) {
+            spec_sig.append(std::to_string(static_cast<int>(stype)));
+            spec_sig.push_back(',');
+        }
+
+        mobiinfer::KvSnapFingerprint fp{};
+        fp.model_path = params.model.path;
+        fp.model_size = model_file_size;
+        fp.model_mtime_ns = model_file_mtime_ns;
+        fp.draft_model_path = params.speculative.draft.mparams.path;
+        fp.draft_model_size = fp.draft_model_path.empty() ? 0 : draft_file_size;
+        fp.draft_model_mtime_ns = fp.draft_model_path.empty() ? 0 : draft_file_mtime_ns;
+        fp.speculative_mode = spec_sig;
+        fp.n_ctx = params.n_ctx;
+        fp.kv_type_k = ggml_type_name(params.cache_type_k);
+        fp.kv_type_v = ggml_type_name(params.cache_type_v);
+        fp.kv_paged = kv_paged_active;
+        fp.system_prompt = sys_text;
+        fp.chat_template_hash = mobiinfer::kvsnap_sha256_hex(tmpl_material);
+        out_key = fp.compute_key();
+        return mobiinfer::KvSnapStore::is_valid_key(out_key);
+    }
+
+    bool run_slot_erase_sync() {
+        if (!server || !worker.joinable() || is_cancelled_or_failed()) {
+            return false;
+        }
+        auto rd = server->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
+        task.id = rd.get_new_id();
+        task.slot_action.id_slot = 0;
+        rd.post_task(std::move(task));
+        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        return res && !res->is_error();
+    }
+
+    bool run_slot_restore_sync(const std::string & snap_path,
+                               const std::string & key,
+                               size_t & out_tokens,
+                               size_t & out_bytes,
+                               double & out_ms) {
+        out_tokens = 0;
+        out_bytes = 0;
+        out_ms = 0.0;
+        if (!server || !worker.joinable() || is_cancelled_or_failed() || vision_loaded) {
+            return false;
+        }
+        (void) run_slot_erase_sync();
+        if (is_cancelled_or_failed()) {
+            return false;
+        }
+        auto rd = server->get_response_reader();
+        server_task task(SERVER_TASK_TYPE_SLOT_RESTORE);
+        task.id = rd.get_new_id();
+        task.slot_action.id_slot = 0;
+        task.slot_action.filename = key + ".kvsnap";
+        task.slot_action.filepath = snap_path;
+        rd.post_task(std::move(task));
+        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        if (!res || res->is_error()) {
+            (void) run_slot_erase_sync();
+            return false;
+        }
+        if (auto * sl = dynamic_cast<server_task_result_slot_save_load *>(res.get())) {
+            if (sl->n_tokens == 0 || sl->n_bytes == 0) {
+                (void) run_slot_erase_sync();
+                return false;
+            }
+            out_tokens = sl->n_tokens;
+            out_bytes = sl->n_bytes;
+            out_ms = sl->t_ms;
+            return true;
+        }
+        (void) run_slot_erase_sync();
+        return false;
+    }
+
+    bool run_sysprompt_prefill_and_save_sync(const std::string & sys_prefix,
+                                             const std::string & key) {
+        if (!server || !worker.joinable() || is_cancelled_or_failed() || vision_loaded || !kvsnap_store) {
+            return false;
+        }
+        (void) run_slot_erase_sync();
+        if (is_cancelled_or_failed()) {
+            return false;
+        }
+
+        double prefill_ms = 0.0;
+        int32_t prompt_n = 0;
+        {
+            auto rd = server->get_response_reader();
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = rd.get_new_id();
+            task.cli = true;
+            task.cli_prompt = sys_prefix;
+            task.params.n_predict = 0;
+            task.params.stream = false;
+            task.params.return_progress = false;
+            task.params.cache_prompt = false;
+            task.params.timings_per_token = false;
+            task.params.sampling = params.sampling;
+            task.params.speculative = params.speculative;
+            rd.post_task(std::move(task));
+
+            bool got_final = false;
+            while (auto res = rd.next([this] { return is_cancelled_or_failed(); })) {
+                if (res->is_error()) {
+                    (void) run_slot_erase_sync();
+                    return false;
+                }
+                if (auto * fin = dynamic_cast<server_task_result_cmpl_final *>(res.get())) {
+                    prefill_ms = fin->timings.prompt_ms;
+                    prompt_n = fin->timings.prompt_n;
+                    got_final = true;
+                    break;
+                }
+            }
+            if (is_cancelled_or_failed()) {
+                return false;
+            }
+            if (!got_final || prompt_n < 4) {
+                // Keep slot state if prefill worked, or clean up if nothing ran.
+                return got_final && prompt_n > 0;
+            }
+        }
+
+        const std::string staged_path = kvsnap_store->make_staging_path(key);
+        if (staged_path.empty()) {
+            return true; // Slot 0 still holds the freshly prefilled system prompt.
+        }
+        auto rd = server->get_response_reader();
+        server_task save_task(SERVER_TASK_TYPE_SLOT_SAVE);
+        save_task.id = rd.get_new_id();
+        save_task.slot_action.id_slot = 0;
+        save_task.slot_action.filename = key + ".kvsnap";
+        save_task.slot_action.filepath = staged_path;
+        rd.post_task(std::move(save_task));
+        auto res = rd.next([this] { return is_cancelled_or_failed(); });
+        if (res && !res->is_error()) {
+            if (auto * sl = dynamic_cast<server_task_result_slot_save_load *>(res.get())) {
+                if (sl->n_tokens >= 4 && sl->n_bytes > 0) {
+                    const bool committed = kvsnap_store->commit_staged(key, staged_path, sl->n_tokens);
+                    LOGi("MoE runtime: kvsnap SAVE key=%.12s tokens=%zu bytes=%zu prefill_ms=%.1f save_ms=%.1f committed=%d",
+                         key.c_str(), sl->n_tokens, sl->n_bytes, prefill_ms, sl->t_ms, committed ? 1 : 0);
+                    return true;
+                }
+            }
+        }
+        std::error_code rm_ec;
+        std::filesystem::remove(staged_path, rm_ec);
+        std::filesystem::remove(staged_path + ".dft", rm_ec);
+        LOGw("MoE runtime: kvsnap SAVE failed for key=%.12s (continuing with in-memory prefix)", key.c_str());
+        return !is_cancelled_or_failed();
+    }
+
+    void stop_boot_pacer() {
+        {
+            std::lock_guard<std::mutex> lock(boot_pacer_mutex);
+            boot_pacer_stop = true;
+        }
+        boot_pacer_cv.notify_all();
+        if (boot_pacer.joinable()) {
+            boot_pacer.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(boot_pacer_mutex);
+            boot_pacer_stop = false;
+        }
+    }
+
+    void start_boot_pacer_if_needed() {
+        stop_boot_pacer();
+        if (!server) {
+            return;
+        }
+        llama_context * ctx = server->get_llama_context();
+        if (!ctx || !llama_moe_progressive_boot_pending(ctx)) {
+            return;
+        }
+        boot_pacer = std::thread([this, ctx] {
+            llama_configure_worker_thread("moe-boot-pacer", llama_worker_class::background_io);
+            while (true) {
+                {
+                    std::unique_lock<std::mutex> lock(boot_pacer_mutex);
+                    boot_pacer_cv.wait_for(lock, std::chrono::milliseconds(40), [this] {
+                        return boot_pacer_stop;
+                    });
+                    if (boot_pacer_stop) {
+                        break;
+                    }
+                }
+                if (!llama_moe_progressive_boot_pending(ctx) || failed()) {
+                    break;
+                }
+                if (!request_active.load(std::memory_order_acquire) &&
+                    api_active_requests.load(std::memory_order_acquire) == 0) {
+                    mobiinfer_progressive_boot_kick();
+                    server->wakeup();
+                }
+            }
+        });
+    }
+
     void finish() {
+        request_active.store(false, std::memory_order_release);
         if (!response.empty() || !reasoning.empty()) {
             common_chat_msg msg;
             msg.role = "assistant";
@@ -598,6 +918,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     bool has_cfg_baseless_direct = false;
     bool cfg_chunk_paging = false;
     bool has_cfg_chunk_paging = false;
+    bool cfg_progressive_boot = false;
+    bool has_cfg_progressive_boot = false;
+    int  cfg_boot_window = -1;
+    int  cfg_boot_step_chunks = -1;
     bool cfg_shared_pf_dec_pool = false;
     bool has_cfg_shared_pf_dec_pool = false;
 
@@ -682,6 +1006,21 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_prefill_split = config.value("prefill_split", cfg_prefill_split);
         cfg_moe_hmx_pipeline = config.value("moe_hmx_pipeline", cfg_moe_hmx_pipeline);
         cfg_dflash_sel_cpu = config.value("dflash_sel_cpu", cfg_dflash_sel_cpu);
+        if (config.contains("kvsnap")) {
+            if (config["kvsnap"].is_boolean()) {
+                impl->kvsnap_enabled = config["kvsnap"].get<bool>();
+            } else if (config["kvsnap"].is_number_integer()) {
+                impl->kvsnap_enabled = config["kvsnap"].get<int>() != 0;
+            }
+        }
+        if (config.contains("kvsnap_max_entries") && config["kvsnap_max_entries"].is_number_integer()) {
+            const int v = config["kvsnap_max_entries"].get<int>();
+            if (v >= 1 && v <= 32) impl->kvsnap_max_entries = static_cast<size_t>(v);
+        }
+        if (config.contains("kvsnap_max_mb") && config["kvsnap_max_mb"].is_number_integer()) {
+            const int v = config["kvsnap_max_mb"].get<int>();
+            if (v >= 1 && v <= 1024) impl->kvsnap_max_bytes = static_cast<uint64_t>(v) * 1024ULL * 1024ULL;
+        }
         cfg_ctx_checkpoints = config.value("ctx_checkpoints", cfg_ctx_checkpoints);
         if (config.contains("benchmark_prompt_files") && config["benchmark_prompt_files"].is_array()) {
             for (const auto & item : config["benchmark_prompt_files"]) {
@@ -725,6 +1064,20 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (config.contains("chunk_paging")) {
             has_cfg_chunk_paging = true;
             cfg_chunk_paging = config.value("chunk_paging", false);
+        }
+        if (config.contains("progressive_boot")) {
+            has_cfg_progressive_boot = true;
+            if (config["progressive_boot"].is_boolean()) {
+                cfg_progressive_boot = config["progressive_boot"].get<bool>();
+            } else if (config["progressive_boot"].is_number_integer()) {
+                cfg_progressive_boot = config["progressive_boot"].get<int>() != 0;
+            }
+        }
+        if (config.contains("boot_window") && config["boot_window"].is_number_integer()) {
+            cfg_boot_window = config["boot_window"].get<int>();
+        }
+        if (config.contains("boot_step_chunks") && config["boot_step_chunks"].is_number_integer()) {
+            cfg_boot_step_chunks = config["boot_step_chunks"].get<int>();
         }
         if (config.contains("shared_pf_dec_pool")) {
             has_cfg_shared_pf_dec_pool = true;
@@ -789,6 +1142,28 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_cache_type_v = prop;
             LOGi("debug override: kv_type=%s", prop.c_str());
         }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap"); !prop.empty()) {
+            impl->kvsnap_enabled = (prop != "0" && prop != "false" && prop != "off");
+            LOGi("debug override: kvsnap=%d", impl->kvsnap_enabled ? 1 : 0);
+        }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_max_entries"); !prop.empty()) {
+            const long v = std::strtol(prop.c_str(), nullptr, 10);
+            if (v >= 1 && v <= 32) {
+                impl->kvsnap_max_entries = static_cast<size_t>(v);
+                LOGi("debug override: kvsnap_max_entries=%zu", impl->kvsnap_max_entries);
+            }
+        }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_max_mb"); !prop.empty()) {
+            const long v = std::strtol(prop.c_str(), nullptr, 10);
+            if (v >= 1 && v <= 1024) {
+                impl->kvsnap_max_bytes = static_cast<uint64_t>(v) * 1024ULL * 1024ULL;
+                LOGi("debug override: kvsnap_max_mb=%ld", v);
+            }
+        }
+        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_dir"); !prop.empty()) {
+            impl->kvsnap_dir_override = prop;
+            LOGi("debug override: kvsnap_dir=%s", prop.c_str());
+        }
     }
 
     // Apply runtime.json elastic settings first (honoring explicit false), then
@@ -839,6 +1214,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override(env, "debug.mobiinfer.chunk_budget_chunks", "LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
     apply_debug_env_override(env, "debug.mobiinfer.chunk_max_maps", "LLAMA_MOE_CHUNK_MAX_MAPS");
     apply_debug_env_override(env, "debug.mobiinfer.chunk_prealloc", "LLAMA_MOE_CHUNK_PREALLOC");
+    apply_debug_env_override(env, "debug.mobiinfer.progressive_boot", "LLAMA_MOE_PROGRESSIVE_BOOT");
+    apply_debug_env_override(env, "debug.mobiinfer.boot_window", "LLAMA_MOE_BOOT_WINDOW");
+    apply_debug_env_override(env, "debug.mobiinfer.boot_step_chunks", "LLAMA_MOE_BOOT_STEP_CHUNKS");
     apply_debug_env_override(env, "debug.mobiinfer.chunk_shrink_low_mb", "LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
     apply_debug_env_override(env, "debug.mobiinfer.chunk_grow_high_mb", "LLAMA_MOE_CHUNK_GROW_HIGH_MB");
     apply_debug_env_override(env, "debug.mobiinfer.k8_backings", "LLAMA_MOE_K8_BACKINGS");
@@ -930,18 +1308,41 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
     probe.low_vmem = low_vmem;
     {
+        struct stat st{};
+        if (stat(model.c_str(), &st) == 0 && st.st_size > 0) {
+            probe.dense_bytes = (int64_t) st.st_size;
+            impl->model_file_size = static_cast<uint64_t>(st.st_size);
+            impl->model_file_mtime_ns =
+                static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                static_cast<int64_t>(st.st_mtim.tv_nsec);
+        }
         std::error_code ec;
-        const auto m_sz = std::filesystem::file_size(model, ec);
-        if (!ec && m_sz > 0) probe.dense_bytes = (int64_t) m_sz;
+        if (probe.dense_bytes <= 0) {
+            const auto m_sz = std::filesystem::file_size(model, ec);
+            if (!ec && m_sz > 0) {
+                probe.dense_bytes = (int64_t) m_sz;
+                impl->model_file_size = static_cast<uint64_t>(m_sz);
+            }
+        }
         if (impl->dspark && !resolved_draft_path.empty()) {
-            const auto d_sz = std::filesystem::file_size(resolved_draft_path, ec);
-            if (ec) {
-                LOGw("MoE runtime: cannot determine draft GGUF size '%s': %s (code=%d)",
-                     resolved_draft_path.c_str(), ec.message().c_str(), ec.value());
-            } else if (d_sz == 0) {
-                LOGw("MoE runtime: draft GGUF is empty: '%s'", resolved_draft_path.c_str());
+            struct stat dst{};
+            if (stat(resolved_draft_path.c_str(), &dst) == 0 && dst.st_size > 0) {
+                probe.draft_bytes = (int64_t) dst.st_size;
+                impl->draft_file_size = static_cast<uint64_t>(dst.st_size);
+                impl->draft_file_mtime_ns =
+                    static_cast<int64_t>(dst.st_mtim.tv_sec) * 1000000000LL +
+                    static_cast<int64_t>(dst.st_mtim.tv_nsec);
             } else {
-                probe.draft_bytes = (int64_t) d_sz;
+                const auto d_sz = std::filesystem::file_size(resolved_draft_path, ec);
+                if (ec) {
+                    LOGw("MoE runtime: cannot determine draft GGUF size '%s': %s (code=%d)",
+                         resolved_draft_path.c_str(), ec.message().c_str(), ec.value());
+                } else if (d_sz == 0) {
+                    LOGw("MoE runtime: draft GGUF is empty: '%s'", resolved_draft_path.c_str());
+                } else {
+                    probe.draft_bytes = (int64_t) d_sz;
+                    impl->draft_file_size = static_cast<uint64_t>(d_sz);
+                }
             }
             if (access(resolved_draft_path.c_str(), R_OK) != 0) {
                 const int error = errno;
@@ -1355,6 +1756,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (!std::getenv("LLAMA_MOE_CHUNK_PREALLOC")) {
             env.set("LLAMA_MOE_CHUNK_PREALLOC", "1");
         }
+        if (!std::getenv("LLAMA_MOE_PROGRESSIVE_BOOT")) {
+            const bool enable_pb = has_cfg_progressive_boot ? cfg_progressive_boot : true;
+            env.set_bool("LLAMA_MOE_PROGRESSIVE_BOOT", enable_pb);
+        }
+        if (cfg_boot_window >= 16 && cfg_boot_window <= 256 && !std::getenv("LLAMA_MOE_BOOT_WINDOW")) {
+            env.set_int("LLAMA_MOE_BOOT_WINDOW", cfg_boot_window);
+        }
+        if (cfg_boot_step_chunks >= 1 && cfg_boot_step_chunks <= 32 && !std::getenv("LLAMA_MOE_BOOT_STEP_CHUNKS")) {
+            env.set_int("LLAMA_MOE_BOOT_STEP_CHUNKS", cfg_boot_step_chunks);
+        }
         if (impl->ready && !std::getenv("LLAMA_MOE_PF_PROBATION")) {
             env.set("LLAMA_MOE_PF_PROBATION", "1");
         }
@@ -1631,7 +2042,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 MoeRuntime::~MoeRuntime() {
     // Stop and join the loopback HTTP server first so every in-flight request
     // drains and cancels cleanly before server_context terminates.
+    impl->cancel_requested.store(true, std::memory_order_release);
+    if (impl->server) impl->server->wakeup();
     stopLocalApi();
+    impl->stop_boot_pacer();
     // Disarm pressure first (waking any waiter) and stop the decode owner
     // before unregistering the callback or restoring runtime-managed env vars.
     mobiinfer_pressure_set_elastic(0);
@@ -1802,6 +2216,8 @@ bool MoeRuntime::start() {
         impl->dspark = false;
         impl->params.speculative.types.clear();
         impl->params.speculative.draft.mparams.path.clear();
+        impl->draft_file_size = 0;
+        impl->draft_file_mtime_ns = 0;
         std::tie(loaded, last_attempt_ms) = run_attempt();
     }
     if (!loaded) {
@@ -1842,11 +2258,13 @@ bool MoeRuntime::start() {
             (impl->elastic_active || impl->kv_paged_active) ? &mobiinfer_pressure_owner_cb : nullptr);
     {
         const auto window = moeWindowStats();
+        const int64_t ready_ms = elapsed_ms_since(start_tp);
         LOGi("MoE runtime: expert window: ready=%d dynamic_env=%d width=%d window_mib=%.1f "
-             "full_mib=%.1f pool_mib=%.1f generation=%llu",
+             "full_mib=%.1f pool_mib=%.1f generation=%llu load_ready_ms=%lld",
              window.has_context ? 1 : 0, window.dynamic_window_env ? 1 : 0, window.width,
              window.window_bytes / 1024.0 / 1024.0, window.full_bytes / 1024.0 / 1024.0,
-             window.pool_bytes / 1024.0 / 1024.0, (unsigned long long) window.generation);
+             window.pool_bytes / 1024.0 / 1024.0, (unsigned long long) window.generation,
+             (long long) ready_ms);
     }
     impl->worker = std::thread([this] {
 #ifdef __ANDROID__
@@ -1878,6 +2296,13 @@ bool MoeRuntime::start() {
             impl->fail_worker("Unknown native error");
         }
     });
+    impl->kvsnap_fresh_conversation = impl->messages.empty();
+    impl->kvsnap_preloaded_key.clear();
+    impl->kvsnap_preloaded_prefix.clear();
+    if (!impl->vision_loaded) {
+        impl->init_kvsnap_store();
+    }
+    impl->start_boot_pacer_if_needed();
     return true;
 }
 
@@ -1960,9 +2385,29 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
         };
     };
 
+    auto wrap_chat_handler = [this, wrap_handler](const server_http_context::handler_t & handler) -> server_http_context::handler_t {
+        auto wrapped = wrap_handler(handler);
+        return [this, wrapped](const server_http_req & req) -> server_http_res_ptr {
+            // Track active Local API requests so boot_pacer stays quiet during
+            // external inference, and bump slot_external_seq before & after so
+            // any preloaded UI `.kvsnap` in slot 0 is never assumed still intact.
+            impl->api_active_requests.fetch_add(1, std::memory_order_acq_rel);
+            impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
+            struct ApiSlotGuard {
+                std::atomic<int> * active;
+                std::atomic<uint64_t> * seq;
+                ~ApiSlotGuard() {
+                    seq->fetch_add(1, std::memory_order_acq_rel);
+                    active->fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } guard{&impl->api_active_requests, &impl->slot_external_seq};
+            return wrapped(req);
+        };
+    };
+
     http->get("/health", wrap_handler(routes->get_health));
     http->get("/v1/models", wrap_handler(routes->get_models));
-    http->post("/v1/chat/completions", wrap_handler(routes->post_chat_completions));
+    http->post("/v1/chat/completions", wrap_chat_handler(routes->post_chat_completions));
     http->is_ready.store(true);
     if (!http->start()) return 0;
 
@@ -1992,13 +2437,62 @@ void MoeRuntime::stopLocalApi() {
     impl->api_port.store(0, std::memory_order_release);
 }
 
-void MoeRuntime::setThinking(bool enabled) { impl->thinking = enabled; }
+void MoeRuntime::setThinking(bool enabled) {
+    // Thread-safe atomic update: may be called from Android main/UI thread while
+    // llamaDispatcher runs setSystemPrompt()/submit(). Both sample `thinking` once
+    // and include it in the `.kvsnap` fingerprint key, so toggles naturally miss
+    // any preloaded key without mutating llamaDispatcher-owned strings.
+    impl->thinking.store(enabled, std::memory_order_release);
+}
 
 void MoeRuntime::setSystemPrompt(const std::string & text) {
+    impl->cancel_requested.store(false, std::memory_order_release);
     common_chat_msg msg;
     msg.role = "system";
     msg.content = text;
     impl->messages.push_back(std::move(msg));
+
+    // Preload a validated `.kvsnap` right when a fresh conversation sets its
+    // system prompt (before the user even finishes typing) so submit() pays
+    // 0 ms disk I/O. On cache miss, do NOT block here — Turn 1 submit() will
+    // prefill and persist atomically.
+    if (impl->kvsnap_enabled && impl->kvsnap_store && impl->kvsnap_fresh_conversation &&
+        impl->messages.size() == 1 && !text.empty() && !impl->vision_loaded &&
+        !impl->reader && impl->server && impl->worker.joinable() && !impl->failed()) {
+        const bool enable_thinking = impl->thinking.load(std::memory_order_acquire);
+        std::string sys_prefix;
+        std::string key;
+        if (impl->build_sysprompt_kvsnap_key(text, enable_thinking, sys_prefix, key)) {
+            mobiinfer::KvSnapEntry entry{};
+            if (impl->kvsnap_store->lookup_and_validate(key, entry)) {
+                const uint64_t ext_seq_before = impl->slot_external_seq.load(std::memory_order_acquire);
+                size_t n_toks = 0;
+                size_t n_bytes = 0;
+                double load_ms = 0.0;
+                if (impl->run_slot_restore_sync(entry.snap_path, key, n_toks, n_bytes, load_ms)) {
+                    if (impl->slot_external_seq.load(std::memory_order_acquire) == ext_seq_before) {
+                        impl->kvsnap_preloaded_key = key;
+                        impl->kvsnap_preloaded_prefix = sys_prefix;
+                        impl->kvsnap_preloaded_ext_seq = ext_seq_before;
+                        impl->cache_prompt = true;
+                        LOGi("MoE runtime: kvsnap preload HIT key=%.12s tokens=%zu bytes=%zu load_ms=%.1f",
+                             key.c_str(), n_toks, n_bytes, load_ms);
+                    } else {
+                        impl->kvsnap_preloaded_key.clear();
+                        impl->kvsnap_preloaded_prefix.clear();
+                        impl->cache_prompt = false;
+                    }
+                } else {
+                    LOGw("MoE runtime: kvsnap preload restore failed for key=%.12s; invalidating and falling back",
+                         key.c_str());
+                    impl->kvsnap_store->invalidate(key);
+                    impl->kvsnap_preloaded_key.clear();
+                    impl->kvsnap_preloaded_prefix.clear();
+                    impl->cache_prompt = false;
+                }
+            }
+        }
+    }
 }
 
 void MoeRuntime::addImage(const uint8_t * data, size_t size) {
@@ -2023,6 +2517,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         // Release the text runtime first so two target/draft models never coexist.
         LOGi("MoE runtime: first image: switching to vision runtime; preserving chat history");
         stopLocalApi();
+        impl->stop_boot_pacer();
         mobiinfer_pressure_set_elastic(0);
         mobiinfer_pressure_set_kv_paged(0);
         impl->server->terminate();
@@ -2030,6 +2525,9 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         llama_server_set_moe_pressure_owner_cb(nullptr);
         impl->server.reset();
         impl->cache_prompt = false;
+        impl->kvsnap_fresh_conversation = false;
+        impl->kvsnap_preloaded_key.clear();
+        impl->kvsnap_preloaded_prefix.clear();
         impl->params.mmproj.path = impl->vision_path;
         MoeMemoryProbe vp{};
         MoeMemoryPlan vplan{};
@@ -2080,14 +2578,96 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->reasoning_started = false;
     impl->reasoning_closed = false;
     impl->messages.push_back(std::move(msg));
+    impl->cancel_requested.store(false, std::memory_order_release);
+    const bool enable_thinking = impl->thinking.load(std::memory_order_acquire);
     const auto meta = impl->server->get_meta();
     common_chat_templates_inputs inputs;
     inputs.messages = impl->messages;
     inputs.use_jinja = meta.chat_params.use_jinja;
     inputs.add_generation_prompt = true;
-    inputs.enable_thinking = impl->thinking;
+    inputs.enable_thinking = enable_thinking;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     auto formatted = common_chat_templates_apply(meta.chat_params.tmpls.get(), inputs);
+    impl->request_start = ggml_time_ms();
+    impl->first_token = 0;
+    // Mark active before any `.kvsnap` save/restore so the idle progressive-boot
+    // pacer never injects chunk expansion into the TTFT critical path.
+    impl->request_active.store(true, std::memory_order_release);
+    struct SubmitActiveGuard {
+        std::atomic<bool> * flag = nullptr;
+        ~SubmitActiveGuard() {
+            if (flag) {
+                flag->store(false, std::memory_order_release);
+            }
+        }
+    } active_guard{&impl->request_active};
+
+    // Feature #3A: System Prompt `.kvsnap` persistence on fresh text conversations.
+    // On HIT, slot 0 already holds the system prompt KV+GDN state (preloaded in
+    // setSystemPrompt() or restored here) so the user turn skips system prefill.
+    // On MISS, prefill only the system prefix (n_predict=0), atomically save to
+    // `<cache_dir>/kvsnap/<sha256>.kvsnap`, and immediately reuse it for this turn.
+    if (impl->kvsnap_fresh_conversation) {
+        const bool eligible =
+            impl->kvsnap_enabled && impl->kvsnap_store &&
+            !impl->vision_loaded && impl->files.empty() &&
+            impl->messages.size() == 2 &&
+            impl->messages[0].role == "system" &&
+            !impl->messages[0].content.empty();
+        if (eligible) {
+            std::string sys_prefix;
+            std::string key;
+            if (impl->build_sysprompt_kvsnap_key(impl->messages[0].content, enable_thinking, sys_prefix, key) &&
+                formatted.prompt.size() > sys_prefix.size() &&
+                formatted.prompt.rfind(sys_prefix, 0) == 0) {
+                const bool preload_intact =
+                    impl->kvsnap_preloaded_key == key &&
+                    impl->kvsnap_preloaded_prefix == sys_prefix &&
+                    impl->kvsnap_preloaded_ext_seq == impl->slot_external_seq.load(std::memory_order_acquire);
+                if (preload_intact) {
+                    impl->cache_prompt = true;
+                    LOGi("MoE runtime: kvsnap HIT (preloaded) key=%.12s", key.c_str());
+                } else {
+                    // Any stale preloaded state for another key/thinking mode/API turn must not be reused.
+                    impl->cache_prompt = false;
+                    mobiinfer::KvSnapEntry entry{};
+                    bool restored = false;
+                    if (impl->kvsnap_store->lookup_and_validate(key, entry)) {
+                        size_t n_toks = 0;
+                        size_t n_bytes = 0;
+                        double load_ms = 0.0;
+                        if (impl->run_slot_restore_sync(entry.snap_path, key, n_toks, n_bytes, load_ms)) {
+                            impl->cache_prompt = true;
+                            restored = true;
+                            LOGi("MoE runtime: kvsnap HIT (on-submit) key=%.12s tokens=%zu bytes=%zu load_ms=%.1f",
+                                 key.c_str(), n_toks, n_bytes, load_ms);
+                        } else if (!impl->is_cancelled_or_failed()) {
+                            LOGw("MoE runtime: kvsnap restore failed for key=%.12s; invalidating and falling back",
+                                 key.c_str());
+                            impl->kvsnap_store->invalidate(key);
+                        }
+                    }
+                    if (!restored && !impl->is_cancelled_or_failed() &&
+                        impl->run_sysprompt_prefill_and_save_sync(sys_prefix, key)) {
+                        impl->cache_prompt = true;
+                    }
+                }
+            } else if (!impl->kvsnap_preloaded_key.empty()) {
+                // Template rewrote the system prefix dynamically; do not reuse preloaded slot.
+                impl->cache_prompt = false;
+            }
+        } else if (!impl->kvsnap_preloaded_key.empty()) {
+            impl->cache_prompt = false;
+        }
+        impl->kvsnap_fresh_conversation = false;
+        impl->kvsnap_preloaded_key.clear();
+        impl->kvsnap_preloaded_prefix.clear();
+    }
+
+    if (impl->is_cancelled_or_failed()) {
+        return;
+    }
+
     impl->reader = std::make_unique<server_response_reader>(impl->server->get_response_reader());
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     task.id = impl->reader->get_new_id();
@@ -2104,11 +2684,10 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     task.params.speculative = impl->params.speculative;
     task.params.chat_parser_params = common_chat_parser_params(formatted);
     if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
-    impl->request_start = ggml_time_ms();
-    impl->first_token = 0;
     LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d",
          impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict);
     impl->reader->post_task(std::move(task));
+    active_guard.flag = nullptr; // Ownership transferred to active request until finish().
 }
 
 std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_progress) {
@@ -2195,7 +2774,13 @@ std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_pro
     return {};
 }
 
-void MoeRuntime::cancel() { impl->finish(); }
+void MoeRuntime::cancel() {
+    impl->cancel_requested.store(true, std::memory_order_release);
+    if (impl->server) {
+        impl->server->wakeup();
+    }
+    impl->finish();
+}
 
 void MoeRuntime::reset() {
     cancel();
@@ -2205,6 +2790,9 @@ void MoeRuntime::reset() {
     // SLOT_ERASE rejects multimodal contexts. The next completion instead starts
     // with n_past=0, which clears both target and draft state on the server thread.
     impl->cache_prompt = false;
+    impl->kvsnap_fresh_conversation = true;
+    impl->kvsnap_preloaded_key.clear();
+    impl->kvsnap_preloaded_prefix.clear();
 }
 
 void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
@@ -2238,6 +2826,9 @@ void MoeRuntime::restore(const std::vector<RestoreTurn> & turns) {
     // Force the next submit() to evaluate the whole restored history instead
     // of trying to reuse a (now stale) KV prefix.
     impl->cache_prompt = false;
+    impl->kvsnap_fresh_conversation = false;
+    impl->kvsnap_preloaded_key.clear();
+    impl->kvsnap_preloaded_prefix.clear();
     LOGi("MoE runtime: restore: %zu turns, %zu images", turns.size(), impl->files.size());
 }
 

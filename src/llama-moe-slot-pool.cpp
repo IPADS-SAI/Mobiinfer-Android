@@ -279,6 +279,9 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     {
         chunk_paging_watermarks_explicit = !env.chunk_grow_high_mb_raw.empty() || !env.chunk_shrink_low_mb_raw.empty();
         chunk_paging_prealloc = env.chunk_prealloc;
+        chunk_paging_progressive_boot = env.chunk_progressive_boot;
+        chunk_paging_boot_window = env.chunk_boot_window();
+        chunk_paging_boot_step_chunks = env.chunk_boot_step_chunks();
         const int32_t hi = env.chunk_grow_high_mb();
         const int32_t lo = env.chunk_shrink_low_mb();
         if (lo >= hi) {
@@ -982,6 +985,7 @@ void llama_moe_slot_runtime::impl::clear_chunk_paging_state() {
     chunk_paging_layers.clear();
     chunk_paging_layer_slot.clear();
     chunk_paging_base_chunks = 0;
+    progressive_boot.reset();
 }
 
 
@@ -1414,7 +1418,10 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
 
     // 可选 init 预分配（LLAMA_MOE_CHUNK_PREALLOC=1）：把预算内的 growth chunk 在 load 阶段
     // 跨层 round-robin 均匀分配映射，消除 Turn 1 冷启动 miss 与逐 token alloc 抖动；
-    // 每分 2 块（~92 MiB）实时复查 MemAvailable，若加载途中内存逼近 1.2 GiB 立刻刹车停手。
+    // 当开启渐进式冷启动（LLAMA_MOE_PROGRESSIVE_BOOT=1）时，仅在 load 阶段同步分配到
+    // W_boot（默认 64 slot）以实现 <1s 就绪，剩余 growth chunk 按完全相同的熵权顺序
+    // 存入 progressive_boot 队列，随后在空闲/安全边界平滑扩至满额 W=176。
+    progressive_boot.reset();
     if (chunk_paging_prealloc && !restoring_at_boundary &&
         chunk_paging_pool_chunks_eff == 0 && !chunk_paging_alloc_blocked) {
         const int64_t t_pre_start = now_ns();
@@ -1444,84 +1451,34 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
             pre_bytes += b;
             return true;
         };
-        if (any_evict_weight && prealloc_cap_chunks < max_total_chunks) {
-            // Non-uniform entropy-weighted prealloc: first lift every layer to the highest
-            // uniform safety floor supported by budget (3 chunks when budget >= 3*n_pl, else
-            // 2 chunks), then distribute remaining chunks greedily by largest scaled target
-            // deficit so hot early/tail layers reach 4 chunks within the exact same RAM.
-            std::vector<int32_t> res_c((size_t) n_pl, (int32_t) base_n);
-            int32_t floor_c = (int32_t) base_n;
-            if (chunks >= 3 && prealloc_cap_chunks >= n_pl * 3) {
-                floor_c = std::max<int32_t>(floor_c, 3);
-            } else if (chunks >= 2 && prealloc_cap_chunks >= n_pl * 2) {
-                floor_c = std::max<int32_t>(floor_c, 2);
-            }
-            if (floor_c > (int32_t) base_n) {
-                for (int32_t g = (int32_t) base_n; g < floor_c && !chunk_paging_alloc_blocked && !ram_stopped; ++g) {
-                    for (int32_t oi = 0; oi < n_pl && !chunk_paging_alloc_blocked; ++oi) {
-                        const int32_t pl = prealloc_order[(size_t) oi];
-                        if (!try_prealloc_one(pl, g)) break;
-                        res_c[(size_t) pl] = g + 1;
-                    }
-                }
-            }
-            double sum_wt = 0.0;
-            int32_t n_wt = 0;
-            for (int32_t pl = 0; pl < n_pl; ++pl) {
-                if (target_wt[(size_t) pl] > 0) {
-                    sum_wt += (double) target_wt[(size_t) pl];
-                    ++n_wt;
-                }
-            }
-            const double mean_wt = n_wt > 0 ? sum_wt / (double) n_wt : 100.0;
-            const double avg_slots = (double) prealloc_cap_chunks * (double) chunk_slots / (double) std::max(1, n_pl);
-            std::vector<double> desired_slots((size_t) n_pl, avg_slots);
-            for (int32_t pl = 0; pl < n_pl; ++pl) {
-                const double w = target_wt[(size_t) pl] > 0 ? (double) target_wt[(size_t) pl] : mean_wt;
-                desired_slots[(size_t) pl] = w * (avg_slots / mean_wt);
-            }
-            while (!chunk_paging_alloc_blocked && !ram_stopped && pager->resident_chunks() < prealloc_cap_chunks) {
-                int32_t best_pl = -1;
-                double best_def = -1e18;
-                for (int32_t pl = 0; pl < n_pl; ++pl) {
-                    if (res_c[(size_t) pl] >= chunks) continue;
-                    const double def = desired_slots[(size_t) pl] - (double) res_c[(size_t) pl] * (double) chunk_slots;
-                    if (best_pl < 0 || def > best_def + 1e-6 ||
-                        (std::abs(def - best_def) <= 1e-6 && evict_prio[(size_t) pl] < evict_prio[(size_t) best_pl])) {
-                        best_pl = pl;
-                        best_def = def;
-                    }
-                }
-                if (best_pl < 0) break;
-                if (!try_prealloc_one(best_pl, res_c[(size_t) best_pl])) break;
-                ++res_c[(size_t) best_pl];
-            }
-            int32_t min_c = chunks, max_c = 0;
-            for (int32_t c : res_c) {
-                min_c = std::min(min_c, c);
-                max_c = std::max(max_c, c);
-            }
-            moe_log("chunk-paging: non-uniform prealloc chunks/layer range=[%d..%d] (slots=[%d..%d], cap=%d)",
-                    (int) min_c, (int) max_c, (int) (min_c * chunk_slots), (int) (max_c * chunk_slots),
-                    (int) prealloc_cap_chunks);
-        } else {
-            for (int32_t g = (int32_t) base_n; g < chunks && !chunk_paging_alloc_blocked && !ram_stopped; ++g) {
-                for (int32_t oi = 0; oi < n_pl && !chunk_paging_alloc_blocked; ++oi) {
-                    const int32_t pl = prealloc_order[(size_t) oi];
-                    if (!try_prealloc_one(pl, g)) break;
-                }
-            }
+
+        llama_moe::progressive_boot_config pb_cfg{};
+        pb_cfg.enabled           = chunk_paging_progressive_boot;
+        pb_cfg.boot_window_slots = chunk_paging_boot_window;
+        pb_cfg.step_chunks       = chunk_paging_boot_step_chunks;
+        const auto plan = llama_moe::plan_progressive_boot(
+                n_pl, (int32_t) base_n, (int32_t) chunks, (int32_t) chunk_slots,
+                prealloc_cap_chunks, prealloc_order, target_wt, evict_prio,
+                any_evict_weight, pb_cfg);
+
+        for (const auto & op : plan.sync_ops) {
+            if (chunk_paging_alloc_blocked || ram_stopped) break;
+            if (!try_prealloc_one(op.pl, op.chunk)) break;
         }
         if (ram_stopped && pager->resident_chunks() < chunk_paging_full_budget_chunks) {
             chunk_paging_budget_chunks = pager->resident_chunks();
             pager->set_budget(chunk_paging_budget_chunks);
+        } else if (pb_cfg.enabled && !plan.deferred_ops.empty() && !chunk_paging_alloc_blocked) {
+            progressive_boot.arm(plan.deferred_ops, plan.target_chunks, t_pre_start);
         }
-        moe_log("chunk-paging: prealloc %d growth chunk(s) (%.2f MiB) in %.1f ms -> resident=%d/%d (mapped=%.2f MiB, ram_stopped=%d)",
+        moe_log("chunk-paging: prealloc %d growth chunk(s) (%.2f MiB) in %.1f ms -> resident=%d/%d (mapped=%.2f MiB, ram_stopped=%d, progressive_deferred=%zu, boot_w=%d)",
                 (int) pre_count, pre_bytes / 1024.0 / 1024.0,
                 (now_ns() - t_pre_start) / 1e6,
                 (int) pager->resident_chunks(), (int) chunk_paging_full_budget_chunks,
                 chunk_paging_mapped_bytes / 1024.0 / 1024.0,
-                ram_stopped ? 1 : 0);
+                ram_stopped ? 1 : 0,
+                progressive_boot.remaining(),
+                pb_cfg.enabled ? (int) (plan.boot_chunks_per_layer * chunk_slots) : (int) width);
     }
 
     moe_log("chunk-paging: on layers=%d width=%d slots/chunk=%d chunks/layer=%d "
@@ -2874,6 +2831,19 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
                     (long long) chunk_paging_tick_seq, spare, global_spare_target);
         }
     }
+    if (progressive_boot.pending() && !chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow &&
+        ops < chunk_paging_ops_max && (!deadline || now_ns() < deadline)) {
+        const int32_t tick_boot_cap = std::min<int32_t>(2, std::max<int32_t>(1, chunk_paging_ops_max - ops));
+        const int32_t rem_ms = deadline > 0
+                ? (int32_t) std::max<int64_t>(1, (deadline - now_ns()) / 1000000LL)
+                : 0;
+        const int64_t boot_bytes = progressive_boot_step(tick_boot_cap, rem_ms);
+        if (boot_bytes > 0) {
+            alloc_bytes += (size_t) boot_bytes;
+            total += boot_bytes;
+            ++ops;
+        }
+    }
     if (ops > 0) {
         mark_all_stage2_tables_dirty();
     }
@@ -2950,6 +2920,90 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
                 (unsigned long long) window_generation);
     }
     return total;
+}
+
+
+
+bool llama_moe_slot_runtime::impl::progressive_boot_pending() const {
+    return progressive_boot.pending();
+}
+
+
+
+int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, int32_t max_ms) {
+    if (!chunk_paging || !pager || !progressive_boot.pending() ||
+        chunk_paging_alloc_blocked || decode_active.load(std::memory_order_relaxed) != 0) {
+        return 0;
+    }
+    if (!in_shared_tick) {
+        lookahead.drain();
+        drain_prefill_workers(true);
+    }
+    const int32_t limit = max_chunks > 0 ? max_chunks : chunk_paging_boot_step_chunks;
+    const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);
+    static constexpr int64_t kBootSafetyReserveKiB = 1200ll * 1024;
+    int32_t target_cap = progressive_boot.target_chunks();
+    const int32_t live_budget = pager->budget();
+    if (live_budget > 0) {
+        target_cap = target_cap > 0 ? std::min(target_cap, live_budget) : live_budget;
+    }
+    if (target_cap > 0 && pager->resident_chunks() >= target_cap) {
+        progressive_boot.cancel();
+        return 0;
+    }
+    int32_t step_checked = 0;
+
+    const auto res = progressive_boot.run_step(
+            limit, max_ms,
+            [&](int32_t pl, int32_t g) {
+                return pager->resident(pl, g);
+            },
+            [&]() {
+                if (chunk_paging_alloc_blocked) {
+                    return false;
+                }
+                if (target_cap > 0 && pager->resident_chunks() >= target_cap) {
+                    return false;
+                }
+                if ((step_checked++ & 1) == 0) {
+                    const long avail_kb = pressure_read_avail_kb();
+                    if (avail_kb >= 0 && avail_kb - chunk_kb < kBootSafetyReserveKiB) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            [&](int32_t pl, int32_t g) -> size_t {
+                if (pl < 0 || (size_t) pl >= chunk_paging_layers.size()) {
+                    return 0;
+                }
+                return k8_alloc_chunk((size_t) chunk_paging_layers[(size_t) pl], g, "progressive-boot");
+            },
+            []() { return now_ns(); });
+
+    if (res.ram_stopped && pager->resident_chunks() < chunk_paging_full_budget_chunks) {
+        chunk_paging_budget_chunks = pager->resident_chunks();
+        pager->set_budget(chunk_paging_budget_chunks);
+    }
+    if (res.allocated_chunks > 0) {
+        mark_all_stage2_tables_dirty();
+    }
+    if (res.completed_now) {
+        const double total_ms = progressive_boot.start_ns() > 0
+                ? (now_ns() - progressive_boot.start_ns()) / 1e6
+                : 0.0;
+        moe_log("chunk-paging: progressive-boot complete: expanded %d chunk(s) (%.2f MiB) in %.1f ms -> resident=%d/%d (mapped=%.2f MiB, ram_stopped=%d)",
+                (int) progressive_boot.total_allocated_chunks(),
+                progressive_boot.total_allocated_bytes() / 1024.0 / 1024.0,
+                total_ms,
+                (int) pager->resident_chunks(), (int) chunk_paging_full_budget_chunks,
+                chunk_paging_mapped_bytes / 1024.0 / 1024.0,
+                res.ram_stopped ? 1 : 0);
+        if (prewarm_enabled && !prewarm_ready && !model.moe_phase_reuse() && !in_shared_tick) {
+            prewarm_windows(-1);
+        }
+    }
+    return (int64_t) res.allocated_bytes;
 }
 
 

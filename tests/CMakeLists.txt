@@ -560,4 +560,19 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_link_libraries(test-server-e2e-smoke PRIVATE server-context llama llama-common cpp-httplib Threads::Threads)
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
+
+    add_executable(test-moe-kvsnap-progressive-boot
+        test-moe-kvsnap-progressive-boot.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/moe_kvsnap.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/llama-moe-env.cpp)
+    target_compile_features(test-moe-kvsnap-progressive-boot PRIVATE cxx_std_17)
+    target_compile_definitions(test-moe-kvsnap-progressive-boot PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(test-moe-kvsnap-progressive-boot PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)
+    target_link_libraries(test-moe-kvsnap-progressive-boot PRIVATE server-context llama llama-common Threads::Threads)
+    llama_test(test-moe-kvsnap-progressive-boot)
+    set_tests_properties(test-moe-kvsnap-progressive-boot PROPERTIES TIMEOUT 30)
 endif()

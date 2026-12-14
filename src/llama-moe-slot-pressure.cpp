@@ -1587,8 +1587,14 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
                     if (deficit_bytes == 0 || freed >= deficit_bytes) break;
                 }
                 if (n_freed > 0) {
-                    // 收紧 pager 预算到当前常驻数，避免随后解码 tick 立刻抢回已释放内存。
-                    pager->set_budget(pager->resident_chunks());
+                    // Cancel any pending progressive boot and tighten both pager and
+                    // runtime budgets to current resident count so neither progressive
+                    // boot nor subsequent decode ticks re-allocate freed chunks (thrash).
+                    if (progressive_boot.pending()) {
+                        progressive_boot.cancel();
+                    }
+                    chunk_paging_budget_chunks = pager->resident_chunks();
+                    pager->set_budget(chunk_paging_budget_chunks);
                     const double rel_ms = (now_ns() - t_rel) / 1e6;
                     moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
                             (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
@@ -1596,6 +1602,9 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
                 }
             }
             if (freed > 0) {
+                if (progressive_boot.pending()) {
+                    progressive_boot.cancel();
+                }
                 // 成功收缩：下一次释放要等 cooldown；恢复从"现在"起算等待期，
                 // 不允许紧接着的增长绕过去。
                 llama_moe::pressure_note_release(gate_state, now, cooldown_us);

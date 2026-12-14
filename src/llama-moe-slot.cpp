@@ -1715,6 +1715,14 @@ int64_t llama_moe_slot_runtime::pressure_step(int32_t low_mb, int32_t high_mb,
     return pimpl->pressure_step(low_mb, high_mb, need_mb, cooldown_ms);
 }
 
+bool llama_moe_slot_runtime::progressive_boot_pending() const {
+    return pimpl->progressive_boot_pending();
+}
+
+int64_t llama_moe_slot_runtime::progressive_boot_step(int32_t max_chunks, int32_t max_ms) {
+    return pimpl->progressive_boot_step(max_chunks, max_ms);
+}
+
 size_t llama_moe_slot_runtime::release_window_slabs(size_t target_bytes) {
     if (pimpl->env.k8_view) {
         moe_log("K8-view MVP: release_window_slabs rejected（K8 层不支持 release）");

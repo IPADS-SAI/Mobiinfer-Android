@@ -2645,6 +2645,14 @@ private:
 
                     const llama_tokens & tokens = slot->prompt.tokens.get_tokens();
                     const size_t nwrite = llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), token_count);
+                    if (nwrite > 0 && ctx_dft) {
+                        const std::string dft_path = filepath + ".dft";
+                        const size_t dft_nwrite = llama_state_seq_save_file(
+                                ctx_dft.get(), dft_path.c_str(), slot->id, tokens.data(), token_count);
+                        if (dft_nwrite == 0) {
+                            std::remove(dft_path.c_str());
+                        }
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -2684,15 +2692,49 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    // Clear any prior KV / indexer / recurrent / draft state on this slot BEFORE
+                    // loading the snapshot so dirty cells or non-zero ring heads from a previous
+                    // conversation (e.g. an in-session New Chat under paged KV) can never linger
+                    // alongside restored prefix cells.
+                    if (slots.size() == 1) {
+                        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                        if (ctx_dft) {
+                            llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+                        }
+                    } else {
+                        common_context_seq_rm(ctx_tgt, slot->id, -1, -1);
+                        if (ctx_dft) {
+                            common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
+                        }
+                    }
+
                     llama_tokens tokens;
                     tokens.resize(slot->n_ctx);
                     size_t token_count = 0;
                     size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
                     if (nread == 0) {
+                        common_context_seq_rm(ctx_tgt, slot->id, -1, -1);
+                        if (ctx_dft) {
+                            common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
+                        }
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
                         slot->prompt.checkpoints.clear();
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
+                    }
+                    if (ctx_dft) {
+                        const std::string dft_path = filepath + ".dft";
+                        std::error_code dft_ec;
+                        if (std::filesystem::is_regular_file(dft_path, dft_ec)) {
+                            llama_tokens dft_tokens(slot->n_ctx);
+                            size_t dft_token_count = 0;
+                            const size_t dft_nread = llama_state_seq_load_file(
+                                    ctx_dft.get(), dft_path.c_str(), slot->id,
+                                    dft_tokens.data(), dft_tokens.size(), &dft_token_count);
+                            if (dft_nread == 0 || dft_token_count != token_count) {
+                                common_context_seq_rm(ctx_dft.get(), slot->id, -1, -1);
+                            }
+                        }
                     }
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
@@ -3598,7 +3640,22 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // Exact recurrent/hybrid tail continuation: when the entire cached slot
+                                // matches a strict prefix of the incoming prompt (so [TAG_PROMPT_LOGITS]
+                                // will NOT decrement n_past) and non-SWA memory sits at pos_min == pos_max
+                                // == pos_next - 1 (e.g. after SLOT_RESTORE on a hybrid GDN model), no
+                                // rollback is required and the next token can decode directly at pos_next.
+                                const bool exact_recr_tail =
+                                    n_swa == 0 &&
+                                    n_past > 0 &&
+                                    !slot.prompt.tokens.empty() &&
+                                    pos_next == n_past &&
+                                    n_past == slot.prompt.n_tokens() &&
+                                    n_past < slot.task->n_tokens() &&
+                                    pos_min == pos_next - 1 &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == pos_next - 1;
+
+                                if (pos_min >= pos_min_thold && !exact_recr_tail) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
