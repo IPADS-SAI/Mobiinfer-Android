@@ -161,4 +161,15 @@ static inline bool htp_kparams_solve_upscale(
     return htp_kparams_solve_upscale(sess, op->src[0], op, kparams);
 }
 
+bool htp_kparams_solve_top_k_mask(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * mask,
+    const struct ggml_tensor * top_k,
+    const struct ggml_tensor * score,
+    const struct ggml_tensor * blocks,
+    const struct ggml_tensor * extra,
+    const struct ggml_tensor * dst,
+    struct htp_top_k_mask_kernel_params * kparams
+);
+
 #endif // HTP_KPARAMS_H

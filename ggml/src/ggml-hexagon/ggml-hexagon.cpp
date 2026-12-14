@@ -2434,6 +2434,24 @@ struct ggml_hexagon_opbatch {
                     sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
+
+    bool try_fuse_top_k_mask() {
+        if (n_ops < 4 || n_tens + 2u > n_tens_max) return false;
+        uint32_t flags_buf[4];
+        const unsigned int start = n_ops - 4u;
+        for (unsigned int i = 0; i < 4u; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = 4u;
+        if (!htp_fusion_try_fuse_top_k_mask(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused top-k-mask %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
 };
 
 struct ggml_hexagon_registry {
@@ -2914,7 +2932,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     } else if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
         op_batch->try_fuse_conv_snap();
     } else if (opt_opfusion && node.opcode == HTP_OP_ADD) {
-        op_batch->try_fuse_dflash2_conv();
+        if (!op_batch->try_fuse_top_k_mask()) {
+            op_batch->try_fuse_dflash2_conv();
+        }
     }
 }
 

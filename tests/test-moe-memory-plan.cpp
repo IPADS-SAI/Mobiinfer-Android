@@ -437,11 +437,83 @@ static void test_monotonicity_and_special_models() {
     CHECK(plan.cache_slots + plan.prefetch <= plan.n_expert, "expert window must fit the model");
 }
 
+static void test_mixed_quant_bundle() {
+    // mix12_hybrid: 12 sensitive layers (including layer 0) at Q3_K compact (~384 MiB),
+    // 28 layers at Q2_K (~252 MiB). Average layer size = (12*384 + 28*252)/40 = 291.6 MiB < 300 MiB,
+    // even though layer0_bytes = 384 MiB > 300 MiB.
+    auto make_mix12 = [](int budget_mb, int64_t ram_gb, bool elastic) {
+        MoeMemoryProbe p = make_qwen4_q2k(budget_mb, ram_gb, elastic);
+        const int64_t q3k_layer = 402653184LL; // 384 MiB (layer 0 is Q3_K)
+        const int64_t q2k_layer = 264241152LL; // 252 MiB
+        p.layer0_bytes = q3k_layer;
+        p.total_expert_bytes = 12LL * q3k_layer + 28LL * q2k_layer;
+        return p;
+    };
+
+    // Elastic 16G & 12G: avg < 300 MiB unlocks Q2_K u1024/b1024/2-bank elastic tier on 16G
+    // and u256/b512/1-bank on 12G, with valid K=4 chunks
+    {
+        const auto q2    = moe_plan_memory(make_qwen4_q2k(10200, 16, /*elastic=*/true));
+        const auto mix12 = moe_plan_memory(make_mix12(10200, 16, /*elastic=*/true));
+        const auto q3    = moe_plan_memory(make_qwen4_q3k(10200, 16, /*elastic=*/true));
+        CHECK(mix12.ubatch == 1024 && mix12.batch == 1024 && mix12.prefill_banks == 2,
+              "mix12 16G elastic u=%d b=%d banks=%d", mix12.ubatch, mix12.batch, mix12.prefill_banks);
+        CHECK(mix12.chunk.k == 4 && mix12.chunk.total_slots == mix12.total_slots,
+              "mix12 16G elastic K=%d total=%d", mix12.chunk.k, mix12.total_slots);
+        CHECK(q2.total_slots > mix12.total_slots && mix12.total_slots > q3.total_slots,
+              "mix12 16G ordering: Q2=%d > mix12=%d > Q3=%d",
+              q2.total_slots, mix12.total_slots, q3.total_slots);
+        CHECK(mix12.estimated_bytes <= 10200LL * kDecMB,
+              "mix12 16G elastic within decimal 10.2 GB (est=%.2f GB)", mix12.estimated_bytes / 1e9);
+
+        const auto mix12_12g = moe_plan_memory(make_mix12(8500, 12, /*elastic=*/true));
+        CHECK(mix12_12g.ubatch == 256 && mix12_12g.chunk.k == 4 && mix12_12g.estimated_bytes <= 8500LL * kDecMB,
+              "mix12 12G elastic u=%d K=%d total=%d est=%.2f GB",
+              mix12_12g.ubatch, mix12_12g.chunk.k, mix12_12g.total_slots, mix12_12g.estimated_bytes / 1e9);
+    }
+
+    // Non-elastic 16G Qwen4: avg < 300 MiB still qualifies for u1024/b1024/2-bank tier
+    {
+        const auto mix12_oob = moe_plan_memory(make_mix12(10200, 16, /*elastic=*/false));
+        CHECK(mix12_oob.ubatch == 1024 && mix12_oob.batch == 1024 && mix12_oob.prefill_banks == 2,
+              "mix12 16G non-elastic u=%d b=%d banks=%d",
+              mix12_oob.ubatch, mix12_oob.batch, mix12_oob.prefill_banks);
+        CHECK(mix12_oob.estimated_bytes <= 10200LL * kDecMB,
+              "mix12 16G non-elastic fits budget (est=%.2f GB)", mix12_oob.estimated_bytes / 1e9);
+    }
+
+    // Predominantly Q3_K mix (28 Q3_K + 12 Q2_K -> avg ~344 MiB >= 300 MiB) stays in Q3 u512 tier (not Q2 u1024)
+    {
+        MoeMemoryProbe p = make_qwen4_q2k(10200, 16, /*elastic=*/false);
+        const int64_t q3k_layer = 402653184LL;
+        const int64_t q2k_layer = 264241152LL;
+        p.layer0_bytes = q2k_layer; // even if layer 0 happens to be Q2_K!
+        p.total_expert_bytes = 28LL * q3k_layer + 12LL * q2k_layer;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.ubatch == 512 && plan.batch == 1024 && plan.prefill_banks == 2,
+              "heavy-Q3 mix stays in Q3 u512 tier (u=%d b=%d banks=%d)",
+              plan.ubatch, plan.batch, plan.prefill_banks);
+    }
+
+    // Non-Qwen4 mixed-quant (e.g. MiniCPM mix12): avg < 300 MiB promotes to u256 on 8500 MB
+    {
+        MoeMemoryProbe p = make_minicpm_q2k(8500, 12, /*elastic=*/true);
+        const int64_t q3k_layer = 402653184LL;
+        const int64_t q2k_layer = 264241152LL;
+        p.layer0_bytes = q3k_layer;
+        p.total_expert_bytes = 12LL * q3k_layer + 28LL * q2k_layer;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.ubatch == 256 && plan.batch == 512 && plan.chunk.k == 4,
+              "MiniCPM mix12 elastic u=%d b=%d K=%d", plan.ubatch, plan.batch, plan.chunk.k);
+    }
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();
     test_monotonicity_and_special_models();
+    test_mixed_quant_bundle();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
