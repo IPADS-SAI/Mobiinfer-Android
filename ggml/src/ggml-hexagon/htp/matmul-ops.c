@@ -2840,6 +2840,65 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
     }
 }
 
+// 1-row F32 weight dot-product + fast sigmoid (e.g. ffn_gate_inp_shexp [K,1] @ cur [K,M] -> [1,M]).
+// Marked noinline to prevent HVX register spill into caller pipelines and ensure 0 cur_qf32 on <v81.
+static __attribute__((noinline)) void hvx_mm_sigmoid_1row_f32(
+        float * restrict dst,
+        uint32_t dst_stride_elms,
+        const float * restrict vtcm_w,
+        const float * restrict vtcm_act,
+        uint32_t act_stride_elms,
+        uint32_t k,
+        uint32_t n_rows) {
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+    float dots[32] __attribute__((aligned(128)));
+
+    for (uint32_t r0 = 0; r0 < n_rows; r0 += 32u) {
+        const uint32_t cnt = MIN(32u, n_rows - r0);
+        for (uint32_t j = 0; j < cnt; ++j) {
+            flat_vec_dot_f32_f32_aa_1x1(k, &dots[j], vtcm_w, vtcm_act + (size_t) (r0 + j) * act_stride_elms);
+        }
+        for (uint32_t j = cnt; j < 32u; ++j) {
+            dots[j] = 0.0f;
+        }
+        const HVX_Vector v_in  = *(const HVX_Vector *) dots;
+        const HVX_Vector v_sig = hvx_vec_fast_sigmoid_f32_guard(v_in, v_one, v_max_exp, v_min_exp);
+        *(HVX_Vector *) dots = v_sig;
+        for (uint32_t j = 0; j < cnt; ++j) {
+            dst[(size_t) (r0 + j) * dst_stride_elms] = dots[j];
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_mm_apply_sigmoid_inplace_f32(
+        float * restrict dst,
+        uint32_t ne0,
+        uint32_t n_rows,
+        uint32_t dst_stride_elms) {
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+    float tmp[32] __attribute__((aligned(128)));
+
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        float * row = dst + (size_t) r * dst_stride_elms;
+        uint32_t c = 0;
+        for (; c + 32u <= ne0; c += 32u) {
+            const HVX_Vector v = hvx_vmemu(row + c);
+            hvx_vmemu(row + c) = hvx_vec_fast_sigmoid_f32_guard(v, v_one, v_max_exp, v_min_exp);
+        }
+        if (c < ne0) {
+            const uint32_t rem = ne0 - c;
+            memcpy(tmp, row + c, rem * sizeof(float));
+            memset(tmp + rem, 0, (32u - rem) * sizeof(float));
+            *(HVX_Vector *) tmp = hvx_vec_fast_sigmoid_f32_guard(*(const HVX_Vector *) tmp, v_one, v_max_exp, v_min_exp);
+            memcpy(row + c, tmp, rem * sizeof(float));
+        }
+    }
+}
+
 static int hvx_mm_matmul(struct htp_ops_context * octx) {
     htp_matmul_tensors_preamble;
 
@@ -2850,12 +2909,58 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
     struct htp_mm_context * mmctx = &mmctx_struct;
     mmctx->octx = octx;
     mmctx->act = act;
+    const bool is_swiglu_mm = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MM);
+    const bool is_sigmoid   = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SIGMOID);
+    const struct htp_tensor * restrict act_up = is_swiglu_mm ? octx->src[3] : NULL;
+    mmctx->act_up = act_up;
 
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
 
     const uint32_t src0_nrows = ne01;
     const uint32_t act_nrows  = ne11 * ne12 * ne13;
     mmctx->act_nrows = act_nrows;
+
+    // Fast path for 1-row F32 MUL_MAT + SIGMOID (shared_gate = sigmoid(ffn_gate_inp_shexp @ cur)):
+    // zero work_queue_run overhead, single VTCM DMA of weight (8 KiB) + act (m * 8 KiB).
+    if (is_sigmoid && src0_nrows == 1u && kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM &&
+        src0->type == HTP_TYPE_F32 && act->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F32 &&
+        !src2 && ne02 == 1u && ne03 == 1u && ne12 == 1u && ne13 == 1u && octx->ctx->mdev.count <= 1u) {
+        const size_t row_bytes        = (size_t) ne10 * sizeof(float);
+        const size_t row_stride_bytes = hex_round_up(row_bytes, 128);
+        const size_t w_bytes          = row_stride_bytes;
+        const size_t need_act_max     = (size_t) act_nrows * row_stride_bytes;
+        if (w_bytes + row_stride_bytes <= octx->ctx->vtcm_size) {
+            uint8_t * const base   = (uint8_t *) octx->ctx->vtcm_base;
+            float   * const vtcm_w = (float *) base;
+            float   * const vtcm_a = (float *) (base + w_bytes);
+            const uint32_t max_chunk = (uint32_t) ((octx->ctx->vtcm_size - w_bytes) / row_stride_bytes);
+            const uint32_t chunk_rows = MIN(act_nrows, max_chunk);
+            dma_queue * dma0 = octx->ctx->dma[0];
+
+            dma_queue_push(dma0, dma_make_data(vtcm_w, src0->data), row_stride_bytes, src0->nb[1], row_bytes, 1u);
+            dma_queue_pop(dma0);
+
+            const uint32_t act_stride_elms = (uint32_t) (row_stride_bytes / sizeof(float));
+            const uint32_t dst_stride_elms = (uint32_t) (dst->nb[1] / sizeof(float));
+            float * const dst_ptr          = (float *) (uintptr_t) dst->data;
+
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+            for (uint32_t m0 = 0; m0 < act_nrows; m0 += chunk_rows) {
+                const uint32_t cur_m = MIN(act_nrows - m0, chunk_rows);
+                if (act->nb[1] == row_bytes && row_stride_bytes == row_bytes && need_act_max <= octx->ctx->vtcm_size - w_bytes) {
+                    dma_queue_push(dma0, dma_make_data(vtcm_a, act->data + (uint64_t) m0 * act->nb[1]),
+                                   cur_m * row_bytes, cur_m * row_bytes, cur_m * row_bytes, 1u);
+                } else {
+                    dma_queue_push(dma0, dma_make_data(vtcm_a, act->data + (uint64_t) m0 * act->nb[1]),
+                                   row_stride_bytes, act->nb[1], row_bytes, cur_m);
+                }
+                dma_queue_pop(dma0);
+                hvx_mm_sigmoid_1row_f32(dst_ptr + (size_t) m0 * dst_stride_elms, dst_stride_elms,
+                                        vtcm_w, vtcm_a, act_stride_elms, ne10, cur_m);
+            }
+            return HTP_STATUS_OK;
+        }
+    }
 
     uint32_t src0_row_start = 0;
     uint32_t src0_row_end   = src0_nrows;
@@ -2988,10 +3093,14 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
     mmctx->vtcm_src0_size_per_hvx = fastdiv(L.src0_bytes, &octx->n_hvx_div);
     mmctx->vtcm_dst_size_per_hvx  = fastdiv(L.dst_bytes, &octx->n_hvx_div);
 
-    const size_t vtcm_size = L.total_bytes;
+    size_t vtcm_size = L.total_bytes;
+    if (act_up) {
+        const size_t stage_bytes = htp_mm_hvx_swiglu_stage_bytes(ne10, m_layout_rows, octx->n_hvx);
+        vtcm_size = L.off_act + L.act_bytes + hex_smax(L.src0_bytes, stage_bytes);
+    }
 
-    FARF(HIGH, "matmul-%s : src0-vtcm-size %zu act-vtcm-size %zu dst-vtcm-size %zu (%zu)\n", mmctx->type,
-         L.src0_bytes, L.act_bytes, L.dst_bytes, vtcm_size);
+    FARF(HIGH, "matmul-%s%s : src0-vtcm-size %zu act-vtcm-size %zu dst-vtcm-size %zu (%zu)\n", mmctx->type,
+         act_up ? "+swiglu" : "", L.src0_bytes, L.act_bytes, L.dst_bytes, vtcm_size);
 
     FARF(HIGH, "matmul-%s : %ux%ux%ux%u * %ux%ux%ux%u-> %ux%ux%ux%u (0x%p, 0x%p, 0x%p)\n", mmctx->type, src0->ne[0],
          src0->ne[1], src0->ne[2], src0->ne[3], act->ne[0], act->ne[1], act->ne[2], act->ne[3], dst->ne[0],
@@ -3021,6 +3130,10 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
     }
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+
+    if (act_up && kparams->m_chunk > 0 && (uint32_t) kparams->m_chunk < act_nrows) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     if (kparams->m_chunk > 0 && (uint32_t) kparams->m_chunk < act_nrows) {
         for (uint32_t m_start = 0; m_start < act_nrows; m_start += m_chunk) {
@@ -3065,15 +3178,34 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
         mmctx->cur_m_rows  = act_nrows;
 
         if (need_quant) {
-            hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
             mmctx->n_quant_rows_per_hvx = (act_nrows + n_quant_tasks - 1) / n_quant_tasks;
             mmctx->n_quant_tasks = n_quant_tasks;
-            work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
+            if (act_up) {
+                if (act_nrows >= octx->n_hvx) {
+                    mmctx->swiglu_slots_per_hvx = (mmctx->n_quant_rows_per_hvx >= 2u) ? 2u : 1u;
+                    work_queue_run(octx->ctx->hvx_queue, hvx_mm_swiglu_quant_row_task, mmctx, n_quant_tasks);
+                } else {
+                    const size_t act_raw_sz = hex_round_up((size_t) mmctx->vtcm_act_raw_stride * act_nrows, 128);
+                    mmctx->vtcm_act_raw_up  = mmctx->vtcm_act_raw + act_raw_sz;
+                    hvx_mm_transfer_act_dma(octx, kparams, act,    mmctx->vtcm_act_raw,    mmctx->vtcm_act_raw_stride, 0, act_nrows);
+                    hvx_mm_transfer_act_dma(octx, kparams, act_up, mmctx->vtcm_act_raw_up, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+                    work_queue_run(octx->ctx->hvx_queue, hvx_mm_swiglu_vtcm_task, mmctx, octx->n_hvx);
+                    work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
+                }
+            } else {
+                hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, 0, act_nrows);
+                work_queue_run(octx->ctx->hvx_queue, quant_task_func, mmctx, n_quant_tasks);
+            }
         } else {
             hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
         }
 
         work_queue_run(octx->ctx->hvx_queue, matmul_job_func, mmctx, octx->n_hvx);
+    }
+
+    if (is_sigmoid && dst->type == HTP_TYPE_F32 && !is_batched) {
+        hvx_mm_apply_sigmoid_inplace_f32((float *) (uintptr_t) dst->data + src0_row_start,
+                                         nrows, act_nrows, (uint32_t) (dst->nb[1] / sizeof(float)));
     }
 
     return HTP_STATUS_OK;
@@ -3919,12 +4051,75 @@ static inline void hmx_matmul_job_init(hmx_matmul_job_t * job,
     job->n_dot_tiles = n_dot_tiles;
 }
 
-static int hmx_mm_2d_f32(struct htp_context *ctx,
+typedef struct {
+    __fp16 *      dst;
+    const float * gate_ptr;
+    const float * up_ptr;
+    uint32_t      n_rows;
+    uint32_t      k_block;
+    uint32_t      gate_stride;
+    uint32_t      up_stride;
+    uint32_t      k_valid;
+    uint32_t      n_tasks;
+} activation_swiglu_transfer_state_t;
+
+static void transfer_activation_swiglu_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) th;
+    const activation_swiglu_transfer_state_t * st = (const activation_swiglu_transfer_state_t *) data;
+    const uint32_t n_pairs = HTP_MM_HMX_TILE_N_ROWS / 2u;
+    const uint32_t total_pairs = hmx_ceil_div((int) st->n_rows, HTP_MM_HMX_TILE_N_ROWS) * n_pairs;
+    for (uint32_t p = i; p < total_pairs; p += n) {
+        const uint32_t r  = p * 2u;
+        const bool r0_ok  = (r < st->n_rows);
+        const bool r1_ok  = (r + 1u < st->n_rows);
+        const float * g0  = r0_ok ? (st->gate_ptr + (size_t) r * st->gate_stride) : NULL;
+        const float * u0  = r0_ok ? (st->up_ptr   + (size_t) r * st->up_stride)   : NULL;
+        const float * g1  = r1_ok ? (st->gate_ptr + (size_t) (r + 1u) * st->gate_stride) : NULL;
+        const float * u1  = r1_ok ? (st->up_ptr   + (size_t) (r + 1u) * st->up_stride)   : NULL;
+        transfer_activation_row_pair_fp32_swiglu_to_fp16(
+            st->dst, g0, u0, g1, u1, r, st->k_block, st->k_valid, r0_ok, r1_ok);
+    }
+}
+
+static void transfer_activation_chunk_swiglu_threaded(
+        struct htp_context * ctx,
+        __fp16 * dst,
+        const float * gate_ptr,
+        const float * up_ptr,
+        uint32_t n_rows,
+        uint32_t k_block,
+        uint32_t gate_stride,
+        uint32_t up_stride,
+        uint32_t k_valid,
+        uint32_t n_hvx) {
+    const uint32_t total_pairs = hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS) * (HTP_MM_HMX_TILE_N_ROWS / 2u);
+    const uint32_t n_tasks = MIN(n_hvx, total_pairs);
+    activation_swiglu_transfer_state_t st = {
+        .dst         = dst,
+        .gate_ptr    = gate_ptr,
+        .up_ptr      = up_ptr,
+        .n_rows      = n_rows,
+        .k_block     = k_block,
+        .gate_stride = gate_stride,
+        .up_stride   = up_stride,
+        .k_valid     = k_valid,
+        .n_tasks     = n_tasks,
+    };
+    if (n_tasks <= 1u) {
+        transfer_activation_swiglu_worker_fn(NULL, 1u, 0u, &st);
+    } else {
+        work_queue_run(ctx->hvx_queue, transfer_activation_swiglu_worker_fn, &st, n_tasks);
+    }
+}
+
+static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                                   dma_queue *weight_dma,
                                   float *restrict dst,
                                   dma_addr_t src2_addr,
                                   size_t src2_bytes,
                                   dma_addr_t act_dma_addr,
+                                  dma_addr_t act_up_dma_addr,
+                                  int act_up_stride,
                                   dma_addr_t weight,
                                   int m, int k, int n,
                                   int act_stride,
@@ -4056,22 +4251,31 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_dma_fetch_worker_fn, &a0_fetch_job));
             }
 
-            struct activation_transfer_params act_params = {
-                .ctx = ctx,
-                .dst = vtcm_f16_act,
-                .act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size,  // byte offset (F16/F32)
-                .n_rows = (int) n_rows,
-                .k_block = k,
-                .k_stride = act_stride,
-                .n_hvx = act_hvx,
-                .act_hvx_div = act_hvx_div,
-                .k_div = k_div,
-                .k_valid = k_valid,
-                .vtcm_f32_act = overlap_act_weight ? (float *) vtcm_scratch0 : vtcm_f32_act,
-                .vtcm_f32_act_bytes = overlap_act_weight ? scratch_act_bytes : L.act_f32_bytes,
-                .act_elem_size = act_elem_size,
-            };
-            transfer_activation_chunk_threaded(&act_params);
+            if (act_up_dma_addr != 0) {
+                transfer_activation_chunk_swiglu_threaded(
+                    ctx, vtcm_f16_act,
+                    (const float *) (uintptr_t) (act_dma_addr    + (size_t) mr * act_stride    * sizeof(float)),
+                    (const float *) (uintptr_t) (act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float)),
+                    (uint32_t) n_rows, (uint32_t) k, (uint32_t) act_stride, (uint32_t) act_up_stride,
+                    (uint32_t) k_valid, (uint32_t) n_hvx);
+            } else {
+                struct activation_transfer_params act_params = {
+                    .ctx = ctx,
+                    .dst = vtcm_f16_act,
+                    .act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size,  // byte offset (F16/F32)
+                    .n_rows = (int) n_rows,
+                    .k_block = k,
+                    .k_stride = act_stride,
+                    .n_hvx = act_hvx,
+                    .act_hvx_div = act_hvx_div,
+                    .k_div = k_div,
+                    .k_valid = k_valid,
+                    .vtcm_f32_act = overlap_act_weight ? (float *) vtcm_scratch0 : vtcm_f32_act,
+                    .vtcm_f32_act_bytes = overlap_act_weight ? scratch_act_bytes : L.act_f32_bytes,
+                    .act_elem_size = act_elem_size,
+                };
+                transfer_activation_chunk_threaded(&act_params);
+            }
 
             if (!overlap_act_weight) {
                 // Prologue: push A0 on main thread's DMA queue
@@ -4176,22 +4380,31 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                 hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_dma_fetch_worker_fn, &a0_fetch_job));
             }
 
-            struct activation_transfer_params act_params = {
-                .ctx = ctx,
-                .dst = vtcm_f16_act,
-                .act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size,  // byte offset (F16/F32)
-                .n_rows = (int) n_rows,
-                .k_block = k,
-                .k_stride = act_stride,
-                .n_hvx = act_hvx,
-                .act_hvx_div = act_hvx_div,
-                .k_div = k_div,
-                .k_valid = k_valid,
-                .vtcm_f32_act = overlap_act_weight ? (float *) vtcm_scratch0 : vtcm_f32_act,
-                .vtcm_f32_act_bytes = overlap_act_weight ? L.scratch_bytes[0] : L.act_f32_bytes,
-                .act_elem_size = act_elem_size,
-            };
-            transfer_activation_chunk_threaded(&act_params);
+            if (act_up_dma_addr != 0) {
+                transfer_activation_chunk_swiglu_threaded(
+                    ctx, vtcm_f16_act,
+                    (const float *) (uintptr_t) (act_dma_addr    + (size_t) mr * act_stride    * sizeof(float)),
+                    (const float *) (uintptr_t) (act_up_dma_addr + (size_t) mr * act_up_stride * sizeof(float)),
+                    (uint32_t) n_rows, (uint32_t) k, (uint32_t) act_stride, (uint32_t) act_up_stride,
+                    (uint32_t) k_valid, (uint32_t) n_hvx);
+            } else {
+                struct activation_transfer_params act_params = {
+                    .ctx = ctx,
+                    .dst = vtcm_f16_act,
+                    .act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size,  // byte offset (F16/F32)
+                    .n_rows = (int) n_rows,
+                    .k_block = k,
+                    .k_stride = act_stride,
+                    .n_hvx = act_hvx,
+                    .act_hvx_div = act_hvx_div,
+                    .k_div = k_div,
+                    .k_valid = k_valid,
+                    .vtcm_f32_act = overlap_act_weight ? (float *) vtcm_scratch0 : vtcm_f32_act,
+                    .vtcm_f32_act_bytes = overlap_act_weight ? L.scratch_bytes[0] : L.act_f32_bytes,
+                    .act_elem_size = act_elem_size,
+                };
+                transfer_activation_chunk_threaded(&act_params);
+            }
 
             // A0: Pre-fetch the first weight chunk (nc = 0)
             if (!overlap_act_weight && n > 0) {
@@ -4246,6 +4459,515 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
     }
 
     return 0;
+}
+
+static int hmx_mm_2d_f32(struct htp_context *ctx,
+                         dma_queue *weight_dma,
+                         float *restrict dst,
+                         dma_addr_t src2_addr,
+                         size_t src2_bytes,
+                         dma_addr_t act_dma_addr,
+                         dma_addr_t weight,
+                         int m, int k, int n,
+                         int act_stride,
+                         uint32_t act_elem_size,
+                         int weight_stride,
+                         int weight_type,
+                         int k_valid,
+                         int dst_stride,
+                         uint32_t src2_stride,
+                         int dst_cols,
+                         int m_chunk,
+                         int n_chunk,
+                         int pipeline,
+                         int n_hvx,
+                         int act_hvx,
+                         const struct fastdiv_values * act_hvx_div,
+                         const struct fastdiv_values * k_div,
+                         int tile_size,
+                         int aligned_tile_size,
+                         int vtcm_size) {
+    return hmx_mm_2d_f32_ex(
+        ctx, weight_dma, dst, src2_addr, src2_bytes, act_dma_addr, 0, 0, weight,
+        m, k, n, act_stride, act_elem_size, weight_stride, weight_type, k_valid,
+        dst_stride, src2_stride, dst_cols, m_chunk, n_chunk, pipeline, n_hvx,
+        act_hvx, act_hvx_div, k_div, tile_size, aligned_tile_size, vtcm_size);
+}
+
+typedef struct {
+    HVX_Vector *       dst_tiles;
+    const HVX_Vector * gate_tiles;
+    const HVX_Vector * up_tiles;
+    uint32_t           n_tiles;
+    uint32_t           n_valid_rows;
+    uint32_t           n_tasks;
+} hmx_ffn_tiles_swiglu_state_t;
+
+static void hmx_ffn_tiles_swiglu_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) th;
+    (void) n;
+    const hmx_ffn_tiles_swiglu_state_t * st = (const hmx_ffn_tiles_swiglu_state_t *) data;
+    if (i >= st->n_tasks) return;
+    const uint32_t base = st->n_tiles / st->n_tasks;
+    const uint32_t rem  = st->n_tiles % st->n_tasks;
+    const uint32_t t0   = (i < rem) ? i * (base + 1u) : rem * (base + 1u) + (i - rem) * base;
+    const uint32_t cnt  = base + (i < rem ? 1u : 0u);
+    if (cnt > 0u) {
+        hvx_hmx_tiles_swiglu_f16_span(
+            st->dst_tiles  + (size_t) t0 * 16u,
+            st->gate_tiles + (size_t) t0 * 16u,
+            st->up_tiles   + (size_t) t0 * 16u,
+            cnt, st->n_valid_rows);
+    }
+}
+
+typedef struct {
+    float *        dst;
+    const __fp16 * vtcm_gate;
+    const __fp16 * vtcm_up;
+    uint32_t       n_rows;
+    uint32_t       n_cols;
+    uint32_t       dst_stride;
+    uint32_t       dst_cols;
+    uint32_t       n_tasks;
+} hmx_nx_swiglu_out_state_t;
+
+static void hmx_nx_swiglu_out_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) th;
+    (void) n;
+    const hmx_nx_swiglu_out_state_t * st = (const hmx_nx_swiglu_out_state_t *) data;
+    if (i >= st->n_tasks) return;
+    const uint32_t n_pairs = (st->n_rows + 1u) / 2u;
+    const uint32_t base    = n_pairs / st->n_tasks;
+    const uint32_t rem     = n_pairs % st->n_tasks;
+    const uint32_t p0      = (i < rem) ? i * (base + 1u) : rem * (base + 1u) + (i - rem) * base;
+    const uint32_t p_cnt   = base + (i < rem ? 1u : 0u);
+    if (p_cnt == 0u) return;
+    const uint32_t r0  = p0 * 2u;
+    const uint32_t cnt = MIN(p_cnt * 2u, st->n_rows - r0);
+    hvx_hmx_tiles_swiglu_to_f32_chunk(
+        st->dst + (size_t) r0 * st->dst_stride,
+        st->vtcm_gate, st->vtcm_up, r0, cnt, st->n_cols, st->dst_stride, st->dst_cols);
+}
+
+// HTP_MM_VARIANT_NX_SWIGLU: src0=gate_w, src1=up_w, src2=act -> dst0=swiglu(gate_w@act, up_w@act).
+static int hmx_mm_nx_swiglu_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
+    struct htp_context * ctx = octx->ctx;
+    const struct htp_tensor * restrict gate_w = octx->src[0];
+    const struct htp_tensor * restrict up_w   = octx->src[1];
+    const struct htp_tensor * restrict act    = octx->src[2];
+    const struct htp_tensor * restrict dst    = octx->dsts[0];
+    if (!gate_w || !up_w || !act || !dst || !kparams->pipeline) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const int tile_size         = kparams->tile_size;
+    const int aligned_tile_size = kparams->aligned_tile_size;
+    const bool is_tiled         = (tile_size > 0);
+    const int weight_type       = (int) gate_w->type;
+    const int k                 = is_tiled ? (int) hex_round_up(gate_w->ne[0], HTP_MM_HMX_TILE_N_COLS) : (int) act->ne[0];
+    const int k_valid           = (int) act->ne[0];
+    const int n_ff              = (int) gate_w->ne[1];
+    const int m                 = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
+    const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
+    const int act_stride        = (int) (act->nb[1] / act_elem_size);
+    const int dst_stride        = (int) (dst->nb[1] / sizeof(float));
+    if (k % 32 != 0) return HTP_STATUS_NO_SUPPORT;
+
+    const size_t row_stride = htp_tensor_get_row_size(weight_type, k);
+    if (row_stride == 0) return HTP_STATUS_NO_SUPPORT;
+
+    const int n_k_tiles      = k / HTP_MM_HMX_TILE_N_COLS;
+    const int n_weight_tiles = k / htp_tensor_get_tile_k(weight_type);
+    const struct fastdiv_values n_k_tiles_div = init_fastdiv_values(n_k_tiles);
+    tiled_dequant_task_fn_t dequant_fn = hmx_get_dequant_worker_fn(weight_type, is_tiled);
+
+    const int m_chunk = kparams->m_chunk;
+    const int n_chunk = kparams->n_chunk;
+    const int n_hvx   = (int) octx->n_hvx;
+    const int act_hvx = kparams->n_act_hvx;
+
+    struct htp_mm_hmx_vtcm_layout L;
+    htp_mm_hmx_vtcm_layout_build(&L, HTP_MM_KERNEL_HMX_2D, weight_type, k, m_chunk, n_chunk, 1, 1, act_hvx, aligned_tile_size, 0);
+    if (L.total_bytes > ctx->vtcm_size) return HTP_STATUS_VTCM_TOO_SMALL;
+
+    uint8_t * const base = (uint8_t *) ctx->vtcm_base;
+    void    * vtcm_raw[2] = { VTCM_LAYOUT_PTR(void, base, L.off_weight[0]), VTCM_LAYOUT_PTR(void, base, L.off_weight[1]) };
+    void    * vtcm_w[2]   = {
+        dequant_fn ? VTCM_LAYOUT_PTR(void, base, L.off_scratch[0]) : vtcm_raw[0],
+        dequant_fn ? VTCM_LAYOUT_PTR(void, base, L.off_scratch[1]) : vtcm_raw[1],
+    };
+    __fp16  * vtcm_act    = VTCM_LAYOUT_PTR(__fp16, base, L.off_act);
+    float   * vtcm_act_f32= VTCM_LAYOUT_PTR(float,  base, L.off_act_f32);
+    __fp16  * vtcm_out[2] = { VTCM_LAYOUT_PTR(__fp16, base, L.off_dst[0]), VTCM_LAYOUT_PTR(__fp16, base, L.off_dst[1]) };
+    __fp16  * vtcm_scales = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+
+    int m_start = 0, m_rows = m;
+    if (ctx->mdev.count > 1) {
+        const bool can_split = htp_tensor_can_row_partition(act, act_elem_size) && htp_tensor_can_row_partition(dst, sizeof(float));
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition((uint32_t) m, can_split ? 1 : 0, ctx->mdev.idx, ctx->mdev.count, &ctx->mdev.count_div);
+        m_start = (int) range.start;
+        m_rows  = (int) range.count;
+    }
+    if (m_rows == 0) return HTP_STATUS_OK;
+
+    const uint32_t dma_dst_s = is_tiled ? (uint32_t) aligned_tile_size : (uint32_t) row_stride;
+    const uint32_t dma_src_s = is_tiled ? (uint32_t) tile_size : (uint32_t) gate_w->nb[1];
+    const uint32_t dma_w     = is_tiled ? (uint32_t) tile_size : (uint32_t) row_stride;
+    dma_queue * weight_dma   = ctx->dma[0];
+    hmx_matmul_job_t jobs[2];
+
+    const size_t mr_end = (size_t) (m_start + m_rows);
+    for (size_t mr = (size_t) m_start; mr < mr_end; mr += (size_t) m_chunk) {
+        const size_t n_rows      = hex_smin(mr_end - mr, (size_t) m_chunk);
+        const uint32_t n_rtiles  = (uint32_t) hmx_ceil_div((int) n_rows, HTP_MM_HMX_TILE_N_ROWS);
+
+        struct activation_transfer_params act_params = {
+            .ctx = ctx, .dst = vtcm_act,
+            .act_dma_addr = act->data + mr * (size_t) act_stride * act_elem_size,
+            .n_rows = (int) n_rows, .k_block = k, .k_stride = act_stride,
+            .n_hvx = act_hvx, .act_hvx_div = &kparams->div_n_act_hvx, .k_div = &kparams->div_ne00_padded,
+            .k_valid = k_valid, .vtcm_f32_act = vtcm_act_f32, .vtcm_f32_act_bytes = L.act_f32_bytes,
+            .act_elem_size = act_elem_size,
+        };
+        transfer_activation_chunk_threaded(&act_params);
+
+        for (size_t nc = 0; nc < (size_t) n_ff; nc += (size_t) n_chunk) {
+            const size_t n_cols     = hex_smin((size_t) n_ff - nc, (size_t) n_chunk);
+            const uint32_t n_ctiles = (uint32_t) hmx_ceil_div((int) n_cols, HTP_MM_HMX_TILE_N_COLS);
+            const uint32_t h_dma    = is_tiled ? (uint32_t) (n_ctiles * (uint32_t) n_weight_tiles) : (uint32_t) n_cols;
+
+            dma_queue_push(weight_dma, dma_make_data(vtcm_raw[0], gate_w->data + nc * gate_w->nb[1]), dma_dst_s, dma_src_s, dma_w, h_dma);
+            dma_queue_push(weight_dma, dma_make_data(vtcm_raw[1], up_w->data   + nc * up_w->nb[1]),   dma_dst_s, dma_src_s, dma_w, h_dma);
+
+            void * raw0 = (void *) dma_queue_pop(weight_dma).dst;
+            dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, vtcm_w[0], raw0, n_cols, k, row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_fn, n_hvx);
+            hmx_matmul_job_init(&jobs[0], vtcm_out[0], vtcm_act, (__fp16 *) vtcm_w[0], vtcm_scales, n_rtiles, n_ctiles, (uint32_t) n_k_tiles);
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[0]));
+
+            void * raw1 = (void *) dma_queue_pop(weight_dma).dst;
+            dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, vtcm_w[1], raw1, n_cols, k, row_stride, weight_type, n_k_tiles, n_k_tiles_div, dequant_fn, n_hvx);
+            hmx_matmul_job_init(&jobs[1], vtcm_out[1], vtcm_act, (__fp16 *) vtcm_w[1], vtcm_scales, n_rtiles, n_ctiles, (uint32_t) n_k_tiles);
+            hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[1]));
+
+            hmx_queue_pop(ctx->hmx_queue);
+            hmx_queue_pop(ctx->hmx_queue);
+
+            const uint32_t n_pairs = (uint32_t) ((n_rows + 1u) / 2u);
+            const uint32_t o_tasks = MIN((uint32_t) n_hvx, n_pairs);
+            hmx_nx_swiglu_out_state_t ost = {
+                .dst        = (float *) (uintptr_t) dst->data + mr * (size_t) dst_stride + nc,
+                .vtcm_gate  = vtcm_out[0],
+                .vtcm_up    = vtcm_out[1],
+                .n_rows     = (uint32_t) n_rows,
+                .n_cols     = (uint32_t) n_cols,
+                .dst_stride = (uint32_t) dst_stride,
+                .dst_cols   = (uint32_t) ((int) dst->ne[0] - (int) nc),
+                .n_tasks    = o_tasks,
+            };
+            if (o_tasks <= 1u) {
+                hmx_nx_swiglu_out_worker_fn(NULL, 1u, 0u, &ost);
+            } else {
+                work_queue_run(ctx->hvx_queue, hmx_nx_swiglu_out_worker_fn, &ost, o_tasks);
+            }
+        }
+    }
+    return HTP_STATUS_OK;
+}
+
+// HTP_MM_VARIANT_FFN_SWIGLU / HTP_MM_VARIANT_FFN_SWIGLU_SGATE:
+//   src0=gate_w [K,N_ff], src1=up_w [K,N_ff], src2=down_w [N_ff,D_out], src3=act [K,M],
+//   optional src4=gate_inp_w [K,1] (F32) -> dst0=ffn_out [D_out,M], optional dst1=shared_gate [1,M].
+// Single-pass M <= 32: keeps gate/up HMX FP16 tiles + SwiGLU FP16 activation 100% resident in VTCM,
+// eliminating 3-4 DSP ops and all intermediate DDR/dcache round-trips per layer.
+static int hmx_mm_ffn_swiglu_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
+    struct htp_context * ctx = octx->ctx;
+    struct htp_thread_trace * tr = &ctx->trace[0];
+    htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
+
+    const bool has_sgate = (octx->op_params[15] == HTP_MM_VARIANT_FFN_SWIGLU_SGATE);
+    const struct htp_tensor * restrict gate_w  = octx->src[0];
+    const struct htp_tensor * restrict up_w    = octx->src[1];
+    const struct htp_tensor * restrict down_w  = octx->src[2];
+    const struct htp_tensor * restrict act     = octx->src[3];
+    const struct htp_tensor * restrict sgate_w = has_sgate ? octx->src[4] : NULL;
+    const struct htp_tensor * restrict dst     = octx->dsts[0];
+    const struct htp_tensor * restrict sg_dst  = has_sgate ? octx->dsts[1] : NULL;
+
+    if (!gate_w || !up_w || !down_w || !act || !dst || !kparams->pipeline) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (has_sgate && (!sgate_w || !sg_dst)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const int tile_size_up         = kparams->tile_size;
+    const int aligned_tile_size_up = kparams->aligned_tile_size;
+    const int tile_size_dn         = kparams->down_tile_size;
+    const int aligned_tile_size_dn = kparams->down_aligned_tile_size;
+    const int n_chunk_up           = kparams->n_chunk;
+    const int n_chunk_dn           = kparams->down_n_chunk;
+    const int n_hvx                = (int) octx->n_hvx;
+    const int act_hvx              = kparams->n_act_hvx;
+
+    if (tile_size_up <= 0 || tile_size_dn <= 0 || n_chunk_up <= 0 || n_chunk_dn <= 0) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const int wtype_up = (int) gate_w->type;
+    const int wtype_dn = (int) down_w->type;
+    const int k_up     = (int) gate_w->ne[0];
+    const int n_ff     = (int) gate_w->ne[1];
+    const int d_out    = (int) down_w->ne[1];
+    const int m        = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
+
+    if (m <= 0 || m > HTP_MM_HMX_TILE_N_ROWS || (k_up & 31) != 0 || (n_ff & 31) != 0 || (d_out & 31) != 0) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (wtype_up == HTP_TYPE_F32 || wtype_up == HTP_TYPE_BF16 ||
+        wtype_dn == HTP_TYPE_F32 || wtype_dn == HTP_TYPE_BF16) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    const int tile_k_up = htp_tensor_get_tile_k(wtype_up);
+    const int tile_k_dn = htp_tensor_get_tile_k(wtype_dn);
+    if (tile_k_up <= 0 || tile_k_dn <= 0 || (k_up % tile_k_up) != 0 || (n_ff % tile_k_dn) != 0) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const size_t row_stride_up = htp_tensor_get_row_size(wtype_up, k_up);
+    const size_t row_stride_dn = htp_tensor_get_row_size(wtype_dn, n_ff);
+    if (row_stride_up == 0 || row_stride_dn == 0) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    struct htp_mm_hmx_ffn_vtcm_layout F;
+    htp_mm_hmx_ffn_vtcm_layout_build(
+        &F, wtype_up, (uint32_t) k_up, (uint32_t) n_ff, (uint32_t) n_chunk_up,
+        true, (uint32_t) act_hvx, (uint32_t) aligned_tile_size_up,
+        wtype_dn, (uint32_t) n_chunk_dn, true, (uint32_t) aligned_tile_size_dn,
+        (uint32_t) m, has_sgate);
+
+    if (F.total_bytes > ctx->vtcm_size) {
+        FARF(ERROR, "hmx-mm-ffn-swiglu: VTCM overflow %zu > %zu\n", F.total_bytes, ctx->vtcm_size);
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    uint8_t * const base          = (uint8_t *) ctx->vtcm_base;
+    __fp16  * const vtcm_scales   = VTCM_LAYOUT_PTR(__fp16, base, F.off_scales);
+    __fp16  * const vtcm_act_down = VTCM_LAYOUT_PTR(__fp16, base, F.off_act_down);
+    float   * const vtcm_sgate_w  = has_sgate ? VTCM_LAYOUT_PTR(float, base, F.off_sgate_w)   : NULL;
+    float   * const vtcm_sgate_a  = has_sgate ? VTCM_LAYOUT_PTR(float, base, F.off_sgate_act) : NULL;
+    uint8_t * const work_base     = base + F.off_work;
+
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+
+    dma_queue * const weight_dma = ctx->dma[0];
+    tiled_dequant_task_fn_t dequant_up = hmx_get_dequant_worker_fn(wtype_up, true);
+    tiled_dequant_task_fn_t dequant_dn = hmx_get_dequant_worker_fn(wtype_dn, true);
+
+    const int n_k_tiles_up = k_up / HTP_MM_HMX_TILE_N_COLS;
+    const int n_w_tiles_up = k_up / tile_k_up;
+    const struct fastdiv_values n_k_tiles_up_div = init_fastdiv_values(n_k_tiles_up);
+
+    const int n_k_tiles_dn = n_ff / HTP_MM_HMX_TILE_N_COLS;
+    const int n_w_tiles_dn = n_ff / tile_k_dn;
+    const struct fastdiv_values n_k_tiles_dn_div = init_fastdiv_values(n_k_tiles_dn);
+
+    // Phase 1 buffers (from F.L_up anchored at work_base)
+    void   * up_raw[2] = { VTCM_LAYOUT_PTR(void, work_base, F.L_up.off_weight[0]),
+                           VTCM_LAYOUT_PTR(void, work_base, F.L_up.off_weight[1]) };
+    void   * up_wbuf[2] = {
+        dequant_up ? VTCM_LAYOUT_PTR(void, work_base, F.L_up.off_scratch[0]) : up_raw[0],
+        dequant_up ? VTCM_LAYOUT_PTR(void, work_base, F.L_up.off_scratch[1]) : up_raw[1],
+    };
+    __fp16 * vtcm_f16_act = VTCM_LAYOUT_PTR(__fp16, work_base, F.L_up.off_act);
+    float  * vtcm_f32_act = VTCM_LAYOUT_PTR(float,  work_base, F.L_up.off_act_f32);
+    __fp16 * up_out[2]    = { VTCM_LAYOUT_PTR(__fp16, work_base, F.L_up.off_dst[0]),
+                              VTCM_LAYOUT_PTR(__fp16, work_base, F.L_up.off_dst[1]) };
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+
+    // ---- Phase 0: Load cur (+ optional gate_inp_w) into VTCM and pack FP16 activation tiles ----
+    const size_t k_row_bytes   = (size_t) k_up * sizeof(float);
+    const size_t k_row_stride  = hex_round_up(k_row_bytes, 128);
+    const uint32_t sgate_a_elms = (uint32_t) (k_row_stride / sizeof(float));
+
+    if (has_sgate) {
+        if (act->nb[1] == k_row_bytes && k_row_stride == k_row_bytes) {
+            dma_queue_push(weight_dma, dma_make_data(vtcm_sgate_a, act->data),
+                           (size_t) m * k_row_bytes, (size_t) m * k_row_bytes, (size_t) m * k_row_bytes, 1u);
+        } else {
+            dma_queue_push(weight_dma, dma_make_data(vtcm_sgate_a, act->data),
+                           k_row_stride, act->nb[1], k_row_bytes, (uint32_t) m);
+        }
+        dma_queue_push(weight_dma, dma_make_data(vtcm_sgate_w, sgate_w->data),
+                       k_row_stride, sgate_w->nb[1], k_row_bytes, 1u);
+        dma_queue_pop(weight_dma); // cur ready in vtcm_sgate_a
+
+        for (int r = 0; r < HTP_MM_HMX_TILE_N_ROWS; r += 2) {
+            const bool r0_ok = (r < m);
+            const bool r1_ok = (r + 1 < m);
+            const float * row0 = r0_ok ? (vtcm_sgate_a + (size_t) r * sgate_a_elms) : NULL;
+            const float * row1 = r1_ok ? (vtcm_sgate_a + (size_t) (r + 1) * sgate_a_elms) : NULL;
+            transfer_activation_row_pair_fp32_to_fp16(
+                vtcm_f16_act, row0, row1, (uint32_t) r, (uint32_t) k_up, (uint32_t) k_up, r0_ok, r1_ok);
+        }
+        dma_queue_pop(weight_dma); // sgate_w ready in vtcm_sgate_w
+    } else {
+        const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
+        const int act_stride         = (int) (act->nb[1] / act_elem_size);
+        struct activation_transfer_params act_params = {
+            .ctx = ctx, .dst = vtcm_f16_act, .act_dma_addr = act->data,
+            .n_rows = m, .k_block = k_up, .k_stride = act_stride,
+            .n_hvx = act_hvx, .act_hvx_div = &kparams->div_n_act_hvx, .k_div = &kparams->div_ne00_padded,
+            .k_valid = k_up, .vtcm_f32_act = vtcm_f32_act, .vtcm_f32_act_bytes = F.L_up.act_f32_bytes,
+            .act_elem_size = act_elem_size,
+        };
+        transfer_activation_chunk_threaded(&act_params);
+    }
+
+    // ---- Phase 1: gate_w + up_w -> HMX -> zero-copy VTCM SwiGLU -> vtcm_act_down ----
+    hmx_matmul_job_t jobs[2];
+    const uint32_t up_dma_dst_s = (uint32_t) aligned_tile_size_up;
+    const uint32_t up_dma_src_s = (uint32_t) tile_size_up;
+    const uint32_t up_dma_w     = (uint32_t) tile_size_up;
+
+    for (size_t nc = 0; nc < (size_t) n_ff; nc += (size_t) n_chunk_up) {
+        const size_t n_cols     = hex_smin((size_t) n_ff - nc, (size_t) n_chunk_up);
+        const uint32_t n_ctiles = (uint32_t) (n_cols / HTP_MM_HMX_TILE_N_COLS);
+        const uint32_t h_dma    = n_ctiles * (uint32_t) n_w_tiles_up;
+
+        dma_queue_push(weight_dma, dma_make_data(up_raw[0], gate_w->data + nc * gate_w->nb[1]),
+                       up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma);
+        dma_queue_push(weight_dma, dma_make_data(up_raw[1], up_w->data   + nc * up_w->nb[1]),
+                       up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma);
+
+        void * raw0 = (void *) dma_queue_pop(weight_dma).dst;
+        dequantize_tiled_weight_chunk_to_fp16_tiles(
+            ctx, up_wbuf[0], raw0, n_cols, k_up, row_stride_up, wtype_up,
+            n_k_tiles_up, n_k_tiles_up_div, dequant_up, n_hvx);
+        hmx_matmul_job_init(&jobs[0], up_out[0], vtcm_f16_act, (__fp16 *) up_wbuf[0],
+                            vtcm_scales, 1u, n_ctiles, (uint32_t) n_k_tiles_up);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[0]));
+
+        void * raw1 = (void *) dma_queue_pop(weight_dma).dst;
+        dequantize_tiled_weight_chunk_to_fp16_tiles(
+            ctx, up_wbuf[1], raw1, n_cols, k_up, row_stride_up, wtype_up,
+            n_k_tiles_up, n_k_tiles_up_div, dequant_up, n_hvx);
+        hmx_matmul_job_init(&jobs[1], up_out[1], vtcm_f16_act, (__fp16 *) up_wbuf[1],
+                            vtcm_scales, 1u, n_ctiles, (uint32_t) n_k_tiles_up);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[1]));
+
+        // Overlap shared_gate = sigmoid(gate_inp_w @ cur) on main thread while HMX executes gate & up!
+        if (has_sgate && nc == 0u) {
+            hvx_mm_sigmoid_1row_f32(
+                (float *) (uintptr_t) sg_dst->data, (uint32_t) (sg_dst->nb[1] / sizeof(float)),
+                vtcm_sgate_w, vtcm_sgate_a, sgate_a_elms, (uint32_t) k_up, (uint32_t) m);
+        }
+
+        hmx_queue_pop(ctx->hmx_queue);
+        hmx_queue_pop(ctx->hmx_queue);
+
+        const uint32_t tile_off = (uint32_t) (nc / HTP_MM_HMX_TILE_N_COLS);
+        const uint32_t sw_tasks = MIN((uint32_t) n_hvx, n_ctiles);
+        hmx_ffn_tiles_swiglu_state_t sw = {
+            .dst_tiles    = (HVX_Vector *) (vtcm_act_down + (size_t) tile_off * HTP_MM_HMX_TILE_N_ELMS),
+            .gate_tiles   = (const HVX_Vector *) up_out[0],
+            .up_tiles     = (const HVX_Vector *) up_out[1],
+            .n_tiles      = n_ctiles,
+            .n_valid_rows = (uint32_t) m,
+            .n_tasks      = sw_tasks,
+        };
+        if (sw_tasks <= 1u || n_ctiles <= 2u) {
+            hvx_hmx_tiles_swiglu_f16_span(sw.dst_tiles, sw.gate_tiles, sw.up_tiles, sw.n_tiles, sw.n_valid_rows);
+        } else {
+            work_queue_run(ctx->hvx_queue, hmx_ffn_tiles_swiglu_worker_fn, &sw, sw_tasks);
+        }
+    }
+
+    // ---- Phase 2: down_w @ vtcm_act_down -> dst[0] (pipelined HMX, reusing work_base via F.L_dn) ----
+    __fp16 * dn_weight_raw[2] = { VTCM_LAYOUT_PTR(__fp16, work_base, F.L_dn.off_weight[0]),
+                                  VTCM_LAYOUT_PTR(__fp16, work_base, F.L_dn.off_weight[1]) };
+    void   * dn_scratch0 = VTCM_LAYOUT_PTR(void,   work_base, F.L_dn.off_scratch[0]);
+    void   * dn_scratch1 = VTCM_LAYOUT_PTR(void,   work_base, F.L_dn.off_scratch[1]);
+    __fp16 * dn_out[2]   = { VTCM_LAYOUT_PTR(__fp16, work_base, F.L_dn.off_dst[0]),
+                             VTCM_LAYOUT_PTR(__fp16, work_base, F.L_dn.off_dst[1]) };
+
+    void * dn_raw_bufs[4] = {
+        dn_weight_raw[0], dn_weight_raw[1],
+        dequant_dn ? (void *) dn_weight_raw[0] : dn_scratch0,
+        dequant_dn ? (void *) dn_weight_raw[1] : dn_scratch1,
+    };
+    void * dn_w_bufs[4] = {
+        dequant_dn ? dn_scratch0 : (void *) dn_weight_raw[0],
+        dequant_dn ? dn_scratch1 : (void *) dn_weight_raw[1],
+        dn_scratch0, dn_scratch1,
+    };
+
+    const uint32_t dn_dma_dst_s = (uint32_t) aligned_tile_size_dn;
+    const uint32_t dn_dma_src_s = (uint32_t) tile_size_dn;
+    const uint32_t dn_dma_w     = (uint32_t) tile_size_dn;
+    const int n_chunk_cnt_dn    = hmx_ceil_div(d_out, n_chunk_dn);
+    const int dst_stride        = (int) (dst->nb[1] / sizeof(float));
+    float * const dst_ptr       = (float *) (uintptr_t) dst->data;
+
+    if (n_chunk_cnt_dn > 0) {
+        const size_t n_cols0 = hex_smin((size_t) d_out, (size_t) n_chunk_dn);
+        const uint32_t h0    = (uint32_t) (hmx_ceil_div((int) n_cols0, 32) * n_w_tiles_dn);
+        dma_queue_push(weight_dma, dma_make_data(dn_raw_bufs[0], down_w->data),
+                       dn_dma_dst_s, dn_dma_src_s, dn_dma_w, h0);
+    }
+    if (n_chunk_cnt_dn > 1) {
+        const size_t n_cols1 = hex_smin((size_t) d_out - (size_t) n_chunk_dn, (size_t) n_chunk_dn);
+        const uint32_t h1    = (uint32_t) (hmx_ceil_div((int) n_cols1, 32) * n_w_tiles_dn);
+        dma_queue_push(weight_dma, dma_make_data(dn_raw_bufs[1], down_w->data + (size_t) n_chunk_dn * down_w->nb[1]),
+                       dn_dma_dst_s, dn_dma_src_s, dn_dma_w, h1);
+    }
+
+    for (int i = 0; i < n_chunk_cnt_dn; ++i) {
+        const size_t nc     = (size_t) i * (size_t) n_chunk_dn;
+        const size_t nc_p2  = nc + 2u * (size_t) n_chunk_dn;
+        const size_t n_cols = hex_smin((size_t) d_out - nc, (size_t) n_chunk_dn);
+
+        void * curr_raw = (void *) dma_queue_pop(weight_dma).dst;
+        dequantize_tiled_weight_chunk_to_fp16_tiles(
+            ctx, dn_w_bufs[i & 3], curr_raw, n_cols, n_ff, row_stride_dn, wtype_dn,
+            n_k_tiles_dn, n_k_tiles_dn_div, dequant_dn, n_hvx);
+
+        if (i + 2 < n_chunk_cnt_dn) {
+            const size_t n_cols_p2 = hex_smin((size_t) d_out - nc_p2, (size_t) n_chunk_dn);
+            const uint32_t h_p2    = (uint32_t) (hmx_ceil_div((int) n_cols_p2, 32) * n_w_tiles_dn);
+            dma_queue_push(weight_dma, dma_make_data(dn_raw_bufs[(i + 2) & 3], down_w->data + nc_p2 * down_w->nb[1]),
+                           dn_dma_dst_s, dn_dma_src_s, dn_dma_w, h_p2);
+        }
+
+        hmx_matmul_job_init(&jobs[i & 1], dn_out[i & 1], vtcm_act_down, (__fp16 *) dn_w_bufs[i & 3],
+                            vtcm_scales, 1u, (uint32_t) hmx_ceil_div((int) n_cols, HTP_MM_HMX_TILE_N_COLS),
+                            (uint32_t) n_k_tiles_dn);
+        hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[i & 1]));
+
+        if (i > 0) {
+            hmx_queue_pop(ctx->hmx_queue);
+            const size_t nc_prev = (size_t) (i - 1) * (size_t) n_chunk_dn;
+            const size_t n_cols_prev = hex_smin((size_t) d_out - nc_prev, (size_t) n_chunk_dn);
+            transfer_output_chunk_threaded(ctx, dst_ptr + nc_prev, NULL, dn_out[(i - 1) & 1],
+                                           m, (int) n_cols_prev, dst_stride, 0, d_out - (int) nc_prev, n_hvx);
+        }
+    }
+
+    if (n_chunk_cnt_dn > 0) {
+        hmx_queue_pop(ctx->hmx_queue);
+        const size_t nc_last     = (size_t) (n_chunk_cnt_dn - 1) * (size_t) n_chunk_dn;
+        const size_t n_cols_last = hex_smin((size_t) d_out - nc_last, (size_t) n_chunk_dn);
+        transfer_output_chunk_threaded(ctx, dst_ptr + nc_last, NULL, dn_out[(n_chunk_cnt_dn - 1) & 1],
+                                       m, (int) n_cols_last, dst_stride, 0, d_out - (int) nc_last, n_hvx);
+    }
+
+    return HTP_STATUS_OK;
 }
 
 static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
@@ -6374,12 +7096,18 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
     const int act_stride = (int) (act->nb[1] / act_elem_size);
 
+    const bool is_swiglu_mm = (octx->op == HTP_OP_MUL_MAT && octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MM);
+    const struct htp_tensor * restrict act_up = is_swiglu_mm ? octx->src[3] : NULL;
+
     int m_start = 0;
     int m_rows  = m_total;
     if (octx->ctx->mdev.count > 1) {
         bool can_split = htp_tensor_can_row_partition(dst, sizeof(float)) &&
                          htp_tensor_can_row_partition(act, act_elem_size);
         if (src2 && src2->ne[1] > 1 && !htp_tensor_can_row_partition(src2, sizeof(float))) {
+            can_split = false;
+        }
+        if (act_up && !htp_tensor_can_row_partition(act_up, sizeof(float))) {
             can_split = false;
         }
         const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition((uint32_t) m_total, can_split ? 1 : 0, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
@@ -6411,6 +7139,9 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
     int ret = -1;
     const int n_hvx = kparams->n_hvx;
+    const dma_addr_t act_up_addr   = act_up ? (act_up->data + (size_t) m_start * act_up->nb[1]) : 0;
+    const int        act_up_stride = act_up ? (int) (act_up->nb[1] / sizeof(float)) : 0;
+
     if (kparams->kernel_type == HTP_MM_KERNEL_HMX_BATCHED) {
         hmx_mm_batched_params_t batch_params = {
             .dst               = dst_ptr,
@@ -6456,9 +7187,9 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
                              &kparams->div_ne00_padded,
                              kparams->vtcm_size);
     } else {
-        ret = hmx_mm_2d_f32(
+        ret = hmx_mm_2d_f32_ex(
             octx->ctx, octx->ctx->dma[0], dst_ptr, src2_addr, src2_bytes,
-            act_addr, src0->data,
+            act_addr, act_up_addr, act_up_stride, src0->data,
             m_rows, k, n, act_stride, act_elem_size, (int) src0->nb[1], (int) src0->type, (int) act->ne[0],
             dst_stride, src2_stride, (int)dst->ne[0],
             kparams->m_chunk, kparams->n_chunk, kparams->pipeline, n_hvx,
@@ -7447,6 +8178,13 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
     }
 
     if (kparams->n_hmx) {
+        const int32_t variant = octx->op_params[15];
+        if (variant == HTP_MM_VARIANT_FFN_SWIGLU || variant == HTP_MM_VARIANT_FFN_SWIGLU_SGATE) {
+            return hmx_mm_ffn_swiglu_2d_f32(octx, kparams);
+        }
+        if (variant == HTP_MM_VARIANT_NX_SWIGLU) {
+            return hmx_mm_nx_swiglu_2d_f32(octx, kparams);
+        }
         return hmx_mm_nx_2d_f32(octx, kparams);
     }
 

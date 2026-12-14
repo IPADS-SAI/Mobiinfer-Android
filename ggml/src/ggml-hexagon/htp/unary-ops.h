@@ -229,7 +229,7 @@ static inline void htp_unary_solve_layout(
     // budget), execute_op_unary() will see BLOCK == 0 and skip computation for that op
     // (logged via FARF(ERROR, ...)) since there is no F16 tiled fallback. This is a known
     // limitation; supporting it would require adding F16 tiled kernels.
-    const bool is_f16 = (elem_size == sizeof(_Float16));
+    const bool is_f16 = (elem_size == sizeof(uint16_t));
     uint32_t col_tile = 0;
 
     if (vtcm_row_per_hvx == 0 && !is_reduction && !is_f16) {

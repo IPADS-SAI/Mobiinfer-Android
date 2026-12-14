@@ -62,9 +62,14 @@ extern "C" {
 #define HTP_MM_DMA_ACT_ROWS_PER_STEP 2
 #define HTP_MM_DMA_ACT_MULTIPLIER    (2 * HTP_MM_DMA_ACT_ROWS_PER_STEP)
 
-// Opt-in variants selected through op_params[15] (ggml zeroes unused op_params for MUL_MAT_ID).
-#define HTP_MM_VARIANT_NONE        0
-#define HTP_MM_VARIANT_SWIGLU_MMID 1 // src0=down_exps, src1=gate, src2=ids, src3=up -> dst=down_exps @ swiglu(gate, up)
+// Opt-in variants selected through op_params[15] (ggml zeroes unused op_params for MUL_MAT / MUL_MAT_ID).
+#define HTP_MM_VARIANT_NONE             0
+#define HTP_MM_VARIANT_SWIGLU_MMID      1 // MUL_MAT_ID*: src0=down_exps, src1=gate, src2=ids, src3=up -> dst=down_exps @ swiglu(gate, up)
+#define HTP_MM_VARIANT_SWIGLU_MM        2 // MUL_MAT:     src0=down_w, src1=gate, src2=up -> dst=down_w @ swiglu(gate, up)
+#define HTP_MM_VARIANT_SIGMOID          3 // MUL_MAT:     src0=w, src1=act -> dst=sigmoid(w @ act)
+#define HTP_MM_VARIANT_NX_SWIGLU        4 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=act -> dst=swiglu(gate_w@act, up_w@act)
+#define HTP_MM_VARIANT_FFN_SWIGLU       5 // MUL_MAT_NX:  src0=gate_w, src1=up_w, src2=down_w, src3=act -> dst=down_w @ swiglu(gate_w@act, up_w@act)
+#define HTP_MM_VARIANT_FFN_SWIGLU_SGATE 6 // MUL_MAT_NX:  src0..3 + src4=gate_inp_w -> dst0=ffn, dst1=sigmoid(gate_inp_w@act)
 
 enum htp_mm_kernel_type {
     HTP_MM_KERNEL_UNSUPPORTED = 0,
@@ -119,6 +124,10 @@ struct htp_mm_kernel_params {
     uint32_t slab_n_local0_1;  // SLAB_NX local count; SLAB_N inactive-group mask
     uint32_t slab_n_weights;   // SLAB_N: merged weight count (N<=8)
     uint8_t  disable_vec_dot_32x4; // 1 = disable 4-row HVX tiled dot (GGML_HEXAGON_4ROW=0 or GGML_HEXAGON_Q2K_4ROW=0)
+    // Fused FFN_SWIGLU(_SGATE) down-projection parameters (zero wire-ABI impact; fits <=128B blob).
+    int32_t  down_n_chunk;
+    int32_t  down_tile_size;
+    int32_t  down_aligned_tile_size;
 };
 
 // Flags carried in htp_mm_kernel_params::slab_n_local0 for HTP_OP_MUL_MAT_ID_CHUNKS(_NX).
@@ -823,6 +832,62 @@ static inline bool htp_mm_hmx_solve_2d_params(
         return true;
     }
     return false;
+}
+
+// Shared VTCM layout for fused HMX Shared Expert / Dense FFN:
+//   HTP_MM_VARIANT_FFN_SWIGLU       : down_w @ swiglu(gate_w @ cur, up_w @ cur)
+//   HTP_MM_VARIANT_FFN_SWIGLU_SGATE : same + shared_gate = sigmoid(gate_inp_w @ cur)
+// Single m_chunk pass (M <= 32): Phase 1 (gate+up) and Phase 2 (down) share [off_work .. total_bytes).
+struct htp_mm_hmx_ffn_vtcm_layout {
+    size_t off_scales;
+    size_t off_act_down;
+    size_t off_sgate_w;
+    size_t off_sgate_act;
+    size_t off_work;
+    size_t sgate_w_bytes;
+    size_t sgate_act_bytes;
+    size_t act_down_bytes;
+    struct htp_mm_hmx_vtcm_layout L_up;
+    struct htp_mm_hmx_vtcm_layout L_dn;
+    size_t total_bytes;
+};
+
+static inline void htp_mm_hmx_ffn_vtcm_layout_build(
+        struct htp_mm_hmx_ffn_vtcm_layout * F,
+        int wtype_up, uint32_t k_up, uint32_t n_ff, uint32_t n_chunk_up,
+        bool pipeline_up, uint32_t act_hvx_up, uint32_t aligned_tile_size_up,
+        int wtype_dn, uint32_t n_chunk_dn, bool pipeline_dn, uint32_t aligned_tile_size_dn,
+        uint32_t m_rows, bool has_sgate) {
+    memset(F, 0, sizeof(*F));
+    const size_t m_chunk = HTP_MM_HMX_TILE_N_ROWS;
+    size_t off = 0;
+
+    F->off_scales = off;
+    off += HTP_MM_HMX_TILE_SIZE; // 2 KiB
+
+    F->act_down_bytes = hex_align_up(m_chunk * (size_t) n_ff * sizeof(uint16_t), 128);
+    F->off_act_down   = off;
+    off += F->act_down_bytes;
+
+    if (has_sgate) {
+        F->sgate_w_bytes   = hex_align_up((size_t) k_up * sizeof(float), 128);
+        F->off_sgate_w     = off;
+        off += F->sgate_w_bytes;
+
+        F->sgate_act_bytes = hex_align_up((size_t) m_rows * (size_t) k_up * sizeof(float), 128);
+        F->off_sgate_act   = off;
+        off += F->sgate_act_bytes;
+    }
+
+    F->off_work = hex_align_up(off, HTP_MM_HMX_TILE_SIZE);
+
+    htp_mm_hmx_vtcm_layout_build(&F->L_up, HTP_MM_KERNEL_HMX_2D, wtype_up, k_up, m_chunk, n_chunk_up,
+                                 1, pipeline_up, act_hvx_up, aligned_tile_size_up, 0);
+    htp_mm_hmx_vtcm_layout_build(&F->L_dn, HTP_MM_KERNEL_HMX_2D, wtype_dn, n_ff, m_chunk, n_chunk_dn,
+                                 1, pipeline_dn, 0, aligned_tile_size_dn, 0);
+
+    const size_t work_bytes = (F->L_up.total_bytes > F->L_dn.total_bytes) ? F->L_up.total_bytes : F->L_dn.total_bytes;
+    F->total_bytes = F->off_work + work_bytes;
 }
 
 #ifdef __cplusplus

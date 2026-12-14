@@ -53,7 +53,12 @@ extern int    opt_opqueue;
 extern int    opt_optrace;
 extern int    opt_oppoll;
 extern int    opt_opfusion;
+extern int    opt_vtcm_pin;
 extern int    opt_rt_repack;
+
+// Host-only flag stored in ggml_tensor::extra (never sent verbatim on wire; mapped to
+// HTP_TENSOR_FUSEABLE in htp_tensor::flags only when opt_vtcm_pin != 0 on single-HTP).
+#define HTP_TENSOR_HOST_PINNABLE (1U << 29)
 
 #ifndef HEX_VERBOSE
 #define HEX_VERBOSE(...) \

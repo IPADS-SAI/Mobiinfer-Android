@@ -54,6 +54,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
 bool htp_fusion_try_fuse_weighted_sum(const struct ggml_hexagon_session * sess, struct htp_opnode & mul_op, const struct htp_opnode & add_op);
 bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * sess, struct htp_opnode & rms_op, const struct htp_opnode & glu_op);
 bool htp_fusion_try_fuse_wsum_shexp(const struct ggml_hexagon_session * sess, struct htp_opnode & wsum_op, const struct htp_opnode & shexp_op);
+bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, struct htp_opnode & nx_op, const struct htp_opnode & swiglu_op);
+bool htp_fusion_try_fuse_ffn_sgate(const struct ggml_hexagon_session * sess, struct htp_opnode & ffn_op, const struct htp_opnode & sg_op);
 bool htp_fusion_try_fuse_l2_gdn(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int n_ops, const uint32_t * op_flags, unsigned int & rm_idx0, unsigned int & rm_idx1);
 bool htp_fusion_try_fuse_concat_cpy_ssm_conv(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int n_ops, const uint32_t * op_flags, unsigned int & rm_idx0, unsigned int & rm_idx1);
 bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
