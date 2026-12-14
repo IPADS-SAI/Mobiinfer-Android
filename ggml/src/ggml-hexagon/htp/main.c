@@ -1776,8 +1776,26 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     // Clean/invalidate any stale dirty cache lines overlapping dsts before
     // execute_op so a DMA-writing kernel cannot later be clobbered by a dirty
     // cache-line writeback from an earlier cached-writing op.
-    htp_dcache_flush_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
-    htp_dcache_mark_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+    // For narrow 2D SET_ROWS writes into a large buffer (e.g., 6-row decode
+    // into a 4-64 MiB layer KV cache), scope dcache flush/mark to the written
+    // row span so subsequent FLASH_ATTN_EXT does not trip FLUSH_ALL.
+    struct htp_tensor set_rows_scoped_dst;
+    int set_rows_scope = -1;
+    if (octx->op == HTP_OP_SET_ROWS && octx->dsts[0] != NULL && octx->dsts[1] == NULL &&
+        octx->src[0] != NULL && octx->src[1] != NULL &&
+        octx->src[1]->data != 0 && (octx->src[1]->data >> 32) == 0) {
+        set_rows_scope = htp_dcache_scope_set_rows_dst(
+                octx->src[0], octx->src[1], (const void *) (uintptr_t) octx->src[1]->data,
+                octx->dsts[0], &set_rows_scoped_dst);
+    }
+    if (set_rows_scope == 1) {
+        const struct htp_tensor * scoped_ptr = &set_rows_scoped_dst;
+        htp_dcache_flush_dirty_tensors(octx->ctx, &scoped_ptr, 1);
+        htp_dcache_mark_dirty_tensors(octx->ctx, &scoped_ptr, 1);
+    } else if (set_rows_scope < 0) {
+        htp_dcache_flush_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+        htp_dcache_mark_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+    }
 
     htp_mdev_group_barrier(octx);
 

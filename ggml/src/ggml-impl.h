@@ -32,6 +32,21 @@ void ggml_print_backtrace(void);
 
 uint64_t ggml_graph_next_uid(void);
 
+// Derive a deterministic, non-zero UID for callback-sliced graph sub-views.
+// Diffuse split_uid before mixing (j0, j1) to prevent linear XOR cancellation
+// across consecutive graph UIDs (e.g. uid=2,j1=251 vs uid=3,j1=250).
+// Bit 63 keeps sub-view UIDs disjoint from sequential ggml_graph_next_uid().
+static inline uint64_t ggml_graph_subview_uid(uint64_t split_uid, int j0, int j1) {
+    uint64_t h = split_uid * 0x9e3779b97f4a7c15ULL;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= ((uint64_t) (uint32_t) j0 << 32) | (uint64_t) (uint32_t) j1;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return (UINT64_C(1) << 63) | h;
+}
+
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif

@@ -3148,9 +3148,14 @@ static bool htp_kparams_solve_cpy(
         return false;
     }
 
-    const uint32_t nth = n_hvx > 0 ? n_hvx : 4;
+    uint32_t nth = n_hvx > 0 ? n_hvx : 4;
     struct htp_copy_convert_vtcm_layout layout;
     htp_copy_convert_solve_layout(&layout, (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], src_type_size, dst_type_size, nth);
+
+    while (nth > 1 && vtcm_size > 0 && layout.total_bytes > vtcm_size) {
+        --nth;
+        htp_copy_convert_solve_layout(&layout, (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], src_type_size, dst_type_size, nth);
+    }
 
     if (vtcm_size > 0 && layout.total_bytes > vtcm_size) {
         return false;

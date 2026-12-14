@@ -232,21 +232,20 @@ static void make_range_clean(struct htp_context * ctx, uint32_t t_start, uint32_
                 r->start = t_end;
             } else if (r->end <= t_end) {
                 r->end = t_start;
+            } else {
+                // Strictly interior clean: split into [r->start, t_start) and [t_end, r->end)
+                // when a free slot is available; otherwise conservatively keep the whole range.
+                for (uint32_t k = 0; k < HTP_MAX_DIRTY_RANGES; k++) {
+                    if (!ctx->dirty_ranges[k].start) {
+                        ctx->dirty_ranges[k].start = t_end;
+                        ctx->dirty_ranges[k].end   = r->end;
+                        r->end = t_start;
+                        break;
+                    }
+                }
             }
         }
     }
-}
-
-static inline bool is_range_dirty(struct htp_context * ctx, uint32_t t_start, uint32_t t_end) {
-    for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; i++) {
-        struct htp_dirty_range * r = &ctx->dirty_ranges[i];
-        if (!r->start) continue;
-
-        if (r->start < t_end && t_start < r->end) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static void flush_dirty_ranges(struct htp_context * ctx, const struct htp_dirty_range * ranges, uint32_t n_ranges, uint64_t total_dirty) {
@@ -308,24 +307,9 @@ void htp_dcache_flush_dirty_ranges(struct htp_context * ctx) {
 }
 
 void htp_dcache_flush_dirty_tensors(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
-    struct htp_dirty_range ranges[HTP_DCACHE_MAX_BATCH_TENSORS];
-    uint32_t n_dirty = 0;
+    struct htp_dirty_range ranges[HTP_MAX_DIRTY_RANGES];
     uint64_t total_dirty = 0;
-
-    if (n > HTP_DCACHE_MAX_BATCH_TENSORS) {
-        n = HTP_DCACHE_MAX_BATCH_TENSORS;
-    }
-
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t t_start = 0;
-        uint32_t t_end   = 0;
-        if (htp_dcache_tensor_range(tensors[i], &t_start, &t_end) && is_range_dirty(ctx, t_start, t_end)) {
-            ranges[n_dirty].start = t_start;
-            ranges[n_dirty].end   = t_end;
-            n_dirty++;
-            total_dirty += (uint64_t) (t_end - t_start);
-        }
-    }
+    const uint32_t n_dirty = htp_dcache_collect_overlaps(ctx->dirty_ranges, tensors, n, ranges, &total_dirty);
 
     if (total_dirty == 0) {
         return;

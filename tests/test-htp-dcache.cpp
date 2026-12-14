@@ -151,11 +151,190 @@ static void test_dcache_tensor_range() {
     CHECK(s_lo < e_hi && s_hi < e_lo);
 }
 
+static void test_dcache_collect_overlaps() {
+    struct htp_dirty_range dirty[HTP_MAX_DIRTY_RANGES];
+    struct htp_dirty_range out[HTP_MAX_DIRTY_RANGES];
+    std::memset(dirty, 0, sizeof(dirty));
+    std::memset(out, 0, sizeof(out));
+
+    // Regression: a large 5.68 MiB output tensor (6 * 248320 * 4 > 4 MiB FLUSH_ALL
+    // threshold) overlapping a small 48 KiB prior dirty compute tensor must flush
+    // only the 48 KiB intersection, never the full 5.68 MiB tensor.
+    dirty[0].start = 0x20000000u;
+    dirty[0].end   = 0x2000c000u; // 48 KiB
+
+    struct htp_tensor big_dst;
+    std::memset(&big_dst, 0, sizeof(big_dst));
+    big_dst.data = 0x20000000ULL;
+    big_dst.size = 6u * 248320u * 4u; // 5,959,680 B > HTP_DCACHE_FLUSH_ALL_THRESHOLD
+
+    const struct htp_tensor * list1[1] = { &big_dst };
+    uint64_t total_dirty = 0;
+    uint32_t n_out = htp_dcache_collect_overlaps(dirty, list1, 1, out, &total_dirty);
+    CHECK(n_out == 1u);
+    CHECK(out[0].start == 0x20000000u);
+    CHECK(out[0].end   == 0x2000c000u);
+    CHECK(total_dirty  == 49152ULL);
+    CHECK(total_dirty  <= HTP_DCACHE_FLUSH_ALL_THRESHOLD);
+
+    // Partial overlaps across multiple disjoint dirty slots + one non-overlapping slot
+    std::memset(dirty, 0, sizeof(dirty));
+    dirty[0].start = 0x30000000u; dirty[0].end = 0x30002000u; // [0x0000, 0x2000) -> clips to [0x1000, 0x2000)
+    dirty[3].start = 0x30004000u; dirty[3].end = 0x30008000u; // [0x4000, 0x8000) -> clips to [0x4000, 0x5000)
+    dirty[7].start = 0x40000000u; dirty[7].end = 0x40010000u; // disjoint -> ignored
+
+    struct htp_tensor mid;
+    std::memset(&mid, 0, sizeof(mid));
+    mid.data = 0x30001000ULL;
+    mid.size = 0x4000u; // [0x30001000, 0x30005000)
+
+    const struct htp_tensor * list2[1] = { &mid };
+    n_out = htp_dcache_collect_overlaps(dirty, list2, 1, out, &total_dirty);
+    CHECK(n_out == 2u);
+    CHECK(out[0].start == 0x30001000u && out[0].end == 0x30002000u);
+    CHECK(out[1].start == 0x30004000u && out[1].end == 0x30005000u);
+    CHECK(total_dirty  == 0x2000ULL);
+
+    // Weight / fence / extended-VA tensors never contribute overlaps
+    struct htp_tensor wt = big_dst;
+    wt.flags = HTP_TENSOR_WEIGHT;
+    struct htp_tensor ext = big_dst;
+    ext.data = 0x120000000ULL;
+    const struct htp_tensor * list3[2] = { &wt, &ext };
+    n_out = htp_dcache_collect_overlaps(dirty, list3, 2, out, &total_dirty);
+    CHECK(n_out == 0u);
+    CHECK(total_dirty == 0ULL);
+}
+
+static void test_dcache_scope_set_rows_dst() {
+    struct htp_tensor src0, src1, dst, scoped;
+    std::memset(&src0, 0, sizeof(src0));
+    std::memset(&src1, 0, sizeof(src1));
+    std::memset(&dst,  0, sizeof(dst));
+
+    // 6-row decode write into a 16 MiB F16 layer KV cache (16384 rows x 512 f16 = 1024 B/row)
+    src0.ne[0] = 512; src0.ne[1] = 6; src0.ne[2] = 1; src0.ne[3] = 1;
+    dst.data   = 0x50000000ULL;
+    dst.type   = HTP_TYPE_F16;
+    dst.ne[0]  = 512; dst.ne[1] = 16384; dst.ne[2] = 1; dst.ne[3] = 1;
+    dst.nb[1]  = 1024;
+    dst.size   = 16384u * 1024u; // 16 MiB > HTP_DCACHE_FLUSH_ALL_THRESHOLD
+
+    const int64_t idx64[6] = { 1024, 1025, 1026, 1027, 1028, 1029 };
+    src1.data  = 0x60000000ULL;
+    src1.type  = HTP_TYPE_I64;
+    src1.ne[0] = 6; src1.ne[1] = 1; src1.ne[2] = 1; src1.ne[3] = 1;
+    src1.nb[0] = sizeof(int64_t);
+    src1.size  = sizeof(idx64);
+
+    int rc = htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst, &scoped);
+    CHECK(rc == 1);
+    CHECK(scoped.data == dst.data + 1024ULL * 1024ULL);
+    CHECK(scoped.size == 6u * 1024u);
+    CHECK(scoped.size < HTP_DCACHE_FLUSH_ALL_THRESHOLD);
+
+    // F32 and Q8_0 dst row-stride validation
+    {
+        struct htp_tensor dst_f32 = dst;
+        dst_f32.type = HTP_TYPE_F32;
+        dst_f32.nb[1] = 512u * 4u;
+        dst_f32.size  = 16384u * dst_f32.nb[1];
+        CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst_f32, &scoped) == 1);
+        CHECK(scoped.size == 6u * 2048u);
+        dst_f32.nb[1] = 2044u; // < ne0 * 4 -> reject
+        CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst_f32, &scoped) == -1);
+
+        struct htp_tensor dst_q8 = dst;
+        dst_q8.type  = HTP_TYPE_Q8_0;
+        dst_q8.nb[1] = (512u / 32u) * 34u; // 544 B/row
+        dst_q8.size  = 16384u * dst_q8.nb[1];
+        CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst_q8, &scoped) == 1);
+        CHECK(scoped.size == 6u * 544u);
+        dst_q8.nb[1] = 543u; // < row_bytes -> reject
+        CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst_q8, &scoped) == -1);
+        struct htp_tensor src0_q8_bad = src0;
+        dst_q8.nb[1] = 544u;
+        src0_q8_bad.ne[0] = 510u; // not a multiple of 32
+        dst_q8.ne[0] = 510u;
+        CHECK(htp_dcache_scope_set_rows_dst(&src0_q8_bad, &src1, idx64, &dst_q8, &scoped) == -1);
+
+        // Unsupported dst type -> reject
+        struct htp_tensor dst_q4 = dst;
+        dst_q4.type = HTP_TYPE_Q4_0;
+        CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst_q4, &scoped) == -1);
+
+        // Row width mismatch (dst.ne[0] != src0.ne[0]) -> reject
+        struct htp_tensor dst_mismatch = dst;
+        dst_mismatch.ne[0] = 256;
+        CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx64, &dst_mismatch, &scoped) == -1);
+
+        // Regression: ne00 == 1 triggers set-rows-ops.c use_bulk_scalar full-slice
+        // DMA read-modify-write and must fall back to full dst (even when nr == 0).
+        struct htp_tensor src0_scalar = src0;
+        struct htp_tensor dst_scalar  = dst;
+        src0_scalar.ne[0] = 1;
+        dst_scalar.ne[0]  = 1;
+        dst_scalar.nb[1]  = 2;
+        CHECK(htp_dcache_scope_set_rows_dst(&src0_scalar, &src1, idx64, &dst_scalar, &scoped) == -1);
+        src0_scalar.ne[1] = 0;
+        CHECK(htp_dcache_scope_set_rows_dst(&src0_scalar, &src1, idx64, &dst_scalar, &scoped) == -1);
+    }
+
+    // Unsorted I32 indices mixed with negative & out-of-bounds indices
+    const int32_t idx32[5] = { 502, -1, 505, 16384, 500 };
+    src0.ne[1] = 5;
+    src1.type  = HTP_TYPE_I32;
+    src1.ne[0] = 5;
+    src1.nb[0] = sizeof(int32_t);
+    src1.size  = sizeof(idx32);
+
+    rc = htp_dcache_scope_set_rows_dst(&src0, &src1, idx32, &dst, &scoped);
+    CHECK(rc == 1);
+    CHECK(scoped.data == dst.data + 500ULL * 1024ULL);
+    CHECK(scoped.size == 6u * 1024u); // rows 500..505 inclusive
+
+    // All invalid indices -> 0 rows written
+    const int32_t idx_bad[3] = { -1, -42, 16384 };
+    src0.ne[1] = 3;
+    src1.ne[0] = 3;
+    src1.size  = sizeof(idx_bad);
+    rc = htp_dcache_scope_set_rows_dst(&src0, &src1, idx_bad, &dst, &scoped);
+    CHECK(rc == 0);
+
+    // Padded-stride tail row clamp (dst.size < ne1 * nb1, nb1 >= row_bytes)
+    const int32_t idx_last[1] = { 16383 };
+    src0.ne[1] = 1;
+    src1.ne[0] = 1;
+    src1.size  = sizeof(idx_last);
+    struct htp_tensor dst_tail = dst;
+    dst_tail.nb[1] = 1280u;
+    dst_tail.size  = 16383u * 1280u + 1024u;
+    rc = htp_dcache_scope_set_rows_dst(&src0, &src1, idx_last, &dst_tail, &scoped);
+    CHECK(rc == 1);
+    CHECK(scoped.data == dst_tail.data + 16383ULL * 1280ULL);
+    CHECK(scoped.size == 1024u);
+
+    // Fallbacks (-1): 3D src0, >64 rows, extended VA src1/dst, null src1_data
+    src0.ne[1] = 1; src0.ne[2] = 2;
+    CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx_last, &dst, &scoped) == -1);
+    src0.ne[2] = 1; src0.ne[1] = 65;
+    CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx_last, &dst, &scoped) == -1);
+    src0.ne[1] = 1;
+    CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, nullptr, &dst, &scoped) == -1);
+    src1.data = 0x160000000ULL;
+    CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx_last, &dst, &scoped) == -1);
+    src1.data = 0x60000000ULL;
+    dst.data = 0x150000000ULL;
+    CHECK(htp_dcache_scope_set_rows_dst(&src0, &src1, idx_last, &dst, &scoped) == -1);
+}
+
 int main() {
     test_dcache_constants();
     test_dcache_line_range_regression();
     test_dcache_line_range_exhaustive();
     test_dcache_tensor_range();
+    test_dcache_collect_overlaps();
+    test_dcache_scope_set_rows_dst();
 
     std::fprintf(stderr, "HTP-DCACHE %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
