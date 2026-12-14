@@ -433,6 +433,38 @@ int op_get_rows(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
+    // Fast scalar L1/L2 lookup for small 1-element I32 tables (e.g. MoE DSP
+    // expert_to_slot[n_expert] mapping top-k expert IDs -> resident slot IDs
+    // without a CPU split): skips HVX work-queue dispatch and per-element 4B DMAs.
+    // Cache coherency is preserved by proc_op_req() dirty-range tracking on dst.
+    if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+        octx->src[0]->type == HTP_TYPE_I32 &&
+        octx->src[1]->type == HTP_TYPE_I32 &&
+        ne00 == 1 && octx->src[0]->ne[2] == 1 && octx->src[0]->ne[3] == 1 &&
+        octx->ctx->mdev.count <= 1 &&
+        tasks <= 256 &&
+        !htp_tensor_is_extended(octx->src[0]) &&
+        !htp_tensor_is_extended(octx->src[1]) &&
+        !htp_tensor_is_extended(dst) &&
+        htp_tensor_is_contiguous(octx->src[0], sizeof(int32_t)) &&
+        htp_tensor_is_contiguous(octx->src[1], sizeof(int32_t)) &&
+        htp_tensor_is_contiguous(dst, sizeof(int32_t))) {
+        const int32_t * table = (const int32_t *) (uintptr_t) octx->src[0]->data;
+        const int32_t * idx   = (const int32_t *) (uintptr_t) octx->src[1]->data;
+        int32_t       * out   = (int32_t *)       (uintptr_t) dst->data;
+        const uint32_t  ne01  = octx->src[0]->ne[1];
+        for (uint32_t i = 0; i < tasks; ++i) {
+            const uint32_t row = (uint32_t) idx[i];
+            if (__builtin_expect(row >= ne01, 0)) {
+                FARF(ERROR, "get-rows: out-of-bounds row index %u (ne01=%u, total_tasks=%u)\n",
+                     row, ne01, total_tasks);
+                return HTP_STATUS_INVAL_PARAMS;
+            }
+            out[i] = table[row];
+        }
+        return HTP_STATUS_OK;
+    }
+
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }

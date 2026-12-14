@@ -1093,6 +1093,12 @@ struct llama_moe_slot_runtime::impl {
     bool (*pf_buffer_sync)(ggml_backend_buffer_t) = nullptr;
     ggml_context_ptr pf_route_ctx;
     ggml_backend_buffer_ptr pf_route_buf;
+    // Stage-1 DSP resident slot-table fast-path: per-layer [1, n_expert] I32
+    // expert_to_slot table on the decode weight device so all-resident layers
+    // translate top-k expert IDs via GGML_OP_GET_ROWS on HTP0 with 0 CPU split.
+    ggml_context_ptr dsp_slot_ctx;
+    ggml_backend_buffer_ptr dsp_slot_buf;
+    std::atomic<uint64_t> dsp_fastpath_gen{0};
     std::unordered_map<ggml_tensor *, ggml_tensor *> pf_route_tables;
 
     struct pf_delta_group {
@@ -1308,6 +1314,10 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> scratch_experts;
         std::vector<int32_t> scratch_slots;
         std::vector<uint8_t> scratch_requested;
+
+        // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
+        ggml_tensor * dsp_slot_table = nullptr;
+        std::atomic<bool> dsp_fastpath_ready{false};
         std::vector<uint8_t> scratch_keep;
         std::vector<int32_t> scratch_pred_in;
         std::vector<pending_install> scratch_pending;
@@ -1750,7 +1760,7 @@ struct llama_moe_slot_runtime::impl {
     bool finish_managed(layer_state & st, llama_moe::slot_manager::ticket request,
                         moe_handoff_context context, bool success, std::exception_ptr error = {});
     lookahead_expert_prefetch::read_result install_managed_prefetch(int layer, int32_t expert, llama_moe::slot_manager::ticket request);
-    static void clear_layer_cache(layer_state & st);
+    void clear_layer_cache(layer_state & st);
     int32_t claim_slot_in_window(layer_state & st, int32_t expert, bool cache_only,
                                  const moe_handoff_context * trace_context = nullptr);
     bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot);
@@ -1760,6 +1770,10 @@ struct llama_moe_slot_runtime::impl {
     }
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
+    void init_dsp_slot_tables();
+    void invalidate_dsp_fastpath_layer(layer_state & st);
+    void invalidate_all_dsp_fastpath();
+    bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
@@ -2088,7 +2102,7 @@ struct llama_moe_slot_runtime::impl {
     bool prefetch_unified = true;
     bool pf_probation = false;
     bool evict_logged = false;
-    bool was_window = false;
+    std::atomic<bool> was_window{false};
     int protected_layer = -1;
     int last_moe_layer = -1;
     int first_moe_layer = -1;

@@ -45,14 +45,16 @@
 // across calls.
 //
 // Capacity semantics (`GGML_HEXAGON_GRAPH_CACHE_ENTRIES`):
-//   unset / empty              -> 64 (GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES)
+//   unset / empty              -> 256 (GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES)
 //   1                          -> 1 entry (reproduces legacy 1-slot behavior)
-//   2 .. 128                   -> bounded LRU
-//   > 128                      -> clamped to 128 (caller logs a warning)
-//   non-integer / 0 / negative -> 64 fallback (caller logs a warning)
+//   2 .. 512                   -> bounded LRU (fits multiple 41-split MoE graphs
+//                                 across speculative verify batch widths without
+//                                 thrashing; node count remains capped at 32768)
+//   > 512                      -> clamped to 512 (caller logs a warning)
+//   non-integer / 0 / negative -> 256 fallback (caller logs a warning)
 
-static constexpr size_t GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES   = 64;
-static constexpr size_t GGML_HEXAGON_GRAPH_CACHE_MAX_ENTRIES       = 128;
+static constexpr size_t GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES   = 256;
+static constexpr size_t GGML_HEXAGON_GRAPH_CACHE_MAX_ENTRIES       = 512;
 static constexpr size_t GGML_HEXAGON_GRAPH_CACHE_DEFAULT_MAX_NODES = 32768;
 
 // Normalize the raw GGML_HEXAGON_GRAPH_CACHE_ENTRIES environment string.

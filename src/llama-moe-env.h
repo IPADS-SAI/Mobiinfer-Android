@@ -129,6 +129,7 @@ struct llama_moe_env_config {
     size_t      merge_scratch_bytes      = 16u * 1024u * 1024u; // LLAMA_MOE_MERGE_SCRATCH_MB [1..256]
     bool        fadvise_random           = false; // LLAMA_MOE_FADVISE_RANDOM
     bool        drop_cached_expert_pages = false; // LLAMA_MOE_DROP_CACHED_EXPERT_PAGES
+    bool        dsp_slot_fastpath        = true;  // LLAMA_MOE_DSP_SLOT_FASTPATH (all-resident DSP table lookup)
 
     // ── 2. Prefill & Shared Pool ─────────────────────────────────────────────
     bool        prefill_prefetch          = false; // LLAMA_MOE_PREFILL_PREFETCH

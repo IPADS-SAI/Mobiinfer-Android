@@ -2284,6 +2284,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_pool_chunk(size_t il, int32_t ch
         return 0;
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
+    invalidate_dsp_fastpath_layer(st);
     pool_clear_chunk_slots(st, il, chunk);
     chunk_pool_ledger.owner[il][(size_t) chunk] = -1;
     auto * shared = st.shared_chunks[(size_t) chunk];
@@ -2544,6 +2545,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
         arena.bytes -= bytes;
     }
     st.k8_missing |= (uint8_t) (1u << chunk);
+    invalidate_dsp_fastpath_layer(st);
     if (st.manager) {
         st.manager->set_slot_backed_range(chunk * per, hi, false);
     }
