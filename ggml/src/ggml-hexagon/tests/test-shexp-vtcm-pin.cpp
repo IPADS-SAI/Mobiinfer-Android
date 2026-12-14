@@ -395,6 +395,31 @@ static void test_hvx_decode_and_prefill_guards() {
     CHECK(dbatch.size() == 2 && dbatch[0].params[15] == HTP_MM_VARIANT_NX_SWIGLU,
           "fuse_ffn_swiglu_down rejects F32 down weight cleanly");
 
+    // Case E: Wide multi-chunk dense FFN (e.g. DFlash2 K=2048, n_ff=6144 > n_chunk=512, D=2048, M=6)
+    // must decline NX_SWIGLU / FFN_SWIGLU so it stays on pipelined MUL_MAT_NX + SWIGLU_MM.
+    {
+        ggml_tensor w_cur  = make_tensor(GGML_TYPE_F32,  2048, 6,    0x10000000);
+        ggml_tensor w_up   = make_tensor(GGML_TYPE_Q4_0, 2048, 6144, 0x20000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor w_gate = make_tensor(GGML_TYPE_Q4_0, 2048, 6144, 0x22000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor w_down = make_tensor(GGML_TYPE_Q4_0, 6144, 2048, 0x24000000, HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED);
+        ggml_tensor w_upo  = make_tensor(GGML_TYPE_F32,  6144, 6,    0x11000000, HTP_TENSOR_FUSEABLE);
+        ggml_tensor w_gto  = make_tensor(GGML_TYPE_F32,  6144, 6,    0x12000000, HTP_TENSOR_FUSEABLE);
+        ggml_tensor w_swo  = make_tensor(GGML_TYPE_F32,  6144, 6,    0x13000000, HTP_TENSOR_FUSEABLE, GGML_OP_GLU);
+        w_swo.src[0] = &w_gto; w_swo.src[1] = &w_upo;
+        ggml_tensor w_ffn  = make_tensor(GGML_TYPE_F32,  2048, 6,    0x14000000);
+
+        std::vector<htp_opnode> wbatch;
+        run_try_fuse_seq(sess, wbatch, make_mm_node(sess, &w_up,   &w_cur, &w_upo, true));
+        run_try_fuse_seq(sess, wbatch, make_mm_node(sess, &w_gate, &w_cur, &w_gto, true));
+        htp_opnode wop_sw; wop_sw.opcode = HTP_OP_GLU_SWIGLU; wop_sw.node = &w_swo; wop_sw.inputs = {&w_gto, &w_upo}; wop_sw.outputs = {&w_swo};
+        run_try_fuse_seq(sess, wbatch, wop_sw);
+        run_try_fuse_seq(sess, wbatch, make_mm_node(sess, &w_down, &w_swo, &w_ffn, true));
+        CHECK(wbatch.size() == 2 &&
+              wbatch[0].opcode == HTP_OP_MUL_MAT_NX && wbatch[0].params[15] == HTP_MM_VARIANT_NONE &&
+              wbatch[1].opcode == HTP_OP_MUL_MAT && wbatch[1].params[15] == HTP_MM_VARIANT_SWIGLU_MM,
+              "wide multi-chunk dense FFN (n_ff=6144 > n_chunk) declines NX_SWIGLU and uses pipelined MUL_MAT_NX + SWIGLU_MM");
+    }
+
     std::printf("PASS: test_hvx_decode_and_prefill_guards\n");
 }
 

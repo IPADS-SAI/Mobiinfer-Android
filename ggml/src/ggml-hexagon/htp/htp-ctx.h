@@ -247,6 +247,7 @@ int op_sum_rows(struct htp_ops_context * octx);
 int op_argmax(struct htp_ops_context * octx);
 int op_glu(struct htp_ops_context * octx);
 int op_softmax(struct htp_ops_context * octx);
+void htp_hvx_fast_softmax_f32(const uint8_t * src, uint8_t * dst, int num_elems);
 int op_add_id(struct htp_ops_context * octx);
 int op_rope(struct htp_ops_context * octx);
 int op_flash_attn_ext(struct htp_ops_context * octx);

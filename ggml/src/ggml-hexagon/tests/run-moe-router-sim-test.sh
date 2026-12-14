@@ -92,6 +92,11 @@ static inline void dma_sync_write(dma_queue * q, dma_addr_t dst, const void * sr
 #endif
 EOF
 
+cat > "$TMP/stubs/work-queue.h" << 'EOF'
+#pragma once
+#include "sim-stubs.h"
+EOF
+
 cat > "$TMP/stubs/sim-stubs.h" << 'EOF'
 #ifndef HTP_TRACE_H
 #define HTP_TRACE_H
@@ -164,20 +169,32 @@ static inline bool htp_ops_context_set_n_hvx(struct htp_ops_context * octx, uint
     return true;
 }
 
+int op_softmax(struct htp_ops_context * octx);
+void htp_hvx_fast_softmax_f32(const uint8_t * src, uint8_t * dst, int num_elems);
+
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
 #endif
 EOF
 
-"$HBIN/hexagon-clang" "-m${ARCH}" -mhvx -mhvx-length=128B -O3 -DNDEBUG \
+cat > "$TMP/softmax_tu.c" << 'EOF'
+#include <stdio.h>
+#include "htp-ops.h"
+#include "htp-vtcm.h"
+#include "sim-stubs.h"
+#define HTP_WORK_QUEUE_H
+#include "softmax-ops.c"
+EOF
+
+"$HBIN/hexagon-clang" "-m${ARCH}" -mhvx -mhvx-length=128B -O2 -flto -DNDEBUG \
     -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
     -I "$TMP/stubs" \
     -I "$HEX_DIR/htp" \
     -I "$HEX_DIR" \
     -I "$GGML_DIR/src" \
     -I "$GGML_DIR/include" \
-    "$HERE/test-moe-router-sim.c" -lhexagon -lm \
+    "$HERE/test-moe-router-sim.c" "$TMP/softmax_tu.c" -lhexagon -lm \
     -o "$TMP/test-moe-router-sim"
 
 "$HBIN/hexagon-sim" "-m${ARCH}" --timing "$TMP/test-moe-router-sim" 2>&1 | tee "$TMP/sim.out"

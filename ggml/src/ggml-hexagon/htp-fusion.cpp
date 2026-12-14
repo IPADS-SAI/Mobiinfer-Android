@@ -973,8 +973,12 @@ static bool fuse_moe_router_scale(const ggml_hexagon_session * sess, htp_opnode 
         return false;
     }
     if (htp_session_tensor_is_extended(sess, scale_dst)) return false;
-    if (htp_tensors_overlap(scale_dst, prev.inputs[0]) ||
-        htp_tensors_overlap(scale_dst, prev.outputs[0])) {
+    if (htp_tensors_overlap(scale_dst, prev.outputs[0])) {
+        return false;
+    }
+    const int64_t router_m = prev.inputs[0]->ne[1];
+    if (router_m > (int64_t) HTP_ROUTER_CHUNK_MAX_ROWS &&
+        htp_tensors_overlap(scale_dst, prev.inputs[0])) {
         return false;
     }
 
@@ -4682,6 +4686,13 @@ bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, str
     if (!w0 || !w1 || !act || !out0 || !out1 || !gate || !up || !sw_dst) {
         return false;
     }
+    // Only fuse NX_SWIGLU (and downstream FFN_SWIGLU) when gate/up fit in a single N-chunk
+    // (e.g. narrow MoE shared experts like n_ff=512). Wide multi-chunk dense FFNs (e.g. DFlash2
+    // n_ff=6144 > n_chunk) stall every chunk in the non-pipelined hmx_mm_nx_swiglu /
+    // hmx_mm_ffn_swiglu loops and run faster on pipelined MUL_MAT_NX + SWIGLU_MM.
+    if (kp->n_chunk <= 0 || w0->ne[1] > kp->n_chunk) {
+        return false;
+    }
 
     if (w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1] || w0->type != w1->type ||
         (w0->ne[0] & 31) != 0 || (w0->ne[1] & 31) != 0 ||
@@ -4856,6 +4867,11 @@ static bool fuse_ffn_swiglu_down(const ggml_hexagon_session * sess, htp_opnode &
     prev_kp.down_tile_size         = cur_kp->tile_size;
     prev_kp.down_aligned_tile_size = cur_kp->aligned_tile_size;
     if (!htp_solve_ffn_swiglu_vtcm(sess, gate_w, down_w, (uint32_t) m, /*has_sgate=*/ false, prev_kp)) {
+        return false;
+    }
+    // Keep FFN_SWIGLU single-chunk on phase-1 (up/gate) so VTCM shrinking cannot re-introduce
+    // multi-chunk non-pipelined HMX stalls.
+    if (prev_kp.n_chunk < n_ff) {
         return false;
     }
 
@@ -5423,9 +5439,15 @@ bool htp_fusion_try_fuse_moe_router(
         return false;
     }
 
-    if (htp_tensors_overlap(dst_idx, logits) ||
-        htp_tensors_overlap(dst_w,   logits) ||
-        htp_tensors_overlap(dst_idx, dst_w)) {
+    if (htp_tensors_overlap(dst_idx, dst_w)) {
+        return false;
+    }
+    // Single-chunk execution (M <= HTP_ROUTER_CHUNK_MAX_ROWS) DMA-reads all M rows of logits into
+    // VTCM before writing dst_idx and dst_w, so aliasing dst_idx or dst_w with logits (as ggml's
+    // buffer allocator does for warm-decode router weights on several layers) is safe. Multi-chunk
+    // runs (M > HTP_ROUTER_CHUNK_MAX_ROWS) must keep outputs disjoint from logits.
+    if (M > (int64_t) HTP_ROUTER_CHUNK_MAX_ROWS &&
+        (htp_tensors_overlap(dst_idx, logits) || htp_tensors_overlap(dst_w, logits))) {
         return false;
     }
     if (htp_session_tensor_is_extended(sess, logits) ||
