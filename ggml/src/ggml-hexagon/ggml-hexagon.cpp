@@ -438,6 +438,7 @@ int    opt_oppoll    = 0;    // batch completion polling: 0=block, 1=spin, 2=aut
 int    opt_q4_dsp_boundary = 0; // probe: tagged DFlash ops only
 int    opt_q4_boundary_op_mask = 0; // 0=all; CONT1 FILL2 CONCAT4 CPY8 PAD16 SET_ROWS32
 int    opt_opfusion  = 1;    // enable/disable op fusion
+int    opt_vtcm_pin  = 1;    // enable/disable single-HTP inter-op VTCM transient pinning
 // MoE top-k weight normalisation fusion (SUM_ROWS+CLAMP+DIV -> one op). Verified on op13 v79:
 // 3 ops -> 1 op per layer, output bit-identical to the unfused chain (exps/op-bench-20261120/
 // SMALL_OPS.md §18/§19). Only fires when the SUM_ROWS -> CLAMP -> DIV triple is in the same graph and
@@ -2101,7 +2102,7 @@ struct ggml_hexagon_opbatch {
         return bi;
     }
 
-    static void init_tensor_shape(htp_tensor & h, const ggml_tensor * t) {
+    static void init_tensor_shape(htp_tensor & h, const ggml_tensor * t, bool allow_vtcm_pin = false) {
         const uint32_t flags = ggml_hexagon_tensor_get_flags(t);
 
         h.type  = t->type;
@@ -2131,6 +2132,10 @@ struct ggml_hexagon_opbatch {
         }
 
         h.flags = flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE | HTP_TENSOR_Q3K_COMPACT);
+        if (allow_vtcm_pin && (flags & HTP_TENSOR_HOST_PINNABLE) != 0 &&
+            (flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE)) == 0) {
+            h.flags |= HTP_TENSOR_FUSEABLE;
+        }
     }
 
     static uint64_t hash_tensor(const ggml_tensor * t, const htp_tensor & shape) {
@@ -2160,7 +2165,10 @@ struct ggml_hexagon_opbatch {
     // add tensor and return its index
     int add_tensor(const ggml_tensor * t) {
         htp_tensor shape {};
-        init_tensor_shape(shape, t);
+        const bool allow_vtcm_pin = (opt_vtcm_pin != 0) &&
+                                    (htp_session_mdev_count(sess) <= 1) &&
+                                    !htp_session_tensor_is_extended(sess, t);
+        init_tensor_shape(shape, t, allow_vtcm_pin);
 
         const uint64_t hash = hash_tensor(t, shape);
         auto it = t_map.find(hash);
@@ -2208,7 +2216,10 @@ struct ggml_hexagon_opbatch {
 
             if (check_tens) {
                 htp_tensor shape {};
-                init_tensor_shape(shape, t);
+                const bool allow_vtcm_pin = (opt_vtcm_pin != 0) &&
+                                            (htp_session_mdev_count(sess) <= 1) &&
+                                            !htp_session_tensor_is_extended(sess, t);
+                init_tensor_shape(shape, t, allow_vtcm_pin);
                 if (t_map.count(hash_tensor(t, shape))) return;
                 extra_tens++;
             }
@@ -2348,7 +2359,9 @@ struct ggml_hexagon_opbatch {
         if (n_ops >= 2 && h_ops[n_ops - 2].flags == 0 && h_ops[n_ops - 1].flags == 0 &&
             (htp_fusion_try_fuse_weighted_sum(sess, ops[n_ops - 2], ops[n_ops - 1]) ||
              htp_fusion_try_fuse_rms_norm_sigmoid(sess, ops[n_ops - 2], ops[n_ops - 1]) ||
-             htp_fusion_try_fuse_wsum_shexp(sess, ops[n_ops - 2], ops[n_ops - 1]))) {
+             htp_fusion_try_fuse_wsum_shexp(sess, ops[n_ops - 2], ops[n_ops - 1]) ||
+             htp_fusion_try_fuse_nx_swiglu(sess, ops[n_ops - 2], ops[n_ops - 1]) ||
+             htp_fusion_try_fuse_ffn_sgate(sess, ops[n_ops - 2], ops[n_ops - 1]))) {
             n_ops--;
             sync_op_desc(n_ops - 1);
             HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
@@ -6481,6 +6494,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
+    const char * str_vtcm_pin = getenv("GGML_HEXAGON_VTCM_PIN");
     const char * str_q4_dsp_boundary = getenv("LLAMA_Q4_DSP_BOUNDARY");
     const char * str_q4_boundary_op_mask = getenv("LLAMA_Q4_BOUNDARY_OP_MASK");
     const char * str_fuse_wnorm = getenv("GGML_HEXAGON_FUSE_WNORM");
@@ -6574,6 +6588,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         }
     }
     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
+    opt_vtcm_pin  = str_vtcm_pin ? atoi(str_vtcm_pin)                     : opt_vtcm_pin;
     opt_q4_dsp_boundary = str_q4_dsp_boundary && str_q4_dsp_boundary[1] == '\0' &&
         str_q4_dsp_boundary[0] >= '1' && str_q4_dsp_boundary[0] <= '7' ? str_q4_dsp_boundary[0] - '0' : 0;
     if (opt_q4_dsp_boundary) GGML_LOG_INFO("ggml-hex: Q4 DSP boundary probe mode=%d for tagged DFlash ops\n", opt_q4_dsp_boundary);

@@ -31,6 +31,7 @@
 #include "htp-ctx.h"
 #include "htp-tensor.h"
 #include "htp-dcache.h"
+#include "htp-vtcm-pin.h"
 #include "htp-mmap-mask.h"
 #include "htp-ops.h"
 #include "htp_iface.h"
@@ -1912,7 +1913,8 @@ static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_r
 }
 
 static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs, uint32_t n_bufs,
-                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op, uint32_t * diagnostics) {
+                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op, uint32_t * diagnostics,
+                       const struct htp_vtcm_pin_bank * pin_in, const struct htp_vtcm_pin_bank * pin_out) {
     memcpy(octx->op_params,     op->params, sizeof(octx->op_params));
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
     octx->flags     = op->flags;
@@ -1922,7 +1924,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
 
     FARF(HIGH, "proc-op #%u: opcode %u flags 0x%x", idx, octx->op, octx->flags);
 
-    // Prep input tensors
+    // Prep input tensors (with optional inter-op VTCM-pinned incoming overrides)
     for (uint32_t i=0; i<HTP_OP_MAX_INPUTS; i++) {
         uint16_t src_idx = op->src[i];
         if (src_idx == 0xffff) {
@@ -1930,7 +1932,15 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
             continue;
         }
 
-        struct htp_tensor *src = tens + src_idx;
+        const struct htp_tensor * src = tens + src_idx;
+        if (pin_in) {
+            for (uint32_t k = 0; k < pin_in->count; ++k) {
+                if (pin_in->slots[k].src_slot == i && pin_in->slots[k].ti == src_idx) {
+                    src = &pin_in->slots[k].tens;
+                    break;
+                }
+            }
+        }
         octx->src[i]     = src;
 
         FARF(HIGH, "prep-src #%u: data 0x%llx size %u : %u:%u:%u:%u", op->src[i], (unsigned long long) src->data, src->size,
@@ -1939,14 +1949,22 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
 
     htp_dcache_flush_dirty_tensors(octx->ctx, octx->src, HTP_OP_MAX_INPUTS);
 
-    // Prep output tensors
+    // Prep output tensors (with optional inter-op VTCM-pinned outgoing overrides)
     for (uint32_t i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
         uint16_t dst_idx = op->dst[i];
         if (dst_idx == 0xffff) {
             octx->dsts[i]    = NULL;
             continue;
         }
-        struct htp_tensor *dst = tens + dst_idx;
+        const struct htp_tensor * dst = tens + dst_idx;
+        if (pin_out) {
+            for (uint32_t k = 0; k < pin_out->count; ++k) {
+                if (pin_out->slots[k].dst_slot == i && pin_out->slots[k].ti == dst_idx) {
+                    dst = &pin_out->slots[k].tens;
+                    break;
+                }
+            }
+        }
         octx->dsts[i]    = dst;
 
         FARF(HIGH, "prep-dst[%u] #%u: data 0x%llx size %u : %u:%u:%u:%u", i, dst_idx, (unsigned long long) dst->data, dst->size,
@@ -2103,18 +2121,58 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     uint32_t executed_ops  = 0;
     uint32_t miss_node_idx = 0;
     octx->status           = HTP_STATUS_OK;
+
+    // Single-HTP inter-op VTCM transient pinning state (always restored before exit).
+    const size_t orig_vtcm_size = ctx->vtcm_size;
+    struct htp_vtcm_pin_bank pin_in;
+    struct htp_vtcm_pin_bank pin_out;
+    memset(&pin_in, 0, sizeof(pin_in));
+    pin_in.low_offset  = orig_vtcm_size;
+    pin_in.high_offset = orig_vtcm_size;
+
     for (uint32_t i = 0; i < n_ops; i++) {
         struct profile_data prof;
+
+        if (ctx->mdev.count <= 1 && ctx->vtcm_base != NULL) {
+            htp_vtcm_pin_plan_pair(ops, n_ops, i, tens, n_tens,
+                                   (uintptr_t) ctx->vtcm_base, orig_vtcm_size, &pin_in, &pin_out);
+            size_t eff_vtcm = orig_vtcm_size;
+            if (pin_in.count > 0 && pin_in.low_offset < eff_vtcm) {
+                eff_vtcm = pin_in.low_offset;
+            }
+            if (pin_out.count > 0 && pin_out.low_offset < eff_vtcm) {
+                eff_vtcm = pin_out.low_offset;
+            }
+            ctx->vtcm_size = eff_vtcm;
+        } else {
+            pin_out.count       = 0;
+            pin_out.total_bytes = 0;
+            pin_out.low_offset  = orig_vtcm_size;
+            pin_out.high_offset = orig_vtcm_size;
+            ctx->vtcm_size      = orig_vtcm_size;
+        }
 
         profile_start(ctx->profiler, &prof);
 
         uint32_t diagnostics = 0;
-        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i], &diagnostics);
+        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i], &diagnostics,
+                                pin_in.count > 0 ? &pin_in : NULL,
+                                pin_out.count > 0 ? &pin_out : NULL);
 
         profile_stop(ctx->profiler, &prof);
 
         htp_ops_context_set_status(octx, op_status);
         executed_ops = i + 1;
+
+        if (op_status == HTP_STATUS_OK && ctx->mdev.count <= 1) {
+            pin_in = pin_out;
+        } else {
+            pin_in.count       = 0;
+            pin_in.total_bytes = 0;
+            pin_in.low_offset  = orig_vtcm_size;
+            pin_in.high_offset = orig_vtcm_size;
+            ctx->vtcm_size     = orig_vtcm_size;
+        }
 
         if (ctx->profiler) {
             pds[i].opcode = ops[i].opcode | diagnostics;
@@ -2137,6 +2195,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             break;
         }
     }
+    ctx->vtcm_size = orig_vtcm_size;
     if (ctx->profiler && executed_ops < n_ops) {
         memset(&pds[executed_ops], 0, (size_t) (n_ops - executed_ops) * sizeof(struct htp_prof_desc));
     }

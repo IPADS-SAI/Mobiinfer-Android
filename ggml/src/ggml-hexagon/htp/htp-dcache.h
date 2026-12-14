@@ -17,11 +17,16 @@ struct htp_dirty_range {
     uint32_t end;
 };
 
+// DSP-local internal flag (bit 31, never sent over wire) for VTCM-pinned transient tensors.
+#ifndef HTP_TENSOR_VTCM_PINNED
+#define HTP_TENSOR_VTCM_PINNED (1U << 31)
+#endif
+
 // Return the HEX_DCACHE_LINE_SIZE-aligned 32-bit DSP VA range [start_out, end_out)
-// tracked by the dirty-range cache table, or false for weights, fences, empty
-// tensors, or 64-bit extended-VA DMA-only tensors.
+// tracked by the dirty-range cache table, or false for weights, fences, VTCM-pinned
+// transient tensors, empty tensors, or 64-bit extended-VA DMA-only tensors.
 static inline bool htp_dcache_tensor_range(const struct htp_tensor * t, uint32_t * start_out, uint32_t * end_out) {
-    if (!t || t->size == 0 || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE)) || (t->data >> 32) != 0) {
+    if (!t || t->size == 0 || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE | HTP_TENSOR_VTCM_PINNED)) || (t->data >> 32) != 0) {
         return false;
     }
     const uint64_t mask      = (uint64_t) (HEX_DCACHE_LINE_SIZE - 1u);
