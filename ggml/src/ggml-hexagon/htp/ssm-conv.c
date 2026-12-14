@@ -28,7 +28,72 @@ struct htp_ssm_conv_context {
     uint32_t                                  d_inner_tile;
     uint32_t                                  row_start;
     uint32_t                                  nrows;
+    bool                                      tree_verify;
+    uint8_t                                   tap_row[8][32];
 };
+
+static inline bool ssm_conv_validate_tree_params(const struct htp_ssm_conv_kernel_params * kp) {
+    if (kp->n_t < 1u || kp->n_t > 8u || kp->n_s != 1u || kp->d_conv < 1u || kp->d_conv > 32u) {
+        return false;
+    }
+    if (kp->tree_parent[0] != -1) {
+        return false;
+    }
+    for (uint32_t t = 1u; t < kp->n_t; ++t) {
+        const int8_t p = kp->tree_parent[t];
+        if (p < 0 || (uint32_t) p >= t) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline void ssm_conv_build_tree_taps(
+        uint8_t tap_row[8][32],
+        uint32_t d_conv,
+        uint32_t n_t,
+        const int8_t tree_parent[8]) {
+    const int32_t state_cols = (int32_t) d_conv - 1;
+    for (uint32_t t = 0u; t < n_t; ++t) {
+        for (uint32_t k = 0u; k < d_conv; ++k) {
+            int32_t cur = (int32_t) t;
+            int32_t rem = state_cols - (int32_t) k;
+            while (rem > 0 && cur >= 0) {
+                cur = tree_parent[cur];
+                --rem;
+            }
+            if (cur >= 0) {
+                tap_row[t][k] = (uint8_t) (state_cols + cur);
+            } else {
+                const int32_t hist_idx = state_cols - 1 - rem;
+                const int32_t max_hist = state_cols > 0 ? (state_cols - 1) : 0;
+                tap_row[t][k] = (uint8_t) (hist_idx < 0 ? 0 : (hist_idx > max_hist ? max_hist : hist_idx));
+            }
+        }
+    }
+}
+
+static inline void ssm_conv_build_tree_taps4(
+        uint8_t tap_row[8][4],
+        uint32_t n_t,
+        const int8_t tree_parent[8]) {
+    for (uint32_t t = 0u; t < n_t; ++t) {
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            int32_t cur = (int32_t) t;
+            int32_t rem = (int32_t) (3u - k);
+            while (rem > 0 && cur >= 0) {
+                cur = tree_parent[cur];
+                --rem;
+            }
+            if (cur >= 0) {
+                tap_row[t][k] = (uint8_t) (3 + cur);
+            } else {
+                const int32_t hist_idx = 2 - rem;
+                tap_row[t][k] = (uint8_t) (hist_idx < 0 ? 0 : (hist_idx > 2 ? 2 : hist_idx));
+            }
+        }
+    }
+}
 
 // In-register 32x32 fp32 transpose using std 5-stage HVX vshuff butterfly.
 static inline void hvx_transpose_32x32_f32(HVX_Vector m[32]) {
@@ -539,6 +604,111 @@ static __attribute__((noinline)) void hvx_ssm_conv_direct_snap_conv4(
     }
 }
 
+// Channel-outer tree-verify d_conv==4 conv for direct_snap:
+// Reads 4 ancestor rows per node directly from VTCM seq_T[0..3+n_t-1] while keeping w0..w3 register-resident.
+static __attribute__((noinline)) void hvx_ssm_conv_direct_snap_conv4_tree(
+        const uint8_t * restrict seq_T,
+        size_t seq_row_b,
+        const float * restrict w_T,
+        uint32_t cn,
+        uint8_t * restrict dst_buf,
+        uint32_t n_t,
+        const uint8_t tap_row[8][4]) {
+    const uint32_t n_vecs = cn / VLEN_FP32;
+    const HVX_Vector * restrict w0p = (const HVX_Vector *) (w_T + 0u * (size_t) cn);
+    const HVX_Vector * restrict w1p = (const HVX_Vector *) (w_T + 1u * (size_t) cn);
+    const HVX_Vector * restrict w2p = (const HVX_Vector *) (w_T + 2u * (size_t) cn);
+    const HVX_Vector * restrict w3p = (const HVX_Vector *) (w_T + 3u * (size_t) cn);
+    const size_t row_vecs = seq_row_b / sizeof(HVX_Vector);
+    const HVX_Vector * restrict seqv = (const HVX_Vector *) seq_T;
+    HVX_Vector * restrict dstv       = (HVX_Vector *) dst_buf;
+
+    uint32_t v = 0;
+    for (; v + 2u <= n_vecs; v += 2u) {
+        const HVX_Vector w0a = w0p[v + 0u], w0b = w0p[v + 1u];
+        const HVX_Vector w1a = w1p[v + 0u], w1b = w1p[v + 1u];
+        const HVX_Vector w2a = w2p[v + 0u], w2b = w2p[v + 1u];
+        const HVX_Vector w3a = w3p[v + 0u], w3b = w3p[v + 1u];
+
+        for (uint32_t t = 0; t < n_t; ++t) {
+            const size_t r0 = (size_t) tap_row[t][0] * row_vecs;
+            const size_t r1 = (size_t) tap_row[t][1] * row_vecs;
+            const size_t r2 = (size_t) tap_row[t][2] * row_vecs;
+            const size_t r3 = (size_t) tap_row[t][3] * row_vecs;
+
+            const HVX_Vector x0a = seqv[r0 + v + 0u], x0b = seqv[r0 + v + 1u];
+            const HVX_Vector x1a = seqv[r1 + v + 0u], x1b = seqv[r1 + v + 1u];
+            const HVX_Vector x2a = seqv[r2 + v + 0u], x2b = seqv[r2 + v + 1u];
+            const HVX_Vector x3a = seqv[r3 + v + 0u], x3b = seqv[r3 + v + 1u];
+
+            const HVX_Vector aa = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0a, w0a),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x1a, w1a));
+            const HVX_Vector ba = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2a, w2a),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x3a, w3a));
+            const HVX_Vector ab = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0b, w0b),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x1b, w1b));
+            const HVX_Vector bb = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2b, w2b),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x3b, w3b));
+
+            dstv[(size_t) t * row_vecs + v + 0u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(aa, ba));
+            dstv[(size_t) t * row_vecs + v + 1u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(ab, bb));
+        }
+    }
+    for (; v < n_vecs; ++v) {
+        const HVX_Vector w0 = w0p[v], w1 = w1p[v], w2 = w2p[v], w3 = w3p[v];
+        for (uint32_t t = 0; t < n_t; ++t) {
+            const HVX_Vector x0 = seqv[(size_t) tap_row[t][0] * row_vecs + v];
+            const HVX_Vector x1 = seqv[(size_t) tap_row[t][1] * row_vecs + v];
+            const HVX_Vector x2 = seqv[(size_t) tap_row[t][2] * row_vecs + v];
+            const HVX_Vector x3 = seqv[(size_t) tap_row[t][3] * row_vecs + v];
+            const HVX_Vector a  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, w0),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x1, w1));
+            const HVX_Vector b  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2, w2),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x3, w3));
+            dstv[(size_t) t * row_vecs + v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+        }
+    }
+}
+
+static __attribute__((noinline)) void hvx_ssm_conv_prefill_tree(
+        const float * restrict src0_T,
+        const float * restrict wp,
+        float * restrict       op,
+        uint32_t               d_conv,
+        uint32_t               d_inner_stride,
+        uint32_t               dst_tile_stride,
+        uint32_t               n_t,
+        const uint8_t          tap_row[8][32]) {
+    const uint32_t C_TILE = VLEN_FP32;
+    if (d_conv == 4u) {
+        const HVX_Vector w0 = *(const HVX_Vector *) (wp);
+        const HVX_Vector w1 = *(const HVX_Vector *) (wp + d_inner_stride);
+        const HVX_Vector w2 = *(const HVX_Vector *) (wp + 2u * d_inner_stride);
+        const HVX_Vector w3 = *(const HVX_Vector *) (wp + 3u * d_inner_stride);
+        for (uint32_t t = 0; t < n_t; ++t) {
+            const HVX_Vector x0 = *(const HVX_Vector *) (src0_T + (size_t) tap_row[t][0] * C_TILE);
+            const HVX_Vector x1 = *(const HVX_Vector *) (src0_T + (size_t) tap_row[t][1] * C_TILE);
+            const HVX_Vector x2 = *(const HVX_Vector *) (src0_T + (size_t) tap_row[t][2] * C_TILE);
+            const HVX_Vector x3 = *(const HVX_Vector *) (src0_T + (size_t) tap_row[t][3] * C_TILE);
+            const HVX_Vector a  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, w0),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x1, w1));
+            const HVX_Vector b  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2, w2),
+                                                           Q6_Vqf32_vmpy_VsfVsf(x3, w3));
+            *(HVX_Vector *) (op + (size_t) t * dst_tile_stride) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(a, b));
+        }
+    } else {
+        for (uint32_t t = 0; t < n_t; ++t) {
+            HVX_Vector acc = hvx_vec_splat_f32(0.0f);
+            for (uint32_t j = 0; j < d_conv; ++j) {
+                const HVX_Vector x = *(const HVX_Vector *) (src0_T + (size_t) tap_row[t][j] * C_TILE);
+                const HVX_Vector w = *(const HVX_Vector *) (wp + (size_t) j * d_inner_stride);
+                acc                = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(x, w));
+            }
+            *(HVX_Vector *) (op + (size_t) t * dst_tile_stride) = Q6_Vsf_equals_Vqf32(acc);
+        }
+    }
+}
+
 static __attribute__((noinline)) void hvx_ssm_conv_silu_vtcm(float * restrict buf, uint32_t n_vecs) {
     HVX_Vector * restrict vbuf = (HVX_Vector *) buf;
     uint32_t i = 0;
@@ -893,7 +1063,9 @@ static void ssm_conv_thread_f32_prefill(const htp_thread_t * th, unsigned int nt
             float * restrict       op = out + cb;
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tile_off);
-            if (d_conv == 4) {
+            if (scctx->tree_verify) {
+                hvx_ssm_conv_prefill_tree(src0_T, wp, op, d_conv, d_inner_stride, dst_tile_stride, n_t, scctx->tap_row);
+            } else if (d_conv == 4) {
                 const HVX_Vector w0 = *(const HVX_Vector *) (wp);
                 const HVX_Vector w1 = *(const HVX_Vector *) (wp + d_inner_stride);
                 const HVX_Vector w2 = *(const HVX_Vector *) (wp + 2 * d_inner_stride);
@@ -1147,6 +1319,9 @@ static inline void hvx_ssm_conv_pack_from_T_3(const float * restrict src_T, floa
 }
 
 static int op_ssm_conv_f32_direct(struct htp_ops_context * octx, const struct htp_ssm_conv_kernel_params * kparams) {
+    if ((kparams->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0u) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     const struct htp_tensor * src0 = octx->src[0]; // x_trans: nb[0] = token stride, nb[1] = 4
     const struct htp_tensor * src1 = octx->src[1]; // conv_kernel [4, C]
     const struct htp_tensor * src2 = octx->src[2]; // state [3, C]
@@ -1261,6 +1436,8 @@ struct htp_ssm_conv_direct_snap_ctx {
     uint32_t  silu;
     uint32_t  snap_slots;
     uint32_t  snap_stride;
+    bool      tree_verify;
+    uint8_t   tap_row[8][4];
 };
 
 // Channel-parallel fused CONCAT + SSM_CONV (+ SiLU) + rollback snapshots for decode (2 <= n_t <= 15, d_conv == 4).
@@ -1327,24 +1504,31 @@ static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned in
     // 4. Pop x rows [n_t, cn] already landed in seq_T[3 .. 3+n_t-1]
     dma_queue_pop(dma_q);
 
-    // 5. Overlap snapshot-0 writeback DMA with channel-outer sliding-window conv,
+    // 5. Overlap snapshot-0 writeback DMA with channel-outer sliding-window (or tree) conv,
     //    then interleave SiLU + per-row dst DMA + remaining vrdelta snapshot packs.
     const uint32_t snap_slots  = dctx->snap_slots;
     const size_t   snap_stride = dctx->snap_stride;
+    const bool     tree_verify = dctx->tree_verify;
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c0);
     if (snap_slots > 0u) {
-        const uint32_t s_idx0 = n_t;
+        const uint32_t r0 = tree_verify ? (uint32_t) dctx->tap_row[0][1] : (n_t + 0u);
+        const uint32_t r1 = tree_verify ? (uint32_t) dctx->tap_row[0][2] : (n_t + 1u);
+        const uint32_t r2 = tree_verify ? (uint32_t) dctx->tap_row[0][3] : (n_t + 2u);
         hvx_ssm_conv_pack_from_T_3_ptrs(
-            (const HVX_Vector *) (seq_T + (size_t) (s_idx0 + 0u) * seq_row_b),
-            (const HVX_Vector *) (seq_T + (size_t) (s_idx0 + 1u) * seq_row_b),
-            (const HVX_Vector *) (seq_T + (size_t) (s_idx0 + 2u) * seq_row_b),
+            (const HVX_Vector *) (seq_T + (size_t) r0 * seq_row_b),
+            (const HVX_Vector *) (seq_T + (size_t) r1 * seq_row_b),
+            (const HVX_Vector *) (seq_T + (size_t) r2 * seq_row_b),
             (HVX_Vector *) snap_buf[0], n_vecs);
         const dma_addr_t snap0_ddr = dst_snap->data + (size_t) c0 * 3u * sizeof(float);
         dma_queue_push(dma_q, dma_make_data(snap0_ddr, snap_buf[0]), st_bytes, st_bytes, st_bytes, 1);
     }
 
-    hvx_ssm_conv_direct_snap_conv4(seq_T, seq_row_b, w_T, cn, dst_buf, n_t);
+    if (tree_verify) {
+        hvx_ssm_conv_direct_snap_conv4_tree(seq_T, seq_row_b, w_T, cn, dst_buf, n_t, dctx->tap_row);
+    } else {
+        hvx_ssm_conv_direct_snap_conv4(seq_T, seq_row_b, w_T, cn, dst_buf, n_t);
+    }
 
     if (silu && snap_slots == n_t && snap_slots > 0u) {
         // Interleave SiLU + per-row dst writeback + snapshot pack/writeback so
@@ -1360,11 +1544,13 @@ static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned in
                 dma_queue_pop(dma_q); // drains D_{s_slot - 2}
             }
             uint8_t * sbuf = snap_buf[s_slot & 1u];
-            const uint32_t s_idx = n_t - s_slot;
+            const uint32_t r0 = tree_verify ? (uint32_t) dctx->tap_row[s_slot][1] : (n_t - s_slot + 0u);
+            const uint32_t r1 = tree_verify ? (uint32_t) dctx->tap_row[s_slot][2] : (n_t - s_slot + 1u);
+            const uint32_t r2 = tree_verify ? (uint32_t) dctx->tap_row[s_slot][3] : (n_t - s_slot + 2u);
             hvx_ssm_conv_pack_from_T_3_ptrs(
-                (const HVX_Vector *) (seq_T + (size_t) (s_idx + 0u) * seq_row_b),
-                (const HVX_Vector *) (seq_T + (size_t) (s_idx + 1u) * seq_row_b),
-                (const HVX_Vector *) (seq_T + (size_t) (s_idx + 2u) * seq_row_b),
+                (const HVX_Vector *) (seq_T + (size_t) r0 * seq_row_b),
+                (const HVX_Vector *) (seq_T + (size_t) r1 * seq_row_b),
+                (const HVX_Vector *) (seq_T + (size_t) r2 * seq_row_b),
                 (HVX_Vector *) sbuf, n_vecs);
             const dma_addr_t snap_ddr = dst_snap->data + (size_t) s_slot * snap_stride + (size_t) c0 * 3u * sizeof(float);
             dma_queue_push(dma_q, dma_make_data(snap_ddr, sbuf), st_bytes, st_bytes, st_bytes, 1);
@@ -1398,11 +1584,13 @@ static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned in
                 dma_queue_pop(dma_q); // S_{s_slot - 2} (frees snap_buf[s_slot & 1])
             }
             uint8_t * sbuf = snap_buf[s_slot & 1u];
-            const uint32_t s_idx = n_t - s_slot;
+            const uint32_t r0 = tree_verify ? (uint32_t) dctx->tap_row[s_slot][1] : (n_t - s_slot + 0u);
+            const uint32_t r1 = tree_verify ? (uint32_t) dctx->tap_row[s_slot][2] : (n_t - s_slot + 1u);
+            const uint32_t r2 = tree_verify ? (uint32_t) dctx->tap_row[s_slot][3] : (n_t - s_slot + 2u);
             hvx_ssm_conv_pack_from_T_3_ptrs(
-                (const HVX_Vector *) (seq_T + (size_t) (s_idx + 0u) * seq_row_b),
-                (const HVX_Vector *) (seq_T + (size_t) (s_idx + 1u) * seq_row_b),
-                (const HVX_Vector *) (seq_T + (size_t) (s_idx + 2u) * seq_row_b),
+                (const HVX_Vector *) (seq_T + (size_t) r0 * seq_row_b),
+                (const HVX_Vector *) (seq_T + (size_t) r1 * seq_row_b),
+                (const HVX_Vector *) (seq_T + (size_t) r2 * seq_row_b),
                 (HVX_Vector *) sbuf, n_vecs);
             const dma_addr_t snap_ddr = dst_snap->data + (size_t) s_slot * snap_stride + (size_t) c0 * 3u * sizeof(float);
             dma_queue_push(dma_q, dma_make_data(snap_ddr, sbuf), st_bytes, st_bytes, st_bytes, 1);
@@ -1418,6 +1606,12 @@ static int op_ssm_conv_f32_direct_snap(struct htp_ops_context * octx, const stru
     }
     if (!octx->src[2] || !octx->dsts[1]) {
         return HTP_STATUS_INVAL_PARAMS;
+    }
+    const bool tree_verify = (kparams->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0u;
+    if (tree_verify) {
+        if (!ssm_conv_validate_tree_params(kparams) || kparams->d_conv != 4u || kparams->snap_slots > kparams->n_t) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
     }
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -1458,7 +1652,11 @@ static int op_ssm_conv_f32_direct_snap(struct htp_ops_context * octx, const stru
         .silu        = kparams->silu,
         .snap_slots  = kparams->snap_slots,
         .snap_stride = kparams->snap_stride,
+        .tree_verify = tree_verify,
     };
+    if (tree_verify) {
+        ssm_conv_build_tree_taps4(dctx.tap_row, n_t, kparams->tree_parent);
+    }
 
     work_queue_run(octx->ctx->hvx_queue, ssm_conv_thread_f32_direct_snap, &dctx, n_hvx);
     return HTP_STATUS_OK;
@@ -1476,6 +1674,11 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
     }
     if (kparams->direct) {
         return op_ssm_conv_f32_direct(octx, kparams);
+    }
+
+    const bool tree_verify = (kparams->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0u;
+    if (tree_verify && !ssm_conv_validate_tree_params(kparams)) {
+        return HTP_STATUS_INVAL_PARAMS;
     }
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
@@ -1537,7 +1740,11 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
         .d_inner_tile     = kparams->d_inner_tile,
         .row_start        = row_start,
         .nrows            = nrows,
+        .tree_verify      = tree_verify,
     };
+    if (tree_verify) {
+        ssm_conv_build_tree_taps(scctx.tap_row, kparams->d_conv, kparams->n_t, kparams->tree_parent);
+    }
 
     FARF(HIGH, "ssm-conv-f32: (%ux%ux%ux%u) x (%ux%ux%ux%u) -> (%ux%ux%ux%u) : mode %s\n",
          src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],

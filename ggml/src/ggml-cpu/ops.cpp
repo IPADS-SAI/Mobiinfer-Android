@@ -9508,6 +9508,53 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(dst, 0);
+    if (n_tree_nodes > 0) {
+        GGML_ASSERT(n_tree_nodes == n_t && n_tree_nodes <= 8 && n_s == 1 && nc > 0 && nc <= 32);
+        int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        const int32_t w0 = ggml_get_op_params_i32(dst, 1);
+        const int32_t w1 = ggml_get_op_params_i32(dst, 2);
+        memcpy(&tree_parent[0], &w0, sizeof(w0));
+        memcpy(&tree_parent[4], &w1, sizeof(w1));
+        GGML_ASSERT(tree_parent[0] == -1);
+        for (int32_t t = 1; t < n_tree_nodes; ++t) {
+            GGML_ASSERT(tree_parent[t] >= 0 && tree_parent[t] < t);
+        }
+
+        const int state_cols = nc - 1;
+        int tap_col[8][32];
+        for (int t = 0; t < n_t; ++t) {
+            for (int k = 0; k < nc; ++k) {
+                int cur = t;
+                int rem = state_cols - k;
+                while (rem > 0 && cur >= 0) {
+                    cur = tree_parent[cur];
+                    --rem;
+                }
+                if (cur >= 0) {
+                    tap_col[t][k] = state_cols + cur;
+                } else {
+                    const int hist_idx = state_cols - 1 - rem;
+                    tap_col[t][k] = hist_idx < 0 ? 0 : (hist_idx >= state_cols ? state_cols - 1 : hist_idx);
+                }
+            }
+        }
+
+        const float * s_base = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]));
+        const float * c      = (const float *) ((const char *) src1->data + ir0*(src1->nb[1]));
+        for (int i2 = 0; i2 < n_t; ++i2) {
+            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]));
+            for (int i1 = 0; i1 < ir; ++i1) {
+                float sumf = 0.0f;
+                for (int i0 = 0; i0 < nc; ++i0) {
+                    sumf += s_base[tap_col[i2][i0] + i1*ncs] * c[i0 + i1*nc];
+                }
+                x[i1] = sumf;
+            }
+        }
+        return;
+    }
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}

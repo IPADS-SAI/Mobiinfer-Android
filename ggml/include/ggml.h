@@ -2460,6 +2460,15 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // Attach tree-verify parent indices to a GGML_OP_SSM_CONV op (n_nodes in [1, 8],
+    // parent_idx[0] == -1, 0 <= parent_idx[t] < t, n_seqs == 1).
+    // When set, token t gathers its d_conv causal taps along the ancestor chain in sx
+    // (columns 0..d_conv-2 are pre-anchor history, columns d_conv-1..d_conv-2+n_nodes are tree nodes).
+    GGML_API void ggml_ssm_conv_set_tree_parent(
+            struct ggml_tensor * op,
+            const int8_t       * parent_idx,
+            int32_t              n_nodes);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,

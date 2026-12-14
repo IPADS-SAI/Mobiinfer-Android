@@ -4223,8 +4223,14 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     // RTT v2 and the nodes actually enqueued come from the same lookup. With
     // capacity 1 this reproduces the legacy `cached_uid == graph->uid` test;
     // uid == 0 is never cached and always returns nullptr.
-    const std::vector<htp_opnode> * nodes_ptr = sess->graph_cache.get(graph->uid);
+    std::vector<htp_opnode> * mut_nodes_ptr = sess->graph_cache.get_mut(graph->uid);
+    const std::vector<htp_opnode> * nodes_ptr = mut_nodes_ptr;
     const bool cache_hit = (nodes_ptr != nullptr);
+    if (mut_nodes_ptr != nullptr && !htp_kparams_refresh_dynamic_tree(mut_nodes_ptr->data(), mut_nodes_ptr->size())) {
+        GGML_LOG_ERROR("ggml-hex: %s invalid dynamic tree_parent in cached split uid=%" PRIu64 "\n",
+                       sess->c_name(), graph->uid);
+        return GGML_STATUS_FAILED;
+    }
 
     // v2 graph attribution.  Only reached with the trace on and V2=1, so the
     // disabled path keeps its single `if (rtt_enabled)` checks and never calls

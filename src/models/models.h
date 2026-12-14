@@ -101,7 +101,10 @@ struct llm_build_delta_net_base : public llm_graph_context {
             std::vector<ggml_tensor *> * deferred_cpys = nullptr,
             ggml_tensor *        pre_gathered_rows = nullptr);
 
-    std::map<std::pair<int64_t, int64_t>, ggml_tensor *> tree_conv_idx_cache;
+    // Key: (kern << 16) | (dilation << 1) | (snaps_only ? 1 : 0)
+    std::map<uint64_t, ggml_tensor *> tree_conv_idx_cache;
+    // Shared per-graph input that refreshes tree_parent op_params on reused tree graphs
+    llm_graph_input_i * tree_op_params_inp = nullptr;
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)

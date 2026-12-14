@@ -5457,7 +5457,8 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GATED_DELTA_NET:
             return true;
         case GGML_OP_SSM_CONV:
-            return op->type == GGML_TYPE_F32 &&
+            return ggml_get_op_params_i32(op, 0) == 0 &&
+                   op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&
                    op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_ROLL:
