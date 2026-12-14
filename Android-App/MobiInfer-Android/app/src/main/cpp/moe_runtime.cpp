@@ -179,6 +179,7 @@ struct MoeRuntime::Impl {
     bool elastic_active = false;
     bool chunk_paging_active = false;
     bool custom_cache_override = false;
+    bool custom_ubatch_override = false;
     bool custom_prefetch_override = false;
     bool custom_chunk_slots_override = false;
     bool custom_k8_backings_override = false;
@@ -746,10 +747,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     std::string resolved_draft_path = draft_path_cfg;
     bool draft_scan_failed = false;
     if (impl->dspark && !mtp_self && resolved_draft_path.empty()) {
-        // Prefer a DSpark draft over a legacy DFlash draft if both reside in
-        // `dir` (e.g., after an incremental upgrade from DFlash-Q8_0 to DSpark-Q4_0).
-        std::string dspark_candidate;
-        std::string dflash_candidate;
+        // Deterministically prefer DSpark over legacy DFlash and Q4_0 over legacy
+        // Q8_0 if multiple drafts reside in `dir` after an incremental upgrade.
+        std::vector<std::string> draft_candidates;
         std::error_code ec;
         std::filesystem::directory_iterator it(dir, ec), end;
         for (; !ec && it != end; it.increment(ec)) {
@@ -772,14 +772,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                     }
                     continue;
                 }
-                if (is_dspark_name && dspark_candidate.empty()) {
-                    dspark_candidate = entry.path().filename().string();
-                } else if (is_dflash_name && dflash_candidate.empty()) {
-                    dflash_candidate = entry.path().filename().string();
-                }
+                draft_candidates.push_back(entry.path().filename().string());
             }
         }
-        resolved_draft_path = !dspark_candidate.empty() ? dspark_candidate : dflash_candidate;
+        resolved_draft_path = minicpm47::select_preferred_draft(draft_candidates);
         if (ec) {
             draft_scan_failed = true;
             LOGw("MoE runtime: cannot scan draft directory '%s': %s (code=%d)",
@@ -949,6 +945,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     impl->prefetch = prefetch;
     impl->custom_cache_override = (benchmark_cache_slots != -1);
+    impl->custom_ubatch_override = (cfg_ubatch != -1);
     impl->custom_prefetch_override = config_had_prefetch;
 
     int benchmark_bank = cfg_bank != -1 ? cfg_bank : plan.bank;
@@ -1420,6 +1417,17 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
         custom_budget_chunks_override);
     cache_slots = vcache;
     prefetch = vpref;
+    if (!custom_ubatch_override && out_plan.ubatch > 0 && out_plan.ubatch != params.n_ubatch) {
+        const int min_ubatch = std::max(1, params.speculative.draft.n_max + 1);
+        const int max_ubatch = std::max(min_ubatch, params.n_batch);
+        const int vubatch = std::clamp(out_plan.ubatch, min_ubatch, max_ubatch);
+        params.n_ubatch = vubatch;
+        params.prefill_short_batch = (vubatch >= 128 && (vubatch == 1024 || elastic_active))
+            ? (vubatch / 2)
+            : 0;
+        LOGi("MoE runtime: %s updated n_ubatch=%d prefill_short_batch=%d",
+             reason, params.n_ubatch, params.prefill_short_batch);
+    }
     if (auto_prefill_banks_eligible) {
         const int vbanks = resolve_auto_prefill_banks(out_plan.prefill_banks, cache_slots + prefetch);
         if (vbanks != prefill_banks) {

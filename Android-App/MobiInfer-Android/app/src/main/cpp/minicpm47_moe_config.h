@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace minicpm47 {
 
@@ -152,6 +153,53 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 // splits layers across two buffer types and must fall back to standard dynamic window.
 inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
     return arch_supports_elastic && n_htp <= 1;
+}
+
+// Deterministically select the best speculative draft filename from a directory
+// listing so incremental updates (e.g. DFlash-Q8_0 -> DSpark-Q4_0 or
+// DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem iteration order.
+// Priority:
+//   1. DSpark over DFlash
+//   2. Q4_0 / Q4 quant over legacy Q8_0 within the same family
+//   3. Lexicographically smallest filename as deterministic tie-breaker
+inline std::string select_preferred_draft(const std::vector<std::string> & filenames) {
+    auto to_lower = [](std::string s) {
+        for (char & c : s) {
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c - 'A' + 'a');
+            }
+        }
+        return s;
+    };
+    auto rank_of = [&](const std::string & name) -> int {
+        const std::string low = to_lower(name);
+        if (low.size() <= 5 || low.compare(low.size() - 5, 5, ".gguf") != 0) {
+            return -1;
+        }
+        const bool is_dspark = low.find("dspark") != std::string::npos;
+        const bool is_dflash = !is_dspark && low.find("dflash") != std::string::npos;
+        if (!is_dspark && !is_dflash) {
+            return -1;
+        }
+        const bool is_q4_0 = low.find("q4_0") != std::string::npos;
+        const bool is_q4   = !is_q4_0 && low.find("q4") != std::string::npos;
+        const int family_rank = is_dspark ? 10 : 0;
+        const int quant_rank  = is_q4_0 ? 2 : (is_q4 ? 1 : 0);
+        return family_rank + quant_rank;
+    };
+    std::string best;
+    int best_rank = -1;
+    for (const std::string & name : filenames) {
+        const int r = rank_of(name);
+        if (r < 0) {
+            continue;
+        }
+        if (r > best_rank || (r == best_rank && name < best)) {
+            best_rank = r;
+            best = name;
+        }
+    }
+    return best;
 }
 
 } // namespace minicpm47

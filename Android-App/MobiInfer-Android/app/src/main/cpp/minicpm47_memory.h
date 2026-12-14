@@ -280,8 +280,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     //   with two prefill banks. Short text requests use smaller batches.
     // - Elastic Qwen4 Q2_K (chunk_paging=1) caps at u256/b512, saving ~302 MiB of
     //   permanent non-reclaimable HTP compute buffer so co-resident workloads
-    //   (e.g. Genshin split-screen) retain ~7 more resident MoE chunks.
-    // - Other MoE models keep u128/b512 (low compute buffer overhead, ~151 MiB).
+    //   retain ~7 more resident MoE chunks.
+    // - Non-Qwen4 Q2_K MoE bundles (Qwen3.5 Q2_K, MiniCPM Q2_K) on >=8 GB budgets
+    //   without eager mmproj also promote to u256/b512 (+54.4% pp1024 prefill on
+    //   vivo SM8850 with zero decode regression; offset by PR #55 skipping unused
+    //   MTP layer 40). Tight budgets (<8 GB) and Q3/Q4/vision keep u128/b512.
     int ubatch = 128;
     int batch = 512;
     int prefill_banks = 1;
@@ -300,6 +303,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             batch = 256;
             prefill_banks = 1;
         }
+    } else if (is_q2k_layer && probe.budget_mb >= 8000 && !probe.eager_mmproj) {
+        ubatch = 256;
+        batch = 512;
+        prefill_banks = 1;
     }
 
     // Fixed (non-decode-window) memory accounting:

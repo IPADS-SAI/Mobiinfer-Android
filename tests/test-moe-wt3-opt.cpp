@@ -801,6 +801,43 @@ static void test_chunk_paging_htp_policy() {
     std::printf("[PASS] test_chunk_paging_htp_policy (single vs dual HTP chunk_paging guard)\n");
 }
 
+static void test_select_preferred_draft_policy() {
+    using minicpm47::select_preferred_draft;
+
+    // Empty / non-draft files return empty
+    assert(select_preferred_draft({}).empty());
+    assert(select_preferred_draft({"qwen4-les-hexagon.gguf", "mmproj-Qwen4-f16.gguf", "dflash.txt"}).empty());
+
+    // DFlash2 Q8_0 vs Q4_0 (including selQ8-Q4_0 containing both Q8 and Q4_0): Q4_0 wins regardless of order
+    const std::string q8 = "Qwen4-35B-A3B-Dflash2-Q8_0.gguf";
+    const std::string q4 = "Qwen4-35B-A3B-Dflash2-Q4_0.gguf";
+    const std::string q4_selq8 = "Qwen4-35B-A3B-Dflash2-m2v14-q2k-selQ8-Q4_0.gguf";
+    assert(select_preferred_draft({q8, q4}) == q4);
+    assert(select_preferred_draft({q4, q8}) == q4);
+    assert(select_preferred_draft({q8, q4_selq8}) == q4_selq8);
+    assert(select_preferred_draft({q4_selq8, q8}) == q4_selq8);
+    assert(select_preferred_draft({q8}) == q8);
+
+    // DSpark beats DFlash regardless of quant or order; q4km beats q8_0 within DSpark
+    const std::string ds_q8 = "dspark-Qwen3.5-35B-A3B-Q8_0.gguf";
+    const std::string ds_q4 = "dspark-Qwen3.5-35B-A3B-Q4_0.gguf";
+    const std::string ds_q4km = "dspark-MiniCPM-V-4_7-q2k-q4km.gguf";
+    const std::string ds_mc_q8 = "dspark-MiniCPM-V-4_7-q8_0.gguf";
+    const std::string df_q4 = "Qwen3.5-35B-A3B-DFlash-Q4_0.gguf";
+    assert(select_preferred_draft({df_q4, ds_q8}) == ds_q8);
+    assert(select_preferred_draft({ds_q8, df_q4}) == ds_q8);
+    assert(select_preferred_draft({ds_q8, ds_q4, df_q4}) == ds_q4);
+    assert(select_preferred_draft({df_q4, ds_q4, ds_q8}) == ds_q4);
+    assert(select_preferred_draft({ds_mc_q8, ds_q4km}) == ds_q4km);
+    assert(select_preferred_draft({ds_q4km, ds_mc_q8}) == ds_q4km);
+
+    // Lexicographical tie-breaker within equal rank
+    assert(select_preferred_draft({"b-Dflash2-Q4_0.gguf", "a-Dflash2-Q4_0.gguf"}) == "a-Dflash2-Q4_0.gguf");
+    assert(select_preferred_draft({"a-Dflash2-Q4_0.gguf", "b-Dflash2-Q4_0.gguf"}) == "a-Dflash2-Q4_0.gguf");
+
+    std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpark/DFlash Q4_0 > Q8_0)\n");
+}
+
 } // namespace
 
 int main() {
@@ -813,6 +850,7 @@ int main() {
     test_layer_resize_validation_b09();
     test_speculative_defaults_policy();
     test_chunk_paging_htp_policy();
+    test_select_preferred_draft_policy();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

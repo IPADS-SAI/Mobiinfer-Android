@@ -141,10 +141,12 @@ static void test_16g_verified_profiles() {
               "Qwen4 Q2_K elastic within decimal 10.2 GB");
     }
 
-    // Qwen3.5 Q2_K elastic: decimal 10.2 GB yields W=152 (140+12), K=4x38, 2 base + 2 growth
+    // Qwen3.5 Q2_K elastic: decimal 10.2 GB promotes to ubatch=256 (text) and yields W=144..160
     {
         const auto plan = moe_plan_memory(make_qwen35(10200, 16, 310378496LL, 1295504224LL, /*elastic=*/true));
-        CHECK(plan.total_slots >= 148 && plan.total_slots <= 160,
+        CHECK(plan.ubatch == 256 && plan.batch == 512 && plan.prefill_banks == 1,
+              "Qwen3.5 Q2_K 16G elastic u=%d b=%d banks=%d", plan.ubatch, plan.batch, plan.prefill_banks);
+        CHECK(plan.total_slots >= 144 && plan.total_slots <= 160,
               "Qwen3.5 Q2_K 16G elastic total=%d", plan.total_slots);
         CHECK(plan.prefetch == 12 && plan.cache_slots == plan.total_slots - 12,
               "Qwen3.5 Q2_K 16G elastic cache=%d pf=%d", plan.cache_slots, plan.prefetch);
@@ -153,6 +155,11 @@ static void test_16g_verified_profiles() {
               plan.chunk.k, plan.chunk.chunk_slots, plan.chunk.base_chunks);
         CHECK(plan.estimated_bytes <= 10200LL * kDecMB,
               "Qwen3.5 Q2_K elastic within decimal 10.2 GB");
+        // Tight budget (<8 GB) and eager vision stay at ubatch=128
+        const auto tight = moe_plan_memory(make_qwen35(7200, 16, 310378496LL, 1295504224LL, true));
+        const auto vis   = moe_plan_memory(make_qwen35(10200, 16, 310378496LL, 1295504224LL, true, /*eager_mm=*/true));
+        CHECK(tight.ubatch == 128 && vis.ubatch == 128,
+              "Qwen3.5 Q2_K tight/vision ubatch=%d/%d (expected 128/128)", tight.ubatch, vis.ubatch);
     }
 
     // Quantization ordering on 16 GB (Q2_K > Q3_K_M > Q4_K_M) for Qwen3.5

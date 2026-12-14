@@ -415,10 +415,10 @@ data class ModelInfo(
                 )
             ),
             // Qwen4-35B-A3B Q3_K Compact tier. Keeps the legacy `qwen4-35b-a3b`
-            // id so users with an earlier non-compact Q3_K download stay
-            // runnable, can delete it cleanly, or tap Update to overwrite only
-            // the expert layers (~3.7 GB smaller) while reusing the matching
-            // dense GGUF and DFlash2 draft.
+            // id so users with an earlier non-compact Q3_K or Q8_0 DFlash2 download
+            // stay runnable, can delete it cleanly, or tap Update to fetch the
+            // smaller on-policy m2v15-q3k-selQ8-Q4_0 draft (-127.5 MiB RAM, +16..46%
+            // decode speed on SM8975).
             ModelInfo(
                 id = "qwen4-35b-a3b",
                 displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
@@ -426,8 +426,10 @@ data class ModelInfo(
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q8_0.gguf",
-                totalBytes = 28_318_754_061L,
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
+                draftOptionalForInference = true,
+                totalBytes = 28_185_060_621L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "98700c472e0e75e786293ffbaf00e06731ee93c078c28988e564dd9e23b0b82e"
