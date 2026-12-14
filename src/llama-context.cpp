@@ -158,6 +158,10 @@ llama_context::llama_context(
             // at result_output, which is fenced before its first selector op.
             cparams.cb_eval_user_data = reinterpret_cast<void *>(static_cast<intptr_t>(scope[0] - '0'));
             cparams.cb_eval = [](ggml_tensor * t, bool, void * data) {
+                if (t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
+                    t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                    return false;
+                }
                 const int mode = static_cast<int>(reinterpret_cast<intptr_t>(data));
                 const bool boundary = strcmp(t->name, "result_output") == 0 || strcmp(t->name, "result_output/q4_nf") == 0 ||
                     strncmp(t->name, "q4_sel/", 7) == 0 || strncmp(t->name, "q4_enc/", 7) == 0;

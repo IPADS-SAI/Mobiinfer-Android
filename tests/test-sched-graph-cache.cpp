@@ -6,6 +6,8 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-impl.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpu.h"
 
 #include <cassert>
@@ -190,6 +192,200 @@ int main() {
 
     ggml_backend_free(cpu);
 
-    std::printf("[PASS] test_sched_graph_cache (multi-slot swap serial & parallel, bit-exact alternating eval, global monotonic alloc_gen)\n");
+    // Verify that cb_eval sub-views receive deterministic, non-zero bit-63 UIDs
+    // across repeated runs of cached graph slots (enabling backend graph-cache hits).
+    {
+        struct uid_spy_state {
+            enum ggml_status (*orig_compute)(ggml_backend_t, struct ggml_cgraph *) = nullptr;
+            std::vector<uint64_t> uids;
+        };
+        static uid_spy_state spy;
+
+        ggml_backend_t spy_cpu = ggml_backend_cpu_init();
+        assert(spy_cpu != nullptr);
+        spy.orig_compute = spy_cpu->iface.graph_compute;
+        spy_cpu->iface.graph_compute = [](ggml_backend_t backend, struct ggml_cgraph * cgraph) -> enum ggml_status {
+            spy.uids.push_back(cgraph->uid);
+            return spy.orig_compute(backend, cgraph);
+        };
+
+        ggml_backend_t spy_backends[1] = { spy_cpu };
+        ggml_backend_sched_t csched = ggml_backend_sched_new(spy_backends, nullptr, 1, 256, /*parallel=*/false, /*op_offload=*/true);
+        assert(csched != nullptr);
+
+        tiny_graph g_res;
+        g_res.build(16, 64);
+        assert(ggml_backend_sched_reserve(csched, g_res.gf));
+
+        tiny_graph ga, gb;
+        ga.build(4, 64);
+        ggml_backend_sched_reset(csched);
+        assert(ggml_backend_sched_alloc_graph(csched, ga.gf));
+
+        ggml_backend_sched_graph_slot_t slot_gb = ggml_backend_sched_slot_new(csched, 1024 * 1024);
+        assert(slot_gb != nullptr);
+        ggml_backend_sched_slot_swap(csched, slot_gb);
+        gb.build(6, 64);
+        ggml_backend_sched_reset(csched);
+        assert(ggml_backend_sched_alloc_graph(csched, gb.gf));
+
+        // Force per-node sub-views (ADD and SCALE split into two sub-views).
+        // Returning true when ask==false tells the scheduler to continue executing.
+        auto per_node_cb = [](struct ggml_tensor *, bool, void *) -> bool {
+            return true;
+        };
+        ggml_backend_sched_set_eval_callback(csched, per_node_cb, nullptr);
+
+        spy.uids.clear();
+        run_and_verify(csched, gb, 6, 64, 1.0f);
+        const std::vector<uint64_t> gb_run1 = spy.uids;
+        assert(gb_run1.size() == 2);
+        assert((gb_run1[0] & (UINT64_C(1) << 63)) != 0);
+        assert((gb_run1[1] & (UINT64_C(1) << 63)) != 0);
+        assert(gb_run1[0] != gb_run1[1]);
+
+        // Re-running the same slot must yield identical sub-view UIDs.
+        spy.uids.clear();
+        run_and_verify(csched, gb, 6, 64, 2.0f);
+        assert(spy.uids == gb_run1);
+
+        // Swapping to slot A must yield distinct sub-view UIDs, and swapping back
+        // to slot B must reproduce gb_run1.
+        ggml_backend_sched_slot_swap(csched, slot_gb);
+        spy.uids.clear();
+        run_and_verify(csched, ga, 4, 64, 3.0f);
+        const std::vector<uint64_t> ga_run1 = spy.uids;
+        assert(ga_run1.size() == 2);
+        assert((ga_run1[0] & (UINT64_C(1) << 63)) != 0);
+        assert(ga_run1[0] != gb_run1[0]);
+        assert(ga_run1[1] != gb_run1[1]);
+
+        ggml_backend_sched_slot_swap(csched, slot_gb);
+        spy.uids.clear();
+        run_and_verify(csched, gb, 6, 64, 4.0f);
+        assert(spy.uids == gb_run1);
+
+        // Full-split callback (ask=false -> single view [0..n_nodes-1]) keeps original UID (bit 63 clear).
+        auto full_split_cb = [](struct ggml_tensor *, bool, void *) -> bool {
+            return false;
+        };
+        ggml_backend_sched_set_eval_callback(csched, full_split_cb, nullptr);
+        spy.uids.clear();
+        run_and_verify(csched, gb, 6, 64, 5.0f);
+        assert(spy.uids.size() == 1);
+        assert(spy.uids[0] != 0);
+        assert((spy.uids[0] & (UINT64_C(1) << 63)) == 0);
+
+        ggml_backend_sched_slot_swap(csched, slot_gb);
+        ggml_backend_sched_slot_free(slot_gb);
+        ggml_backend_sched_free(csched);
+
+        // Regression: verify pre-diffusing split->graph.uid prevents linear XOR
+        // cancellation collisions such as (uid=2, j0=0, j1=251) vs (uid=3, j0=0, j1=250).
+        {
+            assert((2ULL ^ 251ULL) == (3ULL ^ 250ULL));
+            const uint64_t u2_251 = ggml_graph_subview_uid(2, 0, 251);
+            const uint64_t u3_250 = ggml_graph_subview_uid(3, 0, 250);
+            assert((u2_251 & (UINT64_C(1) << 63)) != 0);
+            assert((u3_250 & (UINT64_C(1) << 63)) != 0);
+            assert(u2_251 != u3_250);
+
+            // End-to-end scheduler check on two real allocated splits whose raw XOR
+            // (full_uid ^ j1) matches identically.
+            struct chain_graph {
+                ggml_context * ctx = nullptr;
+                ggml_cgraph  * gf  = nullptr;
+                ggml_tensor  * in  = nullptr;
+                std::vector<ggml_tensor *> nodes;
+                void build(int n_ops) {
+                    const size_t mem = ggml_tensor_overhead() * (size_t) (n_ops + 32) + ggml_graph_overhead_custom(512, false);
+                    ggml_init_params p{ mem, nullptr, /*no_alloc=*/true };
+                    ctx = ggml_init(p);
+                    assert(ctx != nullptr);
+                    in = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+                    ggml_set_input(in);
+                    ggml_tensor * cur = in;
+                    nodes.reserve(n_ops);
+                    for (int i = 0; i < n_ops; ++i) {
+                        cur = ggml_scale(ctx, cur, 1.0f);
+                        nodes.push_back(cur);
+                    }
+                    ggml_set_output(cur);
+                    gf = ggml_new_graph_custom(ctx, 512, false);
+                    ggml_build_forward_expand(gf, cur);
+                    assert(ggml_graph_n_nodes(gf) == n_ops);
+                }
+                ~chain_graph() { if (ctx) ggml_free(ctx); }
+            };
+
+            ggml_backend_sched_t col_sched = ggml_backend_sched_new(spy_backends, nullptr, 1, 512, /*parallel=*/false, /*op_offload=*/true);
+            assert(col_sched != nullptr);
+
+            chain_graph cg[2];
+            cg[0].build(256);
+            cg[1].build(256);
+
+            uint64_t full_uids[2] = { 0, 0 };
+            const float zeros[4] = { 0, 0, 0, 0 };
+            auto stop_at_cb = [](struct ggml_tensor * t, bool ask, void * ud) -> bool {
+                if (!ask) return true;
+                return t == static_cast<struct ggml_tensor *>(ud);
+            };
+
+            // Allocate cg[0] in slot 0 and cg[1] in a second slot so both stay live.
+            ggml_backend_sched_reset(col_sched);
+            assert(ggml_backend_sched_alloc_graph(col_sched, cg[0].gf));
+            ggml_backend_tensor_set(cg[0].in, zeros, 0, sizeof(zeros));
+            ggml_backend_sched_set_eval_callback(col_sched, full_split_cb, nullptr);
+            spy.uids.clear();
+            assert(ggml_backend_sched_graph_compute(col_sched, cg[0].gf) == GGML_STATUS_SUCCESS);
+            assert(spy.uids.size() == 1);
+            full_uids[0] = spy.uids[0];
+
+            ggml_backend_sched_graph_slot_t slot1 = ggml_backend_sched_slot_new(col_sched, 1024 * 1024);
+            assert(slot1 != nullptr);
+            ggml_backend_sched_slot_swap(col_sched, slot1);
+            ggml_backend_sched_reset(col_sched);
+            assert(ggml_backend_sched_alloc_graph(col_sched, cg[1].gf));
+            ggml_backend_tensor_set(cg[1].in, zeros, 0, sizeof(zeros));
+            ggml_backend_sched_set_eval_callback(col_sched, full_split_cb, nullptr);
+            spy.uids.clear();
+            assert(ggml_backend_sched_graph_compute(col_sched, cg[1].gf) == GGML_STATUS_SUCCESS);
+            assert(spy.uids.size() == 1);
+            full_uids[1] = spy.uids[0];
+
+            // Choose j1_a = 251 and j1_b such that (full_uids[0] ^ j1_a) == (full_uids[1] ^ j1_b).
+            const int j1_a = 251;
+            const int j1_b = (int) (251ULL ^ full_uids[0] ^ full_uids[1]);
+            assert(j1_b >= 0 && j1_b < 255);
+            assert((full_uids[0] ^ (uint64_t) j1_a) == (full_uids[1] ^ (uint64_t) j1_b));
+
+            // Run cg[1] sliced at [0..j1_b]
+            ggml_backend_sched_set_eval_callback(col_sched, stop_at_cb, cg[1].nodes[j1_b]);
+            spy.uids.clear();
+            assert(ggml_backend_sched_graph_compute(col_sched, cg[1].gf) == GGML_STATUS_SUCCESS);
+            assert(spy.uids.size() == 2);
+            const uint64_t sv_b = spy.uids[0];
+            assert(sv_b == ggml_graph_subview_uid(full_uids[1], 0, j1_b));
+
+            // Swap back to cg[0] and run sliced at [0..j1_a]
+            ggml_backend_sched_slot_swap(col_sched, slot1);
+            ggml_backend_sched_set_eval_callback(col_sched, stop_at_cb, cg[0].nodes[j1_a]);
+            spy.uids.clear();
+            assert(ggml_backend_sched_graph_compute(col_sched, cg[0].gf) == GGML_STATUS_SUCCESS);
+            assert(spy.uids.size() == 2);
+            const uint64_t sv_a = spy.uids[0];
+            assert(sv_a == ggml_graph_subview_uid(full_uids[0], 0, j1_a));
+            assert(sv_a != sv_b);
+
+            ggml_backend_sched_slot_free(slot1);
+            ggml_backend_sched_free(col_sched);
+        }
+
+        spy_cpu->iface.graph_compute = spy.orig_compute;
+        ggml_backend_free(spy_cpu);
+    }
+
+    std::printf("[PASS] test_sched_graph_cache (multi-slot swap serial & parallel, bit-exact alternating eval, global monotonic alloc_gen, cb_eval sub-view UID stability)\n");
     return 0;
 }

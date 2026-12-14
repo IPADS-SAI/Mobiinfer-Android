@@ -738,7 +738,8 @@ static void build_dflash2_selector(
         ggml_tensor * logits_in,
         ggml_tensor * embd_in,
         int64_t pos_offset = 0,
-        float deferred_logit_scale = 0.0f) {
+        float deferred_logit_scale = 0.0f,
+        ggml_tensor * gate_in = nullptr) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -771,7 +772,7 @@ static void build_dflash2_selector(
     ggml_tensor * local_cand  = ggml_top_k(ctx0, logits_in, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_in, 1, logits_in->ne[0], n_sel_tokens);
     ggml_tensor * unary_raw   = ggml_get_rows(ctx0, logits_rows, local_cand);
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, embd_in);
+    ggml_tensor * gate        = gate_in ? gate_in : g.build_lora_mm(model.dflash_selector_hidden, embd_in);
 
     auto host_table_ok = [](const ggml_tensor * t) {
         if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->extra != nullptr) {
@@ -1207,6 +1208,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     ggml_tensor * selector_logits         = nullptr;
     ggml_tensor * selector_embd           = res->t_embd;
+    ggml_tensor * selector_gate           = nullptr;
     int64_t       selector_pos_offset     = 0;
     float         selector_deferred_scale = 0.0f;
     if (a4_arm) {
@@ -1282,6 +1284,14 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             selector_pos_offset = 1;
         }
 
+        // Hoist the selector hidden projection into the body batch (before result_output):
+        // it depends only on selector_embd (not logits/TOP_K/GET_ROWS), eliminating a
+        // standalone host<->DSP sync round-trip when selector ops are isolated.
+        if (model.dflash_selector_hidden && inp_tokens && selector_embd) {
+            selector_gate = build_lora_mm(model.dflash_selector_hidden, selector_embd);
+            ggml_build_forward_expand(gf, selector_gate);
+        }
+
         // keep the legacy (pre-A4) head for non-A4 decodes: adding output_s here would silently
         // change default dspark behaviour, so the scale stays an A4-only change.
         cur = build_lora_mm(output, head_inp, model.dflash_selector_hidden ? output_s : nullptr);
@@ -1338,6 +1348,6 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         if (scope && scope[1] == '\0' && scope[0] >= '3' && scope[0] <= '6') q4_dflash_tag_graph(gf, "q4_nf/");
         build_dflash2_selector(*this, model, inp_tokens,
                 selector_logits ? selector_logits : res->t_logits,
-                selector_embd, selector_pos_offset, selector_deferred_scale);
+                selector_embd, selector_pos_offset, selector_deferred_scale, selector_gate);
     }
 }

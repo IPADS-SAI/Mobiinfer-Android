@@ -1908,6 +1908,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
                 if (j0 == 0 && j1 == split->graph.n_nodes - 1) {
                     gv.uid = split->graph.uid;
+                } else if (split->graph.uid != 0) {
+                    gv.uid = ggml_graph_subview_uid(split->graph.uid, j0, j1);
                 }
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);

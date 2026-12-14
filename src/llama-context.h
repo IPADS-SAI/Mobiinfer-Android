@@ -588,7 +588,7 @@ private:
     std::vector<graph_cache_entry> graph_cache;
     int                            active_graph_slot     = 0;
     size_t                         graph_cache_max_nodes = 0;
-    int                            graph_cache_cap       = 8;
+    int                            graph_cache_cap       = 12;
     uint64_t                       graph_cache_tick      = 0;
     llm_graph_result_ptr           gf_res_reserve;
 
