@@ -305,6 +305,48 @@ static void test_vision_stepdown_and_context_scaling() {
         CHECK(moe_should_use_q8_kv(32768, false),  "32k uses Q8_0 KV");
         CHECK(!moe_should_use_q8_kv(16384, true),  "low_vmem never enables Q8_0 KV");
 
+        // Auto on-demand paged KV policy (>4K auto-enabled with page=256, init=2; overridable via runtime.json & env)
+        CHECK(!moe_should_use_paged_kv(2048),  "2k disables auto paged KV");
+        CHECK(!moe_should_use_paged_kv(4096),  "4k disables auto paged KV");
+        CHECK(moe_should_use_paged_kv(8192),   "8k enables auto paged KV");
+        CHECK(moe_should_use_paged_kv(16384),  "16k enables auto paged KV");
+        CHECK(moe_should_use_paged_kv(32768),  "32k enables auto paged KV");
+        {
+            const auto p4  = moe_resolve_kv_paged_policy(4096);
+            const auto p8  = moe_resolve_kv_paged_policy(8192);
+            const auto p32 = moe_resolve_kv_paged_policy(32768);
+            CHECK(!p4.enabled && p4.page_size == 0 && p4.init_pages == 0,
+                  "4k default paged KV off");
+            CHECK(p8.enabled && p8.page_size == 256u && p8.init_pages == 2u,
+                  "8k default paged KV on (256/2)");
+            CHECK(p32.enabled && p32.page_size == 256u && p32.init_pages == 2u,
+                  "32k default paged KV on (256/2)");
+
+            // runtime.json overrides
+            const auto cfg_off = moe_resolve_kv_paged_policy(32768, /*has_cfg=*/true, /*cfg=*/false);
+            const auto cfg_on  = moe_resolve_kv_paged_policy(4096,  /*has_cfg=*/true, /*cfg=*/true, 512u, 4u);
+            CHECK(!cfg_off.enabled && cfg_off.page_size == 0 && cfg_off.init_pages == 0,
+                  "runtime.json kv_paged=false disables at 32k");
+            CHECK(cfg_on.enabled && cfg_on.page_size == 512u && cfg_on.init_pages == 4u,
+                  "runtime.json kv_paged=true with custom geometry (512/4) at 4k");
+
+            // LLAMA_KV_PAGED env overrides both default and runtime.json
+            const auto env_off = moe_resolve_kv_paged_policy(32768, true, true, 0, 0, "0");
+            const auto env_off_str = moe_resolve_kv_paged_policy(16384, false, false, 0, 0, "false");
+            const auto env_on  = moe_resolve_kv_paged_policy(4096, true, false, 0, 0, "1", "512", "3");
+            const auto cfg_wins_geom = moe_resolve_kv_paged_policy(16384, true, true, 1024u, 1u, "1", "512", "3");
+            CHECK(!env_off.enabled && !env_off_str.enabled,
+                  "LLAMA_KV_PAGED=0/false disables paged KV");
+            CHECK(env_on.enabled && env_on.page_size == 512u && env_on.init_pages == 3u,
+                  "LLAMA_KV_PAGED=1 + block/init env applied");
+            CHECK(cfg_wins_geom.enabled && cfg_wins_geom.page_size == 1024u && cfg_wins_geom.init_pages == 1u,
+                  "explicit runtime.json page_size/init_pages respected");
+
+            const auto overflow_env = moe_resolve_kv_paged_policy(16384, false, false, 0, 0, "1", "99999999999999", "99999999999999");
+            CHECK(overflow_env.enabled && overflow_env.page_size == 256u && overflow_env.init_pages == 2u,
+                  "overflowing env u32 values safely fall back to defaults (256/2)");
+        }
+
         // Qwen3.5 + DSpark (10 full-attn layers x 2048 B + 5 draft layers x 2048 B)
         const auto q35 = make_qwen35(10200, 16, 310378496LL, 1295504224LL, true);
         CHECK(moe_kv_bytes_per_token(q35, false) == 30720LL,

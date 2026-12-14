@@ -175,6 +175,50 @@ int main(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
+
+    printf("test-arg-parser: test paged KV CLI flags and env vars\n\n");
+    unsetenv("LLAMA_KV_PAGED");
+    unsetenv("LLAMA_KV_PAGED_BLOCK_SIZE");
+    unsetenv("LLAMA_KV_PAGED_INIT_PAGES");
+    {
+        common_params p_kv;
+        argv = {"binary_name", "--kv-paged", "--kv-page-size", "512", "--kv-paged-init-pages", "2"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_kv, LLAMA_EXAMPLE_SERVER));
+        assert(p_kv.kv_paged == true);
+        assert(p_kv.kv_page_size == 512u);
+        assert(p_kv.kv_paged_init_pages == 2u);
+        auto cparams = common_context_params_to_llama(p_kv);
+        assert(cparams.kv_paged == true);
+        assert(cparams.kv_page_size == 512u);
+        assert(cparams.kv_paged_init_pages == 2u);
+    }
+    {
+        common_params p_kv;
+        setenv("LLAMA_KV_PAGED", "1", true);
+        setenv("LLAMA_KV_PAGED_BLOCK_SIZE", "256", true);
+        setenv("LLAMA_KV_PAGED_INIT_PAGES", "3", true);
+        argv = {"binary_name"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_kv, LLAMA_EXAMPLE_SERVER));
+        assert(p_kv.kv_paged == true);
+        assert(p_kv.kv_page_size == 256u);
+        assert(p_kv.kv_paged_init_pages == 3u);
+
+        common_params p_kv_off;
+        argv = {"binary_name", "--no-kv-paged"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_kv_off, LLAMA_EXAMPLE_SERVER));
+        assert(p_kv_off.kv_paged == false);
+
+        unsetenv("LLAMA_KV_PAGED");
+        unsetenv("LLAMA_KV_PAGED_BLOCK_SIZE");
+        unsetenv("LLAMA_KV_PAGED_INIT_PAGES");
+    }
+    {
+        common_params p_kv_bad;
+        argv = {"binary_name", "--kv-page-size", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_kv_bad, LLAMA_EXAMPLE_SERVER));
+        argv = {"binary_name", "--kv-paged-init-pages", "-2"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_kv_bad, LLAMA_EXAMPLE_SERVER));
+    }
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");

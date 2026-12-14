@@ -15,9 +15,10 @@ class llama_io_write_i;
 class llama_io_read_i;
 
 struct llama_kv_paged_params {
-    bool     enabled    = false;
-    uint32_t page_size  = 0; // 0 = auto/env (default 256)
-    uint32_t init_pages = 0; // 0 = auto/env (default 1)
+    bool     enabled      = false;
+    bool     explicit_cfg = false; // true when caller explicitly set paged KV config (overrides LLAMA_KV_PAGED* env)
+    uint32_t page_size    = 0;     // 0 = auto/env (default 256)
+    uint32_t init_pages   = 0;     // 0 = auto/env (default 1)
 };
 
 struct llama_memory_params {

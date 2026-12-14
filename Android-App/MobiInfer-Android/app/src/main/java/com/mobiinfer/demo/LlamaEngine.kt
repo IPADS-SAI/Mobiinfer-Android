@@ -3267,6 +3267,11 @@ class LlamaEngine private constructor(
                             Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb " +
                                 "delta_bytes=${res[2]} window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
                         }
+                        if (res[5] <= 0L) {
+                            // full_bytes <= 0 means no elastic MoE window is active (e.g. dense
+                            // or non-elastic paged-KV model); stop polling after the trim step.
+                            break
+                        }
                     } else if (res[1] == 0L) {
                         // executed=false && busy=false means the loaded runtime does not
                         // support elastic resize (e.g. qwen3moe); stop polling.

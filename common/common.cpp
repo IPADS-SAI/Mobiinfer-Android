@@ -1591,6 +1591,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.kv_paged          = params.kv_paged;
+    cparams.kv_paged_explicit = params.kv_paged_explicit;
+    cparams.kv_page_size      = params.kv_page_size;
+    cparams.kv_paged_init_pages = params.kv_paged_init_pages;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

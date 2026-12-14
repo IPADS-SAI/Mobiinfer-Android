@@ -112,6 +112,7 @@ llama_context::llama_context(
     cparams.warmup           = false;
     cparams.n_expert_used    = 0;
     cparams.kv_paged            = params.kv_paged;
+    cparams.kv_paged_explicit   = params.kv_paged_explicit;
     cparams.kv_page_size        = params.kv_page_size;
     cparams.kv_paged_init_pages = params.kv_paged_init_pages;
 
@@ -432,9 +433,10 @@ llama_context::llama_context(
             /*.swa_full =*/ params.swa_full,
             /*.ctx_type= */ cparams.ctx_type,
             /*.kv_paged =*/ {
-                /*.enabled    =*/ cparams.kv_paged,
-                /*.page_size  =*/ cparams.kv_page_size,
-                /*.init_pages =*/ cparams.kv_paged_init_pages,
+                /*.enabled      =*/ cparams.kv_paged,
+                /*.explicit_cfg =*/ cparams.kv_paged_explicit,
+                /*.page_size    =*/ cparams.kv_page_size,
+                /*.init_pages   =*/ cparams.kv_paged_init_pages,
             },
         };
 
@@ -4722,6 +4724,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_page_size                =*/ 0,
         /*.kv_paged_init_pages         =*/ 0,
         /*.kv_paged                    =*/ false,
+        /*.kv_paged_explicit           =*/ false,
     };
 
     return result;

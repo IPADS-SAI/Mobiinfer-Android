@@ -417,6 +417,7 @@ extern "C" {
         uint32_t kv_page_size;        // tokens per KV page (0 = default 256, aligned to n_pad/256)
         uint32_t kv_paged_init_pages; // initial resident KV pages (0 = default 1)
         bool     kv_paged;            // enable on-demand paged KV cache allocation
+        bool     kv_paged_explicit;   // true when caller explicitly configured kv_paged (overrides LLAMA_KV_PAGED* env)
     };
 
     struct llama_model_tensor_override {

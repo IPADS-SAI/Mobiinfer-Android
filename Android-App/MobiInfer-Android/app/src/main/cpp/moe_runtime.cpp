@@ -121,6 +121,7 @@ extern "C" int mobiinfer_low_vmem_required();
 // Decode-owner pressure pump (defined in llama_jni.cpp) and the worker-safe-point
 // hook registration (defined in tools/server/server-context.cpp).
 extern "C" void mobiinfer_pressure_set_elastic(int active);
+extern "C" void mobiinfer_pressure_set_kv_paged(int active);
 extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx);
 extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
                                                    int32_t need_mb, int32_t cooldown_ms,
@@ -197,6 +198,7 @@ struct MoeRuntime::Impl {
     std::string vision_path;
     bool vision_loaded = false;
     bool elastic_active = false;
+    bool kv_paged_active = false;
     bool chunk_paging_active = false;
     bool custom_cache_override = false;
     bool custom_ubatch_override = false;
@@ -480,6 +482,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_ctx_size = 0;
     std::string cfg_cache_type_k;
     std::string cfg_cache_type_v;
+    bool has_cfg_kv_paged = false;
+    bool cfg_kv_paged = false;
+    uint32_t cfg_kv_page_size = 0;
+    uint32_t cfg_kv_paged_init_pages = 0;
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused = 1;
     int cfg_hc_group_norm = 2;
@@ -554,6 +560,23 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_ctx_size = config.value("ctx_size", cfg_ctx_size);
         cfg_cache_type_k = config.value("cache_type_k", cfg_cache_type_k);
         cfg_cache_type_v = config.value("cache_type_v", cfg_cache_type_v);
+        if (config.contains("kv_paged")) {
+            if (config["kv_paged"].is_boolean()) {
+                has_cfg_kv_paged = true;
+                cfg_kv_paged = config["kv_paged"].get<bool>();
+            } else if (config["kv_paged"].is_number_integer()) {
+                has_cfg_kv_paged = true;
+                cfg_kv_paged = config["kv_paged"].get<int>() != 0;
+            }
+        }
+        if (config.contains("kv_page_size") && config["kv_page_size"].is_number_integer()) {
+            const int v = config["kv_page_size"].get<int>();
+            if (v > 0) cfg_kv_page_size = (uint32_t) v;
+        }
+        if (config.contains("kv_paged_init_pages") && config["kv_paged_init_pages"].is_number_integer()) {
+            const int v = config["kv_paged_init_pages"].get<int>();
+            if (v > 0) cfg_kv_paged_init_pages = (uint32_t) v;
+        }
         cfg_lookahead_horizon = config.value("lookahead_horizon", cfg_lookahead_horizon);
         cfg_hc_fused = config.value("hc_fused", cfg_hc_fused);
         cfg_hc_group_norm = config.value("hc_group_norm", cfg_hc_group_norm);
@@ -1035,9 +1058,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
+    const KvPagedPolicy kv_paged_policy = moe_resolve_kv_paged_policy(
+            probe.context_size, has_cfg_kv_paged, cfg_kv_paged,
+            cfg_kv_page_size, cfg_kv_paged_init_pages,
+            std::getenv("LLAMA_KV_PAGED"),
+            std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
+            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"));
+    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
+         kv_paged_policy.enabled ? 1 : 0, kv_paged_policy.page_size, kv_paged_policy.init_pages,
          plan.extra_ctx_bytes / (1024.0 * 1024.0),
          plan.n_active_layers, plan.n_expert,
          plan.slot_bytes / (1024.0 * 1024.0),
@@ -1053,6 +1083,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.n_ctx = probe.context_size;
     p.cache_type_k = resolved_kv_k;
     p.cache_type_v = resolved_kv_v;
+    p.kv_paged = kv_paged_policy.enabled;
+    p.kv_paged_explicit = true;
+    p.kv_page_size = kv_paged_policy.page_size;
+    p.kv_paged_init_pages = kv_paged_policy.init_pages;
+    impl->kv_paged_active = kv_paged_policy.enabled;
     p.n_batch = benchmark_batch > 0 ? benchmark_batch : MiniCPM47MemoryConfig::batch;
     p.n_ubatch = benchmark_ubatch;
     impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
@@ -1456,6 +1491,7 @@ MoeRuntime::~MoeRuntime() {
     // Disarm pressure first (waking any waiter) and stop the decode owner
     // before unregistering the callback or clearing elastic env vars.
     mobiinfer_pressure_set_elastic(0);
+    mobiinfer_pressure_set_kv_paged(0);
     impl->reader.reset();
     if (impl->server) impl->server->terminate();
     if (impl->worker.joinable()) impl->worker.join();
@@ -1649,10 +1685,12 @@ bool MoeRuntime::start() {
         return false;
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
-    // Only register the worker-thread pressure hook when an elastic mode is
-    // actually active; default-off has strictly zero callback overhead.
+    // Register the worker-thread pressure hook when elastic resize or paged KV
+    // is active; default-off (4K non-elastic) has strictly zero callback overhead.
     mobiinfer_pressure_set_elastic(impl->elastic_active ? 1 : 0);
-    llama_server_set_moe_pressure_owner_cb(impl->elastic_active ? &mobiinfer_pressure_owner_cb : nullptr);
+    mobiinfer_pressure_set_kv_paged(impl->kv_paged_active ? 1 : 0);
+    llama_server_set_moe_pressure_owner_cb(
+            (impl->elastic_active || impl->kv_paged_active) ? &mobiinfer_pressure_owner_cb : nullptr);
     {
         const auto window = moeWindowStats();
         LOGi("MoE runtime: expert window: ready=%d dynamic_env=%d width=%d window_mib=%.1f "
@@ -1706,6 +1744,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         // Release the text runtime first so two target/draft models never coexist.
         LOGi("MoE runtime: first image: switching to vision runtime; preserving chat history");
         mobiinfer_pressure_set_elastic(0);
+        mobiinfer_pressure_set_kv_paged(0);
         impl->server->terminate();
         if (impl->worker.joinable()) impl->worker.join();
         llama_server_set_moe_pressure_owner_cb(nullptr);
@@ -1939,8 +1978,8 @@ MoePressureOutcome MoeRuntime::pressureStep(int32_t low_mb, int32_t high_mb,
                                                   int64_t requested_at_ms) {
     MoePressureOutcome out;
     // Default-off fast path: strictly zero wakeup, zero llama_synchronize,
-    // zero /proc/meminfo read when no elastic mode is active.
-    if (!impl->elastic_active || !impl->server) {
+    // zero /proc/meminfo read when neither elastic mode nor paged KV is active.
+    if ((!impl->elastic_active && !impl->kv_paged_active) || !impl->server) {
         return out;
     }
     // A completion is in flight: the worker hook will consume pending pressure

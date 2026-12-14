@@ -192,11 +192,15 @@ llama_kv_cache::llama_kv_cache(
     kv_size_max   = kv_size;
     kv_size_alloc = kv_size;
 
-    // Resolve on-demand paged KV configuration (runtime param + env var override).
-    paged_enabled = kv_env_flag("LLAMA_KV_PAGED", paged.enabled);
+    // Resolve on-demand paged KV configuration.
+    // When paged.explicit_cfg is true (e.g. CLI --kv-paged / --no-kv-paged or resolved
+    // runtime policy), caller-provided values take precedence over LLAMA_KV_PAGED* env vars.
+    paged_enabled = paged.explicit_cfg ? paged.enabled : kv_env_flag("LLAMA_KV_PAGED", paged.enabled);
     if (paged_enabled && kv_size_max > 0) {
         const uint32_t align_min = std::lcm(n_pad, 256u);
-        uint32_t req_page = paged.page_size > 0 ? paged.page_size : kv_env_u32("LLAMA_KV_PAGED_BLOCK_SIZE", 256u);
+        uint32_t req_page = paged.page_size > 0
+            ? paged.page_size
+            : (paged.explicit_cfg ? 256u : kv_env_u32("LLAMA_KV_PAGED_BLOCK_SIZE", 256u));
         req_page = std::min(req_page, kv_size_max);
         if (req_page >= kv_size_max || align_min >= kv_size_max) {
             page_size = kv_size_max;
@@ -208,7 +212,9 @@ llama_kv_cache::llama_kv_cache(
             page_size = (pad > kv_size_max - req_page) ? kv_size_max : (req_page + pad);
         }
         n_pages_max = (kv_size_max + page_size - 1) / page_size;
-        uint32_t req_init = paged.init_pages > 0 ? paged.init_pages : kv_env_u32("LLAMA_KV_PAGED_INIT_PAGES", 1u);
+        uint32_t req_init = paged.init_pages > 0
+            ? paged.init_pages
+            : (paged.explicit_cfg ? 1u : kv_env_u32("LLAMA_KV_PAGED_INIT_PAGES", 1u));
         n_pages_min = std::max(1u, std::min(req_init, n_pages_max));
     } else {
         paged_enabled = false;

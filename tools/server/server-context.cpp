@@ -772,6 +772,41 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    bool kv_trim_pending = false;
+
+    bool are_all_slots_idle() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void maybe_trim_kv_memory() {
+        if (!kv_trim_pending) {
+            return;
+        }
+        kv_trim_pending = false;
+
+        // llama_memory_trim() is an O(1) no-op when paged KV is disabled,
+        // preserves all live cells via order-preserving compaction, and
+        // reclaims free physical pages back to the backend/OS.
+        size_t freed_tgt = 0;
+        if (ctx_tgt) {
+            freed_tgt = llama_memory_trim(llama_get_memory(ctx_tgt));
+        }
+        size_t freed_dft = 0;
+        if (ctx_dft) {
+            freed_dft = llama_memory_trim(llama_get_memory(ctx_dft.get()));
+        }
+        if (freed_tgt > 0 || freed_dft > 0) {
+            SRV_INF("paged KV idle trim reclaimed %.2f MiB (target: %.2f MiB, draft: %.2f MiB)\n",
+                    (double) (freed_tgt + freed_dft) / (1024.0 * 1024.0),
+                    (double) freed_tgt / (1024.0 * 1024.0),
+                    (double) freed_dft / (1024.0 * 1024.0));
+        }
+    }
 
     static int64_t steady_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -859,6 +894,7 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+        kv_trim_pending = false;
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -874,6 +910,7 @@ private:
         SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
         slot.prompt_save(*prompt_cache);
         slot.prompt_clear(false);
+        kv_trim_pending = true;
         prompt_cache->update();
     }
 
@@ -898,6 +935,7 @@ private:
     bool load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until = {}) {
         bool is_resume = sleeping;
         mmproj_load_failed = false;
+        kv_trim_pending = false;
 
         SRV_INF("loading model '%s'\n", params.model.path.c_str());
 
@@ -1316,6 +1354,7 @@ private:
             SLT_INF(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                kv_trim_pending = true;
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -2529,6 +2568,10 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear(false);
+                    kv_trim_pending = true;
+                    if (are_all_slots_idle()) {
+                        maybe_trim_kv_memory();
+                    }
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -2775,21 +2818,10 @@ private:
         maybe_auto_resize_window();
 
         // check if all slots are idle
-        {
-            bool all_idle = true;
-
-            for (auto & slot : slots) {
-                if (slot.is_processing()) {
-                    all_idle = false;
-                    break;
-                }
-            }
-
-            if (all_idle) {
-                SRV_INF("%s", "all slots are idle\n");
-
-                return;
-            }
+        if (are_all_slots_idle()) {
+            SRV_INF("%s", "all slots are idle\n");
+            maybe_trim_kv_memory();
+            return;
         }
 
         {

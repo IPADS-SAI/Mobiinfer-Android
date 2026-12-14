@@ -724,6 +724,10 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool kv_paged          = false; // enable on-demand paged KV cache allocation and reclamation
+    bool kv_paged_explicit = false; // true when kv_paged was explicitly configured (CLI/env/runtime policy)
+    uint32_t kv_page_size        = 0; // tokens per paged KV cache page (0 = default 256, aligned to n_pad/256)
+    uint32_t kv_paged_init_pages = 0; // initial resident pages for paged KV cache (0 = default 1)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool use_mmap          = true;  // enable mmap to use filesystem cache
