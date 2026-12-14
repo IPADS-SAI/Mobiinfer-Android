@@ -2438,7 +2438,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            common_sampler_reset(smpls[seq_id].get());
+            if (!selector_top_k) {
+                common_sampler_reset(smpls[seq_id].get());
+            }
             adapt_plan[seq_id] = plan;
 
             // G2-A4: pick the draft head mode + refresh the candidate pool of this cycle
@@ -2706,13 +2708,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
                 const int32_t max_emit    = std::min<int32_t>(std::max<int32_t>(0, n_block_tokens - 1), plan.n_max);
-                std::vector<llama_token> chain_out(std::max<int32_t>(0, max_emit));
+                llama_token chain_stack[64];
+                std::vector<llama_token> chain_heap;
+                llama_token * chain_ptr = chain_stack;
+                if (max_emit > 64) {
+                    chain_heap.resize((size_t) max_emit);
+                    chain_ptr = chain_heap.data();
+                }
                 const int32_t n_chain = llama_dflash_selector_decode_chain_ex(
                         ctx_dft, a4_block_idx[seq_id], dp.id_last, eff_p_min,
                         n_base_pos, eff_p_min_ext,
-                        chain_out.data(), (int32_t) chain_out.size());
+                        chain_ptr, max_emit);
                 if (n_chain >= 0) {
-                    result.insert(result.end(), chain_out.begin(), chain_out.begin() + n_chain);
+                    result.insert(result.end(), chain_ptr, chain_ptr + n_chain);
                 } else {
                     const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
                     if (!lattice || !llama_pre_norm_valid(ctx_dft)) {

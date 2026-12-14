@@ -3674,14 +3674,22 @@ bool llama_context::extract_dflash_sel(const llm_graph_result * res, const llama
     dflash_sel.unary.resize(new_sel_tokens * (size_t) top_k);
     dflash_sel.gate .resize(new_sel_tokens * (size_t) rank);
 
-    ggml_backend_tensor_get_async(b_cand,  t_cand,  dflash_sel.cand .data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(int32_t));
-    ggml_backend_tensor_get_async(b_unary, t_unary, dflash_sel.unary.data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(float));
-    ggml_backend_tensor_get_async(b_gate,  t_gate,  dflash_sel.gate .data() + sel_offset * (size_t) rank,  0, (size_t) rank  * n_sel_tokens * sizeof(float));
+    if (b_cand == b_unary && b_cand == b_gate) {
+        ggml_backend_synchronize(b_cand);
+        ggml_backend_tensor_get(t_cand,  dflash_sel.cand .data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(int32_t));
+        ggml_backend_tensor_get(t_unary, dflash_sel.unary.data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(float));
+        ggml_backend_tensor_get(t_gate,  dflash_sel.gate .data() + sel_offset * (size_t) rank,  0, (size_t) rank  * n_sel_tokens * sizeof(float));
+        dflash_sel.async_pending = false;
+    } else {
+        ggml_backend_tensor_get_async(b_cand,  t_cand,  dflash_sel.cand .data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(int32_t));
+        ggml_backend_tensor_get_async(b_unary, t_unary, dflash_sel.unary.data() + sel_offset * (size_t) top_k, 0, (size_t) top_k * n_sel_tokens * sizeof(float));
+        ggml_backend_tensor_get_async(b_gate,  t_gate,  dflash_sel.gate .data() + sel_offset * (size_t) rank,  0, (size_t) rank  * n_sel_tokens * sizeof(float));
+        dflash_sel.async_pending = true;
+    }
 
     dflash_sel.n_sel_tokens  = (int32_t) new_sel_tokens;
     dflash_sel.n_blocks     += n_blocks;
     dflash_sel.valid         = true;
-    dflash_sel.async_pending = true;
     return true;
 }
 
@@ -3715,6 +3723,78 @@ static float dflash_sel_dot_f32(const float * a, const float * b, int32_t n) {
     return sum;
 }
 
+#if defined(__aarch64__)
+// 0-ULP bit-exact fused Q8_0 dequantize * gate -> cond_buf (matches dequantize_row_q8_0 + mul).
+static void dflash_sel_mul_q8_0_f32(float * dst, const uint8_t * raw_q8_0, const float * gate, int32_t n) {
+    const int32_t nb = n >> 5;
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        vst1q_f32(dst + off +  0, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd), vld1q_f32(gate + off +  0)));
+        vst1q_f32(dst + off +  4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd), vld1q_f32(gate + off +  4)));
+        vst1q_f32(dst + off +  8, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd), vld1q_f32(gate + off +  8)));
+        vst1q_f32(dst + off + 12, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd), vld1q_f32(gate + off + 12)));
+        vst1q_f32(dst + off + 16, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd), vld1q_f32(gate + off + 16)));
+        vst1q_f32(dst + off + 20, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd), vld1q_f32(gate + off + 20)));
+        vst1q_f32(dst + off + 24, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd), vld1q_f32(gate + off + 24)));
+        vst1q_f32(dst + off + 28, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd), vld1q_f32(gate + off + 28)));
+    }
+}
+
+// 0-ULP bit-exact fused Q8_0 x F32 dot product (matches dequantize_row_q8_0 + dflash_sel_dot_f32).
+static float dflash_sel_dot_q8_0_f32(const float * a, const uint8_t * raw_q8_0, int32_t n) {
+    const int32_t nb = n >> 5;
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int32_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = raw_q8_0 + (size_t) b * 34u;
+        ggml_fp16_t d_bits;
+        std::memcpy(&d_bits, blk, sizeof(d_bits));
+        const float32x4_t vd = vdupq_n_f32(ggml_fp16_to_fp32(d_bits));
+
+        const int8x16_t q01 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 2u));
+        const int8x16_t q23 = vld1q_s8(reinterpret_cast<const int8_t *>(blk + 18u));
+        const int16x8_t s0  = vmovl_s8(vget_low_s8(q01));
+        const int16x8_t s1  = vmovl_s8(vget_high_s8(q01));
+        const int16x8_t s2  = vmovl_s8(vget_low_s8(q23));
+        const int16x8_t s3  = vmovl_s8(vget_high_s8(q23));
+
+        const int32_t off = b << 5;
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  0), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off +  4), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off +  8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 12), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 16), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 20), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + off + 24), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + off + 28), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+}
+#endif
+
+static inline void dflash_sel_prefetch_row(const uint8_t * ptr, size_t nbytes) {
+#if defined(__GNUC__) || defined(__clang__)
+    for (size_t off = 0; off < nbytes; off += 64u) {
+        __builtin_prefetch(ptr + off, 0, 0);
+    }
+#else
+    (void) ptr;
+    (void) nbytes;
+#endif
+}
+
 int32_t llama_context::dflash_selector_decode_chain(
         int32_t       block_idx,
         llama_token   anchor_token,
@@ -3723,8 +3803,10 @@ int32_t llama_context::dflash_selector_decode_chain(
         int32_t       max_tokens,
         int32_t       n_base,
         float         p_min_ext) {
-    synchronize();
-    dflash_sel.async_pending = false;
+    if (dflash_sel.async_pending) {
+        synchronize();
+        dflash_sel.async_pending = false;
+    }
 
     if (!dflash_sel.valid) {
         return -1;
@@ -3777,6 +3859,14 @@ int32_t llama_context::dflash_selector_decode_chain(
     cands   .resize(top_k);
 
     const float scale = dflash_sel.logit_scale != 0.0f ? dflash_sel.logit_scale : 1.0f;
+    const uint8_t * next_base = (const uint8_t *) next_t->data;
+    const size_t    next_nb1  = next_t->nb[1];
+#if defined(__aarch64__)
+    const uint8_t * prev_base = (const uint8_t *) prev_t->data;
+    const size_t    prev_nb1  = prev_t->nb[1];
+    const bool prev_fast_q8_0 = (prev_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+    const bool next_fast_q8_0 = (next_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+#endif
     llama_token pred_tok = anchor_token;
     float cum_p = 1.0f;
     int32_t n_out = 0;
@@ -3794,12 +3884,8 @@ int32_t llama_context::dflash_selector_decode_chain(
         if (pred_tok < 0 || pred_tok >= prev_t->ne[1]) {
             return -1;
         }
-        const float * prev_f32 = dflash_sel_dequant_row(prev_t, (int32_t) pred_tok, prev_buf);
-        for (int32_t d = 0; d < rank; ++d) {
-            cond_buf[d] = prev_f32[d] * gate_row[d];
-        }
 
-        int32_t best_k = 0;
+        // Resolve candidate IDs up front and prefetch the first few next_t rows while building cond_buf.
         for (int32_t k = 0; k < top_k; ++k) {
             int32_t tok_id = cand_row[k];
             if (shortlist != nullptr) {
@@ -3812,9 +3898,46 @@ int32_t llama_context::dflash_selector_decode_chain(
                 return -1;
             }
             cands[k] = (llama_token) tok_id;
+        }
+        for (int32_t k = 0; k < top_k && k < 3; ++k) {
+            dflash_sel_prefetch_row(next_base + (size_t) cands[k] * next_nb1, next_nb1);
+        }
 
+#if defined(__aarch64__)
+        if (prev_fast_q8_0) {
+            dflash_sel_mul_q8_0_f32(cond_buf.data(), prev_base + (size_t) pred_tok * prev_nb1, gate_row, rank);
+        } else {
+            const float * prev_f32 = dflash_sel_dequant_row(prev_t, (int32_t) pred_tok, prev_buf);
+            int32_t d = 0;
+            for (; d + 4 <= rank; d += 4) {
+                vst1q_f32(cond_buf.data() + d, vmulq_f32(vld1q_f32(prev_f32 + d), vld1q_f32(gate_row + d)));
+            }
+            for (; d < rank; ++d) {
+                cond_buf[d] = prev_f32[d] * gate_row[d];
+            }
+        }
+#else
+        const float * prev_f32 = dflash_sel_dequant_row(prev_t, (int32_t) pred_tok, prev_buf);
+        for (int32_t d = 0; d < rank; ++d) {
+            cond_buf[d] = prev_f32[d] * gate_row[d];
+        }
+#endif
+
+        int32_t best_k = 0;
+        for (int32_t k = 0; k < top_k; ++k) {
+            if (k + 3 < top_k) {
+                dflash_sel_prefetch_row(next_base + (size_t) cands[k + 3] * next_nb1, next_nb1);
+            }
+            const int32_t tok_id = (int32_t) cands[k];
+#if defined(__aarch64__)
+            const float dot = next_fast_q8_0
+                ? dflash_sel_dot_q8_0_f32(cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank)
+                : dflash_sel_dot_f32(cond_buf.data(), dflash_sel_dequant_row(next_t, tok_id, next_buf), rank);
+            scores[k] = dot + unary_row[k] * scale;
+#else
             const float * next_f32 = dflash_sel_dequant_row(next_t, tok_id, next_buf);
             scores[k] = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
+#endif
             if (k > 0 && scores[k] > scores[best_k]) {
                 best_k = k;
             }

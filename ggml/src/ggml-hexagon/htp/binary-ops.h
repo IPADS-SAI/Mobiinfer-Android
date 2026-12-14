@@ -18,6 +18,7 @@
 #define HTP_BINARY_VARIANT_MUL_SCALAR_ADD     4  // dst[D,T] = src0[D,T] + src1[D,T] * src2[1,T] (fused shared-expert gate + add)
 #define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T]
 #define HTP_BINARY_VARIANT_DFLASH2_CONV       6  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t])
+#define HTP_BINARY_VARIANT_DFLASH2_CONV_ADD   7  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t]) + res[H,T]
 #define HTP_DFLASH2_CONV_MAX_KERNEL           8
 
 struct htp_dflash2_conv_vtcm_layout {
@@ -25,6 +26,7 @@ struct htp_dflash2_conv_vtcm_layout {
     size_t off_dyn;
     size_t off_x;
     size_t off_y;
+    size_t off_res;
     size_t dyn_row_bytes;
     size_t dyn_row_aligned;
     size_t row_bytes;
@@ -52,7 +54,20 @@ static inline void htp_dflash2_conv_vtcm_layout_build(
     L->off_dyn         = base_bytes;
     L->off_x           = L->off_dyn + dyn_bytes;
     L->off_y           = L->off_x + xy_bytes;
+    L->off_res         = 0;
     L->total_bytes     = L->off_y + xy_bytes;
+}
+
+static inline void htp_dflash2_conv_add_vtcm_layout_build(
+        struct htp_dflash2_conv_vtcm_layout * L,
+        uint32_t H,
+        uint32_t n_groups,
+        uint32_t K,
+        uint32_t T) {
+    htp_dflash2_conv_vtcm_layout_build(L, H, n_groups, K, T);
+    const size_t xy_bytes = ((size_t) T * L->row_bytes + 255u) & ~255u;
+    L->off_res     = L->total_bytes;
+    L->total_bytes = L->off_res + xy_bytes;
 }
 
 enum htp_binary_kernel_type {

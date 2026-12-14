@@ -1235,6 +1235,18 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
             ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
         }
 
+        // Single-use non-output RESHAPE over a fuseable ADD (e.g. build_dflash2_conv() ->
+        // ggml_reshape_2d -> residual ggml_add): tag the reshape fuseable so DFLASH2_CONV+ADD
+        // can verify view safety. (ggml_node_has_n_uses rejects views by design, so check
+        // OUTPUT flag and use_count directly.)
+        if (op == GGML_OP_RESHAPE && node->view_src != nullptr && node->view_offs == 0 &&
+            node->view_src->op == GGML_OP_ADD &&
+            ggml_hexagon_tensor_is_fuseable(node->view_src) &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(graph, i) == 1) {
+            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+        }
+
         // GGML_OP_CONCAT single-use tagging: if the sole consumer is a view/reshape,
         // inspect the view's own use count/consumers so multi-use or OUTPUT views
         // cannot leak an elided CONCAT buffer.
@@ -2517,6 +2529,95 @@ bool htp_fusion_try_fuse_dflash2_conv(const struct ggml_hexagon_session * sess, 
     return true;
 }
 
+static bool fuse_dflash2_conv_add(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (htp_session_mdev_count(sess) > 1) return false;
+    if (prev.opcode != HTP_OP_ADD || prev.params[15] != HTP_BINARY_VARIANT_DFLASH2_CONV ||
+        prev.inputs.size() != 3 || prev.outputs.size() != 1) {
+        return false;
+    }
+    if (cur.opcode != HTP_OP_ADD || cur.params[15] != HTP_BINARY_VARIANT_NONE ||
+        cur.inputs.size() != 2 || cur.outputs.size() != 1) {
+        return false;
+    }
+
+    const ggml_tensor * conv_out = prev.dst();
+    const ggml_tensor * cur_dst  = cur.dst();
+    if (!conv_out || !cur_dst || !ggml_hexagon_tensor_is_fuseable(conv_out)) {
+        return false;
+    }
+
+    const ggml_tensor * in0 = cur.inputs[0];
+    const ggml_tensor * in1 = cur.inputs[1];
+    if (!in0 || !in1) return false;
+
+    const ggml_tensor * conv_in = nullptr;
+    const ggml_tensor * res_t   = nullptr;
+    if (htp_same_tensor_data(in0, conv_out) && !htp_same_tensor_data(in1, conv_out)) {
+        conv_in = in0;
+        res_t   = in1;
+    } else if (htp_same_tensor_data(in1, conv_out) && !htp_same_tensor_data(in0, conv_out)) {
+        conv_in = in1;
+        res_t   = in0;
+    } else {
+        return false;
+    }
+
+    // If ADD consumes a view/reshape of conv_out, verify the view itself is single-use and non-output.
+    if (conv_in != conv_out && !ggml_hexagon_tensor_is_fuseable(conv_in)) {
+        return false;
+    }
+
+    const ggml_tensor * x_t    = prev.inputs[0];
+    const ggml_tensor * base_t = prev.inputs[1];
+    const ggml_tensor * dyn_t  = prev.inputs[2];
+    if (!x_t || !base_t || !dyn_t) return false;
+
+    const uint32_t H        = (uint32_t) x_t->ne[0];
+    const uint32_t T        = (uint32_t) x_t->ne[1];
+    const uint32_t n_groups = (uint32_t) prev.params[1];
+    const uint32_t K        = (uint32_t) prev.params[2];
+    const int64_t  n_elems  = (int64_t) H * (int64_t) T;
+
+    if (res_t->type != GGML_TYPE_F32 || cur_dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(res_t) || !ggml_is_contiguous(cur_dst) ||
+        (ggml_hexagon_tensor_get_flags(res_t) & HTP_TENSOR_TILED) != 0 ||
+        ggml_nelements(res_t) != n_elems || ggml_nelements(cur_dst) != n_elems) {
+        return false;
+    }
+    if (htp_tensors_overlap(cur_dst, base_t) || htp_tensors_overlap(cur_dst, dyn_t) ||
+        (htp_tensors_overlap(cur_dst, x_t) && cur_dst->data != x_t->data) ||
+        (htp_tensors_overlap(cur_dst, res_t) && cur_dst->data != res_t->data)) {
+        return false;
+    }
+
+    struct htp_dflash2_conv_vtcm_layout L;
+    htp_dflash2_conv_add_vtcm_layout_build(&L, H, n_groups, K, T);
+    if (L.total_bytes == 0 || L.total_bytes > htp_session_vtcm_size(sess)) {
+        return false;
+    }
+
+    const uint32_t max_hvx = htp_session_n_hvx(sess);
+    const uint32_t n_hvx   = (uint32_t) std::min<int64_t>(max_hvx > 0 ? max_hvx : 1, (int64_t) T);
+    struct htp_binary_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.n_hvx     = n_hvx;
+    kp.vtcm_size = (uint32_t) L.total_bytes;
+
+    prev.inputs.push_back(res_t);
+    prev.outputs    = cur.outputs;
+    prev.params[15] = HTP_BINARY_VARIANT_DFLASH2_CONV_ADD;
+    prev.set_kparams(kp);
+    if (cur.node && prev.fused.size() < HTP_OP_MAX_FUSED) {
+        prev.fused.push_back(cur.node);
+    }
+    for (const auto * f : cur.fused) {
+        if (prev.fused.size() < HTP_OP_MAX_FUSED) {
+            prev.fused.push_back(f);
+        }
+    }
+    return true;
+}
+
 static bool fuse_dsv4_hc_post_rms_norm(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_DSV4_HC_POST || cur.opcode != HTP_OP_RMS_NORM) return false;
     if (htp_session_mdev_count(sess) > 1) return false;
@@ -3569,6 +3670,7 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                    (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ADD)   && fuse_mul_mat_add(sess, prev, cur))   ||
                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_ADD) && fuse_rms_norm_mul_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_SCALAR_ADD) && fuse_mul_scalar_add(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_DFLASH2_CONV)  && fuse_dflash2_conv_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_binary_nx(sess, prev, cur));
         case HTP_OP_RMS_NORM:
             return htp_fusion_enabled(HTP_FUSE_DSV4_HC_POST_RMS) && fuse_dsv4_hc_post_rms_norm(sess, prev, cur);
