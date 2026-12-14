@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.ImageButton
@@ -60,6 +61,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
@@ -823,9 +825,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateKeepScreenOn(active: Boolean) {
+        if (active) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun observeEngineState() {
         lifecycleScope.launch {
             engine.state.collect { state ->
+                val activeInference = state is LlamaState.LoadingModel ||
+                    state is LlamaState.ProcessingSystemPrompt ||
+                    state is LlamaState.PrefillingImage ||
+                    state is LlamaState.ProcessingUserPrompt ||
+                    state is LlamaState.Generating
+                updateKeepScreenOn(activeInference)
                 when (state) {
                     is LlamaState.Uninitialized,
                     is LlamaState.Initializing -> {
@@ -3530,9 +3546,34 @@ class MainActivity : AppCompatActivity() {
             val inferenceStartNs = System.nanoTime()
             if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
             var fullResponse = StringBuilder()
+            val firstTokenSeen = AtomicBoolean(false)
             var toolInvoked = false
+            // Stream live prefill progress into the active bubble while the prompt
+            // is being evaluated, without triggering full RecyclerView rebinds.
+            val prefillStatusJob = launch(Dispatchers.Main) {
+                engine.prefillProgress.collect { progress ->
+                    if (firstTokenSeen.get()) return@collect
+                    val label = progress?.formatLabel(
+                        formatWithRate = { evaluated, total, rate ->
+                            getString(R.string.prefill_progress_with_rate, evaluated, total, rate)
+                        },
+                        formatWithoutRate = { evaluated, total ->
+                            getString(R.string.prefill_progress_no_rate, evaluated, total)
+                        }
+                    )
+                    val index = messages.indexOfFirst { it.id == aiMsgId }
+                    if (index >= 0) {
+                        val current = messages[index] as? ChatMessage.AiMessage
+                        if (current != null && current.isGenerating && current.text.isEmpty()) {
+                            messages[index] = current.copy(status = label)
+                        }
+                    }
+                    chatAdapter.updatePrefillStatus(aiMsgId, label)
+                }
+            }
             engine.sendUserPrompt(userMsg)
                 .onCompletion { cause ->
+                    prefillStatusJob.cancel()
                     withContext(NonCancellable) {
                         val (prefillRate, decodeRate) = runCatching {
                             engine.readPerformanceRates()
@@ -3559,7 +3600,8 @@ class MainActivity : AppCompatActivity() {
                                 messages[index] = (messages[index] as ChatMessage.AiMessage).copy(
                                     text = ImageTool.strip(fullResponse.toString()),
                                     isGenerating = false,
-                                    metrics = metrics
+                                    metrics = metrics,
+                                    status = null
                                 )
                             }
                             chatAdapter.setGeneratingDone(aiMsgId)
@@ -3592,6 +3634,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 .collect { token ->
+                    if (firstTokenSeen.compareAndSet(false, true)) {
+                        prefillStatusJob.cancel()
+                    }
                     fullResponse.append(token)
                     // The raw stream may already contain a tool call: keep the
                     // protocol out of the bubble from the first token on (a
@@ -3987,6 +4032,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        updateKeepScreenOn(false)
         // Never let the image stack go away underneath a running draw; the job
         // outlives this Activity and finishes on the native thread it owns.
         val imageBusy = imageJob?.isActive == true || imageEngine?.isGenerating == true

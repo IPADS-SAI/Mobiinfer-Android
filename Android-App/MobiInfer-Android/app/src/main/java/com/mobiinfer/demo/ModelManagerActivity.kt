@@ -268,11 +268,26 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun setupContextSize() {
         val slider = findViewById<Slider>(R.id.slider_context_size)
         val valueView = findViewById<TextView>(R.id.tv_context_size_value)
+        val kvHintView = findViewById<TextView>(R.id.tv_context_size_kv_hint)
+        val presetButtons = listOf(
+            4096 to findViewById<MaterialButton>(R.id.btn_ctx_4k),
+            8192 to findViewById<MaterialButton>(R.id.btn_ctx_8k),
+            16384 to findViewById<MaterialButton>(R.id.btn_ctx_16k),
+            32768 to findViewById<MaterialButton>(R.id.btn_ctx_32k)
+        )
         fun showValue(tokens: Int) {
             valueView.text = getString(R.string.context_size_value, tokens)
+            kvHintView.visibility =
+                if (PrefillProgress.usesQ8KvCache(tokens)) View.VISIBLE else View.GONE
+            for ((preset, button) in presetButtons) {
+                val active = tokens == preset
+                button.isSelected = active
+                button.alpha = if (active) 1f else 0.72f
+            }
         }
+        val maxSize = LlamaEngine.getMaxContextSize(this)
         slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
-        slider.valueTo = LlamaEngine.getMaxContextSize(this).toFloat()
+        slider.valueTo = maxSize.toFloat()
         slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
         val size = LlamaEngine.getContextSize(this)
         slider.value = size.toFloat()
@@ -282,6 +297,39 @@ class ModelManagerActivity : AppCompatActivity() {
             showValue(tokens)
             if (fromUser) LlamaEngine.setContextSize(this, tokens)
         }
+        for ((preset, button) in presetButtons) {
+            button.setOnClickListener {
+                val allowedMax = LlamaEngine.getMaxContextSize(this)
+                if (preset <= allowedMax) {
+                    LlamaEngine.setContextSize(this, preset)
+                    slider.value = preset.toFloat()
+                    showValue(preset)
+                }
+            }
+        }
+        refreshContextPresets()
+    }
+
+    private fun refreshContextPresets() {
+        val maxSize = LlamaEngine.getMaxContextSize(this)
+        val currentSize = LlamaEngine.getContextSize(this)
+        val presetButtons = listOf(
+            4096 to findViewById<MaterialButton>(R.id.btn_ctx_4k),
+            8192 to findViewById<MaterialButton>(R.id.btn_ctx_8k),
+            16384 to findViewById<MaterialButton>(R.id.btn_ctx_16k),
+            32768 to findViewById<MaterialButton>(R.id.btn_ctx_32k)
+        )
+        for ((preset, button) in presetButtons) {
+            val supported = preset <= maxSize
+            button.visibility = if (supported) View.VISIBLE else View.GONE
+            val active = currentSize == preset
+            button.isSelected = active
+            button.alpha = if (active) 1f else 0.72f
+        }
+        findViewById<TextView>(R.id.tv_context_size_value).text =
+            getString(R.string.context_size_value, currentSize)
+        findViewById<TextView>(R.id.tv_context_size_kv_hint).visibility =
+            if (PrefillProgress.usesQ8KvCache(currentSize)) View.VISIBLE else View.GONE
     }
 
     private fun setupElasticResize() {
@@ -334,6 +382,7 @@ class ModelManagerActivity : AppCompatActivity() {
             slider.valueTo = maxSize
             slider.value = LlamaEngine.getContextSize(this).toFloat()
         }
+        refreshContextPresets()
     }
 
     /** Models belonging to the family currently shown for the active backend. */

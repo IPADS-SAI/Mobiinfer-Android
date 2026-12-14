@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <android/log.h>
 #include <jni.h>
@@ -1405,6 +1406,24 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     if (g_active_backend != RuntimeBackend::NPU_HEXAGON) {
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
+    const bool use_q8_kv = [&]() {
+        char kv_prop[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.kv_type", kv_prop);
+        if (kv_prop[0] != '\0') {
+            return std::strcmp(kv_prop, "q8_0") == 0 || std::strcmp(kv_prop, "Q8_0") == 0 ||
+                   std::strcmp(kv_prop, "q8") == 0;
+        }
+        const bool low_vmem = (g_active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
+        return moe_should_use_q8_kv(n_ctx, low_vmem);
+    }();
+    if (use_q8_kv) {
+        ctx_params.type_k = GGML_TYPE_Q8_0;
+        ctx_params.type_v = GGML_TYPE_Q8_0;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    }
+    LOGi("%s: n_ctx=%d n_batch=%d n_ubatch=%d kv_type=%s",
+         __func__, n_ctx, ctx_params.n_batch, ctx_params.n_ubatch,
+         ggml_type_name(ctx_params.type_k));
     ctx_params.n_threads = N_THREADS;
     ctx_params.n_threads_batch = N_THREADS;
     ctx_params.no_perf = false;
@@ -1724,15 +1743,63 @@ static void reset_short_term_states() {
     assistant_ss.str("");
 }
 
+static void notify_prefill_progress(
+        JNIEnv *env,
+        jobject thiz,
+        int32_t processed,
+        int32_t total,
+        int32_t cache,
+        int64_t time_ms) {
+    if (!env || !thiz || total <= 0) {
+        return;
+    }
+    static std::atomic<jmethodID> cached_mid{nullptr};
+    static std::atomic<bool> lookup_warned{false};
+    jmethodID mid = cached_mid.load(std::memory_order_acquire);
+    if (!mid) {
+        jclass cls = env->GetObjectClass(thiz);
+        if (cls) {
+            mid = env->GetMethodID(cls, "onPrefillProgressFromNative", "(IIIJ)V");
+            env->DeleteLocalRef(cls);
+            if (mid) {
+                cached_mid.store(mid, std::memory_order_release);
+            } else {
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+                if (!lookup_warned.exchange(true, std::memory_order_relaxed)) {
+                    LOGw("notify_prefill_progress: failed to resolve LlamaEngine.onPrefillProgressFromNative(IIIJ)V");
+                }
+            }
+        }
+    }
+    if (!mid) {
+        return;
+    }
+    env->CallVoidMethod(thiz, mid, (jint) processed, (jint) total, (jint) cache, (jlong) time_ms);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
 static int decode_tokens_in_batches(
         llama_context *context,
         llama_batch &batch,
         const llama_tokens &tokens,
         const llama_pos start_pos,
-        const bool compute_last_logit = false) {
-    LOGd("%s: Decode %d tokens starting at position %d", __func__, (int) tokens.size(), start_pos);
-    for (int i = 0; i < (int) tokens.size(); i += g_batch_size) {
-        const int cur_batch_size = std::min((int) tokens.size() - i, g_batch_size);
+        const bool compute_last_logit = false,
+        const std::function<void(int32_t, int32_t, int64_t)> & on_progress = {}) {
+    const int total_tokens = (int) tokens.size();
+    const int step_size = (on_progress && total_tokens > 512)
+        ? std::min(g_batch_size, 512)
+        : g_batch_size;
+    const auto t_start = std::chrono::steady_clock::now();
+    if (on_progress && total_tokens > 0) {
+        on_progress(0, total_tokens, 0);
+    }
+    LOGd("%s: Decode %d tokens starting at position %d", __func__, total_tokens, start_pos);
+    for (int i = 0; i < total_tokens; i += step_size) {
+        const int cur_batch_size = std::min(total_tokens - i, step_size);
         common_batch_clear(batch);
         LOGv("%s: Preparing a batch size of %d starting at: %d", __func__, cur_batch_size, i);
 
@@ -1744,7 +1811,7 @@ static int decode_tokens_in_batches(
         for (int j = 0; j < cur_batch_size; j++) {
             const llama_token token_id = tokens[i + j];
             const llama_pos position = start_pos + i + j;
-            const bool want_logit = compute_last_logit && (i + j == tokens.size() - 1);
+            const bool want_logit = compute_last_logit && (i + j == total_tokens - 1);
             common_batch_add(batch, token_id, position, {0}, want_logit);
         }
 
@@ -1752,6 +1819,11 @@ static int decode_tokens_in_batches(
         if (decode_result) {
             LOGe("%s: llama_decode failed w/ %d", __func__, decode_result);
             return 1;
+        }
+        if (on_progress) {
+            const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_start).count();
+            on_progress(i + cur_batch_size, total_tokens, elapsed_ms);
         }
     }
     return 0;
@@ -2160,7 +2232,7 @@ extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         JNIEnv *env,
-        jobject /*unused*/,
+        jobject thiz,
         jstring juser_prompt,
         jint n_predict
 ) {
@@ -2281,7 +2353,12 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
             LOGw("%s: User prompt too long! Skipped %d tokens!", __func__, skipped_tokens);
         }
 
-        if (decode_tokens_in_batches(g_context, g_batch, user_tokens, current_position, true)) {
+        const int base_pos = (int) current_position;
+        if (decode_tokens_in_batches(
+                g_context, g_batch, user_tokens, current_position, true,
+                [&](int32_t evaluated, int32_t total, int64_t elapsed_ms) {
+                    notify_prefill_progress(env, thiz, base_pos + evaluated, base_pos + total, base_pos, elapsed_ms);
+                })) {
             LOGe("%s: llama_decode() failed!", __func__);
             return 2;
         }
@@ -2744,12 +2821,14 @@ extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
         JNIEnv *env,
-        jobject /*unused*/
+        jobject thiz
 ) {
     if (g_moe_runtime) {
         try {
             bool done;
-            const auto chunk = g_moe_runtime->next(done);
+            const auto chunk = g_moe_runtime->next(done, [&](const PrefillProgress & prog) {
+                notify_prefill_progress(env, thiz, prog.processed, prog.total, prog.cache, prog.time_ms);
+            });
             return done ? nullptr : env->NewStringUTF(chunk.c_str());
         } catch (const std::exception & e) {
             env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());

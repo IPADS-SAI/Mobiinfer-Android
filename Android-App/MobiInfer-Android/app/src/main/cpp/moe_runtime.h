@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,16 @@ struct MoePressureOutcome {
     MoeWindowStats stats{};            // post-step stats captured on sole owner thread
 };
 
+// Real-time prompt prefill progress emitted between prompt batches.
+struct PrefillProgress {
+    int32_t processed = 0;  // total prompt tokens evaluated so far (incl. cached prefix)
+    int32_t total     = 0;  // total prompt tokens in this request
+    int32_t cache     = 0;  // prompt tokens reused from KV cache
+    int64_t time_ms   = 0;  // elapsed prompt processing time in ms
+};
+
+using PrefillProgressCallback = std::function<void(const PrefillProgress &)>;
+
 // In-process CLI core: owns target/draft contexts, media history, streaming
 // requests and the worker loop. No HTTP listener or external process.
 class MoeRuntime {
@@ -52,7 +63,7 @@ public:
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);
-    std::string next(bool & done);
+    std::string next(bool & done, const PrefillProgressCallback & on_progress = {});
     void cancel();
     void reset();
     // Replace the in-memory chat history (used when the user switches back to

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.util.Log
+import androidx.annotation.Keep
 import com.mobiinfer.demo.imagegen.SystemPrompts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -169,6 +170,7 @@ class LlamaEngine private constructor(
         const val MIN_CONTEXT_SIZE = 1024
         const val DEFAULT_CONTEXT_SIZE = 4096
         const val MAX_CONTEXT_SIZE = 16384
+        const val MAX_LONG_CONTEXT_SIZE = 32768
         const val CONTEXT_SIZE_STEP = 1024
 
         // Adaptive DMA transfer pacing modes (P1-I.1):
@@ -242,7 +244,7 @@ class LlamaEngine private constructor(
         }
 
         fun getMaxContextSize(context: Context): Int =
-            if (getSelectedModel(context).id == "minicpm-v-4_7") 4096 else MAX_CONTEXT_SIZE
+            getSelectedModel(context).maxContextSize
 
         fun getContextSize(context: Context): Int = prefs(context)
             .getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE)
@@ -2394,6 +2396,30 @@ class LlamaEngine private constructor(
     private val _state = MutableStateFlow<LlamaState>(LlamaState.Uninitialized)
     val state: StateFlow<LlamaState> = _state.asStateFlow()
 
+    private val _prefillProgress = MutableStateFlow<PrefillProgress?>(null)
+    val prefillProgress: StateFlow<PrefillProgress?> = _prefillProgress.asStateFlow()
+
+    /** Invoked from native JNI on the inference thread between prompt batches. */
+    @Keep
+    @Suppress("unused")
+    private fun onPrefillProgressFromNative(
+        processed: Int,
+        total: Int,
+        cached: Int,
+        elapsedMs: Long
+    ) {
+        _prefillProgress.value = if (total > 0) {
+            PrefillProgress(
+                processed = processed,
+                total = total,
+                cached = cached,
+                elapsedMs = elapsedMs
+            )
+        } else {
+            null
+        }
+    }
+
     /**
      * True when the model is loaded, readable without a round trip through the
      * StateFlow. loadModel() sets ModelReady on the llama dispatcher while its
@@ -3347,6 +3373,7 @@ class LlamaEngine private constructor(
         try {
             inferenceActive = true
             _cancelGeneration = false
+            _prefillProgress.value = null
             Log.i(TAG, "Sending user prompt...")
             _readyForSystemPrompt = false
             _state.value = LlamaState.ProcessingUserPrompt
@@ -3362,7 +3389,12 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.Generating
             while (!_cancelGeneration) {
                 generateNextToken()?.let { utf8token ->
-                    if (utf8token.isNotEmpty()) emit(utf8token)
+                    if (utf8token.isNotEmpty()) {
+                        if (_prefillProgress.value != null) {
+                            _prefillProgress.value = null
+                        }
+                        emit(utf8token)
+                    }
                 } ?: break
             }
             if (_cancelGeneration) {
@@ -3384,6 +3416,7 @@ class LlamaEngine private constructor(
             _state.value = LlamaState.Error(e)
             throw e
         } finally {
+            _prefillProgress.value = null
             inferenceActive = false
             runCatching { consumePendingPressure() }
             if (nativeModelReady && isElasticResizeEnabled(context)) {

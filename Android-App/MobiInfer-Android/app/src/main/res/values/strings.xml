@@ -234,8 +234,15 @@
     <string name="dma_pacing_enabled_toast">已开启流畅防掉帧模式（前台立即生效）</string>
     <string name="dma_pacing_disabled_toast">已切换为前台极速模式</string>
     <string name="context_size_title">上下文长度</string>
-    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096，越大越占内存；超出后会停止生成。</string>
+    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；Qwen4 / Qwen3.5 混合线性注意力模型支持 16K–32K 长上下文，超过 8K 时自动启用 Q8_0 KV 量化。</string>
     <string name="context_size_value">%1$d tokens</string>
+    <string name="context_size_preset_4k">4K</string>
+    <string name="context_size_preset_8k">8K</string>
+    <string name="context_size_preset_16k">16K</string>
+    <string name="context_size_preset_32k">32K</string>
+    <string name="context_size_kv_q8_hint">已自动启用原生 Q8_0 KV 量化（&gt;8K），节省约 47% KV 显存</string>
+    <string name="prefill_progress_with_rate">正在读取提示词… %1$d / %2$d (%3$d tok/s)</string>
+    <string name="prefill_progress_no_rate">正在读取提示词… %1$d / %2$d</string>
     <string name="context_limit_reached">已达到上下文上限，回复被截断。可在“模型管理”里调大上下文长度。</string>
     <string name="model_pause">暂停</string>
     <string name="model_resume">继续</string>
