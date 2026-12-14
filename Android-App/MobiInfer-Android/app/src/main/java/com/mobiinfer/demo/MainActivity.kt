@@ -3921,6 +3921,9 @@ class MainActivity : AppCompatActivity() {
         if (returningFromInternal) {
             isTopResumed = true
         }
+        if (::engine.isInitialized) {
+            engine.onForeground()
+        }
         updateDmaPaceMode(resumed = true)
         val currentTag = LocaleManager.currentLanguage(this).tag
         if (createdWithLocale != null && createdWithLocale != currentTag) {

@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -10,8 +11,10 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.lang.reflect.Modifier
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -52,16 +55,21 @@ class MemoryPressureControllerTest {
     private fun newController(
         elasticEnabled: () -> Boolean,
         kvPagedActive: () -> Boolean,
+        loadedContextSize: () -> Int = { 4096 },
         availMb: () -> Int = { 4096 },
         clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
         watchPollIntervalMs: Long = 10L,
         stepCooldownMs: Int = 40,
         retryExtraDelayMs: Long = 10L,
+        bgIdleKvOffloadDebounceMs: Long = 80L,
         onStep: (Int, Int, Int, Int, Long) -> LongArray = { _, _, _, _, _ ->
             longArrayOf(1L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, 0L, 0L)
         },
         onNotify: (Long) -> Unit = {},
+        onHandledAtMs: () -> Long = { 0L },
         onCancel: () -> Unit = {},
+        onMoeStats: () -> String = { "{\"ready\":true}" },
+        logInfo: (String) -> Unit = {},
     ): MemoryPressureController {
         val ctrl = MemoryPressureController(
             ownerDispatcher = ownerDispatcher,
@@ -70,19 +78,21 @@ class MemoryPressureControllerTest {
             isModelReadyState = { true },
             isElasticResizeEnabled = elasticEnabled,
             isKvPagedActive = kvPagedActive,
+            loadedContextSize = loadedContextSize,
             nativePressureStep = onStep,
             nativePressureNotify = onNotify,
             nativeSetElasticCoResident = {},
-            nativePressureHandledAtMs = { 0L },
+            nativePressureHandledAtMs = onHandledAtMs,
             nativePressureCancel = onCancel,
-            nativeMoeStats = { "{\"ready\":true}" },
+            nativeMoeStats = onMoeStats,
             watchDispatcher = watchDispatcher,
             readMemAvailableMb = availMb,
             clockMs = clockMs,
             watchPollIntervalMs = watchPollIntervalMs,
             stepCooldownMs = stepCooldownMs,
             retryExtraDelayMs = retryExtraDelayMs,
-            logInfo = {},
+            bgIdleKvOffloadDebounceMs = bgIdleKvOffloadDebounceMs,
+            logInfo = logInfo,
             logWarn = { _, _ -> },
             logError = { _, _ -> },
         )
@@ -278,5 +288,349 @@ class MemoryPressureControllerTest {
 
         assertTrue("pressure step should execute on owner dispatcher", stepLatch.await(1500, TimeUnit.MILLISECONDS))
         assertTrue("actionable pressure should notify native", notified.get() >= 1)
+    }
+
+    @Test
+    fun uiHiddenDebouncesAndTriggersTier2IdleKvOffloadWithoutMoEShrink() = runBlocking {
+        val offloadLatch = CountDownLatch(1)
+        val notified = AtomicInteger(0)
+        val recordedCalls = CopyOnWriteArrayList<Triple<Int, Int, String>>()
+        val infoLogs = CopyOnWriteArrayList<String>()
+
+        val ctrl = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { true },
+            loadedContextSize = { 32_768 },
+            bgIdleKvOffloadDebounceMs = 150L,
+            onNotify = { notified.incrementAndGet() },
+            onStep = { lowMb, highMb, _, _, _ ->
+                recordedCalls += Triple(lowMb, highMb, Thread.currentThread().name)
+                offloadLatch.countDown()
+                // Simulate Tier 2 idle KV offload reclaiming 297 MiB with MoE window untouched.
+                longArrayOf(1L, 0L, 297L * 1024 * 1024, 0L, 0L, 0L, 1L, 0L, 297L * 1024 * 1024, 2L)
+            },
+            logInfo = { infoLogs += it },
+        )
+        ctrl.attach()
+
+        // ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN == 20
+        MoeMemoryPressure.onTrimMemory(20)
+        // Wait briefly so ownerScope consumes UI_HIDDEN and schedules debounce timer.
+        var scheduled = false
+        for (i in 0 until 20) {
+            if (ctrl.isBgIdleKvOffloadPending) {
+                scheduled = true
+                break
+            }
+            delay(10L)
+        }
+        assertTrue("UI_HIDDEN must schedule debounced idle KV offload", scheduled)
+        assertEquals("UI_HIDDEN must not call nativePressureNotify", 0, notified.get())
+        assertEquals("offload must not fire before debounce expires", 0, recordedCalls.size)
+
+        assertTrue(
+            "debounced Tier 2 idle KV offload should execute after debounce window",
+            offloadLatch.await(1500, TimeUnit.MILLISECONDS)
+        )
+        assertEquals(1, recordedCalls.size)
+        assertEquals(LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB, recordedCalls[0].first)
+        assertEquals(LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB, recordedCalls[0].second)
+        assertTrue(
+            "expected offload on owner thread, got ${recordedCalls[0].third}",
+            recordedCalls[0].third.startsWith("test-pressure-owner")
+        )
+        for (i in 0 until 20) {
+            if (ctrl.wasBgIdleKvOffloaded) break
+            delay(5L)
+        }
+        assertTrue("wasBgIdleKvOffloaded should be set after offload", ctrl.wasBgIdleKvOffloaded)
+
+        // Second UI_HIDDEN while already offloaded in background must be a no-op.
+        MoeMemoryPressure.onTrimMemory(20)
+        delay(220L)
+        assertEquals("duplicate UI_HIDDEN while already offloaded must not re-run", 1, recordedCalls.size)
+
+        // Returning to foreground clears offloaded flag and logs auto-restore notice.
+        ctrl.onForeground()
+        assertFalse(ctrl.wasBgIdleKvOffloaded)
+        assertTrue(infoLogs.any { it.contains("auto-restore") })
+    }
+
+    @Test
+    fun uiHiddenCancelledWhenReturningToForegroundWithinDebounceWindow() = runBlocking {
+        val stepsCalled = AtomicInteger(0)
+
+        val ctrl = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { true },
+            loadedContextSize = { 65_536 },
+            bgIdleKvOffloadDebounceMs = 250L,
+            onStep = { _, _, _, _, _ ->
+                stepsCalled.incrementAndGet()
+                longArrayOf(1L, 0L, 256L * 1024 * 1024, 0L, 0L, 0L, 1L, 0L, 256L * 1024 * 1024, 2L)
+            },
+        )
+        ctrl.attach()
+
+        MoeMemoryPressure.onTrimMemory(20)
+        var pending = false
+        for (i in 0 until 25) {
+            if (ctrl.isBgIdleKvOffloadPending) {
+                pending = true
+                break
+            }
+            delay(10L)
+        }
+        assertTrue("debounce job should be pending before foreground resume", pending)
+
+        // User pulls down notification shade and returns within debounce window.
+        ctrl.onForeground()
+        assertFalse("onForeground must immediately cancel pending offload job", ctrl.isBgIdleKvOffloadPending)
+
+        delay(350L)
+        assertEquals("cancelled debounce must not invoke nativePressureStep", 0, stepsCalled.get())
+        assertFalse(ctrl.wasBgIdleKvOffloaded)
+    }
+
+    @Test
+    fun uiHiddenCancelledWhenInferenceStartsWithinDebounceWindow() = runBlocking {
+        val stepsCalled = AtomicInteger(0)
+
+        val ctrl = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { true },
+            loadedContextSize = { 32_768 },
+            bgIdleKvOffloadDebounceMs = 250L,
+            onStep = { _, _, _, _, _ ->
+                stepsCalled.incrementAndGet()
+                longArrayOf(1L, 0L, 128L * 1024 * 1024, 0L, 0L, 0L, 1L, 0L, 128L * 1024 * 1024, 2L)
+            },
+        )
+        ctrl.attach()
+
+        MoeMemoryPressure.onTrimMemory(20)
+        var pending = false
+        for (i in 0 until 25) {
+            if (ctrl.isBgIdleKvOffloadPending) {
+                pending = true
+                break
+            }
+            delay(10L)
+        }
+        assertTrue(pending)
+
+        ctrl.onInferenceStarted()
+        assertFalse("onInferenceStarted must cancel pending bg offload job", ctrl.isBgIdleKvOffloadPending)
+
+        delay(350L)
+        assertEquals("no bg offload may run after inference starts", 0, stepsCalled.get())
+    }
+
+    @Test
+    fun uiHiddenDoesNotTriggerForShortContextWithoutKvPaged() = runBlocking {
+        val stepsCalled = AtomicInteger(0)
+
+        val ctrl = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { false },
+            loadedContextSize = { 4_096 },
+            bgIdleKvOffloadDebounceMs = 50L,
+            onStep = { _, _, _, _, _ ->
+                stepsCalled.incrementAndGet()
+                longArrayOf(1L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, 0L, 0L)
+            },
+        )
+        ctrl.attach()
+        assertFalse(ctrl.isBackgroundIdleKvOffloadEligible())
+
+        MoeMemoryPressure.onTrimMemory(20)
+        delay(150L)
+        assertFalse(ctrl.isBgIdleKvOffloadPending)
+        assertEquals("short 4K chat without kv_paged must have zero interference", 0, stepsCalled.get())
+    }
+
+    @Test
+    fun uiHiddenDuringActiveInferenceDefersSafelyUntilInferenceFinishes() = runBlocking {
+        val offloadLatch = CountDownLatch(1)
+        val offloadCalls = AtomicInteger(0)
+        val regularCalls = AtomicInteger(0)
+
+        val ctrl = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { true },
+            loadedContextSize = { 32_768 },
+            bgIdleKvOffloadDebounceMs = 80L,
+            onStep = { lowMb, highMb, _, _, _ ->
+                if (lowMb == LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB &&
+                    highMb == LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB
+                ) {
+                    offloadCalls.incrementAndGet()
+                    offloadLatch.countDown()
+                    longArrayOf(1L, 0L, 310L * 1024 * 1024, 0L, 0L, 0L, 1L, 0L, 310L * 1024 * 1024, 2L)
+                } else {
+                    regularCalls.incrementAndGet()
+                    longArrayOf(0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, 0L, 0L)
+                }
+            },
+        )
+        ctrl.attach()
+
+        // Sub-case A: UI_HIDDEN arrives mid-inference and user stays in background.
+        ctrl.onInferenceStarted()
+        MoeMemoryPressure.onTrimMemory(20)
+        delay(160L)
+        assertFalse("bg offload must NOT schedule while inference is active", ctrl.isBgIdleKvOffloadPending)
+        assertEquals("bg offload must NOT execute while inference is active", 0, offloadCalls.get())
+
+        // Inference finishes -> deferred UI_HIDDEN is consumed and debounced offload runs.
+        ctrl.onInferenceFinished()
+        assertTrue(
+            "deferred UI_HIDDEN should trigger Tier 2 idle KV offload after inference finishes",
+            offloadLatch.await(1500, TimeUnit.MILLISECONDS)
+        )
+        assertEquals(1, offloadCalls.get())
+        for (i in 0 until 20) {
+            if (ctrl.wasBgIdleKvOffloaded) break
+            delay(5L)
+        }
+        assertTrue(ctrl.wasBgIdleKvOffloaded)
+
+        // Sub-case B: UI_HIDDEN arrives mid-inference, but user returns to foreground BEFORE finish.
+        ctrl.onForeground()
+        ctrl.onInferenceStarted()
+        MoeMemoryPressure.onTrimMemory(20)
+        delay(40L)
+        ctrl.onForeground()
+        ctrl.onInferenceFinished()
+        delay(180L)
+        assertEquals(
+            "stale UI_HIDDEN after returning to foreground during inference must NOT trigger offload",
+            1,
+            offloadCalls.get()
+        )
+    }
+
+    @Test
+    fun onInferenceFinishedRethrowsCancellationException() = runBlocking {
+        val ctrl = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { true },
+            onHandledAtMs = { throw CancellationException("simulated coroutine cancel") },
+        )
+        ctrl.attach()
+        ctrl.onInferenceStarted()
+        MoeMemoryPressure.onLowMemory()
+
+        var caughtCancellation = false
+        try {
+            ctrl.onInferenceFinished()
+            fail("onInferenceFinished must rethrow CancellationException instead of swallowing it")
+        } catch (_: CancellationException) {
+            caughtCancellation = true
+        }
+        assertTrue(caughtCancellation)
+
+        // Non-cancellation failures remain safely contained.
+        val ctrlErr = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { true },
+            onStep = { _, _, _, _, _ -> throw IllegalStateException("transient native failure") },
+        )
+        ctrlErr.attach()
+        ctrlErr.onInferenceStarted()
+        MoeMemoryPressure.onLowMemory()
+        ctrlErr.onInferenceFinished()
+    }
+
+    @Test
+    fun authoritativeKvPagedActiveOverridesLowVmemAndRuntimeJsonHeuristics() = runBlocking {
+        // 1. low_vmem (e.g. Hexagon v73) forces kv_paged=true even at 4K context (heuristic=false).
+        val lowVmemStats = """{"ready":true,"width":32,"kv_paged_active":true}"""
+        assertTrue(
+            "low_vmem native kv_paged_active=true must override 4K heuristic=false",
+            MemoryPressureController.parseKvPagedActiveFromStats(lowVmemStats, fallback = false)
+        )
+
+        // 2. runtime.json disables kv_paged even at 32K context (heuristic=true).
+        val runtimeJsonOffStats = """{"ready":true,"width":64,"kv_paged_active":false}"""
+        assertFalse(
+            "native kv_paged_active=false must override 32K heuristic=true",
+            MemoryPressureController.parseKvPagedActiveFromStats(runtimeJsonOffStats, fallback = true)
+        )
+
+        // 3. Dense model JSON still reports authoritative kv_paged_active.
+        val denseLowVmemStats = """{"ready":false,"reason":"no_moe_runtime","kv_paged_active":true}"""
+        assertTrue(
+            MemoryPressureController.parseKvPagedActiveFromStats(denseLowVmemStats, fallback = false)
+        )
+
+        // 4. Missing/malformed JSON preserves fallback cleanly.
+        assertTrue(MemoryPressureController.parseKvPagedActiveFromStats("""{"ready":true}""", fallback = true))
+        assertFalse(MemoryPressureController.parseKvPagedActiveFromStats(null, fallback = false))
+        assertFalse(MemoryPressureController.parseKvPagedActiveFromStats("malformed", fallback = false))
+
+        // 5. End-to-end: low_vmem 4K context with authoritative kv_paged_active=true enables
+        //    both pressure monitoring and debounced UI_HIDDEN idle KV offload.
+        val offloadLatch = CountDownLatch(1)
+        val resolvedKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
+            lowVmemStats,
+            fallback = 4_096 > LlamaEngine.DEFAULT_CONTEXT_SIZE,
+        )
+        val ctrl = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { resolvedKvPaged },
+            loadedContextSize = { 4_096 },
+            bgIdleKvOffloadDebounceMs = 60L,
+            onStep = { lowMb, highMb, _, _, _ ->
+                if (lowMb == LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB &&
+                    highMb == LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB
+                ) {
+                    offloadLatch.countDown()
+                    longArrayOf(1L, 0L, 64L * 1024 * 1024, 0L, 0L, 0L, 1L, 0L, 64L * 1024 * 1024, 2L)
+                } else {
+                    longArrayOf(0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, 0L, 0L)
+                }
+            },
+        )
+        ctrl.attach()
+        assertTrue(ctrl.isPressureMonitoringEnabled())
+        assertTrue(ctrl.isBackgroundIdleKvOffloadEligible())
+
+        MoeMemoryPressure.onTrimMemory(20)
+        assertTrue(
+            "low_vmem 4K model with authoritative kv_paged_active=true should run bg idle KV offload",
+            offloadLatch.await(1500, TimeUnit.MILLISECONDS)
+        )
+    }
+
+    @Test
+    fun bgIdleKvOffloadAllows16kContextEligibilityEvenWhenKvPagedFalse() {
+        val ctrl16k = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { false },
+            loadedContextSize = { 16_384 },
+        )
+        assertTrue(ctrl16k.isBackgroundIdleKvOffloadEligible())
+
+        val ctrl8k = newController(
+            elasticEnabled = { false },
+            kvPagedActive = { false },
+            loadedContextSize = { 8_192 },
+        )
+        assertFalse(ctrl8k.isBackgroundIdleKvOffloadEligible())
+    }
+
+    @Test
+    fun llamaEngineJniExternalContractRemainsBackwardCompatible() {
+        val nativeMethods = LlamaEngine::class.java.declaredMethods
+            .filter { Modifier.isNative(it.modifiers) }
+            .map { it.name }
+        assertEquals(
+            "LlamaEngine must keep exact 40-method native JNI contract with zero drift",
+            40,
+            nativeMethods.size
+        )
+        assertTrue(nativeMethods.contains("nativeMoeStats"))
+        assertTrue(nativeMethods.contains("nativePressureStep"))
     }
 }
