@@ -1,0 +1,584 @@
+#pragma once
+
+#include "llama.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+// Zero-Cost Prompt N-gram Draft Pre-Matcher for Speculative Decoding.
+//
+// Pure header-only module with O(1) amortized incremental sliding-window suffix hashing
+// (<20 us per decode step, bounded flat memory, zero heap allocation on the hot path).
+//
+// Role in the speculative pipeline:
+//   - Runs BEFORE invoking the neural draft trunk (DFlash2 / DSpark).
+//   - Matches the longest suffix of [prompt..., id_last] (length n in [n_min, n_max_gram])
+//     against earlier occurrences in the sliding context window.
+//   - On a high-confidence match (unique continuation or long disambiguated suffix >= n_ambig_min),
+//     emits up to n_max continuation tokens directly and skips the neural draft step (dur(g) = 0 ms).
+//   - On miss, ambiguity, or active rejection cooldown, returns false in a few microseconds so
+//     the caller falls back seamlessly to the neural draft model.
+//   - Anti-loop protection: 0-accept rejections trigger exponential step cooldown plus a bounded
+//     rejected-(suffix, first_token) TTL ring so repeated mismatches cannot thrash or stall.
+//
+// Invariant:
+//   - Only proposes candidate draft tokens <= caller n_max; target verification and greedy/stochastic
+//     acceptance remain untouched, preserving 100% mathematically lossless output.
+
+static constexpr int32_t COMMON_SPEC_NGRAM_MIN_WINDOW = 256;
+static constexpr int32_t COMMON_SPEC_NGRAM_MAX_WINDOW = 65536;
+
+struct common_speculative_ngram_config {
+    bool    enabled            = false; // default OFF (enable via LLAMA_SPEC_NGRAM_PREMATCH=1)
+    int32_t n_min              = 4;     // minimum suffix match length in tokens [2, 12]
+    int32_t n_max_gram         = 8;     // maximum backward suffix extension [n_min, 16]
+    int32_t n_ambig_min        = 6;     // minimum suffix length to accept when multiple continuations exist
+    int32_t min_draft          = 2;     // minimum continuation tokens required to skip neural draft [1, 16]
+    int32_t max_draft          = 0;     // optional ceiling <= caller n_max (0 = follow caller n_max)
+    int32_t max_window         = 16384; // sliding window of indexed tokens (rounded to power of 2)
+    int32_t max_chain_probe    = 16;    // bounded hash-chain walk per query (strict O(1) worst-case)
+    int32_t cooldown_steps     = 2;     // initial skip steps after a 0-accept rejection
+    int32_t max_cooldown_steps = 8;     // exponential backoff ceiling for consecutive rejections
+    int32_t reject_ttl_steps   = 16;    // TTL in steps for rejected (suffix_hash, first_token) pairs
+    bool    require_unique     = true;  // reject short (< n_ambig_min) ambiguous suffix matches
+
+    int32_t effective_n_min() const {
+        return std::clamp<int32_t>(n_min, 2, 12);
+    }
+
+    int32_t effective_n_max_gram() const {
+        const int32_t lo = effective_n_min();
+        return std::clamp<int32_t>(n_max_gram, lo, 16);
+    }
+
+    int32_t effective_n_ambig_min() const {
+        const int32_t lo = effective_n_min();
+        const int32_t hi = effective_n_max_gram();
+        return std::clamp<int32_t>(n_ambig_min, lo, std::max(lo, hi));
+    }
+
+    int32_t effective_min_draft() const {
+        return std::clamp<int32_t>(min_draft, 1, 16);
+    }
+
+    int32_t effective_max_draft(int32_t caller_n_max) const {
+        if (caller_n_max <= 0) {
+            return 0;
+        }
+        if (max_draft > 0) {
+            return std::min<int32_t>(caller_n_max, max_draft);
+        }
+        return caller_n_max;
+    }
+
+    int32_t effective_window_pow2() const {
+        const int32_t clamped = std::clamp<int32_t>(max_window, COMMON_SPEC_NGRAM_MIN_WINDOW, COMMON_SPEC_NGRAM_MAX_WINDOW);
+        int32_t p = COMMON_SPEC_NGRAM_MIN_WINDOW;
+        while (p < clamped && p < COMMON_SPEC_NGRAM_MAX_WINDOW) {
+            p <<= 1;
+        }
+        return p;
+    }
+
+    int32_t effective_max_chain_probe() const {
+        return std::clamp<int32_t>(max_chain_probe, 1, 64);
+    }
+};
+
+inline bool common_speculative_ngram_parse_bool_env(const char * val, bool fallback) {
+    if (val == nullptr || *val == '\0') {
+        return fallback;
+    }
+    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
+        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
+        std::strcmp(val, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
+        std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
+        std::strcmp(val, "ON") == 0) {
+        return true;
+    }
+    return fallback;
+}
+
+inline bool common_speculative_ngram_parse_i32_env(const char * val, int32_t & out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    char * end = nullptr;
+    const long parsed = std::strtol(val, &end, 10);
+    if (end == val || *end != '\0') {
+        return false;
+    }
+    if (parsed < std::numeric_limits<int32_t>::min() || parsed > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    out = static_cast<int32_t>(parsed);
+    return true;
+}
+
+// Overlay optional LLAMA_SPEC_NGRAM_PREMATCH* environment variables onto a base config.
+inline common_speculative_ngram_config common_speculative_ngram_apply_env(
+        common_speculative_ngram_config cfg) {
+    if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_PREMATCH"); v != nullptr && *v != '\0') {
+        cfg.enabled = common_speculative_ngram_parse_bool_env(v, cfg.enabled);
+    }
+    int32_t iv = 0;
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MIN"), iv) && iv >= 2 && iv <= 12) {
+        cfg.n_min = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MAX_GRAM"), iv) && iv >= 2 && iv <= 16) {
+        cfg.n_max_gram = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_AMBIG_MIN"), iv) && iv >= 2 && iv <= 16) {
+        cfg.n_ambig_min = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MIN_DRAFT"), iv) && iv >= 1 && iv <= 16) {
+        cfg.min_draft = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MAX_DRAFT"), iv) && iv >= 0) {
+        cfg.max_draft = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_WINDOW"), iv) &&
+        iv >= COMMON_SPEC_NGRAM_MIN_WINDOW && iv <= COMMON_SPEC_NGRAM_MAX_WINDOW) {
+        cfg.max_window = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_COOLDOWN"), iv) && iv >= 0 && iv <= 64) {
+        cfg.cooldown_steps = iv;
+    }
+    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MAX_COOLDOWN"), iv) && iv >= 0 && iv <= 128) {
+        cfg.max_cooldown_steps = iv;
+    }
+    if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_UNIQUE"); v != nullptr && *v != '\0') {
+        cfg.require_unique = common_speculative_ngram_parse_bool_env(v, cfg.require_unique);
+    }
+    return cfg;
+}
+
+struct common_speculative_ngram_stats {
+    uint64_t n_queries          = 0;
+    uint64_t n_hits             = 0;
+    uint64_t n_misses           = 0;
+    uint64_t n_cooldown_skips   = 0;
+    uint64_t n_reject_sig_skips = 0;
+    uint64_t n_ambiguous_skips  = 0;
+    uint64_t n_draft_tokens     = 0;
+    uint64_t n_accepted_tokens  = 0;
+    uint64_t n_full_rejects     = 0;
+    uint64_t n_rebuilds         = 0;
+
+    double hit_rate() const {
+        return n_queries > 0 ? static_cast<double>(n_hits) / static_cast<double>(n_queries) : 0.0;
+    }
+
+    double accept_rate() const {
+        return n_draft_tokens > 0 ? static_cast<double>(n_accepted_tokens) / static_cast<double>(n_draft_tokens) : 0.0;
+    }
+
+    void add_from(const common_speculative_ngram_stats & other) {
+        n_queries          += other.n_queries;
+        n_hits             += other.n_hits;
+        n_misses           += other.n_misses;
+        n_cooldown_skips   += other.n_cooldown_skips;
+        n_reject_sig_skips += other.n_reject_sig_skips;
+        n_ambiguous_skips  += other.n_ambiguous_skips;
+        n_draft_tokens     += other.n_draft_tokens;
+        n_accepted_tokens  += other.n_accepted_tokens;
+        n_full_rejects     += other.n_full_rejects;
+        n_rebuilds         += other.n_rebuilds;
+    }
+};
+
+struct common_speculative_ngram_state {
+    static constexpr int32_t kRejectRingSize = 8;
+
+    struct reject_entry {
+        uint64_t    sig_hash  = 0;
+        llama_token first_tok = LLAMA_TOKEN_NULL;
+        uint64_t    expire_at = 0;
+    };
+
+    // Bounded flat hash-chain index (lazily allocated only when enabled; 0 bytes when disabled).
+    std::vector<int32_t> head; // [win_size] most recent occurrence pos for hash bucket, -1 = empty
+    std::vector<int32_t> prev; // [win_size] previous occurrence pos at (pos & win_mask), -1 = end
+
+    int32_t win_size        = 0;
+    int32_t win_mask        = 0;
+    int32_t cached_n_min    = 0;
+    int32_t indexed_pos_end = 0;
+
+    // Lightweight O(1) prompt consistency check (detects new requests / rollbacks without scanning).
+    size_t      last_prompt_len  = 0;
+    llama_token check_tok_first  = LLAMA_TOKEN_NULL;
+    llama_token check_tok_mid    = LLAMA_TOKEN_NULL;
+    llama_token check_tok_last   = LLAMA_TOKEN_NULL;
+
+    // Cooldown and anti-loop state.
+    uint64_t     step_counter        = 0;
+    int32_t      cooldown_remaining  = 0;
+    int32_t      consecutive_rejects = 0;
+    bool         pending_verify      = false;
+    int32_t      pending_draft_len   = 0;
+    uint64_t     pending_sig_hash    = 0;
+    llama_token  pending_first_tok   = LLAMA_TOKEN_NULL;
+    reject_entry reject_ring[kRejectRingSize];
+    int32_t      reject_ring_cursor  = 0;
+
+    common_speculative_ngram_stats stats;
+
+    static inline uint64_t mix_token(uint64_t h, llama_token tok) {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        h ^= x;
+        h *= 1099511628211ULL;
+        return h;
+    }
+
+    static inline uint64_t hash_ngram(const llama_token * ptr, int32_t n) {
+        uint64_t h = 14695981039346656037ULL;
+        for (int32_t i = 0; i < n; ++i) {
+            h = mix_token(h, ptr[i]);
+        }
+        return h ^ (h >> 33);
+    }
+
+    static inline uint64_t hash_suffix(const llama_token * prompt, size_t len, llama_token id_last, int32_t n) {
+        uint64_t h = 14695981039346656037ULL;
+        const size_t base = len - static_cast<size_t>(n - 1);
+        for (int32_t i = 0; i < n - 1; ++i) {
+            h = mix_token(h, prompt[base + static_cast<size_t>(i)]);
+        }
+        h = mix_token(h, id_last);
+        return h ^ (h >> 33);
+    }
+
+    void clear_cooldown_and_pending() {
+        cooldown_remaining  = 0;
+        consecutive_rejects = 0;
+        pending_verify      = false;
+        pending_draft_len   = 0;
+        pending_sig_hash    = 0;
+        pending_first_tok   = LLAMA_TOKEN_NULL;
+        reject_ring_cursor  = 0;
+        for (int32_t i = 0; i < kRejectRingSize; ++i) {
+            reject_ring[i] = reject_entry{};
+        }
+    }
+
+    void ensure_tables(int32_t target_win) {
+        if (win_size == target_win &&
+            static_cast<int32_t>(head.size()) == target_win &&
+            static_cast<int32_t>(prev.size()) == target_win) {
+            return;
+        }
+        win_size = target_win;
+        win_mask = target_win - 1;
+        head.assign(static_cast<size_t>(target_win), -1);
+        prev.assign(static_cast<size_t>(target_win), -1);
+        indexed_pos_end = 0;
+        last_prompt_len = 0;
+    }
+
+    void rebuild_index(const std::vector<llama_token> & prompt, int32_t n_min, int32_t target_win) {
+        ensure_tables(target_win);
+        std::fill(head.begin(), head.end(), -1);
+        cached_n_min = n_min;
+        stats.n_rebuilds++;
+
+        const size_t len = prompt.size();
+        const int32_t target_end = (len >= static_cast<size_t>(n_min))
+            ? static_cast<int32_t>(len - static_cast<size_t>(n_min) + 1)
+            : 0;
+        const int32_t start_pos = std::max<int32_t>(0, target_end - win_size);
+
+        for (int32_t pos = start_pos; pos < target_end; ++pos) {
+            const uint64_t h = hash_ngram(prompt.data() + pos, n_min);
+            const int32_t bucket = static_cast<int32_t>(h & static_cast<uint64_t>(win_mask));
+            prev[pos & win_mask] = head[bucket];
+            head[bucket] = pos;
+        }
+        indexed_pos_end = target_end;
+        update_prompt_checks(prompt);
+    }
+
+    void update_prompt_checks(const std::vector<llama_token> & prompt) {
+        last_prompt_len = prompt.size();
+        if (last_prompt_len > 0) {
+            check_tok_first = prompt[0];
+            check_tok_mid   = prompt[last_prompt_len / 2];
+            check_tok_last  = prompt[last_prompt_len - 1];
+        } else {
+            check_tok_first = LLAMA_TOKEN_NULL;
+            check_tok_mid   = LLAMA_TOKEN_NULL;
+            check_tok_last  = LLAMA_TOKEN_NULL;
+        }
+    }
+
+    void sync_index(const common_speculative_ngram_config & cfg, const std::vector<llama_token> & prompt) {
+        const int32_t n_min = cfg.effective_n_min();
+        const int32_t target_win = cfg.effective_window_pow2();
+        const size_t len = prompt.size();
+
+        const bool shape_changed = (win_size != target_win) || (cached_n_min != n_min) || head.empty();
+        bool prefix_changed = (len < last_prompt_len);
+        if (!prefix_changed && last_prompt_len > 0 && len >= last_prompt_len) {
+            if (prompt[0] != check_tok_first ||
+                prompt[last_prompt_len / 2] != check_tok_mid ||
+                prompt[last_prompt_len - 1] != check_tok_last) {
+                prefix_changed = true;
+            }
+        }
+
+        const int32_t target_end = (len >= static_cast<size_t>(n_min))
+            ? static_cast<int32_t>(len - static_cast<size_t>(n_min) + 1)
+            : 0;
+
+        if (shape_changed || prefix_changed || (target_end - indexed_pos_end) > win_size) {
+            rebuild_index(prompt, n_min, target_win);
+            return;
+        }
+
+        for (int32_t pos = indexed_pos_end; pos < target_end; ++pos) {
+            const uint64_t h = hash_ngram(prompt.data() + pos, n_min);
+            const int32_t bucket = static_cast<int32_t>(h & static_cast<uint64_t>(win_mask));
+            prev[pos & win_mask] = head[bucket];
+            head[bucket] = pos;
+        }
+        indexed_pos_end = target_end;
+        update_prompt_checks(prompt);
+    }
+
+    // Reset per-request state and pre-index the initial prompt once (O(min(L, win_size))).
+    void reset(const common_speculative_ngram_config & cfg, const std::vector<llama_token> & prompt) {
+        clear_cooldown_and_pending();
+        if (!cfg.enabled) {
+            return;
+        }
+        rebuild_index(prompt, cfg.effective_n_min(), cfg.effective_window_pow2());
+    }
+
+    void reset_all() {
+        clear_cooldown_and_pending();
+        step_counter    = 0;
+        indexed_pos_end = 0;
+        last_prompt_len = 0;
+        check_tok_first = LLAMA_TOKEN_NULL;
+        check_tok_mid   = LLAMA_TOKEN_NULL;
+        check_tok_last  = LLAMA_TOKEN_NULL;
+        if (!head.empty()) {
+            std::fill(head.begin(), head.end(), -1);
+        }
+        stats = common_speculative_ngram_stats{};
+    }
+
+    bool is_rejected_signature(uint64_t sig_hash, llama_token first_tok) const {
+        for (int32_t i = 0; i < kRejectRingSize; ++i) {
+            const auto & e = reject_ring[i];
+            if (e.expire_at > step_counter && e.sig_hash == sig_hash && e.first_tok == first_tok) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Attempt to generate a zero-cost draft from the prompt + generated history suffix.
+    // Returns true and populates `out` (1..eff_max tokens) iff a high-confidence match fires.
+    // Returns false and leaves `out` empty on miss / cooldown / ambiguity so caller falls back.
+    bool try_draft(
+            const common_speculative_ngram_config & cfg,
+            const std::vector<llama_token> & prompt,
+            llama_token id_last,
+            int32_t caller_n_max,
+            std::vector<llama_token> & out) {
+        out.clear();
+        pending_verify    = false;
+        pending_draft_len = 0;
+
+        if (!cfg.enabled) {
+            return false;
+        }
+
+        const int32_t eff_max = cfg.effective_max_draft(caller_n_max);
+        if (eff_max <= 0) {
+            return false;
+        }
+
+        ++step_counter;
+        stats.n_queries++;
+
+        // Keep incremental index synchronized even during cooldown (1..6 tokens = ~50 ns)
+        // so the first post-cooldown step avoids catch-up latency.
+        sync_index(cfg, prompt);
+
+        if (cooldown_remaining > 0) {
+            --cooldown_remaining;
+            stats.n_cooldown_skips++;
+            stats.n_misses++;
+            return false;
+        }
+
+        const int32_t n_min      = cfg.effective_n_min();
+        const int32_t n_max_gram = cfg.effective_n_max_gram();
+        const size_t  len        = prompt.size();
+
+        if (len < static_cast<size_t>(n_min)) {
+            stats.n_misses++;
+            return false;
+        }
+
+        // Guard against stale ring entries: any pos >= win_start is guaranteed never overwritten
+        // in prev[pos & win_mask] because max indexed pos < len <= win_start + win_size.
+        const int32_t win_start = (len > static_cast<size_t>(win_size))
+            ? static_cast<int32_t>(len - static_cast<size_t>(win_size))
+            : 0;
+
+        const uint64_t h_suffix = hash_suffix(prompt.data(), len, id_last, n_min);
+        const int32_t  bucket   = static_cast<int32_t>(h_suffix & static_cast<uint64_t>(win_mask));
+
+        int32_t     best_pos       = -1;
+        int32_t     best_len       = 0;
+        llama_token best_next      = LLAMA_TOKEN_NULL;
+        bool        best_ambiguous = false;
+
+        int32_t       p          = head[bucket];
+        int32_t       probes     = 0;
+        const int32_t max_probes = cfg.effective_max_chain_probe();
+        const size_t  suffix_beg = len - static_cast<size_t>(n_min - 1);
+
+        while (p >= win_start && probes < max_probes) {
+            ++probes;
+            // Require strictly earlier match with at least 1 real continuation token in prompt.
+            if (p + n_min < static_cast<int32_t>(len)) {
+                bool exact = (prompt[static_cast<size_t>(p + n_min - 1)] == id_last);
+                if (exact) {
+                    for (int32_t j = 0; j < n_min - 1; ++j) {
+                        if (prompt[static_cast<size_t>(p + j)] != prompt[suffix_beg + static_cast<size_t>(j)]) {
+                            exact = false;
+                            break;
+                        }
+                    }
+                }
+                if (exact) {
+                    int32_t mlen = n_min;
+                    const int32_t max_ext = std::min<int32_t>(
+                            n_max_gram,
+                            std::min<int32_t>(p + n_min, static_cast<int32_t>(len) + 1));
+                    while (mlen < max_ext) {
+                        const int32_t hist_idx = p + n_min - 1 - mlen;
+                        const int32_t curr_idx = static_cast<int32_t>(len) - mlen;
+                        if (hist_idx < 0 || curr_idx < 0 ||
+                            prompt[static_cast<size_t>(hist_idx)] != prompt[static_cast<size_t>(curr_idx)]) {
+                            break;
+                        }
+                        ++mlen;
+                    }
+                    const llama_token cand_next = prompt[static_cast<size_t>(p + n_min)];
+                    if (mlen > best_len) {
+                        best_pos       = p;
+                        best_len       = mlen;
+                        best_next      = cand_next;
+                        best_ambiguous = false;
+                    } else if (mlen == best_len && cand_next != best_next) {
+                        best_ambiguous = true;
+                    }
+                }
+            }
+            const int32_t next_p = prev[p & win_mask];
+            if (next_p >= p) {
+                break;
+            }
+            p = next_p;
+        }
+
+        if (best_pos < 0) {
+            stats.n_misses++;
+            return false;
+        }
+
+        if (cfg.require_unique && best_ambiguous && best_len < cfg.effective_n_ambig_min()) {
+            stats.n_ambiguous_skips++;
+            stats.n_misses++;
+            return false;
+        }
+
+        const int32_t avail   = static_cast<int32_t>(len) - (best_pos + n_min);
+        const int32_t k_emit  = std::min<int32_t>(eff_max, avail);
+        const int32_t min_out = std::min<int32_t>(eff_max, cfg.effective_min_draft());
+        if (k_emit < min_out) {
+            stats.n_misses++;
+            return false;
+        }
+
+        if (is_rejected_signature(h_suffix, best_next)) {
+            stats.n_reject_sig_skips++;
+            stats.n_misses++;
+            return false;
+        }
+
+        out.reserve(static_cast<size_t>(k_emit));
+        for (int32_t i = 0; i < k_emit; ++i) {
+            out.push_back(prompt[static_cast<size_t>(best_pos + n_min + i)]);
+        }
+
+        pending_verify    = true;
+        pending_draft_len = k_emit;
+        pending_sig_hash  = h_suffix;
+        pending_first_tok = out[0];
+
+        stats.n_hits++;
+        stats.n_draft_tokens += static_cast<uint64_t>(k_emit);
+        return true;
+    }
+
+    // Update pending draft length after any caller-side truncation (e.g. context budget).
+    void on_verified(int32_t n_verified) {
+        if (!pending_verify) {
+            return;
+        }
+        if (n_verified <= 0) {
+            pending_verify    = false;
+            pending_draft_len = 0;
+            return;
+        }
+        pending_draft_len = std::min<int32_t>(pending_draft_len, n_verified);
+    }
+
+    // Feedback after target verification: applies exponential cooldown + signature TTL on 0-accept.
+    void on_accept(const common_speculative_ngram_config & cfg, int32_t n_accepted) {
+        if (!pending_verify) {
+            return;
+        }
+        const int32_t accepted = std::clamp<int32_t>(n_accepted, 0, pending_draft_len);
+        stats.n_accepted_tokens += static_cast<uint64_t>(accepted);
+
+        if (accepted == 0 && pending_draft_len > 0) {
+            stats.n_full_rejects++;
+            ++consecutive_rejects;
+            const int32_t base_cd = std::max<int32_t>(0, cfg.cooldown_steps);
+            const int32_t max_cd  = std::max<int32_t>(base_cd, cfg.max_cooldown_steps);
+            if (base_cd > 0) {
+                const int32_t shift = std::min<int32_t>(consecutive_rejects - 1, 4);
+                const int32_t cd    = base_cd << shift;
+                cooldown_remaining  = std::min<int32_t>(max_cd, cd);
+            }
+            if (cfg.reject_ttl_steps > 0) {
+                reject_ring[reject_ring_cursor] = reject_entry{
+                    pending_sig_hash,
+                    pending_first_tok,
+                    step_counter + static_cast<uint64_t>(cfg.reject_ttl_steps),
+                };
+                reject_ring_cursor = (reject_ring_cursor + 1) % kRejectRingSize;
+            }
+        } else if (accepted > 0) {
+            consecutive_rejects = 0;
+        }
+
+        pending_verify    = false;
+        pending_draft_len = 0;
+    }
+};

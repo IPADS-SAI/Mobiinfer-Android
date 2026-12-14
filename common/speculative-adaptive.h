@@ -1,7 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 
 // Dynamic adaptive speculative length & confidence controller for DFlash2 / DSpark.
 // Pure policy logic with zero external dependencies so it can be host unit-tested directly.
@@ -173,3 +177,384 @@ struct common_speculative_adaptive_state {
         return plan;
     }
 };
+
+// -----------------------------------------------------------------------------
+// Intra-step Entropy / Confidence-Adaptive Verification Length Controller
+// -----------------------------------------------------------------------------
+//
+// Given a candidate draft chain of length K <= n_max and per-position conditional
+// (or pre-multiplied cumulative) survival probabilities p_1..p_K from DFlash2 / DSpark:
+//   S_j      = prod_{i=1..j} p_i              (joint survival probability of prefix 1..j)
+//   EAL(k)   = 1 + sum_{j=1..k} S_j           (expected committed tokens per step)
+//   U(k)     = EAL(k) / (1 + alpha * k)       (expected net token throughput per verify cost)
+//
+// Because S_j is monotonically non-increasing, U(k) is discrete unimodal in k, so an
+// O(K) stack-only scan (< 1 us, zero heap allocation) finds the exact global optimum
+// k* in [min_draft, n_max] (optionally restricted to a discrete verify-row bucket mask,
+// e.g. m in {2,3,4,6} <-> k in {1,2,3,5}).
+//
+// Key invariants:
+//   - Strictly shrinks only: 0 <= k_selected <= min(n_probs, n_max). Never exceeds n_max,
+//     preserving q4_fused_verify and FP16 GDN rolling-snapshot fast paths.
+//   - Corrupted / non-finite / out-of-range probabilities fall back safely to full k_cap.
+//   - Default OFF (enable via LLAMA_SPEC_ADAPTIVE_LEN=1).
+
+static constexpr int32_t COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP = 32;
+
+struct common_speculative_adaptive_len_config {
+    bool     enabled        = false; // default OFF (enable via LLAMA_SPEC_ADAPTIVE_LEN=1)
+    int32_t  min_draft      = 2;     // minimum draft tokens k when candidates exist (m = k+1 >= 3)
+    int32_t  max_draft      = 0;     // optional ceiling <= caller n_max (0 = follow caller n_max)
+    float    p_surv_min     = 0.08f; // hard cumulative survival probability floor for positions > min_draft
+    float    row_cost_ratio = 0.10f; // marginal per-row verify cost ratio alpha = c_row / T_0
+    float    temp           = 1.0f;  // optional calibration exponent (1.0 = identity)
+    uint32_t allowed_k_mask = 0;     // optional bitmask of allowed draft counts k (bit k => m=k+1); 0 = all
+
+    int32_t effective_max_draft(int32_t caller_n_max) const {
+        if (caller_n_max <= 0) {
+            return 0;
+        }
+        int32_t cap = std::min<int32_t>(caller_n_max, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+        if (max_draft > 0) {
+            cap = std::min<int32_t>(cap, max_draft);
+        }
+        return std::max<int32_t>(1, cap);
+    }
+
+    int32_t effective_min_draft(int32_t k_cap) const {
+        if (k_cap <= 0) {
+            return 0;
+        }
+        return std::clamp<int32_t>(min_draft, 1, k_cap);
+    }
+
+    float effective_p_surv_min() const {
+        if (!std::isfinite(p_surv_min)) {
+            return 0.0f;
+        }
+        return std::clamp(p_surv_min, 0.0f, 1.0f);
+    }
+
+    float effective_row_cost_ratio() const {
+        if (!std::isfinite(row_cost_ratio) || row_cost_ratio < 0.0f) {
+            return 0.0f;
+        }
+        return std::min(row_cost_ratio, 2.0f);
+    }
+
+    // Equivalent cumulative survival cutoff for single-pass host selector fastpath
+    // (llama_dflash_selector_decode_chain_ex), matching the marginal stop condition
+    // S_k <= alpha * U(k-1) on high-entropy positions where U(k-1) ~ 1.5.
+    float effective_selector_cutoff() const {
+        const float p_floor = effective_p_surv_min();
+        const float alpha   = effective_row_cost_ratio();
+        return std::clamp(std::max(p_floor, 1.5f * alpha), 0.0f, 0.99f);
+    }
+};
+
+inline bool common_speculative_adaptive_parse_bool_env(const char * val, bool fallback) {
+    if (val == nullptr || *val == '\0') {
+        return fallback;
+    }
+    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
+        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
+        std::strcmp(val, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
+        std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
+        std::strcmp(val, "ON") == 0) {
+        return true;
+    }
+    return fallback;
+}
+
+inline bool common_speculative_adaptive_parse_i32_env(const char * val, int32_t & out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    char * end = nullptr;
+    const long parsed = std::strtol(val, &end, 10);
+    if (end == val || *end != '\0') {
+        return false;
+    }
+    if (parsed < std::numeric_limits<int32_t>::min() || parsed > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    out = static_cast<int32_t>(parsed);
+    return true;
+}
+
+inline bool common_speculative_adaptive_parse_f32_env(const char * val, float & out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    char * end = nullptr;
+    const float parsed = std::strtof(val, &end);
+    if (end == val || *end != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+// Parse comma-separated allowed draft counts k (e.g. "1,2,3,5" for verify rows m in {2,3,4,6}).
+inline bool common_speculative_adaptive_parse_buckets_env(const char * val, uint32_t & mask_out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    uint32_t mask = 0;
+    const char * p = val;
+    while (*p != '\0') {
+        char * end = nullptr;
+        const long k = std::strtol(p, &end, 10);
+        if (end == p) {
+            return false;
+        }
+        if (k < 1 || k >= COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP) {
+            return false;
+        }
+        mask |= (1u << static_cast<uint32_t>(k));
+        if (*end == ',') {
+            p = end + 1;
+            if (*p == '\0') {
+                return false;
+            }
+        } else if (*end == '\0') {
+            break;
+        } else {
+            return false;
+        }
+    }
+    if (mask == 0) {
+        return false;
+    }
+    mask_out = mask;
+    return true;
+}
+
+// Overlay optional LLAMA_SPEC_ADAPTIVE_LEN* environment variables onto a base config.
+inline common_speculative_adaptive_len_config common_speculative_adaptive_len_apply_env(
+        common_speculative_adaptive_len_config cfg) {
+    if (const char * v = std::getenv("LLAMA_SPEC_ADAPTIVE_LEN"); v != nullptr && *v != '\0') {
+        cfg.enabled = common_speculative_adaptive_parse_bool_env(v, cfg.enabled);
+    }
+    int32_t iv = 0;
+    if (common_speculative_adaptive_parse_i32_env(std::getenv("LLAMA_SPEC_ADAPTIVE_LEN_MIN"), iv) && iv >= 1) {
+        cfg.min_draft = std::clamp<int32_t>(iv, 1, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    }
+    if (common_speculative_adaptive_parse_i32_env(std::getenv("LLAMA_SPEC_ADAPTIVE_LEN_MAX"), iv) && iv >= 0) {
+        cfg.max_draft = std::min<int32_t>(iv, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
+    }
+    float fv = 0.0f;
+    if (common_speculative_adaptive_parse_f32_env(std::getenv("LLAMA_SPEC_ADAPTIVE_LEN_P_MIN"), fv) &&
+        fv >= 0.0f && fv <= 1.0f) {
+        cfg.p_surv_min = fv;
+    }
+    if (common_speculative_adaptive_parse_f32_env(std::getenv("LLAMA_SPEC_ADAPTIVE_LEN_ROW_COST"), fv) &&
+        fv >= 0.0f && fv <= 2.0f) {
+        cfg.row_cost_ratio = fv;
+    }
+    if (common_speculative_adaptive_parse_f32_env(std::getenv("LLAMA_SPEC_ADAPTIVE_LEN_TEMP"), fv) &&
+        fv > 1e-3f && fv <= 10.0f) {
+        cfg.temp = fv;
+    }
+    uint32_t mask = 0;
+    if (common_speculative_adaptive_parse_buckets_env(std::getenv("LLAMA_SPEC_ADAPTIVE_LEN_BUCKETS"), mask)) {
+        cfg.allowed_k_mask = mask;
+    }
+    return cfg;
+}
+
+struct common_speculative_adaptive_len_decision {
+    int32_t k_selected       = 0;
+    int32_t k_input          = 0;
+    float   eal_selected     = 1.0f;
+    float   eal_full         = 1.0f;
+    float   utility_selected = 1.0f;
+    float   cum_surv_at_k    = 1.0f;
+    bool    truncated        = false;
+    bool    fallback_invalid = false;
+};
+
+struct common_speculative_adaptive_len_stats {
+    uint64_t n_calls            = 0;
+    uint64_t n_truncated        = 0;
+    uint64_t n_fallback_invalid = 0;
+    uint64_t sum_k_input        = 0;
+    uint64_t sum_k_selected     = 0;
+
+    void record(const common_speculative_adaptive_len_decision & d) {
+        record(d.k_input, d.k_selected, d.fallback_invalid);
+    }
+
+    void record(int32_t k_input, int32_t k_selected, bool fallback_invalid) {
+        if (k_input <= 0) {
+            return;
+        }
+        ++n_calls;
+        if (k_selected < k_input) {
+            ++n_truncated;
+        }
+        if (fallback_invalid) {
+            ++n_fallback_invalid;
+        }
+        sum_k_input    += static_cast<uint64_t>(k_input);
+        sum_k_selected += static_cast<uint64_t>(std::max<int32_t>(0, k_selected));
+    }
+
+    double draft_rows_saved_ratio() const {
+        if (sum_k_input == 0) {
+            return 0.0;
+        }
+        return static_cast<double>(sum_k_input - sum_k_selected) / static_cast<double>(sum_k_input);
+    }
+
+    double avg_k_selected() const {
+        return n_calls > 0 ? static_cast<double>(sum_k_selected) / static_cast<double>(n_calls) : 0.0;
+    }
+};
+
+inline int32_t common_speculative_adaptive_len_snap_down(
+        const common_speculative_adaptive_len_config & cfg,
+        int32_t k,
+        int32_t caller_n_max) {
+    if (k <= 0 || caller_n_max <= 0) {
+        return 0;
+    }
+    const int32_t k_cap = std::min<int32_t>(k, cfg.effective_max_draft(caller_n_max));
+    if (!cfg.enabled || cfg.allowed_k_mask == 0) {
+        return k_cap;
+    }
+    for (int32_t b = k_cap; b >= 1; --b) {
+        if (b < 32 && ((cfg.allowed_k_mask >> static_cast<uint32_t>(b)) & 1u) != 0u) {
+            return b;
+        }
+    }
+    return k_cap;
+}
+
+// Select optimal draft length k* in [min_draft, min(n_probs, n_max)] maximizing
+// U(k) = (1 + sum_{j=1..k} S_j) / (1 + alpha * k) subject to S_j >= p_surv_min
+// for positions j > min_draft and optional allowed_k_mask.
+inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_select(
+        const common_speculative_adaptive_len_config & cfg,
+        const float * probs,
+        int32_t n_probs,
+        int32_t caller_n_max,
+        bool probs_are_cumulative = false) {
+    common_speculative_adaptive_len_decision dec{};
+    if (n_probs <= 0 || caller_n_max <= 0) {
+        return dec;
+    }
+
+    const int32_t k_cap = std::min<int32_t>(n_probs, cfg.effective_max_draft(caller_n_max));
+    dec.k_input = k_cap;
+
+    if (!cfg.enabled) {
+        dec.k_selected = k_cap;
+        return dec;
+    }
+
+    if (probs == nullptr) {
+        dec.k_selected       = k_cap;
+        dec.fallback_invalid = true;
+        return dec;
+    }
+
+    float surv[COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP];
+    const bool apply_temp = !probs_are_cumulative &&
+                            std::isfinite(cfg.temp) &&
+                            cfg.temp > 1e-3f &&
+                            std::fabs(cfg.temp - 1.0f) > 1e-5f;
+    const float inv_temp = apply_temp ? (1.0f / cfg.temp) : 1.0f;
+
+    float cum = 1.0f;
+    for (int32_t i = 0; i < k_cap; ++i) {
+        const float raw = probs[i];
+        if (!std::isfinite(raw) || raw < -1e-4f || raw > 1.0f + 1e-4f) {
+            dec.k_selected       = k_cap;
+            dec.fallback_invalid = true;
+            return dec;
+        }
+        float p = std::clamp(raw, 0.0f, 1.0f);
+        if (probs_are_cumulative) {
+            cum = std::min(cum, p);
+        } else {
+            if (apply_temp && p > 0.0f && p < 1.0f) {
+                p = std::pow(p, inv_temp);
+            }
+            cum *= p;
+        }
+        surv[i] = cum;
+    }
+
+    const int32_t k_min      = cfg.effective_min_draft(k_cap);
+    const float   p_surv_min = cfg.effective_p_surv_min();
+    const float   alpha      = cfg.effective_row_cost_ratio();
+
+    float eal_full = 1.0f;
+    for (int32_t i = 0; i < k_cap; ++i) {
+        eal_full += surv[i];
+    }
+    dec.eal_full = eal_full;
+
+    int32_t k_elig_max = k_min;
+    for (int32_t k = k_min + 1; k <= k_cap; ++k) {
+        if (p_surv_min > 0.0f && surv[k - 1] < p_surv_min) {
+            break;
+        }
+        k_elig_max = k;
+    }
+
+    auto is_allowed = [&](int32_t k) -> bool {
+        if (cfg.allowed_k_mask == 0) {
+            return true;
+        }
+        return k >= 1 && k < 32 && ((cfg.allowed_k_mask >> static_cast<uint32_t>(k)) & 1u) != 0u;
+    };
+
+    int32_t best_k    = -1;
+    float   best_util = -1.0f;
+    float   best_eal  = 1.0f;
+    float   eal_run   = 1.0f;
+
+    for (int32_t k = 1; k <= k_elig_max; ++k) {
+        eal_run += surv[k - 1];
+        if (k < k_min || !is_allowed(k)) {
+            continue;
+        }
+        const float util = eal_run / (1.0f + alpha * static_cast<float>(k));
+        if (best_k < 0 || util > best_util + 1e-6f) {
+            best_k    = k;
+            best_util = util;
+            best_eal  = eal_run;
+        }
+    }
+
+    // If allowed_k_mask excluded every k in [k_min, k_elig_max], pick the highest allowed k <= k_elig_max
+    // (or k_elig_max itself if mask has no valid bit <= k_elig_max), guaranteeing 1 <= k_selected <= k_cap.
+    if (best_k < 0) {
+        best_k = k_elig_max;
+        if (cfg.allowed_k_mask != 0) {
+            for (int32_t k = k_elig_max; k >= 1; --k) {
+                if (is_allowed(k)) {
+                    best_k = k;
+                    break;
+                }
+            }
+        }
+        best_eal = 1.0f;
+        for (int32_t j = 0; j < best_k; ++j) {
+            best_eal += surv[j];
+        }
+        best_util = best_eal / (1.0f + alpha * static_cast<float>(best_k));
+    }
+
+    dec.k_selected       = best_k;
+    dec.eal_selected     = best_eal;
+    dec.utility_selected = best_util;
+    dec.cum_surv_at_k    = surv[best_k - 1];
+    dec.truncated        = (best_k < k_cap);
+    return dec;
+}
