@@ -27,6 +27,26 @@ option(GGML_HEXAGON_HTP_DEBUG  "ggml-hexagon: enable HTP debug output" OFF)
 set(GGML_HEXAGON_PREBUILT_LIB_DIR "" CACHE STRING
     "ggml-hexagon: Hexagon SDK fastrpc prebuilt lib subdir (empty = toolv19_<dsp>, e.g. android_aarch64 for SDK 6.7)")
 set(GGML_HEXAGON_HTP_BUILD_TYPE "Release" CACHE STRING "ggml-hexagon: HTP skel build type (Release, RelWithDebInfo, Debug)")
+set(HTP_LTO "full" CACHE STRING "ggml-hexagon: HTP skel LTO mode (full, thin, off)")
+set(HTP_LINK_THREADS "4" CACHE STRING "ggml-hexagon: HTP linker thread count when HTP_LTO is thin or off")
+string(STRIP "${HTP_LTO}" _htp_lto_stripped)
+if ("${_htp_lto_stripped}" STREQUAL "")
+    set(_htp_lto_mode "full")
+else()
+    string(TOLOWER "${_htp_lto_stripped}" _htp_lto_mode)
+endif()
+if (NOT _htp_lto_mode MATCHES "^(full|thin|off)$")
+    message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
+endif()
+string(STRIP "${HTP_LINK_THREADS}" _htp_link_threads_stripped)
+if ("${_htp_link_threads_stripped}" STREQUAL "")
+    set(_htp_link_threads "4")
+else()
+    set(_htp_link_threads "${_htp_link_threads_stripped}")
+endif()
+if (NOT _htp_link_threads MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "Invalid HTP_LINK_THREADS='${HTP_LINK_THREADS}': expected a positive integer")
+endif()
 set(GGML_HEXAGON_HTP_CERT  "$ENV{HEXAGON_HTP_CERT}" CACHE PATH "ggml-hexagon: enable HTP library signing using certificate")
 
 add_library(htp_iface OBJECT
@@ -112,6 +132,8 @@ function(build_htp_skel V)
             -DHEXAGON_SDK_ROOT=${HEXAGON_SDK_ROOT}
             -DHEXAGON_TOOLS_ROOT=${HEXAGON_TOOLS_ROOT}
             -DHEXAGON_HTP_DEBUG=${GGML_HEXAGON_HTP_DEBUG}
+            "-DHTP_LTO=${_htp_lto_mode}"
+            "-DHTP_LINK_THREADS=${_htp_link_threads}"
             -DDSP_VERSION=${V}
             -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
             -DPREBUILT_LIB_DIR=${_prebuilt_lib_dir}
