@@ -127,4 +127,71 @@ inline int ggml_hexagon_oppoll_normalize(long value, bool & clamped) {
     return (int) value;
 }
 
+// Adaptive DMA pacing decode-vs-prefill classifier.
+//
+// Unlike ggml_hexagon_oppoll_hint (which requires every MUL_MAT in a graph to
+// share the exact same row count), hybrid/speculative architectures such as
+// Qwen4-35B-A3B and Qwen3.5-35B-A3B legitimately mix:
+//   - 3D/4D head-batched attention/GDN/indexer matmuls (src0 ne[2]>1 or ne[3]>1)
+//   - DFlash2 draft context rows (e.g. 5-6) with draft block rows (8)
+//   - 1-row lm_head projections alongside 6-row speculative verify layers.
+//
+// Checking max_rows across 2D weight-projection MUL_MAT (src0 ne[2]==1 && ne[3]==1
+// && src1 ne[2]==1 && src1 ne[3]==1) and MUL_MAT_ID (ids->ne[1]) classifies all
+// decode/verify/draft graphs (max_rows <= 8) cleanly while strictly guarding
+// prefill chunks (ubatch 16..256 > 8).
+struct ggml_hexagon_bw_decode_hint {
+    bool     have_candidate = false;
+    bool     has_invalid    = false;
+    uint64_t max_rows       = 0;
+    uint32_t n_candidates   = 0;
+
+    void add(uint64_t rows) {
+        ++n_candidates;
+        have_candidate = true;
+        if (rows == 0) {
+            has_invalid = true;
+            return;
+        }
+        if (rows > max_rows) {
+            max_rows = rows;
+        }
+    }
+
+    bool is_decode() const {
+        return have_candidate && !has_invalid && max_rows > 0 &&
+               max_rows <= GGML_HEXAGON_OPPOLL_DECODE_MAX_TOKENS;
+    }
+};
+
+inline bool ggml_hexagon_bw_decode_add_node(ggml_hexagon_bw_decode_hint & hint, int op,
+                                            const int64_t src0_ne[4], const int64_t src1_ne[4],
+                                            const int64_t * ids_ne = nullptr) {
+    if (op == GGML_HEXAGON_OPPOLL_OP_MUL_MAT_ID) {
+        if (ids_ne == nullptr || ids_ne[1] <= 0) {
+            hint.add(0);
+            return true;
+        }
+        hint.add((uint64_t) ids_ne[1]);
+        return true;
+    }
+    if (op != GGML_HEXAGON_OPPOLL_OP_MUL_MAT) {
+        return false;
+    }
+    if (src1_ne == nullptr || src1_ne[1] <= 0 || src1_ne[2] <= 0 || src1_ne[3] <= 0) {
+        hint.add(0);
+        return true;
+    }
+    // Skip 3D/4D batched per-head / attention / GDN / indexer matmuls whose
+    // batch dims encode head counts rather than token count.
+    if (src0_ne != nullptr && (src0_ne[2] > 1 || src0_ne[3] > 1)) {
+        return false;
+    }
+    if (src1_ne[2] > 1 || src1_ne[3] > 1) {
+        return false;
+    }
+    hint.add((uint64_t) src1_ne[1]);
+    return true;
+}
+
 #endif // GGML_HEXAGON_OPPOLL_H

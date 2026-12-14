@@ -38,6 +38,12 @@ struct htp_bw_config {
     bool     single_flight        = true;  // GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT (0/1)
     uint32_t auto_thresh_override = 0u;    // GGML_HEXAGON_DMA_PACE_AUTO_THRESH (0 = auto)
     uint32_t auto_max_pace        = 560u;  // GGML_HEXAGON_DMA_PACE_AUTO_MAX (cyc/KiB)
+    // Hardware LPDDR5X CPU-port attribution thresholds (GB/s).
+    // Default L1 = 10.0 GB/s stays safely above solo MoE UFS->RAM streaming
+    // self-traffic (~7.5 GB/s on Qwen4-35B-A3B Q2_K) while catching browser
+    // bursts and heavy foreground apps promptly.
+    double   hw_l1_gbps           = 10.0;  // GGML_HEXAGON_DMA_PACE_HW_L1
+    double   hw_l2_gbps           = 18.0;  // GGML_HEXAGON_DMA_PACE_HW_L2
 };
 
 static inline int htp_bw_env_int(const char * name, int def_val, int min_val, int max_val) {
@@ -64,6 +70,11 @@ static inline htp_bw_config htp_bw_config_from_env() {
     cfg.single_flight        = htp_bw_env_int("GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT", 1,   0, 1) != 0;
     cfg.auto_thresh_override = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_AUTO_THRESH", 0, 0, 65535);
     cfg.auto_max_pace        = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_AUTO_MAX", 560, 0, 4080);
+    cfg.hw_l1_gbps           = (double) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_HW_L1", 10, 1, 200);
+    cfg.hw_l2_gbps           = (double) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_HW_L2", 18, 2, 200);
+    if (cfg.hw_l2_gbps <= cfg.hw_l1_gbps) {
+        cfg.hw_l2_gbps = cfg.hw_l1_gbps + 4.0;
+    }
     return cfg;
 }
 
@@ -76,6 +87,8 @@ struct htp_bw_controller {
     bool     single_flight        = true;
     uint32_t auto_thresh_override = 0u;
     uint32_t auto_max_pace        = 560u;
+    double   hw_l1_gbps           = 10.0;
+    double   hw_l2_gbps           = 18.0;
 
     // Hardware LPDDR5X CPU-port bandwidth monitor (Qualcomm bus_dcvs vddrbw_throughput)
     std::string hw_ddr_path;
@@ -95,6 +108,7 @@ struct htp_bw_controller {
     double   ewma_dsp_wait_cyc_kb = 0.0;
     double   ewma_dsp_stall_pct   = 0.0;
     uint64_t dsp_dma_samples      = 0;
+    uint64_t dsp_cal_samples      = 0;
     uint32_t last_dsp_pace_max    = 0;
 
     // Sub-window batch accumulators (coalesce small decode sub-batches to >= 4 MiB)
@@ -128,6 +142,8 @@ struct htp_bw_controller {
         single_flight        = cfg.single_flight;
         auto_thresh_override = cfg.auto_thresh_override;
         auto_max_pace        = cfg.auto_max_pace;
+        hw_l1_gbps           = cfg.hw_l1_gbps;
+        hw_l2_gbps           = cfg.hw_l2_gbps;
         reset_state();
     }
 
@@ -153,6 +169,7 @@ struct htp_bw_controller {
         ewma_dsp_wait_cyc_kb    = 0.0;
         ewma_dsp_stall_pct      = 0.0;
         dsp_dma_samples         = 0;
+        dsp_cal_samples         = 0;
         last_dsp_pace_max       = 0;
         ddr_level               = 0;
         ddr_up_streak           = 0;
@@ -170,24 +187,33 @@ struct htp_bw_controller {
         return pace_mode > 0 || pace_force > 0u;
     }
 
+    // True when adaptive pacing is actively mitigating foreground contention.
+    // Host dspqueue_read() should yield CPU busy-polling (OPPOLL) instead of
+    // spinning 100% of a core while the DSP is deliberately pausing DMA.
+    bool should_yield_cpu_poll() const {
+        return is_active() && (ddr_level > 0 || pace_force > 0u || (pace_mode == 2 && last_dsp_pace_max > 0u));
+    }
+
     // Called on the session thread to apply an updated runtime mode safely.
-    void sync_mode(int new_mode) {
+    // Returns true when the effective mode changed.
+    bool sync_mode(int new_mode) {
         const int clamped = std::clamp(new_mode, 0, 3);
         if (__builtin_expect(clamped == pace_mode, 1)) {
-            return;
+            return false;
         }
         const int prev_mode = pace_mode;
         pace_mode = clamped;
 
         // Drop stale pressure state and sub-window accumulators on mode switch.
         reset_window_acc();
-        ddr_level       = 0;
-        ddr_up_streak   = 0;
-        ddr_down_streak = 0;
-        hw_ddr_have_prev = false;
-        ewma_hw_ddr_gbps = 0.0;
-        ewma_fg_ddr_gbps = 0.0;
-        hw_ddr_samples   = 0;
+        ddr_level         = 0;
+        ddr_up_streak     = 0;
+        ddr_down_streak   = 0;
+        last_dsp_pace_max = 0;
+        hw_ddr_have_prev  = false;
+        ewma_hw_ddr_gbps  = 0.0;
+        ewma_fg_ddr_gbps  = 0.0;
+        hw_ddr_samples    = 0;
 
         // Re-anchor vddrbw counter when activating AP-guided or Hybrid mode
         // so idle time spent in mode 0 does not distort the first sample.
@@ -199,6 +225,7 @@ struct htp_bw_controller {
                 hw_ddr_have_prev  = true;
             }
         }
+        return true;
     }
 
     void discover_hw_ddr_node() {
@@ -357,7 +384,6 @@ struct htp_bw_controller {
             }
         }
 
-        bool have_hw_ddr_signal = false;
         if (step_hw_gbps >= 0.0) {
             const double step_fg_gbps = std::max(0.0, step_hw_gbps - std::max(0.0, self_cpu_gbps));
             if (hw_ddr_samples == 0) {
@@ -368,8 +394,8 @@ struct htp_bw_controller {
                 ewma_fg_ddr_gbps = 0.65 * ewma_fg_ddr_gbps + 0.35 * step_fg_gbps;
             }
             ++hw_ddr_samples;
-            have_hw_ddr_signal = true;
         }
+        const bool have_hw_ddr_signal = (pace_mode == 1 || pace_mode == 3) && (hw_ddr_samples > 0);
 
         // ------------------------------------------------------------------
         // Piece 2: In-DSP Hardware DMA64 Slack Telemetry (Modes 1, 2, 3)
@@ -383,16 +409,18 @@ struct htp_bw_controller {
             if (dsp_dma_samples == 0) {
                 ewma_dsp_wait_cyc_kb = step_wait_cyc_kb;
                 ewma_dsp_stall_pct   = step_stall_pct;
-                if (!have_hw_ddr_signal || ewma_fg_ddr_gbps < 6.0) {
+                if (!have_hw_ddr_signal || ewma_fg_ddr_gbps < hw_l1_gbps) {
                     dsp_wait_base_cyc_kb = std::max(5.0, step_wait_cyc_kb);
+                    ++dsp_cal_samples;
                 }
             } else {
                 ewma_dsp_wait_cyc_kb = 0.70 * ewma_dsp_wait_cyc_kb + 0.30 * step_wait_cyc_kb;
                 ewma_dsp_stall_pct   = 0.70 * ewma_dsp_stall_pct   + 0.30 * step_stall_pct;
                 const bool not_spiking = (dsp_wait_base_cyc_kb <= 0.0 ||
                                           step_wait_cyc_kb <= dsp_wait_base_cyc_kb * 1.25);
-                const bool clean_for_cal = (dsp_dma_samples < 6 && dsp_pmax == 0 && not_spiking &&
-                                            (!have_hw_ddr_signal || ewma_fg_ddr_gbps < 5.0));
+                const bool need_cal = (dsp_wait_base_cyc_kb <= 0.0 || dsp_cal_samples < 6);
+                const bool clean_for_cal = (need_cal && dsp_pmax == 0 && not_spiking &&
+                                            (!have_hw_ddr_signal || ewma_fg_ddr_gbps < hw_l1_gbps));
                 if (clean_for_cal) {
                     if (dsp_wait_base_cyc_kb <= 0.0) {
                         dsp_wait_base_cyc_kb = std::max(5.0, step_wait_cyc_kb);
@@ -401,6 +429,7 @@ struct htp_bw_controller {
                         dsp_wait_base_cyc_kb = std::max(5.0,
                                 have_hw_ddr_signal ? blended : std::min(dsp_wait_base_cyc_kb, blended));
                     }
+                    ++dsp_cal_samples;
                 }
             }
             ++dsp_dma_samples;
@@ -410,20 +439,22 @@ struct htp_bw_controller {
         // Combine Piece 1 (CPU-port HW attribution) + Piece 2 (In-DSP DMA64 slack)
         int ddr_raw = 0;
         if (have_hw_ddr_signal && hw_ddr_samples >= 2) {
-            if (ewma_fg_ddr_gbps >= 18.0) {
+            if (ewma_fg_ddr_gbps >= hw_l2_gbps) {
                 ddr_raw = 2;
-            } else if (ewma_fg_ddr_gbps >= 8.0) {
+            } else if (ewma_fg_ddr_gbps >= hw_l1_gbps) {
                 ddr_raw = 1;
             }
         }
         if (have_dsp_slack_signal) {
             const double wait_ratio = ewma_dsp_wait_cyc_kb / std::max(5.0, dsp_wait_base_cyc_kb);
-            // CPU bwmon does not see GPU/ISP DDR traffic; only suppress mild DSP spikes (<1.60x)
-            // when CPU bwmon reports idle, so strong GPU/ISP contenders still trigger cleanly.
-            const bool hw_says_cpu_idle = have_hw_ddr_signal && hw_ddr_samples >= 2 && ewma_fg_ddr_gbps < 5.0;
-            if (wait_ratio >= 1.75) {
+            // CPU bwmon does not see GPU/ISP DDR traffic; suppress mild DSP variance
+            // (<1.70x, e.g. MoE verify vs DFlash2 draft batches) when CPU bwmon reports
+            // below L1, so solo MoE never false-triggers while strong GPU/ISP contenders
+            // (>=1.80x) still trigger cleanly.
+            const bool hw_says_cpu_idle = have_hw_ddr_signal && hw_ddr_samples >= 2 && ewma_fg_ddr_gbps < hw_l1_gbps;
+            if (wait_ratio >= 1.80) {
                 ddr_raw = std::max(ddr_raw, 2);
-            } else if (wait_ratio >= (hw_says_cpu_idle ? 1.60 : 1.35)) {
+            } else if (wait_ratio >= (hw_says_cpu_idle ? 1.70 : 1.35)) {
                 ddr_raw = std::max(ddr_raw, 1);
             }
         }

@@ -488,8 +488,49 @@ static void test_prefill_guard_and_lifecycle_switching() {
     bw.sync_mode(3);
     assert(bw.is_active());
     assert(bw.ddr_level == 0);
+    assert(!bw.should_yield_cpu_poll());
     assert(bw.dsp_wait_base_cyc_kb > 45.0 && bw.dsp_wait_base_cyc_kb < 55.0);
     assert(((bw.desired_pace_flags(true) >> 8) & 0xFFFFu) >= 68u); // immediately armed!
+
+    // 5) MoE solo self-traffic (~7.7 GB/s) must NOT false-trigger L1 (hw_l1_gbps=10.0),
+    //    MUST still calibrate dsp_wait_base_cyc_kb & auto_thresh (for Mode-3 DSP fallback
+    //    and pure GPU/ISP contention), and real GPU/ISP (>=1.80x) or CPU (>10 GB/s)
+    //    contention triggers cleanly and enables should_yield_cpu_poll().
+    htp_bw_controller bw_moe;
+    bw_moe.init(cfg);
+    for (int i = 0; i < 6; ++i) {
+        bw_moe.on_batch_complete(make_stats(1500u * 1024u, 85000u, 10000u, 4000u),
+                                 100000u, /*is_decode=*/true, /*hw_gbps=*/7.7, /*self_cpu=*/0.0);
+    }
+    assert(bw_moe.ddr_level == 0);
+    assert(!bw_moe.should_yield_cpu_poll());
+    assert(bw_moe.dsp_wait_base_cyc_kb > 0.0);
+    assert(((bw_moe.desired_pace_flags(true) >> 8) & 0xFFFFu) > 0u); // auto_thresh armed!
+
+    // Pure GPU/ISP contention spike (>=1.80x wait ratio) while CPU bwmon stays at solo 7.7 GB/s
+    for (int i = 0; i < 7; ++i) {
+        bw_moe.on_batch_complete(make_stats(1500u * 1024u, 165000u, 10000u, 7000u),
+                                 100000u, /*is_decode=*/true, /*hw_gbps=*/7.7, /*self_cpu=*/0.0);
+    }
+    assert(bw_moe.ddr_level == 2);
+    assert(bw_moe.should_yield_cpu_poll());
+
+    // sync_mode(0) clears stale pressure & last_dsp_pace_max
+    bw_moe.last_dsp_pace_max = 240u;
+    assert(bw_moe.sync_mode(0));
+    assert(bw_moe.last_dsp_pace_max == 0u);
+    assert(!bw_moe.should_yield_cpu_poll());
+
+    // Re-enable mode 3 and confirm CPU contention (15 GB/s > hw_l1_gbps=10.0) triggers L1
+    assert(bw_moe.sync_mode(3));
+    for (int i = 0; i < 4; ++i) {
+        bw_moe.on_batch_complete(make_stats(1500u * 1024u, 85000u, 10000u, 4000u),
+                                 100000u, /*is_decode=*/true, /*hw_gbps=*/15.0, /*self_cpu=*/0.0);
+    }
+    assert(bw_moe.ddr_level == 1);
+    assert(bw_moe.should_yield_cpu_poll());
+    assert(bw_moe.sync_mode(0));
+    assert(!bw_moe.should_yield_cpu_poll());
     std::printf("[PASS] test_prefill_guard_and_lifecycle_switching\n");
 }
 

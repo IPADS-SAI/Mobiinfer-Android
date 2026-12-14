@@ -908,6 +908,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         q4_env_property("debug.mobiinfer.dma_pace_single_flight", "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT");
         q4_env_property("debug.mobiinfer.dma_pace_auto_max", "GGML_HEXAGON_DMA_PACE_AUTO_MAX");
         q4_env_property("debug.mobiinfer.dma_pace_auto_thresh", "GGML_HEXAGON_DMA_PACE_AUTO_THRESH");
+        q4_env_property("debug.mobiinfer.dma_pace_hw_l1", "GGML_HEXAGON_DMA_PACE_HW_L1");
+        q4_env_property("debug.mobiinfer.dma_pace_hw_l2", "GGML_HEXAGON_DMA_PACE_HW_L2");
         LOGi("HTP adaptive DMA pacing: debug.mobiinfer.dma_pace_mode=%s (pinned=%d)",
              dma_pace_prop[0] != '\0' ? dma_pace_prop : "(unset, lifecycle-managed)",
              g_dma_pace_prop_override.load(std::memory_order_acquire) ? 1 : 0);

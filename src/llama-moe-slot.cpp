@@ -63,6 +63,9 @@ namespace pfmerge = llama_moe::prefetch_merge;
 #include <sys/uio.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
 extern "C" void ggml_print_backtrace(void);
@@ -868,6 +871,88 @@ static int moe_lookahead_horizon() {
 }
 
 
+// Keep MoE UFS I/O & prefetch worker threads off heterogeneous prime cores so
+// foreground UI / render threads never get preempted by background flash reads.
+// Detects prime cores dynamically from sysfs cpuinfo_max_freq and only activates
+// when all configured CPUs are readable and >= 4 non-prime cores exist in the
+// caller's allowed cpuset (e.g. 6+2 Snapdragon SoCs).
+static void moe_configure_io_worker_thread(const char * thread_name) {
+#if defined(__linux__)
+    if (thread_name && *thread_name) {
+        pthread_setname_np(pthread_self(), thread_name);
+    }
+    const char * pin_env = std::getenv("LLAMA_MOE_PIN_NON_PRIME");
+    const bool env_explicitly_off = pin_env && *pin_env &&
+        (std::strcmp(pin_env, "0") == 0 || std::strcmp(pin_env, "false") == 0 || std::strcmp(pin_env, "off") == 0);
+#if defined(__ANDROID__)
+    const bool pin_non_prime = !env_explicitly_off;
+#else
+    const bool pin_non_prime = pin_env && *pin_env && !env_explicitly_off;
+#endif
+    if (pin_non_prime) {
+        static const struct non_prime_topology {
+            cpu_set_t mask;
+            int       non_prime_count = 0;
+            non_prime_topology() {
+                CPU_ZERO(&mask);
+                const long conf_cpus = sysconf(_SC_NPROCESSORS_CONF);
+                if (conf_cpus < 6 || conf_cpus > 64 || conf_cpus > CPU_SETSIZE) {
+                    return;
+                }
+                long freqs[64] = {0};
+                long max_freq = 0;
+                int n_cpus = 0;
+                for (int c = 0; c < (int) conf_cpus; ++c) {
+                    char path[128];
+                    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+                    FILE * fp = std::fopen(path, "rb");
+                    if (!fp) continue;
+                    long f = 0;
+                    if (std::fscanf(fp, "%ld", &f) == 1 && f > 0) {
+                        freqs[c] = f;
+                        if (f > max_freq) max_freq = f;
+                        ++n_cpus;
+                    }
+                    std::fclose(fp);
+                }
+                if (n_cpus == (int) conf_cpus && max_freq > 0) {
+                    for (int c = 0; c < (int) conf_cpus; ++c) {
+                        if (freqs[c] > 0 && freqs[c] < max_freq) {
+                            CPU_SET(c, &mask);
+                            ++non_prime_count;
+                        }
+                    }
+                }
+            }
+        } topo;
+        if (topo.non_prime_count >= 4) {
+            cpu_set_t allowed;
+            CPU_ZERO(&allowed);
+            if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+                cpu_set_t effective;
+                CPU_ZERO(&effective);
+                CPU_AND(&effective, &topo.mask, &allowed);
+                if (CPU_COUNT(&effective) >= 4) {
+                    (void) sched_setaffinity(0, sizeof(effective), &effective);
+                }
+            }
+        }
+    }
+    const char * nice_env = std::getenv("LLAMA_MOE_IO_NICE");
+#if defined(__ANDROID__)
+    int nice_val = (nice_env && *nice_env) ? std::atoi(nice_env) : 4;
+#else
+    int nice_val = (nice_env && *nice_env) ? std::atoi(nice_env) : 0;
+#endif
+    if (nice_val > 0) {
+        nice_val = std::min(nice_val, 19);
+        (void) setpriority(PRIO_PROCESS, 0, nice_val);
+    }
+#else
+    (void) thread_name;
+#endif
+}
+
 // Optional persistent helpers avoid pthread creation for every MoE layer.
 // Each caller owns a pool; prefetch never competes with main-path jobs here.
 class moe_io_pool {
@@ -893,6 +978,7 @@ class moe_io_pool {
         try {
             for (int id = 0; id < cap; ++id) {
                 threads.emplace_back([this, id]() {
+                    moe_configure_io_worker_thread("moe-io");
                     uint64_t seen = 0;
                     std::unique_lock<std::mutex> lock(mutex);
                     for (;;) {
@@ -1836,7 +1922,10 @@ struct lookahead_expert_prefetch {
             quit = false;
             const int32_t n = std::max(1, n_worker);
             try {
-                for (int32_t i = 0; i < n; ++i) workers.emplace_back([this]() { worker_loop(); });
+                for (int32_t i = 0; i < n; ++i) workers.emplace_back([this]() {
+                    moe_configure_io_worker_thread("moe-prefetch");
+                    worker_loop();
+                });
             } catch (...) { stop(); throw; }
         }
 
