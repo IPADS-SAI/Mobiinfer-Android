@@ -6949,7 +6949,9 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
 
     const bool all_skipped = (n_skipped == (uint32_t) n_ids * act_nrows);
     if (n_skipped > 0 && octx->op_params[0] == 0) {
-        if (!all_skipped && !kparams->n_hmx && act_up != NULL && octx->ctx->mdev.count == 1) {
+        if (!all_skipped && !kparams->n_hmx && act_up != NULL && octx->ctx->mdev.count <= 1) {
+            // Defer zeroing until after gate/up are staged & quantized into VTCM
+            // so dst overlapping gate/up on single-device HVX (mdev.count == 0 or 1) is safe.
             mmctx->defer_zero_skipped = true;
         } else {
             zero_skipped_dst_rows(octx, ids, n_ids, dst);
