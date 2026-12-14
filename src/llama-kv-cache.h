@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -112,7 +113,8 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+        llama_kv_paged_params   paged = {});
 
     ~llama_kv_cache() = default;
 
@@ -132,6 +134,10 @@ public:
     bool get_can_shift() const override;
 
     void clear(bool data) override;
+
+    size_t trim() override;
+
+    void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -159,7 +165,24 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_alloc_size() const;
     uint32_t get_n_stream() const;
+
+    bool     is_paged()        const;
+    uint32_t get_page_size()   const;
+    uint32_t get_n_pages_alloc() const;
+    uint32_t get_n_pages_max() const;
+    uint64_t get_storage_gen() const;
+
+    bool ensure_capacity_for_cells(uint32_t required_cells);
+    bool ensure_capacity_for_sinfo(const slot_info & sinfo);
+    bool ensure_capacity_for_sinfos(const slot_info_vec_t & sinfos);
+
+    // returns true if order-preserving page compaction keeps every stream's padded n_kv > max_pos
+    bool can_compact_preserving_pos() const;
+
+    // reclaim trailing empty pages without moving any live cells
+    size_t reclaim_trailing_pages(uint32_t min_free_pages_to_shrink);
 
     bool get_has_shift() const;
 
@@ -254,6 +277,12 @@ private:
         // layer index in the model
         // note: can be different from the layer index in the KV cache
         uint32_t il;
+        uint32_t n_embd_k_gqa = 0;
+        uint32_t n_embd_v_gqa = 0;
+        bool     has_k        = true;
+        bool     has_v        = true;
+
+        ggml_backend_buffer_type_t buft = nullptr;
 
         ggml_tensor * k;
         ggml_tensor * v;
@@ -262,7 +291,40 @@ private:
         std::vector<ggml_tensor *> v_stream;
     };
 
+    struct kv_storage_group {
+        ggml_backend_buffer_type_t buft = nullptr;
+        std::vector<uint32_t>      layer_indices; // indices into `layers`
+        ggml_context_ptr           ctx;
+        ggml_backend_buffer_ptr    buf;
+    };
+
+    ggml_type type_k_cfg = GGML_TYPE_F16;
+    ggml_type type_v_cfg = GGML_TYPE_F16;
+
+    std::string name_tag_str;
+
     bool v_trans = true;  // the value tensor is transposed
+
+    // on-demand paged KV cache state
+    bool     paged_enabled = false;
+    uint32_t kv_size_max   = 0; // logical capacity per stream (= v_cells[s].size())
+    uint32_t kv_size_alloc = 0; // physically allocated capacity per stream (= k->ne[1])
+    uint32_t page_size     = 0; // tokens per physical page (multiple of max(n_pad, 256))
+    uint32_t n_pages_max   = 0;
+    uint32_t n_pages_min   = 1;
+    uint32_t n_pages_alloc = 0;
+    uint64_t storage_gen   = 0;
+
+    uint64_t stat_grow_count    = 0;
+    uint64_t stat_shrink_count  = 0;
+    uint64_t stat_compact_pages = 0;
+    uint32_t stat_peak_pages    = 0;
+
+    // true while prepare() is dry-running apply_ubatch(); prevents physical buffer mutation
+    bool in_prepare = false;
+
+    // backend synchronization callback invoked before physical KV buffers are modified/freed
+    sync_cb_t sync_cb;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -291,7 +353,7 @@ private:
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
-    // ggml contexts for the KV cache along with the allocated backend buffers:
+    // ggml contexts for the KV cache along with the allocated backend buffers (legacy non-paged mode):
     struct ctx_buf_entry {
         ggml_backend_buffer_type_t buft = nullptr;
         ggml_context_ptr           ctx;
@@ -301,6 +363,9 @@ private:
 
     bool     evicted = false;
     uint64_t buf_gen = 0;
+
+    // per-buft layer groups for on-demand paged KV storage (low peak RAM during resize + bounded rpcmem FD count):
+    std::vector<kv_storage_group> storage_groups;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -323,6 +388,13 @@ private:
 
     size_t size_k_bytes() const;
     size_t size_v_bytes() const;
+
+    bool   seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim);
+
+    bool   resize_storage(uint32_t new_n_pages);
+    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
+    bool   rollback_storage_group(kv_storage_group & group, uint32_t cur_alloc_cells, uint32_t target_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
+    size_t compact_pages();
 
     ggml_tensor * build_rope_shift(
             const llama_cparams & cparams,
@@ -390,6 +462,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    uint64_t             get_storage_gen() const override;
 
     //
     // llama_kv_cache_context specific API

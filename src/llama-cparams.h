@@ -45,7 +45,11 @@ struct llama_cparams {
     bool warmup;
     bool op_offload;
     bool kv_unified;
+    bool kv_paged;
     bool pipeline_parallel;
+
+    uint32_t kv_page_size;
+    uint32_t kv_paged_init_pages;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 

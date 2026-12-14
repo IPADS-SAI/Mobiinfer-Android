@@ -111,6 +111,9 @@ llama_context::llama_context(
     cparams.pooling_type     = params.pooling_type;
     cparams.warmup           = false;
     cparams.n_expert_used    = 0;
+    cparams.kv_paged            = params.kv_paged;
+    cparams.kv_page_size        = params.kv_page_size;
+    cparams.kv_paged_init_pages = params.kv_paged_init_pages;
 
     cparams.embeddings_layer_inp.resize(hparams.n_layer, false);
     embd_layer_inp.resize(hparams.n_layer);
@@ -428,9 +431,21 @@ llama_context::llama_context(
             /*.type_v   =*/ params.type_v,
             /*.swa_full =*/ params.swa_full,
             /*.ctx_type= */ cparams.ctx_type,
+            /*.kv_paged =*/ {
+                /*.enabled    =*/ cparams.kv_paged,
+                /*.page_size  =*/ cparams.kv_page_size,
+                /*.init_pages =*/ cparams.kv_paged_init_pages,
+            },
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->set_sync_cb([this]() {
+                if (sched) {
+                    ggml_backend_sched_synchronize(sched.get());
+                }
+            });
+        }
     }
 
     // init backends
@@ -542,6 +557,9 @@ llama_context::~llama_context() {
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
             }
         }
+    }
+    if (memory) {
+        memory->set_sync_cb(nullptr);
     }
     ggml_opt_free(opt_ctx);
 }
@@ -1771,10 +1789,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     fw_probe_guard fw_guard(fw_probe, fw_probe_sync, moe_slots.get(), sched.get(),
                             (int) ubatch.n_tokens, (int) gtype);
 
-    if (mctx && !mctx->apply()) {
-        LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-        ret = GGML_STATUS_FAILED;
-        return nullptr;
+    if (mctx) {
+        if (cparams.pipeline_parallel) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        if (!mctx->apply()) {
+            LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
     }
 
     auto * res = gf_res_prev.get();
@@ -4615,6 +4638,10 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
+        /*.ctx_other                   =*/ nullptr,
+        /*.kv_page_size                =*/ 0,
+        /*.kv_paged_init_pages         =*/ 0,
+        /*.kv_paged                    =*/ false,
     };
 
     return result;
@@ -5254,6 +5281,14 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+}
+
+size_t llama_memory_trim(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    return mem->trim();
 }
 
 bool llama_memory_seq_rm(

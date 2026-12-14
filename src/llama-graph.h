@@ -891,6 +891,10 @@ private:
     // note: these are updated after constructing the new graph
     llm_graph_params params;
 
+    // memory storage generation captured when the graph was built; if paged KV reallocates
+    // backing buffers, this generation changes and forces graph rebuild
+    uint64_t mem_storage_gen = 0;
+
     // env: LLAMA_GRAPH_RESULT_DEBUG
     int debug = 0;
 };

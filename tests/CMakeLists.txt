@@ -195,6 +195,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (UNIX)
         llama_build_and_test(test-qwen4-kv-offload.cpp)
     endif()
+    llama_build_and_test(test-paged-kv-cache.cpp)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

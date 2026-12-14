@@ -969,6 +969,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
 
     params = {};
+    mem_storage_gen = 0;
 
     inputs.clear();
 
@@ -1062,6 +1063,16 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
         return false;
     }
 
+    const uint64_t cur_gen = params.mctx ? params.mctx->get_storage_gen() : 0;
+    if (mem_storage_gen != cur_gen) {
+        if (debug > 1) {
+            LLAMA_LOG_DEBUG("%s: cannot reuse graph due to memory storage generation change (%llu != %llu)\n",
+                    __func__, (unsigned long long) mem_storage_gen, (unsigned long long) cur_gen);
+        }
+
+        return false;
+    }
+
     if (debug > 1) {
         LLAMA_LOG_DEBUG("%s: checking compatibility of %d inputs:\n", __func__, (int) inputs.size());
     }
@@ -1092,6 +1103,7 @@ llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
 
 void llm_graph_result::set_params(const llm_graph_params & params) {
     this->params = params;
+    this->mem_storage_gen = params.mctx ? params.mctx->get_storage_gen() : 0;
 }
 
 //
