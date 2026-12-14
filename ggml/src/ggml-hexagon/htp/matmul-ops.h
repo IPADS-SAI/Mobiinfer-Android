@@ -52,7 +52,7 @@ extern "C" {
 #define HTP_MM_ACT_TILE_SIZE_Q8_1      1280
 #define HTP_MM_ACT_TILE_SIZE_F16       2048
 
-#define HTP_MM_MAX_PREFETCH 16
+#define HTP_MM_MAX_PREFETCH 32
 
 // --- Solver Cost Model Penalty Weights (HMX-specific) ---
 #define HTP_MM_HMX_COST_W_DEQUANT 3 // cost penalty for quantized weight loading/dequantization
@@ -87,6 +87,7 @@ enum htp_mm_kernel_type {
     // HVX quantized paths
     HTP_MM_KERNEL_HVX_QUANT_ROW,      // standard row-wise parallel quantization
     HTP_MM_KERNEL_HVX_QUANT_BLOCK,    // parallel block-wise quantization
+    HTP_MM_KERNEL_HVX_2D_HC_PRE,      // fused HVX tiled MUL_MAT(hc_up) + DSV4_HC_PRE (M <= 4)
 };
 
 // Op-specific struct for precomputed matmul params
@@ -888,6 +889,106 @@ static inline void htp_mm_hmx_ffn_vtcm_layout_build(
 
     const size_t work_bytes = (F->L_up.total_bytes > F->L_dn.total_bytes) ? F->L_up.total_bytes : F->L_dn.total_bytes;
     F->total_bytes = F->off_work + work_bytes;
+}
+
+// Single-pass VTCM layout for fused HMX MUL_MAT(hc_up: [256, 8192]) + DSV4_HC_PRE (M <= 32).
+// Double-buffers FP16 dequantized weights per chunk (chunk_cols in {2048, 1024}) so peak VTCM
+// drops from ~5.5 MiB to 2.0-3.6 MiB (fits 4 MiB v73/v75/v79 VTCM across M=1..32).
+// act_f32 (<= 32 KiB) and dst (<= 256 KiB) safely alias weights[0] (>= 512 KiB) in disjoint phases.
+struct htp_mm_hc_pre_hmx_sp_layout {
+    size_t off_scales;
+    size_t off_weights;       // 2 * chunk_cols * 256 * sizeof(fp16)
+    size_t off_act_f16;       // 32 * 256 * sizeof(fp16) = 16 KiB
+    size_t off_out;           // 32 * 8192 * sizeof(fp16) = 512 KiB
+    size_t off_raw[2];        // 2 * (chunk_cols/32) * n_weight_tiles * aligned_tile_size
+    size_t off_hc_x;          // m * 4 * 2048 * sizeof(float)
+    size_t chunk_w_elms;      // chunk_cols * 256
+    size_t raw_buf_bytes;
+    size_t hc_x_bytes;
+    size_t total_bytes;
+};
+
+static inline void htp_mm_hc_pre_hmx_sp_layout_build(
+        struct htp_mm_hc_pre_hmx_sp_layout * L,
+        uint32_t m,
+        uint32_t chunk_cols,
+        uint32_t n_weight_tiles,
+        uint32_t aligned_tile_size) {
+    memset(L, 0, sizeof(*L));
+    const size_t chunk_w_elms  = (size_t) chunk_cols * 256u;
+    const size_t weights_bytes = 2u * chunk_w_elms * sizeof(uint16_t);
+    const size_t act_f16_bytes = hex_round_up((size_t) HTP_MM_HMX_TILE_N_ROWS * 256u * sizeof(uint16_t), 128);
+    const size_t out_bytes     = hex_round_up((size_t) HTP_MM_HMX_TILE_N_ROWS * 8192u * sizeof(uint16_t), 128);
+    const size_t chunk_height  = (size_t) (chunk_cols / 32u) * (size_t) n_weight_tiles;
+    const size_t raw_buf_bytes = hex_round_up(chunk_height * (size_t) aligned_tile_size, 128);
+    const size_t hc_x_bytes    = hex_round_up((size_t) m * 4u * 2048u * sizeof(float), 128);
+
+    size_t off = 0;
+    L->off_scales  = off; off += hex_round_up(HTP_MM_HMX_TILE_SIZE, HTP_MM_HMX_TILE_SIZE);
+    L->off_weights = off; off += hex_round_up(weights_bytes, HTP_MM_HMX_TILE_SIZE);
+    L->off_act_f16 = off; off += hex_round_up(act_f16_bytes, HTP_MM_HMX_TILE_SIZE);
+    L->off_out     = off; off += hex_round_up(out_bytes, HTP_MM_HMX_TILE_SIZE);
+    L->off_raw[0]  = off; off += raw_buf_bytes;
+    L->off_raw[1]  = off; off += raw_buf_bytes;
+    L->off_hc_x    = off; off += hc_x_bytes;
+
+    L->chunk_w_elms  = chunk_w_elms;
+    L->raw_buf_bytes = raw_buf_bytes;
+    L->hc_x_bytes    = hc_x_bytes;
+    L->total_bytes   = off;
+}
+
+// VTCM layout for fused HVX MUL_MAT(hc_up: [256, 8192]) + DSV4_HC_PRE (M = 1..4).
+struct htp_mm_hc_pre_hvx_layout {
+    size_t off_act;           // quantized act [256, M]
+    size_t off_src0;          // per-HVX weight tile ring (n_prefetch * tile_row_size)
+    size_t off_hc_x;          // per-HVX double-buffered 4-stream hc_x block (2 * 4 * M * 128B)
+    size_t off_dst;           // per-HVX double-buffered dst block (2 * M * 128B)
+    size_t off_act_raw;       // raw F32 act staging (overlaps Group B)
+    size_t src0_per_hvx;
+    size_t hc_x_slot_bytes;
+    size_t dst_slot_bytes;
+    size_t total_bytes;
+};
+
+static inline void htp_mm_hc_pre_hvx_layout_build(
+        struct htp_mm_hc_pre_hvx_layout * L,
+        int wtype,
+        uint32_t m,
+        uint32_t n_hvx,
+        uint32_t n_prefetch) {
+    memset(L, 0, sizeof(*L));
+    const size_t   q_act_row         = htp_mm_tiled_act_row_size(wtype, 256u);
+    const size_t   act_bytes         = htp_mm_round_up(q_act_row * (size_t) m, 256u);
+    const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+    const uint32_t tile_k            = htp_tensor_get_tile_k(wtype);
+    const uint32_t n_weight_tiles    = (256u + tile_k - 1u) / tile_k;
+    const size_t   tile_row_size     = (size_t) n_weight_tiles * (size_t) aligned_tile_size;
+    const size_t   src0_per_hvx      = htp_mm_round_up((size_t) n_prefetch * tile_row_size, 256u);
+    const size_t   src0_bytes        = src0_per_hvx * (size_t) n_hvx;
+    const size_t   hc_x_slot_bytes   = hex_round_up((size_t) m * 4u * 128u, 128u);
+    const size_t   hc_x_bytes        = 2u * hc_x_slot_bytes * (size_t) n_hvx;
+    const size_t   dst_slot_bytes    = hex_round_up((size_t) m * 128u, 128u);
+    const size_t   dst_bytes         = 2u * dst_slot_bytes * (size_t) n_hvx;
+    const size_t   act_raw_bytes     = hex_round_up(htp_mm_act_raw_row_size(256u) * (size_t) m, 128u);
+
+    size_t off_a = 0;
+    L->off_act = off_a; off_a += act_bytes;
+
+    size_t off_b = off_a;
+    L->off_src0 = off_b; off_b += src0_bytes;
+    L->off_hc_x = off_b; off_b += hc_x_bytes;
+    L->off_dst  = off_b; off_b += dst_bytes;
+    const size_t group_b = off_b - off_a;
+
+    size_t off_c = off_a;
+    L->off_act_raw = off_c; off_c += act_raw_bytes;
+    const size_t group_c = off_c - off_a;
+
+    L->src0_per_hvx    = src0_per_hvx;
+    L->hc_x_slot_bytes = hc_x_slot_bytes;
+    L->dst_slot_bytes  = dst_slot_bytes;
+    L->total_bytes     = off_a + hex_smax(group_b, group_c);
 }
 
 #ifdef __cplusplus

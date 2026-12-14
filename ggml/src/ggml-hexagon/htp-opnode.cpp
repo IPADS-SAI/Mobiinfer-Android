@@ -206,6 +206,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         int32_t type = kparams->kernel_type;
         if (type == HTP_MM_KERNEL_HMX_2D_HC_PRE) {
             path = "hmx-hc-pre";
+        } else if (type == HTP_MM_KERNEL_HVX_2D_HC_PRE) {
+            path = "hvx-hc-pre";
         } else if (type == HTP_MM_KERNEL_HMX_2D || type == HTP_MM_KERNEL_HMX_BATCHED) {
             path = (kparams->tile_size > 0) ? "hmx-tiled" : "hmx-flat";
         } else if (type == HTP_MM_KERNEL_HVX_F16_F16_VTCM || type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
