@@ -305,6 +305,29 @@ data class ModelInfo(
         get() = id == "minicpm-v-4_7"
 
     /**
+     * True for 75% GDN linear-attention + 25% full-attention hybrid architectures
+     * (Qwen4 / Qwen3.5 / Sage / MiniCPM-4.7 Q2_K), which keep recurrent state
+     * fixed regardless of context length and only grow KV across 10 layers
+     * (~20 KiB/tok F16, ~10.6 KiB/tok Q8_0), making 16K–32K viable on mobile RAM.
+     */
+    val isHybridGdn: Boolean
+        get() = id == "qwen4-35b-a3b-q2k" ||
+            id == "qwen4-35b-a3b" ||
+            id == "qwen35-35b-a3b" ||
+            id == "qwen35-35b-a3b-q2k" ||
+            id == "qwen35-35b-a3b-q3km" ||
+            id == "sage-a1.5" ||
+            id == "q2k-full"
+
+    /** Maximum context length supported by this model in the Android app. */
+    val maxContextSize: Int
+        get() = when {
+            id == "minicpm-v-4_7" -> LlamaEngine.DEFAULT_CONTEXT_SIZE
+            isHybridGdn -> LlamaEngine.MAX_LONG_CONTEXT_SIZE
+            else -> LlamaEngine.MAX_CONTEXT_SIZE
+        }
+
+    /**
      * Models whose bundled chat template actually consumes `enable_thinking`.
      * Qwen3-VL-4B-Instruct's template does not expose this switch.
      */

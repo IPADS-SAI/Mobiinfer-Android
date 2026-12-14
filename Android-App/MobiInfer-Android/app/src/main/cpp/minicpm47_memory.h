@@ -97,11 +97,48 @@ struct MoeMemoryProbe {
     int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
     int draft_n_max = 0;                 // Speculative draft length (0 if no draft)
     bool is_qwen4 = false;               // Qwen4 uses bounded RS ring + wider prefill ubatch on Q2_K
+    bool is_hybrid_gdn = true;           // True for 75% GDN + 25% full-attn hybrids (Qwen4/Qwen3.5/MiniCPM); false for all-attn (Qwen3-30B)
+    bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 quantization
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
     bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
 };
+
+// Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-32K).
+// Hexagon HTP FLASH_ATTN_EXT (both HMX & HVX), SET_ROWS, GET_ROWS, and HADAMARD
+// natively accelerate Q8_0 KV (-46.9% KV RAM and ~2x lower KV read bandwidth vs F16).
+// 4K-8K stays F16 for bit-identical latency/quality on short/medium prompts;
+// draft KV always remains F16 (DFlash KV-injection does not apply Hadamard rotation).
+inline bool moe_should_use_q8_kv(int context_size, bool low_vmem) {
+    return !low_vmem && context_size > 8192;
+}
+
+// Exact per-token KV cache bytes (target attention + Qwen4 QSA indexer + F16 draft).
+// Hybrid GDN models (Qwen4, Qwen3.5, MiniCPM-4.7, Sage) have 75% GDN layers with
+// fixed recurrent state and only n_layers/4 (10) full-attention layers, so KV scales
+// at just 20 KiB/tok (F16) or 10.625 KiB/tok (Q8_0) for target attention.
+inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe, bool target_q8_0) {
+    const int n_layers = probe.n_active_layers > 0 ? probe.n_active_layers : 40;
+    const int n_attn_layers = probe.is_hybrid_gdn ? std::max(1, n_layers / 4) : n_layers;
+    // All supported MoE models use n_embd_k_gqa = n_embd_v_gqa = 512 per full-attn layer
+    // (2x256 on Qwen4/Qwen3.5/MiniCPM-4.7, 4x128 on Qwen3-30B):
+    //   F16:  K+V = 2 * 512 * 2 B        = 2048 B/tok/layer
+    //   Q8_0: K+V = 2 * (512/32) * 34 B  = 1088 B/tok/layer
+    const int64_t attn_bpt_per_layer = target_q8_0 ? 1088LL : 2048LL;
+    int64_t bpt = (int64_t) n_attn_layers * attn_bpt_per_layer;
+    // Qwen4 hybrid indexer side-cache (llama_memory_hybrid_idx): 1 head per full-attn layer
+    // with idx_k (128) + idx_v (256) = 384 elems/layer -> 768 B (F16) or 408 B (Q8_0).
+    if (probe.is_qwen4) {
+        const int64_t idx_bpt_per_layer = target_q8_0 ? 408LL : 768LL;
+        bpt += (int64_t) n_attn_layers * idx_bpt_per_layer;
+    }
+    // Speculative draft (DFlash2/DSpark, up to 5 layers x 512 elems, always F16 KV):
+    if (probe.draft_n_max > 0) {
+        bpt += 5LL * 2048LL; // 10,240 B/tok upper bound
+    }
+    return bpt;
+}
 
 struct MoeChunkGeometry {
     int k = 0;            // Number of chunks per layer (0 = chunk_paging cannot fit)
@@ -125,8 +162,10 @@ struct MoeMemoryPlan {
     int n_active_layers = 40;
     int64_t slot_bytes = 0;
     int64_t fixed_bytes = 0;
+    int64_t extra_ctx_bytes = 0;
     int64_t pool_bytes = 0;
     int64_t estimated_bytes = 0;
+    bool kv_q8_0 = false;
     bool phase_reuse = true;
     MoeChunkGeometry chunk{};
 };
@@ -289,7 +328,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     int batch = 512;
     int prefill_banks = 1;
     if (probe.is_qwen4) {
-        if (!probe.chunk_paging && is_q2k_layer &&
+        // Above 16K context (e.g. 32K), cap ubatch to 256 even on non-elastic 16 GB
+        // so Qwen4's F32 QSA attention mask/score scratch buffers ([n_kv, ubatch])
+        // stay ~84 MiB instead of spiking to ~384 MiB at u1024.
+        if (!probe.chunk_paging && is_q2k_layer && probe.context_size <= 16384 &&
             (probe.budget_mb >= 12000 || (is_16g_device && probe.budget_mb >= 10200))) {
             ubatch = 1024;
             batch = 1024;
@@ -314,7 +356,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     //   - dedicated prefill expert bank(s) when chunk_paging is on or phase_reuse is off
     //   - HTP compute buffer (~1.18 MiB per ubatch token)
     //   - RS rollback ring (Qwen4: ~46 MiB * n_max; GDN/MiniCPM/Qwen3.5: ~165 MiB)
-    //   - KV(4k) + HTP/Java runtime baseline (~420 MiB) + extra KV above 4096 ctx (~36 KB/tok)
+    //   - KV(4k) + HTP/Java runtime baseline (~420 MiB) + exact extra KV & KQ mask above 4096 ctx
     const int eff_draft = std::max(0, probe.draft_n_max);
     const int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
         ? (layer0_bytes * (int64_t) prefill_banks)
@@ -323,9 +365,17 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int64_t rs_bytes = probe.is_qwen4
         ? ((int64_t) std::max(1, eff_draft) * 48234496LL)
         : 173015040LL;
-    const int64_t extra_ctx_bytes = probe.context_size > 4096
-        ? (int64_t) (probe.context_size - 4096) * 36000LL
-        : 0;
+    int64_t extra_ctx_bytes = 0;
+    if (probe.context_size > 4096) {
+        const int64_t base_4k_f16_kv = 4096LL * moe_kv_bytes_per_token(probe, /*target_q8_0=*/false);
+        const int64_t target_kv = (int64_t) probe.context_size * moe_kv_bytes_per_token(probe, probe.kv_q8_0);
+        const int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
+        // Attention KQ mask ([n_kv, ubatch] F16) plus Qwen4 QSA F32 mask/score working tensors.
+        const int64_t extra_tokens = (int64_t) probe.context_size - 4096LL;
+        const int64_t mask_bytes_per_tok_row = probe.is_qwen4 ? 12LL : 2LL;
+        const int64_t extra_mask_bytes = extra_tokens * (int64_t) ubatch * mask_bytes_per_tok_row;
+        extra_ctx_bytes = extra_kv_bytes + extra_mask_bytes;
+    }
     const int64_t kv_rt_bytes = 440401920LL + extra_ctx_bytes;
     const int64_t mm_bytes = probe.eager_mmproj ? std::max<int64_t>(0, probe.mmproj_bytes) : 0;
     const int64_t fixed_bytes = dense_bytes
@@ -382,8 +432,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.total_slots = total_w;
     plan.cache_slots = total_w - prefetch;
     plan.verify_rows = verify_rows;
+    plan.kv_q8_0 = probe.kv_q8_0;
     plan.phase_reuse = probe.phase_reuse;
     plan.fixed_bytes = fixed_bytes;
+    plan.extra_ctx_bytes = extra_ctx_bytes;
     plan.pool_bytes = (int64_t) total_w * slot_bytes;
     plan.estimated_bytes = fixed_bytes + plan.pool_bytes;
     plan.chunk = chunk;

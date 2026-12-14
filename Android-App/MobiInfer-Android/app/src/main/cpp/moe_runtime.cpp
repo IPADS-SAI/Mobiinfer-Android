@@ -57,6 +57,23 @@ static bool env_flag_enabled(const char * name) {
     return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
 }
 
+// Hexagon HTP FLASH_ATTN_EXT (HMX & HVX), SET_ROWS, GET_ROWS, and HADAMARD
+// natively accelerate F16 and Q8_0 KV caches; Q4_0 is unsupported on HTP.
+static bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
+    std::string low = raw;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return (char) std::tolower(c); });
+    if (low == "f16" || low == "fp16") {
+        out = GGML_TYPE_F16;
+        return true;
+    }
+    if (low == "q8_0" || low == "q8") {
+        out = GGML_TYPE_Q8_0;
+        return true;
+    }
+    return false;
+}
+
 // Clear all runtime-managed elastic MoE env vars so switching from an elastic
 // model to stock Qwen4 or MiniCPM-V-4.7 can never inherit sticky process state.
 static void unset_managed_elastic_envs() {
@@ -457,6 +474,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_ubatch = -1;
     int cfg_bank = -1;
     int cfg_ctx_size = 0;
+    std::string cfg_cache_type_k;
+    std::string cfg_cache_type_v;
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused = 1;
     int cfg_hc_group_norm = 2;
@@ -527,6 +546,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_batch = config.value("batch", 0);
         }
         cfg_ctx_size = config.value("ctx_size", cfg_ctx_size);
+        cfg_cache_type_k = config.value("cache_type_k", cfg_cache_type_k);
+        cfg_cache_type_v = config.value("cache_type_v", cfg_cache_type_v);
         cfg_lookahead_horizon = config.value("lookahead_horizon", cfg_lookahead_horizon);
         cfg_hc_fused = config.value("hc_fused", cfg_hc_fused);
         cfg_hc_group_norm = config.value("hc_group_norm", cfg_hc_group_norm);
@@ -668,6 +689,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 cfg_ubatch = v;
                 LOGi("debug override: ubatch=%d", cfg_ubatch);
             }
+        }
+        prop[0] = '\0';
+        __system_property_get("debug.mobiinfer.kv_type", prop);
+        if (prop[0] != '\0') {
+            cfg_cache_type_k = prop;
+            cfg_cache_type_v = prop;
+            LOGi("debug override: kv_type=%s", prop);
         }
     }
 #endif
@@ -881,8 +909,27 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     // Budget against the effective engine layout: llama_model::moe_phase_reuse()
     // disables phase reuse whenever dynamic_window is active or arch is unsupported.
+    probe.is_hybrid_gdn = arch_supports_elastic;
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
+
+    // Resolve target KV cache quantization (F16 for <=8K, auto Q8_0 for 16K-32K on
+    // non-low-VMEM HTP). Draft KV stays F16 because DFlash KV injection does not apply
+    // Hadamard rotation.
+    const ggml_type default_kv_type = moe_should_use_q8_kv(probe.context_size, low_vmem)
+        ? GGML_TYPE_Q8_0
+        : GGML_TYPE_F16;
+    ggml_type resolved_kv_k = default_kv_type;
+    ggml_type resolved_kv_v = default_kv_type;
+    if (!cfg_cache_type_k.empty() && !parse_htp_kv_cache_type(cfg_cache_type_k, resolved_kv_k)) {
+        LOGw("MoE runtime: unsupported Hexagon cache_type_k='%s'; using %s",
+             cfg_cache_type_k.c_str(), ggml_type_name(resolved_kv_k));
+    }
+    if (!cfg_cache_type_v.empty() && !parse_htp_kv_cache_type(cfg_cache_type_v, resolved_kv_v)) {
+        LOGw("MoE runtime: unsupported Hexagon cache_type_v='%s'; using %s",
+             cfg_cache_type_v.c_str(), ggml_type_name(resolved_kv_v));
+    }
+    probe.kv_q8_0 = (resolved_kv_k == GGML_TYPE_Q8_0 && resolved_kv_v == GGML_TYPE_Q8_0);
     const bool is_q2k_layer = probe.layer0_bytes > 0 && probe.layer0_bytes < 300LL * 1024 * 1024;
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
@@ -976,9 +1023,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    LOGi("MoE memory plan: budget=%dMB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
+    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
-         plan.budget_mb, plan.n_active_layers, plan.n_expert,
+         plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
+         plan.extra_ctx_bytes / (1024.0 * 1024.0),
+         plan.n_active_layers, plan.n_expert,
          plan.slot_bytes / (1024.0 * 1024.0),
          plan.fixed_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.pool_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -990,6 +1039,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.moe_experts = experts;
     p.moe_slot_bank = benchmark_bank;
     p.n_ctx = probe.context_size;
+    p.cache_type_k = resolved_kv_k;
+    p.cache_type_v = resolved_kv_v;
     p.n_batch = benchmark_batch > 0 ? benchmark_batch : MiniCPM47MemoryConfig::batch;
     p.n_ubatch = benchmark_ubatch;
     impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
@@ -1686,6 +1737,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     task.cli_files = impl->files;
     task.params.n_predict = impl->benchmark_max_tokens > 0 ? impl->benchmark_max_tokens : n_predict;
     task.params.stream = true;
+    task.params.return_progress = true;
     task.params.cache_prompt = impl->cache_prompt;
     impl->cache_prompt = true;
     task.params.timings_per_token = true;
@@ -1700,7 +1752,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->reader->post_task(std::move(task));
 }
 
-std::string MoeRuntime::next(bool & done) {
+std::string MoeRuntime::next(bool & done, const PrefillProgressCallback & on_progress) {
     done = false;
     if (!impl->reader) { done = true; return {}; }
     impl->check_worker();
@@ -1711,6 +1763,17 @@ std::string MoeRuntime::next(bool & done) {
             throw std::runtime_error(error);
         }
         if (auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get())) {
+            if (partial->is_progress) {
+                if (on_progress && partial->progress.total > 0) {
+                    PrefillProgress prog{};
+                    prog.processed = partial->progress.processed;
+                    prog.total     = partial->progress.total;
+                    prog.cache     = partial->progress.cache;
+                    prog.time_ms   = partial->progress.time_ms;
+                    on_progress(prog);
+                }
+                continue;
+            }
             std::string chunk;
             for (const auto & diff : partial->oaicompat_msg_diffs) {
                 if (!diff.reasoning_content_delta.empty()) {

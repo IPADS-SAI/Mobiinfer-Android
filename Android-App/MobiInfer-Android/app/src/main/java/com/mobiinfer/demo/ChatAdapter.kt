@@ -330,6 +330,11 @@ class ChatAdapter(
         return -1
     }
 
+    fun updatePrefillStatus(id: Long, status: String?) {
+        if (id != activeAiId) return
+        activeAiHolder?.updatePrefillStatus(status)
+    }
+
     fun setGeneratingDone(id: Long) {
         if (id == activeAiId) {
             activeAiHolder?.setStopButtonVisible(false)
@@ -794,7 +799,12 @@ class ChatAdapter(
             itemView.visibility = if (hideWholeBubble) View.GONE else View.VISIBLE
             if (hideWholeBubble) return
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
-            if (!item.status.isNullOrBlank()) {
+            val showStatusInPrefillSpinner = item.isGenerating &&
+                item.text.isEmpty() &&
+                !item.isLoadingPlaceholder &&
+                !item.waitingForImage &&
+                !item.status.isNullOrBlank()
+            if (!item.status.isNullOrBlank() && !showStatusInPrefillSpinner) {
                 tvStatus.text = item.status
                 tvStatus.visibility = View.VISIBLE
             } else {
@@ -804,16 +814,19 @@ class ChatAdapter(
                 streamingMinWidth = 0
                 (tvText.parent as? ViewGroup)?.minimumWidth = 0
             }
-            // The same spinner block is used for two different waits: model
-            // loading (placeholder bubble) and prefill/thinking. Keep the copy
-            // distinct so they are not confused.
-            tvPrefillStatus.text = itemView.context.getString(
-                when {
-                    item.waitingForImage -> R.string.tool_generating_image_short
-                    item.isLoadingPlaceholder -> R.string.model_loading_in_progress
-                    else -> R.string.thinking_in_progress
-                }
-            )
+            // The same spinner block is used for model loading, prefill progress
+            // (e.g. "Reading prompt… 2048 / 3072 (480 tok/s)"), and thinking.
+            tvPrefillStatus.text = if (showStatusInPrefillSpinner) {
+                item.status
+            } else {
+                itemView.context.getString(
+                    when {
+                        item.waitingForImage -> R.string.tool_generating_image_short
+                        item.isLoadingPlaceholder -> R.string.model_loading_in_progress
+                        else -> R.string.thinking_in_progress
+                    }
+                )
+            }
             renderWithThinking(item.text, item.isGenerating)
             val metrics = item.metrics
             if (!item.isGenerating && metrics != null) {
@@ -861,6 +874,18 @@ class ChatAdapter(
 
         private fun formatDuration(milliseconds: Long): String =
             String.format(java.util.Locale.getDefault(), "%.1fs", milliseconds / 1000.0)
+
+        fun updatePrefillStatus(status: String?) {
+            if (tvText.visibility == View.VISIBLE ||
+                tvStatus.visibility == View.VISIBLE ||
+                layoutThinking.visibility == View.VISIBLE
+            ) {
+                return
+            }
+            prefillStatus.visibility = View.VISIBLE
+            tvPrefillStatus.text = status?.takeIf { it.isNotBlank() }
+                ?: itemView.context.getString(R.string.thinking_in_progress)
+        }
 
         fun updateText(text: String) {
             val contentLayout = tvText.parent as? ViewGroup
