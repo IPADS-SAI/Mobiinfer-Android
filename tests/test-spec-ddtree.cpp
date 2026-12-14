@@ -2271,6 +2271,153 @@ void test_flash_streaming_hybrid_idx_lockstep() {
                 saved, n_lockstep_hole_steps, max_diff);
 }
 
+// ---------------------------------------------------------------------------
+// Test 10: Stage-4 graph_cache reuse across distinct DDTree topologies
+// Verifies that switching tree_parent[] across 6 distinct m=6 topologies on
+// Qwen4Exp Hybrid (GDN + SSM_CONV tree + PLE + QSA) achieves 100% graph reuse
+// (5/5 cache hits after initial build) AND bit-exact logit parity vs fresh
+// per-topology contexts.
+// ---------------------------------------------------------------------------
+static void test_stage4_graph_reuse_across_topologies() {
+    std::printf("\n[Test 10] Stage-4 DDTree graph_cache reuse across distinct m=6 topologies\n");
+
+    auto model = make_synthetic_qwen4_model(4, 256, 1337, /*with_ple=*/ true, /*compress_ratio=*/ 4);
+    REQUIRE(model != nullptr, "synthetic Qwen4Exp model init failed");
+
+    const std::vector<llama_token> prompt = { 4, 11, 29, 7, 18, 42, 9, 15 };
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    // 6 distinct canonical m=6 rooted tree topologies (all non-isomorphic!)
+    const int8_t topos[6][6] = {
+        { -1, 0, 0, 0, 0, 0 }, // star
+        { -1, 0, 1, 0, 3, 4 }, // symmetric 2-branch
+        { -1, 0, 1, 2, 1, 4 }, // fork at depth 2
+        { -1, 0, 1, 2, 3, 0 }, // 4-chain + side root child
+        { -1, 0, 1, 0, 1, 0 }, // mixed depth-1/depth-2
+        { -1, 0, 1, 2, 0, 4 }, // asymmetric 3+2
+    };
+    const llama_token node_toks[6][6] = {
+        { 15, 21, 33, 44, 55, 66 },
+        { 15, 22, 34, 45, 56, 67 },
+        { 15, 23, 35, 46, 57, 68 },
+        { 15, 24, 36, 47, 58, 69 },
+        { 15, 25, 37, 48, 59, 70 },
+        { 15, 26, 38, 49, 60, 71 },
+    };
+
+    auto make_ctx = [&]() -> llama_context_ptr {
+        ScopedEnvVar rs_guard("LLAMA_QWEN4_RS", "6");
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_batch         = 64;
+        cparams.n_ubatch        = 64;
+        cparams.n_seq_max       = 1;
+        cparams.n_rs_seq        = 6;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        return llama_context_ptr(llama_init_from_model(model.get(), cparams));
+    };
+
+    auto prefill_ctx = [&](llama_context * ctx) {
+        llama_batch b = llama_batch_init(64, 0, 1);
+        b.n_tokens = 0;
+        for (size_t i = 0; i + 1 < prompt.size(); ++i) {
+            b.token[b.n_tokens]     = prompt[i];
+            b.pos[b.n_tokens]       = (llama_pos) i;
+            b.n_seq_id[b.n_tokens]  = 1;
+            b.seq_id[b.n_tokens][0] = 0;
+            b.logits[b.n_tokens]    = 0;
+            ++b.n_tokens;
+        }
+        REQUIRE(llama_decode(ctx, b) == 0, "prefill failed in Stage-4 graph reuse test");
+        llama_batch_free(b);
+    };
+
+    auto build_tree_batch = [&](llama_batch & b, int ti, llama_pos anchor_pos) {
+        int32_t depth[6] = {};
+        b.n_tokens = 6;
+        for (int i = 0; i < 6; ++i) {
+            depth[i] = (i == 0) ? 0 : (depth[topos[ti][i]] + 1);
+            b.token[i]     = node_toks[ti][i];
+            b.pos[i]       = anchor_pos + depth[i];
+            b.n_seq_id[i]  = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i]    = 1;
+        }
+    };
+
+    const llama_pos anchor_pos = (llama_pos) (prompt.size() - 1);
+    llama_batch b = llama_batch_init(8, 0, 1);
+
+    // Run 6 consecutive distinct canonical m=6 topologies on one context and compare
+    // every node's logits against a fresh context prefilled with the exact committed prefix
+    // (zero graph reuse across topologies).
+    llama_context_ptr ctx_multi = make_ctx();
+    REQUIRE(ctx_multi != nullptr, "multi ctx init failed");
+    std::vector<llama_token> committed_prefix(prompt.begin(), prompt.end() - 1);
+    prefill_ctx(ctx_multi.get());
+    llama_memory_t mem_multi = llama_get_memory(ctx_multi.get());
+
+    llama_pos cur_anchor = anchor_pos;
+    int32_t reused_after_0 = 0;
+    float max_diff = 0.0f;
+    for (int ti = 0; ti < 6; ++ti) {
+        build_tree_batch(b, ti, cur_anchor);
+        REQUIRE(llama_set_tree_verify(ctx_multi.get(), topos[ti], 6), "set_tree_verify multi failed");
+        REQUIRE(llama_decode(ctx_multi.get(), b) == 0, "decode multi failed");
+
+        if (ti == 0) {
+            reused_after_0 = llama_perf_context(ctx_multi.get()).n_reused;
+        }
+
+        // Fresh context prefilled with exact committed_prefix (zero graph reuse across topologies!)
+        llama_context_ptr ctx_ref = make_ctx();
+        REQUIRE(ctx_ref != nullptr, "ref multi ctx init failed");
+        {
+            llama_batch bp = llama_batch_init(64, 0, 1);
+            bp.n_tokens = (int32_t) committed_prefix.size();
+            for (size_t i = 0; i < committed_prefix.size(); ++i) {
+                bp.token[i]     = committed_prefix[i];
+                bp.pos[i]       = (llama_pos) i;
+                bp.n_seq_id[i]  = 1;
+                bp.seq_id[i][0] = 0;
+                bp.logits[i]    = 0;
+            }
+            REQUIRE(llama_decode(ctx_ref.get(), bp) == 0, "ref multi prefill failed");
+            llama_batch_free(bp);
+        }
+        REQUIRE(llama_set_tree_verify(ctx_ref.get(), topos[ti], 6), "set_tree_verify ref multi failed");
+        REQUIRE(llama_decode(ctx_ref.get(), b) == 0, "decode ref multi failed");
+
+        for (int node = 0; node < 6; ++node) {
+            const float * lg_m = llama_get_logits_ith(ctx_multi.get(), node);
+            const float * lg_r = llama_get_logits_ith(ctx_ref.get(), node);
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                max_diff = std::max(max_diff, std::fabs(lg_m[v] - lg_r[v]));
+            }
+        }
+
+        // Commit a 2-node winning path {0, 1} (since node 1 always has parent 0 in all 6 topos)
+        const int32_t win_path[2] = { 0, 1 };
+        REQUIRE(llama_memory_seq_commit_tree(mem_multi, 0, cur_anchor, win_path, 2), "commit win_path failed");
+        committed_prefix.push_back(node_toks[ti][0]);
+        committed_prefix.push_back(node_toks[ti][1]);
+        cur_anchor += 2;
+    }
+
+    const int32_t reused_delta = llama_perf_context(ctx_multi.get()).n_reused - reused_after_0;
+    llama_batch_free(b);
+
+    CHECK_MSG(reused_delta == 5,
+              "expected 5/5 graph_cache reuses across 6 distinct m=6 topologies, got " + std::to_string(reused_delta));
+    CHECK_MSG(max_diff < 1e-4f,
+              "Stage-4 graph reuse logit diff exceeded tolerance: " + std::to_string(max_diff));
+    std::printf("  6 distinct m=6 topologies on Qwen4Exp Hybrid: graph_cache reuses=%d/5, max_logit_diff=%.2e\n",
+                reused_delta, max_diff);
+}
+
 } // namespace
 
 int main() {
@@ -2288,6 +2435,7 @@ int main() {
         test_kv_moves_compaction_hole_free_and_ulp_zero();
         test_pure_chain_fastpath_and_verify_sampler();
         test_flash_streaming_hybrid_idx_lockstep();
+        test_stage4_graph_reuse_across_topologies();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

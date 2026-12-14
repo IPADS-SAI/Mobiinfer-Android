@@ -172,4 +172,12 @@ bool htp_kparams_solve_top_k_mask(
     struct htp_top_k_mask_kernel_params * kparams
 );
 
+// Refresh dynamic DDTree tree_parent[] fields inside cached HTP opnodes
+// (HTP_OP_GATED_DELTA_NET / HTP_OP_SSM_CONV) from their live ggml_tensor op_params
+// on a split graph_cache hit. Returns false if any tree_parent metadata is malformed.
+bool htp_kparams_refresh_dynamic_tree(
+    struct htp_opnode * nodes,
+    size_t n_nodes
+);
+
 #endif // HTP_KPARAMS_H

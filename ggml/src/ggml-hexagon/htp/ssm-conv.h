@@ -8,6 +8,8 @@
 #include "htp-ops.h"
 #include "htp-vtcm.h"
 
+#define HTP_SSM_CONV_FLAG_TREE_VERIFY (1U << 0)
+
 struct htp_ssm_conv_kernel_params {
     uint32_t n_hvx;
     uint32_t d_conv;
@@ -23,6 +25,9 @@ struct htp_ssm_conv_kernel_params {
     uint32_t snap_stride;
 
     struct fastdiv_values div_d_inner_tile;
+
+    uint32_t flags;
+    int8_t   tree_parent[8];
 };
 
 struct htp_ssm_conv_vtcm_layout {

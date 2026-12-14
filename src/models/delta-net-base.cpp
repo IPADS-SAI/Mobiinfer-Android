@@ -14,41 +14,119 @@
 
 namespace {
 
-// Lightweight graph input carrying static I32 index tables for tree-verify Conv1D gather/snapshots.
-class llm_graph_input_i32_table : public llm_graph_input_i {
+// Dynamic graph input carrying I32 index tables for tree-verify Conv1D gather/snapshots.
+// Recomputes indices from ubatch->tree_parent on every set_input() so all tree topologies
+// with the same n_tree_nodes share a single cached graph and backend split UID.
+class llm_graph_input_conv_tree_idx : public llm_graph_input_i {
 public:
-    llm_graph_input_i32_table(ggml_tensor * t, std::vector<int32_t> vals, uint8_t n_nodes, const int8_t * parent)
-        : tensor(t), values(std::move(vals)), n_tree_nodes(n_nodes) {
-        if (parent != nullptr && n_nodes > 0) {
-            const uint8_t n_copy = std::min<uint8_t>(n_nodes, 8);
-            std::memcpy(tree_parent, parent, n_copy);
+    llm_graph_input_conv_tree_idx(
+            ggml_tensor * t,
+            int64_t       kern_,
+            int64_t       dilation_,
+            int64_t       state_cols_,
+            uint8_t       n_nodes_,
+            bool          snaps_only_)
+        : tensor(t),
+          kern(kern_),
+          dilation(dilation_),
+          state_cols(state_cols_),
+          n_tree_nodes(n_nodes_),
+          snaps_only(snaps_only_) {
+        const size_t n_vals = snaps_only
+            ? (size_t) (n_tree_nodes * state_cols)
+            : (size_t) (kern * n_tree_nodes + n_tree_nodes * state_cols);
+        buf.resize(n_vals);
+    }
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (tensor == nullptr || ubatch == nullptr || ubatch->n_tree_nodes != n_tree_nodes || buf.empty()) {
+            return;
+        }
+        const int64_t m = (int64_t) n_tree_nodes;
+        auto anc_row = [&](int32_t t, int64_t steps_back) -> int32_t {
+            int32_t cur = t;
+            int64_t rem = steps_back;
+            while (rem > 0 && cur >= 0) {
+                cur = ubatch->tree_parent[cur];
+                --rem;
+            }
+            if (cur >= 0) {
+                return (int32_t) (state_cols + cur);
+            }
+            const int64_t hist_idx = state_cols - 1 - rem;
+            return (int32_t) std::clamp<int64_t>(hist_idx, 0, std::max<int64_t>(0, state_cols - 1));
+        };
+
+        size_t pos = 0;
+        if (!snaps_only) {
+            // 1) Tap indices: for tap k = 0..kern-1, d_back = (kern - 1 - k) * dilation
+            for (int64_t k = 0; k < kern; ++k) {
+                const int64_t d_back = (kern - 1 - k) * dilation;
+                for (int64_t t = 0; t < m; ++t) {
+                    buf[pos++] = anc_row((int32_t) t, d_back);
+                }
+            }
+        }
+        // 2) Per-node snapshot tail indices: for node t = 0..m-1, oldest -> newest [anc(t, state_cols-1)..t]
+        for (int64_t t = 0; t < m; ++t) {
+            for (int64_t c = 0; c < state_cols; ++c) {
+                buf[pos++] = anc_row((int32_t) t, state_cols - 1 - c);
+            }
+        }
+        GGML_ASSERT(pos == buf.size());
+        ggml_backend_tensor_set(tensor, buf.data(), 0, buf.size() * sizeof(int32_t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return tensor != nullptr && !buf.empty() && params.ubatch.n_tree_nodes == n_tree_nodes;
+    }
+
+    ggml_tensor *        tensor = nullptr;
+    int64_t              kern = 0;
+    int64_t              dilation = 1;
+    int64_t              state_cols = 0;
+    uint8_t              n_tree_nodes = 0;
+    bool                 snaps_only = false;
+    std::vector<int32_t> buf;
+};
+
+// Lightweight per-graph input that refreshes tree_parent op_params on all GGML_OP_GATED_DELTA_NET
+// and GGML_OP_SSM_CONV nodes in a reused tree graph before backend execution.
+class llm_graph_input_tree_op_params : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_tree_op_params(uint8_t n_nodes_) : n_tree_nodes(n_nodes_) {}
+
+    void add_gdn(ggml_tensor * op) {
+        if (op != nullptr) {
+            gdn_nodes.push_back(op);
+        }
+    }
+
+    void add_ssm_conv(ggml_tensor * op) {
+        if (op != nullptr) {
+            ssm_conv_nodes.push_back(op);
         }
     }
 
     void set_input(const llama_ubatch * ubatch) override {
-        (void) ubatch;
-        if (tensor != nullptr && !values.empty()) {
-            ggml_backend_tensor_set(tensor, values.data(), 0, values.size() * sizeof(int32_t));
+        if (ubatch == nullptr || ubatch->n_tree_nodes != n_tree_nodes || n_tree_nodes == 0) {
+            return;
+        }
+        for (ggml_tensor * op : ssm_conv_nodes) {
+            ggml_ssm_conv_set_tree_parent(op, ubatch->tree_parent, (int32_t) n_tree_nodes);
+        }
+        for (ggml_tensor * op : gdn_nodes) {
+            ggml_gated_delta_net_set_tree_parent(op, ubatch->tree_parent, (int32_t) n_tree_nodes);
         }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        if (tensor == nullptr || values.empty()) {
-            return false;
-        }
-        if (params.ubatch.n_tree_nodes != n_tree_nodes) {
-            return false;
-        }
-        if (n_tree_nodes > 0 && std::memcmp(params.ubatch.tree_parent, tree_parent, n_tree_nodes) != 0) {
-            return false;
-        }
-        return true;
+        return params.ubatch.n_tree_nodes == n_tree_nodes;
     }
 
-    ggml_tensor *        tensor = nullptr;
-    std::vector<int32_t> values;
-    uint8_t              n_tree_nodes = 0;
-    int8_t               tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    uint8_t                    n_tree_nodes = 0;
+    std::vector<ggml_tensor *> gdn_nodes;
+    std::vector<ggml_tensor *> ssm_conv_nodes;
 };
 
 } // namespace
@@ -656,6 +734,84 @@ ggml_tensor * llm_build_delta_net_base::build_conv_tree_and_snaps(
         ? pre_gathered_rows
         : build_rs(inp, conv_states_all, row_count, 1);
 
+    auto get_or_create_tree_op_params = [&]() -> llm_graph_input_tree_op_params * {
+        if (tree_op_params_inp == nullptr) {
+            auto ptr = std::make_unique<llm_graph_input_tree_op_params>(ubatch.n_tree_nodes);
+            tree_op_params_inp = ptr.get();
+            res->add_input(std::move(ptr));
+        }
+        return static_cast<llm_graph_input_tree_op_params *>(tree_op_params_inp);
+    };
+
+    auto get_or_create_idx_tensor = [&](bool snaps_only) -> ggml_tensor * {
+        const uint64_t cache_key = ((uint64_t) kern << 16) | ((uint64_t) dilation << 1) | (snaps_only ? 1ULL : 0ULL);
+        auto it = tree_conv_idx_cache.find(cache_key);
+        if (it != tree_conv_idx_cache.end()) {
+            return it->second;
+        }
+        const int64_t n_vals = snaps_only
+            ? (m * state_cols)
+            : (kern * m + m * state_cols);
+        ggml_tensor * idx_t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_vals);
+        if (snaps_only) {
+            ggml_set_name(idx_t, "conv_tree_snap_idx");
+        }
+        ggml_set_input(idx_t);
+        res->add_input(std::make_unique<llm_graph_input_conv_tree_idx>(
+            idx_t, kern, dilation, state_cols, ubatch.n_tree_nodes, snaps_only));
+        tree_conv_idx_cache.emplace(cache_key, idx_t);
+        return idx_t;
+    };
+
+    // Fast path for undilated depthwise tree conv (GDN layers: dilation == 1, kern == 4, state_cols == 3, 2 <= m <= 8):
+    // Emit CONCAT(state[3,C], transpose(x)[m,C], dim=0) -> GGML_OP_SSM_CONV(tree_parent) -> deferred tree snapshots.
+    // On Hexagon HTP, htp_fusion_try_fuse_conv_snap collapses CONCAT + SSM_CONV(+SiLU) + all m snapshots
+    // into a single VTCM-resident HVX op (direct == 2, HTP_SSM_CONV_FLAG_TREE_VERIFY), matching linear speed.
+    const bool use_ssm_conv_tree =
+        dilation == 1 && kern == 4 && state_cols == 3 &&
+        m >= 2 && m <= 8 &&
+        x->type == GGML_TYPE_F32 && conv_kernel->type == GGML_TYPE_F32 && conv_states_all->type == GGML_TYPE_F32 &&
+        !q4rsdump::enabled();
+
+    if (use_ssm_conv_tree) {
+        ggml_tensor * state   = ggml_reshape_3d(ctx0, rows, state_cols, channels, 1);
+        ggml_tensor * x_3d    = ggml_reshape_3d(ctx0, x, channels, m, 1);
+        ggml_tensor * x_trans = ggml_transpose(ctx0, x_3d); // [m, channels, 1]
+        ggml_tensor * conv_input = ggml_concat(ctx0, state, x_trans, 0); // [3 + m, channels, 1]
+        cb(conv_input, "conv_input", il);
+
+        ggml_tensor * conv_out = ggml_ssm_conv(ctx0, conv_input, conv_kernel); // [channels, m, 1]
+        ggml_ssm_conv_set_tree_parent(conv_out, ubatch.tree_parent, (int32_t) m);
+        get_or_create_tree_op_params()->add_ssm_conv(conv_out);
+
+        const int64_t K       = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t n_slots = std::min<int64_t>(m, K);
+        if (n_slots > 0) {
+            ggml_tensor * snap_idx   = get_or_create_idx_tensor(/*snaps_only=*/ true);
+            ggml_tensor * tokens_all = ggml_cont(ctx0, ggml_transpose(ctx0, conv_input)); // [channels, 3 + m, 1]
+            for (int64_t t = 0; t < n_slots; ++t) {
+                ggml_tensor * sidx_t    = ggml_view_1d(ctx0, snap_idx, state_cols,
+                        (size_t) (t * state_cols) * sizeof(int32_t));
+                ggml_tensor * snap_rows = ggml_get_rows(ctx0, tokens_all, sidx_t); // [channels, 3, 1]
+                ggml_tensor * snap_t    = ggml_cont(ctx0, ggml_transpose(ctx0, snap_rows)); // [3, channels, 1]
+                snap_t = ggml_reshape_2d(ctx0, snap_t, row_count, 1);
+
+                ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all, row_count, 1,
+                        conv_states_all->nb[1],
+                        ((size_t) t * mem_size + kv_head) * row_size);
+                ggml_tensor * cpy = ggml_cpy(ctx0, snap_t, dst);
+                if (deferred_cpys != nullptr) {
+                    deferred_cpys->push_back(cpy);
+                } else {
+                    ggml_build_forward_expand(gf, cpy);
+                }
+            }
+        }
+
+        return conv_out;
+    }
+
+    // General path (PLE dilated Conv1D, kern != 4, m == 1, or non-F32 kernel).
     // Build tokens_all: [channels, state_cols + m], where rows 0..state_cols-1 are the
     // pre-anchor conv history (oldest -> newest) and rows state_cols..state_cols+m-1 are tree nodes 0..m-1.
     ggml_tensor * x_2d = ggml_reshape_2d(ctx0, x, channels, m);
@@ -667,49 +823,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_tree_and_snaps(
     }
     cb(tokens_all, "conv_tree_tokens_all", il);
 
-    // Reuse one shared I32 index table per (kern, dilation) across all layers in the graph.
-    const std::pair<int64_t, int64_t> cache_key = { kern, dilation };
-    auto it = tree_conv_idx_cache.find(cache_key);
-    ggml_tensor * idx_tensor = nullptr;
-    if (it != tree_conv_idx_cache.end()) {
-        idx_tensor = it->second;
-    } else {
-        auto anc_row = [&](int32_t t, int64_t steps_back) -> int32_t {
-            int32_t cur = t;
-            int64_t rem = steps_back;
-            while (rem > 0 && cur >= 0) {
-                cur = ubatch.tree_parent[cur];
-                --rem;
-            }
-            if (cur >= 0) {
-                return (int32_t) (state_cols + cur);
-            }
-            const int64_t hist_idx = state_cols - 1 - rem;
-            return (int32_t) std::clamp<int64_t>(hist_idx, 0, std::max<int64_t>(0, state_cols - 1));
-        };
-
-        std::vector<int32_t> vals;
-        vals.reserve((size_t) (kern * m + m * state_cols));
-        // 1) Tap indices: for tap k = 0..kern-1, d_back = (kern - 1 - k) * dilation
-        for (int64_t k = 0; k < kern; ++k) {
-            const int64_t d_back = (kern - 1 - k) * dilation;
-            for (int64_t t = 0; t < m; ++t) {
-                vals.push_back(anc_row((int32_t) t, d_back));
-            }
-        }
-        // 2) Per-node snapshot tail indices: for node t = 0..m-1, oldest -> newest [anc(t, state_cols-1)..t]
-        for (int64_t t = 0; t < m; ++t) {
-            for (int64_t c = 0; c < state_cols; ++c) {
-                vals.push_back(anc_row((int32_t) t, state_cols - 1 - c));
-            }
-        }
-
-        idx_tensor = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) vals.size());
-        ggml_set_input(idx_tensor);
-        res->add_input(std::make_unique<llm_graph_input_i32_table>(
-            idx_tensor, std::move(vals), ubatch.n_tree_nodes, ubatch.tree_parent));
-        tree_conv_idx_cache.emplace(cache_key, idx_tensor);
-    }
+    // Reuse one shared dynamic I32 index table per (kern, dilation) across all layers in the graph.
+    ggml_tensor * idx_tensor = get_or_create_idx_tensor(/*snaps_only=*/ false);
 
     // Depthwise causal tree conv: out[c, t] = sum_{k=0..kern-1} W[k, c] * tokens_all[c, anc(t, (kern-1-k)*dil)]
     ggml_tensor * conv_out = nullptr;
@@ -904,6 +1019,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K_eff);
     if (tree_verify) {
         ggml_gated_delta_net_set_tree_parent(gdn_out, ubatch.tree_parent, (int32_t) ubatch.n_tree_nodes);
+        if (tree_op_params_inp == nullptr) {
+            auto ptr = std::make_unique<llm_graph_input_tree_op_params>(ubatch.n_tree_nodes);
+            tree_op_params_inp = ptr.get();
+            res->add_input(std::move(ptr));
+        }
+        static_cast<llm_graph_input_tree_op_params *>(tree_op_params_inp)->add_gdn(gdn_out);
     }
     wire_direct_fp16_snap(gdn_out);
     if (n_seq_tokens > 1) {

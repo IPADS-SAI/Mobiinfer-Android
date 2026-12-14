@@ -116,6 +116,13 @@ public:
     // uid == 0 is never cached and always misses. On a hit, updates LRU
     // recency and returns a pointer to the stored value.
     const T * get(uint64_t uid) {
+        return get_mut(uid);
+    }
+
+    // Mutable lookup used to refresh dynamic per-step op_params (such as
+    // DDTree tree_parent[]) inside cached opnodes without invalidating the
+    // split cache entry.
+    T * get_mut(uint64_t uid) {
         if (uid == 0) {
             ++misses_;
             return nullptr;

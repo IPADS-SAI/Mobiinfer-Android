@@ -5567,6 +5567,34 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+void ggml_ssm_conv_set_tree_parent(
+        struct ggml_tensor * op,
+        const int8_t       * parent_idx,
+        int32_t              n_nodes) {
+    GGML_ASSERT(op != NULL && op->op == GGML_OP_SSM_CONV);
+    if (parent_idx == NULL || n_nodes <= 0) {
+        ggml_set_op_params_i32(op, 0, 0);
+        ggml_set_op_params_i32(op, 1, 0);
+        ggml_set_op_params_i32(op, 2, 0);
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 8);
+    GGML_ASSERT(op->ne[1] == n_nodes && op->ne[2] == 1);
+    GGML_ASSERT(parent_idx[0] == -1);
+    int8_t packed[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        GGML_ASSERT(i == 0 || (parent_idx[i] >= 0 && parent_idx[i] < i));
+        packed[i] = parent_idx[i];
+    }
+    int32_t w0 = 0;
+    int32_t w1 = 0;
+    memcpy(&w0, &packed[0], sizeof(w0));
+    memcpy(&w1, &packed[4], sizeof(w1));
+    ggml_set_op_params_i32(op, 0, n_nodes);
+    ggml_set_op_params_i32(op, 1, w0);
+    ggml_set_op_params_i32(op, 2, w1);
+}
+
 // ggml_ssm_scan
 
 struct ggml_tensor * ggml_ssm_scan(

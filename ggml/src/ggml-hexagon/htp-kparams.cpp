@@ -2443,6 +2443,27 @@ static bool htp_kparams_solve_ssm_conv(
     const uint32_t n_s     = (uint32_t) n_s_64;
     const uint32_t ncs     = (uint32_t) src0->ne[0];
 
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(op, 0);
+    const bool    tree_verify  = (n_tree_nodes > 0);
+    int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    if (tree_verify) {
+        if (n_tree_nodes != (int32_t) n_t || n_tree_nodes > 8 || n_s != 1) {
+            return false;
+        }
+        const int32_t w0 = ggml_get_op_params_i32(op, 1);
+        const int32_t w1 = ggml_get_op_params_i32(op, 2);
+        memcpy(&tree_parent[0], &w0, sizeof(w0));
+        memcpy(&tree_parent[4], &w1, sizeof(w1));
+        if (tree_parent[0] != -1) {
+            return false;
+        }
+        for (int32_t t = 1; t < n_tree_nodes; ++t) {
+            if (tree_parent[t] < 0 || tree_parent[t] >= t) {
+                return false;
+            }
+        }
+    }
+
     const uint32_t n_hvx     = (std::min)(htp_session_n_hvx(sess), (d_inner + 31) / 32);
     const size_t   vtcm_size = htp_session_vtcm_size(sess);
 
@@ -2451,6 +2472,8 @@ static bool htp_kparams_solve_ssm_conv(
     kparams->d_inner   = d_inner;
     kparams->n_t       = n_t;
     kparams->n_s       = n_s;
+    kparams->flags     = tree_verify ? HTP_SSM_CONV_FLAG_TREE_VERIFY : 0u;
+    memcpy(kparams->tree_parent, tree_parent, sizeof(kparams->tree_parent));
 
     const uint32_t raw_rpt         = (d_inner + n_hvx - 1) / n_hvx;
     const uint32_t d_inner_per_hvx = hex_round_up(raw_rpt, 32);
@@ -5841,4 +5864,62 @@ bool htp_kparams_solve(
             }
             return false;
     }
+}
+
+bool htp_kparams_refresh_dynamic_tree(struct htp_opnode * nodes, size_t n_nodes) {
+    if (!nodes || n_nodes == 0) {
+        return true;
+    }
+    for (size_t i = 0; i < n_nodes; ++i) {
+        htp_opnode & op = nodes[i];
+        if (op.node == nullptr) {
+            continue;
+        }
+        if (op.opcode == HTP_OP_GATED_DELTA_NET) {
+            auto * kp = op.kparams<htp_gdn_kernel_params>();
+            if ((kp->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0u) {
+                const int32_t n_tree_nodes = ggml_get_op_params_i32(op.node, 3);
+                if (n_tree_nodes != (int32_t) kp->n_tokens || n_tree_nodes < 1 || n_tree_nodes > 8) {
+                    return false;
+                }
+                int8_t tp[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+                const int32_t w0 = ggml_get_op_params_i32(op.node, 4);
+                const int32_t w1 = ggml_get_op_params_i32(op.node, 5);
+                memcpy(&tp[0], &w0, sizeof(w0));
+                memcpy(&tp[4], &w1, sizeof(w1));
+                if (tp[0] != -1) {
+                    return false;
+                }
+                for (int32_t t = 1; t < n_tree_nodes; ++t) {
+                    if (tp[t] < 0 || tp[t] >= t) {
+                        return false;
+                    }
+                }
+                memcpy(kp->tree_parent, tp, sizeof(tp));
+            }
+        } else if (op.opcode == HTP_OP_SSM_CONV) {
+            auto * kp = op.kparams<htp_ssm_conv_kernel_params>();
+            if ((kp->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0u) {
+                const int32_t n_tree_nodes = ggml_get_op_params_i32(op.node, 0);
+                if (n_tree_nodes != (int32_t) kp->n_t || n_tree_nodes < 1 || n_tree_nodes > 8) {
+                    return false;
+                }
+                int8_t tp[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+                const int32_t w0 = ggml_get_op_params_i32(op.node, 1);
+                const int32_t w1 = ggml_get_op_params_i32(op.node, 2);
+                memcpy(&tp[0], &w0, sizeof(w0));
+                memcpy(&tp[4], &w1, sizeof(w1));
+                if (tp[0] != -1) {
+                    return false;
+                }
+                for (int32_t t = 1; t < n_tree_nodes; ++t) {
+                    if (tp[t] < 0 || tp[t] >= t) {
+                        return false;
+                    }
+                }
+                memcpy(kp->tree_parent, tp, sizeof(tp));
+            }
+        }
+    }
+    return true;
 }

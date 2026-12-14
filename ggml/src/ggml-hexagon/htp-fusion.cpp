@@ -635,7 +635,7 @@ static bool fuse_concat_ssm_conv(const ggml_hexagon_session * sess, htp_opnode &
 
     const auto * ck = prev.kparams<htp_concat_kernel_params>();
     const auto * sk = cur.kparams<htp_ssm_conv_kernel_params>();
-    if (ck->dim != 0 || sk->direct != 0) return false;
+    if (ck->dim != 0 || sk->direct != 0 || (sk->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0) return false;
     if (sk->d_conv != 4 || sk->n_s != 1 || sk->n_t < 16 || (sk->d_inner & 31u) != 0) return false;
 
     const ggml_tensor * state   = prev.inputs[0];
@@ -1328,8 +1328,11 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
+        ggml_hexagon_tensor_clear_flags(graph->nodes[i], HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE);
+    }
+
+    for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
-        ggml_hexagon_tensor_clear_flags(node, HTP_TENSOR_FUSEABLE | HTP_TENSOR_HOST_PINNABLE);
 
         const ggml_op op = node->op;
         if ((op == GGML_OP_RMS_NORM || op == GGML_OP_SCALE || op == GGML_OP_REPEAT ||
@@ -1478,6 +1481,76 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                 }
                 if (ssm_uses == 1 && view_uses == T) {
                     ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+                }
+            }
+        }
+
+        // Tree-verify SSM conv + rollback snapshots pattern:
+        // CONCAT(state[3,C], transpose(x)[T,C]) -> conv_input[3+T,C] (2 <= T <= 8),
+        // consumed by 1 tree SSM_CONV (op_params[0] == T) + 1 single-use TRANSPOSE -> CONT (tokens_all),
+        // where tokens_all is consumed by T GET_ROWS -> TRANSPOSE -> CONT -> RESHAPE -> CPY snapshot chains.
+        if (op == GGML_OP_CONCAT && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[0] >= 5 && node->ne[0] <= 11 && (node->ne[1] & 31) == 0 &&
+            ggml_node_get_use_count(graph, i) == 2) {
+            const int T = (int) (node->ne[0] - 3);
+            int ssm_uses = 0;
+            int tokens_all_idx = -1;
+            const int scan_end = std::min(graph->n_nodes, i + 16);
+            for (int j = i + 1; j < scan_end; ++j) {
+                const ggml_tensor * u = graph->nodes[j];
+                if (u->op == GGML_OP_SSM_CONV && u->src[0] == node && ggml_get_op_params_i32(u, 0) == T) {
+                    ssm_uses++;
+                } else if (u->op == GGML_OP_TRANSPOSE && u->view_src == node &&
+                           (u->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                           ggml_node_get_use_count(graph, j) == 1 &&
+                           j + 1 < graph->n_nodes &&
+                           graph->nodes[j + 1]->op == GGML_OP_CONT &&
+                           graph->nodes[j + 1]->src[0] == u &&
+                           (graph->nodes[j + 1]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                           ggml_node_get_use_count(graph, j + 1) == T) {
+                    tokens_all_idx = j + 1;
+                }
+            }
+            if (ssm_uses == 1 && tokens_all_idx > i) {
+                ggml_tensor * tokens_all = graph->nodes[tokens_all_idx];
+                int snap_chains = 0;
+                ggml_tensor * snap_rows_nodes[8] = {};
+                ggml_tensor * snap_t_nodes[8]    = {};
+                const int gr_end = std::min(graph->n_nodes, tokens_all_idx + 12 + 8 * T);
+                for (int j = tokens_all_idx + 1; j < gr_end; ++j) {
+                    ggml_tensor * gr = graph->nodes[j];
+                    if (gr->op == GGML_OP_GET_ROWS && gr->src[0] == tokens_all &&
+                        (gr->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(graph, j) == 1 &&
+                        j + 3 < graph->n_nodes) {
+                        const ggml_tensor * tr = graph->nodes[j + 1];
+                        ggml_tensor * ct       = graph->nodes[j + 2];
+                        const ggml_tensor * rs = graph->nodes[j + 3];
+                        if (tr->op == GGML_OP_TRANSPOSE && tr->view_src == gr &&
+                            (tr->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                            ggml_node_get_use_count(graph, j + 1) == 1 &&
+                            ct->op == GGML_OP_CONT && ct->src[0] == tr &&
+                            (ct->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                            ggml_node_get_use_count(graph, j + 2) == 1 &&
+                            rs->op == GGML_OP_RESHAPE && rs->view_src == ct &&
+                            (rs->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                            ggml_node_get_use_count(graph, j + 3) == 1) {
+                            if (snap_chains < 8) {
+                                snap_rows_nodes[snap_chains] = gr;
+                                snap_t_nodes[snap_chains]    = ct;
+                            }
+                            snap_chains++;
+                        }
+                    }
+                }
+                if (snap_chains == T) {
+                    ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+                    ggml_hexagon_tensor_set_flags(tokens_all, HTP_TENSOR_FUSEABLE);
+                    for (int s = 0; s < T; ++s) {
+                        ggml_hexagon_tensor_set_flags(snap_rows_nodes[s], HTP_TENSOR_FUSEABLE);
+                        ggml_hexagon_tensor_set_flags(snap_t_nodes[s], HTP_TENSOR_FUSEABLE);
+                    }
                 }
             }
         }
@@ -2541,7 +2614,8 @@ bool htp_fusion_try_fuse_concat_cpy_ssm_conv(
     if (conv.inputs.size() != 2 || conv.outputs.size() != 1) return false;
 
     const auto * sk = conv.kparams<htp_ssm_conv_kernel_params>();
-    if (sk->direct != 0 || sk->d_conv != 4 || sk->n_s != 1 || sk->n_t < 16 || (sk->d_inner & 31u) != 0) {
+    if (sk->direct != 0 || (sk->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0 ||
+        sk->d_conv != 4 || sk->n_s != 1 || sk->n_t < 16 || (sk->d_inner & 31u) != 0) {
         return false;
     }
 
@@ -2664,10 +2738,229 @@ bool htp_fusion_try_fuse_concat_cpy_ssm_conv(
     return true;
 }
 
+static bool htp_fusion_try_fuse_conv_snap_tree(
+        const struct ggml_hexagon_session * sess,
+        struct htp_opnode * ops,
+        unsigned int & n_ops,
+        const uint32_t * op_flags) {
+    if (n_ops < 9) return false;
+
+    const unsigned int max_back = std::min<unsigned int>(n_ops, 27u);
+    for (unsigned int back = 9; back <= max_back; back += 3) {
+        const unsigned int base = n_ops - back;
+        if (ops[base].opcode != HTP_OP_CONCAT || ops[base + 1].opcode != HTP_OP_SSM_CONV) {
+            continue;
+        }
+        const auto * ck = ops[base].kparams<htp_concat_kernel_params>();
+        const auto * sk = ops[base + 1].kparams<htp_ssm_conv_kernel_params>();
+        if ((sk->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) == 0) {
+            continue;
+        }
+        if (ck->dim != 0 || sk->direct != 0 || sk->d_conv != 4 || sk->n_s != 1 || (sk->d_inner & 31u) != 0) {
+            return false;
+        }
+        const uint32_t T = sk->n_t;
+        if (T < 2 || T > 8 || back != 3u + 3u * T) {
+            return false;
+        }
+
+        for (unsigned int k = base; k < n_ops; ++k) {
+            if (op_flags[k] != 0) return false;
+            if (ops[k].node && strstr(ops[k].node->name, "/q4_nf") != nullptr) return false;
+        }
+
+        if (ops[base].inputs.size() != 2 || ops[base].outputs.size() != 1 ||
+            ops[base + 1].inputs.size() != 2 || ops[base + 1].outputs.size() != 1) {
+            return false;
+        }
+
+        const ggml_tensor * state      = ops[base].inputs[0];
+        const ggml_tensor * x_trans    = ops[base].inputs[1];
+        const ggml_tensor * conv_input = ops[base].dst();
+        const ggml_tensor * kernel     = ops[base + 1].inputs[1];
+        const ggml_tensor * conv_dst   = ops[base + 1].dst();
+        if (!state || !x_trans || !conv_input || !kernel || !conv_dst) return false;
+        if (ops[base + 1].inputs[0] != conv_input) return false;
+        if (!ggml_hexagon_tensor_is_fuseable(conv_input)) return false;
+
+        const int64_t C = sk->d_inner;
+        if (state->type != GGML_TYPE_F32 || x_trans->type != GGML_TYPE_F32 ||
+            conv_input->type != GGML_TYPE_F32 || kernel->type != GGML_TYPE_F32 ||
+            conv_dst->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (state->ne[0] != 3 || state->ne[1] != C || state->ne[2] != 1 || state->ne[3] != 1 ||
+            !ggml_is_contiguous(state)) {
+            return false;
+        }
+        if (x_trans->ne[0] != (int64_t) T || x_trans->ne[1] != C || x_trans->ne[2] != 1 || x_trans->ne[3] != 1 ||
+            x_trans->nb[1] != sizeof(float) || x_trans->nb[0] < (size_t) C * sizeof(float)) {
+            return false;
+        }
+        if (!ggml_is_contiguous(kernel) || !ggml_is_contiguous(conv_dst)) {
+            return false;
+        }
+        if (conv_dst->ne[0] != C || conv_dst->ne[1] != (int64_t) T || conv_dst->ne[2] != 1 || conv_dst->ne[3] != 1) {
+            return false;
+        }
+
+        // ops[base + 2]: tokens_all = CONT(TRANSPOSE(conv_input)) -> [C, 3 + T, 1, 1]
+        const htp_opnode & tr_cont_op = ops[base + 2u];
+        if (tr_cont_op.opcode != HTP_OP_CPY || !tr_cont_op.node || tr_cont_op.node->op != GGML_OP_CONT ||
+            tr_cont_op.inputs.size() != 1 || tr_cont_op.outputs.size() != 1) {
+            return false;
+        }
+        const ggml_tensor * tr_in      = tr_cont_op.src0();
+        const ggml_tensor * tokens_all = tr_cont_op.dst();
+        if (!tr_in || !tokens_all || tr_in->op != GGML_OP_TRANSPOSE || tr_in->view_src != conv_input ||
+            tr_in->view_offs != 0 || tokens_all->type != GGML_TYPE_F32 || !ggml_is_contiguous(tokens_all) ||
+            !ggml_hexagon_tensor_is_fuseable(tokens_all) ||
+            tokens_all->ne[0] != C || tokens_all->ne[1] != (int64_t) (3u + T) ||
+            tokens_all->ne[2] != 1 || tokens_all->ne[3] != 1) {
+            return false;
+        }
+
+        const ggml_tensor * snap_dst0 = nullptr;
+        const ggml_tensor * idx_base  = nullptr;
+        size_t snap_stride = 0;
+        const size_t st_bytes = (size_t) 3 * (size_t) C * sizeof(float);
+        for (uint32_t t = 0; t < T; ++t) {
+            const htp_opnode & gr_op   = ops[base + 3u + 3u * t + 0u];
+            const htp_opnode & cont_op = ops[base + 3u + 3u * t + 1u];
+            const htp_opnode & cpy_op  = ops[base + 3u + 3u * t + 2u];
+            if (gr_op.opcode   != HTP_OP_GET_ROWS || !gr_op.node   || gr_op.node->op   != GGML_OP_GET_ROWS) return false;
+            if (cont_op.opcode != HTP_OP_CPY      || !cont_op.node || cont_op.node->op != GGML_OP_CONT)     return false;
+            if (cpy_op.opcode  != HTP_OP_CPY      || !cpy_op.node  || cpy_op.node->op  != GGML_OP_CPY)      return false;
+            if (gr_op.inputs.size() != 2 || gr_op.outputs.size() != 1 ||
+                cont_op.inputs.size() != 1 || cont_op.outputs.size() != 1 ||
+                cpy_op.inputs.size() != 2 || cpy_op.outputs.size() != 1) {
+                return false;
+            }
+
+            if (gr_op.inputs[0] != tokens_all) return false;
+            const ggml_tensor * sidx      = gr_op.inputs[1];
+            const ggml_tensor * snap_rows = gr_op.dst();
+            if (!sidx || !snap_rows || sidx->type != GGML_TYPE_I32 || !ggml_is_contiguous(sidx) ||
+                sidx->ne[0] != 3 || sidx->ne[1] != 1 || sidx->ne[2] != 1 || sidx->ne[3] != 1) {
+                return false;
+            }
+            if (sidx->op != GGML_OP_VIEW || !sidx->view_src ||
+                strncmp(sidx->view_src->name, "conv_tree_snap_idx", 18) != 0 ||
+                sidx->view_src->type != GGML_TYPE_I32 || sidx->view_src->ne[0] != (int64_t) (3u * T) ||
+                sidx->view_offs != (size_t) (t * 3u) * sizeof(int32_t)) {
+                return false;
+            }
+            if (t == 0) {
+                idx_base = sidx->view_src;
+            } else if (sidx->view_src != idx_base) {
+                return false;
+            }
+            if (snap_rows->type != GGML_TYPE_F32 || !ggml_is_contiguous(snap_rows) ||
+                !ggml_hexagon_tensor_is_fuseable(snap_rows) ||
+                snap_rows->ne[0] != C || snap_rows->ne[1] != 3 || snap_rows->ne[2] != 1 || snap_rows->ne[3] != 1) {
+                return false;
+            }
+
+            const ggml_tensor * tr_snap = cont_op.src0();
+            const ggml_tensor * snap_t  = cont_op.dst();
+            if (!tr_snap || !snap_t || tr_snap->op != GGML_OP_TRANSPOSE || tr_snap->view_src != snap_rows ||
+                tr_snap->view_offs != 0 || snap_t->type != GGML_TYPE_F32 || !ggml_is_contiguous(snap_t) ||
+                !ggml_hexagon_tensor_is_fuseable(snap_t) ||
+                snap_t->ne[0] != 3 || snap_t->ne[1] != C || snap_t->ne[2] != 1 || snap_t->ne[3] != 1) {
+                return false;
+            }
+
+            const ggml_tensor * cpy_src = cpy_op.src0();
+            const ggml_tensor * cpy_dst = cpy_op.dst();
+            if (!cpy_src || !cpy_dst || !htp_same_tensor_data(cpy_src, snap_t) ||
+                cpy_src->type != GGML_TYPE_F32 || cpy_dst->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(cpy_dst) || (size_t) ggml_nelements(cpy_dst) != (size_t) 3u * (size_t) C) {
+                return false;
+            }
+
+            if (t == 0) {
+                snap_dst0 = cpy_dst;
+            } else {
+                const uint8_t * base_ptr = (const uint8_t *) snap_dst0->data;
+                const uint8_t * cur_ptr  = (const uint8_t *) cpy_dst->data;
+                if (cur_ptr <= base_ptr) return false;
+                if (t == 1) {
+                    snap_stride = (size_t) (cur_ptr - base_ptr);
+                    if (snap_stride < st_bytes || snap_stride > 0xffffffffu) return false;
+                } else {
+                    if ((size_t) (cur_ptr - base_ptr) != (size_t) t * snap_stride) return false;
+                }
+            }
+        }
+
+        const bool snap_inplace_x = (conv_dst->data == x_trans->data) && (conv_dst->nb[1] == x_trans->nb[0]);
+        if ((!snap_inplace_x && htp_tensors_overlap(conv_dst, x_trans)) || htp_tensors_overlap(conv_dst, kernel) ||
+            htp_tensors_overlap(conv_dst, state)) {
+            return false;
+        }
+        const uintptr_t snap_lo = (uintptr_t) snap_dst0->data;
+        const uintptr_t snap_hi = snap_lo + (size_t) (T - 1u) * snap_stride + st_bytes;
+        auto range_overlaps = [&](const ggml_tensor * t_chk) {
+            const uintptr_t t_lo = (uintptr_t) t_chk->data;
+            const uintptr_t t_hi = t_lo + ggml_nbytes(t_chk);
+            return snap_lo < t_hi && t_lo < snap_hi;
+        };
+        if (range_overlaps(conv_dst) || range_overlaps(x_trans) || range_overlaps(kernel)) {
+            return false;
+        }
+
+        const uint32_t max_hvx   = htp_session_n_hvx(sess);
+        const uint32_t n_hvx     = (uint32_t) std::min<int64_t>(max_hvx > 0 ? max_hvx : 1, C / 32);
+        const uint32_t c_per_hvx = (uint32_t) ((((size_t) C + n_hvx - 1u) / n_hvx + 31u) & ~31u);
+        const size_t w_raw_b    = (((size_t) c_per_hvx * 4u * sizeof(float) + 127u) & ~127u) + 128u;
+        const size_t w_T_b      = ((size_t) 4u * c_per_hvx * sizeof(float) + 127u) & ~127u;
+        const size_t st_raw_b   = (((size_t) c_per_hvx * 3u * sizeof(float) + 127u) & ~127u) + 128u;
+        const size_t seq_row_b  = ((size_t) c_per_hvx * sizeof(float) + 127u) & ~127u;
+        const size_t seq_T_b    = (size_t) (3u + T) * seq_row_b;
+        const size_t dst_b      = (size_t) T * seq_row_b;
+        const size_t snap_b     = ((size_t) c_per_hvx * 3u * sizeof(float) + 127u) & ~127u;
+        const size_t total_vtcm = (size_t) n_hvx * (w_raw_b + w_T_b + st_raw_b + seq_T_b + dst_b + 2u * snap_b);
+        if (total_vtcm > htp_session_vtcm_size(sess)) {
+            return false;
+        }
+
+        htp_ssm_conv_kernel_params new_kp = *sk;
+        new_kp.n_hvx       = n_hvx;
+        new_kp.direct      = 2u;
+        new_kp.snap_slots  = T;
+        new_kp.snap_stride = (uint32_t) snap_stride;
+        new_kp.vtcm_size   = (uint32_t) total_vtcm;
+
+        ops[base].opcode  = HTP_OP_SSM_CONV;
+        ops[base].inputs  = { x_trans, kernel, state };
+        ops[base].outputs = { conv_dst, snap_dst0 };
+        memset(ops[base].params, 0, sizeof(ops[base].params));
+        ops[base].set_kparams(new_kp);
+        for (unsigned int k = base + 1; k < n_ops; ++k) {
+            if (ops[k].node && ops[base].fused.size() < HTP_OP_MAX_FUSED) {
+                ops[base].fused.push_back(ops[k].node);
+            }
+            for (const auto * f : ops[k].fused) {
+                if (ops[base].fused.size() < HTP_OP_MAX_FUSED) {
+                    ops[base].fused.push_back(f);
+                }
+            }
+        }
+        n_ops = base + 1;
+        return true;
+    }
+
+    return false;
+}
+
 bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags) {
     if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) return false;
     if (htp_session_mdev_count(sess) > 1) return false;
     if (n_ops < 6) return false;
+
+    if (htp_fusion_try_fuse_conv_snap_tree(sess, ops, n_ops, op_flags)) {
+        return true;
+    }
 
     const unsigned int max_back = std::min<unsigned int>(n_ops, 34u);
     for (unsigned int back = 6; back <= max_back; back += 2) {
@@ -2677,7 +2970,8 @@ bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, str
         }
         const auto * ck = ops[base].kparams<htp_concat_kernel_params>();
         const auto * sk = ops[base + 1].kparams<htp_ssm_conv_kernel_params>();
-        if (ck->dim != 0 || sk->direct != 0 || sk->d_conv != 4 || sk->n_s != 1 || (sk->d_inner & 31u) != 0) {
+        if (ck->dim != 0 || sk->direct != 0 || (sk->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0 ||
+            sk->d_conv != 4 || sk->n_s != 1 || (sk->d_inner & 31u) != 0) {
             return false;
         }
         const uint32_t T = sk->n_t;

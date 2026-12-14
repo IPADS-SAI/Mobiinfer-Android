@@ -755,10 +755,10 @@ struct llm_graph_params {
         if (ubatch.n_tree_nodes != other.ubatch.n_tree_nodes) {
             return false;
         }
-        if (ubatch.n_tree_nodes > 0 &&
-            std::memcmp(ubatch.tree_parent, other.ubatch.tree_parent, ubatch.n_tree_nodes) != 0) {
-            return false;
-        }
+        // Note: tree_parent[] values are updated dynamically in set_input()
+        // (conv tree index tables, QSA dirty blocks, KQ mask, GDN & SSM_CONV op_params)
+        // so all tree topologies with the same n_tree_nodes reuse the exact same graph
+        // and Hexagon backend split cache entry.
 
         if (!can_reuse_ubatch) {
             return false;
