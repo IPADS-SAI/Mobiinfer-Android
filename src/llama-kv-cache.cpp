@@ -209,7 +209,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_v = !is_mla && n_embd_v_gqa > 0;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
@@ -272,7 +272,7 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
         ggml_backend_buffer_clear(buf, 0);
-        ctxs_bufs.emplace_back(std::move(ctx), buf);
+        ctxs_bufs.push_back({ buft, std::move(ctx), ggml_backend_buffer_ptr(buf) });
     }
 
     {
@@ -343,8 +343,10 @@ void llama_kv_cache::clear(bool data) {
     }
 
     if (data) {
-        for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+        for (auto & entry : ctxs_bufs) {
+            if (entry.buf) {
+                ggml_backend_buffer_clear(entry.buf.get(), 0);
+            }
         }
     }
 }
@@ -618,19 +620,86 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
-    for (const auto & [ctx, buf] : ctxs_bufs) {
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+    for (const auto & entry : ctxs_bufs) {
+        if (!entry.buf) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(entry.buf.get());
 
         if (hparams.no_alloc) {
-            GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
-            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            GGML_ASSERT(ggml_backend_buffer_get_base(entry.buf.get()) == nullptr);
+            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(entry.ctx.get(), buft);
         } else {
             // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
-            ret[buft] += ggml_backend_buffer_get_size(buf.get());
+            ret[buft] += ggml_backend_buffer_get_size(entry.buf.get());
         }
     }
 
     return ret;
+}
+
+size_t llama_kv_cache::release_buffers() {
+    if (hparams.no_alloc || evicted) {
+        return 0;
+    }
+
+    size_t freed = 0;
+    for (auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            freed += ggml_backend_buffer_get_size(entry.buf.get());
+            for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                t->data   = nullptr;
+                t->buffer = nullptr;
+            }
+            entry.buf.reset();
+        }
+    }
+
+    clear(false);
+    evicted = true;
+    ++buf_gen;
+
+    LLAMA_LOG_INFO("%s: released KV buffers (%.2f MiB freed)\n", __func__, freed / 1024.0 / 1024.0);
+    return freed;
+}
+
+bool llama_kv_cache::ensure_buffers() {
+    if (!evicted || hparams.no_alloc) {
+        return true;
+    }
+
+    for (auto & entry : ctxs_bufs) {
+        if (!entry.buf) {
+            ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), entry.buft);
+            if (!new_buf) {
+                LLAMA_LOG_ERROR("%s: failed to reallocate KV buffer for %s\n", __func__, ggml_backend_buft_name(entry.buft));
+                for (auto & prev : ctxs_bufs) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(prev.ctx.get()); t != nullptr; t = ggml_get_next_tensor(prev.ctx.get(), t)) {
+                        t->data   = nullptr;
+                        t->buffer = nullptr;
+                    }
+                    prev.buf.reset();
+                }
+                return false;
+            }
+            ggml_backend_buffer_clear(new_buf, 0);
+            entry.buf.reset(new_buf);
+        }
+    }
+
+    evicted = false;
+    ++buf_gen;
+
+    LLAMA_LOG_INFO("%s: reallocated KV buffers (%.2f MiB)\n", __func__, total_size() / 1024.0 / 1024.0);
+    return true;
+}
+
+bool llama_kv_cache::is_evicted() const {
+    return evicted;
+}
+
+uint64_t llama_kv_cache::buffer_generation() const {
+    return buf_gen;
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
@@ -1150,7 +1219,7 @@ ggml_type llama_kv_cache::type_k() const {
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers.empty() || !layers[0].v ? GGML_TYPE_COUNT : layers[0].v->type;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -1847,8 +1916,10 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
-    for (const auto & [_, buf] : ctxs_bufs) {
-        size += ggml_backend_buffer_get_size(buf.get());
+    for (const auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            size += ggml_backend_buffer_get_size(entry.buf.get());
+        }
     }
 
     return size;

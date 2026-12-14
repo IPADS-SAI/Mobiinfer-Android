@@ -801,6 +801,18 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Release backing backend buffers (e.g., after offloading session state to disk or under memory pressure)
+    // while keeping tensor descriptors so buffers can be reallocated on demand via llama_memory_ensure_buffers().
+    // Returns the number of backend buffer bytes freed.
+    LLAMA_API size_t llama_memory_release_buffers(llama_memory_t mem);
+
+    // Ensure backing backend buffers are resident (re-allocating after llama_memory_release_buffers()).
+    // Returns true on success.
+    LLAMA_API bool llama_memory_ensure_buffers(llama_memory_t mem);
+
+    // Check whether backing backend buffers are currently released.
+    LLAMA_API bool llama_memory_is_evicted(llama_memory_t mem);
+
     //
     // State / sessions
     //
@@ -911,7 +923,32 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// Serialize FP32 recurrent state matrices (e.g., Qwen4/Qwen3.5 GDN S states) in clamped FP16 to halve
+// fixed recurrent state footprint and disk I/O; auto-detected and upcast to FP32 on load.
+#define LLAMA_STATE_SEQ_FLAGS_COMPACT_RECURRENT 4
+
+// After saving sequence state to a file, release live memory backend buffers to reclaim KV + Indexer + GDN RAM.
+// Buffers are automatically reallocated on the next llama_state_seq_load_file[_ext] or llama_decode.
+#define LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS 8
+
     typedef uint32_t llama_state_seq_flags;
+
+    LLAMA_API size_t llama_state_seq_save_file_ext(
+            struct llama_context * ctx,
+                      const char * filepath,
+                    llama_seq_id   seq_id,
+               const llama_token * tokens,
+                          size_t   n_token_count,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_load_file_ext(
+            struct llama_context * ctx,
+                      const char * filepath,
+                    llama_seq_id   dest_seq_id,
+                     llama_token * tokens_out,
+                          size_t   n_token_capacity,
+                          size_t * n_token_count_out,
+           llama_state_seq_flags   flags);
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,

@@ -249,7 +249,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
         ggml_backend_buffer_clear(buf, 0);
         LLAMA_LOG_INFO("%s: %10s RS buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
-        ctxs_bufs.emplace_back(std::move(ctx), buf);
+        ctxs_bufs.push_back({ buft, std::move(ctx), ggml_backend_buffer_ptr(buf) });
     }
 
     {
@@ -279,8 +279,10 @@ void llama_memory_recurrent::clear(bool data) {
     used = 0;
 
     if (data) {
-        for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+        for (auto & entry : ctxs_bufs) {
+            if (entry.buf) {
+                ggml_backend_buffer_clear(entry.buf.get(), 0);
+            }
         }
     }
 
@@ -626,10 +628,76 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
-    for (const auto & [_, buf] : ctxs_bufs) {
-        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+    for (const auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            ret[ggml_backend_buffer_get_type(entry.buf.get())] += ggml_backend_buffer_get_size(entry.buf.get());
+        }
     }
     return ret;
+}
+
+size_t llama_memory_recurrent::release_buffers() {
+    if (evicted) {
+        return 0;
+    }
+
+    size_t freed = 0;
+    for (auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            freed += ggml_backend_buffer_get_size(entry.buf.get());
+            for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                t->data   = nullptr;
+                t->buffer = nullptr;
+            }
+            entry.buf.reset();
+        }
+    }
+
+    clear(false);
+    evicted = true;
+    ++buf_gen;
+
+    LLAMA_LOG_INFO("%s: released RS buffers (%.2f MiB freed)\n", __func__, freed / 1024.0 / 1024.0);
+    return freed;
+}
+
+bool llama_memory_recurrent::ensure_buffers() {
+    if (!evicted) {
+        return true;
+    }
+
+    for (auto & entry : ctxs_bufs) {
+        if (!entry.buf) {
+            ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), entry.buft);
+            if (!new_buf) {
+                LLAMA_LOG_ERROR("%s: failed to reallocate RS buffer for %s\n", __func__, ggml_backend_buft_name(entry.buft));
+                for (auto & prev : ctxs_bufs) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(prev.ctx.get()); t != nullptr; t = ggml_get_next_tensor(prev.ctx.get(), t)) {
+                        t->data   = nullptr;
+                        t->buffer = nullptr;
+                    }
+                    prev.buf.reset();
+                }
+                return false;
+            }
+            ggml_backend_buffer_clear(new_buf, 0);
+            entry.buf.reset(new_buf);
+        }
+    }
+
+    evicted = false;
+    ++buf_gen;
+
+    LLAMA_LOG_INFO("%s: reallocated RS buffers (%.2f MiB)\n", __func__, total_size() / 1024.0 / 1024.0);
+    return true;
+}
+
+bool llama_memory_recurrent::is_evicted() const {
+    return evicted;
+}
+
+uint64_t llama_memory_recurrent::buffer_generation() const {
+    return buf_gen;
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -941,8 +1009,10 @@ bool llama_memory_recurrent::get_can_shift() const {
 
 size_t llama_memory_recurrent::total_size() const {
     size_t size = 0;
-    for (const auto & [_, buf] : ctxs_bufs) {
-        size += ggml_backend_buffer_get_size(buf.get());
+    for (const auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            size += ggml_backend_buffer_get_size(entry.buf.get());
+        }
     }
 
     return size;
@@ -1066,19 +1136,17 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, flags);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    GGML_UNUSED(flags);
-
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
 
     bool res = true;
 
     res = res && state_read_meta(io, cell_count, seq_id);
-    res = res && state_read_data(io, cell_count);
+    res = res && state_read_data(io, cell_count, flags);
 
     if (!res) {
         if (seq_id == -1) {
@@ -1092,13 +1160,18 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     if (n_rs_seq != 0) {
         if (seq_id == -1) {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
+            for (auto & cell : cells) {
+                cell.n_snapshots = 0;
+            }
         } else {
             set_rs_idx(seq_id, 0);
-        }
-        // The serialized state is the logical current state, not the ring
-        // planes; never let a restore expose stale rollback slots.
-        for (auto & cell : cells) {
-            cell.n_snapshots = 0;
+            // The serialized state is the logical current state, not the ring
+            // planes; invalidate rollback slots only for the restored sequence.
+            for (auto & cell : cells) {
+                if (cell.has_seq_id(seq_id)) {
+                    cell.n_snapshots = 0;
+                }
+            }
         }
     }
 }
@@ -1122,9 +1195,11 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_state_seq_flags flags) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer;
+    const bool on_device   = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
+    const bool compact_s   = (flags & LLAMA_STATE_SEQ_FLAGS_COMPACT_RECURRENT) != 0 && !on_device;
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
@@ -1164,45 +1239,85 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
     }
 
     if (!s_trans) {
+        constexpr size_t kChunkElems = 65536;
+        std::vector<ggml_fp16_t> tmp_f16;
+        std::vector<float>       tmp_f32;
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
 
+            const size_t n_embd_s = hparams.n_embd_s();
+            const bool write_f16 = compact_s && s_l[il]->type == GGML_TYPE_F32;
+            const ggml_type wire_type = write_f16 ? GGML_TYPE_F16 : s_l[il]->type;
+
             // Write S tensor type
-            const int32_t s_type_i = (int32_t)s_l[il]->type;
+            const int32_t s_type_i = (int32_t) wire_type;
             io.write(&s_type_i, sizeof(s_type_i));
 
             // Write row size of S tensor
-            const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-            io.write(&s_size_row, sizeof(s_size_row));
+            const uint64_t s_size_row_wire = ggml_row_size(wire_type, n_embd_s);
+            const uint64_t s_size_row_live = ggml_row_size(s_l[il]->type, n_embd_s);
+            io.write(&s_size_row_wire, sizeof(s_size_row_wire));
 
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
             for (const auto & range : cell_ranges) {
-                if (s_snap_l[il] != nullptr && range.second > size) {
-                    const size_t n_embd_s = hparams.n_embd_s();
+                if (write_f16) {
+                    const size_t snap_row_bytes = s_snap_l[il] ? ggml_row_size(s_snap_l[il]->type, n_embd_s) : 0;
+                    for (uint32_t row = range.first; row < range.second; ++row) {
+                        if (s_snap_l[il] != nullptr && row >= size) {
+                            // Snapshot plane is already stored in FP16; stream directly.
+                            const uint32_t snap_row = row - size;
+                            io.write_tensor(s_snap_l[il], (size_t) snap_row * snap_row_bytes, snap_row_bytes);
+                        } else {
+                            // Quantize FP32 state row to clamped FP16 in bounded chunks.
+                            size_t elem_off = 0;
+                            while (elem_off < n_embd_s) {
+                                const size_t n_cur = std::min(kChunkElems, n_embd_s - elem_off);
+                                tmp_f32.resize(n_cur);
+                                tmp_f16.resize(n_cur);
+                                ggml_backend_tensor_get(s_l[il], tmp_f32.data(),
+                                        (size_t) row * s_size_row_live + elem_off * sizeof(float),
+                                        n_cur * sizeof(float));
+                                for (size_t j = 0; j < n_cur; ++j) {
+                                    const float v = std::clamp(tmp_f32[j], -65504.0f, 65504.0f);
+                                    tmp_f16[j] = ggml_fp32_to_fp16(v);
+                                }
+                                io.write(tmp_f16.data(), n_cur * sizeof(ggml_fp16_t));
+                                elem_off += n_cur;
+                            }
+                        }
+                    }
+                } else if (s_snap_l[il] != nullptr && range.second > size) {
+                    if (on_device) {
+                        throw std::runtime_error("cannot save FP16 rollback snapshot plane with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE");
+                    }
                     const size_t snap_row_bytes = ggml_row_size(s_snap_l[il]->type, n_embd_s);
-                    std::vector<ggml_fp16_t> tmp_f16;
-                    std::vector<float> tmp_f32;
                     for (uint32_t row = range.first; row < range.second; ++row) {
                         if (row < size) {
-                            io.write_tensor(s_l[il], (size_t) row * s_size_row, s_size_row);
+                            io.write_tensor(s_l[il], (size_t) row * s_size_row_live, s_size_row_live);
                         } else {
                             const uint32_t snap_row = row - size;
-                            tmp_f16.resize(n_embd_s);
-                            tmp_f32.resize(n_embd_s);
-                            ggml_backend_tensor_get(s_snap_l[il], tmp_f16.data(),
-                                    (size_t) snap_row * snap_row_bytes, snap_row_bytes);
-                            for (size_t j = 0; j < n_embd_s; ++j) {
-                                tmp_f32[j] = ggml_fp16_to_fp32(tmp_f16[j]);
+                            size_t elem_off = 0;
+                            while (elem_off < n_embd_s) {
+                                const size_t n_cur = std::min(kChunkElems, n_embd_s - elem_off);
+                                tmp_f16.resize(n_cur);
+                                tmp_f32.resize(n_cur);
+                                ggml_backend_tensor_get(s_snap_l[il], tmp_f16.data(),
+                                        (size_t) snap_row * snap_row_bytes + elem_off * sizeof(ggml_fp16_t),
+                                        n_cur * sizeof(ggml_fp16_t));
+                                for (size_t j = 0; j < n_cur; ++j) {
+                                    tmp_f32[j] = ggml_fp16_to_fp32(tmp_f16[j]);
+                                }
+                                io.write(tmp_f32.data(), n_cur * sizeof(float));
+                                elem_off += n_cur;
                             }
-                            io.write(tmp_f32.data(), n_embd_s * sizeof(float));
                         }
                     }
                 } else {
                     const size_t range_size = range.second - range.first;
-                    const size_t buf_size = range_size * s_size_row;
-                    io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                    const size_t buf_size = range_size * s_size_row_live;
+                    io.write_tensor(s_l[il], range.first * s_size_row_live, buf_size);
                 }
             }
         }
@@ -1335,7 +1450,8 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
     return true;
 }
 
-bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
+bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_state_seq_flags flags) {
+    const bool on_device = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
     uint32_t s_trans;
     uint32_t n_layer;
     io.read(&s_trans, sizeof(s_trans));
@@ -1398,16 +1514,24 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     }
 
     if (!s_trans) {
+        constexpr size_t kChunkElems = 65536;
+        std::vector<ggml_fp16_t> tmp_f16;
+        std::vector<float>       tmp_f32;
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers
             if (s_l[il] == nullptr) continue;
 
+            const size_t n_embd_s = hparams.n_embd_s();
+
             // Read type of value
             int32_t s_type_i_ref;
             io.read(&s_type_i_ref, sizeof(s_type_i_ref));
-            const int32_t s_type_i = (int32_t)s_l[il]->type;
+            const int32_t s_type_i = (int32_t) s_l[il]->type;
 
-            if (s_type_i != s_type_i_ref) {
+            const bool upcast_f16_to_f32 =
+                !on_device && s_l[il]->type == GGML_TYPE_F32 && s_type_i_ref == (int32_t) GGML_TYPE_F16;
+
+            if (s_type_i != s_type_i_ref && !upcast_f16_to_f32) {
                 LLAMA_LOG_ERROR("%s: mismatched s type (%d != %d, layer %d)\n", __func__, s_type_i, s_type_i_ref, il);
                 return false;
             }
@@ -1415,15 +1539,38 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             // Read row size of value
             uint64_t s_size_row_ref;
             io.read(&s_size_row_ref, sizeof(s_size_row_ref));
-            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-            if (s_size_row != s_size_row_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row, (size_t) s_size_row_ref, il);
+            const ggml_type expected_wire_type = upcast_f16_to_f32 ? GGML_TYPE_F16 : s_l[il]->type;
+            const size_t s_size_row_wire = ggml_row_size(expected_wire_type, n_embd_s);
+            const size_t s_size_row_live = ggml_row_size(s_l[il]->type, n_embd_s);
+            if (s_size_row_wire != s_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row_wire, (size_t) s_size_row_ref, il);
                 return false;
             }
 
             if (cell_count) {
-                // Read and set the values for the whole cell range
-                io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
+                if (upcast_f16_to_f32) {
+                    // Upcast compact FP16 serialized state back into FP32 live tensor in bounded chunks.
+                    for (uint32_t c = 0; c < cell_count; ++c) {
+                        const uint32_t dst_row = head + c;
+                        size_t elem_off = 0;
+                        while (elem_off < n_embd_s) {
+                            const size_t n_cur = std::min(kChunkElems, n_embd_s - elem_off);
+                            tmp_f16.resize(n_cur);
+                            tmp_f32.resize(n_cur);
+                            io.read(tmp_f16.data(), n_cur * sizeof(ggml_fp16_t));
+                            for (size_t j = 0; j < n_cur; ++j) {
+                                tmp_f32[j] = ggml_fp16_to_fp32(tmp_f16[j]);
+                            }
+                            ggml_backend_tensor_set(s_l[il], tmp_f32.data(),
+                                    (size_t) dst_row * s_size_row_live + elem_off * sizeof(float),
+                                    n_cur * sizeof(float));
+                            elem_off += n_cur;
+                        }
+                    }
+                } else {
+                    // Read and set the values for the whole cell range
+                    io.read_tensor(s_l[il], head * s_size_row_live, cell_count * s_size_row_live);
+                }
             }
         }
     } else {

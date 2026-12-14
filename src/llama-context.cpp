@@ -573,6 +573,10 @@ void llama_context::sched_reserve() {
 
     llama_memory_context_ptr mctx;
     if (memory) {
+        if (memory->is_evicted() && !memory->ensure_buffers()) {
+            throw std::runtime_error("failed to reallocate evicted memory buffers during sched_reserve");
+        }
+        mem_buf_gen_prev = memory->buffer_generation();
         LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
         mctx = memory->init_full();
         if (!mctx) {
@@ -1743,6 +1747,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (moe_slots) {
         moe_slots->ensure_unparked();
     }
+    if (memory) {
+        if (memory->is_evicted() && !memory->ensure_buffers()) {
+            LLAMA_LOG_ERROR("%s: failed to reallocate evicted memory buffers\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+        const uint64_t mem_gen = memory->buffer_generation();
+        if (mem_gen != mem_buf_gen_prev) {
+            gf_res_prev->reset();
+            mem_buf_gen_prev = mem_gen;
+        }
+    }
     // 前向探针：见上面 fw_probe_guard 的说明。默认关闭，零开销。
     static const bool fw_probe = [] {
         const char * p = std::getenv("LLAMA_FW_PROBE");
@@ -2328,6 +2344,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
     output_swaps.clear();
+
+    if (memory && memory->is_evicted()) {
+        if (!memory->ensure_buffers()) {
+            LLAMA_LOG_ERROR("%s: failed to reallocate evicted memory buffers before decode\n", __func__);
+            return -2;
+        }
+        gf_res_prev->reset();
+        mem_buf_gen_prev = memory->buffer_generation();
+    }
 
     sched_reserve();
 
@@ -3646,9 +3671,27 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        write(temp_buffer.data(), temp_buffer.size());
+        if (size == 0) {
+            return;
+        }
+        // Fast zero-copy path for host-backed tensors (CPU / HTP-HOST): write directly without extra heap copy.
+        if (tensor->buffer != nullptr && ggml_backend_buffer_is_host(tensor->buffer) && tensor->data != nullptr) {
+            write((const uint8_t *) tensor->data + offset, size);
+            return;
+        }
+        // Bounded chunk streaming (<= 4 MiB) to avoid large transient heap spikes under mobile memory pressure.
+        constexpr size_t kChunkBytes = 4 * 1024 * 1024;
+        const size_t buf_cap = std::min(size, kChunkBytes);
+        if (temp_buffer.size() < buf_cap) {
+            temp_buffer.resize(buf_cap);
+        }
+        size_t done = 0;
+        while (done < size) {
+            const size_t cur = std::min(buf_cap, size - done);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + done, cur);
+            write(temp_buffer.data(), cur);
+            done += cur;
+        }
     }
 
     size_t n_bytes() override {
@@ -3671,9 +3714,27 @@ public:
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        read(temp_buffer.data(), size);
-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        if (size == 0) {
+            return;
+        }
+        // Fast zero-copy path for host-backed tensors (CPU / HTP-HOST): read directly without extra heap copy.
+        if (tensor->buffer != nullptr && ggml_backend_buffer_is_host(tensor->buffer) && tensor->data != nullptr) {
+            read((uint8_t *) tensor->data + offset, size);
+            return;
+        }
+        // Bounded chunk streaming (<= 4 MiB) to avoid large transient heap spikes on restore.
+        constexpr size_t kChunkBytes = 4 * 1024 * 1024;
+        const size_t buf_cap = std::min(size, kChunkBytes);
+        if (temp_buffer.size() < buf_cap) {
+            temp_buffer.resize(buf_cap);
+        }
+        size_t done = 0;
+        while (done < size) {
+            const size_t cur = std::min(buf_cap, size - done);
+            read(temp_buffer.data(), cur);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset + done, cur);
+            done += cur;
+        }
     }
 
     size_t n_bytes() override {
@@ -4070,7 +4131,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     return true;
 }
 
-size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags) {
     llama_file file(filepath, "rb");
 
     // version checks
@@ -4093,42 +4154,74 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             return 0;
         }
 
-        file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
-        *n_token_count_out = n_token_count;
+        if (n_token_count > 0 && tokens_out != nullptr) {
+            file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
+        } else if (n_token_count > 0) {
+            file.seek(sizeof(llama_token) * n_token_count, SEEK_CUR);
+        }
+        if (n_token_count_out != nullptr) {
+            *n_token_count_out = n_token_count;
+        }
     }
 
     // restore the context state
     {
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
-        const size_t nread = state_seq_read_data(io, seq_id, 0);
+        const size_t nread = state_seq_read_data(io, seq_id, flags);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
         GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+        const size_t expected_toks = n_token_count_out ? *n_token_count_out : 0;
+        if (n_token_count_out != nullptr) {
+            GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * expected_toks == file.tell());
+        }
     }
 
     return file.tell();
 }
 
-size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    llama_file file(filepath, "wb");
+size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags) {
+    const std::string tmp_path = std::string(filepath) + ".tmp";
+    size_t res = 0;
 
-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
-    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+    try {
+        {
+            llama_file file(tmp_path.c_str(), "wb");
 
-    // save the prompt
-    file.write_u32((uint32_t) n_token_count);
-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+            file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+            file.write_u32(LLAMA_STATE_SEQ_VERSION);
 
-    // save the context state using stream saving
-    llama_io_write_file io(&file);
-    state_seq_write_data(io, seq_id, 0);
+            // save the prompt
+            file.write_u32((uint32_t) n_token_count);
+            if (n_token_count > 0) {
+                file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+            }
 
-    const size_t res = file.tell();
-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+            // save the context state using stream saving
+            llama_io_write_file io(&file);
+            state_seq_write_data(io, seq_id, flags);
+
+            res = file.tell();
+            GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+        }
+
+        if (std::rename(tmp_path.c_str(), filepath) != 0) {
+            std::remove(tmp_path.c_str());
+            throw std::runtime_error(format("failed to atomically rename '%s' to '%s'", tmp_path.c_str(), filepath));
+        }
+    } catch (...) {
+        std::remove(tmp_path.c_str());
+        throw;
+    }
+
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS) != 0 && memory != nullptr) {
+        memory->release_buffers();
+        gf_res_prev->reset();
+        mem_buf_gen_prev = memory->buffer_generation();
+    }
 
     return res;
 }
@@ -4171,6 +4264,13 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     }
 
     if (memory) {
+        if (memory->is_evicted()) {
+            if (!memory->ensure_buffers()) {
+                throw std::runtime_error("failed to reallocate memory buffers before state_read");
+            }
+            gf_res_prev->reset();
+            mem_buf_gen_prev = memory->buffer_generation();
+        }
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
         memory->state_read(io);
@@ -4193,6 +4293,13 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        if (memory->is_evicted()) {
+            if (!memory->ensure_buffers()) {
+                throw std::runtime_error("failed to reallocate memory buffers before state_seq_read");
+            }
+            gf_res_prev->reset();
+            mem_buf_gen_prev = memory->buffer_generation();
+        }
         memory->state_read(io, seq_id, flags);
     }
 
@@ -5238,6 +5345,30 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+size_t llama_memory_release_buffers(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    return mem->release_buffers();
+}
+
+bool llama_memory_ensure_buffers(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->ensure_buffers();
+}
+
+bool llama_memory_is_evicted(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->is_evicted();
+}
+
 // llama state API
 
 // deprecated
@@ -5334,21 +5465,29 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
+    return llama_state_seq_save_file_ext(ctx, filepath, seq_id, tokens, n_token_count, 0);
+}
+
+size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    return llama_state_seq_load_file_ext(ctx, filepath, dest_seq_id, tokens_out, n_token_capacity, n_token_count_out, 0);
+}
+
+size_t llama_state_seq_save_file_ext(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags) {
     ctx->synchronize();
 
     try {
-        return ctx->state_seq_save_file(seq_id, filepath, tokens, n_token_count);
+        return ctx->state_seq_save_file(seq_id, filepath, tokens, n_token_count, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving sequence state file: %s\n", __func__, err.what());
         return 0;
     }
 }
 
-size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+size_t llama_state_seq_load_file_ext(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags) {
     ctx->synchronize();
 
     try {
-        return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+        return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
         return 0;
