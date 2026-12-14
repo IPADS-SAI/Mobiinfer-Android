@@ -540,6 +540,14 @@ target_include_directories(test-moe-shared-pf-dec-pool PRIVATE
 llama_test(test-moe-shared-pf-dec-pool)
 set_tests_properties(test-moe-shared-pf-dec-pool PROPERTIES TIMEOUT 10)
 
+add_executable(test-dspark-shortlist test-dspark-shortlist.cpp)
+target_include_directories(test-dspark-shortlist PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+target_link_libraries(test-dspark-shortlist PRIVATE llama llama-common)
+llama_test(test-dspark-shortlist)
+set_tests_properties(test-dspark-shortlist PROPERTIES TIMEOUT 30)
+
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     add_executable(test-server-e2e-smoke
         test-server-e2e-smoke.cpp

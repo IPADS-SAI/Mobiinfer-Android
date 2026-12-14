@@ -67,7 +67,9 @@ bool llama_model_dflash_a4_supported(const struct llama_model * model) {
         return false;
     }
     const auto * model_dflash = static_cast<const llama_model_dflash *>(model);
-    return model_dflash->dspark_markov_w1 != nullptr && model_dflash->dspark_markov_w2 != nullptr;
+    return model_dflash->dspark_markov_w1 != nullptr &&
+           model_dflash->dspark_markov_w2 != nullptr &&
+           model_dflash->dflash_shortlist_ids == nullptr;
 }
 
 bool llama_dflash_a4_supported(const struct llama_context * ctx_dft) {
@@ -313,20 +315,51 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     //
     // TODO: only Qwen3-style backbones are supported for now; other backbones (e.g. Gemma4)
     //       need their own conversion path and graph tweaks
-    const struct ggml_tensor * markov_meta = ml->get_tensor_meta("markov_w1.weight");
+    const struct ggml_tensor * markov_meta   = ml->get_tensor_meta("markov_w1.weight");
+    const struct ggml_tensor * selector_meta = ml->get_tensor_meta("selector_hidden.weight");
+    if (markov_meta && selector_meta) {
+        throw std::runtime_error("DFlash model cannot carry both DSpark Markov head and DFlash2 selector weights");
+    }
+
     if (markov_meta) {
         const int64_t dspark_markov_rank = markov_meta->ne[0];
+        if (dspark_markov_rank <= 0) {
+            throw std::runtime_error("DSpark markov_w1.weight has invalid rank");
+        }
 
+        // Create markov_w1 first so llama_model_base::create_tensor knows this is a DSpark model
+        // and keeps dflash_shortlist_ids on the output device (avoiding per-step host/device splits).
         dspark_markov_w1 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab }, 0);
-        dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab }, 0);
+
+        const struct ggml_tensor * sl_meta = ml->get_tensor_meta("dflash_shortlist.ids");
+        int64_t n_w2_vocab = n_vocab;
+        if (sl_meta != nullptr) {
+            if (sl_meta->type != GGML_TYPE_I32 ||
+                    sl_meta->ne[0] <= 0 || sl_meta->ne[0] > n_vocab ||
+                    sl_meta->ne[1] != 1 || sl_meta->ne[2] != 1 || sl_meta->ne[3] != 1) {
+                throw std::runtime_error("DSpark dflash_shortlist.ids must be 1D I32 with 1 <= ne[0] <= n_vocab");
+            }
+            const int64_t n_sl = sl_meta->ne[0];
+            dflash_shortlist_ids = create_tensor(tn(LLM_TENSOR_DFLASH_SHORTLIST_IDS, "ids"), { n_sl }, 0);
+            output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_sl }, 0);
+            n_w2_vocab = n_sl;
+            LLAMA_LOG_INFO("%s: DSpark shortlist draft head: %lld / %lld vocab\n", __func__,
+                    (long long) n_sl, (long long) n_vocab);
+        } else if (ml->get_tensor_meta("output.weight") != nullptr) {
+            output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, 0);
+            LLAMA_LOG_INFO("%s: DSpark dedicated full-vocab draft head loaded (%lld vocab)\n", __func__,
+                    (long long) n_vocab);
+        }
+
+        dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_w2_vocab }, 0);
 
         dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + dspark_markov_rank, 1 }, 0);
         dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
 
-        LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld)\n", __func__, (long long) dspark_markov_rank);
+        LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld, w2_vocab = %lld)\n", __func__,
+                (long long) dspark_markov_rank, (long long) n_w2_vocab);
     }
 
-    const struct ggml_tensor * selector_meta = ml->get_tensor_meta("selector_hidden.weight");
     if (selector_meta) {
         const int64_t rank = hparams.dflash_selector_rank;
         if (rank <= 0 || hparams.dflash_block_size <= 0 || hparams.dflash_selector_top_k <= 0 ||
@@ -467,17 +500,35 @@ llama_model_dflash::graph<true>::graph(const llama_model & model, const llm_grap
 // head_k candidate rows, base->ne[1] is smaller than the block, so the anchor view must use this.
 static void build_dspark_markov_head(
         llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
+        ggml_tensor * base_logits,
         int64_t n_chain, bool conf_channel, int64_t n_block_rows = 0) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
-    ggml_tensor * w1 = model.dspark_markov_w1;
-    ggml_tensor * w2 = model.dspark_markov_w2;
+    ggml_tensor * w1     = model.dspark_markov_w1;
+    ggml_tensor * w2     = model.dspark_markov_w2;
+    ggml_tensor * sl_ids = model.dflash_shortlist_ids;
+    const bool use_shortlist = sl_ids != nullptr;
     GGML_ASSERT(w1 && w2 && model.dspark_conf_proj && "DSpark markov/confidence weights not loaded");
 
-    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
-    const int64_t n_vocab = base->ne[0];
-    const int64_t n_tok   = base->ne[1];
+    ggml_tensor * base = base_logits; // [n_head_vocab, n_tokens]
+    GGML_ASSERT(base != nullptr);
+    const int64_t n_head_vocab = base->ne[0];
+    const int64_t n_tok        = base->ne[1];
+    const int64_t n_vocab      = (int64_t) model.vocab.n_tokens();
+
+    GGML_ASSERT(w1->ne[1] == n_vocab && "DSpark markov_w1 must cover full vocab");
+    if (use_shortlist) {
+        GGML_ASSERT(n_chain == 0 && "DSpark shortlist head does not support partial A4 chains");
+        GGML_ASSERT(sl_ids->type == GGML_TYPE_I32);
+        GGML_ASSERT(sl_ids->ne[0] > 0 && sl_ids->ne[0] <= n_vocab);
+        GGML_ASSERT(sl_ids->ne[1] == 1 && sl_ids->ne[2] == 1 && sl_ids->ne[3] == 1);
+        GGML_ASSERT(n_head_vocab == sl_ids->ne[0] && "DSpark shortlist logits dim mismatch");
+        GGML_ASSERT(w2->ne[1]    == sl_ids->ne[0] && "DSpark shortlist markov_w2 dim mismatch");
+    } else {
+        GGML_ASSERT(n_head_vocab == n_vocab);
+        GGML_ASSERT(w2->ne[1]    == n_vocab);
+    }
 
     const auto it = model.gguf_kv.find("dflash.block_size");
     GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
@@ -495,24 +546,27 @@ static void build_dspark_markov_head(
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const int64_t n_rows_blk   = n_block_rows > 0 ? n_block_rows : block_drafts;
     const size_t  token_stride = (size_t) n_rows_blk * tokens->nb[0];
-    const size_t base_stride = (size_t) block_drafts * base->nb[1];
+    const size_t  base_stride  = (size_t) block_drafts * base->nb[1];
 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
     prev = ggml_cont_1d(ctx0, prev, n_blocks);
 
     // confidence head input: predicts per-position acceptance
     ggml_tensor * conf_inp = res->t_embd; // [n_embd, n_tok]
+    ggml_tensor * sl_2d    = use_shortlist ? ggml_reshape_2d(ctx0, sl_ids, 1, n_head_vocab) : nullptr;
 
-    ggml_tensor * cat      = nullptr;
-    ggml_tensor * cat_conf = nullptr;
+    ggml_tensor * cat        = nullptr;
+    ggml_tensor * cat_conf   = nullptr;
+    ggml_tensor * cat_ids    = nullptr;
+    ggml_tensor * cat_logits = nullptr;
 
     // TODO: the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
     const int64_t n_chained = n_chain > 0 ? std::min<int64_t>(n_chain, block_drafts) : block_drafts;
 
     for (int64_t i = 0; i < block_drafts; ++i) {
-        // position i of every block: strided view [n_vocab, n_blocks]
-        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+        // position i of every block: strided view [n_head_vocab, n_blocks]
+        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_head_vocab, n_blocks, base_stride, i*base->nb[1]);
 
         // G2-A4: rows beyond the proposal rows keep their unbiased base logits (pool "base" rows)
         if (i >= n_chained) {
@@ -521,10 +575,8 @@ static void build_dspark_markov_head(
         }
 
         ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev);   // [R, n_blocks]
-        ggml_tensor * bias    = ggml_mul_mat(ctx0, w2, w1_prev); // [n_vocab, n_blocks]
+        ggml_tensor * bias    = ggml_mul_mat(ctx0, w2, w1_prev); // [n_head_vocab, n_blocks]
         ggml_tensor * col     = ggml_add(ctx0, base_i, bias);
-
-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
 
         if (conf_channel) {
             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
@@ -540,15 +592,31 @@ static void build_dspark_markov_head(
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (i + 1 < n_chained) {
-            prev = ggml_argmax(ctx0, col);
+        if (use_shortlist) {
+            // Map local shortlist argmax [0, n_sl) back to global vocab IDs [0, n_vocab)
+            // for both the next step's full-vocab markov_w1 lookup and the compact token output.
+            ggml_tensor * local_idx  = ggml_argmax(ctx0, col); // I32 [n_blocks]
+            ggml_tensor * global_id  = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, sl_2d, local_idx), n_blocks);
+            ggml_tensor * col_rows   = ggml_reshape_3d(ctx0, col, 1, n_head_vocab, n_blocks);
+            ggml_tensor * best_logit = ggml_reshape_1d(ctx0,
+                    ggml_get_rows(ctx0, col_rows, ggml_reshape_2d(ctx0, local_idx, 1, n_blocks)), n_blocks);
+
+            ggml_tensor * gid_col   = ggml_reshape_2d(ctx0, global_id,  1, n_blocks);
+            ggml_tensor * logit_col = ggml_reshape_2d(ctx0, best_logit, 1, n_blocks);
+            cat_ids    = cat_ids    ? ggml_concat(ctx0, cat_ids,    gid_col,   0) : gid_col;
+            cat_logits = cat_logits ? ggml_concat(ctx0, cat_logits, logit_col, 0) : logit_col;
+
+            if (i + 1 < n_chained) {
+                prev = global_id;
+            }
+        } else {
+            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+
+            if (i + 1 < n_chained) {
+                prev = ggml_argmax(ctx0, col);
+            }
         }
     }
-
-    // cat is position-major; restore ubatch block-major order
-    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
-    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
 
     if (conf_channel) {
         GGML_ASSERT(cat_conf != nullptr);
@@ -562,8 +630,26 @@ static void build_dspark_markov_head(
         ggml_build_forward_expand(g.gf, conf);
     }
 
-    res->t_logits = out;
-    ggml_build_forward_expand(g.gf, out);
+    if (use_shortlist) {
+        GGML_ASSERT(cat_ids != nullptr && cat_logits != nullptr);
+        // cat_ids / cat_logits have shape [block_drafts, n_blocks]: position varies fastest,
+        // which is already ubatch block-major order when flattened to [n_tok].
+        ggml_tensor * out_ids    = ggml_reshape_1d(ctx0, cat_ids,    n_tok);
+        ggml_tensor * out_logits = ggml_reshape_1d(ctx0, cat_logits, n_tok);
+        res->t_logits           = nullptr;
+        res->t_dspark_sl_tokens = out_ids;
+        res->t_dspark_sl_logits = out_logits;
+        ggml_build_forward_expand(g.gf, out_ids);
+        ggml_build_forward_expand(g.gf, out_logits);
+    } else {
+        // cat is position-major; restore ubatch block-major order
+        ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_head_vocab, n_blocks, block_drafts);
+        out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+        out = ggml_reshape_2d(ctx0, out, n_head_vocab, n_tok);
+
+        res->t_logits = out;
+        ggml_build_forward_expand(g.gf, out);
+    }
 }
 
 // G2-A4 pool arm: restricted draft LM head + in-pool Markov chain.
@@ -1424,7 +1510,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         // G2-A4: only the proposal rows run the chain (in the A4 full arm the head above already
         // only produced those rows), and the pre-norm channel is repurposed for the aux-hidden/z
         // packing instead of the confidence broadcast.
-        build_dspark_markov_head(*this, model, inp_tokens,
+        ggml_tensor * dspark_base = a4_arm ? res->t_logits : selector_logits;
+        build_dspark_markov_head(*this, model, inp_tokens, dspark_base,
                 a4_arm ? params.a4_head_k : 0, /*conf_channel=*/ !a4_arm,
                 a4_arm ? params.a4_block_rows : 0);
     }

@@ -1009,6 +1009,7 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    dspark_sl.async_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1286,6 +1287,26 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     output_reorder();
 
+    if (dspark_sl.valid) {
+        if (dspark_sl.async_pending) {
+            synchronize();
+        }
+        try {
+            const int64_t row = output_resolve_row(idx);
+            if (row < 0 || (size_t) row >= dspark_sl.tokens.size()) {
+                return LLAMA_TOKEN_NULL;
+            }
+            const llama_token tok = dspark_sl.tokens[row];
+            if (tok < 0 || tok >= (llama_token) model.vocab.n_tokens()) {
+                return LLAMA_TOKEN_NULL;
+            }
+            return tok;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid DSpark shortlist token id %d, reason: %s\n", __func__, idx, err.what());
+            return LLAMA_TOKEN_NULL;
+        }
+    }
+
     if (!sampling.sampled.has_data()) {
         return LLAMA_TOKEN_NULL;
     }
@@ -1302,6 +1323,22 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
 
 float * llama_context::get_sampled_probs_ith(int32_t idx) {
     output_reorder();
+
+    if (dspark_sl.valid) {
+        if (dspark_sl.async_pending) {
+            synchronize();
+        }
+        try {
+            const int64_t row = output_resolve_row(idx);
+            if (row < 0 || (size_t) row >= dspark_sl.probs.size()) {
+                return nullptr;
+            }
+            return &dspark_sl.probs[row];
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid DSpark shortlist probs id %d, reason: %s\n", __func__, idx, err.what());
+            return nullptr;
+        }
+    }
 
     if (!sampling.probs.has_data()) {
         return nullptr;
@@ -1322,6 +1359,22 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
 float * llama_context::get_sampled_logits_ith(int32_t idx) {
     output_reorder();
 
+    if (dspark_sl.valid) {
+        if (dspark_sl.async_pending) {
+            synchronize();
+        }
+        try {
+            const int64_t row = output_resolve_row(idx);
+            if (row < 0 || (size_t) row >= dspark_sl.logits.size()) {
+                return nullptr;
+            }
+            return &dspark_sl.logits[row];
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid DSpark shortlist logits id %d, reason: %s\n", __func__, idx, err.what());
+            return nullptr;
+        }
+    }
+
     if (!sampling.logits.has_data()) {
         return nullptr;
     }
@@ -1341,6 +1394,20 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
 const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
     output_reorder();
 
+    if (dspark_sl.valid) {
+        if (dspark_sl.async_pending) {
+            synchronize();
+        }
+        try {
+            const int64_t row = output_resolve_row(idx);
+            if (row >= 0 && (size_t) row < dspark_sl.tokens.size()) {
+                return &dspark_sl.tokens[row];
+            }
+        } catch (const std::exception & err) {
+            GGML_UNUSED(err);
+        }
+    }
+
     try {
         const int64_t row = output_resolve_row(idx);
         if (sampling.candidates.has_data() &&
@@ -1358,6 +1425,16 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 
 size_t llama_context::get_sampled_candidates_count(int32_t idx) {
     output_reorder();
+
+    if (dspark_sl.valid) {
+        try {
+            const int64_t row = output_resolve_row(idx);
+            return (row >= 0 && (size_t) row < dspark_sl.tokens.size()) ? 1 : 0;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid DSpark shortlist candidates count id %d, reason: %s\n", __func__, idx, err.what());
+            return 0;
+        }
+    }
 
     if (!sampling.candidates.has_data()) {
         return 0;
@@ -1378,6 +1455,16 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
     output_reorder();
 
+    if (dspark_sl.valid) {
+        try {
+            const int64_t row = output_resolve_row(idx);
+            return (row >= 0 && (size_t) row < dspark_sl.logits.size()) ? 1 : 0;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid DSpark shortlist logits count id %d, reason: %s\n", __func__, idx, err.what());
+            return 0;
+        }
+    }
+
     if (!sampling.logits.has_data()) {
         return model.vocab.n_tokens();
     }
@@ -1396,6 +1483,16 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
 
 size_t llama_context::get_sampled_probs_count(int32_t idx) {
     output_reorder();
+
+    if (dspark_sl.valid) {
+        try {
+            const int64_t row = output_resolve_row(idx);
+            return (row >= 0 && (size_t) row < dspark_sl.probs.size()) ? 1 : 0;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid DSpark shortlist probs count id %d, reason: %s\n", __func__, idx, err.what());
+            return 0;
+        }
+    }
 
     if (!sampling.probs.has_data()) {
         return 0;
@@ -2481,6 +2578,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 int llama_context::encode(const llama_batch & batch_inp) {
     dflash_sel.valid = false;
+    dspark_sl.valid  = false;
 
     // MTP hook batches carry both token (next-token id) and embd (h_pre_norm row),
     // so accept either present rather than requiring exactly one.
@@ -2828,6 +2926,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
 
     dflash_sel.valid = false;
+    dspark_sl.valid  = false;
 
     if (batch_inp.n_tokens == 0) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2843,6 +2942,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (!ok) {
                 ctx->aux_decode_abort();
                 ctx->dflash_sel.valid = false;
+                ctx->dspark_sl.valid  = false;
             }
         }
     } aux_guard{this};
@@ -3282,6 +3382,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
 
+        if (res->get_dspark_sl_tokens() != nullptr && n_outputs > 0) {
+            if (!extract_dspark_sl(res, ubatch, n_outputs, n_outputs_prev, n_outputs_all)) {
+                LLAMA_LOG_ERROR("%s: failed to extract DSpark shortlist outputs\n", __func__);
+                return -1;
+            }
+        }
+
         // Copy backend sampling output if this ubatch produced any sampling tensors.
         if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
             const auto seq_to_output_row = build_seq_to_output_row(ubatch, n_outputs_prev);
@@ -3379,7 +3486,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits        = true;
+    bool has_logits        = !(model.arch == LLM_ARCH_DFLASH &&
+                               model.dspark_markov_w1 != nullptr &&
+                               model.dflash_shortlist_ids != nullptr);
     bool has_embd          = cparams.embeddings;
     bool has_embd_pre_norm = cparams.embeddings_pre_norm;
 
@@ -3754,6 +3863,87 @@ bool llama_context::extract_dflash_sel(const llm_graph_result * res, const llama
     return true;
 }
 
+bool llama_context::extract_dspark_sl(
+        const llm_graph_result * res,
+        const llama_ubatch & ubatch,
+        int64_t n_outputs,
+        int64_t n_outputs_prev,
+        int64_t n_outputs_all) {
+    ggml_tensor * t_tok = res->get_dspark_sl_tokens();
+    ggml_tensor * t_log = res->get_dspark_sl_logits();
+    if (t_tok == nullptr || t_log == nullptr || n_outputs <= 0 || n_outputs_all <= 0) {
+        dspark_sl.valid = false;
+        return false;
+    }
+    if (t_tok->type != GGML_TYPE_I32 || t_log->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(t_tok) || !ggml_is_contiguous(t_log) ||
+        ggml_nelements(t_tok) != (int64_t) ubatch.n_tokens ||
+        ggml_nelements(t_log) != (int64_t) ubatch.n_tokens ||
+        n_outputs > (int64_t) ubatch.n_tokens ||
+        n_outputs_prev + n_outputs > n_outputs_all) {
+        dspark_sl.valid = false;
+        return false;
+    }
+
+    ggml_backend_t b_tok = sched_tensor_backend(sched.get(), t_tok);
+    ggml_backend_t b_log = sched_tensor_backend(sched.get(), t_log);
+    if (b_tok == nullptr || b_log == nullptr) {
+        dspark_sl.valid = false;
+        return false;
+    }
+
+    // Drain any prior unconsumed async readback before resizing/writing host vectors.
+    if (dspark_sl.async_pending) {
+        synchronize();
+    }
+
+    if (n_outputs_prev == 0 || (int64_t) dspark_sl.tokens.size() < n_outputs_all) {
+        dspark_sl.tokens.resize((size_t) n_outputs_all, LLAMA_TOKEN_NULL);
+        dspark_sl.logits.resize((size_t) n_outputs_all, 0.0f);
+        dspark_sl.probs .resize((size_t) n_outputs_all, 1.0f);
+    }
+
+    bool prefix_outputs = (n_outputs == (int64_t) ubatch.n_tokens);
+    if (!prefix_outputs && ubatch.output != nullptr) {
+        prefix_outputs = true;
+        for (int64_t i = 0; i < n_outputs; ++i) {
+            if (!ubatch.output[i]) {
+                prefix_outputs = false;
+                break;
+            }
+        }
+    }
+
+    if (prefix_outputs) {
+        ggml_backend_tensor_get_async(b_tok, t_tok, dspark_sl.tokens.data() + n_outputs_prev, 0, (size_t) n_outputs * sizeof(llama_token));
+        ggml_backend_tensor_get_async(b_log, t_log, dspark_sl.logits.data() + n_outputs_prev, 0, (size_t) n_outputs * sizeof(float));
+        std::fill_n(dspark_sl.probs.data() + n_outputs_prev, (size_t) n_outputs, 1.0f);
+        dspark_sl.async_pending = true;
+    } else {
+        std::vector<llama_token> all_tok(ubatch.n_tokens);
+        std::vector<float>       all_log(ubatch.n_tokens);
+        ggml_backend_tensor_get_async(b_tok, t_tok, all_tok.data(), 0, (size_t) ubatch.n_tokens * sizeof(llama_token));
+        ggml_backend_tensor_get_async(b_log, t_log, all_log.data(), 0, (size_t) ubatch.n_tokens * sizeof(float));
+        synchronize();
+        int64_t dst_i = n_outputs_prev;
+        for (uint32_t i = 0; i < ubatch.n_tokens && dst_i < n_outputs_prev + n_outputs; ++i) {
+            if (ubatch.output == nullptr || ubatch.output[i]) {
+                dspark_sl.tokens[dst_i] = all_tok[i];
+                dspark_sl.logits[dst_i] = all_log[i];
+                dspark_sl.probs [dst_i] = 1.0f;
+                ++dst_i;
+            }
+        }
+        if (dst_i != n_outputs_prev + n_outputs) {
+            dspark_sl.valid = false;
+            return false;
+        }
+    }
+
+    dspark_sl.valid = true;
+    return true;
+}
+
 static const float * dflash_sel_dequant_row(const ggml_tensor * t, int32_t row_idx, std::vector<float> & scratch) {
     const uint8_t * raw = (const uint8_t *) t->data + (size_t) row_idx * t->nb[1];
     if (t->type == GGML_TYPE_F32) {
@@ -4028,6 +4218,14 @@ int32_t llama_context::dflash_selector_decode_chain(
 }
 
 void llama_context::output_reorder() {
+    if (output_swaps.empty()) {
+        return;
+    }
+
+    if (dspark_sl.valid && dspark_sl.async_pending) {
+        synchronize();
+    }
+
     const uint64_t n_vocab = model.vocab.n_tokens();
     const uint64_t n_embd  = model.hparams.n_embd;
 
@@ -4089,6 +4287,14 @@ void llama_context::output_reorder() {
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+        }
+
+        if (dspark_sl.valid) {
+            if (i0 < dspark_sl.tokens.size() && i1 < dspark_sl.tokens.size()) {
+                std::swap(dspark_sl.tokens[i0], dspark_sl.tokens[i1]);
+                std::swap(dspark_sl.logits[i0], dspark_sl.logits[i1]);
+                std::swap(dspark_sl.probs [i0], dspark_sl.probs [i1]);
+            }
         }
     }
 
