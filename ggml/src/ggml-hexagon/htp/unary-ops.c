@@ -2925,6 +2925,43 @@ static int op_unary_gdn_gate_prep(struct htp_ops_context * octx) {
     uint8_t * vtcm_scale = has_scale ? (vtcm_root + L.row_aligned) : NULL;
 
     dma_queue * dma0 = octx->ctx->dma[0];
+    if (L.n_hvx == 1u && nrows <= L.block_rows) {
+        // Single-thread inline fast path for small GDN gate prep (e.g. 32x6 = 768B, 30x/step):
+        // batches bias/scale + alpha/beta DMAs with zero intermediate flush and zero work_queue_run wakeup (0-ULP bit-exact).
+        uint8_t * v_alpha = vtcm_root + L.hdr_bytes;
+        uint8_t * v_gate  = v_alpha + L.slot_bytes;
+        uint8_t * v_bin   = has_beta ? (v_gate + L.slot_bytes) : NULL;
+        uint8_t * v_bout  = has_beta ? (v_bin  + L.slot_bytes) : NULL;
+
+        dma_queue_push(dma0, dma_make_data(vtcm_bias, dt_bias->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
+        if (has_scale) {
+            dma_queue_push(dma0, dma_make_data(vtcm_scale, ssm_a->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
+        }
+        dma_queue_push(dma0, dma_make_data(v_alpha, alpha->data), L.row_aligned, alpha_stride, L.row_bytes, nrows);
+        if (has_beta) {
+            dma_queue_push(dma0, dma_make_data(v_bin, beta_src->data), L.row_aligned, beta_stride, L.row_bytes, nrows);
+        }
+        dma_queue_flush(dma0);
+
+        for (uint32_t b = 0; b < nrows; ++b) {
+            uint8_t * ap = v_alpha + (size_t) b * L.row_aligned;
+            uint8_t * gp = v_gate  + (size_t) b * L.row_aligned;
+            hvx_gdn_gate_row_f32(gp, ap, vtcm_bias, vtcm_scale, H);
+            if (has_beta) {
+                uint8_t * bip = v_bin  + (size_t) b * L.row_aligned;
+                uint8_t * bop = v_bout + (size_t) b * L.row_aligned;
+                hvx_sigmoid_f32_aa(bop, bip, H);
+            }
+        }
+
+        dma_queue_push(dma0, dma_make_data(dst_gate->data, v_gate), L.row_bytes, L.row_aligned, L.row_bytes, nrows);
+        if (has_beta) {
+            dma_queue_push(dma0, dma_make_data(dst_beta->data, v_bout), L.row_bytes, L.row_aligned, L.row_bytes, nrows);
+        }
+        dma_queue_flush(dma0);
+        return HTP_STATUS_OK;
+    }
+
     dma_queue_push(dma0, dma_make_data(vtcm_bias, dt_bias->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);
     if (has_scale) {
         dma_queue_push(dma0, dma_make_data(vtcm_scale, ssm_a->data), L.row_aligned, L.row_bytes, L.row_bytes, 1);

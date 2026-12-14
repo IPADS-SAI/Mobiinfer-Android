@@ -253,8 +253,12 @@ static void compute_fast_softmax_f32_nomask(
 ) {
     (void) mask;
     (void) slope;
-    hvx_scale_f32((uint8_t *) dst, (const uint8_t *) src0, ne00, scale);
-    hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    if (scale == 1.0f) {
+        hvx_fast_softmax_f32((const uint8_t *) src0, (uint8_t *) dst, ne00);
+    } else {
+        hvx_scale_f32((uint8_t *) dst, (const uint8_t *) src0, ne00, scale);
+        hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    }
 }
 
 static void compute_fast_softmax_f32_mask_f32(
@@ -531,6 +535,38 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
 
     const uint32_t n_hvx = octx->n_hvx;
     uint8_t * const vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
+
+    // Single-thread flat-DMA fast path for small contiguous unmasked F32 SOFT_MAX (e.g. MoE router 256x6 = 6 KiB):
+    // eliminates 6-thread work_queue_run wakeup/barrier overhead and collapses 18 DMAs -> 2 DMAs (0-ULP bit-exact).
+    const size_t src0_row_bytes = (size_t) src0->ne[0] * sizeof(float);
+    const size_t total_bytes    = (size_t) nrows * src0_row_bytes;
+    if (!kparams->use_src1 &&
+        kparams->max_bias == 0.0f &&
+        octx->ctx->mdev.count <= 1 &&
+        !htp_tensor_is_extended(src0) &&
+        !htp_tensor_is_extended(dst) &&
+        htp_tensor_is_contiguous(src0, sizeof(float)) &&
+        htp_tensor_is_contiguous(dst, sizeof(float)) &&
+        (src0_row_bytes & 127u) == 0 &&
+        total_bytes <= 16384u &&
+        2u * total_bytes <= octx->ctx->vtcm_size) {
+        uint8_t * const v_src = vtcm_base;
+        uint8_t * const v_dst = vtcm_base + total_bytes;
+        dma_queue * dma0 = octx->ctx->dma[0];
+        dma_queue_push(dma0, dma_make_data(v_src, src0->data + (size_t) row_start * src0_row_bytes),
+                       total_bytes, total_bytes, total_bytes, 1);
+        dma_queue_pop(dma0);
+        softmax_compute_fn_t compute = softmax_kernels[kparams->kernel_type];
+        for (uint32_t r = 0; r < nrows; ++r) {
+            compute(v_dst + (size_t) r * src0_row_bytes,
+                    v_src + (size_t) r * src0_row_bytes,
+                    NULL, src0->ne[0], kparams->scale, 1.0f);
+        }
+        dma_queue_push(dma0, dma_make_data(dst->data + (size_t) row_start * src0_row_bytes, v_dst),
+                       total_bytes, total_bytes, total_bytes, 1);
+        dma_queue_flush(dma0);
+        return HTP_STATUS_OK;
+    }
 
     struct htp_softmax_vtcm_layout layout;
     htp_softmax_vtcm_layout_build(&layout,

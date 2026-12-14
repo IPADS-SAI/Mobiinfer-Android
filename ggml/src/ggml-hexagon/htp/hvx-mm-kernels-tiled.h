@@ -315,10 +315,13 @@ static void quantize_row_f32_q8_1_s16_tiled(float * restrict x, uint8_t * restri
             HVX_Vector v_pairs = Q6_Vh_vshuffe_VhVh(Q6_V_vror_VR(v_sums, 16), v_sums);
 
             uint8_t * restrict y_block = y + (sb * 2 + half) * 4 * 1280;
-            #pragma unroll
+            HVX_Vector v_act = vx_i8;
+            HVX_Vector v_p   = v_pairs;
+#if defined(__clang__)
+            #pragma clang loop unroll(disable)
+#endif
             for (int b = 0; b < 4; b++) {
-                HVX_Vector v_act    = Q6_V_vror_VR(vx_i8, b * 32);
-                HVX_Vector r_offset = Q6_V_vdelta_VV(Q6_V_vror_VR(v_pairs, b * 32), v_repl_ctrl);
+                HVX_Vector r_offset = Q6_V_vdelta_VV(v_p, v_repl_ctrl);
                 HVX_Vector * restrict dst = (HVX_Vector *) (y_block + b * 1280);
                 dst[0] = Q6_V_vdelta_VV(v_act, v_repl_ctrl);
                 dst[1] = Q6_V_vdelta_VV(Q6_V_vror_VR(v_act,  4), v_repl_ctrl);
@@ -330,6 +333,8 @@ static void quantize_row_f32_q8_1_s16_tiled(float * restrict x, uint8_t * restri
                 dst[7] = Q6_V_vdelta_VV(Q6_V_vror_VR(v_act, 28), v_repl_ctrl);
                 dst[8] = r_scale;
                 dst[9] = r_offset;
+                v_act  = Q6_V_vror_VR(v_act, 32);
+                v_p    = Q6_V_vror_VR(v_p, 32);
             }
         }
     }
@@ -1208,7 +1213,7 @@ static inline void q2_k_load_dmin(const uint8_t * restrict sb, HVX_Vector * rest
     #pragma unroll
     for (int j = 0; j < 8; j++) {
         HVX_Vector v = hvx_vmem(sb + j * 384 + 256);  // the slice is at bytes 64..79
-        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(16 * j), v_dd, Q6_V_vror_VR(v, (64 - 16 * j) & 127));
+        v_dd = Q6_V_valign_VVR(Q6_V_vror_VR(v, 64), v_dd, 16);
     }
 
     HVX_VectorPred q_lo = Q6_Q_vsetq_R(64);
@@ -1221,8 +1226,9 @@ static inline void q2_k_load_dmin(const uint8_t * restrict sb, HVX_Vector * rest
 static inline void q2_k_unpack_scales(const uint8_t * restrict tile, HVX_Vector v_d, HVX_Vector v_m,
                                       HVX_Vector * restrict v_D, HVX_Vector * restrict v_M) {
     HVX_Vector v_sc = hvx_vmem(tile + 256);
-    HVX_Vector v_l  = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(v_sc, Q6_Vb_vsplat_R(0x0F))));
-    HVX_Vector v_mn = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(v_sc, 4)));
+    HVX_Vector v_h  = Q6_V_lo_W(Q6_Wuh_vunpack_Vub(v_sc));
+    HVX_Vector v_l  = Q6_V_vand_VV(v_h, Q6_Vh_vsplat_R(0x000F));
+    HVX_Vector v_mn = Q6_Vuh_vlsr_VuhR(v_h, 4);
     // qf32 product: rounds like GGML_FP32_TO_FP16(d * scale) (qf16 is off by 1 ulp for many values on v73)
     *v_D = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_l), v_d));
     *v_M = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Vh(v_mn), v_m));
