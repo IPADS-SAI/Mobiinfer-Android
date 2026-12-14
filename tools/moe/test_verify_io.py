@@ -24,10 +24,14 @@ TOOL = os.path.join(HERE, "verify_io.py")
 # Optional external regression fixture produced by T-0360.  The path is
 # machine-local; when it is absent the regression test is skipped rather than
 # failing an unrelated checkout.
-QUEUE_HOME = os.environ.get("DPSK_QUEUE_HOME", "/home/yydh/.local/state/dpsk-q2")
-T0360_FIXTURE = os.path.join(
-    QUEUE_HOME,
-    "runs/T-0360/run-20261123T123009-w2-1/artifacts/regression/verify-io.json",
+QUEUE_HOME = os.environ.get("DPSK_QUEUE_HOME", "")
+T0360_FIXTURE = (
+    os.path.join(
+        QUEUE_HOME,
+        "runs/T-0360/run-20261123T123009-w2-1/artifacts/regression/verify-io.json",
+    )
+    if QUEUE_HOME
+    else ""
 )
 
 

@@ -49,7 +49,7 @@ assembleDebug离线构建成功；未执行新版本文本→图片推理验证�
 Decode平均15.89、中位15.58 tok/s，输出hash一致，草稿均83/131。此前ub128五轮平均16.12，但两组非交错、进程分组也不同，不能据小幅差异认定ub影响。RSS为同进程累计峰值，DMA为结束采样、非峰值，不能相加。测试后删除runtime.json并重启，保留正常默认。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/repeat-default-ub512-short.py
+python3 <results-dir>/oneplus-app-20261017/repeat-default-ub512-short.py
 ```
 
 原始同目录app-lazy-default-ub512-r1..r5保存结果、logcat/runtime、IO、配置、频率温度和内存。
@@ -70,7 +70,7 @@ python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/repeat-d
 Decode平均15.91、中位15.89 tok/s。未加载mmproj此前平均15.89，本组15.91，约0.1%差异，没有测出明显decode性能差距。两组非交错、重新构建APK，草稿接受本组85/126而未加载83/131，输出/计算轨迹并不完全相同，不能据此认定严格等效或mmproj无任何成本。RSS为同进程累计峰值，DMA结束采样非峰值，两者可能重叠不能相加。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/repeat-eager-ub512-short.py
+python3 <results-dir>/oneplus-app-20261017/repeat-eager-ub512-short.py
 ```
 
 原始app-eager-default-ub512-r1..r5文件保存配置、安装包hash、结果、日志、IO、频率温度和内存。测试后删除runtime.json并重启，恢复正常按需加载mmproj与输出上限；未提交推送。
@@ -91,7 +91,7 @@ python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/repeat-e
 Prefill平均15.10、decode平均15.13、中位15.16 tok/s。此前预取开decode15.89，本组未显示关闭提速，顺序非交错仍不能将差值全部归因预取。回复组内一致，草稿83/131。RSS同进程累计峰值，DMA结束采样不是峰值，不能相加。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/repeat-noprefetch-ub512-short.py
+python3 <results-dir>/oneplus-app-20261017/repeat-noprefetch-ub512-short.py
 ```
 
 原始app-lazy-noprefetch-ub512-r1..r5文件保存全部结果、配置、安装包hash、日志、IO、内存、频率温度。测试后删除runtime.json重启恢复默认cache48+prefetch4，未改正常默认预取策略。未提交推送。

@@ -21,7 +21,7 @@
 
 ## 步骤
 
-1. 先确认设备空闲：`ssh vivo 'cd ~/csm/moe-exp && ./devlock -n -q true'`，返回非 0 立即走“失败处理”。
+1. 先确认设备空闲：`ssh "$PHONE_SSH" 'cd ~/csm/moe-exp && ./devlock -n -q true'`，返回非 0 立即走“失败处理”。
 2. 按 SKILL §2 用本 worktree 构建 v81 Hexagon 版（`build-hexagon`，只建 `llama-cli`/`llama-mtmd-cli`），记录 `llama-cli` 的 sha256。
 3. 把二进制与 `libggml-htp-v81.so` 推到手机对应目录（SKILL §2/§7 的路径约定），记录手机侧 model 的 `sha256sum`。
 4. 跑 A（基线）与 B（PR 构建）：先各 1 轮预热（不计入），再 ABBA 各 ≥4 轮。

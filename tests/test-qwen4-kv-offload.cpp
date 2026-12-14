@@ -1,4 +1,4 @@
-// Host unit & benchmark suite for Lane 6: Qwen4 Hybrid KV Cache + GDN State Offloading
+// Host unit & benchmark suite: Qwen4 Hybrid KV Cache + GDN State Offloading
 //
 // Verifies:
 //   1. Exact Qwen4-35B-A3B byte-level footprint math (4K / 16K / 32K / 64K; F16 / Q8_0 / Q4_0;
@@ -293,7 +293,7 @@ static void test_footprint_and_dead_idx_v_fix() {
     check(spec.n_embd_r() == 3u * 8192u, "GDN R conv state per layer = 24,576 floats (96 KiB F32)");
     check(spec.ple_conv_state() == 3u * 3u * 4u * 2048u, "PLE conv state = 73,728 floats (288 KiB F32)");
 
-    // Verify 1-plane recurrent state exact match with vivo log (63.09375 MiB -> 4 planes = 252.375 MiB)
+    // Verify 1-plane recurrent state exact match with on-device log (63.09375 MiB -> 4 planes = 252.375 MiB)
     const auto fp_rs3_f32 = qwen4_compute_footprint(spec, 4096, GGML_TYPE_F16, GGML_TYPE_F16, /*n_rs_seq=*/3, /*fp16_snap=*/false, false);
     const double rs3_mib = fp_rs3_f32.recurrent_live_bytes() / (1024.0 * 1024.0);
     check(std::fabs(rs3_mib - 252.375) < 1e-6, "RS=3 F32 recurrent live footprint == exact 252.375 MiB");

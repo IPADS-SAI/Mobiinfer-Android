@@ -430,7 +430,7 @@ class PhaseTests(unittest.TestCase):
             _run_phase(["--logs", str(log), "--out-json", str(out_json2),
                         "--no-redact-paths"])
             absolute = out_json2.read_text(encoding="utf-8")
-        self.assertNotIn("/home/yydh", redacted)
+        self.assertNotIn("/home/example", redacted)
         self.assertNotIn(td, redacted)
         self.assertEqual(json.loads(redacted)["runs"][0]["log"], "redact.log")
         self.assertIn(td, absolute)

@@ -47,7 +47,7 @@ Scopes
 Usage
 =====
     python3 tools/moe/analyze_moe_reads.py \
-      --runs /home/yydh/.local/state/dpsk-queue/runs/T-0078/run-20261122T092959-w1-1/artifacts/phone/runs \
+      --runs /path/to/t0078/artifacts/phone/runs \
       --out "$QUEUE_RUN_DIR/artifacts/ledger.json" --self-test
 
     # single file / several files
@@ -73,8 +73,11 @@ LEGACY_WARNING = "LEGACY/DO-NOT-CITE"
 
 QUEUE_RUN_DIR = Path(os.environ.get("QUEUE_RUN_DIR", "")).expanduser() if os.environ.get("QUEUE_RUN_DIR") else None
 
-DEFAULT_T0078_ROOT = Path(
-    "/home/yydh/.local/state/dpsk-queue/runs/T-0078/run-20261122T092959-w1-1/artifacts/phone"
+QUEUE_HOME = os.environ.get("DPSK_QUEUE_HOME", "")
+DEFAULT_T0078_ROOT = (
+    Path(QUEUE_HOME).expanduser() / "runs/T-0078/run-20261122T092959-w1-1/artifacts/phone"
+    if QUEUE_HOME
+    else Path("/path/to/t0078/artifacts/phone")
 )
 DEFAULT_RUNS = DEFAULT_T0078_ROOT / "runs"
 DEFAULT_ANALYSIS = DEFAULT_T0078_ROOT / "analysis.json"

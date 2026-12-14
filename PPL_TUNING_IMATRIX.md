@@ -2,7 +2,7 @@
 
 - 日期：2026-11-22
 - 分支：`exp/extreme-quant-30tps`（worker `dpsk/w3`）
-- A100：sai-a100，8×A100-80GB，`build-cuda`（build 378 @ `6e24e00`）
+- A100：`<gpu-host>`，8×A100-80GB，`build-cuda`（build 378 @ `6e24e00`）
 - 设备：vivo V2546A（SM8850 / HTP v81），`release-v81-sync`，N=128 / W80 / D16 / SPECN=3
 - 语料：`t-0037/corpus-wikitext2.txt`（1,292,013 B），PPL 128 chunks × 2048 ctx
 
@@ -50,7 +50,7 @@ A100 工作目录：`~/workspace/csm/moe-exp/T-0002/`（脚本见 §4）。
 T=~/workspace/csm/moe-exp/T-0002
 B=~/workspace/csm/moe-exp/build-cuda/bin
 CUDA_VISIBLE_DEVICES=1 $B/llama-imatrix \
-  -m /home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf \
+  -m "$MODEL_DIR/minicpm47-bf16-nomtp.gguf" \
   -f ~/workspace/csm/moe-exp/t-0037/corpus-wikitext2.txt \
   -o $T/out/imatrix-wt2.gguf -c 512 -b 2048 -ub 512 -ngl 99 -t 32 \
   --chunks 128 --no-ppl
@@ -72,7 +72,7 @@ EOF
 
 $B/llama-quantize --imatrix out/imatrix-wt2.gguf \
   --tensor-type-file rules/q1-exp-l36-39-q2k.txt \
-  /home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf \
+  "$MODEL_DIR/minicpm47-bf16-nomtp.gguf" \
   out/arm-ic.gguf Q2_K 32
 ```
 
@@ -90,7 +90,7 @@ CUDA_VISIBLE_DEVICES=1 $B/llama-perplexity -m out/arm-ic.gguf \
 
 ```sh
 python3 merge_deployed.py \
-  --dense /home/ma-user/workspace/csm/moe-exp/t-0040/model/minicpm47-les-hexagon.gguf \
+  --dense ~/workspace/csm/moe-exp/t-0040/model/minicpm47-les-hexagon.gguf \
   --arm out/arm-ic.gguf --experts-manifest raw-ic/manifest.json \
   --out out/deployed-ic.gguf
 CUDA_VISIBLE_DEVICES=1 $B/llama-perplexity -m out/deployed-ic.gguf \
@@ -113,9 +113,9 @@ sha256sum tiled-ic/layer_*.bin > tiled-ic.sha256
 ### 2.6 vivo 部署与测速
 
 ```sh
-# 本机中转（sai-a100 → yydh 约 48 MB/s；adb push 约 39 MB/s）
-rsync -a sai-a100:.../tiled-ic/ /tmp/t0002-ic/
-adb -s 10AG9L1QAA003LR push /tmp/t0002-delta /sdcard/Download/   # 只推 36-39 层 + manifest
+# 本机中转（<gpu-host> → 本机约 48 MB/s；adb push 约 39 MB/s）
+rsync -a <gpu-host>:.../tiled-ic/ /tmp/t0002-ic/
+adb -s <SERIAL> push /tmp/t0002-delta /sdcard/Download/   # 只推 36-39 层 + manifest
 
 # 手机侧：0-35 层与 experts-q1-30tps 逐字节相同，用 symlink 复用（省 4 GB）
 cd ~/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon
@@ -186,7 +186,7 @@ tiled 38-39 版 4.83 GB。
 
 ## 4. 证据与产物
 
-运行目录：`/home/yydh/.local/state/dpsk-q2/runs/T-0002/run-20261122T155210-w3-1/`
+运行目录：`$QUEUE_HOME/runs/T-0002/run-20261122T155210-w3-1/`
 
 - `artifacts/a100/logs/`：imatrix / quantize / perplexity / merge / pack 全部原始日志
 - `artifacts/a100/expert-tensor-sha256.json`：3 个专家张量在三臂的 sha256（逐字节相同）

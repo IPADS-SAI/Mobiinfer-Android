@@ -111,14 +111,14 @@ def log(msg: str) -> None:
 
 
 class AdbClient:
-    def __init__(self, serial: str, port: Optional[int] = None) -> None:
+    def __init__(self, serial: Optional[str], port: Optional[int] = None) -> None:
         self.serial = serial
         self.env = os.environ.copy()
         if port is not None:
             self.env["ANDROID_ADB_SERVER_PORT"] = str(port)
 
     def _base_cmd(self) -> List[str]:
-        return ["adb", "-s", self.serial]
+        return ["adb", "-s", self.serial] if self.serial else ["adb"]
 
     def run(
         self,
@@ -730,8 +730,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Automate Genshin (top 40% split or floating) + MobiInfer (bottom 60% split or fullscreen) enter-world Perfetto trace."
     )
-    ap.add_argument("-s", "--device", default="10AG9L1QAA003LR", help="ADB device serial")
-    ap.add_argument("-P", "--adb-port", type=int, default=5038, help="ADB server port (default 5038 for vivo)")
+    ap.add_argument(
+        "-s",
+        "--device",
+        default=os.environ.get("ANDROID_SERIAL"),
+        help="ADB device serial (default: $ANDROID_SERIAL or default connected device)",
+    )
+    ap.add_argument(
+        "-P",
+        "--adb-port",
+        type=int,
+        default=int(os.environ.get("ANDROID_ADB_SERVER_PORT") or "5037"),
+        help="ADB server port (default: $ANDROID_ADB_SERVER_PORT or 5037)",
+    )
     ap.add_argument(
         "--layout",
         choices=("split", "float"),

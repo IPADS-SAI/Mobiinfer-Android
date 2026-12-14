@@ -54,14 +54,14 @@
 单次最近配置（预取上限可改10/14/16）：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse \
+ssh <device> \
   'BENCH_LENGTH=512 BENCH_CACHE=36 BENCH_DEPTH=16 BENCH_PREFETCH=1 BENCH_READ=8 BENCH_TIMING=0 BENCH_PROFILE=0 BENCH_OUTPUT=128 bash ~/csm/moe/experiments/prefetch-budget-20261016/run.sh'
 ```
 
 完整三轮矩阵及额外CPU计时：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse \
+ssh <device> \
   'bash ~/csm/moe/experiments/prefetch-budget-20261016/high-sweep.sh'
 ```
 
@@ -69,7 +69,7 @@
 
 ## 原始数据
 
-本地：`/home/yydh/moe-speculative/hexagon-results/prefetch-budget-20261016/`。
+本地：`<results-dir>/prefetch-budget-20261016/`。
 
 - `high-{0,1,2}-{8,10,14,16}.stderr/stdout`：最近12次原始日志和回复。
 - 同名 `.exit`、`.battery-before`、`.battery-after`：退出码与电池状态。

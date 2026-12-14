@@ -27,7 +27,7 @@ OUT_ROOT=${OUT_ROOT:-$HERE/runs}
 PROMPT=${PROMPT:-"Explain how rain forms in clear simple English."}
 PROMPT_FILE=${PROMPT_FILE:-}
 WAIT_S=${WAIT_S:-360}
-PHONE_SSH=${PHONE_SSH:-vivo}
+PHONE_SSH=${PHONE_SSH:-}
 DEV_LOCK=${DEV_LOCK:-on}        # on | off; any non-off value requires the lock
 LOCK_WAIT=${LOCK_WAIT:-300}
 
@@ -197,6 +197,10 @@ start_heartbeat() {
 acquire_devlock() {
   if [ "$DEV_LOCK" = off ]; then
     echo "app_bench: DEV_LOCK=off is not allowed for real device runs (AGENTS §4)" >&2
+    exit 4
+  fi
+  if [ -z "$PHONE_SSH" ]; then
+    echo "app_bench: devlock required but PHONE_SSH is unset (set PHONE_SSH=<ssh-host>)" >&2
     exit 4
   fi
   if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$PHONE_SSH" true 2>/dev/null; then

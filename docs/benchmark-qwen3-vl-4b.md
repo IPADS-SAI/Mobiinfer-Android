@@ -34,12 +34,12 @@ CLI prefill计时口径与llama-bench明显不同，尚未隔离差异，不能�
 
 ## 复现与日志
 
-完整真实生成脚本：`/home/yydh/moe-speculative/hexagon-results/qwen3-vl-4b-20261016/run-cli.sh`。
+完整真实生成脚本：`<results-dir>/qwen3-vl-4b-20261016/run-cli.sh`。
 手机同名目录：`~/csm/moe/experiments/qwen3-vl-4b-20261016/`。
 依赖核心库目录 `~/csm/moe/experiments/prefetch-budget-20261016/lib`。
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse \
+ssh <device> \
   'bash ~/csm/moe/experiments/qwen3-vl-4b-20261016/run-cli.sh'
 ```
 
@@ -77,7 +77,7 @@ batch128、ubatch128、CPU4线程等同前。日志确认ndev1，设备仅HTP0�
 复现脚本本地实验目录 `run-single.sh`；手机同名目录可运行：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse \
+ssh <device> \
   'bash ~/csm/moe/experiments/qwen3-vl-4b-20261016/run-single.sh'
 ```
 

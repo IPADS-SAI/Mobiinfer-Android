@@ -9,7 +9,7 @@
 # 用法：
 #   tools/moe/refault_probe.sh <label> -- <命令...>
 # 例：
-#   tools/moe/refault_probe.sh eF1 -- ssh -p 2223 u0_a371@127.0.0.1 \
+#   tools/moe/refault_probe.sh eF1 -- ssh -p 2223 <termux-user>@127.0.0.1 \
 #       'cd ~/csm/moe-exp && ./devlock env REL=$HOME/csm/moe/lfu-test TAG=eF1 N=128 \
 #        MEMMARK=1 WINDOW=80 DEPTH=8 READ=8 bash ./sweep.sh'
 #

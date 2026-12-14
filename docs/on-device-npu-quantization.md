@@ -126,7 +126,7 @@ baseline：ExecuTorch、QuaRot（固定 Hadamard）、SpinQuant（只学旋转�
 
 实现包含 R1/R2 与静态输入/权重量化尺度联合优化、分布相关初始化、STE 和梯度缩放、前 128 步局部激活重建、第二阶段静态校准。主表配置在优化前将全部 down_proj 输入设为 16 位；敏感度前 10% 升位已实现，但需要独立训练，不能将训练后的升位结果称为论文自适应实验。局部重建损失聚合方式及对称 absmax 初始化等未明确细节，属于记录在配置中的实现选择。
 
-训练使用 WikiText-2：当前分词器得到 2,567,892 tokens，切成 1,253 个完整 2048-token 块。计划 512 步、microbatch 2、梯度累积 8，单张 A100 的有效 batch 16；累计 16,777,216 token 呈现，约 6.54 轮。仅更新旋转矩阵与量化参数，原始模型权重冻结。16 个训练块用于静态校准；验证集用于中途诊断。训练脚本及原始结果在 sai-a100 的 `/home/ma-user/workspace/csm/moe-task/quant-npu`，本地研究记录在 `/home/yydh/moe-speculative/hexagon-results/quant-npu`。
+训练使用 WikiText-2：当前分词器得到 2,567,892 tokens，切成 1,253 个完整 2048-token 块。计划 512 步、microbatch 2、梯度累积 8，单张 A100 的有效 batch 16；累计 16,777,216 token 呈现，约 6.54 轮。仅更新旋转矩阵与量化参数，原始模型权重冻结。16 个训练块用于静态校准；验证集用于中途诊断。训练脚本及原始结果在 `<gpu-host>` 的 `~/workspace/csm/moe-task/quant-npu`，本地研究记录在 `<results-dir>/quant-npu`。
 
 同一验证切片（8 个 2048-token 块，16,376 个预测 token）的中途结果：
 

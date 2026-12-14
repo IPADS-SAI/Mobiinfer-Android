@@ -26,7 +26,7 @@ PHONE_HOME=${PHONE_HOME:-/data/data/com.termux/files/home}
 # 所以一切 llama 相关命令必须走 ssh（Termux uid）。
 PHONE_SSH=${PHONE_SSH:-}
 phone_ssh() {
-  [ -n "$PHONE_SSH" ] || die "需要 PHONE_SSH（Termux 的 ssh host/alias），例如 export PHONE_SSH=vivo"
+  [ -n "$PHONE_SSH" ] || die "需要 PHONE_SSH（Termux 的 ssh host/alias），例如 export PHONE_SSH=<device>"
   ssh -o ConnectTimeout=10 -o BatchMode=yes "$PHONE_SSH" "$@"
 }
 PHONE_MOE=${PHONE_MOE:-$PHONE_HOME/csm/moe-exp}

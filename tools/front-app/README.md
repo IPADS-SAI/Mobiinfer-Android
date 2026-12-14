@@ -53,7 +53,7 @@ tools/front-app/
 本机需要：
 
 - `adb`（能连到被测手机；多设备时设 `DEVICE_SERIAL`）
-- `ssh` 到手机的 Termux（设 `PHONE_SSH`，例如 `vivo`）
+- `ssh` 到手机的 Termux（设 `PHONE_SSH`，例如 `<device>`）
 - `ANDROID_NDK`（编译设备侧 C 探针；未设时自动找 `$HOME/env/android/ndk` 下最高版本）
 - `MODEL_DIR`（可选：手机侧模型目录；不设时 `dropcache.py` 只清默认 MiniCPM 4.7 路径）
 - Python 3（只用标准库）
@@ -67,9 +67,9 @@ tools/front-app/
 ```sh
 # 手机侧一次性部署（必须走 Termux 的 ssh/scp；adb shell 是 uid 2000，
 # 进不了 /data/data/com.termux 这个 App 私有目录）
-scp bench/bench.sh bench/sweep.sh bench/dropcache.py bench/devlock vivo:~/csm/moe-exp/
-ssh vivo 'chmod 755 ~/csm/moe-exp/bench.sh ~/csm/moe-exp/sweep.sh ~/csm/moe-exp/devlock'
-ssh vivo 'mkdir -p ~/csm/moe-exp/runs'
+scp bench/bench.sh bench/sweep.sh bench/dropcache.py bench/devlock "$PHONE_SSH":~/csm/moe-exp/
+ssh "$PHONE_SSH" 'chmod 755 ~/csm/moe-exp/bench.sh ~/csm/moe-exp/sweep.sh ~/csm/moe-exp/devlock'
+ssh "$PHONE_SSH" 'mkdir -p ~/csm/moe-exp/runs'
 ```
 
 ### 环境变量
@@ -87,7 +87,7 @@ ssh vivo 'mkdir -p ~/csm/moe-exp/runs'
 | `FRONT_APP_DEVICE_DIR` | `/data/local/tmp/sp` | 手机侧工具目录（adb shell 可写） |
 
 ```sh
-export PHONE_SSH=vivo          # 或 user@host / ssh config alias
+export PHONE_SSH=<device>      # 或 user@host / ssh config alias
 export DEVICE_SERIAL=...       # 只有一台设备时可省略
 ```
 

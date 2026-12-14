@@ -55,25 +55,25 @@
 | 手机 dense | `$HOME/workspace/csm/moe-exp/t-0040/model/minicpm47-les-hexagon.gguf`，1,662,732,800 B，sha256 `a1e700ae…f2f83` | T-0011 / T-0012 |
 | 语料 | `$HOME/workspace/csm/moe-exp/t-0037/corpus-wikitext2.txt`，1,292,013 B | T-0012 runbook |
 
-以下命令以 `$QUEUE_HOME` 指队列运行根目录（默认 `$HOME/.local/state/dpsk-q2`），
-`$HOME` 在 A100 上是 `/home/ma-user`、在手机上是 Termux home；不写死私有绝对路径。
+以下命令以 `$QUEUE_HOME` 指队列运行根目录（如 `$HOME/.local/state/moe-queue`），
+`$HOME` 在 A100 上是 GPU 主机用户目录、在手机上是 Termux home；不写死私有绝对路径。
 
 ### 3.2 取源码并构建量化器（A100，CPU 路径）
 
 ```sh
-# yydh：任取一个含 T-0022 的 worktree；队列 slot 示例为 w1
-QUEUE_HOME=${QUEUE_HOME:-$HOME/.local/state/dpsk-q2}
+# 宿主工作站：任取一个含 T-0022 的 worktree；队列 slot 示例为 w1
+QUEUE_HOME=${QUEUE_HOME:-/path/to/queue-state}
 REPO=${REPO:-$QUEUE_HOME/wt/w1}
 git -C "$REPO" merge-base --is-ancestor 5d3d014b967b09fb0cac89bcfab706d76cc7d70d HEAD
 sha256sum "$REPO/ggml/src/ggml-quants.c"   # 必须是 3cb38ef3…
-ssh sai-a100 'mkdir -p ~/workspace/csm/moe-exp/t-0049-repro/src'
+ssh <gpu-host> 'mkdir -p ~/workspace/csm/moe-exp/t-0049-repro/src'
 rsync -a --exclude .git --exclude 'build*' --exclude '*.gguf' \
-  "$REPO/" sai-a100:workspace/csm/moe-exp/t-0049-repro/src/
+  "$REPO/" <gpu-host>:workspace/csm/moe-exp/t-0049-repro/src/
 ```
 
 ```sh
 # A100
-ssh sai-a100
+ssh <gpu-host>
 set -euo pipefail
 B=$HOME/workspace/csm/moe-exp
 T=$B/t-0049-repro
@@ -153,10 +153,10 @@ done
    非专家抽样张量（dense）sha256 相同。T-0023 的 `verify_deployed.py` 可直接跑：
 
    ```sh
-   # 在 yydh 上：把 T-0023 的两个小脚本拷到 A100 的 $T（$T 见 §3.2）
+   # 在宿主工作站上：把 T-0023 的两个小脚本拷到 A100 的 $T（$T 见 §3.2）
    scp "$QUEUE_HOME/runs/T-0023/run-20261122T201215-w3-2/artifacts/a100/gguf_sha.py" \
        "$QUEUE_HOME/runs/T-0023/run-20261122T201215-w3-2/artifacts/a100/verify_deployed.py" \
-       sai-a100:workspace/csm/moe-exp/t-0049-repro/
+       <gpu-host>:workspace/csm/moe-exp/t-0049-repro/
    # 在 A100 上：
    install -m 755 "$T/gguf_sha.py" /tmp/gguf_sha.py
    python3 "$T/verify_deployed.py" --dir "$T" --pairs a-now:a-w
@@ -214,7 +214,7 @@ done
    nats，**仍非 Q3_K 等价**（见 §6 与
    [`exps/q1-weighted-imatrix-20261122/README.md#35-weighted-质量复评t-0051`](exps/q1-weighted-imatrix-20261122/README.md#35-weighted-质量复评t-0051)）。
    不要再排“weighted 质量待复评”。
-2. **weighted vivo 速度**：N=128 热缓存 + 冷缓存，ABBA ≥4 轮，`ssh vivo` +
+2. **weighted vivo 速度**：N=128 热缓存 + 冷缓存，ABBA ≥4 轮，`ssh <device>` +
    `~/csm/moe-exp/devlock` 串行；当前状态 **pending**。
 3. **T-0032 的 29% 不是 Q2_K kernel 慢（T-0054），而是 weighting 改变 acceptance
    （T-0053）**：T-0054 已证明每次验证耗时 136.8→136.0 ms、验证次数 34→48、

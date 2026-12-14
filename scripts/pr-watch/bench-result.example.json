@@ -2,7 +2,7 @@
   "pr": 8,
   "sha": "b484e250989572630b8018ab9f3c37d34ea9649d",
   "created_at": "2026-11-06T09:30:00+08:00",
-  "operator": "yydh",
+  "operator": "<operator>",
   "device": "vivo V2546A / SM8850 / HTP0 / v81",
   "model": {
     "path": "~/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon/",
@@ -10,7 +10,7 @@
     "quant": "Q4_K_M",
     "draft": "Q8_0"
   },
-  "command": "ssh vivo 'cd ~/csm/moe-exp && ./devlock ./release-v81/bin/llama-cli -m ... -p ... -n 128 --temp 0 --seed 42'",
+  "command": "ssh <device> 'cd ~/csm/moe-exp && ./devlock ./release-v81/bin/llama-cli -m ... -p ... -n 128 --temp 0 --seed 42'",
   "metrics": {
     "decode_tok_s": {
       "A": [15.10, 15.32, 15.21, 15.04, 15.18],

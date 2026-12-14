@@ -30,7 +30,7 @@ cd bench/app
 
 ## 1.1 设备独占锁与清理
 
-脚本在主机上通过 `ssh $PHONE_SSH`（默认 `vivo`）调用手机上的 `~/csm/moe-exp/devlock`，
+脚本在主机上通过 `ssh $PHONE_SSH` 调用手机上的 `~/csm/moe-exp/devlock`，
 取得和 CLI 实验**同一个** flock。默认 `DEV_LOCK=on`：拿不到锁/ssh 不可达直接退出；
 `DEV_LOCK=off` 在真实设备运行中不再允许（会直接报错），因为 App 一定会碰 DSP。
 
@@ -49,7 +49,7 @@ cd bench/app
 
 ```sh
 adb shell am force-stop com.mobiinfer.demo     # 先确认 App 已停
-ssh vivo 'cd ~/csm/moe-exp && touch .appbench-<token>.release'   # 只结束本次 holder
+ssh "$PHONE_SSH" 'cd ~/csm/moe-exp && touch .appbench-<token>.release'   # 只结束本次 holder
 ```
 
 **不要** `rm .device.lock` 或全局 `pkill`：等待者可能还阻塞在旧 inode 上，

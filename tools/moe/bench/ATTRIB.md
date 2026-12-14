@@ -95,7 +95,7 @@ Command (offline, read-only):
 
 ```sh
 python3 tools/moe/bench_attrib.py \
-  --logs /home/yydh/.local/state/dpsk-q2/runs/T-0032/run-20261122T195853-w5-2/artifacts/runs \
+  --logs /path/to/t0032/artifacts/runs \
   --out "$QUEUE_RUN_DIR/artifacts/t0032-sessions.tsv" --json \
   > "$QUEUE_RUN_DIR/artifacts/t0032-attrib.json"
 ```

@@ -2,7 +2,7 @@
 
 - 日期：2026-11-22
 - 任务：T-0001「PPL：逐层混合 A1/A2/A3」；分支 `dpsk/w2`；run `run-20261122T173636-w2-2`
-- 设备：sai-a100（A100-80GB，CUDA `build-cuda`）+ vivo V2546A（SM8850 / Hexagon v81 / HTP0）
+- 设备：`<gpu-host>`（A100-80GB，CUDA `build-cuda`）+ vivo V2546A（SM8850 / Hexagon v81 / HTP0）
 - 目标：按 T-0098 敏感度 36-39 > 8-11 > 32-35，把敏感层专家从 Q1_0 升到 Q2_K，
   记录每臂 PPL / vivo N=128 t/s / 包大小，并保持 ≥30 t/s。
 
@@ -31,7 +31,7 @@
 - **假设**：T-0098 的层敏感度排序（36-39 > 8-11 > 32-35 > …）在 Q1_0→Q2_K 升级上成立；
   逐层加 4 层 Q2_K 的 PPL 收益递减，而速度由专家包总大小（不是层数）决定。
 - **固定项**：
-  - 源权重 `/home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf`
+  - 源权重 `$MODEL_DIR/minicpm47-bf16-nomtp.gguf`
     （`qwen35moe`，40 层 / 256 专家 / top-8）；
   - 量化器 `build-cuda/bin/llama-quantize`，基础类型 `Q2_K`（即非专家权重 Q2_K），
     `-t 16`，`--tensor-type-file` 只覆盖 120 个 `ffn_{gate,up,down}_exps.weight`；
@@ -53,7 +53,7 @@
 ```sh
 T=~/workspace/csm/moe-exp/T-0001
 B=~/workspace/csm/moe-exp/build-cuda/bin
-SRC=/home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf
+SRC=$MODEL_DIR/minicpm47-bf16-nomtp.gguf
 
 cat > $T/rules/a1.txt <<'EOF'
 blk\.(36|37|38|39)\.ffn_(gate|up|down)_exps\.weight=Q2_K
@@ -103,7 +103,7 @@ sha256sum $T/tiled/a1/layer_*.bin > $T/tiled/a1.sha256
 Q2_K 层指向共享的 `t0001-q2k/`，每个臂只放自己的 `manifest.json`。
 
 ```sh
-ssh vivo 'cd ~/csm/moe-exp && ./devlock -w 1200 -q env OUT=$HOME/csm/moe-exp/t0001-bench \
+ssh <device> 'cd ~/csm/moe-exp && ./devlock -w 1200 -q env OUT=$HOME/csm/moe-exp/t0001-bench \
   ./t0001-bench-ab.sh \
   base=.../experts-q1-30tps a1=.../experts-t0001-a1 a2=.../experts-t0001-a2 a3=.../experts-t0001-a3 \
   a3=... a2=... a1=... base=...  # 4 轮轮转，实际因电池保护只完成到第 16 跑'
@@ -163,14 +163,14 @@ ssh vivo 'cd ~/csm/moe-exp && ./devlock -w 1200 -q env OUT=$HOME/csm/moe-exp/t00
 
 ## 5. 证据与产物
 
-- 本 run：`/home/yydh/.local/state/dpsk-q2/runs/T-0001/run-20261122T173636-w2-2/`
+- 本 run：`$QUEUE_HOME/runs/T-0001/run-20261122T173636-w2-2/`
   - `PPL_TUNING_LAYER.md`、`summary.md`、`result.json`
   - `artifacts/a100/logs/`：quant / arm-PPL / merge / deployed-PPL / extract / pack 原始日志
   - `artifacts/a100/{a1,a2,a3}.sha256`：三臂 40 层 tiled sha256
   - `artifacts/a100/pushed-layers.sha256`：实际推到手机的 12 层 sha256
   - `artifacts/a100/ppl-deltas.json`：配对 bootstrap 结果
   - `artifacts/vivo/t0001-bench/summary.txt` + 16 个原始 bench 日志、`speed-table.tsv`
-- A100 大文件（保留，不回收）：`sai-a100:~/workspace/csm/moe-exp/T-0001/{models,deployed,tiled}/a{1,2,3}*`
+- A100 大文件（保留，不回收）：`<gpu-host>:~/workspace/csm/moe-exp/T-0001/{models,deployed,tiled}/a{1,2,3}*`
 - vivo：`~/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon/`
   `experts-t0001-a{1,2,3}/`（symlink + manifest）、`t0001-q2k/`（12 个共享 Q2_K 层）
 

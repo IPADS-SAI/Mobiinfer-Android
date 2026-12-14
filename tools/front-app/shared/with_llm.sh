@@ -58,7 +58,7 @@ scp_phone "$SHARED/llm_round.sh"
 
 # 手机侧执行一轮 llama（与 skills/bench 相同的调用路径：bench.sh -> llama-cli）。
 # N 等短名 env 在这里 export，llm_round.sh 内部调 sweep.sh 时会继承。
-# 必须在 Termux uid 下跑：llama-cli 与模型都在 ~/csm/moe-exp（u0_a371, 700），
+# 必须在 Termux uid 下跑：llama-cli 与模型都在 ~/csm/moe-exp（Termux 私有目录, 700），
 # adb shell 是 uid 2000，进不去这个目录。所以 llama 一律走 ssh（$PHONE_SSH）。
 phone_llm_round() {   # $1=tag  $2=watch_pkg|-  $3=llm_windows.log 路径
   phone_ssh "export N=$N ROOT=\"$PHONE_MOE\" MODEL_DIR=\"${MODEL_DIR:-}\" $BENCH_ENV; cd \"$PHONE_MOE\" && bash $D/llm_round.sh '$1' '$2' '$3'"

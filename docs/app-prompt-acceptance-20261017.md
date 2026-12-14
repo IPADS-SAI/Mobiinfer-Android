@@ -54,8 +54,8 @@ Explain how to grow a bean plant in a small pot at home. Give simple steps for p
 ## 复现
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/run-prompt-acceptance.py
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/run-practical-prompts.py
+python3 <results-dir>/oneplus-app-20261017/run-prompt-acceptance.py
+python3 <results-dir>/oneplus-app-20261017/run-practical-prompts.py
 ```
 
 同目录app-prompt-{case}-r1/r2保存结果、配置、logcat/runtime、安装包hash、IO、频率温度和内存；prompt-cases-summary.json保存接受率与内存摘要。测试后删除临时runtime.json重启，恢复正常输出上限和默认设置。未提交推送。
@@ -75,7 +75,7 @@ python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/run-prac
 接受率86.7%，平均prefill23.43、decode17.59。两轮输出hash一致：True。此前英文版80.2%/16.53，本例中文不低于英文；两种回复内容并非相同token序列，非交错且样本少，不能归因于语言或外推。RSS/DMA口径同上。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/run-python-cn.py
+python3 <results-dir>/oneplus-app-20261017/run-python-cn.py
 ```
 
 原始app-prompt-python-cn-r1/r2全量记录与prompt文件保留，测试后移除runtime.json重启恢复正常默认。

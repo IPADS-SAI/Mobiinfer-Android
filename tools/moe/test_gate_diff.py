@@ -20,23 +20,40 @@ import gate_diff as G  # noqa: E402
 
 TOOL = os.path.join(HERE, "gate_diff.py")
 
+QUEUE_HOME = os.environ.get("DPSK_QUEUE_HOME", "")
 Q3K = (
-    "/home/yydh/.local/state/dpsk-q2/runs/T-0252/"
-    "run-20261123T083851-w5-1/gate/gate.json"
+    os.path.join(
+        QUEUE_HOME,
+        "runs/T-0252/run-20261123T083851-w5-1/gate/gate.json",
+    )
+    if QUEUE_HOME
+    else ""
 )
 Q2K = (
-    "/home/yydh/.local/state/dpsk-q2/runs/T-0282/"
-    "run-20261123T105956-w2-1/gate-nubia-cap-paired/gate.json"
+    os.path.join(
+        QUEUE_HOME,
+        "runs/T-0282/run-20261123T105956-w2-1/gate-nubia-cap-paired/gate.json",
+    )
+    if QUEUE_HOME
+    else ""
 )
 DRY = (
-    "/home/yydh/.local/state/dpsk-q2/runs/T-0366/"
-    "run-20261123T123702-w2-1/artifacts/gate-dry/gate.json"
+    os.path.join(
+        QUEUE_HOME,
+        "runs/T-0366/run-20261123T123702-w2-1/artifacts/gate-dry/gate.json",
+    )
+    if QUEUE_HOME
+    else ""
 )
 DRY_Q2K = (
-    "/home/yydh/.local/state/dpsk-q2/runs/T-0366/"
-    "run-20261123T123702-w2-1/artifacts/gate-dry-q2k2/gate.json"
+    os.path.join(
+        QUEUE_HOME,
+        "runs/T-0366/run-20261123T123702-w2-1/artifacts/gate-dry-q2k2/gate.json",
+    )
+    if QUEUE_HOME
+    else ""
 )
-HAVE_REAL = all(os.path.exists(path) for path in (Q3K, Q2K, DRY, DRY_Q2K))
+HAVE_REAL = bool(QUEUE_HOME) and all(os.path.exists(path) for path in (Q3K, Q2K, DRY, DRY_Q2K))
 
 
 def load(path):

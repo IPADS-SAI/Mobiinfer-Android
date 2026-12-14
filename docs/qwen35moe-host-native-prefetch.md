@@ -5,7 +5,7 @@ text 塔**同一套原生 lookahead 预取**（`src/models/qwen35moe.cpp` 的
 `prefetch_router_logits`/`prefetch_topk`，`src/llama-moe-slot.cpp` 的
 `lookahead_expert_prefetch`），无需另训预测器。
 
-结论：**能用**。在 sai-a100 的 CPU host 上用 experts 包跑通，日志显示
+结论：**能用**。在 `<gpu-host>` 的 CPU host 上用 experts 包跑通，日志显示
 `lookahead-prefetch: on depth=4`，decode 每步有 `pfread/pfpub/pfhit`，收尾
 `lookahead-prefetch: armed=805 hits=1814 (56.3% of predictions)`，且输出正常。
 
@@ -21,22 +21,22 @@ text 塔**同一套原生 lookahead 预取**（`src/models/qwen35moe.cpp` 的
 1. 抽 experts 包（arch 无关，按 `ffn_*_exps` 名字匹配）：
 
 ```bash
-MODEL=/temp/models/Qwen3.5-35B-A3B-GGUF/Qwen3.5-35B-A3B-Q4_K_M.gguf
-python /home/ma-user/workspace/csm/llama.cpp-omni-hexagon/tools/moe/experts.py extract \
+MODEL=$MODEL_DIR/Qwen3.5-35B-A3B-GGUF/Qwen3.5-35B-A3B-Q4_K_M.gguf
+python3 tools/moe/experts.py extract \
   --model "$MODEL" --out-dir ~/csm/moe-task/qwen35-native-prefetch/experts --force
 ```
 
 2. 构建 CPU host（含当前 source）：
 
 ```bash
-cd /home/ma-user/workspace/csm/llama.cpp-omni-hexagon
+cd /path/to/Mobiinfer-Android
 cmake --build build -j"$(nproc)" --target llama-completion
 ```
 
 3. 运行（native lookahead 通过环境变量开启）：
 
 ```bash
-cd /home/ma-user/workspace/csm/llama.cpp-omni-hexagon
+cd /path/to/Mobiinfer-Android
 export LD_LIBRARY_PATH="$PWD/build/bin"
 export LLAMA_MOE_LOOKAHEAD_PREFETCH=1
 export LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=4

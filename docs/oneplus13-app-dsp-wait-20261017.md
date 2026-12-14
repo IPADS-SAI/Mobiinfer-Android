@@ -6,11 +6,11 @@ Target: reproduce the historical 512-token Chinese prompt / 128-token output on 
 
 Full commands, per-run Markdown, JSON results, library/APK hashes, original logs and scripts:
 
-`/home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/`
+`<results-dir>/oneplus-app-20261017/`
 
 Historical prompt SHA256: `32e4bf4a46971fb43552ab91ca17b7de204495d0bf7784baa5a0da513a52cb52`.
 
-Old CLI/core backup: `/home/yydh/moe-speculative/hexagon-results/old-app-cli-backup-20261017/old-app-cli-backup.tgz`. Preserve it independently of new builds.
+Old CLI/core backup: `<results-dir>/old-app-cli-backup-20261017/old-app-cli-backup.tgz`. Preserve it independently of new builds.
 
 ## Results so far
 
@@ -37,9 +37,9 @@ Android previously used timed `dspqueue_read(..., 0)` for polling. The driver ca
 App diagnostic properties, applied before backend initialization:
 
 ```sh
-adb -s 192.168.61.132:39565 shell setprop debug.mobiinfer.htp_poll 1
-adb -s 192.168.61.132:39565 shell setprop debug.mobiinfer.htp_profile 0
-adb -s 192.168.61.132:39565 shell am force-stop com.mobiinfer.demo
+adb -s <SERIAL> shell setprop debug.mobiinfer.htp_poll 1
+adb -s <SERIAL> shell setprop debug.mobiinfer.htp_profile 0
+adb -s <SERIAL> shell am force-stop com.mobiinfer.demo
 ```
 
 Missing/0 polling property retains the blocking default. Property1 is experimental. Detailed profile property1 routes HTP records into App `runtime.log`; it perturbs throughput and must be measured separately. Direct queue-read and target-batch timers now have a separate instrumented measurement; see below.
@@ -183,13 +183,13 @@ RSS high-water986780KiB;final DMA snapshot7814733824bytes,not peak. Per-run APK 
 
 Current APK extracted libraries were transferred with rsync to an isolated experiments/current-app-core-20261017/lib directory; old backup preserved. SHA256 manifest current-app-cli-lib-sha256.json includes APK and21libraries. CLI script cli-current-app-core-reproduction.sh puts current core directory before old fallback library paths. /proc/PID/maps confirms current libllama.so and libggml-hexagon.so; old libllama-cli-impl.so remains the CLI frontend. This is a mixed frontend/core compatibility experiment,not a fully rebuilt same-version CLI. Exit0 shows completion,not exhaustive ABI correctness.
 
-Original OnePlus13 SM8750,historical512input/128output,temp0/seed42,52cache/no prefetch,IO4,bank256,b/ub128,draft3,warm0,poll1,sort1,random advice0,checkpoint1. App stopped,exclusive lockrun device. Raw command script,stdout/stderr,device state and maps saved.
+Original OnePlus13 SM8750,historical512input/128output,temp0/seed42,52cache/no prefetch,IO4,bank256,b/ub128,draft3,warm0,poll1,sort1,random advice0,checkpoint1. App stopped,exclusive device lock. Raw command script,stdout/stderr,device state and maps saved.
 
 Prefill32.81tok/s,decode12.44tok/s,accepted75/150. Full-process RSS peak777920KiB from GNU time;DMA snapshot during inference is not peak. Current-core CLI does not automatically preserve old CLI63–65prefill in this sequence. Cache/thermal/order uncontrolled; this does not establish a core regression or isolate App UI cost. CLI no-vision versus App loaded vision and independent file copies remain differences.
 
 ## Immediate old-core control
 
-Original OnePlus13 SM8750,same old CLI frontend,Termux weight files and512prompt/128output,seed42/temp0,cache52/prefetch0,IO4,bank256,b/ub128,draft3,warm0,poll1,sort1,random advice0,checkpoint1. App stopped,exclusive lockrun. Uses old backup core path;actual mappings captured in old-core-after-current1-maps.txt. Command GNU time -v env LLAMA_MOE_FADVISE_RANDOM=0 LLAMA_MOE_PREFILL_SORT_READS=1 BENCH_LENGTH=512 BENCH_PREFETCH=0 BENCH_CACHE=52 BENCH_WARM_ROWS=0 bash ~/csm/moe/experiments/cli-app-equivalence-20261016/repro-checkpoint1.sh via ssh oneplus13-reverse.
+Original OnePlus13 SM8750,same old CLI frontend,Termux weight files and512prompt/128output,seed42/temp0,cache52/prefetch0,IO4,bank256,b/ub128,draft3,warm0,poll1,sort1,random advice0,checkpoint1. App stopped,exclusive device lock. Uses old backup core path;actual mappings captured in old-core-after-current1-maps.txt. Command GNU time -v env LLAMA_MOE_FADVISE_RANDOM=0 LLAMA_MOE_PREFILL_SORT_READS=1 BENCH_LENGTH=512 BENCH_PREFETCH=0 BENCH_CACHE=52 BENCH_WARM_ROWS=0 bash ~/csm/moe/experiments/cli-app-equivalence-20261016/repro-checkpoint1.sh via ssh <device>.
 
 Prefill35.04tok/s,decode12.71tok/s,accepted75/150,exit0. Final RSS peak778480KiB from GNU time. GNU time raw filesystem inputs80009264 accounting blocks; substantially above original-repeat-final2's18925320. DMA sample not peak. Both versions now slow: current core32.81/12.44,old35.04/12.71. No controlled cache/thermal/randomized experiment; cannot prove exact version penalty, but this sequence does not support treating earlier63–65CLI versus33App difference as solely core version. Library manifests,raw logs,maps,device state and sampled memory preserved.
 
@@ -227,7 +227,7 @@ Raw JSON prefill-chunk-fast-slow-comparison.json;source *.stderr by row label. C
 
 ## External thread wait sampling
 
-Original OnePlus13 SM8750,verified old CLI/core,historical512/128,52cache/no prefetch,IO4,bank256,b/ub128,draft3,warm0,poll1,sort0,random advice0,checkpoint default32. App stopped,exclusive lockrun. Historical warm-length-run.sh under GNU time -v. Sampling script sample-cli-thread-waits.py retained.
+Original OnePlus13 SM8750,verified old CLI/core,historical512/128,52cache/no prefetch,IO4,bank256,b/ub128,draft3,warm0,poll1,sort0,random advice0,checkpoint default32. App stopped,exclusive device lock. Historical warm-length-run.sh under GNU time -v. Sampling script sample-cli-thread-waits.py retained.
 
 Prefill37.20tok/s,decode12.19tok/s,accepted75/150,exit0;final process RSS peak778280KiB. DMA snapshot not peak. 25external /proc snapshots at roughly0.5s plus collection latency;sampling has overhead and covers partial run,not exact engine phases.
 
@@ -237,7 +237,7 @@ Raw old-cli-thread-waits1-thread-samples.jsonl,summary JSON,stdout/stderr and me
 
 ## Per-thread read attribution
 
-Original OnePlus13 SM8750,verified old CLI/core,historical512input/128output,52cache/no prefetch,IO4,bank256,b/ub128,draft3,warm0,poll1,sort0,random advice0,checkpoint default32. App stopped;exclusive lockrun;historical warm-length-run.sh under GNU time -v.
+Original OnePlus13 SM8750,verified old CLI/core,historical512input/128output,52cache/no prefetch,IO4,bank256,b/ub128,draft3,warm0,poll1,sort0,random advice0,checkpoint default32. App stopped;exclusive device lock;historical warm-length-run.sh under GNU time -v.
 
 Prefill37.23tok/s,decode12.22tok/s,accepted75/150,exit0. Final RSS peak778120KiB. DMA snapshot not peak. Sampling script sample-cli-thread-waits.py uses SAMPLE_LABEL;raw thread snapshots and summary JSON retained.
 
