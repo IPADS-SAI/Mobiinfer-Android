@@ -816,6 +816,91 @@ static __attribute__((noinline)) void gdn_step_scalar_128_rows_f32(
         const HVX_Vector vf16_max = hvx_vec_splat_f32(65504.0f);
         const HVX_Vector vf16_min = hvx_vec_splat_f32(-65504.0f);
 
+#if __HVX_ARCH__ < 81
+        // On HVX < v81 (v73/v75/v79), f32 ops lower through 2-instruction qf32/sf
+        // pairs and f32->f16 needs an extra zero vector; a 4-row unroll exceeds
+        // the 32 HVX registers and spills raw qf32 values via .new/.cur packets,
+        // which corrupts row2 on v79 silicon. Processing 2 rows per iteration keeps
+        // all state vectors register-resident with 0 loop spills and 0-ULP parity.
+        for (uint32_t j = 0u; j < 128u; j += 2u) {
+            HVX_Vector * restrict row0 = (HVX_Vector *) (s_work + (uint64_t) (j + 0u) * 128u);
+            HVX_Vector * restrict row1 = (HVX_Vector *) (s_work + (uint64_t) (j + 1u) * 128u);
+
+            HVX_Vector vk0 = k_l1[0];
+            HVX_Vector r0_0 = hvx_vec_mul_f32_f32(row0[0], vgate);
+            HVX_Vector r1_0 = hvx_vec_mul_f32_f32(row1[0], vgate);
+            HVX_Vector acc0 = hvx_vec_mul_f32_f32(r0_0, vk0);
+            HVX_Vector acc1 = hvx_vec_mul_f32_f32(r1_0, vk0);
+
+            HVX_Vector vk1 = k_l1[1];
+            HVX_Vector r0_1 = hvx_vec_mul_f32_f32(row0[1], vgate);
+            HVX_Vector r1_1 = hvx_vec_mul_f32_f32(row1[1], vgate);
+            acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(r0_1, vk1));
+            acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(r1_1, vk1));
+
+            HVX_Vector vk2 = k_l1[2];
+            HVX_Vector r0_2 = hvx_vec_mul_f32_f32(row0[2], vgate);
+            HVX_Vector r1_2 = hvx_vec_mul_f32_f32(row1[2], vgate);
+            acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(r0_2, vk2));
+            acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(r1_2, vk2));
+
+            HVX_Vector vk3 = k_l1[3];
+            HVX_Vector r0_3 = hvx_vec_mul_f32_f32(row0[3], vgate);
+            HVX_Vector r1_3 = hvx_vec_mul_f32_f32(row1[3], vgate);
+            acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(r0_3, vk3));
+            acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(r1_3, vk3));
+
+            HVX_Vector_x4 acc4 = { .v = { acc0, acc1, Q6_V_vzero(), Q6_V_vzero() } };
+            HVX_Vector vsums   = hvx_vec_reduce_sum_f32x4(acc4);
+            HVX_Vector vv_j    = Q6_V_vror_VR(v_l1[j >> 5], (j & 31u) * sizeof(float));
+            HVX_Vector vdelta  = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(vv_j, vsums), vbeta);
+
+            HVX_Vector d0 = hvx_vec_repl4(vdelta);
+            HVX_Vector d1 = hvx_vec_repl4(Q6_V_vror_VR(vdelta, 4));
+
+            uint8_t * snap_rows = snap_f16_dst + (uint64_t) j * 128u * sizeof(__fp16);
+            HVX_Vector * restrict sn0 = (HVX_Vector *) (snap_rows + 0u * 128u * sizeof(__fp16));
+            HVX_Vector * restrict sn1 = (HVX_Vector *) (snap_rows + 1u * 128u * sizeof(__fp16));
+
+            // Pair 0 (chunks 0, 1)
+            vk0 = k_l1[0]; vk1 = k_l1[1];
+            HVX_Vector vq0 = q_l1[0]; HVX_Vector vq1 = q_l1[1];
+            #define GDN_SP2_PAIR0(RA, RB, ROW, SN, D, ACC) do {                                  \
+                HVX_Vector _a = hvx_vec_add_f32_f32((RA), hvx_vec_mul_f32_f32(vk0, (D)));        \
+                HVX_Vector _b = hvx_vec_add_f32_f32((RB), hvx_vec_mul_f32_f32(vk1, (D)));        \
+                (ROW)[0] = _a; (ROW)[1] = _b;                                                    \
+                (ACC) = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(_a, vq0),                        \
+                                            hvx_vec_mul_f32_f32(_b, vq1));                       \
+                (SN)[0] = hvx_vec_f32_to_f16(                                                    \
+                    Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(_a, vf16_min), vf16_max),              \
+                    Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(_b, vf16_min), vf16_max));             \
+            } while (0)
+            GDN_SP2_PAIR0(r0_0, r0_1, row0, sn0, d0, acc0);
+            GDN_SP2_PAIR0(r1_0, r1_1, row1, sn1, d1, acc1);
+            #undef GDN_SP2_PAIR0
+
+            // Pair 1 (chunks 2, 3)
+            vk2 = k_l1[2]; vk3 = k_l1[3];
+            HVX_Vector vq2 = q_l1[2]; HVX_Vector vq3 = q_l1[3];
+            #define GDN_SP2_PAIR1(RA, RB, ROW, SN, D, ACC) do {                                  \
+                HVX_Vector _a = hvx_vec_add_f32_f32((RA), hvx_vec_mul_f32_f32(vk2, (D)));        \
+                HVX_Vector _b = hvx_vec_add_f32_f32((RB), hvx_vec_mul_f32_f32(vk3, (D)));        \
+                (ROW)[2] = _a; (ROW)[3] = _b;                                                    \
+                (ACC) = hvx_vec_add_f32_f32((ACC), hvx_vec_add_f32_f32(                          \
+                            hvx_vec_mul_f32_f32(_a, vq2), hvx_vec_mul_f32_f32(_b, vq3)));        \
+                (SN)[1] = hvx_vec_f32_to_f16(                                                    \
+                    Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(_a, vf16_min), vf16_max),              \
+                    Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(_b, vf16_min), vf16_max));             \
+            } while (0)
+            GDN_SP2_PAIR1(r0_2, r0_3, row0, sn0, d0, acc0);
+            GDN_SP2_PAIR1(r1_2, r1_3, row1, sn1, d1, acc1);
+            #undef GDN_SP2_PAIR1
+
+            HVX_Vector_x4 oacc = { .v = { acc0, acc1, Q6_V_vzero(), Q6_V_vzero() } };
+            HVX_Vector vattn   = hvx_vec_reduce_sum_f32x4(oacc);
+            hvx_vec_store_u(attn_out + j, 2u * sizeof(float), hvx_vec_mul_f32_f32(vattn, vscale));
+        }
+#else
         for (uint32_t j = 0u; j < 128u; j += 4u) {
             HVX_Vector * restrict row0 = (HVX_Vector *) (s_work + (uint64_t) (j + 0u) * 128u);
             HVX_Vector * restrict row1 = (HVX_Vector *) (s_work + (uint64_t) (j + 1u) * 128u);
@@ -921,6 +1006,7 @@ static __attribute__((noinline)) void gdn_step_scalar_128_rows_f32(
             HVX_Vector vattn   = hvx_vec_reduce_sum_f32x4(oacc);
             hvx_vec_store_u(attn_out + j, 4u * sizeof(float), hvx_vec_mul_f32_f32(vattn, vscale));
         }
+#endif
     } else {
         for (uint32_t j = 0u; j < 128u; j += 4u) {
             HVX_Vector * restrict row0 = (HVX_Vector *) (s_work + (uint64_t) (j + 0u) * 128u);
