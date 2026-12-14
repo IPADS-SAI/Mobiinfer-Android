@@ -2,13 +2,21 @@
 
 #include "llama.h"
 #include "common.h"
+#include "speculative-adaptive.h"
 #include "speculative-ddtree.h"
+#include "speculative-ngram.h"
 
 struct common_speculative;
 
 // Resolve effective Conditional Dynamic DDTree config from draft params + LLAMA_SPEC_DDTREE* env vars.
 common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
         const common_params_speculative_draft & params);
+
+// Resolve effective intra-step Entropy-Adaptive Verification Length config from LLAMA_SPEC_ADAPTIVE_LEN* env vars.
+common_speculative_adaptive_len_config common_speculative_resolve_adaptive_len_config();
+
+// Resolve effective Zero-Cost Prompt N-gram Pre-Matcher config from LLAMA_SPEC_NGRAM_PREMATCH* env vars.
+common_speculative_ngram_config common_speculative_resolve_ngram_prematch_config();
 
 // True iff the target model + context can safely execute Stage-1 unified-KV DDTree verification
 // (full-attention / non-recurrent, non-hybrid architecture with sufficient n_seq_max).

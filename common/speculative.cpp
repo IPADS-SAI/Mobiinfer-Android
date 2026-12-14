@@ -1,6 +1,7 @@
 #include <cmath>
 #include "speculative.h"
 #include "speculative-adaptive.h"
+#include "speculative-ngram.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -229,6 +230,9 @@ struct common_speculative_impl {
     // true if this implementation requires the target context to extract pre-norm embeddings
     virtual bool need_embd_pre_norm() const { return false; }
 
+    // optional implementation-specific extra statistics line (e.g. adaptive-len / ngram pre-match)
+    virtual void print_extra_stats() const {}
+
     // true if process() can safely run after target verify sampling on only the accepted prefix rows
     virtual bool can_defer_process() const { return false; }
 };
@@ -263,6 +267,15 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     std::vector<common_sampler_ptr> smpls;
     std::vector<bool> ctx_guard_suspended;
+
+    // Intra-step entropy-adaptive verify length (LLAMA_SPEC_ADAPTIVE_LEN, default OFF)
+    common_speculative_adaptive_len_config adapt_len_cfg;
+    common_speculative_adaptive_len_stats  adapt_len_stats;
+
+    // Zero-cost prompt N-gram pre-matcher (LLAMA_SPEC_NGRAM_PREMATCH, default OFF)
+    common_speculative_ngram_config              ngram_cfg;
+    std::vector<common_speculative_ngram_state>  ngram_state;
+    std::vector<uint8_t>                         ngram_last_step;
 
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq)
@@ -328,6 +341,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         }
 
         ctx_guard_suspended.assign(n_seq, false);
+
+        adapt_len_cfg = common_speculative_resolve_adaptive_len_config();
+        if (this->params.n_max < 2) {
+            adapt_len_cfg.enabled = false;
+        }
+        ngram_cfg = common_speculative_resolve_ngram_prematch_config();
+        if (this->params.n_max < 1) {
+            ngram_cfg.enabled = false;
+        }
+        ngram_state.resize(n_seq);
+        ngram_last_step.assign(n_seq, 0);
     }
 
     ~common_speculative_impl_draft_simple() override {
@@ -337,6 +361,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        ngram_last_step[seq_id] = 0;
+        if (ngram_cfg.enabled) {
+            ngram_state[seq_id].reset(ngram_cfg, prompt);
         }
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(params.ctx_dft);
         const int32_t n_prompt = (int32_t) prompt.size();
@@ -464,9 +492,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<std::vector<float>> draft_probs;
+        if (adapt_len_cfg.enabled) {
+            draft_probs.resize(n_seq);
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
+            ngram_last_step[seq_id] = 0;
 
             if (!dp.drafting) {
                 continue;
@@ -484,6 +517,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
                 dp.result->clear();
                 continue;
+            }
+
+            // Feature #2: Zero-cost prompt N-gram pre-matcher (skips neural draft when hit).
+            if (ngram_cfg.enabled && dp.prompt != nullptr && req_draft > 0) {
+                if (ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, req_draft, *dp.result)) {
+                    ngram_last_step[seq_id] = 1;
+                    continue;
+                }
             }
 
             n_drafting++;
@@ -545,6 +586,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (adapt_len_cfg.enabled) {
+                    draft_probs[seq_id].push_back(cur_p->data[0].p);
+                }
 
                 if ((params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
@@ -570,19 +614,81 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             ++i;
         }
 
-        for (auto & dp : dparams) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
 
-            if (dp.result->size() < (size_t) params.n_min) {
+            if (adapt_len_cfg.enabled && !ngram_last_step[seq_id] && !dp.result->empty() &&
+                draft_probs[seq_id].size() == dp.result->size()) {
+                const int32_t req_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+                const auto dec = common_speculative_adaptive_len_select(
+                        adapt_len_cfg, draft_probs[seq_id].data(),
+                        static_cast<int32_t>(draft_probs[seq_id].size()), req_draft,
+                        /*probs_are_cumulative=*/false);
+                adapt_len_stats.record(dec);
+                if (dec.k_selected >= 0 && static_cast<size_t>(dec.k_selected) < dp.result->size()) {
+                    dp.result->resize(static_cast<size_t>(dec.k_selected));
+                }
+            }
+
+            if (!ngram_last_step[seq_id] && dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void set_verified(llama_seq_id seq_id, uint16_t n_verified) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_verified(static_cast<int32_t>(n_verified));
+        }
+    }
+
+    void draft_empty(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_verified(0);
+            ngram_last_step[seq_id] = 0;
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (!is_other && ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_accept(ngram_cfg, static_cast<int32_t>(n_accepted));
+            ngram_last_step[seq_id] = 0;
+        }
+    }
+
+    void print_extra_stats() const override {
+        if (adapt_len_cfg.enabled && adapt_len_stats.n_calls > 0) {
+            LOG_INF("statistics %16s: adaptive-len calls=%" PRIu64 " trunc=%" PRIu64 " avg_k=%.2f rows_saved=%.1f%%\n",
+                    "draft-simple",
+                    adapt_len_stats.n_calls, adapt_len_stats.n_truncated,
+                    adapt_len_stats.avg_k_selected(), adapt_len_stats.draft_rows_saved_ratio() * 100.0);
+        }
+        if (ngram_cfg.enabled) {
+            common_speculative_ngram_stats agg{};
+            for (const auto & st : ngram_state) {
+                agg.add_from(st.stats);
+            }
+            if (agg.n_queries > 0) {
+                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip) "
+                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64 "\n",
+                        "draft-simple",
+                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0,
+                        agg.n_draft_tokens, agg.n_accepted_tokens, agg.accept_rate() * 100.0,
+                        agg.n_cooldown_skips, agg.n_reject_sig_skips);
+            }
+        }
     }
 
     bool need_embd() const override {
@@ -1065,6 +1171,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_speculative_adaptive_config              adapt_cfg;
     std::vector<common_speculative_adaptive_state>  adapt_state;
     std::vector<common_speculative_step_plan>       adapt_plan;
+
+    // Intra-step entropy-adaptive verify length (LLAMA_SPEC_ADAPTIVE_LEN, default OFF)
+    common_speculative_adaptive_len_config          adapt_len_cfg;
+    common_speculative_adaptive_len_stats           adapt_len_stats;
+
+    // Zero-cost prompt N-gram pre-matcher (LLAMA_SPEC_NGRAM_PREMATCH, default OFF)
+    common_speculative_ngram_config                 ngram_cfg;
+    std::vector<common_speculative_ngram_state>     ngram_state;
+    std::vector<uint8_t>                            ngram_last_step;
 
     // per-instance cached env flags (evaluated once in constructor, avoiding per-step getenv)
     bool use_fused_inject_cfg = true;
@@ -1551,6 +1666,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     __func__, adapt_cfg.n_min_adapt, adapt_cfg.n_base, adapt_cfg.n_max_cap,
                     adapt_cfg.p_min_base, adapt_cfg.p_min_low, adapt_cfg.p_min_ext);
         }
+
+        // Configure intra-step entropy-adaptive verify length (non-A4 DFlash2 / DSpark, default OFF).
+        adapt_len_cfg = common_speculative_resolve_adaptive_len_config();
+        if (a4_armed || this->params.n_max < 2) {
+            adapt_len_cfg.enabled = false;
+        }
+        if (adapt_len_cfg.enabled) {
+            LOG_INF("%s: - entropy-adaptive verify length enabled: min_draft=%d, max_draft=%d, p_surv_min=%.3f, row_cost=%.3f, buckets=0x%x\n",
+                    __func__, adapt_len_cfg.min_draft, adapt_len_cfg.effective_max_draft(this->params.n_max),
+                    (double) adapt_len_cfg.effective_p_surv_min(), (double) adapt_len_cfg.effective_row_cost_ratio(),
+                    adapt_len_cfg.allowed_k_mask);
+        }
+
+        // Configure zero-cost prompt N-gram pre-matcher (non-A4 DFlash2 / DSpark, default OFF).
+        ngram_cfg = common_speculative_resolve_ngram_prematch_config();
+        if (a4_armed || this->params.n_max < 1) {
+            ngram_cfg.enabled = false;
+        }
+        ngram_state.resize(n_seq);
+        ngram_last_step.assign(n_seq, 0);
+        if (ngram_cfg.enabled) {
+            LOG_INF("%s: - prompt n-gram pre-matcher enabled: n_min=%d, n_max_gram=%d, min_draft=%d, window=%d, cooldown=%d, unique=%d\n",
+                    __func__, ngram_cfg.effective_n_min(), ngram_cfg.effective_n_max_gram(),
+                    ngram_cfg.effective_min_draft(), ngram_cfg.effective_window_pow2(),
+                    ngram_cfg.cooldown_steps, ngram_cfg.require_unique ? 1 : 0);
+        }
         ctx_guard_suspended.assign(n_seq, false);
 
         a4_guard.committed = true;
@@ -1598,6 +1739,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         adapt_state[seq_id].reset(adapt_cfg);
+        ngram_last_step[seq_id] = 0;
+        if (ngram_cfg.enabled) {
+            ngram_state[seq_id].reset(ngram_cfg, prompt);
+        }
 
         // Reset all per-request A4 state even for a BOS-only prompt (prompt.size() == 0): the
         // guard/resync/verify-row state must never leak into the next request.
@@ -2393,8 +2538,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
+            ngram_last_step[seq_id] = 0;
             if (!dp.drafting) {
                 continue;
+            }
+
+            // Feature #2: Zero-cost prompt N-gram pre-matcher runs BEFORE DFlash2/DSpark draft
+            // trunk; on high-confidence hit we emit <= n_max tokens directly (dur(g) = 0 ms).
+            if (ngram_cfg.enabled && !a4_armed && !ctx_guard_suspended[seq_id] && dp.prompt != nullptr) {
+                const int32_t cap_max = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+                if (cap_max > 0 && ngram_state[seq_id].try_draft(ngram_cfg, *dp.prompt, dp.id_last, cap_max, *dp.result)) {
+                    ngram_last_step[seq_id] = 1;
+                    continue;
+                }
             }
 
             int32_t n = (int32_t) dp.n_past;
@@ -2708,19 +2864,34 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
                 const int32_t max_emit    = std::min<int32_t>(std::max<int32_t>(0, n_block_tokens - 1), plan.n_max);
+                const int32_t call_max_emit = adapt_len_cfg.enabled
+                    ? std::min<int32_t>(max_emit, adapt_len_cfg.effective_max_draft(max_emit))
+                    : max_emit;
+                const int32_t call_n_base = adapt_len_cfg.enabled
+                    ? adapt_len_cfg.effective_min_draft(call_max_emit)
+                    : n_base_pos;
+                const float call_p_min_ext = adapt_len_cfg.enabled
+                    ? std::max(eff_p_min_ext, adapt_len_cfg.effective_selector_cutoff())
+                    : eff_p_min_ext;
                 llama_token chain_stack[64];
                 std::vector<llama_token> chain_heap;
                 llama_token * chain_ptr = chain_stack;
-                if (max_emit > 64) {
-                    chain_heap.resize((size_t) max_emit);
+                if (call_max_emit > 64) {
+                    chain_heap.resize((size_t) call_max_emit);
                     chain_ptr = chain_heap.data();
                 }
                 const int32_t n_chain = llama_dflash_selector_decode_chain_ex(
                         ctx_dft, a4_block_idx[seq_id], dp.id_last, eff_p_min,
-                        n_base_pos, eff_p_min_ext,
-                        chain_ptr, max_emit);
+                        call_n_base, call_p_min_ext,
+                        chain_ptr, call_max_emit);
                 if (n_chain >= 0) {
-                    result.insert(result.end(), chain_ptr, chain_ptr + n_chain);
+                    const int32_t n_emit = adapt_len_cfg.enabled
+                        ? common_speculative_adaptive_len_snap_down(adapt_len_cfg, n_chain, max_emit)
+                        : n_chain;
+                    if (adapt_len_cfg.enabled && max_emit > 0) {
+                        adapt_len_stats.record(max_emit, n_emit, /*fallback_invalid=*/false);
+                    }
+                    result.insert(result.end(), chain_ptr, chain_ptr + n_emit);
                 } else {
                     const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
                     if (!lattice || !llama_pre_norm_valid(ctx_dft)) {
@@ -2731,13 +2902,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     int32_t predecessor = 0;
                     float cum_p = 1.0f;
                     const int32_t lim = std::min<int32_t>(n_block_tokens, max_emit + 1);
+                    std::vector<float> cand_probs;
+                    if (adapt_len_cfg.enabled) {
+                        cand_probs.reserve((size_t) std::max<int32_t>(0, lim - 1));
+                    }
                     for (int32_t i = 1; i < lim; ++i) {
                         const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                         const float * scores = row + selector_top_k + (size_t) predecessor * selector_top_k;
 
                         predecessor = (int32_t) std::distance(scores,
                                 std::max_element(scores, scores + selector_top_k));
-                        if (eff_p_min > 0.0f || eff_p_min_ext > 0.0f) {
+                        float p_step = 1.0f;
+                        if (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled) {
                             // Cumulative joint survival probability prod_{j=1..i} softmax(scores_j)[argmax].
                             // Token i is only accepted if tokens 1..i-1 are also accepted, so gating on the
                             // running product yields higher acceptance rate at matched accepted length than
@@ -2747,8 +2923,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             for (int32_t k = 0; k < selector_top_k; ++k) {
                                 sum += std::exp(scores[k] - scores[predecessor]);
                             }
-                            cum_p *= 1.0f / sum;
-                            if (i >= 2) {
+                            p_step = (sum > 0.0f && std::isfinite(sum)) ? (1.0f / sum) : 0.0f;
+                            cum_p *= p_step;
+                            if (i >= 2 && (eff_p_min > 0.0f || eff_p_min_ext > 0.0f)) {
                                 const float thr = (n_base_pos > 0 && i > n_base_pos && eff_p_min_ext > 0.0f)
                                     ? std::max(eff_p_min, eff_p_min_ext)
                                     : eff_p_min;
@@ -2757,7 +2934,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 }
                             }
                         }
+                        if (adapt_len_cfg.enabled) {
+                            cand_probs.push_back(p_step);
+                        }
                         result.push_back((llama_token) row[predecessor]);
+                    }
+                    if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
+                        const auto dec = common_speculative_adaptive_len_select(
+                                adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), max_emit,
+                                /*probs_are_cumulative=*/false);
+                        adapt_len_stats.record(dec);
+                        if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
+                            result.resize((size_t) dec.k_selected);
+                        }
                     }
                 }
 
@@ -2769,17 +2958,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min     = plan.p_min;
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
-                const float * conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f)
+                const float * conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)
                     ? llama_get_embeddings_pre_norm(ctx_dft)
                     : nullptr;
                 const int32_t lim = std::min<int32_t>(n_block_tokens, plan.n_max);
                 float cum_p = 1.0f;
+                std::vector<float> cand_probs;
+                if (adapt_len_cfg.enabled) {
+                    cand_probs.reserve((size_t) std::max<int32_t>(0, lim));
+                }
 
                 for (int32_t i = 0; i < lim; ++i) {
                     const int32_t idx = beg + i;
+                    float p_step = -1.0f;
 
                     if (conf) {
                         const float c = std::clamp(conf[(size_t) idx * n_embd_dec], 0.0f, 1.0f);
+                        p_step = c;
                         cum_p *= c;
                         if (eff_p_min > 0.0f && c < eff_p_min) {
                             break;
@@ -2803,12 +2998,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     common_sampler_accept(smpl, id, true);
 
+                    if (adapt_len_cfg.enabled) {
+                        cand_probs.push_back(p_step >= 0.0f ? p_step : cur_p->data[0].p);
+                    }
                     result.push_back(id);
+                }
+                if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
+                    const auto dec = common_speculative_adaptive_len_select(
+                            adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), lim,
+                            /*probs_are_cumulative=*/false);
+                    adapt_len_stats.record(dec);
+                    if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
+                        result.resize((size_t) dec.k_selected);
+                    }
                 }
             } else {
                 // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
                 const auto & plan = adapt_plan[seq_id];
                 const int32_t lim = std::min<int32_t>(n_block_tokens, plan.n_max + 1);
+                std::vector<float> cand_probs;
+                if (adapt_len_cfg.enabled) {
+                    cand_probs.reserve((size_t) std::max<int32_t>(0, lim - 1));
+                }
                 for (int32_t i = 1; i < lim; ++i) {
                     common_sampler_sample(smpl, ctx_dft, beg + i, true);
 
@@ -2829,7 +3040,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     common_sampler_accept(smpl, id, true);
 
+                    if (adapt_len_cfg.enabled) {
+                        cand_probs.push_back(cur_p->data[0].p);
+                    }
                     result.push_back(id);
+                }
+                if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
+                    const auto dec = common_speculative_adaptive_len_select(
+                            adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), plan.n_max,
+                            /*probs_are_cumulative=*/false);
+                    adapt_len_stats.record(dec);
+                    if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {
+                        result.resize((size_t) dec.k_selected);
+                    }
                 }
             }
         }
@@ -2839,7 +3062,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        adapt_state[seq_id].on_verified((int32_t) n_verified);
+        if (ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_verified((int32_t) n_verified);
+        } else {
+            adapt_state[seq_id].on_verified((int32_t) n_verified);
+        }
         if (!a4_armed) {
             return;
         }
@@ -2859,6 +3086,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     void draft_empty(llama_seq_id seq_id) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        if (ngram_last_step[seq_id]) {
+            ngram_state[seq_id].on_verified(0);
+            ngram_last_step[seq_id] = 0;
         }
         adapt_state[seq_id].last_n_verified = 0;
         if (!a4_armed) {
@@ -2880,7 +3111,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         if (!is_other) {
-            adapt_state[seq_id].on_accept(adapt_cfg, 0, (int32_t) n_accepted);
+            if (ngram_last_step[seq_id]) {
+                ngram_state[seq_id].on_accept(ngram_cfg, (int32_t) n_accepted);
+                ngram_last_step[seq_id] = 0;
+            } else {
+                adapt_state[seq_id].on_accept(adapt_cfg, 0, (int32_t) n_accepted);
+            }
         }
         if (!a4_armed) {
             return;
@@ -2965,6 +3201,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return false;
         }
         return defer_process_cfg;
+    }
+
+    void print_extra_stats() const override {
+        const char * name = is_dspark ? "draft-dspark" : "draft-dflash";
+        if (adapt_len_cfg.enabled && adapt_len_stats.n_calls > 0) {
+            LOG_INF("statistics %16s: adaptive-len calls=%" PRIu64 " trunc=%" PRIu64 " avg_k=%.2f rows_saved=%.1f%%\n",
+                    name,
+                    adapt_len_stats.n_calls, adapt_len_stats.n_truncated,
+                    adapt_len_stats.avg_k_selected(), adapt_len_stats.draft_rows_saved_ratio() * 100.0);
+        }
+        if (ngram_cfg.enabled) {
+            common_speculative_ngram_stats agg{};
+            for (const auto & st : ngram_state) {
+                agg.add_from(st.stats);
+            }
+            if (agg.n_queries > 0) {
+                LOG_INF("statistics %16s: ngram-prematch queries=%" PRIu64 " hits=%" PRIu64 " (%.1f%% skip) "
+                        "draft=%" PRIu64 " acc=%" PRIu64 " (%.1f%%) cd_skips=%" PRIu64 " rej_sig=%" PRIu64 "\n",
+                        name,
+                        agg.n_queries, agg.n_hits, agg.hit_rate() * 100.0,
+                        agg.n_draft_tokens, agg.n_accepted_tokens, agg.accept_rate() * 100.0,
+                        agg.n_cooldown_skips, agg.n_reject_sig_skips);
+            }
+        }
     }
 };
 
@@ -4151,6 +4411,16 @@ common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
     return common_speculative_ddtree_apply_env(cfg);
 }
 
+common_speculative_adaptive_len_config common_speculative_resolve_adaptive_len_config() {
+    common_speculative_adaptive_len_config cfg{};
+    return common_speculative_adaptive_len_apply_env(cfg);
+}
+
+common_speculative_ngram_config common_speculative_resolve_ngram_prematch_config() {
+    common_speculative_ngram_config cfg{};
+    return common_speculative_ngram_apply_env(cfg);
+}
+
 bool common_speculative_ddtree_supported(
         const struct llama_model * model_tgt,
         const struct llama_context * ctx_tgt,
@@ -4392,5 +4662,6 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_gen_tokens,
                 impl->n_acc_tokens,
                 str_perf.c_str());
+        impl->print_extra_stats();
     }
 }
