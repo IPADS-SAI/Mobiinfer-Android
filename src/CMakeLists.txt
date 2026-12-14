@@ -31,6 +31,8 @@ add_library(llama
             llama-memory-hybrid-idx.cpp
             llama-memory-recurrent.cpp
             llama-mmap.cpp
+            llama-moe-env.cpp
+            llama-moe-env.h
             llama-moe-experts.cpp
             llama-moe-experts.h
             llama-moe-evict.h
@@ -38,6 +40,12 @@ add_library(llama
             llama-moe-chunk-pager.h
             llama-moe-slot.cpp
             llama-moe-slot.h
+            llama-moe-slot-impl.h
+            llama-moe-slot-io.cpp
+            llama-moe-slot-arena.cpp
+            llama-moe-slot-pool.cpp
+            llama-moe-slot-pressure.cpp
+            llama-moe-slot-prefill.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp

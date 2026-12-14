@@ -10,6 +10,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-moe-env.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
 #include "llama-cparams.h"
@@ -1299,8 +1300,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             // 运行期 init_shared_decode() 拿 index 还要 LLAMA_MOE_HTP_PACKED_DIR 非空
             // （get_tiled_span() 没有这个 env 就直接返回空 index），所以载入期一并查：
             // 只查 manifest 的 checksums 会让"忘设 PACKED_DIR"这种情况漏到 context 构造期。
-            const char * packed_dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
-            if (!pimpl->moe_experts->packed_index_complete() || !packed_dir || !*packed_dir) {
+            if (!pimpl->moe_experts->packed_index_complete() || !llama_moe::env::nonempty("LLAMA_MOE_HTP_PACKED_DIR")) {
                 throw std::runtime_error(
                     "LLAMA_MOE_SHARED_DECODE requires a CRC-indexed packed expert manifest: "
                     "point both --moe-experts and LLAMA_MOE_HTP_PACKED_DIR at the same packed dir "
@@ -1842,10 +1842,7 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
 
     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
-    static const bool disabled = [] {
-        const char * s = std::getenv("LLAMA_MOE_NO_OWN_ALLOC");
-        return s && *s && *s != '0';
-    }();
+    const bool disabled = llama_moe::env::flag("LLAMA_MOE_NO_OWN_ALLOC", false);
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end() || disabled) {
@@ -2251,9 +2248,8 @@ bool llama_model::moe_phase_reuse() const {
     if (moe_dynamic_window()) {
         return false;
     }
-    const char * value = std::getenv("LLAMA_MOE_PHASE_REUSE");
     return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
-           value && *value && *value != '0';
+           llama_moe::env::flag("LLAMA_MOE_PHASE_REUSE", false);
 }
 
 bool llama_model::moe_shared_pf_dec_pool() const {
@@ -2262,16 +2258,14 @@ bool llama_model::moe_shared_pf_dec_pool() const {
         hparams.n_expert <= 0 || hparams.n_expert > 256) {
         return false;
     }
-    const char * value = std::getenv("LLAMA_MOE_SHARED_PF_DEC_POOL");
-    return value && *value && *value != '0';
+    return llama_moe::env::flag("LLAMA_MOE_SHARED_PF_DEC_POOL", false);
 }
 
 bool llama_model::moe_dynamic_window() const {
     if (!pimpl->moe_experts || (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP)) {
         return false;
     }
-    const char * value = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
-    return value && *value && *value != '0';
+    return llama_moe::env::flag("LLAMA_MOE_DYNAMIC_WINDOW", false);
 }
 
 bool llama_model::moe_claim_dynamic_context() const {
@@ -2284,11 +2278,7 @@ void llama_model::moe_release_dynamic_context() const {
 }
 
 int32_t llama_model::moe_prefill_banks() const {
-    const char * value = std::getenv("LLAMA_MOE_PREFILL_BANKS");
-    if (!value || !*value) {
-        return 1;
-    }
-    const int v = std::atoi(value);
+    const int v = llama_moe::env::int_clamped("LLAMA_MOE_PREFILL_BANKS", 1, 1, 2);
     if (v >= 2 && moe_slot_bank_size() == (int32_t) hparams.n_expert) {
         return 2;
     }
@@ -2308,16 +2298,15 @@ void llama_model::release_moe_shared_bank() const {
 }
 
 int32_t llama_model::moe_decode_window() const {
-    const char * global = std::getenv("LLAMA_MOE_BASELESS_POOL");
-    if ((global && !strcmp(global, "1")) || !pimpl->moe_experts) {
+    if (llama_moe::env::str("LLAMA_MOE_BASELESS_POOL") == "1" || !pimpl->moe_experts) {
         return 0;
     }
     const int32_t n_moe = pimpl->moe_experts->layer_count();
     if (n_moe <= 0) {
         return 0;
     }
-    const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
-    if (!s || !*s) {
+    const std::string s = llama_moe::env::str("LLAMA_MOE_DECODE_WINDOW");
+    if (s.empty()) {
         // **默认 80**（2026-11-05 起）：实测最优，见
         // exps/pipe-in-layer-20261105/README.md §3.22/§3.23。
         //
@@ -2329,10 +2318,10 @@ int32_t llama_model::moe_decode_window() const {
     }
 
     int32_t want;
-    if (strcmp(s, "auto") == 0) {
+    if (s == "auto") {
         want = params.moe_slot_bank / n_moe;
     } else {
-        want = atoi(s);
+        want = atoi(s.c_str());
         // "0" 表示**关闭**，不是「自动」。以前 0 会落到 auto 分支算出
         // bank/层数（本模型是 6），而 6 < n_expert_used(8) —— 一个 token 装不下，
         // 会在运行时抛错。这个语义陷阱让 `-moeDecodeWindow 0` 直接崩，已修。
@@ -2368,8 +2357,8 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
         return out;                     // 未启用窗口
     }
 
-    const char * s = std::getenv("LLAMA_MOE_LAYER_WINDOWS");
-    if (!s || !*s) {
+    const std::string s = llama_moe::env::str("LLAMA_MOE_LAYER_WINDOWS");
+    if (s.empty()) {
         return out;                     // 没有按层覆盖 = 全部均匀
     }
 
@@ -2377,7 +2366,7 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
     // 宁可直接退回均匀也不崩；解析器额外返回被忽略的项，这里打警告，
     // 避免配置笔误再被静默吞掉（见 llama-moe-config.h、tests/test-moe-config.cpp）。
     const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used);
-    const auto parsed = llama_moe::config::parse_layer_windows(s, n_moe, base, lo, 1024);
+    const auto parsed = llama_moe::config::parse_layer_windows(s.c_str(), n_moe, base, lo, 1024);
     for (const auto & ignored : parsed.ignored) {
         LLAMA_LOG_WARN("%s: LLAMA_MOE_LAYER_WINDOWS: %s\n", __func__, ignored.c_str());
     }
@@ -2397,13 +2386,10 @@ int32_t llama_model::moe_prefetch_slots() const {
     if (!pimpl->moe_experts) {
         return 0;
     }
-    const char * s = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
-    const bool on = s && *s && *s != '0';
-    if (!on) {
+    if (!llama_moe::env::flag("LLAMA_MOE_LOOKAHEAD_PREFETCH", false)) {
         return 0;
     }
-    const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
-    const int32_t k = d ? atoi(d) : 8;
+    const int32_t k = llama_moe::env::int_clamped("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", 8, INT32_MIN, INT32_MAX);
     return llama_moe_slot_runtime::normalize_prefetch_depth(params.moe_slot_bank, k);
 }
 
@@ -3284,12 +3270,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // and missing experts stream through reclaimable delta chunks freed on Decode.
     bool shared_pf_stub = false;
     if (moe_shared_pf_dec_pool() && dynamic_window && dec_enabled) {
-        const char * cp_env = std::getenv("LLAMA_MOE_CHUNK_PAGING");
-        const char * bl_env = std::getenv("LLAMA_MOE_BASELESS_POOL");
-        const char * pk_env = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
-        const bool chunk_paging_on = cp_env && std::strcmp(cp_env, "1") == 0;
-        const bool baseless_on     = bl_env && std::strcmp(bl_env, "1") == 0;
-        const bool has_packed_dir  = pk_env && *pk_env;
+        const bool chunk_paging_on = llama_moe::env::str("LLAMA_MOE_CHUNK_PAGING") == "1";
+        const bool baseless_on     = llama_moe::env::str("LLAMA_MOE_BASELESS_POOL") == "1";
+        const bool has_packed_dir  = llama_moe::env::nonempty("LLAMA_MOE_HTP_PACKED_DIR");
         const char * reject_reason = nullptr;
 
         if (phase_reuse) {
@@ -3565,7 +3548,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             dynamic_window ? " (dynamic decode arena: owned by slot runtime)"
                            : (dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
                                  n_win, (int) dec_c,
-                                 getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
+                                 llama_moe::env::present("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
                                           : " (no decode windows)"));
     }
 }
