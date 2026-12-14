@@ -182,7 +182,8 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
              const char *   name_tag,
-    llama_kv_paged_params   paged) :
+    llama_kv_paged_params   paged,
+                     bool   allow_attn_rot) :
     model(model), hparams(hparams), type_k_cfg(type_k), type_v_cfg(type_v),
     name_tag_str(name_tag ? name_tag : ""), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type) {
@@ -488,17 +489,19 @@ llama_kv_cache::llama_kv_cache(
     }
 
     attn_rot_k =
+        allow_attn_rot &&
         !attn_rot_disable &&
         n_embd_head_k_all > 0 &&
         ggml_is_quantized(type_k) &&
         hparams.n_embd_head_k() % 64 == 0;
 
     // always create Hadamard rotation tensors for DeepSeek V3.2 DSA lightning indexer
-    if (model.arch == LLM_ARCH_DEEPSEEK32 && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
+    if (allow_attn_rot && model.arch == LLM_ARCH_DEEPSEEK32 && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
         attn_rot_k = true;
     }
 
     attn_rot_v =
+        allow_attn_rot &&
         !attn_rot_disable &&
         n_embd_head_v_all > 0 &&
         ggml_is_quantized(type_v) &&

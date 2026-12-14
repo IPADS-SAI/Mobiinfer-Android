@@ -9408,12 +9408,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n_tok, 1, 2, false, false, n_tok));
     }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 18, 1, 2, false, false, 4));
-    // FLASH_ATTN_EXT: hd=256, 16 q / 2 kv heads, f16 KV, causal mask
+    // FLASH_ATTN_EXT: hd=256, 16 q / 2 kv heads, f16 and q8_0 KV, causal mask
     for (int64_t n_tok : {1, 4}) {
         for (int64_t seq : {256, 512, 2048, 4096}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, seq, n_tok, true, false,
                                                             0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }
+    }
+    for (int64_t seq : {8192, 16384, 32768}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, seq, 1, true, false,
+                                                        0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    for (int64_t seq : {2048, 4096, 8192, 16384, 32768}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, seq, 1, true, false,
+                                                        0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     }
     // SSM_CONV: conv_kernel=4, d_conv=8192
     for (int64_t n_tok : {2, 4}) {
