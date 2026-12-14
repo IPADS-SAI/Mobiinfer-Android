@@ -787,6 +787,564 @@ static void test_path_b_3to1_kv_streamer() {
     std::remove(backing.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// Test 3B: Parallel O_DIRECT Coherence, tmpfs Fallback, Cross-Block Writes,
+//          Concurrent B1/B2 Stress & Parallel Exception Safety
+// ---------------------------------------------------------------------------
+static void test_path_b_parallel_odirect_and_coherence() {
+    std::printf("\n=== Test 3B: Parallel O_DIRECT Coherence, tmpfs Fallback & Concurrency ===\n");
+
+    auto fill_row = [](uint8_t * kr, uint8_t * vr, uint8_t * ir,
+                       uint32_t k_row, uint32_t v_row, uint32_t idx_row,
+                       uint32_t fa, uint32_t tok, uint32_t epoch) {
+        const uint8_t tk = (uint8_t) ((fa * 37u + tok * 13u + epoch * 7u + 5u) & 0xFFu);
+        const uint8_t tv = (uint8_t) ((fa * 59u + tok * 17u + epoch * 11u + 3u) & 0xFFu);
+        std::memset(kr, tk, k_row);
+        std::memset(vr, tv, v_row);
+        std::memcpy(kr, &fa, 4);
+        std::memcpy(kr + 4, &tok, 4);
+        std::memcpy(kr + 8, &epoch, 4);
+        std::memcpy(vr, &tok, 4);
+        std::memcpy(vr + 4, &fa, 4);
+        std::memcpy(vr + 8, &epoch, 4);
+        if (ir != nullptr && idx_row >= 12) {
+            const uint8_t ti = (uint8_t) ((fa * 19u + tok * 23u + epoch * 29u + 1u) & 0xFFu);
+            std::memset(ir, ti, idx_row);
+            std::memcpy(ir, &fa, 4);
+            std::memcpy(ir + 4, &tok, 4);
+            std::memcpy(ir + 8, &epoch, 4);
+        }
+    };
+
+    auto verify_row_full = [](const uint8_t * kr, const uint8_t * vr, const uint8_t * ir,
+                              uint32_t k_row, uint32_t v_row, uint32_t idx_row,
+                              uint32_t fa, uint32_t tok, uint32_t epoch) -> bool {
+        uint32_t g0 = 0, g1 = 0, g2 = 0;
+        std::memcpy(&g0, kr, 4);
+        std::memcpy(&g1, kr + 4, 4);
+        std::memcpy(&g2, kr + 8, 4);
+        if (g0 != fa || g1 != tok || g2 != epoch) return false;
+        const uint8_t tk = (uint8_t) ((fa * 37u + tok * 13u + epoch * 7u + 5u) & 0xFFu);
+        if (kr[k_row - 1] != tk) return false;
+
+        std::memcpy(&g0, vr, 4);
+        std::memcpy(&g1, vr + 4, 4);
+        std::memcpy(&g2, vr + 8, 4);
+        if (g0 != tok || g1 != fa || g2 != epoch) return false;
+        const uint8_t tv = (uint8_t) ((fa * 59u + tok * 17u + epoch * 11u + 3u) & 0xFFu);
+        if (vr[v_row - 1] != tv) return false;
+
+        if (ir != nullptr && idx_row >= 12) {
+            std::memcpy(&g0, ir, 4);
+            std::memcpy(&g1, ir + 4, 4);
+            std::memcpy(&g2, ir + 8, 4);
+            if (g0 != fa || g1 != tok || g2 != epoch) return false;
+            const uint8_t ti = (uint8_t) ((fa * 19u + tok * 23u + epoch * 29u + 1u) & 0xFFu);
+            if (ir[idx_row - 1] != ti) return false;
+        }
+        return true;
+    };
+
+    // 1. Coherence & cross-block partial/overwrite tests across BOTH layouts (interleaved & separate)
+    //    and O_DIRECT on/off + multiple thread counts (1, 4, 6)
+    const uint32_t k_row = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0, 512); // 544 B
+    const uint32_t v_row = k_row;
+    for (int interleave : { 1, 0 }) {
+        for (int o_dir : { 1, 0 }) {
+            const std::string path = "/tmp/test_qwen4_kv_coher_" +
+                std::to_string(interleave) + "_" + std::to_string(o_dir) + "_" + std::to_string(getpid()) + ".bin";
+
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers        = 4;
+            cfg.n_ctx_max          = 1024;
+            cfg.k_row_bytes        = k_row;
+            cfg.v_row_bytes        = v_row;
+            cfg.idx_row_bytes      = 256;
+            cfg.n_slots            = 2;
+            cfg.staging_cap_tokens = 128; // exercises dynamic growth under aligned_buffer
+            cfg.backing_path       = path;
+            cfg.n_io_threads       = 6;
+            cfg.o_direct           = o_dir;
+            cfg.interleave_kv      = interleave;
+            cfg.block_tokens       = 64;
+
+            {
+                llama_qwen4_kv_streamer streamer(cfg);
+                check(streamer.interleaved_kv() == (interleave == 1), "interleaved_kv matches config");
+                check(streamer.io_threads() == 6, "io_threads matches config");
+                if (o_dir == 0) {
+                    check(!streamer.o_direct_active(), "o_direct=0 keeps O_DIRECT disabled");
+                }
+
+                // Track exact expected epoch for every (fa, tok)
+                std::vector<std::vector<uint32_t>> expected_epoch(cfg.n_fa_layers, std::vector<uint32_t>(cfg.n_ctx_max, 0));
+
+                auto do_write = [&](uint32_t fa, uint32_t pos, uint32_t cnt, uint32_t epoch) {
+                    std::vector<uint8_t> kb((size_t) cnt * k_row);
+                    std::vector<uint8_t> vb((size_t) cnt * v_row);
+                    std::vector<uint8_t> ib((size_t) cnt * cfg.idx_row_bytes);
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        fill_row(kb.data() + (size_t) i * k_row,
+                                 vb.data() + (size_t) i * v_row,
+                                 ib.data() + (size_t) i * cfg.idx_row_bytes,
+                                 k_row, v_row, cfg.idx_row_bytes, fa, pos + i, epoch);
+                        expected_epoch[fa][pos + i] = epoch;
+                    }
+                    streamer.write_tokens(fa, pos, cnt, kb.data(), vb.data(), ib.data());
+                };
+
+                // Phase A: Aligned bulk write [0..512) (uses O_DIRECT write path when active)
+                for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+                    do_write(fa, 0, 512, 1);
+                }
+
+                // Phase B: Single-token unaligned buffered append at 512, 513, 514 + in-place overwrites
+                // inside already-written O_DIRECT blocks (pos=7, 63, 64, 511)
+                for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+                    do_write(fa, 512, 1, 2);
+                    do_write(fa, 513, 1, 2);
+                    do_write(fa, 514, 1, 2);
+                    do_write(fa, 7,   1, 3);
+                    do_write(fa, 63,  1, 3);
+                    do_write(fa, 64,  1, 3);
+                    do_write(fa, 511, 1, 3);
+                }
+
+                // Phase C: Cross-block partial writes spanning 2 blocks [50..80) and 3 blocks [127..257)
+                do_write(0, 50,  30,  4);
+                do_write(1, 127, 130, 5);
+
+                // Phase D: Buffered partial write to block 3 [195..200) followed IMMEDIATELY by full-block
+                // O_DIRECT overwrite of block 3 [192..256) — must never revert to older buffered bytes!
+                do_write(2, 195, 5,  6);
+                do_write(2, 192, 64, 7);
+
+                // Force reload from storage (O_DIRECT when active) and verify EVERY token [0..515)
+                streamer.invalidate_slots();
+                bool dense_ok = true;
+                for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+                    auto view = streamer.acquire_layer(fa, 515);
+                    for (uint32_t t = 0; t < 515; ++t) {
+                        if (!verify_row_full(
+                                view.k_data + (size_t) t * k_row,
+                                view.v_data + (size_t) t * v_row,
+                                view.idx_data + (size_t) t * cfg.idx_row_bytes,
+                                k_row, v_row, cfg.idx_row_bytes, fa, t, expected_epoch[fa][t])) {
+                            dense_ok = false;
+                            break;
+                        }
+                    }
+                }
+                check(dense_ok, "O_DIRECT/buffered write->read coherence bit-exact across bulk, 1-tok, cross-block & overwrite");
+
+                // Phase E: QSA gather with unsorted/duplicate blocks, compress_ratio=64 + unaligned tail [512..515)
+                // plus non-64 compress_ratio=4 and compress_ratio=1!
+                const uint32_t unsorted_blks[6] = { 7, 1, 0, 3, 1, 2 }; // dedups to {0,1,2,3,7}
+                auto gv64 = streamer.gather_qsa_blocks(2, unsorted_blks, 6, 64, 512, 3, 0);
+                bool qsa64_ok = (gv64.n_tokens == 5 * 64 + 3);
+                if (qsa64_ok) {
+                    const uint32_t expected_blks[5] = { 0, 1, 2, 3, 7 };
+                    uint32_t dst = 0;
+                    for (uint32_t b : expected_blks) {
+                        for (uint32_t off = 0; off < 64; ++off, ++dst) {
+                            const uint32_t orig = b * 64 + off;
+                            if (!verify_row_full(gv64.k_data + (size_t) dst * k_row,
+                                                 gv64.v_data + (size_t) dst * v_row,
+                                                 nullptr, k_row, v_row, 0, 2, orig, expected_epoch[2][orig])) {
+                                qsa64_ok = false;
+                            }
+                        }
+                    }
+                    for (uint32_t off = 0; off < 3; ++off, ++dst) {
+                        const uint32_t orig = 512 + off;
+                        if (!verify_row_full(gv64.k_data + (size_t) dst * k_row,
+                                             gv64.v_data + (size_t) dst * v_row,
+                                             nullptr, k_row, v_row, 0, 2, orig, expected_epoch[2][orig])) {
+                            qsa64_ok = false;
+                        }
+                    }
+                }
+                check(qsa64_ok, "parallel QSA gather bit-exact with unsorted/dup blocks + unaligned tail");
+
+                const uint32_t cr4_blks[5] = { 15, 16, 17, 31, 32 }; // crosses 64-tok block boundaries!
+                auto gv4 = streamer.gather_qsa_blocks(0, cr4_blks, 5, 4, 513, 2, 1);
+                bool qsa4_ok = (gv4.n_tokens == 5 * 4 + 2);
+                if (qsa4_ok) {
+                    uint32_t dst = 0;
+                    for (uint32_t b : cr4_blks) {
+                        for (uint32_t off = 0; off < 4; ++off, ++dst) {
+                            const uint32_t orig = b * 4 + off;
+                            if (!verify_row_full(gv4.k_data + (size_t) dst * k_row,
+                                                 gv4.v_data + (size_t) dst * v_row,
+                                                 nullptr, k_row, v_row, 0, 0, orig, expected_epoch[0][orig])) {
+                                qsa4_ok = false;
+                            }
+                        }
+                    }
+                    for (uint32_t off = 0; off < 2; ++off, ++dst) {
+                        const uint32_t orig = 513 + off;
+                        if (!verify_row_full(gv4.k_data + (size_t) dst * k_row,
+                                             gv4.v_data + (size_t) dst * v_row,
+                                             nullptr, k_row, v_row, 0, 0, orig, expected_epoch[0][orig])) {
+                            qsa4_ok = false;
+                        }
+                    }
+                }
+                check(qsa4_ok, "parallel QSA gather bit-exact with compress_ratio=4 crossing 64-tok block boundaries");
+
+                // compress_ratio=1 (rem_cells scatter-gather across 64-token block boundaries)
+                const uint32_t cr1_cells[8] = { 0, 63, 64, 127, 128, 195, 511, 514 };
+                auto gv1 = streamer.gather_qsa_blocks(2, cr1_cells, 8, 1, 0, 0, 0);
+                bool qsa1_ok = (gv1.n_tokens == 8);
+                if (qsa1_ok) {
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const uint32_t orig = cr1_cells[i];
+                        if (!verify_row_full(gv1.k_data + (size_t) i * k_row,
+                                             gv1.v_data + (size_t) i * v_row,
+                                             nullptr, k_row, v_row, 0, 2, orig, expected_epoch[2][orig])) {
+                            qsa1_ok = false;
+                        }
+                    }
+                }
+                check(qsa1_ok, "parallel QSA gather bit-exact with compress_ratio=1 across block boundaries");
+            }
+            std::remove(path.c_str());
+        }
+    }
+
+    // 2. Odd non-4K-multiple row sizes (300 B K/V, 120 B Idx) to test block alignment padding
+    {
+        const std::string path = "/tmp/test_qwen4_kv_oddrow_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 2;
+        cfg.n_ctx_max     = 200;
+        cfg.k_row_bytes   = 300;
+        cfg.v_row_bytes   = 300;
+        cfg.idx_row_bytes = 120;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = path;
+        cfg.n_io_threads  = 4;
+        cfg.o_direct      = 1;
+        cfg.interleave_kv = 1;
+        cfg.block_tokens  = 64;
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            std::vector<uint8_t> kb(195u * 300u);
+            std::vector<uint8_t> vb(195u * 300u);
+            std::vector<uint8_t> ib(195u * 120u);
+            for (uint32_t t = 0; t < 195u; ++t) {
+                fill_row(kb.data() + (size_t) t * 300u, vb.data() + (size_t) t * 300u,
+                         ib.data() + (size_t) t * 120u, 300u, 300u, 120u, 1, t, 9);
+            }
+            streamer.write_tokens(1, 0, 195, kb.data(), vb.data(), ib.data());
+            streamer.invalidate_slots();
+            auto v = streamer.acquire_layer(1, 195);
+            bool odd_ok = true;
+            for (uint32_t t = 0; t < 195u; ++t) {
+                if (!verify_row_full(v.k_data + (size_t) t * 300u, v.v_data + (size_t) t * 300u,
+                                     v.idx_data + (size_t) t * 120u, 300u, 300u, 120u, 1, t, 9)) {
+                    odd_ok = false;
+                    break;
+                }
+            }
+            check(odd_ok, "non-4K-multiple row sizes (300 B) with interleaved padding round-trip bit-exact");
+
+            // Also verify gather_qsa_blocks on full blocks + incomplete trailing block [192..195)
+            const uint32_t odd_blks[2] = { 0, 2 };
+            auto gv_tail = streamer.gather_qsa_blocks(1, odd_blks, 2, 64, 192, 3, 0);
+            bool odd_tail_ok = (gv_tail.n_tokens == 2 * 64 + 3);
+            if (odd_tail_ok) {
+                uint32_t dst = 0;
+                for (uint32_t b : odd_blks) {
+                    for (uint32_t off = 0; off < 64; ++off, ++dst) {
+                        const uint32_t orig = b * 64 + off;
+                        if (!verify_row_full(gv_tail.k_data + (size_t) dst * 300u,
+                                             gv_tail.v_data + (size_t) dst * 300u,
+                                             nullptr, 300u, 300u, 0, 1, orig, 9)) {
+                            odd_tail_ok = false;
+                        }
+                    }
+                }
+                for (uint32_t off = 0; off < 3; ++off, ++dst) {
+                    const uint32_t orig = 192 + off;
+                    if (!verify_row_full(gv_tail.k_data + (size_t) dst * 300u,
+                                         gv_tail.v_data + (size_t) dst * 300u,
+                                         nullptr, 300u, 300u, 0, 1, orig, 9)) {
+                        odd_tail_ok = false;
+                    }
+                }
+            }
+            check(odd_tail_ok, "gather_qsa_blocks bit-exact on odd row sizes (300 B) + incomplete trailing block [192..195)");
+        }
+        std::remove(path.c_str());
+    }
+
+    // 2B. Non-4K-multiple io_chunk_kb=65 + O_DIRECT + separate slabs + idx_row_bytes > 0
+    //     Regression check: resolve_chunk_kb() rounds up to 4 KiB multiple (68 KiB) so O_DIRECT never hits EINVAL.
+    {
+        const std::string path = "/tmp/test_qwen4_kv_chunk65_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 2;
+        cfg.n_ctx_max     = 512;
+        cfg.k_row_bytes   = k_row;
+        cfg.v_row_bytes   = v_row;
+        cfg.idx_row_bytes = 256;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = path;
+        cfg.n_io_threads  = 4;
+        cfg.o_direct      = 1;
+        cfg.interleave_kv = 0;
+        cfg.io_chunk_kb   = 65; // intentionally not divisible by 4!
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            // 512 tokens -> 272 KiB K, 272 KiB V, 128 KiB Idx -> forces multi-chunk O_DIRECT pwrite & pread
+            std::vector<uint8_t> kb(512u * k_row);
+            std::vector<uint8_t> vb(512u * v_row);
+            std::vector<uint8_t> ib(512u * cfg.idx_row_bytes);
+            for (uint32_t t = 0; t < 512u; ++t) {
+                fill_row(kb.data() + (size_t) t * k_row, vb.data() + (size_t) t * v_row,
+                         ib.data() + (size_t) t * cfg.idx_row_bytes, k_row, v_row, cfg.idx_row_bytes, 0, t, 77);
+            }
+            streamer.write_tokens(0, 0, 512, kb.data(), vb.data(), ib.data());
+            streamer.invalidate_slots();
+            auto v = streamer.acquire_layer(0, 512);
+            bool dense65_ok = true;
+            for (uint32_t t = 0; t < 512u; ++t) {
+                if (!verify_row_full(v.k_data + (size_t) t * k_row, v.v_data + (size_t) t * v_row,
+                                     v.idx_data + (size_t) t * cfg.idx_row_bytes,
+                                     k_row, v_row, cfg.idx_row_bytes, 0, t, 77)) {
+                    dense65_ok = false;
+                    break;
+                }
+            }
+            // Also exercise multi-chunk O_DIRECT read_slab_range in gather_qsa_blocks (4 contiguous blocks = 136 KiB > 68 KiB)
+            const uint32_t blks[4] = { 1, 2, 3, 4 }; // coalesced 256-tok run starting at odd block (half-page unaligned!)
+            auto gv = streamer.gather_qsa_blocks(0, blks, 4, 64, 0, 0, 1);
+            bool qsa65_ok = (gv.n_tokens == 256);
+            if (qsa65_ok) {
+                for (uint32_t i = 0; i < 256u; ++i) {
+                    if (!verify_row_full(gv.k_data + (size_t) i * k_row, gv.v_data + (size_t) i * v_row,
+                                         nullptr, k_row, v_row, 0, 0, 64u + i, 77)) {
+                        qsa65_ok = false;
+                        break;
+                    }
+                }
+            }
+            check(dense65_ok && qsa65_ok,
+                  "io_chunk_kb=65 + O_DIRECT + separate slabs + idx_row_bytes>0 rounds to 4 KiB multiple without EINVAL");
+        }
+        std::remove(path.c_str());
+    }
+
+    // 3. tmpfs automatic silent O_DIRECT fallback (when /dev/shm is writable)
+    if (::access("/dev/shm", W_OK) == 0) {
+        const std::string shm_path = "/dev/shm/test_qwen4_kv_tmpfs_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 2;
+        cfg.n_ctx_max     = 256;
+        cfg.k_row_bytes   = k_row;
+        cfg.v_row_bytes   = v_row;
+        cfg.idx_row_bytes = 0;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = shm_path;
+        cfg.n_io_threads  = 4;
+        cfg.o_direct      = 1; // requests O_DIRECT -> tmpfs rejects -> must silently fall back!
+        cfg.interleave_kv = 1;
+
+        bool no_throw = true;
+        bool fallback_exact = false;
+        bool direct_active_on_tmpfs = false;
+        try {
+            llama_qwen4_kv_streamer streamer(cfg);
+            direct_active_on_tmpfs = streamer.o_direct_active();
+            std::vector<uint8_t> kb(192u * k_row);
+            std::vector<uint8_t> vb(192u * v_row);
+            for (uint32_t t = 0; t < 192u; ++t) {
+                fill_row(kb.data() + (size_t) t * k_row, vb.data() + (size_t) t * v_row,
+                         nullptr, k_row, v_row, 0, 0, t, 42);
+            }
+            streamer.write_tokens(0, 0, 192, kb.data(), vb.data());
+            streamer.invalidate_slots();
+            auto v = streamer.acquire_layer(0, 192);
+            fallback_exact = verify_row_full(v.k_data, v.v_data, nullptr, k_row, v_row, 0, 0, 0, 42) &&
+                             verify_row_full(v.k_data + 191u * k_row, v.v_data + 191u * v_row, nullptr, k_row, v_row, 0, 0, 191, 42);
+        } catch (...) {
+            no_throw = false;
+        }
+        std::remove(shm_path.c_str());
+        std::printf("  tmpfs (/dev/shm) probe: o_direct_active=%s (seamless on both O_DIRECT-capable and legacy tmpfs)\n",
+                    direct_active_on_tmpfs ? "true" : "false");
+        check(no_throw && fallback_exact,
+              "tmpfs (/dev/shm) handles O_DIRECT probe seamlessly (either direct or silent buffered fallback) with bit-exact round-trip");
+    }
+
+    // 4. Multi-threaded concurrent stress: prefetch/acquire on even layers + gather/write on odd layers
+    {
+        const std::string path = "/tmp/test_qwen4_kv_stress_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 4;
+        cfg.n_ctx_max     = 512;
+        cfg.k_row_bytes   = k_row;
+        cfg.v_row_bytes   = v_row;
+        cfg.idx_row_bytes = 0;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = path;
+        cfg.n_io_threads  = 6;
+        cfg.o_direct      = 1;
+        cfg.interleave_kv = 1;
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            std::vector<uint8_t> kb(512u * k_row);
+            std::vector<uint8_t> vb(512u * v_row);
+            for (uint32_t fa = 0; fa < 4; ++fa) {
+                for (uint32_t t = 0; t < 512u; ++t) {
+                    fill_row(kb.data() + (size_t) t * k_row, vb.data() + (size_t) t * v_row,
+                             nullptr, k_row, v_row, 0, fa, t, 100);
+                }
+                streamer.write_tokens(fa, 0, 512, kb.data(), vb.data());
+            }
+            streamer.invalidate_slots();
+
+            std::atomic<bool> stress_ok{ true };
+            // Thread A hammers even layers (slot 0) with prefetch_layer_async + acquire_layer
+            std::thread th_a([&] {
+                try {
+                    for (int iter = 0; iter < 40; ++iter) {
+                        const uint32_t fa = (iter & 1) ? 2u : 0u;
+                        streamer.prefetch_layer_async(fa, 512);
+                        auto v = streamer.acquire_layer(fa, 512);
+                        if (!verify_row_full(v.k_data, v.v_data, nullptr, k_row, v_row, 0, fa, 0, 100) ||
+                            !verify_row_full(v.k_data + 511u * k_row, v.v_data + 511u * v_row, nullptr, k_row, v_row, 0, fa, 511, 100)) {
+                            stress_ok.store(false);
+                        }
+                    }
+                } catch (...) {
+                    stress_ok.store(false);
+                }
+            });
+            // Thread B hammers odd layers (slot 1) with gather_qsa_blocks + 1-token write_tokens
+            std::thread th_b([&] {
+                try {
+                    const uint32_t blks[4] = { 0, 3, 5, 7 };
+                    std::vector<uint8_t> k1(k_row), v1(v_row);
+                    for (int iter = 0; iter < 40; ++iter) {
+                        const uint32_t fa = (iter & 1) ? 3u : 1u;
+                        const uint32_t ep = 1000u + (uint32_t) iter;
+                        fill_row(k1.data(), v1.data(), nullptr, k_row, v_row, 0, fa, 448, ep);
+                        streamer.write_tokens(fa, 448, 1, k1.data(), v1.data());
+                        auto gv = streamer.gather_qsa_blocks(fa, blks, 4, 64, 0, 0, /*slot_id=*/1);
+                        // Block 7 starts at token 448 -> dst index 3 * 64 = 192
+                        if (!verify_row_full(gv.k_data + 192u * k_row, gv.v_data + 192u * v_row,
+                                             nullptr, k_row, v_row, 0, fa, 448, ep)) {
+                            stress_ok.store(false);
+                        }
+                    }
+                } catch (...) {
+                    stress_ok.store(false);
+                }
+            });
+            th_a.join();
+            th_b.join();
+            check(stress_ok.load(), "concurrent B1 prefetch/acquire + B2 gather + write_tokens stress test bit-exact & deadlock-free");
+        }
+        std::remove(path.c_str());
+    }
+
+    // 5. Parallel I/O exception safety: truncate backing file -> parallel workers hit EOF ->
+    //    cleanly propagate std::runtime_error (never std::terminate!) and release slot in_flight!
+    {
+        const std::string path = "/tmp/test_qwen4_kv_eof_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 2;
+        cfg.n_ctx_max     = 512;
+        cfg.k_row_bytes   = k_row;
+        cfg.v_row_bytes   = v_row;
+        cfg.idx_row_bytes = 0;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = path;
+        cfg.n_io_threads  = 6;
+        cfg.o_direct      = 1;
+        cfg.interleave_kv = 1;
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            const int rc = ::truncate(path.c_str(), 0);
+            check(rc == 0, "truncated backing file to 0 for EOF exception-safety test");
+
+            bool caught_dense_eof = false;
+            try {
+                (void) streamer.acquire_layer(0, 512);
+            } catch (const std::runtime_error &) {
+                caught_dense_eof = true;
+            }
+            check(caught_dense_eof, "parallel dense acquire_layer propagates EOF exception cleanly without std::terminate");
+
+            bool caught_qsa_eof = false;
+            const uint32_t blks[4] = { 0, 2, 4, 6 };
+            try {
+                (void) streamer.gather_qsa_blocks(1, blks, 4, 64, 0, 0, 1);
+            } catch (const std::runtime_error &) {
+                caught_qsa_eof = true;
+            }
+            check(caught_qsa_eof, "parallel gather_qsa_blocks propagates EOF exception cleanly without std::terminate");
+
+            // Must NOT hang (slots must have in_flight == false after exceptions)
+            streamer.invalidate_slots();
+            check(true, "invalidate_slots and destructor complete cleanly after parallel I/O exceptions");
+        }
+        std::remove(path.c_str());
+    }
+
+    // 6. Environment variable configuration overrides
+    {
+        const std::string path = "/tmp/test_qwen4_kv_env_" + std::to_string(getpid()) + ".bin";
+        setenv("LLAMA_KV_OFFLOAD_IO_THREADS", "4", 1);
+        setenv("LLAMA_KV_OFFLOAD_O_DIRECT", "0", 1);
+        setenv("LLAMA_KV_OFFLOAD_INTERLEAVE_KV", "0", 1);
+        setenv("LLAMA_KV_OFFLOAD_CHUNK_KB", "256", 1);
+        {
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers   = 2;
+            cfg.n_ctx_max     = 256;
+            cfg.k_row_bytes   = k_row;
+            cfg.v_row_bytes   = v_row;
+            cfg.idx_row_bytes = 0;
+            cfg.n_slots       = 2;
+            cfg.backing_path  = path;
+            llama_qwen4_kv_streamer streamer(cfg);
+            check(streamer.io_threads() == 4, "LLAMA_KV_OFFLOAD_IO_THREADS=4 applied");
+            check(!streamer.o_direct_active(), "LLAMA_KV_OFFLOAD_O_DIRECT=0 applied");
+            check(!streamer.interleaved_kv(), "LLAMA_KV_OFFLOAD_INTERLEAVE_KV=0 applied");
+        }
+        unsetenv("LLAMA_KV_OFFLOAD_IO_THREADS");
+        unsetenv("LLAMA_KV_OFFLOAD_O_DIRECT");
+        unsetenv("LLAMA_KV_OFFLOAD_INTERLEAVE_KV");
+        unsetenv("LLAMA_KV_OFFLOAD_CHUNK_KB");
+
+        // Overflow clamp test: 2^32 in env must clamp to 32 threads (never wrap to 0 on uint32_t cast!)
+        setenv("LLAMA_KV_OFFLOAD_IO_THREADS", "4294967296", 1);
+        setenv("LLAMA_KV_OFFLOAD_CHUNK_KB", "4294967296", 1);
+        {
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers   = 2;
+            cfg.n_ctx_max     = 256;
+            cfg.k_row_bytes   = k_row;
+            cfg.v_row_bytes   = v_row;
+            cfg.idx_row_bytes = 0;
+            cfg.n_slots       = 2;
+            cfg.backing_path  = path;
+            llama_qwen4_kv_streamer streamer(cfg);
+            check(streamer.io_threads() == 32, "LLAMA_KV_OFFLOAD_IO_THREADS=2^32 clamps to 32 without narrowing wraparound");
+        }
+        unsetenv("LLAMA_KV_OFFLOAD_IO_THREADS");
+        unsetenv("LLAMA_KV_OFFLOAD_CHUNK_KB");
+        std::remove(path.c_str());
+    }
+}
+
 struct llama_context_test_access {
     static void force_shrink_elastic_compute(llama_context * ctx) {
         ctx->elastic_compute_grown = true;
@@ -930,6 +1488,7 @@ int main() {
 
     test_compact_f16s_size_savings();
     test_path_b_3to1_kv_streamer();
+    test_path_b_parallel_odirect_and_coherence();
 
     llama_backend_free();
 
