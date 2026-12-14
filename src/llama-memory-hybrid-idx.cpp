@@ -46,9 +46,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         filter_attn, filter_recr),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
-        // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
+        // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own.
+        // The QSA indexer never allocates or reads V tensors; zero head_v so llama_kv_cache skips
+        // dead cache_idx_v_l* allocations and state serialization (-20% Qwen4 KV+idx RAM & I/O).
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
         hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size;
+        hparams_idx.n_embd_head_v_full = 0;
+        hparams_idx.n_embd_head_v_swa  = 0;
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
@@ -194,6 +198,36 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     }
 
     return mb;
+}
+
+size_t llama_memory_hybrid_idx::release_buffers() {
+    size_t freed = llama_memory_hybrid::release_buffers();
+    if (mem_idx) {
+        freed += mem_idx->release_buffers();
+    }
+    return freed;
+}
+
+bool llama_memory_hybrid_idx::ensure_buffers() {
+    const bool base_was_evicted = llama_memory_hybrid::is_evicted();
+    if (!llama_memory_hybrid::ensure_buffers()) {
+        return false;
+    }
+    if (mem_idx && !mem_idx->ensure_buffers()) {
+        if (base_was_evicted) {
+            llama_memory_hybrid::release_buffers();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::is_evicted() const {
+    return llama_memory_hybrid::is_evicted() || (mem_idx && mem_idx->is_evicted());
+}
+
+uint64_t llama_memory_hybrid_idx::buffer_generation() const {
+    return llama_memory_hybrid::buffer_generation() + (mem_idx ? mem_idx->buffer_generation() : 0);
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

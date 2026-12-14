@@ -185,6 +185,35 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
+size_t llama_memory_hybrid::release_buffers() {
+    size_t freed = 0;
+    freed += mem_attn->release_buffers();
+    freed += mem_recr->release_buffers();
+    return freed;
+}
+
+bool llama_memory_hybrid::ensure_buffers() {
+    const bool attn_was_evicted = mem_attn->is_evicted();
+    if (!mem_attn->ensure_buffers()) {
+        return false;
+    }
+    if (!mem_recr->ensure_buffers()) {
+        if (attn_was_evicted) {
+            mem_attn->release_buffers();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid::is_evicted() const {
+    return mem_attn->is_evicted() || mem_recr->is_evicted();
+}
+
+uint64_t llama_memory_hybrid::buffer_generation() const {
+    return mem_attn->buffer_generation() + mem_recr->buffer_generation();
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         mem_attn->state_write(io, seq_id, flags);

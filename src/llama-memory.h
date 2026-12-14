@@ -114,6 +114,16 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // buffer lifecycle (offload/evict & restore)
+
+    // release backing backend buffers while keeping tensor descriptors; returns bytes freed
+    virtual size_t   release_buffers()          { return 0; }
+    // reallocate released backend buffers (zero-initialized); returns true if resident
+    virtual bool     ensure_buffers()           { return true; }
+    virtual bool     is_evicted()         const { return false; }
+    // monotonically incremented whenever backing buffers are released or reallocated
+    virtual uint64_t buffer_generation()  const { return 0; }
+
     //
     // state write/read
     //

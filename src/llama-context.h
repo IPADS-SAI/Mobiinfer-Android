@@ -245,13 +245,15 @@ struct llama_context {
             const char * filepath,
            llama_token * tokens_out,
                 size_t   n_token_capacity,
-                size_t * n_token_count_out);
+                size_t * n_token_count_out,
+ llama_state_seq_flags   flags = 0);
 
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
             const char * filepath,
      const llama_token * tokens,
-                size_t   n_token_count);
+                size_t   n_token_count,
+ llama_state_seq_flags   flags = 0);
 
     //
     // perf
@@ -416,6 +418,9 @@ private:
     };
 
     aux_head_info aux_head;
+
+    // last observed memory buffer generation (invalidates cached graph when KV/RS buffers are released/reallocated)
+    uint64_t mem_buf_gen_prev = 0;
 
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;

@@ -144,6 +144,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    size_t   release_buffers()          override;
+    bool     ensure_buffers()           override;
+    bool     is_evicted()         const override;
+    uint64_t buffer_generation()  const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -287,7 +292,15 @@ private:
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    struct ctx_buf_entry {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_context_ptr           ctx;
+        ggml_backend_buffer_ptr    buf;
+    };
+    std::vector<ctx_buf_entry> ctxs_bufs;
+
+    bool     evicted = false;
+    uint64_t buf_gen = 0;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

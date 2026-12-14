@@ -54,6 +54,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    size_t   release_buffers()          override;
+    bool     ensure_buffers()           override;
+    bool     is_evicted()         const override;
+    uint64_t buffer_generation()  const override;
+
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
     // find a contiguous slot of memory cells and emplace the ubatch there
@@ -134,8 +139,16 @@ private:
 
     const uint32_t n_seq_max = 1;
 
-    // ggml contexts for the KV cache along with the allocated backend buffers:
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    // ggml contexts for the RS cache along with the allocated backend buffers:
+    struct ctx_buf_entry {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_context_ptr           ctx;
+        ggml_backend_buffer_ptr    buf;
+    };
+    std::vector<ctx_buf_entry> ctxs_bufs;
+
+    bool     evicted = false;
+    uint64_t buf_gen = 0;
 
     size_t total_size() const;
 
@@ -144,10 +157,10 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_state_seq_flags flags = 0) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_state_seq_flags flags = 0);
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {
