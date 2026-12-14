@@ -752,6 +752,9 @@ int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count, bool exper
         }
         freed+=n;
     }
+    if (moved > 0 || dropped > 0 || freed > 0) {
+        mark_all_stage2_tables_dirty();
+    }
     chunk_pool_target=chunk_pool_alive;
     sync_pool_group_targets_to_alive();
     sync_pool_pager_budget();

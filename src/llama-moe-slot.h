@@ -55,6 +55,24 @@ public:
     /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
     /// resident in the decode window for `n_rows`). Returns nullptr otherwise.
     ggml_tensor * layer_dsp_slot_table(int layer, int n_rows) const;
+    /// Stage-2: true when `layer` can run HTP_OP_MOE_MAP_SLOTS on DSP with
+    /// early-break/resume on miss (partial-resident decode window, e.g. W < n_expert).
+    bool layer_dsp_stage2_eligible(int layer, int n_rows) const;
+    ggml_tensor * build_stage2_slot_ids_tensor(
+        ggml_context * ctx,
+        ggml_tensor * expert_ids,
+        int layer);
+    /// Stage-2 decode-step lifecycle hooks around graph compute.
+    bool begin_stage2_step(int n_rows);
+    void end_stage2_step(bool ok);
+    void commit_stage2_transitions();
+    /// Single-point Stage-2 DSP int16 slot-table invalidation & publish helpers
+    /// (for external prefetchers such as Draft-window async expert prefetch).
+    /// Pass `layer < 0` to mark all Stage-2 layers dirty.
+    /// `sync_stage2_slot_tables()` MUST only be called on the main compute thread
+    /// at quiescent graph boundaries (when no HTP graph is in flight).
+    void mark_stage2_slot_table_dirty(int layer = -1);
+    void sync_stage2_slot_tables();
     uint64_t dsp_fastpath_generation() const;
     int32_t  dsp_fastpath_layer_count() const;
     size_t release_window_slabs(size_t target_bytes);

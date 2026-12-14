@@ -130,6 +130,8 @@ struct llama_moe_env_config {
     bool        fadvise_random           = false; // LLAMA_MOE_FADVISE_RANDOM
     bool        drop_cached_expert_pages = false; // LLAMA_MOE_DROP_CACHED_EXPERT_PAGES
     bool        dsp_slot_fastpath        = true;  // LLAMA_MOE_DSP_SLOT_FASTPATH (all-resident DSP table lookup)
+    bool        dsp_slot_map_stage2      = false; // LLAMA_MOE_DSP_SLOT_MAP_STAGE2 (HTP_OP_MOE_MAP_SLOTS + miss resume)
+    int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
 
     // ── 2. Prefill & Shared Pool ─────────────────────────────────────────────
     bool        prefill_prefetch          = false; // LLAMA_MOE_PREFILL_PREFETCH

@@ -43,7 +43,7 @@
 
 // ABI magic carried in struct htp_opbatch_rsp.  Bump this whenever the
 // response layout changes; host and skel must be rebuilt together.
-#define HTP_OPBATCH_ABI_MAGIC 0x4f505332u // "OPS2"
+#define HTP_OPBATCH_ABI_MAGIC 0x4f505333u // "OPS3"
 #define HTP_OPBUF_STATS_VERSION 2u
 
 struct htp_dma_stats {

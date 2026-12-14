@@ -2035,6 +2035,10 @@ bool llama_moe_slot_runtime::impl::borrow_cold_slot(size_t il, int group, int & 
     st.expert_to_slot[(size_t) expert] = kSlotFree;
     st.slot_to_expert[(size_t) victim] = kSlotFree;
     st.slot_age[(size_t) victim] = 0;
+    if (st.dsp_fastpath_ready.load(std::memory_order_acquire)) {
+        invalidate_dsp_fastpath_layer(st);
+    }
+    mark_stage2_table_dirty(st);
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
             [&](const prewarm_place & v) { return v.layer == donor && v.slot == victim; }), prewarm_placed.end());
     if (chunk_paging_trace) moe_log("chunk-slot-steal from=%d to=%zu expert=%d physical=%d offset=%d",
@@ -2097,6 +2101,13 @@ int llama_moe_slot_runtime::impl::take_cold_offer(int il, int lo, int hi, uint64
         donor.expert_to_slot[(size_t) e] = kSlotFree;
         donor.slot_to_expert[(size_t) ds] = kSlotFree;
         donor.slot_age[(size_t) ds] = 0;
+        if (donor.dsp_fastpath_ready.load(std::memory_order_acquire)) {
+            invalidate_dsp_fastpath_layer(donor);
+        }
+        mark_stage2_table_dirty(donor);
+        if (stage2_step_active && donor.stage2_slot_table) {
+            sync_stage2_slot_table_locked(donor);
+        }
         prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
                 [&](const prewarm_place & v) { return v.layer == from && v.slot == ds; }), prewarm_placed.end());
         if (chunk_paging_trace) moe_log("chunk-slot-demand-steal from=%d to=%d expert=%d slot=%d", from, il, e, slot);
@@ -2858,6 +2869,9 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
             if (chunk_paging_trace) moe_log("chunk-slot-refill tick=%lld spare=%zu target=%d",
                     (long long) chunk_paging_tick_seq, spare, global_spare_target);
         }
+    }
+    if (ops > 0) {
+        mark_all_stage2_tables_dirty();
     }
     const int64_t elapsed_us = (now_ns() - t_begin) / 1000;
     // 慢 tick 看门狗：单个边界远超时间预算时明确报出来（设备卡死排查用）。

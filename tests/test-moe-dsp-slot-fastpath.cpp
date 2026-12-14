@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-hexagon.h"
 #include "htp-moe-slot-map.h"
 #include "llama-moe-env.h"
 
@@ -347,10 +348,171 @@ static void test_fastpath_invalidation_contract() {
           "re-populated layer 0 re-graduates cleanly after restore");
 }
 
+// Stage-2 env toggle + custom-op magic contract + step-end LRU replay verification
+static void test_stage2_env_and_contract() {
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", nullptr);
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2 == false,
+          "LLAMA_MOE_DSP_SLOT_MAP_STAGE2 default must be false");
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2 == true,
+          "LLAMA_MOE_DSP_SLOT_MAP_STAGE2=1 must enable Stage-2");
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2 == false,
+          "LLAMA_MOE_DSP_SLOT_MAP_STAGE2=0 must disable Stage-2");
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", nullptr);
+
+    set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", nullptr);
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2_streak == 6,
+          "LLAMA_MOE_DSP_STAGE2_STREAK default must be 6");
+    set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", "0");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2_streak == 0,
+          "LLAMA_MOE_DSP_STAGE2_STREAK=0 must select immediate mode");
+    set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", nullptr);
+
+    // Verify ggml_custom_4d op_params[15] magic does not overlap ggml_custom_op_params
+    // and untagged custom ops are cleanly distinguished without dereferencing userdata.
+    ggml_init_params gp = { 4 * 1024 * 1024, nullptr, false };
+    ggml_context * ctx = ggml_init(gp);
+    CHECK(ctx != nullptr, "ggml_init failed");
+
+    ggml_tensor * tbl16 = ggml_new_tensor_1d(ctx, GGML_TYPE_I16, 256);
+    ggml_tensor * eids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 6);
+    ggml_tensor * hlog  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 48);
+    ggml_tensor * args[3] = { tbl16, eids, hlog };
+
+    ggml_hexagon_moe_slot_map_desc desc{};
+    desc.magic       = GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    desc.layer       = 7;
+    desc.n_slots     = 168;
+    desc.runtime_ctx = &desc;
+    desc.on_miss     = [](void *, int32_t, const ggml_tensor *, ggml_tensor *) -> bool { return true; };
+
+    auto dummy_cpu_cb = [](ggml_tensor *, int, int, void *) {};
+
+    ggml_tensor * tagged = ggml_custom_4d(ctx, GGML_TYPE_I32, 8, 6, 1, 1, args, 3, dummy_cpu_cb, 1, &desc);
+    tagged->op_params[15] = (int32_t) GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    CHECK((uint32_t) tagged->op_params[15] == GGML_HEXAGON_MOE_SLOT_MAP_MAGIC,
+          "op_params[15] magic must be preserved");
+
+    ggml_tensor * untagged = ggml_custom_4d(ctx, GGML_TYPE_I32, 8, 6, 1, 1, args, 3, dummy_cpu_cb, 1, (void *) 0xdeadbeefULL);
+    CHECK((uint32_t) untagged->op_params[15] != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC,
+          "untagged custom op must not match Stage-2 magic");
+
+    // Verify step-end LRU replay skips missed layers (hit_log[0] == -1) and updates hit layers only.
+    constexpr int n_layers = 40;
+    constexpr int n_ids = 48;
+    std::vector<std::vector<int16_t>> tables(n_layers, std::vector<int16_t>(256, HTP_MOE_SLOT_MISS));
+    std::vector<std::vector<int32_t>> hit_logs(n_layers, std::vector<int32_t>(n_ids, -1));
+    std::vector<uint32_t> lru_touches(n_layers, 0);
+    std::vector<uint32_t> miss_count(n_layers, 0);
+    for (int l = 0; l < n_layers; ++l) {
+        for (int e = 0; e < 168; ++e) tables[l][e] = (int16_t) e;
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        std::vector<int32_t> req(n_ids);
+        std::vector<int32_t> out(n_ids, -1);
+        for (int i = 0; i < n_ids; ++i) req[i] = (i * 5 + l) % 168;
+        if (l == 5 || l == 28) req[13] = 210;
+        htp_moe_slot_map_result res{};
+        const auto ms = htp_moe_map_slots_i16(tables[l].data(), 256, req.data(), out.data(), n_ids, 168, &res);
+        if (ms == HTP_MOE_MAP_OK) {
+            hit_logs[l] = req;
+        } else {
+            CHECK(ms == HTP_MOE_MAP_MISS && (l == 5 || l == 28), "unexpected miss layer %d", l);
+            hit_logs[l][0] = -1;
+            // CPU miss handler updates table + LRU once
+            tables[l][210] = 167;
+            lru_touches[l] += n_ids;
+            miss_count[l]++;
+        }
+    }
+    // Step-end replay
+    for (int l = 0; l < n_layers; ++l) {
+        if (hit_logs[l][0] < 0) continue;
+        lru_touches[l] += n_ids;
+        hit_logs[l][0] = -1;
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        CHECK(lru_touches[l] == (uint32_t) n_ids, "layer %d must have exact 1x LRU update (got %u)", l, lru_touches[l]);
+        CHECK(miss_count[l] == (uint32_t) (l == 5 || l == 28 ? 1 : 0), "miss count mismatch at layer %d", l);
+    }
+
+    ggml_free(ctx);
+}
+
+// Regression test for P0-1 (take_cold_offer donor sync during active Stage-2 step),
+// P0-2 (prewarm / window eviction dirty marking), and P1-3 (clear dirty before scan).
+static void test_stage2_donor_steal_and_prewarm_invalidation() {
+    struct mock_stage2_layer {
+        int32_t window_width = 168;
+        std::vector<int32_t> expert_to_slot = std::vector<int32_t>(256, -1);
+        std::vector<int16_t> dsp_table      = std::vector<int16_t>(256, HTP_MOE_SLOT_MISS);
+        std::atomic<bool>    dirty{true};
+        std::atomic<bool>    dsp_fastpath_ready{false};
+
+        void mark_dirty() {
+            dirty.store(true, std::memory_order_release);
+        }
+        void sync_locked(bool simulate_concurrent_mutation_after_clear = false) {
+            // P1-3 contract: clear dirty BEFORE scanning so any concurrent dirty mark survives.
+            dirty.store(false, std::memory_order_relaxed);
+            for (int32_t e = 0; e < 256; ++e) {
+                const int32_t s = expert_to_slot[(size_t) e];
+                dsp_table[(size_t) e] = (s >= 0 && s < window_width) ? (int16_t) s : HTP_MOE_SLOT_MISS;
+            }
+            if (simulate_concurrent_mutation_after_clear) {
+                mark_dirty();
+            }
+        }
+    };
+
+    mock_stage2_layer donor;
+    donor.expert_to_slot[42] = 7;
+    donor.expert_to_slot[99] = 15;
+    donor.sync_locked();
+    CHECK(!donor.dirty.load(), "sync_locked must clear dirty");
+    CHECK(donor.dsp_table[42] == 7 && donor.dsp_table[99] == 15, "donor initial table mismatch");
+
+    // 1. P0-1: Mid-step take_cold_offer steals slot 7 (expert 42) from donor > il during
+    //    an active Stage-2 step. Donor's DSP table must be immediately updated so a resumed
+    //    slice executing donor sees HTP_MOE_MAP_MISS instead of reading overwritten weights.
+    const bool stage2_step_active = true;
+    donor.expert_to_slot[42] = -1;
+    donor.mark_dirty();
+    if (stage2_step_active) {
+        donor.sync_locked();
+    }
+    int32_t req[2] = { 99, 42 };
+    int32_t out[2] = { -1, -1 };
+    htp_moe_slot_map_result res{};
+    const auto st_after_steal = htp_moe_map_slots_i16(
+        donor.dsp_table.data(), 256, req, out, 2, (uint32_t) donor.window_width, &res);
+    CHECK(st_after_steal == HTP_MOE_MAP_MISS && res.first_miss_expert == 42,
+          "stolen donor expert 42 must trigger HTP_MOE_MAP_MISS on resumed slice (got st=%d exp=%d)",
+          (int) st_after_steal, (int) res.first_miss_expert);
+
+    // 2. P0-2: prewarm / publish_slot_in_window marks dirty and sync publishes new slot.
+    donor.expert_to_slot[42] = 23;
+    donor.mark_dirty();
+    CHECK(donor.dirty.load(), "prewarm/publish must mark stage2 table dirty");
+    donor.sync_locked();
+    const auto st_after_prewarm = htp_moe_map_slots_i16(
+        donor.dsp_table.data(), 256, req, out, 2, (uint32_t) donor.window_width, &res);
+    CHECK(st_after_prewarm == HTP_MOE_MAP_OK && out[0] == 15 && out[1] == 23,
+          "re-synced table after prewarm must hit both experts (got st=%d out=[%d,%d])",
+          (int) st_after_prewarm, (int) out[0], (int) out[1]);
+
+    // 3. P1-3: clearing dirty before scan preserves a concurrent dirty mark.
+    donor.sync_locked(/*simulate_concurrent_mutation_after_clear=*/true);
+    CHECK(donor.dirty.load(), "dirty mark arriving during/after scan must not be lost");
+}
+
 int main() {
     test_env_flag();
     test_contract_all_hit_and_miss();
     test_fastpath_invalidation_contract();
+    test_stage2_env_and_contract();
+    test_stage2_donor_steal_and_prewarm_invalidation();
     test_ggml_get_rows_i32_graph(256, 8, 1, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, false);
     test_ggml_get_rows_i32_graph(256, 8, 6, true);

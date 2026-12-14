@@ -771,6 +771,16 @@ llama_moe_slot_runtime::impl::~impl() {
     }
     moe_log("pf-probation-summary: enabled=%d promotions=%llu demand_victims=%llu",
             (int) pf_probation, (unsigned long long) probation.promotions, (unsigned long long) probation.demand_victims);
+    if (env.dsp_slot_map_stage2 || stage2_dsp_hits.load(std::memory_order_relaxed) > 0 ||
+        stage2_dsp_misses.load(std::memory_order_relaxed) > 0) {
+        const uint64_t s2_hits   = stage2_dsp_hits.load(std::memory_order_relaxed);
+        const uint64_t s2_misses = stage2_dsp_misses.load(std::memory_order_relaxed);
+        const uint64_t s2_total  = s2_hits + s2_misses;
+        moe_log("dsp-slot-stage2-summary: enabled=%d tables=%d hits=%llu misses=%llu hit_rate=%.1f%%",
+                (int) env.dsp_slot_map_stage2, (int) stage2_n_tables,
+                (unsigned long long) s2_hits, (unsigned long long) s2_misses,
+                s2_total > 0 ? (100.0 * (double) s2_hits / (double) s2_total) : 0.0);
+    }
     moe_log("h1-front-summary: enabled=%d eligible=%llu attempted=%llu candidate_ids=%llu",
             (int) h1_front, (unsigned long long) h1_front_eligible,
             (unsigned long long) h1_front_attempted, (unsigned long long) h1_front_candidate_ids);
@@ -1391,8 +1401,12 @@ void llama_moe_slot_runtime::map_custom_prefill_b(
 
 llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
     pimpl(std::make_unique<impl>(model)) {
+    pimpl->owner_runtime = this;
     for (auto & item : pimpl->userdata) {
         item.runtime = this;
+    }
+    for (auto & st : pimpl->layers) {
+        st.stage2_desc.runtime_ctx = this;
     }
 }
 
@@ -1756,25 +1770,95 @@ uint64_t llama_moe_slot_runtime::layer_cache_digest(int32_t layer) const {
     return h == 0 ? 1 : h;
 }
 
+namespace {
+
+bool stage2_miss_trampoline(
+        void *                     runtime_ctx,
+        int32_t                    layer,
+        const struct ggml_tensor * expert_ids,
+        struct ggml_tensor *       slot_ids) {
+    auto * rt = static_cast<llama_moe_slot_runtime *>(runtime_ctx);
+    if (!rt || !expert_ids || !slot_ids) {
+        return false;
+    }
+    try {
+        const int64_t t0 = now_ns();
+        rt->process(layer, expert_ids, slot_ids, /*deferred=*/false, /*lookahead_pred=*/nullptr);
+        rt->add_process_ns(now_ns() - t0);
+        return true;
+    } catch (const std::exception & e) {
+        moe_log("dsp-slot-stage2: miss handler exception at layer=%d: %s", (int) layer, e.what());
+        return false;
+    } catch (...) {
+        moe_log("dsp-slot-stage2: miss handler unknown exception at layer=%d", (int) layer);
+        return false;
+    }
+}
+
+void map_custom_stage2_cpu_fallback(
+        struct ggml_tensor * dst,
+        int ith,
+        int nth,
+        void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * desc = static_cast<ggml_hexagon_moe_slot_map_desc *>(userdata);
+    if (!desc || !desc->runtime_ctx || !dst || !dst->src[1]) {
+        return;
+    }
+    auto * rt = static_cast<llama_moe_slot_runtime *>(desc->runtime_ctx);
+    const int64_t t0 = now_ns();
+    rt->process(desc->layer, dst->src[1], dst, /*deferred=*/false, /*lookahead_pred=*/nullptr);
+    rt->add_process_ns(now_ns() - t0);
+}
+
+} // namespace
+
 void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
+    const bool had_s2 = (stage2_n_tables > 0);
     invalidate_all_dsp_fastpath();
     for (auto & st : layers) {
-        st.dsp_slot_table = nullptr;
+        st.dsp_slot_table    = nullptr;
+        st.stage2_slot_table = nullptr;
+        st.stage2_hit_log    = nullptr;
+        st.stage2_table_dirty.store(true, std::memory_order_release);
+        st.stage2_desc = {};
     }
     dsp_slot_buf.reset();
     dsp_slot_ctx.reset();
-    if (!env.dsp_slot_fastpath || decode_window <= 0 || n_expert <= 0 ||
+    stage2_max_ids  = 0;
+    stage2_n_tables = 0;
+
+    const bool want_s1 = env.dsp_slot_fastpath;
+    const bool want_s2 = env.dsp_slot_map_stage2;
+    if ((!want_s1 && !want_s2) || decode_window <= 0 || n_expert <= 0 ||
         shared_decode_cache || direct_buft || matmul_split > 0) {
+        if (had_s2) {
+            dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+        }
         return;
     }
-    size_t n_eligible = 0;
+
+    const int32_t n_used = std::max<int32_t>(1, (int32_t) model.hparams.n_expert_used);
+    const int32_t max_rows = std::max<int32_t>(1, window_max_rows);
+    const int32_t max_ids = std::min<int32_t>(1024, n_used * max_rows);
+
+    size_t n_s1 = 0;
+    size_t n_s2 = 0;
     ggml_backend_buffer_type_t target_buft = nullptr;
     for (const auto & st : layers) {
-        if (!st.enabled || st.window_width < n_expert || st.dec_bindings.empty()) {
+        if (!st.enabled || st.window_width <= 0 || st.dec_bindings.empty()) {
             continue;
         }
         const auto * wt = st.dec_bindings.front().tensor;
         if (!wt || !wt->buffer) {
+            continue;
+        }
+        const bool e_s1 = want_s1 && st.window_width >= n_expert;
+        const bool e_s2 = want_s2 && st.window_width > 0 && st.window_width <= INT16_MAX && max_ids > 0;
+        if (!e_s1 && !e_s2) {
             continue;
         }
         if (!target_buft) {
@@ -1782,47 +1866,169 @@ void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
             ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
             target_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
         }
-        ++n_eligible;
+        if (e_s1) ++n_s1;
+        if (e_s2) ++n_s2;
     }
-    if (n_eligible == 0 || !target_buft) {
+    if ((n_s1 == 0 && n_s2 == 0) || !target_buft) {
+        if (had_s2) {
+            dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+        }
         return;
     }
-    dsp_slot_ctx.reset(ggml_init({ggml_tensor_overhead() * (n_eligible + 2), nullptr, true}));
+
+    const size_t n_tensors = n_s1 + n_s2 * 2 + 4;
+    dsp_slot_ctx.reset(ggml_init({ggml_tensor_overhead() * n_tensors, nullptr, true}));
     if (!dsp_slot_ctx) {
+        if (had_s2) {
+            dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+        }
         return;
     }
     for (size_t il = 0; il < layers.size(); ++il) {
         auto & st = layers[il];
-        if (!st.enabled || st.window_width < n_expert || st.dec_bindings.empty()) {
+        if (!st.enabled || st.window_width <= 0 || st.dec_bindings.empty()) {
             continue;
         }
-        ggml_tensor * tbl = ggml_new_tensor_2d(dsp_slot_ctx.get(), GGML_TYPE_I32, 1, n_expert);
-        ggml_format_name(tbl, "moe_dsp_slot_table.%zu", il);
-        st.dsp_slot_table = tbl;
+        const auto * wt = st.dec_bindings.front().tensor;
+        if (!wt || !wt->buffer) {
+            continue;
+        }
+        if (want_s1 && st.window_width >= n_expert) {
+            ggml_tensor * tbl = ggml_new_tensor_2d(dsp_slot_ctx.get(), GGML_TYPE_I32, 1, n_expert);
+            ggml_format_name(tbl, "moe_dsp_slot_table.%zu", il);
+            st.dsp_slot_table = tbl;
+        }
+        if (want_s2 && st.window_width > 0 && st.window_width <= INT16_MAX && max_ids > 0) {
+            ggml_tensor * tbl16 = ggml_new_tensor_1d(dsp_slot_ctx.get(), GGML_TYPE_I16, n_expert);
+            ggml_format_name(tbl16, "moe_dsp_slot_table16.%zu", il);
+            ggml_tensor * hlog  = ggml_new_tensor_1d(dsp_slot_ctx.get(), GGML_TYPE_I32, max_ids);
+            ggml_format_name(hlog, "moe_dsp_hit_log.%zu", il);
+            st.stage2_slot_table = tbl16;
+            st.stage2_hit_log    = hlog;
+            st.stage2_desc.magic       = GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+            st.stage2_desc.layer       = (int32_t) il;
+            st.stage2_desc.n_slots     = (uint32_t) st.window_width;
+            st.stage2_desc.reserved    = 0;
+            st.stage2_desc.runtime_ctx = owner_runtime;
+            st.stage2_desc.on_miss     = &stage2_miss_trampoline;
+            st.stage2_table_dirty.store(true, std::memory_order_release);
+        }
     }
     dsp_slot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dsp_slot_ctx.get(), target_buft));
     if (!dsp_slot_buf) {
+        invalidate_all_dsp_fastpath();
         for (auto & st : layers) {
-            st.dsp_slot_table = nullptr;
+            st.dsp_slot_table    = nullptr;
+            st.stage2_slot_table = nullptr;
+            st.stage2_hit_log    = nullptr;
+            st.stage2_desc       = {};
         }
         dsp_slot_ctx.reset();
+        if (had_s2) {
+            dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+        }
         return;
     }
-    std::vector<int32_t> init_neg((size_t) n_expert, -1);
+    std::vector<int32_t> init_neg32((size_t) std::max(n_expert, max_ids), -1);
+    std::vector<int16_t> init_neg16((size_t) n_expert, (int16_t) -1);
     for (auto & st : layers) {
         if (st.dsp_slot_table) {
-            ggml_backend_tensor_set(st.dsp_slot_table, init_neg.data(), 0,
+            ggml_backend_tensor_set(st.dsp_slot_table, init_neg32.data(), 0,
                                     (size_t) n_expert * sizeof(int32_t));
         }
+        if (st.stage2_slot_table) {
+            ggml_backend_tensor_set(st.stage2_slot_table, init_neg16.data(), 0,
+                                    (size_t) n_expert * sizeof(int16_t));
+        }
+        if (st.stage2_hit_log) {
+            ggml_backend_tensor_set(st.stage2_hit_log, init_neg32.data(), 0,
+                                    (size_t) max_ids * sizeof(int32_t));
+        }
     }
-    moe_log("dsp-slot-fastpath: allocated %zu per-layer I32 slot table(s) (%zu KiB total)",
-            n_eligible, (n_eligible * (size_t) n_expert * sizeof(int32_t) + 1023) / 1024);
+    stage2_max_ids  = max_ids;
+    stage2_n_tables = (int32_t) n_s2;
+    dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    if (n_s1 > 0) {
+        moe_log("dsp-slot-fastpath: allocated %zu per-layer I32 slot table(s) (%zu KiB total)",
+                n_s1, (n_s1 * (size_t) n_expert * sizeof(int32_t) + 1023) / 1024);
+    }
+    if (n_s2 > 0) {
+        moe_log("dsp-slot-stage2: allocated %zu per-layer I16 slot table(s) + hit logs (max_ids=%d, %zu KiB total)",
+                n_s2, (int) max_ids,
+                (n_s2 * ((size_t) n_expert * sizeof(int16_t) + (size_t) max_ids * sizeof(int32_t)) + 1023) / 1024);
+    }
+}
+
+void llama_moe_slot_runtime::impl::sync_stage2_slot_table_locked(layer_state & st) {
+    if (!st.stage2_slot_table || n_expert <= 0) {
+        return;
+    }
+    // Clear dirty BEFORE scanning while st.mutex is held so any concurrent
+    // lock-free dirty mark cannot be lost after the snapshot is taken.
+    st.stage2_table_dirty.store(false, std::memory_order_relaxed);
+    int16_t stack_buf[512];
+    std::vector<int16_t> heap_buf;
+    int16_t * tmp = stack_buf;
+    if ((size_t) n_expert > sizeof(stack_buf) / sizeof(stack_buf[0])) {
+        heap_buf.resize((size_t) n_expert);
+        tmp = heap_buf.data();
+    }
+    const int32_t win_w = st.window_width;
+    for (int32_t e = 0; e < n_expert; ++e) {
+        int32_t s = -1;
+        if (st.manager) {
+            s = st.manager->resident_slot(e);
+        } else if ((size_t) e < st.expert_to_slot.size()) {
+            s = st.expert_to_slot[(size_t) e];
+        }
+        if (s >= 0 && s < win_w && s <= INT16_MAX && st.window_slot_backed(s)) {
+            tmp[e] = (int16_t) s;
+        } else {
+            tmp[e] = (int16_t) -1;
+        }
+    }
+    ggml_backend_tensor_set(st.stage2_slot_table, tmp, 0, (size_t) n_expert * sizeof(int16_t));
+}
+
+void llama_moe_slot_runtime::impl::mark_stage2_table_dirty(layer_state & st) {
+    if (st.stage2_slot_table) {
+        st.stage2_table_dirty.store(true, std::memory_order_release);
+    }
+}
+
+void llama_moe_slot_runtime::impl::mark_all_stage2_tables_dirty() {
+    for (auto & st : layers) {
+        if (st.stage2_slot_table) {
+            st.stage2_table_dirty.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void llama_moe_slot_runtime::impl::release_protected_layer_locked() {
+    if (protected_layer >= 0 && protected_layer < (int) layers.size()) {
+        auto & previous = layers[(size_t) protected_layer];
+        std::lock_guard<std::mutex> release(previous.mutex);
+        if (previous.manager) {
+            previous.manager->release_selected();
+        } else {
+            std::fill(previous.protected_experts.begin(), previous.protected_experts.end(), 0);
+        }
+        protected_layer = -1;
+    }
 }
 
 void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & st) {
-    if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+    bool changed = st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel);
+    if (st.stage2_hot.exchange(false, std::memory_order_acq_rel)) {
+        changed = true;
+    }
+    st.stage2_want_hot.store(false, std::memory_order_release);
+    st.stage2_hit_streak  = 0;
+    st.stage2_miss_streak = 0;
+    if (changed) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
+    mark_stage2_table_dirty(st);
 }
 
 void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
@@ -1831,7 +2037,15 @@ void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
         if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
             any = true;
         }
+        if (st.stage2_hot.exchange(false, std::memory_order_acq_rel)) {
+            any = true;
+        }
+        st.stage2_want_hot.store(false, std::memory_order_release);
+        st.stage2_hit_streak  = 0;
+        st.stage2_miss_streak = 0;
+        mark_stage2_table_dirty(st);
     }
+    stage2_flip_pending.store(false, std::memory_order_release);
     if (any) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
@@ -1878,6 +2092,334 @@ ggml_tensor * llama_moe_slot_runtime::layer_dsp_slot_table(int layer, int n_rows
         return nullptr;
     }
     return st.dsp_slot_table;
+}
+
+bool llama_moe_slot_runtime::layer_dsp_stage2_eligible(int layer, int n_rows) const {
+    if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
+        pimpl->decode_window <= 0 || n_rows <= 0 || n_rows > pimpl->window_max_rows ||
+        !pimpl->was_window.load(std::memory_order_acquire) ||
+        pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
+        pimpl->stage2_n_tables <= 0 || pimpl->stage2_max_ids <= 0 ||
+        layer < 0 || layer >= (int) pimpl->layers.size()) {
+        return false;
+    }
+    const int64_t n_ids = (int64_t) pimpl->model.hparams.n_expert_used * (int64_t) n_rows;
+    if (n_ids <= 0 || n_ids > pimpl->stage2_max_ids) {
+        return false;
+    }
+    const auto & st = pimpl->layers[(size_t) layer];
+    if (!st.enabled || st.slab_released || st.window_width <= 0 ||
+        !st.stage2_slot_table || !st.stage2_hit_log ||
+        st.stage2_desc.magic != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC ||
+        !st.stage2_desc.runtime_ctx) {
+        return false;
+    }
+    if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+        !st.stage2_hot.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return true;
+}
+
+ggml_tensor * llama_moe_slot_runtime::build_stage2_slot_ids_tensor(
+        ggml_context * ctx,
+        ggml_tensor * expert_ids,
+        int layer) {
+    if (!uses_layer(layer) || !pimpl || layer < 0 || layer >= (int) pimpl->layers.size()) {
+        return expert_ids;
+    }
+    auto & st = pimpl->layers[(size_t) layer];
+    if (!st.stage2_slot_table || !st.stage2_hit_log) {
+        return build_slot_ids_tensor(ctx, expert_ids, layer);
+    }
+    st.stage2_desc.n_slots = (uint32_t) st.window_width;
+    ggml_tensor * args[3] = { st.stage2_slot_table, expert_ids, st.stage2_hit_log };
+    ggml_tensor * out = ggml_custom_4d(
+        ctx, GGML_TYPE_I32,
+        expert_ids->ne[0], expert_ids->ne[1], 1, 1,
+        args, 3,
+        map_custom_stage2_cpu_fallback,
+        1,
+        &st.stage2_desc);
+    // Tag op_params[15] with our magic so ggml-hexagon identifies Stage-2 custom ops
+    // without ever dereferencing arbitrary GGML_OP_CUSTOM userdata pointers.
+    out->op_params[15] = (int32_t) GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    return out;
+}
+
+bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
+    if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
+        pimpl->stage2_n_tables <= 0 || pimpl->decode_window <= 0 ||
+        n_rows <= 0 || n_rows > pimpl->window_max_rows ||
+        !pimpl->was_window.load(std::memory_order_acquire) ||
+        pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0) {
+        return false;
+    }
+    const int64_t n_ids = (int64_t) pimpl->model.hparams.n_expert_used * (int64_t) n_rows;
+    if (n_ids <= 0 || n_ids > pimpl->stage2_max_ids) {
+        return false;
+    }
+
+    // Fast-skip when adaptive hotness streak > 0 and no layer has graduated yet:
+    // keeps cold warm-up steps on full lookahead-overlapped CPU map_custom with 0 drain!
+    int32_t n_active_s2 = 0;
+    for (const auto & st : pimpl->layers) {
+        if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log) {
+            continue;
+        }
+        if (pimpl->env.dsp_slot_map_stage2_streak == 0 ||
+            st.stage2_hot.load(std::memory_order_acquire)) {
+            ++n_active_s2;
+        }
+    }
+    if (n_active_s2 == 0) {
+        return false;
+    }
+
+    pimpl->decode_active.fetch_add(1, std::memory_order_relaxed);
+    pimpl->ensure_unparked();
+    // Lookahead never arms/prefetches into stage2_hot layers (or any layer when
+    // streak==0), and commit_stage2_transitions() drains lookahead once on any
+    // false->true graduation. Only drain once on the very first Stage-2 step so
+    // non-hot layers retain full async lookahead overlap across steps.
+    if (pimpl->stage2_steps_run == 0 && pimpl->lookahead.enabled) {
+        pimpl->lookahead.drain();
+    }
+    pimpl->release_protected_layer_locked();
+    ++pimpl->graph_epoch;
+    if (pimpl->global_slots) {
+        pimpl->sample_packed_pressure();
+    }
+
+    const int32_t sentinel = -1;
+    for (auto & st : pimpl->layers) {
+        if (!st.enabled || st.slab_released || !st.stage2_slot_table || !st.stage2_hit_log) {
+            continue;
+        }
+        if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+            !st.stage2_hot.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (st.stage2_table_dirty.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.stage2_table_dirty.load(std::memory_order_relaxed)) {
+                pimpl->sync_stage2_slot_table_locked(st);
+            }
+        }
+        // Reset hit-log sentinel so end_stage2_step() only replays layers that
+        // actually executed and hit 100% on DSP during this step.
+        ggml_backend_tensor_set(st.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+    }
+
+    pimpl->stage2_step_active = true;
+    pimpl->stage2_step_n_rows = n_rows;
+    return true;
+}
+
+void llama_moe_slot_runtime::end_stage2_step(bool ok) {
+    if (!pimpl || !pimpl->stage2_step_active) {
+        return;
+    }
+    const int32_t n_rows = pimpl->stage2_step_n_rows;
+    pimpl->stage2_step_active = false;
+    pimpl->stage2_step_n_rows = 0;
+
+    // Release any selected-expert pins held by a layer that bailed out to CPU miss handling.
+    pimpl->release_protected_layer_locked();
+
+    if (ok && n_rows > 0) {
+        const size_t count = (size_t) pimpl->model.hparams.n_expert_used * (size_t) n_rows;
+        const bool track_spec_rows = (n_rows > 1);
+        int32_t log_ids[1024];
+        uint8_t seen[512];
+        std::vector<uint8_t> seen_heap;
+        uint8_t * seen_ptr = seen;
+        if ((size_t) pimpl->n_expert > sizeof(seen)) {
+            seen_heap.resize((size_t) pimpl->n_expert);
+            seen_ptr = seen_heap.data();
+        }
+        const int32_t sentinel = -1;
+        if (count > 0 && count <= 1024) {
+            for (size_t il = 0; il < pimpl->layers.size(); ++il) {
+                auto & st = pimpl->layers[il];
+                if (!st.enabled || !st.stage2_hit_log) {
+                    continue;
+                }
+                if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+                    !st.stage2_hot.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                ggml_backend_tensor_get(st.stage2_hit_log, log_ids, 0, count * sizeof(int32_t));
+                if (log_ids[0] < 0) {
+                    continue; // Layer missed (handled by process()) or did not run Stage-2
+                }
+                ggml_backend_tensor_set(st.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+
+                std::lock_guard<std::mutex> lk(st.mutex);
+                const bool managed = (st.manager != nullptr);
+                if (pimpl->chunk_paging) {
+                    ++pimpl->chunk_paging_install_seen;
+                    ++pimpl->chunk_paging_install_no_evict;
+                }
+                std::memset(seen_ptr, 0, (size_t) pimpl->n_expert);
+                int n_unique = 0;
+                for (size_t step = 0; step < count; ++step) {
+                    const size_t i = track_spec_rows ? (count - 1 - step) : step;
+                    const int32_t e = log_ids[i];
+                    if (e < 0 || e >= pimpl->n_expert) {
+                        continue;
+                    }
+                    if (!seen_ptr[(size_t) e]) {
+                        seen_ptr[(size_t) e] = 1;
+                        ++n_unique;
+                    }
+                    const int32_t slot = managed ? st.manager->resident_slot(e)
+                                                 : ((size_t) e < st.expert_to_slot.size() ? st.expert_to_slot[(size_t) e] : -1);
+                    if (pimpl->chunk_paging && slot >= 0) {
+                        pimpl->chunk_paging_touch((int32_t) il, slot);
+                    }
+                    if (managed) {
+                        st.manager->touch(e);
+                    } else if (slot >= 0 && (size_t) slot < st.slot_age.size()) {
+                        st.slot_age[(size_t) slot] = st.touch_age();
+                    }
+                }
+                st.stage2_miss_streak = 0;
+                ++st.stage2_hit_streak;
+                pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
+                pimpl->stage2_dsp_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        ++pimpl->stage2_steps_run;
+        if (pimpl->stage2_steps_run == 1 || (pimpl->stage2_steps_run % 16) == 0) {
+            int32_t hot_now = 0;
+            for (const auto & st : pimpl->layers) {
+                if (st.stage2_slot_table &&
+                    (pimpl->env.dsp_slot_map_stage2_streak == 0 ||
+                     st.stage2_hot.load(std::memory_order_relaxed))) {
+                    ++hot_now;
+                }
+            }
+            const uint64_t sh = pimpl->stage2_dsp_hits.load(std::memory_order_relaxed);
+            const uint64_t sm = pimpl->stage2_dsp_misses.load(std::memory_order_relaxed);
+            moe_log("dsp-slot-stage2: step=%llu hot=%d/%d streak=%d flips=%llu hits=%llu misses=%llu (hit_rate=%.1f%%)",
+                    (unsigned long long) pimpl->stage2_steps_run,
+                    (int) hot_now, (int) pimpl->stage2_n_tables,
+                    (int) pimpl->env.dsp_slot_map_stage2_streak,
+                    (unsigned long long) pimpl->stage2_graph_flips,
+                    (unsigned long long) sh, (unsigned long long) sm,
+                    (sh + sm) > 0 ? (100.0 * (double) sh / (double) (sh + sm)) : 0.0);
+        }
+    }
+
+    pimpl->decode_active.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void llama_moe_slot_runtime::commit_stage2_transitions() {
+    if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
+        pimpl->env.dsp_slot_map_stage2_streak <= 0 ||
+        pimpl->stage2_n_tables <= 0) {
+        return;
+    }
+    ++pimpl->stage2_decode_steps;
+    if (!pimpl->stage2_flip_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    int32_t n_grad = 0;
+    int32_t n_demote = 0;
+    for (const auto & st : pimpl->layers) {
+        if (!st.enabled || !st.stage2_slot_table) {
+            continue;
+        }
+        const bool is_hot   = st.stage2_hot.load(std::memory_order_relaxed);
+        const bool want_hot = st.stage2_want_hot.load(std::memory_order_acquire);
+        if (!is_hot && want_hot) {
+            ++n_grad;
+        } else if (is_hot && !want_hot) {
+            ++n_demote;
+        }
+    }
+    if (n_grad == 0 && n_demote == 0) {
+        pimpl->stage2_flip_pending.store(false, std::memory_order_release);
+        return;
+    }
+
+    // Throttle graph rebuild flips (both graduations and demotions) so a decode
+    // run triggers at most a handful of graph rebuilds instead of flipping on
+    // every single step.
+    const bool interval_ready =
+        (pimpl->stage2_graph_flips == 0 && (n_grad >= 4 || pimpl->stage2_decode_steps >= 16)) ||
+        (pimpl->stage2_decode_steps - pimpl->stage2_last_grad_step) >= 16;
+    if (!interval_ready) {
+        return;
+    }
+
+    bool any_grad = false;
+    bool any_changed = false;
+    for (auto & st : pimpl->layers) {
+        if (!st.enabled || !st.stage2_slot_table) {
+            continue;
+        }
+        const bool is_hot   = st.stage2_hot.load(std::memory_order_relaxed);
+        const bool want_hot = st.stage2_want_hot.load(std::memory_order_acquire);
+        if (is_hot && !want_hot) {
+            st.stage2_hot.store(false, std::memory_order_release);
+            st.stage2_hit_streak  = 0;
+            st.stage2_miss_streak = 0;
+            any_changed = true;
+        } else if (!is_hot && want_hot) {
+            st.stage2_hot.store(true, std::memory_order_release);
+            st.stage2_miss_streak = 0;
+            pimpl->mark_stage2_table_dirty(st);
+            any_grad    = true;
+            any_changed = true;
+        }
+    }
+
+    if (any_grad) {
+        // One-time drain ensures no in-flight background lookahead prefetch
+        // touches a newly graduated layer's slot manager or DSP slot table.
+        if (pimpl->lookahead.enabled) {
+            pimpl->lookahead.drain();
+        }
+    }
+    if (any_changed) {
+        ++pimpl->stage2_graph_flips;
+        pimpl->stage2_last_grad_step = pimpl->stage2_decode_steps;
+        pimpl->dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
+    pimpl->stage2_flip_pending.store(false, std::memory_order_release);
+}
+
+void llama_moe_slot_runtime::mark_stage2_slot_table_dirty(int layer) {
+    if (!pimpl) {
+        return;
+    }
+    if (layer < 0) {
+        pimpl->mark_all_stage2_tables_dirty();
+        return;
+    }
+    if ((size_t) layer < pimpl->layers.size()) {
+        pimpl->mark_stage2_table_dirty(pimpl->layers[(size_t) layer]);
+    }
+}
+
+void llama_moe_slot_runtime::sync_stage2_slot_tables() {
+    if (!pimpl || pimpl->stage2_n_tables <= 0) {
+        return;
+    }
+    for (auto & st : pimpl->layers) {
+        if (!st.enabled || st.slab_released || !st.stage2_slot_table) {
+            continue;
+        }
+        if (st.stage2_table_dirty.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            if (st.stage2_table_dirty.load(std::memory_order_relaxed)) {
+                pimpl->sync_stage2_slot_table_locked(st);
+            }
+        }
+    }
 }
 
 uint64_t llama_moe_slot_runtime::dsp_fastpath_generation() const {
@@ -2101,7 +2643,7 @@ void llama_moe_slot_runtime::process(
     } safe_slots{pimpl.get(), slot_ids, false};
     pimpl->ensure_unparked();
 
-    if (layer == pimpl->first_moe_layer) {
+    if (layer == pimpl->first_moe_layer && !pimpl->stage2_step_active) {
         ++pimpl->graph_epoch;
         if (pimpl->global_slots) pimpl->sample_packed_pressure();
     }
@@ -3308,6 +3850,7 @@ void llama_moe_slot_runtime::process(
             }
         }
     }
+    bool any_pf_promoted = false;
     for (size_t step = 0; step < count; ++step) {
         const size_t i = track_spec_rows ? (count - 1 - step) : step;
         if (slots[i] < 0) {
@@ -3315,9 +3858,12 @@ void llama_moe_slot_runtime::process(
         }
         if (managed) {
             const bool promoted = state.manager->touch(experts[i]);
-            if (promoted && pimpl->handoff_trace.enabled()) {
-                const auto request = state.manager->lookup(experts[i]).request;
-                pimpl->handoff_trace.emit("PF_PROBATION_PROMOTE", handoff_request(trace_context, request), experts[i], request.slot);
+            if (promoted) {
+                any_pf_promoted = true;
+                if (pimpl->handoff_trace.enabled()) {
+                    const auto request = state.manager->lookup(experts[i]).request;
+                    pimpl->handoff_trace.emit("PF_PROBATION_PROMOTE", handoff_request(trace_context, request), experts[i], request.slot);
+                }
             }
         } else if (!shared_decode &&
                    (window_mode || !pimpl->pf_shared_routes_active || state.dec_overlaps_prefill)) {
@@ -3339,6 +3885,49 @@ void llama_moe_slot_runtime::process(
         state.window_width >= pimpl->n_expert &&
         !state.dsp_fastpath_ready.load(std::memory_order_relaxed)) {
         pimpl->try_activate_dsp_fastpath_locked(state, layer);
+    }
+    if (window_mode && state.stage2_slot_table) {
+        // Check before syncing whether background lookahead mutated this layer's
+        // slots since the previous step; only layers that hit 100% WITHOUT
+        // lookahead assistance should graduate off lookahead into Stage-2.
+        const bool lookahead_assisted =
+            state.stage2_table_dirty.load(std::memory_order_acquire) ||
+            io_needed_count > 0 ||
+            any_pf_promoted;
+        pimpl->sync_stage2_slot_table_locked(state);
+        if (pending.empty() && !lookahead_assisted) {
+            state.stage2_miss_streak = 0;
+            ++state.stage2_hit_streak;
+            if (pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+                !state.stage2_hot.load(std::memory_order_relaxed) &&
+                !state.stage2_want_hot.load(std::memory_order_relaxed) &&
+                state.stage2_hit_streak >= pimpl->env.dsp_slot_map_stage2_streak) {
+                state.stage2_want_hot.store(true, std::memory_order_release);
+                pimpl->stage2_flip_pending.store(true, std::memory_order_release);
+            }
+        } else {
+            state.stage2_hit_streak = 0;
+            if (!state.stage2_hot.load(std::memory_order_relaxed) &&
+                state.stage2_want_hot.load(std::memory_order_relaxed)) {
+                state.stage2_want_hot.store(false, std::memory_order_release);
+            }
+            if (!pending.empty() && pimpl->stage2_step_active &&
+                (state.stage2_hot.load(std::memory_order_relaxed) || pimpl->env.dsp_slot_map_stage2_streak == 0)) {
+                pimpl->stage2_dsp_misses.fetch_add(1, std::memory_order_relaxed);
+                if (pimpl->env.dsp_slot_map_stage2_streak > 0) {
+                    ++state.stage2_miss_streak;
+                    if (state.stage2_miss_streak >= 2 &&
+                        state.stage2_hot.load(std::memory_order_relaxed)) {
+                        state.stage2_want_hot.store(false, std::memory_order_release);
+                        pimpl->stage2_flip_pending.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        }
+        if (pimpl->stage2_step_active && state.stage2_hit_log) {
+            const int32_t sentinel = -1;
+            ggml_backend_tensor_set(state.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+        }
     }
     if (window_mode) {
         process_lock.release();
@@ -3499,9 +4088,11 @@ void llama_moe_slot_runtime::process(
             }
             if (skip_shrunk_prefetch ||
                 (target >= 0 && (size_t) target < pimpl->layers.size() &&
-                 pimpl->layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire))) {
+                 (pimpl->layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire) ||
+                  pimpl->layers[(size_t) target].stage2_hot.load(std::memory_order_acquire) ||
+                  (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)))) {
                 // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
-                // or when the target layer is already 100% resident on the DSP fast-path.
+                // or when the target layer is served by the DSP slot fast-path (Stage-1/Stage-2).
             } else if (refresh_far || refresh_near) {
                 // An empty need_read still closes/refines the near stage. The
                 // manager is authoritative for coalesced/Loading/Resident IDs.

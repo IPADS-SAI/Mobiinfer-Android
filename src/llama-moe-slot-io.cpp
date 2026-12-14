@@ -1112,6 +1112,10 @@ int64_t llama_moe_slot_runtime::impl::read_managed_expert(layer_state & state, l
 
 lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::install_managed_prefetch(int layer, int32_t expert, llama_moe::slot_manager::ticket request) {
     auto & st = layers[(size_t) layer];
+    if (st.stage2_hot.load(std::memory_order_acquire) ||
+        (env.dsp_slot_map_stage2 && env.dsp_slot_map_stage2_streak == 0)) {
+        return lookahead_expert_prefetch::read_result::skipped;
+    }
     auto context = handoff_request(handoff_thread.context, request);
     handoff_trace.emit("PF_CLAIM_WAIT", context, expert);
     llama_moe::slot_manager::result r;
@@ -1150,7 +1154,10 @@ lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::install_man
     std::lock_guard<std::mutex> lock(st.mutex);
     handoff_trace.emit("PF_PUBLISH_LOCKED", context, expert, r.request.slot);
     const bool accepted = finish_managed(st, r.request, context, true);
-    if (accepted) ++st.n_prefetch_published;
+    if (accepted) {
+        ++st.n_prefetch_published;
+        mark_stage2_table_dirty(st);
+    }
     handoff_trace.emit("PF_PUBLISH_RESULT", context, expert, r.request.slot, accepted ? 1 : 0);
     return accepted ? lookahead_expert_prefetch::read_result::published : lookahead_expert_prefetch::read_result::discarded;
 }
@@ -1167,7 +1174,8 @@ lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::install_pre
     }
     // P2 实验：被整组释放的层没有窗口，预读必须跳过；否则会 claim 一个
     // slot 再走 window 读路径 → 空 order 抛异常，worker 吞掉后遗留 pending。
-    if (st.slab_released) {
+    if (st.slab_released || st.stage2_hot.load(std::memory_order_acquire) ||
+        (env.dsp_slot_map_stage2 && env.dsp_slot_map_stage2_streak == 0)) {
         return lookahead_expert_prefetch::read_result::skipped;
     }
 
@@ -2538,7 +2546,10 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
             std::lock_guard<std::mutex> lock(st.mutex);
             handoff_trace.emit("PF_PUBLISH_LOCKED", context, t.expert, c.slot);
             const bool accepted = finish_managed(st, c.request, context, true);
-            if (accepted) ++st.n_prefetch_published;
+            if (accepted) {
+                ++st.n_prefetch_published;
+                mark_stage2_table_dirty(st);
+            }
             results[(size_t) ti] = accepted ? pf_result::published : pf_result::discarded;
         } else {
             if (!data_ready) {

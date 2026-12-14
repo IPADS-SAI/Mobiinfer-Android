@@ -1,4 +1,4 @@
-// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v6.
+// The AP (C++) and DSP (C) share this wire contract. This test pins ABI v7.
 // Compile in both languages, including -DNDEBUG, with run-wire-contract-test.sh.
 #include <stddef.h>
 #include <stdint.h>
@@ -10,14 +10,15 @@
 #define PIN(value, expected) HTP_OPBUF_STATIC_ASSERT((value) == (expected), #value " changed")
 #define FIELD(type, member, offset) PIN(offsetof(struct type, member), offset)
 
-PIN(HTP_IFACE_ABI_VERSION, 6);
-PIN(HTP_OPBATCH_ABI_MAGIC, 0x4f505332u);
+PIN(HTP_IFACE_ABI_VERSION, 7);
+PIN(HTP_OPBATCH_ABI_MAGIC, 0x4f505333u);
 PIN(HTP_OPBUF_STATS_VERSION, 2u);
 PIN(HTP_STATUS_OK, 1);
 PIN(HTP_STATUS_INTERNAL_ERR, 2);
 PIN(HTP_STATUS_NO_SUPPORT, 3);
 PIN(HTP_STATUS_INVAL_PARAMS, 4);
 PIN(HTP_STATUS_VTCM_TOO_SMALL, 5);
+PIN(HTP_STATUS_MOE_MISS, 6);
 PIN(HTP_ERR_UNMAP_UNCONFIRMED, 0x8000deadu);
 PIN(HTP_OP_MUL, 0);
 PIN(HTP_OP_ADD, 1);
@@ -31,12 +32,13 @@ PIN(HTP_OP_MUL_MAT_ID_SLAB_N, 85);
 PIN(HTP_OP_MUL_MAT_ID_REGISTRY, 86);
 PIN(HTP_OP_MUL_MAT_ID_CHUNKS, 87);
 PIN(HTP_OP_MUL_MAT_ID_CHUNKS_NX, 88);
-PIN(HTP_OP_INVALID, 89);
+PIN(HTP_OP_MOE_MAP_SLOTS, 89);
+PIN(HTP_OP_INVALID, 90);
 
 #define TYPE(name) PIN((int) HTP_TYPE_##name, (int) GGML_TYPE_##name)
 TYPE(F32); TYPE(F16); TYPE(Q4_0); TYPE(Q4_1); TYPE(Q8_0);
 TYPE(Q2_K); TYPE(Q3_K); TYPE(Q4_K); TYPE(Q5_K); TYPE(Q6_K);
-TYPE(IQ4_NL); TYPE(I32); TYPE(I64); TYPE(BF16); TYPE(MXFP4); TYPE(Q1_0); TYPE(Q2_0);
+TYPE(IQ4_NL); TYPE(I16); TYPE(I32); TYPE(I64); TYPE(BF16); TYPE(MXFP4); TYPE(Q1_0); TYPE(Q2_0);
 
 PIN(sizeof(struct htp_tensor), 56);
 FIELD(htp_tensor, data, 0);
@@ -65,6 +67,7 @@ PIN(sizeof(struct htp_opbatch_rsp), 192);
 FIELD(htp_opbatch_rsp, status, 24);
 FIELD(htp_opbatch_rsp, n_traces, 44);
 FIELD(htp_opbatch_rsp, abi_magic, 84);
+FIELD(htp_opbatch_rsp, miss_node_idx, 88);
 FIELD(htp_opbatch_rsp, opbuf, 96);
 FIELD(htp_opbatch_rsp, dma_stats, 168);
 
@@ -90,7 +93,8 @@ int main(void) {
     check(!htp_opbatch_rsp_size_ok(192, UINT32_MAX), "invalid buffer count");
     check(htp_opbatch_rsp_magic_ok(HTP_OPBATCH_ABI_MAGIC), "current response magic");
     check(!htp_opbatch_rsp_magic_ok(0), "missing response magic");
-    check(!htp_opbatch_rsp_magic_ok(0x4f505331u), "legacy response magic");
+    check(!htp_opbatch_rsp_magic_ok(0x4f505331u), "legacy OPS1 response magic");
+    check(!htp_opbatch_rsp_magic_ok(0x4f505332u), "legacy OPS2 response magic");
     for (uint32_t bit = 0; bit < 32; bit++) {
         check(!htp_opbatch_rsp_magic_ok(HTP_OPBATCH_ABI_MAGIC ^ (UINT32_C(1) << bit)),
               "mismatched response magic");
@@ -98,6 +102,6 @@ int main(void) {
     if (failures) {
         return 1;
     }
-    puts("wire ABI v6: layouts, enum values and 1065 response checks passed");
+    puts("wire ABI v7: layouts, enum values and 1066 response checks passed");
     return 0;
 }

@@ -1536,7 +1536,8 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
     ggml_tensor * lookahead_next = nullptr;
     ggml_tensor * cur_logits     = nullptr;
     const bool cur_layer_dsp_fastpath =
-        moe_slots && moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr;
+        moe_slots && (moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
+                      moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
     if (!cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
         const int horizon = moe_slots->lookahead_horizon();
@@ -1547,7 +1548,8 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
             if (model.layers[il + k].ffn_gate_inp == nullptr) {
                 break;
             }
-            if (moe_slots->layer_dsp_slot_table(il + k, (int) ubatch.n_tokens) == nullptr) {
+            if (moe_slots->layer_dsp_slot_table(il + k, (int) ubatch.n_tokens) == nullptr &&
+                !moe_slots->layer_dsp_stage2_eligible(il + k, (int) ubatch.n_tokens)) {
                 all_targets_fastpath = false;
             }
             pf_weights.push_back(model.layers[il + k].ffn_gate_inp);
@@ -1866,6 +1868,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * mapped = ggml_get_rows(ctx0, dsp_slot_table, flat_ids);
             selected_experts_mm = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens);
             cb(selected_experts_mm, "ffn_moe_slots_dsp", il);
+        } else if (layer_decode_window && !split_experts &&
+                   moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens)) {
+            // Stage-2 DSP slot-map for partial-resident layers (W < n_expert):
+            // translate top-k expert IDs via HTP_OP_MOE_MAP_SLOTS on HTP0,
+            // bailing out to CPU only on an actual expert miss and resuming
+            // directly at MUL_MAT_ID with zero recomputation.
+            moe_slots->set_lookahead_pred(nullptr);
+            ggml_tensor * ids_in = ggml_is_contiguous(selected_experts)
+                ? selected_experts
+                : ggml_cont(ctx0, selected_experts);
+            selected_experts_mm = moe_slots->build_stage2_slot_ids_tensor(ctx0, ids_in, il);
+            cb(selected_experts_mm, "ffn_moe_slots_dsp2", il);
         } else {
             selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
             cb(selected_experts_mm, "ffn_moe_slots", il);

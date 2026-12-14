@@ -13,6 +13,7 @@ enum htp_status {
     HTP_STATUS_NO_SUPPORT     = 3,
     HTP_STATUS_INVAL_PARAMS   = 4,
     HTP_STATUS_VTCM_TOO_SMALL = 5,
+    HTP_STATUS_MOE_MISS       = 6, // Recoverable MoE DSP slot-map miss; host loads & resumes
 };
 
 // First set of values must match the ggml_type.
@@ -30,6 +31,7 @@ enum htp_data_type {
     HTP_TYPE_Q5_K   = 13,
     HTP_TYPE_Q6_K   = 14,
     HTP_TYPE_IQ4_NL = 20,
+    HTP_TYPE_I16    = 25,
     HTP_TYPE_I32    = 26,
     HTP_TYPE_I64    = 27,
     HTP_TYPE_BF16   = 30,
@@ -134,6 +136,9 @@ enum htp_op_code {
     HTP_OP_MUL_MAT_ID_CHUNKS,
     HTP_OP_MUL_MAT_ID_CHUNKS_NX,
 
+    // Stage-2: DSP-side MoE int16 resident slot-table lookup with miss bailout
+    HTP_OP_MOE_MAP_SLOTS,
+
     HTP_OP_INVALID
 };
 
@@ -217,9 +222,9 @@ enum htp_op_flags {
 
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
-// Version 6: Mobiinfer-Android IDL (keeps capabilities() before mmap_stats/...)
-// + HTP_SLAB_TABLE_MAX=256 + opbuf stats in htp_opbatch_rsp.
-#define HTP_IFACE_ABI_VERSION 6
+// Version 7: Stage-2 HTP_OP_MOE_MAP_SLOTS + HTP_STATUS_MOE_MISS + HTP_TYPE_I16
+// + miss_node_idx in htp_opbatch_rsp (OPS3).
+#define HTP_IFACE_ABI_VERSION 7
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.
@@ -352,7 +357,7 @@ struct htp_opbatch_rsp {
     // reading a shorter legacy response.  Host and skels must be rebuilt
     // together whenever this layout changes.
     uint32_t abi_magic;      // HTP_OPBATCH_ABI_MAGIC
-    uint32_t abi_reserved;   // 0
+    uint32_t miss_node_idx;  // HTP_STATUS_MOE_MISS: host node index of missed HTP_OP_MOE_MAP_SLOTS (0 otherwise)
     struct htp_opbuf_stats opbuf;
     struct htp_dma_stats   dma_stats;
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
