@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #if defined(__linux__)
+#include "llama-thread-affinity.h"
 #include <condition_variable>
 #include <mutex>
 #include <sys/mman.h>
@@ -232,6 +233,7 @@ private:
     }
 
     void worker_loop(int wid, uint64_t seen_gen) {
+        llama_configure_worker_thread("ple-madv", wid, llama_worker_class::background_io);
         for (;;) {
             const q4_ple_prefetch_span * spans = nullptr;
             size_t n_spans = 0;

@@ -20,6 +20,8 @@
 //   9. Interior seq_rm hole reuse under active streaming decode (0.000e+00).
 //  10. Cascade STREAMING -> IDLE_EVICT transition + live offloaded_bytes growth + transparent auto-restore.
 //  11. Concurrent high-frequency get_pressure_stats() polling vs offload/decode/restore stress test.
+//  12. Multi-chunk (>2048-token) enable_flash_streaming() transfer + streaming decode + restore
+//      bit-exactness (verifies 128K OOM-spike fix across 2048-token chunk & 64-token block boundaries).
 
 #include "common.h"
 #include "ggml-backend.h"
@@ -1150,6 +1152,87 @@ static void test_concurrent_stats_polling_stress(const std::string & tmp_dir) {
     check(bad_reads.load() == 0, "Test 11 zero corrupt/out-of-range concurrent stats reads");
 }
 
+// ---------------------------------------------------------------------------
+// Test 12: Multi-Chunk (>2048 tokens) enable_flash_streaming() Transfer Lossless
+// ---------------------------------------------------------------------------
+static void test_chunked_flash_streaming_transfer_lossless(const std::string & tmp_dir) {
+    std::printf("\n=== Test 12: Multi-Chunk (>2048 tokens) Flash KV Transfer Bit-Exactness ===\n");
+    reset_pressure_env();
+
+    // 6-layer attention model with n_ctx=4096; prefill 2500 tokens (>2048 chunk size and
+    // non-multiple of both 2048 and 64-token interleaved blocks) before enabling streaming.
+    auto gguf_ctx = build_llama_gguf(/*n_layer=*/6, /*n_ctx=*/4096);
+    auto model = init_cpu_model(gguf_ctx.get(), 1212);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx              = 4096;
+    cparams.n_batch            = 512;
+    cparams.n_ubatch           = 256;
+    cparams.n_threads          = 2;
+    cparams.n_threads_batch    = 2;
+    cparams.type_k             = GGML_TYPE_Q8_0;
+    cparams.type_v             = GGML_TYPE_Q8_0;
+    cparams.flash_attn_type    = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cparams.kv_paged           = true;
+    cparams.kv_page_size       = 512;
+    cparams.kv_paged_init_pages = 1;
+
+    {
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+
+        constexpr uint32_t kPromptTokens = 2500; // chunk 0: [0, 2048), chunk 1: [2048, 2500)
+        std::vector<llama_token> prompt(kPromptTokens);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = (llama_token) ((i * 29 + 7) % 126 + 1);
+        }
+
+        std::vector<float> lref0;
+        std::vector<float> lgot0;
+        for (uint32_t pos = 0; pos < kPromptTokens; pos += 500) {
+            const uint32_t n = std::min<uint32_t>(500, kPromptTokens - pos);
+            std::vector<llama_token> slice(prompt.begin() + pos, prompt.begin() + pos + n);
+            lref0 = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), slice, (llama_pos) pos);
+            lgot0 = decode_tokens_and_get_last_logits(ctx.get(),     model.get(), slice, (llama_pos) pos);
+        }
+
+        float dmax = 0.0f;
+        double drms = 0.0;
+        compare_logits(lref0, lgot0, dmax, drms);
+        check(dmax == 0.0f, "Test 12 2500-token prefill logits identical before flash offload");
+
+        // Trigger Tier 2 active streaming: transfers 2500 tokens across 2 chunks (2048 + 452)
+        const size_t saved = llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/false);
+        check(saved > 0, "Test 12 multi-chunk enable_flash_streaming saved net RAM");
+
+        const auto st = llama_context_get_pressure_stats(ctx.get());
+        check(st.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+              "Test 12 active STREAMING mode set after multi-chunk transfer");
+
+        // Decode 4 tokens while streaming (attends over all 2500+ tokens transferred in chunks)
+        llama_token next_tok = argmax_token(lref0);
+        auto [rt1, rl1] = greedy_continue(ctx_ref.get(), model.get(), next_tok, (llama_pos) kPromptTokens, 4);
+        auto [gt1, gl1] = greedy_continue(ctx.get(),     model.get(), next_tok, (llama_pos) kPromptTokens, 4);
+        compare_logits(rl1, gl1, dmax, drms);
+        std::printf("  [ChunkedTransfer] 2500-tok streaming decode max_diff=%.3e (saved=%.2f KiB)\n",
+                dmax, saved / 1024.0);
+        check(dmax == 0.0f && gt1 == rt1,
+              "Test 12 multi-chunk streaming decode 0.000e+00 bit-exact across chunk boundary");
+
+        // Restore full KV back to RAM and decode 4 more tokens
+        check(llama_context_kv_flash_restore(ctx.get()), "Test 12 disable_flash_streaming restore ok");
+        auto [rt2, rl2] = greedy_continue(ctx_ref.get(), model.get(), rt1.back(), (llama_pos) (kPromptTokens + 4), 4);
+        auto [gt2, gl2] = greedy_continue(ctx.get(),     model.get(), gt1.back(), (llama_pos) (kPromptTokens + 4), 4);
+        compare_logits(rl2, gl2, dmax, drms);
+        std::printf("  [ChunkedTransfer] post-restore decode max_diff=%.3e\n", dmax);
+        check(dmax == 0.0f && gt2 == rt2,
+              "Test 12 post-restore decode 0.000e+00 bit-exact after multi-chunk transfer");
+    }
+
+    check(count_files_in_dir(tmp_dir) == 0, "Test 12 zero leaked backing files after multi-chunk transfer");
+}
+
 int main() {
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
@@ -1175,6 +1258,7 @@ int main() {
         test_streaming_interior_hole_reuse(tmp_dir);
         test_cascade_streaming_to_idle_evict(tmp_dir);
         test_concurrent_stats_polling_stress(tmp_dir);
+        test_chunked_flash_streaming_transfer_lossless(tmp_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;

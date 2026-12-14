@@ -4233,12 +4233,25 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     try {
         new_streamer = std::make_unique<llama_qwen4_kv_streamer>(cfg);
         if (n_live > 0) {
-            std::vector<uint8_t> k_tmp((size_t) n_live * k_row);
-            std::vector<uint8_t> v_tmp((size_t) n_live * v_row);
+            // Transfer in fixed 2048-token chunks (aligned to 64-token interleaved blocks) so
+            // activating Tier 2 under memory pressure avoids a full-layer heap spike
+            // (128K Q8_0: ~133 MiB -> <= 2.13 MiB, -98.4%; F16: ~256 MiB -> <= 4.0 MiB).
+            constexpr uint32_t kFlashTransferChunkTokens = 2048;
+            const uint32_t chunk_cap = std::min<uint32_t>(n_live, kFlashTransferChunkTokens);
+            std::vector<uint8_t> k_tmp((size_t) chunk_cap * k_row);
+            std::vector<uint8_t> v_tmp((size_t) chunk_cap * v_row);
             for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
-                ggml_backend_tensor_get(layers[ikv].k, k_tmp.data(), 0, k_tmp.size());
-                ggml_backend_tensor_get(layers[ikv].v, v_tmp.data(), 0, v_tmp.size());
-                new_streamer->write_tokens(ikv, 0, n_live, k_tmp.data(), v_tmp.data());
+                for (uint32_t pos = 0; pos < n_live; ) {
+                    const uint32_t chunk = std::min<uint32_t>(chunk_cap, n_live - pos);
+                    const size_t k_off = (size_t) pos * k_row;
+                    const size_t v_off = (size_t) pos * v_row;
+                    const size_t k_len = (size_t) chunk * k_row;
+                    const size_t v_len = (size_t) chunk * v_row;
+                    ggml_backend_tensor_get(layers[ikv].k, k_tmp.data(), k_off, k_len);
+                    ggml_backend_tensor_get(layers[ikv].v, v_tmp.data(), v_off, v_len);
+                    new_streamer->write_tokens(ikv, pos, chunk, k_tmp.data(), v_tmp.data());
+                    pos += chunk;
+                }
             }
         }
     } catch (const std::exception & e) {
@@ -4803,14 +4816,20 @@ bool llama_kv_cache::stream_on_post_attn(int32_t il) {
         sync_cb();
     }
     try {
+        constexpr uint32_t kFlashWritebackChunkTokens = 2048;
         for (const auto & run : stream_active_written_runs) {
-            const size_t k_len = (size_t) run.len * stream_k_row_bytes;
-            const size_t v_len = (size_t) run.len * stream_v_row_bytes;
-            stream_wb_k.resize(k_len);
-            stream_wb_v.resize(v_len);
-            ggml_backend_tensor_get(stream_k, stream_wb_k.data(), (size_t) run.pos * stream_k_row_bytes, k_len);
-            ggml_backend_tensor_get(stream_v, stream_wb_v.data(), (size_t) run.pos * stream_v_row_bytes, v_len);
-            flash_streamer->write_tokens(fa, run.pos, run.len, stream_wb_k.data(), stream_wb_v.data());
+            for (uint32_t off = 0; off < run.len; ) {
+                const uint32_t chunk = std::min<uint32_t>(kFlashWritebackChunkTokens, run.len - off);
+                const uint32_t pos   = run.pos + off;
+                const size_t   k_len = (size_t) chunk * stream_k_row_bytes;
+                const size_t   v_len = (size_t) chunk * stream_v_row_bytes;
+                stream_wb_k.resize(k_len);
+                stream_wb_v.resize(v_len);
+                ggml_backend_tensor_get(stream_k, stream_wb_k.data(), (size_t) pos * stream_k_row_bytes, k_len);
+                ggml_backend_tensor_get(stream_v, stream_wb_v.data(), (size_t) pos * stream_v_row_bytes, v_len);
+                flash_streamer->write_tokens(fa, pos, chunk, stream_wb_k.data(), stream_wb_v.data());
+                off += chunk;
+            }
         }
     } catch (const std::exception & e) {
         LLAMA_LOG_ERROR("%s: write_tokens layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
