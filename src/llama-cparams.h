@@ -46,6 +46,7 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_paged;
+    bool kv_paged_explicit;
     bool pipeline_parallel;
 
     uint32_t kv_page_size;

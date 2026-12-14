@@ -123,10 +123,12 @@ bool common_arg::get_value_from_env(std::string & output) const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -142,7 +144,7 @@ bool common_arg::has_value_from_env() const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
@@ -234,7 +236,9 @@ std::vector<std::string> common_arg::get_env() const {
         // for compatibility, we need to add LLAMA_ARG_NO_ variant
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        if (neg_env != env) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }
@@ -1349,6 +1353,35 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_unified = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
+    add_opt(common_arg(
+        {"--kv-paged"},
+        {"--no-kv-paged"},
+        string_format("enable on-demand paged KV cache allocation and reclamation (default: %s)", params.kv_paged ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_paged = value;
+            params.kv_paged_explicit = true;
+        }
+    ).set_env("LLAMA_KV_PAGED"));
+    add_opt(common_arg(
+        {"--kv-page-size"}, "N",
+        string_format("tokens per paged KV cache page (default: %u, 0 = auto 256 aligned to n_pad)", params.kv_page_size),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-page-size must be non-negative");
+            }
+            params.kv_page_size = (uint32_t) value;
+        }
+    ).set_env("LLAMA_KV_PAGED_BLOCK_SIZE"));
+    add_opt(common_arg(
+        {"--kv-paged-init-pages"}, "N",
+        string_format("initial resident pages for paged KV cache (default: %u, 0 = auto 1)", params.kv_paged_init_pages),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-paged-init-pages must be non-negative");
+            }
+            params.kv_paged_init_pages = (uint32_t) value;
+        }
+    ).set_env("LLAMA_KV_PAGED_INIT_PAGES"));
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},

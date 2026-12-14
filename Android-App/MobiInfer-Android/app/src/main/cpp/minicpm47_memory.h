@@ -1,7 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 
 // Estimates for the tiled MiniCPM-V 4.7/Q8 DSpark/pad4320 vision bundle.
@@ -112,6 +116,72 @@ struct MoeMemoryProbe {
 // draft KV always remains F16 (DFlash KV-injection does not apply Hadamard rotation).
 inline bool moe_should_use_q8_kv(int context_size, bool low_vmem) {
     return !low_vmem && context_size > 8192;
+}
+
+// Auto-enable on-demand paged KV cache above 4K context (8K / 16K / 32K) so users
+// who pick long context in Android don't pay full 16K-32K KV RAM upfront on short chats.
+// Default geometry: 256-token pages with 2 initial resident pages (512 tokens).
+inline constexpr uint32_t kDefaultKvPageSize       = 256u;
+inline constexpr uint32_t kDefaultKvPagedInitPages = 2u;
+
+inline bool moe_should_use_paged_kv(int context_size) {
+    return context_size > 4096;
+}
+
+struct KvPagedPolicy {
+    bool     enabled    = false;
+    uint32_t page_size  = 0;
+    uint32_t init_pages = 0;
+};
+
+inline KvPagedPolicy moe_resolve_kv_paged_policy(
+        int          context_size,
+        bool         has_cfg_kv_paged = false,
+        bool         cfg_kv_paged = false,
+        uint32_t     cfg_kv_page_size = 0,
+        uint32_t     cfg_kv_paged_init_pages = 0,
+        const char * env_kv_paged = nullptr,
+        const char * env_kv_page_size = nullptr,
+        const char * env_kv_paged_init_pages = nullptr) {
+    KvPagedPolicy out{};
+    bool enabled = has_cfg_kv_paged ? cfg_kv_paged : moe_should_use_paged_kv(context_size);
+
+    if (env_kv_paged && *env_kv_paged) {
+        if ((env_kv_paged[0] == '0' && env_kv_paged[1] == '\0') ||
+            std::strcmp(env_kv_paged, "false") == 0 || std::strcmp(env_kv_paged, "FALSE") == 0 ||
+            std::strcmp(env_kv_paged, "off") == 0   || std::strcmp(env_kv_paged, "OFF") == 0 ||
+            std::strcmp(env_kv_paged, "no") == 0    || std::strcmp(env_kv_paged, "NO") == 0) {
+            enabled = false;
+        } else if (std::strcmp(env_kv_paged, "true") == 0 || std::strcmp(env_kv_paged, "TRUE") == 0 ||
+                   std::strcmp(env_kv_paged, "on") == 0   || std::strcmp(env_kv_paged, "ON") == 0 ||
+                   std::strcmp(env_kv_paged, "yes") == 0  || std::strcmp(env_kv_paged, "YES") == 0) {
+            enabled = true;
+        } else {
+            enabled = std::atoi(env_kv_paged) != 0;
+        }
+    }
+
+    auto parse_pos_u32 = [](const char * s) -> uint32_t {
+        if (!s || !*s) {
+            return 0u;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long long v = std::strtoll(s, &end, 10);
+        if (errno != 0 || end == s || v <= 0 || v > (long long) std::numeric_limits<uint32_t>::max()) {
+            return 0u;
+        }
+        return (uint32_t) v;
+    };
+
+    out.enabled = enabled;
+    if (enabled) {
+        const uint32_t env_ps = parse_pos_u32(env_kv_page_size);
+        const uint32_t env_ip = parse_pos_u32(env_kv_paged_init_pages);
+        out.page_size  = cfg_kv_page_size > 0        ? cfg_kv_page_size        : (env_ps > 0 ? env_ps : kDefaultKvPageSize);
+        out.init_pages = cfg_kv_paged_init_pages > 0 ? cfg_kv_paged_init_pages : (env_ip > 0 ? env_ip : kDefaultKvPagedInitPages);
+    }
+    return out;
 }
 
 // Exact per-token KV cache bytes (target attention + Qwen4 QSA indexer + F16 draft).
