@@ -1,4 +1,22 @@
 <resources>
+    <string name="local_api_title">Local API service</string>
+    <string name="local_api_port_hint">Port (1024–65535, default 8080)</string>
+    <string name="local_api_key_optional">API key (optional)</string>
+    <string name="local_api_stopped">Stopped</string>
+    <string name="local_api_starting">Starting…</string>
+    <string name="local_api_running">Running</string>
+    <string name="local_api_scope">This device only (127.0.0.1)</string>
+    <string name="local_api_start">Start</string>
+    <string name="local_api_stop">Stop</string>
+    <string name="local_api_copy_address">Copy address</string>
+    <string name="local_api_address_copied">API address copied</string>
+    <string name="local_api_connect_computer">Connect a computer</string>
+    <string name="local_api_connect_details">Connect the phone via USB and enable USB debugging. On the computer, run: adb forward tcp:%1$d tcp:%1$d</string>
+    <string name="local_api_model_missing">Download the selected model first.</string>
+    <string name="local_api_unsupported">Select an NPU chat model that supports the local API.</string>
+    <string name="local_api_invalid_port">Port must be between 1024 and 65535.</string>
+    <string name="local_api_load_failed">Model load failed. Check the model files.</string>
+    <string name="local_api_start_failed">Could not start the local API. Make sure port %1$d is available.</string>
     <string name="model_desc_v47_npu">On-device Hexagon multimodal model; one-tap download of the main model, vision weights, DSpark draft and all 40 expert layers (35B-A3B)</string>
     <!-- Keys not listed here fall back to values/strings.xml (Chinese default).
          Preset English disclaimer and other strings that are already English,

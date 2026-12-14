@@ -949,6 +949,42 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeGetBackendDescription(JNIEnv *env, job
 }
 
 extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, jint port, jstring key) {
+    if (!g_moe_runtime) return -1;
+    std::string api_key;
+    if (key != nullptr) {
+        const char * chars = env->GetStringUTFChars(key, nullptr);
+        if (!chars) return 0;
+        try {
+            api_key.assign(chars);
+        } catch (...) {
+            env->ReleaseStringUTFChars(key, chars);
+            return 0;
+        }
+        env->ReleaseStringUTFChars(key, chars);
+    }
+    try {
+        return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key);
+    } catch (const std::exception & e) {
+        LOGe("Cannot start local API: %s", e.what());
+        return 0;
+    }
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_localApiPortNative(JNIEnv *, jobject) {
+    return g_moe_runtime ? g_moe_runtime->localApiPort() : 0;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_stopLocalApiNative(JNIEnv *, jobject) {
+    if (g_moe_runtime) g_moe_runtime->stopLocalApi();
+}
+
+extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unused*/) {
     const std::string err = format_last_error();

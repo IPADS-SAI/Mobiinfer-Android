@@ -193,6 +193,12 @@ class LlamaEngine private constructor(
         const val MAX_IMAGE_SCALE_FACTOR = ModelPrefsStore.MAX_IMAGE_SCALE_FACTOR
         const val DEFAULT_IMAGE_SCALE_FACTOR = ModelPrefsStore.DEFAULT_IMAGE_SCALE_FACTOR
 
+        const val MIN_LOCAL_API_PORT = ModelPrefsStore.MIN_LOCAL_API_PORT
+        const val MAX_LOCAL_API_PORT = ModelPrefsStore.MAX_LOCAL_API_PORT
+        const val DEFAULT_LOCAL_API_PORT = ModelPrefsStore.DEFAULT_LOCAL_API_PORT
+        const val LOCAL_API_ERR_UNSUPPORTED = -1
+        const val LOCAL_API_ERR_INVALID_PORT = -2
+
         fun randomImageSeed(): Long = java.util.Random().nextInt(10_000).toLong()
 
         /**
@@ -278,6 +284,10 @@ class LlamaEngine private constructor(
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
         fun getEnableThinking(context: Context): Boolean = ModelPrefsStore.getEnableThinking(context)
         fun setEnableThinkingPref(context: Context, enable: Boolean) = ModelPrefsStore.setEnableThinkingPref(context, enable)
+        fun isValidLocalApiPort(port: Int): Boolean = ModelPrefsStore.isValidLocalApiPort(port)
+        fun parseValidLocalApiPort(raw: String): Int? = ModelPrefsStore.parseValidLocalApiPort(raw)
+        fun getLocalApiPort(context: Context): Int = ModelPrefsStore.getLocalApiPort(context)
+        fun setLocalApiPort(context: Context, port: Int): Boolean = ModelPrefsStore.setLocalApiPort(context, port)
 
         // Storage & integrity delegating facade (backed by ModelStorage).
         fun modelDir(context: Context): String = ModelStorage.modelDir(context)
@@ -1518,6 +1528,12 @@ class LlamaEngine private constructor(
     private var _readyForSystemPrompt = false
 
     @Volatile
+    private var settingsChatSetupPending = false
+
+    private val _localApiPort = MutableStateFlow(0)
+    val localApiPortFlow: StateFlow<Int> = _localApiPort.asStateFlow()
+
+    @Volatile
     var appliedSystemPrompt: String? = null
         private set
 
@@ -1604,6 +1620,9 @@ class LlamaEngine private constructor(
         images: Array<ByteArray>
     ): Int
     private external fun resetPerformanceStatsNative()
+    private external fun startLocalApiNative(port: Int, key: String): Int
+    private external fun localApiPortNative(): Int
+    private external fun stopLocalApiNative()
     private external fun readPerformanceStatsNative(): DoubleArray
     private external fun wasContextTruncatedNative(): Boolean
     private external fun fullReset()
@@ -1703,7 +1722,7 @@ class LlamaEngine private constructor(
         return RuntimeException(message)
     }
 
-    suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null) =
+    suspend fun loadModel(pathToModel: String, pathToMmproj: String? = null, fromApiSettings: Boolean = false) =
         withContext(llamaDispatcher) {
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
@@ -1732,6 +1751,7 @@ class LlamaEngine private constructor(
 
                 Log.i(TAG, "Loading model... \n$pathToModel")
                 _readyForSystemPrompt = false
+                settingsChatSetupPending = false
                 appliedSystemPrompt = null
                 _state.value = LlamaState.LoadingModel
                 val missingExpert = ModelStorage.missingExpertFile(context, modelInfo)
@@ -1823,6 +1843,7 @@ class LlamaEngine private constructor(
                 )
                 loadedModelId = modelInfo.id
                 _readyForSystemPrompt = true
+                settingsChatSetupPending = fromApiSettings
                 _cancelGeneration = false
                 setEnableThinkingNative(getEnableThinking(context))
                 _state.value = LlamaState.ModelReady
@@ -2299,6 +2320,46 @@ class LlamaEngine private constructor(
     val isModelLoaded: Boolean
         get() = _state.value is LlamaState.ModelReady
 
+    fun claimSettingsChatSetup(): Boolean {
+        if (!settingsChatSetupPending || !isReady || loadedModelId != getSelectedModel(context).id) return false
+        settingsChatSetupPending = false
+        return true
+    }
+
+    suspend fun prepareLocalApiModel(model: ModelInfo) = withContext(llamaDispatcher) {
+        check(getSelectedModel(context).id == model.id)
+        val reloadPending = consumeRuntimeReloadPending(context)
+        if (isReady && loadedModelId == model.id && !reloadPending) return@withContext
+        if (isReady || _state.value is LlamaState.Error) unloadModelInner()
+        val mmproj = if (!model.isTextOnly) mmprojPath(context)?.takeIf { File(it).exists() } else null
+        loadModel(modelPath(context), mmproj, fromApiSettings = true)
+    }
+
+    suspend fun startLocalApi(port: Int = DEFAULT_LOCAL_API_PORT, key: String = ""): Int =
+        withContext(llamaDispatcher) {
+            if (!isValidLocalApiPort(port)) return@withContext LOCAL_API_ERR_INVALID_PORT
+            check(isReady && !_nativeCallTimedOut)
+            if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
+                return@withContext LOCAL_API_ERR_UNSUPPORTED
+            }
+            val boundPort = startLocalApiNative(port, key.trim())
+            _localApiPort.value = if (boundPort > 0) boundPort else 0
+            boundPort
+        }
+
+    suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
+        val port = if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
+        _localApiPort.value = port
+        port
+    }
+
+    suspend fun stopLocalApi() = withContext(NonCancellable + llamaDispatcher) {
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            stopLocalApiNative()
+        }
+        _localApiPort.value = 0
+    }
+
     /**
      * Frees the model. Runs on a dispatcher that is NOT tied to the caller's
      * job on purpose: it is routinely called from inside a generation coroutine
@@ -2326,9 +2387,12 @@ class LlamaEngine private constructor(
             detachPressureOwner()
             Log.i(TAG, "Unloading model...")
             _readyForSystemPrompt = false
+            settingsChatSetupPending = false
             appliedSystemPrompt = null
             _mmprojLoaded = false
             _state.value = LlamaState.UnloadingModel
+            stopLocalApiNative()
+            _localApiPort.value = 0
             unload()
             loadedModelId = null
             loadedBackend = null
@@ -2345,7 +2409,9 @@ class LlamaEngine private constructor(
         loadedBackendDescription = ""
         _mmprojLoaded = false
         _readyForSystemPrompt = false
+        settingsChatSetupPending = false
         appliedSystemPrompt = null
+        _localApiPort.value = 0
         _cancelGeneration = false
         _state.value = when {
             _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
@@ -2368,9 +2434,12 @@ class LlamaEngine private constructor(
                     detachPressureOwner()
                     Log.i(TAG, "Unloading model and free resources...")
                     _readyForSystemPrompt = false
+                    settingsChatSetupPending = false
                     appliedSystemPrompt = null
                     _mmprojLoaded = false
                     _state.value = LlamaState.UnloadingModel
+                    stopLocalApiNative()
+                    _localApiPort.value = 0
                     unload()
                     loadedModelId = null
                     loadedBackend = null
@@ -2382,8 +2451,11 @@ class LlamaEngine private constructor(
                     detachPressureOwner()
                     Log.i(TAG, "Resetting error states...")
                     _readyForSystemPrompt = false
+                    settingsChatSetupPending = false
                     appliedSystemPrompt = null
                     if (nativeLoaded) {
+                        stopLocalApiNative()
+                        _localApiPort.value = 0
                         unload()
                         _state.value = LlamaState.Initialized
                     }
@@ -2411,9 +2483,12 @@ class LlamaEngine private constructor(
             loadedKvPaged = false
             loadedContextSize = 0
             _readyForSystemPrompt = false
+            settingsChatSetupPending = false
             appliedSystemPrompt = null
             _mmprojLoaded = false
+            _localApiPort.value = 0
             if (nativeLoaded) {
+                stopLocalApiNative()
                 when (_state.value) {
                     is LlamaState.Uninitialized -> {}
                     is LlamaState.Initialized -> shutdown()
