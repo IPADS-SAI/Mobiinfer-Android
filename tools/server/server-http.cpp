@@ -1,7 +1,9 @@
 #include "common.h"
 #include "server-http.h"
 #include "server-common.h"
+#ifndef LLAMA_HTTP_NO_UI
 #include "ui.h"
+#endif
 
 #include <cpp-httplib/httplib.h>
 

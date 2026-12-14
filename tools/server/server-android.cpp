@@ -1,0 +1,162 @@
+#include "arg.h"
+#include "common.h"
+#include "llama-thread-affinity.h"
+#include "server-context.h"
+#include "server-http.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#if defined(__ANDROID__)
+#include <pthread.h>
+#endif
+
+namespace {
+
+constexpr int max_context_size = 128 * 1024;
+std::atomic<bool> stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+
+void request_stop(int) {
+    stop_requested.store(true, std::memory_order_relaxed);
+}
+
+void set_env_default(const char * name, const char * value) {
+    if (std::getenv(name) == nullptr) {
+        setenv(name, value, 0);
+    }
+}
+
+bool has_spec_type(const common_params & params, common_speculative_type target) {
+    return std::find(params.speculative.types.begin(),
+                     params.speculative.types.end(),
+                     target) != params.speculative.types.end();
+}
+
+void apply_android_runtime_defaults(const common_params & params) {
+    // Match the Android App's non-spinning OpenMP and Hexagon polling defaults
+    // before backend registration caches them. Explicit user env vars always win.
+    set_env_default("KMP_BLOCKTIME", "0");
+    if (const char * kmp = std::getenv("KMP_BLOCKTIME"); kmp && std::strcmp(kmp, "0") == 0) {
+        set_env_default("OMP_WAIT_POLICY", "PASSIVE");
+    }
+    set_env_default("GGML_HEXAGON_OPPOLL", "1");
+
+    if (!params.moe_experts.empty()) {
+        set_env_default("LLAMA_MOE_PREWARM_PIN", "0");
+        set_env_default("LLAMA_MOE_PREFETCH_MAX_ROWS", "8");
+        set_env_default("LLAMA_MOE_PREFILL_SORT_READS", "1");
+    }
+
+    if (has_spec_type(params, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) {
+        const int n_max = params.speculative.draft.n_max > 0 ? params.speculative.draft.n_max : 5;
+        const std::string rs_str = std::to_string(n_max);
+        set_env_default("LLAMA_QWEN4_RS", rs_str.c_str());
+        set_env_default("LLAMA_Q4_DFLASH_SEL_CPU", "1");
+        set_env_default("LLAMA_Q4_DFLASH_SYNC_SCOPE", "7");
+        set_env_default("LLAMA_Q4_FUSED_RS_VERIFY", "2");
+        set_env_default("LLAMA_Q4_RS_HOST_BUFFER", "1");
+        set_env_default("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
+    }
+}
+
+void apply_non_prime_cpumask(common_cpu_params & cp) {
+    const int n = llama_intersect_non_prime_cpumask(cp.cpumask, GGML_MAX_N_THREADS, cp.mask_valid, 4);
+    if (n > 0) {
+        cp.mask_valid = true;
+    }
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    common_init();
+    common_params params;
+    params.n_ctx = 4096;
+    params.cpuparams.poll = 0;
+    params.cpuparams_batch.poll = 0;
+    params.speculative.draft.cpuparams.poll = 0;
+    params.speculative.draft.cpuparams_batch.poll = 0;
+
+    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
+        return 1;
+    }
+    if (params.model.path.empty() || params.hostname != "127.0.0.1") {
+        std::fputs("Provide --model and use the loopback address 127.0.0.1.\n", stderr);
+        return 1;
+    }
+    if (params.n_ctx < 1 || params.n_ctx > max_context_size) {
+        std::fputs("Specify --ctx-size between 1 and 131072 tokens.\n", stderr);
+        return 1;
+    }
+    if (params.n_parallel < 1) {
+        params.n_parallel = 1;
+    }
+    params.ui = false;
+    if (params.n_threads_http <= 0) {
+        params.n_threads_http = 4;
+    }
+
+    apply_android_runtime_defaults(params);
+
+#if defined(__ANDROID__)
+    apply_non_prime_cpumask(params.cpuparams);
+    apply_non_prime_cpumask(params.cpuparams_batch);
+    apply_non_prime_cpumask(params.speculative.draft.cpuparams);
+    apply_non_prime_cpumask(params.speculative.draft.cpuparams_batch);
+#endif
+
+    llama_backend_init();
+    llama_numa_init(params.numa);
+
+    server_context context;
+    if (!context.load_model(params)) {
+        std::fputs("Model load failed. See preceding runtime logs.\n", stderr);
+        return 1;
+    }
+
+    server_routes routes(params, context);
+    routes.update_meta(context);
+    server_http_context http;
+    if (!http.init(params)) {
+        return 1;
+    }
+    http.get("/health", routes.get_health);
+    http.get("/metrics", routes.get_metrics);
+    http.get("/slots", routes.get_slots);
+    http.get("/v1/models", routes.get_models);
+    http.post("/completion", routes.post_completions);
+    http.post("/v1/completions", routes.post_completions_oai);
+    http.post("/v1/chat/completions", routes.post_chat_completions);
+
+    std::signal(SIGINT, request_stop);
+    std::signal(SIGTERM, request_stop);
+    http.is_ready.store(true);
+    if (!http.start()) {
+        return 1;
+    }
+    std::fprintf(stderr, "Listening at %s\n", http.listening_address.c_str());
+
+    std::thread inference([&context] {
+#if defined(__ANDROID__)
+        pthread_setname_np(pthread_self(), "llama-srv-infer");
+        llama_pin_current_thread_non_prime(4);
+#endif
+        context.start_loop();
+    });
+    while (!stop_requested.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    http.stop();
+    context.terminate();
+    inference.join();
+    http.thread.join();
+    return 0;
+}
