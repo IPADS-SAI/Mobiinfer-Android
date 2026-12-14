@@ -836,6 +836,8 @@ public:
     ggml_tensor * get_dflash_sel_cand () const { return t_dflash_sel_cand; }
     ggml_tensor * get_dflash_sel_unary() const { return t_dflash_sel_unary; }
     ggml_tensor * get_dflash_sel_gate () const { return t_dflash_sel_gate; }
+    ggml_tensor * get_dspark_sl_tokens() const { return t_dspark_sl_tokens; }
+    ggml_tensor * get_dspark_sl_logits() const { return t_dspark_sl_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
     // [诊断] 输入 embedding（token 路径是 get_rows(tok_embd)，embedding 路径就是喂进来的张量）。
     // 供 llama_model_token_embd() 的等值性测试取真值用，默认不参与任何正常路径。
@@ -879,6 +881,8 @@ public:
     int32_t       dflash_sel_pos_offset  = 0;
     int32_t       dflash_sel_block_size  = 0;
     float         dflash_sel_logit_scale = 0.0f;
+    ggml_tensor * t_dspark_sl_tokens = nullptr; // I32 [n_tokens] (DSpark shortlist argmax global token IDs)
+    ggml_tensor * t_dspark_sl_logits = nullptr; // F32 [n_tokens] (DSpark shortlist argmax winning logits)
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm

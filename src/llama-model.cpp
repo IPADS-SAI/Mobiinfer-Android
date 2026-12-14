@@ -1780,6 +1780,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Validate shortlist token IDs after tensor data is loaded so corrupted/malicious GGUFs
+    // cannot cause out-of-bounds GET_ROWS indexing into full-vocab Markov/selector tables.
+    if (dflash_shortlist_ids != nullptr) {
+        const int64_t n_vocab = (int64_t) vocab.n_tokens();
+        if (dflash_shortlist_ids->type != GGML_TYPE_I32 ||
+                dflash_shortlist_ids->ne[0] <= 0 || dflash_shortlist_ids->ne[0] > n_vocab ||
+                dflash_shortlist_ids->ne[1] != 1 || dflash_shortlist_ids->ne[2] != 1 || dflash_shortlist_ids->ne[3] != 1) {
+            LLAMA_LOG_ERROR("%s: invalid dflash_shortlist.ids shape/type (type=%s, ne=[%lld, %lld, %lld, %lld], n_vocab=%lld)\n",
+                    __func__, ggml_type_name(dflash_shortlist_ids->type),
+                    (long long) dflash_shortlist_ids->ne[0], (long long) dflash_shortlist_ids->ne[1],
+                    (long long) dflash_shortlist_ids->ne[2], (long long) dflash_shortlist_ids->ne[3],
+                    (long long) n_vocab);
+            return false;
+        }
+        const int64_t n_sl = dflash_shortlist_ids->ne[0];
+        std::vector<int32_t> sl_host;
+        const int32_t * sl_ptr = nullptr;
+        if (dflash_shortlist_ids->buffer != nullptr &&
+                ggml_backend_buffer_is_host(dflash_shortlist_ids->buffer) &&
+                dflash_shortlist_ids->data != nullptr &&
+                dflash_shortlist_ids->extra == nullptr) {
+            sl_ptr = reinterpret_cast<const int32_t *>(dflash_shortlist_ids->data);
+        } else {
+            sl_host.resize((size_t) n_sl);
+            ggml_backend_tensor_get(dflash_shortlist_ids, sl_host.data(), 0, (size_t) n_sl * sizeof(int32_t));
+            sl_ptr = sl_host.data();
+        }
+        for (int64_t i = 0; i < n_sl; ++i) {
+            if (sl_ptr[i] < 0 || sl_ptr[i] >= n_vocab) {
+                LLAMA_LOG_ERROR("%s: dflash_shortlist.ids[%lld]=%d out of vocab range [0, %lld)\n",
+                        __func__, (long long) i, sl_ptr[i], (long long) n_vocab);
+                return false;
+            }
+        }
+    }
+
 #if defined(__linux__)
     // Each PLE head reads one hash-selected row. Sequential readahead pulls
     // unrelated pages into RAM for a table much larger than the page cache.
@@ -1815,7 +1851,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
     const buft_list_t * buft_list_out   = pimpl->dev_output.buft_list;
-    if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS) {
+    if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
         buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
         const char * env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");

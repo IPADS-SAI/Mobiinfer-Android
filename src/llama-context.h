@@ -346,6 +346,7 @@ private:
     void extract_aux_top_k(const llm_graph_result * res, const llama_ubatch & ubatch);
     // DFlash2 direct host chain selector readback
     bool extract_dflash_sel(const llm_graph_result * res, const llama_ubatch & ubatch, size_t n_tokens_prev);
+    bool extract_dspark_sl (const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_outputs, int64_t n_outputs_prev, int64_t n_outputs_all);
 
     //
     // graph
@@ -502,6 +503,16 @@ private:
 
     dflash_sel_info dflash_sel;
     bool            dflash_fused_inject = false;
+
+    struct dspark_sl_info {
+        std::vector<llama_token> tokens;
+        std::vector<float>       logits;
+        std::vector<float>       probs;
+        bool valid         = false;
+        bool async_pending = false;
+    };
+
+    dspark_sl_info dspark_sl;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

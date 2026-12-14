@@ -962,6 +962,8 @@ void llm_graph_result::reset() {
     dflash_sel_pos_offset  = 0;
     dflash_sel_block_size  = 0;
     dflash_sel_logit_scale = 0.0f;
+    t_dspark_sl_tokens = nullptr;
+    t_dspark_sl_logits = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
@@ -1019,6 +1021,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_dflash_sel_gate != nullptr) {
         ggml_set_output(t_dflash_sel_gate);
+    }
+    if (t_dspark_sl_tokens != nullptr) {
+        ggml_set_output(t_dspark_sl_tokens);
+    }
+    if (t_dspark_sl_logits != nullptr) {
+        ggml_set_output(t_dspark_sl_logits);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
