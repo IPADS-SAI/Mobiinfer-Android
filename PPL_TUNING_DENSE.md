@@ -2,7 +2,7 @@
 
 - 日期：2026-11-22
 - 任务：T-0004「PPL：output/head/dense 精度」；分支 `dpsk/w5`；run `run-20261122T155210-w5-1`
-- 设备：sai-a100（A100-80GB ×8，CUDA `build-cuda`）+ vivo V2546A（SM8850 / Hexagon v81 / HTP0）
+- 设备：`<gpu-host>`（A100-80GB ×8，CUDA `build-cuda`）+ vivo V2546A（SM8850 / Hexagon v81 / HTP0）
 - 目标：**Q1_0 专家固定不变**，分别试 output/head 的 Q4_K/Q2_K、attention/dense 的 Q3_K/Q4_K；
   记录 A100 PPL 与 vivo N=128 t/s，保持 ≥30 t/s。**不使用全 Q1_0 dense**（已知 11.2 t/s）。
 
@@ -29,7 +29,7 @@
 
 ### 2.1 固定项与变量
 
-- 源权重：`/home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf`
+- 源权重：`$MODEL_DIR/minicpm47-bf16-nomtp.gguf`
   （69,375,191,008 B，`qwen35moe`，40 层 / 256 专家 / top-8）。
 - **专家固定 Q1_0**：120 个 `ffn_{gate,up,down}_exps.weight`，A100 全模型里 4.22 GiB；
   vivo 用同一份 `experts-q1-30tps` tiled 包（4.3 GB，layer SHA256 与 A100 `tiled-a` 一致）。
@@ -157,7 +157,7 @@ A100（`~/workspace/csm/moe-exp/q2-30tps/t0004-dense/`）：
 
 ```sh
 B=$HOME/workspace/csm/moe-exp/build-cuda/bin
-SRC=/home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf
+SRC=$MODEL_DIR/minicpm47-bf16-nomtp.gguf
 C=$HOME/workspace/csm/moe-exp/t-0037/corpus-wikitext2.txt
 
 # 规则：专家 Q1_0 + 指定 dense family/类型（见 artifacts/a100/rules_dense_*.txt）
@@ -176,7 +176,7 @@ CUDA_VISIBLE_DEVICES=0 $B/llama-perplexity -m out/arm-d4o4.gguf -f "$C" \
 手机（devlock 串行）：
 
 ```sh
-ssh vivo 'cd ~/csm/moe-exp && ./devlock -w 1800 bash t0004-bench2.sh'
+ssh <device> 'cd ~/csm/moe-exp && ./devlock -w 1800 bash t0004-bench2.sh'
 # 脚本内：N=128 SPECN=3 WINDOW=80 DEPTH=16 MODEL=<dense gguf> \
 #         EXPERTS=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon/experts-q1-30tps
 #         ./bench.sh
@@ -184,12 +184,12 @@ ssh vivo 'cd ~/csm/moe-exp && ./devlock -w 1800 bash t0004-bench2.sh'
 
 ## 7. 产物
 
-- 本 run：`/home/yydh/.local/state/dpsk-q2/runs/T-0004/run-20261122T155210-w5-1/`
+- 本 run：`$QUEUE_HOME/runs/T-0004/run-20261122T155210-w5-1/`
   - `PPL_TUNING_DENSE.md`、`summary.md`、`result.json`
   - `artifacts/a100/logs/`（quant/ppl/strip 原始日志）
   - `artifacts/a100/ppl-matrix.{json,tsv}`、`artifacts/a100/rules_dense_*.txt`
   - `artifacts/vivo/t0004-bench-*/`、`artifacts/vivo/t0004-bench2-*/`（bench 原始日志）
-- A100：`sai-a100:~/workspace/csm/moe-exp/q2-30tps/t0004-dense/`
+- A100：`<gpu-host>:~/workspace/csm/moe-exp/q2-30tps/t0004-dense/`
   （`out/arm-*.gguf` 约 70 GB，保留在 A100；`out/arm-*-dense.gguf` 是剥离专家后的手机模型）
 - vivo：`~/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon/`
   - `dense-q1exp-d4o4-t0004.gguf`（sha256 `aba12340…`）

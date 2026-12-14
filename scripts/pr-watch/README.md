@@ -100,12 +100,12 @@ scripts/pr-watch/bench-agent.sh 8 <head-sha> --check
 # 设备被占时排队（默认 0 = 立刻退出，不占着设备空等）
 scripts/pr-watch/bench-agent.sh 8 <head-sha> --wait-lock 3600
 
-# 换模型（默认 group/wb-deepseek）
-scripts/pr-watch/bench-agent.sh 8 <head-sha> --model group/wb-deepseek
+# 换模型（默认 deepseek-chat）
+scripts/pr-watch/bench-agent.sh 8 <head-sha> --model deepseek-chat
 ```
 
 做的事：建独立 worktree → 让 agent 读 `skills/bench/SKILL.md` → 构建 v81 →
-`ssh vivo` + `devlock` → ABBA ≥4 轮 → 产出 `bench-result.json`、`manifest.json`、
+`ssh "$PHONE_SSH"` + `devlock` → ABBA ≥4 轮 → 产出 `bench-result.json`、`manifest.json`、
 `evidence/run-*.log` → 宿主跑 `verify_bench.py --evidence` 校验 → 通过才
 `bench-record.sh` 安装到 `~/.local/state/pr-watch/bench/pr-<N>-<sha>.json`。
 
@@ -121,7 +121,7 @@ scripts/pr-watch/bench-agent.sh 8 <head-sha> --model group/wb-deepseek
 
 退出码：`0` 成功；`2` 前置条件不满足；`3` 设备被占；`4` 复现失败；`5` 校验不通过。
 
-**安全边界**：这个 agent 需要在本机构建、`ssh vivo`、跑 `devlock`，所以**不能用 bwrap 隔离**，
+**安全边界**：这个 agent 需要在本机构建、`ssh "$PHONE_SSH"`、跑 `devlock`，所以**不能用 bwrap 隔离**，
 只能在你自己发起的场景下跑，且只对`本仓库`的 PR 使用；prompt 里禁止它改仓库、push、写结论。
 
 要自动化（watch 发现缺证据就自动起复现）把 `BENCH_AUTO_REPRO=1`，默认关闭——它可能长时间占用设备。
@@ -135,7 +135,7 @@ scripts/pr-watch/bench-agent.sh 8 <head-sha> --model group/wb-deepseek
 | `packet/packet.md` | PR 元信息 + T0 + bench 门禁状态 + 低风险摘要 + 高风险 diff（有上限） |
 | `packet/files/<path>` | 高风险文件全文（标 `full` 的才有；标 `omitted` 的没有） |
 | `packet/high.diff` | 高风险文件完整 diff（落盘保留全文；进入 `packet.md` 的部分超 `PACKET_MAX_DIFF_BYTES` 时截断并留痕） |
-| `packet/low.summary.md` | 逐文件改动统计 + 便宜模型（`group/wb-deepseek`）的摘要 |
+| `packet/low.summary.md` | 逐文件改动统计 + 便宜模型（`PACKET_SUMMARY_MODEL`）的摘要 |
 | `packet/stats.json` | 规模统计（写进评论，便于追踪成本） |
 
 **材料包目录就是评审沙箱的工作目录**：`packet.md` 里一律用包内相对路径
@@ -228,7 +228,7 @@ scripts/pr-watch/test-packet.sh
 ## 安全
 
 - codex 进程的 `GH_TOKEN` / `GITHUB_TOKEN` 被显式 unset；PR 内容按不可信输入处理（prompt 里写死）。
-- 本机 `/home/yydh/.local/bin/codex` 是 wrapper，**强制 `--dangerously-bypass-approvals-and-sandbox`**，
+- 本机 `~/.local/bin/codex` 若是 wrapper，可能强制 `--dangerously-bypass-approvals-and-sandbox`，
   所以 `-s workspace-write` 实际不生效。真正的隔离在外层 bwrap：
   `--ro-bind / /` + `/home` 换 tmpfs（`~/.ssh`、`~/.config/gh`、`~/.gitconfig` 全部不可见），
   只挂 worktree、输出目录、只读的 scripts、`CODEX_HOME` 和 `~/.local`（codex 自身），

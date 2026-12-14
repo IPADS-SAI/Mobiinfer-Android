@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# phone-ssh.sh — 一条命令连/修 vivo 的 SSH（经 adb 端口转发）。
+# phone-ssh.sh — 一条命令连/修手机 Termux 的 SSH（经 adb 端口转发）。
 #
 #   ./phone-ssh.sh connect   # 检查设备 + 建转发 + 试 SSH（默认动作）
 #   ./phone-ssh.sh check     # 连上后跑 DSP 体检（checkdsp.sh），并打印 SELinux 域
@@ -10,14 +10,15 @@
 #   * sshd 必须从 **Termux 前台终端** 启动，落在 u:r:untrusted_app_27 域才有 DSP 权限；
 #     用 `adb shell run-as com.termux … sshd` 起会落到 runas_app 域 → err 114 → 推理 abort，
 #     且该状态重启也不恢复。
-#   * 端口：手机 18022 → 本机 2223（Host vivo 已在 ~/.ssh/config 里）。
+#   * 端口：手机 18022 → 本机 2223（可在 ~/.ssh/config 中配置对应 Host 别名）。
+#   * 必传环境变量：SERIAL（或 ANDROID_SERIAL）、USER_HOST（例如 <termux-user>@127.0.0.1）。
 set -u
 
-SERIAL=${SERIAL:-10AG9L1QAA003LR}
+SERIAL=${SERIAL:-${ANDROID_SERIAL:-}}
 LADDR=${LADDR:-2223}          # 本机端口
 PADDR=${PADDR:-18022}         # 手机 sshd 端口
-USER_HOST=${USER_HOST:-u0_a371@127.0.0.1}
-REMOTE_ROOT=${REMOTE_ROOT:-/data/data/com.termux/files/home/csm/moe-exp}
+USER_HOST=${USER_HOST:-}      # 例如 <termux-user>@127.0.0.1
+REMOTE_ROOT=${REMOTE_ROOT:-/data/data/com.termux/files/home/moe-exp}
 TERMUX=${TERMUX:-/data/data/com.termux/files/usr}
 PKG=${PKG:-com.termux}
 
@@ -26,7 +27,12 @@ say() { echo "[phone-ssh] $*"; }
 
 need_adb() {
     command -v adb >/dev/null || die "找不到 adb"
+    [ -n "$SERIAL" ] || die "请设置 SERIAL 或 ANDROID_SERIAL（例如 SERIAL=<device-serial>）"
     adb devices | grep -q "^${SERIAL}[[:space:]]*device" || die "看不到设备 $SERIAL（插 USB / 授权调试？）"
+}
+
+need_user_host() {
+    [ -n "$USER_HOST" ] || die "请设置 USER_HOST（例如 USER_HOST=<termux-user>@127.0.0.1）"
 }
 
 ensure_forward() {
@@ -95,6 +101,7 @@ verify() {
 
 cmd_connect() {
     need_adb
+    need_user_host
     ensure_forward
     if ssh_ok; then
         verify
@@ -105,6 +112,7 @@ cmd_connect() {
 }
 
 run_dsp_check() {
+    need_user_host
     local qroot
     qroot=$(printf '%q' "$REMOTE_ROOT")
     # The whole check runs under the phone-side device lock; the remote shell
@@ -115,12 +123,14 @@ run_dsp_check() {
 
 cmd_check() {
     need_adb
+    need_user_host
     ensure_forward
     run_dsp_check
 }
 
 cmd_repair() {
     need_adb
+    need_user_host
     ensure_forward
     bring_termux_front
     kill_stale_sshd
@@ -134,6 +144,7 @@ cmd_repair() {
 cmd_scp() {
     [ $# -ge 2 ] || die "用法：./phone-ssh.sh scp <本地文件> <手机上的相对路径（相对 \$HOME）>"
     need_adb
+    need_user_host
     ensure_forward
     scp -P "$LADDR" "$1" "${USER_HOST}:$2"
 }

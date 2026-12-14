@@ -2,7 +2,7 @@
 
 - 日期：2026-11-22
 - 分支：`dpsk/w1`（run `run-20261122T172403-w1-2`）
-- A100：sai-a100，8×A100-80GB；量化器 `T-0005/src/build/bin/llama-quantize`（含 Q2_0），
+- A100：`<gpu-host>`，8×A100-80GB；量化器 `T-0005/src/build/bin/llama-quantize`（含 Q2_0），
   PPL `T-0005/src/build-cuda/bin/llama-perplexity`
 - 设备：vivo V2546A（SM8850 / Hexagon v81），`release-v81-sync`，N=128 / W80 / D16 / SPECN=3
 - 语料：`t-0037/corpus-wikitext2.txt`（1,292,013 B），PPL 128 chunks × 2048 ctx
@@ -85,7 +85,7 @@ T=~/workspace/csm/moe-exp/T-0003; cd $T
 Q=~/workspace/csm/moe-exp/T-0005/src/build/bin/llama-quantize
 P=~/workspace/csm/moe-exp/T-0005/src/build-cuda/bin/llama-perplexity
 $Q --tensor-type-file rules/<arm>.txt \
-  /home/ma-user/moe-work/mixed-quant/minicpm47-bf16-nomtp.gguf models/<arm>.gguf Q2_K 16
+  "$MODEL_DIR/minicpm47-bf16-nomtp.gguf" models/<arm>.gguf Q2_K 16
 python3 merge_deployed.py \
   --dense ~/workspace/csm/moe-exp/t-0040/model/minicpm47-les-hexagon.gguf \
   --arm models/<arm>.gguf --experts-manifest manifest-experts.json \
@@ -108,7 +108,7 @@ sha256sum tiled/<arm>/layer_*.bin > tiled/<arm>.sha256   # 40/40 层
 ### 2.4 vivo N=128（devlock 串行，base/arm 交替）
 
 ```sh
-ssh vivo 'cd ~/csm/moe-exp && ./devlock -w 1800 bash t0003-bench-ab.sh <tag> <experts_dir>'
+ssh <device> 'cd ~/csm/moe-exp && ./devlock -w 1800 bash t0003-bench-ab.sh <tag> <experts_dir>'
 # 每轮先 dropcache.py，再
 # env N=128 SPECN=3 WINDOW=80 DEPTH=16 MODEL=minicpm47-les-hexagon.gguf \
 #     EXPERTS=<dir> ./bench.sh

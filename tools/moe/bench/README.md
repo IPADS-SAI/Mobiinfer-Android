@@ -220,6 +220,6 @@ profiles, configurations, and benchmark logs outside the repository.
 ## Where this came from
 
 Distilled from the on-device experiments under
-`~/moe-speculative/hexagon-results/minicpm-belle-full-20261020/` (bandwidth,
+`<results-dir>/minicpm-belle-full-20261020/` (bandwidth,
 direct-vs-buffered, exported DMA-BUF) and reproduced on vivo V2546A. See the
 `moe-expert-io` agent skill for the full read-path / page-cache model.

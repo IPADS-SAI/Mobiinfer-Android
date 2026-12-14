@@ -8,7 +8,7 @@
 
 用户要求后，将App默认GGML_HEXAGON_OPPOLL改为1；debug.mobiinfer.htp_poll显式0仍可禁用，重启进程生效。底层Hexagon通用默认保持原有值。默认使用已有专用非阻塞队列路径。assembleDebug离线构建成功；新APK SHA256699f0040c7fd9d133e3cbb7b02867533c7dd9dfeb74657dbe105594ee4a6d4a4。
 
-原始日志、thermal、battery、频率、benchmark与安装包旧hash保存在 /home/yydh/moe-speculative/hexagon-results/vivo-app-20261017/。本次诊断未主动运行新推理、未更改温控设置，尚无新默认下性能结论。
+原始日志、thermal、battery、频率、benchmark与安装包旧hash保存在 `<results-dir>/vivo-app-20261017/`。本次诊断未主动运行新推理、未更改温控设置，尚无新默认下性能结论。
 
 
 ## 新默认实机测试
@@ -25,8 +25,8 @@
 首次自动化误用一加屏幕坐标，没有进入新对话，带入历史记录并观察超时；该次排除。vivo脚本现按btn_new_conversation控件ID点击。有效文件为vivo-default-poll-clean-r1/r2，保存结果、日志、IO、频率采样、状态；运行命令：
 
 ```bash
-BENCH_LABEL=vivo-default-poll-clean-r1 BENCH_POLL=default python3 /home/yydh/moe-speculative/hexagon-results/vivo-app-20261017/run-app-ab.py
-BENCH_LABEL=vivo-default-poll-clean-r2 BENCH_POLL=default BENCH_REUSE_PROCESS=1 BENCH_RUNTIME_LABEL=vivo-default-poll-clean-r1 python3 /home/yydh/moe-speculative/hexagon-results/vivo-app-20261017/run-app-ab.py
+BENCH_LABEL=vivo-default-poll-clean-r1 BENCH_POLL=default python3 <results-dir>/vivo-app-20261017/run-app-ab.py
+BENCH_LABEL=vivo-default-poll-clean-r2 BENCH_POLL=default BENCH_REUSE_PROCESS=1 BENCH_RUNTIME_LABEL=vivo-default-poll-clean-r1 python3 <results-dir>/vivo-app-20261017/run-app-ab.py
 ```
 
 测试后移除临时runtime.json，恢复正常生成长度并重新启动App。默认轮询开启。未提交或推送。

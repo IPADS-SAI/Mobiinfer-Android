@@ -64,8 +64,7 @@ libggml、libmtmd和v79 DSP库，不替换公共库。原有CLI启动器与CLI/s
 先关闭App以避免DSP并发，再在本地获取设备锁运行：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- \
-  ssh oneplus13-reverse \
+ssh <device> \
   'bash ~/csm/moe/experiments/cli-app-equivalence-20261016/app-libs-text-fast.sh'
 ```
 
@@ -102,7 +101,7 @@ exec ./bin/llama-cli -m models/minicpm47-les-hexagon.gguf --moe-experts experts 
 App核心库媒体小batch用 `app-libs-fast.sh`；默认参数128-token对照用
 `app-libs-default128.sh`。脚本在本地实验目录和手机上述目录保留。
 
-本地完整原始数据：`moe-speculative/hexagon-results/decode-fast-repro-20261016/`，
+本地完整原始数据：`<results-dir>/decode-fast-repro-20261016/`，
 包含README、summary.json、各组脚本和stdout/stderr；相邻
 `current-app-default-20261016/`保存App原始JSON/日志和UI复现脚本；
 `cli-app-equivalence-20261016/`保存库对齐过程。未将APK、权重或原始大日志提交到仓库。
@@ -155,13 +154,12 @@ lookahead的模型图条件是ubatch.n_tokens<=prefetch_max_rows（本次为8）
 复现单组（替换0为32测试开启；在本地持设备锁执行）：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- \
-  ssh oneplus13-reverse \
+ssh <device> \
   'LLAMA_MOE_PREFILL_WARM_ROWS=32 bash ~/csm/moe/experiments/cli-app-equivalence-20261016/app-libs-default128.sh'
 ```
 
 完整六轮顺序脚本、本次基础配置run.sh、原始stdout/stderr及summary.json保存在
-`moe-speculative/hexagon-results/prefill-warm-ab-20261016/`。
+`<results-dir>/prefill-warm-ab-20261016/`。
 
 ## 长上下文 lookahead A/B（2026-10-16）
 
@@ -198,21 +196,19 @@ CLI显示长prompt时主动截断预览，可能切断UTF8字符；它不代表�
 复现单组（本地获取设备锁，长度可改1024；关闭用BENCH_PREFETCH=0 BENCH_CACHE=52）：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- \
-  ssh oneplus13-reverse \
+ssh <device> \
   'BENCH_LENGTH=512 BENCH_PREFETCH=1 BENCH_CACHE=48 bash ~/csm/moe/experiments/cli-app-equivalence-20261016/long-lookahead-run.sh'
 ```
 
 复现完整12轮：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- \
-  ssh oneplus13-reverse \
+ssh <device> \
   'bash ~/csm/moe/experiments/cli-app-equivalence-20261016/long-lookahead-sweep.sh'
 ```
 
 手机需保留前述私有App库、CLI glue及NDK25运行库。
-本地完整记录：moe-speculative/hexagon-results/lookahead-long-ab-20261016/，
+本地完整记录：`<results-dir>/lookahead-long-ab-20261016/`，
 包括完整run.sh/sweep.sh、prompt文件、生成器源码、原始stdout/stderr、analyze.py和summary.json。
 没有修改App设置或安装包。
 
@@ -247,13 +243,12 @@ ctx2048、lookahead关闭、每层窗口52，固定输出128 tokens。
 复现单组，BENCH_WARM_ROWS可设0，BENCH_LENGTH可设128/512/1024：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- \
-  ssh oneplus13-reverse \
+ssh <device> \
   'BENCH_LENGTH=1024 BENCH_PREFETCH=0 BENCH_CACHE=52 BENCH_WARM_ROWS=32 bash ~/csm/moe/experiments/cli-app-equivalence-20261016/warm-length-run.sh'
 ```
 
 完整18轮使用同一目录warm-length-sweep.sh。
-本地实验文件：moe-speculative/hexagon-results/prefill-warm-lengths-20261016/，
+本地实验文件：`<results-dir>/prefill-warm-lengths-20261016/`，
 包含run.sh、sweep.sh、analyze.py、summary.json及原始stdout/stderr；
 输入文件512/1024在相邻lookahead-long-ab-20261016/，本目录另保存prompt-128.txt。
 手机依赖前述私有App库、CLI glue及NDK25 libc++，不是任意手机直接运行的脚本。
@@ -297,13 +292,12 @@ phase-reuse 的重叠视图仍禁止此路径。混合序列 batch 跳过预热�
 复现命令（依赖手机该私有目录的库、模型、prompt）：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- \
-  ssh oneplus13-reverse \
+ssh <device> \
   'BENCH_LENGTH=1024 BENCH_PREFETCH=0 BENCH_CACHE=52 BENCH_WARM_ROWS=32 bash ~/csm/moe/experiments/prefill-final32-20261016/run.sh'
 ```
 
 原始日志、诊断库、运行脚本和分析脚本位于
-`moe-speculative/hexagon-results/prefill-final32-20261016/`。
+`<results-dir>/prefill-final32-20261016/`。
 
 ### 当前源码实机结果
 
@@ -357,9 +351,9 @@ b/ub128、ctx2048、最后32行专家预热；实际512输入/128输出，纯文
 复现完整矩阵（依赖手机私有库和权重）：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse \
+ssh <device> \
   'bash ~/csm/moe/experiments/prefetch-budget-20261016/high-sweep.sh'
 ```
 
 脚本stage/high-sweep.sh、原始stdout/stderr/exit/温度、summary.json、timing-summary.json
-均保存在本地 moe-speculative/hexagon-results/prefetch-budget-20261016/。
+均保存在本地 `<results-dir>/prefetch-budget-20261016/`。

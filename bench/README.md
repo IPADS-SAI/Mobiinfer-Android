@@ -13,7 +13,7 @@ gate 会把本目录整体推到手机 workdir，不再用手机隐式副本。
 > **2026-11-22 设备默认变更：手机实验默认写 nubia（P0110 / SM8750 / Hexagon v79）。**
 > vivo（V2546A / SM8850 / v81）电池低，只在需要 **vivo 特有数据/构建**时用。
 >
-> - nubia：`ssh nubia`（不通时 `adb -s EP0110MZ0BB291368W forward tcp:2224 tcp:8022`）、
+> - nubia：`ssh <device>`（不通时 `adb -s <SERIAL> forward tcp:2224 tcp:8022`）、
 >   `REL=$HOME/csm/moe/release-v81-chunkpaging-nubia`（含 `libggml-htp-v79.so`）、
 >   bench 用 `~/csm/moe-exp/bench-nubia.sh`、所有 DSP 命令用 `~/csm/moe-exp/devlock` 串行；
 > - **跨设备绝对 t/s 不可比**：nubia 结论标 `nubia-only`；只有在 vivo 复现才算通用。
@@ -84,7 +84,7 @@ gate 会把本目录整体推到手机 workdir，不再用手机隐式副本。
 > 而且不会展开 `experts-*/*.bin`。先检查：
 >
 > ```sh
-> ssh nubia 'grep -q -- "--print-scope" ~/csm/moe-exp/dropcache.py \
+> ssh <device> 'grep -q -- "--print-scope" ~/csm/moe-exp/dropcache.py \
 >   && echo dropcache=scope-ok || echo dropcache=OLD'
 > ```
 >
@@ -99,16 +99,16 @@ gate 会把本目录整体推到手机 workdir，不再用手机隐式副本。
 
 ```sh
 # 0) 只读 preflight（不占 DSP）
-ssh nubia 'ls -l $HOME/csm/moe-exp/bench-nubia.sh \
+ssh <device> 'ls -l $HOME/csm/moe-exp/bench-nubia.sh \
   $HOME/csm/moe/release-v81-chunkpaging-nubia/lib/libggml-htp-v79.so; \
   df -h /data | tail -1'
 # Termux 读不到 /sys/class/power_supply（Permission denied，T-0098 实测）；电量/温度走 adb：
-adb -s EP0110MZ0BB291368W shell dumpsys battery | grep -E 'level|temperature'
+adb -s <SERIAL> shell dumpsys battery | grep -E 'level|temperature'
 
 # 1) 单轮：显式 dropcache scope + nubia release + 被测专家包，全程 devlock
 #    EXPERTS 必须与 dropcache --experts 一致；bench-nubia 默认 EXPERTS=experts-q2k-idnow
 #    （28.1 基线），显式给 EXPERTS 仍会覆盖默认。
-ssh nubia 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && ./devlock -w 900 bash -c "
+ssh <device> 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && ./devlock -w 900 bash -c "
   set -e
   mkdir -p runs
   python3 dropcache.py --model \"$M/minicpm47-les-hexagon.gguf\" \
@@ -117,7 +117,7 @@ ssh nubia 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-
   env REL=$HOME/csm/moe/release-v81-chunkpaging-nubia EXPERTS=\"$M/experts-q2k-idnow\" \
     N=64 WINDOW=80 DEPTH=16 READ=8 IO_THREADS=8 MAX_ROWS=8 SPECN=3 \
     bash ./bench-nubia.sh > runs/nubia-smoke-n64.out 2> runs/nubia-smoke-n64.err"'
-ssh nubia 'grep -E "Prompt:|Generation:" ~/csm/moe-exp/runs/nubia-smoke-n64.out | tail -2'
+ssh <device> 'grep -E "Prompt:|Generation:" ~/csm/moe-exp/runs/nubia-smoke-n64.out | tail -2'
 ```
 
 仓库版 `bench-nubia.sh` 是 `bench.sh` 的**薄 wrapper**：默认
@@ -151,7 +151,7 @@ sanity check 可用 `BENCH_CONFIG_ONLY=1 bash bench-nubia.sh`：只打印上述�
 第 2/4 轮用 BA 抵消顺序漂移）：
 
 ```sh
-ssh nubia 'cd ~/csm/moe-exp && ./devlock -w 1800 bash -s' <<'EOS'
+ssh <device> 'cd ~/csm/moe-exp && ./devlock -w 1800 bash -s' <<'EOS'
 set -u
 M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon
 REL_A=$HOME/csm/moe/dpsk-gate/BASE_TASK/release     # 替换 BASE_TASK 为基线 release
@@ -188,25 +188,25 @@ nubia 手工 A/B 只能标 `nubia-only`；**不要把这里的绝对 t/s 和 viv
 
 ```sh
 # 默认 = 最快配置（sync + IO8 + READY=1 + REFRESH=1，历史同会话 21.8–21.9 t/s）
-ssh vivo 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && ./devlock -w 600 bash -c "
+ssh <device> 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && ./devlock -w 600 bash -c "
   python3 dropcache.py --model \"$M/minicpm47-les-hexagon.gguf\" \
     --experts \"$M/experts-htp-tiled\" --draft \"$M/dspark-MiniCPM-V-4_7-q8_0.gguf\" --strict
   N=64 bash bench.sh"'
 
 # 测基线（关掉两个 opt-in，等价于 main 默认行为）
-ssh vivo 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && READY=0 REFRESH=0 ./devlock -w 600 bash -c "
+ssh <device> 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && READY=0 REFRESH=0 ./devlock -w 600 bash -c "
   python3 dropcache.py --model \"$M/minicpm47-les-hexagon.gguf\" \
     --experts \"$M/experts-htp-tiled\" --draft \"$M/dspark-MiniCPM-V-4_7-q8_0.gguf\" --strict
   N=64 bash bench.sh"'
 
 # 走 sweep.sh 落 TSV
-ssh vivo 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && TAG=smoke N=64 ./devlock -w 600 bash -c "
+ssh <device> 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && TAG=smoke N=64 ./devlock -w 600 bash -c "
   python3 dropcache.py --model \"$M/minicpm47-les-hexagon.gguf\" \
     --experts \"$M/experts-htp-tiled\" --draft \"$M/dspark-MiniCPM-V-4_7-q8_0.gguf\" --strict
   exec bash sweep.sh"'
 
 # opt-in 臂（例：READY+REFRESH）
-ssh vivo 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && REL=$HOME/csm/moe/release-v81-sync N=64 \
+ssh <device> 'cd ~/csm/moe-exp && M=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon && REL=$HOME/csm/moe/release-v81-sync N=64 \
   READY=1 REFRESH=1 ./devlock -w 600 bash -c "
   python3 dropcache.py --model \"$M/minicpm47-les-hexagon.gguf\" \
     --experts \"$M/experts-htp-tiled\" --draft \"$M/dspark-MiniCPM-V-4_7-q8_0.gguf\" --strict
@@ -468,7 +468,7 @@ python3 bench/opbuf_stats.py --self-test
 stderr 直接落 `runs/t0308-r1-A-opbuf.jsonl`：
 
 ```sh
-ssh nubia 'cd ~/csm/moe-exp && mkdir -p runs && \
+ssh <device> 'cd ~/csm/moe-exp && mkdir -p runs && \
   GGML_HEXAGON_OPBUFSTAT=1 \
   REL=$HOME/csm/moe/release-v81-chunkpaging-nubia \
   EXPERTS=$HOME/csm/moe-exp/models/MiniCPM-V-4.7-35B-A3B-gguf-hexagon/experts-q2k-idnow \
@@ -478,7 +478,7 @@ ssh nubia 'cd ~/csm/moe-exp && mkdir -p runs && \
 
 # 回到仓库根目录后
 mkdir -p runs
-scp nubia:'~/csm/moe-exp/runs/t0308-r1-A-opbuf.jsonl' runs/
+scp <device>:'~/csm/moe-exp/runs/t0308-r1-A-opbuf.jsonl' runs/
 python3 bench/opbuf_stats.py runs/t0308-r1-A-opbuf.jsonl \
   --bucket-by n_bufs --bucket-width 8 --json runs/t0308-r1-A-opbuf-summary.json
 ```

@@ -80,13 +80,18 @@ TOOL = "tools/moe/compare_moe_runs.py"
 QUEUE_RUN_DIR = (Path(os.environ["QUEUE_RUN_DIR"]).expanduser()
                  if os.environ.get("QUEUE_RUN_DIR") else None)
 
-DEFAULT_T0078_RUNS = Path(
-    "/home/yydh/.local/state/dpsk-queue/runs/T-0078/"
-    "run-20261122T092959-w1-1/artifacts/phone/runs"
+QUEUE_HOME = os.environ.get("DPSK_QUEUE_HOME", "")
+DEFAULT_T0078_RUNS = (
+    Path(QUEUE_HOME).expanduser()
+    / "runs/T-0078/run-20261122T092959-w1-1/artifacts/phone/runs"
+    if QUEUE_HOME
+    else Path("/path/to/t0078/artifacts/phone/runs")
 )
-DEFAULT_T0110_LEDGER = Path(
-    "/home/yydh/.local/state/dpsk-queue/runs/T-0110/"
-    "run-20261122T131308-w3-1/artifacts/ledger.json"
+DEFAULT_T0110_LEDGER = (
+    Path(QUEUE_HOME).expanduser()
+    / "runs/T-0110/run-20261122T131308-w3-1/artifacts/ledger.json"
+    if QUEUE_HOME
+    else Path("/path/to/t0110/artifacts/ledger.json")
 )
 
 # Published metrics: (short key, field in analyze_moe_reads published summary,

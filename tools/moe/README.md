@@ -60,7 +60,7 @@ T-0096 的验收集（A/C/B）：published `runs/step` 96.5 / 86.5 / 86.5，
 ```sh
 # 一个 runs/ 目录（也接受含 runs/ 子目录的 phone artifact 目录）
 python3 tools/moe/analyze_moe_reads.py \
-  --runs /home/yydh/.local/state/dpsk-queue/runs/T-0078/run-20261122T092959-w1-1/artifacts/phone/runs \
+  --runs /path/to/t0078/artifacts/phone/runs \
   --out /tmp/ledger.json --tsv /tmp/ledger.tsv
 
 # 一个或多个文件
@@ -68,7 +68,7 @@ python3 tools/moe/analyze_moe_reads.py --err idA-r1-n64.err --tag idA-r1 --out /
 
 # T-0078 离线自检（<60s，不碰设备；写 selftest.json/selftest.txt）
 python3 tools/moe/analyze_moe_reads.py \
-  --runs /home/yydh/.local/state/dpsk-queue/runs/T-0078/run-20261122T092959-w1-1/artifacts/phone/runs \
+  --runs /path/to/t0078/artifacts/phone/runs \
   --out "$QUEUE_RUN_DIR/artifacts/ledger.json" --self-test
 ```
 

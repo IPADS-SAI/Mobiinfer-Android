@@ -22,7 +22,7 @@ First512chunk reported readall10322MiB versus29285MiB across prior128chunks;larg
 
 ## Reproduction
 
-Scripts/raw evidence directory: /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/. run-app-ab.py verifies exact prompt before submit and saves new benchmark rows,installed APK hash,runtime/logcat,process IO,frequency samples and memory. First request:
+Scripts/raw evidence directory: `<results-dir>/oneplus-app-20261017/`. run-app-ab.py verifies exact prompt before submit and saves new benchmark rows,installed APK hash,runtime/logcat,process IO,frequency samples and memory. First request:
 
 ```sh
 BENCH_LABEL=app-chunk512-continuous-r1 BENCH_POLL=1 BENCH_PREFETCH=4 BENCH_IO=4 python3 run-app-ab.py

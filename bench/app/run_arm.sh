@@ -1,8 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # One CLI arm for the app-vs-CLI comparison (runs on the phone, inside devlock).
-# Usage (from yydh):
-#   scp bench/app/run_arm.sh vivo:~/csm/moe-exp/run_arm.sh
-#   ssh vivo 'cd ~/csm/moe-exp && ./devlock env TAG=rain-cli208 N=208 CTX=2048 READY=1 REFRESH=1 bash ./run_arm.sh'
+# Usage (from host):
+#   scp bench/app/run_arm.sh <device>:~/csm/moe-exp/run_arm.sh
+#   ssh <device> 'cd ~/csm/moe-exp && ./devlock env TAG=rain-cli208 N=208 CTX=2048 READY=1 REFRESH=1 bash ./run_arm.sh'
 set -u
 
 TAG=${TAG:?TAG required}

@@ -29,7 +29,7 @@ RSS high-water is since process start,cumulative within each pair. DMA sampled a
 
 ## Reproduction and artifacts
 
-Directory /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/. Run run-cache-slots-sweep.py;it uses run-app-ab.py with BENCH_CACHE48/56/64,BENCH_PREFETCH4,BENCH_IO4,BENCH_POLL1. Second request sets BENCH_REUSE_PROCESS1 and BENCH_RUNTIME_LABEL to first request label. Files app-chunk512-cache{48-a,56-b,64-c,48-return}-rN include raw results,installed hashes,config,runtime/logcat,frequency samples,IO snapshots,memory. cache-slots-sweep-summary.json preserves all row metrics. summarize-cache-slots.py reconstructs summary.
+Directory `<results-dir>/oneplus-app-20261017/`. Run run-cache-slots-sweep.py;it uses run-app-ab.py with BENCH_CACHE48/56/64,BENCH_PREFETCH4,BENCH_IO4,BENCH_POLL1. Second request sets BENCH_REUSE_PROCESS1 and BENCH_RUNTIME_LABEL to first request label. Files app-chunk512-cache{48-a,56-b,64-c,48-return}-rN include raw results,installed hashes,config,runtime/logcat,frequency samples,IO snapshots,memory. cache-slots-sweep-summary.json preserves all row metrics. summarize-cache-slots.py reconstructs summary.
 
 Temporary runtime.json removed after experiments;App restarted with budget-derived48+4defaults,batch512 retained. Nonblocking debug property1 retained as measured on test phone. No commits/pushes.
 

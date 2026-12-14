@@ -18,7 +18,7 @@ now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).isoformat(timespec="se
 d = {
     "pr": pr, "sha": sha, "created_at": now,
     "device": "vivo V2546A / SM8850 / HTP0 / v81",
-    "command": "ssh vivo 'cd ~/csm/moe-exp && ./devlock ...'",
+    "command": "ssh <device> 'cd ~/csm/moe-exp && ./devlock ...'",
     "metrics": {
         "decode_tok_s": {"A": [15.10, 15.32, 15.21, 15.04], "B": [15.62, 15.51, 15.70, 15.44]},
         "prefill_tok_s": {"A": [21.0, 21.2, 20.9, 21.1], "B": [21.1, 21.0, 21.3, 20.8]},

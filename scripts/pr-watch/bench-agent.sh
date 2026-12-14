@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 1：让便宜的复现 agent（默认 group/wb-deepseek）按 skills/bench 跑出 bench 证据。
+# Stage 1：让便宜的复现 agent（默认 $BENCH_AGENT_MODEL）按 skills/bench 跑出 bench 证据。
 #
 # 用法：
 #   bench-agent.sh <pr> <sha> [--check] [--wait-lock SEC] [--model M] [--out DIR]
@@ -74,11 +74,12 @@ command -v cmake >/dev/null 2>&1 || fail "找不到 cmake（$HOME/env/android/cm
 command -v ninja >/dev/null 2>&1 || fail "找不到 ninja"
 [ -n "${HEXAGON_SDK_ROOT:-}" ] && [ -d "$HEXAGON_SDK_ROOT" ] || fail "HEXAGON_SDK_ROOT 无效"
 [ -n "${ANDROID_NDK:-}" ] && [ -d "$ANDROID_NDK" ] || fail "ANDROID_NDK 无效"
-timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=8 vivo true >/dev/null 2>&1 \
-  || fail "ssh vivo 不通"
+[ -n "${PHONE_SSH:-}" ] || fail "PHONE_SSH 未设置（例如 export PHONE_SSH=<device>）"
+timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=8 "$PHONE_SSH" true >/dev/null 2>&1 \
+  || fail "ssh $PHONE_SSH 不通"
 
 device_free() {
-  timeout 20 ssh -o BatchMode=yes vivo 'cd ~/csm/moe-exp && ./devlock -n -q true' >/dev/null 2>&1
+  timeout 20 ssh -o BatchMode=yes "$PHONE_SSH" 'cd ~/csm/moe-exp && ./devlock -n -q true' >/dev/null 2>&1
 }
 
 if ! device_free; then
@@ -137,7 +138,7 @@ TITLE=$(gh pr view "$PR" --repo "$(git -C "$REPO_ROOT" remote get-url origin | s
   printf -- '- head：`%s`\n' "$SHA"
   printf -- '- worktree（只读源码，禁止修改）：`%s`\n' "$WT"
   printf -- '- 输出目录（**唯一可写位置**）：`%s`\n' "$OUTDIR"
-  printf -- '- 设备：vivo（`ssh vivo`），必须用 `~/csm/moe-exp/devlock` 独占\n'
+  printf -- '- 设备：`%s`（`ssh %s`），必须用 `~/csm/moe-exp/devlock` 独占\n' "$PHONE_SSH" "$PHONE_SSH"
   printf -- '- 取锁命令固定为 `./devlock -w %s`；退出码 75 表示等锁超时，写 failure.md 后退出，不要无限等待\n' "$BENCH_LOCK_WAIT"
   printf -- '- 基线（A 臂）：`%s`\n' "${BASELINE_DIR:-（无缓存，需要自己构建 origin/$MERGE_BASE_BRANCH）}"
   printf -- '- 基线已构建好，**不要重建**；B 臂才从本 worktree 构建\n\n' 

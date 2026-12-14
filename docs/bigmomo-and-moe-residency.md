@@ -100,7 +100,7 @@ T_e = T_Flash + T_Map + T_Vtcm + T_HMX
 
 1. **给 qwen3moe 配草稿（上限最高）**
    BigMoMo 对 Qwen3-30B-A3B 用的就是 **Qwen3-0.6B**。有了多 token 验证窗口，才有
-   「一次搬移服务多 token / 连续读 / 搬移与计算重叠」。仓库 `/temp/models/Qwen3-0.6B-GGUF` 已存在。
+   「一次搬移服务多 token / 连续读 / 搬移与计算重叠」。模型目录 `$MODEL_DIR/Qwen3-0.6B-GGUF` 已准备就绪。
    需接一个跨架构 draft（simple/draft spec type）并 A/B。
 
 2. **改为全局 top-N 常驻**
