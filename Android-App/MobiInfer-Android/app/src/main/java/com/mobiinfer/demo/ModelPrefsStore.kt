@@ -32,6 +32,7 @@ object ModelPrefsStore {
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
+    const val KEY_LOCAL_API_PORT = "local_api_port"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -87,6 +88,10 @@ object ModelPrefsStore {
     const val MIN_IMAGE_SCALE_FACTOR = 0.1f
     const val MAX_IMAGE_SCALE_FACTOR = 1.0f
     const val DEFAULT_IMAGE_SCALE_FACTOR = 0.5f
+
+    const val MIN_LOCAL_API_PORT = 1024
+    const val MAX_LOCAL_API_PORT = 65535
+    const val DEFAULT_LOCAL_API_PORT = 8080
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -571,5 +576,35 @@ object ModelPrefsStore {
         return ModelInfo.AVAILABLE_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
+    }
+
+    fun isValidLocalApiPort(port: Int): Boolean =
+        port in MIN_LOCAL_API_PORT..MAX_LOCAL_API_PORT
+
+    /**
+     * Parses a user-entered port string. An empty/blank string falls back to
+     * [DEFAULT_LOCAL_API_PORT]; any non-numeric or out-of-range value returns null.
+     */
+    fun parseValidLocalApiPort(raw: String): Int? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return DEFAULT_LOCAL_API_PORT
+        val parsed = trimmed.toIntOrNull() ?: return null
+        return parsed.takeIf { isValidLocalApiPort(it) }
+    }
+
+    fun getLocalApiPort(context: Context): Int = getLocalApiPort(prefs(context))
+
+    internal fun getLocalApiPort(preferences: SharedPreferences): Int {
+        val stored = preferences.getInt(KEY_LOCAL_API_PORT, DEFAULT_LOCAL_API_PORT)
+        return if (isValidLocalApiPort(stored)) stored else DEFAULT_LOCAL_API_PORT
+    }
+
+    fun setLocalApiPort(context: Context, port: Int): Boolean =
+        setLocalApiPort(prefs(context), port)
+
+    internal fun setLocalApiPort(preferences: SharedPreferences, port: Int): Boolean {
+        if (!isValidLocalApiPort(port)) return false
+        preferences.edit().putInt(KEY_LOCAL_API_PORT, port).apply()
+        return true
     }
 }

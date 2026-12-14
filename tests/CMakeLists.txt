@@ -533,8 +533,11 @@ llama_test(test-moe-shared-pf-dec-pool)
 set_tests_properties(test-moe-shared-pf-dec-pool PROPERTIES TIMEOUT 10)
 
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
-    add_executable(test-server-e2e-smoke test-server-e2e-smoke.cpp)
+    add_executable(test-server-e2e-smoke
+        test-server-e2e-smoke.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server/server-http.cpp)
     target_compile_features(test-server-e2e-smoke PRIVATE cxx_std_17)
+    target_compile_definitions(test-server-e2e-smoke PRIVATE LLAMA_HTTP_NO_UI)
     target_include_directories(test-server-e2e-smoke PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
         ${CMAKE_CURRENT_SOURCE_DIR}/../vendor)

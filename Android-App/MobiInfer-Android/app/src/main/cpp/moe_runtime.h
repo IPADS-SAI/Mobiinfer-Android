@@ -66,15 +66,25 @@ struct PrefillProgress {
 using PrefillProgressCallback = std::function<void(const PrefillProgress &)>;
 
 // In-process CLI core: owns target/draft contexts, media history, streaming
-// requests and the worker loop. No HTTP listener or external process.
+// requests, the worker loop, and an optional loopback-only OpenAI HTTP API.
 class MoeRuntime {
 public:
+    static constexpr int kLocalApiMinPort = 1024;
+    static constexpr int kLocalApiMaxPort = 65535;
+    static constexpr int kLocalApiDefaultPort = 8080;
+
     MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
                int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
                bool elastic_resize = false);
     ~MoeRuntime();
     void setVisionPath(const std::string & path);
     bool start();
+    // Starts the loopback-only (127.0.0.1) OpenAI-compatible HTTP server sharing
+    // the loaded server_context. Returns bound port (>0) on success, -2 if port
+    // is outside [kLocalApiMinPort, kLocalApiMaxPort], or 0 on bind/start failure.
+    int startLocalApi(int port, const std::string & api_key);
+    int localApiPort() const;
+    void stopLocalApi();
     std::string lastError() const;
     void setThinking(bool enabled);
     void setSystemPrompt(const std::string & text);

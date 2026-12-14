@@ -177,6 +177,37 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun localApiPortValidationAndPersistence() {
+        val prefs = FakeSharedPreferences()
+        assertEquals(ModelPrefsStore.DEFAULT_LOCAL_API_PORT, ModelPrefsStore.getLocalApiPort(prefs))
+
+        assertTrue(ModelPrefsStore.isValidLocalApiPort(1024))
+        assertTrue(ModelPrefsStore.isValidLocalApiPort(8080))
+        assertTrue(ModelPrefsStore.isValidLocalApiPort(65535))
+        assertFalse(ModelPrefsStore.isValidLocalApiPort(0))
+        assertFalse(ModelPrefsStore.isValidLocalApiPort(80))
+        assertFalse(ModelPrefsStore.isValidLocalApiPort(1023))
+        assertFalse(ModelPrefsStore.isValidLocalApiPort(65536))
+        assertFalse(ModelPrefsStore.isValidLocalApiPort(-1))
+
+        assertEquals(8080, ModelPrefsStore.parseValidLocalApiPort(""))
+        assertEquals(8080, ModelPrefsStore.parseValidLocalApiPort("   "))
+        assertEquals(18080, ModelPrefsStore.parseValidLocalApiPort(" 18080 "))
+        assertEquals(null as Int?, ModelPrefsStore.parseValidLocalApiPort("80"))
+        assertEquals(null as Int?, ModelPrefsStore.parseValidLocalApiPort("70000"))
+        assertEquals(null as Int?, ModelPrefsStore.parseValidLocalApiPort("abc"))
+
+        assertFalse(ModelPrefsStore.setLocalApiPort(prefs, 80))
+        assertEquals(ModelPrefsStore.DEFAULT_LOCAL_API_PORT, ModelPrefsStore.getLocalApiPort(prefs))
+
+        assertTrue(ModelPrefsStore.setLocalApiPort(prefs, 18080))
+        assertEquals(18080, ModelPrefsStore.getLocalApiPort(prefs))
+
+        prefs.edit().putInt(ModelPrefsStore.KEY_LOCAL_API_PORT, 443).apply()
+        assertEquals(ModelPrefsStore.DEFAULT_LOCAL_API_PORT, ModelPrefsStore.getLocalApiPort(prefs))
+    }
+
+    @Test
     fun allLlamaEngineJniNativeMethodsAndCallbacksPreserveExactSignatures() {
         val expectedNativeMethods = mapOf(
             "init" to listOf(String::class.java, Boolean::class.javaPrimitiveType),
@@ -205,6 +236,9 @@ class ModelPrefsStoreTest {
             "prefillImage" to listOf(ByteArray::class.java, Int::class.javaPrimitiveType),
             "restoreHistory" to listOf(Array<String>::class.java, Array<String>::class.java, IntArray::class.java, Array<ByteArray>::class.java),
             "resetPerformanceStatsNative" to emptyList(),
+            "startLocalApiNative" to listOf(Int::class.javaPrimitiveType, String::class.java),
+            "localApiPortNative" to emptyList(),
+            "stopLocalApiNative" to emptyList(),
             "readPerformanceStatsNative" to emptyList(),
             "wasContextTruncatedNative" to emptyList(),
             "fullReset" to emptyList(),

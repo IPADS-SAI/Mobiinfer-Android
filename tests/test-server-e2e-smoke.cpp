@@ -1598,6 +1598,252 @@ void test_case4_edge_cases_errors_and_cancellation(
     std::printf("  Edge/error/boundary + concurrent cancellation checks PASS (all slots idle, server healthy)\n");
 }
 
+// ============================================================================
+// Case 5: Loopback-only server_http_context (App built-in Local API path):
+//   - /health, /v1/models, /v1/chat/completions (non-stream + SSE stream)
+//   - Host / Origin 403 loopback guard & Bearer API key enforcement
+//   - Port bind conflict returns false cleanly (no crash / thread leak)
+//   - Stop + join while an SSE stream is actively in flight (zero deadlock/UAF)
+//   - Stop -> restart on the same server_context + IDLE_EVICT auto-restore
+// ============================================================================
+void test_case5_loopback_http_lifecycle_and_security(
+        const std::string & target_gguf,
+        const std::string & offload_dir) {
+    std::printf("\n=== Case 5: Loopback-only server_http_context lifecycle, security & in-flight stop ===\n");
+
+    std::vector<std::string> argv = {
+        "llama-server", "-m", target_gguf,
+        "-c", "512", "--parallel", "1",
+        "--kv-paged", "--kv-page-size", "64", "--kv-paged-init-pages", "1",
+        "-fa", "on",
+        "--no-warmup", "-ngl", "0", "-t", "1",
+    };
+
+    common_params params;
+    auto argv_ptrs = to_argv(argv);
+    REQUIRE(common_params_parse(static_cast<int>(argv_ptrs.size()), argv_ptrs.data(), params, LLAMA_EXAMPLE_SERVER),
+            "Case 5: common_params_parse failed");
+    params.fit_params = false;
+    server_context ctx_server;
+    REQUIRE(ctx_server.load_model(params), "Case 5: load_model failed");
+    llama_context_set_kv_offload_dir(ctx_server.get_llama_context(), offload_dir.c_str());
+
+    std::thread worker([&ctx_server]() {
+        ctx_server.start_loop();
+    });
+
+    auto stop_worker = [&]() {
+        ctx_server.terminate();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    };
+
+    try {
+        auto start_loopback_http = [&](int req_port, const std::string & api_key,
+                                       std::unique_ptr<server_routes> & out_routes,
+                                       std::unique_ptr<server_http_context> & out_http) -> bool {
+            common_params http_params;
+            http_params.port = req_port;
+            http_params.ui = false;
+            http_params.n_threads_http = 2;
+            http_params.timeout_read = 5;
+            http_params.timeout_write = 5;
+            if (!api_key.empty()) {
+                http_params.api_keys.push_back(api_key);
+            }
+            auto routes = std::make_unique<server_routes>(params, ctx_server);
+            routes->update_meta(ctx_server);
+            auto http = std::make_unique<server_http_context>();
+            if (!http->init(http_params, /*loopback_only=*/true)) {
+                return false;
+            }
+            http->get("/health", routes->get_health);
+            http->get("/v1/models", routes->get_models);
+            http->post("/v1/chat/completions", routes->post_chat_completions);
+            http->is_ready.store(true);
+            if (!http->start()) {
+                return false;
+            }
+            out_routes = std::move(routes);
+            out_http = std::move(http);
+            return true;
+        };
+
+        std::unique_ptr<server_routes> routes;
+        std::unique_ptr<server_http_context> http;
+        const std::string secret = "local-api-secret-42";
+        REQUIRE(start_loopback_http(0, secret, routes, http), "Case 5: loopback server_http_context start failed");
+        const int bound_port = http->port;
+        CHECK(bound_port > 0);
+        CHECK(http->hostname == "127.0.0.1");
+
+        // 5A. Security: Host/Origin 403 + API key enforcement
+        {
+            httplib::Client cli("127.0.0.1", bound_port);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(15, 0);
+
+            auto r_health = cli.Get("/health");
+            REQUIRE(r_health != nullptr, "/health request failed");
+            CHECK(r_health->status == 200);
+
+            auto r_models_unauth = cli.Get("/v1/models");
+            REQUIRE(r_models_unauth != nullptr, "unauth /v1/models request failed");
+            CHECK(r_models_unauth->status == 401);
+
+            httplib::Headers auth_hdr = {{"Authorization", "Bearer " + secret}};
+            auto r_models_auth = cli.Get("/v1/models", auth_hdr);
+            REQUIRE(r_models_auth != nullptr, "auth /v1/models request failed");
+            CHECK(r_models_auth->status == 200);
+            json models_j = json::parse(r_models_auth->body);
+            CHECK(models_j.contains("data") && models_j["data"].is_array() && !models_j["data"].empty());
+
+            httplib::Headers bad_host = {{"Host", "evil.example:8080"}};
+            auto r_bad_host = cli.Get("/health", bad_host);
+            REQUIRE(r_bad_host != nullptr, "bad Host request failed");
+            CHECK(r_bad_host->status == 403);
+
+            httplib::Headers bad_origin = {{"Origin", "https://evil.example"}};
+            auto r_bad_origin = cli.Get("/health", bad_origin);
+            REQUIRE(r_bad_origin != nullptr, "bad Origin request failed");
+            CHECK(r_bad_origin->status == 403);
+
+            // Non-streaming chat completion
+            const json chat_req = {
+                {"model", "local"},
+                {"messages", {{{"role", "user"}, {"content", "hello world"}}}},
+                {"max_tokens", 6},
+                {"temperature", 0.0},
+                {"seed", 42},
+                {"stream", false},
+            };
+            auto r_chat = cli.Post("/v1/chat/completions", auth_hdr, chat_req.dump(), "application/json");
+            REQUIRE(r_chat != nullptr, "non-stream /v1/chat/completions failed");
+            CHECK(r_chat->status == 200);
+            json chat_j = json::parse(r_chat->body);
+            CHECK(chat_j.contains("choices") && !chat_j["choices"].empty());
+
+            // Streaming SSE chat completion
+            const json sse_req = {
+                {"model", "local"},
+                {"messages", {{{"role", "user"}, {"content", "alpha beta"}}}},
+                {"max_tokens", 6},
+                {"temperature", 0.0},
+                {"seed", 42},
+                {"stream", true},
+            };
+            auto r_sse = cli.Post("/v1/chat/completions", auth_hdr, sse_req.dump(), "application/json");
+            REQUIRE(r_sse != nullptr, "SSE /v1/chat/completions failed");
+            CHECK(r_sse->status == 200);
+            CHECK(r_sse->body.find("data: ") != std::string::npos);
+            CHECK(r_sse->body.find("[DONE]") != std::string::npos);
+        }
+
+        // 5B. Port conflict: binding a second server_http_context to the occupied port returns false cleanly
+        {
+            std::unique_ptr<server_routes> conflict_routes;
+            std::unique_ptr<server_http_context> conflict_http;
+            const bool started_dup = start_loopback_http(bound_port, "", conflict_routes, conflict_http);
+            CHECK_MSG(!started_dup, "binding to an occupied loopback port must fail cleanly");
+        }
+
+        // 5C. Stop + join HTTP server WHILE a streaming completion is actively in flight
+        {
+            std::atomic<bool> got_chunk{false};
+            std::thread stream_client([bound_port, &secret, &got_chunk]() {
+                httplib::Client cli("127.0.0.1", bound_port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(15, 0);
+                httplib::Headers auth_hdr = {{"Authorization", "Bearer " + secret}};
+                const json req_body = {
+                    {"model", "local"},
+                    {"messages", {{{"role", "user"}, {"content", "hello alpha beta gamma"}}}},
+                    {"max_tokens", 200},
+                    {"temperature", 0.0},
+                    {"ignore_eos", true},
+                    {"stream", true},
+                };
+                cli.Post(
+                    "/v1/chat/completions",
+                    auth_hdr,
+                    req_body.dump(),
+                    "application/json",
+                    [&got_chunk](const char *, size_t len) {
+                        if (len > 0) {
+                            got_chunk.store(true);
+                        }
+                        return true;
+                    });
+            });
+
+            const auto wait_start = std::chrono::steady_clock::now();
+            while (!got_chunk.load() &&
+                   std::chrono::steady_clock::now() - wait_start < std::chrono::seconds(5)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK_MSG(got_chunk.load(), "streaming client should receive initial SSE chunk before stop");
+
+            const auto stop_t0 = std::chrono::steady_clock::now();
+            http->stop();
+            if (http->thread.joinable()) {
+                http->thread.join();
+            }
+            http.reset();
+            routes.reset();
+            const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - stop_t0).count();
+            CHECK_MSG(stop_ms < 5000, "in-flight HTTP stop+join should finish promptly");
+
+            if (stream_client.joinable()) {
+                stream_client.join();
+            }
+        }
+
+        // 5D. Restart loopback HTTP on the same server_context + IDLE_EVICT auto-restore
+        {
+            REQUIRE(start_loopback_http(0, "", routes, http), "Case 5D: restart loopback HTTP failed");
+            const int port2 = http->port;
+            CHECK(port2 > 0);
+
+            // Trigger IDLE_EVICT on target KV via flash offload while idle, then serve HTTP chat
+            llama_context * ctx = ctx_server.get_llama_context();
+            REQUIRE(ctx != nullptr, "Case 5D: get_llama_context returned null");
+            (void) llama_context_kv_flash_offload(ctx, /*to_flash=*/true);
+
+            httplib::Client cli("127.0.0.1", port2);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(15, 0);
+            const json chat_req = {
+                {"model", "local"},
+                {"messages", {{{"role", "user"}, {"content", "hello world"}}}},
+                {"max_tokens", 6},
+                {"temperature", 0.0},
+                {"seed", 42},
+                {"stream", false},
+            };
+            auto r_after = cli.Post("/v1/chat/completions", chat_req.dump(), "application/json");
+            REQUIRE(r_after != nullptr, "Case 5D: /v1/chat/completions after IDLE_EVICT failed");
+            CHECK(r_after->status == 200);
+            json after_j = json::parse(r_after->body);
+            CHECK(after_j.contains("choices") && !after_j["choices"].empty());
+
+            http->stop();
+            if (http->thread.joinable()) {
+                http->thread.join();
+            }
+            http.reset();
+            routes.reset();
+        }
+    } catch (...) {
+        stop_worker();
+        throw;
+    }
+
+    stop_worker();
+    std::printf("  Loopback HTTP lifecycle, security, port-conflict, in-flight stop & IDLE_EVICT PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1637,6 +1883,7 @@ int main() {
         test_case2_kv_paged_growth_and_idle_trim(target_gguf, qwen4_gguf, slot_dir, offload_dir);
         test_case3_speculative_decoding_equivalence(target_gguf, draft_gguf);
         test_case4_edge_cases_errors_and_cancellation(target_gguf, slot_dir);
+        test_case5_loopback_http_lifecycle_and_security(target_gguf, offload_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

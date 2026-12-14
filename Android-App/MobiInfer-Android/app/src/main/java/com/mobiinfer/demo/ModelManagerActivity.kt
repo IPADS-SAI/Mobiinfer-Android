@@ -1,9 +1,12 @@
 package com.mobiinfer.demo
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.View
+import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -12,6 +15,7 @@ import androidx.appcompat.widget.Toolbar
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -20,9 +24,11 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -40,8 +46,8 @@ import kotlin.math.roundToInt
  *    (size, steps, CFG, negative prompt) that used to live on a dedicated
  *    screen.
  *
- * Selection is shared with the home page (same persisted `selectedModelId`);
- * nothing is loaded here - the home page loads lazily on the first request.
+ * Selection is shared with the home page. Models load on the first chat request
+ * or when the user starts the local API.
  */
 class ModelManagerActivity : AppCompatActivity() {
 
@@ -55,6 +61,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
     private var refreshStatesJob: Job? = null
+    private var localApiPort = 0
+    private var localApiBusy = false
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -118,6 +126,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
         engine = LlamaEngine.getInstance(applicationContext)
 
+        setupLocalApiSettings()
         setupModelList()
         setupImageScale()
         setupMemoryBudget()
@@ -137,6 +146,168 @@ class ModelManagerActivity : AppCompatActivity() {
         refreshImageToolSwitch()
         observeDownloads()
         observeBackendChanges(toolbar)
+    }
+
+    private fun setupLocalApiSettings() {
+        val panel = findViewById<View>(R.id.settings_local_api_panel)
+        val details = findViewById<View>(R.id.local_api_connect_details)
+        val portField = findViewById<EditText>(R.id.local_api_port)
+        portField.setText(LlamaEngine.getLocalApiPort(this).toString())
+
+        findViewById<View>(R.id.settings_local_api).setOnClickListener {
+            panel.isVisible = !panel.isVisible
+            findViewById<View>(R.id.settings_local_api_arrow).rotation = if (panel.isVisible) 180f else 0f
+            if (panel.isVisible) refreshLocalApi()
+        }
+        findViewById<View>(R.id.local_api_connect_computer).setOnClickListener {
+            details.isVisible = !details.isVisible
+        }
+        findViewById<View>(R.id.local_api_copy_address).setOnClickListener {
+            val address = findViewById<TextView>(R.id.local_api_address).text
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("Base URL", address))
+            Toast.makeText(this, R.string.local_api_address_copied, Toast.LENGTH_SHORT).show()
+        }
+        findViewById<View>(R.id.local_api_action).setOnClickListener { toggleLocalApi() }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                engine.state.collect { refreshLocalApi() }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                engine.localApiPortFlow.collect { port ->
+                    if (!localApiBusy) renderLocalApi(port)
+                }
+            }
+        }
+    }
+
+    private fun refreshLocalApi() {
+        if (localApiBusy) return
+        lifecycleScope.launch {
+            val port = engine.localApiPort()
+            if (!localApiBusy) renderLocalApi(port)
+        }
+    }
+
+    private fun renderLocalApi(port: Int, message: String? = null, starting: Boolean = false) {
+        localApiPort = port
+        val running = port > 0
+        val model = LlamaEngine.getSelectedModel(this)
+        findViewById<TextView>(R.id.local_api_model).text = model.displayName
+        findViewById<TextView>(R.id.settings_local_api_state).apply {
+            setText(
+                when {
+                    starting -> R.string.local_api_starting
+                    running -> R.string.local_api_running
+                    else -> R.string.local_api_stopped
+                }
+            )
+            val color = if (running) {
+                getColor(R.color.welcome_chipset_supported)
+            } else {
+                MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+            setTextColor(color)
+        }
+        findViewById<TextView>(R.id.local_api_status).apply {
+            val error = if (starting) null else message
+            isVisible = error != null || running
+            if (isVisible) {
+                text = error ?: getString(R.string.local_api_scope)
+            }
+            val colorAttr = if (error == null) {
+                com.google.android.material.R.attr.colorOnSurfaceVariant
+            } else {
+                com.google.android.material.R.attr.colorError
+            }
+            setTextColor(MaterialColors.getColor(this, colorAttr))
+        }
+        findViewById<TextView>(R.id.local_api_address).apply {
+            text = if (running) "http://127.0.0.1:$port/v1" else ""
+            isVisible = running
+        }
+        findViewById<TextView>(R.id.local_api_connect_details).apply {
+            if (running) {
+                text = getString(R.string.local_api_connect_details, port)
+            } else {
+                isVisible = false
+            }
+        }
+        findViewById<View>(R.id.local_api_port_container).isVisible = !running
+        findViewById<View>(R.id.local_api_key_container).isVisible = !running
+        findViewById<View>(R.id.local_api_connect_computer).isVisible = running
+        findViewById<View>(R.id.local_api_copy_address).isVisible = running
+        findViewById<MaterialButton>(R.id.local_api_action).apply {
+            setText(if (running) R.string.local_api_stop else R.string.local_api_start)
+            isEnabled = !localApiBusy
+        }
+    }
+
+    private fun toggleLocalApi() {
+        if (localApiBusy) return
+        localApiBusy = true
+        val portField = findViewById<EditText>(R.id.local_api_port)
+        val keyField = findViewById<EditText>(R.id.local_api_key)
+        val portInput = portField.text.toString()
+        val key = keyField.text.toString()
+        ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
+        findViewById<View>(R.id.local_api_action).isEnabled = false
+        lifecycleScope.launch {
+            var port = localApiPort
+            var message: String? = null
+            var requestedPort = LlamaEngine.getLocalApiPort(this@ModelManagerActivity)
+            try {
+                port = engine.localApiPort()
+                if (port > 0) {
+                    engine.stopLocalApi()
+                    port = 0
+                    return@launch
+                }
+                val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
+                if (parsedPort == null) {
+                    message = getString(R.string.local_api_invalid_port)
+                    return@launch
+                }
+                requestedPort = parsedPort
+                LlamaEngine.setLocalApiPort(this@ModelManagerActivity, requestedPort)
+                portField.setText(requestedPort.toString())
+
+                LlamaEngine.awaitBackendProbed()
+                val model = LlamaEngine.getSelectedModel(this@ModelManagerActivity)
+                if (model.expertsDirectory == null || !LlamaEngine.getActiveBackend().isHexagonNpu) {
+                    message = getString(R.string.local_api_unsupported)
+                    return@launch
+                }
+                if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(applicationContext, model) }) {
+                    message = getString(R.string.local_api_model_missing)
+                    return@launch
+                }
+                renderLocalApi(0, starting = true)
+                message = getString(R.string.local_api_load_failed)
+                engine.prepareLocalApiModel(model)
+                message = getString(R.string.local_api_start_failed, requestedPort)
+                port = engine.startLocalApi(requestedPort, key)
+                message = when {
+                    port > 0 -> null
+                    port == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> getString(R.string.local_api_invalid_port)
+                    port == LlamaEngine.LOCAL_API_ERR_UNSUPPORTED -> getString(R.string.local_api_unsupported)
+                    else -> getString(R.string.local_api_start_failed, requestedPort)
+                }
+                if (port < 0) port = 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Local API settings operation failed", e)
+                if (message == null) message = getString(R.string.local_api_start_failed, requestedPort)
+                if (port < 0) port = 0
+            } finally {
+                localApiBusy = false
+                renderLocalApi(port, message)
+            }
+        }
     }
 
     private fun updateBackendSubtitle(toolbar: Toolbar) {
@@ -424,27 +595,35 @@ class ModelManagerActivity : AppCompatActivity() {
         return if (selected.isImage == imageMode) selected else null
     }
 
+    private fun selectModel(model: ModelInfo) {
+        val previous = LlamaEngine.getSelectedModel(this)
+        if (localApiBusy) {
+            modelAdapter.updateSelection(previous.id)
+            Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (model.id != previous.id) {
+            LlamaEngine.setSelectedModel(this, model.id)
+            lifecycleScope.launch {
+                engine.stopLocalApi()
+                refreshLocalApi()
+            }
+        }
+        updateMemoryBudgetVisibility()
+        refreshImageParameters()
+        val notice = if (LlamaEngine.modelsExist(this, model)) {
+            getString(R.string.model_switched_lazy, model.displayName)
+        } else {
+            getString(R.string.model_not_downloaded_hint)
+        }
+        Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
+    }
+
     private fun setupModelList() {
         modelAdapter = ModelAdapter(
             models = modelsForMode(),
             selectedModelId = selectedModelForMode()?.id ?: "",
-            onModelSelected = { model ->
-                LlamaEngine.setSelectedModel(this, model.id)
-                updateMemoryBudgetVisibility()
-                // Steps are per checkpoint build, so re-read them for the new pick.
-                refreshImageParameters()
-                // Selection is lazy: never unload/load here. Loading happens on
-                // the home page when the user sends a request.
-                if (!LlamaEngine.modelsExist(this, model)) {
-                    Toast.makeText(this, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.model_switched_lazy, model.displayName),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
+            onModelSelected = ::selectModel,
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
@@ -468,21 +647,7 @@ class ModelManagerActivity : AppCompatActivity() {
         modelAdapter = ModelAdapter(
             models = modelsForMode(),
             selectedModelId = selectedModelForMode()?.id ?: "",
-            onModelSelected = { model ->
-                LlamaEngine.setSelectedModel(this, model.id)
-                updateMemoryBudgetVisibility()
-                // Steps are per checkpoint build, so re-read them for the new pick.
-                refreshImageParameters()
-                if (!LlamaEngine.modelsExist(this, model)) {
-                    Toast.makeText(this, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.model_switched_lazy, model.displayName),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
+            onModelSelected = ::selectModel,
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },

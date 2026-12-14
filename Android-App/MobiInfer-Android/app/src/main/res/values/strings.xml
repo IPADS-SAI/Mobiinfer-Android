@@ -1,4 +1,22 @@
 <resources>
+    <string name="local_api_title">本地 API 服务</string>
+    <string name="local_api_port_hint">端口（1024–65535，默认 8080）</string>
+    <string name="local_api_key_optional">API 密钥（可选）</string>
+    <string name="local_api_stopped">已停止</string>
+    <string name="local_api_starting">正在启动…</string>
+    <string name="local_api_running">运行中</string>
+    <string name="local_api_scope">仅本机可连接（127.0.0.1）</string>
+    <string name="local_api_start">启动</string>
+    <string name="local_api_stop">停止</string>
+    <string name="local_api_copy_address">复制地址</string>
+    <string name="local_api_address_copied">已复制 API 地址</string>
+    <string name="local_api_connect_computer">连接电脑</string>
+    <string name="local_api_connect_details">用 USB 连接电脑并开启 USB 调试。在电脑终端运行：adb forward tcp:%1$d tcp:%1$d</string>
+    <string name="local_api_model_missing">请先下载当前模型。</string>
+    <string name="local_api_unsupported">请选择支持本地 API 的 NPU 聊天模型。</string>
+    <string name="local_api_invalid_port">端口必须在 1024–65535 之间。</string>
+    <string name="local_api_load_failed">模型加载失败，请检查模型文件。</string>
+    <string name="local_api_start_failed">无法启动本地 API，请确认端口 %1$d 未被占用。</string>
     <string name="model_desc_v47_npu">Hexagon 端侧多模态模型；可一键下载主模型、视觉权重、DSpark 草稿和 40 层专家 (35B-A3B)</string>
     <string name="app_name">MobiInfer</string>
     <string name="app_title">MobiInfer</string>

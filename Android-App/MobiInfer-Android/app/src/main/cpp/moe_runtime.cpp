@@ -3,13 +3,16 @@
 #include "minicpm47_memory.h"
 #include "minicpm47_moe_config.h"
 #include "logging.h"
+#include "server-common.h"
 #include "server-context.h"
+#include "server-http.h"
 #include "speculative.h"
 #include "q4-diag.h"
 #include "chat.h"
 #include "log.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cctype>
 #include <cstdlib>
@@ -213,6 +216,10 @@ struct MoeRuntime::Impl {
     mobiinfer::ScopedEnvGuard env_guard;
     common_params params;
     std::unique_ptr<server_context> server;
+    std::mutex api_mutex;
+    std::unique_ptr<server_routes> api_routes;
+    std::unique_ptr<server_http_context> api_http;
+    std::atomic<int> api_port{0};
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
     std::mutex failure_mutex;
@@ -1621,6 +1628,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 }
 
 MoeRuntime::~MoeRuntime() {
+    // Stop and join the loopback HTTP server first so every in-flight request
+    // drains and cancels cleanly before server_context terminates.
+    stopLocalApi();
     // Disarm pressure first (waking any waiter) and stop the decode owner
     // before unregistering the callback or restoring runtime-managed env vars.
     mobiinfer_pressure_set_elastic(0);
@@ -1872,6 +1882,115 @@ bool MoeRuntime::start() {
 
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 
+int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
+    std::lock_guard<std::mutex> lock(impl->api_mutex);
+    impl->check_worker();
+    if (!impl->server || !impl->worker.joinable()) return 0;
+    if (port < kLocalApiMinPort || port > kLocalApiMaxPort) {
+        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
+             port, kLocalApiMinPort, kLocalApiMaxPort);
+        return -2;
+    }
+    if (impl->api_http) {
+        if (impl->api_http->port == port) {
+            return impl->api_http->port;
+        }
+        impl->api_http->stop();
+        if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
+        impl->api_http.reset();
+        impl->api_routes.reset();
+        impl->api_port.store(0, std::memory_order_release);
+    }
+
+    common_params http_params;
+    http_params.port = port;
+    http_params.ui = false;
+    http_params.n_threads_http = 2;
+    http_params.timeout_read = 5;
+    http_params.timeout_write = 5;
+    if (!api_key.empty()) http_params.api_keys.push_back(api_key);
+
+    auto routes = std::make_unique<server_routes>(impl->params, *impl->server);
+    routes->update_meta(*impl->server);
+    auto http = std::make_unique<server_http_context>();
+    if (!http->init(http_params, /*loopback_only=*/true)) return 0;
+
+    auto wrap_handler = [this](const server_http_context::handler_t & handler) -> server_http_context::handler_t {
+        return [this, handler](const server_http_req & req) -> server_http_res_ptr {
+            if (impl->failed()) {
+                auto res = std::make_unique<server_http_res>();
+                res->status = 503;
+                res->data = safe_json_to_str(nlohmann::ordered_json {
+                    {"error", format_error_response("Inference worker stopped; reload the model", ERROR_TYPE_UNAVAILABLE)}
+                });
+                return res;
+            }
+            try {
+                return handler(req);
+            } catch (const nlohmann::json::exception & e) {
+                auto res = std::make_unique<server_http_res>();
+                res->status = 400;
+                res->data = safe_json_to_str(nlohmann::ordered_json {
+                    {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
+                });
+                return res;
+            } catch (const std::invalid_argument & e) {
+                auto res = std::make_unique<server_http_res>();
+                res->status = 400;
+                res->data = safe_json_to_str(nlohmann::ordered_json {
+                    {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
+                });
+                return res;
+            } catch (const std::out_of_range & e) {
+                auto res = std::make_unique<server_http_res>();
+                res->status = 400;
+                res->data = safe_json_to_str(nlohmann::ordered_json {
+                    {"error", format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST)}
+                });
+                return res;
+            } catch (const std::exception & e) {
+                auto res = std::make_unique<server_http_res>();
+                res->status = 500;
+                res->data = safe_json_to_str(nlohmann::ordered_json {
+                    {"error", format_error_response(e.what(), ERROR_TYPE_SERVER)}
+                });
+                return res;
+            }
+        };
+    };
+
+    http->get("/health", wrap_handler(routes->get_health));
+    http->get("/v1/models", wrap_handler(routes->get_models));
+    http->post("/v1/chat/completions", wrap_handler(routes->post_chat_completions));
+    http->is_ready.store(true);
+    if (!http->start()) return 0;
+
+    const int bound_port = http->port;
+    impl->api_routes = std::move(routes);
+    impl->api_http = std::move(http);
+    impl->api_port.store(bound_port, std::memory_order_release);
+    LOGi("MoE runtime: local OpenAI API listening on http://127.0.0.1:%d/v1", bound_port);
+    return bound_port;
+}
+
+int MoeRuntime::localApiPort() const {
+    return impl->api_port.load(std::memory_order_acquire);
+}
+
+void MoeRuntime::stopLocalApi() {
+    std::lock_guard<std::mutex> lock(impl->api_mutex);
+    if (!impl->api_http) {
+        impl->api_port.store(0, std::memory_order_release);
+        return;
+    }
+    LOGi("MoE runtime: stopping local OpenAI API on port %d", impl->api_http->port);
+    impl->api_http->stop();
+    if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
+    impl->api_http.reset();
+    impl->api_routes.reset();
+    impl->api_port.store(0, std::memory_order_release);
+}
+
 void MoeRuntime::setThinking(bool enabled) { impl->thinking = enabled; }
 
 void MoeRuntime::setSystemPrompt(const std::string & text) {
@@ -1902,6 +2021,7 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
         // by server_context. Recreate them before submitting any image tokens.
         // Release the text runtime first so two target/draft models never coexist.
         LOGi("MoE runtime: first image: switching to vision runtime; preserving chat history");
+        stopLocalApi();
         mobiinfer_pressure_set_elastic(0);
         mobiinfer_pressure_set_kv_paged(0);
         impl->server->terminate();

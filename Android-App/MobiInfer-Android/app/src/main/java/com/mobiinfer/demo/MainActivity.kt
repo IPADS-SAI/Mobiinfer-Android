@@ -871,24 +871,26 @@ class MainActivity : AppCompatActivity() {
                             enableInput(true)
                         }
                         updateUIForModelType()
-                        if (pendingRestore) {
-                            restoreCurrentConversationHistory()
-                        } else {
-                            // Switching UI language restarts MainActivity while keeping the
-                            // singleton LlamaEngine resident. Refresh the KV system prompt
-                            // atomically when the locale prompt no longer matches.
-                            val applied = engine.appliedSystemPrompt
-                            val expected = expectedChatSystemPrompt()
-                            val hasTurns = messages.any {
-                                it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
-                            }
-                            if (!hasTurns &&
-                                contextRefreshJob?.isActive != true &&
-                                generationJob?.isActive != true &&
-                                applied != null &&
-                                applied != expected
-                            ) {
-                                clearEngineContext()
+                        if (!prepareChatAfterSettingsLoad()) {
+                            if (pendingRestore && !navigatingInternalActivity) {
+                                restoreCurrentConversationHistory()
+                            } else if (!pendingRestore) {
+                                // Switching UI language restarts MainActivity while keeping the
+                                // singleton LlamaEngine resident. Refresh the KV system prompt
+                                // atomically when the locale prompt no longer matches.
+                                val applied = engine.appliedSystemPrompt
+                                val expected = expectedChatSystemPrompt()
+                                val hasTurns = messages.any {
+                                    it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+                                }
+                                if (!hasTurns &&
+                                    contextRefreshJob?.isActive != true &&
+                                    generationJob?.isActive != true &&
+                                    applied != null &&
+                                    applied != expected
+                                ) {
+                                    clearEngineContext()
+                                }
                             }
                         }
                     }
@@ -1028,6 +1030,7 @@ class MainActivity : AppCompatActivity() {
             popup.dismiss()
             val model = models[position]
             if (model.id == LlamaEngine.getSelectedModel(this).id) return@setOnItemClickListener
+            lifecycleScope.launch { engine.stopLocalApi() }
             LlamaEngine.setSelectedModel(this, model.id)
             syncSelectedModelUi()
             updateUIForModelType()
@@ -3977,8 +3980,33 @@ class MainActivity : AppCompatActivity() {
             clearChatUI()
             updateUIForModelType()
             pendingRestore = currentConversationId != null
-            if (engine.state.value is LlamaState.ModelReady) restoreCurrentConversationHistory()
         }
+        if (!prepareChatAfterSettingsLoad() && pendingRestore && engine.isReady) {
+            restoreCurrentConversationHistory()
+        }
+    }
+
+    private fun prepareChatAfterSettingsLoad(): Boolean {
+        if (!isActivityResumed || navigatingInternalActivity || isInlineModelLoad ||
+            !engine.claimSettingsChatSetup()
+        ) return false
+
+        pendingRestore = false
+        isInlineModelLoad = true
+        lifecycleScope.launch {
+            try {
+                applyChatSystemPrompt()
+                restoreHistoryForCurrentConversation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialize chat after loading from Settings", e)
+                showChatModelLoadError(e)
+            } finally {
+                isInlineModelLoad = false
+            }
+        }
+        return true
     }
 
     private fun reloadAfterModelSwitch() {
