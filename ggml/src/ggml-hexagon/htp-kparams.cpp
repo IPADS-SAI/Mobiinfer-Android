@@ -852,14 +852,30 @@ static bool htp_kparams_solve_hmx_mm(
             }
             m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
         }
+        size_t solve_vtcm_budget = vtcm_budget;
+        // On >8 MiB VTCM devices (e.g. 12 MiB v85), large-K (>= 8192) narrow-M
+        // pipelined dense HMX ops suffer oversized A0 prologue chunks (and for
+        // N=256 Q2_K, n_chunk == N collapses the double-buffered pipeline to 1
+        // serial chunk). Capping the solver budget to 6 MiB keeps >= 2 chunks
+        // in flight while preserving full VTCM for wide-N (e.g. lm_head) and
+        // large-M prefill.
+        if (!is_matmul_id && pipeline && m_for_solver <= 32 &&
+                ne00_padded >= 8192 && ne01_padded <= 16384 &&
+                vtcm_budget > 8u * 1024u * 1024u) {
+            solve_vtcm_budget = 6u * 1024u * 1024u;
+        }
         const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
-        if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, src2_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            if (!pipeline || is_matmul_id || m_for_solver > 32) {
+        if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, src2_size, solve_vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+            if (solve_vtcm_budget < vtcm_budget &&
+                    htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, src2_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                // fallback to full vtcm_budget succeeded
+            } else if (!pipeline || is_matmul_id || m_for_solver > 32) {
                 return false;
-            }
-            pipeline = false;
-            if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, false, is_matmul_id, aligned_tile_size, src2_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                return false;
+            } else {
+                pipeline = false;
+                if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, false, is_matmul_id, aligned_tile_size, src2_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
+                    return false;
+                }
             }
         }
     }

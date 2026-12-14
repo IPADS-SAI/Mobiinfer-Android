@@ -867,6 +867,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     }
 
     // DCVS setup
+#if (__HEXAGON_ARCH__ >= 79)
+    unsigned long long dcvs_caps = 0;
+#endif
     {
         HAP_power_request_t request;
         memset(&request, 0, sizeof(request));
@@ -886,12 +889,84 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
 
 #if (__HEXAGON_ARCH__ >= 79)
+        HAP_power_request_t base_req = request;
         HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+        if (power_mode == HTP_POWER_MODE_BURST || power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE) {
+            int ddr_err = HAP_set_ddr_perf_mode(&request, 1);
+            int cpm_err = HAP_set_dcvs_v3_core_perf_mode(&request, HAP_DCVS_CLK_PERF_HIGH);
+            int bpm_err = HAP_set_dcvs_v3_bus_perf_mode(&request, HAP_DCVS_CLK_PERF_HIGH);
+            FARF(HIGH, "dcvs perf-mode: ddr=0x%x core_pm=0x%x bus_pm=0x%x",
+                 (unsigned) ddr_err, (unsigned) cpm_err, (unsigned) bpm_err);
+        }
+        {
+            HAP_dcvs_request_t cap_req;
+            memset(&cap_req, 0, sizeof(cap_req));
+            cap_req.type = HAP_DCVS_CAPABILITY_QUERY;
+            if (HAP_dcvs_config(NULL, &cap_req) == AEE_SUCCESS) {
+                dcvs_caps = cap_req.capability.capability_info;
+            }
+            FARF(HIGH, "dcvs capabilities: 0x%llx", dcvs_caps);
+        }
+        if (power_mode == HTP_POWER_MODE_BURST && (dcvs_caps & HAP_DCVS_EXP_VCORNER_PERFMODE_SUPPORT)) {
+            HAP_dcvs_request_t exp_req;
+            memset(&exp_req, 0, sizeof(exp_req));
+            exp_req.type = HAP_DCVS_SET_EXP_VCORNERS;
+            exp_req.exp_vcorners.set_core_vcorner          = 1;
+            exp_req.exp_vcorners.core_params.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.core_params.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.core_params.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.set_bus_vcorner           = 1;
+            exp_req.exp_vcorners.bus_params.min_corner     = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.bus_params.max_corner     = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.bus_params.target_corner  = HAP_DCVS_EXP_VCORNER_MAX;
+            int exp_err = HAP_dcvs_config((void *) &request, &exp_req);
+            FARF(HIGH, "dcvs exp_vcorners(MAX): err=0x%x", (unsigned) exp_err);
+        }
+        if ((err = HAP_power_set((void *) ctx, &request)) != AEE_SUCCESS) {
+            FARF(HIGH, "dcvs extended HAP_power_set failed (0x%x), retrying base DCVS_v3", (unsigned) err);
+            err = HAP_power_set((void *) ctx, &base_req);
+        }
+#else
+        err = HAP_power_set((void *) ctx, &request);
 #endif
-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        if (err != AEE_SUCCESS) {
             htp_iface_stop(handle);
             return err;
         }
+
+#if (__HEXAGON_ARCH__ >= 79)
+        if (power_mode == HTP_POWER_MODE_BURST || power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE) {
+            HAP_power_request_t ceng_req;
+            memset(&ceng_req, 0, sizeof(ceng_req));
+            ceng_req.type               = HAP_power_set_CENG_bus;
+            ceng_req.ceng_bus.perf_mode = HAP_CLK_PERF_HIGH;
+            bool ceng_exp_ok = false;
+            if (dcvs_caps & HAP_DCVS_EXP_VCORNER_PERFMODE_SUPPORT) {
+                HAP_dcvs_request_t exp_req;
+                memset(&exp_req, 0, sizeof(exp_req));
+                exp_req.type = HAP_DCVS_SET_EXP_VCORNERS;
+                exp_req.exp_vcorners.set_ceng_vcorner          = 1;
+                exp_req.exp_vcorners.ceng_params.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+                exp_req.exp_vcorners.ceng_params.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+                exp_req.exp_vcorners.ceng_params.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+                ceng_exp_ok = (HAP_dcvs_config((void *) &ceng_req, &exp_req) == AEE_SUCCESS);
+            }
+            if (!ceng_exp_ok) {
+                ceng_req.ceng_bus.min_corner    = pwr->bus_min_corner;
+                ceng_req.ceng_bus.max_corner    = pwr->bus_max_corner;
+                ceng_req.ceng_bus.target_corner = pwr->bus_target_corner;
+            }
+            if (dcvs_caps & HAP_DCVS_EXP_PERFMODE_SUPPORT_FOR_CENG_HMX) {
+                HAP_dcvs_request_t pm_req;
+                memset(&pm_req, 0, sizeof(pm_req));
+                pm_req.type = HAP_DCVS_SET_CENG_PERF_MODE;
+                pm_req.ceng_perf_mode.perf_mode = HAP_DCVS_CLK_PERF_HIGH;
+                (void) HAP_dcvs_config((void *) &ceng_req, &pm_req);
+            }
+            int ceng_err = HAP_power_set((void *) ctx, &ceng_req);
+            FARF(HIGH, "dcvs ceng_bus: exp=%d err=0x%x", (int) ceng_exp_ok, (unsigned) ceng_err);
+        }
+#endif
 
         memset(&request, 0, sizeof(request));
         request.type         = HAP_power_set_HVX;
@@ -915,8 +990,27 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.hmx_v2.min_corner    = pwr->hmx_min_corner;
         request.hmx_v2.max_corner    = pwr->hmx_max_corner;
         request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
+#if (__HEXAGON_ARCH__ >= 79)
+        HAP_power_request_t base_req = request;
+        bool hmx_ext_set = false;
+        if ((power_mode == HTP_POWER_MODE_BURST || power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE) &&
+                (dcvs_caps & HAP_DCVS_EXP_PERFMODE_SUPPORT_FOR_CENG_HMX)) {
+            HAP_dcvs_request_t pm_req;
+            memset(&pm_req, 0, sizeof(pm_req));
+            pm_req.type = HAP_DCVS_SET_HMX_PERF_MODE;
+            pm_req.hmx_perf_mode.perf_mode = HAP_DCVS_CLK_PERF_HIGH;
+            hmx_ext_set = (HAP_dcvs_config((void *) &request, &pm_req) == AEE_SUCCESS);
+        }
         FARF(ALWAYS, "Setting HMX clock\n");
         err = HAP_power_set((void *) ctx, &request);
+        if (err != AEE_SUCCESS && hmx_ext_set) {
+            FARF(HIGH, "hmx_v2 extended HAP_power_set failed (0x%x), retrying base HMX_v2", (unsigned) err);
+            err = HAP_power_set((void *) ctx, &base_req);
+        }
+#else
+        FARF(ALWAYS, "Setting HMX clock\n");
+        err = HAP_power_set((void *) ctx, &request);
+#endif
         if (err != AEE_SUCCESS) {
             FARF(ERROR, "ggml-hex: error setting HMX clock.");
             htp_iface_stop(handle);
@@ -1039,6 +1133,9 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     ctx->hmx_enabled = false;
 
     vtcm_free(ctx);
+
+    int pwr_err = HAP_power_destroy((void *) ctx);
+    FARF(HIGH, "stop: HAP_power_destroy err=0x%x", (unsigned) pwr_err);
 
     if (ctx->ddr_spad_base) {
         free(ctx->ddr_spad_base);
@@ -2133,7 +2230,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
+#if __HVX_ARCH__ >= 85
+#define DSPQUEUE_HOT_SPIN_USEC     2500
+#else
 #define DSPQUEUE_HOT_SPIN_USEC     500
+#endif
 #define DSPQUEUE_PEEK_TIMEOUT_USEC 1000
 
 static inline void process_ops_suspend_workers(struct htp_context * ctx, bool * workers_hot) {
