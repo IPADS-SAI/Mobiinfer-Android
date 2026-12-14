@@ -767,6 +767,7 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
     std::atomic<bool>     quarantine_requires_leak{false};
+    mutable std::mutex    flush_mtx;
 
     // GGML_HEXAGON_OPPOLL=2 (auto).  n_tokens/poll_decode describe the graph
     // currently being enqueued; flush_batch() snapshots poll_decode per
@@ -880,10 +881,12 @@ struct ggml_hexagon_session {
 
     void start_batch();
     void flush_sync(bool all = true);
+    void flush_sync_if_needed();
     void flush_async();
     void flush_batch(size_t min_ops = 1);
     void flush_peers();
     void flush_pending(bool all = true);
+    bool is_idle() const;
 
     ggml_hexagon_shared_buffer * mmap_tensor(const ggml_tensor * t);
     bool clone_buffer(const ggml_hexagon_shared_buffer*);
@@ -1379,7 +1382,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
-    sess->flush_sync();
+    sess->flush_sync_if_needed();
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
@@ -1440,7 +1443,7 @@ static void ggml_backend_hexagon_buffer_set_tensor_2d(ggml_backend_buffer_t buff
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
-    sess->flush_sync();
+    sess->flush_sync_if_needed();
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_WEIGHT);
@@ -1510,7 +1513,7 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
-    sess->flush_sync();
+    sess->flush_sync_if_needed();
 
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
@@ -1554,7 +1557,7 @@ static void ggml_backend_hexagon_host_buffer_set_tensor(ggml_backend_buffer_t bu
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
-    sess->flush_sync();
+    sess->flush_sync_if_needed();
 
     memcpy((char *) tensor->data + offset, data, size);
 }
@@ -1581,7 +1584,7 @@ static void ggml_backend_hexagon_host_buffer_set_tensor_n(ggml_backend_buffer_t 
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
-    sess->flush_sync();
+    sess->flush_sync_if_needed();
 
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
@@ -2764,6 +2767,31 @@ void ggml_hexagon_session::flush_sync(bool all) {
     flush_pending(all);
 }
 
+void ggml_hexagon_session::flush_sync_if_needed() {
+    std::lock_guard<std::mutex> lk(flush_mtx);
+    if (!is_idle()) {
+        flush_sync();
+    }
+}
+
+bool ggml_hexagon_session::is_idle() const {
+    if (!virt_peers.empty() || !phys_peers.empty()) {
+        return false;
+    }
+    if (op_batch && op_batch->n_ops != 0) {
+        return false;
+    }
+    if (batch_rsp_seq.load(std::memory_order_acquire) != batch_req_seq.load(std::memory_order_acquire)) {
+        return false;
+    }
+    for (const auto & sub : mdev.sessions) {
+        if (!sub->is_idle()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ggml_hexagon_session::start_batch() {
     if (this->mdev.count > 1) {
         enqueue_mdev_group();
@@ -3762,25 +3790,119 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
     return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE);
 }
 
-static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
+static void ggml_hexagon_tensor_repack_with_buf(ggml_tensor * tensor, ggml_hexagon_session * sess,
+                                                std::vector<uint8_t> & raw, bool single_thread) {
     if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
         return;
     }
-    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
-    std::vector<uint8_t> raw(ggml_nbytes(tensor));
-    memcpy(raw.data(), tensor->data, raw.size());
-    htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
+    const size_t nbytes = ggml_nbytes(tensor);
+    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), nbytes);
+    if (raw.size() < nbytes) {
+        raw.resize(nbytes);
+    }
+    memcpy(raw.data(), tensor->data, nbytes);
+    if (single_thread) {
+        htp_repack_tensor_tiled_st(tensor, raw.data(), nbytes);
+    } else {
+        htp_repack_tensor_tiled(tensor, raw.data(), nbytes);
+    }
     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 }
 
 static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {
+    std::vector<ggml_tensor *> small_tensors;
+    std::vector<ggml_tensor *> large_tensors;
+    std::unordered_set<ggml_tensor *> seen;
+    size_t small_total_bytes = 0;
+
+    // Bound per-worker scratch memory to <= 32 MiB; larger tensors (e.g., lm_head)
+    // repack sequentially using multi-threaded column-tile splitting.
+    constexpr size_t kParallelTensorMaxBytes = 32u * 1024u * 1024u;
+
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * n = graph->nodes[i];
         if (!ggml_hexagon_op_is_compute(n)) {
             continue;
         }
         if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
-            ggml_hexagon_tensor_repack(n->src[0], sess);
+            ggml_tensor * w = n->src[0];
+            if (!w || w->data == nullptr || ggml_hexagon_tensor_is_tiled(w) || !ggml_hexagon_tensor_can_tile(w)) {
+                continue;
+            }
+            if (!seen.insert(w).second) {
+                continue;
+            }
+            const size_t nbytes = ggml_nbytes(w);
+            if (nbytes <= kParallelTensorMaxBytes) {
+                small_tensors.push_back(w);
+                small_total_bytes += nbytes;
+            } else {
+                large_tensors.push_back(w);
+            }
+        }
+    }
+
+    if (small_tensors.empty() && large_tensors.empty()) {
+        return;
+    }
+
+    if (!small_tensors.empty()) {
+        const size_t n_workers = (small_tensors.size() >= 2 && small_total_bytes >= 512u * 1024u)
+            ? std::min<size_t>(4, small_tensors.size())
+            : 1;
+
+        if (n_workers <= 1) {
+            std::vector<uint8_t> raw;
+            for (ggml_tensor * w : small_tensors) {
+                ggml_hexagon_tensor_repack_with_buf(w, sess, raw, /*single_thread=*/false);
+            }
+        } else {
+            // Process larger tensors first for better load balance across workers.
+            std::sort(small_tensors.begin(), small_tensors.end(),
+                [](const ggml_tensor * a, const ggml_tensor * b) {
+                    return ggml_nbytes(a) > ggml_nbytes(b);
+                });
+            std::atomic<size_t> next_idx{0};
+            std::mutex exc_mtx;
+            std::exception_ptr worker_exc;
+            std::atomic<bool> failed{false};
+            auto worker_fn = [&]() {
+                try {
+                    std::vector<uint8_t> raw;
+                    while (!failed.load(std::memory_order_relaxed)) {
+                        const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= small_tensors.size()) {
+                            break;
+                        }
+                        ggml_hexagon_tensor_repack_with_buf(small_tensors[idx], sess, raw, /*single_thread=*/true);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(exc_mtx);
+                    if (!worker_exc) {
+                        worker_exc = std::current_exception();
+                    }
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            };
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers - 1);
+            for (size_t t = 0; t + 1 < n_workers; ++t) {
+                workers.emplace_back(worker_fn);
+            }
+            worker_fn();
+            for (auto & th : workers) {
+                th.join();
+            }
+            if (worker_exc) {
+                std::rethrow_exception(worker_exc);
+            }
+        }
+    }
+
+    if (!large_tensors.empty()) {
+        std::vector<uint8_t> raw;
+        for (ggml_tensor * w : large_tensors) {
+            ggml_hexagon_tensor_repack_with_buf(w, sess, raw, /*single_thread=*/false);
         }
     }
 }

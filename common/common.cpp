@@ -1455,6 +1455,25 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
+    const auto * model = llama_get_model(ctx);
+    if (model != nullptr && !llama_model_has_decoder(model)) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
+
+    if (llama_n_ctx_seq(ctx) >= 2) {
+        if (llama_n_rs_seq(ctx) > 0) {
+            LOG_INF("%s: the context supports bounded partial sequence removal\n", __func__);
+            return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+        }
+
+        if (llama_memory_can_seq_rm_part(mem)) {
+            return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        }
+
+        LOG_TRC("%s: the context does not support partial sequence removal\n", __func__);
+        return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    }
+
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);

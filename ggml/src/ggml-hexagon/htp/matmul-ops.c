@@ -699,7 +699,8 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const uint32_t tile_size = htp_tensor_get_tile_size(src0->type);
     const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src0->type);
 
-    uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
+    const uint32_t tile_k = htp_tensor_get_tile_k(src0->type);
+    uint32_t n_k_tiles_w = (ne00 + tile_k - 1) / tile_k;
     uint32_t tile_row_stride = n_k_tiles_w * tile_size;
     uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
 
@@ -856,7 +857,8 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const uint32_t tile_size = htp_tensor_get_tile_size(src0->type);
     const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src0->type);
 
-    uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
+    const uint32_t tile_k = htp_tensor_get_tile_k(src0->type);
+    uint32_t n_k_tiles_w = (ne00 + tile_k - 1) / tile_k;
     uint32_t tile_row_stride = n_k_tiles_w * tile_size;
     uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
 
@@ -949,7 +951,8 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
         const size_t dst_row_size = dst->nb[1];
         const dma_addr_t src_w_row = src_w->data;
 
-        const uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src_w->type);
+        const uint32_t tile_k = htp_tensor_get_tile_k(src_w->type);
+        const uint32_t n_k_tiles_w = (ne00 + tile_k - 1) / tile_k;
         const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
         const uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
 
@@ -1522,7 +1525,8 @@ static void hvx_mm_4d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     const uint32_t tile_size = htp_tensor_get_tile_size(src0->type);
     const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src0->type);
 
-    const uint32_t n_k_tiles_w = ne00 / htp_tensor_get_tile_k(src0->type);
+    const uint32_t tile_k = htp_tensor_get_tile_k(src0->type);
+    const uint32_t n_k_tiles_w = (ne00 + tile_k - 1) / tile_k;
     const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
     const uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
     const uint32_t src0_slice_stride = ((ne01 + 31) / 32) * tile_row_stride;
@@ -2034,7 +2038,8 @@ static inline struct htp_hvx_routed_weight_layout htp_hvx_routed_weight_layout(
 
     const uint32_t tile_bytes = htp_tensor_get_tile_size(w->type);
     const uint32_t vtcm_tile_bytes = htp_tensor_get_tile_padded_size(w->type);
-    const uint32_t k_tiles = w->ne[0] / htp_tensor_get_tile_k(w->type);
+    const uint32_t tile_k = htp_tensor_get_tile_k(w->type);
+    const uint32_t k_tiles = (w->ne[0] + tile_k - 1) / tile_k;
     return (struct htp_hvx_routed_weight_layout) {
         mmctx->vec_dot_32x1, mmctx->vec_dot_32x2, mmctx->vec_dot_32x4,
         tile_bytes, vtcm_tile_bytes, k_tiles, k_tiles * tile_bytes, k_tiles * vtcm_tile_bytes,
@@ -3627,7 +3632,7 @@ static void transfer_activation_chunk_threaded(const struct activation_transfer_
         return;
     }
 
-    assert(k_block % HTP_MM_HMX_TILE_N_COLS == 0 && k_stride % HTP_MM_HMX_TILE_N_COLS == 0);
+    assert(k_block % HTP_MM_HMX_TILE_N_COLS == 0);
 
     size_t n_tot_chunks      = n_rows;
     size_t n_chunks_per_task = (n_hvx == 1) ? n_tot_chunks : 32;  // must be multiple of 32 to ensure correct destination address
@@ -3988,8 +3993,14 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
     const struct htp_tensor * restrict src0 = octx->src[0];
     const struct htp_tensor * restrict act  = octx->src[n_weights];
 
+    const int tile_size         = kparams->tile_size;
+    const int aligned_tile_size = kparams->aligned_tile_size;
+    const bool is_tiled         = (tile_size > 0);
+
     const int weight_type = (int) src0->type;
-    const int k           = (int) act->ne[0];
+    const int k           = is_tiled
+        ? (int) hex_round_up(src0->ne[0], HTP_MM_HMX_TILE_N_COLS)
+        : (int) act->ne[0];
     const int k_valid     = (int) act->ne[0];
     const int m           = (int) (act->ne[1] * act->ne[2] * act->ne[3]);
     const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
@@ -4007,10 +4018,6 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
     const int n_weight_tiles = k / htp_tensor_get_tile_k(weight_type);
     const struct fastdiv_values n_k_tiles_div = init_fastdiv_values(n_k_tiles);
 
-    const int tile_size       = kparams->tile_size;
-    const int aligned_tile_size = kparams->aligned_tile_size;
-
-    const bool is_tiled       = (tile_size > 0);
     tiled_dequant_task_fn_t dequant_worker_fn = hmx_get_dequant_worker_fn(weight_type, is_tiled);
     const size_t vtcm_budget  = ctx->vtcm_size;
 
@@ -5805,7 +5812,9 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
     htp_matmul_tensors_preamble;
 
-    int k = (int) src0->ne[0];
+    int k = (kparams->tile_size > 0)
+        ? (int) hex_round_up(src0->ne[0], HTP_MM_HMX_TILE_N_COLS)
+        : (int) src0->ne[0];
     int n = (int) src0->ne[1];
     const int m_total    = (int) act->ne[1];
     const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);

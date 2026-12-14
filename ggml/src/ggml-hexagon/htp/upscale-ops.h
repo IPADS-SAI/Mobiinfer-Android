@@ -86,15 +86,17 @@ struct upscale_bicubic_y {
 };
 
 struct upscale_antialias_x {
-    int32_t x_min;
-    int32_t x_max;
-    float   xf;
+    int32_t  x_min;
+    int32_t  x_max;
+    float    xf;
+    uint32_t w_off;
 };
 
 struct upscale_antialias_y {
-    int32_t y_min;
-    int32_t y_max;
-    float   yf;
+    int32_t  y_min;
+    int32_t  y_max;
+    float    yf;
+    uint32_t w_off;
 };
 
 struct htp_upscale_vtcm_layout {

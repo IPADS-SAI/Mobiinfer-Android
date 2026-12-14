@@ -814,6 +814,9 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Check if the memory supports partial sequence removal (without snapshots/checkpoints)
+    LLAMA_API bool llama_memory_can_seq_rm_part(llama_memory_t mem);
+
     // Release backing backend buffers (e.g., after offloading session state to disk or under memory pressure)
     // while keeping tensor descriptors so buffers can be reallocated on demand via llama_memory_ensure_buffers().
     // Returns the number of backend buffer bytes freed.

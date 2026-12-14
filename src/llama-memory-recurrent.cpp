@@ -1007,6 +1007,11 @@ bool llama_memory_recurrent::get_can_shift() const {
     return true;
 }
 
+bool llama_memory_recurrent::get_can_seq_rm_part() const {
+    return std::all_of(s_l.begin(), s_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
+           std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; });
+}
+
 size_t llama_memory_recurrent::total_size() const {
     size_t size = 0;
     for (const auto & entry : ctxs_bufs) {

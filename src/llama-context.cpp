@@ -5466,6 +5466,14 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+bool llama_memory_can_seq_rm_part(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->get_can_seq_rm_part();
+}
+
 size_t llama_memory_release_buffers(llama_memory_t mem) {
     if (!mem) {
         return 0;
