@@ -509,6 +509,136 @@ static void test_p2_1_acquire_free_no_evict_prefetch_balance() {
     CHECK(mgr.complete(r3.request) && mgr.complete(r4.request), "complete r3/r4");
 }
 
+static void test_shared_pf_unmanaged_guard() {
+    // Regression for install_pending_shared_pf() missing !state.manager guard:
+    // In unmanaged decode windows (manager == nullptr, e.g. LLAMA_MOE_EXPERT_READY=0
+    // or LLAMA_MOE_GLOBAL_POOL=1), layer_state::expert_to_slot is time-multiplexed
+    // with prefill bank slots and MUST NOT be consulted or mutated during !window_mode
+    // shared prefill routing. All pending experts must spill cleanly to delta_misses.
+    constexpr int32_t kExperts    = 32;
+    constexpr int32_t kChunks     = 4;
+    constexpr int32_t kChunkSlots = 4;
+    constexpr int32_t kWindow     = kChunks * kChunkSlots; // 16
+    constexpr int32_t kCacheCap   = 12;
+
+    auto make_ctx = [](const llama_moe::slot_manager * mgr) {
+        llama_moe::prefill_dec_ram_hit_context ctx;
+        ctx.enabled              = true;
+        ctx.window_mode          = false;
+        ctx.dec_overlaps_prefill = false;
+        ctx.slab_released        = false;
+        ctx.has_dec_bindings     = true;
+        ctx.bindings_match       = true;
+        ctx.shared_binding_base  = false;
+        ctx.has_k8_split         = false;
+        ctx.feature_enabled      = true;
+        ctx.manager              = mgr;
+        return ctx;
+    };
+
+    std::vector<std::pair<int32_t, int32_t>> pending;
+    for (int32_t e = 0; e < 8; ++e) {
+        pending.emplace_back(e, e);
+    }
+
+    // 1. Unmanaged (`manager == nullptr`): must yield 0 dec_resident and 0 free_dec_slots
+    //    even when allow_cold_fill=true, spilling 100% of pending experts to delta_misses.
+    {
+        std::vector<int32_t> dec_resident(kExperts, 99); // pre-poison to verify reset
+        std::vector<int32_t> free_dec_slots = { 0, 1, 2 };
+        const auto unmanaged = make_ctx(nullptr);
+        llama_moe::snapshot_shared_pf_decode_state(
+            unmanaged, kExperts, kCacheCap, /*allow_cold_fill=*/true,
+            [](int32_t) { return true; },
+            dec_resident, free_dec_slots);
+        CHECK(dec_resident.size() == (size_t) kExperts, "unmanaged dec_resident sized to n_expert");
+        for (int32_t e = 0; e < kExperts; ++e) {
+            CHECK(dec_resident[(size_t) e] == -1, "unmanaged expert %d dec_resident=-1", e);
+        }
+        CHECK(free_dec_slots.empty(), "unmanaged free_dec_slots is empty");
+
+        const auto plan = llama_moe::plan_shared_prefill_layer(
+            pending, dec_resident, free_dec_slots, 0, /*allow_cold_fill=*/true);
+        CHECK(plan.in_place_hits.empty(), "unmanaged 0 in_place_hits");
+        CHECK(plan.cold_dec_fills.empty(), "unmanaged 0 cold_dec_fills");
+        CHECK(plan.delta_misses.size() == pending.size(), "unmanaged spills 100%% to delta_misses");
+    }
+
+    // 2. Managed (`manager != nullptr`): resident backed experts hit in-place, unbacked /
+    //    loading / queued experts stay -1, and free backed cache slots allow cold-fill ONLY
+    //    when writers()==0 && pins()==0 and eligibility holds.
+    {
+        std::mutex mu;
+        llama_moe::slot_manager mgr(mu, kExperts, kWindow, kCacheCap, /*unified=*/false);
+        std::lock_guard<std::mutex> lk(mu);
+
+        // Unback chunk 2 (slots 8..11) at manager level; simulate layer-level unback on slot 7.
+        mgr.set_slot_backed_range(8, 12, false);
+        auto window_slot_backed = [](int32_t s) { return s >= 0 && s < kWindow && s != 7; };
+
+        // Make experts 1 and 3 resident in backed slots.
+        auto r1 = mgr.acquire(1, { 1, 0 }, llama_moe::slot_manager::origin::prewarm, true);
+        auto r3 = mgr.acquire(3, { 1, 0 }, llama_moe::slot_manager::origin::prewarm, true);
+        CHECK(r1.owner && r3.owner && mgr.complete(r1.request) && mgr.complete(r3.request),
+              "managed resident setup");
+
+        // Expert 5 is still loading (writer active), expert 6 is queued.
+        auto r5 = mgr.acquire(5, { 1, 0 });
+        CHECK(r5.owner, "expert 5 loading");
+        auto r6 = mgr.enqueue(6, { 1, 0 });
+        CHECK(r6.action == llama_moe::slot_manager::outcome::created, "expert 6 queued");
+
+        const auto managed = make_ctx(&mgr);
+        std::vector<int32_t> dec_resident;
+        std::vector<int32_t> free_dec_slots;
+
+        // While writer r5 is active, resident experts 1 & 3 hit in-place, loading 5 & queued 6 miss,
+        // and free_dec_slots is withheld because writers() > 0.
+        llama_moe::snapshot_shared_pf_decode_state(
+            managed, kExperts, kCacheCap, /*allow_cold_fill=*/true,
+            window_slot_backed, dec_resident, free_dec_slots);
+        CHECK(dec_resident[1] == r1.request.slot && dec_resident[3] == r3.request.slot,
+              "managed resident experts 1 & 3 hit in-place");
+        CHECK(dec_resident[5] == -1 && dec_resident[6] == -1 && dec_resident[0] == -1,
+              "managed loading/queued/absent experts stay -1");
+        CHECK(free_dec_slots.empty(), "writers()>0 withholds cold-fill slots");
+
+        // Fail loading writer r5 -> writers()==0, pins()==0 -> backed free slots in [0, 8)\{r1,r3,7} available.
+        CHECK(mgr.fail(r5.request, {}), "clear loading writer r5");
+        llama_moe::snapshot_shared_pf_decode_state(
+            managed, kExperts, kCacheCap, /*allow_cold_fill=*/true,
+            window_slot_backed, dec_resident, free_dec_slots);
+        // Backed slots in [0, 12): 0..7 (8 slots) minus slot 7 (layer unbacked) minus r1 & r3 (2 resident) = 5 free slots.
+        CHECK(free_dec_slots.size() == 5,
+              "managed backed free_dec_slots=%zu (expected 5)", free_dec_slots.size());
+        for (int32_t s : free_dec_slots) {
+            CHECK(s >= 0 && s < 8 && s != 7 && s != r1.request.slot && s != r3.request.slot,
+                  "free slot %d is backed and unowned", s);
+        }
+
+        const auto plan = llama_moe::plan_shared_prefill_layer(
+            pending, dec_resident, free_dec_slots, 0, /*allow_cold_fill=*/true);
+        CHECK(plan.in_place_hits.size() == 2, "managed 2 in_place_hits");
+        CHECK(plan.cold_dec_fills.size() == 5, "managed 5 cold_dec_fills");
+        CHECK(plan.delta_misses.size() == 1, "managed 1 delta_miss");
+
+        // Any safety-guard violation (slab_released, dec_overlaps_prefill, shared_binding_base, has_k8_split)
+        // must disable both in-place hits and cold-fills cleanly.
+        for (int mode = 0; mode < 4; ++mode) {
+            auto bad = managed;
+            if (mode == 0) bad.slab_released        = true;
+            if (mode == 1) bad.dec_overlaps_prefill = true;
+            if (mode == 2) bad.shared_binding_base  = true;
+            if (mode == 3) bad.has_k8_split         = true;
+            llama_moe::snapshot_shared_pf_decode_state(
+                bad, kExperts, kCacheCap, /*allow_cold_fill=*/true,
+                window_slot_backed, dec_resident, free_dec_slots);
+            CHECK(dec_resident[1] == -1 && dec_resident[3] == -1 && free_dec_slots.empty(),
+                  "ineligible guard mode=%d blocks decode reuse and cold-fill", mode);
+        }
+    }
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -521,6 +651,7 @@ int main() {
     test_p1_6_same_layer_reentry_epoch_reset();
     test_p1_7_fail_closed_route_table();
     test_p2_1_acquire_free_no_evict_prefetch_balance();
+    test_shared_pf_unmanaged_guard();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

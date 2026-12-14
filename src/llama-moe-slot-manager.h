@@ -562,4 +562,46 @@ inline int32_t resolve_prefill_dec_ram_hit_slot(
     return o.request.slot;
 }
 
+// Snapshot authoritative Decode-window resident slots and genuinely free backed
+// cache slots for `install_pending_shared_pf()`.
+//
+// Shares the same PR #75 eligibility invariant as `resolve_prefill_dec_ram_hit_slot`:
+// an independent, non-null `ctx.manager` (`LLAMA_MOE_EXPERT_READY=1`) is required.
+// Unmanaged layers (`ctx.manager == nullptr`, e.g. `LLAMA_MOE_EXPERT_READY=0`,
+// `LLAMA_MOE_GLOBAL_POOL=1`, or shared-slot chunk pools) time-multiplex
+// `expert_to_slot` / `slot_to_expert` with prefill bank slot indices and MUST NOT
+// be read or mutated during `!window_mode` prefill routing. When ineligible,
+// `dec_resident` stays all -1 and `free_dec_slots` stays empty so every pending
+// expert spills cleanly into the prefill delta pool / bank.
+template <typename SlotBackedFn>
+inline void snapshot_shared_pf_decode_state(
+        const prefill_dec_ram_hit_context & ctx,
+        int32_t n_expert,
+        int32_t cache_cap,
+        bool allow_cold_fill,
+        SlotBackedFn && slot_backed,
+        std::vector<int32_t> & dec_resident,
+        std::vector<int32_t> & free_dec_slots) {
+    dec_resident.assign((size_t) std::max<int32_t>(0, n_expert), -1);
+    free_dec_slots.clear();
+    if (!prefill_dec_ram_hit_eligible(ctx)) {
+        return;
+    }
+    const int32_t limit = std::min<int32_t>(std::max<int32_t>(0, n_expert), ctx.manager->expert_count());
+    for (int32_t e = 0; e < limit; ++e) {
+        const int32_t slot = resolve_prefill_dec_ram_hit_slot(ctx, e, slot_backed);
+        if (slot >= 0) {
+            dec_resident[(size_t) e] = slot;
+        }
+    }
+    if (allow_cold_fill && ctx.manager->writers() == 0 && ctx.manager->pins() == 0) {
+        const int32_t cap = std::max<int32_t>(0, cache_cap);
+        for (int32_t s = 0; s < cap; ++s) {
+            if (ctx.manager->is_backed(s) && slot_backed(s) && !ctx.manager->slot_owner(s).request) {
+                free_dec_slots.push_back(s);
+            }
+        }
+    }
+}
+
 } // namespace llama_moe

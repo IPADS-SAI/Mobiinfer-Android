@@ -232,12 +232,12 @@ inline int llama_intersect_non_prime_cpumask(
 }
 
 // Pin the calling thread to the intersection of detected non-prime CPUs and
-// the thread's current sched_getaffinity() mask, requiring at least
-// min_required surviving CPUs. Returns the number of effective non-prime CPUs
-// pinned, or 0 if pinning was disabled, unsupported, or failed.
-inline int llama_pin_current_thread_non_prime(int min_required = 4) {
+// the thread's current sched_getaffinity() mask when `enabled` is true,
+// requiring at least min_required surviving CPUs. Returns the number of
+// effective non-prime CPUs pinned, or 0 if disabled, unsupported, or failed.
+inline int llama_pin_current_thread_non_prime_if(bool enabled, int min_required = 4) {
 #if defined(__linux__)
-    if (!llama_pin_non_prime_enabled()) {
+    if (!enabled) {
         return 0;
     }
     const auto & topo = llama_get_non_prime_topology();
@@ -261,9 +261,36 @@ inline int llama_pin_current_thread_non_prime(int min_required = 4) {
     }
     return eff_count;
 #else
+    (void) enabled;
     (void) min_required;
     return 0;
 #endif
+}
+
+// Pin the calling thread to non-prime CPUs when LLAMA_MOE_PIN_NON_PRIME is active.
+inline int llama_pin_current_thread_non_prime(int min_required = 4) {
+    return llama_pin_current_thread_non_prime_if(llama_pin_non_prime_enabled(), min_required);
+}
+
+// Configure the calling worker thread's name, non-prime CPU affinity, and
+// nice priority using explicit pre-resolved settings (e.g. from a per-instance
+// env config snapshot).
+// Returns the number of non-prime CPUs pinned (0 if affinity was unchanged).
+inline int llama_configure_worker_thread_explicit(
+        const char * thread_name,
+        bool         pin_non_prime,
+        int          io_nice) {
+    llama_set_current_thread_name(thread_name);
+    const int pinned = llama_pin_current_thread_non_prime_if(pin_non_prime, 4);
+#if defined(__linux__)
+    if (io_nice > 0) {
+        const int nice_val = std::min(io_nice, 19);
+        (void) setpriority(PRIO_PROCESS, 0, nice_val);
+    }
+#else
+    (void) io_nice;
+#endif
+    return pinned;
 }
 
 // Configure the calling worker thread's name, non-prime CPU affinity, and
@@ -272,19 +299,11 @@ inline int llama_pin_current_thread_non_prime(int min_required = 4) {
 inline int llama_configure_worker_thread(
         const char *       thread_name,
         llama_worker_class wclass = llama_worker_class::background_io) {
-    llama_set_current_thread_name(thread_name);
-    const int pinned = llama_pin_current_thread_non_prime(4);
-#if defined(__linux__)
-    if (wclass == llama_worker_class::background_io) {
-        const int nice_val = llama_io_worker_nice_value(4);
-        if (nice_val > 0) {
-            (void) setpriority(PRIO_PROCESS, 0, nice_val);
-        }
-    }
-#else
-    (void) wclass;
-#endif
-    return pinned;
+    const int nice_val = (wclass == llama_worker_class::background_io)
+        ? llama_io_worker_nice_value(4)
+        : 0;
+    return llama_configure_worker_thread_explicit(
+        thread_name, llama_pin_non_prime_enabled(), nice_val);
 }
 
 // Convenience overload formatting "<name_prefix>-<worker_index>" (e.g., "kv-io-0", "ple-madv-3").

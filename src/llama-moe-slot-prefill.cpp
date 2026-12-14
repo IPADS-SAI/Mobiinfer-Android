@@ -1051,67 +1051,35 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         delta_cursor_start = ledger.cursor;
     }
 
-    // Snapshot Decode-resident experts and genuinely empty backed cache slots.
-    // Caller holds state.mutex when pf_ready_dst == nullptr (sync process path),
-    // and does NOT hold state.mutex when pf_ready_dst != nullptr (async prefill_pf worker).
-    std::vector<int32_t> dec_resident((size_t) n_expert, -1);
-    std::vector<int32_t> free_dec_slots;
-    const bool allow_cold_fill = !state.dec_overlaps_prefill &&
-                                 !state.dec_bindings.empty() && state.tiled.stride > 0 &&
+    // Snapshot authoritative Decode-resident experts and genuinely empty backed
+    // cache slots. Caller holds state.mutex when pf_ready_dst == nullptr (sync
+    // process path), and does NOT hold state.mutex when pf_ready_dst != nullptr
+    // (async prefill_pf worker).
+    //
+    // Guarded identically to PR #75: unmanaged layers (`!state.manager`, e.g.
+    // `LLAMA_MOE_EXPERT_READY=0`, `LLAMA_MOE_GLOBAL_POOL=1`, or shared-slot
+    // chunk pools) time-multiplex `expert_to_slot` / `slot_to_expert` with
+    // prefill bank slots, so they MUST NOT consult `cached_slot()` or touch
+    // unmanaged decode slot maps here; all pending experts spill safely to
+    // Bucket 3 (delta pool / static prefill bank).
+    auto dec_reuse_ctx = make_prefill_dec_ram_hit_ctx(state, /*window_mode=*/false);
+    dec_reuse_ctx.feature_enabled = true;
+    const bool dec_reuse_eligible = llama_moe::prefill_dec_ram_hit_eligible(dec_reuse_ctx);
+    const bool allow_cold_fill = dec_reuse_eligible &&
+                                 state.tiled.stride > 0 &&
                                  !verify_slot_enabled();
     const int32_t cache_cap = std::max<int32_t>(0, state.window_width - prefetch_slots);
+    std::vector<int32_t> dec_resident;
+    std::vector<int32_t> free_dec_slots;
     {
         std::unique_lock<std::mutex> lk(state.mutex, std::defer_lock);
         if (pf_ready_dst != nullptr) {
             lk.lock();
         }
-        if (state.manager) {
-            for (int32_t e = 0; e < n_expert; ++e) {
-                const auto o = state.manager->lookup(e);
-                if (o.state == llama_moe::slot_manager::phase::resident && o.request.slot >= 0) {
-                    dec_resident[(size_t) e] = o.request.slot;
-                }
-            }
-            if (allow_cold_fill && state.manager->writers() == 0 && state.manager->pins() == 0) {
-                for (int32_t s = 0; s < cache_cap; ++s) {
-                    if (state.manager->is_backed(s) && !state.manager->slot_owner(s).request) {
-                        free_dec_slots.push_back(s);
-                    }
-                }
-            }
-        } else {
-            for (int32_t e = 0; e < n_expert; ++e) {
-                const int32_t s = cached_slot(state, e, true);
-                if (s >= 0 && s < state.window_width && state.window_slot_backed(s)) {
-                    if (state.shared_binding_base && state.k8_group_width > 0) {
-                        const int32_t g = s / state.k8_group_width;
-                        const auto * sh = (g >= 0 && (size_t) g < state.shared_chunks.size())
-                            ? state.shared_chunks[(size_t) g] : nullptr;
-                        if (!sh || sh->owners[(size_t) (s % state.k8_group_width)].load() !=
-                                   state.shared_binding_base + g) {
-                            continue;
-                        }
-                    }
-                    dec_resident[(size_t) e] = s;
-                }
-            }
-            if (allow_cold_fill) {
-                for (int32_t s = 0; s < cache_cap; ++s) {
-                    if (!state.window_slot_backed(s) || state.slot_to_expert[(size_t) s] != kSlotFree) {
-                        continue;
-                    }
-                    if (state.shared_binding_base && state.k8_group_width > 0) {
-                        const int32_t g = s / state.k8_group_width;
-                        const auto * sh = (g >= 0 && (size_t) g < state.shared_chunks.size())
-                            ? state.shared_chunks[(size_t) g] : nullptr;
-                        if (!sh) continue;
-                        const int32_t own = sh->owners[(size_t) (s % state.k8_group_width)].load();
-                        if (own != 0 && own != state.shared_binding_base + g) continue;
-                    }
-                    free_dec_slots.push_back(s);
-                }
-            }
-        }
+        llama_moe::snapshot_shared_pf_decode_state(
+            dec_reuse_ctx, n_expert, cache_cap, allow_cold_fill,
+            [&](int32_t slot) { return state.window_slot_backed(slot); },
+            dec_resident, free_dec_slots);
     }
 
     std::vector<std::pair<int32_t, int32_t>> pending_pairs;
@@ -1167,7 +1135,6 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         int32_t expert;
         int32_t logical_slot;
         int32_t dec_slot;
-        bool    claimed_physical;
         llama_moe::slot_manager::result managed;
         moe_handoff_context ctx;
     };
@@ -1175,20 +1142,6 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     auto rollback_cold_job_locked = [&](const cold_job & job) {
         if (state.manager) {
             finish_managed(state, job.managed.request, job.ctx, false);
-        } else {
-            if (job.dec_slot >= 0 && (size_t) job.dec_slot < state.slot_to_expert.size() &&
-                state.slot_to_expert[(size_t) job.dec_slot] == kSlotPending) {
-                state.slot_to_expert[(size_t) job.dec_slot] = kSlotFree;
-            }
-            if (job.claimed_physical && state.shared_binding_base && state.k8_group_width > 0) {
-                const int32_t g = job.dec_slot / state.k8_group_width;
-                auto * sh = (g >= 0 && (size_t) g < state.shared_chunks.size())
-                    ? state.shared_chunks[(size_t) g] : nullptr;
-                if (sh) {
-                    sh->release((size_t) (job.dec_slot % state.k8_group_width),
-                                state.shared_binding_base + g);
-                }
-            }
         }
     };
     struct cold_jobs_rollback_guard {
@@ -1214,33 +1167,25 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             lk.lock();
         }
         for (const auto & cf : plan.cold_dec_fills) {
-            if (state.manager) {
-                auto ctx = handoff_thread.context;
-                ctx.source = "prewarm";
-                ctx.domain = "window";
-                auto res = state.manager->acquire_free_no_evict(
-                    cf.expert, { graph_epoch, 0 }, llama_moe::slot_manager::origin::prewarm, true);
-                if (res.owner && res.request.slot >= 0) {
-                    cold_jobs.push_back({ cf.expert, cf.logical_slot, res.request.slot, false, res, ctx });
-                } else if (res.request.slot >= 0 &&
-                           res.action == llama_moe::slot_manager::outcome::reused &&
-                           publish_pf_route_to_decode(state, il, cf.logical_slot, res.request.slot)) {
-                    notify_ready(cf.logical_slot);
-                } else {
-                    fallback_to_delta.push_back({ cf.expert, cf.logical_slot, plan.next_delta_cursor++ });
-                }
+            if (!state.manager) {
+                fallback_to_delta.push_back({ cf.expert, cf.logical_slot, plan.next_delta_cursor++ });
+                continue;
+            }
+            auto ctx = handoff_thread.context;
+            ctx.source = "prewarm";
+            ctx.domain = "window";
+            auto res = state.manager->acquire_free_no_evict(
+                cf.expert, { graph_epoch, 0 }, llama_moe::slot_manager::origin::prewarm, true);
+            if (res.owner && res.request.slot >= 0) {
+                cold_jobs.push_back({ cf.expert, cf.logical_slot, res.request.slot, res, ctx });
+            } else if (res.request.slot >= 0 &&
+                       res.action == llama_moe::slot_manager::outcome::reused &&
+                       state.manager->is_backed(res.request.slot) &&
+                       state.window_slot_backed(res.request.slot) &&
+                       publish_pf_route_to_decode(state, il, cf.logical_slot, res.request.slot)) {
+                notify_ready(cf.logical_slot);
             } else {
-                if (cf.target_slot >= 0 && cf.target_slot < cache_cap &&
-                    state.window_slot_backed(cf.target_slot) &&
-                    state.slot_to_expert[(size_t) cf.target_slot] == kSlotFree &&
-                    state.expert_to_slot[(size_t) cf.expert] < 0 &&
-                    state.claim_physical_slot(cf.target_slot)) {
-                    state.slot_to_expert[(size_t) cf.target_slot] = kSlotPending;
-                    cold_jobs.push_back({ cf.expert, cf.logical_slot, cf.target_slot,
-                                          state.shared_binding_base != 0, {}, {} });
-                } else {
-                    fallback_to_delta.push_back({ cf.expert, cf.logical_slot, plan.next_delta_cursor++ });
-                }
+                fallback_to_delta.push_back({ cf.expert, cf.logical_slot, plan.next_delta_cursor++ });
             }
         }
     }
@@ -1317,15 +1262,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             size_t filled = 0;
             for (size_t idx = 0; idx < cold_jobs.size(); ++idx) {
                 auto & job = cold_jobs[idx];
-                if (cf_ok[idx]) {
-                    if (state.manager) {
-                        finish_managed(state, job.managed.request, job.ctx, true);
-                    } else {
-                        // Publish directly into Decode's live slot map (preserved across Prefill -> Decode).
-                        state.slot_to_expert[(size_t) job.dec_slot] = job.expert;
-                        state.expert_to_slot[(size_t) job.expert] = job.dec_slot;
-                        state.slot_age[(size_t) job.dec_slot] = state.touch_age();
-                    }
+                if (cf_ok[idx] && state.manager) {
+                    finish_managed(state, job.managed.request, job.ctx, true);
                     if (publish_pf_route_to_decode(state, il, job.logical_slot, job.dec_slot)) {
                         notify_ready(job.logical_slot);
                         ++filled;
