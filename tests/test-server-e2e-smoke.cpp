@@ -9,7 +9,8 @@
 //   Case 1: Multi-turn chat + prefix cache hit (n_past > 0) + temp=0/seed=42 determinism
 //           over real HTTP (/health, /v1/chat/completions, /completion, /slots/:id?action=erase).
 //   Case 2: --kv-paged on-demand page growth + multi-turn consistency + idle/erase auto-trim
-//           reclamation (Llama multi-slot + Qwen4 hybrid smoke with IDLE_EVICT extension hook).
+//           reclamation (Llama multi-slot + Qwen4 hybrid smoke + Case 2C IDLE_EVICT HTTP
+//           multi-turn auto-restore and missing/corrupted backing-file graceful degradation).
 //   Case 3: Speculative decoding end-to-end (target + draft synthetic GGUF pair), verifying
 //           temp=0 token-for-token mathematical equivalence against pure target on both
 //           cold prompts and prefix-cached follow-up turns (low-accept & high-accept drafts).
@@ -619,6 +620,68 @@ json sync_and_get_slots(httplib::Client & cli) {
     return slots;
 }
 
+bool wait_all_slots_idle(httplib::Client & cli, size_t expected_slots = 0) {
+    for (int attempt = 0; attempt < 60; ++attempt) {
+        int st = 0;
+        json slots = http_get_json(cli, "/slots", &st);
+        if (st == 200 && slots.is_array() && (expected_slots == 0 || slots.size() == expected_slots)) {
+            bool busy = false;
+            for (const auto & s : slots) {
+                if (s.value("is_processing", false)) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) {
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+std::string find_idle_offload_file(const std::string & dir) {
+    DIR * d = ::opendir(dir.c_str());
+    if (!d) {
+        return "";
+    }
+    std::string found;
+    while (struct dirent * ent = ::readdir(d)) {
+        if (std::strncmp(ent->d_name, "llama_kv_idle_", 14) == 0) {
+            found = dir + "/" + ent->d_name;
+            break;
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+int count_idle_offload_files(const std::string & dir) {
+    DIR * d = ::opendir(dir.c_str());
+    if (!d) {
+        return 0;
+    }
+    int count = 0;
+    while (struct dirent * ent = ::readdir(d)) {
+        if (std::strncmp(ent->d_name, "llama_kv_idle_", 14) == 0) {
+            ++count;
+        }
+    }
+    ::closedir(d);
+    return count;
+}
+
+std::vector<int32_t> tokenize_via_http(httplib::Client & cli, const std::string & text, bool add_special) {
+    int st = 0;
+    json resp = http_post_json(cli, "/tokenize", {
+        {"content", text},
+        {"add_special", add_special},
+    }, &st);
+    CHECK_MSG(st == 200, "POST /tokenize status=" + std::to_string(st));
+    return extract_tokens(resp);
+}
+
 // ---------------------------------------------------------------------------
 // Case 1: Multi-turn continuation + Prefix Cache hit (n_past > 0) + determinism
 // ---------------------------------------------------------------------------
@@ -755,7 +818,8 @@ void test_case1_multiturn_prefix_cache_and_determinism(
 void test_case2_kv_paged_growth_and_idle_trim(
         const std::string & llama_gguf,
         const std::string & qwen4_gguf,
-        const std::string & slot_dir) {
+        const std::string & slot_dir,
+        const std::string & offload_dir) {
     std::printf("\n[Case 2] --kv-paged on-demand growth, multi-turn consistency, and idle/erase auto-trim...\n");
 
     // Measure baseline non-paged full KV bytes for 1024-token context
@@ -901,8 +965,6 @@ void test_case2_kv_paged_growth_and_idle_trim(
     }
 
     // 2B. Tiny Qwen4 hybrid (3 GDN + 1 Full-Attn) --kv-paged multi-turn HTTP smoke.
-    // Extension point: once server-side IDLE_EVICT resume recovery is wired for hybrid
-    // recurrent+KV caches, add an idle-evict -> HTTP resume turn check directly below.
     {
         EmbeddedHttpServer srv({
             "llama-server", "-m", qwen4_gguf,
@@ -963,6 +1025,196 @@ void test_case2_kv_paged_growth_and_idle_trim(
 
         std::printf("  Qwen4 hybrid paged HTTP smoke: T1->T2(cache=%d)->erase->T3(exact match) PASS\n",
                     q4_t2["timings"].value("cache_n", 0));
+    }
+
+    // 2C. Qwen4 hybrid (3 GDN + 1 Full-Attn) IDLE_EVICT HTTP multi-turn E2E regression:
+    //     - 2C-1: Normal auto-restore after llama_context_kv_flash_offload(ctx, true)
+    //             (verifies HTTP 200, 0 SIGABRT, cache_n > 0, token-exact match vs un-evicted ref).
+    //     - 2C-2: Graceful degradation when IDLE_EVICT backing file is deleted or truncated
+    //             (verifies HTTP 200, 0 SIGABRT, clean re-prefill cache_n == 0, token-exact match).
+    {
+        constexpr int kPredict = 10;
+        const std::vector<std::string> q4_argv = {
+            "llama-server", "-m", qwen4_gguf,
+            "-c", "512", "--parallel", "1",
+            "--kv-paged", "--kv-page-size", "64", "--kv-paged-init-pages", "1",
+            "-fa", "on",
+            "--slots", "--metrics", "--slot-save-path", slot_dir,
+            "--no-warmup", "-ngl", "0", "-t", "1",
+        };
+
+        // Build ~70-token Turn 1 prompt so Qwen4 hybrid crosses a 64-token KV page boundary
+        // even before Turn 1 finishes, exercising multi-page + recurrent GDN IDLE_EVICT.
+        const std::string p1_str =
+            "alpha beta gamma delta paged context memory check server client status "
+            "hello world query reply token stream cache prefix alpha beta gamma delta "
+            "paged context memory check server client status hello world ";
+        const std::string s2_str = "turn two query reply check ";
+        const std::string s3_str = "turn three follow up status check ";
+
+        auto run_tok_cmpl = [&](httplib::Client & cli, const std::vector<int32_t> & prompt_toks, const char * label) -> json {
+            int st = 0;
+            json resp = http_post_json(cli, "/completion", {
+                {"prompt", prompt_toks},
+                {"n_predict", kPredict},
+                {"temperature", 0.0},
+                {"seed", 42},
+                {"cache_prompt", true},
+                {"return_tokens", true},
+                {"ignore_eos", true},
+                {"id_slot", 0},
+            }, &st);
+            CHECK_MSG(st == 200, std::string(label) + " status=" + std::to_string(st));
+            REQUIRE(resp.contains("timings"), std::string(label) + " missing timings");
+            CHECK_MSG(resp["timings"].value("predicted_n", 0) == kPredict,
+                      std::string(label) + " predicted_n=" + std::to_string(resp["timings"].value("predicted_n", 0)));
+            return resp;
+        };
+
+        // Reference un-evicted baseline across Turn 1 -> Turn 2 -> Turn 3
+        std::vector<int32_t> toks_t1;
+        std::vector<int32_t> toks_t2;
+        std::vector<int32_t> toks_t3;
+        std::vector<int32_t> ref_t1_toks;
+        std::vector<int32_t> ref_t2_toks;
+        std::vector<int32_t> ref_t3_toks;
+        std::string ref_t1_content;
+        std::string ref_t2_content;
+        std::string ref_t3_content;
+        int ref_t2_cache_n = 0;
+        int ref_t3_cache_n = 0;
+        {
+            EmbeddedHttpServer srv_ref(q4_argv);
+            auto cli_ref = srv_ref.make_client();
+
+            toks_t1 = tokenize_via_http(cli_ref, p1_str, /*add_special=*/true);
+            const auto toks_s2 = tokenize_via_http(cli_ref, s2_str, /*add_special=*/false);
+            const auto toks_s3 = tokenize_via_http(cli_ref, s3_str, /*add_special=*/false);
+            REQUIRE(toks_t1.size() > 64, "Case 2C Turn 1 prompt should span >1 KV page (64 tokens)");
+
+            json ref_t1 = run_tok_cmpl(cli_ref, toks_t1, "Case 2C ref T1");
+            ref_t1_toks    = extract_tokens(ref_t1);
+            ref_t1_content = ref_t1.value("content", "");
+            CHECK(static_cast<int>(ref_t1_toks.size()) == kPredict);
+
+            toks_t2 = toks_t1;
+            toks_t2.insert(toks_t2.end(), ref_t1_toks.begin(), ref_t1_toks.end());
+            toks_t2.insert(toks_t2.end(), toks_s2.begin(), toks_s2.end());
+
+            json ref_t2 = run_tok_cmpl(cli_ref, toks_t2, "Case 2C ref T2");
+            ref_t2_toks    = extract_tokens(ref_t2);
+            ref_t2_content = ref_t2.value("content", "");
+            ref_t2_cache_n = ref_t2["timings"].value("cache_n", 0);
+            CHECK_MSG(ref_t2_cache_n > 0, "Case 2C ref T2 expected cache_n > 0");
+
+            toks_t3 = toks_t2;
+            toks_t3.insert(toks_t3.end(), ref_t2_toks.begin(), ref_t2_toks.end());
+            toks_t3.insert(toks_t3.end(), toks_s3.begin(), toks_s3.end());
+
+            json ref_t3 = run_tok_cmpl(cli_ref, toks_t3, "Case 2C ref T3");
+            ref_t3_toks    = extract_tokens(ref_t3);
+            ref_t3_content = ref_t3.value("content", "");
+            ref_t3_cache_n = ref_t3["timings"].value("cache_n", 0);
+            CHECK_MSG(ref_t3_cache_n > 0, "Case 2C ref T3 expected cache_n > 0");
+        }
+
+        // Subject server: real HTTP multi-turn + IDLE_EVICT normal restore & missing/corrupt file recovery
+        {
+            EmbeddedHttpServer srv(q4_argv);
+            llama_context * lctx = srv.ctx_server.get_llama_context();
+            REQUIRE(lctx != nullptr, "Case 2C llama_context");
+            llama_memory_t mem = llama_get_memory(lctx);
+            REQUIRE(mem != nullptr, "Case 2C llama_memory");
+            llama_context_set_kv_offload_dir(lctx, offload_dir.c_str());
+
+            auto cli = srv.make_client();
+
+            auto trigger_idle_evict = [&](const char * phase) {
+                CHECK_MSG(wait_all_slots_idle(cli, 1), std::string(phase) + " wait_all_slots_idle");
+                const size_t freed = llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true);
+                CHECK_MSG(freed > 0, std::string(phase) + " expected kv_flash_offload freed > 0");
+                CHECK_MSG(llama_memory_is_evicted(mem), std::string(phase) + " expected llama_memory_is_evicted == true");
+                CHECK_MSG(llama_memory_seq_pos_min(mem, 0) == -1,
+                          std::string(phase) + " expected llama_memory_seq_pos_min == -1 while evicted");
+                CHECK_MSG(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT,
+                          std::string(phase) + " expected kv_offload_mode == IDLE_EVICT");
+            };
+
+            // Turn 1: populate prefix cache over real HTTP
+            json got_t1 = run_tok_cmpl(cli, toks_t1, "Case 2C T1");
+            CHECK(extract_tokens(got_t1) == ref_t1_toks);
+            CHECK(got_t1.value("content", "") == ref_t1_content);
+
+            // 2C-1: Trigger IDLE_EVICT -> HTTP Turn 2 auto-restores with prefix cache hit (cache_n > 0)
+            trigger_idle_evict("Case 2C-1");
+            CHECK_MSG(count_idle_offload_files(offload_dir) == 1, "Case 2C-1 expected 1 idle backing file");
+
+            json got_t2 = run_tok_cmpl(cli, toks_t2, "Case 2C-1 T2");
+            const int t2_cache_n = got_t2["timings"].value("cache_n", 0);
+            CHECK_MSG(t2_cache_n > 0, "Case 2C-1 expected prefix cache hit (cache_n > 0), got " + std::to_string(t2_cache_n));
+            CHECK_MSG(t2_cache_n == ref_t2_cache_n,
+                      "Case 2C-1 expected prefix cache parity with un-evicted reference (" +
+                      std::to_string(t2_cache_n) + " vs " + std::to_string(ref_t2_cache_n) + ")");
+            CHECK(extract_tokens(got_t2) == ref_t2_toks);
+            CHECK(got_t2.value("content", "") == ref_t2_content);
+
+            CHECK(wait_all_slots_idle(cli, 1));
+            CHECK(!llama_memory_is_evicted(mem));
+            CHECK(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+
+            // 2C-2a: Trigger IDLE_EVICT -> delete backing file -> HTTP Turn 3 degrades gracefully (cache_n == 0)
+            trigger_idle_evict("Case 2C-2a");
+            const std::string idle_file_del = find_idle_offload_file(offload_dir);
+            REQUIRE(!idle_file_del.empty(), "Case 2C-2a idle backing file not found");
+            REQUIRE(std::remove(idle_file_del.c_str()) == 0, "Case 2C-2a failed to delete idle backing file");
+
+            json got_t3_del = run_tok_cmpl(cli, toks_t3, "Case 2C-2a T3 (deleted file)");
+            const int t3_del_cache_n = got_t3_del["timings"].value("cache_n", -1);
+            CHECK_MSG(t3_del_cache_n == 0,
+                      "Case 2C-2a expected graceful re-prefill (cache_n == 0), got " + std::to_string(t3_del_cache_n));
+            CHECK(extract_tokens(got_t3_del) == ref_t3_toks);
+            CHECK(got_t3_del.value("content", "") == ref_t3_content);
+
+            CHECK(wait_all_slots_idle(cli, 1));
+            CHECK(!llama_memory_is_evicted(mem));
+            CHECK(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+
+            // 2C-2b: Trigger IDLE_EVICT -> truncate backing file mid-body -> HTTP Turn 3 degrades gracefully (cache_n == 0)
+            trigger_idle_evict("Case 2C-2b");
+            const std::string idle_file_corrupt = find_idle_offload_file(offload_dir);
+            REQUIRE(!idle_file_corrupt.empty(), "Case 2C-2b idle backing file not found");
+            struct stat st_corrupt{};
+            REQUIRE(::stat(idle_file_corrupt.c_str(), &st_corrupt) == 0 && st_corrupt.st_size > 256,
+                    "Case 2C-2b expected idle backing file > 256 bytes");
+            REQUIRE(::truncate(idle_file_corrupt.c_str(), st_corrupt.st_size / 2) == 0,
+                    "Case 2C-2b failed to truncate idle backing file");
+
+            json got_t3_corrupt = run_tok_cmpl(cli, toks_t3, "Case 2C-2b T3 (truncated file)");
+            const int t3_corrupt_cache_n = got_t3_corrupt["timings"].value("cache_n", -1);
+            CHECK_MSG(t3_corrupt_cache_n == 0,
+                      "Case 2C-2b expected graceful re-prefill (cache_n == 0), got " + std::to_string(t3_corrupt_cache_n));
+            CHECK(extract_tokens(got_t3_corrupt) == ref_t3_toks);
+            CHECK(got_t3_corrupt.value("content", "") == ref_t3_content);
+
+            CHECK(wait_all_slots_idle(cli, 1));
+            CHECK(!llama_memory_is_evicted(mem));
+            CHECK(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+
+            // Confirm /metrics and /health remain clean after recovery
+            auto metrics_res = cli.Get("/metrics");
+            REQUIRE(metrics_res != nullptr, "Case 2C GET /metrics failed");
+            CHECK(metrics_res->status == 200);
+            int health_st = 0;
+            json health = http_get_json(cli, "/health", &health_st);
+            CHECK(health_st == 200 && health.value("status", "") == "ok");
+
+            std::printf("  Qwen4 hybrid IDLE_EVICT HTTP E2E (Case 2C): T1->evict->T2(cache=%d, exact)->evict+del->T3(cache=%d, exact)->evict+trunc->T3(cache=%d, exact) PASS\n",
+                        t2_cache_n, t3_del_cache_n, t3_corrupt_cache_n);
+        }
+
+        // Verify zero leaked backing files remain after server teardown
+        CHECK_MSG(count_idle_offload_files(offload_dir) == 0,
+                  "Case 2C leaked idle offload backing files in " + offload_dir);
     }
 }
 
@@ -1368,6 +1620,8 @@ int main() {
     TempDirGuard tmp_guard(tmp_root);
     const std::string slot_dir = tmp_root + "/slots";
     ::mkdir(slot_dir.c_str(), 0755);
+    const std::string offload_dir = tmp_root + "/kv-offload";
+    ::mkdir(offload_dir.c_str(), 0700);
 
     try {
         const std::string target_gguf = write_synthetic_llama_gguf(tmp_root + "/tiny-llama-target.gguf", /*n_layer=*/2, /*n_ctx_train=*/2048, /*seed=*/42);
@@ -1380,7 +1634,7 @@ int main() {
                     get_file_size_bytes(qwen4_gguf) / 1024);
 
         test_case1_multiturn_prefix_cache_and_determinism(target_gguf, slot_dir);
-        test_case2_kv_paged_growth_and_idle_trim(target_gguf, qwen4_gguf, slot_dir);
+        test_case2_kv_paged_growth_and_idle_trim(target_gguf, qwen4_gguf, slot_dir, offload_dir);
         test_case3_speculative_decoding_equivalence(target_gguf, draft_gguf);
         test_case4_edge_cases_errors_and_cancellation(target_gguf, slot_dir);
     } catch (const std::exception & e) {
