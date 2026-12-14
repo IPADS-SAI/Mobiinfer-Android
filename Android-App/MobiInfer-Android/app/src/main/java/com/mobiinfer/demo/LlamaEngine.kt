@@ -170,6 +170,10 @@ class LlamaEngine private constructor(
         const val PRESSURE_NEED_MB = 400
         const val PRESSURE_STANDALONE_NEED_MB = 70
         const val PRESSURE_COOLDOWN_MS = 500
+        // Sentinel thresholds instructing nativePressureStep() to run Tier 1+2
+        // background idle KV Flash offload ONLY (strictly zero MoE slot shrink).
+        const val PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB = -1
+        const val PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB = -1
 
         const val MIN_IMAGE_GEN_SIDE = ModelPrefsStore.MIN_IMAGE_GEN_SIDE
         const val MAX_IMAGE_GEN_SIDE = ModelPrefsStore.MAX_IMAGE_GEN_SIDE
@@ -1403,6 +1407,8 @@ class LlamaEngine private constructor(
     private var loadedElasticResize = false
     @Volatile
     private var loadedKvPaged = false
+    @Volatile
+    private var loadedContextSize = 0
 
     private val pressureController: MemoryPressureController by lazy {
         MemoryPressureController(
@@ -1412,6 +1418,7 @@ class LlamaEngine private constructor(
             isModelReadyState = { _state.value is LlamaState.ModelReady },
             isElasticResizeEnabled = { loadedElasticResize },
             isKvPagedActive = { loadedKvPaged },
+            loadedContextSize = { loadedContextSize },
             nativePressureStep = ::nativePressureStep,
             nativePressureNotify = ::nativePressureNotify,
             nativeSetElasticCoResident = ::nativeSetElasticCoResident,
@@ -1744,6 +1751,7 @@ class LlamaEngine private constructor(
                 val elasticEnabled = isElasticResizeEnabled(context)
                 val requestedContextSize = getContextSize(context)
                 loadedElasticResize = elasticEnabled
+                loadedContextSize = requestedContextSize
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
@@ -1788,6 +1796,18 @@ class LlamaEngine private constructor(
                 withNativeTimeout("prepare resources", PREPARE_TIMEOUT_SECONDS) { prepare() }.let {
                     if (it != 0) throw modelLoadFailure("Failed to prepare resources (code: $it)${nativeErrorSuffix()}")
                 }
+                val authoritativeKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
+                    statsJson = runCatching { nativeMoeStats() }.getOrNull(),
+                    fallback = requestedContextSize > DEFAULT_CONTEXT_SIZE,
+                )
+                if (authoritativeKvPaged != loadedKvPaged) {
+                    Log.i(
+                        TAG,
+                        "Authoritative native kv_paged_active=$authoritativeKvPaged " +
+                            "(overriding ctx=$requestedContextSize heuristic=$loadedKvPaged)"
+                    )
+                }
+                loadedKvPaged = authoritativeKvPaged
                 val actualBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(getActiveBackend())
                 val actualDesc = runCatching { nativeGetBackendDescription() }
@@ -2188,6 +2208,9 @@ class LlamaEngine private constructor(
     private suspend fun consumePendingPressure() =
         pressureController.consumePendingPressure()
 
+    fun onForeground() =
+        pressureController.onForeground()
+
     fun updateElasticCoResidency(coResident: Boolean) =
         pressureController.updateElasticCoResidency(coResident)
 
@@ -2198,6 +2221,7 @@ class LlamaEngine private constructor(
         pressureController.detach()
         loadedElasticResize = false
         loadedKvPaged = false
+        loadedContextSize = 0
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
@@ -2385,6 +2409,7 @@ class LlamaEngine private constructor(
             pressureController.shutdown()
             loadedElasticResize = false
             loadedKvPaged = false
+            loadedContextSize = 0
             _readyForSystemPrompt = false
             appliedSystemPrompt = null
             _mmprojLoaded = false

@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +41,7 @@ internal class MemoryPressureController(
     private val isModelReadyState: () -> Boolean,
     private val isElasticResizeEnabled: () -> Boolean,
     private val isKvPagedActive: () -> Boolean,
+    private val loadedContextSize: () -> Int = { 0 },
     private val nativePressureStep: (lowMb: Int, highMb: Int, needMb: Int, cooldownMs: Int, requestedAtMs: Long) -> LongArray,
     private val nativePressureNotify: (requestedAtMs: Long) -> Unit,
     private val nativeSetElasticCoResident: (coResident: Boolean) -> Unit,
@@ -53,6 +55,7 @@ internal class MemoryPressureController(
     private val watchPollIntervalMs: Long = 100L,
     private val stepCooldownMs: Int = LlamaEngine.PRESSURE_COOLDOWN_MS,
     private val retryExtraDelayMs: Long = 100L,
+    private val bgIdleKvOffloadDebounceMs: Long = BG_IDLE_KV_OFFLOAD_DEBOUNCE_MS,
     private val logInfo: (String) -> Unit = { msg -> Log.i(TAG, msg) },
     private val logWarn: (String, Throwable?) -> Unit = { msg, t ->
         if (t != null) Log.w(TAG, msg, t) else Log.w(TAG, msg)
@@ -64,6 +67,20 @@ internal class MemoryPressureController(
 
     companion object {
         private const val TAG = "MemoryPressureCtrl"
+        internal const val BG_IDLE_KV_OFFLOAD_DEBOUNCE_MS = 5_000L
+        internal const val BG_IDLE_KV_MIN_CONTEXT_SIZE = 16_384
+        private val KV_PAGED_ACTIVE_REGEX = Regex(""""kv_paged_active"\s*:\s*(true|false)""")
+
+        /**
+         * Extracts the authoritative native `kv_paged_active` flag from the JSON
+         * returned by `nativeMoeStats()`, falling back to [fallback] only when
+         * the field is absent or unreadable.
+         */
+        internal fun parseKvPagedActiveFromStats(statsJson: String?, fallback: Boolean): Boolean {
+            if (statsJson.isNullOrBlank()) return fallback
+            val match = KV_PAGED_ACTIVE_REGEX.find(statsJson) ?: return fallback
+            return match.groupValues[1] == "true"
+        }
 
         internal fun readProcMemAvailableMb(): Int {
             return try {
@@ -101,10 +118,19 @@ internal class MemoryPressureController(
     private var elasticCoResident = false
 
     @Volatile
+    private var inBackgroundUiHidden = false
+
+    @Volatile
+    private var bgIdleKvOffloaded = false
+
+    @Volatile
     private var coResidentWatchJob: Job? = null
 
     @Volatile
     private var elasticCheckJob: Job? = null
+
+    @Volatile
+    private var bgIdleKvOffloadJob: Job? = null
 
     internal val isWatcherActive: Boolean
         get() = coResidentWatchJob?.isActive == true
@@ -112,14 +138,35 @@ internal class MemoryPressureController(
     internal val isElasticCheckActive: Boolean
         get() = elasticCheckJob?.isActive == true
 
+    internal val isBgIdleKvOffloadPending: Boolean
+        get() = bgIdleKvOffloadJob?.isActive == true
+
+    internal val wasBgIdleKvOffloaded: Boolean
+        get() = bgIdleKvOffloaded
+
     internal val isWatchScopeActive: Boolean
         get() = watchScope.isActive
 
     internal fun isPressureMonitoringEnabled(): Boolean =
         isElasticResizeEnabled() || isKvPagedActive()
 
+    internal fun isBackgroundIdleKvOffloadEligible(): Boolean =
+        isKvPagedActive() || loadedContextSize() >= BG_IDLE_KV_MIN_CONTEXT_SIZE
+
+    private inline fun <T> runCatchingNonCancellation(block: () -> T): T? =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+
     override fun onPressureRequested(request: MoePressureRequest) {
         if (!nativeModelReady) return
+        if (request.reason == MoePressureReason.UI_HIDDEN) {
+            inBackgroundUiHidden = true
+        }
         if (request.reason.actionable) {
             runCatching { nativePressureNotify(request.requestedAtMs) }
         }
@@ -139,14 +186,42 @@ internal class MemoryPressureController(
         }
     }
 
+    fun onForeground() {
+        inBackgroundUiHidden = false
+        val cancelledPending = cancelBackgroundIdleKvOffload()
+        val wasOffloaded = bgIdleKvOffloaded
+        bgIdleKvOffloaded = false
+        if (cancelledPending) {
+            logInfo("Background UI_HIDDEN idle KV offload cancelled on foreground resume")
+        } else if (wasOffloaded) {
+            logInfo("Foreground resumed after background idle KV offload; KV will auto-restore on demand")
+        }
+    }
+
     fun onInferenceStarted() {
         inferenceActive = true
+        inBackgroundUiHidden = false
+        bgIdleKvOffloaded = false
         cancelElasticCheck()
+        if (cancelBackgroundIdleKvOffload()) {
+            logInfo("Background UI_HIDDEN idle KV offload cancelled on inference start")
+        }
     }
 
     suspend fun onInferenceFinished() {
         inferenceActive = false
-        runCatching { consumePendingPressure() }
+        try {
+            consumePendingPressure()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logWarn("consumePendingPressure failed after inference", e)
+        }
+        if (nativeModelReady && inBackgroundUiHidden && !bgIdleKvOffloaded &&
+            !isBgIdleKvOffloadPending && isBackgroundIdleKvOffloadEligible()
+        ) {
+            scheduleBackgroundIdleKvOffload(request = null)
+        }
         if (nativeModelReady && isPressureMonitoringEnabled()) {
             triggerElasticCheck(elasticCoResident, "post_generate")
         }
@@ -158,6 +233,24 @@ internal class MemoryPressureController(
         val epoch = pressureEpoch
         if (epoch <= 0L) return
         val request = MoeMemoryPressure.takeIfCurrent(epoch) ?: return
+        if (request.reason == MoePressureReason.UI_HIDDEN) {
+            if (!inBackgroundUiHidden) {
+                logInfo(
+                    "MoE UI_HIDDEN hint skipped (already returned to foreground): " +
+                        "id=${request.id} epoch=${request.epoch}"
+                )
+                return
+            }
+            if (isBackgroundIdleKvOffloadEligible()) {
+                scheduleBackgroundIdleKvOffload(request)
+            } else {
+                logInfo(
+                    "MoE pressure hint consumed without budget action: " +
+                        "id=${request.id} reason=${request.reason} epoch=${request.epoch}"
+                )
+            }
+            return
+        }
         if (!request.reason.actionable) {
             logInfo(
                 "MoE pressure hint consumed without budget action: " +
@@ -169,7 +262,7 @@ internal class MemoryPressureController(
             MoeMemoryPressure.requeue(request)
             return
         }
-        val handled = runCatching { nativePressureHandledAtMs() }.getOrDefault(0L)
+        val handled = runCatchingNonCancellation { nativePressureHandledAtMs() } ?: 0L
         if (handled >= request.requestedAtMs) {
             logInfo(
                 "MoE pressure request id=${request.id} already handled on the " +
@@ -190,6 +283,8 @@ internal class MemoryPressureController(
                 stepCooldownMs,
                 request.requestedAtMs,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             logError("MoE pressure step failed (id=${request.id})", e)
             return
@@ -217,6 +312,99 @@ internal class MemoryPressureController(
         )
         if (busy) {
             MoeMemoryPressure.requeue(request)
+        }
+    }
+
+    private fun scheduleBackgroundIdleKvOffload(request: MoePressureRequest?) {
+        if (!nativeModelReady || inferenceActive || !inBackgroundUiHidden ||
+            bgIdleKvOffloaded || !isBackgroundIdleKvOffloadEligible()
+        ) {
+            return
+        }
+        val scheduledEpoch = pressureEpoch
+        if (scheduledEpoch <= 0L) return
+        synchronized(jobLock) {
+            if (!watchScope.isActive) return
+            bgIdleKvOffloadJob?.cancel()
+            bgIdleKvOffloadJob = watchScope.launch {
+                val selfJob = coroutineContext[Job]
+                try {
+                    logInfo(
+                        "Background UI_HIDDEN idle KV offload scheduled " +
+                            "(debounce_ms=$bgIdleKvOffloadDebounceMs, epoch=$scheduledEpoch, " +
+                            "id=${request?.id ?: -1L})"
+                    )
+                    if (bgIdleKvOffloadDebounceMs > 0L) {
+                        delay(bgIdleKvOffloadDebounceMs)
+                    }
+                    if (!nativeModelReady || inferenceActive || !inBackgroundUiHidden ||
+                        bgIdleKvOffloaded || pressureEpoch != scheduledEpoch ||
+                        !isBackgroundIdleKvOffloadEligible()
+                    ) {
+                        return@launch
+                    }
+                    withContext(ownerDispatcher) {
+                        if (!nativeModelReady || inferenceActive || !inBackgroundUiHidden ||
+                            bgIdleKvOffloaded || !isModelReadyState() ||
+                            pressureEpoch != scheduledEpoch || !isBackgroundIdleKvOffloadEligible()
+                        ) {
+                            return@withContext
+                        }
+                        executeBackgroundIdleKvOffload(request)
+                    }
+                } finally {
+                    synchronized(jobLock) {
+                        if (bgIdleKvOffloadJob === selfJob) {
+                            bgIdleKvOffloadJob = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun executeBackgroundIdleKvOffload(request: MoePressureRequest?) {
+        val result = try {
+            nativePressureStep(
+                LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_LOW_MB,
+                LlamaEngine.PRESSURE_BG_IDLE_KV_OFFLOAD_HIGH_MB,
+                0,
+                0,
+                clockMs(),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logError("Background idle KV offload failed (id=${request?.id ?: -1L})", e)
+            return
+        }
+        if (result.size < 7) {
+            logWarn("Background idle KV offload returned malformed result size=${result.size}", null)
+            return
+        }
+        val executed = result[0] == 1L
+        val busy = result[1] == 1L
+        val deltaBytes = result[2]
+        val kvTrimmedBytes = if (result.size >= 10) result[7] else 0L
+        val kvOffloadedBytes = if (result.size >= 10) result[8] else 0L
+        val pressureTier = if (result.size >= 10) result[9] else 0L
+        if (executed && (kvOffloadedBytes > 0L || deltaBytes > 0L)) {
+            bgIdleKvOffloaded = true
+        }
+        logInfo(
+            "Background UI_HIDDEN idle KV offload done id=${request?.id ?: -1L} " +
+                "executed=$executed busy=$busy tier=$pressureTier delta_bytes=$deltaBytes " +
+                "kv_trimmed_bytes=$kvTrimmedBytes kv_offloaded_bytes=$kvOffloadedBytes"
+        )
+    }
+
+    private fun cancelBackgroundIdleKvOffload(): Boolean {
+        synchronized(jobLock) {
+            val job = bgIdleKvOffloadJob
+            val wasActive = job?.isActive == true
+            job?.cancel()
+            bgIdleKvOffloadJob = null
+            return wasActive
         }
     }
 
@@ -321,13 +509,14 @@ internal class MemoryPressureController(
                 (lastWindowBytes != 0L || lastPressureTier < 2L)
             val hasElasticWindowToGrow = elasticEnabled &&
                 (lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
-            val needGrow = availMb >= LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
+            val needGrow = !(inBackgroundUiHidden && bgIdleKvOffloaded) &&
+                availMb >= LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
                 nowMs >= growBackoffUntilMs &&
                 (lastKvOffloadedBytes != 0L || hasElasticWindowToGrow)
             if (!needShrink && !needGrow) continue
             val res = withContext(ownerDispatcher) {
                 if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
-                runCatching {
+                runCatchingNonCancellation {
                     nativePressureStep(
                         LlamaEngine.PRESSURE_LOW_MB,
                         LlamaEngine.PRESSURE_HIGH_MB,
@@ -335,7 +524,7 @@ internal class MemoryPressureController(
                         stepCooldownMs,
                         nowMs,
                     )
-                }.getOrNull()
+                }
             } ?: continue
             if (res.size >= 7) {
                 if (res[0] != 0L) {
@@ -409,6 +598,9 @@ internal class MemoryPressureController(
     fun updateElasticCoResidency(coResident: Boolean) {
         val changed = elasticCoResident != coResident
         elasticCoResident = coResident
+        if (!coResident) {
+            onForeground()
+        }
         if (isNativeLoaded()) {
             runCatching { nativeSetElasticCoResident(coResident) }
         }
@@ -451,9 +643,9 @@ internal class MemoryPressureController(
         val lowMb = if (coResident) LlamaEngine.PRESSURE_LOW_MB else LlamaEngine.PRESSURE_STANDALONE_LOW_MB
         val highMb = if (coResident) LlamaEngine.PRESSURE_HIGH_MB else LlamaEngine.PRESSURE_STANDALONE_HIGH_MB
         val needMb = if (coResident) LlamaEngine.PRESSURE_NEED_MB else LlamaEngine.PRESSURE_STANDALONE_NEED_MB
-        var result = runCatching {
+        var result = runCatchingNonCancellation {
             nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, nowMs)
-        }.getOrNull() ?: return
+        } ?: return
         val logResult: (LongArray) -> Unit = { r ->
             if (r.size >= 7 && r[2] != 0L) {
                 val kvTrim = if (r.size >= 10) r[7] else 0L
@@ -488,9 +680,9 @@ internal class MemoryPressureController(
                     return
                 }
                 val retryMs = clockMs()
-                result = runCatching {
+                result = runCatchingNonCancellation {
                     nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, retryMs)
-                }.getOrNull() ?: return
+                } ?: return
                 if (result.size < 7) break
                 logResult(result)
                 zeroDeltaStreak = if (result[2] == 0L) zeroDeltaStreak + 1 else 0
@@ -516,6 +708,9 @@ internal class MemoryPressureController(
         }
         nativeModelReady = false
         pressureEpoch = 0L
+        inBackgroundUiHidden = false
+        bgIdleKvOffloaded = false
+        cancelBackgroundIdleKvOffload()
         cancelElasticCheck()
         stopWatcher()
         if (isNativeLoaded()) {
