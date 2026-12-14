@@ -46,6 +46,10 @@ static inline bool htp_fusion_enabled(int flag) {
 // Set GGML_HEXAGON_FUSE_WNORM=0 to disable (kept for bisection).
 extern int opt_fuse_wnorm;
 
+// Opt-in via env, default ON: MoE Router 4->1 fusion (SOFT_MAX+TOP_K+GET_ROWS+ROWNORM[+SCALE] -> 1 op)
+// and Lookahead Multi-Source TOP_K+CONCAT[+CONT] -> 1 op. Set GGML_HEXAGON_FUSE_ROUTER=0 to bisect.
+extern int opt_fuse_router;
+
 bool htp_fusion_can_stack(const struct ggml_tensor * a);
 bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor * b);
 int  htp_fusion_max(const struct ggml_cgraph * graph, int idx);
@@ -61,5 +65,7 @@ bool htp_fusion_try_fuse_concat_cpy_ssm_conv(const struct ggml_hexagon_session *
 bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_dflash2_conv(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_top_k_mask(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_moe_router(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_topk_concat(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 
 #endif // HTP_FUSION_H
