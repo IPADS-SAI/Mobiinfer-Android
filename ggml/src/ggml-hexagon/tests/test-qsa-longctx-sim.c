@@ -1,0 +1,768 @@
+// Multi-arch Hexagon simulator (v73 / v79 / v81 --timing) numerical parity,
+// OOB/negative bounds guard, and pcycle benchmark for Qwen4 long-context QSA kernels:
+//   Part A: op_lightning_indexer (HVX + HMX) — UNIT_WEIGHTS|MASK_F32 (0, 1e9, -inf),
+//           UNIT_WEIGHTS|NO_MASK, tree_dirty (multi-stream), and legacy flags==0 regression.
+//   Part B: op_get_rows (HTP_GET_ROWS_KERNEL_MEAN_POOL) — F32 / F16 / Q8_0 k_all,
+//           r=4/8/16, multi-stream, OOB index guard, pcycle speedup vs unfused chain.
+//   Part C: op_get_rows (HTP_GET_ROWS_KERNEL_EXPAND_ADD) — F16 & F32 mask with -inf/1e9,
+//           score containing -inf/1e9, shared-score & parallel-rows modes, non-multiple n_kv,
+//           OOB index guard, pcycle speedup vs unfused transpose+get_rows+transpose+cast+add.
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <hexagon_standalone.h>
+#include <hexagon_sim_timer.h>
+
+#define GGML_COMMON_DECL_C
+#include "ggml-common.h"
+#include "hex-common.h"
+#include "hex-fastdiv.h"
+#include "htp-ops.h"
+#include "htp-tensor.h"
+#include "get-rows-ops.h"
+#include "lightning-indexer-ops.h"
+
+extern int op_lightning_indexer(struct htp_ops_context * octx);
+extern int op_get_rows(struct htp_ops_context * octx);
+
+static uint8_t * g_vtcm = NULL;
+static uint8_t   g_vtcm_cached[2u * 1024u * 1024u] __attribute__((aligned(4096)));
+static dma_queue g_dma[8];
+static struct htp_thread_trace g_trace[8];
+static struct htp_context g_ctx;
+
+static int g_failures = 0;
+
+#define CHECK(cond, fmt, ...)                                                               \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            printf("FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__);           \
+            g_failures++;                                                                   \
+        }                                                                                   \
+    } while (0)
+
+static void dma_reset_all(void) {
+    for (uint32_t i = 0; i < 8; ++i) {
+        g_dma[i].head = 0;
+        g_dma[i].tail = 0;
+    }
+}
+
+static void dma_check_balanced(const char * label) {
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (g_dma[i].head != g_dma[i].tail) {
+            printf("FAIL [dma_fifo %s]: worker %u exited with unbalanced DMA queue (head=%u tail=%u)\n",
+                   label, (unsigned) i, (unsigned) g_dma[i].head, (unsigned) g_dma[i].tail);
+            g_failures++;
+        }
+    }
+}
+
+void work_queue_run(struct work_queue * q, work_queue_func_t fn, void * data, unsigned int n_workers) {
+    (void) q;
+    for (unsigned int i = 0; i < n_workers; ++i) {
+        htp_thread_t th = { &g_dma[i], &g_trace[i] };
+        fn(&th, n_workers, i, data);
+    }
+}
+
+typedef struct {
+    const __fp16 *  qw;
+    const __fp16 *  gw;
+    const uint8_t * sc;
+    uint32_t        rt0;
+    uint32_t        n_rt;
+} sim_lid_hmx_job_seg_t;
+
+typedef struct {
+    sim_lid_hmx_job_seg_t seg[HTP_LID_HMX_MAX_QSETS];
+    uint32_t              n_seg;
+    const __fp16 *        k_t;
+    const uint8_t *       sc_id;
+    __fp16 *              s;
+    __fp16 *              o;
+    uint32_t              n_ch;
+    uint32_t              n_u;
+    uint32_t              n_dot;
+    uint32_t              n_head;
+    uint32_t              n_sg;
+} sim_lid_hmx_job_t;
+
+static void sim_hmx_tile_mm(
+    const __fp16 * a_tiles, const __fp16 * b_tiles, uint32_t n_k,
+    const uint8_t * sc_bytes, bool relu_pos, __fp16 * out_tile) {
+    float sc[32];
+    const __fp16 * sc_h = (const __fp16 *) sc_bytes;
+    for (uint32_t c = 0; c < 32; ++c) {
+        sc[c] = (float) sc_h[2 * c];
+    }
+    float acc[32][32];
+    memset(acc, 0, sizeof(acc));
+    float af[32][32];
+    float bf[32][32];
+    for (uint32_t kt = 0; kt < n_k; ++kt) {
+        const __fp16 * at = a_tiles + (size_t) kt * 1024u;
+        const __fp16 * bt = b_tiles + (size_t) kt * 1024u;
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t rp = (r >> 1) * 64u + (r & 1u);
+            for (uint32_t k = 0; k < 32; ++k) {
+                af[r][k] = (float) at[rp + k * 2u];
+                bf[r][k] = (float) bt[rp + k * 2u];
+            }
+        }
+        for (uint32_t r = 0; r < 32; ++r) {
+            for (uint32_t k = 0; k < 32; ++k) {
+                const float av = af[r][k];
+                if (av == 0.0f) continue;
+                for (uint32_t c = 0; c < 32; ++c) {
+                    acc[r][c] += av * bf[k][c];
+                }
+            }
+        }
+    }
+    for (uint32_t r = 0; r < 32; ++r) {
+        const uint32_t rp = (r >> 1) * 64u + (r & 1u);
+        for (uint32_t c = 0; c < 32; ++c) {
+            float v = acc[r][c];
+            if (relu_pos && v < 0.0f) v = 0.0f;
+            out_tile[rp + c * 2u] = (__fp16) (v * sc[c]);
+        }
+    }
+}
+
+void hmx_queue_push(hmx_queue_t q, hmx_queue_desc_t d) {
+    (void) q;
+    // Standalone hexagon-sim lacks QURT VTCM MMU mapping for HMX mxmem instructions;
+    // emulate lid_hmx_worker over the REAL HVX-produced HMX tiles so 100% of
+    // lid_hmx_qprep / lid_hmx_q_scg / lid_hmx_prep_k / lid_hmx_extract is verified end-to-end.
+    const sim_lid_hmx_job_t * job = (const sim_lid_hmx_job_t *) d.data;
+    const size_t dot_stride = (size_t) job->n_dot * 1024u;
+    const size_t s_stride   = (size_t) job->n_sg  * 1024u;
+    const uint32_t nh       = job->n_head;
+
+    for (uint32_t i = 0; i < job->n_seg; ++i) {
+        const sim_lid_hmx_job_seg_t * sg   = &job->seg[i];
+        const uint32_t                n_rt = sg->n_rt;
+        const __fp16 *                kt   = job->k_t + (size_t) sg->rt0 * dot_stride;
+        __fp16 *                      ot   = job->o   + (size_t) sg->rt0 * job->n_u * 1024u;
+
+        for (uint32_t u = 0; u < job->n_u; ++u) {
+            const uint32_t j0 = u * nh;
+            const uint32_t j1 = MIN(j0 + nh, job->n_ch);
+            for (uint32_t c = j0; c < j1; ++c) {
+                const __fp16 * qw = sg->qw + (size_t) c * dot_stride;
+                __fp16 *       st = job->s + (size_t) (c - j0) * 1024u;
+                for (uint32_t rt = 0; rt < n_rt; ++rt) {
+                    sim_hmx_tile_mm(kt + (size_t) rt * dot_stride, qw, job->n_dot,
+                                    sg->sc + (size_t) c * 256u, true, st + (size_t) rt * s_stride);
+                }
+            }
+            for (uint32_t rt = 0; rt < n_rt; ++rt) {
+                sim_hmx_tile_mm(job->s + (size_t) rt * s_stride, sg->gw + (size_t) j0 * 1024u, j1 - j0,
+                                job->sc_id, false, ot + ((size_t) rt * job->n_u + u) * 1024u);
+            }
+        }
+    }
+}
+
+void hmx_queue_pop(hmx_queue_t q) {
+    (void) q;
+}
+
+static uint32_t g_rng = 0x12345678u;
+static float rand_f32(float lo, float hi) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    float u = (float) ((g_rng >> 8) & 0x00FFFFFFu) / (float) 0x01000000u;
+    return lo + u * (hi - lo);
+}
+
+static uint32_t f32_ulp_diff(float a, float b) {
+    if (a == b) return 0u;
+    if (isnan(a) && isnan(b)) return 0u;
+    if (isinf(a) && isinf(b) && (signbit(a) == signbit(b))) return 0u;
+    if (isnan(a) || isnan(b) || isinf(a) || isinf(b)) return 0xFFFFFFFFu;
+    int32_t ia, ib;
+    memcpy(&ia, &a, sizeof(ia));
+    memcpy(&ib, &b, sizeof(ib));
+    if (ia < 0) ia = (int32_t) (0x80000000u - (uint32_t) ia);
+    if (ib < 0) ib = (int32_t) (0x80000000u - (uint32_t) ib);
+    int64_t d = (int64_t) ia - (int64_t) ib;
+    return (uint32_t) (d < 0 ? -d : d);
+}
+
+static void init_ctx(uint32_t n_hvx, bool use_hw_vtcm) {
+    if (use_hw_vtcm) {
+        if (g_vtcm == NULL) {
+            const uint64_t vtcm_pa = ((uint64_t) __rdcfg(__vtcm_base)) << 16;
+            const uint32_t vtcm_va = (uint32_t) vtcm_pa;
+            add_translation_extended(1, (void *) (uintptr_t) vtcm_va, vtcm_pa, PAGE_4M, 7, 6, 0, 0, 3);
+            g_vtcm = (uint8_t *) (uintptr_t) vtcm_va;
+        }
+        g_ctx.vtcm_base = g_vtcm;
+        g_ctx.vtcm_size = 4u * 1024u * 1024u;
+    } else {
+        g_ctx.vtcm_base = g_vtcm_cached;
+        g_ctx.vtcm_size = sizeof(g_vtcm_cached);
+    }
+    g_ctx.n_hvx      = n_hvx;
+    g_ctx.n_hvx_div  = init_fastdiv_values(n_hvx);
+    g_ctx.mdev.count = 0;
+    g_ctx.mdev.idx   = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        g_dma[i].head = 0;
+        g_dma[i].tail = 0;
+        g_ctx.dma[i]  = &g_dma[i];
+    }
+}
+
+static struct htp_tensor make_tensor(void * data, uint32_t type, uint32_t n0, uint32_t n1, uint32_t n2, uint32_t n3,
+                                     uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) {
+    struct htp_tensor t;
+    memset(&t, 0, sizeof(t));
+    t.data  = (uint64_t) (uintptr_t) data;
+    t.type  = type;
+    t.ne[0] = n0; t.ne[1] = n1; t.ne[2] = n2; t.ne[3] = n3;
+    t.nb[0] = b0; t.nb[1] = b1; t.nb[2] = b2; t.nb[3] = b3;
+    t.size  = (uint32_t) ((uint64_t) n3 * b3);
+    return t;
+}
+
+// ===========================================================================
+// Part A: HTP_OP_LIGHTNING_INDEXER (HVX + HMX) parity + timing
+// ===========================================================================
+static void ref_lightning_indexer(
+    const float * q, const float * k, const float * w, const float * m_f32, const __fp16 * m_f16,
+    float * dst, uint32_t D, uint32_t n_head, uint32_t n_kv, uint32_t n_tok, uint32_t n_stream,
+    uint8_t flags) {
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            for (uint32_t kv = 0; kv < n_kv; ++kv) {
+                const float * k_row = k + ((size_t) s * n_kv + kv) * D;
+                float acc = 0.0f;
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    const float * q_row = q + (((size_t) s * n_tok + t) * n_head + h) * D;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        dot += q_row[d] * k_row[d];
+                    }
+                    float r = dot > 0.0f ? dot : 0.0f;
+                    float wh = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? 1.0f : w[((size_t) s * n_tok + t) * n_head + h];
+                    acc += r * wh;
+                }
+                if ((flags & HTP_LID_FLAG_NO_MASK) == 0) {
+                    const size_t midx = ((size_t) s * n_tok + t) * n_kv + kv;
+                    float mv = (flags & HTP_LID_FLAG_MASK_F32) ? m_f32[midx] : (float) m_f16[midx];
+                    acc += mv;
+                }
+                dst[((size_t) s * n_tok + t) * n_kv + kv] = acc;
+            }
+        }
+    }
+}
+
+static void run_lid_case(const char * label, uint32_t D, uint32_t n_head, uint32_t n_kv, uint32_t n_tok, uint32_t n_stream,
+                         uint8_t flags, uint8_t kernel_type) {
+    const size_t q_n = (size_t) D * n_head * n_tok * n_stream;
+    const size_t k_n = (size_t) D * n_kv * n_stream;
+    const size_t w_n = (size_t) n_head * n_tok * n_stream;
+    const size_t o_n = (size_t) n_kv * n_tok * n_stream;
+
+    float *  q   = (float *)  aligned_alloc(128, ((q_n * 4 + 127) & ~127u));
+    float *  k   = (float *)  aligned_alloc(128, ((k_n * 4 + 127) & ~127u));
+    float *  w   = (float *)  aligned_alloc(128, ((w_n * 4 + 127) & ~127u));
+    float *  m32 = (float *)  aligned_alloc(128, ((o_n * 4 + 127) & ~127u));
+    __fp16 * m16 = (__fp16 *) aligned_alloc(128, ((o_n * 2 + 127) & ~127u));
+    float *  out = (float *)  aligned_alloc(128, ((o_n * 4 + 127) & ~127u));
+    float *  ref = (float *)  aligned_alloc(128, ((o_n * 4 + 127) & ~127u));
+
+    // Exact FP16-representable F32 values isolate true kernel arithmetic from F32->F16 tie rounding
+    for (size_t i = 0; i < q_n; ++i) q[i] = (float) (__fp16) rand_f32(-0.5f, 0.5f);
+    for (size_t i = 0; i < k_n; ++i) k[i] = (float) (__fp16) rand_f32(-0.5f, 0.5f);
+    for (size_t i = 0; i < w_n; ++i) w[i] = (float) (__fp16) rand_f32(-0.5f, 1.5f);
+    for (size_t i = 0; i < o_n; ++i) {
+        if ((i % 17u) == 3u) {
+            m32[i] = -INFINITY;
+            m16[i] = (__fp16) (-INFINITY);
+        } else if ((i % 23u) == 5u) {
+            m32[i] = 1e9f; // Qwen4 tail_start finite boost (overflows FP16 -> must stay F32!)
+            m16[i] = (__fp16) 0.0f;
+        } else {
+            m32[i] = 0.0f;
+            m16[i] = (__fp16) 0.0f;
+        }
+    }
+    memset(out, 0, o_n * sizeof(float));
+
+    struct htp_tensor tq = make_tensor(q, HTP_TYPE_F32, D, n_head, n_tok, n_stream,
+                                       4, D * 4, D * n_head * 4, D * n_head * n_tok * 4);
+    struct htp_tensor tk = make_tensor(k, HTP_TYPE_F32, D, 1, n_kv, n_stream,
+                                       4, D * 4, D * 4, D * n_kv * 4);
+    struct htp_tensor tw = make_tensor(w, HTP_TYPE_F32, n_head, n_tok, 1, n_stream,
+                                       4, n_head * 4, n_head * n_tok * 4, n_head * n_tok * 4);
+    const uint32_t m_type = (flags & HTP_LID_FLAG_MASK_F32) ? HTP_TYPE_F32 : HTP_TYPE_F16;
+    const uint32_t m_es   = (flags & HTP_LID_FLAG_MASK_F32) ? 4u : 2u;
+    void *         m_ptr  = (flags & HTP_LID_FLAG_MASK_F32) ? (void *) m32 : (void *) m16;
+    struct htp_tensor tm  = make_tensor(m_ptr, m_type, n_kv, n_tok, 1, n_stream,
+                                        m_es, n_kv * m_es, n_kv * n_tok * m_es, n_kv * n_tok * m_es);
+    struct htp_tensor td  = make_tensor(out, HTP_TYPE_F32, n_kv, n_tok, 1, n_stream,
+                                        4, n_kv * 4, n_kv * n_tok * 4, n_kv * n_tok * 4);
+
+    struct htp_lid_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.kernel_type = kernel_type;
+    kp.flags       = flags;
+    kp.k_row_size  = D * 4;
+    kp.div_n_head  = init_fastdiv_values(n_head);
+    kp.div_m_ne3   = init_fastdiv_values((flags & HTP_LID_FLAG_NO_MASK) ? 1u : n_stream);
+
+    if (kernel_type == HTP_LID_KERNEL_HMX) {
+        const uint32_t n_hvx   = 4;
+        const uint32_t n_tok_t = n_tok;
+        const uint32_t n_qsets = n_stream <= HTP_LID_HMX_MAX_QSETS ? n_stream : HTP_LID_HMX_MAX_QSETS;
+        const uint32_t kv_seg  = hex_round_up(n_kv, 64);
+        const uint32_t bc      = 64;
+        const uint32_t n_ch    = (n_tok_t * n_head + 31) / 32;
+        kp.n_hvx         = n_hvx;
+        kp.n_tokens_tile = n_tok_t;
+        kp.kv_block      = bc;
+        kp.n_qsets       = n_qsets;
+        kp.n_qbuf        = 1;
+        kp.kv_seg        = kv_seg;
+        kp.n_tt          = 1;
+        kp.n_kv_blocks   = (n_qsets * kv_seg + bc - 1) / bc;
+        kp.vtcm_size     = (uint32_t) htp_lid_hmx_compute_vtcm_usage_ex(D, n_head, n_tok_t, bc, n_qsets, n_hvx, D * 4, flags);
+        kp.div_kv_seg    = init_fastdiv_values(kv_seg);
+        kp.div_n_tt      = init_fastdiv_values(1);
+        kp.div_n_ch      = init_fastdiv_values(n_ch);
+    } else {
+        const uint32_t n_blk = (n_kv + HTP_LID_KV_BLOCK - 1) / HTP_LID_KV_BLOCK;
+        const uint32_t n_hvx = n_blk < 4 ? n_blk : 4;
+        kp.n_hvx          = n_hvx;
+        kp.n_tokens_tile  = n_tok;
+        kp.n_kv_blocks    = n_blk;
+        kp.blocks_per_hvx = (n_blk + n_hvx - 1) / n_hvx;
+        kp.kv_block       = HTP_LID_KV_BLOCK;
+        kp.n_qsets        = 1;
+        kp.n_qbuf         = 1;
+        kp.vtcm_size      = (uint32_t) htp_lid_compute_vtcm_usage_ex(D, n_head, n_tok, n_hvx, D * 4, flags);
+    }
+
+    struct htp_ops_context octx;
+    memset(&octx, 0, sizeof(octx));
+    octx.ctx    = &g_ctx;
+    octx.src[0] = &tq;
+    octx.src[1] = &tk;
+    if (flags & HTP_LID_FLAG_UNIT_WEIGHTS) {
+        if ((flags & HTP_LID_FLAG_NO_MASK) == 0) {
+            octx.src[2] = &tm;
+        }
+    } else {
+        octx.src[2] = &tw;
+        if ((flags & HTP_LID_FLAG_NO_MASK) == 0) {
+            octx.src[3] = &tm;
+        }
+    }
+    octx.dst = &td;
+    memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+    dma_reset_all();
+    uint64_t t0 = hexagon_sim_read_pcycles();
+    int rc = op_lightning_indexer(&octx);
+    uint64_t cyc_fused = hexagon_sim_read_pcycles() - t0;
+    CHECK(rc == HTP_STATUS_OK, "%s: op_lightning_indexer returned %d", label, rc);
+    dma_check_balanced(label);
+
+    uint64_t t1 = hexagon_sim_read_pcycles();
+    ref_lightning_indexer(q, k, w, m32, m16, ref, D, n_head, n_kv, n_tok, n_stream, flags);
+    uint64_t cyc_ref = hexagon_sim_read_pcycles() - t1;
+
+    float max_rel = 0.0f;
+    float max_abs_finite = 0.0f;
+    uint32_t inf_mismatch = 0;
+    uint32_t boost_mismatch = 0;
+    for (size_t i = 0; i < o_n; ++i) {
+        if (isinf(ref[i])) {
+            if (!(isinf(out[i]) && signbit(out[i]) == signbit(ref[i]))) {
+                inf_mismatch++;
+            }
+            continue;
+        }
+        float diff  = fabsf(out[i] - ref[i]);
+        float denom = fabsf(ref[i]) > 1.0f ? fabsf(ref[i]) : 1.0f;
+        float rel   = diff / denom;
+        if (ref[i] > 1e8f) {
+            if (rel > 1e-5f) boost_mismatch++;
+        } else if (diff > max_abs_finite) {
+            max_abs_finite = diff;
+        }
+        if (rel > max_rel) max_rel = rel;
+    }
+
+    // HVX does F16xF16->F32 dot + F32 relu/sum/bias (<= 1e-5 relative);
+    // HMX stores S and O in FP16 before F32 bias add (<= 5e-3 relative).
+    const float tol_rel = (kernel_type == HTP_LID_KERNEL_HMX) ? 5e-3f : 1e-5f;
+    printf("PartA [%s]: pcycles=%llu (scalar_ref=%llu, %.1fx) max_abs=%.6g max_rel=%.6g inf_err=%u boost_err=%u\n",
+           label, (unsigned long long) cyc_fused, (unsigned long long) cyc_ref,
+           (double) cyc_ref / (double) (cyc_fused ? cyc_fused : 1),
+           max_abs_finite, max_rel, (unsigned) inf_mismatch, (unsigned) boost_mismatch);
+
+    CHECK(inf_mismatch == 0u, "%s: -inf mismatch count=%u", label, (unsigned) inf_mismatch);
+    CHECK(boost_mismatch == 0u, "%s: 1e9 tail-boost mismatch count=%u", label, (unsigned) boost_mismatch);
+    CHECK(max_rel <= tol_rel, "%s: max_rel=%.6g > tol=%.6g", label, max_rel, tol_rel);
+
+    free(q); free(k); free(w); free(m32); free(m16); free(out); free(ref);
+}
+
+// ===========================================================================
+// Part B: HTP_GET_ROWS_KERNEL_MEAN_POOL (F32 / F16 / Q8_0 + OOB guard + timing)
+// ===========================================================================
+static void run_mean_pool_case(const char * label, uint32_t k_type, uint32_t D, uint32_t n_kv,
+                               uint32_t r, uint32_t n_blocks, uint32_t n_stream) {
+    const uint32_t total_blocks = n_blocks * n_stream;
+    const uint32_t total_idx    = r * total_blocks;
+    const size_t   row_bytes    = htp_tensor_get_row_size(k_type, D);
+    const size_t   k_bytes      = row_bytes * n_kv * n_stream;
+
+    uint8_t * k_raw = (uint8_t *) aligned_alloc(128, ((k_bytes + 127) & ~127u));
+    float *   k_f32 = (float *)   aligned_alloc(128, (((size_t) D * n_kv * n_stream * 4 + 127) & ~127u));
+    int32_t * idxs  = (int32_t *) aligned_alloc(128, (((size_t) total_idx * 4 + 127) & ~127u));
+    float *   out   = (float *)   aligned_alloc(128, (((size_t) D * total_blocks * 4 + 127) & ~127u));
+    float *   ref   = (float *)   aligned_alloc(128, (((size_t) D * total_blocks * 4 + 127) & ~127u));
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t row = 0; row < n_kv; ++row) {
+            const size_t row_idx = (size_t) s * n_kv + row;
+            float * rf = k_f32 + row_idx * D;
+            if (k_type == HTP_TYPE_F32) {
+                float * dst_r = (float *) (k_raw + row_idx * row_bytes);
+                for (uint32_t d = 0; d < D; ++d) {
+                    dst_r[d] = rand_f32(-2.0f, 2.0f);
+                    rf[d]    = dst_r[d];
+                }
+            } else if (k_type == HTP_TYPE_F16) {
+                __fp16 * dst_r = (__fp16 *) (k_raw + row_idx * row_bytes);
+                for (uint32_t d = 0; d < D; ++d) {
+                    dst_r[d] = (__fp16) rand_f32(-2.0f, 2.0f);
+                    rf[d]    = (float) dst_r[d];
+                }
+            } else if (k_type == HTP_TYPE_Q8_0) {
+                block_q8_0 * blks = (block_q8_0 *) (k_raw + row_idx * row_bytes);
+                const uint32_t nb = D / QK8_0;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    __fp16 sc = (__fp16) rand_f32(0.01f, 0.2f);
+                    memcpy(&blks[b].d, &sc, sizeof(sc));
+                    for (uint32_t q = 0; q < QK8_0; ++q) {
+                        int8_t v = (int8_t) ((int32_t) ((g_rng = g_rng * 1664525u + 1013904223u) >> 24) - 128);
+                        blks[b].qs[q] = v;
+                        rf[b * QK8_0 + q] = (float) sc * (float) v;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < total_idx; ++i) {
+        g_rng = g_rng * 1664525u + 1013904223u;
+        idxs[i] = (int32_t) ((g_rng >> 8) % n_kv);
+    }
+    memset(out, 0, (size_t) D * total_blocks * sizeof(float));
+
+    const float scale = 1.0f / (float) r;
+    struct htp_tensor ts0 = make_tensor(k_raw, k_type, D, n_kv, n_stream, 1,
+                                        (uint32_t) (k_type == HTP_TYPE_Q8_0 ? sizeof(block_q8_0) : (k_type == HTP_TYPE_F16 ? 2u : 4u)),
+                                        (uint32_t) row_bytes, (uint32_t) (row_bytes * n_kv), (uint32_t) k_bytes);
+    struct htp_tensor ts1 = make_tensor(idxs, HTP_TYPE_I32, r * n_blocks, n_stream, 1, 1,
+                                        4, r * n_blocks * 4, total_idx * 4, total_idx * 4);
+    struct htp_tensor td  = make_tensor(out, HTP_TYPE_F32, D, n_blocks, n_stream, 1,
+                                        4, D * 4, D * n_blocks * 4, D * total_blocks * 4);
+
+    struct htp_get_rows_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.kernel_type = HTP_GET_ROWS_KERNEL_MEAN_POOL;
+    kp.n_hvx       = total_blocks < 4 ? total_blocks : 4;
+    kp.total_tasks = total_blocks;
+    kp.div_ne10    = init_fastdiv_values(n_blocks);
+    kp.div_ne02    = init_fastdiv_values(n_stream);
+    kp.pool_ratio  = r;
+    kp.pool_scale  = scale;
+
+    struct htp_get_rows_mean_pool_vtcm_layout mpL;
+    htp_get_rows_mean_pool_vtcm_layout_build(&mpL, k_type, D, r, HTP_TYPE_I32, kp.n_hvx);
+    kp.vtcm_size = (uint32_t) mpL.total_bytes;
+
+    struct htp_ops_context octx;
+    memset(&octx, 0, sizeof(octx));
+    octx.ctx    = &g_ctx;
+    octx.src[0] = &ts0;
+    octx.src[1] = &ts1;
+    octx.dst    = &td;
+    memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+    dma_reset_all();
+    uint64_t t0 = hexagon_sim_read_pcycles();
+    int rc = op_get_rows(&octx);
+    uint64_t cyc_fused = hexagon_sim_read_pcycles() - t0;
+    CHECK(rc == HTP_STATUS_OK, "%s: op_get_rows(MEAN_POOL) returned %d", label, rc);
+    dma_check_balanced(label);
+
+    // Unfused reference (materializing intermediate rows + r slices + adds + scale)
+    float * tmp_members = (float *) aligned_alloc(128, (((size_t) D * total_idx * 4 + 127) & ~127u));
+    uint64_t t1 = hexagon_sim_read_pcycles();
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            for (uint32_t m = 0; m < r; ++m) {
+                uint32_t rid = (uint32_t) idxs[(s * n_blocks + b) * r + m];
+                memcpy(tmp_members + ((size_t) (s * n_blocks + b) * r + m) * D,
+                       k_f32 + ((size_t) s * n_kv + rid) * D, D * sizeof(float));
+            }
+        }
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            float * dst_r = ref + ((size_t) s * n_blocks + b) * D;
+            const float * m0 = tmp_members + ((size_t) (s * n_blocks + b) * r) * D;
+            memcpy(dst_r, m0, D * sizeof(float));
+            for (uint32_t m = 1; m < r; ++m) {
+                const float * mm = tmp_members + ((size_t) (s * n_blocks + b) * r + m) * D;
+                for (uint32_t d = 0; d < D; ++d) dst_r[d] += mm[d];
+            }
+            for (uint32_t d = 0; d < D; ++d) dst_r[d] *= scale;
+        }
+    }
+    uint64_t cyc_unfused = hexagon_sim_read_pcycles() - t1;
+    free(tmp_members);
+
+    float max_abs = 0.0f;
+    uint32_t max_ulp = 0;
+    for (size_t i = 0; i < (size_t) D * total_blocks; ++i) {
+        float diff = fabsf(out[i] - ref[i]);
+        if (diff > max_abs) max_abs = diff;
+        uint32_t u = f32_ulp_diff(out[i], ref[i]);
+        if (u > max_ulp) max_ulp = u;
+    }
+
+    printf("PartB [%s]: pcycles=%llu (unfused=%llu, %.2fx) max_abs=%.6g max_ulp=%u vtcm=%uB\n",
+           label, (unsigned long long) cyc_fused, (unsigned long long) cyc_unfused,
+           (double) cyc_unfused / (double) (cyc_fused ? cyc_fused : 1),
+           max_abs, (unsigned) max_ulp, (unsigned) kp.vtcm_size);
+    CHECK(max_abs <= 1e-5f, "%s: max_abs=%.6g > 1e-5", label, max_abs);
+
+    // Negative OOB guard test
+    idxs[total_idx / 2] = (int32_t) n_kv;
+    int rc_oob = op_get_rows(&octx);
+    CHECK(rc_oob == HTP_STATUS_INVAL_PARAMS, "%s: OOB guard expected INVAL_PARAMS, got %d", label, rc_oob);
+
+    free(k_raw); free(k_f32); free(idxs); free(out); free(ref);
+}
+
+// ===========================================================================
+// Part C: HTP_GET_ROWS_KERNEL_EXPAND_ADD (F16/F32 mask, -inf/1e9, shared & par_rows, OOB)
+// ===========================================================================
+static void run_expand_add_case(const char * label, uint32_t mask_type, uint32_t n_blk, uint32_t n_kv,
+                                uint32_t n_tps, uint32_t n_stream, uint32_t parallel_rows) {
+    const size_t score_n = (size_t) n_blk * n_tps * n_stream;
+    const size_t cblk_n  = (size_t) n_kv * n_stream;
+    const size_t dst_n   = (size_t) n_kv * n_tps * n_stream;
+
+    float *   score = (float *)   aligned_alloc(128, ((score_n * 4 + 127) & ~127u));
+    int32_t * cblk  = (int32_t *) aligned_alloc(128, ((cblk_n * 4 + 127) & ~127u));
+    float *   m32   = (float *)   aligned_alloc(128, ((dst_n * 4 + 127) & ~127u));
+    __fp16 *  m16   = (__fp16 *)  aligned_alloc(128, ((dst_n * 2 + 127) & ~127u));
+    float *   out   = (float *)   aligned_alloc(128, ((dst_n * 4 + 127) & ~127u));
+    float *   ref   = (float *)   aligned_alloc(128, ((dst_n * 4 + 127) & ~127u));
+
+    for (size_t i = 0; i < score_n; ++i) {
+        if ((i % 19u) == 2u) score[i] = -INFINITY; // unpooled block
+        else if ((i % 29u) == 7u) score[i] = 1e9f; // tail block boost
+        else score[i] = rand_f32(-50.0f, 50.0f);
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            cblk[s * n_kv + j] = (int32_t) ((j / 4u) % n_blk);
+        }
+    }
+    for (size_t i = 0; i < dst_n; ++i) {
+        if ((i % 13u) == 4u) {
+            m32[i] = -INFINITY;
+            m16[i] = (__fp16) (-INFINITY);
+        } else if ((i % 31u) == 9u) {
+            m32[i] = 1e9f;
+            m16[i] = (__fp16) (-0.25f);
+        } else {
+            m32[i] = 0.0f;
+            m16[i] = (__fp16) 0.0f;
+        }
+    }
+    memset(out, 0, dst_n * sizeof(float));
+
+    const uint32_t m_es = (mask_type == HTP_TYPE_F16) ? 2u : 4u;
+    void * m_ptr = (mask_type == HTP_TYPE_F16) ? (void *) m16 : (void *) m32;
+
+    struct htp_tensor ts0 = make_tensor(score, HTP_TYPE_F32, n_blk, n_tps, n_stream, 1,
+                                        4, n_blk * 4, n_blk * n_tps * 4, n_blk * n_tps * n_stream * 4);
+    struct htp_tensor ts1 = make_tensor(cblk, HTP_TYPE_I32, n_kv, n_stream, 1, 1,
+                                        4, n_kv * 4, n_kv * n_stream * 4, n_kv * n_stream * 4);
+    struct htp_tensor ts2 = make_tensor(m_ptr, mask_type, n_kv, n_tps, n_stream, 1,
+                                        m_es, n_kv * m_es, n_kv * n_tps * m_es, n_kv * n_tps * n_stream * m_es);
+    struct htp_tensor td  = make_tensor(out, HTP_TYPE_F32, n_kv, n_tps, n_stream, 1,
+                                        4, n_kv * 4, n_kv * n_tps * 4, n_kv * n_tps * n_stream * 4);
+
+    const uint32_t n_rows = n_tps * n_stream;
+    const uint32_t chunks = (n_kv + HTP_QSA_EXPAND_CHUNK - 1u) / HTP_QSA_EXPAND_CHUNK;
+    const uint32_t n_hvx  = parallel_rows ? (n_rows < 4 ? n_rows : 4) : (chunks < 4 ? chunks : 4);
+
+    struct htp_get_rows_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.kernel_type = HTP_GET_ROWS_KERNEL_EXPAND_ADD;
+    kp.flags       = parallel_rows ? HTP_GET_ROWS_FLAG_EXPAND_PAR_ROWS : 0u;
+    kp.n_hvx       = n_hvx;
+    kp.total_tasks = n_rows;
+    kp.div_ne10    = init_fastdiv_values(n_tps);
+    kp.pool_ratio  = HTP_QSA_EXPAND_CHUNK;
+
+    struct htp_get_rows_expand_add_vtcm_layout exL;
+    htp_get_rows_expand_add_vtcm_layout_build(&exL, n_blk, mask_type, HTP_QSA_EXPAND_CHUNK, parallel_rows, n_hvx);
+    kp.vtcm_size = (uint32_t) exL.total_bytes;
+
+    struct htp_ops_context octx;
+    memset(&octx, 0, sizeof(octx));
+    octx.ctx    = &g_ctx;
+    octx.src[0] = &ts0;
+    octx.src[1] = &ts1;
+    octx.src[2] = &ts2;
+    octx.dst    = &td;
+    memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+    dma_reset_all();
+    uint64_t t0 = hexagon_sim_read_pcycles();
+    int rc = op_get_rows(&octx);
+    uint64_t cyc_fused = hexagon_sim_read_pcycles() - t0;
+    CHECK(rc == HTP_STATUS_OK, "%s: op_get_rows(EXPAND_ADD) returned %d", label, rc);
+    dma_check_balanced(label);
+
+    // Unfused reference: transpose score -> get_rows -> transpose back -> cast -> add
+    float * score_t = (float *) aligned_alloc(128, ((score_n * 4 + 127) & ~127u));
+    float * gr_tmp  = (float *) aligned_alloc(128, ((dst_n * 4 + 127) & ~127u));
+    uint64_t t1 = hexagon_sim_read_pcycles();
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        for (uint32_t t = 0; t < n_tps; ++t) {
+            for (uint32_t b = 0; b < n_blk; ++b) {
+                score_t[((size_t) s * n_blk + b) * n_tps + t] = score[((size_t) s * n_tps + t) * n_blk + b];
+            }
+        }
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            uint32_t b = (uint32_t) cblk[s * n_kv + j];
+            memcpy(gr_tmp + ((size_t) s * n_kv + j) * n_tps,
+                   score_t + ((size_t) s * n_blk + b) * n_tps, n_tps * sizeof(float));
+        }
+        for (uint32_t t = 0; t < n_tps; ++t) {
+            for (uint32_t j = 0; j < n_kv; ++j) {
+                const size_t idx = ((size_t) s * n_tps + t) * n_kv + j;
+                float mv = (mask_type == HTP_TYPE_F16) ? (float) m16[idx] : m32[idx];
+                ref[idx] = gr_tmp[((size_t) s * n_kv + j) * n_tps + t] + mv;
+            }
+        }
+    }
+    uint64_t cyc_unfused = hexagon_sim_read_pcycles() - t1;
+    free(score_t); free(gr_tmp);
+
+    uint32_t max_ulp = 0;
+    uint32_t inf_err = 0;
+    float    max_rel = 0.0f;
+    for (size_t i = 0; i < dst_n; ++i) {
+        if (isinf(ref[i])) {
+            if (!(isinf(out[i]) && signbit(out[i]) == signbit(ref[i]))) inf_err++;
+            continue;
+        }
+        uint32_t u = f32_ulp_diff(out[i], ref[i]);
+        if (u > max_ulp) max_ulp = u;
+        float diff  = fabsf(out[i] - ref[i]);
+        float denom = fabsf(ref[i]) > 1.0f ? fabsf(ref[i]) : 1.0f;
+        float rel   = diff / denom;
+        if (rel > max_rel) max_rel = rel;
+    }
+
+    printf("PartC [%s]: pcycles=%llu (unfused=%llu, %.2fx) max_ulp=%u max_rel=%.6g inf_err=%u vtcm=%uB\n",
+           label, (unsigned long long) cyc_fused, (unsigned long long) cyc_unfused,
+           (double) cyc_unfused / (double) (cyc_fused ? cyc_fused : 1),
+           (unsigned) max_ulp, max_rel, (unsigned) inf_err, (unsigned) kp.vtcm_size);
+    CHECK(inf_err == 0u, "%s: -inf mismatch count=%u", label, (unsigned) inf_err);
+#if __HVX_ARCH__ >= 79
+    CHECK(max_ulp == 0u, "%s: v79+ expected 0-ULP bit-exact, got max_ulp=%u", label, (unsigned) max_ulp);
+#else
+    CHECK(max_rel <= 1e-5f && max_ulp <= 4u, "%s: v73 qf32 max_rel=%.6g max_ulp=%u", label, max_rel, (unsigned) max_ulp);
+#endif
+
+    // Negative OOB guard test
+    cblk[cblk_n / 2] = (int32_t) n_blk;
+    int rc_oob = op_get_rows(&octx);
+    CHECK(rc_oob == HTP_STATUS_INVAL_PARAMS, "%s: OOB guard expected INVAL_PARAMS, got %d", label, rc_oob);
+
+    free(score); free(cblk); free(m32); free(m16); free(out); free(ref);
+}
+
+int main(int argc, char ** argv) {
+    bool do_parity = true;
+    bool do_bench  = true;
+    if (argc > 1) {
+        do_parity = false;
+        do_bench  = false;
+        for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--parity") == 0) do_parity = true;
+            if (strcmp(argv[i], "--bench")  == 0) do_bench  = true;
+        }
+    }
+
+    if (do_parity) {
+        init_ctx(4, /*use_hw_vtcm=*/true);
+        printf("=== QSA Long-Context DSP Parity Suite (HVX_ARCH=v%d, HW 4MiB VTCM) ===\n", __HVX_ARCH__);
+
+        // Part A: HTP_OP_LIGHTNING_INDEXER (HVX + HMX)
+        run_lid_case("HVX_QSA_maskF32_nkv128_t1",   128, 8, 128, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
+        run_lid_case("HVX_QSA_maskF32_nkv73_t2_s2", 128, 4,  73, 2, 2, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
+        run_lid_case("HVX_QSA_noMask_nkv64_t1",     128, 8,  64, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_NO_MASK,  HTP_LID_KERNEL_HVX);
+        run_lid_case("HVX_QSA_treeDirty_d3_s6",     128, 8,   3, 1, 6, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
+        run_lid_case("HVX_Legacy_weighted_F16mask", 128, 4,  64, 2, 1, 0,                                                 HTP_LID_KERNEL_HVX);
+
+        run_lid_case("HMX_QSA_maskF32_nkv64_t1",    128, 8,  64, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HMX);
+        run_lid_case("HMX_QSA_maskF32_nkv73_t2_s2", 128, 4,  73, 2, 2, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HMX);
+        run_lid_case("HMX_QSA_noMask_nkv64_t1",     128, 8,  64, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_NO_MASK,  HTP_LID_KERNEL_HMX);
+        run_lid_case("HMX_QSA_treeDirty_d3_s6",     128, 8,   3, 1, 6, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HMX);
+        run_lid_case("HMX_Legacy_weighted_F16mask", 128, 4,  64, 2, 1, 0,                                                 HTP_LID_KERNEL_HMX);
+
+        // Part B: HTP_GET_ROWS_KERNEL_MEAN_POOL + OOB guards
+        run_mean_pool_case("MeanPool_F32_D128_r4_b64",    HTP_TYPE_F32,  128, 256,  4, 64, 1);
+        run_mean_pool_case("MeanPool_F16_D128_r8_b32",    HTP_TYPE_F16,  128, 256,  8, 32, 1);
+        run_mean_pool_case("MeanPool_Q8_0_D128_r4_b32",   HTP_TYPE_Q8_0, 128, 128,  4, 32, 1);
+        run_mean_pool_case("MeanPool_F16_D96_r16_b16_s2", HTP_TYPE_F16,   96, 256, 16, 16, 2);
+
+        // Part C: HTP_GET_ROWS_KERNEL_EXPAND_ADD + OOB guards
+        run_expand_add_case("ExpandAdd_F16mask_shared_4096_t1",    HTP_TYPE_F16, 1024, 4096, 1, 1, 0);
+        run_expand_add_case("ExpandAdd_F16mask_parRows_1300_t6",   HTP_TYPE_F16,  325, 1300, 6, 1, 1);
+        run_expand_add_case("ExpandAdd_F32mask_shared_73_t1",      HTP_TYPE_F32,   19,   73, 1, 1, 0);
+        run_expand_add_case("ExpandAdd_F32mask_parRows_2048_t2s2", HTP_TYPE_F32,  512, 2048, 2, 2, 1);
+    }
+
+    if (do_bench) {
+        // Timing benchmarks run in cached scratchpad to avoid scalar DMA-stub uncached VTCM penalties
+        init_ctx(4, /*use_hw_vtcm=*/false);
+        printf("=== QSA Long-Context DSP Timing Suite (HVX_ARCH=v%d, --timing) ===\n", __HVX_ARCH__);
+        run_lid_case("BENCH_HVX_QSA_maskF32_nkv256_t1",        128, 8, 256, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
+        run_mean_pool_case("BENCH_MeanPool_F32_D128_r8_b64",   HTP_TYPE_F32,  128, 512,  8, 64, 1);
+        run_mean_pool_case("BENCH_MeanPool_F16_D128_r8_b64",   HTP_TYPE_F16,  128, 512,  8, 64, 1);
+        run_expand_add_case("BENCH_ExpandAdd_F16mask_4096_t1", HTP_TYPE_F16, 1024, 4096, 1, 1, 0);
+        run_expand_add_case("BENCH_ExpandAdd_F32mask_4096_t4", HTP_TYPE_F32, 1024, 4096, 4, 1, 1);
+    }
+
+    if (g_failures > 0) {
+        printf("FAILED: %d simulator assertions failed\n", g_failures);
+        return 1;
+    }
+    printf("ALL QSA SIM TESTS PASSED on v%d (0 failures)\n", __HVX_ARCH__);
+    return 0;
+}

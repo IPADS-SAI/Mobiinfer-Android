@@ -272,8 +272,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
         const auto * kparams = node.kparams<htp_lid_kernel_params>();
-        snprintf(str, max_size, "%s nhvx %u tok %u bc %u vtcm %u",
+        snprintf(str, max_size, "%s f0x%x nhvx %u tok %u bc %u vtcm %u",
                  kparams->kernel_type == HTP_LID_KERNEL_HMX ? "hmx" : "hvx",
+                 (unsigned int) kparams->flags,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->n_tokens_tile,
                  (unsigned int) kparams->kv_block, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_MUL || node.opcode == HTP_OP_ADD || node.opcode == HTP_OP_ADD_ID ||
@@ -290,9 +291,11 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_get_rows_kernel_params>();
         const char * ktype_str = "unknown";
         switch (kparams->kernel_type) {
-            case HTP_GET_ROWS_KERNEL_SAMETYPE: ktype_str = "sametype"; break;
-            case HTP_GET_ROWS_KERNEL_TILED:    ktype_str = "tiled"; break;
-            case HTP_GET_ROWS_KERNEL_FLAT:     ktype_str = "flat"; break;
+            case HTP_GET_ROWS_KERNEL_SAMETYPE:   ktype_str = "sametype";   break;
+            case HTP_GET_ROWS_KERNEL_TILED:      ktype_str = "tiled";      break;
+            case HTP_GET_ROWS_KERNEL_FLAT:       ktype_str = "flat";       break;
+            case HTP_GET_ROWS_KERNEL_MEAN_POOL:  ktype_str = "mean-pool";  break;
+            case HTP_GET_ROWS_KERNEL_EXPAND_ADD: ktype_str = "expand-add"; break;
         }
         snprintf(str, max_size, "%s nhvx %u vtcm %u", ktype_str, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (htp_op_is_glu(node.opcode)) {

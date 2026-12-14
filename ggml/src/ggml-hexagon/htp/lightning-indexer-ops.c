@@ -49,6 +49,41 @@ struct htp_lid_context {
     uint8_t * spad_o;
 };
 
+static inline const struct htp_tensor * lid_get_w(const struct htp_ops_context * octx, const struct htp_lid_kernel_params * kp) {
+    return (kp->flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? NULL : octx->src[2];
+}
+
+static inline const struct htp_tensor * lid_get_m(const struct htp_ops_context * octx, const struct htp_lid_kernel_params * kp) {
+    if (kp->flags & HTP_LID_FLAG_NO_MASK) {
+        return NULL;
+    }
+    return (kp->flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? octx->src[2] : octx->src[3];
+}
+
+static inline HVX_Vector lid_add_f32_inf_safe(HVX_Vector acc, HVX_Vector m) {
+#if __HVX_ARCH__ >= 79
+    return Q6_Vsf_vadd_VsfVsf(acc, m);
+#else
+    const HVX_Vector     zero  = Q6_V_vzero();
+    const HVX_Vector     ninf  = Q6_V_vsplat_R(0xFF800000);
+    const HVX_Vector     pinf  = Q6_V_vsplat_R(0x7F800000);
+    const HVX_Vector     qnan  = Q6_V_vsplat_R(0x7FC00000);
+    const HVX_VectorPred a_ni  = Q6_Q_vcmp_eq_VwVw(acc, ninf);
+    const HVX_VectorPred m_ni  = Q6_Q_vcmp_eq_VwVw(m, ninf);
+    const HVX_VectorPred a_pi  = Q6_Q_vcmp_eq_VwVw(acc, pinf);
+    const HVX_VectorPred m_pi  = Q6_Q_vcmp_eq_VwVw(m, pinf);
+    const HVX_Vector     a_fin = Q6_V_vmux_QVV(Q6_Q_or_QQ(a_ni, a_pi), zero, acc);
+    const HVX_Vector     m_fin = Q6_V_vmux_QVV(Q6_Q_or_QQ(m_ni, m_pi), zero, m);
+    HVX_Vector           sum   = HVX_OP_ADD_F32(a_fin, m_fin);
+    const HVX_VectorPred has_n = Q6_Q_or_QQ(a_ni, m_ni);
+    const HVX_VectorPred has_p = Q6_Q_or_QQ(a_pi, m_pi);
+    sum = Q6_V_vmux_QVV(has_p, pinf, sum);
+    sum = Q6_V_vmux_QVV(has_n, ninf, sum);
+    sum = Q6_V_vmux_QVV(Q6_Q_and_QQ(has_n, has_p), qnan, sum);
+    return sum;
+#endif
+}
+
 static inline void lid_prep_step_info(uint32_t k, uint32_t K, uint32_t t_first, uint32_t i0, uint32_t i1, uint32_t n_head,
                                       uint32_t * out_t, uint32_t * out_ha, uint32_t * out_hb) {
     const uint32_t t  = t_first + k;
@@ -66,8 +101,10 @@ static inline void lid_prep_push_step(dma_queue * dma_q, const struct htp_lid_co
     const uint32_t it = lctx->t0 + t;
     dma_queue_push(dma_q, dma_make_data(qs, q->data + it * q->nb[2] + lctx->is * q->nb[3] + ha * q->nb[1]),
                    qs_row_size, q->nb[1], D * sizeof(float), hb - ha);
-    dma_queue_push(dma_q, dma_make_data(ws, w->data + it * w->nb[1] + lctx->is * w->nb[3]),
-                   w_row_size, w_row_size, n_head * sizeof(float), 1);
+    if (w != NULL) {
+        dma_queue_push(dma_q, dma_make_data(ws, w->data + it * w->nb[1] + lctx->is * w->nb[3]),
+                       w_row_size, w_row_size, n_head * sizeof(float), 1);
+    }
 }
 
 // Splat every Q element (f16) and every head weight (f32) into a full vector.
@@ -76,7 +113,7 @@ static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned 
     struct htp_lid_context *       lctx = (struct htp_lid_context *) data;
     const struct htp_ops_context * octx = lctx->octx;
     const struct htp_tensor *      q    = octx->src[0];
-    const struct htp_tensor *      w    = octx->src[2];
+    const struct htp_tensor *      w    = lid_get_w(octx, lctx->kp);
 
     const struct htp_lid_vtcm_layout * L = &lctx->L;
 
@@ -96,7 +133,7 @@ static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned 
     struct htp_thread_trace * tr    = th->trace;
     dma_queue *               dma_q = th->dma_q;
 
-    const uint32_t w_row_size = hex_round_up(n_head * sizeof(float), 128);
+    const uint32_t w_row_size = w ? hex_round_up(n_head * sizeof(float), 128) : 0;
     const size_t   qs_size    = n_head * L->size_qs_row;
     const size_t   slot_size  = qs_size + w_row_size;
 
@@ -127,7 +164,9 @@ static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned 
         const uint32_t slot = k & 1;
 
         dma_queue_pop(dma_q);
-        dma_queue_pop(dma_q);
+        if (w != NULL) {
+            dma_queue_pop(dma_q);
+        }
 
         lid_prep_step_info(k, n_steps, t_first, i0, i1, n_head, &t, &ha, &hb);
         const uint32_t it = lctx->t0 + t;
@@ -148,10 +187,12 @@ static void lid_prep_thread(const htp_thread_t * th, unsigned int nth, unsigned 
             }
         }
 
-        const HVX_Vector * restrict wv    = (const HVX_Vector *) ws[slot];
-        HVX_Vector *       restrict w_dst = (HVX_Vector *) (lctx->spad_w + t * n_head * VLEN);
-        for (uint32_t h = ha; h < hb; ++h) {
-            w_dst[h] = hvx_vec_repl4(Q6_V_vror_VR(wv[h / VLEN_FP32], (h % VLEN_FP32) * SIZEOF_FP32));
+        if (w != NULL) {
+            const HVX_Vector * restrict wv    = (const HVX_Vector *) ws[slot];
+            HVX_Vector *       restrict w_dst = (HVX_Vector *) (lctx->spad_w + t * n_head * VLEN);
+            for (uint32_t h = ha; h < hb; ++h) {
+                w_dst[h] = hvx_vec_repl4(Q6_V_vror_VR(wv[h / VLEN_FP32], (h % VLEN_FP32) * SIZEOF_FP32));
+            }
         }
 
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) it);
@@ -353,28 +394,43 @@ static inline HVX_VectorPair lid_head_acc(HVX_VectorPair out, HVX_VectorPair s, 
     return Q6_W_vcombine_VV(o, e);
 }
 
-// Store one output row: (even, odd) lanes back to natural order, add the mask
-static inline void lid_store_row(float * restrict o, HVX_VectorPair out, const __fp16 * restrict m) {
+// out += relu(s) (unit head weights), for the even and odd kv lanes
+static inline HVX_VectorPair lid_head_acc_unit(HVX_VectorPair out, HVX_VectorPair s) {
     const HVX_Vector zero = Q6_V_vzero();
+    HVX_Vector e = HVX_OP_ADD_F32(Q6_V_lo_W(out), Q6_Vsf_vmax_VsfVsf(lid_acc_to_sf(Q6_V_lo_W(s)), zero));
+    HVX_Vector o = HVX_OP_ADD_F32(Q6_V_hi_W(out), Q6_Vsf_vmax_VsfVsf(lid_acc_to_sf(Q6_V_hi_W(s)), zero));
+    return Q6_W_vcombine_VV(o, e);
+}
 
+// Store one output row: (even, odd) lanes back to natural order, add the optional F16 or F32 mask
+static inline void lid_store_row(float * restrict o, HVX_VectorPair out, const uint8_t * restrict m, uint8_t flags) {
     const HVX_VectorPair out_nat = Q6_W_vshuff_VVR(Q6_V_hi_W(out), Q6_V_lo_W(out), -SIZEOF_FP32);
 
     HVX_Vector acc0 = Q6_V_lo_W(out_nat);
     HVX_Vector acc1 = Q6_V_hi_W(out_nat);
 
-    // qf32 math does not keep inf: add a finite mask, then put -inf back
-    const HVX_Vector     m_f16 = *(const HVX_Vector *) m;
-    const HVX_VectorPred m_inf = Q6_Q_vcmp_eq_VhVh(m_f16, Q6_Vh_vsplat_R(0xFC00));
+    if ((flags & HTP_LID_FLAG_NO_MASK) == 0) {
+        if (flags & HTP_LID_FLAG_MASK_F32) {
+            const HVX_Vector * restrict mv = (const HVX_Vector *) m;
+            acc0 = lid_add_f32_inf_safe(acc0, mv[0]);
+            acc1 = lid_add_f32_inf_safe(acc1, mv[1]);
+        } else {
+            const HVX_Vector zero = Q6_V_vzero();
+            // qf32 math does not keep inf: add a finite mask, then put -inf back
+            const HVX_Vector     m_f16 = *(const HVX_Vector *) m;
+            const HVX_VectorPred m_inf = Q6_Q_vcmp_eq_VhVh(m_f16, Q6_Vh_vsplat_R(0xFC00));
 
-    const HVX_VectorPair m_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, zero, m_f16));
-    const HVX_VectorPair f_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, Q6_Vh_vsplat_R(0x3C00), zero));
+            const HVX_VectorPair m_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, zero, m_f16));
+            const HVX_VectorPair f_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, Q6_Vh_vsplat_R(0x3C00), zero));
 
-    const HVX_Vector ninf = Q6_V_vsplat_R(0xFF800000);
+            const HVX_Vector ninf = Q6_V_vsplat_R(0xFF800000);
 
-    acc0 = HVX_OP_ADD_F32(acc0, Q6_V_lo_W(m_f32));
-    acc1 = HVX_OP_ADD_F32(acc1, Q6_V_hi_W(m_f32));
-    acc0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_lo_W(f_f32), zero), ninf, acc0);
-    acc1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_hi_W(f_f32), zero), ninf, acc1);
+            acc0 = HVX_OP_ADD_F32(acc0, Q6_V_lo_W(m_f32));
+            acc1 = HVX_OP_ADD_F32(acc1, Q6_V_hi_W(m_f32));
+            acc0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_lo_W(f_f32), zero), ninf, acc0);
+            acc1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_hi_W(f_f32), zero), ninf, acc1);
+        }
+    }
 
     HVX_Vector * restrict vo = (HVX_Vector *) o;
     vo[0] = acc0;
@@ -387,11 +443,13 @@ static inline void lid_compute_row(float * restrict o,
                                    const HVX_Vector * restrict q_t,
                                    const HVX_Vector * restrict w_t,
                                    const HVX_Vector * restrict kt,
-                                   const __fp16 * restrict m,
+                                   const uint8_t * restrict m,
                                    uint32_t D,
-                                   uint32_t n_head) {
+                                   uint32_t n_head,
+                                   uint8_t flags) {
     // f16 x f16 products land in (even kv, odd kv) lane order
     HVX_VectorPair out = Q6_W_vzero();
+    const bool unit_w = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) != 0;
 
     uint32_t h = 0;
     for (; h + 4 <= n_head; h += 4) {
@@ -413,10 +471,17 @@ static inline void lid_compute_row(float * restrict o,
             s3 = lid_mpyacc(s3, k, q3[d]);
         }
 
-        out = lid_head_acc(out, s0, w_t[h + 0]);
-        out = lid_head_acc(out, s1, w_t[h + 1]);
-        out = lid_head_acc(out, s2, w_t[h + 2]);
-        out = lid_head_acc(out, s3, w_t[h + 3]);
+        if (unit_w) {
+            out = lid_head_acc_unit(out, s0);
+            out = lid_head_acc_unit(out, s1);
+            out = lid_head_acc_unit(out, s2);
+            out = lid_head_acc_unit(out, s3);
+        } else {
+            out = lid_head_acc(out, s0, w_t[h + 0]);
+            out = lid_head_acc(out, s1, w_t[h + 1]);
+            out = lid_head_acc(out, s2, w_t[h + 2]);
+            out = lid_head_acc(out, s3, w_t[h + 3]);
+        }
     }
     for (; h < n_head; ++h) {
         const HVX_Vector * restrict q0 = q_t + h * D;
@@ -425,10 +490,10 @@ static inline void lid_compute_row(float * restrict o,
         for (uint32_t d = 0; d < D; ++d) {
             s0 = lid_mpyacc(s0, kt[d], q0[d]);
         }
-        out = lid_head_acc(out, s0, w_t[h]);
+        out = unit_w ? lid_head_acc_unit(out, s0) : lid_head_acc(out, s0, w_t[h]);
     }
 
-    lid_store_row(o, out, m);
+    lid_store_row(o, out, m, flags);
 }
 
 // Same as lid_compute_row for two kv blocks at once: each Q splat load feeds both blocks
@@ -438,12 +503,14 @@ static inline void lid_compute_row2(float * restrict o0,
                                     const HVX_Vector * restrict w_t,
                                     const HVX_Vector * restrict kt0,
                                     const HVX_Vector * restrict kt1,
-                                    const __fp16 * restrict m0,
-                                    const __fp16 * restrict m1,
+                                    const uint8_t * restrict m0,
+                                    const uint8_t * restrict m1,
                                     uint32_t D,
-                                    uint32_t n_head) {
+                                    uint32_t n_head,
+                                    uint8_t flags) {
     HVX_VectorPair out0 = Q6_W_vzero();
     HVX_VectorPair out1 = Q6_W_vzero();
+    const bool unit_w = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) != 0;
 
     uint32_t h = 0;
     for (; h + 4 <= n_head; h += 4) {
@@ -478,14 +545,25 @@ static inline void lid_compute_row2(float * restrict o0,
             b3 = lid_mpyacc(b3, k1, v3);
         }
 
-        out0 = lid_head_acc(out0, a0, w_t[h + 0]);
-        out0 = lid_head_acc(out0, a1, w_t[h + 1]);
-        out0 = lid_head_acc(out0, a2, w_t[h + 2]);
-        out0 = lid_head_acc(out0, a3, w_t[h + 3]);
-        out1 = lid_head_acc(out1, b0, w_t[h + 0]);
-        out1 = lid_head_acc(out1, b1, w_t[h + 1]);
-        out1 = lid_head_acc(out1, b2, w_t[h + 2]);
-        out1 = lid_head_acc(out1, b3, w_t[h + 3]);
+        if (unit_w) {
+            out0 = lid_head_acc_unit(out0, a0);
+            out0 = lid_head_acc_unit(out0, a1);
+            out0 = lid_head_acc_unit(out0, a2);
+            out0 = lid_head_acc_unit(out0, a3);
+            out1 = lid_head_acc_unit(out1, b0);
+            out1 = lid_head_acc_unit(out1, b1);
+            out1 = lid_head_acc_unit(out1, b2);
+            out1 = lid_head_acc_unit(out1, b3);
+        } else {
+            out0 = lid_head_acc(out0, a0, w_t[h + 0]);
+            out0 = lid_head_acc(out0, a1, w_t[h + 1]);
+            out0 = lid_head_acc(out0, a2, w_t[h + 2]);
+            out0 = lid_head_acc(out0, a3, w_t[h + 3]);
+            out1 = lid_head_acc(out1, b0, w_t[h + 0]);
+            out1 = lid_head_acc(out1, b1, w_t[h + 1]);
+            out1 = lid_head_acc(out1, b2, w_t[h + 2]);
+            out1 = lid_head_acc(out1, b3, w_t[h + 3]);
+        }
     }
     for (; h < n_head; ++h) {
         const HVX_Vector * restrict q0 = q_t + h * D;
@@ -497,12 +575,17 @@ static inline void lid_compute_row2(float * restrict o0,
             a0 = lid_mpyacc(a0, kt0[d], v0);
             b0 = lid_mpyacc(b0, kt1[d], v0);
         }
-        out0 = lid_head_acc(out0, a0, w_t[h]);
-        out1 = lid_head_acc(out1, b0, w_t[h]);
+        if (unit_w) {
+            out0 = lid_head_acc_unit(out0, a0);
+            out1 = lid_head_acc_unit(out1, b0);
+        } else {
+            out0 = lid_head_acc(out0, a0, w_t[h]);
+            out1 = lid_head_acc(out1, b0, w_t[h]);
+        }
     }
 
-    lid_store_row(o0, out0, m0);
-    lid_store_row(o1, out1, m1);
+    lid_store_row(o0, out0, m0, flags);
+    lid_store_row(o1, out1, m1, flags);
 }
 
 // Each thread owns a range of kv blocks and streams K / mask in, output out (HTP_LID_N_BUF buffers)
@@ -511,8 +594,9 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
     const struct htp_ops_context * octx = lctx->octx;
     const struct htp_tensor *      q    = octx->src[0];
     const struct htp_tensor *      k    = octx->src[1];
-    const struct htp_tensor *      m    = octx->src[3];
+    const struct htp_tensor *      m    = lid_get_m(octx, lctx->kp);
     const struct htp_tensor *      dst  = octx->dst;
+    const uint8_t                  flags = lctx->kp->flags;
 
     const uint32_t b0 = lctx->blocks_per_hvx * ith;
     const uint32_t b1 = MIN(b0 + lctx->blocks_per_hvx, lctx->n_blocks);
@@ -532,13 +616,14 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
     const bool     is_q8_0    = (k->type == HTP_TYPE_Q8_0);
     const bool     is_q4_0    = (k->type == HTP_TYPE_Q4_0);
     const uint32_t k_row_size = lctx->kp->k_row_size;
+    const size_t   m_elem     = (flags & HTP_LID_FLAG_MASK_F32) ? sizeof(float) : sizeof(__fp16);
 
     const uint32_t nbk2 = k->nb[2];
-    const uint32_t nbm1 = m->nb[1];
+    const uint32_t nbm1 = m ? m->nb[1] : 0;
     const uint32_t nb1  = dst->nb[1];
 
     const dma_addr_t k_base = k->data   + lctx->is  * k->nb[3];
-    const dma_addr_t m_base = m->data   + lctx->t0  * nbm1 + lctx->im3 * m->nb[3];
+    const dma_addr_t m_base = m ? (m->data + lctx->t0 * nbm1 + lctx->im3 * m->nb[3]) : 0;
     const dma_addr_t d_base = dst->data + lctx->t0  * nb1  + lctx->is  * dst->nb[3];
 
     uint8_t * spad_k = lctx->spad_k + ith * HTP_LID_N_BUF * L->size_k_buf;
@@ -567,8 +652,10 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
                        nb1, L->size_o_row, nkv * sizeof(float), 0);
         dma_queue_push(dma_q, dma_make_data(spad_k + i * L->size_k_buf, k_base + kv0 * nbk2),
                        L->size_k_raw_row, nbk2, k_row_size, nkv);
-        dma_queue_push(dma_q, dma_make_data(spad_m + i * L->size_m_buf, m_base + kv0 * sizeof(__fp16)),
-                       L->size_m_row, nbm1, nkv * sizeof(__fp16), nt);
+        if (m != NULL) {
+            dma_queue_push(dma_q, dma_make_data(spad_m + i * L->size_m_buf, m_base + kv0 * m_elem),
+                           L->size_m_row, nbm1, nkv * m_elem, nt);
+        }
     }
 
     // Two kv blocks per step, the next two are in flight
@@ -577,14 +664,16 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
 
         uint8_t * o_buf[2];
         uint8_t * k_buf[2];
-        uint8_t * m_buf[2];
+        uint8_t * m_buf[2] = { NULL, NULL };
 
         for (uint32_t j = 0; j < nb; ++j) {
             const uint32_t nkv = MIN(HTP_LID_KV_BLOCK, n_kv - (b + j) * HTP_LID_KV_BLOCK);
 
             o_buf[j] = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).src;
             k_buf[j] = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).dst;
-            m_buf[j] = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).dst;
+            if (m != NULL) {
+                m_buf[j] = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).dst;
+            }
 
             if ((is_q8_0 && !q8_g) || is_q4_0) {
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, (uint16_t) (b + j));
@@ -611,15 +700,14 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) b);
         for (uint32_t t = 0; t < nt; ++t) {
             const HVX_Vector * q_t = (const HVX_Vector *) lctx->spad_q + t * n_head * D;
-            const HVX_Vector * w_t = (const HVX_Vector *) (lctx->spad_w + t * n_head * VLEN);
+            const HVX_Vector * w_t = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? NULL : (const HVX_Vector *) (lctx->spad_w + t * n_head * VLEN);
+            const uint8_t *    mt0 = m ? (m_buf[0] + t * L->size_m_row) : NULL;
+            const uint8_t *    mt1 = (m && nb == 2) ? (m_buf[1] + t * L->size_m_row) : NULL;
             if (nb == 2) {
                 lid_compute_row2((float *) (o_buf[0] + t * L->size_o_row), (float *) (o_buf[1] + t * L->size_o_row),
-                                 q_t, w_t, kt[0], kt[1],
-                                 (const __fp16 *) (m_buf[0] + t * L->size_m_row), (const __fp16 *) (m_buf[1] + t * L->size_m_row),
-                                 D, n_head);
+                                 q_t, w_t, kt[0], kt[1], mt0, mt1, D, n_head, flags);
             } else {
-                lid_compute_row((float *) (o_buf[0] + t * L->size_o_row), q_t, w_t, kt[0],
-                                (const __fp16 *) (m_buf[0] + t * L->size_m_row), D, n_head);
+                lid_compute_row((float *) (o_buf[0] + t * L->size_o_row), q_t, w_t, kt[0], mt0, D, n_head, flags);
             }
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) b);
@@ -637,8 +725,10 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
 
                 dma_queue_push(dma_q, dma_make_data(k_buf[j], k_base + kv2 * nbk2),
                                L->size_k_raw_row, nbk2, k_row_size, nkv2);
-                dma_queue_push(dma_q, dma_make_data(m_buf[j], m_base + kv2 * sizeof(__fp16)),
-                               L->size_m_row, nbm1, nkv2 * sizeof(__fp16), nt);
+                if (m != NULL) {
+                    dma_queue_push(dma_q, dma_make_data(m_buf[j], m_base + kv2 * m_elem),
+                                   L->size_m_row, nbm1, nkv2 * m_elem, nt);
+                }
             }
         }
     }
@@ -725,11 +815,12 @@ struct lid_hmx_seg {
 
 static inline struct lid_hmx_set lid_hmx_set_init(const struct htp_lid_hmx_context * hctx, uint32_t set) {
     const struct htp_ops_context * octx = hctx->octx;
+    const struct htp_tensor *      m    = lid_get_m(octx, hctx->kp);
     const uint32_t ti = hctx->tile0 + set;
 
     struct lid_hmx_set S;
     S.is   = fastdiv(ti, &hctx->kp->div_n_tt);
-    S.im3  = fastmodulo(S.is, octx->src[3]->ne[3], &hctx->kp->div_m_ne3);
+    S.im3  = m ? fastmodulo(S.is, m->ne[3], &hctx->kp->div_m_ne3) : 0;
     S.t0   = (ti - S.is * hctx->n_tt) * hctx->n_tile;
     S.nt   = MIN(hctx->n_tile, octx->src[0]->ne[2] - S.t0);
     S.n_ch = (S.nt * octx->src[0]->ne[1] + 31) / 32;
@@ -867,8 +958,9 @@ static inline void lid_hmx_toks(const struct htp_lid_hmx_context * hctx, uint32_
 static uint32_t lid_hmx_in(const struct htp_lid_hmx_context * hctx, const htp_thread_t * th, uint32_t ith, uint32_t nth, uint32_t g, bool push) {
     const struct htp_ops_context * octx = hctx->octx;
     const struct htp_tensor *      k    = octx->src[1];
-    const struct htp_tensor *      m    = octx->src[3];
+    const struct htp_tensor *      m    = lid_get_m(octx, hctx->kp);
     const struct htp_lid_hmx_vtcm_layout * L = &hctx->L;
+    const size_t                   m_elem = (hctx->kp->flags & HTP_LID_FLAG_MASK_F32) ? sizeof(float) : sizeof(__fp16);
 
     struct lid_hmx_seg seg[LID_HMX_MAX_SEGS];
     uint32_t           n_rows;
@@ -895,11 +987,11 @@ static uint32_t lid_hmx_in(const struct htp_lid_hmx_context * hctx, const htp_th
             }
             n++;
         }
-        if (ta < tb) {
+        if (m != NULL && ta < tb) {
             if (push) {
-                dma_queue_push(dma_q, dma_make_data(hctx->m[g % 4] + ta * L->size_m_row + seg[i].x0 * sizeof(__fp16),
-                                                    m->data + S.im3 * m->nb[3] + (S.t0 + ta) * m->nb[1] + seg[i].kv0 * sizeof(__fp16)),
-                               L->size_m_row, m->nb[1], seg[i].nv * sizeof(__fp16), tb - ta);
+                dma_queue_push(dma_q, dma_make_data(hctx->m[g % 4] + ta * L->size_m_row + seg[i].x0 * m_elem,
+                                                    m->data + S.im3 * m->nb[3] + (S.t0 + ta) * m->nb[1] + seg[i].kv0 * m_elem),
+                               L->size_m_row, m->nb[1], seg[i].nv * m_elem, tb - ta);
             }
             n++;
         }
@@ -1120,20 +1212,29 @@ static __attribute__((noinline)) void lid_hmx_extract(const struct htp_lid_hmx_c
 
             const HVX_Vector * mv = (const HVX_Vector *) (m_buf + t * L->size_m_row);
             HVX_Vector *       ov = (HVX_Vector *) (o_buf + t * L->size_o_row);
+            const uint8_t      flags = hctx->kp->flags;
 
             for (uint32_t q = q0; q < q1; ++q) {
                 const HVX_VectorPair s = hvx_vec_f16_to_f32(gbuf[q - q0]);
 
-                // qf32 math does not keep inf: add a finite mask, then put -inf back
-                const HVX_Vector     m_f16 = mv[q];
-                const HVX_VectorPred m_inf = Q6_Q_vcmp_eq_VhVh(m_f16, hinf);
-                const HVX_VectorPair m_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, zero, m_f16));
-                const HVX_VectorPair f_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, one, zero));
+                if (flags & HTP_LID_FLAG_NO_MASK) {
+                    ov[2 * q + 0] = Q6_V_lo_W(s);
+                    ov[2 * q + 1] = Q6_V_hi_W(s);
+                } else if (flags & HTP_LID_FLAG_MASK_F32) {
+                    ov[2 * q + 0] = lid_add_f32_inf_safe(Q6_V_lo_W(s), mv[2 * q + 0]);
+                    ov[2 * q + 1] = lid_add_f32_inf_safe(Q6_V_hi_W(s), mv[2 * q + 1]);
+                } else {
+                    // qf32 math does not keep inf: add a finite mask, then put -inf back
+                    const HVX_Vector     m_f16 = mv[q];
+                    const HVX_VectorPred m_inf = Q6_Q_vcmp_eq_VhVh(m_f16, hinf);
+                    const HVX_VectorPair m_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, zero, m_f16));
+                    const HVX_VectorPair f_f32 = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(m_inf, one, zero));
 
-                const HVX_Vector acc0 = HVX_OP_ADD_F32(Q6_V_lo_W(s), Q6_V_lo_W(m_f32));
-                const HVX_Vector acc1 = HVX_OP_ADD_F32(Q6_V_hi_W(s), Q6_V_hi_W(m_f32));
-                ov[2 * q + 0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_lo_W(f_f32), zero), ninf, acc0);
-                ov[2 * q + 1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_hi_W(f_f32), zero), ninf, acc1);
+                    const HVX_Vector acc0 = HVX_OP_ADD_F32(Q6_V_lo_W(s), Q6_V_lo_W(m_f32));
+                    const HVX_Vector acc1 = HVX_OP_ADD_F32(Q6_V_hi_W(s), Q6_V_hi_W(m_f32));
+                    ov[2 * q + 0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_lo_W(f_f32), zero), ninf, acc0);
+                    ov[2 * q + 1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_hi_W(f_f32), zero), ninf, acc1);
+                }
             }
         }
 
@@ -1242,11 +1343,12 @@ static uint32_t lid_hmx_push_q(const struct htp_lid_hmx_context * hctx, dma_queu
 }
 
 // Scales (|w| per channel, f16 in the low half of each word) and G tile (sign(w) at row c, column token(c) % 32)
-// of one channel tile. w points at the tile's 32 channels, the first one is (token t, head h).
+// of one channel tile. w points at the tile's 32 channels (or NULL for unit weights 1.0f), the first one is (token t, head h).
 static inline void lid_hmx_build_sc_g(uint8_t * restrict sc, __fp16 * restrict gt, const float * restrict w,
                                       uint32_t t, uint32_t h, uint32_t nr, uint32_t nh) {
     const HVX_Vector zero = Q6_V_vzero();
-    const HVX_Vector wv   = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(nr * sizeof(float)), *(const HVX_Vector *) w, zero);
+    const HVX_Vector wsrc = w ? *(const HVX_Vector *) w : Q6_V_vsplat_R(0x3F800000);
+    const HVX_Vector wv   = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(nr * sizeof(float)), wsrc, zero);
 
     HVX_Vector * scv = (HVX_Vector *) sc;
     scv[0] = hvx_vec_f32_to_f16_shuff(Q6_V_vand_VV(wv, Q6_V_vsplat_R(0x7FFFFFFF)), zero);
@@ -1290,15 +1392,16 @@ static inline uint32_t lid_hmx_slot(const struct htp_lid_hmx_context * hctx, uin
     return qbuf * hctx->n_qsets + set;
 }
 
-// Scales and G of channel tile c of a Q slot (needs the slot's w)
+// Scales and G of channel tile c of a Q slot (needs the slot's w unless UNIT_WEIGHTS)
 static __attribute__((noinline)) void lid_hmx_q_scg(const struct htp_lid_hmx_context * hctx, uint32_t slot, const struct lid_hmx_set * S, uint32_t c) {
     const struct htp_lid_hmx_vtcm_layout * L = &hctx->L;
     const uint32_t nh = hctx->octx->src[0]->ne[1];
     const uint32_t ch = c * 32;
     const uint32_t t  = fastdiv(ch, &hctx->kp->div_n_head);
+    const float *  wp = (hctx->kp->flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? NULL : (hctx->w + slot * (L->size_w / sizeof(float)) + ch);
 
     lid_hmx_build_sc_g(hctx->sc + (slot * L->n_ch + c) * 256, hctx->gw + (slot * L->n_ch + c) * HMX_FP16_TILE_N_ELMS,
-                       hctx->w + slot * (L->size_w / sizeof(float)) + ch, t, ch - t * nh, MIN(32, S->nt * nh - ch), nh);
+                       wp, t, ch - t * nh, MIN(32, S->nt * nh - ch), nh);
 }
 
 // Staged f32 Q rows of channel tile c to f16, then to the weight tiles of a Q slot
@@ -1340,7 +1443,7 @@ static inline uint32_t lid_hmx_find_valid_gc(const struct htp_lid_hmx_context * 
 static inline uint32_t lid_hmx_q_chunk_push(const struct htp_lid_hmx_context * hctx, dma_queue * dma_q,
                                             uint8_t * qs, uint32_t qb, uint32_t gc) {
     const struct htp_ops_context * octx = hctx->octx;
-    const struct htp_tensor *      w    = octx->src[2];
+    const struct htp_tensor *      w    = lid_get_w(octx, hctx->kp);
     const struct htp_lid_hmx_vtcm_layout * L = &hctx->L;
     const uint32_t nh = octx->src[0]->ne[1];
 
@@ -1348,15 +1451,19 @@ static inline uint32_t lid_hmx_q_chunk_push(const struct htp_lid_hmx_context * h
     const uint32_t             c   = gc - set * L->n_ch;
     const struct lid_hmx_set * S   = &hctx->nx_sets[set];
 
-    const uint32_t slot = lid_hmx_slot(hctx, qb, set);
-    const uint32_t ch   = c * 32;
-    const uint32_t ta   = fastdiv(ch, &hctx->kp->div_n_head);
-    const uint32_t tb   = fastdiv(MIN(ch + 32, S->nt * nh) - 1, &hctx->kp->div_n_head) + 1;
+    uint32_t n_w = 0;
+    if (w != NULL) {
+        const uint32_t slot = lid_hmx_slot(hctx, qb, set);
+        const uint32_t ch   = c * 32;
+        const uint32_t ta   = fastdiv(ch, &hctx->kp->div_n_head);
+        const uint32_t tb   = fastdiv(MIN(ch + 32, S->nt * nh) - 1, &hctx->kp->div_n_head) + 1;
 
-    float * wd = hctx->w + slot * (L->size_w / sizeof(float));
-    dma_queue_push(dma_q, dma_make_data(wd + ta * nh, w->data + S->is * w->nb[3] + (S->t0 + ta) * w->nb[1]),
-                   nh * sizeof(float), w->nb[1], nh * sizeof(float), tb - ta);
-    return 1 + lid_hmx_push_q(hctx, dma_q, qs, S, c);
+        float * wd = hctx->w + slot * (L->size_w / sizeof(float));
+        dma_queue_push(dma_q, dma_make_data(wd + ta * nh, w->data + S->is * w->nb[3] + (S->t0 + ta) * w->nb[1]),
+                       nh * sizeof(float), w->nb[1], nh * sizeof(float), tb - ta);
+        n_w = 1;
+    }
+    return n_w + lid_hmx_push_q(hctx, dma_q, qs, S, c);
 }
 
 // Stage g share of the next run's Q prep (the DMA queue of the thread is empty here)
@@ -1425,7 +1532,7 @@ static void lid_hmx_qprep_thread(const htp_thread_t * th, unsigned int nth, unsi
     struct htp_lid_hmx_context *   hctx = (struct htp_lid_hmx_context *) data;
     const struct htp_ops_context * octx = hctx->octx;
     const struct htp_tensor *      q    = octx->src[0];
-    const struct htp_tensor *      w    = octx->src[2];
+    const struct htp_tensor *      w    = lid_get_w(octx, hctx->kp);
     const struct htp_lid_hmx_vtcm_layout * L = &hctx->L;
 
     const uint32_t nh = q->ne[1];
@@ -1455,12 +1562,14 @@ static void lid_hmx_qprep_thread(const htp_thread_t * th, unsigned int nth, unsi
         }
         first = MIN(first, set * L->n_ch + c0);
 
-        const uint32_t ta = fastdiv(c0 * 32, &hctx->kp->div_n_head);
-        const uint32_t tb = fastdiv(MIN(c1 * 32, S.nt * nh) - 1, &hctx->kp->div_n_head) + 1;
-        float * wd = hctx->w + lid_hmx_slot(hctx, hctx->qbuf, set) * (L->size_w / sizeof(float));
-        dma_queue_push(dma_q, dma_make_data(wd + ta * nh, w->data + S.is * w->nb[3] + (S.t0 + ta) * w->nb[1]),
-                       nh * sizeof(float), w->nb[1], nh * sizeof(float), tb - ta);
-        n_dma++;
+        if (w != NULL) {
+            const uint32_t ta = fastdiv(c0 * 32, &hctx->kp->div_n_head);
+            const uint32_t tb = fastdiv(MIN(c1 * 32, S.nt * nh) - 1, &hctx->kp->div_n_head) + 1;
+            float * wd = hctx->w + lid_hmx_slot(hctx, hctx->qbuf, set) * (L->size_w / sizeof(float));
+            dma_queue_push(dma_q, dma_make_data(wd + ta * nh, w->data + S.is * w->nb[3] + (S.t0 + ta) * w->nb[1]),
+                           nh * sizeof(float), w->nb[1], nh * sizeof(float), tb - ta);
+            n_dma++;
+        }
     }
 
     if (first < gc1) {
@@ -1540,8 +1649,8 @@ static int lid_hmx_run(struct htp_ops_context * octx, const struct htp_lid_kerne
     hctx.n_tile  = kparams->n_tokens_tile;
     hctx.n_tt    = kparams->n_tt;
     hctx.n_qsets = n_qsets;
-    htp_lid_hmx_vtcm_layout_build(&hctx.L, D, n_head, hctx.n_tile, hctx.Bc, n_qsets * kparams->n_qbuf, n_hvx,
-                                  kparams->k_row_size);
+    htp_lid_hmx_vtcm_layout_build_ex(&hctx.L, D, n_head, hctx.n_tile, hctx.Bc, n_qsets * kparams->n_qbuf, n_hvx,
+                                     kparams->k_row_size, kparams->flags);
 
     uint8_t * const base = octx->ctx->vtcm_base;
     const struct htp_lid_hmx_vtcm_layout * L = &hctx.L;
@@ -1659,15 +1768,32 @@ static int lid_hmx_run(struct htp_ops_context * octx, const struct htp_lid_kerne
 }
 
 int op_lightning_indexer(struct htp_ops_context * octx) {
-    const struct htp_tensor * q = octx->src[0];
-    const struct htp_tensor * m = octx->src[3];
+    const struct htp_lid_kernel_params * kparams = (const struct htp_lid_kernel_params *) octx->kernel_params;
+    const struct htp_tensor *            q       = octx->src[0];
+    const struct htp_tensor *            k       = octx->src[1];
+    const struct htp_tensor *            w       = lid_get_w(octx, kparams);
+    const struct htp_tensor *            m       = lid_get_m(octx, kparams);
+
+    if (!q || !k || !octx->dst) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if ((kparams->flags & HTP_LID_FLAG_UNIT_WEIGHTS) == 0 && !w) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+    if ((kparams->flags & HTP_LID_FLAG_NO_MASK) == 0) {
+        if (!m) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        const uint32_t want_m_type = (kparams->flags & HTP_LID_FLAG_MASK_F32) ? HTP_TYPE_F32 : HTP_TYPE_F16;
+        if (m->type != want_m_type) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+    }
 
     // no multi-device split yet, device 0 does all the work
     if (octx->ctx->mdev.count > 1 && octx->ctx->mdev.idx != 0) {
         return HTP_STATUS_OK;
     }
-
-    const struct htp_lid_kernel_params * kparams = (const struct htp_lid_kernel_params *) octx->kernel_params;
 
     if (kparams->vtcm_size > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -1687,7 +1813,7 @@ int op_lightning_indexer(struct htp_ops_context * octx) {
     lctx.n_blocks          = kparams->n_kv_blocks;
     lctx.blocks_per_hvx    = kparams->blocks_per_hvx;
 
-    htp_lid_vtcm_layout_build(&lctx.L, q->ne[0], q->ne[1], kparams->n_tokens_tile, kparams->n_hvx, kparams->k_row_size);
+    htp_lid_vtcm_layout_build_ex(&lctx.L, q->ne[0], q->ne[1], kparams->n_tokens_tile, kparams->n_hvx, kparams->k_row_size, kparams->flags);
 
     uint8_t * const base = octx->ctx->vtcm_base;
 
@@ -1706,7 +1832,7 @@ int op_lightning_indexer(struct htp_ops_context * octx) {
 
     for (uint32_t is = 0; is < n_stream; ++is) {
         lctx.is  = is;
-        lctx.im3 = fastmodulo(is, m->ne[3], &kparams->div_m_ne3);
+        lctx.im3 = m ? fastmodulo(is, m->ne[3], &kparams->div_m_ne3) : 0;
 
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += n_tile) {
             lctx.t0 = t0;

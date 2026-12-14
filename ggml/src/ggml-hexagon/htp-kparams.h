@@ -172,6 +172,36 @@ bool htp_kparams_solve_top_k_mask(
     struct htp_top_k_mask_kernel_params * kparams
 );
 
+bool htp_kparams_solve_lightning_indexer_ex(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * q,
+    const struct ggml_tensor * k,
+    const struct ggml_tensor * w,
+    const struct ggml_tensor * m,
+    const struct ggml_tensor * dst,
+    uint8_t flags,
+    struct htp_lid_kernel_params * kparams
+);
+
+bool htp_kparams_solve_get_rows_mean_pool(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    uint32_t pool_ratio,
+    float pool_scale,
+    struct htp_get_rows_kernel_params * kparams
+);
+
+bool htp_kparams_solve_get_rows_expand_add(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * score,
+    const struct ggml_tensor * cell_blk,
+    const struct ggml_tensor * mask,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+);
+
 // Refresh dynamic DDTree tree_parent[] fields inside cached HTP opnodes
 // (HTP_OP_GATED_DELTA_NET / HTP_OP_SSM_CONV) from their live ggml_tensor op_params
 // on a split graph_cache hit. Returns false if any tree_parent metadata is malformed.
