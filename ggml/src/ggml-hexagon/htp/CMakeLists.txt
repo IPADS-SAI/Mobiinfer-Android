@@ -1,6 +1,24 @@
 cmake_minimum_required(VERSION 3.22.2)
 project(ggml-htp C CXX ASM)
 
+# Auto-enable ccache for HTP DSP skel builds unless opted out via MOBI_NO_CCACHE=1
+# or overridden by an explicit CMAKE_{C,CXX}_COMPILER_LAUNCHER argument.
+if ("$ENV{MOBI_NO_CCACHE}" MATCHES "^[ \t]*(1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])[ \t]*$")
+    set(CMAKE_C_COMPILER_LAUNCHER "")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "")
+elseif (NOT DEFINED CMAKE_C_COMPILER_LAUNCHER AND NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+    set(_HTP_CCACHE_HINTS)
+    if (DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+        list(APPEND _HTP_CCACHE_HINTS "$ENV{HOME}/.local/bin")
+    endif()
+    find_program(_HTP_CCACHE NAMES ccache HINTS ${_HTP_CCACHE_HINTS})
+    if (_HTP_CCACHE)
+        set(CMAKE_C_COMPILER_LAUNCHER "${_HTP_CCACHE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${_HTP_CCACHE}")
+        message(STATUS "ggml-htp: using ccache launcher (${_HTP_CCACHE}); set MOBI_NO_CCACHE=1 to disable")
+    endif()
+endif()
+
 include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 
 include_directories(

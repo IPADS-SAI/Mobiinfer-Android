@@ -31,6 +31,34 @@ val nativeBuildJobs: Int = run {
     }
 }
 
+// Auto-detect ccache on PATH (plus ~/.local/bin) unless opted out with MOBI_NO_CCACHE=1.
+val ccacheDisabled: Boolean = System.getenv("MOBI_NO_CCACHE")
+    ?.trim()
+    ?.lowercase()
+    ?.let { it == "1" || it == "true" || it == "yes" }
+    ?: false
+
+val ccacheExecutable: String? = if (ccacheDisabled) {
+    null
+} else {
+    val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    val exeName = if (isWindows) "ccache.exe" else "ccache"
+    val pathDirs = System.getenv("PATH").orEmpty()
+        .split(File.pathSeparator)
+        .map { it.trim().trim('"') }
+        .filter { it.isNotBlank() }
+        .map { File(it) }
+    val homeLocalBin = System.getProperty("user.home")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it, ".local/bin") }
+    buildList {
+        addAll(pathDirs)
+        if (homeLocalBin != null) add(homeLocalBin)
+    }.map { File(it, exeName) }
+        .firstOrNull { it.isFile && it.canExecute() }
+        ?.absolutePath
+}
+
 android {
     namespace = "com.mobiinfer.demo"
     compileSdk {
@@ -85,6 +113,19 @@ android {
                 arguments += "-DGGML_NATIVE=OFF"
                 arguments += "-DGGML_LLAMAFILE=ON"
                 arguments += "-DLLAMA_CURL=OFF"
+                if (ccacheExecutable != null) {
+                    arguments += "-DGGML_CCACHE=ON"
+                    arguments += "-DCMAKE_C_COMPILER_LAUNCHER=$ccacheExecutable"
+                    arguments += "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccacheExecutable"
+                } else if (ccacheDisabled) {
+                    arguments += "-DGGML_CCACHE=OFF"
+                    arguments += "-DCMAKE_C_COMPILER_LAUNCHER="
+                    arguments += "-DCMAKE_CXX_COMPILER_LAUNCHER="
+                } else {
+                    arguments += "-DGGML_CCACHE=ON"
+                    arguments += "-DCMAKE_C_COMPILER_LAUNCHER="
+                    arguments += "-DCMAKE_CXX_COMPILER_LAUNCHER="
+                }
 
                 // Qualcomm Hexagon (HTP/NPU) backend. The hexagon reg is only
                 // registered when ggml-base is compiled with GGML_HEXAGON=ON;
@@ -305,7 +346,7 @@ tasks.register("buildGgmlCpu_v86") {
         val bd = File(project.layout.buildDirectory.asFile.get(), "v86-cmake/arm64-v8a")
         bd.mkdirs()
 
-        runCmd(
+        val v86Args = mutableListOf(
             cmake,
             "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
             "-DANDROID_ABI=arm64-v8a",
@@ -322,6 +363,20 @@ tasks.register("buildGgmlCpu_v86") {
             "-S", file("src/main/cpp").absolutePath,
             "-B", bd.absolutePath,
         )
+        if (ccacheExecutable != null) {
+            v86Args += "-DGGML_CCACHE=ON"
+            v86Args += "-DCMAKE_C_COMPILER_LAUNCHER=$ccacheExecutable"
+            v86Args += "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccacheExecutable"
+        } else if (ccacheDisabled) {
+            v86Args += "-DGGML_CCACHE=OFF"
+            v86Args += "-DCMAKE_C_COMPILER_LAUNCHER="
+            v86Args += "-DCMAKE_CXX_COMPILER_LAUNCHER="
+        } else {
+            v86Args += "-DGGML_CCACHE=ON"
+            v86Args += "-DCMAKE_C_COMPILER_LAUNCHER="
+            v86Args += "-DCMAKE_CXX_COMPILER_LAUNCHER="
+        }
+        runCmd(*v86Args.toTypedArray())
 
         runCmd(
             cmake,
@@ -390,10 +445,13 @@ tasks.register("buildHtpSkels") {
             stale.delete()
             logger.lifecycle("Removed stale HTP skel ${stale.absolutePath}")
         }
+        if (ccacheExecutable != null) {
+            logger.lifecycle("buildHtpSkels: using ccache launcher at $ccacheExecutable (set MOBI_NO_CCACHE=1 to disable)")
+        }
         for (ver in htpSkels) {
             val bd = File(project.layout.buildDirectory.asFile.get(), "htp-cmake/$ver")
             bd.mkdirs()
-            runCmd(
+            val htpArgs = mutableListOf(
                 cmake,
                 "-S", htpSrc.absolutePath,
                 "-B", bd.absolutePath,
@@ -403,7 +461,10 @@ tasks.register("buildHtpSkels") {
                 "-DPREBUILT_LIB_DIR=toolv19_$ver",
                 "-DHEXAGON_SDK_ROOT=$hexagonSdk",
                 "-DHEXAGON_TOOLS_ROOT=$hexagonTools",
+                "-DCMAKE_C_COMPILER_LAUNCHER=${ccacheExecutable ?: ""}",
+                "-DCMAKE_CXX_COMPILER_LAUNCHER=${ccacheExecutable ?: ""}",
             )
+            runCmd(*htpArgs.toTypedArray())
             runCmd(
                 cmake,
                 "--build", bd.absolutePath,

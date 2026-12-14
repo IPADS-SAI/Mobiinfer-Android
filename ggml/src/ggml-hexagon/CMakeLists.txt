@@ -82,8 +82,29 @@ function(build_htp_skel V)
     else()
         set(_prebuilt_lib_dir "toolv19_${V}")
     endif()
+    set(_htp_ccache_args)
+    if ("$ENV{MOBI_NO_CCACHE}" MATCHES "^[ \t]*(1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])[ \t]*$"
+            OR (DEFINED GGML_CCACHE AND NOT GGML_CCACHE))
+        list(APPEND _htp_ccache_args
+            "-DCMAKE_C_COMPILER_LAUNCHER:STRING="
+            "-DCMAKE_CXX_COMPILER_LAUNCHER:STRING=")
+    else()
+        if (DEFINED CMAKE_C_COMPILER_LAUNCHER)
+            string(REPLACE ";" "|" _htp_c_launcher "${CMAKE_C_COMPILER_LAUNCHER}")
+            list(APPEND _htp_ccache_args "-DCMAKE_C_COMPILER_LAUNCHER:STRING=${_htp_c_launcher}")
+        else()
+            list(APPEND _htp_ccache_args "-UCMAKE_C_COMPILER_LAUNCHER")
+        endif()
+        if (DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+            string(REPLACE ";" "|" _htp_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
+            list(APPEND _htp_ccache_args "-DCMAKE_CXX_COMPILER_LAUNCHER:STRING=${_htp_cxx_launcher}")
+        else()
+            list(APPEND _htp_ccache_args "-UCMAKE_CXX_COMPILER_LAUNCHER")
+        endif()
+    endif()
     ExternalProject_Add(htp-${V}
         SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/htp BUILD_ALWAYS ON
+        LIST_SEPARATOR "|"
         CMAKE_ARGS
             -DCMAKE_BUILD_TYPE=${GGML_HEXAGON_HTP_BUILD_TYPE}
             -DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_SOURCE_DIR}/htp/cmake-toolchain.cmake
@@ -93,7 +114,8 @@ function(build_htp_skel V)
             -DHEXAGON_HTP_DEBUG=${GGML_HEXAGON_HTP_DEBUG}
             -DDSP_VERSION=${V}
             -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
-            -DPREBUILT_LIB_DIR=${_prebuilt_lib_dir})
+            -DPREBUILT_LIB_DIR=${_prebuilt_lib_dir}
+            ${_htp_ccache_args})
     list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so)
     list(APPEND HTP_PROJECTS htp-${V})
     set(HTP_SKELS ${HTP_SKELS} PARENT_SCOPE)
