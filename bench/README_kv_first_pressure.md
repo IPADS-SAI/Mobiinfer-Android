@@ -9,7 +9,7 @@ Reproducible evaluation harness comparing:
 | File | Purpose |
 |---|---|
 | `bench/kv_first_pressure_bench.py` | Unified CLI (`ufs-bench`, `e2e`, `compare`, `self-test`) for cold UFS microbenchmarking, 4-scenario Android E2E testing, and A/B JSON + Markdown report rendering. |
-| `bench/qwen4_kv_ufs_bench.cpp` | Real-device cold-UFS microbenchmark wrapping production `llama_qwen4_kv_streamer` (`src/llama-qwen4-kv-streamer.h`) across 16K/32K/64K/128K × `Q8_0`/`F16`, verifying true block-layer reads via `/proc/self/io` `read_bytes`. |
+| `bench/qwen4_kv_ufs_bench.cpp` | Real-device cold-UFS microbenchmark wrapping production `llama_qwen4_kv_streamer` (`src/llama-qwen4-kv-streamer.{h,cpp}`) across 16K/32K/64K/128K × `Q8_0`/`F16`, verifying true block-layer reads via `/proc/self/io` `read_bytes`. |
 | `bench/test_kv_first_pressure_bench.py` | Offline unit tests covering Qwen4 KV math, Group A/B logcat parsers, tier degradation ordering, ITL percentile calculation, prompt determinism, and A/B Markdown rendering. |
 
 ## 1. Build ARM64 Device Binaries
@@ -21,7 +21,8 @@ mkdir -p build-bench
 
 "$NDK_CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -static-libstdc++ \
   -DQWEN4_KV_UFS_BENCH_STANDALONE -Iggml/include -Isrc \
-  bench/qwen4_kv_ufs_bench.cpp -o build-bench/qwen4_kv_ufs_bench_arm64
+  bench/qwen4_kv_ufs_bench.cpp src/llama-qwen4-kv-streamer.cpp \
+  -o build-bench/qwen4_kv_ufs_bench_arm64
 
 "$NDK_CXX" -std=c++17 -O2 -Wall -Wextra -Werror -pthread -static-libstdc++ \
   bench/coexistence/app_workload_replayer.cpp -o build-bench/app_workload_replayer_arm64

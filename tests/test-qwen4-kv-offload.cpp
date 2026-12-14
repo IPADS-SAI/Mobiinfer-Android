@@ -32,6 +32,7 @@
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model-saver.h"
 #include "../src/llama-qwen4-kv-streamer.h"
+#include "../src/llama-thread-affinity.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1489,6 +1490,85 @@ int main() {
     test_compact_f16s_size_savings();
     test_path_b_3to1_kv_streamer();
     test_path_b_parallel_odirect_and_coherence();
+
+    // 7. Unified non-prime thread affinity & worker naming primitives (llama-thread-affinity.h)
+    {
+        std::printf("\n=== Thread Affinity Primitives (llama-thread-affinity.h) ===\n");
+
+        // 6+2 flagship mobile SoC topology -> cpu0..5 non-prime, cpu6..7 prime
+        const long freqs_6p2[8] = { 3532800, 3532800, 3532800, 3532800, 3532800, 3532800, 4320000, 4320000 };
+        bool mask[8] = { false };
+        const int n_6p2 = llama_classify_non_prime_freqs(freqs_6p2, 8, mask);
+        check(n_6p2 == 6 && mask[0] && mask[5] && !mask[6] && !mask[7],
+              "6+2 topology detects 6 non-prime CPUs (cpu0..5) and leaves prime cpu6..7 unpinned");
+
+        // 1+3+4 heterogeneous topology -> cpu0..6 non-prime, cpu7 prime
+        const long freqs_134[8] = { 2200000, 2200000, 2200000, 2200000, 3100000, 3100000, 3100000, 3800000 };
+        const int n_134 = llama_classify_non_prime_freqs(freqs_134, 8, mask);
+        check(n_134 == 7 && mask[0] && mask[6] && !mask[7],
+              "1+3+4 topology detects 7 non-prime CPUs (cpu0..6) and leaves prime cpu7 unpinned");
+
+        // Homogeneous 8-core desktop/server -> 0 non-prime CPUs
+        const long freqs_homo[8] = { 3600000, 3600000, 3600000, 3600000, 3600000, 3600000, 3600000, 3600000 };
+        check(llama_classify_non_prime_freqs(freqs_homo, 8, mask) == 0,
+              "homogeneous 8-core topology returns 0 non-prime CPUs");
+
+        // Missing/offline core frequency -> safely returns 0 (never misclassifies offline prime core)
+        const long freqs_offline[8] = { 3532800, 3532800, 3532800, 3532800, 3532800, 3532800, 4320000, 0 };
+        check(llama_classify_non_prime_freqs(freqs_offline, 8, mask) == 0,
+              "offline CPU (freq==0) safely disables non-prime classification");
+
+        // < 6 CPUs -> safely returns 0
+        const long freqs_small[4] = { 2000000, 2000000, 2000000, 3000000 };
+        check(llama_classify_non_prime_freqs(freqs_small, 4, mask) == 0,
+              "< 6 CPU count safely disables non-prime classification");
+
+        // Env parsing for LLAMA_MOE_IO_NICE and LLAMA_MOE_PIN_NON_PRIME
+        setenv("LLAMA_MOE_IO_NICE", "7", 1);
+        check(llama_io_worker_nice_value(4) == 7, "LLAMA_MOE_IO_NICE=7 parsed accurately");
+        setenv("LLAMA_MOE_IO_NICE", "99", 1);
+        check(llama_io_worker_nice_value(4) == 19, "LLAMA_MOE_IO_NICE=99 clamped to 19");
+        setenv("LLAMA_MOE_IO_NICE", "-5", 1);
+        check(llama_io_worker_nice_value(4) == 0, "LLAMA_MOE_IO_NICE=-5 clamped to 0");
+        unsetenv("LLAMA_MOE_IO_NICE");
+
+        setenv("LLAMA_MOE_PIN_NON_PRIME", "off", 1);
+        check(!llama_pin_non_prime_enabled(), "LLAMA_MOE_PIN_NON_PRIME=off disables pinning");
+        setenv("LLAMA_MOE_PIN_NON_PRIME", "1", 1);
+        check(llama_pin_non_prime_enabled(), "LLAMA_MOE_PIN_NON_PRIME=1 enables pinning");
+        unsetenv("LLAMA_MOE_PIN_NON_PRIME");
+
+#if defined(__linux__)
+        // Verify worker naming & >15-char safe truncation on spawned Linux threads
+        std::string observed_pref;
+        std::string observed_io;
+        std::string observed_trunc;
+        std::thread([&] {
+            llama_configure_worker_thread("kv-pref", llama_worker_class::background_io);
+            char buf[32] = {};
+            if (pthread_getname_np(pthread_self(), buf, sizeof(buf)) == 0) {
+                observed_pref = buf;
+            }
+        }).join();
+        std::thread([&] {
+            llama_configure_worker_thread("kv-io", 3, llama_worker_class::background_io);
+            char buf[32] = {};
+            if (pthread_getname_np(pthread_self(), buf, sizeof(buf)) == 0) {
+                observed_io = buf;
+            }
+        }).join();
+        std::thread([&] {
+            llama_set_current_thread_name("very-long-worker-thread-name-exceeding-15");
+            char buf[32] = {};
+            if (pthread_getname_np(pthread_self(), buf, sizeof(buf)) == 0) {
+                observed_trunc = buf;
+            }
+        }).join();
+        check(observed_pref == "kv-pref", "worker thread named 'kv-pref'");
+        check(observed_io == "kv-io-3", "indexed worker thread named 'kv-io-3'");
+        check(observed_trunc == "very-long-worke", "overlong thread name truncated safely to 15 chars");
+#endif
+    }
 
     llama_backend_free();
 

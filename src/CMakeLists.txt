@@ -42,7 +42,10 @@ add_library(llama
             llama-model-saver.cpp
             llama-model.cpp
             llama-quant.cpp
+            llama-qwen4-kv-streamer.cpp
+            llama-qwen4-kv-streamer.h
             llama-sampler.cpp
+            llama-thread-affinity.h
             llama-vocab.cpp
             unicode-data.cpp
             unicode.cpp

@@ -1,6 +1,6 @@
 // Real-Device Cold UFS Microbenchmark for Qwen4-35B-A3B Full-Attention KV Offload
 //
-// Directly exercises production `llama_qwen4_kv_streamer` (`src/llama-qwen4-kv-streamer.h`)
+// Directly exercises production `llama_qwen4_kv_streamer` (`src/llama-qwen4-kv-streamer.{h,cpp}`)
 // across 16K / 32K / 64K / 128K contexts and Q8_0 / F16 KV formats on real Android UFS 4.x:
 //   - Mode B1: 3:1 GDN-to-FullAttn async prefetch under 7.4 ms (DSP floor) and 8.9 ms (wall)
 //              3-GDN-layer compute windows, plus pure 0 ms unhidden sequential UFS floor.
@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <numeric>
