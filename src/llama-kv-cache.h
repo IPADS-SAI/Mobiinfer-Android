@@ -117,7 +117,8 @@ public:
         const  layer_reuse_cb & reuse,
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
-        llama_kv_paged_params   paged = {});
+        llama_kv_paged_params   paged = {},
+                         bool   allow_attn_rot = true);
 
     ~llama_kv_cache();
 

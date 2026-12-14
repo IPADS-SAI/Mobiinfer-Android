@@ -293,6 +293,36 @@ static uint32_t fa_scan_active_blocks(
     return n_active;
 }
 
+// Keep Q8_0 block dequant out-of-line so its vdelta/vrdelta control vectors and
+// specialized branches do not inflate HVX register pressure inside the hot FA compute loops.
+static __attribute__((noinline)) void fa_hvx_dequant_q8_0_block(
+        uint8_t * base, size_t row_stride, uint32_t nrows, uint32_t n) {
+    hvx_dequantize_block_q8_0_f16(base, row_stride, nrows, n);
+}
+
+static __attribute__((noinline)) void fa_hmx_interleave_k_q8_0(
+        __fp16 * restrict vtcm_dst,
+        const uint8_t * restrict vtcm_src,
+        uint32_t n_cols,
+        uint32_t k,
+        size_t src_stride_bytes,
+        uint32_t start_row,
+        uint32_t end_row) {
+    hmx_fa_interleave_k_q8_0_to_tiles(vtcm_dst, vtcm_src, n_cols, k, src_stride_bytes, start_row, end_row);
+}
+
+static __attribute__((noinline)) void fa_hmx_interleave_v_q8_0(
+        __fp16 * restrict tiles_out,
+        const uint8_t * restrict src,
+        uint32_t n_rows,
+        uint32_t head_dim,
+        size_t src_stride_bytes,
+        uint32_t n_row_tiles,
+        uint32_t start_row,
+        uint32_t end_row) {
+    hmx_fa_interleave_v_q8_0_to_tiles(tiles_out, src, n_rows, head_dim, src_stride_bytes, n_row_tiles, start_row, end_row);
+}
+
 static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_fa_context * factx = (struct htp_fa_context *) data;
     const struct htp_ops_context * octx = factx->octx;
@@ -502,27 +532,23 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             const uint32_t ic_start = ib * FLASH_ATTN_BLOCK_SIZE;
             const uint32_t current_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - ic_start);
 
-            // Wait for DMA
+            // Wait for K DMA and dequantize immediately so V/mask DMAs overlap
             uint8_t * k_base = (void *) dma_queue_pop(dma_q).dst; // K
-            uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst; // V
-            __fp16  * m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL; // M
-
             if (factx->k->type == HTP_TYPE_Q8_0) {
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
-                for (uint32_t r = 0; r < current_block_size; ++r) {
-                    __fp16 * row_k = (__fp16 *)(k_base + r * factx->size_k_row_padded);
-                    hvx_dequantize_row_flat_q8_0_f16(row_k, row_k, DK);
-                }
+                fa_hvx_dequant_q8_0_block(k_base, factx->size_k_row_padded, current_block_size, DK);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
             }
+
+            // Wait for V DMA and dequantize while mask DMA finishes
+            uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst; // V
             if (factx->v->type == HTP_TYPE_Q8_0) {
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
-                for (uint32_t r = 0; r < current_block_size; ++r) {
-                    __fp16 * row_v = (__fp16 *)(v_base + r * factx->size_v_row_padded);
-                    hvx_dequantize_row_flat_q8_0_f16(row_v, row_v, DV);
-                }
+                fa_hvx_dequant_q8_0_block(v_base, factx->size_v_row_padded, current_block_size, DV);
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
             }
+
+            __fp16  * m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL; // M
 
             for (uint32_t g = 0; g < G_local; ++g) {
                 const uint32_t head_ir = ir + g;
@@ -823,10 +849,14 @@ static void fa_k_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
     struct htp_thread_trace * tr = th->trace;
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + start));
     if (factx->k->type == HTP_TYPE_Q8_0) {
-        for (uint32_t r = start; r < end; ++r) {
-            __fp16 * row_k = (__fp16 *)((char *)args->curr_k + r * args->src_stride * sizeof(__fp16));
-            hvx_dequantize_row_flat_q8_0_f16(row_k, row_k, factx->DK);
+        if (factx->DK == factx->DK_pad) {
+            fa_hmx_interleave_k_q8_0(factx->vtcm_k_tiles[args->buf_idx], (const uint8_t *) args->curr_k,
+                                     total_rows, factx->DK, args->src_stride * sizeof(__fp16), start, end);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (args->kv_start + start));
+            return;
         }
+        fa_hvx_dequant_q8_0_block((uint8_t *) args->curr_k + start * args->src_stride * sizeof(__fp16),
+                                  args->src_stride * sizeof(__fp16), end - start, factx->DK);
     }
     hmx_interleave_rows_to_tiles(factx->vtcm_k_tiles[args->buf_idx], (const __fp16 *) args->curr_k, total_rows, factx->DK_pad,
                              args->src_stride, start, end);
@@ -873,10 +903,15 @@ static void fa_v_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
     struct htp_thread_trace * tr = th->trace;
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, (uint16_t) (args->kv_start + start));
     if (factx->v->type == HTP_TYPE_Q8_0) {
-        for (uint32_t r = start; r < end; ++r) {
-            __fp16 * row_v = (__fp16 *)((char *)args->v_src + r * args->src_stride * sizeof(__fp16));
-            hvx_dequantize_row_flat_q8_0_f16(row_v, row_v, factx->DV);
+        if (factx->DV == factx->DV_pad) {
+            fa_hmx_interleave_v_q8_0(v_tiles_dst, (const uint8_t *) args->v_src,
+                                     total_rows, factx->DV, args->src_stride * sizeof(__fp16),
+                                     (uint32_t) args->n_col_tiles, start, end);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, (uint16_t) (args->kv_start + start));
+            return;
         }
+        fa_hvx_dequant_q8_0_block((uint8_t *) args->v_src + start * args->src_stride * sizeof(__fp16),
+                                  args->src_stride * sizeof(__fp16), end - start, factx->DV);
     }
     hmx_interleave_cols_to_tiles(v_tiles_dst, (const __fp16 *) args->v_src, total_rows, factx->DV_pad,
                              args->src_stride, (uint32_t) args->n_col_tiles, start, end);
