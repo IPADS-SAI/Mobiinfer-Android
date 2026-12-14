@@ -4125,9 +4125,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                     __func__, ddtree_cfg.effective_max_rows(), (double) ddtree_cfg.effective_temp(),
                     ddtree_cfg.effective_top_k());
         } else {
-            LOG_WRN("%s: LLAMA_SPEC_DDTREE=1 requested, but target context does not satisfy Stage-1 unified-KV "
-                    "tree verification requirements (non-recurrent/non-hybrid model with n_seq_max >= %d); "
-                    "keeping lossless chain verification\n",
+            LOG_WRN("%s: LLAMA_SPEC_DDTREE=1 requested, but target context does not satisfy DDTree "
+                    "verification requirements (m <= 8 with n_rs_seq >= %d for hybrid/recurrent models, "
+                    "or n_seq_max >= 1 for full-attention models); keeping lossless chain verification\n",
                     __func__, std::max<int32_t>(1, ddtree_cfg.effective_max_rows() - 1));
         }
     }
@@ -4155,7 +4155,8 @@ bool common_speculative_ddtree_supported(
         const struct llama_model * model_tgt,
         const struct llama_context * ctx_tgt,
         int32_t max_rows) {
-    return common_speculative_ddtree::can_use_unified_kv_tree(model_tgt, ctx_tgt, max_rows);
+    return common_speculative_ddtree::can_use_single_seq_tree(model_tgt, ctx_tgt, max_rows) ||
+           common_speculative_ddtree::can_use_unified_kv_tree(model_tgt, ctx_tgt, max_rows);
 }
 
 void common_speculative_free(common_speculative * spec) {

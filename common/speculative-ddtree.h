@@ -579,8 +579,33 @@ public:
         return true;
     }
 
-    // Architectural safety gate for Stage-1 unified-KV tree verification:
-    //   - Requires pure attention / non-recurrent, non-hybrid model (protects GDN/SSM models).
+    // Stage-2 single-sequence tree verification gate (supports both pure-Attention and
+    // Hybrid GDN/Conv1D/PLE/QSA architectures with n_seq_max >= 1 and m <= 8):
+    //   - Hybrid / recurrent models require n_rs_seq >= max(1, max_rows - 1) so per-node
+    //     snapshot planes 0..m-1 fit in the recurrent snapshot ring.
+    static bool can_use_single_seq_tree(
+            const llama_model *   model,
+            const llama_context * ctx,
+            int32_t               max_rows = 6) {
+        if (model == nullptr || ctx == nullptr) {
+            return false;
+        }
+        if (!llama_model_supports_tree_verify(model)) {
+            return false;
+        }
+        const int32_t clamped_rows = std::clamp<int32_t>(max_rows, 1, 8);
+        if (max_rows > 8 || llama_n_seq_max(ctx) < 1) {
+            return false;
+        }
+        if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) {
+            const uint32_t needed_rs = static_cast<uint32_t>(std::max<int32_t>(1, clamped_rows - 1));
+            return llama_n_rs_seq(ctx) >= needed_rs;
+        }
+        return true;
+    }
+
+    // Architectural safety gate for Stage-1 unified-KV multi-seq tree verification:
+    //   - Requires pure attention / non-recurrent, non-hybrid model.
     //   - Requires context n_seq_max >= required leaf sequences (<= max_rows - 1, min 1).
     static bool can_use_unified_kv_tree(
             const llama_model *   model,
@@ -595,6 +620,54 @@ public:
         const int32_t clamped_rows = std::clamp<int32_t>(max_rows, 1, COMMON_SPEC_DDTREE_MAX_ROWS_CAP);
         const uint32_t needed_seqs = static_cast<uint32_t>(std::max<int32_t>(1, clamped_rows - 1));
         return llama_n_seq_max(ctx) >= needed_seqs;
+    }
+
+    // Stage-2 single-sequence verify batch builder (works for both pure-Attention and Hybrid GDN).
+    bool fill_verify_batch_single_seq(
+            llama_batch & batch,
+            llama_pos     anchor_pos,
+            llama_seq_id  seq_id = 0) const {
+        if (nodes.empty() || nodes.size() > 8 || batch.token == nullptr || batch.pos == nullptr ||
+            batch.n_seq_id == nullptr || batch.seq_id == nullptr || batch.logits == nullptr) {
+            return false;
+        }
+        batch.n_tokens = 0;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto & node = nodes[i];
+            const int32_t idx = batch.n_tokens;
+            batch.token[idx]     = node.token;
+            batch.pos[idx]       = anchor_pos + node.depth;
+            batch.n_seq_id[idx]  = 1;
+            batch.seq_id[idx][0] = seq_id;
+            batch.logits[idx]    = 1;
+            ++batch.n_tokens;
+        }
+        return true;
+    }
+
+    // Arm the next llama_decode() on ctx with this tree's parent topology.
+    bool arm_tree_verify(llama_context * ctx) const {
+        if (ctx == nullptr || nodes.empty() || nodes.size() > 8) {
+            return false;
+        }
+        int8_t parents[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            parents[i] = static_cast<int8_t>(nodes[i].parent);
+        }
+        return llama_set_tree_verify(ctx, parents, static_cast<int32_t>(nodes.size()));
+    }
+
+    // Commit winning path in single-sequence mode (both KV/QSA and Recurrent GDN/Conv1D/PLE).
+    bool commit_tree_single_seq(
+            llama_memory_t mem,
+            llama_seq_id   seq_id,
+            llama_pos      anchor_pos,
+            const common_speculative_ddtree_verify_result & res) const {
+        if (mem == nullptr || res.path_nodes.empty()) {
+            return false;
+        }
+        return llama_memory_seq_commit_tree(
+            mem, seq_id, anchor_pos, res.path_nodes.data(), static_cast<int32_t>(res.path_nodes.size()));
     }
 
     // Prepare unified KV cache before decoding the tree batch:

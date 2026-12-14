@@ -6297,6 +6297,35 @@ struct ggml_tensor * ggml_gated_delta_net(
     return result;
 }
 
+void ggml_gated_delta_net_set_tree_parent(
+        struct ggml_tensor * op,
+        const int8_t       * parent_idx,
+        int32_t              n_nodes) {
+    GGML_ASSERT(op != NULL && op->op == GGML_OP_GATED_DELTA_NET);
+    if (parent_idx == NULL || n_nodes <= 0) {
+        ggml_set_op_params_i32(op, 3, 0);
+        ggml_set_op_params_i32(op, 4, 0);
+        ggml_set_op_params_i32(op, 5, 0);
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 8);
+    GGML_ASSERT(op->src[2] != NULL && op->src[2]->ne[2] == n_nodes && op->src[2]->ne[3] == 1);
+    GGML_ASSERT(ggml_get_op_params_i32(op, 0) >= n_nodes);
+    GGML_ASSERT(parent_idx[0] == -1);
+    int8_t packed[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        GGML_ASSERT(i == 0 || (parent_idx[i] >= 0 && parent_idx[i] < i));
+        packed[i] = parent_idx[i];
+    }
+    int32_t w0 = 0;
+    int32_t w1 = 0;
+    memcpy(&w0, &packed[0], sizeof(w0));
+    memcpy(&w1, &packed[4], sizeof(w1));
+    ggml_set_op_params_i32(op, 3, n_nodes);
+    ggml_set_op_params_i32(op, 4, w0);
+    ggml_set_op_params_i32(op, 5, w1);
+}
+
 struct ggml_tensor * ggml_dsv4_hc_pre(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,

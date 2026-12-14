@@ -574,6 +574,10 @@ void llama_kv_cache::teardown_flash_streamer_files() {
 void llama_kv_cache::clear(bool data) {
     ++clear_gen;
 
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -647,8 +651,90 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     return seq_rm_cells(seq_id, p0, p1, /*allow_reclaim=*/ true);
 }
 
+bool llama_kv_cache::can_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || path_nodes == nullptr || path_len <= 0) {
+        return false;
+    }
+    if (evicted || last_tree_cells.empty() || last_tree_seq_id != seq_id || last_tree_anchor != anchor_pos) {
+        return false;
+    }
+    const int32_t m = (int32_t) last_tree_cells.size();
+    if (m > 8 || path_len > m) {
+        return false;
+    }
+    for (int32_t k = 0; k < path_len; ++k) {
+        const int32_t nid = path_nodes[k];
+        if (nid < 0 || nid >= m) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    if (!can_commit_tree(seq_id, anchor_pos, path_nodes, path_len)) {
+        return false;
+    }
+
+    const int32_t m = (int32_t) last_tree_cells.size();
+    bool keep_node[8] = {};
+    for (int32_t k = 0; k < path_len; ++k) {
+        keep_node[path_nodes[k]] = true;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
+
+    const bool do_flash_inval = flash_streaming.load(std::memory_order_acquire) && flash_streamer != nullptr;
+    uint32_t new_head = cells.size();
+
+    for (int32_t u = 0; u < m; ++u) {
+        if (keep_node[u]) {
+            continue;
+        }
+        const uint32_t c = last_tree_cells[u];
+        if (c < cells.size() && cells.seq_has(c, seq_id) && cells.seq_rm(c, seq_id)) {
+            if (new_head == cells.size() || c < new_head) {
+                new_head = c;
+            }
+            if (do_flash_inval) {
+                flash_streamer->invalidate_tokens_all_layers(c, 1u);
+            }
+        }
+    }
+
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
+    if (paged_enabled && !in_prepare) {
+        reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
+    }
+
+    return true;
+}
+
 bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim) {
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+
+    if (seq_id < 0 || seq_id == last_tree_seq_id) {
+        last_tree_cells.clear();
+        last_tree_seq_id = -1;
+        last_tree_anchor = -1;
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -835,6 +921,10 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
@@ -1007,6 +1097,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
 }
 
 size_t llama_kv_cache::release_buffers() {
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
     if (hparams.no_alloc || evicted) {
         return 0;
     }
@@ -1686,6 +1780,19 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    if (!in_prepare) {
+        if (ubatch.n_tree_nodes > 0 && sinfo.n_stream() == 1 &&
+            sinfo.size() == (uint32_t) ubatch.n_tree_nodes && ubatch.n_tokens == (uint32_t) ubatch.n_tree_nodes) {
+            last_tree_cells  = sinfo.idxs[0];
+            last_tree_seq_id = ubatch.seq_id[0][0];
+            last_tree_anchor = ubatch.pos[0];
+        } else {
+            last_tree_cells.clear();
+            last_tree_seq_id = -1;
+            last_tree_anchor = -1;
+        }
+    }
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -2194,6 +2301,9 @@ struct args_set_input_kq_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+
+    const uint32_t * tree_cells;
+    uint8_t          n_tree_nodes;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -2210,6 +2320,20 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
     const int64_t n_tps    = args.n_tps;
+
+    const uint8_t n_tree_nodes = args.n_tree_nodes;
+    const uint32_t * tree_cells = args.tree_cells;
+    const bool tree_verify = (n_tree_nodes > 0 && tree_cells != nullptr && n_stream == 1 && n_tps == (int64_t) n_tree_nodes);
+    uint8_t tree_anc[8][8] = {};
+    if (tree_verify) {
+        for (uint8_t qi = 0; qi < n_tree_nodes; ++qi) {
+            int8_t cur = (int8_t) qi;
+            while (cur >= 0) {
+                tree_anc[qi][cur] = 1;
+                cur = ubatch->tree_parent[cur];
+            }
+        }
+    }
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
@@ -2274,6 +2398,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
             for (uint32_t jj = 0; jj < n_kv; ++jj) {
                 uint32_t j = jj;
+                bool is_tree_cell = false;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
                 if (!alibi) {
@@ -2306,7 +2431,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                     }
                 }
 
-                if (causal) {
+                if (tree_verify) {
+                    for (uint8_t tk = 0; tk < n_tree_nodes; ++tk) {
+                        if (tree_cells[tk] == j) {
+                            is_tree_cell = true;
+                            if (!tree_anc[ii][tk]) {
+                                goto skip;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (causal && !is_tree_cell) {
                     // mask future tokens
                     if (p0 > p1) {
                         goto skip;
@@ -2399,6 +2536,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
     //const int64_t t_start = ggml_time_us();
 
+    const bool use_tree_mask =
+        ubatch->n_tree_nodes > 0 &&
+        last_tree_cells.size() == (size_t) ubatch->n_tree_nodes &&
+        n_stream == 1 && n_tps == (int64_t) ubatch->n_tree_nodes;
+
     const args_set_input_kq_mask args = {
         /*.hparams          =*/ hparams,
         /*.ubatch           =*/ ubatch,
@@ -2409,6 +2551,8 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,
         /*.n_tps            =*/ n_tps,
+        /*.tree_cells       =*/ use_tree_mask ? last_tree_cells.data() : nullptr,
+        /*.n_tree_nodes     =*/ use_tree_mask ? ubatch->n_tree_nodes : (uint8_t) 0,
     };
 
     if (dst->type == GGML_TYPE_F16) {

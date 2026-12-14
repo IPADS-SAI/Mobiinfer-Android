@@ -66,6 +66,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // optional single-sequence speculative tree verify topology (0 = inactive, 1..8 = active)
+    uint8_t n_tree_nodes   = 0;
+    int8_t  tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -98,6 +102,9 @@ public:
 
     // call once before splitting the batch to reset the internal state
     void split_reset();
+
+    // arm single-sequence tree-verify parent indices for the next init()/split (0 = disabled)
+    void set_tree_parent(const int8_t * parent_idx, uint8_t n_nodes);
 
     // simple split, unknown number of sequence sets of unequal lengths
     llama_ubatch split_simple(uint32_t n_ubatch);
@@ -168,6 +175,11 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    uint8_t pending_tree_n_nodes   = 0;
+    int8_t  pending_tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    uint8_t tree_n_nodes           = 0;
+    int8_t  tree_parent[8]         = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
     int debug;
 };

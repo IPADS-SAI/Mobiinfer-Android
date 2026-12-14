@@ -44,6 +44,9 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool can_commit_tree(llama_seq_id seq_id, const int32_t * path_nodes, int32_t path_len) const;
+    bool seq_commit_tree(llama_seq_id seq_id, llama_pos anchor_pos, const int32_t * path_nodes, int32_t path_len) override;
+    bool seq_select_snapshot(llama_seq_id seq_id, uint32_t node_idx, llama_pos new_pos);
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -109,6 +112,10 @@ public:
         // sequence: slot r is readable when r < n_snapshots.  1 means only the
         // current state (slot 0) is valid, so no rollback is possible.
         uint32_t  n_snapshots = 0;
+
+        // true when snapshot planes 0..n_snapshots-1 are indexed by tree node id
+        // (written by a single-sequence tree-verify graph) rather than linear rollback offset.
+        bool      tree_snapshots = false;
 
         std::set<llama_seq_id> seq_id;
 

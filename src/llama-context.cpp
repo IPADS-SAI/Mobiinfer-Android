@@ -2812,6 +2812,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
 
+    // Consume any one-shot armed tree-verify topology at entry before any early return
+    // so an error or encode() fallback can never leak it into a subsequent decode().
+    const uint8_t armed_tree_n = tree_verify_n_nodes;
+    int8_t armed_tree_parent[8];
+    std::memcpy(armed_tree_parent, tree_verify_parent, sizeof(armed_tree_parent));
+    tree_verify_n_nodes = 0;
+    if (balloc) {
+        balloc->set_tree_parent(nullptr, 0);
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2885,6 +2895,49 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 }
             }
         }
+    }
+
+    if (armed_tree_n > 0) {
+        if (!llama_model_supports_tree_verify(&model)) {
+            LLAMA_LOG_ERROR("%s: tree verify is not supported by this model architecture\n", __func__);
+            return -1;
+        }
+        if (batch_inp.n_tokens != (int32_t) armed_tree_n) {
+            LLAMA_LOG_ERROR("%s: tree verify armed for %u nodes, but batch has %d tokens\n",
+                    __func__, (unsigned) armed_tree_n, batch_inp.n_tokens);
+            return -1;
+        }
+        if ((uint32_t) armed_tree_n > cparams.n_ubatch) {
+            LLAMA_LOG_ERROR("%s: tree verify armed for %u nodes exceeds n_ubatch=%u\n",
+                    __func__, (unsigned) armed_tree_n, cparams.n_ubatch);
+            return -1;
+        }
+        if ((llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model)) &&
+                (uint32_t) armed_tree_n > cparams.n_rs_seq + 1u) {
+            LLAMA_LOG_ERROR("%s: hybrid/recurrent tree verify armed for %u nodes exceeds n_rs_seq+1=%u\n",
+                    __func__, (unsigned) armed_tree_n, cparams.n_rs_seq + 1u);
+            return -1;
+        }
+        if (batch_inp.n_seq_id != nullptr || batch_inp.seq_id != nullptr) {
+            if (batch_inp.n_seq_id == nullptr || batch_inp.seq_id == nullptr) {
+                LLAMA_LOG_ERROR("%s: single-sequence tree verify requires both n_seq_id and seq_id (or neither)\n", __func__);
+                return -1;
+            }
+            llama_seq_id seq0 = 0;
+            for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+                if (batch_inp.n_seq_id[i] != 1 || batch_inp.seq_id[i] == nullptr) {
+                    LLAMA_LOG_ERROR("%s: single-sequence tree verify requires n_seq_id[i]==1 and non-null seq_id[i]\n", __func__);
+                    return -1;
+                }
+                if (i == 0) {
+                    seq0 = batch_inp.seq_id[0][0];
+                } else if (batch_inp.seq_id[i][0] != seq0) {
+                    LLAMA_LOG_ERROR("%s: single-sequence tree verify requires identical seq_id across all nodes\n", __func__);
+                    return -1;
+                }
+            }
+        }
+        balloc->set_tree_parent(armed_tree_parent, armed_tree_n);
     }
 
     if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all)) {
@@ -6832,6 +6885,31 @@ size_t llama_memory_trim(llama_memory_t mem) {
     return mem->trim();
 }
 
+bool llama_context::set_tree_verify(const int8_t * parent_idx, int32_t n_nodes) {
+    tree_verify_n_nodes = 0;
+    for (int i = 0; i < 8; ++i) {
+        tree_verify_parent[i] = -1;
+    }
+    if (parent_idx == nullptr || n_nodes == 0) {
+        return true;
+    }
+    if (n_nodes < 1 || n_nodes > 8 || parent_idx[0] != -1) {
+        LLAMA_LOG_ERROR("%s: invalid tree verify topology (n_nodes=%d)\n", __func__, n_nodes);
+        return false;
+    }
+    for (int32_t i = 1; i < n_nodes; ++i) {
+        if (parent_idx[i] < 0 || parent_idx[i] >= i) {
+            LLAMA_LOG_ERROR("%s: invalid tree parent[%d]=%d\n", __func__, i, (int) parent_idx[i]);
+            return false;
+        }
+    }
+    tree_verify_n_nodes = (uint8_t) n_nodes;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        tree_verify_parent[i] = parent_idx[i];
+    }
+    return true;
+}
+
 bool llama_memory_seq_rm(
         llama_memory_t mem,
           llama_seq_id seq_id,
@@ -6842,6 +6920,28 @@ bool llama_memory_seq_rm(
     }
 
     return mem->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_set_tree_verify(
+        struct llama_context * ctx,
+               const int8_t * parent_idx,
+                      int32_t n_nodes) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->set_tree_verify(parent_idx, n_nodes);
+}
+
+bool llama_memory_seq_commit_tree(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos anchor_pos,
+         const int32_t * path_nodes,
+               int32_t path_len) {
+    if (!mem) {
+        return true;
+    }
+    return mem->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
 }
 
 void llama_memory_seq_cp(

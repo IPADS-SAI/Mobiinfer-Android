@@ -144,6 +144,8 @@ public:
     void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool can_commit_tree(llama_seq_id seq_id, llama_pos anchor_pos, const int32_t * path_nodes, int32_t path_len) const;
+    bool seq_commit_tree(llama_seq_id seq_id, llama_pos anchor_pos, const int32_t * path_nodes, int32_t path_len) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -174,6 +176,7 @@ public:
     uint32_t get_n_stream() const;
     uint32_t get_used_cells_max_p1() const override;
     uint32_t get_n_kv_alloc() const override { return paged_enabled ? (n_pages_alloc * page_size) : get_size(); }
+    const std::vector<uint32_t> & get_last_tree_cells() const { return last_tree_cells; }
 
     //
     // Active Flash KV Streaming (Tier 2 — 1-layer backend staging + 2-slot async 3:1 / QSA streamer)
@@ -360,6 +363,11 @@ private:
 
     // true while prepare() is dry-running apply_ubatch(); prevents physical buffer mutation
     bool in_prepare = false;
+
+    // physical cell indices of the most recent single-sequence tree-verify ubatch
+    std::vector<uint32_t> last_tree_cells;
+    llama_seq_id          last_tree_seq_id = -1;
+    llama_pos             last_tree_anchor = -1;
 
     // backend synchronization callback invoked before physical KV buffers are modified/freed
     sync_cb_t sync_cb;

@@ -479,10 +479,15 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
 
     std::vector<ggml_tensor *> deferred_conv_cpys;
-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size, conv_channels, il, &deferred_conv_cpys);
-
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    ggml_tensor * conv_output_proper = nullptr;
+    if (ubatch.n_tree_nodes > 0 && n_seqs == 1 && n_seq_tokens == (int64_t) ubatch.n_tree_nodes) {
+        conv_output_proper = build_conv_tree_and_snaps(inp, conv_states_all, qkv_mixed, conv_kernel,
+                conv_kernel_size - 1, /*dilation=*/ 1, conv_channels, il, &deferred_conv_cpys);
+    } else {
+        ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size, conv_channels, il, &deferred_conv_cpys);
+        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu_inplace(ctx0, conv_output_proper);

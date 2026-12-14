@@ -562,14 +562,34 @@ static bool htp_kparams_solve_gated_delta_net(
         return false;
     }
 
-    const int64_t S_v      = v->ne[0];
-    const int64_t H        = v->ne[1];
-    const int64_t n_tokens = v->ne[2];
-    const int64_t n_seqs   = v->ne[3];
-    const int64_t K        = ggml_get_op_params_i32(op, 0);
+    const int64_t S_v          = v->ne[0];
+    const int64_t H            = v->ne[1];
+    const int64_t n_tokens     = v->ne[2];
+    const int64_t n_seqs       = v->ne[3];
+    const int64_t K            = ggml_get_op_params_i32(op, 0);
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(op, 3);
+    const bool    tree_verify  = (n_tree_nodes > 0);
 
     if (S_v <= 0 || S_v > 128 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) {
         return false;
+    }
+    int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    if (tree_verify) {
+        if (n_tree_nodes != n_tokens || n_tree_nodes > 8 || n_seqs != 1 || K < n_tokens) {
+            return false;
+        }
+        const int32_t w0 = ggml_get_op_params_i32(op, 4);
+        const int32_t w1 = ggml_get_op_params_i32(op, 5);
+        memcpy(&tree_parent[0], &w0, sizeof(w0));
+        memcpy(&tree_parent[4], &w1, sizeof(w1));
+        if (tree_parent[0] != -1) {
+            return false;
+        }
+        for (int32_t t = 1; t < n_tree_nodes; ++t) {
+            if (tree_parent[t] < 0 || tree_parent[t] >= t) {
+                return false;
+            }
+        }
     }
     if (q->ne[0] != S_v || k->ne[0] != S_v || q->ne[1] <= 0 || k->ne[1] <= 0 ||
         q->ne[2] != n_tokens || k->ne[2] != n_tokens || q->ne[3] <= 0 || k->ne[3] <= 0 ||
@@ -614,13 +634,18 @@ static bool htp_kparams_solve_gated_delta_net(
         return false;
     }
 
+    if (tree_verify) {
+        gdn_flags |= HTP_GDN_FLAG_TREE_VERIFY;
+    }
+
     const uint32_t rq3        = (uint32_t) (n_seqs / q->ne[3]);
     const uint32_t rk3        = (uint32_t) (n_seqs / k->ne[3]);
     const uint32_t total_rows = (uint32_t) (H * n_seqs);
     const uint32_t n_hvx      = (std::min)(htp_session_n_hvx(sess), total_rows);
     const size_t   vtcm_size  = htp_session_vtcm_size(sess);
 
-    const bool can_use_hmx = (opt_gdn_select >= 2) &&
+    const bool can_use_hmx = !tree_verify &&
+                             (opt_gdn_select >= 2) &&
                              (htp_session_n_hmx(sess) > 0) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
@@ -661,6 +686,7 @@ static bool htp_kparams_solve_gated_delta_net(
     kparams->state_size_per_snap = (uint32_t) (S_v * S_v * H * n_seqs);
     kparams->scale               = 1.0f / sqrtf((float) S_v);
     kparams->flags               = gdn_flags;
+    memcpy(kparams->tree_parent, tree_parent, sizeof(kparams->tree_parent));
 
     if (H > 0)        kparams->div_H   = init_fastdiv_values((uint32_t) H);
     if (q->ne[1] > 0) kparams->div_q1  = init_fastdiv_values((uint32_t) q->ne[1]);

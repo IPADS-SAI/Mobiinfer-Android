@@ -155,8 +155,17 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     // flat [ple_head_dim, n_rows] gather target; n_rows is padded, so read it back
     if (hparams.ple_n_heads > 0 && !mtp_only) {
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
-        const auto & ple_w = ml.require_weight(ple_name.c_str());
-        const int64_t ple_rows = ple_w.tensor->ne[1];
+        int64_t ple_rows = 0;
+        if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+            ple_rows = ple_w->tensor->ne[1];
+        } else if (ml.set_tensor_data != nullptr) {
+            for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                ple_rows = std::max<int64_t>(ple_rows,
+                        (int64_t) hparams.ple_head_offsets[h] + hparams.ple_head_vocab_sizes[h]);
+            }
+        } else {
+            ple_rows = ml.require_weight(ple_name.c_str()).tensor->ne[1];
+        }
 
         // sanity check
         for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
@@ -730,7 +739,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         if (dense_limit <= 0) {
-            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias);
+            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias,
+                    dirty_blk_cells, dirty_blk_pos, dirty_bias);
         }
     }
 
@@ -761,15 +771,28 @@ public:
         res &= bias->ne[0]      == (blk_bias ? n_blocks : n_kv);
         res &= bias->ne[1]      == params.ubatch.n_tokens/n_stream;
 
+        const bool want_tree_dirty = blk_bias && params.ubatch.n_tree_nodes > 0 && n_stream == 1 &&
+            (int64_t) params.ubatch.n_tree_nodes == params.ubatch.n_tokens / n_stream;
+        res &= (dirty_blk_cells != nullptr) == want_tree_dirty;
+        if (dirty_blk_cells != nullptr && want_tree_dirty) {
+            const int64_t n_tps   = params.ubatch.n_tokens / n_stream;
+            const int64_t n_dirty = (n_tps + (int64_t) ratio - 2) / (int64_t) ratio + 1;
+            res &= dirty_bias->ne[0] == n_dirty && dirty_bias->ne[1] == n_tps;
+        }
+
         return res;
     }
 
     // per stream: a cell index names a different token in each stream
-    ggml_tensor * k_idxs    = nullptr;   // I32 [n_tokens]
-    ggml_tensor * cell_blk  = nullptr;   // I32 [n_kv, n_stream]
-    ggml_tensor * blk_cells = nullptr;   // I32 [ratio*n_blocks, n_stream]
-    ggml_tensor * blk_pos   = nullptr;   // I32 [4*n_blocks*n_stream]
-    ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
+    ggml_tensor * k_idxs          = nullptr;   // I32 [n_tokens]
+    ggml_tensor * cell_blk        = nullptr;   // I32 [n_kv, n_stream]
+    ggml_tensor * blk_cells       = nullptr;   // I32 [ratio*n_blocks, n_stream]
+    ggml_tensor * blk_pos         = nullptr;   // I32 [4*n_blocks*n_stream]
+    ggml_tensor * bias            = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
+    // optional per-query dirty block inputs for single-sequence tree verification
+    ggml_tensor * dirty_blk_cells = nullptr;   // I32 [ratio*n_dirty*n_tps, 1]
+    ggml_tensor * dirty_blk_pos   = nullptr;   // I32 [4*n_dirty*n_tps]
+    ggml_tensor * dirty_bias      = nullptr;   // F32 [n_dirty, n_tps, 1]
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t ratio;
@@ -814,6 +837,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tps && kq_mask->ne[3] == n_stream &&
         cparams.causal_attn && !hparams.use_alibi;
 
+    const bool tree_dirty = !dense_skip && blk_bias &&
+        ubatch.n_tree_nodes > 0 && n_stream == 1 && (int64_t) ubatch.n_tree_nodes == n_tps;
+    const int64_t n_dirty = tree_dirty ? ((n_tps + r - 2) / r + 1) : 0;
+
     // nothing above depends on the layer, so the layers sharing a ratio share one input set
     llm_graph_input_qsa * inp = nullptr;
 
@@ -834,6 +861,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             ggml_set_input(qsa->blk_cells);
             ggml_set_input(qsa->blk_pos);
             ggml_set_input(qsa->bias);
+
+            if (tree_dirty) {
+                qsa->dirty_blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_dirty*n_tps, 1);
+                qsa->dirty_blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_dirty*n_tps);
+                qsa->dirty_bias      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_dirty, n_tps, 1);
+
+                ggml_set_input(qsa->dirty_blk_cells);
+                ggml_set_input(qsa->dirty_blk_pos);
+                ggml_set_input(qsa->dirty_bias);
+            }
         }
 
         inp = qsa.get();
@@ -902,6 +939,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     // one value per block, so it is cheaper to bias here than after the cells are expanded
     if (blk_bias) {
         score = ggml_add(ctx0, score, inp->bias);
+    }
+
+    if (tree_dirty) {
+        // Blocks overlapping speculative tree branches have per-query ancestor members:
+        // pool and score just those n_dirty <= ceil(m/r)+1 blocks per tree node and append
+        // them to `score` so cell_blk routes dirty cells to their exact branch block score.
+        ggml_tensor * members_d = ggml_get_rows(ctx0, k_all, inp->dirty_blk_cells);
+        members_d = ggml_reshape_4d(ctx0, members_d, idx_dim, r, n_dirty, n_tps);
+
+        ggml_tensor * pooled_d = nullptr;
+        for (int64_t i = 0; i < r; ++i) {
+            ggml_tensor * slice = ggml_cont(ctx0,
+                    ggml_view_3d(ctx0, members_d, idx_dim, n_dirty, n_tps,
+                            members_d->nb[2], members_d->nb[3], i*members_d->nb[1]));
+            pooled_d = pooled_d ? ggml_add(ctx0, pooled_d, slice) : slice;
+        }
+        pooled_d = ggml_scale(ctx0, pooled_d, 1.0f/(float) r);
+        pooled_d = ggml_reshape_3d(ctx0, pooled_d, idx_dim, 1, n_dirty*n_tps);
+        pooled_d = build_norm(pooled_d, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+        pooled_d = ggml_rope_multi(ctx0, pooled_d, inp->dirty_blk_pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        pooled_d = ggml_reshape_3d(ctx0, pooled_d, idx_dim, n_dirty, n_tps);
+
+        ggml_tensor * score_d = ggml_mul_mat(ctx0, pooled_d, q);
+        score_d = ggml_relu_inplace(ctx0, score_d);
+        score_d = ggml_cont(ctx0, ggml_permute(ctx0, score_d, 1, 0, 2, 3));
+        score_d = ggml_sum_rows(ctx0, score_d);
+        score_d = ggml_reshape_3d(ctx0, score_d, n_dirty, n_tps, 1);
+        score_d = ggml_add(ctx0, score_d, inp->dirty_bias);
+
+        score = ggml_concat(ctx0, score, score_d, 0);
     }
 
     // every token of a block gets the block score; the budget is whole blocks, so top-k cuts on a block boundary
@@ -1172,10 +1241,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
     std::vector<ggml_tensor *> deferred_conv_cpys;
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, &deferred_conv_cpys);
-
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    ggml_tensor * conv_output_proper = nullptr;
+    if (ubatch.n_tree_nodes > 0 && n_seqs == 1 && n_seq_tokens == (int64_t) ubatch.n_tree_nodes) {
+        const int64_t state_cols = conv_kernel_size - 1;
+        const int64_t row_total  = conv_states_all->ne[0];
+        auto it = rs_rows.find(conv_states_all);
+        if (it == rs_rows.end()) {
+            it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        }
+        conv_output_proper = build_conv_tree_and_snaps(inp, conv_states_all, qkv_mixed, conv_kernel,
+                state_cols, /*dilation=*/ 1, conv_channels, il, &deferred_conv_cpys, it->second);
+    } else {
+        ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size - 1, conv_channels, il, &deferred_conv_cpys);
+        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu_inplace(ctx0, conv_output_proper);
@@ -1496,6 +1576,8 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
+    const bool tree_verify = (ubatch->n_tree_nodes > 0 && (int64_t) ubatch->n_tree_nodes == n_tokens);
+
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
@@ -1505,7 +1587,26 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
             // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
+            llama_token t = LLAMA_TOKEN_NULL;
+            if (!cut) {
+                if (tree_verify) {
+                    int32_t cur = (int32_t) i;
+                    int64_t rem = s;
+                    while (rem > 0 && cur >= 0) {
+                        cur = ubatch->tree_parent[cur];
+                        --rem;
+                    }
+                    if (cur >= 0) {
+                        t = tok_of(cur);
+                    } else {
+                        // stepped (rem + 1) positions before root 0 -> read pre-anchor prefix of node 0
+                        const int64_t pre_off = n_prev - (rem + 1);
+                        t = (pre_off >= 0 && pre_off < n_prev) ? prev[pre_off] : LLAMA_TOKEN_NULL;
+                    }
+                } else {
+                    t = prev[i*n_prev + (n_prev - s)];
+                }
+            }
             cut = cut || t < 0 || t == eos;
             ctx[s] = cut ? eos : t;
         }
@@ -1724,38 +1825,57 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
-            ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
-            hist, hc_dim, il);
-
     ggml_tensor * conv_out = nullptr;
-    for (int64_t k = 0; k < kern; ++k) {
-        // tap k reads (kern-1-k)*dilation positions back
-        const int64_t start = hist - (kern - 1 - k) * dil;
-
-        ggml_tensor * shifted = ggml_cont(ctx0,
-                ggml_transpose(ctx0,
-                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
-                                padded->nb[1], padded->nb[2],
-                                ggml_row_size(padded->type, start))));
-
-        // column k of the [kern, hc_dim] kernel is one weight per channel
-        ggml_tensor * wk = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
-                        model.layers[il].ple_conv1d->nb[1],
-                        k * model.layers[il].ple_conv1d->nb[0]));
-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-        if (wk->type != GGML_TYPE_F32) {
-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+    std::vector<ggml_tensor *> deferred_ple_cpys;
+    if (ubatch.n_tree_nodes > 0 && n_seqs == 1 && n_seq_tokens == (int64_t) ubatch.n_tree_nodes) {
+        ggml_tensor * p_states_all = inp->mctx->get_p_l(il);
+        const int64_t row_total    = p_states_all->ne[0];
+        auto it = rs_rows.find(p_states_all);
+        if (it == rs_rows.end()) {
+            it = rs_rows.emplace(p_states_all, build_rs(inp, p_states_all, row_total, n_seqs)).first;
         }
+        conv_out = build_conv_tree_and_snaps(inp, p_states_all,
+                ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+                model.layers[il].ple_conv1d, hist, dil, hc_dim, il, &deferred_ple_cpys, it->second);
+    } else {
+        // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+        ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+                ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+                hist, hc_dim, il);
 
-        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
-        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+        for (int64_t k = 0; k < kern; ++k) {
+            // tap k reads (kern-1-k)*dilation positions back
+            const int64_t start = hist - (kern - 1 - k) * dil;
+
+            ggml_tensor * shifted = ggml_cont(ctx0,
+                    ggml_transpose(ctx0,
+                            ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                                    padded->nb[1], padded->nb[2],
+                                    ggml_row_size(padded->type, start))));
+
+            // column k of the [kern, hc_dim] kernel is one weight per channel
+            ggml_tensor * wk = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+                            model.layers[il].ple_conv1d->nb[1],
+                            k * model.layers[il].ple_conv1d->nb[0]));
+            // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+            if (wk->type != GGML_TYPE_F32) {
+                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            }
+
+            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+        }
     }
 
     conv_out = ggml_silu(ctx0, conv_out);
+    if (!deferred_ple_cpys.empty()) {
+        ggml_build_forward_expand(gf, conv_out);
+        for (ggml_tensor * cpy : deferred_ple_cpys) {
+            ggml_build_forward_expand(gf, cpy);
+        }
+    }
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 

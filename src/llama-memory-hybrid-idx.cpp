@@ -190,6 +190,21 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_hybrid_idx::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    if (!get_mem_recr()->can_commit_tree(seq_id, path_nodes, path_len) ||
+        !get_mem_attn()->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len) ||
+        (mem_idx && !mem_idx->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len))) {
+        return false;
+    }
+    const bool ok_base = llama_memory_hybrid::seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    const bool ok_idx  = !mem_idx || mem_idx->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    return ok_base && ok_idx;
+}
+
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
@@ -424,7 +439,10 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         ggml_tensor * bias,
         const llama_ubatch * ubatch,
         uint32_t ratio,
-        bool blk_bias) const {
+        bool blk_bias,
+        ggml_tensor * dirty_blk_cells,
+        ggml_tensor * dirty_blk_pos,
+        ggml_tensor * dirty_bias) const {
     GGML_ASSERT(ratio > 0);
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
@@ -438,6 +456,16 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
     GGML_ASSERT(n_tokens % n_ns == 0);
     const int64_t n_tps = n_tokens/n_ns;             // tokens per stream
+
+    const bool tree_dirty =
+        dirty_blk_cells != nullptr && dirty_blk_pos != nullptr && dirty_bias != nullptr &&
+        ubatch->n_tree_nodes > 0 && n_ns == 1 && (int64_t) ubatch->n_tree_nodes == n_tps && blk_bias;
+    const int64_t n_dirty = tree_dirty ? dirty_bias->ne[0] : 0;
+    const int64_t b_min   = tree_dirty ? (ubatch->pos[0] / r) : 0;
+    const auto & tree_cells = mem->get_mem_idx()->get_last_tree_cells();
+    if (tree_dirty) {
+        GGML_ASSERT((int64_t) tree_cells.size() == n_tps);
+    }
 
     int32_t * dst_cell_blk  = (int32_t *) cell_blk->data;
     int32_t * dst_blk_cells = (int32_t *) blk_cells->data;
@@ -457,6 +485,10 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     // one pass per stream: cell j is a different token in each, so no mapping is shared
     std::vector<int32_t> blk_of(n_kv);
     std::vector<int32_t> filled(n_blocks);
+    std::vector<int32_t> prefix_cell_at;
+    if (tree_dirty) {
+        prefix_cell_at.assign((size_t) (n_dirty * r), -1);
+    }
 
     for (int64_t s = 0; s < n_ns; ++s) {
         // ubatch index s*n_tps belongs to this stream; ask which cells array it uses
@@ -484,6 +516,27 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             const llama_pos p = cells.pos_get(j);
             const int64_t   b = p/r;
 
+            if (tree_dirty) {
+                bool is_tree_cell = false;
+                for (int64_t tk = 0; tk < n_tps; ++tk) {
+                    if ((int64_t) tree_cells[tk] == j) {
+                        is_tree_cell = true;
+                        break;
+                    }
+                }
+                if (b >= b_min && b < b_min + n_dirty) {
+                    const int64_t d = b - b_min;
+                    blk_of[j] = (int32_t) (n_blocks + d);
+                    if (!is_tree_cell && cells.seq_has(j, seq_of_stream)) {
+                        prefix_cell_at[(size_t) (d * r + (p % r))] = (int32_t) j;
+                    }
+                    continue;
+                }
+                if (is_tree_cell) {
+                    continue;
+                }
+            }
+
             if (b >= n_blocks) {
                 oor = true;
                 continue;
@@ -499,11 +552,16 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         // per-block mode keeps an unpooled cell's real block, so the block's own -inf reaches it
         // per-cell mode carries that -inf itself and only needs the gather in range
         for (int64_t j = 0; j < n_kv; ++j) {
-            if (blk_of[j] >= 0 && filled[blk_of[j]] < r && !blk_bias) {
+            if (blk_of[j] >= 0 && blk_of[j] < n_blocks && filled[blk_of[j]] < r && !blk_bias) {
                 blk_of[j] = -1;
             }
             cur_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
         }
+
+        int32_t * dst_dirty_cells = tree_dirty ? (int32_t *) dirty_blk_cells->data : nullptr;
+        int32_t * dst_dirty_pos   = tree_dirty ? (int32_t *) dirty_blk_pos->data   : nullptr;
+        float   * dst_dirty_bias  = tree_dirty ? (float   *) dirty_bias->data      : nullptr;
+        std::vector<int32_t> anc_cell_at;
 
         for (int64_t ii = 0; ii < n_tps; ++ii) {
             const int64_t      i      = s*n_tps + ii;
@@ -512,6 +570,33 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
             // the tail is an incomplete block and is always visible, as in the reference
             const llama_pos tail_start = (q + 1)/r*r;
+
+            if (tree_dirty) {
+                anc_cell_at = prefix_cell_at;
+                for (int32_t cur = (int32_t) ii; cur >= 0; cur = ubatch->tree_parent[cur]) {
+                    const llama_pos p = ubatch->pos[cur];
+                    const int64_t   b = p / r;
+                    if (b >= b_min && b < b_min + n_dirty) {
+                        anc_cell_at[(size_t) ((b - b_min) * r + (p % r))] = (int32_t) tree_cells[cur];
+                    }
+                }
+                for (int64_t d = 0; d < n_dirty; ++d) {
+                    const int64_t b = b_min + d;
+                    int32_t cnt = 0;
+                    for (int64_t off = 0; off < r; ++off) {
+                        const int32_t c = anc_cell_at[(size_t) (d * r + off)];
+                        dst_dirty_cells[(ii * n_dirty + d) * r + off] = (c >= 0) ? c : 0;
+                        if (c >= 0) {
+                            ++cnt;
+                        }
+                    }
+                    for (int64_t sec = 0; sec < 4; ++sec) {
+                        dst_dirty_pos[sec * (n_dirty * n_tps) + ii * n_dirty + d] = (int32_t) (b * r);
+                    }
+                    dst_dirty_bias[ii * n_dirty + d] =
+                        (b * r >= tail_start) ? 1e9f : ((b >= n_blocks || cnt < r) ? -INFINITY : 0.0f);
+                }
+            }
 
             if (blk_bias) {
                 // a block sits wholly inside or outside the tail, so one value covers it

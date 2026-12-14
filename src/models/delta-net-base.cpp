@@ -5,7 +5,32 @@
 #include "llama-memory-recurrent.h"
 #include "q4-rs-dump.h"
 #include "q4-rs-ring.h"
+
+#include <algorithm>
 #include <cstdlib>
+#include <utility>
+#include <vector>
+
+namespace {
+
+// Lightweight graph input carrying static I32 index tables for tree-verify Conv1D gather/snapshots.
+class llm_graph_input_i32_table : public llm_graph_input_i {
+public:
+    llm_graph_input_i32_table(ggml_tensor * t, std::vector<int32_t> vals)
+        : tensor(t), values(std::move(vals)) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        (void) ubatch;
+        if (tensor != nullptr && !values.empty()) {
+            ggml_backend_tensor_set(tensor, values.data(), 0, values.size() * sizeof(int32_t));
+        }
+    }
+
+    ggml_tensor *        tensor = nullptr;
+    std::vector<int32_t> values;
+};
+
+} // namespace
 
 // utility to get one slice from the third dimension
 // input dim:  [x, y, c, b]
@@ -582,6 +607,133 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     return conv_input;
 }
 
+ggml_tensor * llm_build_delta_net_base::build_conv_tree_and_snaps(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        x,
+        ggml_tensor *        conv_kernel,
+        int64_t              state_cols,
+        int64_t              dilation,
+        int64_t              channels,
+        int                  il,
+        std::vector<ggml_tensor *> * deferred_cpys,
+        ggml_tensor *        pre_gathered_rows) {
+    GGML_ASSERT(ubatch.n_tree_nodes > 0 && ubatch.n_seqs == 1 && ubatch.n_seq_tokens == ubatch.n_tree_nodes);
+    GGML_ASSERT(dilation >= 1);
+
+    const auto * mctx_cur = inp->mctx;
+    const auto kv_head    = mctx_cur->get_head();
+    const auto mem_size   = mctx_cur->get_size();
+    const int64_t m       = (int64_t) ubatch.n_tree_nodes;
+    const int64_t kern    = conv_kernel->ne[0];
+    GGML_ASSERT(state_cols == (kern - 1) * dilation);
+
+    const int64_t row_count = state_cols * channels;
+    const size_t  row_size  = ggml_row_size(conv_states_all->type, row_count);
+
+    ggml_tensor * rows = pre_gathered_rows != nullptr
+        ? pre_gathered_rows
+        : build_rs(inp, conv_states_all, row_count, 1);
+
+    // Build tokens_all: [channels, state_cols + m], where rows 0..state_cols-1 are the
+    // pre-anchor conv history (oldest -> newest) and rows state_cols..state_cols+m-1 are tree nodes 0..m-1.
+    ggml_tensor * x_2d = ggml_reshape_2d(ctx0, x, channels, m);
+    ggml_tensor * tokens_all = x_2d;
+    if (state_cols > 0) {
+        ggml_tensor * state = ggml_reshape_2d(ctx0, rows, state_cols, channels);
+        ggml_tensor * state_t = ggml_cont(ctx0, ggml_transpose(ctx0, state)); // [channels, state_cols]
+        tokens_all = ggml_concat(ctx0, state_t, x_2d, 1); // [channels, state_cols + m]
+    }
+    cb(tokens_all, "conv_tree_tokens_all", il);
+
+    // Reuse one shared I32 index table per (kern, dilation) across all layers in the graph.
+    const std::pair<int64_t, int64_t> cache_key = { kern, dilation };
+    auto it = tree_conv_idx_cache.find(cache_key);
+    ggml_tensor * idx_tensor = nullptr;
+    if (it != tree_conv_idx_cache.end()) {
+        idx_tensor = it->second;
+    } else {
+        auto anc_row = [&](int32_t t, int64_t steps_back) -> int32_t {
+            int32_t cur = t;
+            int64_t rem = steps_back;
+            while (rem > 0 && cur >= 0) {
+                cur = ubatch.tree_parent[cur];
+                --rem;
+            }
+            if (cur >= 0) {
+                return (int32_t) (state_cols + cur);
+            }
+            const int64_t hist_idx = state_cols - 1 - rem;
+            return (int32_t) std::clamp<int64_t>(hist_idx, 0, std::max<int64_t>(0, state_cols - 1));
+        };
+
+        std::vector<int32_t> vals;
+        vals.reserve((size_t) (kern * m + m * state_cols));
+        // 1) Tap indices: for tap k = 0..kern-1, d_back = (kern - 1 - k) * dilation
+        for (int64_t k = 0; k < kern; ++k) {
+            const int64_t d_back = (kern - 1 - k) * dilation;
+            for (int64_t t = 0; t < m; ++t) {
+                vals.push_back(anc_row((int32_t) t, d_back));
+            }
+        }
+        // 2) Per-node snapshot tail indices: for node t = 0..m-1, oldest -> newest [anc(t, state_cols-1)..t]
+        for (int64_t t = 0; t < m; ++t) {
+            for (int64_t c = 0; c < state_cols; ++c) {
+                vals.push_back(anc_row((int32_t) t, state_cols - 1 - c));
+            }
+        }
+
+        idx_tensor = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) vals.size());
+        ggml_set_input(idx_tensor);
+        res->add_input(std::make_unique<llm_graph_input_i32_table>(idx_tensor, std::move(vals)));
+        tree_conv_idx_cache.emplace(cache_key, idx_tensor);
+    }
+
+    // Depthwise causal tree conv: out[c, t] = sum_{k=0..kern-1} W[k, c] * tokens_all[c, anc(t, (kern-1-k)*dil)]
+    ggml_tensor * conv_out = nullptr;
+    for (int64_t k = 0; k < kern; ++k) {
+        ggml_tensor * idx_k = ggml_view_1d(ctx0, idx_tensor, m, (size_t) (k * m) * sizeof(int32_t));
+        ggml_tensor * gathered = ggml_get_rows(ctx0, tokens_all, idx_k); // [channels, m]
+
+        ggml_tensor * wk = ggml_cont(ctx0,
+                ggml_view_2d(ctx0, conv_kernel, 1, channels,
+                        conv_kernel->nb[1], (size_t) k * conv_kernel->nb[0]));
+        wk = ggml_reshape_1d(ctx0, wk, channels);
+        if (wk->type != GGML_TYPE_F32) {
+            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+        }
+
+        ggml_tensor * term = ggml_mul(ctx0, gathered, wk);
+        conv_out = conv_out != nullptr ? ggml_add(ctx0, conv_out, term) : term;
+    }
+    conv_out = ggml_reshape_3d(ctx0, conv_out, channels, m, 1);
+
+    // Write per-node conv state snapshots into planes 0..min(m, K)-1 (plane t = node t's tail).
+    if (state_cols > 0) {
+        const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t n_slots = std::min<int64_t>(m, K);
+        for (int64_t t = 0; t < n_slots; ++t) {
+            ggml_tensor * sidx_t = ggml_view_1d(ctx0, idx_tensor, state_cols,
+                    (size_t) (kern * m + t * state_cols) * sizeof(int32_t));
+            ggml_tensor * snap_rows = ggml_get_rows(ctx0, tokens_all, sidx_t); // [channels, state_cols]
+            ggml_tensor * snap_t = ggml_cont(ctx0, ggml_transpose(ctx0, snap_rows)); // [state_cols, channels]
+            snap_t = ggml_reshape_2d(ctx0, snap_t, row_count, 1);
+
+            ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all, row_count, 1,
+                    conv_states_all->nb[1],
+                    ((size_t) t * mem_size + kv_head) * row_size);
+            ggml_tensor * cpy = ggml_cpy(ctx0, snap_t, dst);
+            if (deferred_cpys != nullptr) {
+                deferred_cpys->push_back(cpy);
+            } else {
+                ggml_build_forward_expand(gf, cpy);
+            }
+        }
+    }
+
+    return conv_out;
+}
+
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         llm_graph_input_rs * inp,
         ggml_tensor *        ssm_states_all,
@@ -602,6 +754,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t n_seq_tokens = q->ne[2];
 
     const bool keep = cparams.n_rs_seq > 0;
+    const bool tree_verify = ubatch.n_tree_nodes > 0 && n_seqs == 1 && n_seq_tokens == (int64_t) ubatch.n_tree_nodes;
+    GGML_ASSERT(!tree_verify || (keep && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1));
     // QWEN4EXP keeps the *main* recurrent op on the exact K=1 path used by
     // RS=0 and computes the rollback snapshots on a separate side op.  The
     // K=1 op is the fused/HMX path that the prefill and the verifier already
@@ -610,11 +764,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     // Other recurrent archs (QWEN35/QWEN35MOE/QWEN3NEXT) keep the existing
     // combined K>1 op unchanged.
     const char * fused_env = std::getenv("LLAMA_Q4_FUSED_RS_VERIFY");
-    const bool q4_fused_verify = arch == LLM_ARCH_QWEN4EXP && keep &&
+    const bool q4_fused_verify = arch == LLM_ARCH_QWEN4EXP && keep && !tree_verify &&
         n_seq_tokens > 1 && n_seq_tokens < 8 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1 &&
         fused_env && *fused_env && fused_env[1] == '\0' &&
         (*fused_env == '1' || (*fused_env == '2' && mem_size == 1 && n_seqs == 1));
-    const bool q4_side_snapshots = keep && arch == LLM_ARCH_QWEN4EXP && !q4_fused_verify;
+    const bool q4_side_snapshots = keep && !tree_verify && arch == LLM_ARCH_QWEN4EXP && !q4_fused_verify;
     const int64_t K = (int64_t) cparams.n_rs_seq + 1;
     ggml_tensor * ssm_snaps_all = mctx_cur->get_s_snap_l(il);
     GGML_ASSERT(ssm_snaps_all == nullptr || (cparams.fused_gdn_ar && cparams.fused_gdn_ch && n_seqs == 1));
@@ -722,10 +876,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     // For strict-snapshot archs (QWEN35MOE), prefill graphs (T > K) keep only slot 0
     // (K_eff = 1), unlocking HMX chunked GDN prefill and skipping K-1 unused snapshots.
-    const int64_t K_eff = (arch == LLM_ARCH_QWEN35MOE && n_seq_tokens > K) ? 1 : K;
+    const int64_t K_eff = (!tree_verify && arch == LLM_ARCH_QWEN35MOE && n_seq_tokens > K) ? 1 : K;
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K_eff snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K_eff);
+    if (tree_verify) {
+        ggml_gated_delta_net_set_tree_parent(gdn_out, ubatch.tree_parent, (int32_t) ubatch.n_tree_nodes);
+    }
     wire_direct_fp16_snap(gdn_out);
     if (n_seq_tokens > 1) {
         cb(gdn_out, LLAMA_TENSOR_NAME_FGDN_CH, il);

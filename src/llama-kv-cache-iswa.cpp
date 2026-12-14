@@ -104,6 +104,32 @@ bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     return res;
 }
 
+bool llama_kv_cache_iswa::can_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) const {
+    return kv_base->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len) &&
+           kv_swa ->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+}
+
+bool llama_kv_cache_iswa::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    if (!can_commit_tree(seq_id, anchor_pos, path_nodes, path_len)) {
+        return false;
+    }
+
+    bool res = true;
+
+    res = res & kv_base->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    res = res & kv_swa ->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+
+    return res;
+}
+
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_base->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
