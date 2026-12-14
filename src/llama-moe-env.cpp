@@ -31,7 +31,7 @@ bool eq_icase(const char * a, const char * b) {
 }
 
 bool is_false_token(const char * v) {
-    return std::strcmp(v, "0") == 0 || eq_icase(v, "false") || eq_icase(v, "off");
+    return std::strcmp(v, "0") == 0 || eq_icase(v, "false") || eq_icase(v, "off") || eq_icase(v, "no");
 }
 
 bool is_true_token(const char * v) {
@@ -261,12 +261,10 @@ llama_moe_env_config llama_moe_env_config::from_env() {
         const char * v = std::getenv("LLAMA_MOE_O_DIRECT");
         if (!v || !*v) {
             cfg.o_direct_mode = 1;
-        } else if (std::strcmp(v, "0") == 0 ||
-                   std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
-                   std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+        } else if (is_false_token(v)) {
             cfg.o_direct_mode = 0;
         } else {
-            if (std::strcmp(v, "auto") == 0) {
+            if (eq_icase(v, "auto")) {
                 cfg.o_direct_auto_warn = true;
             }
             cfg.o_direct_mode = 1;
@@ -342,8 +340,7 @@ llama_moe_env_config llama_moe_env_config::from_env() {
         const char * v = std::getenv("LLAMA_MOE_PREFILL_PF_BUDGET");
         if (!v || !*v) {
             cfg.prefill_pf_budget_mult = 1.15;
-        } else if (std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
-                   std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) {
+        } else if (is_false_token(v)) {
             cfg.prefill_pf_budget_mult = 0.0;
         } else {
             char * end = nullptr;

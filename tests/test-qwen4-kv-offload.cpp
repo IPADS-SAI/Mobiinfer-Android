@@ -1534,6 +1534,10 @@ int main() {
 
         setenv("LLAMA_MOE_PIN_NON_PRIME", "off", 1);
         check(!llama_pin_non_prime_enabled(), "LLAMA_MOE_PIN_NON_PRIME=off disables pinning");
+        setenv("LLAMA_MOE_PIN_NON_PRIME", "no", 1);
+        check(!llama_pin_non_prime_enabled(), "LLAMA_MOE_PIN_NON_PRIME=no disables pinning");
+        setenv("LLAMA_MOE_PIN_NON_PRIME", "NO", 1);
+        check(!llama_pin_non_prime_enabled(), "LLAMA_MOE_PIN_NON_PRIME=NO disables pinning");
         setenv("LLAMA_MOE_PIN_NON_PRIME", "1", 1);
         check(llama_pin_non_prime_enabled(), "LLAMA_MOE_PIN_NON_PRIME=1 enables pinning");
         unsetenv("LLAMA_MOE_PIN_NON_PRIME");
@@ -1564,9 +1568,19 @@ int main() {
                 observed_trunc = buf;
             }
         }).join();
+        std::string observed_explicit;
+        std::thread([&] {
+            const int pinned = llama_configure_worker_thread_explicit("moe-io", false, 0);
+            check(pinned == 0, "explicit pin_non_prime=false returns 0 pinned");
+            char buf[32] = {};
+            if (pthread_getname_np(pthread_self(), buf, sizeof(buf)) == 0) {
+                observed_explicit = buf;
+            }
+        }).join();
         check(observed_pref == "kv-pref", "worker thread named 'kv-pref'");
         check(observed_io == "kv-io-3", "indexed worker thread named 'kv-io-3'");
         check(observed_trunc == "very-long-worke", "overlong thread name truncated safely to 15 chars");
+        check(observed_explicit == "moe-io", "explicit worker thread named 'moe-io'");
 #endif
     }
 

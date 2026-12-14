@@ -286,6 +286,22 @@ static void test_prop_int_and_flag_helpers() {
     CHECK(mobiinfer::android_prop_parse_int("0", 500, false) == 500, "zero rejected when allow_zero=false");
     CHECK(mobiinfer::android_prop_parse_int("0", 500, true) == 0, "zero accepted when allow_zero=true");
     CHECK(mobiinfer::android_prop_parse_int("-5", 500, true) == 500, "negative rejected");
+    CHECK(mobiinfer::android_prop_parse_int("abc", 500, false) == 500, "non-numeric rejected (allow_zero=false)");
+    CHECK(mobiinfer::android_prop_parse_int("abc", 500, true) == 500, "non-numeric rejected (allow_zero=true)");
+    CHECK(mobiinfer::android_prop_parse_int("   ", 500, true) == 500, "whitespace-only rejected");
+    CHECK(mobiinfer::android_prop_parse_int("12abc", 500, true) == 500, "trailing non-space rejected");
+    CHECK(mobiinfer::android_prop_parse_int("0xyz", 500, true) == 500, "zero with trailing junk rejected");
+    CHECK(mobiinfer::android_prop_parse_int("12 34", 500, true) == 500, "multi-token rejected");
+    CHECK(mobiinfer::android_prop_parse_int("0x10", 500, true) == 500, "hex prefix rejected");
+    CHECK(mobiinfer::android_prop_parse_int("12.5", 500, true) == 500, "float rejected");
+    CHECK(mobiinfer::android_prop_parse_int("+", 500, true) == 500, "bare plus rejected");
+    CHECK(mobiinfer::android_prop_parse_int("-", 500, true) == 500, "bare minus rejected");
+    CHECK(mobiinfer::android_prop_parse_int(" 42 \t\n", 500, false) == 42, "surrounding whitespace accepted");
+    CHECK(mobiinfer::android_prop_parse_int("  0 \n", 500, true) == 0, "padded zero accepted when allow_zero=true");
+    CHECK(mobiinfer::android_prop_parse_int("+42", 500, false) == 42, "leading plus accepted");
+    CHECK(mobiinfer::android_prop_parse_int("2147483647", 500, false) == 2147483647, "INT_MAX accepted");
+    CHECK(mobiinfer::android_prop_parse_int("2147483648", 500, true) == 500, "INT_MAX+1 overflow rejected");
+    CHECK(mobiinfer::android_prop_parse_int("99999999999999999999999999", 500, true) == 500, "ERANGE overflow rejected");
 
     const char * kFlag = "MOBIINFER_TEST_FLAG";
     ::unsetenv(kFlag);

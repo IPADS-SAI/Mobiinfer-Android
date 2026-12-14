@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -198,9 +201,23 @@ inline int android_prop_parse_int(const std::string & raw, int fallback, bool al
     if (raw.empty()) {
         return fallback;
     }
-    const int parsed = std::atoi(raw.c_str());
+    errno = 0;
+    char * endptr = nullptr;
+    const long parsed = std::strtol(raw.c_str(), &endptr, 10);
+    if (errno == ERANGE || endptr == nullptr || endptr == raw.c_str()) {
+        return fallback;
+    }
+    while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) {
+        ++endptr;
+    }
+    if (*endptr != '\0') {
+        return fallback;
+    }
+    if (parsed > INT_MAX || parsed < INT_MIN) {
+        return fallback;
+    }
     if (allow_zero ? parsed >= 0 : parsed > 0) {
-        return parsed;
+        return static_cast<int>(parsed);
     }
     return fallback;
 }

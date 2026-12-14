@@ -58,6 +58,8 @@ static void clear_test_envs() {
         "LLAMA_MOE_IO_THREADS",
         "LLAMA_MOE_IO_POOL",
         "LLAMA_MOE_O_DIRECT",
+        "LLAMA_MOE_PIN_NON_PRIME",
+        "LLAMA_MOE_IO_NICE",
         "LLAMA_MOE_EXPERT_READY",
         "LLAMA_MOE_EVICT",
         "LLAMA_MOE_EVICT_LAYERS",
@@ -103,7 +105,7 @@ static void test_primitives() {
     EXPECT_TRUE(llama_moe::env::flag("LLAMA_MOE_TEST_FLAG", true) == true);
     EXPECT_TRUE(llama_moe::env::flag("LLAMA_MOE_TEST_FLAG", false) == false);
 
-    for (const char * off : { "0", "false", "FALSE", "False", "off", "OFF", "Off" }) {
+    for (const char * off : { "0", "false", "FALSE", "False", "off", "OFF", "Off", "no", "NO", "No" }) {
         set_env("LLAMA_MOE_TEST_FLAG", off);
         EXPECT_TRUE(llama_moe::env::flag("LLAMA_MOE_TEST_FLAG", true) == false);
     }
@@ -252,11 +254,52 @@ static void test_live_hooks() {
     clear_test_envs();
 }
 
+static void test_case_insensitive_false_tokens() {
+    clear_test_envs();
+
+    // Unified case-insensitive false tokens across LLAMA_MOE_O_DIRECT,
+    // LLAMA_MOE_PREFILL_PF_BUDGET, and LLAMA_MOE_PIN_NON_PRIME.
+    for (const char * off : { "0", "false", "FALSE", "False", "off", "OFF", "Off", "no", "NO", "No" }) {
+        set_env("LLAMA_MOE_O_DIRECT", off);
+        set_env("LLAMA_MOE_PREFILL_PF_BUDGET", off);
+        set_env("LLAMA_MOE_PIN_NON_PRIME", off);
+        const llama_moe_env_config cfg = llama_moe_env_config::from_env();
+        EXPECT_EQ(cfg.o_direct_mode, 0);
+        EXPECT_TRUE(!cfg.o_direct_auto_warn);
+        EXPECT_TRUE(cfg.prefill_pf_budget_mult == 0.0);
+        EXPECT_TRUE(!cfg.pin_non_prime);
+    }
+
+    // LLAMA_MOE_O_DIRECT="auto" (case-insensitive) keeps mode=1 and sets warning flag.
+    for (const char * auto_tok : { "auto", "Auto", "AUTO" }) {
+        set_env("LLAMA_MOE_O_DIRECT", auto_tok);
+        const llama_moe_env_config cfg = llama_moe_env_config::from_env();
+        EXPECT_EQ(cfg.o_direct_mode, 1);
+        EXPECT_TRUE(cfg.o_direct_auto_warn);
+    }
+
+    // LLAMA_MOE_PREFILL_PF_BUDGET numeric & invalid fallback behavior preserved.
+    set_env("LLAMA_MOE_PREFILL_PF_BUDGET", "0.0");
+    EXPECT_TRUE(llama_moe_env_config::from_env().prefill_pf_budget_mult == 0.0);
+    set_env("LLAMA_MOE_PREFILL_PF_BUDGET", "2.5");
+    EXPECT_TRUE(std::fabs(llama_moe_env_config::from_env().prefill_pf_budget_mult - 2.5) < 1e-9);
+    set_env("LLAMA_MOE_PREFILL_PF_BUDGET", "abc");
+    EXPECT_TRUE(std::fabs(llama_moe_env_config::from_env().prefill_pf_budget_mult - 1.15) < 1e-9);
+    set_env("LLAMA_MOE_PREFILL_PF_BUDGET", "9.5");
+    EXPECT_TRUE(std::fabs(llama_moe_env_config::from_env().prefill_pf_budget_mult - 1.15) < 1e-9);
+
+    set_env("LLAMA_MOE_PIN_NON_PRIME", "1");
+    EXPECT_TRUE(llama_moe_env_config::from_env().pin_non_prime);
+
+    clear_test_envs();
+}
+
 int main() {
     test_primitives();
     test_per_instance_isolation();
     test_validators_and_parsers();
     test_live_hooks();
+    test_case_insensitive_false_tokens();
 
     if (g_failures == 0) {
         std::printf("test-moe-env: ALL PASSED\n");
