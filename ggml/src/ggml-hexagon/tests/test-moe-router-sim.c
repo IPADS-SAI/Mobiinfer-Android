@@ -78,13 +78,15 @@ static void run_standalone_router_4op(
     const uint32_t row_bytes  = E * (uint32_t) sizeof(float);
     const uint32_t str_bytes  = row_stride * (uint32_t) sizeof(float);
 
-    // Op 1: SOFT_MAX (DDR -> VTCM -> HVX softmax -> DDR)
+    // Op 1: SOFT_MAX (DDR -> VTCM -> out-of-place htp_hvx_fast_softmax_f32 -> DDR,
+    // exact match to op_softmax() in softmax-ops.c)
     {
-        float * v_buf = (float *) ctx->vtcm_base;
+        float * v_src = (float *) ctx->vtcm_base;
+        float * v_dst = (float *) (ctx->vtcm_base + str_bytes);
         for (uint32_t r = 0; r < M; ++r) {
-            dma_sync_read(dma0, v_buf, (dma_addr_t) (uintptr_t) (logits + (size_t) r * E), row_bytes);
-            hvx_router_softmax_f32(v_buf, E);
-            dma_sync_write(dma0, (dma_addr_t) (uintptr_t) (probs_tmp + (size_t) r * E), v_buf, row_bytes);
+            dma_sync_read(dma0, v_src, (dma_addr_t) (uintptr_t) (logits + (size_t) r * E), row_bytes);
+            htp_hvx_fast_softmax_f32((const uint8_t *) v_src, (uint8_t *) v_dst, (int) E);
+            dma_sync_write(dma0, (dma_addr_t) (uintptr_t) (probs_tmp + (size_t) r * E), v_dst, row_bytes);
         }
     }
 
@@ -781,6 +783,96 @@ int main(void) {
     failures += check_lookahead_case(&ctx, "la_128_m6_k8_2src",     128,   6,  8, 2, DIST_RANDOM,   1);
     failures += check_lookahead_case(&ctx, "la_512_m6_k16_2src",    512,   6, 16, 2, DIST_RANDOM,   1);
     failures += check_lookahead_case(&ctx, "la_100_m6_k6_unalign",  100,   6,  6, 2, DIST_RANDOM,   1);
+
+    // Regression: cross-vector equal-logit symmetry (vec 0 idx 11 == vec 1 idx 55) under Full-LTO
+    // and single-chunk in-place dst_w aliasing logits (warm-decode ov_wl=1 layout).
+    {
+        const uint32_t E = 256u, M = 6u, k = 8u;
+        float   * logits_orig = (float *)   aligned_alloc(128, (size_t) M * E * sizeof(float));
+        float   * logits_work = (float *)   aligned_alloc(128, (size_t) M * E * sizeof(float));
+        float   * probs_tmp   = (float *)   aligned_alloc(128, (size_t) M * E * sizeof(float));
+        float   * w_raw_tmp   = (float *)   aligned_alloc(128, (size_t) M * k * sizeof(float));
+        int32_t * ref_idx     = (int32_t *) aligned_alloc(128, (size_t) M * k * sizeof(int32_t));
+        float   * ref_w       = (float *)   aligned_alloc(128, (size_t) M * k * sizeof(float));
+        int32_t * f_idx       = (int32_t *) aligned_alloc(128, (size_t) M * k * sizeof(int32_t));
+        for (uint32_t r = 0; r < M; ++r) {
+            for (uint32_t i = 0; i < E; ++i) {
+                logits_orig[(size_t) r * E + i] = rand_uniform(-8.0f, 1.5f);
+            }
+            // Place a cross-vector tie right in the top-k boundary (idx 11 in vec 0 == idx 55 in vec 1)
+            logits_orig[(size_t) r * E + 11] = 2.25f;
+            logits_orig[(size_t) r * E + 55] = 2.25f;
+        }
+        run_standalone_router_4op(&ctx, logits_orig, probs_tmp, ref_idx, w_raw_tmp, ref_w,
+                                  E, M, k, cmin_std, INFINITY, 1.0f, HTP_ROUTER_FLAG_NORM);
+
+        // Execute fused MOE_ROUTER with dst_w aliasing logits_work + 32 floats (+128B offset)
+        memcpy(logits_work, logits_orig, (size_t) M * E * sizeof(float));
+        float * aliased_w = logits_work + 32u;
+
+        struct htp_tensor t_src = {0}, t_di = {0}, t_dw = {0};
+        t_src.data = (uint64_t) (uintptr_t) logits_work;
+        t_src.type = HTP_TYPE_F32;
+        t_src.ne[0] = E; t_src.ne[1] = M; t_src.ne[2] = 1; t_src.ne[3] = 1;
+        t_src.nb[0] = 4; t_src.nb[1] = E * 4; t_src.nb[2] = M * E * 4; t_src.nb[3] = M * E * 4;
+        t_src.size = M * E * 4;
+
+        t_di.data = (uint64_t) (uintptr_t) f_idx;
+        t_di.type = HTP_TYPE_I32;
+        t_di.ne[0] = k; t_di.ne[1] = M; t_di.ne[2] = 1; t_di.ne[3] = 1;
+        t_di.nb[0] = 4; t_di.nb[1] = k * 4; t_di.nb[2] = M * k * 4; t_di.nb[3] = M * k * 4;
+        t_di.size = M * k * 4;
+
+        t_dw.data = (uint64_t) (uintptr_t) aliased_w;
+        t_dw.type = HTP_TYPE_F32;
+        t_dw.ne[0] = k; t_dw.ne[1] = M; t_dw.ne[2] = 1; t_dw.ne[3] = 1;
+        t_dw.nb[0] = 4; t_dw.nb[1] = k * 4; t_dw.nb[2] = M * k * 4; t_dw.nb[3] = M * k * 4;
+        t_dw.size = M * k * 4;
+
+        struct htp_router_vtcm_layout rl;
+        htp_router_vtcm_layout_build(&rl, E, M, 4u);
+        struct htp_sort_kernel_params kp = {0};
+        kp.n_hvx       = 4u;
+        kp.order       = GGML_SORT_ORDER_DESC;
+        kp.is_top_k    = 1u;
+        kp.chunk_elems = rl.row_stride_elems;
+        kp.n_chunks    = 1u;
+        kp.vtcm_size   = (uint32_t) rl.total_bytes;
+        kp.n_slots     = rl.chunk_rows;
+
+        struct htp_ops_context octx = {0};
+        octx.ctx     = &ctx;
+        octx.src[0]  = &t_src;
+        octx.dsts[0] = &t_di;
+        octx.dsts[1] = &t_dw;
+        const float cmax_inf = INFINITY, one = 1.0f;
+        memcpy(&octx.op_params[0], &cmin_std, sizeof(float));
+        memcpy(&octx.op_params[1], &cmax_inf, sizeof(float));
+        memcpy(&octx.op_params[2], &one,      sizeof(float));
+        octx.op_params[3]  = (int32_t) HTP_ROUTER_FLAG_NORM;
+        octx.op_params[15] = HTP_SORT_VARIANT_MOE_ROUTER;
+        memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+        const int rc = op_top_k(&octx);
+        int bad = (rc != HTP_STATUS_OK);
+        for (uint32_t r = 0; r < M; ++r) {
+            if (f_idx[r * k + 0] != 11 || f_idx[r * k + 1] != 55) bad++;
+            for (uint32_t j = 0; j < k; ++j) {
+                uint32_t u_f, u_r;
+                memcpy(&u_f, &aliased_w[r * k + j], 4);
+                memcpy(&u_r, &ref_w[r * k + j], 4);
+                if (f_idx[r * k + j] != ref_idx[r * k + j] || u_f != u_r) bad++;
+            }
+        }
+        if (bad != 0) {
+            printf("FAIL: router_256_m6_crossvec_tie_aliased_w bad=%d rc=%d\n", bad, rc);
+            failures++;
+        } else {
+            printf("PASS: router_256_m6_crossvec_tie_aliased_w (0-ULP exact, idx[0]=11 idx[1]=55)\n");
+        }
+        free(logits_orig); free(logits_work); free(probs_tmp); free(w_raw_tmp);
+        free(ref_idx); free(ref_w); free(f_idx);
+    }
 
     // Timing benchmarks (--timing pcycles)
     bench_router(&ctx, 256,  1,  8, 3);

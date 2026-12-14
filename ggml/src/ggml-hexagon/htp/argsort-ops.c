@@ -1063,58 +1063,6 @@ static __attribute__((noinline)) void top_k_small_e_hvx(
     }
 }
 
-// In-place HVX FP32 softmax in VTCM (0-ULP identical math to softmax-ops.c hvx_fast_softmax_f32).
-// Marked noinline to keep HVX register pressure bounded and prevent <v81 cur_qf32 spills.
-static __attribute__((noinline)) void hvx_router_softmax_f32(float * restrict buf, uint32_t ne00) {
-    HVX_Vector * restrict v_buf = (HVX_Vector *) buf;
-    const uint32_t nvec = ne00 >> 5;
-    const uint32_t nloe = ne00 & 31u;
-
-    HVX_Vector max_vec = hvx_vec_splat_f32(buf[0]);
-    for (uint32_t i = 0; i < nvec; ++i) {
-        max_vec = Q6_Vsf_vmax_VsfVsf(max_vec, v_buf[i]);
-    }
-    if (nloe > 0u) {
-        const HVX_VectorPred q_mask = Q6_Q_vsetq_R(nloe * sizeof(float));
-        const HVX_Vector v_tail     = Q6_V_vmux_QVV(q_mask, v_buf[nvec], hvx_vec_splat_f32(-INFINITY));
-        max_vec = Q6_Vsf_vmax_VsfVsf(max_vec, v_tail);
-    }
-    max_vec = hvx_vec_reduce_max_f32(max_vec);
-
-    HVX_Vector sum_vec = Q6_V_vzero();
-    for (uint32_t i = 0; i < nvec; ++i) {
-        HVX_Vector v2 = Q6_Vqf32_vsub_VsfVsf(v_buf[i], max_vec);
-        HVX_Vector v3 = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));
-        sum_vec       = Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(sum_vec), v3);
-        v_buf[i]      = v3;
-    }
-    if (nloe > 0u) {
-        const HVX_VectorPred q_mask = Q6_Q_vsetq_R(nloe * sizeof(float));
-        HVX_Vector v2     = Q6_Vqf32_vsub_VsfVsf(v_buf[nvec], max_vec);
-        HVX_Vector v3     = hvx_vec_exp_f32(Q6_Vsf_equals_Vqf32(v2));
-        HVX_Vector v3_pad = Q6_V_vmux_QVV(q_mask, v3, Q6_V_vzero());
-        sum_vec           = Q6_Vqf32_vadd_VsfVsf(Q6_Vsf_equals_Vqf32(sum_vec), v3_pad);
-        v_buf[nvec]       = v3_pad;
-    }
-
-    sum_vec = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_vec));
-    // Broadcast element 0 so all 32 vector elements divide by the exact same scalar sum
-    // (prevents 1-ULP cross-element FP32 reduction-order drift from breaking equal-logit ties).
-    sum_vec = Q6_V_vsplat_R(Q6_R_vextract_VR(sum_vec, 0));
-
-    const HVX_VectorPred pos_sum   = Q6_Q_vcmp_gt_VwVw(sum_vec, Q6_V_vzero());
-    const HVX_Vector     v_inv     = hvx_vec_inverse_f32(sum_vec);
-    const HVX_Vector     scale_vec = Q6_V_vmux_QVV(pos_sum, v_inv, hvx_vec_splat_f32(1.0f));
-
-    for (uint32_t i = 0; i < nvec; ++i) {
-        v_buf[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_buf[i], scale_vec));
-    }
-    if (nloe > 0u) {
-        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v_buf[nvec], scale_vec);
-        hvx_vec_store_a((void *) &v_buf[nvec], nloe * sizeof(float), Q6_Vsf_equals_Vqf32(v2));
-    }
-}
-
 static __attribute__((noinline)) void htp_router_row_compute(
         float * restrict row_buf,
         int32_t * restrict out_idx,
@@ -1126,7 +1074,7 @@ static __attribute__((noinline)) void htp_router_row_compute(
         float cmax,
         float w_scale,
         uint32_t router_flags) {
-    hvx_router_softmax_f32(row_buf, ne00);
+    htp_hvx_fast_softmax_f32((const uint8_t *) row_buf, (uint8_t *) row_buf, (int) ne00);
 
     if (ne00 == 256u) {
         top_k_small_256_hvx(row_buf, out_idx, k);
@@ -1151,11 +1099,21 @@ static __attribute__((noinline)) void htp_router_row_compute(
         } else if (sum > cmax) {
             sum = cmax;
         }
-        vw = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw, hvx_vec_splat_f32(1.0f / sum)));
+        const HVX_Vector v_inv = hvx_vec_splat_f32(1.0f / sum);
+#if __HVX_ARCH__ < 79
+        vw = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw, v_inv));
+#else
+        vw = Q6_Vsf_vmpy_VsfVsf(vw, v_inv);
+#endif
     }
 
     if (router_flags & HTP_ROUTER_FLAG_SCALE) {
-        vw = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw, hvx_vec_splat_f32(w_scale)));
+        const HVX_Vector v_sc = hvx_vec_splat_f32(w_scale);
+#if __HVX_ARCH__ < 79
+        vw = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw, v_sc));
+#else
+        vw = Q6_Vsf_vmpy_VsfVsf(vw, v_sc);
+#endif
     }
 
     *(HVX_Vector *) out_w = vw;

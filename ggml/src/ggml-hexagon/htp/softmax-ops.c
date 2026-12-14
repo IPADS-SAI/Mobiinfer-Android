@@ -174,9 +174,14 @@ static void hvx_fast_softmax_prep_f32(const uint8_t * restrict src,
     }
 }
 
-static void hvx_fast_softmax_f32(const uint8_t * restrict src, uint8_t * restrict dst, const int num_elems) {
-    const HVX_Vector * restrict v_src = (const HVX_Vector *) src;
-    HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
+// Shared noinline HVX FP32 softmax row kernel (used by both op_softmax and fused MOE_ROUTER).
+// src and dst may alias (in-place mode is used by masked softmax and MOE_ROUTER), so do not mark
+// them restrict; #pragma unroll(2) avoids Hexagon LLVM 21 software-pipeliner miscompilation on
+// single-vector loops under Full-LTO (-mv85 -O2 -flto) while keeping 0-ULP bit-identity across
+// fused and unfused paths.
+__attribute__((noinline)) void htp_hvx_fast_softmax_f32(const uint8_t * src, uint8_t * dst, const int num_elems) {
+    const HVX_Vector * v_src = (const HVX_Vector *) src;
+    HVX_Vector * v_dst       = (HVX_Vector *) dst;
 
     const int nvec = num_elems / VLEN_FP32;
     const int nloe = num_elems % VLEN_FP32;
@@ -256,10 +261,10 @@ static void compute_fast_softmax_f32_nomask(
     (void) mask;
     (void) slope;
     if (scale == 1.0f) {
-        hvx_fast_softmax_f32((const uint8_t *) src0, (uint8_t *) dst, ne00);
+        htp_hvx_fast_softmax_f32((const uint8_t *) src0, (uint8_t *) dst, ne00);
     } else {
         hvx_scale_f32((uint8_t *) dst, (const uint8_t *) src0, ne00, scale);
-        hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+        htp_hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
     }
 }
 
@@ -272,7 +277,7 @@ static void compute_fast_softmax_f32_mask_f32(
     float slope
 ) {
     hvx_fast_softmax_prep_f32((const uint8_t *) src0, (uint8_t *) dst, ne00, scale, (const uint8_t *) mask, slope);
-    hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    htp_hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
 }
 
 static void compute_fast_softmax_f32_mask_f16(
@@ -284,7 +289,7 @@ static void compute_fast_softmax_f32_mask_f16(
     float slope
 ) {
     hvx_fast_softmax_prep_f16((const uint8_t *) src0, (uint8_t *) dst, ne00, scale, (const uint8_t *) mask, slope);
-    hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    htp_hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
 }
 
 static const softmax_compute_fn_t softmax_kernels[HTP_SOFTMAX_KERNEL_COUNT] = {

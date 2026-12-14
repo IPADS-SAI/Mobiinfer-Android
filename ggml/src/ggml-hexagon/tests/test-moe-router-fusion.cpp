@@ -641,6 +641,53 @@ static void test_router_negative_guards() {
               "DIV -> OUTPUT RESHAPE -> SCALE blocks SCALE folding");
         ggml_free(ctx);
     }
+    // 14. Single-chunk (M=6 <= 128) dst_w aliasing logits FUSES (warm-decode allocator layout)
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        router_graph_refs refs;
+        ggml_cgraph * gf = build_router_graph(ctx, 256, 6, 8, 6.103515625e-5f, INFINITY, 1.0f, 0.0f,
+                                              false, false, false, false, false, refs);
+        test_arena arena;
+        arena.alloc_graph(gf);
+        // Simulate ggml buffer reuse: weights_norm aliases logits + 128B (disjoint from selected)
+        refs.weights_norm->data = (uint8_t *) refs.logits->data + 128u;
+        auto ops = run_fusion_pipeline(&sess, gf);
+        CHECK(ops.size() == 1 && ops[0].opcode == HTP_OP_TOP_K &&
+              ops[0].params[15] == HTP_SORT_VARIANT_MOE_ROUTER,
+              "single-chunk M=6 dst_w aliasing logits fuses into MOE_ROUTER");
+        ggml_free(ctx);
+    }
+
+    // 15. Multi-chunk (M=160 > 128) dst_w aliasing logits MUST NOT fuse
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        router_graph_refs refs;
+        ggml_cgraph * gf = build_router_graph(ctx, 256, 160, 8, 6.103515625e-5f, INFINITY, 1.0f, 0.0f,
+                                              false, false, false, false, false, refs);
+        test_arena arena;
+        arena.alloc_graph(gf);
+        refs.weights_norm->data = (uint8_t *) refs.logits->data + 128u;
+        auto ops = run_fusion_pipeline(&sess, gf);
+        CHECK(ops.size() == 4, "multi-chunk M=160 dst_w aliasing logits declines router fusion");
+        ggml_free(ctx);
+    }
+
+    // 16. dst_idx overlapping dst_w MUST ALWAYS decline (even for M=6)
+    {
+        ggml_init_params p = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+        router_graph_refs refs;
+        ggml_cgraph * gf = build_router_graph(ctx, 256, 6, 8, 6.103515625e-5f, INFINITY, 1.0f, 0.0f,
+                                              false, false, false, false, false, refs);
+        test_arena arena;
+        arena.alloc_graph(gf);
+        refs.weights_norm->data = refs.selected->data;
+        auto ops = run_fusion_pipeline(&sess, gf);
+        CHECK(ops.size() == 4, "dst_idx overlapping dst_w always blocks router fusion");
+        ggml_free(ctx);
+    }
 }
 
 static void test_lookahead_positive_and_negative() {
