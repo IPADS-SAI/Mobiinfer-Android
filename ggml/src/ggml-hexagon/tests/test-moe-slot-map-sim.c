@@ -257,6 +257,173 @@ int main(void) {
         printf("htp_moe_map_slots_i16 (48 IDs 1-miss): PASS\n");
     }
 
+    // 5. Stage-2 40-layer early-break / zero-recompute resume simulation on Hexagon v81 ISA
+    {
+        static int16_t s2_tables[40][256] __attribute__((aligned(128)));
+        static int32_t s2_eids[40][48]    __attribute__((aligned(128)));
+        static int32_t s2_sids[40][48]    __attribute__((aligned(128)));
+        static int32_t s2_hlog[40][48]    __attribute__((aligned(128)));
+        uint32_t pre_exec[40];
+        uint32_t post_exec[40];
+        uint32_t miss_handled[40];
+
+        // 5a. All-hit 40-layer batch: 1 pass, 0 misses, all 40 layers executed once
+        for (uint32_t l = 0; l < 40u; ++l) {
+            pre_exec[l] = 0; post_exec[l] = 0; miss_handled[l] = 0;
+            for (uint32_t e = 0; e < 256u; ++e) {
+                s2_tables[l][e] = (e < 168u) ? (int16_t) ((e + l) % 168u) : HTP_MOE_SLOT_MISS;
+            }
+            for (uint32_t i = 0; i < 48u; ++i) {
+                s2_eids[l][i] = (int32_t) ((i * 7u + l * 3u) % 168u);
+                s2_sids[l][i] = -999;
+                s2_hlog[l][i] = -1;
+            }
+        }
+        // Each layer has 3 logical nodes: 3*l = pre-map (attn/router), 3*l+1 = MOE_MAP_SLOTS, 3*l+2 = post-map (MUL_MAT_ID)
+        {
+            uint32_t cursor = 0;
+            uint32_t n_batches = 0;
+            bool dcache_clean = false;
+            while (cursor < 120u) {
+                ++n_batches;
+                int batch_status = HTP_STATUS_OK;
+                uint32_t miss_node_idx = 0;
+                for (uint32_t ni = cursor; ni < 120u; ++ni) {
+                    const uint32_t l = ni / 3u;
+                    const uint32_t phase = ni % 3u;
+                    if (phase == 0u) {
+                        pre_exec[l]++;
+                    } else if (phase == 1u) {
+                        struct htp_moe_slot_map_result res;
+                        enum htp_moe_map_status ms = htp_moe_map_slots_i16(
+                                s2_tables[l], 256u, s2_eids[l], s2_sids[l], 48u, 168u, &res);
+                        if (ms == HTP_MOE_MAP_OK) {
+                            memcpy(s2_hlog[l], s2_eids[l], 48u * sizeof(int32_t));
+                        } else if (ms == HTP_MOE_MAP_MISS) {
+                            s2_hlog[l][0] = -1;
+                            batch_status = HTP_STATUS_MOE_MISS;
+                            miss_node_idx = ni;
+                            break;
+                        } else {
+                            batch_status = HTP_STATUS_INVAL_PARAMS;
+                            break;
+                        }
+                    } else {
+                        post_exec[l]++;
+                    }
+                }
+                dcache_clean = (batch_status == HTP_STATUS_OK);
+                CHECK(batch_status == HTP_STATUS_OK, "5a expected HTP_STATUS_OK");
+                cursor = 120u;
+                (void) miss_node_idx;
+            }
+            CHECK(n_batches == 1u && dcache_clean, "5a must complete in 1 batch with dcache_clean=true");
+            for (uint32_t l = 0; l < 40u; ++l) {
+                CHECK(pre_exec[l] == 1u && post_exec[l] == 1u, "5a layer %u exec count mismatch", (unsigned) l);
+                for (uint32_t i = 0; i < 48u; ++i) {
+                    CHECK(s2_sids[l][i] == s2_tables[l][(uint32_t) s2_eids[l][i]], "5a slot mismatch l=%u i=%u", (unsigned) l, (unsigned) i);
+                    CHECK(s2_hlog[l][i] == s2_eids[l][i], "5a hit_log mismatch l=%u i=%u", (unsigned) l, (unsigned) i);
+                }
+            }
+            printf("stage2 40-layer all-hit (1 opbatch): PASS\n");
+        }
+
+        // 5b. Mid-layer misses at layers 7 and 23 -> exact early-break + zero-recompute resume
+        for (uint32_t l = 0; l < 40u; ++l) {
+            pre_exec[l] = 0; post_exec[l] = 0; miss_handled[l] = 0;
+            for (uint32_t i = 0; i < 48u; ++i) {
+                s2_sids[l][i] = -999;
+                s2_hlog[l][i] = -1;
+            }
+        }
+        s2_eids[7][11]  = 200; // not resident (<168)
+        s2_eids[23][42] = 240; // not resident (<168)
+        {
+            uint32_t cursor = 0;
+            uint32_t n_batches = 0;
+            while (cursor < 120u) {
+                ++n_batches;
+                int batch_status = HTP_STATUS_OK;
+                uint32_t miss_node_idx = 0;
+                for (uint32_t ni = cursor; ni < 120u; ++ni) {
+                    const uint32_t l = ni / 3u;
+                    const uint32_t phase = ni % 3u;
+                    if (phase == 0u) {
+                        pre_exec[l]++;
+                    } else if (phase == 1u) {
+                        struct htp_moe_slot_map_result res;
+                        enum htp_moe_map_status ms = htp_moe_map_slots_i16(
+                                s2_tables[l], 256u, s2_eids[l], s2_sids[l], 48u, 168u, &res);
+                        if (ms == HTP_MOE_MAP_OK) {
+                            memcpy(s2_hlog[l], s2_eids[l], 48u * sizeof(int32_t));
+                        } else if (ms == HTP_MOE_MAP_MISS) {
+                            s2_hlog[l][0] = -1;
+                            batch_status = HTP_STATUS_MOE_MISS;
+                            miss_node_idx = ni;
+                            break;
+                        } else {
+                            batch_status = HTP_STATUS_INVAL_PARAMS;
+                            break;
+                        }
+                    } else {
+                        post_exec[l]++;
+                    }
+                }
+                const bool dcache_clean = (batch_status == HTP_STATUS_OK);
+                if (batch_status == HTP_STATUS_MOE_MISS) {
+                    CHECK(!dcache_clean, "5b early-break must clear dcache_clean_at_idle");
+                    const uint32_t ml = miss_node_idx / 3u;
+                    CHECK(miss_node_idx % 3u == 1u, "5b miss must land on MOE_MAP_SLOTS node");
+                    CHECK(s2_hlog[ml][0] == -1, "5b missed layer hit_log sentinel must be -1");
+                    CHECK(post_exec[ml] == 0u, "5b post-map MUL_MAT_ID must not execute before miss recovery");
+                    // CPU miss handler loads missed expert into slot 167 and updates table16 + slot_ids
+                    for (uint32_t i = 0; i < 48u; ++i) {
+                        const uint32_t e = (uint32_t) s2_eids[ml][i];
+                        if (s2_tables[ml][e] < 0) {
+                            s2_tables[ml][e] = 167;
+                        }
+                        s2_sids[ml][i] = s2_tables[ml][e];
+                    }
+                    miss_handled[ml]++;
+                    cursor = miss_node_idx + 1u; // zero-recompute resume at MUL_MAT_ID!
+                } else {
+                    CHECK(batch_status == HTP_STATUS_OK && dcache_clean, "5b final batch must succeed");
+                    cursor = 120u;
+                }
+            }
+            CHECK(n_batches == 3u, "5b expected exactly 3 batches (1 initial + 2 resumes), got %u", (unsigned) n_batches);
+            CHECK(miss_handled[7] == 1u && miss_handled[23] == 1u, "5b miss handler counts mismatch");
+            for (uint32_t l = 0; l < 40u; ++l) {
+                CHECK(pre_exec[l] == 1u && post_exec[l] == 1u,
+                      "5b zero-recompute invariant violated at layer %u (pre=%u post=%u)",
+                      (unsigned) l, (unsigned) pre_exec[l], (unsigned) post_exec[l]);
+                for (uint32_t i = 0; i < 48u; ++i) {
+                    CHECK(s2_sids[l][i] == s2_tables[l][(uint32_t) s2_eids[l][i]],
+                          "5b slot mismatch l=%u i=%u", (unsigned) l, (unsigned) i);
+                }
+                if (l == 7u || l == 23u) {
+                    CHECK(s2_hlog[l][0] == -1, "5b missed layer %u must keep -1 sentinel", (unsigned) l);
+                } else {
+                    CHECK(s2_hlog[l][0] == s2_eids[l][0], "5b hit layer %u hit_log missing", (unsigned) l);
+                }
+            }
+            printf("stage2 40-layer mid-miss (L7,L23) early-break + zero-recompute resume: PASS\n");
+        }
+
+        // 5c. OOB expert id & OOB slot value -> HTP_MOE_MAP_OOB -> HTP_STATUS_INVAL_PARAMS
+        {
+            struct htp_moe_slot_map_result res;
+            s2_eids[0][5] = 256;
+            CHECK(htp_moe_map_slots_i16(s2_tables[0], 256u, s2_eids[0], s2_sids[0], 48u, 168u, &res) == HTP_MOE_MAP_OOB,
+                  "5c OOB expert 256 must fail");
+            s2_eids[0][5] = 3;
+            s2_tables[0][3] = 168; // == n_slots -> OOB
+            CHECK(htp_moe_map_slots_i16(s2_tables[0], 256u, s2_eids[0], s2_sids[0], 48u, 168u, &res) == HTP_MOE_MAP_OOB,
+                  "5c OOB slot 168 must fail");
+            printf("stage2 OOB expert/slot guard: PASS\n");
+        }
+    }
+
     printf("PASS: test-moe-slot-map-sim\n");
     return 0;
 }

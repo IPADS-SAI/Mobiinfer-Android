@@ -10,6 +10,7 @@
 //   - src/llama-moe-slot-prefill.cpp  (prefill routing, install_pending_shared_pf, warm/pf workers, slot_manager)
 
 #include "llama-moe-slot.h"
+#include "ggml-hexagon.h"
 #include "llama-moe-env.h"
 #include "llama-moe-slot-manager.h"
 #include "llama-moe-shared-cache.h"
@@ -1093,12 +1094,25 @@ struct llama_moe_slot_runtime::impl {
     bool (*pf_buffer_sync)(ggml_backend_buffer_t) = nullptr;
     ggml_context_ptr pf_route_ctx;
     ggml_backend_buffer_ptr pf_route_buf;
-    // Stage-1 DSP resident slot-table fast-path: per-layer [1, n_expert] I32
-    // expert_to_slot table on the decode weight device so all-resident layers
-    // translate top-k expert IDs via GGML_OP_GET_ROWS on HTP0 with 0 CPU split.
+    // Stage-1 & Stage-2 DSP resident slot-table fast-path:
+    //   Stage-1: per-layer [1, n_expert] I32 table for all-resident layers (GET_ROWS)
+    //   Stage-2: per-layer [n_expert] I16 table + [stage2_max_ids] I32 hit log
+    //            for partial-resident layers (HTP_OP_MOE_MAP_SLOTS + miss resume)
     ggml_context_ptr dsp_slot_ctx;
     ggml_backend_buffer_ptr dsp_slot_buf;
     std::atomic<uint64_t> dsp_fastpath_gen{0};
+    llama_moe_slot_runtime * owner_runtime = nullptr;
+    int32_t stage2_max_ids = 0;
+    int32_t stage2_n_tables = 0;
+    bool    stage2_step_active = false;
+    int32_t stage2_step_n_rows = 0;
+    uint64_t stage2_steps_run = 0;
+    uint64_t stage2_decode_steps = 0;
+    uint64_t stage2_last_grad_step = 0;
+    uint64_t stage2_graph_flips = 0;
+    std::atomic<bool> stage2_flip_pending{false};
+    std::atomic<uint64_t> stage2_dsp_hits{0};
+    std::atomic<uint64_t> stage2_dsp_misses{0};
     std::unordered_map<ggml_tensor *, ggml_tensor *> pf_route_tables;
 
     struct pf_delta_group {
@@ -1318,6 +1332,15 @@ struct llama_moe_slot_runtime::impl {
         // Stage-1 DSP resident slot-table fast-path (non-null once initialized).
         ggml_tensor * dsp_slot_table = nullptr;
         std::atomic<bool> dsp_fastpath_ready{false};
+        // Stage-2 DSP int16 slot table + hit log + persistent op descriptor.
+        ggml_tensor * stage2_slot_table = nullptr;
+        ggml_tensor * stage2_hit_log    = nullptr;
+        std::atomic<bool> stage2_table_dirty{true};
+        std::atomic<bool> stage2_hot{false};
+        std::atomic<bool> stage2_want_hot{false};
+        int32_t stage2_hit_streak  = 0;
+        int32_t stage2_miss_streak = 0;
+        ggml_hexagon_moe_slot_map_desc stage2_desc{};
         std::vector<uint8_t> scratch_keep;
         std::vector<int32_t> scratch_pred_in;
         std::vector<pending_install> scratch_pending;
@@ -1771,6 +1794,10 @@ struct llama_moe_slot_runtime::impl {
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
     void init_dsp_slot_tables();
+    void sync_stage2_slot_table_locked(layer_state & st);
+    void mark_stage2_table_dirty(layer_state & st);
+    void mark_all_stage2_tables_dirty();
+    void release_protected_layer_locked();
     void invalidate_dsp_fastpath_layer(layer_state & st);
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);

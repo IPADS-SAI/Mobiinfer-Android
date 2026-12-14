@@ -131,7 +131,7 @@ static void test_abi_invariants() {
     static_assert(sizeof(struct htp_opbatch_rsp) == 192, "htp_opbatch_rsp size");
     static_assert(sizeof(struct htp_opbatch_req) % 8 == 0, "htp_opbatch_req 8B alignment");
     static_assert(sizeof(struct htp_opbatch_rsp) % 8 == 0, "htp_opbatch_rsp 8B alignment");
-    assert(HTP_OPBATCH_ABI_MAGIC == 0x4f505332u);
+    assert(HTP_OPBATCH_ABI_MAGIC == 0x4f505333u);
     assert(HTP_OPBUF_STATS_VERSION == 2u);
     assert(htp_opbatch_rsp_size_ok(192, 1) == 1);
     assert(htp_opbatch_rsp_size_ok(168, 1) == 0); // OPS1 rejected

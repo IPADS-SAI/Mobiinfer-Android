@@ -332,6 +332,40 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     cfg.fadvise_random           = flag("LLAMA_MOE_FADVISE_RANDOM", false);
     cfg.drop_cached_expert_pages = flag("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES", false);
     cfg.dsp_slot_fastpath        = flag("LLAMA_MOE_DSP_SLOT_FASTPATH", true);
+    {
+        bool s2 = false;
+#if defined(__ANDROID__)
+        char prop_val[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.moe_dsp_slot_map_stage2", prop_val);
+        if (prop_val[0]) {
+            s2 = !is_false_token(prop_val);
+        } else {
+            s2 = flag("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
+        }
+#else
+        s2 = flag("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", false);
+#endif
+        cfg.dsp_slot_map_stage2 = s2;
+    }
+    {
+        int s2_streak = 6;
+#if defined(__ANDROID__)
+        char prop_val[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.moe_dsp_stage2_streak", prop_val);
+        if (prop_val[0]) {
+            char * end = nullptr;
+            const long v = std::strtol(prop_val, &end, 10);
+            if (end != prop_val && *end == '\0') {
+                s2_streak = (int) std::max<long>(0, std::min<long>(v, 32));
+            }
+        } else {
+            s2_streak = int_clamped("LLAMA_MOE_DSP_STAGE2_STREAK", 6, 0, 32);
+        }
+#else
+        s2_streak = int_clamped("LLAMA_MOE_DSP_STAGE2_STREAK", 6, 0, 32);
+#endif
+        cfg.dsp_slot_map_stage2_streak = s2_streak;
+    }
 
     // 2. Prefill & Shared Pool
     cfg.prefill_prefetch    = flag("LLAMA_MOE_PREFILL_PREFETCH", false);

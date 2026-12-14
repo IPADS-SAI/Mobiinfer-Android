@@ -168,6 +168,31 @@ bool         htp_session_has_capability(const struct ggml_hexagon_session * sess
 // fused ROWNORM kernel cannot access. Uses the same decision as the enqueue path.
 bool         htp_session_tensor_is_extended(const struct ggml_hexagon_session * sess, const struct ggml_tensor * t);
 
+#include "ggml-hexagon.h"
+
+static inline const struct ggml_hexagon_moe_slot_map_desc * ggml_hexagon_get_moe_slot_map_desc(const struct ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return nullptr;
+    }
+    if ((uint32_t) op->op_params[15] != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC) {
+        return nullptr;
+    }
+    struct ggml_custom_op_params cp;
+    memcpy(&cp, op->op_params, sizeof(cp));
+    if (!cp.userdata) {
+        return nullptr;
+    }
+    const auto * desc = static_cast<const struct ggml_hexagon_moe_slot_map_desc *>(cp.userdata);
+    if (desc->magic != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC || !desc->on_miss || desc->n_slots == 0) {
+        return nullptr;
+    }
+    return desc;
+}
+
+static inline bool ggml_hexagon_is_moe_slot_map_op(const struct ggml_tensor * op) {
+    return ggml_hexagon_get_moe_slot_map_desc(op) != nullptr;
+}
+
 htp_op_code  htp_op_remap(const struct ggml_tensor * t);
 
 #endif // HTP_COMMON_H

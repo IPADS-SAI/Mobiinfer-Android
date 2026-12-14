@@ -84,6 +84,7 @@ std::string htp_opnode::name() const {
         case HTP_OP_MUL_MAT_ID_CHUNKS_NX: return "MUL_MAT_ID_CHUNKS_NX";
         case HTP_OP_MUL_MAT_ID_CHUNKS:    return "MUL_MAT_ID_CHUNKS";
         case HTP_OP_MUL_MAT_ID_REGISTRY:  return "MUL_MAT_ID_REGISTRY";
+        case HTP_OP_MOE_MAP_SLOTS:        return "MOE_MAP_SLOTS";
         case HTP_OP_TOP_K_MASK:           return "TOP_K_MASK";
         case HTP_OP_ADD:
         case HTP_OP_SUB:
@@ -230,6 +231,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_MDEV_GROUP && node.node) {
         snprintf(str, max_size, "idx %d count %d", (int) node.node->op_params[0], (int) node.dst()->ne[1]);
+    } else if (node.opcode == HTP_OP_MOE_MAP_SLOTS) {
+        snprintf(str, max_size, "layer %d node %d slots %d ids %d",
+                 (int) node.params[0], (int) node.params[1], (int) node.params[2], (int) node.params[3]);
     } else if ((node.opcode == HTP_OP_FENCE || node.opcode == HTP_OP_CPY_FENCE) && node.node) {
         snprintf(str, max_size, "seq 0x%x", (uint32_t) node.node->op_params[0]);
     } else if (node.opcode == HTP_OP_ALLREDUCE && node.node) {

@@ -40,6 +40,7 @@
 #include "allreduce-ops.h"
 #include "dsv4-hc-ops.h"
 #include "htp-fence.h"
+#include "htp-moe-slot-map.h"
 #include "hap-va-probe.h"
 #include "slab-registry.h"
 
@@ -1106,7 +1107,7 @@ AEEResult htp_iface_capabilities(remote_handle64 handle, uint32_t * flags) {
         return AEE_EBADPARM;
     }
 
-    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS;
+    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS | HTP_CAP_MOE_MAP_SLOTS;
     return AEE_SUCCESS;
 }
 
@@ -1304,6 +1305,82 @@ static int op_mdev_group(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+static int op_moe_map_slots(struct htp_ops_context * octx) {
+    // Stage-2 DSP slot-map is single-HTP only (real single-HTP leaves mdev.count == 0).
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const struct htp_tensor * table_t = octx->src[0];
+    const struct htp_tensor * ids_t   = octx->src[1];
+    const struct htp_tensor * log_t   = octx->src[2];
+    const struct htp_tensor * dst_t   = octx->dst;
+
+    if (!table_t || !ids_t || !dst_t ||
+        table_t->type != HTP_TYPE_I16 ||
+        ids_t->type   != HTP_TYPE_I32 ||
+        dst_t->type   != HTP_TYPE_I32 ||
+        htp_tensor_is_extended(table_t) ||
+        htp_tensor_is_extended(ids_t)   ||
+        htp_tensor_is_extended(dst_t)   ||
+        !htp_tensor_is_contiguous(table_t, sizeof(int16_t)) ||
+        !htp_tensor_is_contiguous(ids_t,   sizeof(int32_t)) ||
+        !htp_tensor_is_contiguous(dst_t,   sizeof(int32_t))) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t n_expert = table_t->ne[0] * table_t->ne[1];
+    const uint32_t n_slots  = (uint32_t) octx->op_params[2];
+    const uint32_t n_ids    = (uint32_t) octx->op_params[3];
+    const uint32_t ids_ne   = ids_t->ne[0] * ids_t->ne[1] * ids_t->ne[2] * ids_t->ne[3];
+    const uint32_t dst_ne   = dst_t->ne[0] * dst_t->ne[1] * dst_t->ne[2] * dst_t->ne[3];
+
+    if (n_expert == 0 || n_slots == 0 || n_ids == 0 || n_ids > ids_ne || n_ids > dst_ne) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    int32_t * hit_log = NULL;
+    if (log_t != NULL) {
+        const uint32_t log_ne = log_t->ne[0] * log_t->ne[1] * log_t->ne[2] * log_t->ne[3];
+        if (log_t->type != HTP_TYPE_I32 ||
+            htp_tensor_is_extended(log_t) ||
+            !htp_tensor_is_contiguous(log_t, sizeof(int32_t)) ||
+            n_ids > log_ne) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        hit_log = (int32_t *) (uintptr_t) log_t->data;
+    }
+
+    const int16_t * table      = (const int16_t *) (uintptr_t) table_t->data;
+    const int32_t * expert_ids = (const int32_t *) (uintptr_t) ids_t->data;
+    int32_t       * slot_ids   = (int32_t *)       (uintptr_t) dst_t->data;
+
+    struct htp_moe_slot_map_result res;
+    const enum htp_moe_map_status st = htp_moe_map_slots_i16(
+            table, n_expert, expert_ids, slot_ids, n_ids, n_slots, &res);
+
+    if (st == HTP_MOE_MAP_OK) {
+        if (hit_log != NULL) {
+            memcpy(hit_log, expert_ids, (size_t) n_ids * sizeof(int32_t));
+            htp_dcache_mark_dirty_tensors(octx->ctx, &log_t, 1);
+        }
+        return HTP_STATUS_OK;
+    }
+
+    if (st == HTP_MOE_MAP_MISS) {
+        if (hit_log != NULL) {
+            hit_log[0] = -1;
+            htp_dcache_mark_dirty_tensors(octx->ctx, &log_t, 1);
+        }
+        return HTP_STATUS_MOE_MISS;
+    }
+
+    FARF(ERROR, "moe-map-slots: OOB expert/slot layer=%d pos=%u expert=%d (n_expert=%u n_slots=%u)",
+         (int) octx->op_params[0], (unsigned) res.first_miss_pos, (int) res.first_miss_expert,
+         (unsigned) n_expert, (unsigned) n_slots);
+    return HTP_STATUS_INVAL_PARAMS;
+}
+
 static int execute_op(struct htp_ops_context * octx) {
     switch (octx->op) {
         case HTP_OP_MDEV_GROUP:
@@ -1402,6 +1479,9 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_GET_ROWS:
             return op_get_rows(octx);
+
+        case HTP_OP_MOE_MAP_SLOTS:
+            return op_moe_map_slots(octx);
 
         case HTP_OP_SUM:
             return op_sum(octx);
@@ -1922,8 +2002,10 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         *workers_hot = true;
     }
 
-    int op_status = HTP_STATUS_OK;
-    octx->status  = HTP_STATUS_OK;
+    int      op_status     = HTP_STATUS_OK;
+    uint32_t executed_ops  = 0;
+    uint32_t miss_node_idx = 0;
+    octx->status           = HTP_STATUS_OK;
     for (uint32_t i = 0; i < n_ops; i++) {
         struct profile_data prof;
 
@@ -1935,6 +2017,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         profile_stop(ctx->profiler, &prof);
 
         htp_ops_context_set_status(octx, op_status);
+        executed_ops = i + 1;
 
         if (ctx->profiler) {
             pds[i].opcode = ops[i].opcode | diagnostics;
@@ -1945,6 +2028,20 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
                 pds[i].pmu[j] = prof.pmu_counters[j];
             }
         }
+
+        if (op_status == HTP_STATUS_MOE_MISS) {
+            if (i > 0xFFFFu || (uint32_t) ops[i].params[1] > 0xFFFFu) {
+                octx->status = HTP_STATUS_INVAL_PARAMS;
+                break;
+            }
+            // Pack batch-local op index (hi 16) + host node index (lo 16) so host
+            // can zero-repack resume directly from ops[i + 1 .. n_ops - 1].
+            miss_node_idx = ((i & 0xFFFFu) << 16) | ((uint32_t) ops[i].params[1] & 0xFFFFu);
+            break;
+        }
+    }
+    if (ctx->profiler && executed_ops < n_ops) {
+        memset(&pds[executed_ops], 0, (size_t) (n_ops - executed_ops) * sizeof(struct htp_prof_desc));
     }
 
     if (ctx->mdev.count > 1 || atomic_load(&ctx->vtcm_needs_release)) {
@@ -1986,11 +2083,16 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         dma_stats.pace_applied = max_pace_active;
     }
 
-    // Flush remaining dirty tensors at the end of the batch
+    // Flush remaining dirty tensors at the end of the batch.
+    // On early-break (HTP_STATUS_MOE_MISS) or any error status, explicitly clear
+    // dcache_clean_at_idle so the resumed batch always invalidates DCACHE before
+    // reading CPU-updated expert weights, slot_ids, and table_i16.
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-    if (ctx->mdev.count <= 1) {
+    if (ctx->mdev.count <= 1 && octx->status == HTP_STATUS_OK) {
         atomic_store_explicit(&ctx->dcache_clean_at_idle, true, memory_order_release);
+    } else {
+        atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
     }
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
@@ -2000,18 +2102,18 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     struct htp_opbatch_rsp rsp;
     memset(&rsp, 0, sizeof(rsp));
-    rsp.seq          = req->seq;
-    rsp.status       = octx->status;
-    rsp.n_bufs       = n_bufs;
-    rsp.n_tensors    = n_tens;
-    rsp.n_ops        = n_ops;
-    rsp.usecs        = batch_prof.usecs;
-    rsp.cycles_start = batch_prof.cycles_start;
-    rsp.cycles_stop  = batch_prof.cycles_stop;
-    rsp.abi_magic    = HTP_OPBATCH_ABI_MAGIC;
-    rsp.abi_reserved = 0;
-    rsp.opbuf        = opbuf_stats;
-    rsp.dma_stats    = dma_stats;
+    rsp.seq           = req->seq;
+    rsp.status        = octx->status;
+    rsp.n_bufs        = n_bufs;
+    rsp.n_tensors     = n_tens;
+    rsp.n_ops         = n_ops;
+    rsp.usecs         = batch_prof.usecs;
+    rsp.cycles_start  = batch_prof.cycles_start;
+    rsp.cycles_stop   = batch_prof.cycles_stop;
+    rsp.abi_magic     = HTP_OPBATCH_ABI_MAGIC;
+    rsp.miss_node_idx = (octx->status == HTP_STATUS_MOE_MISS) ? miss_node_idx : 0u;
+    rsp.opbuf         = opbuf_stats;
+    rsp.dma_stats     = dma_stats;
 
     if (ctx->profiler == HTP_PROF_TRACE) {
         for (uint32_t t = 0; t < ctx->n_threads; t++) {

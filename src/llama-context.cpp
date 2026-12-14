@@ -2441,7 +2441,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    const bool moe_stage2_step = moe_slots && moe_slots->begin_stage2_step((int) ubatch.n_tokens);
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (moe_stage2_step) {
+        ggml_backend_sched_synchronize(sched.get());
+        moe_slots->end_stage2_step(status == GGML_STATUS_SUCCESS);
+    }
+    if (moe_slots && status == GGML_STATUS_SUCCESS) {
+        moe_slots->commit_stage2_transitions();
+    }
     const bool stream_err = stream_guard.active && stream_kv->stream_has_io_error();
     stream_guard.release();
     if (status != GGML_STATUS_SUCCESS || stream_err) {

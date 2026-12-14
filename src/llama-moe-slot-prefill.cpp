@@ -406,6 +406,7 @@ int32_t llama_moe_slot_runtime::impl::claim_slot_in_window(layer_state & st, int
     if (trace_context && evicted >= 0) handoff_trace.emit("LEGACY_SLOT_EVICT", *trace_context, evicted, slot);
     if (evicted >= 0) {
         st.expert_to_slot[(size_t) evicted] = kSlotFree;
+        mark_stage2_table_dirty(st);
     }
     st.slot_to_expert[(size_t) slot] = kSlotPending;   // 认领，内容尚未写入
     return slot;
@@ -432,6 +433,7 @@ bool llama_moe_slot_runtime::impl::publish_slot_in_window(layer_state & st, int3
     st.slot_to_expert[(size_t) slot] = expert;
     st.expert_to_slot[(size_t) expert] = slot;
     st.slot_age[(size_t) slot] = st.touch_age();
+    mark_stage2_table_dirty(st);
     if (audit_spare && st.shared_binding_base) moe_log("spare-load layer=%d expert=%d", (st.shared_binding_base-1)/8, expert);
     st.n_prefetch_published++;
     return true;
@@ -711,6 +713,9 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
             }
         }
     }
+    if (!placed.empty()) {
+        mark_stage2_table_dirty(st);
+    }
     prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
         [&](const prewarm_place & p) { return p.layer == layer; }), prewarm_placed.end());
     prewarm_placed.insert(prewarm_placed.end(), placed.begin(), placed.end());
@@ -792,7 +797,10 @@ void llama_moe_slot_runtime::impl::prewarm_managed(int cur_layer) {
         auto & st = layers[(size_t) item.layer];
         auto finish = [&]() {
             const auto context = handoff_request({0, epoch, item.layer, 0, "prewarm", 0, "window"}, item.request);
-            if (finish_managed(st, item.request, context, !item.error, item.error) && !item.error) ++completed;
+            if (finish_managed(st, item.request, context, !item.error, item.error) && !item.error) {
+                ++completed;
+                mark_stage2_table_dirty(st);
+            }
         };
         if (item.layer == cur_layer) finish(); else { std::lock_guard<std::mutex> lock(st.mutex); finish(); }
     }
@@ -947,6 +955,7 @@ void llama_moe_slot_runtime::impl::publish_prewarm_placed(int cur_layer) {
                 st.slot_to_expert[(size_t) p.slot] = p.expert;
                 st.expert_to_slot[(size_t) p.expert] = p.slot;
                 st.slot_age[(size_t) p.slot] = st.touch_age();
+                mark_stage2_table_dirty(st);
             }
         };
         if ((int) p.layer == cur_layer) {

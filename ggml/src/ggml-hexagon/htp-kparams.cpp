@@ -1,6 +1,7 @@
 #define _USE_MATH_DEFINES
 
 #include "htp-kparams.h"
+#include "htp-caps.h"
 #include "ggml-hexagon-elastic.h"
 #include "htp-mm-dispatch.h"
 #include "htp-opnode.h"
@@ -67,6 +68,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_CONV_3D:         return HTP_OP_CONV_3D;
         case GGML_OP_ROLL:            return HTP_OP_ROLL;
         case GGML_OP_UPSCALE:         return HTP_OP_UPSCALE;
+        case GGML_OP_CUSTOM:
+            return ggml_hexagon_is_moe_slot_map_op(t) ? HTP_OP_MOE_MAP_SLOTS : HTP_OP_INVALID;
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(t)) {
@@ -5748,6 +5751,44 @@ bool htp_kparams_solve(
 
         case HTP_OP_DSV4_HC_POST:
             return htp_kparams_invoke<htp_kparams_solve_dsv4_hc_post>(sess, op, kparams);
+
+        case HTP_OP_MOE_MAP_SLOTS: {
+            if (!sess || htp_session_mdev_count(sess) > 1 ||
+                !htp_session_has_capability(sess, HTP_CAP_MOE_MAP_SLOTS)) {
+                return false;
+            }
+            const auto * desc = ggml_hexagon_get_moe_slot_map_desc(op);
+            if (!desc || !op->src[0] || !op->src[1] || op->src[3] != nullptr) {
+                return false;
+            }
+            const ggml_tensor * table_t = op->src[0];
+            const ggml_tensor * ids_t   = op->src[1];
+            const ggml_tensor * log_t   = op->src[2];
+            const int64_t n_ids = ggml_nelements(op);
+            if (table_t->type != GGML_TYPE_I16 ||
+                ids_t->type   != GGML_TYPE_I32 ||
+                op->type      != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(table_t) ||
+                !ggml_is_contiguous(ids_t)   ||
+                !ggml_is_contiguous(op)      ||
+                table_t->ne[2] != 1 || table_t->ne[3] != 1 ||
+                table_t->ne[0] * table_t->ne[1] <= 0 ||
+                n_ids <= 0 || n_ids > 1024 ||
+                ggml_nelements(ids_t) != n_ids) {
+                return false;
+            }
+            if (log_t != nullptr) {
+                if (log_t->type != GGML_TYPE_I32 ||
+                    !ggml_is_contiguous(log_t) ||
+                    ggml_nelements(log_t) < n_ids) {
+                    return false;
+                }
+            }
+            if (kparams) {
+                memset(kparams, 0, sizeof(int32_t) * HTP_OP_MAX_KERN_PARAMS);
+            }
+            return true;
+        }
 
         default:
             if (htp_op_is_unary(opcode)) {
