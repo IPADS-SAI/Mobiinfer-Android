@@ -233,12 +233,36 @@ struct common_speculative_impl {
     virtual bool can_defer_process() const { return false; }
 };
 
+// Safe maximum context length (positions [0, limit)) supported by a draft context.
+// Combines draft context capacity, draft model n_ctx_train, and optional LLAMA_DRAFT_MAX_CTX.
+static int32_t common_speculative_draft_safe_ctx(const llama_context * ctx_dft) {
+    if (ctx_dft == nullptr) {
+        return 0;
+    }
+    int32_t limit = (int32_t) llama_n_ctx_seq(ctx_dft);
+    const llama_model * model_dft = llama_get_model(ctx_dft);
+    if (model_dft != nullptr) {
+        const int32_t n_ctx_train = (int32_t) llama_model_n_ctx_train(model_dft);
+        if (n_ctx_train > 0 && n_ctx_train < limit) {
+            limit = n_ctx_train;
+        }
+    }
+    if (const char * env = std::getenv("LLAMA_DRAFT_MAX_CTX"); env && *env) {
+        const int32_t v = std::atoi(env);
+        if (v > 0 && v < limit) {
+            limit = v;
+        }
+    }
+    return std::max<int32_t>(0, limit);
+}
+
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
 
     llama_batch batch;
 
     std::vector<common_sampler_ptr> smpls;
+    std::vector<bool> ctx_guard_suspended;
 
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq)
@@ -302,25 +326,130 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             throw std::runtime_error("the draft model number of sequences is incompatible with the speculative n_seq");
         }
+
+        ctx_guard_suspended.assign(n_seq, false);
     }
 
     ~common_speculative_impl_draft_simple() override {
         llama_batch_free(batch);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const int32_t safe_ctx = common_speculative_draft_safe_ctx(params.ctx_dft);
+        const int32_t n_prompt = (int32_t) prompt.size();
+        if (ctx_guard_suspended[seq_id] && n_prompt + 1 + std::max(1, params.n_max) <= safe_ctx) {
+            const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+            if (n_prompt == 0 || pos_max >= n_prompt - 1) {
+                ctx_guard_suspended[seq_id] = false;
+            }
+        }
     }
 
-    bool process(const llama_batch & batch) override {
+    bool process(const llama_batch & batch_in) override {
         auto * ctx_dft = params.ctx_dft;
+        if (batch_in.n_tokens <= 0) {
+            return true;
+        }
 
-        const int ret = llama_decode(ctx_dft, batch);
+        const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
+        bool any_active = false;
+        bool any_suspended = false;
+        std::vector<bool> active_seqs(n_seq, false);
+        int32_t max_seq_per_tok = 1;
+
+        for (int32_t k = 0; k < batch_in.n_tokens; ++k) {
+            const int32_t ns = batch_in.n_seq_id ? batch_in.n_seq_id[k] : 1;
+            max_seq_per_tok = std::max(max_seq_per_tok, ns);
+            const llama_pos pos = batch_in.pos ? batch_in.pos[k] : (llama_pos) k;
+            for (int32_t s = 0; s < ns; ++s) {
+                const llama_seq_id seq_id = batch_in.seq_id ? batch_in.seq_id[k][s] : 0;
+                if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+                    continue;
+                }
+                if (pos == 0 && ctx_guard_suspended[seq_id]) {
+                    ctx_guard_suspended[seq_id] = false;
+                }
+                if (pos + 1 >= safe_ctx) {
+                    if (!ctx_guard_suspended[seq_id]) {
+                        LOG_WRN("[spec] draft-simple seq %d pos %d exceeds draft safe context (%d); "
+                                "suspending draft and falling back to lossless target decoding\n",
+                                (int) seq_id, (int) pos, safe_ctx);
+                        ctx_guard_suspended[seq_id] = true;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                    any_suspended = true;
+                } else if (ctx_guard_suspended[seq_id]) {
+                    any_suspended = true;
+                } else {
+                    any_active = true;
+                    active_seqs[seq_id] = true;
+                }
+            }
+        }
+
+        if (!any_active) {
+            return true;
+        }
+        if (any_suspended) {
+            if (batch_in.token == nullptr) {
+                // Embedding batch containing suspended sequence(s): cannot safely slice embd rows
+                // without model-specific stride, so suspend active seqs in this batch for lossless fallback.
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (active_seqs[seq_id]) {
+                        LOG_WRN("[spec] draft-simple seq %d suspending on mixed embedding batch; "
+                                "falling back to lossless target decoding\n", (int) seq_id);
+                        ctx_guard_suspended[seq_id] = true;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+                return true;
+            }
+            // Mixed token batch: filter out suspended sequences while preserving all active seq_ids per token.
+            llama_batch filtered = llama_batch_init(batch_in.n_tokens, 0, max_seq_per_tok);
+            std::vector<llama_seq_id> keep_seqs;
+            keep_seqs.reserve((size_t) max_seq_per_tok);
+            for (int32_t k = 0; k < batch_in.n_tokens; ++k) {
+                keep_seqs.clear();
+                const int32_t ns = batch_in.n_seq_id ? batch_in.n_seq_id[k] : 1;
+                for (int32_t s = 0; s < ns; ++s) {
+                    const llama_seq_id seq_id = batch_in.seq_id ? batch_in.seq_id[k][s] : 0;
+                    if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq && !ctx_guard_suspended[seq_id]) {
+                        keep_seqs.push_back(seq_id);
+                    }
+                }
+                if (keep_seqs.empty()) {
+                    continue;
+                }
+                const llama_pos pos = batch_in.pos ? batch_in.pos[k] : (llama_pos) k;
+                const bool want_logits = batch_in.logits ? (batch_in.logits[k] != 0) : false;
+                common_batch_add(filtered, batch_in.token[k], pos, keep_seqs, want_logits);
+            }
+            const int ret = filtered.n_tokens > 0 ? llama_decode(ctx_dft, filtered) : 0;
+            llama_batch_free(filtered);
+            if (ret != 0) {
+                LOG_WRN("%s: filtered draft batch decode failed (ret=%d); suspending active draft seqs\n", __func__, ret);
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (active_seqs[seq_id]) {
+                        ctx_guard_suspended[seq_id] = true;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            }
+            return true;
+        }
+
+        const int ret = llama_decode(ctx_dft, batch_in);
 
         if (ret != 0) {
-            LOG_ERR("%s: failed to decode draft batch, ret = %d\n", __func__, ret);
-
-            return false;
+            LOG_WRN("%s: failed to decode draft batch, ret = %d; suspending draft for lossless target fallback\n", __func__, ret);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                ctx_guard_suspended[seq_id] = true;
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            }
+            return true;
         }
 
         return true;
@@ -328,7 +457,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
-
+        const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
 
         common_batch_clear(batch);
 
@@ -343,11 +472,29 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 continue;
             }
 
+            const int32_t req_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+            const int32_t needed_end = (int32_t) dp.n_past + 1 + std::max(1, req_draft);
+            if (ctx_guard_suspended[seq_id] || needed_end > safe_ctx) {
+                if (!ctx_guard_suspended[seq_id]) {
+                    LOG_WRN("[spec] draft-simple seq %d n_past=%d (+%d) exceeds draft safe context (%d); "
+                            "suspending draft and falling back to lossless target decoding\n",
+                            (int) seq_id, (int) dp.n_past, 1 + std::max(1, req_draft), safe_ctx);
+                    ctx_guard_suspended[seq_id] = true;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+                dp.result->clear();
+                continue;
+            }
+
             n_drafting++;
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
+        }
+
+        if (n_drafting == 0) {
+            return;
         }
 
         int ret = llama_decode(ctx_dft, batch);
@@ -923,6 +1070,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool use_fused_inject_cfg = true;
     bool defer_process_cfg    = true;
 
+    // per-seq guard: true once sequence exceeds draft safe context and falls back to target-only decoding
+    std::vector<bool> ctx_guard_suspended;
+
     // -----------------------------------------------------------------------
     // G2-A4 (draft-pool) state
     // -----------------------------------------------------------------------
@@ -1401,6 +1551,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     __func__, adapt_cfg.n_min_adapt, adapt_cfg.n_base, adapt_cfg.n_max_cap,
                     adapt_cfg.p_min_base, adapt_cfg.p_min_low, adapt_cfg.p_min_ext);
         }
+        ctx_guard_suspended.assign(n_seq, false);
 
         a4_guard.committed = true;
     }
@@ -1477,10 +1628,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
+            ctx_guard_suspended[seq_id] = false;
             return;
         }
 
+        const int32_t safe_ctx = common_speculative_draft_safe_ctx(params.ctx_dft);
+        const int32_t block_need = a4_armed ? a4_block_rows : (params.n_max + (is_dspark ? 0 : 1));
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
+        if (ctx_guard_suspended[seq_id]) {
+            if (N + block_need <= safe_ctx && pos_max >= N - 1) {
+                ctx_guard_suspended[seq_id] = false;
+            } else {
+                return;
+            }
+        }
+
         if (pos_max < N - 1) {
             LOG_WRN("%s: ctx_dft pos_max=%d < N-1=%d - process() did not run on every prefill ubatch. "
                     "Drafts may degrade.\n",
@@ -1537,12 +1699,43 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
+        const int32_t block_need = a4_armed ? a4_block_rows : (this->params.n_max + (is_dspark ? 0 : 1));
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+
+            llama_pos min_pos = std::numeric_limits<llama_pos>::max();
+            llama_pos max_pos = std::numeric_limits<llama_pos>::min();
+            for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                if (batch_in.seq_id && batch_in.seq_id[k][0] != seq_id) {
+                    continue;
+                }
+                min_pos = std::min(min_pos, batch_in.pos[k]);
+                max_pos = std::max(max_pos, batch_in.pos[k]);
+            }
+            if (min_pos > max_pos) {
+                continue;
+            }
+            if (min_pos == 0 && ctx_guard_suspended[seq_id] && max_pos + 1 + block_need <= safe_ctx) {
+                ctx_guard_suspended[seq_id] = false;
+                LOG_INF("[spec] %s seq %d restarted at pos 0; resuming speculative decoding\n",
+                        is_dspark ? "draft-dspark" : "draft-dflash", (int) seq_id);
+            }
+            if (ctx_guard_suspended[seq_id] || max_pos + 1 + block_need > safe_ctx) {
+                if (!ctx_guard_suspended[seq_id]) {
+                    LOG_WRN("[spec] %s seq %d pos %d (+%d) exceeds draft safe context (%d); "
+                            "suspending draft and falling back to lossless target decoding\n",
+                            is_dspark ? "draft-dspark" : "draft-dflash",
+                            (int) seq_id, (int) max_pos, block_need, safe_ctx);
+                    ctx_guard_suspended[seq_id] = true;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+                continue;
+            }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
@@ -1596,9 +1789,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const int32_t rc = llama_decode(ctx_dft, fused_batch);
                     if (rc != 0) {
-                        LOG_ERR("%s: fused llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                                __func__, rc, (int) n_chunk, (int) offset);
-                        return false;
+                        LOG_WRN("%s: fused llama_decode(ctx_dft) failed rc=%d (seq=%d, n_tokens=%d, offset=%d); "
+                                "suspending draft and falling back to lossless target decoding\n",
+                                __func__, rc, (int) seq_id, (int) n_chunk, (int) offset);
+                        ctx_guard_suspended[seq_id] = true;
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        break;
                     }
                     if (media_features) {
                         LOG_INF("DSpark: fused-injected %d media target-feature rows for seq %d (%d position rows)\n",
@@ -1637,9 +1833,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 int32_t rc = llama_encode(ctx_dft, enc_batch);
                 if (rc != 0) {
-                    LOG_ERR("%s: llama_encode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
+                    LOG_WRN("%s: llama_encode(ctx_dft) failed rc=%d (seq=%d, n_tokens=%d, offset=%d); "
+                            "suspending draft and falling back to lossless target decoding\n",
+                            __func__, rc, (int) seq_id, (int) n_chunk, (int) offset);
+                    ctx_guard_suspended[seq_id] = true;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    break;
                 }
 
                 const float * inp_g = llama_get_embeddings_pre_norm(ctx_dft);
@@ -1689,9 +1888,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 rc = llama_decode(ctx_dft, batch_inject);
                 if (rc != 0) {
-                    LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
+                    LOG_WRN("%s: llama_decode(ctx_dft) failed rc=%d (seq=%d, n_tokens=%d, offset=%d); "
+                            "suspending draft and falling back to lossless target decoding\n",
+                            __func__, rc, (int) seq_id, (int) n_chunk, (int) offset);
+                    ctx_guard_suspended[seq_id] = true;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    break;
                 }
                 if (media_features) {
                     LOG_INF("DSpark: injected %d media target-feature rows for seq %d (%d position rows)\n",
@@ -2188,13 +2390,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
-
-            common_sampler_reset(smpls[seq_id].get());
 
             int32_t n = (int32_t) dp.n_past;
             static const bool use_target_positions = [] {
@@ -2214,6 +2415,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
+            const auto plan = adapt_state[seq_id].plan_step(
+                    adapt_cfg, dp.n_max, dp.p_min, dp.eff_window_slots, dp.window_pressure_shrunk);
+            // For multi-sequence batches, keep the draft block size uniform across sequences so
+            // DFlash2/DSpark block-reshape invariants hold; per-sequence truncation still applies.
+            const int32_t n_draft = (n_seq == 1) ? plan.n_max : params.n_max;
+
+            // G2-A4: the block is [anchor, MASK x (block_rows-1)]; only the first proposal_k
+            // rows are read back as candidates, the trailing rows are lookahead rows.
+            const int32_t n_block_tokens = a4_armed ? a4_block_rows : n_draft + (is_dspark ? 0 : 1);
+            // Check suspension / safe context BEFORE mutating sampler or A4 pool/decode state.
+            if (ctx_guard_suspended[seq_id] || n + n_block_tokens > safe_ctx) {
+                if (!ctx_guard_suspended[seq_id]) {
+                    LOG_WRN("[spec] %s seq %d pos %d (+%d) exceeds draft safe context (%d); "
+                            "suspending draft and falling back to lossless target decoding\n",
+                            is_dspark ? "draft-dspark" : "draft-dflash",
+                            (int) seq_id, (int) n, n_block_tokens, safe_ctx);
+                    ctx_guard_suspended[seq_id] = true;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+                dp.result->clear();
+                continue;
+            }
+
+            common_sampler_reset(smpls[seq_id].get());
+            adapt_plan[seq_id] = plan;
+
             // G2-A4: pick the draft head mode + refresh the candidate pool of this cycle
             if (a4_armed) {
                 bool pool_mode = false;
@@ -2221,21 +2448,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 a4_pool_mode[seq_id] = pool_mode ? 1 : 0;
             }
 
-            const auto plan = adapt_state[seq_id].plan_step(
-                    adapt_cfg, dp.n_max, dp.p_min, dp.eff_window_slots, dp.window_pressure_shrunk);
-            adapt_plan[seq_id] = plan;
-            // For multi-sequence batches, keep the draft block size uniform across sequences so
-            // DFlash2/DSpark block-reshape invariants hold; per-sequence truncation still applies.
-            const int32_t n_draft = (n_seq == 1) ? plan.n_max : params.n_max;
-
             if (a4_state_hash_on()) {
                 LOG_INF("A4CYCLE seq=%d committed=%" PRId64 " n_past=%d anchor=%d n_draft_max=%d\n",
                         (int) seq_id, a4_committed_tokens, (int) dp.n_past, (int) dp.id_last, (int) dp.n_max);
             }
-
-            // G2-A4: the block is [anchor, MASK x (block_rows-1)]; only the first proposal_k
-            // rows are read back as candidates, the trailing rows are lookahead rows.
-            const int32_t n_block_tokens = a4_armed ? a4_block_rows : n_draft + (is_dspark ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
             n_block    [seq_id] = n_block_tokens;
             a4_block_idx[seq_id] = n_blocks_added++;

@@ -550,12 +550,76 @@ static void test_mixed_quant_bundle() {
     }
 }
 
+static void test_qwen4_64k_128k_paged() {
+    CHECK(!moe_should_use_paged_kv(4096, false),  "4K does not require paged KV");
+    CHECK(moe_should_use_paged_kv(8192, false),   "8K enables paged KV (aligned with PR #64 >4K)");
+    CHECK(moe_should_use_paged_kv(16384, false),  "16K enables paged KV");
+    CHECK(moe_should_use_paged_kv(65536, false),  "64K enables paged KV");
+    CHECK(moe_should_use_paged_kv(131072, false), "128K enables paged KV");
+    CHECK(!moe_should_use_paged_kv(65536, true),  "low_vmem never enables paged KV");
+
+    // Hard safety gates in unified moe_resolve_kv_paged_policy:
+    {
+        const auto p64_cfg_off = moe_resolve_kv_paged_policy(65536, /*has_cfg=*/true, /*cfg=*/false);
+        const auto p128_env_off = moe_resolve_kv_paged_policy(131072, true, false, 0, 0, "0");
+        const auto p64_low_vmem = moe_resolve_kv_paged_policy(65536, true, true, 0, 0, "1", nullptr, nullptr, /*low_vmem=*/true);
+        CHECK(p64_cfg_off.enabled && p64_cfg_off.page_size == 256u,
+              "64K forces paged KV even if runtime.json sets kv_paged=false");
+        CHECK(p128_env_off.enabled && p128_env_off.page_size == 256u,
+              "128K forces paged KV even if LLAMA_KV_PAGED=0");
+        CHECK(!p64_low_vmem.enabled && p64_low_vmem.page_size == 0u,
+              "low_vmem forces paged KV off even if config/env requests it");
+    }
+
+    // 16 GB Qwen4 Q2_K elastic + paged KV + SWA DFlash2 @ 64K and 128K:
+    // Keeps u1024 for fast 0-16K prefill (adaptive ubatch scales down >16K) and wide W >= 152.
+    for (int ctx : { 65536, 131072 }) {
+        auto p = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+        p.context_size = ctx;
+        p.kv_q8_0 = true;
+        p.kv_paged = true;
+        p.draft_swa = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.ubatch == 1024 && plan.chunk.k == 4 && plan.total_slots >= 152,
+              "Qwen4 16G elastic paged %dK: u=%d K=%d W=%d", ctx / 1024, plan.ubatch, plan.chunk.k, plan.total_slots);
+        CHECK(plan.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen4 16G elastic paged %dK within 10.2 GB (est=%.2f GB)", ctx / 1024, plan.estimated_bytes / 1e9);
+    }
+
+    // 12 GB Qwen4 Q2_K elastic + paged KV @ 64K / 128K: safe K=4 chunk geometry
+    {
+        auto p = make_qwen4_q2k(8500, 12, /*elastic=*/true);
+        p.context_size = 131072;
+        p.kv_q8_0 = true;
+        p.kv_paged = true;
+        p.draft_swa = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.chunk.k == 4 && plan.total_slots >= 108 && plan.estimated_bytes <= 8500LL * kDecMB,
+              "Qwen4 12G elastic paged 128K: K=%d W=%d est=%.2f GB",
+              plan.chunk.k, plan.total_slots, plan.estimated_bytes / 1e9);
+    }
+
+    // Non-elastic 16 GB Qwen4 @ 128K paged KV reserves full 1.53 GiB Q8_0 KV+idx cleanly without throwing
+    {
+        auto p = make_qwen4_q2k(10200, 16, /*elastic=*/false);
+        p.context_size = 131072;
+        p.kv_q8_0 = true;
+        p.kv_paged = true;
+        p.draft_swa = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.cache_slots >= 8 && plan.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen4 16G non-elastic paged 128K: cache=%d est=%.2f GB",
+              plan.cache_slots, plan.estimated_bytes / 1e9);
+    }
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();
     test_monotonicity_and_special_models();
     test_mixed_quant_bundle();
+    test_qwen4_64k_128k_paged();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

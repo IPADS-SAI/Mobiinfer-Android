@@ -387,12 +387,37 @@ llama_kv_cache::llama_kv_cache(
     }
 
     if (paged_enabled) {
-        // Partition each buffer type's layers into up to 8 groups:
-        // - Keeps Hexagon rpcmem FD count small (<= 8 per buft, well below HTP_OP_MAX_BUFS=256)
-        // - Bounds temporary resize peak RAM overhead to ~1/8 (~12.5%) of current KV footprint
-        constexpr size_t k_max_groups_per_buft = 8;
+        // Partition each buffer type's layers into groups:
+        // - Baseline 8 groups keeps Hexagon rpcmem FD count small (well below HTP_OP_MAX_BUFS=256)
+        //   and bounds temporary resize peak RAM overhead to ~12.5%.
+        // - For ultra-long contexts (64K-128K) where 8 groups would exceed ~160 MiB per group,
+        //   scale group count up (capped at 32 per buft) so each single rpcmem/ION allocation
+        //   and resize spike stays well below opt_mbuf_static and Android ION fragmentation cliffs.
+        constexpr size_t k_min_groups_per_buft     = 8;
+        constexpr size_t k_abs_max_groups_per_buft = 32;
+        constexpr size_t k_target_max_group_bytes  = 160u * 1024u * 1024u;
         for (auto & [buft, idx_list] : paged_buft_layers) {
-            const size_t n_groups = std::min(idx_list.size(), k_max_groups_per_buft);
+            size_t total_full_bytes = 0;
+            for (uint32_t ikv : idx_list) {
+                const auto & layer = layers[ikv];
+                if (layer.has_k) {
+                    total_full_bytes += ggml_row_size(type_k_cfg, layer.n_embd_k_gqa) * (size_t) kv_size_max * (size_t) n_stream;
+                }
+                if (layer.has_v) {
+                    total_full_bytes += ggml_row_size(type_v_cfg, layer.n_embd_v_gqa) * (size_t) kv_size_max * (size_t) n_stream;
+                }
+            }
+            size_t target_group_bytes = k_target_max_group_bytes;
+            const size_t buft_max = ggml_backend_buft_get_max_size(buft);
+            if (buft_max >= 64u * 1024u * 1024u) {
+                target_group_bytes = std::min(target_group_bytes, buft_max / 2);
+            }
+            size_t desired_groups = k_min_groups_per_buft;
+            if (total_full_bytes > target_group_bytes) {
+                const size_t size_groups = (total_full_bytes + target_group_bytes - 1) / target_group_bytes;
+                desired_groups = std::max(desired_groups, size_groups);
+            }
+            const size_t n_groups = std::min(idx_list.size(), std::min(desired_groups, k_abs_max_groups_per_buft));
             for (size_t g = 0; g < n_groups; ++g) {
                 const size_t b = (g * idx_list.size()) / n_groups;
                 const size_t e = ((g + 1) * idx_list.size()) / n_groups;
@@ -1687,7 +1712,25 @@ bool llama_kv_cache::ensure_capacity_for_cells(uint32_t required_cells) {
     if (needed_pages <= n_pages_alloc) {
         return true;
     }
-    return resize_storage(needed_pages);
+    // Keep exact page-level allocation up to 16K cells (zero RAM overshoot on short/medium prompts),
+    // and quantize growth to 4096-cell quanta above 16K cells so 64K-128K prefill avoids O(N^2)
+    // rpcmem alloc/copy/free churn (<= 28 resizes for 128K instead of up to 512).
+    uint32_t target_pages = needed_pages;
+    constexpr uint32_t k_quantum_threshold_cells = 16384u;
+    constexpr uint32_t k_growth_quantum_cells    = 4096u;
+    if (required_cells > k_quantum_threshold_cells && page_size < k_growth_quantum_cells) {
+        const uint32_t quantum_pages = std::max(1u, k_growth_quantum_cells / page_size);
+        target_pages = std::min(n_pages_max, ((needed_pages + quantum_pages - 1) / quantum_pages) * quantum_pages);
+    }
+    if (resize_storage(target_pages)) {
+        return true;
+    }
+    if (target_pages > needed_pages) {
+        LLAMA_LOG_WARN("%s: quantized paged KV resize to %u pages failed; retrying exact %u pages\n",
+                __func__, target_pages, needed_pages);
+        return resize_storage(needed_pages);
+    }
+    return false;
 }
 
 bool llama_kv_cache::ensure_capacity_for_sinfo(const slot_info & sinfo) {
@@ -3031,7 +3074,18 @@ size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink)
     }
 
     const uint32_t free_pages = n_pages_alloc - needed_pages;
-    if (max_used_p1 > 0 && free_pages < min_free_pages_to_shrink) {
+    uint32_t effective_min_free = min_free_pages_to_shrink;
+    // Match the >16K 4096-cell quantized growth hysteresis on automatic reclaim paths
+    // (min_free_pages_to_shrink >= 2) so speculative decode rollbacks or small seq_rm()
+    // above 16K never trigger repeated shrink/grow thrashing. Explicit trim() passes 1
+    // and still reclaims down to exact needed_pages.
+    constexpr uint32_t k_quantum_threshold_cells = 16384u;
+    constexpr uint32_t k_growth_quantum_cells    = 4096u;
+    if (min_free_pages_to_shrink >= 2u && max_used_p1 > k_quantum_threshold_cells && page_size < k_growth_quantum_cells) {
+        const uint32_t quantum_pages = std::max(1u, k_growth_quantum_cells / page_size);
+        effective_min_free = std::max(effective_min_free, quantum_pages + 2u);
+    }
+    if (max_used_p1 > 0 && free_pages < effective_min_free) {
         return 0;
     }
 

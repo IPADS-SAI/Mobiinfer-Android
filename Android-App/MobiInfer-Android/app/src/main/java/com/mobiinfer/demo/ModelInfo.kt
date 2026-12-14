@@ -319,10 +319,20 @@ data class ModelInfo(
             id == "sage-a1.5" ||
             id == "q2k-full"
 
+    /**
+     * True for Qwen4-35B-A3B variants (1M native context, 10 full-attention layers,
+     * QSA sparse attention + SWA-2048 DFlash2 draft), which safely unlock 64K–128K
+     * with mandatory on-demand paged KV (~4 MiB startup) + Q8_0 KV compression.
+     */
+    val supportsUltraLongContext: Boolean
+        get() = id == "qwen4-35b-a3b-q2k" ||
+            id == "qwen4-35b-a3b"
+
     /** Maximum context length supported by this model in the Android app. */
     val maxContextSize: Int
         get() = when {
             id == "minicpm-v-4_7" -> LlamaEngine.DEFAULT_CONTEXT_SIZE
+            supportsUltraLongContext -> LlamaEngine.MAX_ULTRA_LONG_CONTEXT_SIZE
             isHybridGdn -> LlamaEngine.MAX_LONG_CONTEXT_SIZE
             else -> LlamaEngine.MAX_CONTEXT_SIZE
         }

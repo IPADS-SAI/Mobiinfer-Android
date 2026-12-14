@@ -1399,11 +1399,18 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
 
     llama_context_params ctx_params = llama_context_default_params();
     const int trained_context_size = llama_model_n_ctx_train(model);
-    if (n_ctx > trained_context_size) {
-        LOGw("%s: Model was trained with only %d context size! Enforcing %d context size...",
-             __func__, trained_context_size, n_ctx);
+    const bool low_vmem = (g_active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
+    int effective_n_ctx = n_ctx;
+    if (trained_context_size > 0 && effective_n_ctx > trained_context_size) {
+        LOGw("%s: requested n_ctx=%d exceeds model n_ctx_train=%d; clamping to %d",
+             __func__, effective_n_ctx, trained_context_size, trained_context_size);
+        effective_n_ctx = trained_context_size;
     }
-    ctx_params.n_ctx = n_ctx;
+    if (low_vmem && effective_n_ctx > 8192) {
+        LOGw("%s: clamping n_ctx=%d -> 8192 on low-VMEM Hexagon device", __func__, effective_n_ctx);
+        effective_n_ctx = 8192;
+    }
+    ctx_params.n_ctx = effective_n_ctx;
     ctx_params.n_batch = g_batch_size;
     ctx_params.n_ubatch = (g_active_backend == RuntimeBackend::NPU_HEXAGON)
         ? g_batch_size
@@ -1411,16 +1418,19 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     if (g_active_backend != RuntimeBackend::NPU_HEXAGON) {
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
-    const bool use_q8_kv = [&]() {
+    bool use_q8_kv = [&]() {
         char kv_prop[PROP_VALUE_MAX] = {0};
         __system_property_get("debug.mobiinfer.kv_type", kv_prop);
         if (kv_prop[0] != '\0') {
             return std::strcmp(kv_prop, "q8_0") == 0 || std::strcmp(kv_prop, "Q8_0") == 0 ||
                    std::strcmp(kv_prop, "q8") == 0;
         }
-        const bool low_vmem = (g_active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
-        return moe_should_use_q8_kv(n_ctx, low_vmem);
+        return moe_should_use_q8_kv(effective_n_ctx, low_vmem);
     }();
+    if (effective_n_ctx > 32768 && !low_vmem && !use_q8_kv) {
+        LOGw("%s: forcing Q8_0 KV cache for ultra-long context (%d)", __func__, effective_n_ctx);
+        use_q8_kv = true;
+    }
     if (use_q8_kv) {
         ctx_params.type_k = GGML_TYPE_Q8_0;
         ctx_params.type_v = GGML_TYPE_Q8_0;
@@ -1463,16 +1473,17 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         }
     }
     const KvPagedPolicy kv_paged = moe_resolve_kv_paged_policy(
-            n_ctx, has_cfg_kv_paged, cfg_kv_paged, cfg_kv_page_size, cfg_kv_paged_init_pages,
+            effective_n_ctx, has_cfg_kv_paged, cfg_kv_paged, cfg_kv_page_size, cfg_kv_paged_init_pages,
             std::getenv("LLAMA_KV_PAGED"),
             std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
-            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"));
+            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"),
+            low_vmem);
     ctx_params.kv_paged            = kv_paged.enabled;
     ctx_params.kv_paged_explicit   = true;
     ctx_params.kv_page_size        = kv_paged.page_size;
     ctx_params.kv_paged_init_pages = kv_paged.init_pages;
     LOGi("%s: n_ctx=%d n_batch=%d n_ubatch=%d kv_type=%s kv_paged=%d(%u/%u)",
-         __func__, n_ctx, ctx_params.n_batch, ctx_params.n_ubatch,
+         __func__, effective_n_ctx, ctx_params.n_batch, ctx_params.n_ubatch,
          ggml_type_name(ctx_params.type_k),
          kv_paged.enabled ? 1 : 0, kv_paged.page_size, kv_paged.init_pages);
     ctx_params.n_threads = N_THREADS;
@@ -1583,7 +1594,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
         return 1;
     }
     g_context = context;
-    g_n_ctx = n_ctx;
+    g_n_ctx = (int) llama_n_ctx(context);
     g_batch = llama_batch_init(g_batch_size, 0, 1);
     g_chat_templates = common_chat_templates_init(g_model, "");
     g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);

@@ -893,7 +893,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     ggml_tensor * score = ggml_mul_mat(ctx0, pooled,
             ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tps, n_stream));
     score = ggml_reshape_4d(ctx0, score, n_blocks, n_idx_h, n_tps, n_stream);
-    score = ggml_relu(ctx0, score);
+    score = ggml_relu_inplace(ctx0, score);
     score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
     score = ggml_sum_rows(ctx0, score);
     score = ggml_reshape_3d(ctx0, score, n_blocks, n_tps, n_stream);
@@ -911,10 +911,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     if (blk_bias) {
         // flash attention keeps the mask in f16; the scores are f32
+        // expanded is freshly materialized by ggml_cont(permute), so in-place add
+        // avoids a second concurrent [n_kv, n_tps] F32 allocation (saves 64-128 MiB at 64K-128K).
         ggml_tensor * mask = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
-        expanded = ggml_add(ctx0, expanded, ggml_reshape_3d(ctx0, mask, n_kv, n_tps, n_stream));
+        expanded = ggml_add_inplace(ctx0, expanded, ggml_reshape_3d(ctx0, mask, n_kv, n_tps, n_stream));
     } else {
-        expanded = ggml_add(ctx0, expanded, inp->bias);
+        expanded = ggml_add_inplace(ctx0, expanded, inp->bias);
     }
     cb(expanded, "indexer_score_tokens", il);
 

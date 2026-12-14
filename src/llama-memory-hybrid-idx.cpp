@@ -160,6 +160,16 @@ size_t llama_memory_hybrid_idx::trim() {
            mem_idx->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
 }
 
+uint32_t llama_memory_hybrid_idx::get_used_cells_max_p1() const {
+    const uint32_t attn_used = llama_memory_hybrid::get_used_cells_max_p1();
+    return mem_idx ? std::max(attn_used, mem_idx->get_used_cells_max_p1()) : attn_used;
+}
+
+uint32_t llama_memory_hybrid_idx::get_n_kv_alloc() const {
+    const uint32_t attn_alloc = llama_memory_hybrid::get_n_kv_alloc();
+    return mem_idx ? std::max(attn_alloc, mem_idx->get_n_kv_alloc()) : attn_alloc;
+}
+
 void llama_memory_hybrid_idx::set_sync_cb(sync_cb_t cb) {
     llama_memory_hybrid::set_sync_cb(cb);
     if (mem_idx) {

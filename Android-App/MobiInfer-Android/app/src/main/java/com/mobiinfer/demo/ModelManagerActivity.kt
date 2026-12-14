@@ -265,20 +265,40 @@ class ModelManagerActivity : AppCompatActivity() {
         updateMemoryBudgetVisibility()
     }
 
+    private fun contextPresetButtons(): List<Pair<Int, MaterialButton>> = listOf(
+        4096 to findViewById(R.id.btn_ctx_4k),
+        8192 to findViewById(R.id.btn_ctx_8k),
+        16384 to findViewById(R.id.btn_ctx_16k),
+        32768 to findViewById(R.id.btn_ctx_32k),
+        65536 to findViewById(R.id.btn_ctx_64k),
+        131072 to findViewById(R.id.btn_ctx_128k)
+    )
+
+    private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
+        when {
+            PrefillProgress.isUltraLongContext(tokens) -> {
+                val peakGb = PrefillProgress.estimatedQwen4PeakKvMb(tokens) / 1024.0
+                kvHintView.text = getString(R.string.context_size_ultra_long_hint, peakGb)
+                kvHintView.visibility = View.VISIBLE
+            }
+            PrefillProgress.usesQ8KvCache(tokens) -> {
+                kvHintView.setText(R.string.context_size_kv_q8_hint)
+                kvHintView.visibility = View.VISIBLE
+            }
+            else -> {
+                kvHintView.visibility = View.GONE
+            }
+        }
+    }
+
     private fun setupContextSize() {
         val slider = findViewById<Slider>(R.id.slider_context_size)
         val valueView = findViewById<TextView>(R.id.tv_context_size_value)
         val kvHintView = findViewById<TextView>(R.id.tv_context_size_kv_hint)
-        val presetButtons = listOf(
-            4096 to findViewById<MaterialButton>(R.id.btn_ctx_4k),
-            8192 to findViewById<MaterialButton>(R.id.btn_ctx_8k),
-            16384 to findViewById<MaterialButton>(R.id.btn_ctx_16k),
-            32768 to findViewById<MaterialButton>(R.id.btn_ctx_32k)
-        )
+        val presetButtons = contextPresetButtons()
         fun showValue(tokens: Int) {
             valueView.text = getString(R.string.context_size_value, tokens)
-            kvHintView.visibility =
-                if (PrefillProgress.usesQ8KvCache(tokens)) View.VISIBLE else View.GONE
+            updateContextHintView(kvHintView, tokens)
             for ((preset, button) in presetButtons) {
                 val active = tokens == preset
                 button.isSelected = active
@@ -286,14 +306,16 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         val maxSize = LlamaEngine.getMaxContextSize(this)
-        slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
-        slider.valueTo = maxSize.toFloat()
-        slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
         val size = LlamaEngine.getContextSize(this)
-        slider.value = size.toFloat()
+        syncContextSlider(slider, maxSize, size)
         showValue(size)
         slider.addOnChangeListener { _, value, fromUser ->
-            val tokens = (value / LlamaEngine.CONTEXT_SIZE_STEP).roundToInt() * LlamaEngine.CONTEXT_SIZE_STEP
+            val tokens = PrefillProgress.alignContextSize(
+                value.roundToInt(),
+                LlamaEngine.MIN_CONTEXT_SIZE,
+                LlamaEngine.getMaxContextSize(this),
+                LlamaEngine.CONTEXT_SIZE_STEP
+            )
             showValue(tokens)
             if (fromUser) LlamaEngine.setContextSize(this, tokens)
         }
@@ -302,7 +324,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 val allowedMax = LlamaEngine.getMaxContextSize(this)
                 if (preset <= allowedMax) {
                     LlamaEngine.setContextSize(this, preset)
-                    slider.value = preset.toFloat()
+                    syncContextSlider(slider, allowedMax, preset)
                     showValue(preset)
                 }
             }
@@ -310,15 +332,27 @@ class ModelManagerActivity : AppCompatActivity() {
         refreshContextPresets()
     }
 
+    private fun syncContextSlider(slider: Slider, maxSize: Int, currentSize: Int) {
+        val alignedMax = PrefillProgress.alignContextSize(
+            maxSize, LlamaEngine.MIN_CONTEXT_SIZE, maxSize, LlamaEngine.CONTEXT_SIZE_STEP
+        )
+        val alignedValue = PrefillProgress.alignContextSize(
+            currentSize, LlamaEngine.MIN_CONTEXT_SIZE, alignedMax, LlamaEngine.CONTEXT_SIZE_STEP
+        )
+        slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
+        slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
+        if (slider.value > alignedMax.toFloat()) {
+            slider.value = alignedMax.toFloat()
+        }
+        slider.valueTo = alignedMax.toFloat()
+        slider.value = alignedValue.toFloat()
+    }
+
     private fun refreshContextPresets() {
         val maxSize = LlamaEngine.getMaxContextSize(this)
         val currentSize = LlamaEngine.getContextSize(this)
-        val presetButtons = listOf(
-            4096 to findViewById<MaterialButton>(R.id.btn_ctx_4k),
-            8192 to findViewById<MaterialButton>(R.id.btn_ctx_8k),
-            16384 to findViewById<MaterialButton>(R.id.btn_ctx_16k),
-            32768 to findViewById<MaterialButton>(R.id.btn_ctx_32k)
-        )
+        syncContextSlider(findViewById(R.id.slider_context_size), maxSize, currentSize)
+        val presetButtons = contextPresetButtons()
         for ((preset, button) in presetButtons) {
             val supported = preset <= maxSize
             button.visibility = if (supported) View.VISIBLE else View.GONE
@@ -328,8 +362,7 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.tv_context_size_value).text =
             getString(R.string.context_size_value, currentSize)
-        findViewById<TextView>(R.id.tv_context_size_kv_hint).visibility =
-            if (PrefillProgress.usesQ8KvCache(currentSize)) View.VISIBLE else View.GONE
+        updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
     }
 
     private fun setupElasticResize() {
@@ -376,12 +409,6 @@ class ModelManagerActivity : AppCompatActivity() {
             if (isMoe && !elasticOn) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_dma_pacing).visibility =
             if (isHexagonNpu) View.VISIBLE else View.GONE
-        findViewById<Slider>(R.id.slider_context_size).let { slider ->
-            val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
-            if (slider.value > maxSize) slider.value = maxSize
-            slider.valueTo = maxSize
-            slider.value = LlamaEngine.getContextSize(this).toFloat()
-        }
         refreshContextPresets()
     }
 

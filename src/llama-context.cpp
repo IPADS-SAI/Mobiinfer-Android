@@ -598,6 +598,93 @@ uint32_t llama_context::elastic_compute_cap() const {
     return (uint32_t) val;
 }
 
+uint32_t llama_context::effective_ubatch_for_n_kv(uint32_t n_kv) const {
+    const uint32_t base = cparams.n_ubatch;
+    if (!cparams.causal_attn || model.arch == LLM_ARCH_DFLASH || base <= 64u || n_kv <= 16384u) {
+        return base;
+    }
+    const char * env = std::getenv("LLAMA_LONG_CTX_UBATCH_CAP");
+    if (env && *env && std::strcmp(env, "0") == 0) {
+        return base;
+    }
+    const bool has_qsa = (model.arch == LLM_ARCH_QWEN4EXP) || (model.hparams.indexer_head_size > 0);
+    uint32_t cap = base;
+    if (has_qsa) {
+        // Bound Qwen4 QSA [n_kv, ubatch] F32 intermediate tensors to <= 64 MiB each
+        // (n_kv * ubatch <= 16M pairs), keeping total compute buffer safely below
+        // Hexagon's 512 MiB opt_mbuf_dyn ceiling across 32K / 64K / 128K+.
+        if (n_kv > 131072u) {
+            cap = 64u;
+        } else if (n_kv > 65536u) {
+            cap = 128u;
+        } else if (n_kv > 32768u) {
+            cap = 256u;
+        } else {
+            cap = 512u;
+        }
+    } else if (n_kv > 65536u) {
+        // Non-QSA models at >64K: keep F16 KQ mask <= 64 MiB.
+        cap = 256u;
+    }
+    const uint32_t floor_u = std::max<uint32_t>(1u, cparams.n_seq_max);
+    return std::min(base, std::max(floor_u, cap));
+}
+
+bool llama_context::is_wide_elastic_compute_for_cap(bool has_qsa, uint32_t ec_cap, uint32_t n_tokens, uint32_t n_kv) {
+    if (ec_cap == 0) {
+        return false;
+    }
+    if (n_tokens > ec_cap) {
+        return true;
+    }
+    // At 32K-128K, adaptive ubatch steps QSA prefill down to u256/u128 (<= ec_cap),
+    // yet QSA [n_kv, ubatch] working sets still require a large compute buffer.
+    // Keep elastic compute grown throughout long-context QSA prefill (>= 64 tokens)
+    // and shrink only when returning to actual decode / tiny bursts (< 64 tokens).
+    return has_qsa && n_kv > 16384u && n_tokens >= 64u;
+}
+
+bool llama_context::is_wide_elastic_compute(uint32_t n_tokens, uint32_t n_kv) const {
+    const bool has_qsa = (model.arch == LLM_ARCH_QWEN4EXP) || (model.hparams.indexer_head_size > 0);
+    return is_wide_elastic_compute_for_cap(has_qsa, elastic_compute_cap(), n_tokens, n_kv);
+}
+
+uint32_t llama_context::estimate_upcoming_n_kv(const llama_batch & batch_inp, uint32_t n_tokens_all) const {
+    const uint32_t kv_cap = cparams.kv_unified ? cparams.n_ctx : cparams.n_ctx_seq;
+    uint32_t est = 0;
+    if (memory) {
+        // Account for actual high-water occupied cell index (handles fragmented KV
+        // after partial seq_rm / multi-seq holes where used_max_p1 > seq_pos_max + 1).
+        const uint32_t used_max_p1 = memory->get_used_cells_max_p1();
+        if (used_max_p1 > 0) {
+            est = std::max(est, used_max_p1);
+            if (n_tokens_all > 0) {
+                const uint64_t sum = (uint64_t) used_max_p1 + (uint64_t) n_tokens_all;
+                est = std::max(est, (uint32_t) std::min<uint64_t>(sum, kv_cap));
+            }
+        }
+        for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+            const llama_pos pmax = memory->seq_pos_max((llama_seq_id) s);
+            if (pmax >= 0) {
+                est = std::max(est, (uint32_t) (pmax + 1));
+            }
+        }
+    }
+    if (batch_inp.pos != nullptr) {
+        for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+            if (batch_inp.pos[i] >= 0) {
+                est = std::max(est, (uint32_t) (batch_inp.pos[i] + 1));
+            }
+        }
+    } else if (est == 0) {
+        est = n_tokens_all;
+    }
+    // Account for current batch advancing beyond previous pos_max when sequential positions are used.
+    est = std::max(est, n_tokens_all);
+    const uint32_t padded = GGML_PAD(std::max(est, 256u), 256u);
+    return std::min(kv_cap, padded);
+}
+
 size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks) {
     if (!elastic_compute_grown && elastic_compute_lent_bytes == 0) {
         return 0;
@@ -657,11 +744,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-    const uint32_t ec_cap = elastic_compute_cap();
-    const uint32_t n_tokens_reserve = (ec_cap > 0 && ec_cap < n_tokens) ? ec_cap : n_tokens;
-
-    const size_t max_nodes = this->graph_max_nodes(n_tokens);
+    const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
@@ -688,6 +771,18 @@ void llama_context::sched_reserve() {
             throw std::runtime_error("failed to initialize memory module");
         }
     }
+
+    const uint32_t kv_cap = cparams.kv_unified ? cparams.n_ctx : cparams.n_ctx_seq;
+    const uint32_t alloc_n_kv = memory ? memory->get_n_kv_alloc() : 0u;
+    const uint32_t fallback_n_kv = cparams.kv_paged
+        ? std::min(kv_cap,
+                   std::max(256u, (cparams.kv_page_size > 0 ? cparams.kv_page_size : 256u) *
+                                  std::max(1u, cparams.kv_paged_init_pages)))
+        : kv_cap;
+    const uint32_t reserve_n_kv = alloc_n_kv > 0 ? alloc_n_kv : fallback_n_kv;
+    const uint32_t n_tokens = std::min(cparams.n_ctx, effective_ubatch_for_n_kv(reserve_n_kv));
+    const uint32_t ec_cap = elastic_compute_cap();
+    const uint32_t n_tokens_reserve = (ec_cap > 0 && ec_cap < n_tokens) ? ec_cap : n_tokens;
 
     // avoid reserving graphs with zero outputs - assume one output per sequence
     const int n_outputs = n_seqs;
@@ -1021,7 +1116,10 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t kv_cap = cparams.kv_unified ? cparams.n_ctx : cparams.n_ctx_seq;
+        const uint32_t alloc_n_kv = memory->get_n_kv_alloc();
+        const uint32_t cur_n_kv = alloc_n_kv > 0 ? alloc_n_kv : kv_cap;
+        const uint32_t n_tokens = std::min(cparams.n_ctx, effective_ubatch_for_n_kv(cur_n_kv));
         const uint32_t ec_cap = elastic_compute_cap();
         const uint32_t n_tokens_reserve = (ec_cap > 0 && ec_cap < n_tokens) ? ec_cap : n_tokens;
 
@@ -1965,11 +2063,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // Elastic HTP compute buffer: keep only a small (~256-token) permanent compute
     // buffer at idle/decode, temporarily borrowing shrinkable chunk_paging slabs
-    // during wide (>cap) prefill bursts and reclaiming the large compute buffer
-    // immediately once inference returns to <=cap (decode / short prompts).
+    // during wide prefill bursts (including 32K-128K adaptive-ubatch QSA prefill)
+    // and reclaiming the large compute buffer once inference returns to decode/short bursts.
     const uint32_t ec_cap = elastic_compute_cap();
     if (ec_cap > 0) {
-        if (ubatch.n_tokens > ec_cap && !elastic_compute_grown) {
+        const uint32_t cur_n_kv = memory ? memory->get_n_kv_alloc() : cparams.n_ctx_seq;
+        const bool wide_compute = is_wide_elastic_compute(ubatch.n_tokens, cur_n_kv);
+        if (wide_compute && !elastic_compute_grown) {
             synchronize();
             // Lend ~512 MiB (~10 growth chunks for u1024) so almost all 40 layers keep
             // >=3 resident chunks (preserving ~95%+ prefill RAM hits on Chunks 1+)
@@ -1977,9 +2077,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             const size_t extra_bytes = (size_t) (cparams.n_ubatch - ec_cap) * 650000ULL;
             elastic_compute_lent_bytes = moe_slots->release_window_slabs(extra_bytes);
             elastic_compute_grown = true;
-            LLAMA_LOG_INFO("%s: elastic compute grow for n_tokens=%u (cap=%u, lent %.1f MiB from chunk_paging)\n",
-                    __func__, ubatch.n_tokens, ec_cap, elastic_compute_lent_bytes / (1024.0 * 1024.0));
-        } else if (elastic_compute_grown && ubatch.n_tokens <= ec_cap) {
+            LLAMA_LOG_INFO("%s: elastic compute grow for n_tokens=%u n_kv=%u (cap=%u, lent %.1f MiB from chunk_paging)\n",
+                    __func__, ubatch.n_tokens, cur_n_kv, ec_cap, elastic_compute_lent_bytes / (1024.0 * 1024.0));
+        } else if (elastic_compute_grown && !wide_compute) {
             shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
@@ -2817,10 +2917,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    const uint32_t est_n_kv = estimate_upcoming_n_kv(batch_inp, n_tokens_all);
+    const uint32_t eff_n_ubatch = effective_ubatch_for_n_kv(est_n_kv);
+    if (eff_n_ubatch != last_effective_ubatch && eff_n_ubatch < cparams.n_ubatch) {
+        LLAMA_LOG_INFO("%s: long-context adaptive ubatch %u -> %u (est_n_kv=%u, n_ctx=%u)\n",
+                __func__, cparams.n_ubatch, eff_n_ubatch, est_n_kv, cparams.n_ctx_seq);
+    }
+    last_effective_ubatch = eff_n_ubatch;
+
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, output_all);
+        mctx = memory->init_batch(*balloc, eff_n_ubatch, output_all);
         if (!mctx) {
             return -2;
         }

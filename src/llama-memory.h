@@ -109,6 +109,8 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
     virtual bool get_can_seq_rm_part() const { return true; }
+    virtual uint32_t get_used_cells_max_p1() const { return 0; }
+    virtual uint32_t get_n_kv_alloc() const { return 0; }
 
     //
     // ops

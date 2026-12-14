@@ -171,7 +171,8 @@ public:
     uint32_t get_size()     const;
     uint32_t get_alloc_size() const;
     uint32_t get_n_stream() const;
-    uint32_t get_used_cells_max_p1() const;
+    uint32_t get_used_cells_max_p1() const override;
+    uint32_t get_n_kv_alloc() const override { return paged_enabled ? (n_pages_alloc * page_size) : get_size(); }
 
     //
     // Active Flash KV Streaming (Tier 2 — 1-layer backend staging + 2-slot async 3:1 / QSA streamer)

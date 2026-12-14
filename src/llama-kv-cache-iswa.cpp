@@ -82,6 +82,14 @@ size_t llama_kv_cache_iswa::trim() {
     return kv_base->trim() + kv_swa->trim();
 }
 
+uint32_t llama_kv_cache_iswa::get_used_cells_max_p1() const {
+    return std::max(kv_base->get_used_cells_max_p1(), kv_swa->get_used_cells_max_p1());
+}
+
+uint32_t llama_kv_cache_iswa::get_n_kv_alloc() const {
+    return std::max(kv_base->get_n_kv_alloc(), kv_swa->get_n_kv_alloc());
+}
+
 void llama_kv_cache_iswa::set_sync_cb(sync_cb_t cb) {
     kv_base->set_sync_cb(cb);
     kv_swa ->set_sync_cb(std::move(cb));

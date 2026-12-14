@@ -153,6 +153,14 @@ size_t llama_memory_hybrid_iswa::trim() {
     return mem_attn->trim();
 }
 
+uint32_t llama_memory_hybrid_iswa::get_used_cells_max_p1() const {
+    return mem_attn->get_used_cells_max_p1();
+}
+
+uint32_t llama_memory_hybrid_iswa::get_n_kv_alloc() const {
+    return mem_attn->get_n_kv_alloc();
+}
+
 void llama_memory_hybrid_iswa::set_sync_cb(sync_cb_t cb) {
     mem_attn->set_sync_cb(std::move(cb));
 }
