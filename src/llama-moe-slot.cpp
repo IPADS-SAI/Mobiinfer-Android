@@ -3444,6 +3444,11 @@ struct llama_moe_slot_runtime::impl {
         bool needs_spare = false;
         uint8_t shared_shortages = 0;
         int32_t shared_binding_base = 0;
+        // Post-verify speculative miss tracking: experts newly missed solely by rows > 0.
+        static constexpr size_t kMaxSpecMiss = 64;
+        std::array<int32_t, kMaxSpecMiss> spec_miss_exp{};
+        std::array<uint8_t, kMaxSpecMiss> spec_miss_min_row{};
+        uint8_t spec_miss_count = 0;
         std::array<size_t, 3> shared_pack_order{};
         const uint8_t * placement_classes = nullptr;
         bool preferred_slot(int slot, int expert) const {
@@ -3750,6 +3755,7 @@ struct llama_moe_slot_runtime::impl {
     uint64_t last_pf_proj_syscalls = 0;
     int32_t  k8_backings = 8;
     int32_t  shrunk_pf_cap = 8;
+    bool     spec_demote_enabled = false;
 
     explicit impl(const llama_model & model) :
         model(model),
@@ -3765,6 +3771,9 @@ struct llama_moe_slot_runtime::impl {
         {
             const char * s = std::getenv("LLAMA_MOE_SHRUNK_PF_CAP");
             shrunk_pf_cap = (s && *s) ? std::max(0, std::atoi(s)) : 8;
+            const char * demote = std::getenv("LLAMA_MOE_SPEC_DEMOTE");
+            spec_demote_enabled = demote && demote[0] != '\0' && std::strcmp(demote, "0") != 0 &&
+                                  std::strcmp(demote, "false") != 0 && std::strcmp(demote, "off") != 0;
         }
         dynamic_window = model.moe_dynamic_window();
         if (dynamic_window && !model.moe_claim_dynamic_context()) {
@@ -16761,6 +16770,50 @@ void llama_moe_slot_runtime::set_prefill_warm_enabled(bool enabled) {
     pimpl->prefill_warm_enabled = enabled;
 }
 
+void llama_moe_slot_runtime::spec_feedback(int32_t n_accepted) {
+    if (!pimpl->spec_demote_enabled) {
+        for (auto & st : pimpl->layers) {
+            if (!st.enabled) {
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(st.mutex);
+            st.spec_miss_count = 0;
+        }
+        return;
+    }
+    if (n_accepted < 0) {
+        return;
+    }
+    for (auto & st : pimpl->layers) {
+        if (!st.enabled) {
+            continue;
+        }
+        std::lock_guard<std::mutex> lk(st.mutex);
+        const size_t n = st.spec_miss_count;
+        st.spec_miss_count = 0;
+        if (n == 0) {
+            continue;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if ((int32_t) st.spec_miss_min_row[i] <= n_accepted) {
+                continue;
+            }
+            const int32_t expert = st.spec_miss_exp[i];
+            if (expert < 0 || expert >= pimpl->n_expert) {
+                continue;
+            }
+            if (st.manager) {
+                st.manager->demote(expert);
+            } else if ((size_t) expert < st.expert_to_slot.size()) {
+                const int32_t slot = st.expert_to_slot[(size_t) expert];
+                if (slot >= 0 && (size_t) slot < st.slot_age.size()) {
+                    st.slot_age[(size_t) slot] = 0;
+                }
+            }
+        }
+    }
+}
+
 void llama_moe_slot_runtime::prewarm_experts() {
     pimpl->prewarm_experts();
 }
@@ -17137,10 +17190,27 @@ void llama_moe_slot_runtime::process(
         }
     }
 
+    const int32_t n_used_spec = (int32_t) expert_ids->ne[0];
+    const bool track_spec_rows = window_mode && n_rows > 1 && n_rows <= 8 && n_used_spec > 0;
+    // Unconditionally clear prior speculative miss records under state.mutex so a non-speculative
+    // step never leaves stale entries for a subsequent spec_feedback() call.
+    state.spec_miss_count = 0;
+    std::array<uint8_t, 512> exp_min_row{};
+    if (track_spec_rows) {
+        const size_t lim = std::min<size_t>((size_t) pimpl->n_expert, exp_min_row.size());
+        std::memset(exp_min_row.data(), 0xFF, lim);
+    }
+
     int32_t resident_at_lookup = 0;
     for (size_t i = 0; i < count; ++i) {
         if (experts[i] < 0 || experts[i] >= pimpl->n_expert) {
             throw std::runtime_error("MoE expert id is out of range");
+        }
+        if (track_spec_rows && (size_t) experts[i] < exp_min_row.size()) {
+            const uint8_t row_idx = (uint8_t) (i / (size_t) n_used_spec);
+            if (row_idx < exp_min_row[(size_t) experts[i]]) {
+                exp_min_row[(size_t) experts[i]] = row_idx;
+            }
         }
         if (pimpl->handoff_trace.enabled()) pimpl->handoff_trace.emit("DEMAND_ROUTE", trace_context, experts[i], -1, (int32_t) i);
         if (!requested[(size_t) experts[i]]) {
@@ -18002,7 +18072,25 @@ void llama_moe_slot_runtime::process(
     // slots[] 已在分配循环里按位置填好（被延后的也有有效槽位地址）。这里趁仍持 state.mutex
     // 完成 LRU/slot_age 更新与非托管保护，随后在 window_mode 下立即释放 state.mutex，
     // 避免在 lookahead 预测、日志和 write_i32_ids 期间继续占锁或同时持两层锁。
-    for (size_t i = 0; i < count; ++i) {
+    // During multi-row speculative verify, touch from tail row down to row 0 so the
+    // guaranteed-accepted anchor token (row 0) and early draft rows receive the newest
+    // LRU timestamps while speculative tail rows receive the oldest.
+    if (track_spec_rows) {
+        for (const auto & entry : pending) {
+            const int32_t e = entry.expert;
+            if (e >= 0 && (size_t) e < exp_min_row.size()) {
+                const uint8_t mr = exp_min_row[(size_t) e];
+                if (mr > 0 && mr < 0xFF &&
+                    (size_t) state.spec_miss_count < llama_moe_slot_runtime::impl::layer_state::kMaxSpecMiss) {
+                    const size_t idx = state.spec_miss_count++;
+                    state.spec_miss_exp[idx] = e;
+                    state.spec_miss_min_row[idx] = mr;
+                }
+            }
+        }
+    }
+    for (size_t step = 0; step < count; ++step) {
+        const size_t i = track_spec_rows ? (count - 1 - step) : step;
         if (slots[i] < 0) {
             throw std::runtime_error("MoE expert was not installed");
         }

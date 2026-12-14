@@ -787,6 +787,121 @@ static void test_path_b_3to1_kv_streamer() {
     std::remove(backing.c_str());
 }
 
+struct llama_context_test_access {
+    static void force_shrink_elastic_compute(llama_context * ctx) {
+        ctx->elastic_compute_grown = true;
+        ctx->shrink_elastic_compute("unit-test", /*restore_chunks=*/false);
+    }
+    static size_t graph_cache_size(const llama_context * ctx) {
+        return ctx->graph_cache.size();
+    }
+    static int active_graph_slot(const llama_context * ctx) {
+        return ctx->active_graph_slot;
+    }
+    static uint64_t sched_alloc_gen(const llama_context * ctx) {
+        return ctx->sched ? ggml_backend_sched_get_alloc_gen(ctx->sched.get()) : 0;
+    }
+};
+
+static void test_multislot_graph_cache_shrink_and_release(gguf_context * gguf) {
+    std::printf("\n=== Multi-slot graph_cache: shrink_elastic_compute + hybrid release_buffers ===\n");
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    mp.progress_callback = silent_progress;
+    size_t seed = 20261214;
+    llama_model_ptr model(llama_model_init_from_user(gguf, set_tensor_data, &seed, mp));
+    check(model != nullptr, "multi-slot test synthetic Qwen4 model loaded");
+
+    auto make_ctx = [&](const char * cache_size) {
+        setenv("LLAMA_GRAPH_CACHE_SIZE", cache_size, 1);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx     = 256;
+        cp.n_batch   = 128;
+        cp.n_ubatch  = 64;
+        cp.n_seq_max = 1;
+        cp.n_threads = 2;
+        cp.n_threads_batch = 2;
+        cp.type_k    = GGML_TYPE_F16;
+        cp.type_v    = GGML_TYPE_F16;
+        llama_context_ptr c(llama_init_from_model(model.get(), cp));
+        unsetenv("LLAMA_GRAPH_CACHE_SIZE");
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx("1");
+    auto ctx_multi = make_ctx("8");
+    check(ctx_ref != nullptr && ctx_multi != nullptr, "multi-slot test contexts created");
+
+    const std::vector<llama_token> prompt = { 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45 };
+    (void) decode_tokens_and_get_last_logits(ctx_ref.get(),   model.get(), prompt, 0);
+    (void) decode_tokens_and_get_last_logits(ctx_multi.get(), model.get(), prompt, 0);
+
+    llama_pos pos = (llama_pos) prompt.size();
+    std::vector<llama_token> history = prompt;
+
+    auto verify_alternating = [&](const char * label) {
+        const std::vector<int> widths = { 1, 2, 4, 1, 4, 2 };
+        float worst_diff = 0.0f;
+        for (int w : widths) {
+            std::vector<llama_token> toks((size_t) w);
+            for (int i = 0; i < w; ++i) {
+                toks[(size_t) i] = (llama_token) ((pos + i) * 7 + 3) % 128;
+                history.push_back(toks[(size_t) i]);
+            }
+            auto l_ref   = decode_tokens_and_get_last_logits(ctx_ref.get(),   model.get(), toks, pos);
+            auto l_multi = decode_tokens_and_get_last_logits(ctx_multi.get(), model.get(), toks, pos);
+            float dmax = 0.0f; double drms = 0.0;
+            compare_logits(l_ref, l_multi, dmax, drms);
+            worst_diff = std::max(worst_diff, dmax);
+            pos += w;
+        }
+        check(worst_diff == 0.0f, label);
+    };
+
+    // 1. Populate multi-slot graph_cache with distinct decode widths (1, 2, 4)
+    verify_alternating("multi-slot alternating (1,2,4) bit-exact before shrink/release");
+    check(llama_context_test_access::graph_cache_size(ctx_multi.get()) >= 4,
+          "multi-slot graph_cache populated >= 4 slots (slot 0 + widths 1,2,4)");
+    check(llama_context_test_access::active_graph_slot(ctx_multi.get()) != 0,
+          "active_graph_slot is a non-zero decode slot prior to shrink_elastic_compute");
+
+    // 2. PR #62 interaction: shrink_elastic_compute() rebuilds sched & resets graph_cache safely!
+    const uint64_t gen_before_shrink = llama_context_test_access::sched_alloc_gen(ctx_multi.get());
+    llama_context_test_access::force_shrink_elastic_compute(ctx_multi.get());
+    const uint64_t gen_after_shrink  = llama_context_test_access::sched_alloc_gen(ctx_multi.get());
+    check(llama_context_test_access::graph_cache_size(ctx_multi.get()) == 1,
+          "shrink_elastic_compute clears old sched_slots and reinitializes graph_cache to 1 slot");
+    check(llama_context_test_access::active_graph_slot(ctx_multi.get()) == 0,
+          "shrink_elastic_compute resets active_graph_slot to 0");
+    check(gen_after_shrink > gen_before_shrink,
+          "recreated sched after shrink_elastic_compute has strictly greater global alloc_gen");
+    verify_alternating("multi-slot alternating (1,2,4) bit-exact after shrink_elastic_compute");
+
+    // 3. PR #60 interaction: hybrid state save with RELEASE_BUFFERS -> reload while multi-slot cache is hot!
+    const std::string state_path = std::string("/tmp/test_qwen4_multislot_") + std::to_string(getpid()) + ".bin";
+    const size_t n_written = llama_state_seq_save_file_ext(
+        ctx_multi.get(), state_path.c_str(), 0, history.data(), history.size(), LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS);
+    check(n_written > 0, "multi-slot RELEASE_BUFFERS state save ok");
+    check(llama_memory_is_evicted(llama_get_memory(ctx_multi.get())), "multi-slot hybrid memory evicted");
+    std::vector<llama_token> loaded(history.size() + 8);
+    size_t n_loaded = 0;
+    const size_t n_read = llama_state_seq_load_file_ext(
+        ctx_multi.get(), state_path.c_str(), 0, loaded.data(), loaded.size(), &n_loaded, 0);
+    std::remove(state_path.c_str());
+    check(n_read == n_written && n_loaded == history.size(), "multi-slot state reload ok");
+    verify_alternating("multi-slot alternating (1,2,4) bit-exact after RELEASE_BUFFERS + reload");
+
+    // 4. PR #60 manual llama_memory_release_buffers() + fresh decode auto-recovery while multi-slot cache is hot!
+    const size_t freed = llama_memory_release_buffers(llama_get_memory(ctx_multi.get()));
+    check(freed > 0, "manual release_buffers freed live hybrid bytes");
+    llama_memory_clear(llama_get_memory(ctx_ref.get()),   false);
+    llama_memory_clear(llama_get_memory(ctx_multi.get()), false);
+    pos = 0;
+    history.clear();
+    verify_alternating("multi-slot alternating (1,2,4) bit-exact after manual release_buffers");
+}
+
 int main() {
     llama_backend_init();
 
@@ -805,6 +920,7 @@ int main() {
         run_path_a_roundtrip("Qwen4-Q8_0-Lossless",       q4.get(), GGML_TYPE_Q8_0, 0, false, false);
         run_path_a_roundtrip("Qwen4-F16-RS3-Rollback",    q4.get(), GGML_TYPE_F16,  3, true,  false);
         run_path_a_roundtrip("Qwen4-F16-CompactFP16S",    q4.get(), GGML_TYPE_F16,  0, false, true);
+        test_multislot_graph_cache_shrink_and_release(q4.get());
     }
 
     {

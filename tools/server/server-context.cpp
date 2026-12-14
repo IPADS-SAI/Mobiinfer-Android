@@ -2985,10 +2985,22 @@ private:
 
                         int eff_draft_max = n_draft_max;
                         float eff_draft_p_min = -1.0f;
+                        int32_t eff_window_slots = -1;
+                        bool window_pressure_shrunk = false;
                         {
+                            const int32_t win_w   = llama_moe_window_width(ctx_tgt);
                             const size_t full_b   = llama_moe_pressure_full_bytes(ctx_tgt);
                             const size_t mapped_b = llama_moe_chunk_paging_mapped_bytes(ctx_tgt);
+                            if (win_w > 0) {
+                                if (full_b > 0 && mapped_b > 0 && mapped_b < full_b) {
+                                    eff_window_slots = (int32_t) std::max<int64_t>(
+                                            1, ((int64_t) win_w * (int64_t) mapped_b) / (int64_t) full_b);
+                                } else {
+                                    eff_window_slots = win_w;
+                                }
+                            }
                             if (full_b > 0 && mapped_b > 0 && mapped_b * 100 < full_b * 85) {
+                                window_pressure_shrunk = true;
                                 if (const char * v = std::getenv("LLAMA_MOE_SHRUNK_DRAFT_PMIN"); v && *v) {
                                     const float pm = std::strtof(v, nullptr);
                                     if (pm > 0.0f && pm <= 1.0f) {
@@ -3005,13 +3017,15 @@ private:
                         }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ eff_draft_max,
-                            /* .n_past   = */ slot.prompt.n_tokens(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .p_min    = */ eff_draft_p_min,
+                            /* .drafting               = */ true,
+                            /* .n_max                  = */ eff_draft_max,
+                            /* .n_past                 = */ slot.prompt.n_tokens(),
+                            /* .id_last                = */ slot.sampled,
+                            /* .prompt                 = */ &slot.spec_prompt,
+                            /* .result                 = */ &slot.spec_draft,
+                            /* .p_min                  = */ eff_draft_p_min,
+                            /* .eff_window_slots       = */ eff_window_slots,
+                            /* .window_pressure_shrunk = */ window_pressure_shrunk,
                         };
 
                         drafting.push_back(&slot);
@@ -3865,11 +3879,44 @@ private:
             //        }
             //    }
             //}
-            if (!common_speculative_process(spec.get(), batch_view)) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+            // When this decode is a pure single-slot speculative verify batch and the speculative
+            // implementation supports deferred processing (DFlash / DSpark non-A4), defer
+            // common_speculative_process() until after sample_and_accept_n() so we only encode and
+            // inject the accepted prefix rows (and skip completely on checkpoint rollback).
+            server_slot * deferred_spec_slot = nullptr;
+            if (spec && common_speculative_can_defer_process(spec.get()) &&
+                i == 0 && n_tokens == batch.n_tokens &&
+                batch_view.token != nullptr && batch_view.embd == nullptr) {
+                int n_spec_slots = 0;
+                int n_other_active = 0;
+                for (auto & s : slots) {
+                    if (s.state == SLOT_STATE_GENERATING && s.can_speculate() && !s.spec_draft.empty()) {
+                        deferred_spec_slot = &s;
+                        ++n_spec_slots;
+                    } else if (s.state != SLOT_STATE_IDLE) {
+                        ++n_other_active;
+                    }
+                }
+                if (n_spec_slots != 1 || n_other_active != 0 ||
+                    batch_view.n_tokens != (int32_t) (deferred_spec_slot->spec_draft.size() + 1)) {
+                    deferred_spec_slot = nullptr;
+                } else {
+                    for (int32_t k = 0; k < batch_view.n_tokens; ++k) {
+                        if (batch_view.n_seq_id[k] != 1 || batch_view.seq_id[k][0] != deferred_spec_slot->id) {
+                            deferred_spec_slot = nullptr;
+                            break;
+                        }
+                    }
+                }
+            }
 
-                // TODO: handle error
-                break;
+            if (deferred_spec_slot == nullptr) {
+                if (!common_speculative_process(spec.get(), batch_view)) {
+                    SRV_ERR("%s", "failed to process speculative batch\n");
+
+                    // TODO: handle error
+                    break;
+                }
             }
 
             // move the head of the batch forward with the number of tokens we just processed
@@ -4111,6 +4158,31 @@ private:
 
                     if (trace > 0) {
                         SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                    }
+
+                    // Notify MoE expert cache of rejected speculative rows so newly-missed
+                    // experts pulled in solely by rejected tokens are demoted before hot experts.
+                    if (n_rollback > 0) {
+                        llama_moe_spec_feedback(slot.ctx_tgt, (int32_t) (accepted.size() - 1));
+                    }
+
+                    // Deferred DFlash/DSpark process(): encode & inject only the accepted prefix
+                    // rows [0 .. accepted.size() - 1] (never rejected rows, never on checkpoint rollback).
+                    if (deferred_spec_slot == &slot) {
+                        llama_batch batch_acc = batch_view;
+                        batch_acc.n_tokens    = (int32_t) accepted.size();
+                        if (!common_speculative_process(spec.get(), batch_acc)) {
+                            SRV_ERR("%s", "failed to process deferred speculative accepted batch; aborting slot\n");
+                            slot.spec_draft.clear();
+                            slot.spec_i_batch.clear();
+                            if (slot.ctx_dft) {
+                                common_context_seq_rm(slot.ctx_dft, slot.id, -1, -1);
+                            }
+                            send_error(slot, "failed to process speculative draft batch", ERROR_TYPE_SERVER);
+                            slot.prompt_clear(false);
+                            slot.release();
+                            continue;
+                        }
                     }
 
                     common_speculative_set_verified(spec.get(), slot.id, (uint16_t) n_draft);

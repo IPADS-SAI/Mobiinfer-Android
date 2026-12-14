@@ -965,6 +965,82 @@ static void test_qsa_front_rm_trim_safety() {
     printf("  PASS: Qwen4exp QSA trim() preserves pos < n_kv invariant!\n");
 }
 
+static void test_multislot_graph_cache_paged_trim(llama_model * model, uint32_t n_vocab) {
+    printf("\n=== Test: Multi-slot graph_cache invalidation across kv_paged grow/trim/release ===\n");
+
+    auto make_ctx_with_cache = [&](const char * cache_size_str) {
+        setenv("LLAMA_GRAPH_CACHE_SIZE", cache_size_str, 1);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = 1024;
+        cp.n_batch             = 256;
+        cp.n_ubatch            = 128;
+        cp.n_seq_max           = 1;
+        cp.n_threads           = 2;
+        cp.n_threads_batch     = 2;
+        cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k              = GGML_TYPE_F16;
+        cp.type_v              = GGML_TYPE_F16;
+        cp.kv_paged            = true;
+        cp.kv_page_size        = 128;
+        cp.kv_paged_init_pages = 1;
+        llama_context_ptr c(llama_init_from_model(model, cp));
+        GGML_ASSERT(c != nullptr);
+        unsetenv("LLAMA_GRAPH_CACHE_SIZE");
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx_with_cache("1");
+    auto ctx_multi = make_ctx_with_cache("8");
+
+    const std::vector<int> widths = { 1, 2, 4, 3, 1, 4, 2 };
+    auto run_alternating = [&](llama_pos & pos, int rounds, uint32_t seed_base) {
+        for (int r = 0; r < rounds; ++r) {
+            for (int w : widths) {
+                std::vector<llama_token> toks((size_t) w);
+                for (int i = 0; i < w; ++i) {
+                    toks[(size_t) i] = (llama_token) ((seed_base + (uint32_t) (pos + i) * 17u + 3u) % n_vocab);
+                }
+                GGML_ASSERT(decode_tokens(ctx_ref.get(),   toks, pos, 0) == 0);
+                GGML_ASSERT(decode_tokens(ctx_multi.get(), toks, pos, 0) == 0);
+                auto l_ref   = get_last_logits(ctx_ref.get(),   n_vocab);
+                auto l_multi = get_last_logits(ctx_multi.get(), n_vocab);
+                const float diff = max_abs_diff(l_ref, l_multi);
+                GGML_ASSERT(argmax_token(l_ref) == argmax_token(l_multi));
+                GGML_ASSERT(diff < 1e-5f);
+                pos += w;
+            }
+        }
+    };
+
+    // Phase 1: Cross multiple page boundaries (0 -> 289 tokens = 3 pages) while populating
+    // multiple decode graph cache slots (n_tokens = 1, 2, 3, 4).
+    llama_pos pos = 0;
+    run_alternating(pos, 17, 11);
+    GGML_ASSERT(pos == 289);
+    const size_t kv_grown = get_kv_bytes(ctx_multi.get());
+
+    // Phase 2: Truncate back to pos 64 and trim -> shrinks pages & bumps mem_storage_gen.
+    // Every cached decode slot (1, 2, 3, 4) MUST invalidate cleanly and produce bit-exact logits!
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()),   0, 64, -1));
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_multi.get()), 0, 64, -1));
+    (void) llama_memory_trim(llama_get_memory(ctx_ref.get()));
+    (void) llama_memory_trim(llama_get_memory(ctx_multi.get()));
+    GGML_ASSERT(get_kv_bytes(ctx_multi.get()) < kv_grown);
+
+    pos = 64;
+    run_alternating(pos, 6, 73); // regrows across page boundary again
+
+    // Phase 3: Release KV buffers completely and re-decode alternating widths from scratch.
+    (void) llama_memory_release_buffers(llama_get_memory(ctx_ref.get()));
+    (void) llama_memory_release_buffers(llama_get_memory(ctx_multi.get()));
+    llama_memory_clear(llama_get_memory(ctx_ref.get()),   false);
+    llama_memory_clear(llama_get_memory(ctx_multi.get()), false);
+    pos = 0;
+    run_alternating(pos, 3, 131);
+
+    printf("  PASS: multi-slot graph_cache invalidation across kv_paged grow/trim/release exact!\n");
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -997,6 +1073,7 @@ int main() {
     test_k_shift(small_model.get(), n_vocab);
     test_swa_dryrun_no_shrink();
     test_qsa_front_rm_trim_safety();
+    test_multislot_graph_cache_paged_trim(small_model.get(), n_vocab);
 
     test_memory_scaling_32k();
 

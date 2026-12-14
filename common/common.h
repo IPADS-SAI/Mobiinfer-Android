@@ -343,6 +343,14 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    // Dynamic adaptive speculative length & confidence extension controls (DFlash2 / DSpark).
+    // When adaptive=true, per-step draft length starts at n_base (<= n_max), expands up to n_max
+    // during high-confidence streaks when resident slots are healthy, and contracts to 2..3 when
+    // confidence drops or the MoE window shrinks (W <= 96).
+    int32_t n_base    = 0;     // 0 = use n_max
+    float   p_min_ext = -1.0f; // cumulative confidence cutoff for extension positions > n_base (< 0 = auto)
+    bool    adaptive  = false;
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     common_params_model mparams;

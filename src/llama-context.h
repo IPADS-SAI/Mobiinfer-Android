@@ -161,7 +161,14 @@ struct llama_context {
             llama_token   anchor_token,
             float         p_min,
             llama_token * out_tokens,
-            int32_t       max_tokens);
+            int32_t       max_tokens,
+            int32_t       n_base = 0,
+            float         p_min_ext = 0.0f);
+
+    void set_dflash_fused_inject(bool enable) { dflash_fused_inject = enable; }
+    bool get_dflash_fused_inject() const { return dflash_fused_inject; }
+
+    void moe_spec_feedback(int32_t n_accepted);
 
     void set_causal_attn(bool value);
     void set_warmup(bool value);
@@ -445,6 +452,7 @@ private:
     };
 
     dflash_sel_info dflash_sel;
+    bool            dflash_fused_inject = false;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
@@ -491,6 +499,7 @@ private:
 
     uint32_t elastic_compute_cap() const;
     void shrink_elastic_compute(const char * reason, bool restore_chunks = true);
+    friend struct llama_context_test_access;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -511,8 +520,25 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    llm_graph_result_ptr gf_res_prev;
-    llm_graph_result_ptr gf_res_reserve;
+    struct graph_cache_entry {
+        llm_graph_result_ptr            res;
+        ggml_backend_sched_graph_slot_t sched_slot = nullptr; // nullptr for active_graph_slot (state lives in sched)
+        uint64_t                        alloc_gen  = 0;
+        uint64_t                        last_used  = 0;
+        bool                            valid      = false;
+    };
+
+    void graph_cache_init(size_t max_nodes);
+    void graph_cache_invalidate();
+    void graph_cache_clear();
+    void graph_cache_activate(int idx);
+
+    std::vector<graph_cache_entry> graph_cache;
+    int                            active_graph_slot     = 0;
+    size_t                         graph_cache_max_nodes = 0;
+    int                            graph_cache_cap       = 8;
+    uint64_t                       graph_cache_tick      = 0;
+    llm_graph_result_ptr           gf_res_reserve;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -444,10 +444,15 @@ static void ggml_vbuffer_tensor_alloc(struct vbuffer * buf, struct ggml_tensor *
     ggml_backend_tensor_alloc(buf->chunks[buf_addr.chunk], tensor, addr);
 }
 
-static void ggml_vbuffer_reset(struct vbuffer * buf) {
+static bool ggml_vbuffer_reset(struct vbuffer * buf) {
+    bool stateful_reset = false;
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
+        if (buf->chunks[i]->iface.reset != NULL) {
+            stateful_reset = true;
+        }
         ggml_backend_buffer_reset(buf->chunks[i]);
     }
+    return stateful_reset;
 }
 
 
@@ -496,7 +501,24 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    uint64_t alloc_gen;
 };
+
+static uint64_t ggml_gallocr_next_alloc_gen(void) {
+#ifdef _MSC_VER
+#if defined(_WIN64)
+    static volatile long long g_gallocr_alloc_gen = 1;
+    return (uint64_t) _InterlockedIncrement64(&g_gallocr_alloc_gen);
+#else
+    static volatile LONG g_gallocr_alloc_gen = 1;
+    return (uint64_t) InterlockedIncrement(&g_gallocr_alloc_gen);
+#endif
+#else
+    static uint64_t g_gallocr_alloc_gen = 1;
+    return __atomic_fetch_add(&g_gallocr_alloc_gen, 1, __ATOMIC_RELAXED) + 1;
+#endif
+}
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
@@ -530,6 +552,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
         }
     }
     galloc->n_buffers = n_bufs;
+    galloc->alloc_gen = ggml_gallocr_next_alloc_gen();
 
     return galloc;
 }
@@ -1309,6 +1332,7 @@ static bool ggml_gallocr_reserve_n_impl(
             }
 #endif
             ggml_vbuffer_free(galloc->buffers[i]);
+            galloc->alloc_gen = ggml_gallocr_next_alloc_gen();
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
@@ -1445,7 +1469,9 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     // reset buffers
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] != NULL) {
-            ggml_vbuffer_reset(galloc->buffers[i]);
+            if (ggml_vbuffer_reset(galloc->buffers[i])) {
+                galloc->alloc_gen = ggml_gallocr_next_alloc_gen();
+            }
         }
     }
 
@@ -1489,6 +1515,10 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+uint64_t ggml_gallocr_get_alloc_gen(ggml_gallocr_t galloc) {
+    return galloc ? galloc->alloc_gen : 0;
 }
 
 // utils

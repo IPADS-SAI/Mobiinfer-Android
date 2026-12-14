@@ -104,6 +104,11 @@ static void unset_managed_elastic_envs() {
         "LLAMA_ELASTIC_COMPUTE_UBATCH",
         "LLAMA_MOE_MERGE_READS",
         "LLAMA_MOE_MERGE_MAX_EXPERTS",
+        "LLAMA_SPEC_ADAPTIVE",
+        "LLAMA_DFLASH_FUSED_INJECT",
+        "LLAMA_DFLASH_DEFER_PROCESS",
+        "LLAMA_MOE_SPEC_DEMOTE",
+        "LLAMA_GRAPH_CACHE_SIZE",
     };
     for (const char * name : kManagedElasticEnvs) {
         unsetenv(name);
@@ -797,6 +802,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override("debug.mobiinfer.shrunk_draft_pmin", "LLAMA_MOE_SHRUNK_DRAFT_PMIN");
     apply_debug_env_override("debug.mobiinfer.shrunk_draft_nmax", "LLAMA_MOE_SHRUNK_DRAFT_NMAX");
     apply_debug_env_override("debug.mobiinfer.dflash_causal", "LLAMA_DFLASH_CAUSAL");
+    apply_debug_env_override("debug.mobiinfer.spec_adaptive", "LLAMA_SPEC_ADAPTIVE");
+    apply_debug_env_override("debug.mobiinfer.dflash_fused_inject", "LLAMA_DFLASH_FUSED_INJECT");
+    apply_debug_env_override("debug.mobiinfer.dflash_defer_process", "LLAMA_DFLASH_DEFER_PROCESS");
+    apply_debug_env_override("debug.mobiinfer.moe_spec_demote", "LLAMA_MOE_SPEC_DEMOTE");
+    apply_debug_env_override("debug.mobiinfer.graph_cache_size", "LLAMA_GRAPH_CACHE_SIZE");
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
     bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
 
@@ -973,10 +983,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Resolve speculative type and draft_n_max so verify_rows enters the memory plan.
     common_speculative_type spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
     int resolved_n_max = 0;
+    int resolved_n_base = 0;
+    float resolved_p_min_ext = -1.0f;
+    bool resolved_adaptive = false;
     if (impl->dspark) {
         if (mtp_self) {
             spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : MiniCPM47MemoryConfig::draft;
+            resolved_n_base = resolved_n_max;
         } else if (resolved_draft_path.empty()) {
             LOGw("MoE runtime: %s in %s; disabling speculative decoding",
                  draft_scan_failed ? "draft GGUF scan failed" : "no matching draft GGUF found", dir.c_str());
@@ -1004,8 +1018,28 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             dft_in.sage           = sage;
             dft_in.is_q2k_layer   = is_q2k_layer;
             dft_in.fallback_draft = MiniCPM47MemoryConfig::draft;
-            const int default_n_max = minicpm47::default_draft_n_max(dft_in);
-            resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : default_n_max;
+            const int default_n_base = minicpm47::default_draft_n_max(dft_in);
+            const char * adapt_env = std::getenv("LLAMA_SPEC_ADAPTIVE");
+            const bool adapt_disabled = adapt_env && (std::strcmp(adapt_env, "0") == 0 ||
+                                                      std::strcmp(adapt_env, "false") == 0 ||
+                                                      std::strcmp(adapt_env, "off") == 0);
+            const bool adapt_forced = adapt_env && *adapt_env && !adapt_disabled;
+            const bool auto_adapt = !adapt_disabled && cfg_draft_n_max <= 0 &&
+                                    minicpm47::default_adaptive_draft_enabled(dft_in);
+            if (cfg_draft_n_max > 0) {
+                resolved_n_max = cfg_draft_n_max;
+                resolved_n_base = cfg_draft_n_max;
+                resolved_adaptive = false;
+            } else if (auto_adapt || adapt_forced) {
+                resolved_n_base = minicpm47::default_adaptive_draft_n_base(dft_in, memory_budget_mb);
+                resolved_n_max = minicpm47::default_adaptive_draft_n_max_cap(dft_in, memory_budget_mb);
+                resolved_p_min_ext = minicpm47::default_adaptive_draft_p_min_ext(dft_in);
+                resolved_adaptive = true;
+            } else {
+                resolved_n_base = default_n_base;
+                resolved_n_max = default_n_base;
+                resolved_adaptive = false;
+            }
         }
     }
     probe.draft_n_max = resolved_n_max;
@@ -1174,6 +1208,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             p.speculative.draft.n_gpu_layers = 99;
             p.speculative.draft.devices = p.devices;
             p.speculative.draft.n_max = resolved_n_max;
+            p.speculative.draft.n_base = resolved_n_base;
+            p.speculative.draft.p_min_ext = resolved_p_min_ext;
+            p.speculative.draft.adaptive = resolved_adaptive;
             if (cfg_draft_p_min >= 0.0f && cfg_draft_p_min <= 1.0f) {
                 p.speculative.draft.p_min = cfg_draft_p_min;
             }

@@ -131,6 +131,8 @@ public:
     void prewarm_experts();
     int32_t prefill_warm_rows() const;
     void set_prefill_warm_enabled(bool enabled);
+    // Post-verify feedback: demote newly-missed experts loaded solely for rejected speculative rows (> n_accepted).
+    void spec_feedback(int32_t n_accepted);
 
     static constexpr int default_prefill_prefetch_all_rows =
             llama_moe::config::default_prefill_prefetch_all_rows;

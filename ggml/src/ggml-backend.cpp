@@ -1906,6 +1906,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+                if (j0 == 0 && j1 == split->graph.n_nodes - 1) {
+                    gv.uid = split->graph.uid;
+                }
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
@@ -2193,6 +2196,112 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
         return NULL;
     }
     return sched->backends[backend_index];
+}
+
+struct ggml_backend_sched_graph_slot {
+    bool is_reset;
+    bool is_alloc;
+
+    struct ggml_hash_set  hash_set;
+    int                 * hv_tensor_backend_ids;
+    struct ggml_tensor ** hv_tensor_copies;
+
+    struct ggml_cgraph graph;
+
+    struct ggml_backend_sched_split * splits;
+    int n_splits;
+    int splits_capacity;
+
+    int cur_copy;
+    int next_copy;
+
+    struct ggml_tensor * graph_inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
+    int n_graph_inputs;
+
+    struct ggml_context * ctx;
+    char * context_buffer;
+    size_t context_buffer_size;
+};
+
+ggml_backend_sched_graph_slot_t ggml_backend_sched_slot_new(ggml_backend_sched_t sched, size_t max_context_bytes) {
+    GGML_ASSERT(sched);
+
+    auto * slot = (ggml_backend_sched_graph_slot *) calloc(1, sizeof(ggml_backend_sched_graph_slot));
+    if (!slot) {
+        return nullptr;
+    }
+
+    slot->hash_set = ggml_hash_set_new(sched->hash_set.size);
+    slot->hv_tensor_backend_ids = (int *) malloc(slot->hash_set.size * sizeof(slot->hv_tensor_backend_ids[0]));
+    slot->hv_tensor_copies      = (ggml_tensor **) malloc(slot->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+
+    const size_t ctx_bytes = (max_context_bytes > 0 && max_context_bytes < sched->context_buffer_size)
+        ? max_context_bytes
+        : sched->context_buffer_size;
+    slot->context_buffer_size = ctx_bytes;
+    slot->context_buffer      = (char *) malloc(ctx_bytes);
+
+    const int initial_splits_capacity = 16;
+    slot->splits          = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(slot->splits[0]));
+    slot->splits_capacity = initial_splits_capacity;
+
+    if (!slot->hv_tensor_backend_ids || !slot->hv_tensor_copies || !slot->context_buffer || !slot->splits) {
+        ggml_backend_sched_slot_free(slot);
+        return nullptr;
+    }
+
+    ggml_hash_set_reset(&slot->hash_set);
+    memset(slot->hv_tensor_backend_ids, -1, slot->hash_set.size * sizeof(slot->hv_tensor_backend_ids[0]));
+    memset(slot->hv_tensor_copies,       0, slot->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    slot->is_reset  = true;
+    slot->is_alloc  = false;
+    slot->cur_copy  = 0;
+    slot->next_copy = 0;
+
+    return slot;
+}
+
+void ggml_backend_sched_slot_free(ggml_backend_sched_graph_slot_t slot) {
+    if (!slot) {
+        return;
+    }
+    ggml_free(slot->ctx);
+    ggml_hash_set_free(&slot->hash_set);
+    free(slot->splits);
+    free(slot->hv_tensor_backend_ids);
+    free(slot->hv_tensor_copies);
+    free(slot->context_buffer);
+    free(slot->graph.nodes);
+    free(slot->graph.leafs);
+    free(slot);
+}
+
+void ggml_backend_sched_slot_swap(ggml_backend_sched_t sched, ggml_backend_sched_graph_slot_t slot) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(slot);
+
+    std::swap(sched->is_reset,              slot->is_reset);
+    std::swap(sched->is_alloc,              slot->is_alloc);
+    std::swap(sched->hash_set,              slot->hash_set);
+    std::swap(sched->hv_tensor_backend_ids, slot->hv_tensor_backend_ids);
+    std::swap(sched->hv_tensor_copies,      slot->hv_tensor_copies);
+    std::swap(sched->graph,                 slot->graph);
+    std::swap(sched->splits,                slot->splits);
+    std::swap(sched->n_splits,              slot->n_splits);
+    std::swap(sched->splits_capacity,       slot->splits_capacity);
+    std::swap(sched->cur_copy,              slot->cur_copy);
+    std::swap(sched->next_copy,             slot->next_copy);
+    for (int i = 0; i < GGML_SCHED_MAX_SPLIT_INPUTS; ++i) {
+        std::swap(sched->graph_inputs[i], slot->graph_inputs[i]);
+    }
+    std::swap(sched->n_graph_inputs,        slot->n_graph_inputs);
+    std::swap(sched->ctx,                   slot->ctx);
+    std::swap(sched->context_buffer,        slot->context_buffer);
+    std::swap(sched->context_buffer_size,   slot->context_buffer_size);
+}
+
+uint64_t ggml_backend_sched_get_alloc_gen(ggml_backend_sched_t sched) {
+    return (sched && sched->galloc) ? ggml_gallocr_get_alloc_gen(sched->galloc) : 0;
 }
 
 // utils

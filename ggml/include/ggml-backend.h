@@ -360,6 +360,13 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // Lightweight per-graph scheduler slot for multi-slot graph reuse without duplicating backing buffers.
+    typedef struct ggml_backend_sched_graph_slot * ggml_backend_sched_graph_slot_t;
+    GGML_API ggml_backend_sched_graph_slot_t ggml_backend_sched_slot_new(ggml_backend_sched_t sched, size_t max_context_bytes);
+    GGML_API void                            ggml_backend_sched_slot_free(ggml_backend_sched_graph_slot_t slot);
+    GGML_API void                            ggml_backend_sched_slot_swap(ggml_backend_sched_t sched, ggml_backend_sched_graph_slot_t slot);
+    GGML_API uint64_t                        ggml_backend_sched_get_alloc_gen(ggml_backend_sched_t sched);
+
     //
     // Meta backend
     //
