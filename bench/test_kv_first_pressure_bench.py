@@ -66,22 +66,60 @@ class TestKvFirstPressureBench(unittest.TestCase):
         self.assertEqual(len(parsed["lmkd_kill_lines"]), 0)
 
     def test_parse_group_b_kv_first_logs(self) -> None:
+        # Exact PR #71 (eb87ad7ec) log formats: startup registration (must NOT trigger tier2),
+        # llama_kv_cache (must NOT double-count HTP0 buffer + size), Tier 1 trim, Tier 2 active
+        # Flash KV streaming, pressure-ladder + moe-pressure-worker + nativeMoeStats duplicate
+        # cumulative counters (must take max(), never sum()).
         log = """
-        01-01 12:00:00.100 I llama_memory_trim freed=48 MiB
-        01-01 12:00:00.200 I kv-first tier2 qwen4_kv_offload prefetch_io_us=14200 acquire_stall_us=310 qsa_gather_us=9800 kv_resident_bytes=71303168 path_a_save_ms=118.4 path_a_reload_ms=132.7
-        01-01 12:00:00.300 I chunk-paging: pressure-shrink 10 chunk(s), 100.0 MiB freed in 3.1 ms resident=190/200
+        01-01 12:00:00.010 I kv-offload: app cache dir registered: /data/user/0/com.mobiinfer.demo/cache
+        01-01 12:00:00.020 I llama_kv_cache: HTP0 KV buffer size = 170.00 MiB
+        01-01 12:00:00.021 I llama_kv_cache: size = 170.00 MiB (16384 cells, 10 layers, 1/1 seqs)
+        01-01 12:00:00.100 I moe-pressure-worker: trimmed paged KV cache, reclaimed 48.00 MiB (50331648 bytes)
+        01-01 12:00:00.200 I enable_flash_streaming: activated active Flash KV streaming (10 layers -> 1 backend + 2 host slots, n_live=12000/16384, old=170.00 MiB, staging=17.00+34.00 MiB, net_saved=119.00 MiB, path=/data/user/0/com.mobiinfer.demo/cache/llama_kv_stream.bin)
+        01-01 12:00:00.205 I pressure-ladder: avail=1200MB low=1500 high=2200 need=400 tier=2 mode=1 delta=124780544 kv_trim=50331648 kv_offload=124780544 moe_freed=0 moe_slots=168/168 step_ms=14.50 streamer(io_us=14200 stall_us=310 qsa_us=9800 read_bytes=35651584)
+        01-01 12:00:00.206 I moe-pressure-worker: mode=async co_resident=1 requested_ms=100 low=1500 high=2200 need=400 cooldown=200 executed=1 tier=2 kv_mode=1 delta=124780544 kv_trim=50331648 kv_offload=124780544 moe_slots=168/168 window=6923927552 pool=6923927552 full=6923927552 generation=2 step_us=14500 streamer(io_us=14200 stall_us=310 qsa_us=9800 read_bytes=35651584)
+        01-01 12:00:00.250 I moe-pressure: low=1500 high=2200 need=400 cooldown=200 busy=0 executed=1 tier=3 kv_mode=1 delta=419430400 kv_trim=50331648 kv_offload=124780544 moe_slots=150/168 window=6181986304 pool=6923927552 full=6923927552 generation=3
+        01-01 12:00:00.255 I chunk-paging: pressure-shrink 10 chunk(s), 400.0 MiB freed in 3.1 ms resident=190/200
+        01-01 12:00:00.300 I MoE window stats: {"ready":true,"dynamic_env":true,"width":168,"window_bytes":6181986304,"full_bytes":6923927552,"pool_bytes":6923927552,"generation":3,"unique":100,"miss":10,"pressure_tier":3,"kv_offload_mode":1,"kv_trimmed_bytes":50331648,"kv_offloaded_bytes":124780544,"last_kv_trimmed_bytes":0,"last_kv_offloaded_bytes":0,"last_moe_freed_bytes":419430400,"last_step_us":3100,"moe_window_slots_cur":150,"moe_window_slots_max":168,"streamer_prefetch_io_us":14200,"streamer_acquire_stall_us":310,"streamer_qsa_gather_us":9800,"streamer_bytes_read":35651584,"streamer_prefetch_reqs":10,"streamer_qsa_gather_calls":2}
         """
         parsed = kvb.parse_telemetry_from_logs(log, {"predicted_n": 64, "predicted_ms": 2560.0})
         self.assertEqual(
             parsed["kv_telemetry"]["tier_order"],
             ["tier1_kv_trim", "tier2_kv_offload", "tier3_moe_shrink"],
         )
+        # Cumulative counters must use max(), not sum() across duplicate pressure-ladder/worker/stats lines
         self.assertEqual(parsed["kv_telemetry"]["prefetch_io_us"], 14200)
         self.assertEqual(parsed["kv_telemetry"]["acquire_stall_us"], 310)
         self.assertEqual(parsed["kv_telemetry"]["qsa_gather_us"], 9800)
-        self.assertAlmostEqual(parsed["kv_telemetry"]["kv_resident_mib_log"], 68.0, places=1)
+        self.assertEqual(parsed["kv_telemetry"]["streamer_read_bytes"], 35651584)
+        self.assertAlmostEqual(parsed["kv_telemetry"]["kv_trim_freed_mib"], 48.0, places=2)
+        # llama_kv_cache size must NOT double-count HTP0 buffer + size
+        self.assertAlmostEqual(parsed["kv_telemetry"]["llama_kv_alloc_mib"], 170.0, places=2)
+        # Active streaming resident staging = 17.00 + 34.00 = 51.00 MiB
+        self.assertAlmostEqual(parsed["kv_telemetry"]["kv_resident_mib_log"], 51.0, places=2)
+        # MoE slots parsed from PR #71 moe_slots=CUR/MAX and window_bytes parsed across kv_trim/kv_offload
+        self.assertEqual(parsed["moe_slots"]["min_slots_eff"], 150.0)
+        self.assertEqual(parsed["moe_slots"]["post_slots_eff"], 150.0)
+        self.assertIsNotNone(parsed["moe_slots"]["min_window_mib"])
+
+    def test_parse_pr71_idle_offload_and_restore_and_no_false_startup_tier2(self) -> None:
+        # Startup cache-dir registration alone must produce empty tier_order
+        startup_only = "01-01 12:00:00.010 I kv-offload: app cache dir registered: /data/user/0/com.mobiinfer.demo/cache\n"
+        parsed_startup = kvb.parse_telemetry_from_logs(startup_only)
+        self.assertEqual(parsed_startup["kv_telemetry"]["tier_order"], [])
+
+        # PR #71 Path-A idle offload + foreground restore log sequence
+        log = """
+        01-01 12:00:00.020 I llama_kv_cache: size = 340.00 MiB (32768 cells, 10 layers, 1/1 seqs)
+        01-01 12:00:01.000 I kv_flash_offload: Tier 2 idle Flash KV offload succeeded (freed=340.00 MiB, total_offloaded=340.00 MiB, file=285.50 MiB, compact=1, path=/data/user/0/com.mobiinfer.demo/cache/idle.bin)
+        01-01 12:00:01.001 I pressure-ladder: avail=900MB low=1500 high=2200 need=400 tier=2 mode=2 delta=356515840 kv_trim=0 kv_offload=356515840 moe_freed=0 moe_slots=156/156 step_ms=118.40 streamer(io_us=0 stall_us=0 qsa_us=0 read_bytes=0)
+        01-01 12:00:05.000 I kv_flash_restore: restored idle Flash KV state (file=285.50 MiB, ram=340.00 MiB, elapsed=132.70 ms)
+        """
+        parsed = kvb.parse_telemetry_from_logs(log)
+        self.assertEqual(parsed["kv_telemetry"]["tier_order"], ["tier2_kv_offload"])
         self.assertAlmostEqual(parsed["kv_telemetry"]["offload_save_ms"], 118.4, places=1)
         self.assertAlmostEqual(parsed["kv_telemetry"]["offload_reload_ms"], 132.7, places=1)
+        self.assertAlmostEqual(parsed["kv_telemetry"]["kv_resident_mib_log"], 340.0, places=1)
 
     def test_compare_markdown_renderer(self) -> None:
         base = {

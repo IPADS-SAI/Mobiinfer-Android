@@ -5,8 +5,7 @@
 //   - Mode B1: 3:1 GDN-to-FullAttn async prefetch under 7.4 ms (DSP floor) and 8.9 ms (wall)
 //              3-GDN-layer compute windows, plus pure 0 ms unhidden sequential UFS floor.
 //   - Mode B2: QSA top-2048 block-sparse gather (32 blocks x 64 tokens = 2,048 tokens)
-//              comparing realistic sink+scattered+recent and worst-case 32-scattered layouts,
-//              with optional POSIX_FADV_RANDOM to inspect kernel readahead I/O amplification.
+//              comparing realistic sink+scattered+recent and worst-case 32-scattered layouts.
 //   - Cold-cache guarantee: calls fsync() + posix_fadvise(DONTNEED) + (when root)
 //              /proc/sys/vm/drop_caches=3 before EVERY timed phase, and verifies actual
 //              block-layer I/O via /proc/self/io `read_bytes`.
@@ -93,19 +92,6 @@ static bool drop_os_page_caches(const std::string & backing_path, bool & used_dr
     return fd >= 0;
 }
 
-static void advise_file_pattern(const std::string & backing_path, bool random_hint) {
-#if defined(POSIX_FADV_RANDOM) && defined(POSIX_FADV_NORMAL)
-    int fd = ::open(backing_path.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        (void) ::posix_fadvise(fd, 0, 0, random_hint ? POSIX_FADV_RANDOM : POSIX_FADV_NORMAL);
-        ::close(fd);
-    }
-#else
-    (void) backing_path;
-    (void) random_hint;
-#endif
-}
-
 static double percentile_ms(std::vector<double> v, double p) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
@@ -148,7 +134,6 @@ struct b1_result {
 
 struct b2_result {
     std::string pattern_name;
-    bool     fadvise_random      = false;
     uint32_t selected_tokens     = 0;
     uint32_t n_blocks            = 0;
     uint64_t qsa_gather_us       = 0;
@@ -207,13 +192,24 @@ static std::vector<uint32_t> make_qsa_blocks(uint32_t n_ctx, uint32_t ratio, uin
     return blocks;
 }
 
-static bool verify_row(const uint8_t * kr, const uint8_t * vr, uint32_t fa, uint32_t t) {
+static bool verify_row(
+        const uint8_t * kr,
+        const uint8_t * vr,
+        uint32_t        k_row_bytes,
+        uint32_t        v_row_bytes,
+        uint32_t        fa,
+        uint32_t        t) {
     uint32_t got_fa = 0, got_t = 0, got_vt = 0, got_vfa = 0;
     std::memcpy(&got_fa, kr, 4);
     std::memcpy(&got_t, kr + 4, 4);
     std::memcpy(&got_vt, vr, 4);
     std::memcpy(&got_vfa, vr + 4, 4);
-    return got_fa == fa && got_t == t && got_vt == t && got_vfa == fa;
+    const uint8_t tag_k = (uint8_t) ((fa * 31 + t * 7 + 3) & 0xFF);
+    const uint8_t tag_v = (uint8_t) ((fa * 53 + t * 11 + 9) & 0xFF);
+    const bool tail_ok =
+        (k_row_bytes <= 8 || (kr[8] == tag_k && kr[k_row_bytes - 1] == tag_k)) &&
+        (v_row_bytes <= 8 || (vr[8] == tag_v && vr[v_row_bytes - 1] == tag_v));
+    return got_fa == fa && got_t == t && got_vt == t && got_vfa == fa && tail_ok;
 }
 
 static b1_result run_b1(
@@ -227,7 +223,6 @@ static b1_result run_b1(
     streamer.invalidate_slots();
     streamer.reset_stats();
     drop_os_page_caches(cfg.backing_path, res.used_drop_caches);
-    advise_file_pattern(cfg.backing_path, false);
 
     const auto io0 = read_proc_self_io();
     const auto t_all0 = std::chrono::steady_clock::now();
@@ -263,7 +258,7 @@ static b1_result run_b1(
         for (uint32_t t : checks) {
             const uint8_t * kr = view.k_data + (size_t) t * cfg.k_row_bytes;
             const uint8_t * vr = view.v_data + (size_t) t * cfg.v_row_bytes;
-            if (!verify_row(kr, vr, fa, t)) {
+            if (!verify_row(kr, vr, cfg.k_row_bytes, cfg.v_row_bytes, fa, t)) {
                 exact = false;
             }
         }
@@ -302,11 +297,9 @@ static b2_result run_b2(
         uint32_t n_active,
         uint32_t top_k,
         uint32_t ratio,
-        bool scattered_worst_case,
-        bool fadvise_random) {
+        bool scattered_worst_case) {
     b2_result res{};
     res.pattern_name = scattered_worst_case ? "scattered_32" : "sink_mid_recent";
-    res.fadvise_random = fadvise_random;
 
     const auto blocks = make_qsa_blocks(n_active, ratio, top_k, scattered_worst_case);
     res.n_blocks = (uint32_t) blocks.size();
@@ -315,7 +308,6 @@ static b2_result run_b2(
     streamer.invalidate_slots();
     streamer.reset_stats();
     drop_os_page_caches(cfg.backing_path, res.used_drop_caches);
-    advise_file_pattern(cfg.backing_path, fadvise_random);
 
     const auto io0 = read_proc_self_io();
 
@@ -343,7 +335,7 @@ static b2_result run_b2(
                 const uint32_t pos = dst_idx + off;
                 const uint8_t * kr = gv.k_data + (size_t) pos * cfg.k_row_bytes;
                 const uint8_t * vr = gv.v_data + (size_t) pos * cfg.v_row_bytes;
-                if (!verify_row(kr, vr, fa, orig_t)) {
+                if (!verify_row(kr, vr, cfg.k_row_bytes, cfg.v_row_bytes, fa, orig_t)) {
                     exact = false;
                 }
             }
@@ -418,11 +410,11 @@ static void print_b1_json(const b1_result & r, bool comma) {
         comma ? "," : "");
 }
 
-static void print_b2_json(const b2_result & r, bool comma) {
+static void print_b2_json(const b2_result & r, uint32_t n_fa_layers, bool comma) {
+    const double layers = n_fa_layers > 0 ? (double) n_fa_layers : 1.0;
     std::printf(
         "      {\n"
         "        \"pattern\": \"%s\",\n"
-        "        \"fadvise_random\": %s,\n"
         "        \"selected_tokens\": %u,\n"
         "        \"n_blocks\": %u,\n"
         "        \"qsa_gather_us\": %llu,\n"
@@ -441,12 +433,11 @@ static void print_b2_json(const b2_result & r, bool comma) {
         "        \"bit_exact\": %s\n"
         "      }%s\n",
         r.pattern_name.c_str(),
-        r.fadvise_random ? "true" : "false",
         r.selected_tokens,
         r.n_blocks,
         (unsigned long long) r.qsa_gather_us,
         r.qsa_gather_us / 1000.0,
-        (r.qsa_gather_us / 10.0) / 1000.0,
+        (r.qsa_gather_us / layers) / 1000.0,
         r.layer_p50_ms,
         r.layer_p99_ms,
         (unsigned long long) r.qsa_pread_syscalls,
@@ -472,7 +463,17 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--ctx" && i + 1 < argc) {
-            n_ctx = (uint32_t) std::stoul(argv[++i]);
+            try {
+                const unsigned long parsed = std::stoul(argv[++i]);
+                if (parsed == 0 || parsed > (unsigned long) std::numeric_limits<uint32_t>::max()) {
+                    std::fprintf(stderr, "Invalid --ctx value: out of uint32 range\n");
+                    return 2;
+                }
+                n_ctx = (uint32_t) parsed;
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "Invalid --ctx value: %s\n", e.what());
+                return 2;
+            }
         } else if (arg == "--kv-type" && i + 1 < argc) {
             kv_type_str = argv[++i];
         } else if (arg == "--backing" && i + 1 < argc) {
@@ -504,6 +505,10 @@ int main(int argc, char ** argv) {
     }
 
     const qwen4_hybrid_spec spec{};
+    if (n_ctx < spec.compress_ratio) {
+        std::fprintf(stderr, "Invalid --ctx %u: must be >= %u (QSA block size)\n", n_ctx, spec.compress_ratio);
+        return 2;
+    }
     const uint32_t kv_elems = spec.n_head_kv * spec.head_dim; // 512
     const uint32_t row_bytes = (uint32_t) ggml_row_size(kv_type, kv_elems);
 
@@ -563,10 +568,9 @@ int main(int argc, char ** argv) {
         }
 
         if (run_b2_flag) {
-            // Realistic QSA (sink+scattered+recent) default vs FADV_RANDOM, plus worst-case 32-scattered
-            b2_runs.push_back(run_b2(streamer, cfg, n_ctx, spec.indexer_top_k, spec.compress_ratio, false, false));
-            b2_runs.push_back(run_b2(streamer, cfg, n_ctx, spec.indexer_top_k, spec.compress_ratio, false, true));
-            b2_runs.push_back(run_b2(streamer, cfg, n_ctx, spec.indexer_top_k, spec.compress_ratio, true,  true));
+            // Realistic QSA (sink+scattered+recent) and worst-case 32-scattered layouts
+            b2_runs.push_back(run_b2(streamer, cfg, n_ctx, spec.indexer_top_k, spec.compress_ratio, false));
+            b2_runs.push_back(run_b2(streamer, cfg, n_ctx, spec.indexer_top_k, spec.compress_ratio, true));
         }
     } catch (const std::exception & e) {
         if (!keep_file) std::remove(backing_path.c_str());
@@ -602,7 +606,7 @@ int main(int argc, char ** argv) {
     std::printf("  ],\n");
     std::printf("  \"b2_runs\": [\n");
     for (size_t i = 0; i < b2_runs.size(); ++i) {
-        print_b2_json(b2_runs[i], i + 1 < b2_runs.size());
+        print_b2_json(b2_runs[i], cfg.n_fa_layers, i + 1 < b2_runs.size());
     }
     std::printf("  ]\n");
     std::printf("}\n");

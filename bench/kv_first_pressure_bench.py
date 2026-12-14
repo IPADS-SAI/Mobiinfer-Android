@@ -289,26 +289,134 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
         grow_events.append(ev)
         tier_events.append((m.start(), "tier3_moe_grow", ev))
 
-    # Worker / JNI pressure step snapshots (window_bytes / full_bytes)
+    # Worker / JNI pressure step snapshots (supports both Group A legacy and PR #71 KV-First formats)
     pressure_steps: List[Dict[str, Any]] = []
+    pr71_moe_slots_series: List[Tuple[int, int]] = []
+    pr71_kv_trim_cum_bytes: List[int] = []
+    pr71_kv_offload_bytes_series: List[int] = []
+    streamer_io_us_vals: List[int] = []
+    streamer_stall_us_vals: List[int] = []
+    streamer_qsa_us_vals: List[int] = []
+    streamer_read_bytes_vals: List[int] = []
+    idle_offload_step_ms_vals: List[float] = []
+
     for m in re.finditer(
-        r"moe-pressure(?:-worker)?:\s+.*?delta=(-?\d+)\s+window=(\d+)\s+pool=(\d+)\s+full=(\d+)\s+generation=(\d+)",
+        r"moe-pressure(?:-worker)?:\s+([^\n]+)",
         log_text,
     ):
-        pressure_steps.append(
-            {
-                "delta_bytes": int(m.group(1)),
-                "window_bytes": int(m.group(2)),
-                "pool_bytes": int(m.group(3)),
-                "full_bytes": int(m.group(4)),
-                "generation": int(m.group(5)),
+        line = m.group(1)
+        m_delta = re.search(r"\bdelta=(-?\d+)", line)
+        m_win = re.search(r"\bwindow=(\d+)", line)
+        m_pool = re.search(r"\bpool=(\d+)", line)
+        m_full = re.search(r"\bfull=(\d+)", line)
+        m_gen = re.search(r"\bgeneration=(\d+)", line)
+        if m_delta and m_win and m_pool and m_full and m_gen:
+            step_d: Dict[str, Any] = {
+                "delta_bytes": int(m_delta.group(1)),
+                "window_bytes": int(m_win.group(1)),
+                "pool_bytes": int(m_pool.group(1)),
+                "full_bytes": int(m_full.group(1)),
+                "generation": int(m_gen.group(1)),
             }
-        )
+            m_tier = re.search(r"\btier=(\d+)", line)
+            m_mode = re.search(r"\bkv_mode=(\d+)", line)
+            m_kvt = re.search(r"\bkv_trim=(\d+)", line)
+            m_kvo = re.search(r"\bkv_offload=(\d+)", line)
+            m_slots = re.search(r"\bmoe_slots=(\d+)/(\d+)", line)
+            if m_tier:
+                step_d["pressure_tier"] = int(m_tier.group(1))
+            if m_mode:
+                step_d["kv_offload_mode"] = int(m_mode.group(1))
+            if m_kvt:
+                kvt_b = int(m_kvt.group(1))
+                step_d["kv_trim_bytes"] = kvt_b
+                if kvt_b > 0:
+                    pr71_kv_trim_cum_bytes.append(kvt_b)
+            if m_kvo:
+                kvo_b = int(m_kvo.group(1))
+                step_d["kv_offload_bytes"] = kvo_b
+                pr71_kv_offload_bytes_series.append(kvo_b)
+            if m_slots:
+                cur_s, max_s = int(m_slots.group(1)), int(m_slots.group(2))
+                if max_s > 0:
+                    pr71_moe_slots_series.append((cur_s, max_s))
+                    step_d["moe_slots_cur"] = cur_s
+                    step_d["moe_slots_max"] = max_s
+            pressure_steps.append(step_d)
 
-    # 3. KV-First telemetry hooks (auto-populated on Group B Treatment, 0/None on Group A Baseline)
-    kv_trim_freed_bytes = 0
+        m_st = re.search(
+            r"streamer\(io_us=(\d+)\s+stall_us=(\d+)\s+qsa_us=(\d+)\s+read_bytes=(\d+)\)",
+            line,
+        )
+        if m_st:
+            streamer_io_us_vals.append(int(m_st.group(1)))
+            streamer_stall_us_vals.append(int(m_st.group(2)))
+            streamer_qsa_us_vals.append(int(m_st.group(3)))
+            streamer_read_bytes_vals.append(int(m_st.group(4)))
+
+    # 3. PR #71 KV-First pressure-ladder, Flash KV streaming/idle offload, and nativeMoeStats JSON
+    kv_trim_event_bytes = 0
+    kv_state_events: List[Tuple[int, str, Optional[float]]] = []  # (offset, state, resident_mib_or_none)
+
     for m in re.finditer(
-        r"(?:llama_memory_trim|kv-first:?\s*tier1|kv_trim)[^\n]*?freed[=_:\s]+(\d+)\s*(B|KiB|MiB|bytes)?",
+        r"pressure-ladder:\s+([^\n]+)",
+        log_text,
+    ):
+        line = m.group(1)
+        m_tier = re.search(r"\btier=(\d+)", line)
+        m_mode = re.search(r"\bmode=(\d+)", line)
+        m_delta = re.search(r"\bdelta=(-?\d+)", line)
+        m_kvt = re.search(r"\bkv_trim=(\d+)", line)
+        m_kvo = re.search(r"\bkv_offload=(\d+)", line)
+        m_moe = re.search(r"\bmoe_freed=(\d+)", line)
+        m_slots = re.search(r"\bmoe_slots=(\d+)/(\d+)", line)
+        m_step_ms = re.search(r"\bstep_ms=([\d.]+)", line)
+        m_st = re.search(
+            r"streamer\(io_us=(\d+)\s+stall_us=(\d+)\s+qsa_us=(\d+)\s+read_bytes=(\d+)\)",
+            line,
+        )
+        tier_v = int(m_tier.group(1)) if m_tier else 0
+        mode_v = int(m_mode.group(1)) if m_mode else 0
+        delta_v = int(m_delta.group(1)) if m_delta else 0
+        kvt_v = int(m_kvt.group(1)) if m_kvt else 0
+        kvo_v = int(m_kvo.group(1)) if m_kvo else 0
+        moe_v = int(m_moe.group(1)) if m_moe else 0
+
+        if kvt_v > 0 and (tier_v == 1 or (kvo_v == 0 and moe_v == 0)):
+            kv_trim_event_bytes += kvt_v
+            tier_events.append((m.start(), "tier1_kv_trim", {"freed_bytes": kvt_v}))
+        elif kvt_v > 0:
+            kv_trim_event_bytes += kvt_v
+        if kvo_v > 0 and delta_v > 0 and (tier_v == 2 or mode_v in (1, 2)):
+            pr71_kv_offload_bytes_series.append(kvo_v)
+            tier_events.append((m.start(), "tier2_kv_offload", {"offloaded_bytes": kvo_v, "mode": mode_v}))
+            if mode_v == 2 and m_step_ms:
+                idle_offload_step_ms_vals.append(float(m_step_ms.group(1)))
+        elif delta_v < 0 and mode_v == 0:
+            pr71_kv_offload_bytes_series.append(0)
+        if moe_v > 0:
+            tier_events.append((m.start(), "tier3_moe_shrink", {"freed_bytes": moe_v}))
+        if m_slots:
+            cur_s, max_s = int(m_slots.group(1)), int(m_slots.group(2))
+            if max_s > 0:
+                pr71_moe_slots_series.append((cur_s, max_s))
+        if m_st:
+            streamer_io_us_vals.append(int(m_st.group(1)))
+            streamer_stall_us_vals.append(int(m_st.group(2)))
+            streamer_qsa_us_vals.append(int(m_st.group(3)))
+            streamer_read_bytes_vals.append(int(m_st.group(4)))
+
+    # Tier 1 paged KV trim log lines (moe-pressure-worker / dense-pressure / generic fallback)
+    for m in re.finditer(
+        r"trimmed paged KV cache,\s+reclaimed\s+([\d.]+)\s+MiB\s+\((\d+)\s+bytes\)",
+        log_text,
+    ):
+        b = int(m.group(2))
+        kv_trim_event_bytes += b
+        tier_events.append((m.start(), "tier1_kv_trim", {"freed_bytes": b}))
+
+    for m in re.finditer(
+        r"(?:llama_memory_trim|kv-first:?\s*tier1)[^\n]*?\bfreed[=_:\s]+([1-9]\d*)\s*(B|KiB|MiB|bytes)?",
         log_text,
         re.IGNORECASE,
     ):
@@ -318,36 +426,116 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
             val *= 1024.0 * 1024.0
         elif unit == "kib":
             val *= 1024.0
-        kv_trim_freed_bytes += int(val)
+        kv_trim_event_bytes += int(val)
         tier_events.append((m.start(), "tier1_kv_trim", {"freed_bytes": int(val)}))
 
+    # Tier 2 active Flash KV streaming activation (exact PR #71 format)
+    for m in re.finditer(
+        r"activated active Flash KV streaming\s*\([^\n]*?staging=([\d.]+)\+([\d.]+)\s*MiB,\s*net_saved=([\d.]+)\s*MiB",
+        log_text,
+    ):
+        staging_mib = round(float(m.group(1)) + float(m.group(2)), 2)
+        saved_mib = float(m.group(3))
+        tier_events.append((m.start(), "tier2_kv_offload", {"mode": "active_streaming", "staging_mib": staging_mib, "net_saved_mib": saved_mib}))
+        kv_state_events.append((m.start(), "active_streaming", staging_mib))
+
+    # Tier 2 idle Flash KV offload succeeded (exact PR #71 format)
+    for m in re.finditer(
+        r"Tier 2 idle Flash KV offload succeeded\s*\(freed=([\d.]+)\s*MiB,\s*total_offloaded=([\d.]+)\s*MiB",
+        log_text,
+    ):
+        freed_mib = float(m.group(1))
+        tier_events.append((m.start(), "tier2_kv_offload", {"mode": "idle_evict", "freed_mib": freed_mib}))
+        kv_state_events.append((m.start(), "idle_evict", 0.0))
+
+    # Tier 2 idle Flash KV restore (exact PR #71 format)
+    restored_elapsed_ms: Optional[float] = None
+    for m in re.finditer(
+        r"restored idle Flash KV state\s*\(file=([\d.]+)\s*MiB,\s*ram=([\d.]+)\s*MiB,\s*elapsed=([\d.]+)\s*ms\)",
+        log_text,
+    ):
+        restored_ram_mib = float(m.group(2))
+        restored_elapsed_ms = float(m.group(3))
+        kv_state_events.append((m.start(), "restored", restored_ram_mib))
+
+    # Explicit generic Tier 2 log hook (strictly excludes startup `kv-offload: app cache dir registered:`)
     for m in re.finditer(
         r"(?:kv-first:?\s*tier2|qwen4[_-]kv[_-]offload|qwen4[_-]kv[_-]streamer|kv[_-]streamer[_-]enable)[^\n]*",
         log_text,
         re.IGNORECASE,
     ):
+        if "app cache dir registered" in m.group(0):
+            continue
         tier_events.append((m.start(), "tier2_kv_offload", {"line": m.group(0)[:160]}))
 
-    def sum_int_field(pattern: str) -> int:
+    # Parse nativeMoeStats JSON snapshots logged by LlamaEngine (cumulative counters + slot geometry)
+    for m in re.finditer(r"\{[^{}]*\"pressure_tier\"[^{}]*\}", log_text):
+        try:
+            st_json = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(st_json, dict):
+            continue
+        if isinstance(st_json.get("streamer_prefetch_io_us"), (int, float)):
+            streamer_io_us_vals.append(int(st_json["streamer_prefetch_io_us"]))
+        if isinstance(st_json.get("streamer_acquire_stall_us"), (int, float)):
+            streamer_stall_us_vals.append(int(st_json["streamer_acquire_stall_us"]))
+        if isinstance(st_json.get("streamer_qsa_gather_us"), (int, float)):
+            streamer_qsa_us_vals.append(int(st_json["streamer_qsa_gather_us"]))
+        if isinstance(st_json.get("streamer_bytes_read"), (int, float)):
+            streamer_read_bytes_vals.append(int(st_json["streamer_bytes_read"]))
+        if isinstance(st_json.get("kv_trimmed_bytes"), (int, float)) and st_json["kv_trimmed_bytes"] > 0:
+            pr71_kv_trim_cum_bytes.append(int(st_json["kv_trimmed_bytes"]))
+        if isinstance(st_json.get("kv_offloaded_bytes"), (int, float)):
+            pr71_kv_offload_bytes_series.append(int(st_json["kv_offloaded_bytes"]))
+        cur_s = st_json.get("moe_window_slots_cur")
+        max_s = st_json.get("moe_window_slots_max")
+        if isinstance(cur_s, int) and isinstance(max_s, int) and max_s > 0:
+            pr71_moe_slots_series.append((cur_s, max_s))
+
+    def max_int_field(pattern: str, extra: Sequence[int]) -> int:
         vals = [int(x) for x in re.findall(pattern, log_text)]
-        return sum(vals) if vals else 0
+        vals.extend(extra)
+        return max(vals) if vals else 0
 
     def last_float_field(pattern: str) -> Optional[float]:
         vals = re.findall(pattern, log_text)
         return float(vals[-1]) if vals else None
 
-    prefetch_io_us = sum_int_field(r"prefetch_io_us[=:\s]+(\d+)")
-    acquire_stall_us = sum_int_field(r"acquire_stall_us[=:\s]+(\d+)")
-    qsa_gather_us = sum_int_field(r"qsa_gather_us[=:\s]+(\d+)")
-    kv_resident_bytes_log = last_float_field(r"kv_resident_bytes[=:\s]+(\d+)")
-    offload_save_ms = last_float_field(r"(?:kv_offload_save_ms|state_save_ms|path_a_save_ms)[=:\s]+([\d.]+)")
-    offload_reload_ms = last_float_field(r"(?:kv_offload_reload_ms|state_load_ms|path_a_reload_ms)[=:\s]+([\d.]+)")
+    # Cumulative streamer counters: always take max() across repeated step/stats logs, never sum()
+    prefetch_io_us = max_int_field(r"\bprefetch_io_us[=:\s]+(\d+)", streamer_io_us_vals)
+    acquire_stall_us = max_int_field(r"\bacquire_stall_us[=:\s]+(\d+)", streamer_stall_us_vals)
+    qsa_gather_us = max_int_field(r"\bqsa_gather_us[=:\s]+(\d+)", streamer_qsa_us_vals)
+    streamer_read_bytes = max(streamer_read_bytes_vals) if streamer_read_bytes_vals else 0
+    kv_trim_freed_bytes = max(pr71_kv_trim_cum_bytes) if pr71_kv_trim_cum_bytes else kv_trim_event_bytes
 
-    # Parse actual KV cache allocation reported by llama_kv_cache
+    kv_resident_bytes_log = last_float_field(r"\bkv_resident_bytes[=:\s]+(\d+)")
+    offload_save_ms = last_float_field(r"(?:kv_offload_save_ms|state_save_ms|path_a_save_ms)[=:\s]+([\d.]+)")
+    if offload_save_ms is None and idle_offload_step_ms_vals:
+        offload_save_ms = round(idle_offload_step_ms_vals[-1], 2)
+    offload_reload_ms = last_float_field(r"(?:kv_offload_reload_ms|state_load_ms|path_a_reload_ms)[=:\s]+([\d.]+)")
+    if offload_reload_ms is None and restored_elapsed_ms is not None:
+        offload_reload_ms = round(restored_elapsed_ms, 2)
+
+    # Parse actual KV cache allocation reported by llama_kv_cache (last size/initial value, never double-summing)
     llama_kv_mib: Optional[float] = None
-    kv_allocs = re.findall(r"llama_kv_cache:[^\n]*?=\s*([\d.]+)\s*MiB", log_text)
+    kv_allocs = re.findall(r"llama_kv_cache:\s+(?:size|initial)\s*=\s*([\d.]+)\s*MiB", log_text)
     if kv_allocs:
-        llama_kv_mib = round(sum(float(x) for x in kv_allocs), 2)
+        llama_kv_mib = round(float(kv_allocs[-1]), 2)
+
+    # Derive live KV resident RAM in MiB (explicit log > active streaming staging / idle evict > alloc - offloaded)
+    kv_resident_mib_log: Optional[float] = (
+        round(kv_resident_bytes_log / (1024.0 * 1024.0), 2) if kv_resident_bytes_log is not None else None
+    )
+    if kv_resident_mib_log is None and kv_state_events:
+        kv_state_events.sort(key=lambda t: t[0])
+        _, _, last_res_mib = kv_state_events[-1]
+        if last_res_mib is not None:
+            kv_resident_mib_log = round(last_res_mib, 2)
+    if kv_resident_mib_log is None and pr71_kv_offload_bytes_series and llama_kv_mib is not None:
+        last_off_mib = pr71_kv_offload_bytes_series[-1] / (1024.0 * 1024.0)
+        if last_off_mib > 0:
+            kv_resident_mib_log = round(max(0.0, llama_kv_mib - last_off_mib), 2)
 
     # Sort tier events chronologically
     tier_events.sort(key=lambda t: t[0])
@@ -380,13 +568,26 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
     post_window_bytes = pressure_steps[-1]["window_bytes"] if pressure_steps else None
     full_window_bytes = max((s["full_bytes"] for s in pressure_steps), default=None)
 
-    # Scale virtual/physical slots by (resident / budget) when chunk_paging is active
+    # Scale virtual/physical slots by (resident / budget) when chunk_paging is active,
+    # preferring direct PR #71 moe_slots=CUR/MAX telemetry when present.
     def scale_slots(chunks: Optional[int]) -> Optional[float]:
         if moe_init_slots is None:
             return None
         if chunks is None or not budget_chunks:
             return float(moe_init_slots)
         return round(moe_init_slots * (chunks / float(budget_chunks)), 1)
+
+    pre_slots_eff = scale_slots(pre_chunks)
+    min_slots_eff = scale_slots(min_chunks)
+    post_slots_eff = scale_slots(post_chunks)
+    if pr71_moe_slots_series:
+        if moe_init_slots is None:
+            moe_init_slots = pr71_moe_slots_series[0][1]
+        if pre_slots_eff is None:
+            pre_slots_eff = float(pr71_moe_slots_series[0][1])
+        cur_vals = [c for c, _ in pr71_moe_slots_series]
+        min_slots_eff = float(min(cur_vals)) if min_slots_eff is None else min(min_slots_eff, float(min(cur_vals)))
+        post_slots_eff = float(cur_vals[-1])
 
     return {
         "itl_ms": {
@@ -400,9 +601,9 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
         },
         "moe_slots": {
             "init_slots": moe_init_slots,
-            "pre_slots_eff": scale_slots(pre_chunks),
-            "min_slots_eff": scale_slots(min_chunks),
-            "post_slots_eff": scale_slots(post_chunks),
+            "pre_slots_eff": pre_slots_eff,
+            "min_slots_eff": min_slots_eff,
+            "post_slots_eff": post_slots_eff,
             "budget_chunks": budget_chunks,
             "pre_chunks": pre_chunks,
             "min_chunks": min_chunks,
@@ -417,11 +618,12 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
         },
         "kv_telemetry": {
             "llama_kv_alloc_mib": llama_kv_mib,
-            "kv_resident_mib_log": round(kv_resident_bytes_log / (1024.0 * 1024.0), 2) if kv_resident_bytes_log is not None else None,
+            "kv_resident_mib_log": kv_resident_mib_log,
             "kv_trim_freed_mib": round(kv_trim_freed_bytes / (1024.0 * 1024.0), 3),
             "prefetch_io_us": prefetch_io_us,
             "acquire_stall_us": acquire_stall_us,
             "qsa_gather_us": qsa_gather_us,
+            "streamer_read_bytes": streamer_read_bytes,
             "offload_save_ms": offload_save_ms,
             "offload_reload_ms": offload_reload_ms,
             "tier_order": tier_order,
@@ -585,16 +787,21 @@ class DeviceHarness:
     def write_app_file(self, rel_path: str, content: str) -> None:
         if self.transport == "su":
             full = f"/data/user/0/{PKG}/{rel_path}"
+            parent = os.path.dirname(full)
             self.adb("shell", f"cat > {TMP_PUSH_PATH}", stdin_text=content, timeout=120)
             self.su(
                 f"UG=$(stat -c %u:%g /data/user/0/{PKG}); "
+                f"mkdir -p {shlex.quote(parent)} && "
+                f"chown \"$UG\" {shlex.quote(parent)} && "
                 f"cp {TMP_PUSH_PATH} {shlex.quote(full)} && "
                 f"chown \"$UG\" {shlex.quote(full)} && "
                 f"chmod 660 {shlex.quote(full)} && "
                 f"rm -f {TMP_PUSH_PATH}"
             )
         else:
-            self.adb("shell", f"run-as {PKG} sh -c {shlex.quote(f'cat > {shlex.quote(rel_path)}')}", stdin_text=content, timeout=120)
+            parent = os.path.dirname(rel_path)
+            mkdir_part = f"mkdir -p {shlex.quote(parent)} && " if parent else ""
+            self.adb("shell", f"run-as {PKG} sh -c {shlex.quote(f'{mkdir_part}cat > {shlex.quote(rel_path)}')}", stdin_text=content, timeout=120)
 
     def remove_app_files(self, *rel_paths: str) -> None:
         if not rel_paths:
@@ -906,6 +1113,7 @@ def run_single_turn_app(
     cold: bool = False,
     on_active_decode: Optional[Any] = None,
     timeout_s: float = 300.0,
+    temp_limit: float = 43.0,
 ) -> Dict[str, Any]:
     """Run one clean single-turn Android app execution, capturing full telemetry + PSS + I/O + SHA-256."""
     mdir = f"files/models/{model_id}/models"
@@ -922,32 +1130,40 @@ def run_single_turn_app(
     }
     prefs_xml = build_model_prefs_xml(model_id=model_id, budget_mb=budget_mb, context_size=context_size)
 
-    t_before = dev.wait_cool()
+    t_before = dev.wait_cool(temp_limit)
     dev.adb("shell", f"am force-stop {PKG}", check=False)
     dev.adb("shell", "logcat -c", check=False)
     if cold:
         dev.drop_caches()
 
-    dev.write_app_file("shared_prefs/model_prefs.xml", prefs_xml)
-    dev.write_app_file(prompt_rel, prompt_text + "\n")
-    dev.write_app_file(runtime_rel, json.dumps(runtime_cfg, ensure_ascii=False))
-
-    prev_lines = dev.line_count(bench_rel)
-    log_stream = LogcatStreamer(dev)
-    log_stream.start()
-    dev.wake_and_launch()
-    dev.tap_prompt_chip()
-
-    # Wait briefly for process to exist, record initial PID and I/O baseline
-    time.sleep(1.5)
-    pid_before = dev.app_pid()
-    io_start = dev.read_proc_pss_and_io(pid_before)
-
-    sampler = BackgroundSampler(dev, interval_s=3.0)
-    sampler.start()
+    log_stream: Optional[LogcatStreamer] = None
+    sampler: Optional[BackgroundSampler] = None
+    samples: List[Dict[str, Any]] = []
+    pid_before: Optional[int] = None
+    pid_after: Optional[int] = None
+    io_start: Dict[str, Any] = {}
+    io_end: Dict[str, Any] = {}
+    log_text = ""
     hook_meta: Dict[str, Any] = {}
     mid_pss_mb: Optional[float] = None
     try:
+        dev.write_app_file("shared_prefs/model_prefs.xml", prefs_xml)
+        dev.write_app_file(prompt_rel, prompt_text + "\n")
+        dev.write_app_file(runtime_rel, json.dumps(runtime_cfg, ensure_ascii=False))
+
+        prev_lines = dev.line_count(bench_rel)
+        log_stream = LogcatStreamer(dev)
+        log_stream.start()
+        dev.wake_and_launch()
+        dev.tap_prompt_chip()
+
+        # Wait briefly for process to exist, record initial PID and I/O baseline
+        time.sleep(1.5)
+        pid_before = dev.app_pid()
+        io_start = dev.read_proc_pss_and_io(pid_before)
+
+        sampler = BackgroundSampler(dev, interval_s=3.0)
+        sampler.start()
         if on_active_decode is not None:
             saw_ft, ft_ms = wait_for_first_token_or_done(
                 dev, bench_rel, prev_lines, timeout_s=timeout_s * 0.75,
@@ -966,10 +1182,13 @@ def run_single_turn_app(
             dev, bench_rel, prev_lines, timeout_s=timeout_s, runtime_log_rel=f"{mdir}/runtime.log"
         )
     finally:
-        samples = sampler.stop()
-        io_end = dev.read_proc_pss_and_io(pid_before)
+        if sampler is not None:
+            samples = sampler.stop()
+        if pid_before is not None:
+            io_end = dev.read_proc_pss_and_io(pid_before)
         pid_after = dev.app_pid()
-        log_text = log_stream.stop()
+        if log_stream is not None:
+            log_text = log_stream.stop()
         rt_log_text = dev.read_app_file(f"{mdir}/runtime.log")
         if rt_log_text:
             log_text = log_text + "\n" + rt_log_text
@@ -1053,6 +1272,7 @@ def run_scenario_1(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
         kv_type=args.kv_type,
         cold=False,
         timeout_s=args.timeout,
+        temp_limit=args.temp_limit,
     )
 
     # 1B. Moderate pressure during active decode: 01_browser_burst + RUNNING_MODERATE + calibrated watermark
@@ -1090,6 +1310,7 @@ def run_scenario_1(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
             cold=False,
             on_active_decode=inject_moderate,
             timeout_s=args.timeout,
+            temp_limit=args.temp_limit,
         )
     finally:
         proc = replayer_holder.get("proc")
@@ -1153,6 +1374,7 @@ def run_scenario_2(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
         kv_type=args.kv_type,
         cold=False,
         timeout_s=args.timeout,
+        temp_limit=args.temp_limit,
     )
 
     replayer_holder: Dict[str, Any] = {}
@@ -1187,6 +1409,7 @@ def run_scenario_2(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
             cold=False,
             on_active_decode=inject_critical,
             timeout_s=args.timeout,
+            temp_limit=args.temp_limit,
         )
     finally:
         proc = replayer_holder.get("proc")
@@ -1259,21 +1482,30 @@ def _run_two_turn_s3(
     }
     prefs_xml = build_model_prefs_xml(model_id=args.model, budget_mb=args.budget, context_size=args.s3_ctx)
 
-    t_before = dev.wait_cool()
+    t_before = dev.wait_cool(args.temp_limit)
     dev.adb("shell", f"am force-stop {PKG}", check=False)
     dev.adb("shell", "logcat -c", check=False)
-    dev.write_app_file("shared_prefs/model_prefs.xml", prefs_xml)
-    dev.write_app_file(p1_rel, prompt1 + "\n")
-    dev.write_app_file(p2_rel, prompt2 + "\n")
-    dev.write_app_file(runtime_rel, json.dumps(runtime_cfg, ensure_ascii=False))
 
-    prev_lines = dev.line_count(bench_rel)
-    log_stream = LogcatStreamer(dev)
-    log_stream.start()
-    dev.wake_and_launch()
-    dev.tap_prompt_chip()
-
+    log_stream: Optional[LogcatStreamer] = None
+    t2_sampler: Optional[BackgroundSampler] = None
+    t2_samples: List[Dict[str, Any]] = []
+    io_t2_start: Dict[str, Any] = {}
+    io_t2_end: Dict[str, Any] = {}
+    pid_t1: Optional[int] = None
+    pid_t2: Optional[int] = None
+    log_text = ""
     try:
+        dev.write_app_file("shared_prefs/model_prefs.xml", prefs_xml)
+        dev.write_app_file(p1_rel, prompt1 + "\n")
+        dev.write_app_file(p2_rel, prompt2 + "\n")
+        dev.write_app_file(runtime_rel, json.dumps(runtime_cfg, ensure_ascii=False))
+
+        prev_lines = dev.line_count(bench_rel)
+        log_stream = LogcatStreamer(dev)
+        log_stream.start()
+        dev.wake_and_launch()
+        dev.tap_prompt_chip()
+
         # Turn 1: populate 32K KV + GDN state
         rec1 = wait_for_benchmark_record(
             dev, bench_rel, prev_lines, timeout_s=args.timeout, runtime_log_rel=f"{mdir}/runtime.log"
@@ -1303,21 +1535,21 @@ def _run_two_turn_s3(
         io_t2_start = dev.read_proc_pss_and_io(pid_t1)
         t2_sampler = BackgroundSampler(dev, interval_s=3.0)
         t2_sampler.start()
-        try:
-            dev.send_followup_ui("go")
-            rec2 = wait_for_benchmark_record(
-                dev, bench_rel, lines_before_t2, timeout_s=args.timeout, runtime_log_rel=f"{mdir}/runtime.log"
-            )
-        finally:
-            t2_samples = t2_sampler.stop()
-            io_t2_end = dev.read_proc_pss_and_io(pid_t1)
-            pid_t2 = dev.app_pid()
-            log_text = log_stream.stop()
-            rt_log_text = dev.read_app_file(f"{mdir}/runtime.log")
-            if rt_log_text:
-                log_text = log_text + "\n" + rt_log_text
+        dev.send_followup_ui("go")
+        rec2 = wait_for_benchmark_record(
+            dev, bench_rel, lines_before_t2, timeout_s=args.timeout, runtime_log_rel=f"{mdir}/runtime.log"
+        )
     finally:
-        log_stream.stop()
+        if t2_sampler is not None:
+            t2_samples = t2_sampler.stop()
+        if pid_t1 is not None:
+            io_t2_end = dev.read_proc_pss_and_io(pid_t1)
+        pid_t2 = dev.app_pid()
+        if log_stream is not None:
+            log_text = log_stream.stop()
+        rt_log_text = dev.read_app_file(f"{mdir}/runtime.log")
+        if rt_log_text:
+            log_text = log_text + "\n" + rt_log_text
         dev.reset_pressure_props()
         dev.adb("shell", f"am force-stop {PKG}", check=False)
         dev.remove_app_files(runtime_rel, p1_rel, p2_rel)
@@ -1327,6 +1559,17 @@ def _run_two_turn_s3(
     parsed = parse_telemetry_from_logs(log_text, t2_tim)
     pss_before = state_before_bg.get("pss_mb")
     pss_released = round(pss_before - pss_after_bg, 2) if (pss_before is not None and pss_after_bg is not None) else None
+    t2_pss_sum = summarize_pss_series(t2_samples)
+    t2_pss_checkpoints = [p for p in (io_t2_start.get("pss_mb"), io_t2_end.get("pss_mb")) if p is not None]
+    if t2_pss_checkpoints:
+        t2_pss_sum["pre_mb"] = t2_pss_checkpoints[0]
+        t2_pss_sum["during_mean_mb"] = round(statistics.mean(t2_pss_checkpoints), 2)
+        t2_pss_sum["peak_mb"] = round(max(t2_pss_checkpoints), 2)
+        t2_pss_sum["min_mb"] = round(min(t2_pss_checkpoints), 2)
+        t2_pss_sum["post_mb"] = t2_pss_checkpoints[-1]
+    t2_rss_vals = [float(s["rss_mb"]) for s in t2_samples if s.get("rss_mb") is not None]
+    if t2_rss_vals:
+        t2_pss_sum["rss_peak_mb"] = round(max(t2_rss_vals), 2)
     ufs_t2 = (
         io_t2_end["read_bytes"] - io_t2_start["read_bytes"]
         if (io_t2_start.get("read_bytes") is not None and io_t2_end.get("read_bytes") is not None and io_t2_end["read_bytes"] >= io_t2_start["read_bytes"])
@@ -1363,7 +1606,7 @@ def _run_two_turn_s3(
             "resume_ttft_ms": rec2.get("ttft_ms"),
             "wall_ms": rec2.get("wall_ms"),
             "response_sha256": sha256_text(rec2.get("response", "")),
-            "pss_mb": summarize_pss_series(t2_samples),
+            "pss_mb": t2_pss_sum,
             "itl_ms": parsed["itl_ms"],
             "ufs_read_bytes": ufs_t2,
         },
@@ -1455,25 +1698,29 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
     }
     prefs_xml = build_model_prefs_xml(model_id=args.model, budget_mb=args.budget, context_size=args.s4_ctx)
 
-    t_before = dev.wait_cool()
+    t_before = dev.wait_cool(args.temp_limit)
     dev.adb("shell", f"am force-stop {PKG}", check=False)
     dev.adb("shell", "logcat -c", check=False)
-    dev.write_app_file("shared_prefs/model_prefs.xml", prefs_xml)
-    dev.write_app_file(p_init_rel, prompt_init + "\n")
-    dev.write_app_file(p_probe_rel, prompt_probe + "\n")
-    dev.write_app_file(runtime_rel, json.dumps(runtime_cfg, ensure_ascii=False))
 
-    prev_lines = dev.line_count(bench_rel)
-    log_stream = LogcatStreamer(dev)
-    log_stream.start()
-    dev.wake_and_launch()
-    dev.tap_prompt_chip()
-
+    log_stream: Optional[LogcatStreamer] = None
     rounds: List[Dict[str, Any]] = []
     probe_records: Dict[str, Dict[str, Any]] = {}
     crashes = 0
     pid_init: Optional[int] = None
+    pid_final: Optional[int] = None
+    log_text = ""
     try:
+        dev.write_app_file("shared_prefs/model_prefs.xml", prefs_xml)
+        dev.write_app_file(p_init_rel, prompt_init + "\n")
+        dev.write_app_file(p_probe_rel, prompt_probe + "\n")
+        dev.write_app_file(runtime_rel, json.dumps(runtime_cfg, ensure_ascii=False))
+
+        prev_lines = dev.line_count(bench_rel)
+        log_stream = LogcatStreamer(dev)
+        log_stream.start()
+        dev.wake_and_launch()
+        dev.tap_prompt_chip()
+
         # Turn 0: Pre-oscillation NORMAL baseline
         rec_pre = wait_for_benchmark_record(
             dev, bench_rel, prev_lines, timeout_s=args.timeout, runtime_log_rel=f"{mdir}/runtime.log"
@@ -1497,7 +1744,9 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
             if rnd in (1, 5, args.s4_rounds):
                 ln0 = dev.line_count(bench_rel)
                 dev.send_followup_ui("go")
-                rec_c = wait_for_benchmark_record(dev, bench_rel, ln0, timeout_s=args.timeout)
+                rec_c = wait_for_benchmark_record(
+                    dev, bench_rel, ln0, timeout_s=args.timeout, runtime_log_rel=f"{mdir}/runtime.log"
+                )
                 crit_probe_tps = round(float(rec_c.get("timings", {}).get("predicted_per_second", 0.0)), 2)
                 probe_records[f"round_{rnd}_crit"] = {
                     "decode_tps": crit_probe_tps,
@@ -1512,13 +1761,16 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
                 crashes += 1
 
             # --- NORMAL recovery phase ---
+            # Restore low watermarks and actively drive multi-step idle pressure recovery
+            # (step 1 arms sustained-high cooldown, step 2 regrows MoE slots, step 3 restores Flash KV).
             dev.setprop("debug.mobiinfer.pressure_low_mb", "350")
             dev.setprop("debug.mobiinfer.pressure_high_mb", "480")
             dev.setprop("debug.mobiinfer.pressure_need_mb", "70")
             dev.setprop("debug.mobiinfer.pressure_cooldown_ms", "150")
-            # Keep screen awake and allow idle regrow cooldown window to settle
             dev.adb("shell", "input keyevent KEYCODE_WAKEUP", check=False)
-            time.sleep(1.8)
+            for _ in range(3):
+                dev.send_trim("RUNNING_LOW")
+                time.sleep(0.6)
             st_norm = dev.read_proc_pss_and_io(pid_init)
             pid_after_r = dev.app_pid()
             if pid_after_r != pid_init:
@@ -1536,7 +1788,9 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
 
         # Final post-oscillation NORMAL recovery verification turn
         dev.reset_pressure_props()
-        time.sleep(1.5)
+        for _ in range(2):
+            dev.send_trim("RUNNING_LOW")
+            time.sleep(0.6)
         ln_post = dev.line_count(bench_rel)
         io_post0 = dev.read_proc_pss_and_io(pid_init)
         dev.send_followup_ui("go")
@@ -1544,13 +1798,13 @@ def run_scenario_4(dev: DeviceHarness, args: argparse.Namespace) -> Dict[str, An
             dev, bench_rel, ln_post, timeout_s=args.timeout, runtime_log_rel=f"{mdir}/runtime.log"
         )
         io_post1 = dev.read_proc_pss_and_io(pid_init)
+    finally:
         pid_final = dev.app_pid()
-        log_text = log_stream.stop()
+        if log_stream is not None:
+            log_text = log_stream.stop()
         rt_log_text = dev.read_app_file(f"{mdir}/runtime.log")
         if rt_log_text:
             log_text = log_text + "\n" + rt_log_text
-    finally:
-        log_stream.stop()
         dev.reset_pressure_props()
         dev.adb("shell", f"am force-stop {PKG}", check=False)
         dev.remove_app_files(runtime_rel, p_init_rel, p_probe_rel)
@@ -1655,8 +1909,8 @@ def render_ufs_markdown(ufs_records: Sequence[Dict[str, Any]], device: str) -> s
     ]
     for r in ufs_records:
         for b2 in r.get("b2_runs", []):
-            # Keep default sink_mid_recent and scattered_32 for crisp table
-            if b2["pattern"] == "sink_mid_recent" and b2["fadvise_random"]:
+            # Keep default sink_mid_recent and scattered_32 for crisp table (handles legacy JSONs cleanly)
+            if b2["pattern"] == "sink_mid_recent" and b2.get("fadvise_random"):
                 continue
             lines.append(
                 f"| {r['n_ctx']//1024}K | `{r['kv_type'].upper()}` | `{b2['pattern']}` | "
@@ -1835,7 +2089,9 @@ def cmd_ufs_bench(args: argparse.Namespace) -> int:
     out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     md = render_ufs_markdown(records, dev.alias)
     if args.md_out:
-        Path(args.md_out).write_text(md, encoding="utf-8")
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md, encoding="utf-8")
     print(md)
     return 0
 
@@ -1892,7 +2148,15 @@ def cmd_e2e(args: argparse.Namespace) -> int:
             dev.cleanup_coex_assets()
         dev.adb("shell", f"am force-stop {PKG}", check=False)
         if orig_prefs.strip():
-            dev.write_app_file("shared_prefs/model_prefs.xml", orig_prefs)
+            try:
+                dev.write_app_file("shared_prefs/model_prefs.xml", orig_prefs)
+            except Exception as exc:
+                print(f"[kv-bench] WARN: failed to restore model_prefs.xml: {exc}", file=sys.stderr)
+        else:
+            try:
+                dev.remove_app_files("shared_prefs/model_prefs.xml")
+            except Exception as exc:
+                print(f"[kv-bench] WARN: failed to remove temporary model_prefs.xml: {exc}", file=sys.stderr)
         dev.adb(
             "shell",
             f"rm -f {UI_DUMP_PATH} {TMP_PUSH_PATH}; svc power stayon false; input keyevent KEYCODE_SLEEP",
