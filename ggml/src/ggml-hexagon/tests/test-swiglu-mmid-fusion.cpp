@@ -37,7 +37,7 @@
 
 int    opt_verbose   = 0;
 int    opt_ar_select = 0;
-int    opt_opfusion  = 1;
+uint64_t opt_opfusion  = 1;
 int    opt_rt_repack = 1;
 int    opt_fuse_wnorm = 1;
 
@@ -560,6 +560,43 @@ static void test_hmx_and_hvx_fusion_cases() {
         CHECK_TRUE(htp_fusion_try_fuse(&sess, prev, cur));
         CHECK_TRUE(prev.inputs[1] == &gate);
         CHECK_TRUE(prev.inputs[3] == &up);
+        // 6b. HTP_OP_MUL_MAT_ID_SLAB (non-_N, 2-slab peer in inputs[3] -> shifted to inputs[4])
+        {
+            ggml_tensor peer = make_tensor(GGML_TYPE_Q2_K, 512, 2048, 32, 1, 0x24000000, GGML_OP_NONE, "down_exps_peer");
+            ggml_hexagon_tensor_set_flags(&peer, HTP_TENSOR_TILED);
+            ggml_tensor glu_s = make_tensor(GGML_TYPE_F32, 512, 8, 1, 1, 0x15000000, GGML_OP_GLU, "swiglu_slab");
+            glu_s.src[0] = &gate; glu_s.src[1] = &up; glu_s.op_params[0] = GGML_GLU_OP_SWIGLU;
+            ggml_hexagon_tensor_set_flags(&glu_s, HTP_TENSOR_FUSEABLE);
+            ggml_tensor down_s = make_tensor(GGML_TYPE_F32, 2048, 8, 1, 1, 0x18000000, GGML_OP_MUL_MAT_ID, "down_slab");
+            down_s.src[0] = &w; down_s.src[1] = &glu_s; down_s.src[2] = &ids;
+
+            htp_opnode prev_s = make_glu_opnode(&glu_s, &gate, &up);
+            htp_opnode cur_s  = make_mmid_opnode(&down_s, &w, &glu_s, &ids, /*use_hmx=*/false);
+            cur_s.opcode = HTP_OP_MUL_MAT_ID_SLAB;
+            cur_s.inputs.push_back(&peer);
+            CHECK_TRUE(htp_fusion_try_fuse(&sess, prev_s, cur_s));
+            CHECK_EQ(prev_s.opcode, HTP_OP_MUL_MAT_ID_SLAB);
+            CHECK_EQ(prev_s.params[15], HTP_MM_VARIANT_SWIGLU_MMID);
+            CHECK_EQ(prev_s.inputs.size(), 5u);
+            CHECK_TRUE(prev_s.inputs[0] == &w);
+            CHECK_TRUE(prev_s.inputs[1] == &gate);
+            CHECK_TRUE(prev_s.inputs[2] == &ids);
+            CHECK_TRUE(prev_s.inputs[3] == &up);
+            CHECK_TRUE(prev_s.inputs[4] == &peer);
+            CHECK_TRUE(prev_s.name() == "SWIGLU+MUL_MAT_ID_SLAB");
+
+            // Negative: SLAB with wrong input count (3 instead of 4) MUST fail
+            htp_opnode prev_bad = make_glu_opnode(&glu_s, &gate, &up);
+            htp_opnode cur_bad  = make_mmid_opnode(&down_s, &w, &glu_s, &ids, /*use_hmx=*/false);
+            cur_bad.opcode = HTP_OP_MUL_MAT_ID_SLAB;
+            CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev_bad, cur_bad));
+
+            // Negative: SLAB with flag off MUST fail
+            opt_opfusion = HTP_FUSE_MUL_MAT_ID_NX;
+            htp_opnode prev_off = make_glu_opnode(&glu_s, &gate, &up);
+            CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev_off, cur_s));
+            opt_opfusion = 1;
+        }
     }
 
     // --- 7. Negative controls ---

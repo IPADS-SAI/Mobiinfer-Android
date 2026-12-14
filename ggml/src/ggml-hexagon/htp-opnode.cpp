@@ -39,7 +39,7 @@ std::string htp_opnode::name() const {
         return "MUL_SCALAR+ADD";
     }
     if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP && !fused.empty()) {
-        return "MUL+ADD_WSUM+SHEXP";
+        return inputs.size() >= 5 ? "MUL+ADD_WSUM+SHEXP+ADD" : "MUL+ADD_WSUM+SHEXP";
     }
     if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV && !fused.empty()) {
         return "DFLASH2_CONV";
@@ -62,10 +62,12 @@ std::string htp_opnode::name() const {
     if (opcode == HTP_OP_UNARY_SOFTPLUS && params[15] == HTP_UNARY_VARIANT_GDN_GATE_BETA && !fused.empty()) {
         return "GDN_GATE_BETA_PREP";
     }
-    if ((opcode == HTP_OP_MUL_MAT_ID || opcode == HTP_OP_MUL_MAT_ID_SLAB_N || opcode == HTP_OP_MUL_MAT_ID_CHUNKS) &&
+    if ((opcode == HTP_OP_MUL_MAT_ID || opcode == HTP_OP_MUL_MAT_ID_SLAB ||
+         opcode == HTP_OP_MUL_MAT_ID_SLAB_N || opcode == HTP_OP_MUL_MAT_ID_CHUNKS) &&
         params[15] == HTP_MM_VARIANT_SWIGLU_MMID && !fused.empty()) {
         return opcode == HTP_OP_MUL_MAT_ID_CHUNKS ? "SWIGLU+MUL_MAT_ID_CHUNKS"
              : opcode == HTP_OP_MUL_MAT_ID_SLAB_N ? "SWIGLU+MUL_MAT_ID_SLAB_N"
+             : opcode == HTP_OP_MUL_MAT_ID_SLAB   ? "SWIGLU+MUL_MAT_ID_SLAB"
                                                   : "SWIGLU+MUL_MAT_ID";
     }
 

@@ -1107,7 +1107,7 @@ static inline void gdn_step_scalar_128_f32(
     float beta_val,
     float scale,
     uint8_t * restrict snap_f16_dst,
-    bool l2_norm_qk,
+    uint32_t l2_norm_mode,
     float l2_eps
 ) {
     assert(((uintptr_t) s_work & 127u) == 0);
@@ -1126,8 +1126,8 @@ static inline void gdn_step_scalar_128_f32(
     HVX_Vector vk2 = hvx_vmemu(k_t + 64u);
     HVX_Vector vk3 = hvx_vmemu(k_t + 96u);
 
-    if (l2_norm_qk) {
-        // Exact instruction-for-instruction match with standalone hvx_fast_l2_norm_f32 (0 ULP drift)
+    if (l2_norm_mode != HTP_GDN_L2_NORM_NONE) {
+        // Exact match with standalone hvx_fast_l2_norm_f32 (mode 1) or RMS_NORM(eps/128)*1/sqrt(128) (mode 2)
         const HVX_Vector v_eps = hvx_vec_splat_f32(l2_eps);
 
         HVX_Vector sq_q = Q6_V_vzero();
@@ -1136,7 +1136,9 @@ static inline void gdn_step_scalar_128_f32(
         sq_q = Q6_Vqf32_vadd_Vqf32Vqf32(sq_q, Q6_Vqf32_vmpy_VsfVsf(vq2, vq2));
         sq_q = Q6_Vqf32_vadd_Vqf32Vqf32(sq_q, Q6_Vqf32_vmpy_VsfVsf(vq3, vq3));
         HVX_Vector sum_q = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sq_q));
-        HVX_Vector sc_q  = hvx_vec_inverse_f32(Q6_Vsf_vmax_VsfVsf(hvx_vec_inverse_f32(hvx_vec_rsqrt_f32(sum_q)), v_eps));
+        HVX_Vector sc_q  = (l2_norm_mode == HTP_GDN_L2_NORM_RMS_SCALE)
+            ? hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum_q, v_eps)))
+            : hvx_vec_inverse_f32(Q6_Vsf_vmax_VsfVsf(hvx_vec_inverse_f32(hvx_vec_rsqrt_f32(sum_q)), v_eps));
 
         HVX_Vector sq_k = Q6_V_vzero();
         sq_k = Q6_Vqf32_vadd_Vqf32Vqf32(sq_k, Q6_Vqf32_vmpy_VsfVsf(vk0, vk0));
@@ -1144,7 +1146,9 @@ static inline void gdn_step_scalar_128_f32(
         sq_k = Q6_Vqf32_vadd_Vqf32Vqf32(sq_k, Q6_Vqf32_vmpy_VsfVsf(vk2, vk2));
         sq_k = Q6_Vqf32_vadd_Vqf32Vqf32(sq_k, Q6_Vqf32_vmpy_VsfVsf(vk3, vk3));
         HVX_Vector sum_k = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sq_k));
-        HVX_Vector sc_k  = hvx_vec_inverse_f32(Q6_Vsf_vmax_VsfVsf(hvx_vec_inverse_f32(hvx_vec_rsqrt_f32(sum_k)), v_eps));
+        HVX_Vector sc_k  = (l2_norm_mode == HTP_GDN_L2_NORM_RMS_SCALE)
+            ? hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum_k, v_eps)))
+            : hvx_vec_inverse_f32(Q6_Vsf_vmax_VsfVsf(hvx_vec_inverse_f32(hvx_vec_rsqrt_f32(sum_k)), v_eps));
 
         vq0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vq0, sc_q));
         vq1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vq1, sc_q));
@@ -1180,15 +1184,15 @@ static inline void gdn_step_scalar_f32(
     float beta_val,
     float scale,
     uint32_t S_v,
-    bool l2_norm_qk,
+    uint32_t l2_norm_mode,
     float l2_eps
 ) {
     if (S_v == 128u && ((uintptr_t) s_work & 127u) == 0) {
-        gdn_step_scalar_128_f32(s_work, attn_out, q_t, k_t, v_t, g_t, beta_val, scale, NULL, l2_norm_qk, l2_eps);
+        gdn_step_scalar_128_f32(s_work, attn_out, q_t, k_t, v_t, g_t, beta_val, scale, NULL, l2_norm_mode, l2_eps);
         return;
     }
-    assert(!l2_norm_qk);
-    (void) l2_norm_qk;
+    assert(l2_norm_mode == HTP_GDN_L2_NORM_NONE);
+    (void) l2_norm_mode;
     (void) l2_eps;
     const uint32_t epv  = 128 / sizeof(float);
     const uint32_t nvec = S_v / epv;
@@ -1435,10 +1439,10 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                     gdn_step_kda_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
                 } else if (fused_f16_snap) {
                     gdn_step_scalar_128_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, sdst,
-                                            kparams->l2_norm_qk != 0, kparams->l2_eps);
+                                            kparams->l2_norm_qk, kparams->l2_eps);
                 } else {
                     gdn_step_scalar_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v,
-                                        kparams->l2_norm_qk != 0, kparams->l2_eps);
+                                        kparams->l2_norm_qk, kparams->l2_eps);
                 }
 
                 if (tree_verify && t == 0u) {
@@ -1574,7 +1578,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                 gdn_step_kda_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
             } else {
                 gdn_step_scalar_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v,
-                                    kparams->l2_norm_qk != 0, kparams->l2_eps);
+                                    kparams->l2_norm_qk, kparams->l2_eps);
             }
 
             if (tree_verify && t == 0u) {
@@ -1719,7 +1723,7 @@ static void gated_delta_net_f32_tg_thread(const htp_thread_t * th, unsigned int 
             gdn_step_kda_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v);
         } else {
             gdn_step_scalar_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v,
-                                kparams->l2_norm_qk != 0, kparams->l2_eps);
+                                kparams->l2_norm_qk, kparams->l2_eps);
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
@@ -1894,7 +1898,7 @@ static inline void gdn_f32_to_hmx_tiles(
     const __fp16 * restrict scale_per_row,
     uint32_t n_rows,
     uint32_t n_cols,
-    bool l2_norm,
+    uint32_t l2_norm_mode,
     float l2_eps
 ) {
     const uint32_t   n_col_tiles = n_cols / 32;
@@ -1911,9 +1915,11 @@ static inline void gdn_f32_to_hmx_tiles(
     }
     const uint32_t * scale_pairs = local_scale.w;
 
-    if (l2_norm && n_cols == 128) {
-        const float eps_safe   = (l2_eps > 0.0f) ? l2_eps : 1e-6f;
-        const float eps_sq_val = (eps_safe * eps_safe > 1e-30f) ? (eps_safe * eps_safe) : 1e-30f;
+    if (l2_norm_mode != HTP_GDN_L2_NORM_NONE && n_cols == 128) {
+        const bool is_rms_scale = (l2_norm_mode == HTP_GDN_L2_NORM_RMS_SCALE);
+        const float eps_safe    = (l2_eps > 0.0f) ? l2_eps : 1e-6f;
+        const float eps_sq_val  = (eps_safe * eps_safe > 1e-30f) ? (eps_safe * eps_safe) : 1e-30f;
+        const HVX_Vector v_eps     = hvx_vec_splat_f32(eps_safe);
         const HVX_Vector v_eps_sq  = hvx_vec_splat_f32(eps_sq_val);
         const HVX_Vector v_inv_eps = hvx_vec_splat_f32(1.0f / eps_safe);
 
@@ -1942,7 +1948,9 @@ static inline void gdn_f32_to_hmx_tiles(
                 Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(b2, b2), Q6_Vqf32_vmpy_VsfVsf(b3, b3)));
 
             HVX_Vector sums     = hvx_vec_reduce_sum_f32x2(Q6_Vsf_equals_Vqf32(sq0), Q6_Vsf_equals_Vqf32(sq1));
-            HVX_Vector inv_norm = Q6_Vsf_vmin_VsfVsf(hvx_vec_rsqrt_f32(Q6_Vsf_vmax_VsfVsf(sums, v_eps_sq)), v_inv_eps);
+            HVX_Vector inv_norm = is_rms_scale
+                ? hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sums, v_eps)))
+                : Q6_Vsf_vmin_VsfVsf(hvx_vec_rsqrt_f32(Q6_Vsf_vmax_VsfVsf(sums, v_eps_sq)), v_inv_eps);
             HVX_Vector sc0      = hvx_vec_repl4(inv_norm);
             HVX_Vector sc1      = hvx_vec_repl4(Q6_V_vror_VR(inv_norm, 4));
 
@@ -2697,8 +2705,8 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
     hvx_vmem(head->lambda_init + 32) = v_l1;
     hvx_vmem(head->lambda_init_f16)  = hvx_vec_f32_to_f16(v_l0, v_l1);
 
-    const bool fused_l2 = (bctx->kparams->l2_norm_qk != 0) && (S_v == 128);
-    if (bctx->kparams->l2_norm_qk && !fused_l2) {
+    const uint32_t fused_l2 = (S_v == 128) ? bctx->kparams->l2_norm_qk : HTP_GDN_L2_NORM_NONE;
+    if (bctx->kparams->l2_norm_qk == HTP_GDN_L2_NORM_CLAMP && fused_l2 == HTP_GDN_L2_NORM_NONE) {
         const float eps = bctx->kparams->l2_eps;
         for (uint32_t t = 0; t < valid_tokens; ++t) {
             uint8_t * kp = (uint8_t *) (head->k_f32[curr_buf] + t * S_v);
@@ -2724,8 +2732,8 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
     const uint32_t curr_buf = bctx->curr_buf;
     const uint32_t S_v = bctx->S_v;
 
-    const bool fused_l2 = (bctx->kparams->l2_norm_qk != 0) && (S_v == 128);
-    if (bctx->kparams->l2_norm_qk && !fused_l2) {
+    const uint32_t fused_l2 = (S_v == 128) ? bctx->kparams->l2_norm_qk : HTP_GDN_L2_NORM_NONE;
+    if (bctx->kparams->l2_norm_qk == HTP_GDN_L2_NORM_CLAMP && fused_l2 == HTP_GDN_L2_NORM_NONE) {
         const float eps = bctx->kparams->l2_eps;
         const uint32_t t_chunk = bctx->c * 64;
         const uint32_t valid_tokens = hex_smin(64, bctx->kparams->n_tokens - t_chunk);

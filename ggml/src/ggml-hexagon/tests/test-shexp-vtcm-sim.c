@@ -466,6 +466,270 @@ static void bench_4_vtcm_pin_dcache_bypass(void) {
     in_b.low_offset = in_b.high_offset = 4u * 1024u * 1024u;
     htp_vtcm_pin_plan_pair(ops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
     CHECK(out_b.count == 0, "live Hexagon 4 MiB VTCM declines pin on large DSV4_HC_POST vtcm_size");
+
+    // Live Hexagon check: HTP_GLU_VARIANT_RMS_SIGMOID + HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP on 4 MiB VTCM
+    {
+        struct htp_op_desc gops[2];
+        memset(gops, 0, sizeof(gops));
+        for (int k = 0; k < 2; ++k) {
+            for (int i = 0; i < HTP_OP_MAX_INPUTS; ++i) gops[k].src[i] = 0xffffu;
+            for (int i = 0; i < HTP_OP_MAX_OUTPUTS; ++i) gops[k].dst[i] = 0xffffu;
+        }
+        gops[0].opcode = HTP_OP_GATED_DELTA_NET; gops[0].src[0] = 0; gops[0].dst[0] = 1;
+        gops[1].opcode = HTP_OP_GLU_SWIGLU;      gops[1].src[0] = 1; gops[1].dst[0] = 2;
+        gops[1].params[15] = HTP_GLU_VARIANT_RMS_SIGMOID;
+        struct htp_gdn_kernel_params gkp;
+        memset(&gkp, 0, sizeof(gkp));
+        gkp.vtcm_size = 512u * 1024u;
+        memcpy(gops[0].kernel_params, &gkp, sizeof(gkp));
+        struct htp_glu_kernel_params glukp;
+        memset(&glukp, 0, sizeof(glukp));
+        glukp.vtcm_size = 256u * 1024u;
+        memcpy(gops[1].kernel_params, &glukp, sizeof(glukp));
+
+        in_b.low_offset = in_b.high_offset = 4u * 1024u * 1024u;
+        htp_vtcm_pin_plan_pair(gops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
+        CHECK(out_b.count == 1 && out_b.total_bytes == 192u * 1024u,
+              "live Hexagon 4 MiB VTCM pins GDN -> RMS_SIGMOID (192 KiB)");
+        CHECK(!htp_dcache_tensor_range(&out_b.slots[0].tens, &ds, &de),
+              "live Hexagon dcache skips RMS_SIGMOID pinned tensor");
+
+        // Zero vtcm_size or tight 4 MiB MUST decline
+        glukp.vtcm_size = 0;
+        memcpy(gops[1].kernel_params, &glukp, sizeof(glukp));
+        htp_vtcm_pin_plan_pair(gops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
+        CHECK(out_b.count == 0, "live Hexagon declines RMS_SIGMOID pin when vtcm_size == 0");
+
+        glukp.vtcm_size = 4u * 1024u * 1024u - 128u * 1024u;
+        memcpy(gops[1].kernel_params, &glukp, sizeof(glukp));
+        htp_vtcm_pin_plan_pair(gops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
+        CHECK(out_b.count == 0, "live Hexagon 4 MiB VTCM declines RMS_SIGMOID pin when tight");
+
+        // WEIGHTED_SUM_SHEXP -> DSV4_HC_POST on 4 MiB VTCM
+        struct htp_op_desc wops[2];
+        memset(wops, 0, sizeof(wops));
+        for (int k = 0; k < 2; ++k) {
+            for (int i = 0; i < HTP_OP_MAX_INPUTS; ++i) wops[k].src[i] = 0xffffu;
+            for (int i = 0; i < HTP_OP_MAX_OUTPUTS; ++i) wops[k].dst[i] = 0xffffu;
+        }
+        wops[0].opcode = HTP_OP_ADD;          wops[0].src[0] = 0; wops[0].dst[0] = 1;
+        wops[0].params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+        wops[1].opcode = HTP_OP_DSV4_HC_POST; wops[1].src[0] = 1; wops[1].dst[0] = 2;
+        struct htp_binary_kernel_params bkp;
+        memset(&bkp, 0, sizeof(bkp));
+        bkp.vtcm_size = 1024u * 1024u;
+        memcpy(wops[0].kernel_params, &bkp, sizeof(bkp));
+        hcp.vtcm_size = 512u * 1024u;
+        memcpy(wops[1].kernel_params, &hcp, sizeof(hcp));
+
+        htp_vtcm_pin_plan_pair(wops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
+        CHECK(out_b.count == 1 && out_b.total_bytes == 192u * 1024u,
+              "live Hexagon 4 MiB VTCM pins WEIGHTED_SUM_SHEXP -> HC_POST (192 KiB)");
+
+        bkp.vtcm_size = 0;
+        memcpy(wops[0].kernel_params, &bkp, sizeof(bkp));
+        htp_vtcm_pin_plan_pair(wops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
+        CHECK(out_b.count == 0, "live Hexagon declines WEIGHTED_SUM_SHEXP pin when vtcm_size == 0");
+
+        bkp.vtcm_size = 4u * 1024u * 1024u - 128u * 1024u;
+        memcpy(wops[0].kernel_params, &bkp, sizeof(bkp));
+        htp_vtcm_pin_plan_pair(wops, 2, 0, tens, 3, 0x90000000u, 4u * 1024u * 1024u, &in_b, &out_b);
+        CHECK(out_b.count == 0, "live Hexagon 4 MiB VTCM declines WEIGHTED_SUM_SHEXP pin when tight");
+    }
+}
+
+// Exact copy of binary-ops.c hvx_wsum_shexp_tok_f32 (with optional res) for Hexagon sim parity + timing
+static __attribute__((noinline)) void sim_hvx_wsum_shexp_tok_f32(
+        float * restrict out,
+        const float * restrict in,
+        const float * restrict w,
+        const float * restrict sh,
+        const float * restrict res,
+        const float sg,
+        uint32_t D,
+        uint32_t K) {
+    const uint32_t n_vecs      = D / 32u;
+    HVX_Vector * restrict vout = (HVX_Vector *) out;
+    const HVX_Vector * restrict xsh  = (const HVX_Vector *) sh;
+    const HVX_Vector * restrict xres = (const HVX_Vector *) res;
+    const HVX_Vector v_sg      = hvx_vec_splat_f32(sg);
+
+    if (K == 8) {
+        const HVX_Vector * restrict x0 = (const HVX_Vector *) (in + (size_t) 0 * D);
+        const HVX_Vector * restrict x1 = (const HVX_Vector *) (in + (size_t) 1 * D);
+        const HVX_Vector * restrict x2 = (const HVX_Vector *) (in + (size_t) 2 * D);
+        const HVX_Vector * restrict x3 = (const HVX_Vector *) (in + (size_t) 3 * D);
+        const HVX_Vector * restrict x4 = (const HVX_Vector *) (in + (size_t) 4 * D);
+        const HVX_Vector * restrict x5 = (const HVX_Vector *) (in + (size_t) 5 * D);
+        const HVX_Vector * restrict x6 = (const HVX_Vector *) (in + (size_t) 6 * D);
+        const HVX_Vector * restrict x7 = (const HVX_Vector *) (in + (size_t) 7 * D);
+        const HVX_Vector w0 = hvx_vec_splat_f32(w[0]);
+        const HVX_Vector w1 = hvx_vec_splat_f32(w[1]);
+        const HVX_Vector w2 = hvx_vec_splat_f32(w[2]);
+        const HVX_Vector w3 = hvx_vec_splat_f32(w[3]);
+        const HVX_Vector w4 = hvx_vec_splat_f32(w[4]);
+        const HVX_Vector w5 = hvx_vec_splat_f32(w[5]);
+        const HVX_Vector w6 = hvx_vec_splat_f32(w[6]);
+        const HVX_Vector w7 = hvx_vec_splat_f32(w[7]);
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector a0   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0[v], w0), Q6_Vqf32_vmpy_VsfVsf(x1[v], w1));
+            HVX_Vector a1   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2[v], w2), Q6_Vqf32_vmpy_VsfVsf(x3[v], w3));
+            HVX_Vector a2   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x4[v], w4), Q6_Vqf32_vmpy_VsfVsf(x5[v], w5));
+            HVX_Vector a3   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x6[v], w6), Q6_Vqf32_vmpy_VsfVsf(x7[v], w7));
+            HVX_Vector s0   = Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1);
+            HVX_Vector s1   = Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3);
+            HVX_Vector moe  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, s1));
+            HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xsh[v], v_sg));
+            HVX_Vector sum  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+            if (xres) {
+                sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum, xres[v]));
+            }
+            vout[v] = sum;
+        }
+    } else {
+        HVX_Vector wv[16];
+        for (uint32_t e = 0; e < K; ++e) wv[e] = hvx_vec_splat_f32(w[e]);
+        for (uint32_t v = 0; v < n_vecs; ++v) {
+            HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(*(const HVX_Vector *) (in + (size_t) v * 32), wv[0]);
+            for (uint32_t e = 1; e < K; ++e) {
+                const HVX_Vector xe = *(const HVX_Vector *) (in + (size_t) e * D + (size_t) v * 32);
+                acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(xe, wv[e]));
+            }
+            HVX_Vector moe  = Q6_Vsf_equals_Vqf32(acc);
+            HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xsh[v], v_sg));
+            HVX_Vector sum  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+            if (xres) {
+                sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum, xres[v]));
+            }
+            vout[v] = sum;
+        }
+    }
+}
+
+static __attribute__((noinline)) void sim_hvx_add_f32(float * restrict dst, const float * restrict a, const float * restrict b, uint32_t D) {
+    HVX_Vector * restrict vd = (HVX_Vector *) dst;
+    const HVX_Vector * restrict va = (const HVX_Vector *) a;
+    const HVX_Vector * restrict vb = (const HVX_Vector *) b;
+    for (uint32_t v = 0; v < D / 32u; ++v) {
+        vd[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(va[v], vb[v]));
+    }
+}
+
+static float g_wsum_in[8 * 2048]  __attribute__((aligned(128)));
+static float g_wsum_sh[2048]      __attribute__((aligned(128)));
+static float g_wsum_res[2048]     __attribute__((aligned(128)));
+static float g_wsum_mid[2048]     __attribute__((aligned(128)));
+static float g_wsum_unfused[2048] __attribute__((aligned(128)));
+static float g_wsum_fused[2048]   __attribute__((aligned(128)));
+static float g_l2_in[128]         __attribute__((aligned(128)));
+static float g_l2_rms[128]        __attribute__((aligned(128)));
+static float g_l2_fused[128]      __attribute__((aligned(128)));
+
+static void bench_5_wsum_shexp_res_and_l2_rms_scale(void) {
+    const uint32_t D = 2048u;
+    const uint32_t ks[2] = { 8u, 4u };
+    float w[8] = { 0.21f, 0.14f, 0.17f, 0.09f, 0.12f, 0.11f, 0.08f, 0.08f };
+    const float sg = 0.63125f;
+
+    for (uint32_t i = 0; i < 8u * D; ++i) g_wsum_in[i] = ((float) ((int) ((i * 73u) % 251u) - 125)) * 0.03125f;
+    for (uint32_t i = 0; i < D; ++i) {
+        g_wsum_sh[i]  = ((float) ((int) ((i * 41u) % 199u) - 99)) * 0.025f;
+        g_wsum_res[i] = ((float) ((int) ((i * 29u) % 173u) - 86)) * 0.04f;
+    }
+
+    for (int ki = 0; ki < 2; ++ki) {
+        const uint32_t K = ks[ki];
+        sim_hvx_wsum_shexp_tok_f32(g_wsum_mid, g_wsum_in, w, g_wsum_sh, NULL, sg, D, K);
+        sim_hvx_add_f32(g_wsum_unfused, g_wsum_mid, g_wsum_res, D);
+        sim_hvx_wsum_shexp_tok_f32(g_wsum_fused, g_wsum_in, w, g_wsum_sh, g_wsum_res, sg, D, K);
+
+        uint32_t max_ulp = 0;
+        double max_unfused_err = 0.0;
+        double max_fp64_err = 0.0;
+        for (uint32_t i = 0; i < D; ++i) {
+            uint32_t bu = 0, bf = 0;
+            memcpy(&bu, &g_wsum_unfused[i], 4);
+            memcpy(&bf, &g_wsum_fused[i], 4);
+            uint32_t ulp = (bu > bf) ? (bu - bf) : (bf - bu);
+            if (ulp > max_ulp) max_ulp = ulp;
+            double uerr = fabs((double) g_wsum_fused[i] - (double) g_wsum_unfused[i]);
+            if (uerr > max_unfused_err) max_unfused_err = uerr;
+            double acc = 0.0;
+            for (uint32_t e = 0; e < K; ++e) acc += (double) g_wsum_in[e * D + i] * (double) w[e];
+            double ref = acc + (double) g_wsum_sh[i] * (double) sg + (double) g_wsum_res[i];
+            double err = fabs((double) g_wsum_fused[i] - ref);
+            if (err > max_fp64_err) max_fp64_err = err;
+        }
+        CHECK(max_unfused_err < 1e-6,
+              "wsum_shexp+res K=%u max_unfused=%.3e (<1e-6, max_ulp=%u)",
+              (unsigned) K, max_unfused_err, (unsigned) max_ulp);
+        CHECK(max_fp64_err < 1e-6, "wsum_shexp+res K=%u max_fp64=%.3e (<1e-6)", (unsigned) K, max_fp64_err);
+
+        // Warmup + timing comparison (unfused 2-pass + L2 flush vs fused 1-pass)
+        uint64_t t0 = hexagon_sim_read_pcycles();
+        sim_hvx_wsum_shexp_tok_f32(g_wsum_mid, g_wsum_in, w, g_wsum_sh, NULL, sg, D, K);
+        hex_l2flush(g_wsum_mid, D * sizeof(float));
+        sim_hvx_add_f32(g_wsum_unfused, g_wsum_mid, g_wsum_res, D);
+        uint64_t cyc_unfused = hexagon_sim_read_pcycles() - t0;
+
+        t0 = hexagon_sim_read_pcycles();
+        sim_hvx_wsum_shexp_tok_f32(g_wsum_fused, g_wsum_in, w, g_wsum_sh, g_wsum_res, sg, D, K);
+        uint64_t cyc_fused = hexagon_sim_read_pcycles() - t0;
+
+        printf("[BENCH] wsum_shexp+res    K=%u D=%u:     unfused=%6llu cyc  fused=%6llu cyc  saved=%6lld cyc (%.2fx) ulp=%u fp64=%.2e\n",
+               (unsigned) K, (unsigned) D,
+               (unsigned long long) cyc_unfused, (unsigned long long) cyc_fused,
+               (long long) (cyc_unfused - cyc_fused),
+               (double) cyc_unfused / (double) (cyc_fused ? cyc_fused : 1u),
+               (unsigned) max_ulp, max_fp64_err);
+    }
+
+    // L2_NORM_RMS_SCALE (rsqrt(sum + eps)) vs RMS_NORM(eps/128)*1/sqrt(128) across normal/tiny/zero vectors
+    const float eps = 1e-6f;
+    const float inv_128 = 1.0f / 128.0f;
+    const float inv_sqrt_128 = 1.0f / sqrtf(128.0f);
+    const float scales[3] = { 1.0f, 1e-4f, 0.0f };
+    double max_l2_err = 0.0;
+    for (int si = 0; si < 3; ++si) {
+        for (uint32_t i = 0; i < 128u; ++i) {
+            g_l2_in[i] = scales[si] * (((float) ((int) ((i * 37u) % 101u) - 50)) * 0.05f);
+        }
+        HVX_Vector v0 = hvx_vmem(g_l2_in +  0u);
+        HVX_Vector v1 = hvx_vmem(g_l2_in + 32u);
+        HVX_Vector v2 = hvx_vmem(g_l2_in + 64u);
+        HVX_Vector v3 = hvx_vmem(g_l2_in + 96u);
+        HVX_Vector sq = Q6_V_vzero();
+        sq = Q6_Vqf32_vadd_Vqf32Vqf32(sq, Q6_Vqf32_vmpy_VsfVsf(v0, v0));
+        sq = Q6_Vqf32_vadd_Vqf32Vqf32(sq, Q6_Vqf32_vmpy_VsfVsf(v1, v1));
+        sq = Q6_Vqf32_vadd_Vqf32Vqf32(sq, Q6_Vqf32_vmpy_VsfVsf(v2, v2));
+        sq = Q6_Vqf32_vadd_Vqf32Vqf32(sq, Q6_Vqf32_vmpy_VsfVsf(v3, v3));
+        HVX_Vector sum = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sq));
+
+        // Standalone RMS_NORM(eps/128) * 1/sqrt(128)
+        HVX_Vector mean = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sum, hvx_vec_splat_f32(inv_128)));
+        HVX_Vector sc_rms = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
+            hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(mean, hvx_vec_splat_f32(eps * inv_128)))),
+            hvx_vec_splat_f32(inv_sqrt_128)));
+        // Fused HTP_GDN_L2_NORM_RMS_SCALE: rsqrt(sum + eps)
+        HVX_Vector sc_fused = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum, hvx_vec_splat_f32(eps))));
+
+        hvx_vmem(g_l2_rms +  0u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0, sc_rms));
+        hvx_vmem(g_l2_rms + 32u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1, sc_rms));
+        hvx_vmem(g_l2_rms + 64u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v2, sc_rms));
+        hvx_vmem(g_l2_rms + 96u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, sc_rms));
+
+        hvx_vmem(g_l2_fused +  0u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v0, sc_fused));
+        hvx_vmem(g_l2_fused + 32u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v1, sc_fused));
+        hvx_vmem(g_l2_fused + 64u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v2, sc_fused));
+        hvx_vmem(g_l2_fused + 96u) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v3, sc_fused));
+
+        for (uint32_t i = 0; i < 128u; ++i) {
+            double err = fabs((double) g_l2_fused[i] - (double) g_l2_rms[i]);
+            if (err > max_l2_err) max_l2_err = err;
+        }
+    }
+    CHECK(max_l2_err < 1e-6, "L2_NORM_RMS_SCALE max_abs_err=%.3e < 1e-6 vs RMS_NORM+SCALE", max_l2_err);
+    printf("[PARITY] L2_NORM_RMS_SCALE vs RMS_NORM+SCALE (normal/tiny/zero): max_abs_err=%.3e\n", max_l2_err);
 }
 
 int main(void) {
@@ -474,6 +738,7 @@ int main(void) {
     bench_2_sgate_sigmoid();
     bench_3_nx_swiglu_and_swiglu_mm();
     bench_4_vtcm_pin_dcache_bypass();
+    bench_5_wsum_shexp_res_and_l2_rms_scale();
 
     if (g_failures) {
         printf("FAIL: test-shexp-vtcm-sim (%d failures)\n", g_failures);

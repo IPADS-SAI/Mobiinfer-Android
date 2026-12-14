@@ -50,7 +50,7 @@ int    opt_opbatch                    = 1024;
 int    opt_opqueue                    = 16;
 int    opt_optrace                    = 0;
 int    opt_oppoll                     = 0;
-int    opt_opfusion                   = 1;
+uint64_t opt_opfusion                   = 1;
 int    opt_rt_repack                  = 0;
 int    opt_fuse_wnorm                 = 1;
 
@@ -122,7 +122,7 @@ struct qsa_mask_case {
     bool         extra_use_view3;
     bool         tag_q4_nf;
     uint32_t     force_flag;
-    int          opfusion_mask;
+    uint64_t     opfusion_mask;
     bool         expect_fuse;
     uint8_t      expect_kernel;
 };

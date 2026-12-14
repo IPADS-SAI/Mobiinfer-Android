@@ -56,7 +56,7 @@ int    opt_opbatch                = 0;
 int    opt_opqueue                = 0;
 int    opt_optrace                = 0;
 int    opt_oppoll                 = 0;
-int    opt_opfusion               = 1;
+uint64_t opt_opfusion               = 1;
 int    opt_rt_repack              = 1;
 int    opt_fuse_wnorm             = 1;
 

@@ -7776,7 +7776,8 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
     const struct htp_tensor * restrict act_up = NULL;
     const bool swiglu_mmid = octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID;
     if (swiglu_mmid) {
-        if (slab && octx->op != HTP_OP_MUL_MAT_ID_SLAB_N && octx->op != HTP_OP_MUL_MAT_ID_CHUNKS) {
+        if (slab && octx->op != HTP_OP_MUL_MAT_ID_SLAB &&
+            octx->op != HTP_OP_MUL_MAT_ID_SLAB_N && octx->op != HTP_OP_MUL_MAT_ID_CHUNKS) {
             return HTP_STATUS_NO_SUPPORT;
         }
         act_up = octx->src[3];
@@ -7833,7 +7834,8 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
                 }
             }
         } else {
-            const int st = htp_mm_slab_table_publish(octx, kparams, src0, octx->src[3], mmctx);
+            const struct htp_tensor * slab_extra = swiglu_mmid ? octx->src[4] : octx->src[3];
+            const int st = htp_mm_slab_table_publish(octx, kparams, src0, slab_extra, mmctx);
             if (st != HTP_STATUS_OK) {
                 htp_mm_slab_table_release(octx);
                 return st;

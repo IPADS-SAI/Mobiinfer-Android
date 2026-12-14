@@ -33,17 +33,24 @@ static bool env_is_zero(const char * name) {
 }
 
 // Mirrors htp_fusion_enabled(HTP_FUSE_GDN_CPY) in ggml/src/ggml-hexagon/htp-fusion.h:
-// unset -> default 1 (all enabled); <=0 -> off; 1 -> all; otherwise bit (1 << 6).
+// unset -> default 1 (all enabled); <=0 -> off; 1 -> all; otherwise bit (1ULL << 6).
 static bool htp_opfusion_gdn_cpy_enabled() {
     const char * v = std::getenv("GGML_HEXAGON_OPFUSION");
     if (v == nullptr || *v == '\0') {
         return true;
     }
-    const int val = std::atoi(v);
-    if (val <= 0) {
+    const char * p = v;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p == '-' || *p == '\0') {
         return false;
     }
-    return val == 1 || (val & (1 << 6)) != 0;
+    const uint64_t val = std::strtoull(p, nullptr, 0);
+    if (val == 0) {
+        return false;
+    }
+    return val == 1 || (val & (1ULL << 6)) != 0;
 }
 
 // Mirrors opt_opfilter in ggml/src/ggml-hexagon/ggml-hexagon.cpp (icase regex of ops to NOT claim).
