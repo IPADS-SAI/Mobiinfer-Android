@@ -119,6 +119,7 @@ class MainActivity : AppCompatActivity() {
     // Whether the resident chat model was loaded with the generate_image tool
     // in its system prompt; null while no model is loaded.
     private var lastSystemPromptHadImageTool: Boolean? = null
+    private var contextRefreshJob: Job? = null
     private var isModelReady = false
     private var isImagePrefilled = false
     private var pendingImageProcessingMs: Long? = null
@@ -495,15 +496,40 @@ class MainActivity : AppCompatActivity() {
     private fun restoreCurrentConversationHistory() {
         val id = currentConversationId ?: return
         pendingRestore = false
-        lifecycleScope.launch(Dispatchers.IO) {
+        if (!::engine.isInitialized) return
+        val prev = contextRefreshJob
+        enableInput(false)
+        contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+            val selfJob = coroutineContext[Job]
             try {
+                prev?.join()
+                if (!engine.isReady) return@launch
                 val turns = ConversationStore.toHistoryTurns(ConversationStore.load(applicationContext, id))
-                if (turns.isEmpty()) return@launch
-                engine.clearContext()
-                engine.restoreConversation(turns)
+                val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                if (turns.isEmpty()) {
+                    val applied = engine.appliedSystemPrompt
+                    val expected = expectedChatSystemPrompt()
+                    if (applied != null && applied != expected) {
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled)
+                        CriticalLog.log("chat", "empty restore refreshed stale system prompt")
+                    }
+                    return@launch
+                }
+                engine.resetAndRestoreConversation(turns)
                 withContext(Dispatchers.Main) { refreshConversationList() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to restore conversation history", e)
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (contextRefreshJob === selfJob &&
+                        engine.isReady &&
+                        generationJob?.isActive != true
+                    ) {
+                        enableInput(true)
+                    }
+                }
             }
         }
     }
@@ -518,18 +544,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearEngineContext() {
         if (!::engine.isInitialized || engine.state.value !is LlamaState.ModelReady) return
-        lifecycleScope.launch(Dispatchers.IO) {
+        val prev = contextRefreshJob
+        enableInput(false)
+        contextRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+            val selfJob = coroutineContext[Job]
             try {
-                engine.clearContext()
-                // clearContext() frees and rebuilds the context, so the system
-                // prompt that was in the old KV cache is gone. Without this the
-                // next turn ran with no instructions at all - which is how a
-                // new conversation lost the image tool.
-                applyChatSystemPrompt()
+                prev?.join()
+                if (!engine.isReady) return@launch
+                val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled)
                 CriticalLog.log("chat", "context cleared and system prompt re-applied")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "clearContext failed", e)
                 CriticalLog.log("chat", "clearContext failed: ${e.javaClass.simpleName}")
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (contextRefreshJob === selfJob &&
+                        engine.isReady &&
+                        generationJob?.isActive != true
+                    ) {
+                        enableInput(true)
+                    }
+                }
             }
         }
     }
@@ -659,12 +697,11 @@ class MainActivity : AppCompatActivity() {
         engine.setSystemPrompt(chatSystemPrompt())
     }
 
-    private fun chatSystemPrompt(): String {
+    private fun expectedChatSystemPrompt(): String {
         val ctx = applicationContext
         val locale = LocaleManager.currentLanguage(ctx).tag
         val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
-        lastSystemPromptHadImageTool = toolEnabled
-        val prompt = SystemPrompts.systemMessage(
+        return SystemPrompts.systemMessage(
             isChinese = locale.startsWith("zh"),
             toolEnabled = toolEnabled,
             defaultWidth = LlamaEngine.getImageGenWidth(ctx),
@@ -672,6 +709,14 @@ class MainActivity : AppCompatActivity() {
             defaultSteps = LlamaEngine.getImageGenSteps(ctx),
             defaultCfg = LlamaEngine.getImageGenCfg(ctx)
         )
+    }
+
+    private fun chatSystemPrompt(): String {
+        val ctx = applicationContext
+        val locale = LocaleManager.currentLanguage(ctx).tag
+        val toolEnabled = LlamaEngine.isImageToolEnabled(ctx)
+        lastSystemPromptHadImageTool = toolEnabled
+        val prompt = expectedChatSystemPrompt()
         // The system prompt is the model's only source of truth about the
         // image tool; "it did not call the tool" is almost always this text
         // not having reached it, so keep a copy in the debug log.
@@ -681,7 +726,7 @@ class MainActivity : AppCompatActivity() {
         // indistinguishable from "the prompt never carried the tool".
         CriticalLog.log(
             "chat",
-            "system prompt built: toolEnabled=$toolEnabled " +
+            "system prompt built: locale=$locale toolEnabled=$toolEnabled " +
                 "hasToolSection=${prompt.contains(ImageTool.NAME)} " +
                 "toolsJson=${SystemPrompts.toolSchemasJson(toolEnabled) != null} " +
                 "chars=${prompt.length}"
@@ -806,9 +851,30 @@ class MainActivity : AppCompatActivity() {
                         isModelReady = true
                         loadedModelId = LlamaEngine.getSelectedModel(applicationContext).id
                         showLoading(false)
-                        enableInput(true)
+                        if (generationJob?.isActive != true && contextRefreshJob?.isActive != true) {
+                            enableInput(true)
+                        }
                         updateUIForModelType()
-                        if (pendingRestore) restoreCurrentConversationHistory()
+                        if (pendingRestore) {
+                            restoreCurrentConversationHistory()
+                        } else {
+                            // Switching UI language restarts MainActivity while keeping the
+                            // singleton LlamaEngine resident. Refresh the KV system prompt
+                            // atomically when the locale prompt no longer matches.
+                            val applied = engine.appliedSystemPrompt
+                            val expected = expectedChatSystemPrompt()
+                            val hasTurns = messages.any {
+                                it is ChatMessage.UserMessage || it is ChatMessage.AiMessage
+                            }
+                            if (!hasTurns &&
+                                contextRefreshJob?.isActive != true &&
+                                generationJob?.isActive != true &&
+                                applied != null &&
+                                applied != expected
+                            ) {
+                                clearEngineContext()
+                            }
+                        }
                     }
                     is LlamaState.ProcessingSystemPrompt,
                     is LlamaState.ProcessingUserPrompt,
@@ -853,9 +919,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** True while a draw or a stream owns the conversation. */
+    /** True while a draw, context refresh, or a stream owns the conversation. */
     private fun isBusy(): Boolean =
-        imageJob?.isActive == true || generationJob?.isActive == true || isInlineModelLoad
+        imageJob?.isActive == true ||
+            generationJob?.isActive == true ||
+            contextRefreshJob?.isActive == true ||
+            isInlineModelLoad
 
     /** Says why a send was not accepted instead of swallowing it. */
     private fun explainBusy() {
@@ -3441,7 +3510,23 @@ class MainActivity : AppCompatActivity() {
         }
         persistCurrentConversation()
 
+        val isFirstUserTurn = messages.count { it is ChatMessage.UserMessage } <= 1
+        val pendingRefresh = contextRefreshJob
         generationJob = lifecycleScope.launch(Dispatchers.Default) {
+            pendingRefresh?.join()
+            if (resetStatsForTextOnlyTurn && isFirstUserTurn) {
+                val expected = expectedChatSystemPrompt()
+                if (engine.appliedSystemPrompt != expected) {
+                    try {
+                        val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
+                        engine.resetContextWithSystemPrompt(chatSystemPrompt(), toolEnabled)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to refresh stale system prompt before send", e)
+                    }
+                }
+            }
             val inferenceStartNs = System.nanoTime()
             if (resetStatsForTextOnlyTurn) engine.resetPerformanceStats()
             var fullResponse = StringBuilder()
