@@ -18,7 +18,7 @@ class ModelInfoDualRepoTest {
         val legacyDraft = root.resolve("models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf")
         legacyDraft.parentFile?.mkdirs()
         legacyDraft.writeText("legacy draft")
-        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km")) {
+        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b")) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
             assertNull(model.missingRequiredDraftFile(root))
@@ -39,6 +39,13 @@ class ModelInfoDualRepoTest {
         assertNotNull(def.draftFileName)
         assertEquals("40ae90499ae02551028e070c6df4d46e168c8dd59444f155f8ec6d1d7754b5ec", def.draftSha256)
         assertEquals(24_855_672_875L, def.totalBytes)
+
+        val q3k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact", q3k.msRepo)
+        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q3k.draftFileName)
+        assertEquals("01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d", q3k.draftSha256)
+        assertTrue(q3k.draftOptionalForInference)
+        assertEquals(28_185_060_621L, q3k.totalBytes)
     }
 
     @Test
