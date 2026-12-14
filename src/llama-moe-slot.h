@@ -51,6 +51,12 @@ public:
     int32_t layer_cached_experts(int32_t layer) const;
     uint64_t layer_generation(int32_t layer) const;
     uint64_t layer_cache_digest(int32_t layer) const;
+    /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
+    /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
+    /// resident in the decode window for `n_rows`). Returns nullptr otherwise.
+    ggml_tensor * layer_dsp_slot_table(int layer, int n_rows) const;
+    uint64_t dsp_fastpath_generation() const;
+    int32_t  dsp_fastpath_layer_count() const;
     size_t release_window_slabs(size_t target_bytes);
     size_t restore_window_slabs(size_t target_bytes);
     int64_t pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);

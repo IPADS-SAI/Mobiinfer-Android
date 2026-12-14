@@ -331,6 +331,7 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     }
     cfg.fadvise_random           = flag("LLAMA_MOE_FADVISE_RANDOM", false);
     cfg.drop_cached_expert_pages = flag("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES", false);
+    cfg.dsp_slot_fastpath        = flag("LLAMA_MOE_DSP_SLOT_FASTPATH", true);
 
     // 2. Prefill & Shared Pool
     cfg.prefill_prefetch    = flag("LLAMA_MOE_PREFILL_PREFETCH", false);

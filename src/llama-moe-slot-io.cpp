@@ -2610,11 +2610,22 @@ void llama_moe_slot_runtime::impl::read_i32_ids(const ggml_tensor * tensor, std:
     const int64_t n_ids = tensor->ne[0];
     const int64_t n_tokens = tensor->ne[1];
     const size_t row_bytes = (size_t) n_ids * sizeof(int32_t);
+    const size_t total_bytes = (size_t) n_tokens * row_bytes;
     ids.resize((size_t) (n_ids * n_tokens));
+    const bool contiguous = tensor->nb[0] == sizeof(int32_t) &&
+                            (n_tokens <= 1 || tensor->nb[1] == row_bytes);
     if (const uint8_t * src = host_data(tensor)) {
+        if (contiguous) {
+            memcpy(ids.data(), src, total_bytes);
+            return;
+        }
         for (int64_t token = 0; token < n_tokens; ++token) {
             memcpy(ids.data() + token * n_ids, src + (size_t) token * tensor->nb[1], row_bytes);
         }
+        return;
+    }
+    if (contiguous) {
+        ggml_backend_tensor_get(tensor, ids.data(), 0, total_bytes);
         return;
     }
     for (int64_t token = 0; token < n_tokens; ++token) {
@@ -2660,13 +2671,24 @@ void llama_moe_slot_runtime::impl::write_i32_ids(ggml_tensor * tensor, const std
     const int64_t n_ids = tensor->ne[0];
     const int64_t n_tokens = tensor->ne[1];
     const size_t row_bytes = (size_t) n_ids * sizeof(int32_t);
+    const size_t total_bytes = (size_t) n_tokens * row_bytes;
     if (ids.size() != (size_t) (n_ids * n_tokens)) {
         throw std::runtime_error("MoE slot id count does not match tensor shape");
     }
+    const bool contiguous = tensor->nb[0] == sizeof(int32_t) &&
+                            (n_tokens <= 1 || tensor->nb[1] == row_bytes);
     if (uint8_t * dst = host_data(tensor)) {
+        if (contiguous) {
+            memcpy(dst, ids.data(), total_bytes);
+            return;
+        }
         for (int64_t token = 0; token < n_tokens; ++token) {
             memcpy(dst + (size_t) token * tensor->nb[1], ids.data() + token * n_ids, row_bytes);
         }
+        return;
+    }
+    if (contiguous) {
+        ggml_backend_tensor_set(tensor, ids.data(), 0, total_bytes);
         return;
     }
     for (int64_t token = 0; token < n_tokens; ++token) {

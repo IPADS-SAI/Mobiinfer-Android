@@ -338,6 +338,7 @@ void llama_moe_slot_runtime::impl::clear_layer_cache(layer_state & st) {
     }
     // expert_to_slot 不能整体清：pending 的专家此时还没登记，所以直接全清是安全的。
     std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
+    invalidate_dsp_fastpath_layer(st);
 }
 
 

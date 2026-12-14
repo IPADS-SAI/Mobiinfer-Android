@@ -392,6 +392,16 @@ target_include_directories(test-moe-env PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJ
 llama_test(test-moe-env)
 set_tests_properties(test-moe-env PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-dsp-slot-fastpath test-moe-dsp-slot-fastpath.cpp ../src/llama-moe-env.cpp)
+target_include_directories(test-moe-dsp-slot-fastpath PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+target_link_libraries(test-moe-dsp-slot-fastpath PRIVATE ggml)
+llama_test(test-moe-dsp-slot-fastpath)
+set_tests_properties(test-moe-dsp-slot-fastpath PROPERTIES TIMEOUT 30)
+
 # T-0326：opbuf 复用位图 64 位 helper（纯头文件）：0/31/32/63 边界、位独立性、
 # 越界索引安全、全 64 位置位/清除。不需要模型、后端或 DSP。
 add_executable(test-opbuf-mask test-opbuf-mask.cpp)

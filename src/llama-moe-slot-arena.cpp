@@ -1633,6 +1633,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
             }
             moe_log("decode-cache: resize %d -> 0 (bank-only)", (int) decode_window);
             drop_decode_window_locked(prof_on ? &prof : nullptr);
+            init_dsp_slot_tables();
             const int64_t t_pub = prof_on ? now_ns() : 0;
             moe_log("decode-cache: bank-only published (generation %llu)",
                     (unsigned long long) window_generation);
@@ -2136,6 +2137,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         }
         const int64_t t_rb = prof_on ? now_ns() : 0;
         drop_decode_window_locked();
+        init_dsp_slot_tables();
         if (prof_on) {
             prof.rollback_ns = now_ns() - t_rb;
             prof.to_w = 0;
@@ -2158,6 +2160,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         }
         const int64_t t_rb = prof_on ? now_ns() : 0;
         drop_decode_window_locked();
+        init_dsp_slot_tables();
         if (prof_on) {
             prof.rollback_ns = now_ns() - t_rb;
             prof.to_w = 0;
@@ -2171,6 +2174,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         t_phase = now_ns();
     }
     }
+    init_dsp_slot_tables();
     moe_log("decode-cache: window %d (K=%d, rows<=%d) published, %.2f MiB in %d arenas, "
             "rebuilt %d layer(s), generation %llu",
             (int) decode_window, (int) prefetch_slots, (int) window_max_rows,
@@ -2613,6 +2617,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_one() {
     }
     const int64_t t_unmap = timing ? now_ns() / 1000 : 0;
     st.k8_missing |= (uint8_t) (1u << g);
+    invalidate_dsp_fastpath_layer(st);
     int evicted = 0;
     for (int s = victim * per; s < (victim + 1) * per; ++s) {
         const int e = st.slot_to_expert[(size_t) s];

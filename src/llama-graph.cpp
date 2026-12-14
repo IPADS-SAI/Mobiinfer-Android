@@ -1535,16 +1535,25 @@ ggml_tensor * llm_graph_context::build_ffn(
 ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp) {
     ggml_tensor * lookahead_next = nullptr;
     ggml_tensor * cur_logits     = nullptr;
-    if (moe_slots && moe_slots->lookahead_prefetch_enabled() &&
+    const bool cur_layer_dsp_fastpath =
+        moe_slots && moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr;
+    if (!cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
         const int horizon = moe_slots->lookahead_horizon();
+        bool all_targets_fastpath = true;
         std::vector<ggml_tensor *> pf_weights;
         pf_weights.reserve((size_t) horizon);
         for (int k = 1; k <= horizon && il + k < end_layer; ++k) {
             if (model.layers[il + k].ffn_gate_inp == nullptr) {
                 break;
             }
+            if (moe_slots->layer_dsp_slot_table(il + k, (int) ubatch.n_tokens) == nullptr) {
+                all_targets_fastpath = false;
+            }
             pf_weights.push_back(model.layers[il + k].ffn_gate_inp);
+        }
+        if (all_targets_fastpath) {
+            pf_weights.clear();
         }
         if (!pf_weights.empty()) {
             if (cur_gate_inp != nullptr) {
@@ -1844,8 +1853,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // after Phase B has ensured every requested expert of layer `il` is resident.
         selected_experts_mm = selected_experts;
     } else if (use_slots) {
-        selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
-        cb(selected_experts_mm, "ffn_moe_slots", il);
+        ggml_tensor * dsp_slot_table = (layer_decode_window && !split_experts)
+            ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
+            : nullptr;
+        if (dsp_slot_table != nullptr) {
+            // Zero-CPU-split DSP fast-path for all-resident layers: translate top-k
+            // expert IDs directly on HTP0 via I32->I32 GGML_OP_GET_ROWS.
+            moe_slots->set_lookahead_pred(nullptr);
+            ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts)
+                ? ggml_reshape_1d(ctx0, selected_experts, n_expert_used * n_tokens)
+                : ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected_experts), n_expert_used * n_tokens);
+            ggml_tensor * mapped = ggml_get_rows(ctx0, dsp_slot_table, flat_ids);
+            selected_experts_mm = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens);
+            cb(selected_experts_mm, "ffn_moe_slots_dsp", il);
+        } else {
+            selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
+            cb(selected_experts_mm, "ffn_moe_slots", il);
+        }
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

@@ -330,6 +330,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     try { init_slot_managers(); init_io_admission(); init_h1_front(); init_prefetch_refresh(); }
     catch (...) { lookahead.stop(); if (io_budget) io_budget->close(); throw; }
     init_shared_pf_routes();
+    init_dsp_slot_tables();
     if (!env.slab_profile.empty()) {
         if (env.slab_profile == "memory") fallback_width_profile = 16;
         else if (env.slab_profile == "balanced") fallback_width_profile = 24;
@@ -1244,6 +1245,7 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
     }
     protected_layer = -1;
     was_window = false;
+    invalidate_all_dsp_fastpath();
     parked.store(true, std::memory_order_release);
     moe_log("park expert memory: %d metal buffer(s)", n_ok);
 }
@@ -1565,7 +1567,7 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
             if (!st.enabled || !st.dec_overlaps_prefill) continue;
             std::lock_guard<std::mutex> lk(st.mutex);
             if (st.manager) st.manager->reset_binding();
-            llama_moe_slot_runtime::impl::clear_layer_cache(st);
+            pimpl->clear_layer_cache(st);
         }
     }
     std::vector<int32_t> pf_all((size_t) pimpl->n_expert);
@@ -1754,6 +1756,152 @@ uint64_t llama_moe_slot_runtime::layer_cache_digest(int32_t layer) const {
     return h == 0 ? 1 : h;
 }
 
+void llama_moe_slot_runtime::impl::init_dsp_slot_tables() {
+    invalidate_all_dsp_fastpath();
+    for (auto & st : layers) {
+        st.dsp_slot_table = nullptr;
+    }
+    dsp_slot_buf.reset();
+    dsp_slot_ctx.reset();
+    if (!env.dsp_slot_fastpath || decode_window <= 0 || n_expert <= 0 ||
+        shared_decode_cache || direct_buft || matmul_split > 0) {
+        return;
+    }
+    size_t n_eligible = 0;
+    ggml_backend_buffer_type_t target_buft = nullptr;
+    for (const auto & st : layers) {
+        if (!st.enabled || st.window_width < n_expert || st.dec_bindings.empty()) {
+            continue;
+        }
+        const auto * wt = st.dec_bindings.front().tensor;
+        if (!wt || !wt->buffer) {
+            continue;
+        }
+        if (!target_buft) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(wt->buffer);
+            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            target_buft = dev ? ggml_backend_dev_buffer_type(dev) : buft;
+        }
+        ++n_eligible;
+    }
+    if (n_eligible == 0 || !target_buft) {
+        return;
+    }
+    dsp_slot_ctx.reset(ggml_init({ggml_tensor_overhead() * (n_eligible + 2), nullptr, true}));
+    if (!dsp_slot_ctx) {
+        return;
+    }
+    for (size_t il = 0; il < layers.size(); ++il) {
+        auto & st = layers[il];
+        if (!st.enabled || st.window_width < n_expert || st.dec_bindings.empty()) {
+            continue;
+        }
+        ggml_tensor * tbl = ggml_new_tensor_2d(dsp_slot_ctx.get(), GGML_TYPE_I32, 1, n_expert);
+        ggml_format_name(tbl, "moe_dsp_slot_table.%zu", il);
+        st.dsp_slot_table = tbl;
+    }
+    dsp_slot_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dsp_slot_ctx.get(), target_buft));
+    if (!dsp_slot_buf) {
+        for (auto & st : layers) {
+            st.dsp_slot_table = nullptr;
+        }
+        dsp_slot_ctx.reset();
+        return;
+    }
+    std::vector<int32_t> init_neg((size_t) n_expert, -1);
+    for (auto & st : layers) {
+        if (st.dsp_slot_table) {
+            ggml_backend_tensor_set(st.dsp_slot_table, init_neg.data(), 0,
+                                    (size_t) n_expert * sizeof(int32_t));
+        }
+    }
+    moe_log("dsp-slot-fastpath: allocated %zu per-layer I32 slot table(s) (%zu KiB total)",
+            n_eligible, (n_eligible * (size_t) n_expert * sizeof(int32_t) + 1023) / 1024);
+}
+
+void llama_moe_slot_runtime::impl::invalidate_dsp_fastpath_layer(layer_state & st) {
+    if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+        dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
+    bool any = false;
+    for (auto & st : layers) {
+        if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+            any = true;
+        }
+    }
+    if (any) {
+        dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    }
+}
+
+bool llama_moe_slot_runtime::impl::try_activate_dsp_fastpath_locked(layer_state & st, int layer) {
+    if (!env.dsp_slot_fastpath || !st.dsp_slot_table ||
+        decode_window <= 0 || n_expert <= 0 ||
+        st.window_width < n_expert || st.k8_missing != 0 || st.slab_released ||
+        shared_decode_cache || direct_buft || matmul_split > 0) {
+        return false;
+    }
+    std::vector<int32_t> table((size_t) n_expert, -1);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        const int32_t slot = st.manager ? st.manager->resident_slot(e)
+                                        : st.expert_to_slot[(size_t) e];
+        if (slot < 0 || slot >= st.window_width || !st.window_slot_backed(slot)) {
+            return false;
+        }
+        table[(size_t) e] = slot;
+    }
+    ggml_backend_tensor_set(st.dsp_slot_table, table.data(), 0,
+                            (size_t) n_expert * sizeof(int32_t));
+    st.dsp_fastpath_ready.store(true, std::memory_order_release);
+    dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+    moe_log("dsp-slot-fastpath: layer=%d graduated (all %d experts resident in W=%d)",
+            layer, (int) n_expert, (int) st.window_width);
+    return true;
+}
+
+ggml_tensor * llama_moe_slot_runtime::layer_dsp_slot_table(int layer, int n_rows) const {
+    if (!pimpl || !pimpl->env.dsp_slot_fastpath ||
+        pimpl->decode_window <= 0 || n_rows <= 0 || n_rows > pimpl->window_max_rows ||
+        !pimpl->was_window.load(std::memory_order_acquire) ||
+        pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
+        layer < 0 || layer >= (int) pimpl->layers.size()) {
+        return nullptr;
+    }
+    const auto & st = pimpl->layers[(size_t) layer];
+    if (!st.enabled || st.slab_released || st.k8_missing != 0 ||
+        st.window_width < pimpl->n_expert ||
+        !st.dsp_fastpath_ready.load(std::memory_order_acquire) ||
+        !st.dsp_slot_table) {
+        return nullptr;
+    }
+    return st.dsp_slot_table;
+}
+
+uint64_t llama_moe_slot_runtime::dsp_fastpath_generation() const {
+    if (!pimpl) {
+        return 0;
+    }
+    const uint64_t gen = pimpl->dsp_fastpath_gen.load(std::memory_order_acquire);
+    const uint64_t win = pimpl->was_window.load(std::memory_order_acquire) ? 1ULL : 0ULL;
+    return (gen << 1) | win;
+}
+
+int32_t llama_moe_slot_runtime::dsp_fastpath_layer_count() const {
+    if (!pimpl) {
+        return 0;
+    }
+    int32_t count = 0;
+    for (const auto & st : pimpl->layers) {
+        if (st.dsp_fastpath_ready.load(std::memory_order_acquire) && st.dsp_slot_table) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 bool llama_moe_slot_runtime::resize_decode_window(int width) {
     if (pimpl->chunk_paging || !pimpl->suspended_layer_width.empty()) {
         moe_log("chunk-paging: geometry resize rejected (paging owns the chunk table)");
@@ -1937,10 +2085,20 @@ void llama_moe_slot_runtime::process(
             slot_ids ? (long long) slot_ids->ne[1] : -1));
     }
 
-    // 先把 slot_ids 写成全 0：下面任何一步 throw（run_graph_op 会吞掉异常、图继续跑）
-    // 都不能让 DSP 拿着上一个 token 的旧槽号去读 bank。形状已在上面校验过。
-    // ensure_unparked() 自己也会 throw（Metal unpark 失败），所以排在安全写之后。
-    pimpl->write_safe_slot_ids(slot_ids);
+    // Lazy exception-safety guard: only zero-fill slot_ids if process() exits
+    // abnormally without committing valid slot_ids (run_graph_op swallows
+    // exceptions, so DSP must never read stale slot IDs on error). Avoids 40
+    // redundant memset+memcpy passes per decode step on the normal hit path.
+    struct safe_slot_guard {
+        llama_moe_slot_runtime::impl * impl_ptr;
+        ggml_tensor * dst;
+        bool committed = false;
+        ~safe_slot_guard() {
+            if (!committed) {
+                try { impl_ptr->write_safe_slot_ids(dst); } catch (...) {}
+            }
+        }
+    } safe_slots{pimpl.get(), slot_ids, false};
     pimpl->ensure_unparked();
 
     if (layer == pimpl->first_moe_layer) {
@@ -2090,6 +2248,7 @@ void llama_moe_slot_runtime::process(
                 auto & old = pimpl->layers[il];
                 if (!old.manager || !old.dec_overlaps_prefill) continue;
                 std::lock_guard<std::mutex> reset(old.mutex); old.manager->reset_binding();
+                pimpl->invalidate_dsp_fastpath_layer(old);
                 auto c = trace_context; c.layer = (int32_t) il; c.binding = old.manager->binding_generation(); c.domain = "window";
                 pimpl->handoff_trace.emit("BINDING_RESET", c);
             }
@@ -2172,11 +2331,11 @@ void llama_moe_slot_runtime::process(
                 continue;
             }
             std::lock_guard<std::mutex> lk(st.mutex);
-            llama_moe_slot_runtime::impl::clear_layer_cache(st);
+            pimpl->clear_layer_cache(st);
         }
         // 当前层自己在锁内清（不用再锁）
         if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
-            llama_moe_slot_runtime::impl::clear_layer_cache(state);
+            pimpl->clear_layer_cache(state);
         }
 
         // 缓存预热：窗口刚开、缓存刚清空（每轮生成都会走到这里一次）。
@@ -2201,7 +2360,7 @@ void llama_moe_slot_runtime::process(
     // 阶段判据必须是 `window_mode` 而不是 `decode`：投机验证（批宽 = n_max+1）与
     // 单 token decode 属于**同一个阶段**，它们之间不能清缓存 —— 否则窗口每步都被
     // 清空，跨轮复用无从谈起（实测那样会让窗口命中率归零）。
-    pimpl->was_window = phase_window;
+    pimpl->was_window.store(phase_window, std::memory_order_release);
 
     auto * shared_decode = decode ? pimpl->shared_decode_cache.get() : nullptr;
     if (shared_decode) {
@@ -2209,7 +2368,7 @@ void llama_moe_slot_runtime::process(
     } else if (pimpl->shared_bank && !window_mode) {
         pimpl->clear_shared_decode();
         if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
-            llama_moe_slot_runtime::impl::clear_layer_cache(state);
+            pimpl->clear_layer_cache(state);
         }
         if (pimpl->shared_decode_cache && n_rows > 1 && !pimpl->warned_multi_row_shared) {
             pimpl->warned_multi_row_shared = true;
@@ -2243,6 +2402,7 @@ void llama_moe_slot_runtime::process(
     }
 
     int32_t resident_at_lookup = 0;
+    int n_unique_requested = 0;
     for (size_t i = 0; i < count; ++i) {
         if (experts[i] < 0 || experts[i] >= pimpl->n_expert) {
             throw std::runtime_error("MoE expert id is out of range");
@@ -2255,6 +2415,7 @@ void llama_moe_slot_runtime::process(
         }
         if (pimpl->handoff_trace.enabled()) pimpl->handoff_trace.emit("DEMAND_ROUTE", trace_context, experts[i], -1, (int32_t) i);
         if (!requested[(size_t) experts[i]]) {
+            ++n_unique_requested;
             if (managed) {
                 state.requests[(size_t) experts[i]] = {};
                 resident_at_lookup += state.manager->resident_slot(experts[i]) >= 0 ? 1 : 0;
@@ -2456,6 +2617,7 @@ void llama_moe_slot_runtime::process(
         {
             const int64_t t0 = now_ns();
             pimpl->write_i32_ids(slot_ids, ids_a);
+            safe_slots.committed = true;
             pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
         }
 
@@ -2625,6 +2787,7 @@ void llama_moe_slot_runtime::process(
         {
             const int64_t t0 = now_ns();
             pimpl->write_i32_ids(slot_ids, slots);
+            safe_slots.committed = true;
             pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
         }
 
@@ -3025,12 +3188,7 @@ void llama_moe_slot_runtime::process(
         }
         needed_trace.needed_count = (int32_t) io_needed_count;
     }
-    int n_unique = 0;
-    for (int32_t expert = 0; expert < pimpl->n_expert; ++expert) {
-        if (requested[expert]) {
-            n_unique++;
-        }
-    }
+    const int n_unique = n_unique_requested;
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
     if (pimpl->direct_buft && pimpl->direct_small) pimpl->route_resident_experts(layer, pending);
@@ -3176,6 +3334,11 @@ void llama_moe_slot_runtime::process(
     if (window_mode && !managed) {
         state.protected_experts = requested;
         pimpl->protected_layer = layer;
+    }
+    if (window_mode && pimpl->env.dsp_slot_fastpath &&
+        state.window_width >= pimpl->n_expert &&
+        !state.dsp_fastpath_ready.load(std::memory_order_relaxed)) {
+        pimpl->try_activate_dsp_fastpath_locked(state, layer);
     }
     if (window_mode) {
         process_lock.release();
@@ -3334,8 +3497,11 @@ void llama_moe_slot_runtime::process(
                     }
                 }
             }
-            if (skip_shrunk_prefetch) {
-                // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk.
+            if (skip_shrunk_prefetch ||
+                (target >= 0 && (size_t) target < pimpl->layers.size() &&
+                 pimpl->layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire))) {
+                // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
+                // or when the target layer is already 100% resident on the DSP fast-path.
             } else if (refresh_far || refresh_near) {
                 // An empty need_read still closes/refines the near stage. The
                 // manager is authoritative for coalesced/Loading/Resident IDs.
@@ -3577,6 +3743,7 @@ void llama_moe_slot_runtime::process(
     {
         const int64_t t0 = now_ns();
         pimpl->write_i32_ids(slot_ids, slots);
+        safe_slots.committed = true;
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
     if (shared_decode) {

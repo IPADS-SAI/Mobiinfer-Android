@@ -1745,6 +1745,7 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
 /// 直接索引的），见 exps/.../p2-feasibility.md；正确实现需要层内 slab（P2 正式版）。
 size_t llama_moe_slot_runtime::impl::release_window_slabs(size_t target_bytes) {
     if (chunk_pool_share_slots && !was_window) return 0;
+    invalidate_all_dsp_fastpath();
     if (chunk_paging) {
         if (decode_active.load(std::memory_order_relaxed) != 0) {
             return 0;
