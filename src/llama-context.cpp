@@ -4027,6 +4027,144 @@ int32_t llama_context::dflash_selector_decode_chain(
     return n_out;
 }
 
+int32_t llama_context::dflash_selector_score_step(
+        int32_t       block_idx,
+        int32_t       step_pos,
+        llama_token   pred_token,
+        llama_token * out_tokens,
+        float       * out_scores,
+        int32_t       max_k) {
+    if (dflash_sel.async_pending) {
+        synchronize();
+        dflash_sel.async_pending = false;
+    }
+
+    if (!dflash_sel.valid) {
+        return -1;
+    }
+    if (out_tokens == nullptr || out_scores == nullptr || max_k <= 0) {
+        return 0;
+    }
+    if (block_idx < 0 || block_idx >= dflash_sel.n_blocks) {
+        return -1;
+    }
+    if (step_pos <= 0 || step_pos >= dflash_sel.block_size) {
+        return 0;
+    }
+
+    const int32_t rel = step_pos - dflash_sel.pos_offset;
+    if (rel < 0 || rel >= dflash_sel.sel_per_block) {
+        return 0;
+    }
+
+    const ggml_tensor * prev_t = model.dflash_selector_prev;
+    const ggml_tensor * next_t = model.dflash_selector_next;
+    if (prev_t == nullptr || next_t == nullptr ||
+        prev_t->data == nullptr || next_t->data == nullptr ||
+        prev_t->extra != nullptr || next_t->extra != nullptr) {
+        return -1;
+    }
+
+    const int32_t top_k = (int32_t) model.hparams.dflash_selector_top_k;
+    const int32_t rank  = (int32_t) model.hparams.dflash_selector_rank;
+    if (top_k <= 0 || rank <= 0 || prev_t->ne[0] != rank || next_t->ne[0] != rank) {
+        return -1;
+    }
+    if (pred_token < 0 || pred_token >= prev_t->ne[1]) {
+        return -1;
+    }
+
+    const int32_t * shortlist = nullptr;
+    int64_t n_shortlist = 0;
+    if (model.dflash_shortlist_ids != nullptr) {
+        if (model.dflash_shortlist_ids->data == nullptr ||
+            model.dflash_shortlist_ids->extra != nullptr ||
+            model.dflash_shortlist_ids->type != GGML_TYPE_I32) {
+            return -1;
+        }
+        shortlist   = (const int32_t *) model.dflash_shortlist_ids->data;
+        n_shortlist = model.dflash_shortlist_ids->ne[0];
+    }
+
+    auto & prev_buf = dflash_sel.prev_buf;
+    auto & next_buf = dflash_sel.next_buf;
+    auto & cond_buf = dflash_sel.cond_buf;
+    prev_buf.resize(rank);
+    next_buf.resize(rank);
+    cond_buf.resize(rank);
+
+    const float scale = dflash_sel.logit_scale != 0.0f ? dflash_sel.logit_scale : 1.0f;
+    const uint8_t * next_base = (const uint8_t *) next_t->data;
+    const size_t    next_nb1  = next_t->nb[1];
+#if defined(__aarch64__)
+    const uint8_t * prev_base = (const uint8_t *) prev_t->data;
+    const size_t    prev_nb1  = prev_t->nb[1];
+    const bool prev_fast_q8_0 = (prev_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+    const bool next_fast_q8_0 = (next_t->type == GGML_TYPE_Q8_0) && ((rank & 31) == 0);
+#endif
+
+    const size_t sel_idx = (size_t) block_idx * dflash_sel.sel_per_block + (size_t) rel;
+    const int32_t * cand_row  = dflash_sel.cand .data() + sel_idx * (size_t) top_k;
+    const float   * unary_row = dflash_sel.unary.data() + sel_idx * (size_t) top_k;
+    const float   * gate_row  = dflash_sel.gate .data() + sel_idx * (size_t) rank;
+
+    const int32_t n_emit = std::min<int32_t>(top_k, max_k);
+    for (int32_t k = 0; k < n_emit; ++k) {
+        int32_t tok_id = cand_row[k];
+        if (shortlist != nullptr) {
+            if (tok_id < 0 || tok_id >= n_shortlist) {
+                return -1;
+            }
+            tok_id = shortlist[tok_id];
+        }
+        if (tok_id < 0 || tok_id >= next_t->ne[1]) {
+            return -1;
+        }
+        out_tokens[k] = (llama_token) tok_id;
+    }
+    for (int32_t k = 0; k < n_emit && k < 3; ++k) {
+        dflash_sel_prefetch_row(next_base + (size_t) out_tokens[k] * next_nb1, next_nb1);
+    }
+
+#if defined(__aarch64__)
+    if (prev_fast_q8_0) {
+        dflash_sel_mul_q8_0_f32(cond_buf.data(), prev_base + (size_t) pred_token * prev_nb1, gate_row, rank);
+    } else {
+        const float * prev_f32 = dflash_sel_dequant_row(prev_t, (int32_t) pred_token, prev_buf);
+        int32_t d = 0;
+        for (; d + 4 <= rank; d += 4) {
+            vst1q_f32(cond_buf.data() + d, vmulq_f32(vld1q_f32(prev_f32 + d), vld1q_f32(gate_row + d)));
+        }
+        for (; d < rank; ++d) {
+            cond_buf[d] = prev_f32[d] * gate_row[d];
+        }
+    }
+#else
+    const float * prev_f32 = dflash_sel_dequant_row(prev_t, (int32_t) pred_token, prev_buf);
+    for (int32_t d = 0; d < rank; ++d) {
+        cond_buf[d] = prev_f32[d] * gate_row[d];
+    }
+#endif
+
+    for (int32_t k = 0; k < n_emit; ++k) {
+        if (k + 3 < n_emit) {
+            dflash_sel_prefetch_row(next_base + (size_t) out_tokens[k + 3] * next_nb1, next_nb1);
+        }
+        const int32_t tok_id = (int32_t) out_tokens[k];
+#if defined(__aarch64__)
+        const float dot = next_fast_q8_0
+            ? dflash_sel_dot_q8_0_f32(cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank)
+            : dflash_sel_dot_f32(cond_buf.data(), dflash_sel_dequant_row(next_t, tok_id, next_buf), rank);
+        out_scores[k] = dot + unary_row[k] * scale;
+#else
+        const float * next_f32 = dflash_sel_dequant_row(next_t, tok_id, next_buf);
+        out_scores[k] = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
+#endif
+    }
+
+    return n_emit;
+}
+
 void llama_context::output_reorder() {
     const uint64_t n_vocab = model.vocab.n_tokens();
     const uint64_t n_embd  = model.hparams.n_embd;
@@ -6752,6 +6890,21 @@ int32_t llama_dflash_selector_decode_chain_ex(
     }
     return ctx->dflash_selector_decode_chain(
             block_idx, anchor_token, p_min, out_tokens, max_tokens, n_base, p_min_ext);
+}
+
+int32_t llama_dflash_selector_score_step(
+        llama_context * ctx,
+        int32_t         block_idx,
+        int32_t         step_pos,
+        llama_token     pred_token,
+        llama_token   * out_tokens,
+        float         * out_scores,
+        int32_t         max_k) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+    return ctx->dflash_selector_score_step(
+            block_idx, step_pos, pred_token, out_tokens, out_scores, max_k);
 }
 
 void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable) {

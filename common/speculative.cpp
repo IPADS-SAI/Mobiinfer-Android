@@ -215,6 +215,15 @@ struct common_speculative_impl {
 
     virtual bool process(const llama_batch & batch) = 0;
 
+    // Optional row-gathered variant of process(): `src_rows[0..batch.n_tokens-1]` maps each row
+    // in `batch` to its row index in the most recent target llama_decode() output embeddings
+    // (used by DDTree to gather non-contiguous winning-path rows without encoding rejected branches).
+    virtual bool process_rows(const llama_batch & batch, const int32_t * /*src_rows*/) {
+        return process(batch);
+    }
+
+    virtual void record_ddtree_branch_win() {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -840,6 +849,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        return process_rows(batch_in, nullptr);
+    }
+
+    bool process_rows(const llama_batch & batch_in, const int32_t * src_rows) override {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -881,8 +894,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 GGML_ABORT("EAGLE3: target layer %d input not extracted.", target_layer_ids[k]);
             }
             for (int32_t i = 0; i < n_tokens; ++i) {
+                const int32_t feat_row = src_rows ? src_rows[i] : i;
+                GGML_ASSERT(feat_row >= 0);
                 float * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                const float * src = layer + (size_t) i * n_embd_tgt;
+                const float * src = layer + (size_t) feat_row * n_embd_tgt;
                 std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
             }
         }
@@ -1180,6 +1195,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_speculative_ngram_config                 ngram_cfg;
     std::vector<common_speculative_ngram_state>     ngram_state;
     std::vector<uint8_t>                            ngram_last_step;
+
+    // Conditional Dynamic DDTree (LLAMA_SPEC_DDTREE, default OFF)
+    common_speculative_ddtree_config                ddtree_cfg;
+    bool                                            ddtree_active = false;
+    common_speculative_ddtree_stats                 ddtree_stats;
 
     // per-instance cached env flags (evaluated once in constructor, avoiding per-step getenv)
     bool use_fused_inject_cfg = true;
@@ -1692,6 +1712,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     ngram_cfg.effective_min_draft(), ngram_cfg.effective_window_pow2(),
                     ngram_cfg.cooldown_steps, ngram_cfg.require_unique ? 1 : 0);
         }
+
+        // Configure Stage-3 Conditional Dynamic DDTree (default OFF, gated on LLAMA_SPEC_DDTREE=1).
+        ddtree_cfg = common_speculative_resolve_ddtree_config(this->params);
+        if (ddtree_cfg.enabled) {
+            if (a4_armed) {
+                LOG_WRN("%s: LLAMA_SPEC_DDTREE=1 ignored because G2-A4 pool mode is active\n", __func__);
+            } else if (!selector_top_k) {
+                LOG_WRN("%s: LLAMA_SPEC_DDTREE=1 requested on non-selector draft model; keeping linear chain drafting\n",
+                        __func__);
+            } else if (common_speculative_ddtree::can_use_single_seq_tree(
+                    model_tgt, ctx_tgt, ddtree_cfg.effective_max_rows())) {
+                ddtree_active = true;
+                if (adapt_len_cfg.enabled) {
+                    LOG_INF("%s: LLAMA_SPEC_DDTREE=1 + LLAMA_SPEC_ADAPTIVE_LEN=1 both set; "
+                            "DDTree takes precedence on DFlash2 steps (adaptive-len bypassed during tree expansion)\n",
+                            __func__);
+                }
+                LOG_INF("%s: - DFlash2 DDTree active: max_rows=%d, temp=%.2f, top_k=%d, max_depth=%d, min_prob=%.3f\n",
+                        __func__, ddtree_cfg.effective_max_rows(), (double) ddtree_cfg.effective_temp(),
+                        ddtree_cfg.effective_top_k(), ddtree_cfg.effective_max_depth(),
+                        (double) ddtree_cfg.min_cum_prob);
+            }
+        }
         ctx_guard_suspended.assign(n_seq, false);
 
         a4_guard.committed = true;
@@ -1796,6 +1839,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        return process_rows(batch_in, nullptr);
+    }
+
+    bool process_rows(const llama_batch & batch_in, const int32_t * src_rows) override {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -1893,8 +1940,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t batch_row = i_batch_beg[seq_id] + offset + i;
+                        const int32_t feat_row  = src_rows ? src_rows[batch_row] : batch_row;
+                        GGML_ASSERT(feat_row >= 0);
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const float * src = layer + (size_t) feat_row * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
@@ -2539,6 +2589,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             ngram_last_step[seq_id] = 0;
+            if (dp.ddtree_result != nullptr) {
+                dp.ddtree_result->clear();
+            }
             if (!dp.drafting) {
                 continue;
             }
@@ -2864,6 +2917,126 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
                 const int32_t max_emit    = std::min<int32_t>(std::max<int32_t>(0, n_block_tokens - 1), plan.n_max);
+
+                if (ddtree_active && dp.ddtree_result != nullptr && max_emit >= 1) {
+                    const llama_model * model_tgt = llama_get_model(params.ctx_tgt);
+                    int32_t row_cap = std::min<int32_t>({ ddtree_cfg.effective_max_rows(), 8, max_emit + 1 });
+                    if (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
+                        row_cap = std::min<int32_t>(row_cap, (int32_t) llama_n_rs_seq(params.ctx_tgt) + 1);
+                    }
+                    if (row_cap >= 2) {
+                        common_speculative_ddtree_config step_cfg = ddtree_cfg;
+                        step_cfg.max_rows  = row_cap;
+                        step_cfg.max_depth = std::min<int32_t>(ddtree_cfg.effective_max_depth(), max_emit);
+
+                        auto & tree = *dp.ddtree_result;
+                        const float temp = step_cfg.effective_temp();
+                        const int32_t top_k = step_cfg.effective_top_k();
+
+                        std::vector<llama_token> step_toks((size_t) selector_top_k);
+                        std::vector<float>       step_scores((size_t) selector_top_k);
+
+                        // Prefer direct host selector (LLAMA_Q4_DFLASH_SEL_CPU=1) to avoid the 35-node
+                        // HTP->CPU graph split; fall back to device lattice (t_h_pre_norm) when unavailable.
+                        std::vector<llama_token> probe_toks((size_t) selector_top_k);
+                        std::vector<float>       probe_scores((size_t) selector_top_k);
+                        const int32_t n_probe = llama_dflash_selector_score_step(
+                                ctx_dft, a4_block_idx[seq_id], /*step_pos=*/1, dp.id_last,
+                                probe_toks.data(), probe_scores.data(), selector_top_k);
+
+                        bool expanded = false;
+                        if (n_probe >= 0) {
+                            expanded = true;
+                            tree.expand_conditional(dp.id_last, step_cfg,
+                                [&](int32_t child_depth, llama_token parent_tok, int32_t,
+                                    std::vector<common_speculative_ddtree_cand> & out) {
+                                    if (child_depth <= 0 || child_depth > max_emit) {
+                                        return;
+                                    }
+                                    if (child_depth == 1 && parent_tok == dp.id_last) {
+                                        if (n_probe > 0) {
+                                            common_speculative_ddtree_topk_from_subset(
+                                                probe_toks.data(), probe_scores.data(), n_probe, temp, top_k, out);
+                                        }
+                                        return;
+                                    }
+                                    const int32_t nk = llama_dflash_selector_score_step(
+                                            ctx_dft, a4_block_idx[seq_id], child_depth, parent_tok,
+                                            step_toks.data(), step_scores.data(), selector_top_k);
+                                    if (nk > 0) {
+                                        common_speculative_ddtree_topk_from_subset(
+                                            step_toks.data(), step_scores.data(), nk, temp, top_k, out);
+                                    }
+                                });
+                        } else {
+                            const float * lattice = llama_get_embeddings_pre_norm(ctx_dft);
+                            if (lattice && llama_pre_norm_valid(ctx_dft)) {
+                                expanded = true;
+                                const int32_t lim = std::min<int32_t>(n_block_tokens, max_emit + 1);
+                                tree.expand_conditional(dp.id_last, step_cfg,
+                                    [&](int32_t child_depth, llama_token parent_tok, int32_t,
+                                        std::vector<common_speculative_ddtree_cand> & out) {
+                                        if (child_depth <= 0 || child_depth >= lim) {
+                                            return;
+                                        }
+                                        int32_t pred_rank = 0;
+                                        if (child_depth >= 2) {
+                                            const float * prev_row = lattice + (size_t) (beg + child_depth - 1) * n_embd_dec;
+                                            pred_rank = -1;
+                                            for (int32_t k = 0; k < selector_top_k; ++k) {
+                                                if ((llama_token) prev_row[k] == parent_tok) {
+                                                    pred_rank = k;
+                                                    break;
+                                                }
+                                            }
+                                            if (pred_rank < 0) {
+                                                return;
+                                            }
+                                        }
+                                        const float * row = lattice + (size_t) (beg + child_depth) * n_embd_dec;
+                                        const float * scores = row + selector_top_k + (size_t) pred_rank * selector_top_k;
+                                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                                            step_toks[(size_t) k] = (llama_token) row[k];
+                                        }
+                                        common_speculative_ddtree_topk_from_subset(
+                                            step_toks.data(), scores, selector_top_k, temp, top_k, out);
+                                    });
+                            } else {
+                                LOG_WRN("%s: DFlash2 DDTree got neither host selector nor valid lattice; skipping draft\n", __func__);
+                                tree.clear();
+                                continue;
+                            }
+                        }
+
+                        if (expanded) {
+                            ddtree_stats.n_calls++;
+                            ddtree_stats.n_total_nodes  += (uint64_t) tree.size();
+                            ddtree_stats.n_total_leaves += (uint64_t) tree.n_leaves();
+
+                            if (tree.size() <= 1) {
+                                tree.clear();
+                                result.clear();
+                            } else if (tree.n_leaves() == 1) {
+                                // Zero-overhead pure-chain fast path: clear tree so server-context takes the
+                                // existing linear q4_fused_verify path (tree_verify = false, 0.00 ms tree overhead).
+                                ddtree_stats.n_chain_fastpath++;
+                                result = tree.extract_primary_chain();
+                                tree.clear();
+                            } else {
+                                // Genuine branching tree (n_leaves() > 1): expose tree in *dp.ddtree_result
+                                // and populate *dp.result with draft tokens [1..m-1] for uniform bookkeeping.
+                                ddtree_stats.n_tree_steps++;
+                                result.clear();
+                                result.reserve((size_t) tree.n_draft_nodes());
+                                for (int32_t u = 1; u < tree.size(); ++u) {
+                                    result.push_back(tree.nodes[(size_t) u].token);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 const int32_t call_max_emit = adapt_len_cfg.enabled
                     ? std::min<int32_t>(max_emit, adapt_len_cfg.effective_max_draft(max_emit))
                     : max_emit;
@@ -3203,8 +3376,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return defer_process_cfg;
     }
 
+    void record_ddtree_branch_win() override {
+        ddtree_stats.n_branch_accepted++;
+    }
+
     void print_extra_stats() const override {
         const char * name = is_dspark ? "draft-dspark" : "draft-dflash";
+        if (ddtree_stats.n_calls > 0) {
+            const double chain_pct = 100.0 * (double) ddtree_stats.n_chain_fastpath / (double) ddtree_stats.n_calls;
+            const double avg_nodes = (double) ddtree_stats.n_total_nodes / (double) ddtree_stats.n_calls;
+            const double avg_leaves = (double) ddtree_stats.n_total_leaves / (double) ddtree_stats.n_calls;
+            LOG_INF("statistics %16s: ddtree calls=%" PRIu64 " chain_fastpath=%" PRIu64 " (%.1f%%) "
+                    "tree_steps=%" PRIu64 " avg_nodes=%.2f avg_leaves=%.2f branch_wins=%" PRIu64 "\n",
+                    name,
+                    ddtree_stats.n_calls, ddtree_stats.n_chain_fastpath, chain_pct,
+                    ddtree_stats.n_tree_steps, avg_nodes, avg_leaves, ddtree_stats.n_branch_accepted);
+        }
         if (adapt_len_cfg.enabled && adapt_len_stats.n_calls > 0) {
             LOG_INF("statistics %16s: adaptive-len calls=%" PRIu64 " trunc=%" PRIu64 " avg_k=%.2f rows_saved=%.1f%%\n",
                     name,
@@ -3360,6 +3547,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        return process_rows(batch_in, nullptr);
+    }
+
+    bool process_rows(const llama_batch & batch_in, const int32_t * src_rows) override {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -3406,16 +3597,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // TODO:this is generally true, but would be nice to assert it
         {
             const float * h_tgt = llama_get_embeddings_pre_norm(ctx_tgt);
-            std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens-1));
-
-            //{
-            //    // string with seq_ids in the batch
-            //    std::stringstream ss;
-            //    for (int i = 0; i < n_tokens; ++i) {
-            //        ss << batch_in.seq_id[i][0] << ",";
-            //    }
-            //    LOG_WRN("%s: batch_in.seq_id = %s\n", __func__, ss.str().c_str());
-            //}
+            if (src_rows == nullptr) {
+                if (n_tokens > 1) {
+                    std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (size_t) (n_tokens - 1));
+                }
+            } else {
+                for (int32_t i = 1; i < n_tokens; ++i) {
+                    const int32_t feat_row = src_rows[i - 1];
+                    GGML_ASSERT(feat_row >= 0);
+                    std::memcpy(batch.embd + (size_t) i * n_embd,
+                            h_tgt + (size_t) feat_row * n_embd, row_bytes);
+                }
+            }
         }
 
         // fill the pending embeddings from a previous run
@@ -3447,7 +3640,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
             for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_pre_norm_ith(ctx_tgt, i_batch_beg[seq_id] + i);
+                const int32_t batch_row = i_batch_beg[seq_id] + i;
+                const int32_t feat_row  = src_rows ? src_rows[batch_row] : batch_row;
+                GGML_ASSERT(feat_row >= 0);
+                const float * h = llama_get_embeddings_pre_norm_ith(ctx_tgt, feat_row);
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
@@ -4459,6 +4655,13 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 }
 
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch) {
+    return common_speculative_process_rows(spec, batch, nullptr);
+}
+
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        const llama_batch  & batch,
+        const int32_t      * src_rows) {
     bool result = true;
 
     if (spec == nullptr) {
@@ -4467,11 +4670,20 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_process_us, !impl->gen_perf);
-        result = result && impl->process(batch);
+        result = result && impl->process_rows(batch, src_rows);
         impl->n_call_process++;
     }
 
     return result;
+}
+
+void common_speculative_ddtree_record_branch_win(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->record_ddtree_branch_win();
+    }
 }
 
 bool common_speculative_can_defer_process(const common_speculative * spec) {
@@ -4558,7 +4770,14 @@ void common_speculative_draft(common_speculative * spec) {
                 if (dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         LOG_DBG("%s: truncating draft to %d tokens\n", __func__, dp.n_max);
-                        result.resize(dp.n_max);
+                        if (dp.ddtree_result != nullptr && dp.ddtree_result->n_leaves() > 1) {
+                            // Never silently truncate a branching tree's flat token list; fall back to primary chain.
+                            result = dp.ddtree_result->extract_primary_chain();
+                            dp.ddtree_result->clear();
+                        }
+                        if ((int) result.size() > dp.n_max) {
+                            result.resize(dp.n_max);
+                        }
                     }
                 }
 

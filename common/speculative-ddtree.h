@@ -304,6 +304,15 @@ struct common_speculative_ddtree_verify_result {
     std::vector<common_speculative_ddtree_kv_move> kv_moves;      // (src_node -> dst_offset) compaction map
 };
 
+struct common_speculative_ddtree_stats {
+    uint64_t n_calls           = 0;
+    uint64_t n_chain_fastpath  = 0; // n_leaves() == 1 -> linear q4_fused_verify fast path (0.00 ms tree overhead)
+    uint64_t n_tree_steps      = 0; // n_leaves() > 1  -> single-seq tree_verify path
+    uint64_t n_total_nodes     = 0;
+    uint64_t n_total_leaves    = 0;
+    uint64_t n_branch_accepted = 0; // tree steps where winning path took a non-primary branch (kv_moves non-empty)
+};
+
 class common_speculative_ddtree {
 public:
     std::vector<common_speculative_ddtree_node> nodes;
@@ -369,6 +378,7 @@ public:
         nodes.push_back(std::move(root));
 
         if (max_rows <= 1 || max_depth <= 0) {
+            leaf_nodes.push_back(0);
             return;
         }
 
@@ -487,6 +497,128 @@ public:
                 enqueue_children(new_idx);
             }
         }
+
+        // Canonicalize node numbering via canonical DFS pre-order so that:
+        //   1. All isomorphic tree shapes map to ONE unique parent[] array (collapsing hundreds
+        //      of PQ orderings for m=6 into at most 20 canonical topologies, keeping >90% graph
+        //      cache hit rate in llama_context's 12-slot graph_cache).
+        //   2. Every downward edge along a branch satisfies parent[t] == t - 1, achieving the
+        //      mathematically minimal number of GDN state reloads (exactly n_leaves() - 1).
+        //   3. The heaviest / highest-probability spine occupies contiguous rows [0, 1, ...],
+        //      minimizing kv_moves during seq_commit_tree().
+        canonicalize_topology();
+    }
+
+    // Relabel nodes[0..m-1] into canonical DFS pre-order using an exact collision-free
+    // balanced-parentheses subtree encoding (2*size <= 32 bits for m <= 16). Preserves
+    // root == 0, topological order (0 <= parent[i] < i), and exact tree semantics.
+    void canonicalize_topology() {
+        const size_t m = nodes.size();
+        if (m <= 1) {
+            leaf_nodes.clear();
+            if (m == 1) {
+                leaf_nodes.push_back(0);
+            }
+            return;
+        }
+
+        std::vector<uint32_t> sub_size(m, 1);
+        std::vector<uint32_t> sub_code(m, 0);
+
+        // Bottom-up pass (valid because existing nodes are topologically ordered: parent < child).
+        for (size_t idx = m; idx-- > 0; ) {
+            auto & chs = nodes[idx].children;
+            if (chs.empty()) {
+                sub_size[idx] = 1;
+                sub_code[idx] = 0b10u; // exact 2-bit leaf encoding
+                continue;
+            }
+            std::sort(chs.begin(), chs.end(), [&](int32_t a, int32_t b) {
+                const size_t ua = static_cast<size_t>(a);
+                const size_t ub = static_cast<size_t>(b);
+                if (sub_size[ua] != sub_size[ub]) {
+                    return sub_size[ua] > sub_size[ub];
+                }
+                if (sub_code[ua] != sub_code[ub]) {
+                    return sub_code[ua] > sub_code[ub];
+                }
+                if (nodes[ua].log_prob != nodes[ub].log_prob) {
+                    return nodes[ua].log_prob > nodes[ub].log_prob;
+                }
+                return nodes[ua].token < nodes[ub].token;
+            });
+
+            uint32_t total_sz = 1;
+            uint32_t code = 1u; // leading '(' bit
+            for (int32_t c : chs) {
+                const size_t uc = static_cast<size_t>(c);
+                total_sz += sub_size[uc];
+                const uint32_t bits = 2u * sub_size[uc];
+                if (bits < 32u) {
+                    code = (code << bits) | sub_code[uc];
+                }
+            }
+            code = (code << 1u); // trailing ')' bit
+            sub_size[idx] = total_sz;
+            sub_code[idx] = code;
+        }
+
+        // DFS pre-order relabeling starting from root (node 0).
+        std::vector<common_speculative_ddtree_node> reordered;
+        reordered.reserve(m);
+        std::vector<int32_t> old_to_new(m, -1);
+
+        std::function<void(int32_t, int32_t)> dfs = [&](int32_t old_u, int32_t new_parent) {
+            const int32_t new_u = static_cast<int32_t>(reordered.size());
+            old_to_new[static_cast<size_t>(old_u)] = new_u;
+            reordered.push_back(nodes[static_cast<size_t>(old_u)]);
+            reordered.back().parent = new_parent;
+            reordered.back().children.clear();
+            if (new_parent >= 0) {
+                reordered[static_cast<size_t>(new_parent)].children.push_back(new_u);
+            }
+            for (int32_t old_c : nodes[static_cast<size_t>(old_u)].children) {
+                dfs(old_c, new_u);
+            }
+        };
+        dfs(0, -1);
+
+        nodes = std::move(reordered);
+
+        // Populate leaf_nodes immediately so n_leaves() is always accurate right after expansion
+        // (enabling the zero-overhead n_leaves() == 1 pure-chain fast path without build_leaf_seq_map()).
+        leaf_nodes.clear();
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (nodes[i].children.empty()) {
+                leaf_nodes.push_back(static_cast<int32_t>(i));
+            }
+        }
+    }
+
+    // Extract the highest-probability linear chain starting from root (excluding root node 0).
+    // When n_leaves() == 1 (pure chain), returns all draft tokens nodes[1..size-1] in exact order.
+    std::vector<llama_token> extract_primary_chain() const {
+        std::vector<llama_token> chain;
+        if (nodes.size() <= 1) {
+            return chain;
+        }
+        chain.reserve(nodes.size() - 1);
+        int32_t cur = 0;
+        while (!nodes[static_cast<size_t>(cur)].children.empty()) {
+            const auto & chs = nodes[static_cast<size_t>(cur)].children;
+            int32_t best_ch = chs[0];
+            float best_lp = nodes[static_cast<size_t>(best_ch)].log_prob;
+            for (size_t j = 1; j < chs.size(); ++j) {
+                const int32_t ch = chs[j];
+                if (nodes[static_cast<size_t>(ch)].log_prob > best_lp) {
+                    best_lp = nodes[static_cast<size_t>(ch)].log_prob;
+                    best_ch = ch;
+                }
+            }
+            chain.push_back(nodes[static_cast<size_t>(best_ch)].token);
+            cur = best_ch;
+        }
+        return chain;
     }
 
     // Convenience wrapper for independent per-depth block distributions (depth 1..D).
@@ -779,6 +911,42 @@ public:
             }
             target_tok = static_cast<llama_token>(best);
 
+            int32_t matched_child = -1;
+            for (int32_t ch : nodes[static_cast<size_t>(cur)].children) {
+                if (nodes[static_cast<size_t>(ch)].token == target_tok) {
+                    matched_child = ch;
+                    break;
+                }
+            }
+            if (matched_child < 0) {
+                break;
+            }
+            cur = matched_child;
+        }
+
+        return build_verify_result(cur, target_tok);
+    }
+
+    // Exact lossless tree verification driven by an arbitrary target sampler callback
+    // `sample_fn(node_idx) -> llama_token` (e.g. common_sampler_sample + common_sampler_accept).
+    // Because the Best-First draft tree is deterministic given the prefix (independent of the
+    // target verify RNG), drawing once per visited node from the target sampler preserves the
+    // EXACT seed-for-seed token trajectory (including temp/top-k/top-p/min-p/penalties/grammar)
+    // while achieving maximal acceptance rate sum_{c in children(u)} P(c).
+    template <typename SampleFn>
+    common_speculative_ddtree_verify_result verify_sampler(SampleFn && sample_fn) const {
+        if (nodes.empty()) {
+            return {};
+        }
+
+        int32_t cur = 0;
+        llama_token target_tok = LLAMA_TOKEN_NULL;
+
+        while (true) {
+            target_tok = sample_fn(cur);
+            if (target_tok == LLAMA_TOKEN_NULL) {
+                break;
+            }
             int32_t matched_child = -1;
             for (int32_t ch : nodes[static_cast<size_t>(cur)].children) {
                 if (nodes[static_cast<size_t>(ch)].token == target_tok) {

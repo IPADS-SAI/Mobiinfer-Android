@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -16,8 +17,13 @@ namespace {
 // Lightweight graph input carrying static I32 index tables for tree-verify Conv1D gather/snapshots.
 class llm_graph_input_i32_table : public llm_graph_input_i {
 public:
-    llm_graph_input_i32_table(ggml_tensor * t, std::vector<int32_t> vals)
-        : tensor(t), values(std::move(vals)) {}
+    llm_graph_input_i32_table(ggml_tensor * t, std::vector<int32_t> vals, uint8_t n_nodes, const int8_t * parent)
+        : tensor(t), values(std::move(vals)), n_tree_nodes(n_nodes) {
+        if (parent != nullptr && n_nodes > 0) {
+            const uint8_t n_copy = std::min<uint8_t>(n_nodes, 8);
+            std::memcpy(tree_parent, parent, n_copy);
+        }
+    }
 
     void set_input(const llama_ubatch * ubatch) override {
         (void) ubatch;
@@ -26,8 +32,23 @@ public:
         }
     }
 
+    bool can_reuse(const llm_graph_params & params) override {
+        if (tensor == nullptr || values.empty()) {
+            return false;
+        }
+        if (params.ubatch.n_tree_nodes != n_tree_nodes) {
+            return false;
+        }
+        if (n_tree_nodes > 0 && std::memcmp(params.ubatch.tree_parent, tree_parent, n_tree_nodes) != 0) {
+            return false;
+        }
+        return true;
+    }
+
     ggml_tensor *        tensor = nullptr;
     std::vector<int32_t> values;
+    uint8_t              n_tree_nodes = 0;
+    int8_t               tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 };
 
 } // namespace
@@ -685,7 +706,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_tree_and_snaps(
 
         idx_tensor = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) vals.size());
         ggml_set_input(idx_tensor);
-        res->add_input(std::make_unique<llm_graph_input_i32_table>(idx_tensor, std::move(vals)));
+        res->add_input(std::make_unique<llm_graph_input_i32_table>(
+            idx_tensor, std::move(vals), ubatch.n_tree_nodes, ubatch.tree_parent));
         tree_conv_idx_cache.emplace(cache_key, idx_tensor);
     }
 
