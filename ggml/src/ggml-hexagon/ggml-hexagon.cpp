@@ -2378,6 +2378,9 @@ struct ggml_hexagon_opbatch {
         if (last_node.opcode == HTP_OP_DIV && try_fuse_moe_router()) {
             return true;
         }
+        if (last_node.opcode == HTP_OP_GLU_SIGMOID && try_fuse_cont_glu_sigmoid()) {
+            return true;
+        }
 
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
@@ -2534,6 +2537,30 @@ struct ggml_hexagon_opbatch {
         n_ops = start + sub_n;
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused topk-concat %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_cont_glu_sigmoid() {
+        if (n_ops < 2 || n_tens + 3u > n_tens_max) return false;
+        uint32_t flags_buf[16];
+        const unsigned int start = n_ops > 16u ? (n_ops - 16u) : 0u;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int rm_idx = 0;
+        if (!htp_fusion_try_fuse_cont_glu_sigmoid(sess, &ops[start], count, flags_buf, rm_idx)) {
+            return false;
+        }
+        const unsigned int abs_rm = start + rm_idx;
+        for (unsigned int i = abs_rm; i + 1u < n_ops; ++i) {
+            ops[i]   = std::move(ops[i + 1u]);
+            h_ops[i] = h_ops[i + 1u];
+        }
+        n_ops--;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused cont-glu-sigmoid %s (N=%zu, #%u)\n",
                     sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
@@ -3101,6 +3128,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
         op_batch->try_fuse_moe_router();
     } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
         op_batch->try_fuse_topk_concat();
+    } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
+        op_batch->try_fuse_cont_glu_sigmoid();
     }
 }
 
@@ -4394,6 +4423,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     sess->op_batch->try_fuse_moe_router();
                 } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
                     sess->op_batch->try_fuse_topk_concat();
+                } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
+                    sess->op_batch->try_fuse_cont_glu_sigmoid();
                 }
                 ++cursor;
                 continue;
@@ -6547,6 +6578,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_q4_boundary_op_mask = getenv("LLAMA_Q4_BOUNDARY_OP_MASK");
     const char * str_fuse_wnorm = getenv("GGML_HEXAGON_FUSE_WNORM");
     const char * str_fuse_router = getenv("GGML_HEXAGON_FUSE_ROUTER");
+    const char * str_fuse_attn_rope = getenv("GGML_HEXAGON_FUSE_ATTN_ROPE");
     const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
@@ -6659,6 +6691,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
     opt_fuse_wnorm = str_fuse_wnorm ? atoi(str_fuse_wnorm)                : opt_fuse_wnorm;
     opt_fuse_router = str_fuse_router ? atoi(str_fuse_router)             : opt_fuse_router;
+    opt_fuse_attn_rope = str_fuse_attn_rope ? atoi(str_fuse_attn_rope)    : opt_fuse_attn_rope;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_opbufstat = str_opbufstat ? (atoi(str_opbufstat) != 0)            : 0;

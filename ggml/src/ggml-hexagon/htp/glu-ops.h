@@ -9,6 +9,7 @@
 // Opt-in variants selected through op_params[15] (ggml zeroes unused op_params for GLU).
 #define HTP_GLU_VARIANT_NONE        0
 #define HTP_GLU_VARIANT_RMS_SIGMOID 1  // dst = sigmoid(src0) * (rms_norm(src1, eps, scale) * src2)
+#define HTP_GLU_VARIANT_STRIDED_3D  2  // src0 is 3D strided [ne0, ne1, ne2] with nb02 != ne01 * nb01
 
 struct htp_glu_kernel_params {
     uint32_t n_hvx;

@@ -50,6 +50,11 @@ extern int opt_fuse_wnorm;
 // and Lookahead Multi-Source TOP_K+CONCAT[+CONT] -> 1 op. Set GGML_HEXAGON_FUSE_ROUTER=0 to bisect.
 extern int opt_fuse_router;
 
+// Opt-in via env, default ON: Full-Attention output gate (CONT+SIGMOID+MUL),
+// RMS_NORM_MUL+ROPE, and ROPE+SET_ROWS(K) fusions.
+// Set GGML_HEXAGON_FUSE_ATTN_ROPE=0 to disable (kept for bisection).
+extern int opt_fuse_attn_rope;
+
 bool htp_fusion_can_stack(const struct ggml_tensor * a);
 bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor * b);
 int  htp_fusion_max(const struct ggml_cgraph * graph, int idx);
@@ -57,6 +62,7 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph);
 bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, const struct htp_opnode & cur);
 bool htp_fusion_try_fuse_weighted_sum(const struct ggml_hexagon_session * sess, struct htp_opnode & mul_op, const struct htp_opnode & add_op);
 bool htp_fusion_try_fuse_rms_norm_sigmoid(const struct ggml_hexagon_session * sess, struct htp_opnode & rms_op, const struct htp_opnode & glu_op);
+bool htp_fusion_try_fuse_cont_glu_sigmoid(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int n_ops, const uint32_t * op_flags, unsigned int & rm_idx);
 bool htp_fusion_try_fuse_wsum_shexp(const struct ggml_hexagon_session * sess, struct htp_opnode & wsum_op, const struct htp_opnode & shexp_op);
 bool htp_fusion_try_fuse_nx_swiglu(const struct ggml_hexagon_session * sess, struct htp_opnode & nx_op, const struct htp_opnode & swiglu_op);
 bool htp_fusion_try_fuse_ffn_sgate(const struct ggml_hexagon_session * sess, struct htp_opnode & ffn_op, const struct htp_opnode & sg_op);
