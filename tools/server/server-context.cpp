@@ -188,6 +188,7 @@ struct server_slot {
         }
 
         prompt.tokens.clear();
+        prompt.checkpoints.clear();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -902,8 +903,103 @@ private:
         llama_batch_free(batch);
     }
 
+    // Clear cached slot prompts/checkpoints after an unrecoverable idle-evict
+    // restore failure (or unexpected eviction) so active/next turns re-prefill
+    // cleanly from pos 0 instead of hitting pos_min == -1.
+    void invalidate_all_slots_kv(const char * reason, bool clear_tgt, bool clear_dft) {
+        SRV_WRN("%s: %s — clearing cached slot prompts and checkpoints for clean re-prefill\n",
+                __func__, reason);
+        if (clear_tgt && ctx_tgt) {
+            if (llama_memory_t mem = llama_get_memory(ctx_tgt)) {
+                llama_memory_clear(mem, false);
+            }
+            // Flush any stale IDLE_EVICT metadata & backing file now that clear_gen incremented.
+            (void) llama_context_kv_ensure_resident(ctx_tgt);
+        }
+        if (clear_dft && ctx_dft) {
+            if (llama_memory_t mem = llama_get_memory(ctx_dft.get())) {
+                llama_memory_clear(mem, false);
+            }
+            (void) llama_context_kv_ensure_resident(ctx_dft.get());
+        }
+        for (auto & s : slots) {
+            if (clear_tgt) {
+                s.prompt.tokens.clear();
+                s.prompt.checkpoints.clear();
+                s.spec_ckpt.clear();
+                s.n_prompt_tokens_cache = 0;
+                if (s.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    s.n_prompt_tokens_processed = 0;
+                } else if (s.state == SLOT_STATE_GENERATING) {
+                    send_error(s, "KV cache lost after failed idle restore", ERROR_TYPE_SERVER);
+                    s.release();
+                }
+            } else if (clear_dft) {
+                for (auto & ckpt : s.prompt.checkpoints) {
+                    ckpt.clear_dft();
+                }
+                s.spec_ckpt.clear_dft();
+            }
+        }
+    }
+
+    // Ensure target and draft KV/recurrent buffers are resident when resuming
+    // from LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT (leaving STREAMING mode untouched).
+    // Returns true if memory is intact/resident; returns false if restore failed
+    // (after gracefully invalidating affected slots so callers never abort).
+    bool ensure_kv_resident_for_server(const char * caller) {
+        bool ok = true;
+
+        auto ensure_one = [&](llama_context * ctx, const char * label, bool is_tgt) {
+            if (!ctx) {
+                return;
+            }
+            llama_memory_t mem = llama_get_memory(ctx);
+            if (!mem) {
+                return;
+            }
+            const bool was_evicted = llama_memory_is_evicted(mem);
+            const auto pstats      = llama_context_get_pressure_stats(ctx);
+            const bool was_idle    = (pstats.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT);
+            if (!was_evicted && !was_idle) {
+                return;
+            }
+            if (!llama_context_kv_ensure_resident(ctx)) {
+                SRV_WRN("%s: failed to restore %s KV from IDLE_EVICT\n", caller, label);
+                invalidate_all_slots_kv(
+                        is_tgt ? "target IDLE_EVICT restore failed" : "draft IDLE_EVICT restore failed",
+                        is_tgt, is_tgt ? (ctx_dft != nullptr) : true);
+                ok = false;
+                return;
+            }
+            if (llama_memory_is_evicted(mem)) {
+                bool any_cached = false;
+                for (const auto & s : slots) {
+                    if (s.prompt.n_tokens() > 0 || !s.prompt.checkpoints.empty()) {
+                        any_cached = true;
+                        break;
+                    }
+                }
+                if (any_cached) {
+                    SRV_WRN("%s: %s memory remains evicted without a restorable snapshot\n", caller, label);
+                    invalidate_all_slots_kv(
+                            is_tgt ? "target KV evicted without snapshot" : "draft KV evicted without snapshot",
+                            is_tgt, is_tgt ? (ctx_dft != nullptr) : true);
+                    ok = false;
+                }
+            }
+        };
+
+        ensure_one(ctx_tgt,       "target", true);
+        ensure_one(ctx_dft.get(), "draft",  false);
+        return ok;
+    }
+
     void slot_save_and_clear(server_slot & slot) {
         if (slot.prompt.n_tokens() == 0) {
+            return;
+        }
+        if (!ensure_kv_resident_for_server("slot_save_and_clear") || slot.prompt.n_tokens() == 0) {
             return;
         }
         SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
@@ -1672,6 +1768,8 @@ private:
                 SRV_INF("%s", "updating prompt cache\n");
 
                 const int64_t t_start = ggml_time_us();
+
+                (void) ensure_kv_resident_for_server("get_available_slot");
 
                 // don't save the slot's state if its context is empty
                 if (tokens.size() > 0) {
@@ -2510,6 +2608,11 @@ private:
                         break;
                     }
 
+                    if (!ensure_kv_resident_for_server("slot_save")) {
+                        send_error(task, "Unable to save slot: failed to restore idle-offloaded KV cache", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
                     const size_t token_count = slot->prompt.tokens.size();
                     const int64_t t_start = ggml_time_us();
 
@@ -2548,6 +2651,10 @@ private:
                         break;
                     }
 
+                    // If other slots hold cached prompts under IDLE_EVICT, restore them first
+                    // (or cleanly reset stale slots if restore fails) before overwriting this slot.
+                    (void) ensure_kv_resident_for_server("slot_restore");
+
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
@@ -2559,11 +2666,13 @@ private:
                     size_t nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
                     if (nread == 0) {
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
+                        slot->prompt.checkpoints.clear();
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
+                    slot->prompt.checkpoints.clear();
                     slot->prompt.tokens.insert(tokens);
 
                     const int64_t t_end = ggml_time_us();
@@ -2600,7 +2709,30 @@ private:
                     // Erase token cache
                     const size_t n_erased = slot->prompt.tokens.size();
 
+                    bool other_slots_have_cache = false;
+                    for (const auto & s : slots) {
+                        if (s.id != slot->id && (s.prompt.n_tokens() > 0 || !s.prompt.checkpoints.empty())) {
+                            other_slots_have_cache = true;
+                            break;
+                        }
+                    }
+                    if (other_slots_have_cache) {
+                        // In multi-slot mode, restore IDLE_EVICT first so erasing one slot
+                        // does not bump clear_gen and invalidate sibling slots' snapshot.
+                        (void) ensure_kv_resident_for_server("slot_erase");
+                    }
+
                     slot->prompt_clear(false);
+                    if (!other_slots_have_cache) {
+                        // Single-slot (or all other slots empty): drop any stale IDLE_EVICT
+                        // snapshot without reading it back from Flash.
+                        if (ctx_tgt) {
+                            (void) llama_context_kv_ensure_resident(ctx_tgt);
+                        }
+                        if (ctx_dft) {
+                            (void) llama_context_kv_ensure_resident(ctx_dft.get());
+                        }
+                    }
                     kv_trim_pending = true;
                     if (are_all_slots_idle()) {
                         maybe_trim_kv_memory();
@@ -2854,6 +2986,12 @@ private:
         if (are_all_slots_idle()) {
             SRV_INF("%s", "all slots are idle\n");
             maybe_trim_kv_memory();
+            return;
+        }
+
+        // Auto-restore idle Flash-offloaded KV before inspecting pos_min/pos_max,
+        // checkpoints, prompt cache reuse, or running seq_rm/seq_add.
+        if (!ensure_kv_resident_for_server("update_slots") && are_all_slots_idle()) {
             return;
         }
 
@@ -3331,9 +3469,22 @@ private:
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
+                                    if (llama_memory_is_evicted(llama_get_memory(ctx_tgt))) {
+                                        SLT_WRN(slot, "KV memory is evicted with n_past = %d; resetting slot cache to re-prefill cleanly\n", n_past);
+                                        slot.prompt.tokens.clear();
+                                        slot.prompt.checkpoints.clear();
+                                        slot.spec_ckpt.clear();
+                                        n_past   = 0;
+                                        pos_next = 0;
+                                    } else {
+                                        SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
+                                        GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
+                                    }
                                 }
+                            }
+
+                            if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching

@@ -35,6 +35,8 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -232,14 +234,20 @@ static void test_cli_flags_and_env() {
     printf("  PASS: CLI flags and env vars parsed & forwarded cleanly\n");
 }
 
-static void run_completion(server_context & ctx_server, int id_slot, const std::vector<llama_token> & prompt_tokens, int n_predict) {
+struct completion_outcome {
+    llama_tokens tokens;
+    int32_t n_prompt_tokens_cache = 0;
+    int32_t n_decoded = 0;
+};
+
+static completion_outcome run_completion_ex(server_context & ctx_server, int id_slot, const std::vector<llama_token> & prompt_tokens, int n_predict) {
     auto rd = ctx_server.get_response_reader();
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    task.id                  = rd.get_new_id();
-    task.id_slot             = id_slot;
-    task.params.n_predict    = n_predict;
-    task.params.cache_prompt = true;
-    task.params.stream       = false;
+    task.id                   = rd.get_new_id();
+    task.id_slot              = id_slot;
+    task.params.n_predict     = n_predict;
+    task.params.cache_prompt  = true;
+    task.params.stream        = false;
     task.params.sampling.temp = 0.0f;
     task.tokens.insert(prompt_tokens);
 
@@ -250,6 +258,11 @@ static void run_completion(server_context & ctx_server, int id_slot, const std::
     auto * cmpl = dynamic_cast<server_task_result_cmpl_final *>(res.get());
     assert(cmpl != nullptr);
     assert(cmpl->n_decoded > 0);
+    return { cmpl->tokens, cmpl->n_prompt_tokens_cache, cmpl->n_decoded };
+}
+
+static void run_completion(server_context & ctx_server, int id_slot, const std::vector<llama_token> & prompt_tokens, int n_predict) {
+    (void) run_completion_ex(ctx_server, id_slot, prompt_tokens, n_predict);
 }
 
 static size_t run_slot_erase(server_context & ctx_server, int id_slot) {
@@ -469,12 +482,239 @@ static void test_server_context_paged_kv_and_auto_trim() {
 #endif
 }
 
+#ifndef _WIN32
+static std::string find_idle_offload_file(const std::string & dir) {
+    DIR * d = ::opendir(dir.c_str());
+    if (!d) return "";
+    std::string found;
+    while (struct dirent * ent = ::readdir(d)) {
+        if (std::strncmp(ent->d_name, "llama_kv_idle_", 14) == 0) {
+            found = dir + "/" + ent->d_name;
+            break;
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+static int count_idle_offload_files(const std::string & dir) {
+    DIR * d = ::opendir(dir.c_str());
+    if (!d) return 0;
+    int n = 0;
+    while (struct dirent * ent = ::readdir(d)) {
+        if (std::strncmp(ent->d_name, "llama_kv_idle_", 14) == 0) {
+            ++n;
+        }
+    }
+    ::closedir(d);
+    return n;
+}
+
+static void test_server_context_idle_evict_resume_and_recovery() {
+    printf("[Test 4] Testing server_context IDLE_EVICT multi-turn auto-restore, failure degradation, and slot erase...\n");
+
+    const std::string gguf_path = write_synthetic_gguf(2048);
+    const std::string offload_dir = "/tmp/test-server-idle-evict-" + std::to_string((long long) getpid());
+    ::mkdir(offload_dir.c_str(), 0700);
+
+    struct Cleanup {
+        std::string gguf;
+        std::string dir;
+        ~Cleanup() {
+            if (!gguf.empty()) std::remove(gguf.c_str());
+            if (!dir.empty()) {
+                DIR * d = ::opendir(dir.c_str());
+                if (d) {
+                    while (struct dirent * ent = ::readdir(d)) {
+                        if (ent->d_name[0] != '.') {
+                            std::remove((dir + "/" + ent->d_name).c_str());
+                        }
+                    }
+                    ::closedir(d);
+                }
+                ::rmdir(dir.c_str());
+            }
+        }
+    } cleanup{gguf_path, offload_dir};
+
+    // Build deterministic multi-turn prompts for slot 0 and slot 1
+    std::vector<llama_token> s0_turn1(120);
+    std::vector<llama_token> s1_turn1(100);
+    for (size_t i = 0; i < s0_turn1.size(); ++i) s0_turn1[i] = (llama_token) (3 + ((i * 5 + 1) % 60));
+    for (size_t i = 0; i < s1_turn1.size(); ++i) s1_turn1[i] = (llama_token) (3 + ((i * 11 + 7) % 60));
+
+    std::vector<llama_token> s0_turn2 = s0_turn1;
+    for (size_t i = 0; i < 24; ++i) s0_turn2.push_back((llama_token) (3 + ((i * 13 + 2) % 60)));
+    std::vector<llama_token> s1_turn2 = s1_turn1;
+    for (size_t i = 0; i < 20; ++i) s1_turn2.push_back((llama_token) (3 + ((i * 17 + 4) % 60)));
+
+    // Reference baseline server (never idle-evicted)
+    completion_outcome ref_s0_t2;
+    completion_outcome ref_s1_t2;
+    {
+        common_params p;
+        std::vector<std::string> argv = {
+            "llama-server", "-m", gguf_path, "-c", "2048", "--parallel", "2",
+            "--kv-unified", "--no-cache-idle-slots", "--no-warmup", "-ngl", "0", "-t", "1",
+            "--kv-paged", "--kv-page-size", "256", "--kv-paged-init-pages", "1"
+        };
+        assert(common_params_parse((int) argv.size(), to_argv(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        p.fit_params = false;
+        server_context s_ref;
+        assert(s_ref.load_model(p));
+        std::thread w([&]() { s_ref.start_loop(); });
+        try {
+            (void) run_completion_ex(s_ref, 0, s0_turn1, 4);
+            (void) run_completion_ex(s_ref, 1, s1_turn1, 4);
+            sync_server_idle(s_ref);
+            ref_s0_t2 = run_completion_ex(s_ref, 0, s0_turn2, 6);
+            ref_s1_t2 = run_completion_ex(s_ref, 1, s1_turn2, 6);
+        } catch (...) {
+            s_ref.terminate();
+            if (w.joinable()) w.join();
+            throw;
+        }
+        s_ref.terminate();
+        if (w.joinable()) w.join();
+        assert(ref_s0_t2.n_prompt_tokens_cache == (int32_t) s0_turn1.size());
+        assert(ref_s1_t2.n_prompt_tokens_cache == (int32_t) s1_turn1.size());
+    }
+
+    // Subject server: exercise normal IDLE_EVICT auto-restore, deleted/corrupted file recovery, and slot erase
+    common_params p;
+    std::vector<std::string> argv = {
+        "llama-server", "-m", gguf_path, "-c", "2048", "--parallel", "2",
+        "--kv-unified", "--no-cache-idle-slots", "--no-warmup", "-ngl", "0", "-t", "1",
+        "--kv-paged", "--kv-page-size", "256", "--kv-paged-init-pages", "1"
+    };
+    assert(common_params_parse((int) argv.size(), to_argv(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+    p.fit_params = false;
+
+    server_context ctx_server;
+    assert(ctx_server.load_model(p));
+    llama_context * lctx = ctx_server.get_llama_context();
+    assert(lctx != nullptr);
+    llama_context_set_kv_offload_dir(lctx, offload_dir.c_str());
+
+    std::thread worker([&]() { ctx_server.start_loop(); });
+    auto stop_worker = [&]() {
+        ctx_server.terminate();
+        if (worker.joinable()) worker.join();
+    };
+
+    try {
+        // --- Case 4A: Normal multi-turn resume after IDLE_EVICT (pos_min == -1 abort regression) ---
+        (void) run_completion_ex(ctx_server, 0, s0_turn1, 4);
+        (void) run_completion_ex(ctx_server, 1, s1_turn1, 4);
+        sync_server_idle(ctx_server);
+
+        const size_t freed_a = llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true);
+        assert(freed_a > 0);
+        assert(llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(llama_memory_seq_pos_min(llama_get_memory(lctx), 0) == -1);
+        assert(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT);
+
+        // Turn 2 on slot 0: update_slots() must auto-restore instead of aborting on pos_min == -1!
+        const auto got_s0_t2 = run_completion_ex(ctx_server, 0, s0_turn2, 6);
+        sync_server_idle(ctx_server);
+        assert(!llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+        assert(llama_memory_seq_pos_min(llama_get_memory(lctx), 0) == 0);
+        assert(llama_memory_seq_pos_max(llama_get_memory(lctx), 0) >= (llama_pos) s0_turn2.size());
+        assert(got_s0_t2.n_prompt_tokens_cache == (int32_t) s0_turn1.size());
+        assert(got_s0_t2.tokens == ref_s0_t2.tokens);
+
+        // Sibling slot 1 must ALSO still be intact after slot 0 triggered restore!
+        const auto got_s1_t2 = run_completion_ex(ctx_server, 1, s1_turn2, 6);
+        sync_server_idle(ctx_server);
+        assert(got_s1_t2.n_prompt_tokens_cache == (int32_t) s1_turn1.size());
+        assert(got_s1_t2.tokens == ref_s1_t2.tokens);
+        printf("  PASS 4A: IDLE_EVICT multi-turn auto-restore preserved both slots & exact tokens\n");
+
+        // --- Case 4B: Deleted backing file -> graceful cache reset & full re-prefill (0 crash) ---
+        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(llama_memory_is_evicted(llama_get_memory(lctx)));
+        const std::string idle_file_del = find_idle_offload_file(offload_dir);
+        assert(!idle_file_del.empty());
+        assert(std::remove(idle_file_del.c_str()) == 0);
+
+        const auto got_del = run_completion_ex(ctx_server, 0, s0_turn2, 6);
+        sync_server_idle(ctx_server);
+        assert(!llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+        assert(got_del.n_prompt_tokens_cache == 0); // gracefully cleared & re-prefilled
+        assert(got_del.tokens == ref_s0_t2.tokens);
+
+        // Slot 1 was also cleared safely so it re-prefills cleanly without aborting
+        const auto got_del_s1 = run_completion_ex(ctx_server, 1, s1_turn2, 6);
+        sync_server_idle(ctx_server);
+        assert(got_del_s1.n_prompt_tokens_cache == 0);
+        assert(got_del_s1.tokens == ref_s1_t2.tokens);
+        printf("  PASS 4B: Missing IDLE_EVICT backing file degraded gracefully to clean re-prefill\n");
+
+        // --- Case 4C: Truncated/corrupted backing file -> graceful reset & full re-prefill ---
+        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        const std::string idle_file_corrupt = find_idle_offload_file(offload_dir);
+        assert(!idle_file_corrupt.empty());
+        struct stat st_c{};
+        assert(::stat(idle_file_corrupt.c_str(), &st_c) == 0 && st_c.st_size > 256);
+        assert(::truncate(idle_file_corrupt.c_str(), st_c.st_size / 2) == 0);
+
+        const auto got_corrupt = run_completion_ex(ctx_server, 0, s0_turn2, 6);
+        sync_server_idle(ctx_server);
+        assert(!llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+        assert(got_corrupt.n_prompt_tokens_cache == 0);
+        assert(got_corrupt.tokens == ref_s0_t2.tokens);
+        printf("  PASS 4C: Truncated IDLE_EVICT backing file degraded gracefully to clean re-prefill\n");
+
+        // --- Case 4D: Multi-slot SLOT_ERASE preserves sibling; last-slot SLOT_ERASE drops snapshot lazily ---
+        (void) run_completion_ex(ctx_server, 1, s1_turn1, 4);
+        sync_server_idle(ctx_server);
+        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(llama_memory_is_evicted(llama_get_memory(lctx)));
+
+        // Erase slot 0 while slot 1 has cache -> must restore first and keep slot 1 intact!
+        assert(run_slot_erase(ctx_server, 0) >= s0_turn2.size());
+        sync_server_idle(ctx_server);
+        assert(!llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(llama_memory_seq_pos_min(llama_get_memory(lctx), 0) == -1);
+        assert(llama_memory_seq_pos_max(llama_get_memory(lctx), 1) >= (llama_pos) s1_turn1.size());
+
+        // Now only slot 1 has cache -> IDLE_EVICT -> erase slot 1 -> drops snapshot WITHOUT reallocating!
+        assert(llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/true) > 0);
+        assert(llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(run_slot_erase(ctx_server, 1) >= s1_turn1.size());
+        sync_server_idle(ctx_server);
+        assert(llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(llama_context_get_pressure_stats(lctx).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE);
+        assert(count_idle_offload_files(offload_dir) == 0);
+
+        // Next fresh turn works cleanly after lazy erase
+        const auto got_fresh = run_completion_ex(ctx_server, 0, s0_turn2, 6);
+        sync_server_idle(ctx_server);
+        assert(!llama_memory_is_evicted(llama_get_memory(lctx)));
+        assert(got_fresh.tokens == ref_s0_t2.tokens);
+        printf("  PASS 4D: Multi-slot & last-slot SLOT_ERASE under IDLE_EVICT behaved cleanly\n");
+    } catch (...) {
+        stop_worker();
+        throw;
+    }
+
+    stop_worker();
+    assert(count_idle_offload_files(offload_dir) == 0);
+}
+#endif
+
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
     test_cli_flags_and_env();
     test_server_context_paged_kv_and_auto_trim();
+#ifndef _WIN32
+    test_server_context_idle_evict_resume_and_recovery();
+#endif
 
     llama_backend_free();
     printf("test-server-paged-kv: ALL TESTS PASSED\n");

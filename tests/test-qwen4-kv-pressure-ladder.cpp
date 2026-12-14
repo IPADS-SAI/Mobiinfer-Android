@@ -22,6 +22,9 @@
 //  11. Concurrent high-frequency get_pressure_stats() polling vs offload/decode/restore stress test.
 //  12. Multi-chunk (>2048-token) enable_flash_streaming() transfer + streaming decode + restore
 //      bit-exactness (verifies 128K OOM-spike fix across 2048-token chunk & 64-token block boundaries).
+//  13. Explicit llama_context_kv_ensure_resident() auto-restore (update_slots pre-decode path),
+//      STREAMING-mode preservation, and graceful recovery when IDLE_EVICT backing file is deleted
+//      or truncated/corrupted mid-body.
 
 #include "common.h"
 #include "ggml-backend.h"
@@ -1233,6 +1236,160 @@ static void test_chunked_flash_streaming_transfer_lossless(const std::string & t
     check(count_files_in_dir(tmp_dir) == 0, "Test 12 zero leaked backing files after multi-chunk transfer");
 }
 
+// ---------------------------------------------------------------------------
+// Test 13: llama_context_kv_ensure_resident() Auto-Restore & Corrupt/Missing File Recovery
+// ---------------------------------------------------------------------------
+static std::string find_first_idle_file(const std::string & dir) {
+    DIR * d = ::opendir(dir.c_str());
+    if (!d) return "";
+    std::string found;
+    while (struct dirent * ent = ::readdir(d)) {
+        if (std::strncmp(ent->d_name, "llama_kv_idle_", 14) == 0) {
+            found = dir + "/" + ent->d_name;
+            break;
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+static void test_idle_evict_ensure_resident_and_failure_recovery(const std::string & tmp_dir) {
+    std::printf("\n=== Test 13: llama_context_kv_ensure_resident() Auto-Restore & Failure Recovery ===\n");
+    reset_pressure_env();
+    setenv("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0", 1); // lossless 0.000e+00 check
+
+    auto gguf_ctx = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/512);
+    auto model = init_cpu_model(gguf_ctx.get(), 1313);
+    auto cparams = make_qwen4_cparams(512, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/64);
+
+    std::vector<llama_token> turn1(48);
+    std::vector<llama_token> turn2_suffix(16);
+    for (size_t i = 0; i < turn1.size(); ++i) {
+        turn1[i] = (llama_token) ((i * 7 + 11) % 126 + 1);
+    }
+    for (size_t i = 0; i < turn2_suffix.size(); ++i) {
+        turn2_suffix[i] = (llama_token) ((i * 13 + 3) % 126 + 1);
+    }
+    std::vector<llama_token> full_turn2 = turn1;
+    full_turn2.insert(full_turn2.end(), turn2_suffix.begin(), turn2_suffix.end());
+
+    // Part A: Normal IDLE_EVICT -> llama_context_kv_ensure_resident() -> pos_min/pos_max + Turn 2 bit-exact
+    {
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+
+        (void) decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), turn1, 0);
+        (void) decode_tokens_and_get_last_logits(ctx.get(),     model.get(), turn1, 0);
+
+        const size_t freed = llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/true);
+        check(freed > 0, "Test 13A IDLE_EVICT freed RAM");
+        check(llama_memory_is_evicted(llama_get_memory(ctx.get())), "Test 13A memory evicted");
+        check(llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0) == -1,
+              "Test 13A pos_min == -1 while evicted (reproduces pre-fix abort condition)");
+
+        // Simulate server update_slots() pre-decode resident check
+        check(llama_context_kv_ensure_resident(ctx.get()), "Test 13A llama_context_kv_ensure_resident() restored OK");
+        check(!llama_memory_is_evicted(llama_get_memory(ctx.get())), "Test 13A memory resident after ensure_resident");
+        const auto st = llama_context_get_pressure_stats(ctx.get());
+        check(st.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE && st.kv_offloaded_bytes == 0,
+              "Test 13A kv_offload_mode reset to NONE after ensure_resident");
+        check(st.pressure_tier == LLAMA_PRESSURE_TIER_NONE,
+              "Test 13A pressure_tier reset to NONE after ensure_resident");
+        const llama_pos ref_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_ref.get()), 0);
+        const llama_pos ref_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_ref.get()), 0);
+        check(ref_pos_min >= 0 && llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0) == ref_pos_min,
+              "Test 13A pos_min matches pre-eviction reference immediately after ensure_resident");
+        check(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == ref_pos_max &&
+              ref_pos_max == (llama_pos) (turn1.size() - 1),
+              "Test 13A pos_max == n_past - 1 immediately after ensure_resident");
+
+        // Turn 2 continuation must match un-offloaded reference bit-exact (0.000e+00)
+        auto lref = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), turn2_suffix, (llama_pos) turn1.size());
+        auto lgot = decode_tokens_and_get_last_logits(ctx.get(),     model.get(), turn2_suffix, (llama_pos) turn1.size());
+        float dmax = 0.0f; double drms = 0.0;
+        compare_logits(lref, lgot, dmax, drms);
+        std::printf("  [EnsureResident] Turn 2 after IDLE_EVICT auto-restore max_diff=%.3e\n", (double) dmax);
+        check(dmax == 0.0f, "Test 13A Turn 2 logits bit-exact 0.000e+00 vs un-offloaded reference");
+
+        // Verify ensure_resident() preserves active STREAMING mode (must NOT tear down streaming!)
+        const size_t saved = llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/false);
+        check(saved > 0, "Test 13A active STREAMING enabled");
+        check(llama_context_kv_ensure_resident(ctx.get()), "Test 13A ensure_resident() returns true in STREAMING");
+        check(llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING,
+              "Test 13A ensure_resident() did NOT disable active STREAMING mode");
+        check(llama_context_kv_flash_restore(ctx.get()), "Test 13A explicit streaming restore ok");
+    }
+
+    // Part B1: Deleted backing file while IDLE_EVICT -> returns false without crash, clean recovery
+    {
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+
+        (void) decode_tokens_and_get_last_logits(ctx.get(), model.get(), turn1, 0);
+        check(llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/true) > 0,
+              "Test 13B1 IDLE_EVICT ok");
+
+        const std::string idle_file = find_first_idle_file(tmp_dir);
+        check(!idle_file.empty(), "Test 13B1 found idle backing file");
+        check(std::remove(idle_file.c_str()) == 0, "Test 13B1 deleted idle backing file");
+
+        check(!llama_context_kv_ensure_resident(ctx.get()),
+              "Test 13B1 ensure_resident returns false when backing file is missing");
+        check(llama_memory_is_evicted(llama_get_memory(ctx.get())),
+              "Test 13B1 memory stays cleanly evicted on missing file");
+
+        // Graceful recovery: clear memory + flush stale metadata, then re-prefill full_turn2
+        llama_memory_clear(llama_get_memory(ctx.get()), false);
+        check(llama_context_kv_ensure_resident(ctx.get()),
+              "Test 13B1 ensure_resident flushes stale IDLE_EVICT metadata after clear");
+        check(llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+              "Test 13B1 kv_offload_mode == NONE after recovery");
+
+        auto lref = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), full_turn2, 0);
+        auto lgot = decode_tokens_and_get_last_logits(ctx.get(),     model.get(), full_turn2, 0);
+        float dmax = 0.0f; double drms = 0.0;
+        compare_logits(lref, lgot, dmax, drms);
+        check(dmax == 0.0f, "Test 13B1 fresh re-prefill after missing file matches reference 0.000e+00");
+    }
+
+    // Part B2: Truncated/corrupted backing file mid-body -> returns false, wipes half-read cells
+    {
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+        llama_context_set_kv_offload_dir(ctx.get(), tmp_dir.c_str());
+
+        (void) decode_tokens_and_get_last_logits(ctx.get(), model.get(), turn1, 0);
+        check(llama_context_kv_flash_offload(ctx.get(), /*idle_full_evict=*/true) > 0,
+              "Test 13B2 IDLE_EVICT ok");
+
+        const std::string idle_file = find_first_idle_file(tmp_dir);
+        check(!idle_file.empty(), "Test 13B2 found idle backing file");
+        struct stat st_buf{};
+        check(::stat(idle_file.c_str(), &st_buf) == 0 && st_buf.st_size > 256,
+              "Test 13B2 idle file size > 256 bytes");
+        // Truncate mid-body (after magic/version/n_tokens header, so ensure_buffers() runs before EOF)
+        check(::truncate(idle_file.c_str(), st_buf.st_size / 2) == 0,
+              "Test 13B2 truncated idle backing file mid-body");
+
+        check(!llama_context_kv_ensure_resident(ctx.get()),
+              "Test 13B2 ensure_resident returns false on truncated backing file");
+        check(llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0) == -1,
+              "Test 13B2 mid-read failure wiped partial cells cleanly (pos_min == -1)");
+        check(llama_context_get_pressure_stats(ctx.get()).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE,
+              "Test 13B2 mid-read failure cleared stale IDLE_EVICT mode");
+
+        auto lref = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), full_turn2, 0);
+        auto lgot = decode_tokens_and_get_last_logits(ctx.get(),     model.get(), full_turn2, 0);
+        float dmax = 0.0f; double drms = 0.0;
+        compare_logits(lref, lgot, dmax, drms);
+        check(dmax == 0.0f, "Test 13B2 fresh re-prefill after corrupt file matches reference 0.000e+00");
+    }
+
+    check(count_files_in_dir(tmp_dir) == 0, "Test 13 zero leaked backing files");
+}
+
 int main() {
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
@@ -1259,6 +1416,7 @@ int main() {
         test_cascade_streaming_to_idle_evict(tmp_dir);
         test_concurrent_stats_polling_stress(tmp_dir);
         test_chunked_flash_streaming_transfer_lossless(tmp_dir);
+        test_idle_evict_ensure_resident_and_failure_recovery(tmp_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;
