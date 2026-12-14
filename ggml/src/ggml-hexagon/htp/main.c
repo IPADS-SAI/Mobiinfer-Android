@@ -40,6 +40,7 @@
 #include "htp-trace.h"
 #include "allreduce-ops.h"
 #include "dsv4-hc-ops.h"
+#include "rope-ops.h"
 #include "htp-fence.h"
 #include "htp-moe-slot-map.h"
 #include "hap-va-probe.h"
@@ -1985,6 +1986,24 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
         set_rows_scope = htp_dcache_scope_set_rows_dst(
                 octx->src[0], octx->src[1], (const void *) (uintptr_t) octx->src[1]->data,
                 octx->dsts[0], &set_rows_scoped_dst);
+    } else if (octx->op == HTP_OP_ROPE && octx->dsts[0] != NULL && octx->dsts[1] == NULL &&
+               octx->src[0] != NULL) {
+        const struct htp_rope_kernel_params * rkp = (const struct htp_rope_kernel_params *) octx->kernel_params;
+        if ((rkp->fuse_flags & HTP_ROPE_FUSE_SET_ROWS) && rkp->row_idx_slot < HTP_OP_MAX_INPUTS) {
+            const struct htp_tensor * src_idx = octx->src[rkp->row_idx_slot];
+            if (src_idx != NULL && src_idx->data != 0 && (src_idx->data >> 32) == 0 &&
+                octx->src[0]->ne[3] == 1 && octx->dsts[0]->ne[2] == 1 && octx->dsts[0]->ne[3] == 1 &&
+                (uint64_t) octx->src[0]->ne[0] * (uint64_t) octx->src[0]->ne[1] == (uint64_t) octx->dsts[0]->ne[0]) {
+                struct htp_tensor fake_src0_2d = *octx->src[0];
+                fake_src0_2d.ne[0] = octx->dsts[0]->ne[0];
+                fake_src0_2d.ne[1] = octx->src[0]->ne[2];
+                fake_src0_2d.ne[2] = 1;
+                fake_src0_2d.ne[3] = 1;
+                set_rows_scope = htp_dcache_scope_set_rows_dst(
+                        &fake_src0_2d, src_idx, (const void *) (uintptr_t) src_idx->data,
+                        octx->dsts[0], &set_rows_scoped_dst);
+            }
+        }
     }
     if (set_rows_scope == 1) {
         const struct htp_tensor * scoped_ptr = &set_rows_scoped_dst;

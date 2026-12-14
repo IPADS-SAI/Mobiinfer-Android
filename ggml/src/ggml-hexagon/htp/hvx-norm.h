@@ -141,6 +141,68 @@ static inline void hvx_fast_rms_norm_mul_f32(const uint8_t * restrict src,
     }
 }
 
+// In-place variant of hvx_fast_rms_norm_mul_f32 (avoids restrict-aliasing UB
+// when src == dst under Full-LTO -O3; weight remains disjoint and restrict).
+static inline void hvx_fast_rms_norm_mul_f32_inplace(uint8_t * row,
+                                                     const uint8_t * restrict weight,
+                                                     const int num_elems,
+                                                     float     epsilon,
+                                                     float     scale) {
+    HVX_Vector * v_row                   = (HVX_Vector *) row;
+    const HVX_Vector * restrict v_weight = (const HVX_Vector *) weight;
+
+    const int nvec = num_elems / VLEN_FP32;
+    const int nloe = num_elems % VLEN_FP32;
+
+    HVX_Vector sum_v     = Q6_V_vsplat_R(0x00000000);
+    HVX_Vector epsilon_v = hvx_vec_splat_f32(epsilon);
+
+    #pragma unroll(4)
+    for (int i = 0; i < nvec; i++) {
+        HVX_Vector v1 = v_row[i];
+        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, v1);
+        sum_v = Q6_Vqf32_vadd_Vqf32Vqf32(sum_v, v2);
+    }
+
+    if (nloe > 0) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector v1 = Q6_V_vand_QV(bmask, v_row[nvec]);
+        HVX_Vector v2 = Q6_Vqf32_vmpy_VsfVsf(v1, v1);
+        sum_v = Q6_Vqf32_vadd_Vqf32Vqf32(sum_v, v2);
+    }
+
+    sum_v = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_v));
+
+    HVX_Vector t_v            = hvx_vec_splat_f32((float) num_elems);
+    HVX_Vector denom_v        = hvx_vec_inverse_f32(t_v);
+    HVX_Vector mean_v         = Q6_Vqf32_vmpy_VsfVsf(sum_v, denom_v);
+    HVX_Vector mean_epsilon_v = Q6_Vqf32_vadd_Vqf32Vsf(mean_v, epsilon_v);
+
+    HVX_Vector scale_v = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_epsilon_v));
+    if (scale != 0.0f) {
+        scale_v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale_v, hvx_vec_splat_f32(scale)));
+    }
+
+    #pragma unroll(4)
+    for (int i = 0; i < nvec; i++) {
+        HVX_Vector v1     = v_row[i];
+        HVX_Vector v2     = Q6_Vqf32_vmpy_VsfVsf(v1, scale_v);
+        HVX_Vector v3     = Q6_Vsf_equals_Vqf32(v2);
+        HVX_Vector result = Q6_Vqf32_vmpy_VsfVsf(v3, v_weight[i]);
+        v_row[i] = Q6_Vsf_equals_Vqf32(result);
+    }
+
+    if (nloe > 0) {
+        HVX_VectorPred bmask = Q6_Q_vsetq_R(nloe * 4);
+        HVX_Vector v1     = Q6_V_vand_QV(bmask, v_row[nvec]);
+        HVX_Vector v2     = Q6_Vqf32_vmpy_VsfVsf(v1, scale_v);
+        HVX_Vector v3     = Q6_Vsf_equals_Vqf32(v2);
+        HVX_Vector result = Q6_Vqf32_vmpy_VsfVsf(v3, v_weight[nvec]);
+        HVX_Vector res_v  = Q6_Vsf_equals_Vqf32(result);
+        hvx_vec_store_a(&v_row[nvec], nloe * 4, res_v);
+    }
+}
+
 static inline void hvx_fast_rms_norm_mul_add_f32(const uint8_t * restrict src,
                                                  const uint8_t * restrict weight,
                                                  const uint8_t * restrict add,

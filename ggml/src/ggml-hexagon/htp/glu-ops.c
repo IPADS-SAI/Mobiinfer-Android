@@ -510,14 +510,13 @@ static inline void hvx_geglu_f16_aa(uint8_t * restrict dst, const uint8_t * rest
 
     uint32_t i = 0;
 
-#if __HVX_ARCH__ < 81
-    // On HVX < v81 (v73/v75/v79), 4x unrolling hvx_vec_tanh_f16 inside geglu_f16
-    // exceeds 32 HVX registers and spills raw qf32 values reloaded via .cur into
-    // vsub.qf32 (silicon NaN hazard on < v81). Keep 1-vector loop resident.
+    // Unrolling hvx_vec_tanh_f16 4x inside geglu_f16 exceeds the 32 HVX vector
+    // registers and 4 HVX predicate registers (q0..q3) on ALL HVX arches (v73..v85):
+    // on < v81 it spills raw qf32 into .cur -> vsub.qf32 (silicon NaN hazard),
+    // and on v79/v81/v85 it allocates a ~4 KiB stack frame and spills/reloads
+    // HVX predicates via q = vand(v*.cur, r18), corrupting lanes by 0.10-0.35.
+    // Keep the 1-vector loop resident with 0 HVX vector/predicate spills.
     _Pragma("clang loop unroll(disable)")
-#else
-    _Pragma("unroll(4)")
-#endif
     for (; i < nvec; i++) {
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
@@ -1193,6 +1192,106 @@ static void sigglu_f16(const _Float16 * restrict src0,
 DEFINE_GLU_PER_THREAD(float, f32)
 DEFINE_GLU_PER_THREAD(_Float16, f16)
 
+// General 3D strided-src0 GLU worker (used by HTP_GLU_VARIANT_STRIDED_3D when
+// src0->ne[2] > 1 and src0->nb[2] != src0->ne[1] * src0->nb[1], while src1/dst
+// are contiguous [ne0, ne1, ne2]). Chunks rows along i1 within each i2 plane so
+// every chunk uses a single 2D strided DMA with stride src0->nb[1].
+static void glu_f32_strided3d_per_hvx(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct htp_glu_context * gctx = (struct htp_glu_context *) data;
+    htp_glu_preamble;
+
+    struct htp_thread_trace * tr = th->trace;
+
+    const size_t src0_row_size   = gctx->src0_row_size;
+    const size_t src1_row_size   = gctx->src1_row_size;
+    const size_t dst_row_size    = gctx->dst_row_size;
+    const size_t src0_row_stride = gctx->src0_row_stride;
+    const size_t src1_row_stride = gctx->src1_row_stride;
+
+    const uint32_t src0_nrows         = gctx->src0_nrows;
+    const uint32_t src0_nrows_per_hvx = gctx->src0_nrows_per_hvx;
+
+    const uint32_t src0_start_row = gctx->row_start + src0_nrows_per_hvx * ith;
+    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, gctx->row_start + src0_nrows);
+
+    if (src0_start_row >= src0_end_row || ne01 == 0) {
+        return;
+    }
+
+    const dma_addr_t data_src0 = gctx->data_src0;
+    const dma_addr_t data_src1 = gctx->data_src1;
+    const dma_addr_t data_dst  = gctx->data_dst;
+
+    const size_t src0_row_size_aligned = gctx->src0_row_size_aligned;
+    const size_t src1_row_size_aligned = gctx->src1_row_size_aligned;
+    const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;
+
+    uint8_t * restrict src0_spad_data = gctx->vtcm_src0 + (ith * gctx->vtcm_src0_size_per_hvx);
+    uint8_t * restrict src1_spad_data = gctx->vtcm_src1 + (ith * gctx->vtcm_src1_size_per_hvx);
+    uint8_t * restrict dst_spad_data  = gctx->vtcm_dst  + (ith * gctx->vtcm_dst_size_per_hvx);
+
+    const size_t src0_spad_half_size = gctx->src0_spad_half_size;
+    const size_t src1_spad_half_size = gctx->src1_spad_half_size;
+    const size_t dst_spad_half_size  = gctx->dst_spad_half_size;
+
+    const uint32_t BLOCK = gctx->block;
+
+    dma_queue * dma_q = th->dma_q;
+    glu_compute_f32_fn_t compute = (glu_compute_f32_fn_t) gctx->compute;
+
+    uint32_t pref_ir = src0_start_row;
+    for (uint32_t spad_idx = 0; pref_ir < src0_end_row && spad_idx < 2; spad_idx++) {
+        const uint32_t p_i2 = pref_ir / ne01;
+        const uint32_t p_i1 = pref_ir - p_i2 * ne01;
+        const uint32_t chunk = MIN(BLOCK, MIN(src0_end_row - pref_ir, ne01 - p_i1));
+        const dma_addr_t p_src0_addr = data_src0 + (uint64_t) p_i2 * nb02 + (uint64_t) p_i1 * src0_row_stride;
+
+        dma_queue_push(dma_q,
+                       dma_make_data(data_dst, dst_spad_data + (spad_idx * dst_spad_half_size)),
+                       dst_row_size, dst_row_size_aligned, dst_row_size, 0);
+        dma_queue_push(dma_q,
+                       dma_make_data(src0_spad_data + (spad_idx * src0_spad_half_size), p_src0_addr),
+                       src0_row_size_aligned, src0_row_stride, src0_row_size, chunk);
+        dma_queue_push(dma_q,
+                       dma_make_data(src1_spad_data + (spad_idx * src1_spad_half_size), data_src1 + (uint64_t) pref_ir * src1_row_stride),
+                       src1_row_size_aligned, src1_row_stride, src1_row_size, chunk);
+        pref_ir += chunk;
+    }
+
+    for (uint32_t ir = src0_start_row; ir < src0_end_row; ) {
+        const uint32_t c_i2  = ir / ne01;
+        const uint32_t c_i1  = ir - c_i2 * ne01;
+        const uint32_t chunk = MIN(BLOCK, MIN(src0_end_row - ir, ne01 - c_i1));
+
+        float * dst_spad  = (float *) dma_queue_pop(dma_q).src;
+        float * src0_spad = (float *) dma_queue_pop(dma_q).dst;
+        float * src1_spad = (float *) dma_queue_pop(dma_q).dst;
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir);
+        compute(src0_spad, src1_spad, dst_spad, chunk, gctx);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir);
+
+        dma_queue_push(dma_q, dma_make_data(data_dst + (uint64_t) ir * dst_row_size, dst_spad),
+                       dst_row_size, dst_row_size_aligned, dst_row_size, chunk);
+
+        if (pref_ir < src0_end_row) {
+            const uint32_t p_i2  = pref_ir / ne01;
+            const uint32_t p_i1  = pref_ir - p_i2 * ne01;
+            const uint32_t pchunk = MIN(BLOCK, MIN(src0_end_row - pref_ir, ne01 - p_i1));
+            const dma_addr_t p_src0_addr = data_src0 + (uint64_t) p_i2 * nb02 + (uint64_t) p_i1 * src0_row_stride;
+
+            dma_queue_push(dma_q, dma_make_data(src0_spad, p_src0_addr),
+                           src0_row_size_aligned, src0_row_stride, src0_row_size, pchunk);
+            dma_queue_push(dma_q, dma_make_data(src1_spad, data_src1 + (uint64_t) pref_ir * src1_row_stride),
+                           src1_row_size_aligned, src1_row_stride, src1_row_size, pchunk);
+            pref_ir += pchunk;
+        }
+        ir += chunk;
+    }
+
+    dma_queue_flush(dma_q);
+}
+
 static int execute_op_glu_f32(struct htp_ops_context * octx) {
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
@@ -1397,17 +1496,37 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
         memcpy(&gctx.rms_scale, &octx->op_params[1], sizeof(float));
     }
 
-    // Single-thread flat-DMA fast path for small contiguous SWIGLU / SIGMOID GLU (e.g. 512x6 = 12 KiB):
-    // eliminates 6-thread work_queue_run wakeup/barrier overhead and collapses 24 DMAs -> 3 DMAs.
+    if (octx->op == HTP_OP_GLU_SIGMOID && octx->op_params[15] == HTP_GLU_VARIANT_STRIDED_3D) {
+        if (!src1 || src0->ne[3] != 1 || src0->nb[0] != SIZEOF_FP32 ||
+            src0->nb[1] < dst_row_size || (src0->ne[2] > 1 && src0->nb[2] < (size_t) src0->ne[1] * src0->nb[1]) ||
+            !htp_tensor_is_contiguous(src1, SIZEOF_FP32) || !htp_tensor_is_contiguous(dst, SIZEOF_FP32)) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        work_queue_run(octx->ctx->hvx_queue, (work_queue_func_t) glu_f32_strided3d_per_hvx, &gctx, n_hvx);
+        return HTP_STATUS_OK;
+    }
+
+    // Single-thread flat-DMA fast path for small contiguous SWIGLU / SIGMOID GLU (e.g. 512x6 = 12 KiB)
+    // and uniform-stride 2D SIGMOID GLU (e.g. M=1 full-attn output gate 256x16 = 16 KiB):
+    // eliminates multi-thread work_queue_run wakeup/barrier overhead and collapses DMAs -> 3 DMAs.
     const size_t total_bytes = (size_t) nrows * dst_row_size;
+    const bool src0_contig   = htp_tensor_is_contiguous(src0, sizeof(float));
+    const bool src0_strided_2d_ok = (octx->op == HTP_OP_GLU_SIGMOID) &&
+        !src0_contig &&
+        src0->nb[0] == sizeof(float) &&
+        src0->ne[3] == 1 &&
+        (src0->ne[2] == 1 || src0->nb[2] == (size_t) src0->ne[1] * src0->nb[1]) &&
+        src0_row_stride >= src0_row_size &&
+        src0_row_stride <= DMA_MAX_2D_STRIDE &&
+        nrows <= DMA_MAX_NROWS;
     if ((octx->op == HTP_OP_GLU_SWIGLU || octx->op == HTP_OP_GLU_SIGMOID) &&
-        octx->op_params[15] != HTP_GLU_VARIANT_RMS_SIGMOID &&
+        octx->op_params[15] == HTP_GLU_VARIANT_NONE &&
         octx->ctx->mdev.count <= 1 &&
         src1 != NULL &&
         !htp_tensor_is_extended(src0) &&
         !htp_tensor_is_extended(src1) &&
         !htp_tensor_is_extended(dst) &&
-        htp_tensor_is_contiguous(src0, sizeof(float)) &&
+        (src0_contig || src0_strided_2d_ok) &&
         htp_tensor_is_contiguous(src1, sizeof(float)) &&
         htp_tensor_is_contiguous(dst, sizeof(float)) &&
         (dst_row_size & 127u) == 0 &&
@@ -1417,8 +1536,13 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
         uint8_t * const vtcm_s1 = base + total_bytes;
         uint8_t * const vtcm_d  = base + 2u * total_bytes;
         dma_queue * dma0 = octx->ctx->dma[0];
-        dma_queue_push(dma0, dma_make_data(vtcm_s0, src0->data + (size_t) row_start * src0_row_stride),
-                       total_bytes, total_bytes, total_bytes, 1);
+        if (src0_contig) {
+            dma_queue_push(dma0, dma_make_data(vtcm_s0, src0->data + (size_t) row_start * src0_row_stride),
+                           total_bytes, total_bytes, total_bytes, 1);
+        } else {
+            dma_queue_push(dma0, dma_make_data(vtcm_s0, src0->data + (size_t) row_start * src0_row_stride),
+                           src0_row_size, src0_row_stride, src0_row_size, nrows);
+        }
         dma_queue_push(dma0, dma_make_data(vtcm_s1, src1->data + (size_t) row_start * src1_row_stride),
                        total_bytes, total_bytes, total_bytes, 1);
         dma_queue_pop(dma0);
