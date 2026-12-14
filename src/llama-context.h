@@ -486,6 +486,11 @@ private:
     ggml_backend_sched_ptr sched;
 
     bool sched_need_reserve = true;
+    bool elastic_compute_grown = false;
+    size_t elastic_compute_lent_bytes = 0;
+
+    uint32_t elastic_compute_cap() const;
+    void shrink_elastic_compute(const char * reason, bool restore_chunks = true);
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

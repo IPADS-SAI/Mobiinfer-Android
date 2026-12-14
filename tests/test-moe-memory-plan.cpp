@@ -124,15 +124,16 @@ static void test_16g_verified_profiles() {
               "Qwen4 Q2_K 16G OOB within decimal 10.2 GB");
     }
 
-    // Qwen4 Q2_K elastic: u256 saves ~302 MiB permanent HTP compute buffer ->
-    // decimal 10.2 GB yields W=176 (160+16), K=4x44, 2 base + 2 growth, single bank
+    // Qwen4 Q2_K elastic: unlocks u1024/b1024/pb2 with elastic compute buffer (256-tok
+    // permanent reserve + temporary chunk borrow on >256-tok bursts) ->
+    // decimal 10.2 GB yields W=172 (156+16), K=4x43, 2 base + 2 growth (3.39 GiB reclaimable)
     {
         const auto plan = moe_plan_memory(make_qwen4_q2k(10200, 16, /*elastic=*/true));
-        CHECK(plan.total_slots >= 172 && plan.total_slots <= 184,
+        CHECK(plan.total_slots >= 164 && plan.total_slots <= 176,
               "Qwen4 Q2_K 16G elastic total=%d", plan.total_slots);
         CHECK(plan.prefetch == 16 && plan.cache_slots == plan.total_slots - 16,
               "Qwen4 Q2_K 16G elastic cache=%d pf=%d", plan.cache_slots, plan.prefetch);
-        CHECK(plan.ubatch == 256 && plan.batch == 512 && plan.prefill_banks == 1,
+        CHECK(plan.ubatch == 1024 && plan.batch == 1024 && plan.prefill_banks == 2,
               "Qwen4 Q2_K elastic u=%d b=%d banks=%d", plan.ubatch, plan.batch, plan.prefill_banks);
         CHECK(plan.chunk.k == 4 && plan.chunk.base_chunks == 2 && plan.chunk.total_slots == plan.total_slots,
               "Qwen4 Q2_K elastic chunk K=%d cs=%d base=%d",
@@ -188,11 +189,13 @@ static void test_16g_verified_profiles() {
               "MiniCPM Q3 vision K=%d within decimal 10.2 GB", q3_vis.chunk.k);
     }
 
-    // Qwen4 Q3_K 16G elastic
+    // Qwen4 Q3_K 16G elastic: unlocks u512/b1024/pb2 with elastic compute -> K=4, ~3.0 GiB reclaimable
     {
         const auto q3 = moe_plan_memory(make_qwen4_q3k(10200, 16, true));
-        CHECK(q3.ubatch == 256 && q3.batch == 512 && q3.total_slots >= 100 && q3.total_slots <= 120 && q3.chunk.k == 4,
-              "Qwen4 Q3_K 16G u=%d b=%d total=%d K=%d", q3.ubatch, q3.batch, q3.total_slots, q3.chunk.k);
+        CHECK(q3.ubatch == 512 && q3.batch == 1024 && q3.prefill_banks == 2 &&
+              q3.total_slots >= 96 && q3.total_slots <= 112 && q3.chunk.k == 4 && q3.chunk.base_chunks == 2,
+              "Qwen4 Q3_K 16G u=%d b=%d banks=%d total=%d K=%d base=%d",
+              q3.ubatch, q3.batch, q3.prefill_banks, q3.total_slots, q3.chunk.k, q3.chunk.base_chunks);
         CHECK(q3.estimated_bytes <= 10200LL * kDecMB, "Qwen4 Q3_K 16G within decimal 10.2 GB");
     }
 }
@@ -237,13 +240,25 @@ static void test_12g_and_low_budgets() {
 }
 
 static void test_vision_stepdown_and_context_scaling() {
-    // Vision reload steps down cleanly and keeps chunk geometry aligned
+    // Vision reload steps down cleanly and keeps chunk geometry aligned:
+    // At 10.2 GB 16G, Qwen4 vision steps down u1024/pb2 -> u256/pb1 for mmproj headroom;
+    // at 8.5 GB (fixed u256), vision strictly shrinks the decode window.
     const auto q4_txt = moe_plan_memory(make_qwen4_q2k(10200, 16, true, false));
     const auto q4_vis = moe_plan_memory(make_qwen4_q2k(10200, 16, true, true));
-    CHECK(q4_vis.total_slots < q4_txt.total_slots,
-          "Qwen4 vision (%d) < text (%d)", q4_vis.total_slots, q4_txt.total_slots);
-    CHECK(q4_vis.chunk.k == 4 && q4_vis.chunk.total_slots == q4_vis.total_slots,
-          "Qwen4 vision aligned K=%d total=%d", q4_vis.chunk.k, q4_vis.total_slots);
+    CHECK(q4_txt.ubatch == 1024 && q4_txt.prefill_banks == 2 &&
+          q4_vis.ubatch == 256 && q4_vis.prefill_banks == 1,
+          "Qwen4 vision step-down u=%d->%d banks=%d->%d",
+          q4_txt.ubatch, q4_vis.ubatch, q4_txt.prefill_banks, q4_vis.prefill_banks);
+    CHECK(q4_vis.total_slots < q4_txt.total_slots &&
+          q4_vis.chunk.k == 4 && q4_vis.chunk.total_slots == q4_vis.total_slots &&
+          q4_vis.estimated_bytes <= 10200LL * kDecMB,
+          "Qwen4 vision aligned K=%d total=%d < text=%d est=%.2f GB",
+          q4_vis.chunk.k, q4_vis.total_slots, q4_txt.total_slots, q4_vis.estimated_bytes / 1e9);
+    const auto q4_txt_85 = moe_plan_memory(make_qwen4_q2k(8500, 12, true, false));
+    const auto q4_vis_85 = moe_plan_memory(make_qwen4_q2k(8500, 12, true, true));
+    CHECK(q4_vis_85.total_slots < q4_txt_85.total_slots && q4_vis_85.chunk.k == 4,
+          "Qwen4 8.5G vision (%d, K=%d) < text (%d)",
+          q4_vis_85.total_slots, q4_vis_85.chunk.k, q4_txt_85.total_slots);
 
     const auto q35_txt = moe_plan_memory(make_qwen35(10200, 16, 310378496LL, 1295504224LL, true, false));
     const auto q35_vis = moe_plan_memory(make_qwen35(10200, 16, 310378496LL, 1295504224LL, true, true));

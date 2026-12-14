@@ -101,6 +101,9 @@ static void unset_managed_elastic_envs() {
         "LLAMA_MOE_SHRUNK_DRAFT_PMIN",
         "LLAMA_MOE_SHRUNK_DRAFT_NMAX",
         "LLAMA_DFLASH_CAUSAL",
+        "LLAMA_ELASTIC_COMPUTE_UBATCH",
+        "LLAMA_MOE_MERGE_READS",
+        "LLAMA_MOE_MERGE_MAX_EXPERTS",
     };
     for (const char * name : kManagedElasticEnvs) {
         unsetenv(name);
@@ -201,6 +204,7 @@ struct MoeRuntime::Impl {
     bool custom_chunk_slots_override = false;
     bool custom_k8_backings_override = false;
     bool custom_budget_chunks_override = false;
+    bool custom_prefill_banks_override = false;
     bool auto_prefill_banks_eligible = false;
     int min_quant_group_layers = 0;
     int prefill_banks = 1;
@@ -481,10 +485,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_hc_group_norm = 2;
     bool config_had_prefill_warm_rows = false;
     bool config_had_prefill_warm_rank_first = false;
-    int cfg_prefill_warm_rows = (qwen4 && !low_vmem) ? 512 : 0;
+    int cfg_prefill_warm_rows = (qwen4 && !low_vmem) ? 1024 : 0;
     int cfg_prefill_warm_rank_first = (qwen4 && !low_vmem) ? 1 : 0;
     int cfg_prefill_warm_threads = -1;
     int cfg_prefill_warm_pace_us = 0;
+    int cfg_merge_reads = -1;
+    int cfg_merge_max_experts = 0;
     int cfg_mm_dense_hvx_max_rows = -1;
     int cfg_moe_hvx_first_max_nrows = -1;
     bool config_had_prefill_banks = false;
@@ -561,6 +567,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
         cfg_prefill_warm_threads = config.value("prefill_warm_threads", cfg_prefill_warm_threads);
         cfg_prefill_warm_pace_us = config.value("prefill_warm_pace_us", cfg_prefill_warm_pace_us);
+        if (config.contains("merge_reads")) {
+            cfg_merge_reads = config.value("merge_reads", cfg_merge_reads);
+        }
+        if (config.contains("merge_max_experts")) {
+            cfg_merge_max_experts = config.value("merge_max_experts", cfg_merge_max_experts);
+        }
         cfg_mm_dense_hvx_max_rows = config.value("mm_dense_hvx_max_rows", cfg_mm_dense_hvx_max_rows);
         cfg_moe_hvx_first_max_nrows = config.value("moe_hvx_first_max_nrows", cfg_moe_hvx_first_max_nrows);
         if (config.contains("prefill_banks")) {
@@ -848,7 +860,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const bool prefill_accel_arch = qwen4 || expert_arch == "qwen35moe" || expert_arch == "qwen4exp";
     if (prefill_accel_arch && !low_vmem) {
         if (!config_had_prefill_warm_rows) {
-            cfg_prefill_warm_rows = 512;
+            cfg_prefill_warm_rows = 1024;
         }
         if (!config_had_prefill_warm_rank_first) {
             cfg_prefill_warm_rank_first = 1;
@@ -1258,6 +1270,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     impl->chunk_paging_active = chunk_paging_on;
     impl->memory_probe.chunk_paging = chunk_paging_on;
+    if (chunk_paging_on && p.n_ubatch > 256) {
+        setenv("LLAMA_ELASTIC_COMPUTE_UBATCH", "256", 1);
+        LOGi("MoE runtime: elastic HTP compute buffer enabled (resident_cap=256, burst_ubatch=%d)", p.n_ubatch);
+    } else {
+        unsetenv("LLAMA_ELASTIC_COMPUTE_UBATCH");
+    }
     if (impl->dspark && !mtp_self && !resolved_draft_path.empty()) {
         minicpm47::DraftDefaultsInput dft_in{};
         dft_in.is_dflash   = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
@@ -1293,11 +1311,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             cfg_prefill_dec_ram_hit = 0;
             cfg_prefill_split = 0;
         }
-    } else if (chunk_paging_on && !config_had_prefill_banks && cfg_prefill_banks > 1) {
+    } else if (chunk_paging_on && !config_had_prefill_banks && cfg_prefill_banks > 1 && plan.prefill_banks <= 1) {
         // Under dynamic_window/chunk_paging, prefill banks cannot phase-reuse the decode pool.
-        // Using 1 prefill bank saves 252 MiB of permanent non-reclaimable DMA-BUF RAM (keeping
-        // MemAvailable comfortably above Android kswapd watermarks) while retaining full
-        // prefill RAM-hit acceleration from the chunked decode cache.
+        // Only downgrade when moe_plan_memory() did not explicitly budget 2 banks for this tier.
         LOGi("MoE runtime: using single prefill bank for chunk_paging=1 (was %d, saves 252 MiB)",
              cfg_prefill_banks);
         cfg_prefill_banks = 1;
@@ -1405,9 +1421,20 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
              cfg_prefill_banks, expert_arch.empty() ? "qwen4" : expert_arch.c_str(),
              impl->cache_slots + prefetch, min_quant_group_layers);
     }
+    impl->custom_prefill_banks_override = config_had_prefill_banks;
     impl->prefill_banks = cfg_prefill_banks;
     setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(cfg_prefill_banks).c_str(), 1);
     setenv("LLAMA_MOE_PREFILL_PREFETCH", cfg_prefill_prefetch ? "1" : "0", 1);
+    if (cfg_merge_reads >= 0) {
+        setenv("LLAMA_MOE_MERGE_READS", std::to_string(cfg_merge_reads).c_str(), 1);
+    } else {
+        unsetenv("LLAMA_MOE_MERGE_READS");
+    }
+    if (cfg_merge_max_experts > 0) {
+        setenv("LLAMA_MOE_MERGE_MAX_EXPERTS", std::to_string(cfg_merge_max_experts).c_str(), 1);
+    } else {
+        unsetenv("LLAMA_MOE_MERGE_MAX_EXPERTS");
+    }
     if (cfg_prefill_prefetch_topk > 0) {
         setenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK", std::to_string(cfg_prefill_prefetch_topk).c_str(), 1);
     } else {
@@ -1470,20 +1497,33 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
     prefetch = vpref;
     if (!custom_ubatch_override && out_plan.ubatch > 0 && out_plan.ubatch != params.n_ubatch) {
         const int min_ubatch = std::max(1, params.speculative.draft.n_max + 1);
-        const int max_ubatch = std::max(min_ubatch, params.n_batch);
+        const int max_ubatch = std::max(min_ubatch, std::max(params.n_batch, out_plan.batch));
         const int vubatch = std::clamp(out_plan.ubatch, min_ubatch, max_ubatch);
         params.n_ubatch = vubatch;
+        if (out_plan.batch > 0) {
+            params.n_batch = std::max(vubatch, out_plan.batch);
+        }
         params.prefill_short_batch = (vubatch >= 128 && (vubatch == 1024 || elastic_active))
             ? (vubatch / 2)
             : 0;
-        LOGi("MoE runtime: %s updated n_ubatch=%d prefill_short_batch=%d",
-             reason, params.n_ubatch, params.prefill_short_batch);
+        LOGi("MoE runtime: %s updated n_ubatch=%d n_batch=%d prefill_short_batch=%d",
+             reason, params.n_ubatch, params.n_batch, params.prefill_short_batch);
     }
-    if (auto_prefill_banks_eligible) {
-        const int vbanks = resolve_auto_prefill_banks(out_plan.prefill_banks, cache_slots + prefetch);
+    if (chunk_paging_active && params.n_ubatch > 256) {
+        setenv("LLAMA_ELASTIC_COMPUTE_UBATCH", "256", 1);
+    } else {
+        unsetenv("LLAMA_ELASTIC_COMPUTE_UBATCH");
+    }
+    if (!custom_prefill_banks_override) {
+        const int vbanks = auto_prefill_banks_eligible
+            ? resolve_auto_prefill_banks(out_plan.prefill_banks, cache_slots + prefetch)
+            : out_plan.prefill_banks;
         if (vbanks != prefill_banks) {
             prefill_banks = vbanks;
             setenv("LLAMA_MOE_PREFILL_BANKS", std::to_string(vbanks).c_str(), 1);
+            if (vbanks <= 1) {
+                setenv("LLAMA_MOE_PREFILL_PREFETCH", "0", 1);
+            }
             LOGi("MoE runtime: %s updated LLAMA_MOE_PREFILL_BANKS=%d (W=%d, min_group_layers=%d)",
                  reason, vbanks, cache_slots + prefetch, min_quant_group_layers);
         }
