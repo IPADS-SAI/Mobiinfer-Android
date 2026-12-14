@@ -981,6 +981,15 @@ static void test_adaptive_speculative_controller() {
         mc.is_dspark = true;
         assert(!default_adaptive_draft_enabled(mc));
         assert(default_adaptive_draft_n_max_cap(mc, 10200) == 3);
+
+        // Shared Prefill/Decode pool eligibility gate (Design A+)
+        assert(supports_shared_pf_dec_pool(/*chunk_paging=*/true, /*low_vmem=*/false,
+                                           /*baseless_pool=*/false, /*arch_elastic=*/true, /*n_htp=*/1));
+        assert(!supports_shared_pf_dec_pool(/*chunk_paging=*/false, false, false, true, 1));
+        assert(!supports_shared_pf_dec_pool(true, /*low_vmem=*/true, false, true, 1));
+        assert(!supports_shared_pf_dec_pool(true, false, /*baseless_pool=*/true, true, 1));
+        assert(!supports_shared_pf_dec_pool(true, false, false, /*arch_elastic=*/false, 1));
+        assert(!supports_shared_pf_dec_pool(true, false, false, true, /*n_htp=*/2));
     }
 
     std::printf("[PASS] test_adaptive_speculative_controller (expansion, contraction, shrunk W<=96, p_min_ext)\n");

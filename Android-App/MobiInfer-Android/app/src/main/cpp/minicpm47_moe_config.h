@@ -203,6 +203,18 @@ inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
     return arch_supports_elastic && n_htp <= 1;
 }
 
+// Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
+// requires active single-HTP chunk_paging on a non-low-VMEM, non-baseless elastic arch.
+inline bool supports_shared_pf_dec_pool(
+        bool chunk_paging,
+        bool low_vmem,
+        bool baseless_pool,
+        bool arch_supports_elastic,
+        int  n_htp) {
+    return chunk_paging && !low_vmem && !baseless_pool &&
+           supports_chunk_paging(arch_supports_elastic, n_htp);
+}
+
 // Deterministically select the best speculative draft filename from a directory
 // listing so incremental updates (e.g. DFlash-Q8_0 -> DSpark-Q4_0 or
 // DFlash2-Q8_0 -> DFlash2-Q4_0) never depend on filesystem iteration order.

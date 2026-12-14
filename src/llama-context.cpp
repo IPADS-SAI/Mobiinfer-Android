@@ -152,8 +152,11 @@ llama_context::llama_context(
             return strncmp(ggml_backend_dev_name(dev.dev), "HTP", 3) == 0;
         })) {
         const char * scope = getenv("LLAMA_Q4_DFLASH_SYNC_SCOPE");
+        const bool whole_graph = scope && (strcmp(scope, "7") == 0 || strcmp(scope, "none") == 0 || strcmp(scope, "off") == 0);
         const bool body_batched = scope && scope[0] >= '1' && scope[0] <= '6' && scope[1] == '\0';
-        if (body_batched) {
+        if (whole_graph) {
+            // Whole-graph batched DFlash2 execution (no per-node cb_eval split; requires PR #85 64B dcache fix).
+        } else if (body_batched) {
             // Keep the selector isolated node by node. The decoder body ends
             // at result_output, which is fenced before its first selector op.
             cparams.cb_eval_user_data = reinterpret_cast<void *>(static_cast<intptr_t>(scope[0] - '0'));
@@ -181,7 +184,8 @@ llama_context::llama_context(
             cparams.cb_eval = [](ggml_tensor *, bool, void *) { return true; };
         }
         LLAMA_LOG_INFO("%s: DFlash2 sync scope = %s (%s)\n", __func__,
-                body_batched ? "body-batched/selector-per-node" : "all-per-node", scope ? scope : "0");
+                whole_graph ? "whole-graph" : (body_batched ? "body-batched/selector-per-node" : "all-per-node"),
+                scope ? scope : "0");
     }
 
     if (!cparams.cb_eval && model.arch == LLM_ARCH_QWEN4EXP && params.n_ubatch > 4 &&

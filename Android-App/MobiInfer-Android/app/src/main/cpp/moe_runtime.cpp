@@ -591,6 +591,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     bool has_cfg_baseless_direct = false;
     bool cfg_chunk_paging = false;
     bool has_cfg_chunk_paging = false;
+    bool cfg_shared_pf_dec_pool = false;
+    bool has_cfg_shared_pf_dec_pool = false;
 
     // Optional local benchmark overrides. Normal use defaults to HTP + DSpark/DFlash
     // with deferred mmproj (loads only when an image is attached).
@@ -717,6 +719,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             has_cfg_chunk_paging = true;
             cfg_chunk_paging = config.value("chunk_paging", false);
         }
+        if (config.contains("shared_pf_dec_pool")) {
+            has_cfg_shared_pf_dec_pool = true;
+            cfg_shared_pf_dec_pool = config.value("shared_pf_dec_pool", false);
+        }
         if (config.contains("prefetch")) {
             config_had_prefetch = true;
             cfg_prefetch = config.value("prefetch", 0);
@@ -792,6 +798,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (cfg_chunk_paging) env.set("LLAMA_MOE_CHUNK_PAGING", "1");
         else env.unset("LLAMA_MOE_CHUNK_PAGING");
     }
+    const bool inherited_shared_pf_env = std::getenv("LLAMA_MOE_SHARED_PF_DEC_POOL") != nullptr;
+    if (has_cfg_shared_pf_dec_pool) {
+        if (cfg_shared_pf_dec_pool) env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
+        else env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "0");
+    }
     if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.dynamic_window"); !prop.empty()) {
         dynamic_window = prop != "0" && prop != "unset";
     }
@@ -800,6 +811,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_SLAB_EXPERIMENT");
         env.unset("LLAMA_MOE_CHUNK_PAGING");
         env.unset("LLAMA_MOE_OWNERSHIP_GROUP");
+        env.unset("LLAMA_MOE_SHARED_PF_DEC_POOL");
     }
     apply_debug_env_override(env, "debug.mobiinfer.slab_experiment", "LLAMA_MOE_SLAB_EXPERIMENT");
     apply_debug_env_override(env, "debug.mobiinfer.ownership_group", "LLAMA_MOE_OWNERSHIP_GROUP");
@@ -808,6 +820,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override(env, "debug.mobiinfer.baseless_direct", "LLAMA_MOE_BASELESS_DIRECT");
     apply_debug_env_override(env, "debug.mobiinfer.baseless_prefetch", "LLAMA_MOE_BASELESS_PREFETCH");
     apply_debug_env_override(env, "debug.mobiinfer.chunk_paging", "LLAMA_MOE_CHUNK_PAGING");
+    const bool explicit_shared_pf_prop = !mobiinfer::android_prop_get("debug.mobiinfer.shared_pf_dec_pool").empty();
+    apply_debug_env_override(env, "debug.mobiinfer.shared_pf_dec_pool", "LLAMA_MOE_SHARED_PF_DEC_POOL");
     if (env_flag_enabled("LLAMA_MOE_SLAB_EXPERIMENT") && !has_cfg_chunk_paging) {
         if (mobiinfer::android_prop_get("debug.mobiinfer.chunk_paging").empty()) {
             env.unset("LLAMA_MOE_CHUNK_PAGING");
@@ -831,6 +845,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override(env, "debug.mobiinfer.spec_adaptive", "LLAMA_SPEC_ADAPTIVE");
     apply_debug_env_override(env, "debug.mobiinfer.dflash_fused_inject", "LLAMA_DFLASH_FUSED_INJECT");
     apply_debug_env_override(env, "debug.mobiinfer.dflash_defer_process", "LLAMA_DFLASH_DEFER_PROCESS");
+    apply_debug_env_override(env, "debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
     apply_debug_env_override(env, "debug.mobiinfer.moe_spec_demote", "LLAMA_MOE_SPEC_DEMOTE");
     apply_debug_env_override(env, "debug.mobiinfer.graph_cache_size", "LLAMA_GRAPH_CACHE_SIZE");
     apply_debug_env_override(env, "debug.mobiinfer.pin_non_prime", "LLAMA_MOE_PIN_NON_PRIME");
@@ -993,9 +1008,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     // Budget against the effective engine layout: llama_model::moe_phase_reuse()
     // disables phase reuse whenever dynamic_window is active or arch is unsupported.
+    const bool explicit_shared_pf = has_cfg_shared_pf_dec_pool || explicit_shared_pf_prop || inherited_shared_pf_env;
+    const bool shared_pf_eligible = minicpm47::supports_shared_pf_dec_pool(
+        chunk_paging_on, low_vmem, baseless_pool_on, arch_supports_elastic, n_htp);
+    bool shared_pf_dec_pool_on = shared_pf_eligible &&
+        (explicit_shared_pf ? env_flag_enabled("LLAMA_MOE_SHARED_PF_DEC_POOL") : true);
     probe.is_hybrid_gdn = arch_supports_elastic;
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
+    probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
 
     // Resolve target KV cache quantization (F16 for <=8K, auto Q8_0 for 16K-32K on
     // non-low-VMEM HTP). Draft KV stays F16 because DFlash KV injection does not apply
@@ -1103,6 +1124,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
     const MoeMemoryPlan plan = moe_plan_memory(probe);
+    shared_pf_dec_pool_on = plan.shared_pf_dec_pool;
+    probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     impl->memory_probe = probe;
     impl->cache_slots = plan.cache_slots;
     int prefetch = config_had_prefetch ? cfg_prefetch : plan.prefetch;
@@ -1150,7 +1173,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         impl->refresh = 0;
     }
     LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
-         "pool=%.2fGiB est=%.2fGiB -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
+         "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
          kv_paged_policy.enabled ? 1 : 0, kv_paged_policy.page_size, kv_paged_policy.init_pages,
          plan.extra_ctx_bytes / (1024.0 * 1024.0),
@@ -1159,6 +1182,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
          plan.fixed_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.pool_bytes / (1024.0 * 1024.0 * 1024.0),
          plan.estimated_bytes / (1024.0 * 1024.0 * 1024.0),
+         plan.decode_estimated_bytes / (1024.0 * 1024.0 * 1024.0),
+         plan.shared_pf_dec_pool ? 1 : 0,
          impl->cache_slots + prefetch, impl->cache_slots, prefetch,
          benchmark_ubatch, benchmark_batch, cfg_prefill_banks);
 
@@ -1276,7 +1301,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 const std::string rs_str = std::to_string(p.speculative.draft.n_max);
                 set_default_env("LLAMA_QWEN4_RS", rs_str.c_str());
                 if (cfg_dflash_sel_cpu) {
-                    set_default_env("LLAMA_Q4_DFLASH_SYNC_SCOPE", "1");
+                    // Whole-graph batched DFlash2 execution (no per-node selector cb_eval split;
+                    // safe on v81+ with 64B dcache flush stride and dst dirty overlap handling).
+                    set_default_env("LLAMA_Q4_DFLASH_SYNC_SCOPE", "7");
                 }
                 set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
                 set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
@@ -1396,6 +1423,15 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     impl->chunk_paging_active = chunk_paging_on;
     impl->memory_probe.chunk_paging = chunk_paging_on;
+    if (!chunk_paging_on) {
+        shared_pf_dec_pool_on = false;
+    }
+    impl->memory_probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
+    if (shared_pf_dec_pool_on) {
+        env.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
+    } else {
+        env.unset("LLAMA_MOE_SHARED_PF_DEC_POOL");
+    }
     if (chunk_paging_on && p.n_ubatch > 256) {
         env.set("LLAMA_ELASTIC_COMPUTE_UBATCH", "256");
         LOGi("MoE runtime: elastic HTP compute buffer enabled (resident_cap=256, burst_ubatch=%d)", p.n_ubatch);
@@ -1624,6 +1660,11 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
         env_guard, vcache, vpref, out_plan.chunk, chunk_paging_active,
         custom_chunk_slots_override, custom_k8_backings_override,
         custom_budget_chunks_override);
+    if (out_plan.shared_pf_dec_pool && chunk_paging_active) {
+        env_guard.set("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
+    } else {
+        env_guard.unset("LLAMA_MOE_SHARED_PF_DEC_POOL");
+    }
     cache_slots = vcache;
     prefetch = vpref;
     if (!custom_ubatch_override && out_plan.ubatch > 0 && out_plan.ubatch != params.n_ubatch) {
