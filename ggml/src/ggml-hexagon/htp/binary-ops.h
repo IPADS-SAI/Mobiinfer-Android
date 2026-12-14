@@ -16,7 +16,7 @@
 #define HTP_BINARY_VARIANT_ROWNORM       2   // dst = src0 / clamp(sum_rows(src0)); min/max in op_params[0]/[1]
 #define HTP_BINARY_VARIANT_WEIGHTED_SUM       3  // dst[D,T] = sum_k src0[D,K,T] * src1[1,K,T] (fused MoE MUL + ADD_NX)
 #define HTP_BINARY_VARIANT_MUL_SCALAR_ADD     4  // dst[D,T] = src0[D,T] + src1[D,T] * src2[1,T] (fused shared-expert gate + add)
-#define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T]
+#define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T] (+ optional src4[D,T])
 #define HTP_BINARY_VARIANT_DFLASH2_CONV       6  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t])
 #define HTP_BINARY_VARIANT_DFLASH2_CONV_ADD   7  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t]) + res[H,T]
 #define HTP_DFLASH2_CONV_MAX_KERNEL           8

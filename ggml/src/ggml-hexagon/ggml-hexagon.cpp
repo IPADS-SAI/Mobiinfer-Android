@@ -437,7 +437,7 @@ int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // batch completion polling: 0=block, 1=spin, 2=auto (decode spin, prefill/load block)
 int    opt_q4_dsp_boundary = 0; // probe: tagged DFlash ops only
 int    opt_q4_boundary_op_mask = 0; // 0=all; CONT1 FILL2 CONCAT4 CPY8 PAD16 SET_ROWS32
-int    opt_opfusion  = 1;    // enable/disable op fusion
+uint64_t opt_opfusion  = 1;    // enable/disable op fusion (0=off, 1=all, >1=64-bit bitmask)
 int    opt_vtcm_pin  = 1;    // enable/disable single-HTP inter-op VTCM transient pinning
 // MoE top-k weight normalisation fusion (SUM_ROWS+CLAMP+DIV -> one op). Verified on op13 v79:
 // 3 ops -> 1 op per layer, output bit-identical to the unfused chain (exps/op-bench-20261120/
@@ -6636,7 +6636,17 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_OPPOLL=%s is unsupported, using 2 (auto)\n", str_oppoll);
         }
     }
-    opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
+    if (str_opfusion) {
+        const char * p = str_opfusion;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (*p == '-' || *p == '\0') {
+            opt_opfusion = 0;
+        } else {
+            opt_opfusion = strtoull(p, NULL, 0);
+        }
+    }
     opt_vtcm_pin  = str_vtcm_pin ? atoi(str_vtcm_pin)                     : opt_vtcm_pin;
     opt_q4_dsp_boundary = str_q4_dsp_boundary && str_q4_dsp_boundary[1] == '\0' &&
         str_q4_dsp_boundary[0] >= '1' && str_q4_dsp_boundary[0] <= '7' ? str_q4_dsp_boundary[0] - '0' : 0;

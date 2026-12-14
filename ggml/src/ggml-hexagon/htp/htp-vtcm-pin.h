@@ -90,6 +90,7 @@ static inline bool htp_vtcm_pin_op_whitelisted(uint32_t opcode) {
         case HTP_OP_RMS_NORM_MUL:
         case HTP_OP_RMS_NORM_MUL_ADD:
         case HTP_OP_GLU_SWIGLU:
+        case HTP_OP_GLU_SIGMOID:
         case HTP_OP_SSM_CONV:
         case HTP_OP_GATED_DELTA_NET:
         case HTP_OP_UNARY_SILU:
@@ -130,9 +131,12 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
         case HTP_OP_ADD:
         case HTP_OP_MUL:
         case HTP_OP_SUB: {
-            // Fused binary variants (e.g. WEIGHTED_SUM / MUL_SCALAR_ADD / WEIGHTED_SUM_SHEXP)
-            // size VTCM dynamically on DSP; decline pinning conservatively.
-            if (op->params[15] != HTP_BINARY_VARIANT_NONE) {
+            // Allow plain binary ops and WEIGHTED_SUM_SHEXP (whose exact conservative VTCM
+            // floor is exported in kp->vtcm_size and whose dynamic batch_toks fits octx->ctx->vtcm_size).
+            // Other dynamic-layout fused binary variants conservatively decline pinning.
+            const bool allow_variant = (op->params[15] == HTP_BINARY_VARIANT_NONE) ||
+                                       (op->opcode == HTP_OP_ADD && op->params[15] == HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP);
+            if (!allow_variant) {
                 return SIZE_MAX;
             }
             const struct htp_binary_kernel_params * kp = (const struct htp_binary_kernel_params *) op->kernel_params;
@@ -147,8 +151,11 @@ static inline size_t htp_vtcm_pin_op_vtcm_need(const struct htp_op_desc * op) {
             const struct htp_unary_kernel_params * kp = (const struct htp_unary_kernel_params *) op->kernel_params;
             return htp_vtcm_pin_add_slack(kp->vtcm_size);
         }
-        case HTP_OP_GLU_SWIGLU: {
-            if (op->params[15] != HTP_GLU_VARIANT_NONE) {
+        case HTP_OP_GLU_SWIGLU:
+        case HTP_OP_GLU_SIGMOID: {
+            // Allow plain GLU and RMS_SIGMOID (whose exact peak VTCM = L.total_bytes + 512B weight
+            // is stored in kp->vtcm_size). Other variants conservatively decline pinning.
+            if (op->params[15] != HTP_GLU_VARIANT_NONE && op->params[15] != HTP_GLU_VARIANT_RMS_SIGMOID) {
                 return SIZE_MAX;
             }
             const struct htp_glu_kernel_params * kp = (const struct htp_glu_kernel_params *) op->kernel_params;

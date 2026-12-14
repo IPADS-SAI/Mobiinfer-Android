@@ -2091,9 +2091,10 @@ static int op_binary_mul_scalar_add(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
-// Fused MoE weighted sum + shared-expert gate + add:
-//   dst[D, T] = sum_{e=0}^{K-1}(experts[D, e, t] * weights[e, t]) + shexp[D, t] * s_gate[t]
-// Eliminates the intermediate ffn_moe_out [D, T] DDR write/read (~16 MB/layer on 1024t prefill).
+// Fused MoE weighted sum + shared-expert gate + add (+ optional residual add in src[4]):
+//   dst[D, T] = sum_{e=0}^{K-1}(experts[D, e, t] * weights[e, t]) + shexp[D, t] * s_gate[t] (+ res[D, t])
+// Eliminates the intermediate ffn_moe_out [D, T] DDR write/read (~16 MB/layer on 1024t prefill)
+// and (when src[4] != NULL) the trailing residual ADD dispatch on Qwen3.5-MoE (-40 ops/step).
 struct binop_wsum_shexp_ctx {
     struct htp_ops_context * octx;
     uint8_t *                vtcm_base;
@@ -2104,6 +2105,7 @@ struct binop_wsum_shexp_ctx {
     uint32_t                 batch_toks;
     size_t                   in_slot_bytes;
     size_t                   sh_slot_bytes;
+    size_t                   res_slot_bytes;
     size_t                   out_slot_bytes;
     size_t                   hvx_stride_bytes;
 };
@@ -2113,12 +2115,14 @@ static inline void hvx_wsum_shexp_tok_f32(
         const float * restrict in,
         const float * restrict w,
         const float * restrict sh,
+        const float * restrict res,
         const float sg,
         uint32_t D,
         uint32_t K) {
     const uint32_t n_vecs      = D / 32u;
     HVX_Vector * restrict vout = (HVX_Vector *) out;
-    const HVX_Vector * restrict xsh = (const HVX_Vector *) sh;
+    const HVX_Vector * restrict xsh  = (const HVX_Vector *) sh;
+    const HVX_Vector * restrict xres = (const HVX_Vector *) res;
     const HVX_Vector v_sg      = hvx_vec_splat_f32(sg);
 
     if (K == 8) {
@@ -2153,7 +2157,11 @@ static inline void hvx_wsum_shexp_tok_f32(
             HVX_Vector s1   = Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3);
             HVX_Vector moe  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, s1));
             HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xsh[v], v_sg));
-            vout[v]         = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+            HVX_Vector sum  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+            if (xres) {
+                sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum, xres[v]));
+            }
+            vout[v] = sum;
         }
     } else {
         HVX_Vector wv[16];
@@ -2168,7 +2176,11 @@ static inline void hvx_wsum_shexp_tok_f32(
             }
             HVX_Vector moe  = Q6_Vsf_equals_Vqf32(acc);
             HVX_Vector prod = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xsh[v], v_sg));
-            vout[v]         = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+            HVX_Vector sum  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(moe, prod));
+            if (xres) {
+                sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(sum, xres[v]));
+            }
+            vout[v] = sum;
         }
     }
 }
@@ -2177,7 +2189,9 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
     const struct binop_wsum_shexp_ctx * c = (const struct binop_wsum_shexp_ctx *) data;
     const struct htp_tensor * src0 = c->octx->src[0];
     const struct htp_tensor * src2 = c->octx->src[2];
+    const struct htp_tensor * src4 = c->octx->src[4];
     const struct htp_tensor * dst  = c->octx->dst;
+    const bool has_res = (src4 != NULL);
 
     const uint32_t D = src0->ne[0];
     const uint32_t K = src0->ne[1];
@@ -2201,8 +2215,10 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
     uint8_t * v_in[2]  = { hbase, hbase + c->in_slot_bytes };
     uint8_t * v_sh[2]  = { hbase + 2u * c->in_slot_bytes,
                            hbase + 2u * c->in_slot_bytes + c->sh_slot_bytes };
-    uint8_t * v_out[2] = { hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes,
-                           hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes + c->out_slot_bytes };
+    uint8_t * v_res[2] = { hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes,
+                           hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes + c->res_slot_bytes };
+    uint8_t * v_out[2] = { hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes + 2u * c->res_slot_bytes,
+                           hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes + 2u * c->res_slot_bytes + c->out_slot_bytes };
 
     dma_queue * dma_q = th->dma_q;
     struct htp_thread_trace * tr = th->trace;
@@ -2218,6 +2234,10 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
                        c->in_slot_bytes, in_b, in_b, 1);
         dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) tok * sh_tok_bytes),
                        c->sh_slot_bytes, sh_b, sh_b, 1);
+        if (has_res) {
+            dma_queue_push(dma_q, dma_make_data(v_res[s], src4->data + (size_t) tok * sh_tok_bytes),
+                           c->res_slot_bytes, sh_b, sh_b, 1);
+        }
     }
 
     for (uint32_t step = 0; step < n_steps; ++step) {
@@ -2228,15 +2248,19 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
         dma_queue_pop(dma_q); /* prev writeback of v_out[s] */
         dma_queue_pop(dma_q); /* read of v_in[s] */
         dma_queue_pop(dma_q); /* read of v_sh[s] */
+        if (has_res) {
+            dma_queue_pop(dma_q); /* read of v_res[s] */
+        }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
         for (uint32_t b = 0; b < cb; ++b) {
             const float * in_ptr  = (const float *) (v_in[s]  + (size_t) b * in_tok_bytes);
             const float * sh_ptr  = (const float *) (v_sh[s]  + (size_t) b * sh_tok_bytes);
+            const float * res_ptr = has_res ? (const float *) (v_res[s] + (size_t) b * sh_tok_bytes) : NULL;
             float       * out_ptr = (float *)       (v_out[s] + (size_t) b * out_tok_bytes);
             const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
             const float   sg_val  = c->vtcm_sg[tok + b];
-            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, sg_val, D, K);
+            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val, D, K);
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
 
@@ -2253,6 +2277,10 @@ static void binop_wsum_shexp_thread(const htp_thread_t * th, unsigned int nth, u
                            c->in_slot_bytes, nin_b, nin_b, 1);
             dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) ntok * sh_tok_bytes),
                            c->sh_slot_bytes, nsh_b, nsh_b, 1);
+            if (has_res) {
+                dma_queue_push(dma_q, dma_make_data(v_res[s], src4->data + (size_t) ntok * sh_tok_bytes),
+                               c->res_slot_bytes, nsh_b, nsh_b, 1);
+            }
         }
     }
 
@@ -2270,6 +2298,7 @@ struct binop_wsum_shexp_save_ctx {
     uint32_t                 batch_toks;
     size_t                   in_slot_bytes;
     size_t                   sh_slot_bytes;
+    size_t                   res_slot_bytes;
     size_t                   hvx_stride_bytes;
 };
 
@@ -2277,6 +2306,8 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
     const struct binop_wsum_shexp_save_ctx * c = (const struct binop_wsum_shexp_save_ctx *) data;
     const struct htp_tensor * src0 = c->octx->src[0];
     const struct htp_tensor * src2 = c->octx->src[2];
+    const struct htp_tensor * src4 = c->octx->src[4];
+    const bool has_res = (src4 != NULL);
 
     const uint32_t D = src0->ne[0];
     const uint32_t K = src0->ne[1];
@@ -2296,10 +2327,12 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
     const size_t sh_tok_bytes  = (size_t) D * sizeof(float);
     const size_t out_tok_bytes = (size_t) D * sizeof(float);
 
-    uint8_t * hbase   = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
-    uint8_t * v_in[2] = { hbase, hbase + c->in_slot_bytes };
-    uint8_t * v_sh[2] = { hbase + 2u * c->in_slot_bytes,
-                          hbase + 2u * c->in_slot_bytes + c->sh_slot_bytes };
+    uint8_t * hbase    = c->vtcm_base + (size_t) ith * c->hvx_stride_bytes;
+    uint8_t * v_in[2]  = { hbase, hbase + c->in_slot_bytes };
+    uint8_t * v_sh[2]  = { hbase + 2u * c->in_slot_bytes,
+                           hbase + 2u * c->in_slot_bytes + c->sh_slot_bytes };
+    uint8_t * v_res[2] = { hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes,
+                           hbase + 2u * c->in_slot_bytes + 2u * c->sh_slot_bytes + c->res_slot_bytes };
 
     dma_queue * dma_q = th->dma_q;
     struct htp_thread_trace * tr = th->trace;
@@ -2313,6 +2346,10 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
                        c->in_slot_bytes, in_b, in_b, 1);
         dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) tok * sh_tok_bytes),
                        c->sh_slot_bytes, sh_b, sh_b, 1);
+        if (has_res) {
+            dma_queue_push(dma_q, dma_make_data(v_res[s], src4->data + (size_t) tok * sh_tok_bytes),
+                           c->res_slot_bytes, sh_b, sh_b, 1);
+        }
     }
 
     for (uint32_t step = 0; step < n_steps; ++step) {
@@ -2322,15 +2359,19 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
 
         dma_queue_pop(dma_q); /* read of v_in[s] */
         dma_queue_pop(dma_q); /* read of v_sh[s] */
+        if (has_res) {
+            dma_queue_pop(dma_q); /* read of v_res[s] */
+        }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
         for (uint32_t b = 0; b < cb; ++b) {
             const float * in_ptr  = (const float *) (v_in[s] + (size_t) b * in_tok_bytes);
             const float * sh_ptr  = (const float *) (v_sh[s] + (size_t) b * sh_tok_bytes);
+            const float * res_ptr = has_res ? (const float *) (v_res[s] + (size_t) b * sh_tok_bytes) : NULL;
             float       * out_ptr = (float *)       (c->vtcm_saved + (size_t) (tok + b - c->tok_start) * out_tok_bytes);
             const float * w_ptr   = c->vtcm_w + (size_t) (tok + b) * K;
             const float   sg_val  = c->vtcm_sg[tok + b];
-            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, sg_val, D, K);
+            hvx_wsum_shexp_tok_f32(out_ptr, in_ptr, w_ptr, sh_ptr, res_ptr, sg_val, D, K);
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) tok);
 
@@ -2343,6 +2384,10 @@ static void binop_wsum_shexp_save_thread(const htp_thread_t * th, unsigned int n
                            c->in_slot_bytes, nin_b, nin_b, 1);
             dma_queue_push(dma_q, dma_make_data(v_sh[s], src2->data + (size_t) ntok * sh_tok_bytes),
                            c->sh_slot_bytes, nsh_b, nsh_b, 1);
+            if (has_res) {
+                dma_queue_push(dma_q, dma_make_data(v_res[s], src4->data + (size_t) ntok * sh_tok_bytes),
+                               c->res_slot_bytes, nsh_b, nsh_b, 1);
+            }
         }
     }
 
@@ -2362,10 +2407,15 @@ static int op_binary_wsum_shexp_run_range(
     if (n_tokens == 0) {
         return HTP_STATUS_OK;
     }
+    const bool     has_res    = (octx->src[4] != NULL);
     const size_t   hdr_vtcm   = w_vtcm_size + sg_vtcm_size;
     const uint32_t max_hvx    = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
     const uint32_t n_hvx      = n_tokens < max_hvx ? n_tokens : max_hvx;
-    const size_t   per_tok_2s = 2u * (in_tok_b + sh_tok_b + out_tok_b);
+    const size_t   in_slot1   = (in_tok_b  + 255u) & ~255u;
+    const size_t   sh_slot1   = (sh_tok_b  + 255u) & ~255u;
+    const size_t   res_slot1  = has_res ? sh_slot1 : 0u;
+    const size_t   out_slot1  = (out_tok_b + 255u) & ~255u;
+    const size_t   per_tok_2s = 2u * (in_slot1 + sh_slot1 + res_slot1 + out_slot1);
 
     if (hdr_vtcm + (size_t) n_hvx * per_tok_2s > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -2377,6 +2427,17 @@ static int op_binary_wsum_shexp_run_range(
     if (batch_toks < 1u) batch_toks = 1u;
     const uint32_t max_per_hvx = (n_tokens + n_hvx - 1u) / n_hvx;
     if (batch_toks > max_per_hvx) batch_toks = max_per_hvx;
+
+    while (batch_toks > 1u) {
+        const size_t isb = ((size_t) batch_toks * in_tok_b  + 255u) & ~255u;
+        const size_t ssb = ((size_t) batch_toks * sh_tok_b  + 255u) & ~255u;
+        const size_t rsb = has_res ? ssb : 0u;
+        const size_t osb = ((size_t) batch_toks * out_tok_b + 255u) & ~255u;
+        if (hdr_vtcm + (size_t) n_hvx * 2u * (isb + ssb + rsb + osb) <= octx->ctx->vtcm_size) {
+            break;
+        }
+        --batch_toks;
+    }
 
     if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
@@ -2392,8 +2453,9 @@ static int op_binary_wsum_shexp_run_range(
     ctx.batch_toks       = batch_toks;
     ctx.in_slot_bytes    = ((size_t) batch_toks * in_tok_b  + 255u) & ~255u;
     ctx.sh_slot_bytes    = ((size_t) batch_toks * sh_tok_b  + 255u) & ~255u;
+    ctx.res_slot_bytes   = has_res ? ctx.sh_slot_bytes : 0u;
     ctx.out_slot_bytes   = ((size_t) batch_toks * out_tok_b + 255u) & ~255u;
-    ctx.hvx_stride_bytes = 2u * (ctx.in_slot_bytes + ctx.sh_slot_bytes + ctx.out_slot_bytes);
+    ctx.hvx_stride_bytes = 2u * (ctx.in_slot_bytes + ctx.sh_slot_bytes + ctx.res_slot_bytes + ctx.out_slot_bytes);
 
     if (hdr_vtcm + (size_t) n_hvx * ctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -2408,6 +2470,7 @@ static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
     const struct htp_tensor * src1 = octx->src[1]; // weights [1, K, T]
     const struct htp_tensor * src2 = octx->src[2]; // shexp   [D, T]
     const struct htp_tensor * src3 = octx->src[3]; // s_gate  [1, T]
+    const struct htp_tensor * src4 = octx->src[4]; // optional res_in [D, T]
     const struct htp_tensor * dst  = octx->dst;    // dst     [D, T]
 
     if (!src0 || !src1 || !src2 || !src3 || !dst) {
@@ -2438,6 +2501,14 @@ static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
         !htp_tensor_is_contiguous(src3, (uint32_t) sizeof(float)) ||
         !htp_tensor_is_contiguous(dst,  (uint32_t) sizeof(float))) {
         return HTP_STATUS_NO_SUPPORT;
+    }
+    if (src4) {
+        if (src4->type != HTP_TYPE_F32 ||
+            src4->ne[0] != D || src4->ne[1] != T || src4->ne[2] != 1 || src4->ne[3] != 1 ||
+            !htp_tensor_is_contiguous(src4, (uint32_t) sizeof(float)) ||
+            htp_tensor_is_extended(src4)) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
     }
 
     uint32_t tok_start = 0;
@@ -2495,11 +2566,15 @@ static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
     const uint32_t n_ov       = (t_ov_end > t_ov_start) ? (t_ov_end - t_ov_start) : 0;
 
     if (n_ov > 0) {
+        const bool     has_res     = (src4 != NULL);
         const size_t   saved_bytes = ((size_t) n_ov * out_tok_b + 255u) & ~255u;
         const uint32_t max_hvx     = octx->ctx->n_hvx > 0 ? octx->ctx->n_hvx : 1u;
         const uint32_t n_hvx       = n_ov < max_hvx ? n_ov : max_hvx;
         const size_t   fixed_vtcm  = hdr_vtcm + saved_bytes;
-        const size_t   per_tok_in2 = 2u * (in_tok_b + sh_tok_b);
+        const size_t   in_slot1    = (in_tok_b + 255u) & ~255u;
+        const size_t   sh_slot1    = (sh_tok_b + 255u) & ~255u;
+        const size_t   res_slot1   = has_res ? sh_slot1 : 0u;
+        const size_t   per_tok_in2 = 2u * (in_slot1 + sh_slot1 + res_slot1);
         if (fixed_vtcm + (size_t) n_hvx * per_tok_in2 > octx->ctx->vtcm_size) {
             return HTP_STATUS_VTCM_TOO_SMALL;
         }
@@ -2508,6 +2583,16 @@ static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
         if (batch_toks < 1u) batch_toks = 1u;
         const uint32_t max_per_hvx = (n_ov + n_hvx - 1u) / n_hvx;
         if (batch_toks > max_per_hvx) batch_toks = max_per_hvx;
+
+        while (batch_toks > 1u) {
+            const size_t isb = ((size_t) batch_toks * in_tok_b + 255u) & ~255u;
+            const size_t ssb = ((size_t) batch_toks * sh_tok_b + 255u) & ~255u;
+            const size_t rsb = has_res ? ssb : 0u;
+            if (fixed_vtcm + (size_t) n_hvx * 2u * (isb + ssb + rsb) <= octx->ctx->vtcm_size) {
+                break;
+            }
+            --batch_toks;
+        }
 
         if (!htp_ops_context_set_n_hvx(octx, n_hvx)) {
             return HTP_STATUS_INVAL_PARAMS;
@@ -2524,7 +2609,8 @@ static int op_binary_weighted_sum_shexp(struct htp_ops_context * octx) {
         sctx.batch_toks       = batch_toks;
         sctx.in_slot_bytes    = ((size_t) batch_toks * in_tok_b + 255u) & ~255u;
         sctx.sh_slot_bytes    = ((size_t) batch_toks * sh_tok_b + 255u) & ~255u;
-        sctx.hvx_stride_bytes = 2u * (sctx.in_slot_bytes + sctx.sh_slot_bytes);
+        sctx.res_slot_bytes   = has_res ? sctx.sh_slot_bytes : 0u;
+        sctx.hvx_stride_bytes = 2u * (sctx.in_slot_bytes + sctx.sh_slot_bytes + sctx.res_slot_bytes);
 
         if (fixed_vtcm + (size_t) n_hvx * sctx.hvx_stride_bytes > octx->ctx->vtcm_size) {
             return HTP_STATUS_VTCM_TOO_SMALL;

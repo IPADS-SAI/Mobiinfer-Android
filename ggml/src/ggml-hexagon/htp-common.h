@@ -48,13 +48,13 @@ extern int    opt_gdn_select;
 extern int    opt_ar_select;
 extern int    opt_ar_scatter;
 
-extern int    opt_opbatch;
-extern int    opt_opqueue;
-extern int    opt_optrace;
-extern int    opt_oppoll;
-extern int    opt_opfusion;
-extern int    opt_vtcm_pin;
-extern int    opt_rt_repack;
+extern int      opt_opbatch;
+extern int      opt_opqueue;
+extern int      opt_optrace;
+extern int      opt_oppoll;
+extern uint64_t opt_opfusion;
+extern int      opt_vtcm_pin;
+extern int      opt_rt_repack;
 
 // Host-only flag stored in ggml_tensor::extra (never sent verbatim on wire; mapped to
 // HTP_TENSOR_FUSEABLE in htp_tensor::flags only when opt_vtcm_pin != 0 on single-HTP).

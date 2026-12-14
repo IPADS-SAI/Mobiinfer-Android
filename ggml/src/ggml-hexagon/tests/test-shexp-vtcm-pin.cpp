@@ -34,7 +34,7 @@ struct ggml_hexagon_session {
 };
 
 int opt_verbose = 0;
-int opt_opfusion = 1;
+uint64_t opt_opfusion = 1;
 int opt_vtcm_pin = 1;
 int opt_fuse_wnorm = 1;
 int opt_mm_select = 2;
@@ -441,7 +441,8 @@ static htp_op_desc make_desc(uint32_t opcode, std::initializer_list<uint16_t> sr
                 memcpy(d.kernel_params, &kp, sizeof(kp));
                 break;
             }
-            case HTP_OP_GLU_SWIGLU: {
+            case HTP_OP_GLU_SWIGLU:
+            case HTP_OP_GLU_SIGMOID: {
                 htp_glu_kernel_params kp {};
                 kp.vtcm_size = (uint32_t) vtcm_need;
                 memcpy(d.kernel_params, &kp, sizeof(kp));
@@ -592,9 +593,64 @@ static void test_vtcm_pin_planner_and_dcache_bypass() {
         make_desc(HTP_OP_MUL_MAT, {0}, {1}, 1 * 1024 * 1024),
         make_desc(HTP_OP_ADD, {1}, {2}, 256 * 1024),
     };
-    dyn_bin_ops[1].params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+    dyn_bin_ops[1].params[15] = HTP_BINARY_VARIANT_MUL_SCALAR_ADD;
     htp_vtcm_pin_plan_pair(dyn_bin_ops, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
-    CHECK(out_b.count == 0, "declines pin on dynamic-layout fused binary variant");
+    CHECK(out_b.count == 0, "declines pin on non-whitelisted dynamic-layout fused binary variant");
+
+    // 5b. WEIGHTED_SUM_SHEXP with vtcm_size == 0 MUST decline, with accurate vtcm_size MUST pin
+    htp_op_desc wsum_zero_ops[2] = {
+        make_desc(HTP_OP_MUL_MAT_NX, {0}, {1}, 1 * 1024 * 1024),
+        make_desc(HTP_OP_ADD, {1}, {2}, 0),
+    };
+    wsum_zero_ops[1].params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+    htp_vtcm_pin_plan_pair(wsum_zero_ops, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+    CHECK(out_b.count == 0, "declines pin on WEIGHTED_SUM_SHEXP with vtcm_size == 0");
+
+    htp_op_desc wsum_ok_ops[2] = {
+        make_desc(HTP_OP_MUL_MAT_NX, {0}, {1}, 1 * 1024 * 1024),
+        make_desc(HTP_OP_ADD, {1}, {2}, 768 * 1024),
+    };
+    wsum_ok_ops[1].params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+    htp_vtcm_pin_plan_pair(wsum_ok_ops, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+    CHECK(out_b.count == 1 && out_b.slots[0].ti == 1,
+          "pins FFN_SWIGLU_SGATE -> WEIGHTED_SUM_SHEXP when kp->vtcm_size is accurate");
+
+    htp_op_desc wsum_tight_4m[2] = {
+        make_desc(HTP_OP_MUL_MAT_NX, {0}, {1}, 1 * 1024 * 1024),
+        make_desc(HTP_OP_ADD, {1}, {2}, 4 * 1024 * 1024 - 96 * 1024),
+    };
+    wsum_tight_4m[1].params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+    htp_vtcm_pin_plan_pair(wsum_tight_4m, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+    CHECK(out_b.count == 0, "4 MiB VTCM declines pin when WEIGHTED_SUM_SHEXP kp->vtcm_size + slack overflows");
+
+    // 5c. HTP_GLU_VARIANT_RMS_SIGMOID (SWIGLU & SIGMOID): vtcm_size == 0 declines, valid vtcm_size pins
+    htp_op_desc rms_glu_zero[2] = {
+        make_desc(HTP_OP_GATED_DELTA_NET, {0}, {1}, 512 * 1024),
+        make_desc(HTP_OP_GLU_SWIGLU, {1}, {2}, 0),
+    };
+    rms_glu_zero[1].params[15] = HTP_GLU_VARIANT_RMS_SIGMOID;
+    htp_vtcm_pin_plan_pair(rms_glu_zero, 2, 0, tens, 8, vtcm_base, vtcm_size, &empty_b, &out_b);
+    CHECK(out_b.count == 0, "declines pin on RMS_SIGMOID with vtcm_size == 0");
+
+    for (uint32_t glu_op : { (uint32_t) HTP_OP_GLU_SWIGLU, (uint32_t) HTP_OP_GLU_SIGMOID }) {
+        htp_op_desc rms_glu_ok[2] = {
+            make_desc(HTP_OP_GATED_DELTA_NET, {0}, {1}, 512 * 1024),
+            make_desc(glu_op, {1}, {2}, 256 * 1024),
+        };
+        rms_glu_ok[1].params[15] = HTP_GLU_VARIANT_RMS_SIGMOID;
+        htp_vtcm_pin_plan_pair(rms_glu_ok, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+        CHECK(out_b.count == 1 && out_b.slots[0].ti == 1,
+              "4 MiB VTCM pins GDN -> RMS_SIGMOID when kp->vtcm_size fits");
+
+        htp_op_desc rms_glu_tight[2] = {
+            make_desc(HTP_OP_GATED_DELTA_NET, {0}, {1}, 512 * 1024),
+            make_desc(glu_op, {1}, {2}, 4 * 1024 * 1024 - 96 * 1024),
+        };
+        rms_glu_tight[1].params[15] = HTP_GLU_VARIANT_RMS_SIGMOID;
+        htp_vtcm_pin_plan_pair(rms_glu_tight, 2, 0, tens, 8, vtcm_base, vtcm_4m, &empty_4m, &out_b);
+        CHECK(out_b.count == 0,
+              "4 MiB VTCM declines pin when RMS_SIGMOID kp->vtcm_size + slack overflows");
+    }
 
     // Positive 4 MiB VTCM sanity: small non-matmul kparams->vtcm_size DOES pin 48 KiB
     htp_op_desc ok_4m[2] = {

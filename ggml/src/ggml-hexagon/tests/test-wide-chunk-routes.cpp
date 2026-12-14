@@ -47,7 +47,7 @@ int    opt_opbatch                    = 1024;
 int    opt_opqueue                    = 16;
 int    opt_optrace                    = 0;
 int    opt_oppoll                     = 0;
-int    opt_opfusion                   = HTP_FUSE_MUL_MAT_ID_NX;
+uint64_t opt_opfusion                   = HTP_FUSE_MUL_MAT_ID_NX;
 int    opt_rt_repack                  = 0;
 int    opt_fuse_wnorm                 = 1;
 

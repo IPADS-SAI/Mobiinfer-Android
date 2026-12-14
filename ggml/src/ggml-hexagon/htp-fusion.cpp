@@ -152,19 +152,19 @@ static bool fuse_rms_norm_mul(const ggml_hexagon_session * sess, htp_opnode & pr
 
     const bool is_row_bcast  = (weight->ne[1] == 1 && weight->ne[2] == 1 && weight->ne[3] == 1);
     const bool is_same_shape = ggml_are_same_shape(src0, weight);
-    const bool hc_periodic_weight = prev.node &&
-        std::strncmp(prev.node->name, "hc_group_rms-", 13) == 0 &&
+    const bool is_periodic_weight =
+        !is_row_bcast && weight->type == GGML_TYPE_F32 &&
         src0->ne[0] == weight->ne[0] && src0->ne[1] == weight->ne[1] &&
         src0->ne[3] == 1 && weight->ne[2] == 1 && weight->ne[3] == 1 &&
         ggml_is_contiguous(weight);
-    if (!is_row_bcast && !is_same_shape && !hc_periodic_weight) return false;
+    if (!is_row_bcast && !is_same_shape && !is_periodic_weight) return false;
 
-    // Only the default-off HC graph tag admits this broadcast. The wire
-    // descriptor repeats gamma by zero token stride; do not alter the ggml
-    // graph tensor or allocate a materialized [D,hc,T] copy of the weight.
+    // Broadcast [D, H, 1] gamma over [D, H, T] via zero token stride in the wire
+    // descriptor (used by HC group norm and PLE grouped norms) without materializing
+    // a [D, H, T] copy of the weight.
     ggml_tensor periodic_weight;
     const ggml_tensor * kernel_weight = weight;
-    if (hc_periodic_weight && !is_same_shape) {
+    if (is_periodic_weight && !is_same_shape) {
         periodic_weight = *weight;
         periodic_weight.ne[2] = src0->ne[2];
         periodic_weight.nb[2] = 0;
@@ -1883,18 +1883,94 @@ bool htp_fusion_try_fuse_wsum_shexp(const struct ggml_hexagon_session * sess, st
         saved_vtcm = (n_ov_max * (size_t) D * sizeof(float) + 255u) & ~255u;
     }
     const size_t min_vtcm = w_vtcm + sg_vtcm + saved_vtcm + (size_t) n_hvx * 2u * (in_slot + sh_slot + out_slot);
-    if (min_vtcm > htp_session_vtcm_size(sess)) return false;
+    if (min_vtcm > htp_session_vtcm_size(sess) || min_vtcm > UINT32_MAX) return false;
+
+    htp_binary_kernel_params kp {};
+    kp.vtcm_size = (uint32_t) min_vtcm;
 
     wsum_op.opcode  = HTP_OP_ADD;
     wsum_op.inputs  = { experts, weights, shexp, s_gate };
     wsum_op.outputs = { dst };
     memset(wsum_op.params, 0, sizeof(wsum_op.params));
     wsum_op.params[15] = HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP;
+    wsum_op.set_kparams(kp);
     if (shexp_op.node) {
         wsum_op.fused.push_back(shexp_op.node);
     }
     for (const auto * f : shexp_op.fused) {
         wsum_op.fused.push_back(f);
+    }
+    return true;
+}
+
+// Fold trailing residual ADD(ffn_out, res_in) into WEIGHTED_SUM_SHEXP as optional src[4]:
+//   dst[D, T] = sum_k(experts[D, k, t] * weights[k, t]) + shexp[D, t] * s_gate[t] + res_in[D, t]
+// Eliminates 40 residual ADD ops/step on Qwen3.5-MoE with 0 wire ABI change and 0 ULP drift.
+static bool fuse_wsum_shexp_add(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_ADD || prev.params[15] != HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP) return false;
+    if (cur.opcode  != HTP_OP_ADD || cur.params[15]  != HTP_BINARY_VARIANT_NONE) return false;
+    if (!cur.fused.empty()) return false;
+    if (prev.inputs.size() != 4 || prev.outputs.size() != 1) return false;
+    if (cur.inputs.size()  != 2 || cur.outputs.size()  != 1) return false;
+
+    const ggml_tensor * res_in = nullptr;
+    if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &res_in)) return false;
+
+    const ggml_tensor * wsum_dst = prev.outputs[0];
+    const ggml_tensor * prev_in  = (res_in == cur.src1()) ? cur.src0() : cur.src1();
+    const ggml_tensor * dst      = cur.outputs[0];
+    if (!wsum_dst || !prev_in || !res_in || !dst) return false;
+
+    const ggml_tensor * experts = prev.inputs[0];
+    const ggml_tensor * weights = prev.inputs[1];
+    const ggml_tensor * shexp   = prev.inputs[2];
+    const ggml_tensor * s_gate  = prev.inputs[3];
+    if (!experts || !weights || !shexp || !s_gate) return false;
+
+    const int64_t D = experts->ne[0];
+    const int64_t K = experts->ne[1];
+    const int64_t T = experts->ne[2];
+    if (D <= 0 || (D & 31) != 0 || K < 2 || K > 16 || T <= 0 || experts->ne[3] != 1) return false;
+
+    if (res_in->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if (!ggml_are_same_shape(prev_in, wsum_dst) || !ggml_are_same_stride(prev_in, wsum_dst)) return false;
+    if (res_in->ne[0] != D || res_in->ne[1] != T || res_in->ne[2] != 1 || res_in->ne[3] != 1) return false;
+    if (dst->ne[0]    != D || dst->ne[1]    != T || dst->ne[2]    != 1 || dst->ne[3]    != 1) return false;
+    if (!ggml_is_contiguous(res_in) || !ggml_is_contiguous(dst)) return false;
+    if (htp_session_tensor_is_extended(sess, res_in) || htp_session_tensor_is_extended(sess, dst)) return false;
+
+    // Exact in-place dst==shexp or dst==res_in is safe token-by-token; partial overlap is rejected.
+    if (htp_inplace_overlap_unsafe(dst, shexp) || htp_inplace_overlap_unsafe(dst, res_in)) return false;
+
+    const bool ov_experts = htp_tensors_overlap(dst, experts);
+    const bool ov_weights = htp_tensors_overlap(dst, weights);
+    const bool ov_sgate   = htp_tensors_overlap(dst, s_gate);
+    if ((ov_experts || ov_weights || ov_sgate) && htp_session_mdev_count(sess) > 1) return false;
+
+    const uint32_t max_hvx = htp_session_n_hvx(sess);
+    const uint32_t n_hvx   = (uint32_t) std::min<int64_t>(max_hvx > 0 ? max_hvx : 1, T);
+    const size_t w_vtcm    = ((size_t) K * (size_t) T * sizeof(float) + 255u) & ~255u;
+    const size_t sg_vtcm   = ((size_t) T * sizeof(float) + 255u) & ~255u;
+    const size_t in_slot   = ((size_t) K * (size_t) D * sizeof(float) + 255u) & ~255u;
+    const size_t sh_slot   = ((size_t) D * sizeof(float) + 255u) & ~255u;
+    const size_t res_slot  = sh_slot;
+    const size_t out_slot  = ((size_t) D * sizeof(float) + 255u) & ~255u;
+    size_t saved_vtcm = 0;
+    if (ov_experts) {
+        const size_t n_ov_max = (size_t) ((T + K - 1) / K) + 2u;
+        saved_vtcm = (n_ov_max * (size_t) D * sizeof(float) + 255u) & ~255u;
+    }
+    const size_t min_vtcm = w_vtcm + sg_vtcm + saved_vtcm + (size_t) n_hvx * 2u * (in_slot + sh_slot + res_slot + out_slot);
+    if (min_vtcm > htp_session_vtcm_size(sess) || min_vtcm > UINT32_MAX) return false;
+
+    htp_binary_kernel_params kp {};
+    kp.vtcm_size = (uint32_t) min_vtcm;
+
+    prev.inputs.push_back(res_in);
+    prev.outputs = { dst };
+    prev.set_kparams(kp);
+    if (cur.node) {
+        prev.fused.push_back(cur.node);
     }
     return true;
 }
@@ -1926,24 +2002,54 @@ bool htp_fusion_try_fuse_l2_gdn(
 
     int idx_q = -1;
     int idx_k = -1;
+    uint32_t mode_q = HTP_GDN_L2_NORM_NONE;
+    uint32_t mode_k = HTP_GDN_L2_NORM_NONE;
+    const float inv_sqrt_128 = 1.0f / std::sqrt(128.0f);
+    auto match_l2_cand = [&](const htp_opnode & cand, uint32_t & mode_out) -> bool {
+        if (cand.params[15] != 0 || cand.inputs.size() != 1 || cand.outputs.size() != 1) return false;
+        if (cand.node && strstr(cand.node->name, "/q4_nf") != nullptr) return false;
+        if (cand.opcode == HTP_OP_L2_NORM && cand.fused.empty()) {
+            mode_out = HTP_GDN_L2_NORM_CLAMP;
+            return true;
+        }
+        // Match Qwen3.5 build_gdn_l2_norm(): RMS_NORM(eps/128) + SCALE(1/sqrt(128))
+        // previously fused by fuse_rms_norm_scale into HTP_OP_RMS_NORM with params[1] == 1/sqrt(128).
+        if (cand.opcode == HTP_OP_RMS_NORM && cand.fused.size() == 1 &&
+            cand.fused[0] != nullptr && cand.fused[0]->op == GGML_OP_SCALE) {
+            float eps_rms = 0.0f;
+            float scale   = 0.0f;
+            memcpy(&eps_rms, &cand.params[0], sizeof(float));
+            memcpy(&scale,   &cand.params[1], sizeof(float));
+            if (std::isfinite(eps_rms) && eps_rms > 0.0f &&
+                std::isfinite(eps_rms * 128.0f) && eps_rms * 128.0f > 0.0f &&
+                std::isfinite(scale) && std::fabs(scale - inv_sqrt_128) <= 1e-6f) {
+                mode_out = HTP_GDN_L2_NORM_RMS_SCALE;
+                return true;
+            }
+        }
+        return false;
+    };
+
     const unsigned int min_scan = n_ops > 12u ? (n_ops - 12u) : 0u;
     for (int j = (int) n_ops - 2; j >= (int) min_scan; --j) {
+        if (op_flags[j] != 0) continue;
         const htp_opnode & cand = ops[j];
-        if (cand.opcode != HTP_OP_L2_NORM || op_flags[j] != 0) continue;
-        if (cand.params[15] != 0 || !cand.fused.empty()) continue;
-        if (cand.inputs.size() != 1 || cand.outputs.size() != 1) continue;
-        if (cand.node && strstr(cand.node->name, "/q4_nf") != nullptr) continue;
+        uint32_t cand_mode = HTP_GDN_L2_NORM_NONE;
+        if (!match_l2_cand(cand, cand_mode)) continue;
         const ggml_tensor * dst = cand.outputs[0];
         if (!dst || !ggml_hexagon_tensor_is_fuseable(dst)) continue;
         if (idx_q < 0 && htp_same_tensor_data(dst, gdn_q)) {
-            idx_q = j;
+            idx_q  = j;
+            mode_q = cand_mode;
         } else if (idx_k < 0 && htp_same_tensor_data(dst, gdn_k)) {
-            idx_k = j;
+            idx_k  = j;
+            mode_k = cand_mode;
         }
         if (idx_q >= 0 && idx_k >= 0) break;
     }
-    if (idx_q < 0 || idx_k < 0 || idx_q == idx_k) return false;
+    if (idx_q < 0 || idx_k < 0 || idx_q == idx_k || mode_q != mode_k) return false;
     if (ops[idx_q].params[0] != ops[idx_k].params[0]) return false;
+    if (mode_q == HTP_GDN_L2_NORM_RMS_SCALE && ops[idx_q].params[1] != ops[idx_k].params[1]) return false;
 
     const ggml_tensor * q_raw = ops[idx_q].inputs[0];
     const ggml_tensor * k_raw = ops[idx_k].inputs[0];
@@ -1983,14 +2089,18 @@ bool htp_fusion_try_fuse_l2_gdn(
     }
 
     htp_gdn_kernel_params new_kp = *kp;
-    new_kp.l2_norm_qk = 1;
-    memcpy(&new_kp.l2_eps, &ops[idx_q].params[0], sizeof(float));
+    new_kp.l2_norm_qk = mode_q;
+    float eps_param = 0.0f;
+    memcpy(&eps_param, &ops[idx_q].params[0], sizeof(float));
+    new_kp.l2_eps = (mode_q == HTP_GDN_L2_NORM_RMS_SCALE) ? (eps_param * 128.0f) : eps_param;
 
     gdn.inputs[0] = q_raw;
     gdn.inputs[1] = k_raw;
     gdn.set_kparams(new_kp);
     if (ops[idx_q].node) gdn.fused.push_back(ops[idx_q].node);
+    for (const auto * f : ops[idx_q].fused) gdn.fused.push_back(f);
     if (ops[idx_k].node) gdn.fused.push_back(ops[idx_k].node);
+    for (const auto * f : ops[idx_k].fused) gdn.fused.push_back(f);
 
     rm_idx0 = first_rm;
     rm_idx1 = second_rm;
@@ -3292,8 +3402,8 @@ static bool fuse_add_softplus(const ggml_hexagon_session * sess, htp_opnode & pr
     if (!htp_match_consumer(prev, cur, /*commutative=*/ false)) return false;
 
     const ggml_tensor * add_dst = prev.dst();
-    const ggml_tensor * sp_in   = cur.inputs[0];
-    const ggml_tensor * sp_dst  = cur.outputs[0];
+    const ggml_tensor * sp_in   = cur.node ? cur.node->src[0] : cur.inputs[0];
+    const ggml_tensor * sp_dst  = cur.node ? cur.node : cur.outputs[0];
     if (!add_dst || !sp_in || !sp_dst) return false;
     if (!ggml_are_same_shape(add_dst, sp_in) || !ggml_is_contiguous(sp_in)) return false;
 
@@ -3419,8 +3529,10 @@ static bool fuse_gdn_gate_beta_prep(const ggml_hexagon_session * sess, htp_opnod
     const ggml_tensor * bias     = prev.inputs[1];
     const ggml_tensor * scale    = prev.inputs[2];
     const ggml_tensor * gate_dst = prev.outputs[0];
-    const ggml_tensor * beta_src = cur.inputs[0];
-    const ggml_tensor * beta_dst = cur.outputs[0];
+    // Use uncollapsed graph tensors so we never retain pointers into cur.dummy
+    // and so small-H contiguous beta ([1, H<32, T, 1]) is not over-collapsed.
+    const ggml_tensor * beta_src = cur.node ? cur.node->src[0] : cur.inputs[0];
+    const ggml_tensor * beta_dst = cur.node ? cur.node : cur.outputs[0];
     if (!alpha || !bias || !scale || !gate_dst || !beta_src || !beta_dst) return false;
     if (beta_src->type != GGML_TYPE_F32 || beta_dst->type != GGML_TYPE_F32) return false;
     if (!ggml_is_contiguous(beta_dst)) return false;
@@ -3499,10 +3611,12 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
     if (prev.opcode != HTP_OP_GLU_SWIGLU || prev.params[15] != HTP_GLU_VARIANT_NONE || prev.outputs.size() != 1) {
         return false;
     }
+    const bool slab   = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB;
     const bool slab_n = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB_N;
     const bool chunks = cur.opcode == HTP_OP_MUL_MAT_ID_CHUNKS;
-    if ((!slab_n && !chunks && (cur.opcode != HTP_OP_MUL_MAT_ID || cur.inputs.size() != 3)) ||
-        (slab_n && (cur.inputs.size() < 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
+    if ((!slab && !slab_n && !chunks && (cur.opcode != HTP_OP_MUL_MAT_ID || cur.inputs.size() != 3)) ||
+        (slab   && (cur.inputs.size() != 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
+        (slab_n && (cur.inputs.size() < 4  || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
         (chunks && (cur.inputs.size() != 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
         cur.params[15] != HTP_MM_VARIANT_NONE || cur.outputs.size() != 1) {
         return false;
@@ -3676,11 +3790,12 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
         up   = prev.add_dummy(up_dummy);
     }
 
-    prev.opcode  = slab_n ? HTP_OP_MUL_MAT_ID_SLAB_N
+    prev.opcode  = slab   ? HTP_OP_MUL_MAT_ID_SLAB
+                 : slab_n ? HTP_OP_MUL_MAT_ID_SLAB_N
                  : chunks ? HTP_OP_MUL_MAT_ID_CHUNKS
                           : HTP_OP_MUL_MAT_ID;
     prev.inputs  = { down_exps, gate, ids, up };
-    if (slab_n || chunks) {
+    if (slab || slab_n || chunks) {
         for (size_t i = 3; i < cur.inputs.size(); ++i) {
             prev.inputs.push_back(cur.inputs[i]);
         }
@@ -4751,6 +4866,7 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                    (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ADD)   && fuse_mul_mat_add(sess, prev, cur))   ||
                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_ADD) && fuse_rms_norm_mul_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_MUL_SCALAR_ADD) && fuse_mul_scalar_add(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_WSUM_SHEXP)    && fuse_wsum_shexp_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_DFLASH2_CONV)  && fuse_dflash2_conv_add(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_binary_nx(sess, prev, cur));
         case HTP_OP_RMS_NORM:
@@ -4806,8 +4922,9 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                     fuse_mul_mat_id_slab_nx(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID) && fuse_swiglu_mul_mat_id(sess, prev, cur));
         case HTP_OP_MUL_MAT_ID_SLAB:
-            return htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
-                   fuse_mul_mat_id_slab_nx(sess, prev, cur);
+            return (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
+                    fuse_mul_mat_id_slab_nx(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID) && fuse_swiglu_mul_mat_id(sess, prev, cur));
         case HTP_OP_MUL_MAT_ID_SLAB_N:
             return (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
                     fuse_mul_mat_id_slab_nx(sess, prev, cur)) ||

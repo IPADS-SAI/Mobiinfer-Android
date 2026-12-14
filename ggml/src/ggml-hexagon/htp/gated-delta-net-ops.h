@@ -22,6 +22,12 @@ enum htp_gdn_kernel_type {
     HTP_GDN_KERNEL_HMX_CHUNKED   = 1,
 };
 
+enum htp_gdn_l2_norm_mode {
+    HTP_GDN_L2_NORM_NONE      = 0,
+    HTP_GDN_L2_NORM_CLAMP     = 1, // ggml_l2_norm: x / max(sqrt(sum(x^2)), l2_eps)
+    HTP_GDN_L2_NORM_RMS_SCALE = 2, // build_gdn_l2_norm: RMS_NORM(eps/D)*1/sqrt(D) = x / sqrt(sum(x^2) + l2_eps)
+};
+
 enum htp_gdn_flags {
     HTP_GDN_FLAG_DIRECT_SLOT   = (1U << 0), // src[5] is 2D cache [D, n_rows], src[6] is I32 [1] runtime slot index
     HTP_GDN_FLAG_FP16_SNAP_IN  = (1U << 1), // src[7] is F16 [D, n_rs_seq] rollback snapshot planes (slots >= src[5]->ne[1])

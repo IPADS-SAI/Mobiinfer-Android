@@ -56,7 +56,7 @@ int    opt_opbatch                    = 1024;
 int    opt_opqueue                    = 16;
 int    opt_optrace                    = 0;
 int    opt_oppoll                     = 0;
-int    opt_opfusion                   = 1;
+uint64_t opt_opfusion                   = 1;
 int    opt_rt_repack                  = 0;
 int    opt_fuse_wnorm                 = 1;
 
@@ -572,7 +572,7 @@ static void test_part2_conv_fusion() {
         int64_t block_size;
         int64_t n_blocks;
         int     side;
-        int     opfusion_mask;
+        uint64_t opfusion_mask;
         bool    append_residual_add;
     };
 
@@ -702,10 +702,10 @@ static void test_part2_conv_fusion() {
 
         char msg[220];
         std::snprintf(msg, sizeof(msg),
-                "conv case %zu (H=%lld gsz=%lld K=%lld blk=%lld nblk=%lld side=%d mask=0x%x res=%d): ops=%zu->%zu 0-ULP",
+                "conv case %zu (H=%lld gsz=%lld K=%lld blk=%lld nblk=%lld side=%d mask=0x%llx res=%d): ops=%zu->%zu 0-ULP",
                 ci, (long long) c.H, (long long) c.group_size, (long long) c.K,
                 (long long) c.block_size, (long long) c.n_blocks, c.side,
-                c.opfusion_mask, (int) c.append_residual_add,
+                (unsigned long long) c.opfusion_mask, (int) c.append_residual_add,
                 (size_t) (c.opfusion_mask == 1 ? (4 + 6 * (c.K - 1)) : (4 + 7 * (c.K - 1))),
                 ops.size());
         check(match_ok && num_ok, msg);
@@ -715,7 +715,7 @@ static void test_part2_conv_fusion() {
 
     // --- Negative / safety contract tests ---
     auto run_neg = [&](const char * label,
-                       int mask,
+                       uint64_t mask,
                        uint32_t mdev_cnt,
                        size_t vtcm,
                        bool tag_q4_nf,
