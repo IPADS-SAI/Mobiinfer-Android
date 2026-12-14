@@ -87,6 +87,22 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int                  il,
             std::vector<ggml_tensor *> * deferred_cpys = nullptr);
 
+    // Tree-verify causal depthwise Conv1D (supports arbitrary dilation) + per-node snapshot planes 0..m-1.
+    // Used when ubatch.n_tree_nodes > 0 (single-sequence tree verification, 0 impact on linear path).
+    ggml_tensor * build_conv_tree_and_snaps(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        x,
+            ggml_tensor *        conv_kernel,
+            int64_t              state_cols,
+            int64_t              dilation,
+            int64_t              channels,
+            int                  il,
+            std::vector<ggml_tensor *> * deferred_cpys = nullptr,
+            ggml_tensor *        pre_gathered_rows = nullptr);
+
+    std::map<std::pair<int64_t, int64_t>, ggml_tensor *> tree_conv_idx_cache;
+
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
     ggml_tensor * build_recurrent_attn(

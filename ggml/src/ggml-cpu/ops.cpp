@@ -10705,6 +10705,17 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(dst, 3);
+    const bool tree_verify = (n_tree_nodes > 0);
+    int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    if (tree_verify) {
+        GGML_ASSERT(n_tree_nodes == n_tokens && n_tree_nodes <= 8 && n_seqs == 1 && K >= n_tokens);
+        const int32_t w0 = ggml_get_op_params_i32(dst, 4);
+        const int32_t w1 = ggml_get_op_params_i32(dst, 5);
+        memcpy(&tree_parent[0], &w0, sizeof(w0));
+        memcpy(&tree_parent[4], &w1, sizeof(w1));
+        GGML_ASSERT(tree_parent[0] == -1);
+    }
     // per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
@@ -10759,6 +10770,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
         for (int64_t t = 0; t < n_tokens; t++) {
+            if (tree_verify && t > 0) {
+                const int8_t p = tree_parent[t];
+                GGML_ASSERT(p >= 0 && p < t);
+                if (p != t - 1) {
+                    const float * p_state = state_out_base + (int64_t) p * state_size_per_snap +
+                                            (iv3 * H + iv1) * S_v * S_v;
+                    memcpy(s_out, p_state, S_v * S_v * sizeof(float));
+                }
+            }
+
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
@@ -10804,7 +10825,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             attn_data += S_v * H; // advance to next token
 
             if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
+                const int64_t target_slot = tree_verify ? t : (n_tokens - 1 - t);
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;

@@ -165,7 +165,12 @@ llama_model_ptr make_synthetic_llama_model(uint32_t n_layer, uint32_t n_ctx_trai
     return model;
 }
 
-llama_model_ptr make_synthetic_qwen4_model(uint32_t n_layer, uint32_t n_ctx_train, size_t seed) {
+llama_model_ptr make_synthetic_qwen4_model(
+        uint32_t n_layer,
+        uint32_t n_ctx_train,
+        size_t seed,
+        bool with_ple = false,
+        uint32_t compress_ratio = 4) {
     gguf_context_ptr gguf(gguf_init_empty());
     llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
 
@@ -198,7 +203,7 @@ llama_model_ptr make_synthetic_qwen4_model(uint32_t n_layer, uint32_t n_ctx_trai
     std::vector<uint32_t> comp_ratios(n_layer, 0);
     for (uint32_t il = 0; il < n_layer; ++il) {
         if ((il + 1) % 4 == 0) {
-            comp_ratios[il] = 4;
+            comp_ratios[il] = compress_ratio;
         }
     }
     ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, comp_ratios);
@@ -214,17 +219,110 @@ llama_model_ptr make_synthetic_qwen4_model(uint32_t n_layer, uint32_t n_ctx_trai
     ms.add_kv(LLM_KV_SSM_INNER_SIZE,     static_cast<uint32_t>(64));
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    static_cast<uint32_t>(2));
 
+    if (with_ple) {
+        const uint32_t ngram_size = 3;
+        const uint32_t heads_per  = 2;
+        const uint32_t n_heads    = (ngram_size - 1) * heads_per; // 4
+        const uint32_t head_dim   = n_embd / n_heads;             // 16
+        const uint32_t vocab_per  = 64;
+        ms.add_kv(LLM_KV_PLE_LAYERS,                 std::vector<uint32_t>({ 1 }));
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE,             ngram_size);
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,        heads_per);
+        ms.add_kv(LLM_KV_PLE_CONV_KERNEL,            static_cast<uint32_t>(4));
+        ms.add_kv(LLM_KV_PLE_EOS_TOKEN_ID,           static_cast<uint32_t>(2));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, head_dim);
+        ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,      std::vector<uint64_t>({ 1315423911ULL, 2654435761ULL, 1000003ULL }));
+        ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,           std::vector<uint64_t>({ 0ULL, 64ULL, 128ULL, 192ULL }));
+        ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,       std::vector<uint64_t>({ vocab_per, vocab_per, vocab_per, vocab_per }));
+
+        ggml_tensor ple_w{};
+        ple_w.type  = GGML_TYPE_F32;
+        ple_w.ne[0] = head_dim;
+        ple_w.ne[1] = n_heads * vocab_per;
+        ple_w.ne[2] = 1;
+        ple_w.ne[3] = 1;
+        ggml_format_name(&ple_w, "per_layer_token_embd.weight");
+        gguf_add_tensor(ms.gguf_ctx, &ple_w);
+    }
+
     llama_model_ptr model = init_cpu_synthetic_model(gguf.get(), seed);
     REQUIRE(model != nullptr, "synthetic qwen4 model init failed");
     return model;
 }
 
-llama_context_ptr make_ctx(llama_model * model, uint32_t n_ctx, uint32_t n_seq_max, bool kv_unified) {
+llama_model_ptr make_synthetic_mamba_model(uint32_t n_layer, uint32_t n_ctx_train, size_t seed) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_MAMBA, gguf.get());
+
+    const uint32_t n_embd = 32;
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_MAMBA));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         n_embd * 2);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        static_cast<uint32_t>(1));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,             static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,              n_embd * 2);
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,              static_cast<uint32_t>(16));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,          static_cast<uint32_t>(4));
+    populate_tiny_vocab(gguf.get(), ms);
+
+    llama_model_ptr model = init_cpu_synthetic_model(gguf.get(), seed);
+    REQUIRE(model != nullptr, "synthetic mamba model init failed");
+    return model;
+}
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(const char * key, const char * val) : name(key) {
+        if (const char * old = std::getenv(key)) {
+            had_prev = true;
+            prev_val = old;
+        }
+        set_raw(val);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            set_raw(prev_val.c_str());
+        } else {
+            set_raw(nullptr);
+        }
+    }
+
+    void set_raw(const char * val) const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), val ? val : "");
+#else
+        if (val != nullptr) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+};
+
+llama_context_ptr make_ctx(
+        llama_model * model,
+        uint32_t n_ctx,
+        uint32_t n_seq_max,
+        bool kv_unified,
+        uint32_t n_rs_seq = 0) {
+    // Qwen4Exp gates recurrent rollback ring creation on LLAMA_QWEN4_RS.
+    const std::string rs_str = std::to_string(n_rs_seq);
+    ScopedEnvVar rs_guard("LLAMA_QWEN4_RS", n_rs_seq > 0 ? rs_str.c_str() : nullptr);
+
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx       = n_ctx;
     cparams.n_batch     = 64;
     cparams.n_ubatch    = 64;
     cparams.n_seq_max   = n_seq_max;
+    cparams.n_rs_seq    = n_rs_seq;
     cparams.n_threads   = 2;
     cparams.n_threads_batch = 2;
     cparams.kv_unified  = kv_unified;
@@ -1030,31 +1128,394 @@ void test_transformer_stochastic_rejection_sampling(llama_model * model) {
 }
 
 // ============================================================================
-// Test 4: Hybrid GDN Architecture Safety Gate
+// Test 4: Hybrid GDN Architecture Safety Gate (Stage-1 vs Stage-2 RS Budget)
 // ============================================================================
 void test_hybrid_gdn_safety_gate(llama_model * llama_tgt) {
     std::printf("[Test 4] Hybrid GDN (LLM_ARCH_QWEN4EXP) architectural safety gate...\n");
 
-    auto qwen4_model = make_synthetic_qwen4_model(4, 128, 777);
-    auto ctx_q4 = make_ctx(qwen4_model.get(), 128, 8, true);
-
+    auto qwen4_model = make_synthetic_qwen4_model(4, 128, 777, /*with_ple=*/ true);
     CHECK(llama_model_is_hybrid(qwen4_model.get()));
-    CHECK_MSG(!common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4.get(), 6),
-              "hybrid GDN model must safely reject Stage-1 unified-KV DDTree");
-    CHECK_MSG(!common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4.get(), 8),
-              "hybrid GDN model must safely reject m=8 Stage-1 unified-KV DDTree");
 
-    // Standard Transformer with insufficient n_seq_max=1 must also safely reject m=6
+    // Without recurrent snapshots (n_rs_seq=0), hybrid GDN must reject both Stage-1 and Stage-2
+    auto ctx_q4_no_rs = make_ctx(qwen4_model.get(), 128, 1, true, /*n_rs_seq=*/ 0);
+    CHECK_MSG(!common_speculative_ddtree::can_use_unified_kv_tree(qwen4_model.get(), ctx_q4_no_rs.get(), 6),
+              "hybrid GDN must reject Stage-1 multi-seq unified-KV DDTree");
+    CHECK_MSG(!common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4_no_rs.get(), 6),
+              "hybrid GDN without n_rs_seq must safely reject m=6 DDTree");
+
+    // With n_rs_seq=5: m=6 supported (Stage-2 single-seq), m=8 rejected!
+    auto ctx_q4_rs5 = make_ctx(qwen4_model.get(), 128, 1, true, /*n_rs_seq=*/ 5);
+    CHECK_MSG(common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4_rs5.get(), 6),
+              "hybrid GDN with n_rs_seq=5 must support m=6 Stage-2 single-seq DDTree");
+    CHECK_MSG(!common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4_rs5.get(), 8),
+              "hybrid GDN with n_rs_seq=5 must safely reject m=8 DDTree");
+
+    // With n_rs_seq=7: both m=6 and m=8 supported with n_seq_max=1!
+    auto ctx_q4_rs7 = make_ctx(qwen4_model.get(), 128, 1, true, /*n_rs_seq=*/ 7);
+    CHECK_MSG(common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4_rs7.get(), 6),
+              "hybrid GDN with n_rs_seq=7 must support m=6");
+    CHECK_MSG(common_speculative_ddtree_supported(qwen4_model.get(), ctx_q4_rs7.get(), 8),
+              "hybrid GDN with n_rs_seq=7 must support m=8");
+
+    // Pure Transformer with n_seq_max=1: Stage-1 multi-seq rejected, Stage-2 single-seq supported!
     auto ctx_seq1 = make_ctx(llama_tgt, 128, 1, true);
-    CHECK_MSG(!common_speculative_ddtree_supported(llama_tgt, ctx_seq1.get(), 6),
-              "n_seq_max=1 context must safely reject m=6 unified-KV DDTree");
+    CHECK_MSG(!common_speculative_ddtree::can_use_unified_kv_tree(llama_tgt, ctx_seq1.get(), 6),
+              "n_seq_max=1 context must reject Stage-1 multi-seq unified-KV DDTree");
+    CHECK_MSG(common_speculative_ddtree::can_use_single_seq_tree(llama_tgt, ctx_seq1.get(), 6),
+              "n_seq_max=1 pure Transformer must support Stage-2 single-seq DDTree");
 
-    // Standard Transformer with n_seq_max=8 must accept both m=6 and m=8
+    // Pure Transformer with n_seq_max=8: supports both Stage-1 and Stage-2
     auto ctx_seq8 = make_ctx(llama_tgt, 128, 8, true);
     CHECK_MSG(common_speculative_ddtree_supported(llama_tgt, ctx_seq8.get(), 6),
               "pure Transformer with n_seq_max=8 must support m=6");
     CHECK_MSG(common_speculative_ddtree_supported(llama_tgt, ctx_seq8.get(), 8),
               "pure Transformer with n_seq_max=8 must support m=8");
+    CHECK_MSG(llama_model_supports_tree_verify(llama_tgt),
+              "pure Transformer must report llama_model_supports_tree_verify=true");
+    CHECK_MSG(llama_model_supports_tree_verify(qwen4_model.get()),
+              "Qwen4Exp must report llama_model_supports_tree_verify=true");
+
+    // Unsupported recurrent architecture (Mamba) must be rejected by both gate and decode()!
+    auto mamba_model = make_synthetic_mamba_model(2, 128, 888);
+    CHECK(llama_model_is_recurrent(mamba_model.get()));
+    CHECK_MSG(!llama_model_supports_tree_verify(mamba_model.get()),
+              "Mamba must report llama_model_supports_tree_verify=false");
+    auto ctx_mamba = make_ctx(mamba_model.get(), 128, 1, true, /*n_rs_seq=*/ 7);
+    CHECK_MSG(!common_speculative_ddtree::can_use_single_seq_tree(mamba_model.get(), ctx_mamba.get(), 6),
+              "unsupported recurrent arch (Mamba) must reject single-seq DDTree");
+    CHECK_MSG(!common_speculative_ddtree_supported(mamba_model.get(), ctx_mamba.get(), 6),
+              "unsupported recurrent arch (Mamba) must reject common_speculative_ddtree_supported");
+
+    // Verify decode() error paths reject cleanly AND never leak one-shot llama_set_tree_verify!
+    {
+        const int8_t tree6_p[6] = { -1, 0, 1, 0, 3, 1 };
+        const int8_t tree8_p[8] = { -1, 0, 1, 0, 3, 1, 4, 0 };
+
+        llama_batch b = llama_batch_init(16, 0, 4);
+        auto make_normal_1tok = [&](llama_pos pos) {
+            b.n_tokens     = 1;
+            b.token[0]     = 5;
+            b.pos[0]       = pos;
+            b.n_seq_id[0]  = 1;
+            b.seq_id[0][0] = 0;
+            b.logits[0]    = 1;
+        };
+
+        // 1) Mamba rejects armed tree verify with -1 and does not leak into next 1-token decode
+        REQUIRE(llama_set_tree_verify(ctx_mamba.get(), tree6_p, 6), "set_tree_verify failed");
+        b.n_tokens = 6;
+        for (int i = 0; i < 6; ++i) {
+            b.token[i] = 5 + i;
+            b.pos[i] = i;
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i] = 1;
+        }
+        CHECK_MSG(llama_decode(ctx_mamba.get(), b) == -1, "Mamba must reject armed tree decode with -1");
+        make_normal_1tok(0);
+        CHECK_MSG(llama_decode(ctx_mamba.get(), b) == 0, "Mamba normal decode after rejected tree must succeed");
+
+        // 2) Early return on n_tokens == 0 must consume one-shot tree verify (no leak!)
+        REQUIRE(llama_set_tree_verify(ctx_q4_rs5.get(), tree6_p, 6), "set_tree_verify failed");
+        b.n_tokens = 0;
+        CHECK_MSG(llama_decode(ctx_q4_rs5.get(), b) == -1, "n_tokens==0 decode must return -1");
+        make_normal_1tok(0);
+        CHECK_MSG(llama_decode(ctx_q4_rs5.get(), b) == 0,
+                  "normal 1-token decode after n_tokens==0 error must succeed without leaking tree_verify");
+
+        // 3) Hybrid tree with n_nodes > n_rs_seq + 1 (8 > 5+1) must return -1 gracefully (no assert!)
+        REQUIRE(llama_set_tree_verify(ctx_q4_rs5.get(), tree8_p, 8), "set_tree_verify failed");
+        b.n_tokens = 8;
+        for (int i = 0; i < 8; ++i) {
+            b.token[i] = 7 + i;
+            b.pos[i] = 1 + i;
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i] = 1;
+        }
+        CHECK_MSG(llama_decode(ctx_q4_rs5.get(), b) == -1,
+                  "hybrid tree exceeding n_rs_seq+1 must return -1 gracefully");
+        make_normal_1tok(1);
+        CHECK_MSG(llama_decode(ctx_q4_rs5.get(), b) == 0,
+                  "normal decode after n_rs_seq overflow rejection must succeed");
+
+        // 4) Multi-seq batch (n_seq_id[i] != 1) with armed tree must return -1 gracefully & not leak
+        REQUIRE(llama_set_tree_verify(ctx_q4_rs5.get(), tree6_p, 6), "set_tree_verify failed");
+        b.n_tokens = 6;
+        for (int i = 0; i < 6; ++i) {
+            b.token[i] = 9 + i;
+            b.pos[i] = 2 + i;
+            b.n_seq_id[i] = (i == 2) ? 2 : 1;
+            b.seq_id[i][0] = 0;
+            b.seq_id[i][1] = 1;
+            b.logits[i] = 1;
+        }
+        CHECK_MSG(llama_decode(ctx_q4_rs5.get(), b) == -1,
+                  "tree decode with n_seq_id[i]!=1 must return -1 gracefully");
+        make_normal_1tok(2);
+        CHECK_MSG(llama_decode(ctx_q4_rs5.get(), b) == 0,
+                  "normal decode after n_seq_id!=1 rejection must succeed");
+
+        llama_batch_free(b);
+    }
+}
+
+// ============================================================================
+// Test 6: Real Synthetic Qwen4Exp Hybrid (3 GDN + 1 QSA + Conv1D + PLE)
+//         End-to-End Single-Sequence Stage-2 DDTree Equivalence (m=6 & m=8)
+// ============================================================================
+GreedyRunStats run_single_seq_ddtree_verify(
+        llama_model * model,
+        const std::vector<llama_token> & prompt,
+        const RefTrajectory & ref,
+        int32_t n_gen,
+        int32_t max_rows,
+        DraftRegime regime,
+        uint32_t n_rs_seq,
+        int32_t top_k_override = -1) {
+    GreedyRunStats stats{};
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const llama_seq_id base_seq = 0;
+
+    auto ctx = make_ctx(model, 256, /*n_seq_max=*/ 1, true, n_rs_seq);
+    CHECK(common_speculative_ddtree::can_use_single_seq_tree(model, ctx.get(), max_rows));
+
+    llama_memory_t mem = llama_get_memory(ctx.get());
+    llama_batch b = llama_batch_init(64, 0, 1);
+
+    // Prefill prompt[0 .. prompt.size() - 2] on seq 0
+    for (size_t i = 0; i + 1 < prompt.size(); ++i) {
+        b.token[i]     = prompt[i];
+        b.pos[i]       = static_cast<llama_pos>(i);
+        b.n_seq_id[i]  = 1;
+        b.seq_id[i][0] = base_seq;
+        b.logits[i]    = 0;
+    }
+    b.n_tokens = static_cast<int32_t>(prompt.size() - 1);
+    if (b.n_tokens > 0) {
+        REQUIRE(llama_decode(ctx.get(), b) == 0, "stage2 hybrid prefill failed");
+    }
+
+    common_speculative_ddtree_config cfg{};
+    cfg.enabled   = true;
+    cfg.max_rows  = max_rows;
+    cfg.temp      = 1.3f;
+    cfg.top_k     = (top_k_override > 0) ? top_k_override :
+                    (regime == DraftRegime::PURE_DEEP_CHAIN) ? 1 :
+                    (regime == DraftRegime::WIDE_STAR)       ? (max_rows - 1) : 4;
+    cfg.max_depth = (regime == DraftRegime::WIDE_STAR) ? 1 : (max_rows - 1);
+
+    llama_pos anchor_pos = static_cast<llama_pos>(prompt.size() - 1);
+    llama_token anchor_tok = prompt.back();
+    int32_t gen_idx = 0;
+    std::mt19937 rng(20261214u + static_cast<uint32_t>(max_rows) * 31u + static_cast<uint32_t>(regime) * 193u);
+
+    while (gen_idx < n_gen) {
+        const int32_t remaining = n_gen - gen_idx;
+        common_speculative_ddtree_config step_cfg = cfg;
+        step_cfg.max_rows = std::min<int32_t>(cfg.max_rows, remaining);
+
+        common_speculative_ddtree tree;
+        tree.expand_conditional(anchor_tok, step_cfg,
+            [&](int32_t depth, llama_token parent_tok, int32_t, std::vector<common_speculative_ddtree_cand> & out) {
+                const int32_t ref_tok_pos = static_cast<int32_t>(prompt.size()) + gen_idx + depth - 1;
+                const llama_token truth = (ref_tok_pos < static_cast<int32_t>(ref.tokens.size()))
+                    ? ref.tokens[static_cast<size_t>(ref_tok_pos)]
+                    : static_cast<llama_token>(3 + (parent_tok + depth) % 100);
+                const llama_token decoy1 = static_cast<llama_token>(3 + ((truth + 7 + depth * 11) % (kSynthVocabSize - 3)));
+                const llama_token decoy2 = static_cast<llama_token>(3 + ((truth + 23 + parent_tok * 3) % (kSynthVocabSize - 3)));
+                const llama_token decoy3 = static_cast<llama_token>(3 + ((truth + 41 + depth * 5) % (kSynthVocabSize - 3)));
+
+                if (regime == DraftRegime::CONDITIONAL_BRANCHING_HIT) {
+                    const bool swap_to_rank2 = ((gen_idx + depth) % 2 == 1);
+                    if (swap_to_rank2) {
+                        out.push_back({ decoy1, std::log(0.47f) });
+                        out.push_back({ truth,  std::log(0.43f) });
+                        out.push_back({ decoy2, std::log(0.06f) });
+                    } else {
+                        out.push_back({ truth,  std::log(0.68f) });
+                        out.push_back({ decoy1, std::log(0.22f) });
+                        out.push_back({ decoy2, std::log(0.06f) });
+                    }
+                } else if (regime == DraftRegime::ADVERSARIAL_LOW_ACCEPT) {
+                    const uint32_t r = rng() % 5;
+                    if (r == 0) {
+                        out.push_back({ decoy1, std::log(0.36f) });
+                        out.push_back({ decoy2, std::log(0.33f) });
+                        out.push_back({ truth,  std::log(0.27f) });
+                    } else {
+                        out.push_back({ decoy1, std::log(0.40f) });
+                        out.push_back({ decoy2, std::log(0.35f) });
+                        out.push_back({ decoy3, std::log(0.20f) });
+                    }
+                } else if (regime == DraftRegime::PURE_DEEP_CHAIN) {
+                    const llama_token tok = ((gen_idx + depth) % 3 == 0) ? decoy1 : truth;
+                    out.push_back({ tok, std::log(0.92f) });
+                } else {
+                    out.push_back({ decoy1, std::log(0.28f) });
+                    out.push_back({ decoy2, std::log(0.26f) });
+                    out.push_back({ truth,  std::log(0.24f) });
+                    for (int32_t k = 3; k < max_rows - 1; ++k) {
+                        const llama_token dk = static_cast<llama_token>(3 + ((truth + 53 + k * 7) % (kSynthVocabSize - 3)));
+                        out.push_back({ dk, std::log(0.20f / static_cast<float>(max_rows)) });
+                    }
+                }
+            });
+
+        verify_tree_invariants(tree, step_cfg.max_rows);
+        REQUIRE(tree.fill_verify_batch_single_seq(b, anchor_pos, base_seq), "fill_verify_batch_single_seq failed");
+        REQUIRE(tree.arm_tree_verify(ctx.get()), "arm_tree_verify failed");
+        REQUIRE(llama_decode(ctx.get(), b) == 0, "stage2 tree llama_decode failed");
+
+        const auto vr = tree.verify_greedy(
+            [&](int32_t node_idx) -> const float * {
+                return llama_get_logits_ith(ctx.get(), node_idx);
+            },
+            n_vocab);
+
+        for (size_t k = 0; k < vr.path_nodes.size(); ++k) {
+            const int32_t step_i = gen_idx + static_cast<int32_t>(k);
+            if (step_i < n_gen) {
+                const float * lg_tree = llama_get_logits_ith(ctx.get(), vr.path_nodes[k]);
+                const auto & lg_ref = ref.step_logits[static_cast<size_t>(step_i)];
+                for (int32_t v = 0; v < n_vocab; ++v) {
+                    const float diff = std::fabs(lg_tree[v] - lg_ref[static_cast<size_t>(v)]);
+                    if (diff > stats.max_logit_diff) {
+                        stats.max_logit_diff = diff;
+                    }
+                }
+            }
+            if (k > 0) {
+                const int32_t p = tree.nodes[static_cast<size_t>(vr.path_nodes[k])].parent;
+                if (!tree.nodes[static_cast<size_t>(p)].children.empty() &&
+                    tree.nodes[static_cast<size_t>(p)].children[0] != vr.path_nodes[k]) {
+                    ++stats.branch_hits;
+                }
+            }
+        }
+
+        REQUIRE(tree.commit_tree_single_seq(mem, base_seq, anchor_pos, vr), "commit_tree_single_seq failed");
+        CHECK(llama_memory_seq_pos_max(mem, base_seq) == anchor_pos + vr.n_accepted);
+
+        for (llama_token tok : vr.accepted_tokens) {
+            if (gen_idx < n_gen) {
+                stats.generated.push_back(tok);
+                ++gen_idx;
+            }
+        }
+        if (gen_idx < n_gen) {
+            stats.generated.push_back(vr.bonus_token);
+            ++gen_idx;
+        }
+
+        anchor_pos += vr.n_accepted + 1;
+        anchor_tok  = vr.bonus_token;
+        stats.total_accepted += vr.n_accepted;
+        ++stats.total_steps;
+    }
+
+    llama_batch_free(b);
+    return stats;
+}
+
+void test_qwen4_hybrid_gdn_e2e_ddtree() {
+    std::printf("[Test 6] Real synthetic Qwen4Exp Hybrid (3 GDN + 1 QSA + Conv1D + PLE) Stage-2 DDTree (m=6 & m=8)...\n");
+
+    const std::vector<llama_token> prompt = { 1, 9, 18, 27, 36, 45, 54, 63 };
+    constexpr int32_t kGenTokens = 28;
+    const int32_t budgets[] = { 6, 8 };
+    const DraftRegime regimes[] = {
+        DraftRegime::CONDITIONAL_BRANCHING_HIT,
+        DraftRegime::ADVERSARIAL_LOW_ACCEPT,
+        DraftRegime::PURE_DEEP_CHAIN,
+        DraftRegime::WIDE_STAR,
+    };
+
+    // Part 6A: Active sparse QSA (indexer_top_k=8, compress_ratio=1, zero intra-block tie ambiguity)
+    //          verifies strict < 1e-4 logit equivalence across GDN + Conv1D + PLE + QSA + multi-turn.
+    {
+        auto qwen4_r1 = make_synthetic_qwen4_model(4, 256, 2026, /*with_ple=*/ true, /*compress_ratio=*/ 1);
+        const RefTrajectory ref = run_pure_target_greedy(qwen4_r1.get(), prompt, kGenTokens);
+        const std::vector<llama_token> ref_gen(
+            ref.tokens.begin() + static_cast<std::ptrdiff_t>(prompt.size()),
+            ref.tokens.end());
+
+        for (int32_t m : budgets) {
+            double al_tree = 0.0;
+            float worst_diff = 0.0f;
+            for (DraftRegime reg : regimes) {
+                const auto st = run_single_seq_ddtree_verify(
+                    qwen4_r1.get(), prompt, ref, kGenTokens, m, reg, /*n_rs_seq=*/ static_cast<uint32_t>(m - 1));
+                CHECK_MSG(st.generated == ref_gen,
+                          "Qwen4 hybrid (r=1) token mismatch for m=" + std::to_string(m) +
+                          " regime=" + std::to_string(static_cast<int>(reg)));
+                CHECK_MSG(st.max_logit_diff < 1e-4f,
+                          "Qwen4 hybrid (r=1) max logit diff exceeded 1e-4: " + std::to_string(st.max_logit_diff));
+                worst_diff = std::max(worst_diff, st.max_logit_diff);
+                const double al = static_cast<double>(kGenTokens) / static_cast<double>(std::max<int32_t>(1, st.total_steps));
+                if (reg == DraftRegime::CONDITIONAL_BRANCHING_HIT) {
+                    al_tree = al;
+                    CHECK_MSG(st.branch_hits > 0, "expected real non-chain branching hits on Qwen4 hybrid");
+                }
+            }
+
+            const auto st_chain_ab = run_single_seq_ddtree_verify(
+                qwen4_r1.get(), prompt, ref, kGenTokens, m,
+                DraftRegime::CONDITIONAL_BRANCHING_HIT, static_cast<uint32_t>(m - 1), /*top_k_override=*/ 1);
+            CHECK_MSG(st_chain_ab.generated == ref_gen, "Qwen4 hybrid (r=1) chain A/B mismatch");
+            const double al_chain_ab = static_cast<double>(kGenTokens) /
+                                       static_cast<double>(std::max<int32_t>(1, st_chain_ab.total_steps));
+            std::printf("  Qwen4 Hybrid (GDN+Conv1D+PLE+QSA r=1) m=%d: DDTree AL=%.2f vs Chain AL=%.2f (100%% greedy match, max_diff=%.2e)\n",
+                        m, al_tree, al_chain_ab, worst_diff);
+            CHECK_MSG(al_tree > al_chain_ab, "Qwen4 hybrid DDTree AL must beat same-draft Chain AL");
+        }
+
+        // Multi-turn continuation on Qwen4 Hybrid (verifies GDN + Conv1D + PLE + QSA state continuity across turns!)
+        std::vector<llama_token> turn2_prompt = ref.tokens;
+        turn2_prompt.push_back(72);
+        turn2_prompt.push_back(81);
+        turn2_prompt.push_back(90);
+        const RefTrajectory ref2 = run_pure_target_greedy(qwen4_r1.get(), turn2_prompt, 20);
+        const std::vector<llama_token> ref2_gen(
+            ref2.tokens.begin() + static_cast<std::ptrdiff_t>(turn2_prompt.size()),
+            ref2.tokens.end());
+
+        const auto st2 = run_single_seq_ddtree_verify(
+            qwen4_r1.get(), turn2_prompt, ref2, 20, 8,
+            DraftRegime::CONDITIONAL_BRANCHING_HIT, /*n_rs_seq=*/ 7);
+        CHECK_MSG(st2.generated == ref2_gen, "Qwen4 hybrid (r=1) multi-turn greedy mismatch");
+        CHECK_MSG(st2.max_logit_diff < 1e-4f,
+                  "Qwen4 hybrid (r=1) multi-turn logit diff exceeded 1e-4: " + std::to_string(st2.max_logit_diff));
+    }
+
+    // Part 6B: Block-compressed sparse QSA (compress_ratio=4, indexer_top_k=8) exercising per-node
+    //          dirty-block pooling in build_qsa_top_k / set_input_qsa.
+    //          Note: when width = top_k + r - 1 is not aligned to r, ggml_top_k breaks intra-block
+    //          ties by raw KV cell index, which can swap 1..r-1 cells in the cutoff block (~2e-4 logit delta).
+    {
+        auto qwen4_r4 = make_synthetic_qwen4_model(4, 256, 2026, /*with_ple=*/ true, /*compress_ratio=*/ 4);
+        const RefTrajectory ref = run_pure_target_greedy(qwen4_r4.get(), prompt, kGenTokens);
+        const std::vector<llama_token> ref_gen(
+            ref.tokens.begin() + static_cast<std::ptrdiff_t>(prompt.size()),
+            ref.tokens.end());
+
+        for (int32_t m : budgets) {
+            float worst_diff = 0.0f;
+            for (DraftRegime reg : regimes) {
+                const auto st = run_single_seq_ddtree_verify(
+                    qwen4_r4.get(), prompt, ref, kGenTokens, m, reg, /*n_rs_seq=*/ static_cast<uint32_t>(m - 1));
+                CHECK_MSG(st.generated == ref_gen,
+                          "Qwen4 hybrid (r=4) token mismatch for m=" + std::to_string(m) +
+                          " regime=" + std::to_string(static_cast<int>(reg)));
+                const float tol = (reg == DraftRegime::PURE_DEEP_CHAIN) ? 1e-4f : 5e-4f;
+                CHECK_MSG(st.max_logit_diff < tol,
+                          "Qwen4 hybrid (r=4) max logit diff exceeded tol: " + std::to_string(st.max_logit_diff));
+                worst_diff = std::max(worst_diff, st.max_logit_diff);
+            }
+            std::printf("  Qwen4 Hybrid (GDN+Conv1D+PLE+QSA r=4 block-pooled) m=%d: 100%% greedy match, max_diff=%.2e\n",
+                        m, worst_diff);
+        }
+    }
 }
 
 // ============================================================================
@@ -1134,6 +1595,7 @@ int main() {
         test_transformer_stochastic_rejection_sampling(llama_model.get());
         test_hybrid_gdn_safety_gate(llama_model.get());
         test_cpu_expansion_latency();
+        test_qwen4_hybrid_gdn_e2e_ddtree();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;

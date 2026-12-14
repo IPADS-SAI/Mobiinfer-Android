@@ -174,6 +174,20 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
     return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_hybrid_iswa::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    if (!mem_recr->can_commit_tree(seq_id, path_nodes, path_len) ||
+        !mem_attn->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len)) {
+        return false;
+    }
+    const bool ok_attn = mem_attn->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    const bool ok_recr = mem_recr->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    return ok_attn && ok_recr;
+}
+
 void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);

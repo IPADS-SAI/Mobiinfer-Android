@@ -3167,6 +3167,23 @@ bool llama_model_is_diffusion(const llama_model * model) {
     return llm_arch_is_diffusion(model->arch);
 }
 
+bool llama_model_supports_tree_verify(const llama_model * model) {
+    if (model == nullptr || llm_arch_is_diffusion(model->arch)) {
+        return false;
+    }
+    if (!llm_arch_is_recurrent(model->arch) && !llm_arch_is_hybrid(model->arch)) {
+        return true;
+    }
+    switch (model->arch) {
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
     return model->tensors_by_name;
 }

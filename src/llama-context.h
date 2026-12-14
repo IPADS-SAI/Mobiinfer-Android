@@ -243,6 +243,7 @@ struct llama_context {
 
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+    bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 
     //
     // state save/load
@@ -602,6 +603,10 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // optional one-shot single-sequence tree-verify topology consumed by the next decode()
+    uint8_t tree_verify_n_nodes   = 0;
+    int8_t  tree_verify_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
     // perf
     mutable int64_t t_start_us  = 0;

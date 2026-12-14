@@ -128,6 +128,13 @@ struct llama_memory_i {
     virtual void set_sync_cb(sync_cb_t cb) { (void) cb; }
 
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
+    virtual bool seq_commit_tree(llama_seq_id seq_id, llama_pos anchor_pos, const int32_t * path_nodes, int32_t path_len) {
+        (void) seq_id;
+        (void) anchor_pos;
+        (void) path_nodes;
+        (void) path_len;
+        return false;
+    }
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;

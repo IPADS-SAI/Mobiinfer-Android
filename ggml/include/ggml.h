@@ -2592,6 +2592,15 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K);
 
+    // Attach tree-verify parent indices to a GGML_OP_GATED_DELTA_NET op (n_nodes in [1, 8],
+    // parent_idx[0] == -1, 0 <= parent_idx[t] < t, K >= n_nodes, n_seqs == 1).
+    // When set, token t evolves from node parent_idx[t]'s state (or s0 for t == 0) and
+    // snapshot slot t stores the post-node state of node t (slot 0 = root).
+    GGML_API void ggml_gated_delta_net_set_tree_parent(
+            struct ggml_tensor * op,
+            const int8_t       * parent_idx,
+            int32_t              n_nodes);
+
     // Hyper-Connections pre-mix (collapse hc=4 streams with scalar or gated-sigmoid weights and scale)
     // x: [D, 4, T], weights: [D, 4, T] (gated) or [4, T] (plain) -> dst: [D, T]
     GGML_API struct ggml_tensor * ggml_dsv4_hc_pre(

@@ -273,6 +273,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].src = -1;
         cells[i].tail = -1;
         cells[i].n_snapshots = 0;
+        cells[i].tree_snapshots = false;
     }
 
     head = 0;
@@ -350,7 +351,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 }
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 const bool bounded = rollback >= 1 && rollback <= (llama_pos) n_rs_seq;
-                const bool valid   = bounded && (uint32_t) rollback < cell.n_snapshots;
+                const bool valid   = !cell.tree_snapshots && bounded && (uint32_t) rollback < cell.n_snapshots;
                 if (a4_gdn_dbg()) {
                     LLAMA_LOG_INFO("%s: GDNROLL seq=%d rollback=%d n_rs_seq=%u n_snapshots=%u rs_idx_before=%u pos_before=%d pos_after=%d ok=%d\n",
                             __func__, (int) seq_id, (int) rollback, n_rs_seq,
@@ -465,6 +466,8 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 }
                 cells[i].pos = -1;
                 cells[i].src = -1;
+                cells[i].n_snapshots = 0;
+                cells[i].tree_snapshots = false;
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -478,6 +481,79 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     }
 
     return true;
+}
+
+bool llama_memory_recurrent::can_commit_tree(
+        llama_seq_id seq_id,
+        const int32_t * path_nodes,
+        int32_t path_len) const {
+    if (evicted || path_nodes == nullptr || path_len <= 0 || seq_id < 0 || (uint32_t) seq_id >= size) {
+        return false;
+    }
+    const int32_t win_node = path_nodes[path_len - 1];
+    if (win_node < 0) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0 || (uint32_t) tail_id >= size) {
+        return false;
+    }
+    const auto & cell = cells[tail_id];
+    const bool no_recr_layers =
+        std::all_of(s_l.begin(), s_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
+        std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
+        std::all_of(p_l.begin(), p_l.end(), [](const ggml_tensor * t) { return t == nullptr; });
+    if (no_recr_layers && cell.seq_id.size() == 1) {
+        return true;
+    }
+    const uint32_t node_idx = (uint32_t) win_node;
+    return cell.tree_snapshots && node_idx < cell.n_snapshots && node_idx <= n_rs_seq;
+}
+
+bool llama_memory_recurrent::seq_select_snapshot(llama_seq_id seq_id, uint32_t node_idx, llama_pos new_pos) {
+    if (evicted || seq_id < 0 || (uint32_t) seq_id >= size) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0 || (uint32_t) tail_id >= size) {
+        return false;
+    }
+    auto & cell = cells[tail_id];
+    const bool no_recr_layers =
+        std::all_of(s_l.begin(), s_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
+        std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; }) &&
+        std::all_of(p_l.begin(), p_l.end(), [](const ggml_tensor * t) { return t == nullptr; });
+    if (no_recr_layers && cell.seq_id.size() == 1) {
+        cell.pos = new_pos;
+        cell.n_snapshots = 0;
+        cell.tree_snapshots = false;
+        return true;
+    }
+    if (!cell.tree_snapshots || node_idx >= cell.n_snapshots || node_idx > n_rs_seq) {
+        LLAMA_LOG_ERROR("%s: invalid tree snapshot selection seq=%d node=%u n_snapshots=%u n_rs_seq=%u tree=%d\n",
+                __func__, (int) seq_id, node_idx, cell.n_snapshots, n_rs_seq, cell.tree_snapshots ? 1 : 0);
+        return false;
+    }
+    set_rs_idx(seq_id, node_idx);
+    cell.pos = new_pos;
+    cell.n_snapshots = 0;
+    cell.tree_snapshots = false;
+    return true;
+}
+
+bool llama_memory_recurrent::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    if (path_nodes == nullptr || path_len <= 0) {
+        return false;
+    }
+    const int32_t win_node = path_nodes[path_len - 1];
+    if (win_node < 0) {
+        return false;
+    }
+    return seq_select_snapshot(seq_id, (uint32_t) win_node, anchor_pos + path_len - 1);
 }
 
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -906,6 +982,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
                 empty_cell.n_snapshots = orig_cell.n_snapshots;
+                empty_cell.tree_snapshots = orig_cell.tree_snapshots;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -938,6 +1015,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
             std::swap(dst_cell.n_snapshots, src_cell.n_snapshots);
+            std::swap(dst_cell.tree_snapshots, src_cell.tree_snapshots);
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -958,15 +1036,19 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (ubatch.n_tree_nodes == 0 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
+        cell.tree_snapshots = (ubatch.n_tree_nodes > 0 && n_seq_tokens == (uint32_t) ubatch.n_tree_nodes);
         if (n_rs_seq == 0) {
             cell.n_snapshots = 0;
+            cell.tree_snapshots = false;
+        } else if (cell.tree_snapshots) {
+            cell.n_snapshots = std::min<uint32_t>(n_seq_tokens, n_rs_seq + 1);
         } else if (strict_snapshots && n_seq_tokens > n_rs_seq + 1) {
             // Strict-snapshot archs (QWEN4EXP / QWEN35MOE) keep the K=1 prefill graph and write only slot 0.
             cell.n_snapshots = 1;
@@ -1189,6 +1271,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
             for (auto & cell : cells) {
                 cell.n_snapshots = 0;
+                cell.tree_snapshots = false;
             }
         } else {
             set_rs_idx(seq_id, 0);
@@ -1197,7 +1280,14 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
             for (auto & cell : cells) {
                 if (cell.has_seq_id(seq_id)) {
                     cell.n_snapshots = 0;
+                    cell.tree_snapshots = false;
                 }
+            }
+        }
+    } else {
+        for (auto & cell : cells) {
+            if (seq_id == -1 || cell.has_seq_id(seq_id)) {
+                cell.tree_snapshots = false;
             }
         }
     }

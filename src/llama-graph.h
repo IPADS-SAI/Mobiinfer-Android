@@ -6,6 +6,7 @@
 #include "llama-adapter.h"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <memory>
 #include <set>
@@ -749,6 +750,14 @@ struct llm_graph_params {
                     can_reuse_ubatch &= ubatch.seq_id_unq[s] == other.ubatch.seq_id_unq[s];
                 }
             }
+        }
+
+        if (ubatch.n_tree_nodes != other.ubatch.n_tree_nodes) {
+            return false;
+        }
+        if (ubatch.n_tree_nodes > 0 &&
+            std::memcmp(ubatch.tree_parent, other.ubatch.tree_parent, ubatch.n_tree_nodes) != 0) {
+            return false;
         }
 
         if (!can_reuse_ubatch) {

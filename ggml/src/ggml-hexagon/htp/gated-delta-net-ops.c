@@ -117,6 +117,35 @@ static inline void gdn_convert_f16_to_f32_inplace_a(float * dst_f32, const uint8
     }
 }
 
+static inline void gdn_convert_f16_to_f32_ua(float * dst_f32, const uint8_t * src_f16, uint32_t n) {
+    assert(((uintptr_t) dst_f32 & 127u) == 0);
+    const HVX_UVector * vsrc = (const HVX_UVector *) src_f16;
+    HVX_Vector * vdst        = (HVX_Vector *) dst_f32;
+    const uint32_t nvec = n / 64u;
+    const uint32_t nrem = n % 64u;
+    for (uint32_t i = 0; i < nvec; ++i) {
+        const HVX_Vector vh = vsrc[i];
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(vh);
+        vdst[2 * i + 0] = Q6_V_lo_W(p);
+        vdst[2 * i + 1] = Q6_V_hi_W(p);
+    }
+    if (nrem) {
+        const HVX_Vector vh = vsrc[nvec];
+        const HVX_VectorPair p = hvx_vec_f16_to_f32(vh);
+        uint32_t out_i = 2u * nvec;
+        uint32_t rem   = nrem;
+        if (rem >= 32u) {
+            vdst[out_i++] = Q6_V_lo_W(p);
+            rem -= 32u;
+            if (rem > 0u) {
+                hvx_vec_store_a((void *) &vdst[out_i], rem * sizeof(float), Q6_V_hi_W(p));
+            }
+        } else {
+            hvx_vec_store_a((void *) &vdst[out_i], rem * sizeof(float), Q6_V_lo_W(p));
+        }
+    }
+}
+
 static inline void gdn_dma_push_state_in(
     dma_queue * dma_q,
     float * dst_s_work,
@@ -1193,6 +1222,7 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
     const size_t f16_in_off = layout->state_aligned - gctx->state_f16_aligned;
 
     struct htp_thread_trace * tr = th->trace;
+    const bool tree_verify = (kparams->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0;
 
     if (gctx->dma_snap_max > 0) {
         const size_t   sa         = layout->state_aligned;
@@ -1205,9 +1235,14 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
             (float *) (th_vtcm + 1 * sa),
             (float *) (th_vtcm + 2 * sa),
         };
+        float * tree_root_f32[2] = {
+            (float *) (th_vtcm + 3 * sa),
+            (float *) (th_vtcm + 4 * sa),
+        };
+        const size_t snap_bank_off = tree_verify ? (5u * sa) : (3u * sa);
         uint8_t * snap_bank[2] = {
-            th_vtcm + 3 * sa,
-            th_vtcm + 3 * sa + (size_t) max_snaps * snap_sa,
+            th_vtcm + snap_bank_off,
+            th_vtcm + snap_bank_off + (size_t) max_snaps * snap_sa,
         };
 
         uint32_t ir_prefetch = gctx->row_start + ith;
@@ -1265,6 +1300,30 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
             for (uint32_t t = 0; t < n_tokens; ++t) {
+                if (tree_verify && t > 0u) {
+                    const int8_t p = kparams->tree_parent[t];
+                    if (p != (int8_t) (t - 1u)) {
+                        if (p == 0) {
+                            const HVX_Vector * restrict sv = (const HVX_Vector *) tree_root_f32[bank];
+                            HVX_Vector * restrict dv       = (HVX_Vector *) s_work_curr;
+                            for (uint32_t v_i = 0; v_i < state_vecs; ++v_i) {
+                                dv[v_i] = sv[v_i];
+                            }
+                        } else {
+                            const uint8_t * psrc = snap_bank[bank] + (size_t) (p - 1) * snap_sa;
+                            if (gctx->snap_out_is_f16) {
+                                gdn_convert_f16_to_f32_inplace_a(s_work_curr, psrc, S_v * S_v);
+                            } else {
+                                const HVX_Vector * restrict sv = (const HVX_Vector *) psrc;
+                                HVX_Vector * restrict dv       = (HVX_Vector *) s_work_curr;
+                                for (uint32_t v_i = 0; v_i < state_vecs; ++v_i) {
+                                    dv[v_i] = sv[v_i];
+                                }
+                            }
+                        }
+                    }
+                }
+
                 const float * q_t = (const float *) ((const uint8_t *) (uintptr_t) q->data +
                         (uint64_t) iq3 * q->nb[3] + (uint64_t) t * q->nb[2] + (uint64_t) iq1 * q->nb[1]);
                 const float * k_t = (const float *) ((const uint8_t *) (uintptr_t) k->data +
@@ -1276,9 +1335,11 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                 const float beta_val = *(const float *) ((const uint8_t *) (uintptr_t) beta->data +
                         (uint64_t) iv3 * beta->nb[3] + (uint64_t) t * beta->nb[2] + (uint64_t) iv1 * beta->nb[1]);
 
-                const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) t;
+                const int64_t target_slot = tree_verify ? (int64_t) t : ((int64_t) n_tokens - 1 - (int64_t) t);
                 const bool save_snap = (target_slot > 0 && target_slot < (int64_t) K);
-                uint8_t * sdst = save_snap ? (snap_bank[bank] + (size_t) snap_used * snap_sa) : NULL;
+                uint8_t * sdst = save_snap
+                    ? (snap_bank[bank] + (size_t) (tree_verify ? (t - 1u) : snap_used) * snap_sa)
+                    : NULL;
                 const bool fused_f16_snap = save_snap && gctx->snap_out_is_f16 &&
                                             !kparams->kda && S_v == 128u &&
                                             ((uintptr_t) s_work_curr & 127u) == 0 &&
@@ -1292,6 +1353,19 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                 } else {
                     gdn_step_scalar_f32(s_work_curr, attn_data, q_t, k_t, v_t, g_t, beta_val, scale, S_v,
                                         kparams->l2_norm_qk != 0, kparams->l2_eps);
+                }
+
+                if (tree_verify && t == 0u) {
+                    // Preserve root (node 0) in FP32 VTCM for branching children and write live slot 0.
+                    const HVX_Vector * restrict sv = (const HVX_Vector *) s_work_curr;
+                    HVX_Vector * restrict dv       = (HVX_Vector *) tree_root_f32[bank];
+                    for (uint32_t v_i = 0; v_i < state_vecs; ++v_i) {
+                        dv[v_i] = sv[v_i];
+                    }
+                    dma_queue_push(dma_q, dma_make_data(s_out, tree_root_f32[bank]),
+                                   S_v * sizeof(float), S_v * sizeof(float),
+                                   S_v * sizeof(float), S_v);
+                    n_writes++;
                 }
 
                 if (save_snap) {
@@ -1324,11 +1398,13 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
             }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
-            // Final head state writeback (slot 0 — always FP32)
-            dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
-                           S_v * sizeof(float), S_v * sizeof(float),
-                           S_v * sizeof(float), S_v);
-            n_writes++;
+            if (!tree_verify) {
+                // Final head state writeback (slot 0 — always FP32)
+                dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
+                               S_v * sizeof(float), S_v * sizeof(float),
+                               S_v * sizeof(float), S_v);
+                n_writes++;
+            }
             pending_writes[bank] = n_writes;
         }
         dma_queue_flush(dma_q);
@@ -1380,6 +1456,23 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
         for (uint32_t t = 0; t < n_tokens; ++t) {
+            if (tree_verify && t > 0u) {
+                const int8_t p = kparams->tree_parent[t];
+                if (p != (int8_t) (t - 1u)) {
+                    if (p == 0) {
+                        hvx_copy_f32_uu((uint8_t *) s_work_curr, (const uint8_t *) (uintptr_t) s_out, S_v * S_v);
+                    } else if (gctx->snap_out_is_f16) {
+                        const uint8_t * psrc = (const uint8_t *) (uintptr_t) snap_out_dma_base +
+                                ((uint64_t) (p - 1) * state_size_per_snap + head_elems) * sizeof(__fp16);
+                        gdn_convert_f16_to_f32_ua(s_work_curr, psrc, S_v * S_v);
+                    } else {
+                        const uint8_t * psrc = (const uint8_t *) ((const float *) (uintptr_t) snap_out_dma_base +
+                                (uint64_t) p * state_size_per_snap + head_elems);
+                        hvx_copy_f32_uu((uint8_t *) s_work_curr, psrc, S_v * S_v);
+                    }
+                }
+            }
+
             const float * q_t = (const float *) ((const uint8_t *) (uintptr_t) q->data +
                     (uint64_t) iq3 * q->nb[3] + (uint64_t) t * q->nb[2] + (uint64_t) iq1 * q->nb[1]);
             const float * k_t = (const float *) ((const uint8_t *) (uintptr_t) k->data +
@@ -1398,8 +1491,12 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
                                     kparams->l2_norm_qk != 0, kparams->l2_eps);
             }
 
+            if (tree_verify && t == 0u) {
+                hvx_copy_f32_uu((uint8_t *) (uintptr_t) s_out, (const uint8_t *) s_work_curr, S_v * S_v);
+            }
+
             if (K > 1) {
-                const int64_t target_slot = (int64_t) n_tokens - 1 - (int64_t) t;
+                const int64_t target_slot = tree_verify ? (int64_t) t : ((int64_t) n_tokens - 1 - (int64_t) t);
                 if (target_slot > 0 && target_slot < (int64_t) K) {
                     if (gctx->snap_out_is_f16) {
                         uint8_t * curr_state_o = (uint8_t *) (uintptr_t) snap_out_dma_base +
@@ -1417,10 +1514,10 @@ static void gated_delta_net_f32_pp_thread(const htp_thread_t * th, unsigned int 
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ir);
 
-        // Push real write-back
+        // Push real write-back (or 0-height dummy in tree_verify since slot 0 was written at t == 0)
         dma_queue_push(dma_q, dma_make_data(s_out, s_work_curr),
                        S_v * sizeof(float), S_v * sizeof(float),
-                       S_v * sizeof(float), S_v);
+                       S_v * sizeof(float), tree_verify ? 0u : S_v);
 
         // Prefetch next block (if any)
         if (ir_prefetch < row_end) {
@@ -3218,6 +3315,21 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
     const uint32_t n_tokens   = kparams->n_tokens;
     const uint32_t n_seqs     = kparams->n_seqs;
     const uint32_t total_rows = kparams->total_rows;
+    const bool     tree_verify = (kparams->flags & HTP_GDN_FLAG_TREE_VERIFY) != 0;
+    if (tree_verify) {
+        if (n_tokens < 1u || n_tokens > 8u || n_seqs != 1u ||
+            kparams->K < n_tokens ||
+            kparams->kernel_type == HTP_GDN_KERNEL_HMX_CHUNKED ||
+            kparams->tree_parent[0] != -1) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        for (uint32_t t = 1u; t < n_tokens; ++t) {
+            const int8_t p = kparams->tree_parent[t];
+            if (p < 0 || (uint32_t) p >= t) {
+                return HTP_STATUS_INVAL_PARAMS;
+            }
+        }
+    }
     uint32_t row_start = 0;
     uint32_t nrows     = total_rows;
 
@@ -3282,7 +3394,8 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
 
     if (kparams->K > 1 && n_tokens > 1 && ((S_v * S_v) % (128u / sizeof(float)) == 0)) {
         const uint32_t max_snaps = MIN(kparams->K - 1, n_tokens - 1);
-        const size_t snap_stride = 3u * gctx.layout.state_aligned +
+        const size_t root_extra  = tree_verify ? (2u * gctx.layout.state_aligned) : 0u;
+        const size_t snap_stride = 3u * gctx.layout.state_aligned + root_extra +
                                    (size_t) (2u * max_snaps) * gctx.snap_slot_aligned;
         if (max_snaps > 0 && (size_t) n_hvx * snap_stride <= octx->ctx->vtcm_size) {
             gctx.dma_snap_max    = max_snaps;

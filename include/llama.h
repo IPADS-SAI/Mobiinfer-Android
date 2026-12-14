@@ -670,6 +670,11 @@ extern "C" {
     // Returns true if the model is diffusion-based (like LLaDA, Dream, etc.)
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 
+    // Returns true if the model architecture supports single-sequence tree verification
+    // (non-recurrent/non-hybrid attention models, and hybrid GDN architectures with
+    // tree-aware Conv1D + GDN recurrence: Qwen4Exp, Qwen3.5, Qwen3.5-MoE).
+    LLAMA_API bool llama_model_supports_tree_verify(const struct llama_model * model);
+
     // Returns 0 on success
     LLAMA_API uint32_t llama_model_quantize(
             const char * fname_inp,
@@ -760,6 +765,25 @@ extern "C" {
               llama_seq_id seq_id,
                  llama_pos p0,
                  llama_pos p1);
+
+    // Arm the next llama_decode() call with single-sequence tree-verify parent indices
+    // (1 <= n_nodes <= 8, parent_idx[0] == -1, 0 <= parent_idx[i] < i).
+    // Passing parent_idx == NULL or n_nodes == 0 clears any armed topology.
+    LLAMA_API bool llama_set_tree_verify(
+            struct llama_context * ctx,
+                   const int8_t * parent_idx,
+                          int32_t n_nodes);
+
+    // Commit the winning root->win_node path of a single-sequence tree verify decode:
+    //   - KV / QSA indexer caches: retain winning path cells and free rejected branches.
+    //   - Recurrent caches (GDN + Conv1D + PLE): select snapshot plane path_nodes[path_len - 1]
+    //     and update sequence pos to anchor_pos + path_len - 1.
+    LLAMA_API bool llama_memory_seq_commit_tree(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos anchor_pos,
+             const int32_t * path_nodes,
+                   int32_t path_len);
 
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
