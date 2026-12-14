@@ -44,6 +44,7 @@ public:
         bool probation_victim = false;
     };
     struct probation_counters { uint64_t promotions = 0, demand_victims = 0; };
+    struct pf_utility_counters { uint64_t used = 0, wasted_evict = 0; };
     /// `LLAMA_MOE_LIVE_UNION` 的准入视图。只读，不改任何状态；调用方必须持层锁。
     /// 语义见 llama-moe-live-union.h：capacity 之外的三项对应 avail/evictable 的分母。
     struct occupancy {
@@ -68,6 +69,7 @@ private:
         int32_t heap = -1, position = -1;
         int32_t region = 0;
         bool pf_unselected = false;
+        bool pf_fresh = false;
         bool backed = true;
     };
     std::mutex & mutex;
@@ -95,6 +97,7 @@ private:
     bool unified;
     bool pf_probation;
     probation_counters probation;
+    pf_utility_counters pf_utility;
 
     void check_expert(int32_t expert) const {
         if (expert < 0 || (size_t) expert >= entries.size()) throw std::out_of_range("MoE expert outside request table");
@@ -215,6 +218,10 @@ private:
         }
         slots[s].owner = {};
         slots[s].pf_unselected = false;
+        if (slots[s].pf_fresh) {
+            ++pf_utility.wasted_evict;
+            slots[s].pf_fresh = false;
+        }
         return previous;
     }
     result start(int32_t expert, origin who, provenance producer, bool preserve_request, bool cache_only) {
@@ -231,7 +238,8 @@ private:
         const uint64_t g = preserve_request ? e.value.request.generation : ++generation;
         const ticket t = {expert, s, binding, g};
         e.value = {phase::loading, t, who, producer}; e.error = {};
-        slots[s].owner = t; slots[s].pf_unselected = pf_probation && who == origin::prefetch; ++loading_count;
+        slots[s].owner = t; slots[s].pf_unselected = pf_probation && who == origin::prefetch;
+        slots[s].pf_fresh = (who == origin::prefetch); ++loading_count;
         if (who == origin::prefetch) ++prefetch_loading;
         return {t, previous, victim, previous && !preserve_request ? outcome::promoted : outcome::created, true, probation_victim};
     }
@@ -254,6 +262,7 @@ public:
     }
     uint64_t binding_generation() const { return binding; }
     probation_counters probation_stats() const { return probation; }
+    pf_utility_counters pf_utility_stats() const { return pf_utility; }
     const char * evict_policy_name() const { return policy == evict_policy::lfu ? "lfu" : "lru"; }
     uint32_t evict_decay_period() const { return decay_period; }
     uint64_t evict_touches() const { return n_lfu_touch; }
@@ -375,6 +384,7 @@ public:
         remove(s);
         slots[s].owner = {};
         slots[s].pf_unselected = pf_probation && who == origin::prefetch;
+        slots[s].pf_fresh = (who == origin::prefetch);
         const uint64_t g = ++generation;
         const ticket t = {expert, s, binding, g};
         e.value = {phase::loading, t, who, producer}; e.error = {};
@@ -399,7 +409,7 @@ public:
         if (!writing(t)) return false;
         if (entries[t.expert].value.owner == origin::prefetch) --prefetch_loading;
         auto & e = entries[t.expert]; e.value.state = phase::failed; e.error = error; --loading_count;
-        slots[t.slot].owner = {}; slots[t.slot].pf_unselected = false;
+        slots[t.slot].owner = {}; slots[t.slot].pf_unselected = false; slots[t.slot].pf_fresh = false;
         insert(t.slot, slots[t.slot].region); changed.notify_all(); return true;
     }
     bool cancel_queued(ticket t) {
@@ -441,15 +451,21 @@ public:
         if (e.value.state == phase::resident) remove(e.value.request.slot);
         e.persistent = value; make_available(expert);
     }
-    bool touch(int32_t expert) {
+    bool touch(int32_t expert, bool * out_pf_fresh_hit = nullptr) {
         check_expert(expert); auto & e = entries[expert];
-        if (e.value.state != phase::resident) return false;
+        if (e.value.state != phase::resident) {
+            if (out_pf_fresh_hit) *out_pf_fresh_hit = false;
+            return false;
+        }
         auto & s = slots[e.value.request.slot];
         const bool promoted = pf_probation && s.pf_unselected;
-        remove(e.value.request.slot); s.pf_unselected = false; s.age = ++age;
+        const bool fresh_hit = s.pf_fresh;
+        remove(e.value.request.slot); s.pf_unselected = false; s.pf_fresh = false; s.age = ++age;
         account(expert);                       // 真正用到一次：频率 +1（lfu 生效时）
         make_available(expert);
         if (promoted) ++probation.promotions;
+        if (fresh_hit) ++pf_utility.used;
+        if (out_pf_fresh_hit) *out_pf_fresh_hit = fresh_hit;
         return promoted;
     }
     // Demote a resident, unpinned expert so it is evicted before genuinely hot experts

@@ -82,22 +82,24 @@ inline void expand_predicted_experts(
         int32_t rows,
         int32_t ranks_total,
         int32_t kb,
-        int32_t width,
+        int32_t block_stride,
+        int32_t active_width,
         int32_t n_expert,
         std::vector<int32_t> & pred,
         std::vector<uint8_t> & seen) {
     pred.clear();
-    if (!all_ids || rows <= 0 || width <= 0 || ranks_total <= 0 || kb < 0 || n_expert <= 0) {
+    if (!all_ids || rows <= 0 || block_stride <= 0 || active_width <= 0 || ranks_total <= 0 || kb < 0 || n_expert <= 0) {
         return;
     }
-    if ((uint64_t) kb + 1 > (uint64_t) ranks_total / (uint64_t) width) {
+    if ((uint64_t) kb + 1 > (uint64_t) ranks_total / (uint64_t) block_stride) {
         return;
     }
+    const int32_t width = std::min(block_stride, active_width);
     const size_t pred_cap = (size_t) width * (size_t) rows;
     if (pred.capacity() < pred_cap) {
         pred.reserve(pred_cap);
     }
-    const size_t base = (size_t) kb * (size_t) width;
+    const size_t base = (size_t) kb * (size_t) block_stride;
     if (rows == 1) {
         for (int32_t rank = 0; rank < width; ++rank) {
             const int32_t expert = all_ids[base + (size_t) rank];
@@ -120,6 +122,18 @@ inline void expand_predicted_experts(
             }
         }
     }
+}
+
+inline void expand_predicted_experts(
+        const int32_t * all_ids,
+        int32_t rows,
+        int32_t ranks_total,
+        int32_t kb,
+        int32_t width,
+        int32_t n_expert,
+        std::vector<int32_t> & pred,
+        std::vector<uint8_t> & seen) {
+    expand_predicted_experts(all_ids, rows, ranks_total, kb, width, width, n_expert, pred, seen);
 }
 
 // ── Per-layer resize width validation & clamping (Issue #28 B09) ──────────

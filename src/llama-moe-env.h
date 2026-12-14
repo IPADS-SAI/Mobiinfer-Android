@@ -109,6 +109,9 @@ struct llama_moe_env_config {
     bool        lookahead_depth_present  = false; // LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH
     int         lookahead_depth          = 8;
     int         lookahead_horizon        = 2;     // LLAMA_MOE_LOOKAHEAD_HORIZON [1..8]
+    bool        lookahead_adaptive       = true;  // LLAMA_MOE_LOOKAHEAD_ADAPTIVE (residency/utility adaptive depth)
+    int32_t     lookahead_adaptive_window        = 4;  // LLAMA_MOE_LOOKAHEAD_ADAPTIVE_WINDOW [2..32]
+    int32_t     lookahead_adaptive_min_residency = 60; // LLAMA_MOE_LOOKAHEAD_ADAPTIVE_MIN_RESIDENCY [0..100] (%)
     int         prefetch_read            = -1;    // LLAMA_MOE_PREFETCH_READ (-1 = follow depth)
     int         prefetch_queue           = 4;     // LLAMA_MOE_PREFETCH_QUEUE [1..64]
     int         prefetch_workers         = 0;     // LLAMA_MOE_PREFETCH_WORKERS (0 = follow io_threads)
@@ -132,6 +135,7 @@ struct llama_moe_env_config {
     bool        dsp_slot_fastpath        = true;  // LLAMA_MOE_DSP_SLOT_FASTPATH (all-resident DSP table lookup)
     bool        dsp_slot_map_stage2      = false; // LLAMA_MOE_DSP_SLOT_MAP_STAGE2 (HTP_OP_MOE_MAP_SLOTS + miss resume)
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
+    bool        dsp_slot_map_stage2_warm_promote = false; // LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE (opt-in: promote partial layers when adaptive depth hits 0)
 
     // ── 2. Prefill & Shared Pool ─────────────────────────────────────────────
     bool        prefill_prefetch          = false; // LLAMA_MOE_PREFILL_PREFETCH

@@ -338,6 +338,7 @@ void llama_moe_slot_runtime::impl::clear_layer_cache(layer_state & st) {
     }
     // expert_to_slot 不能整体清：pending 的专家此时还没登记，所以直接全清是安全的。
     std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotFree);
+    std::fill(st.slot_pf_fresh.begin(), st.slot_pf_fresh.end(), (uint8_t) 0);
     invalidate_dsp_fastpath_layer(st);
 }
 
@@ -405,8 +406,11 @@ int32_t llama_moe_slot_runtime::impl::claim_slot_in_window(layer_state & st, int
     const int32_t evicted = st.slot_to_expert[(size_t) slot];
     if (trace_context && evicted >= 0) handoff_trace.emit("LEGACY_SLOT_EVICT", *trace_context, evicted, slot);
     if (evicted >= 0) {
+        clear_legacy_pf_fresh(st, slot, true);
         st.expert_to_slot[(size_t) evicted] = kSlotFree;
         mark_stage2_table_dirty(st);
+    } else {
+        clear_legacy_pf_fresh(st, slot, false);
     }
     st.slot_to_expert[(size_t) slot] = kSlotPending;   // 认领，内容尚未写入
     return slot;
@@ -416,9 +420,10 @@ int32_t llama_moe_slot_runtime::impl::claim_slot_in_window(layer_state & st, int
 
 /// 读完后登记为有效缓存条目。**调用方必须已持 st.mutex**。
 /// 返回是否真的登记（专家在读盘期间被主路径抢先装好时不登记，丢弃这份）。
-bool llama_moe_slot_runtime::impl::publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot) {
+bool llama_moe_slot_runtime::impl::publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot, bool mark_pf_fresh) {
     // 读盘期间主路径可能已经把同一个专家装好了（它自己读的），那就丢弃这份。
     if (st.expert_to_slot[(size_t) expert] >= 0) {
+        clear_legacy_pf_fresh(st, slot, false);
         st.slot_to_expert[(size_t) slot] = kSlotFree;
         return false;
     }
@@ -433,6 +438,14 @@ bool llama_moe_slot_runtime::impl::publish_slot_in_window(layer_state & st, int3
     st.slot_to_expert[(size_t) slot] = expert;
     st.expert_to_slot[(size_t) expert] = slot;
     st.slot_age[(size_t) slot] = st.touch_age();
+    if (mark_pf_fresh) {
+        if (st.slot_pf_fresh.size() < st.slot_to_expert.size()) {
+            st.slot_pf_fresh.resize(st.slot_to_expert.size(), 0);
+        }
+        st.slot_pf_fresh[(size_t) slot] = 1;
+    } else {
+        clear_legacy_pf_fresh(st, slot, false);
+    }
     mark_stage2_table_dirty(st);
     if (audit_spare && st.shared_binding_base) moe_log("spare-load layer=%d expert=%d", (st.shared_binding_base-1)/8, expert);
     st.n_prefetch_published++;
@@ -898,7 +911,7 @@ void llama_moe_slot_runtime::impl::prewarm_windows(int cur_layer) {
         auto & st = layers[il];
         auto pub_all = [&]() {
             for (const auto & t : tasks[il]) {
-                if (t.second >= 0 && publish_slot_in_window(st, t.first, t.second)) {
+                if (t.second >= 0 && publish_slot_in_window(st, t.first, t.second, /*mark_pf_fresh=*/false)) {
                     placed.push_back({ (int32_t) il, t.first, t.second });
                     n_pub++;
                 }

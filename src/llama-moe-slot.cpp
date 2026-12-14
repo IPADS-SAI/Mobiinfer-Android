@@ -182,6 +182,17 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     lookahead.read_batch_fn = [this](const std::vector<lookahead_expert_prefetch::task> & batch) {
         return install_prefetch_batch(batch);
     };
+    lookahead_configured_read_n = lookahead.read_n;
+    configure_adaptive_lookahead(lookahead.enabled ? lookahead.depth : 0);
+    if (lookahead.enabled) {
+        moe_log("adaptive-lookahead: enabled=%d configured=%d effective=%d window=%d min_residency=%d%% stage2_warm_promote=%d",
+                (int) adaptive_lookahead.enabled(),
+                (int) adaptive_lookahead.configured_depth(),
+                (int) effective_lookahead_depth(),
+                (int) env.lookahead_adaptive_window,
+                (int) env.lookahead_adaptive_min_residency,
+                (int) env.dsp_slot_map_stage2_warm_promote);
+    }
     resolve_decode_window();
     k8_split_layers = env.k8_split_layers(layers.size());
     fixedva_layers = env.fixedva_layers();
@@ -771,6 +782,37 @@ llama_moe_slot_runtime::impl::~impl() {
     }
     moe_log("pf-probation-summary: enabled=%d promotions=%llu demand_victims=%llu",
             (int) pf_probation, (unsigned long long) probation.promotions, (unsigned long long) probation.demand_victims);
+    {
+        uint64_t pf_used_total = legacy_pf_used.load(std::memory_order_relaxed);
+        uint64_t pf_wasted_total = legacy_pf_wasted_evict.load(std::memory_order_relaxed);
+        for (const auto & st : layers) {
+            if (st.manager) {
+                const auto u = st.manager->pf_utility_stats();
+                pf_used_total += u.used;
+                pf_wasted_total += u.wasted_evict;
+            }
+        }
+        const auto as = adaptive_lookahead.snapshot();
+        const uint64_t pf_pub = lookahead.n_pred_published.load(std::memory_order_relaxed);
+        if (as.configured_depth > 0 || pf_pub > 0 || pf_used_total > 0) {
+            moe_log("adaptive-lookahead-summary: enabled=%d configured=%d final=%d steps=%llu "
+                    "tiers=[%d:%llu,%d:%llu,%d:%llu] down=%llu up=%llu pf_resets=%llu "
+                    "pf_pub=%llu pf_used=%llu pf_wasted=%llu (pf_hit=%.1f%%)",
+                    (int) adaptive_lookahead.enabled(),
+                    (int) as.configured_depth, (int) as.effective_depth,
+                    (unsigned long long) as.total_steps,
+                    (int) as.tier_depths[0], (unsigned long long) as.steps_at_tier[0],
+                    (int) as.tier_depths[1], (unsigned long long) as.steps_at_tier[1],
+                    (int) as.tier_depths[2], (unsigned long long) as.steps_at_tier[2],
+                    (unsigned long long) as.transitions_down,
+                    (unsigned long long) as.transitions_up,
+                    (unsigned long long) as.prefill_resets,
+                    (unsigned long long) pf_pub,
+                    (unsigned long long) pf_used_total,
+                    (unsigned long long) pf_wasted_total,
+                    pf_pub > 0 ? (100.0 * (double) std::min(pf_used_total, pf_pub) / (double) pf_pub) : 0.0);
+        }
+    }
     if (env.dsp_slot_map_stage2 || stage2_dsp_hits.load(std::memory_order_relaxed) > 0 ||
         stage2_dsp_misses.load(std::memory_order_relaxed) > 0) {
         const uint64_t s2_hits   = stage2_dsp_hits.load(std::memory_order_relaxed);
@@ -1524,7 +1566,7 @@ void llama_moe_slot_runtime::add_process_ns(int64_t ns) {
 }
 
 bool llama_moe_slot_runtime::lookahead_prefetch_enabled() const {
-    return pimpl->lookahead.enabled;
+    return pimpl->effective_lookahead_depth() > 0;
 }
 
 bool llama_moe_slot_runtime::prefill_prefetch_enabled() const {
@@ -1582,6 +1624,7 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
             std::lock_guard<std::mutex> lk(st.mutex);
             if (st.manager) st.manager->reset_binding();
             pimpl->clear_layer_cache(st);
+            ++pimpl->step_telemetry.cleared_decode_layers;
         }
     }
     std::vector<int32_t> pf_all((size_t) pimpl->n_expert);
@@ -1593,7 +1636,13 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
 }
 
 int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
-    return pimpl->lookahead.enabled ? (int) pimpl->lookahead.depth : 0;
+    // Keep graph lookahead_pred shape constant at configured depth whenever
+    // lookahead is active (>0) so adaptive depth transitions like 16 <-> 4
+    // take effect via zero-rebuild rank slicing in process() without graph
+    // recompilation. Only >0 <-> 0 toggles the graph topology.
+    return (pimpl->lookahead.enabled && pimpl->effective_lookahead_depth() > 0)
+        ? (int) pimpl->lookahead.depth
+        : 0;
 }
 
 /// 跨层流水 horizon：一次性把接下来 horizon 层的 gate 都算出来（都用当前层的
@@ -2186,6 +2235,7 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
         pimpl->lookahead.drain();
     }
     pimpl->release_protected_layer_locked();
+    pimpl->reset_step_telemetry();
     ++pimpl->graph_epoch;
     if (pimpl->global_slots) {
         pimpl->sample_packed_pressure();
@@ -2279,13 +2329,24 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                         pimpl->chunk_paging_touch((int32_t) il, slot);
                     }
                     if (managed) {
-                        st.manager->touch(e);
+                        bool pf_fresh_hit = false;
+                        st.manager->touch(e, &pf_fresh_hit);
+                        if (pf_fresh_hit) {
+                            ++pimpl->step_telemetry.pf_used;
+                        }
                     } else if (slot >= 0 && (size_t) slot < st.slot_age.size()) {
+                        if ((size_t) slot < st.slot_pf_fresh.size() && st.slot_pf_fresh[(size_t) slot]) {
+                            st.slot_pf_fresh[(size_t) slot] = 0;
+                            pimpl->legacy_pf_used.fetch_add(1, std::memory_order_relaxed);
+                            ++pimpl->step_telemetry.pf_used;
+                        }
                         st.slot_age[(size_t) slot] = st.touch_age();
                     }
                 }
                 st.stage2_miss_streak = 0;
                 ++st.stage2_hit_streak;
+                ++pimpl->step_telemetry.decode_layers;
+                pimpl->step_telemetry.unique += (uint32_t) n_unique;
                 pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
                 pimpl->stage2_dsp_hits.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2316,80 +2377,199 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
 }
 
 void llama_moe_slot_runtime::commit_stage2_transitions() {
-    if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
-        pimpl->env.dsp_slot_map_stage2_streak <= 0 ||
-        pimpl->stage2_n_tables <= 0) {
-        return;
-    }
-    ++pimpl->stage2_decode_steps;
-    if (!pimpl->stage2_flip_pending.load(std::memory_order_acquire)) {
+    if (!pimpl) {
         return;
     }
 
-    int32_t n_grad = 0;
-    int32_t n_demote = 0;
-    for (const auto & st : pimpl->layers) {
-        if (!st.enabled || !st.stage2_slot_table) {
-            continue;
-        }
-        const bool is_hot   = st.stage2_hot.load(std::memory_order_relaxed);
-        const bool want_hot = st.stage2_want_hot.load(std::memory_order_acquire);
-        if (!is_hot && want_hot) {
-            ++n_grad;
-        } else if (is_hot && !want_hot) {
-            ++n_demote;
-        }
-    }
-    if (n_grad == 0 && n_demote == 0) {
-        pimpl->stage2_flip_pending.store(false, std::memory_order_release);
-        return;
-    }
+    bool graph_gen_bumped = false;
+    bool adaptive_changed = false;
+    int32_t adaptive_new_depth = pimpl->effective_lookahead_depth();
 
-    // Throttle graph rebuild flips (both graduations and demotions) so a decode
-    // run triggers at most a handful of graph rebuilds instead of flipping on
-    // every single step.
-    const bool interval_ready =
-        (pimpl->stage2_graph_flips == 0 && (n_grad >= 4 || pimpl->stage2_decode_steps >= 16)) ||
-        (pimpl->stage2_decode_steps - pimpl->stage2_last_grad_step) >= 16;
-    if (!interval_ready) {
-        return;
-    }
+    // Phase 1: Residency- and utility-aware adaptive lookahead depth control.
+    if (pimpl->adaptive_lookahead.enabled() &&
+        pimpl->lookahead.enabled &&
+        pimpl->decode_window > 0 &&
+        pimpl->lookahead.window_mode &&
+        !pimpl->shared_decode_cache &&
+        !pimpl->direct_buft) {
+        const uint64_t pf_pub_now = pimpl->lookahead.n_pred_published.load(std::memory_order_relaxed);
+        const uint32_t delta_pf_pub = (pf_pub_now >= pimpl->adaptive_prev_pf_pub)
+            ? (uint32_t) std::min<uint64_t>(pf_pub_now - pimpl->adaptive_prev_pf_pub, UINT32_MAX)
+            : 0u;
+        pimpl->adaptive_prev_pf_pub = pf_pub_now;
 
-    bool any_grad = false;
-    bool any_changed = false;
-    for (auto & st : pimpl->layers) {
-        if (!st.enabled || !st.stage2_slot_table) {
-            continue;
+        llama_moe::adaptive_lookahead_decision dec{};
+        if (pimpl->step_telemetry.prefill_rows > 0 && pimpl->step_telemetry.decode_layers == 0) {
+            dec = pimpl->adaptive_lookahead.on_prefill(
+                pimpl->step_telemetry.prefill_rows, pimpl->step_telemetry.cleared_decode_layers);
+        } else if (pimpl->step_telemetry.decode_layers > 0 && pimpl->step_telemetry.unique > 0) {
+            uint32_t res_num = 0;
+            uint32_t res_den = 0;
+            for (const auto & st : pimpl->layers) {
+                if (!st.enabled || st.slab_released || st.window_width <= 0 ||
+                    st.window_width >= pimpl->n_expert ||
+                    st.dsp_fastpath_ready.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                int32_t backed = st.window_width;
+                if (st.manager) {
+                    backed = st.manager->backed_slots();
+                } else if (pimpl->chunk_paging && pimpl->pager) {
+                    const int32_t pl = pimpl->chunk_paging_pl((size_t) (&st - pimpl->layers.data()));
+                    if (pl >= 0) {
+                        backed = pimpl->pager->resident_chunks_in_layer(pl) *
+                                 pimpl->pager->slots_per_chunk();
+                    }
+                }
+                res_num += (uint32_t) std::max<int32_t>(0, std::min<int32_t>(backed, pimpl->n_expert));
+                res_den += (uint32_t) pimpl->n_expert;
+            }
+            llama_moe::adaptive_lookahead_sample sample{};
+            sample.unique_experts = pimpl->step_telemetry.unique;
+            sample.demand_misses  = pimpl->step_telemetry.misses;
+            sample.pf_published   = delta_pf_pub;
+            sample.pf_used        = pimpl->step_telemetry.pf_used;
+            sample.residency_num  = res_num;
+            sample.residency_den  = res_den;
+            dec = pimpl->adaptive_lookahead.observe_decode_step(sample);
         }
-        const bool is_hot   = st.stage2_hot.load(std::memory_order_relaxed);
-        const bool want_hot = st.stage2_want_hot.load(std::memory_order_acquire);
-        if (is_hot && !want_hot) {
-            st.stage2_hot.store(false, std::memory_order_release);
-            st.stage2_hit_streak  = 0;
-            st.stage2_miss_streak = 0;
-            any_changed = true;
-        } else if (!is_hot && want_hot) {
-            st.stage2_hot.store(true, std::memory_order_release);
-            st.stage2_miss_streak = 0;
-            pimpl->mark_stage2_table_dirty(st);
-            any_grad    = true;
-            any_changed = true;
-        }
-    }
 
-    if (any_grad) {
-        // One-time drain ensures no in-flight background lookahead prefetch
-        // touches a newly graduated layer's slot manager or DSP slot table.
-        if (pimpl->lookahead.enabled) {
+        if (dec.changed) {
+            // Drain all in-flight lookahead tasks before mutating effective depth/read_n.
             pimpl->lookahead.drain();
+            pimpl->adaptive_eff_depth.store(dec.new_depth, std::memory_order_release);
+            pimpl->lookahead.read_n = std::min(pimpl->lookahead_configured_read_n, dec.new_depth);
+            if (dec.new_depth <= 0 && pimpl->managers_active()) {
+                for (auto & st : pimpl->layers) {
+                    if (!st.manager) continue;
+                    std::lock_guard<std::mutex> lk(st.mutex);
+                    st.manager->set_hints({});
+                }
+            }
+            adaptive_changed   = ((dec.prev_depth == 0) != (dec.new_depth == 0));
+            adaptive_new_depth = dec.new_depth;
+            moe_log("adaptive-lookahead: depth %d -> %d (reason=%s hit=%.1f%% self=%.1f%% pf_hit=%.1f%% res=%.1f%% graph_flip=%d)",
+                    (int) dec.prev_depth, (int) dec.new_depth, dec.reason,
+                    dec.win_hit_pct, dec.win_self_hit_pct, dec.win_pf_hit_pct, dec.residency_pct,
+                    (int) adaptive_changed);
+
+            // Stage-2 synergy: once lookahead converges to depth=0, no partial layer
+            // benefits from CPU map_custom + lookahead; promote all eligible Stage-2
+            // layers in the same graph flip so zero-repack slice resume covers 100%
+            // of partial-resident layers without extra graph rebuilds.
+            if (dec.new_depth == 0 &&
+                pimpl->env.dsp_slot_map_stage2 &&
+                pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+                pimpl->env.dsp_slot_map_stage2_warm_promote &&
+                pimpl->stage2_n_tables > 0) {
+                int32_t n_warm_prom = 0;
+                for (auto & st : pimpl->layers) {
+                    if (!st.enabled || st.slab_released || !st.stage2_slot_table) {
+                        continue;
+                    }
+                    // Also assert stage2_want_hot on already-hot layers so Phase 2
+                    // cannot demote them in the same flip.
+                    st.stage2_want_hot.store(true, std::memory_order_release);
+                    st.stage2_miss_streak = 0;
+                    if (!st.stage2_hot.load(std::memory_order_relaxed)) {
+                        st.stage2_hot.store(true, std::memory_order_release);
+                        pimpl->mark_stage2_table_dirty(st);
+                        ++n_warm_prom;
+                    }
+                }
+                if (n_warm_prom > 0) {
+                    ++pimpl->stage2_graph_flips;
+                    pimpl->stage2_last_grad_step = pimpl->stage2_decode_steps;
+                    moe_log("dsp-slot-stage2: warm-promoted %d layer(s) as adaptive lookahead reached depth=0",
+                            (int) n_warm_prom);
+                }
+            } else if (dec.prev_depth == 0 && dec.new_depth > 0 &&
+                       pimpl->env.dsp_slot_map_stage2 &&
+                       pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+                       pimpl->stage2_n_tables > 0) {
+                for (auto & st : pimpl->layers) {
+                    st.stage2_miss_streak = 0;
+                }
+            }
         }
     }
-    if (any_changed) {
-        ++pimpl->stage2_graph_flips;
-        pimpl->stage2_last_grad_step = pimpl->stage2_decode_steps;
+    pimpl->reset_step_telemetry();
+
+    // Phase 2: Stage-2 per-layer graduation/demotion transitions.
+    if (pimpl->env.dsp_slot_map_stage2 &&
+        pimpl->env.dsp_slot_map_stage2_streak > 0 &&
+        pimpl->stage2_n_tables > 0) {
+        ++pimpl->stage2_decode_steps;
+        if (pimpl->stage2_flip_pending.load(std::memory_order_acquire)) {
+            int32_t n_grad = 0;
+            int32_t n_demote = 0;
+            for (const auto & st : pimpl->layers) {
+                if (!st.enabled || !st.stage2_slot_table) {
+                    continue;
+                }
+                const bool is_hot   = st.stage2_hot.load(std::memory_order_relaxed);
+                const bool want_hot = st.stage2_want_hot.load(std::memory_order_acquire);
+                if (!is_hot && want_hot) {
+                    ++n_grad;
+                } else if (is_hot && !want_hot) {
+                    ++n_demote;
+                }
+            }
+            if (n_grad == 0 && n_demote == 0) {
+                pimpl->stage2_flip_pending.store(false, std::memory_order_release);
+            } else {
+                // Throttle graph rebuild flips (both graduations and demotions) so a decode
+                // run triggers at most a handful of graph rebuilds instead of flipping on
+                // every single step.
+                const bool interval_ready =
+                    adaptive_changed ||
+                    (pimpl->stage2_graph_flips == 0 && (n_grad >= 4 || pimpl->stage2_decode_steps >= 16)) ||
+                    (pimpl->stage2_decode_steps - pimpl->stage2_last_grad_step) >= 16;
+                if (interval_ready) {
+                    bool any_grad = false;
+                    bool any_changed = false;
+                    for (auto & st : pimpl->layers) {
+                        if (!st.enabled || !st.stage2_slot_table) {
+                            continue;
+                        }
+                        const bool is_hot   = st.stage2_hot.load(std::memory_order_relaxed);
+                        const bool want_hot = st.stage2_want_hot.load(std::memory_order_acquire);
+                        if (is_hot && !want_hot) {
+                            st.stage2_hot.store(false, std::memory_order_release);
+                            st.stage2_hit_streak  = 0;
+                            st.stage2_miss_streak = 0;
+                            any_changed = true;
+                        } else if (!is_hot && want_hot) {
+                            st.stage2_hot.store(true, std::memory_order_release);
+                            st.stage2_miss_streak = 0;
+                            pimpl->mark_stage2_table_dirty(st);
+                            any_grad    = true;
+                            any_changed = true;
+                        }
+                    }
+
+                    if (any_grad && !adaptive_changed) {
+                        // One-time drain ensures no in-flight background lookahead prefetch
+                        // touches a newly graduated layer's slot manager or DSP slot table.
+                        if (pimpl->lookahead.enabled && adaptive_new_depth > 0) {
+                            pimpl->lookahead.drain();
+                        }
+                    }
+                    if (any_changed) {
+                        ++pimpl->stage2_graph_flips;
+                        pimpl->stage2_last_grad_step = pimpl->stage2_decode_steps;
+                        pimpl->dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+                        graph_gen_bumped = true;
+                    }
+                    pimpl->stage2_flip_pending.store(false, std::memory_order_release);
+                }
+            }
+        }
+    }
+
+    if (adaptive_changed && !graph_gen_bumped) {
         pimpl->dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
-    pimpl->stage2_flip_pending.store(false, std::memory_order_release);
 }
 
 void llama_moe_slot_runtime::mark_stage2_slot_table_dirty(int layer) {
@@ -2563,10 +2743,16 @@ void llama_moe_slot_runtime::set_lookahead_prefetch_depth(int depth) {
         }
     }
     pimpl->lookahead.set_depth(depth);
+    const int32_t cur_depth = pimpl->lookahead.enabled ? pimpl->lookahead.depth : 0;
+    pimpl->lookahead_configured_read_n = (pimpl->env.prefetch_read >= 0 && pimpl->env.prefetch_read <= cur_depth)
+        ? pimpl->env.prefetch_read : cur_depth;
+    pimpl->lookahead.read_n = pimpl->lookahead_configured_read_n;
+    pimpl->configure_adaptive_lookahead(cur_depth);
+    pimpl->dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     if (pimpl->managers_active()) for (auto & state : pimpl->layers) {
         if (!state.manager) continue;
         std::lock_guard<std::mutex> lock(state.mutex);
-        state.manager->set_prefetch_limit(pimpl->lookahead.enabled ? pimpl->lookahead.depth : 0);
+        state.manager->set_prefetch_limit(cur_depth);
     }
 }
 
@@ -2644,6 +2830,7 @@ void llama_moe_slot_runtime::process(
     pimpl->ensure_unparked();
 
     if (layer == pimpl->first_moe_layer && !pimpl->stage2_step_active) {
+        pimpl->reset_step_telemetry(/*keep_cleared=*/true);
         ++pimpl->graph_epoch;
         if (pimpl->global_slots) pimpl->sample_packed_pressure();
     }
@@ -2722,8 +2909,12 @@ void llama_moe_slot_runtime::process(
         window_mode = false;
     }
     const bool managed = window_mode && state.manager != nullptr;
+    if (!window_mode && n_rows > pimpl->window_max_rows) {
+        pimpl->step_telemetry.prefill_rows = std::max(pimpl->step_telemetry.prefill_rows, n_rows);
+    }
     const bool phase_reuse = pimpl->model.moe_phase_reuse();
-    const bool lookahead_step = pimpl->lookahead.enabled && n_rows <= lookahead_prefetch_max_rows() &&
+    const int32_t eff_pf_depth = pimpl->effective_lookahead_depth();
+    const bool lookahead_step = eff_pf_depth > 0 && n_rows <= lookahead_prefetch_max_rows() &&
                                 (!phase_reuse || window_mode || pimpl->direct_prefetch);
 
     // **只在窗口模式下**需要在加锁之前等预读收工。
@@ -2911,6 +3102,9 @@ void llama_moe_slot_runtime::process(
         pimpl->clear_shared_decode();
         if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
             pimpl->clear_layer_cache(state);
+            if (!state.manager || state.dec_overlaps_prefill) {
+                ++pimpl->step_telemetry.cleared_decode_layers;
+            }
         }
         if (pimpl->shared_decode_cache && n_rows > 1 && !pimpl->warned_multi_row_shared) {
             pimpl->warned_multi_row_shared = true;
@@ -3434,7 +3628,7 @@ void llama_moe_slot_runtime::process(
         pimpl->pred_hist_len[(size_t) layer] = 0;
     }
 
-    if (pimpl->lookahead.enabled && !lookahead_step) {
+    if (eff_pf_depth > 0 && !lookahead_step) {
         pimpl->lookahead.reset();
     }
     // 非窗口模式：在这里取预读结果（命中已在乒乓区，需搬到目标 slot）。
@@ -3482,7 +3676,7 @@ void llama_moe_slot_runtime::process(
     // 这不是预读（不读任何字节），只是把已有的预测信号用来改进淘汰决策。
     auto & keep = state.scratch_keep;
     bool has_keep = false;
-    if (window_mode && pimpl->lookahead.enabled) {
+    if (window_mode && eff_pf_depth > 0) {
         auto & pred = state.scratch_pred_in;
         pred.clear();
         {
@@ -3688,6 +3882,7 @@ void llama_moe_slot_runtime::process(
 
         auto submitted = trace_context; submitted.io_id = pimpl->handoff_trace.new_io_id();
         const int32_t evicted = state.slot_to_expert[slot];
+        pimpl->clear_legacy_pf_fresh(state, slot, evicted >= 0);
         if (evicted >= 0) {
             pimpl->handoff_trace.emit("LEGACY_SLOT_EVICT", submitted, evicted, slot);
             state.expert_to_slot[evicted] = kSlotFree;
@@ -3851,13 +4046,20 @@ void llama_moe_slot_runtime::process(
         }
     }
     bool any_pf_promoted = false;
+    bool any_pf_fresh_used = false;
+    uint32_t layer_pf_fresh_hits = 0;
     for (size_t step = 0; step < count; ++step) {
         const size_t i = track_spec_rows ? (count - 1 - step) : step;
         if (slots[i] < 0) {
             throw std::runtime_error("MoE expert was not installed");
         }
         if (managed) {
-            const bool promoted = state.manager->touch(experts[i]);
+            bool pf_fresh_hit = false;
+            const bool promoted = state.manager->touch(experts[i], &pf_fresh_hit);
+            if (pf_fresh_hit) {
+                any_pf_fresh_used = true;
+                ++layer_pf_fresh_hits;
+            }
             if (promoted) {
                 any_pf_promoted = true;
                 if (pimpl->handoff_trace.enabled()) {
@@ -3867,6 +4069,13 @@ void llama_moe_slot_runtime::process(
             }
         } else if (!shared_decode &&
                    (window_mode || !pimpl->pf_shared_routes_active || state.dec_overlaps_prefill)) {
+            if (window_mode && (size_t) slots[i] < state.slot_pf_fresh.size() &&
+                state.slot_pf_fresh[(size_t) slots[i]]) {
+                state.slot_pf_fresh[(size_t) slots[i]] = 0;
+                any_pf_fresh_used = true;
+                ++layer_pf_fresh_hits;
+                pimpl->legacy_pf_used.fetch_add(1, std::memory_order_relaxed);
+            }
             state.slot_age[(size_t) slots[i]] = state.touch_age();
         }
         // 诊断：这个专家来自预读区吗？预读区每步重填，所以它**用完就没了** ——
@@ -3886,14 +4095,21 @@ void llama_moe_slot_runtime::process(
         !state.dsp_fastpath_ready.load(std::memory_order_relaxed)) {
         pimpl->try_activate_dsp_fastpath_locked(state, layer);
     }
+    if (window_mode) {
+        ++pimpl->step_telemetry.decode_layers;
+        pimpl->step_telemetry.unique += (uint32_t) std::count(requested.begin(), requested.end(), (uint8_t) 1);
+        pimpl->step_telemetry.misses += (uint32_t) pending.size();
+        pimpl->step_telemetry.pf_used += layer_pf_fresh_hits;
+    }
     if (window_mode && state.stage2_slot_table) {
-        // Check before syncing whether background lookahead mutated this layer's
-        // slots since the previous step; only layers that hit 100% WITHOUT
-        // lookahead assistance should graduate off lookahead into Stage-2.
+        // Check whether background lookahead actually assisted this layer's hits
+        // (via joined in-flight loads, probation promotion, or freshly-prefetched
+        // slot hits). Wasted background prefetches that dirtied the table without
+        // serving any demand expert must NOT falsely block Stage-2 graduation.
         const bool lookahead_assisted =
-            state.stage2_table_dirty.load(std::memory_order_acquire) ||
             io_needed_count > 0 ||
-            any_pf_promoted;
+            any_pf_promoted ||
+            any_pf_fresh_used;
         pimpl->sync_stage2_slot_table_locked(state);
         if (pending.empty() && !lookahead_assisted) {
             state.stage2_miss_streak = 0;
@@ -3914,7 +4130,11 @@ void llama_moe_slot_runtime::process(
             if (!pending.empty() && pimpl->stage2_step_active &&
                 (state.stage2_hot.load(std::memory_order_relaxed) || pimpl->env.dsp_slot_map_stage2_streak == 0)) {
                 pimpl->stage2_dsp_misses.fetch_add(1, std::memory_order_relaxed);
-                if (pimpl->env.dsp_slot_map_stage2_streak > 0) {
+                const bool hold_warm_stage2 =
+                    pimpl->env.dsp_slot_map_stage2_warm_promote &&
+                    pimpl->adaptive_lookahead.enabled() &&
+                    eff_pf_depth == 0;
+                if (pimpl->env.dsp_slot_map_stage2_streak > 0 && !hold_warm_stage2) {
                     ++state.stage2_miss_streak;
                     if (state.stage2_miss_streak >= 2 &&
                         state.stage2_hot.load(std::memory_order_relaxed)) {
@@ -3987,16 +4207,17 @@ void llama_moe_slot_runtime::process(
             }
             const bool extra_h1_front = pimpl->h1_front && layer == pimpl->first_moe_layer && kb == 0 && horizon > 1;
             if (extra_h1_front) ++pimpl->h1_front_eligible;
-            const int32_t width = ranks_total / horizon;   // 本块的 rank 数（= depth）
+            const int32_t block_stride = ranks_total / horizon;   // 本块在张量里的 rank 步长（= configured depth）
+            const int32_t active_width = std::max<int32_t>(1, std::min(block_stride, eff_pf_depth));
             if (pimpl->handoff_trace.enabled()) {
                 auto c = trace_context; c.layer = target; c.source = "prediction";
-                for (int32_t row = 0; row < rows; ++row) for (int32_t rank = 0; rank < width; ++rank) {
-                    pimpl->handoff_trace.emit("PRED_CANDIDATE", c, all_ids[(size_t) row * ranks_total + kb * width + rank], row, rank);
+                for (int32_t row = 0; row < rows; ++row) for (int32_t rank = 0; rank < active_width; ++rank) {
+                    pimpl->handoff_trace.emit("PRED_CANDIDATE", c, all_ids[(size_t) row * ranks_total + kb * block_stride + rank], row, rank);
                 }
             }
             auto & pred = state.scratch_pred_out;
             llama_moe::config::expand_predicted_experts(
-                    all_ids.data(), rows, ranks_total, kb, width, pimpl->n_expert,
+                    all_ids.data(), rows, ranks_total, kb, block_stride, active_width, pimpl->n_expert,
                     pred, state.scratch_pred_seen);
             if (pred.empty()) {
                 continue;

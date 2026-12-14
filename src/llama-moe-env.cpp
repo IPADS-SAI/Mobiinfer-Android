@@ -38,6 +38,55 @@ bool is_true_token(const char * v) {
     return std::strcmp(v, "1") == 0 || eq_icase(v, "true") || eq_icase(v, "on");
 }
 
+int parse_int_clamped_strtol(const char * raw, int default_val, int min_val, int max_val) {
+    if (!raw || !*raw) {
+        return default_val;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0') {
+        return default_val;
+    }
+    if (v < (long) min_val) {
+        return min_val;
+    }
+    if (v > (long) max_val) {
+        return max_val;
+    }
+    return (int) v;
+}
+
+bool parse_bool_with_android_prop(const char * prop_name, const char * env_name, bool default_val) {
+#if defined(__ANDROID__)
+    if (prop_name && *prop_name) {
+        char prop_val[PROP_VALUE_MAX] = {0};
+        __system_property_get(prop_name, prop_val);
+        if (prop_val[0]) {
+            return !is_false_token(prop_val);
+        }
+    }
+#else
+    (void) prop_name;
+#endif
+    return flag(env_name, default_val);
+}
+
+int parse_int_with_android_prop(const char * prop_name, const char * env_name, int default_val, int min_val, int max_val) {
+#if defined(__ANDROID__)
+    if (prop_name && *prop_name) {
+        char prop_val[PROP_VALUE_MAX] = {0};
+        __system_property_get(prop_name, prop_val);
+        if (prop_val[0]) {
+            return parse_int_clamped_strtol(prop_val, default_val, min_val, max_val);
+        }
+    }
+#else
+    (void) prop_name;
+#endif
+    return parse_int_clamped_strtol(std::getenv(env_name), default_val, min_val, max_val);
+}
+
 } // namespace
 
 bool present(const char * name) {
@@ -293,6 +342,12 @@ llama_moe_env_config llama_moe_env_config::from_env() {
         cfg.lookahead_depth         = std::atoi(d);
     }
     cfg.lookahead_horizon = int_clamped("LLAMA_MOE_LOOKAHEAD_HORIZON", 2, 1, 8);
+    cfg.lookahead_adaptive = parse_bool_with_android_prop(
+            "debug.mobiinfer.moe_lookahead_adaptive", "LLAMA_MOE_LOOKAHEAD_ADAPTIVE", true);
+    cfg.lookahead_adaptive_window = parse_int_with_android_prop(
+            "debug.mobiinfer.moe_lookahead_adaptive_window", "LLAMA_MOE_LOOKAHEAD_ADAPTIVE_WINDOW", 4, 2, 32);
+    cfg.lookahead_adaptive_min_residency = parse_int_with_android_prop(
+            "debug.mobiinfer.moe_lookahead_adaptive_min_residency", "LLAMA_MOE_LOOKAHEAD_ADAPTIVE_MIN_RESIDENCY", 60, 0, 100);
     if (const char * rs = std::getenv("LLAMA_MOE_PREFETCH_READ")) {
         cfg.prefetch_read = std::atoi(rs);
     }
@@ -366,6 +421,8 @@ llama_moe_env_config llama_moe_env_config::from_env() {
 #endif
         cfg.dsp_slot_map_stage2_streak = s2_streak;
     }
+    cfg.dsp_slot_map_stage2_warm_promote = parse_bool_with_android_prop(
+            "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
 
     // 2. Prefill & Shared Pool
     cfg.prefill_prefetch    = flag("LLAMA_MOE_PREFILL_PREFETCH", false);
