@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.util.Log
+import com.mobiinfer.demo.imagegen.SystemPrompts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -2409,6 +2410,10 @@ class LlamaEngine private constructor(
     @Volatile
     private var _readyForSystemPrompt = false
 
+    @Volatile
+    var appliedSystemPrompt: String? = null
+        private set
+
     private val dmaPaceLock = Any()
     @Volatile
     private var nativeLoaded = false
@@ -2618,6 +2623,7 @@ class LlamaEngine private constructor(
 
                 Log.i(TAG, "Loading model... \n$pathToModel")
                 _readyForSystemPrompt = false
+                appliedSystemPrompt = null
                 _state.value = LlamaState.LoadingModel
                 val missingExpert = missingExpertFile(context, modelInfo)
                 require(missingExpert == null) { "Missing or unreadable expert file: $missingExpert" }
@@ -2773,6 +2779,7 @@ class LlamaEngine private constructor(
             processSystemPromptKeepStateNative(prompt).let { result ->
                 if (result != 0) throw RuntimeException("Failed to apply system prompt: $result")
             }
+            appliedSystemPrompt = prompt
         } finally {
             if (state is LlamaState.ModelReady) _state.value = LlamaState.ModelReady
         }
@@ -2798,6 +2805,7 @@ class LlamaEngine private constructor(
                     }
                 }
             }
+            appliedSystemPrompt = prompt
             Log.i(TAG, "System prompt processed! Awaiting user prompt...")
             _state.value = LlamaState.ModelReady
             consumePendingPressure()
@@ -2945,8 +2953,76 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.Error(e)
                 throw e
             }
+            appliedSystemPrompt = null
             _readyForSystemPrompt = true
             Log.i(TAG, "Context fully reset - context recreated, ready for new conversation")
+            consumePendingPressure()
+        }
+
+    /**
+     * Atomically resets the active conversation context, refreshes tool schemas,
+     * and applies [prompt] inside a single [llamaDispatcher] critical section so
+     * no concurrent send/image/restore call can interleave between reset and prompt.
+     */
+    suspend fun resetContextWithSystemPrompt(prompt: String, toolEnabled: Boolean) =
+        withContext(llamaDispatcher) {
+            require(prompt.isNotBlank()) { "Cannot process empty system prompt!" }
+            check(isReady) {
+                "Cannot reset context in ${_state.value.javaClass.simpleName}"
+            }
+            _readyForSystemPrompt = false
+            _state.value = LlamaState.ProcessingSystemPrompt
+            try {
+                fullReset()
+                appliedSystemPrompt = null
+                val template = runCatching { chatTemplateNative() }.getOrNull()?.takeIf { it.isNotBlank() }
+                val schemasJson = if (SystemPrompts.templateSupportsTools(template)) {
+                    SystemPrompts.toolSchemasJson(toolEnabled)
+                } else {
+                    null
+                }
+                runCatching { setToolSchemasNative(schemasJson) }
+                    .onFailure { Log.w(TAG, "setToolSchemas failed", it) }
+                processSystemPrompt(prompt).let { result ->
+                    if (result != 0) {
+                        throw RuntimeException("Failed to process system prompt: $result")
+                    }
+                }
+                appliedSystemPrompt = prompt
+                _state.value = LlamaState.ModelReady
+                Log.i(TAG, "Context reset and system prompt applied")
+            } catch (e: Exception) {
+                Log.e(TAG, "resetContextWithSystemPrompt failed", e)
+                appliedSystemPrompt = null
+                _state.value = LlamaState.Error(e)
+                throw e
+            }
+            consumePendingPressure()
+        }
+
+    /**
+     * Atomically resets the context and restores [turns] inside a single
+     * [llamaDispatcher] critical section so no concurrent prompt/image/reset
+     * can interleave.
+     */
+    suspend fun resetAndRestoreConversation(turns: List<ChatHistoryTurn>) =
+        withContext(llamaDispatcher) {
+            check(isReady) {
+                "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
+            }
+            _readyForSystemPrompt = false
+            _state.value = LlamaState.ProcessingSystemPrompt
+            try {
+                fullReset()
+                appliedSystemPrompt = null
+                restoreTurnsLocked(turns)
+                _state.value = LlamaState.ModelReady
+            } catch (e: Exception) {
+                Log.e(TAG, "resetAndRestoreConversation failed", e)
+                appliedSystemPrompt = null
+                _state.value = LlamaState.Error(e)
+                throw e
+            }
             consumePendingPressure()
         }
 
@@ -2961,6 +3037,11 @@ class LlamaEngine private constructor(
         check(isReady) {
             "Cannot restore conversation in ${_state.value.javaClass.simpleName}"
         }
+        restoreTurnsLocked(turns)
+        consumePendingPressure()
+    }
+
+    private fun restoreTurnsLocked(turns: List<ChatHistoryTurn>) {
         val roles = ArrayList<String>(turns.size)
         val texts = ArrayList<String>(turns.size)
         val counts = IntArray(turns.size)
@@ -2990,7 +3071,6 @@ class LlamaEngine private constructor(
             throw IllegalStateException("Failed to restore conversation (code: $result)")
         }
         Log.i(TAG, "Restored conversation: ${turns.size} turns, ${images.size} images")
-        consumePendingPressure()
     }
 
     // ------------------------------------------------------------------
@@ -3347,6 +3427,7 @@ class LlamaEngine private constructor(
             detachPressureOwner()
             Log.i(TAG, "Unloading model...")
             _readyForSystemPrompt = false
+            appliedSystemPrompt = null
             _mmprojLoaded = false
             _state.value = LlamaState.UnloadingModel
             unload()
@@ -3365,6 +3446,7 @@ class LlamaEngine private constructor(
         loadedBackendDescription = ""
         _mmprojLoaded = false
         _readyForSystemPrompt = false
+        appliedSystemPrompt = null
         _cancelGeneration = false
         _state.value = when {
             _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
@@ -3387,6 +3469,7 @@ class LlamaEngine private constructor(
                     detachPressureOwner()
                     Log.i(TAG, "Unloading model and free resources...")
                     _readyForSystemPrompt = false
+                    appliedSystemPrompt = null
                     _mmprojLoaded = false
                     _state.value = LlamaState.UnloadingModel
                     unload()
@@ -3399,6 +3482,8 @@ class LlamaEngine private constructor(
                 is LlamaState.Error -> {
                     detachPressureOwner()
                     Log.i(TAG, "Resetting error states...")
+                    _readyForSystemPrompt = false
+                    appliedSystemPrompt = null
                     if (nativeLoaded) {
                         unload()
                         _state.value = LlamaState.Initialized
@@ -3423,6 +3508,7 @@ class LlamaEngine private constructor(
         runBlocking(llamaDispatcher) {
             detachPressureOwner()
             _readyForSystemPrompt = false
+            appliedSystemPrompt = null
             _mmprojLoaded = false
             if (nativeLoaded) {
                 when (_state.value) {

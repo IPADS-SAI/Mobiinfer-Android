@@ -185,4 +185,13 @@ class ImageToolTest {
         assertFalse(without.contains(ImageTool.NAME))
         assertTrue(without.isNotBlank())
     }
+
+    @Test
+    fun basePromptsDifferByLanguageAndMatchUserLanguage() {
+        val zh = SystemPrompts.base(isChinese = true)
+        val en = SystemPrompts.base(isChinese = false)
+        assertTrue(zh != en)
+        assertFalse("Chinese base prompt must not force Chinese on English inputs", zh.contains("请用中文回答"))
+        assertTrue(en.contains("user's language"))
+    }
 }
