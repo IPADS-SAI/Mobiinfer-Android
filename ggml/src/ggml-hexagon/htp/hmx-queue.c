@@ -78,7 +78,11 @@ static void hmx_queue_thread(void * arg) {
             }
             if (--poll_cnt) { hex_pause(); continue; }
             FARF(HIGH, "hmx-queue-thread: sleeping");
-            qurt_futex_wait(&q->seqn, prev_seqn);
+            atomic_store_explicit(&q->sleeping, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&q->seqn, memory_order_seq_cst) == prev_seqn) {
+                qurt_futex_wait(&q->seqn, prev_seqn);
+            }
+            atomic_store_explicit(&q->sleeping, 0, memory_order_relaxed);
             poll_cnt = HMX_QUEUE_POLL_COUNT;
             continue;
         }
@@ -90,6 +94,7 @@ static void hmx_queue_thread(void * arg) {
         hmx_queue_process(q, &killed);
     }
 
+    hmx_unlock(q);
     FARF(HIGH, "hmx-queue-thread (tid %u): stopped", q->th.tid);
 }
 
