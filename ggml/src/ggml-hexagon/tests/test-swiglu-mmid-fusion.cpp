@@ -652,6 +652,74 @@ static void test_hmx_and_hvx_fusion_cases() {
             CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev, cur));
         }
     }
+
+    // --- 8. HTP_OP_MUL_MAT_ID_CHUNKS (Qwen4 6-row chunk-paged MoE verify) ---
+    {
+        ggml_tensor gate   = make_tensor(GGML_TYPE_F32, 512, 8, 6, 1, 0x10000000, GGML_OP_MUL_MAT_ID, "gate_chunks");
+        ggml_tensor up     = make_tensor(GGML_TYPE_F32, 512, 8, 6, 1, 0x10040000, GGML_OP_MUL_MAT_ID, "up_chunks");
+        ggml_tensor w      = make_tensor(GGML_TYPE_Q2_K, 512, 2048, 32, 1, 0x20000000, GGML_OP_NONE, "down_exps_chunks");
+        ggml_hexagon_tensor_set_flags(&w, HTP_TENSOR_TILED);
+        ggml_tensor ids    = make_tensor(GGML_TYPE_I32, 8, 6, 1, 1, 0x14000000, GGML_OP_NONE, "ids_chunks");
+        ggml_tensor routes = make_tensor(GGML_TYPE_I32, 2, 256, 1, 1, 0x14010000, GGML_OP_NONE, "routes_chunks");
+        ggml_tensor glu    = make_tensor(GGML_TYPE_F32, 512, 8, 6, 1, 0x15000000, GGML_OP_GLU, "swiglu_chunks");
+        glu.src[0] = &gate;
+        glu.src[1] = &up;
+        glu.op_params[0] = GGML_GLU_OP_SWIGLU;
+        ggml_hexagon_tensor_set_flags(&glu, HTP_TENSOR_FUSEABLE);
+
+        // Single-device HVX decode/verify allows dst overlapping gate
+        ggml_tensor down = make_tensor(GGML_TYPE_F32, 2048, 8, 6, 1, 0x10000000, GGML_OP_MUL_MAT_ID, "down_chunks");
+        down.src[0] = &w;
+        down.src[1] = &glu;
+        down.src[2] = &ids;
+
+        auto make_chunks_opnode = [&](bool use_hmx) {
+            htp_opnode cur = make_mmid_opnode(&down, &w, &glu, &ids, use_hmx);
+            cur.opcode = HTP_OP_MUL_MAT_ID_CHUNKS;
+            cur.inputs.push_back(&routes);
+            auto * kp = cur.kparams<htp_mm_kernel_params>();
+            kp->slab_n_slots  = 256;
+            kp->slab_n_local0 = 0;
+            return cur;
+        };
+
+        // HVX CHUNKS fuses and preserves chunk_routes at inputs[4]
+        unsetenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
+        {
+            htp_opnode prev = make_glu_opnode(&glu, &gate, &up, /*collapse_2d=*/true);
+            htp_opnode cur  = make_chunks_opnode(/*use_hmx=*/false);
+            CHECK_TRUE(htp_fusion_try_fuse(&sess, prev, cur));
+            CHECK_EQ(prev.opcode, HTP_OP_MUL_MAT_ID_CHUNKS);
+            CHECK_EQ(prev.params[15], HTP_MM_VARIANT_SWIGLU_MMID);
+            CHECK_EQ(prev.inputs.size(), 5u);
+            CHECK_TRUE(prev.inputs[0] == &w);
+            CHECK_TRUE(prev.inputs[1] == &gate);
+            CHECK_TRUE(prev.inputs[2] == &ids);
+            CHECK_TRUE(prev.inputs[3] == &up);
+            CHECK_TRUE(prev.inputs[4] == &routes);
+            CHECK_EQ(prev.kparams<htp_mm_kernel_params>()->slab_n_slots, 256u);
+            CHECK_TRUE(prev.name() == "SWIGLU+MUL_MAT_ID_CHUNKS");
+
+            // Ensure CHUNKS_NX does NOT fuse onto an already-fused SWIGLU+MUL_MAT_ID_CHUNKS
+            htp_opnode cur2 = make_chunks_opnode(/*use_hmx=*/false);
+            CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev, cur2));
+        }
+
+        // HMX CHUNKS stays gated off by default (preserves prefill peak RAM & latency)
+        {
+            htp_opnode prev = make_glu_opnode(&glu, &gate, &up, /*collapse_2d=*/true);
+            htp_opnode cur  = make_chunks_opnode(/*use_hmx=*/true);
+            CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev, cur));
+        }
+
+        // Malformed CHUNKS with wrong input count (not 4) is rejected
+        {
+            htp_opnode prev = make_glu_opnode(&glu, &gate, &up, /*collapse_2d=*/true);
+            htp_opnode cur  = make_mmid_opnode(&down, &w, &glu, &ids, /*use_hmx=*/false);
+            cur.opcode = HTP_OP_MUL_MAT_ID_CHUNKS; // only 3 inputs instead of 4
+            CHECK_TRUE(!htp_fusion_try_fuse(&sess, prev, cur));
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
