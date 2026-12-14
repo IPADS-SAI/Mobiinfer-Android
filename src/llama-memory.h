@@ -108,6 +108,7 @@ struct llama_memory_i {
 
     // getters
     virtual bool get_can_shift() const = 0;
+    virtual bool get_can_seq_rm_part() const { return true; }
 
     //
     // ops

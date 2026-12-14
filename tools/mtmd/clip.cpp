@@ -11,13 +11,17 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <cinttypes>
@@ -25,6 +29,12 @@
 #include <array>
 #include <functional>
 #include <float.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL, false};
 
@@ -294,6 +304,7 @@ ggml_tensor * clip_graph::resize_position_embeddings(uint32_t interpolation_mode
 
     pos_embd = ggml_reshape_3d(ctx0, pos_embd, n_embd, n_per_side, n_per_side);  // -> (n_embd, n_per_side, n_per_side)
     pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);                         // -> (n_per_side, n_per_side, n_embd)
+    pos_embd = ggml_cont(ctx0, pos_embd);                                        // contiguous before interpolate
     pos_embd = ggml_interpolate(ctx0, pos_embd, width, height, n_embd, 1, mode); // -> (width, height, n_embd)
     pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);                         // -> (n_embd, width, height)
     pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, width * height);             // -> (n_embd, width * height)
@@ -2670,31 +2681,167 @@ struct clip_model_loader {
 
         // load data
         if (!ctx_clip.no_alloc) {
-            std::vector<uint8_t> read_buf;
-
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            for (auto & t : tensors_to_load) {
-                ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
-                GGML_ASSERT(cur && "tensor not found in ctx_data");
-                auto it_off = tensor_offset.find(t->name);
-                GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-                const size_t offset = it_off->second;
-                fin.seekg(offset, std::ios::beg);
-                if (!fin) {
-                    throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+
+            bool loaded_parallel = false;
+#if defined(__unix__) || defined(__APPLE__)
+            const bool is_host = ggml_backend_buft_is_host(buft);
+            const char * buft_name = ggml_backend_buft_name(buft);
+            const bool is_htp = buft_name && std::strncmp(buft_name, "HTP", 3) == 0;
+            if ((is_host || is_htp) && tensors_to_load.size() >= 4) {
+                const int fd = ::open(fname.c_str(), O_RDONLY);
+                if (fd >= 0) {
+                    struct load_item {
+                        ggml_tensor * cur;
+                        size_t        offset;
+                        size_t        num_bytes;
+                    };
+                    std::vector<load_item> items;
+                    items.reserve(tensors_to_load.size());
+                    for (auto & t : tensors_to_load) {
+                        ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+                        GGML_ASSERT(cur && "tensor not found in ctx_data");
+                        auto it_off = tensor_offset.find(t->name);
+                        GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
+                        items.push_back({ cur, it_off->second, ggml_nbytes(cur) });
+                    }
+                    // Sort by file offset and partition into contiguous byte-balanced slices
+                    // so cold-cache UFS/kernel readahead streams sequentially on each thread.
+                    std::sort(items.begin(), items.end(), [](const load_item & a, const load_item & b) {
+                        return a.offset < b.offset;
+                    });
+                    size_t total_bytes = 0;
+                    for (const auto & it : items) {
+                        total_bytes += it.num_bytes;
+                    }
+
+                    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+                    const size_t n_threads = std::min<size_t>({ size_t(4), hw, items.size() });
+                    std::vector<size_t> range_starts(n_threads + 1, items.size());
+                    range_starts[0] = 0;
+                    {
+                        size_t acc = 0;
+                        size_t cur_t = 1;
+                        for (size_t i = 0; i < items.size() && cur_t < n_threads; ++i) {
+                            acc += items[i].num_bytes;
+                            if (acc * n_threads >= total_bytes * cur_t) {
+                                range_starts[cur_t++] = i + 1;
+                            }
+                        }
+                    }
+                    std::mutex err_mtx;
+                    std::string err_msg;
+                    std::exception_ptr worker_exc;
+                    std::atomic<bool> failed{false};
+
+                    auto pread_all = [&](uint8_t * dst, size_t n, size_t off) -> bool {
+                        size_t done = 0;
+                        while (done < n) {
+                            const ssize_t r = ::pread(fd, dst + done, n - done, (off_t) (off + done));
+                            if (r > 0) {
+                                done += (size_t) r;
+                            } else if (r == -1 && errno == EINTR) {
+                                continue;
+                            } else {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+
+                    // Bound per-worker bounce buffer to <= 16 MiB.
+                    constexpr size_t kPreadChunkMax = 16u * 1024u * 1024u;
+
+                    auto worker = [&](size_t ti) {
+                        try {
+                            const size_t i0 = range_starts[ti];
+                            const size_t i1 = range_starts[ti + 1];
+                            std::vector<uint8_t> read_buf;
+                            for (size_t idx = i0; idx < i1 && !failed.load(std::memory_order_relaxed); ++idx) {
+                                const auto & it = items[idx];
+                                if (is_host) {
+                                    if (!pread_all(reinterpret_cast<uint8_t *>(it.cur->data), it.num_bytes, it.offset)) {
+                                        std::lock_guard<std::mutex> lk(err_mtx);
+                                        if (err_msg.empty()) {
+                                            err_msg = string_format("%s: failed to pread tensor %s\n", __func__, it.cur->name);
+                                        }
+                                        failed.store(true, std::memory_order_relaxed);
+                                        return;
+                                    }
+                                } else {
+                                    const size_t buf_cap = std::min(it.num_bytes, kPreadChunkMax);
+                                    if (read_buf.size() < buf_cap) {
+                                        read_buf.resize(buf_cap);
+                                    }
+                                    for (size_t off = 0; off < it.num_bytes && !failed.load(std::memory_order_relaxed); ) {
+                                        const size_t chunk = std::min(it.num_bytes - off, buf_cap);
+                                        if (!pread_all(read_buf.data(), chunk, it.offset + off)) {
+                                            std::lock_guard<std::mutex> lk(err_mtx);
+                                            if (err_msg.empty()) {
+                                                err_msg = string_format("%s: failed to pread tensor %s\n", __func__, it.cur->name);
+                                            }
+                                            failed.store(true, std::memory_order_relaxed);
+                                            return;
+                                        }
+                                        ggml_backend_tensor_set(it.cur, read_buf.data(), off, chunk);
+                                        off += chunk;
+                                    }
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!worker_exc) {
+                                worker_exc = std::current_exception();
+                            }
+                            failed.store(true, std::memory_order_relaxed);
+                        }
+                    };
+
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_threads - 1);
+                    for (size_t t = 0; t + 1 < n_threads; ++t) {
+                        workers.emplace_back(worker, t);
+                    }
+                    worker(n_threads - 1);
+                    for (auto & th : workers) {
+                        th.join();
+                    }
+                    ::close(fd);
+                    if (worker_exc) {
+                        std::rethrow_exception(worker_exc);
+                    }
+                    if (!err_msg.empty()) {
+                        throw std::runtime_error(err_msg);
+                    }
+                    loaded_parallel = true;
                 }
-                size_t num_bytes = ggml_nbytes(cur);
-                if (ggml_backend_buft_is_host(buft)) {
-                    // for the CPU and Metal backend, we can read directly into the tensor
-                    fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
-                } else {
-                    // read into a temporary buffer first, then copy to device memory
-                    read_buf.resize(num_bytes);
-                    fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+            }
+#endif
+            if (!loaded_parallel) {
+                std::vector<uint8_t> read_buf;
+                for (auto & t : tensors_to_load) {
+                    ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+                    GGML_ASSERT(cur && "tensor not found in ctx_data");
+                    auto it_off = tensor_offset.find(t->name);
+                    GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
+                    const size_t offset = it_off->second;
+                    fin.seekg(offset, std::ios::beg);
+                    if (!fin) {
+                        throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+                    }
+                    size_t num_bytes = ggml_nbytes(cur);
+                    if (ggml_backend_buft_is_host(buft)) {
+                        // for the CPU and Metal backend, we can read directly into the tensor
+                        fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
+                    } else {
+                        // read into a temporary buffer first, then copy to device memory
+                        read_buf.resize(num_bytes);
+                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                    }
                 }
             }
             fin.close();

@@ -65,6 +65,7 @@ public:
     bool find_slot(const llama_ubatch & ubatch);
 
     bool get_can_shift() const override;
+    bool get_can_seq_rm_part() const override;
 
     // state write/load
 

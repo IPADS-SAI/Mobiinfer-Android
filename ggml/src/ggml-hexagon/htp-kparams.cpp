@@ -695,7 +695,9 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
-    if (ne00 % HTP_TENSOR_TILE_N_COLS != 0) {
+    const bool is_tiled = ggml_hexagon_tensor_will_tile(src0);
+    if (ne00 % HTP_TENSOR_TILE_N_COLS != 0 &&
+            (!is_tiled || ggml_is_quantized((ggml_type) wtype) || is_matmul_id)) {
         return false;
     }
 
@@ -710,7 +712,6 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
-    const bool is_tiled = ggml_hexagon_tensor_will_tile(src0);
     if (ggml_is_quantized((ggml_type) wtype) && !is_tiled) {
         return false;
     }
@@ -881,7 +882,7 @@ static void htp_kparams_solve_hvx_mm(
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
         kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
 
-        const bool k_align = (ne10 % htp_tensor_get_tile_k(wtype) == 0);
+        const bool k_align = (ne10 % htp_tensor_get_tile_k(wtype) == 0) || (wtype == GGML_TYPE_F16);
 
         if (is_matmul_id) {
             kparams->kernel_type  = (src1_nrows < (int) n_hvx)

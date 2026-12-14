@@ -321,16 +321,13 @@ static void repack_neon_f16_tile(uint16_t * tile_dst, const SrcT * src_slice, in
 
 // --- Generic 32x32 tile grid walkers for block-32 and float types ---
 
+static thread_local bool g_repack_single_thread = false;
+
 template <typename Fn>
 static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
     int n_threads = 1;
-    if (slice_bytes > 128 * 1024) {
-        for (int nt : { 4, 3, 2 }) {
-            if (n_col_tiles % nt == 0) {
-                n_threads = nt;
-                break;
-            }
-        }
+    if (!g_repack_single_thread && slice_bytes > 128 * 1024 && n_col_tiles >= 2) {
+        n_threads = std::min(4, n_col_tiles);
     }
 
     if (n_threads <= 1) {
@@ -338,14 +335,16 @@ static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn
         return;
     }
 
-    const int chunk = n_col_tiles / n_threads;
     std::thread workers[3];
     for (int i = 0; i < n_threads - 1; ++i) {
-        workers[i] = std::thread([&fn, i, chunk]() {
-            fn(i * chunk, (i + 1) * chunk);
+        const int ct0 = (n_col_tiles * i) / n_threads;
+        const int ct1 = (n_col_tiles * (i + 1)) / n_threads;
+        workers[i] = std::thread([&fn, ct0, ct1]() {
+            fn(ct0, ct1);
         });
     }
-    fn((n_threads - 1) * chunk, n_col_tiles);
+    const int last_ct0 = (n_col_tiles * (n_threads - 1)) / n_threads;
+    fn(last_ct0, n_col_tiles);
     for (int i = 0; i < n_threads - 1; ++i) {
         workers[i].join();
     }
@@ -1666,6 +1665,15 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
         default:
             break;
     }
+}
+
+void htp_repack_tensor_tiled_st(ggml_tensor * tensor, const void * data, size_t size) {
+    struct guard {
+        bool prev;
+        guard() : prev(g_repack_single_thread) { g_repack_single_thread = true; }
+        ~guard() { g_repack_single_thread = prev; }
+    } g;
+    htp_repack_tensor_tiled(tensor, data, size);
 }
 
 void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {

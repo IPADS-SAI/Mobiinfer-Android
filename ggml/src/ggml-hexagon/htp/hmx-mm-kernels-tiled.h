@@ -1366,16 +1366,18 @@ static void transfer_activation_row_pair_fp32_to_fp16(
         HVX_Vector *tile = (HVX_Vector *) (vtcm_dst + tile_idx * HTP_MM_HMX_TILE_N_ELMS);
         tile[r1 / 2]     = v_out;
     }
-    if (c < k_block) {
+    for (; c < k_block; c += 32) {
         HVX_Vector v0 = Q6_V_vzero();
         HVX_Vector v1 = Q6_V_vzero();
-        if (row0_valid) v0 = *(const HVX_Vector *)(row0 + c);
-        if (row1_valid) v1 = *(const HVX_Vector *)(row1 + c);
+        if (c < k_valid) {
+            if (row0_valid) v0 = *(const HVX_Vector *)(row0 + c);
+            if (row1_valid) v1 = *(const HVX_Vector *)(row1 + c);
 
-        uint32_t rem = k_valid - c;
-        HVX_VectorPred mask = Q6_Q_vsetq2_R(rem > 0 ? rem * sizeof(float) : 0);
-        v0 = Q6_V_vmux_QVV(mask, v0, Q6_V_vzero());
-        v1 = Q6_V_vmux_QVV(mask, v1, Q6_V_vzero());
+            uint32_t rem = k_valid - c;
+            HVX_VectorPred mask = Q6_Q_vsetq2_R(rem * sizeof(float));
+            v0 = Q6_V_vmux_QVV(mask, v0, Q6_V_vzero());
+            v1 = Q6_V_vmux_QVV(mask, v1, Q6_V_vzero());
+        }
 
         HVX_Vector v_out = hvx_vec_f32_to_f16_shuff(v0, v1);
 
@@ -1484,16 +1486,18 @@ static void transfer_activation_row_pair_fp32_to_fp16_col_chunk(
         HVX_Vector *tile = (HVX_Vector *) (vtcm_dst + tile_idx * HTP_MM_HMX_TILE_N_ELMS);
         tile[r1 / 2]     = v_out;
     }
-    if (c < c_len) {
+    for (; c < c_len; c += 32) {
         HVX_Vector v0 = Q6_V_vzero();
         HVX_Vector v1 = Q6_V_vzero();
-        if (row0_valid) v0 = *(const HVX_Vector *)(row0 + c);
-        if (row1_valid) v1 = *(const HVX_Vector *)(row1 + c);
+        if (c < k_chunk_valid) {
+            if (row0_valid) v0 = *(const HVX_Vector *)(row0 + c);
+            if (row1_valid) v1 = *(const HVX_Vector *)(row1 + c);
 
-        uint32_t rem = (k_chunk_valid > c) ? (k_chunk_valid - c) : 0;
-        HVX_VectorPred mask = Q6_Q_vsetq2_R(rem > 0 ? rem * sizeof(float) : 0);
-        v0 = Q6_V_vmux_QVV(mask, v0, Q6_V_vzero());
-        v1 = Q6_V_vmux_QVV(mask, v1, Q6_V_vzero());
+            uint32_t rem = k_chunk_valid - c;
+            HVX_VectorPred mask = Q6_Q_vsetq2_R(rem * sizeof(float));
+            v0 = Q6_V_vmux_QVV(mask, v0, Q6_V_vzero());
+            v1 = Q6_V_vmux_QVV(mask, v1, Q6_V_vzero());
+        }
 
         HVX_Vector v_out = hvx_vec_f32_to_f16_shuff(v0, v1);
 

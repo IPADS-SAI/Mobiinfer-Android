@@ -156,13 +156,24 @@ static void upscale_init_luts_bicubic(
     }
 }
 
-static void upscale_init_luts_antialias(
+static bool upscale_init_luts_antialias(
     struct upscale_antialias_x * lut_x,
     struct upscale_antialias_y * lut_y,
+    uint8_t * aa_scratch,
+    size_t aa_scratch_bytes,
     const struct htp_tensor * src0,
     const struct htp_tensor * dst,
-    const struct htp_upscale_kernel_params * p
+    const struct htp_upscale_kernel_params * p,
+    const float ** out_aa_wy,
+    const HVX_Vector ** out_aa_x_off,
+    const HVX_Vector ** out_aa_x_w,
+    uint32_t * out_max_x_taps
 ) {
+    *out_aa_wy      = NULL;
+    *out_aa_x_off   = NULL;
+    *out_aa_x_w     = NULL;
+    *out_max_x_taps = 0;
+
     const uint32_t src_x = src0->ne[0];
     const uint32_t src_y = src0->ne[1];
     const uint32_t dst_x = dst->ne[0];
@@ -170,23 +181,115 @@ static void upscale_init_luts_antialias(
 
     const float filter_radius0 = p->filter_radius0;
     const float filter_radius1 = p->filter_radius1;
+    const float invscale0      = p->invscale0;
+    const float invscale1      = p->invscale1;
+
+    uint32_t max_x_taps = 0;
+    size_t total_y_taps = 0;
 
     for (uint32_t ox = 0; ox < dst_x; ++ox) {
         const float xf = ((float) ox + p->pixel_offset) * p->inv_sf0;
         int32_t x_min = (int32_t) MAX(xf - filter_radius0 + p->pixel_offset, 0.0f);
         int32_t x_max = (int32_t) MIN(xf + filter_radius0 + p->pixel_offset, (float) src_x);
-        lut_x[ox].x_min = clamp_i32(x_min, 0, (int32_t) src_x);
-        lut_x[ox].x_max = clamp_i32(x_max, 0, (int32_t) src_x);
+        x_min = clamp_i32(x_min, 0, (int32_t) src_x);
+        x_max = clamp_i32(x_max, 0, (int32_t) src_x);
+        lut_x[ox].x_min = x_min;
+        lut_x[ox].x_max = x_max;
         lut_x[ox].xf    = xf;
+        lut_x[ox].w_off = 0;
+        if (x_max > x_min) {
+            const uint32_t nt = (uint32_t) (x_max - x_min);
+            if (nt > max_x_taps) {
+                max_x_taps = nt;
+            }
+        }
     }
     for (uint32_t oy = 0; oy < dst_y; ++oy) {
         const float yf = ((float) oy + p->pixel_offset) * p->inv_sf1;
         int32_t y_min = (int32_t) MAX(yf - filter_radius1 + p->pixel_offset, 0.0f);
         int32_t y_max = (int32_t) MIN(yf + filter_radius1 + p->pixel_offset, (float) src_y);
-        lut_y[oy].y_min = clamp_i32(y_min, 0, (int32_t) src_y);
-        lut_y[oy].y_max = clamp_i32(y_max, 0, (int32_t) src_y);
+        y_min = clamp_i32(y_min, 0, (int32_t) src_y);
+        y_max = clamp_i32(y_max, 0, (int32_t) src_y);
+        lut_y[oy].y_min = y_min;
+        lut_y[oy].y_max = y_max;
         lut_y[oy].yf    = yf;
+        lut_y[oy].w_off = (uint32_t) total_y_taps;
+        if (y_max > y_min) {
+            total_y_taps += (size_t) (y_max - y_min);
+        }
     }
+
+    const uint32_t n_x_chunks = (dst_x + VLEN_FP32 - 1) / VLEN_FP32;
+    const size_t wy_bytes     = hex_round_up(total_y_taps * sizeof(float), 128);
+    const size_t x_vec_bytes  = (size_t) n_x_chunks * max_x_taps * VLEN;
+    const size_t need_bytes   = wy_bytes + 2 * x_vec_bytes;
+
+    if (!aa_scratch || max_x_taps == 0 || need_bytes > aa_scratch_bytes) {
+        return false;
+    }
+
+    float * aa_wy     = (float *) aa_scratch;
+    int32_t * x_off   = (int32_t *) (aa_scratch + wy_bytes);
+    float * x_w       = (float *)   (aa_scratch + wy_bytes + x_vec_bytes);
+
+    for (uint32_t oy = 0; oy < dst_y; ++oy) {
+        const int32_t y_min = lut_y[oy].y_min;
+        const int32_t y_max = lut_y[oy].y_max;
+        const float   yf    = lut_y[oy].yf;
+        float *       wy    = aa_wy + lut_y[oy].w_off;
+        float sum_w = 0.0f;
+        for (int32_t sy = y_min; sy < y_max; ++sy) {
+            const float diff = fabsf((float) sy - yf + p->pixel_offset) * invscale1;
+            const float w    = MAX(1.0f - diff, 0.0f);
+            wy[sy - y_min]   = w;
+            sum_w += w;
+        }
+        if (sum_w > 0.0f) {
+            const float inv = 1.0f / sum_w;
+            for (int32_t sy = y_min; sy < y_max; ++sy) {
+                wy[sy - y_min] *= inv;
+            }
+        }
+    }
+
+    for (uint32_t c = 0; c < n_x_chunks; ++c) {
+        for (uint32_t t = 0; t < max_x_taps; ++t) {
+            int32_t * off_vec = x_off + ((size_t) c * max_x_taps + t) * VLEN_FP32;
+            float *   w_vec   = x_w   + ((size_t) c * max_x_taps + t) * VLEN_FP32;
+            for (uint32_t l = 0; l < VLEN_FP32; ++l) {
+                off_vec[l] = 0;
+                w_vec[l]   = 0.0f;
+            }
+        }
+        for (uint32_t l = 0; l < VLEN_FP32; ++l) {
+            const uint32_t ox = c * VLEN_FP32 + l;
+            if (ox >= dst_x) {
+                break;
+            }
+            const int32_t x_min = lut_x[ox].x_min;
+            const int32_t x_max = lut_x[ox].x_max;
+            const float   xf    = lut_x[ox].xf;
+            float sum_w = 0.0f;
+            for (int32_t sx = x_min; sx < x_max; ++sx) {
+                const float diff = fabsf((float) sx - xf + p->pixel_offset) * invscale0;
+                sum_w += MAX(1.0f - diff, 0.0f);
+            }
+            const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+            for (int32_t sx = x_min; sx < x_max; ++sx) {
+                const uint32_t t = (uint32_t) (sx - x_min);
+                const float diff = fabsf((float) sx - xf + p->pixel_offset) * invscale0;
+                const float w    = MAX(1.0f - diff, 0.0f) * inv;
+                x_off[((size_t) c * max_x_taps + t) * VLEN_FP32 + l] = sx * (int32_t) sizeof(float);
+                x_w  [((size_t) c * max_x_taps + t) * VLEN_FP32 + l] = w;
+            }
+        }
+    }
+
+    *out_aa_wy      = aa_wy;
+    *out_aa_x_off   = (const HVX_Vector *) x_off;
+    *out_aa_x_w     = (const HVX_Vector *) x_w;
+    *out_max_x_taps = max_x_taps;
+    return true;
 }
 
 static inline void get_src_y_window(
@@ -304,6 +407,10 @@ struct upscale_context {
     upscale_chunk_fn_t compute_chunk;
     const void * lut_x;
     const void * lut_y;
+    const float * aa_wy;
+    const HVX_Vector * aa_x_off;
+    const HVX_Vector * aa_x_w;
+    uint32_t aa_max_x_taps;
     uint32_t chunk_start;
     uint32_t chunk_count;
     uint32_t chunks_per_hvx;
@@ -602,13 +709,67 @@ static void compute_bilinear_antialias_chunk(
     uint32_t dst_y_count,
     uint32_t src_y_start
 ) {
-    (void) R_buf;
-    (void) gather_tmp;
     const uint32_t src_x = ctx->octx->src[0]->ne[0];
     const uint32_t dst_x = ctx->octx->dst->ne[0];
     const struct htp_upscale_kernel_params * p = ctx->kparams;
     const struct upscale_antialias_x * lut_x = (const struct upscale_antialias_x *) ctx->lut_x;
     const struct upscale_antialias_y * lut_y = (const struct upscale_antialias_y *) ctx->lut_y;
+    const float * aa_wy = ctx->aa_wy;
+
+    if (aa_wy != NULL && ctx->aa_x_off != NULL && ctx->aa_x_w != NULL && ctx->aa_max_x_taps > 0) {
+        // Fully HVX-vectorized separable 2-pass bilinear antialias:
+        // 1) Vertical HVX weighted sum into 128B-aligned VTCM R_buf[0..src_x)
+        // 2) Horizontal double-buffered VTCM Q6_vgather_ARMVw + HVX FMA over 32-output chunks
+        const uint32_t max_x_taps  = ctx->aa_max_x_taps;
+        const uint32_t n_x_chunks  = (dst_x + VLEN_FP32 - 1) / VLEN_FP32;
+        const uint32_t region_size = hex_round_up(src_x * sizeof(float), 128);
+        float * tmp_buf[2]         = { gather_tmp, gather_tmp + VLEN_FP32 };
+
+        for (uint32_t oy = dst_y_start; oy < dst_y_start + dst_y_count; ++oy) {
+            const struct upscale_antialias_y * ey = &lut_y[oy];
+            const int32_t y_min = ey->y_min;
+            const int32_t y_max = ey->y_max;
+            const float * wy    = aa_wy + ey->w_off;
+
+            for (uint32_t sx = 0; sx < src_x; sx += VLEN_FP32) {
+                HVX_Vector acc = Q6_V_vzero();
+                for (int32_t sy = y_min; sy < y_max; ++sy) {
+                    const float w = wy[sy - y_min];
+                    if (w <= 0.0f) {
+                        continue;
+                    }
+                    const float * r = srcb + (uint32_t) (sy - (int32_t) src_y_start) * src_x + sx;
+                    acc = hvx_vec_add_f32_f32(acc, hvx_vec_mul_f32_f32(hvx_vec_splat_f32(w), hvx_vmemu(r)));
+                }
+                hvx_vmem(R_buf + sx) = acc;
+            }
+
+            float * dst_row = dstb + (oy - dst_y_start) * dst_x;
+            for (uint32_t c = 0; c < n_x_chunks; ++c) {
+                const uint32_t ox     = c * VLEN_FP32;
+                const uint32_t rem    = dst_x - ox;
+                const uint32_t nbytes = (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN;
+                const HVX_Vector * x_off = ctx->aa_x_off + (size_t) c * max_x_taps;
+                const HVX_Vector * x_w   = ctx->aa_x_w   + (size_t) c * max_x_taps;
+
+                HVX_Vector acc = Q6_V_vzero();
+                Q6_vgather_ARMVw((HVX_Vector *) tmp_buf[0], (size_t) R_buf, region_size, x_off[0]);
+                for (uint32_t t = 0; t < max_x_taps; ++t) {
+                    if (t + 1 < max_x_taps) {
+                        Q6_vgather_ARMVw((HVX_Vector *) tmp_buf[(t + 1) & 1u], (size_t) R_buf, region_size, x_off[t + 1]);
+                    }
+                    hvx_gather_sync(tmp_buf[t & 1u]);
+                    const HVX_Vector vg = hvx_vmem(tmp_buf[t & 1u]);
+                    acc = hvx_vec_add_f32_f32(acc, hvx_vec_mul_f32_f32(vg, x_w[t]));
+                }
+                hvx_vec_store_u(dst_row + ox, nbytes, acc);
+            }
+        }
+        return;
+    }
+
+    (void) R_buf;
+    (void) gather_tmp;
 
     const float invscale1 = p->invscale1;
     const float invscale0 = p->invscale0;
@@ -900,13 +1061,21 @@ int op_upscale(struct htp_ops_context * octx) {
     void * base_scratch = octx->ctx->ddr_spad_base;
     void * lut_x        = base_scratch;
     void * lut_y        = (uint8_t *) base_scratch + lut_x_size;
+    const float *      aa_wy         = NULL;
+    const HVX_Vector * aa_x_off      = NULL;
+    const HVX_Vector * aa_x_w        = NULL;
+    uint32_t           aa_max_x_taps = 0;
 
     if (p->mode == HTP_UPSCALE_MODE_NEAREST) {
         upscale_init_luts_nearest((uint32_t *) lut_x, (uint32_t *) lut_y, src0, dst, p);
     } else if (p->mode == HTP_UPSCALE_MODE_BICUBIC) {
         upscale_init_luts_bicubic((struct upscale_bicubic_x *) lut_x, (struct upscale_bicubic_y *) lut_y, src0, dst, p);
     } else if (p->antialias) {
-        upscale_init_luts_antialias((struct upscale_antialias_x *) lut_x, (struct upscale_antialias_y *) lut_y, src0, dst, p);
+        uint8_t * aa_scratch = (uint8_t *) base_scratch + total_lut_size;
+        const size_t aa_scratch_bytes = octx->ctx->ddr_spad_size - total_lut_size;
+        upscale_init_luts_antialias((struct upscale_antialias_x *) lut_x, (struct upscale_antialias_y *) lut_y,
+                                    aa_scratch, aa_scratch_bytes, src0, dst, p,
+                                    &aa_wy, &aa_x_off, &aa_x_w, &aa_max_x_taps);
     } else {
         upscale_init_luts_bilinear((struct upscale_bilinear_x_chunk *) lut_x, (struct upscale_bilinear_y *) lut_y, src0, dst, p);
     }
@@ -944,6 +1113,10 @@ int op_upscale(struct htp_ops_context * octx) {
         .compute_chunk      = compute_chunk,
         .lut_x              = lut_x,
         .lut_y              = lut_y,
+        .aa_wy              = aa_wy,
+        .aa_x_off           = aa_x_off,
+        .aa_x_w             = aa_x_w,
+        .aa_max_x_taps      = aa_max_x_taps,
         .chunk_start        = chunk_start,
         .chunk_count        = chunk_count,
         .chunks_per_hvx     = chunks_per_hvx,

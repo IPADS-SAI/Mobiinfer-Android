@@ -309,7 +309,6 @@ static inline void quantize_block_f16_f16_tiled(const __fp16 * restrict x, uint8
 }
 
 static void quantize_row_f32_f16_tiled(const float * restrict x, uint8_t * restrict y, uint32_t k) {
-    assert(k % 32 == 0);
     const uint32_t qk = HTP_MM_ACT_BLOCK_K;
     const uint32_t nb = (k + qk - 1) / qk;
 
@@ -320,7 +319,6 @@ static void quantize_row_f32_f16_tiled(const float * restrict x, uint8_t * restr
 }
 
 static void quantize_row_f16_f16_tiled(const __fp16 * restrict x, uint8_t * restrict y, uint32_t k) {
-    assert(k % 32 == 0);
     const uint32_t qk = HTP_MM_ACT_BLOCK_K;
     const uint32_t nb = (k + qk - 1) / qk;
 

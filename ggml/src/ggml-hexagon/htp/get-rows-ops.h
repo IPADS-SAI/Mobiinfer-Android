@@ -61,16 +61,19 @@ static inline void htp_get_rows_vtcm_layout_build(
 
     if (kernel_type != HTP_GET_ROWS_KERNEL_SAMETYPE) {
         size_t src0_row_size = 0;
+        size_t dst_row_elems = ne00;
         if (kernel_type == HTP_GET_ROWS_KERNEL_TILED) {
             const size_t tile_stride = htp_tensor_get_tile_padded_size(type);
-            const uint32_t n_k_tiles = ne00 / htp_tensor_get_tile_k(type);
+            const uint32_t tile_k    = htp_tensor_get_tile_k(type);
+            const uint32_t n_k_tiles = (ne00 + tile_k - 1) / tile_k;
             src0_row_size = n_k_tiles > 0 ? (n_k_tiles * tile_stride) : tile_stride;
+            dst_row_elems = (size_t) n_k_tiles * tile_k;
         } else {
             src0_row_size = htp_tensor_get_row_size(type, ne00);
         }
 
         L->src0_spad_half_size   = (src0_row_size + 255) & ~255;
-        L->dst_spad_half_size    = (ne00 * sizeof(float) + 255) & ~255;
+        L->dst_spad_half_size    = (dst_row_elems * sizeof(float) + 255) & ~255;
         L->src0_bytes_per_hvx    = 2 * L->src0_spad_half_size;
         L->dst_bytes_per_hvx     = 2 * L->dst_spad_half_size;
     }

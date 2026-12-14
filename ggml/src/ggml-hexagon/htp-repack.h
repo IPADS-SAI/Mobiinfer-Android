@@ -30,7 +30,7 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
     if (!ggml_is_contiguous(t) || ggml_is_view(t)) {
         return false;
     }
-    if (t->ne[0] < 32 || (t->ne[0] % 32 != 0) || t->ne[3] != 1) {
+    if (t->ne[0] < 32 || (ggml_is_quantized(t->type) && (t->ne[0] % 32 != 0)) || t->ne[3] != 1) {
         return false;
     }
     if (!ggml_is_quantized(t->type)) {
@@ -68,6 +68,7 @@ void htp_repack_q3k_compact(void * dst, const void * raw, int64_t ne0, int64_t n
 void htp_unpack_q3k_compact(void * raw, const struct ggml_tensor * tensor, size_t offset, size_t size);
 
 void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size);
+void htp_repack_tensor_tiled_st(struct ggml_tensor * t, const void * data, size_t size);
 void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size);
 
 #endif // HTP_REPACK_H
