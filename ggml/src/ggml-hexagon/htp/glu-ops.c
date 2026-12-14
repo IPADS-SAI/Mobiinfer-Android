@@ -485,7 +485,14 @@ static inline void hvx_geglu_f16_aa(uint8_t * restrict dst, const uint8_t * rest
 
     uint32_t i = 0;
 
+#if __HVX_ARCH__ < 81
+    // On HVX < v81 (v73/v75/v79), 4x unrolling hvx_vec_tanh_f16 inside geglu_f16
+    // exceeds 32 HVX registers and spills raw qf32 values reloaded via .cur into
+    // vsub.qf32 (silicon NaN hazard on < v81). Keep 1-vector loop resident.
+    _Pragma("clang loop unroll(disable)")
+#else
     _Pragma("unroll(4)")
+#endif
     for (; i < nvec; i++) {
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
