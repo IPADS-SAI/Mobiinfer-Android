@@ -134,7 +134,10 @@ def run_matrix(args, plan, root, ufs):
             with (folder / "frames.jsonl").open("wb") as out, (folder / "replay.log").open("wb") as err:
                 subprocess.run(fg, stdout=out, stderr=err, check=True, timeout=50)
         else:
-            cli = ["sh", str(root / "mobiinfer_cli.sh"), args.a if arm == "A" else args.b,
+            htp_arch = int(getattr(args, "htp_arch", 81))
+            cli = ["env", f"GGML_HEXAGON_ARCH={htp_arch}",
+                   f"GGML_HEXAGON_HOSTBUF={1 if htp_arch >= 81 else 0}",
+                   "sh", str(root / "mobiinfer_cli.sh"), args.a if arm == "A" else args.b,
                    args.model_dir, str(args.tokens)]
             row.update(run_cli(remote(args, cli, 240), fg, folder, args.tokens))
             if golden is None:
@@ -167,6 +170,8 @@ def main():
     parser.add_argument("--iters-per-ms", type=float, help="reuse the calibration from A/A")
     parser.add_argument("--tokens", type=int, default=TOKENS, help="fixed generation length for all CLI arms")
     parser.add_argument("--adb", default="adb")
+    parser.add_argument("--adb-port", type=int, help="optional ADB server port (passes -P)")
+    parser.add_argument("--htp-arch", type=int, default=81, help="Hexagon HTP arch suffix (e.g. 79, 81, 85)")
     parser.add_argument("--serial", help="explicit ADB serial for run")
     parser.add_argument("--device-dir", type=Path, help="device directory with replayer, launcher and templates/")
     parser.add_argument("--ufs-file", help="existing large device file on UFS, read only")
@@ -208,17 +213,22 @@ def main():
 
 
 def remote(args, cmd, seconds):
-    return [args.adb, "-s", args.serial, "shell", "-T",
+    adb_cmd = shlex.split(args.adb)
+    port = getattr(args, "adb_port", None)
+    if port is not None:
+        adb_cmd += ["-P", str(port)]
+    return [*adb_cmd, "-s", args.serial, "shell", "-T",
             shlex.join(["timeout", "-k", "5", str(seconds), *cmd])]
 
 
 def preflight(args, traces):
     root = args.device_dir
+    htp_arch = str(getattr(args, "htp_arch", "81"))
     hashes = {str(root / "templates" / (k + ".csv")): v["sha256"] for k, v in traces.items()}
     hashes[str(root / "mobiinfer_cli.sh")] = digest(HERE / "mobiinfer_cli.sh")
     hashes[str(root / "app_workload_replayer")] = None
     for runtime in (Path(args.a), Path(args.b)):
-        for binary in ("bin/llama-cli", "lib/libggml-htp-v81.so", "lib/libllama.so", "lib/libggml-hexagon.so"):
+        for binary in ("bin/llama-cli", f"lib/libggml-htp-v{htp_arch}.so", "lib/libllama.so", "lib/libggml-hexagon.so"):
             hashes[str(runtime / binary)] = None
     lines = subprocess.check_output(remote(args, ["sha256sum", *hashes], 60),
                                     text=True, timeout=70).splitlines()

@@ -54,7 +54,7 @@
 ### 配置从哪里来
 
 1. CLI 先处理已注册的环境变量，再应用命令行选项。带反向别名的布尔选项还要测试 `LLAMA_ARG_NO_*` 仅存在、为空和为 `0` 的情况。`--moe-experts` 与 `--moe-slot-bank` 分别对应 `LLAMA_ARG_MOE_EXPERTS`、`LLAMA_ARG_MOE_SLOT_BANK`。
-2. Android [JNI 初始化](../Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp)会写进程环境。[加载逻辑](../Android-App/MobiInfer-Android/app/src/main/cpp/minicpm47_runtime.cpp)清理受管项，组合设备、模型默认值、应用偏好、模型目录的 `runtime.json` 和相应的 `debug.mobiinfer.*` 属性，再执行架构、容量和布局校验。某些属性会清除环境，某些会保留原值。每项分别测未设置、空值、0、非法值、越界、冲突、热切换和重新加载。
+2. Android [JNI 初始化](../Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp)会写进程环境。[加载逻辑](../Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp)清理受管项，组合设备、模型默认值、应用偏好、模型目录的 `runtime.json` 和相应的 `debug.mobiinfer.*` 属性，再执行架构、容量和布局校验。某些属性会清除环境，某些会保留原值。每项分别测未设置、空值、0、非法值、越界、冲突、热切换和重新加载。
 3. 区分进程首次读取、模型加载、上下文创建和批次边界。进程级配置用新进程对照。另在同一进程以模型甲→乙→甲检查配置残留。记录请求值、解析值和执行值的差异。
 
 ### 典型配置边界

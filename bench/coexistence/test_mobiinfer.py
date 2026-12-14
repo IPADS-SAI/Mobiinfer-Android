@@ -55,6 +55,14 @@ class FiveTraces(unittest.TestCase):
         with patch.object(bench.subprocess, "check_output", side_effect=hashes):
             inputs = bench.preflight(args, profiles)["inputs"]
             self.assertIn("/candidate/lib/libggml-htp-v81.so", inputs)
+            args_v79 = SimpleNamespace(**(vars(args) | dict(htp_arch="79", adb_port=5047)))
+            inputs_v79 = bench.preflight(args_v79, profiles)["inputs"]
+            self.assertIn("/candidate/lib/libggml-htp-v79.so", inputs_v79)
+            self.assertEqual(bench.remote(args_v79, ["true"], 5)[:5],
+                             ["adb", "-P", "5047", "-s", "test"])
+            args_split = SimpleNamespace(**(vars(args) | dict(adb="adb -P 5038")))
+            self.assertEqual(bench.remote(args_split, ["true"], 5)[:5],
+                             ["adb", "-P", "5038", "-s", "test"])
             profiles[bench.TRACES[0]]["sha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "differ"):
                 bench.preflight(args, profiles)
