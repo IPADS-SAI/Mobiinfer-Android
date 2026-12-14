@@ -1112,6 +1112,9 @@ extern "C" {
     LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
                                               int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    LLAMA_API bool    llama_moe_progressive_boot_pending(const struct llama_context * ctx);
+    LLAMA_API int64_t llama_moe_progressive_boot_step(struct llama_context * ctx,
+                                                      int32_t max_chunks, int32_t max_ms);
     LLAMA_API int64_t llama_moe_total_unique(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_total_miss(const struct llama_context * ctx);
     LLAMA_API size_t llama_moe_pool_bytes(const struct llama_context * ctx);

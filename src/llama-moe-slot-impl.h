@@ -25,6 +25,7 @@
 #include "llama-moe-unmap-state.h"
 #include "llama-moe-evict.h"
 #include "llama-moe-chunk-pager.h"
+#include "llama-moe-progressive-boot.h"
 #include "llama-moe-packed-directory.h"
 #include "llama-moe-pool-publish.h"
 #include "llama-moe-global-slot-pool.h"
@@ -927,6 +928,10 @@ struct llama_moe_slot_runtime::impl {
     int64_t chunk_paging_hot_age = 0;
     bool chunk_paging_trace = false;
     bool chunk_paging_prealloc = false;
+    bool chunk_paging_progressive_boot = false;
+    int32_t chunk_paging_boot_window = 64;
+    int32_t chunk_paging_boot_step_chunks = 8;
+    llama_moe::progressive_boot_state progressive_boot;
     bool chunk_paging_watermarks_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
     int32_t chunk_paging_alloc_failures = 0;
@@ -1711,6 +1716,8 @@ struct llama_moe_slot_runtime::impl {
     size_t chunk_paging_alloc_next();
     bool chunk_paging_needs_tick() const;
     int64_t chunk_paging_tick(int64_t sync_us);
+    bool progressive_boot_pending() const;
+    int64_t progressive_boot_step(int32_t max_chunks, int32_t max_ms);
 
     bool slab_experiment_enabled() const {
         return env.slab_experiment;

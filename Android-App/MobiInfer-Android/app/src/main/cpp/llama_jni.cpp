@@ -1883,10 +1883,22 @@ static int decode_tokens_in_batches(
 
 static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_state) {
     if (g_moe_runtime) {
+        if (!jsystem_prompt) {
+            return 1;
+        }
         const char *text = env->GetStringUTFChars(jsystem_prompt, nullptr);
-        g_moe_runtime->setSystemPrompt(text);
+        if (!text) {
+            return 1;
+        }
+        std::string prompt_str(text);
         env->ReleaseStringUTFChars(jsystem_prompt, text);
-        return 0;
+        try {
+            g_moe_runtime->setSystemPrompt(prompt_str);
+            return 0;
+        } catch (const std::exception & e) {
+            LOGe("%s: MoE setSystemPrompt failed: %s", __func__, e.what());
+            return 2;
+        }
     }
     if (!g_context || !g_chat_templates) {
         LOGe("%s: engine not ready (context=%p templates=%p); refusing system prompt",
@@ -2990,6 +3002,27 @@ extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx) {
     }
 }
 
+extern "C" size_t mobiinfer_get_cache_dir(char * buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
+    if (g_kv_offload_cache_dir.empty() || g_kv_offload_cache_dir.size() >= cap) {
+        buf[0] = '\0';
+        return 0;
+    }
+    const size_t n = g_kv_offload_cache_dir.size();
+    std::memcpy(buf, g_kv_offload_cache_dir.data(), n);
+    buf[n] = '\0';
+    return n;
+}
+
+static std::atomic<bool> g_progressive_boot_kick{false};
+
+extern "C" void mobiinfer_progressive_boot_kick() {
+    g_progressive_boot_kick.store(true, std::memory_order_release);
+}
+
 static void reset_pressure_poll_backoff() {
     g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_release);
     g_pressure_shrink_backoff_ms.store(0, std::memory_order_release);
@@ -3039,6 +3072,9 @@ extern "C" void mobiinfer_pressure_set_elastic(int active) {
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         g_pressure_elastic_active.store(on, std::memory_order_release);
         g_pressure_last_poll_ms.store(0, std::memory_order_release);
+        if (!on) {
+            g_progressive_boot_kick.store(false, std::memory_order_release);
+        }
         reset_pressure_poll_backoff();
         if (!on && !g_pressure_kv_paged_active.load(std::memory_order_acquire)) {
             g_pressure_async_ms = 0;
@@ -3121,6 +3157,14 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     int32_t kv_pos_max_pre = -1;
 
     if (!g_pressure_pending.load(std::memory_order_acquire)) {
+        if (elastic_on &&
+            g_progressive_boot_kick.exchange(false, std::memory_order_acq_rel) &&
+            llama_moe_progressive_boot_pending(ctx)) {
+            const int64_t expanded = llama_moe_progressive_boot_step(ctx, /*max_chunks=*/0, /*max_ms=*/20);
+            if (expanded > 0) {
+                return 1;
+            }
+        }
         if (!elastic_on) {
             return 0;
         }

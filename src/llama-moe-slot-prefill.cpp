@@ -991,6 +991,13 @@ void llama_moe_slot_runtime::impl::prewarm_experts() {
     if (!prewarm_enabled) {
         return;
     }
+    // Under progressive cold boot, defer heavy synchronous static prewarm
+    // until deferred chunks finish expanding so cold-start stays <1s.
+    if (progressive_boot.pending()) {
+        moe_log("prewarm: deferred until progressive boot expansion completes (%zu chunks pending)",
+                progressive_boot.remaining());
+        return;
+    }
     if (managers_active()) lookahead.drain();
     drain_prefill_workers(true);
     prewarm_windows(-1);   // -1 = 不持任何层锁，全部自取

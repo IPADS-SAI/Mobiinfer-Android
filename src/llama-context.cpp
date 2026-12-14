@@ -6899,6 +6899,26 @@ int64_t llama_moe_pressure_step(llama_context * ctx, int32_t low_mb, int32_t hig
     return ctx ? ctx->moe_pressure_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
 }
 
+bool llama_context::moe_progressive_boot_pending() const {
+    return moe_slots ? moe_slots->progressive_boot_pending() : false;
+}
+
+int64_t llama_context::moe_progressive_boot_step(int32_t max_chunks, int32_t max_ms) {
+    if (!moe_slots || !moe_slots->progressive_boot_pending()) {
+        return 0;
+    }
+    synchronize();
+    return moe_slots->progressive_boot_step(max_chunks, max_ms);
+}
+
+bool llama_moe_progressive_boot_pending(const llama_context * ctx) {
+    return ctx ? ctx->moe_progressive_boot_pending() : false;
+}
+
+int64_t llama_moe_progressive_boot_step(llama_context * ctx, int32_t max_chunks, int32_t max_ms) {
+    return ctx ? ctx->moe_progressive_boot_step(max_chunks, max_ms) : 0;
+}
+
 void llama_context_set_kv_offload_dir(llama_context * ctx, const char * dir) {
     if (ctx) {
         ctx->set_kv_offload_dir(dir);

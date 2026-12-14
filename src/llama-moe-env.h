@@ -160,6 +160,9 @@ struct llama_moe_env_config {
     std::string chunk_ops_max_raw;                 // LLAMA_MOE_CHUNK_OPS_MAX
     std::string chunk_max_maps_raw;                // LLAMA_MOE_CHUNK_MAX_MAPS
     bool        chunk_prealloc           = false;  // LLAMA_MOE_CHUNK_PREALLOC
+    bool        chunk_progressive_boot   = false;  // LLAMA_MOE_PROGRESSIVE_BOOT
+    std::string chunk_boot_window_raw;             // LLAMA_MOE_BOOT_WINDOW
+    std::string chunk_boot_step_chunks_raw;        // LLAMA_MOE_BOOT_STEP_CHUNKS
     std::string chunk_grow_burst_raw;              // LLAMA_MOE_CHUNK_GROW_BURST
     std::string chunk_tick_ms_raw;                 // LLAMA_MOE_CHUNK_TICK_MS
     std::string chunk_grow_floor_mb_raw;           // LLAMA_MOE_CHUNK_GROW_FLOOR_MB
@@ -271,6 +274,8 @@ struct llama_moe_env_config {
     int32_t     chunk_grow_burst(bool default_global) const;
     int32_t     chunk_tick_ms(bool default_global) const;
     int32_t     chunk_grow_floor_mb() const;
+    int32_t     chunk_boot_window() const;
+    int32_t     chunk_boot_step_chunks() const;
     int32_t     chunk_grow_high_mb() const;
     int32_t     chunk_shrink_low_mb() const;
     void        check_chunk_inline_map() const;
