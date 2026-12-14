@@ -1135,6 +1135,10 @@ extern "C" {
     LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
     LLAMA_API size_t llama_context_kv_flash_offload(struct llama_context * ctx, bool idle_full_evict);
     LLAMA_API bool   llama_context_kv_flash_restore(struct llama_context * ctx);
+    // Ensure KV/recurrent memory is resident if currently in LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT.
+    // Preserves LLAMA_KV_OFFLOAD_MODE_STREAMING; returns true if already resident or restored,
+    // false if reloading the idle Flash snapshot failed.
+    LLAMA_API bool   llama_context_kv_ensure_resident(struct llama_context * ctx);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

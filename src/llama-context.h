@@ -206,6 +206,7 @@ struct llama_context {
     llama_pressure_stats get_pressure_stats() const;
     size_t  kv_flash_offload(bool idle_full_evict);
     bool    kv_flash_restore();
+    bool    ensure_kv_resident_from_idle_offload();
 
     // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
     // tests can attach a Tier-3 MoE delegate to verify strict Tier 1->2->3 ordering and reverse restore.
@@ -473,7 +474,6 @@ private:
     class llama_kv_cache * get_attn_kv_cache() const;
     std::string            resolve_kv_offload_dir() const;
     size_t                 sync_live_kv_offload_state();
-    bool                   ensure_kv_resident_from_idle_offload();
     int64_t                run_tier3_moe_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
     bool                   is_tier3_moe_shrunk() const;
 

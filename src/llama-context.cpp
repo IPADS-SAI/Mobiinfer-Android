@@ -2507,6 +2507,11 @@ int llama_context::encode(const llama_batch & batch_inp) {
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
 
+    if (!ensure_kv_resident_from_idle_offload()) {
+        LLAMA_LOG_ERROR("%s: failed to restore idle-offloaded KV state before encode\n", __func__);
+        return -2;
+    }
+
     sched_reserve();
 
     n_queued_tokens += n_tokens;
@@ -4867,9 +4872,12 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    GGML_UNUSED(seq_id);
-
     if (memory) {
+        if (seq_id >= 0) {
+            if (!ensure_kv_resident_from_idle_offload()) {
+                throw std::runtime_error("failed to restore idle-offloaded KV state before state_seq_read");
+            }
+        }
         if (memory->is_evicted()) {
             if (!memory->ensure_buffers()) {
                 throw std::runtime_error("failed to reallocate memory buffers before state_seq_read");
@@ -5801,6 +5809,9 @@ bool llama_context::kv_flash_restore() {
             std::lock_guard<std::mutex> lk(pressure_stats_mu);
             kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
             kv_pressure.offloaded_bytes = 0;
+            if (kv_pressure.last_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+            }
         }
         graph_cache_invalidate();
         mem_buf_gen_prev = memory->buffer_generation();
@@ -5814,17 +5825,37 @@ bool llama_context::kv_flash_restore() {
         const auto t0 = std::chrono::steady_clock::now();
         size_t n_tok_dummy = 0;
         size_t n_read = 0;
+        bool load_failed = false;
         try {
             n_read = state_seq_load_file(/*seq_id=*/ -1, idle_path.c_str(),
                     nullptr, 0, &n_tok_dummy, /*flags=*/ 0);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: failed to reload idle Flash KV state from '%s': %s\n",
                     __func__, idle_path.c_str(), e.what());
-            return false;
+            load_failed = true;
         }
-        if (n_read == 0 || memory->is_evicted()) {
-            LLAMA_LOG_ERROR("%s: reload of idle Flash KV state returned 0 bytes from '%s'\n",
-                    __func__, idle_path.c_str());
+        if (load_failed || n_read == 0 || memory->is_evicted()) {
+            if (!load_failed) {
+                LLAMA_LOG_ERROR("%s: reload of idle Flash KV state returned 0 bytes from '%s'\n",
+                        __func__, idle_path.c_str());
+            }
+            if (!memory->is_evicted()) {
+                // Buffers were reallocated before mid-read failure (e.g. truncated/corrupt file).
+                // Wipe any partially populated KV/RS cells so callers never observe half-corrupt state.
+                memory->clear(false);
+                graph_cache_invalidate();
+                mem_buf_gen_prev = memory->buffer_generation();
+                std::remove(idle_path.c_str());
+                {
+                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    kv_pressure.idle_file_path.clear();
+                    kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
+                    kv_pressure.offloaded_bytes = 0;
+                    if (kv_pressure.last_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                        kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+                    }
+                }
+            }
             return false;
         }
         const double ms = std::chrono::duration<double, std::milli>(
@@ -5838,6 +5869,9 @@ bool llama_context::kv_flash_restore() {
             kv_pressure.idle_file_path.clear();
             kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
             kv_pressure.offloaded_bytes = 0;
+            if (kv_pressure.last_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+            }
         }
         graph_cache_invalidate();
         mem_buf_gen_prev = memory->buffer_generation();
@@ -6304,6 +6338,10 @@ size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict)
 
 bool llama_context_kv_flash_restore(llama_context * ctx) {
     return ctx ? ctx->kv_flash_restore() : false;
+}
+
+bool llama_context_kv_ensure_resident(llama_context * ctx) {
+    return ctx ? ctx->ensure_kv_resident_from_idle_offload() : false;
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
