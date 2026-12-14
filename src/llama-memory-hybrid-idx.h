@@ -37,7 +37,8 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+    llama_kv_paged_params   paged = {});
 
     ~llama_memory_hybrid_idx() = default;
 
@@ -55,6 +56,8 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
+    size_t trim() override;
+    void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -123,6 +126,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    uint64_t get_storage_gen() const override;
 
     //
     // llama_memory_hybrid_idx_context specific API

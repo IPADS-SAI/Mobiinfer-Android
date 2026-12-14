@@ -29,7 +29,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+    llama_kv_paged_params   paged) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
@@ -46,7 +47,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         filter_attn == nullptr ?
             [&](int32_t il) { return !hparams.is_recurrent(il); }
             : filter_attn,
-        nullptr
+        nullptr,
+        paged
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -141,6 +143,14 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
 void llama_memory_hybrid_iswa::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);
+}
+
+size_t llama_memory_hybrid_iswa::trim() {
+    return mem_attn->trim();
+}
+
+void llama_memory_hybrid_iswa::set_sync_cb(sync_cb_t cb) {
+    mem_attn->set_sync_cb(std::move(cb));
 }
 
 bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -259,8 +269,8 @@ bool llama_memory_hybrid_iswa_context::apply() {
 
     bool res = true;
 
-    res = res & ctx_attn->apply();
-    res = res & ctx_recr->apply();
+    res = res && ctx_attn->apply();
+    res = res && ctx_recr->apply();
 
     return res;
 }
@@ -272,6 +282,10 @@ llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {
 const llama_ubatch & llama_memory_hybrid_iswa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
     return ubatches[i_next];
+}
+
+uint64_t llama_memory_hybrid_iswa_context::get_storage_gen() const {
+    return ctx_attn ? ctx_attn->get_storage_gen() : 0;
 }
 
 const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn() const {

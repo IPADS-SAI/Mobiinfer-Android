@@ -37,13 +37,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+    llama_kv_paged_params   paged) :
     llama_memory_hybrid(
         model,
         type_k, type_v, v_trans, kv_size, n_pad, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr, paged),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own.
@@ -59,7 +60,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
-            filter_idx, nullptr, "idx_");
+            filter_idx, nullptr, "idx_", paged);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -140,6 +141,29 @@ void llama_memory_hybrid_idx::clear(bool data) {
 
     if (mem_idx) {
         mem_idx->clear(data);
+    }
+}
+
+size_t llama_memory_hybrid_idx::trim() {
+    if (!mem_idx) {
+        return llama_memory_hybrid::trim();
+    }
+
+    // Qwen4exp QSA requires every live cell position `p` in each stream to satisfy `p < n_kv` (set_input_qsa).
+    // Only allow interior page compaction when every stream's post-compaction padded n_kv still covers its max_pos + 1;
+    // otherwise reclaim only trailing empty pages (preserving all live cell indices and n_kv).
+    if (mem_idx->can_compact_preserving_pos()) {
+        return llama_memory_hybrid::trim() + mem_idx->trim();
+    }
+
+    return get_mem_attn()->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1) +
+           mem_idx->reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+}
+
+void llama_memory_hybrid_idx::set_sync_cb(sync_cb_t cb) {
+    llama_memory_hybrid::set_sync_cb(cb);
+    if (mem_idx) {
+        mem_idx->set_sync_cb(std::move(cb));
     }
 }
 
@@ -356,11 +380,17 @@ bool llama_memory_hybrid_idx_context::next() {
 bool llama_memory_hybrid_idx_context::apply() {
     bool res = llama_memory_hybrid_context::apply();
 
-    if (ctx_idx) {
-        res = res & ctx_idx->apply();
+    if (res && ctx_idx) {
+        res = res && ctx_idx->apply();
     }
 
     return res;
+}
+
+uint64_t llama_memory_hybrid_idx_context::get_storage_gen() const {
+    const uint64_t g0 = llama_memory_hybrid_context::get_storage_gen();
+    const uint64_t g1 = ctx_idx ? ctx_idx->get_storage_gen() : 0;
+    return g0 ^ (g1 * 0x9e3779b97f4a7c15ULL + (g0 << 6) + (g0 >> 2));
 }
 
 const llama_kv_cache_context * llama_memory_hybrid_idx_context::get_idx() const {

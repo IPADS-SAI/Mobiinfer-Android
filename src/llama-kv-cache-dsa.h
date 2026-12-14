@@ -27,7 +27,8 @@ public:
                      uint32_t   n_swa,
                llama_swa_type   swa_type,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+        llama_kv_paged_params   paged = {});
 
     ~llama_kv_cache_dsa() = default;
 
@@ -47,6 +48,8 @@ public:
     bool get_can_shift() const override;
 
     void clear(bool data) override;
+    size_t trim() override;
+    void set_sync_cb(sync_cb_t cb) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -115,6 +118,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    uint64_t             get_storage_gen() const override;
 
     //
     // llama_kv_cache_dsa_context specific API

@@ -1,0 +1,1005 @@
+// Host C++ unit & integration tests for On-Demand Paged KV Cache Allocation.
+//
+// Verifies:
+//   1. Bit-exact / numerically equivalent logits & greedy tokens vs standard contiguous KV
+//      across multi-chunk prefill, decode across page boundaries, seq_rm tail truncation,
+//      and multi-turn continuation — for FA ON (v_trans=false), FA OFF (v_trans=true),
+//      and Q8_0 quantized KV (with Hadamard rotation).
+//   2. Real allocated KV buffer bytes & Linux physical VmRSS (/proc/self/status) at init
+//      (n_ctx=32768 starts at 1 page), as context grows across page boundaries
+//      (512 -> 2048 -> 8192), and after seq_rm / clear() (physical memory actually freed!).
+//   3. Multi-sequence interior-hole compaction & explicit llama_memory_trim(mem), plus
+//      numerical equivalence on surviving sequences after compaction.
+//   4. KV state save/restore (llama_state_seq_get_data / set_data) across shrink & regrow.
+//   5. Environment-variable configuration (LLAMA_KV_PAGED=1, LLAMA_KV_PAGED_BLOCK_SIZE,
+//      LLAMA_KV_PAGED_INIT_PAGES).
+//   6. Non-unified multi-stream KV cache (kv_unified=false, n_seq_max=2) with seq_cp & seq_rm.
+
+#include "ggml-backend.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "ggml-cpp.h"
+#include "llama.h"
+#include "llama-cpp.h"
+
+#include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
+#include "../src/llama-model-saver.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef __linux__
+#include <malloc.h>
+#endif
+
+// Read current process VmRSS in bytes from /proc/self/status (0 if unavailable).
+static size_t read_rss_bytes() {
+#ifdef __linux__
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+            std::istringstream iss(line.substr(6));
+            size_t kb = 0;
+            iss >> kb;
+            return kb * 1024u;
+        }
+    }
+#endif
+    return 0;
+}
+
+static size_t get_kv_bytes(const llama_context * ctx) {
+    size_t total = 0;
+    for (const auto & [buft, data] : llama_get_memory_breakdown(ctx)) {
+        (void) buft;
+        total += data.context;
+    }
+    return total;
+}
+
+static void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
+    std::hash<std::string> hasher;
+    std::mt19937 gen((uint32_t) (hasher(tensor->name) + *(const size_t *) userdata));
+    std::normal_distribution<float> dis(0.0f, 0.05f);
+
+    const int64_t ne = ggml_nelements(tensor);
+    if (tensor->type == GGML_TYPE_F32) {
+        std::vector<float> tmp((size_t) ne);
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[(size_t) i] = dis(gen);
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp((size_t) ne);
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[(size_t) i] = ggml_fp32_to_fp16(dis(gen));
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else {
+        GGML_ABORT("unsupported synthetic tensor type");
+    }
+}
+
+static bool silent_progress(float, void *) {
+    return true;
+}
+
+// Build a valid synthetic Llama-architecture GGUF with configurable depth/heads/ctx.
+static gguf_context_ptr make_synthetic_llama_gguf(
+        uint32_t n_layer,
+        uint32_t n_embd,
+        uint32_t n_head,
+        uint32_t n_head_kv,
+        uint32_t n_ff,
+        uint32_t n_vocab,
+        uint32_t n_ctx_train) {
+    gguf_context_ptr ret(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_LLAMA, ret.get());
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_LLAMA));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                   n_vocab);
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+    ms.add_kv(LLM_KV_ROPE_FREQ_BASE,               10000.0f);
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,              "no_vocab");
+
+    return ret;
+}
+
+static llama_model_ptr make_model(
+        uint32_t n_layer,
+        uint32_t n_embd,
+        uint32_t n_head,
+        uint32_t n_head_kv,
+        uint32_t n_ff,
+        uint32_t n_vocab,
+        uint32_t n_ctx_train,
+        size_t   seed) {
+    auto gguf_ctx = make_synthetic_llama_gguf(n_layer, n_embd, n_head, n_head_kv, n_ff, n_vocab, n_ctx_train);
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.progress_callback = silent_progress;
+    // Pin strictly to CPU backend for host tests
+    std::vector<ggml_backend_dev_t> devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs.push_back(dev);
+            break;
+        }
+    }
+    devs.push_back(nullptr);
+    mparams.devices = devs.data();
+
+    size_t s = seed;
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data_det, &s, mparams));
+    if (!model) {
+        throw std::runtime_error("failed to create synthetic llama model");
+    }
+    return model;
+}
+
+static int decode_tokens(
+        llama_context * ctx,
+        const std::vector<llama_token> & tokens,
+        llama_pos pos_start,
+        llama_seq_id seq_id,
+        bool output_last = true) {
+    const int32_t n = (int32_t) tokens.size();
+    llama_batch batch = llama_batch_init(n, 0, 1);
+    batch.n_tokens = n;
+    for (int32_t i = 0; i < n; ++i) {
+        batch.token[i]     = tokens[(size_t) i];
+        batch.pos[i]       = pos_start + i;
+        batch.n_seq_id[i]  = 1;
+        batch.seq_id[i][0] = seq_id;
+        batch.logits[i]    = (output_last && i == n - 1) ? 1 : 0;
+    }
+    const int rc = llama_decode(ctx, batch);
+    llama_batch_free(batch);
+    return rc;
+}
+
+static std::vector<float> get_last_logits(llama_context * ctx, uint32_t n_vocab) {
+    const float * p = llama_get_logits_ith(ctx, -1);
+    GGML_ASSERT(p != nullptr);
+    return std::vector<float>(p, p + n_vocab);
+}
+
+static llama_token argmax_token(const std::vector<float> & logits) {
+    return (llama_token) (std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
+static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    GGML_ASSERT(a.size() == b.size());
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Bit-exact / numerical equivalence vs standard contiguous KV
+// ---------------------------------------------------------------------------
+static void test_equivalence(
+        llama_model * model,
+        uint32_t n_vocab,
+        bool use_fa,
+        ggml_type type_k,
+        ggml_type type_v,
+        const char * label) {
+    printf("[Test 1 - %s] Running prefill + decode + seq_rm + multi-turn equivalence...\n", label);
+
+    const uint32_t n_ctx     = 2048;
+    const uint32_t n_ubatch  = 128;
+    const uint32_t page_size = 256;
+
+    auto make_ctx = [&](bool paged) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = n_ctx;
+        cp.n_batch             = 1024;
+        cp.n_ubatch            = n_ubatch;
+        cp.n_seq_max           = 1;
+        cp.n_threads           = 2;
+        cp.n_threads_batch     = 2;
+        cp.flash_attn_type     = use_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.type_k              = type_k;
+        cp.type_v              = type_v;
+        cp.kv_paged            = paged;
+        cp.kv_page_size        = page_size;
+        cp.kv_paged_init_pages = 1;
+        llama_context_ptr c(llama_init_from_model(model, cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx(false);
+    auto ctx_paged = make_ctx(true);
+
+    const size_t ref_init_kv   = get_kv_bytes(ctx_ref.get());
+    const size_t paged_init_kv = get_kv_bytes(ctx_paged.get());
+    GGML_ASSERT(paged_init_kv < ref_init_kv);
+    GGML_ASSERT(paged_init_kv * (n_ctx / page_size) == ref_init_kv);
+
+    // Deterministic prompt of 600 tokens (spans 3 pages of 256, 5 ubatches of 128)
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<llama_token> dist(0, (llama_token) n_vocab - 1);
+    std::vector<llama_token> prompt(600);
+    for (auto & t : prompt) {
+        t = dist(rng);
+    }
+
+    // Phase A: Multi-chunk prefill (600 tokens -> grows paged KV 1 -> 3 pages)
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   prompt, 0, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), prompt, 0, 0) == 0);
+
+    auto logits_ref   = get_last_logits(ctx_ref.get(),   n_vocab);
+    auto logits_paged = get_last_logits(ctx_paged.get(), n_vocab);
+    float diff_prefill = max_abs_diff(logits_ref, logits_paged);
+    GGML_ASSERT(argmax_token(logits_ref) == argmax_token(logits_paged));
+    GGML_ASSERT(diff_prefill < 1e-5f);
+
+    const size_t kv_after_prefill = get_kv_bytes(ctx_paged.get());
+    GGML_ASSERT(kv_after_prefill == paged_init_kv * 3); // 600 tokens -> 3 pages (768 cells)
+
+    // Phase B: Autoregressive decode crossing the 768-token page boundary (600 -> 780)
+    float max_diff_decode = 0.0f;
+    llama_pos pos = (llama_pos) prompt.size();
+    llama_token next_tok = argmax_token(logits_ref);
+    for (int step = 0; step < 180; ++step) {
+        std::vector<llama_token> one = { next_tok };
+        GGML_ASSERT(decode_tokens(ctx_ref.get(),   one, pos, 0) == 0);
+        GGML_ASSERT(decode_tokens(ctx_paged.get(), one, pos, 0) == 0);
+
+        logits_ref   = get_last_logits(ctx_ref.get(),   n_vocab);
+        logits_paged = get_last_logits(ctx_paged.get(), n_vocab);
+        max_diff_decode = std::max(max_diff_decode, max_abs_diff(logits_ref, logits_paged));
+        const llama_token tok_ref   = argmax_token(logits_ref);
+        const llama_token tok_paged = argmax_token(logits_paged);
+        GGML_ASSERT(tok_ref == tok_paged);
+        next_tok = tok_ref;
+        ++pos;
+    }
+    GGML_ASSERT(max_diff_decode < 1e-5f);
+    GGML_ASSERT(get_kv_bytes(ctx_paged.get()) == paged_init_kv * 4); // 780 tokens -> 4 pages (1024 cells)
+
+    // Phase C: seq_rm tail truncation (keep first 200 tokens, drop [200, inf)) -> shrinks 4 -> 1 page!
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()),   0, 200, -1));
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_paged.get()), 0, 200, -1));
+
+    const size_t kv_after_rm = get_kv_bytes(ctx_paged.get());
+    GGML_ASSERT(kv_after_rm == paged_init_kv * 1); // shrunk from 4 pages back to 1 page!
+
+    // Phase D: Multi-turn continuation (add 320 new tokens -> regrows 1 -> 3 pages, then decode 24 tokens)
+    std::vector<llama_token> turn2(320);
+    for (auto & t : turn2) {
+        t = dist(rng);
+    }
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   turn2, 200, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), turn2, 200, 0) == 0);
+
+    logits_ref   = get_last_logits(ctx_ref.get(),   n_vocab);
+    logits_paged = get_last_logits(ctx_paged.get(), n_vocab);
+    float diff_turn2 = max_abs_diff(logits_ref, logits_paged);
+    GGML_ASSERT(argmax_token(logits_ref) == argmax_token(logits_paged));
+    GGML_ASSERT(diff_turn2 < 1e-5f);
+    GGML_ASSERT(get_kv_bytes(ctx_paged.get()) == paged_init_kv * 3); // 520 tokens -> 3 pages
+
+    pos = 520;
+    next_tok = argmax_token(logits_ref);
+    float max_diff_turn2_dec = 0.0f;
+    for (int step = 0; step < 24; ++step) {
+        std::vector<llama_token> one = { next_tok };
+        GGML_ASSERT(decode_tokens(ctx_ref.get(),   one, pos, 0) == 0);
+        GGML_ASSERT(decode_tokens(ctx_paged.get(), one, pos, 0) == 0);
+        logits_ref   = get_last_logits(ctx_ref.get(),   n_vocab);
+        logits_paged = get_last_logits(ctx_paged.get(), n_vocab);
+        max_diff_turn2_dec = std::max(max_diff_turn2_dec, max_abs_diff(logits_ref, logits_paged));
+        GGML_ASSERT(argmax_token(logits_ref) == argmax_token(logits_paged));
+        next_tok = argmax_token(logits_ref);
+        ++pos;
+    }
+    GGML_ASSERT(max_diff_turn2_dec < 1e-5f);
+
+    printf("  PASS (%s): diff_prefill=%.3e, diff_decode=%.3e, diff_turn2=%.3e, diff_turn2_dec=%.3e\n",
+           label, diff_prefill, max_diff_decode, diff_turn2, max_diff_turn2_dec);
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Large-context (n_ctx = 32768) real KV buffer bytes & Linux VmRSS
+// ---------------------------------------------------------------------------
+static void test_memory_scaling_32k() {
+    printf("[Test 2] Measuring real KV buffer bytes & physical VmRSS at n_ctx=32768...\n");
+
+    // 8 layers, 8 heads, 4 KV heads, head_dim=64 -> 2 * 4 * 64 * 2B = 1024 B/tok/layer = 8 KiB/tok
+    // Wait: make it 16 layers, 8 KV heads, head_dim=64 (n_embd=512, n_ff=512) ->
+    //   2 * 8 * 64 * 2B = 2048 B/tok/layer = 32 KiB/tok across 16 layers.
+    //   At n_ctx = 32768 -> full KV = 1024 MiB? Too large for quick host test (14 GiB host).
+    //   Let's use 8 layers, 4 KV heads, head_dim=128 (n_embd=512, n_head=4, n_head_kv=4, n_ff=512):
+    //   2 * 4 * 128 * 2B = 2048 B/tok/layer = 16 KiB/tok across 8 layers ->
+    //   Full 32768 KV = 512 MiB; 1 page (256 tok) = 4 MiB; 512 tok = 8 MiB; 2048 tok = 32 MiB; 8192 tok = 128 MiB!
+    const uint32_t n_layer     = 8;
+    const uint32_t n_embd      = 512;
+    const uint32_t n_head      = 4;
+    const uint32_t n_head_kv   = 4;
+    const uint32_t n_ff        = 512;
+    const uint32_t n_vocab     = 128;
+    const uint32_t n_ctx       = 32768;
+    const uint32_t page_size   = 256;
+
+    auto model = make_model(n_layer, n_embd, n_head, n_head_kv, n_ff, n_vocab, n_ctx, 1337);
+
+    // Measure standard contiguous 32K context first, then destroy it.
+    size_t contig_kv_bytes = 0;
+    size_t contig_rss_delta = 0;
+    {
+#ifdef __linux__
+        malloc_trim(0);
+#endif
+        const size_t rss_before = read_rss_bytes();
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = n_ctx;
+        cp.n_batch         = 512;
+        cp.n_ubatch        = 512;
+        cp.n_seq_max       = 1;
+        cp.n_threads       = 2;
+        cp.n_threads_batch = 2;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.kv_paged        = false;
+        llama_context_ptr ctx_contig(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(ctx_contig != nullptr);
+        contig_kv_bytes = get_kv_bytes(ctx_contig.get());
+        const size_t rss_after = read_rss_bytes();
+        contig_rss_delta = rss_after > rss_before ? (rss_after - rss_before) : 0;
+        printf("  Contiguous n_ctx=%u: KV_alloc=%.2f MiB, RSS_delta=%.2f MiB\n",
+               n_ctx, contig_kv_bytes / (1024.0 * 1024.0), contig_rss_delta / (1024.0 * 1024.0));
+        GGML_ASSERT(contig_kv_bytes >= 512u * 1024u * 1024u);
+    }
+
+#ifdef __linux__
+    malloc_trim(0);
+#endif
+    const size_t rss_base = read_rss_bytes();
+
+    // Now create On-Demand Paged 32K context
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx               = n_ctx;
+    cp.n_batch             = 512;
+    cp.n_ubatch            = 512;
+    cp.n_seq_max           = 1;
+    cp.n_threads           = 2;
+    cp.n_threads_batch     = 2;
+    cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k              = GGML_TYPE_F16;
+    cp.type_v              = GGML_TYPE_F16;
+    cp.kv_paged            = true;
+    cp.kv_page_size        = page_size;
+    cp.kv_paged_init_pages = 1;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx != nullptr);
+
+    auto report = [&](const char * stage) {
+#ifdef __linux__
+        malloc_trim(0);
+#endif
+        const size_t kv_b  = get_kv_bytes(ctx.get());
+        const size_t rss_b = read_rss_bytes();
+        const double rss_d = rss_b > rss_base ? (double)(rss_b - rss_base) / (1024.0 * 1024.0) : 0.0;
+        printf("  Paged %-20s: KV_alloc=%6.2f MiB (%5.2f%% of 32K), VmRSS_delta=%6.2f MiB\n",
+               stage, kv_b / (1024.0 * 1024.0), 100.0 * (double)kv_b / (double)contig_kv_bytes, rss_d);
+        return std::pair<size_t, size_t>{ kv_b, rss_b };
+    };
+
+    const auto [kv_init, rss_init] = report("init (1 page)");
+    GGML_ASSERT(kv_init == contig_kv_bytes / (n_ctx / page_size)); // 4 MiB = 0.78% of 512 MiB
+    if (contig_rss_delta > 0 && rss_init > rss_base) {
+        // Real OS RSS delta at init must be dramatically lower than contiguous 512 MiB!
+        GGML_ASSERT((rss_init - rss_base) < contig_rss_delta / 5);
+    }
+
+    auto feed_to = [&](llama_pos & cur_pos, llama_pos target_pos) {
+        while (cur_pos < target_pos) {
+            const int32_t chunk = (int32_t) std::min<llama_pos>(512, target_pos - cur_pos);
+            std::vector<llama_token> toks((size_t) chunk);
+            for (int32_t i = 0; i < chunk; ++i) {
+                toks[(size_t) i] = (llama_token) ((cur_pos + i) % (int32_t) n_vocab);
+            }
+            GGML_ASSERT(decode_tokens(ctx.get(), toks, cur_pos, 0, false) == 0);
+            cur_pos += chunk;
+        }
+    };
+
+    llama_pos pos = 0;
+    feed_to(pos, 512);
+    const auto [kv_512, rss_512] = report("after 512 tokens");
+    GGML_ASSERT(kv_512 == kv_init * 2); // 8 MiB
+
+    feed_to(pos, 2048);
+    const auto [kv_2048, rss_2048] = report("after 2048 tokens");
+    GGML_ASSERT(kv_2048 == kv_init * 8); // 32 MiB
+
+    feed_to(pos, 8192);
+    const auto [kv_8192, rss_8192] = report("after 8192 tokens");
+    GGML_ASSERT(kv_8192 == kv_init * 32); // 128 MiB
+    (void) rss_512;
+    (void) rss_2048;
+
+    // seq_rm tail [512, inf) -> should drop from 128 MiB -> 8 MiB and release real RSS!
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 512, -1));
+    const auto [kv_rm, rss_rm] = report("after seq_rm(512..)");
+    GGML_ASSERT(kv_rm == kv_init * 2); // 8 MiB
+    if (rss_8192 > 0 && rss_rm > 0) {
+        // Expect real OS VmRSS to drop by at least 80 MiB (we freed 120 MiB of KV buffers!)
+        GGML_ASSERT(rss_8192 > rss_rm + 80u * 1024u * 1024u);
+    }
+
+    // clear(false) -> should drop from 8 MiB -> 4 MiB (1 page)
+    llama_memory_clear(llama_get_memory(ctx.get()), false);
+    const auto [kv_clear, rss_clear] = report("after clear(false)");
+    GGML_ASSERT(kv_clear == kv_init); // 4 MiB
+    (void) rss_clear;
+
+    printf("  PASS: 32K KV scaling & real physical RSS reclamation verified!\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Multi-sequence interior-hole compaction & llama_memory_trim(mem)
+//         (tested across FA=ON F16, FA=OFF v_trans F16, and FA=ON Q8_0)
+// ---------------------------------------------------------------------------
+static void test_compaction_and_trim(
+        llama_model * model,
+        uint32_t n_vocab,
+        bool use_fa,
+        ggml_type type_k,
+        ggml_type type_v,
+        const char * label) {
+    printf("[Test 3 - %s] Testing multi-seq interior-hole compaction + llama_memory_trim()...\n", label);
+
+    // Null memory trim must be a safe no-op
+    GGML_ASSERT(llama_memory_trim(nullptr) == 0);
+
+    const uint32_t n_ctx     = 4096;
+    const uint32_t page_size = 256;
+
+    auto make_ctx = [&](bool paged) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = n_ctx;
+        cp.n_batch             = 1024;
+        cp.n_ubatch            = 256;
+        cp.n_seq_max           = 3;
+        cp.kv_unified          = true;
+        cp.n_threads           = 2;
+        cp.n_threads_batch     = 2;
+        cp.flash_attn_type     = use_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.type_k              = type_k;
+        cp.type_v              = type_v;
+        cp.kv_paged            = paged;
+        cp.kv_page_size        = page_size;
+        cp.kv_paged_init_pages = 1;
+        llama_context_ptr c(llama_init_from_model(model, cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx(false);
+    auto ctx_paged = make_ctx(true);
+    const size_t page_bytes = get_kv_bytes(ctx_paged.get());
+
+    // Non-paged trim must always return 0 and not alter KV size
+    const size_t ref_kv_before = get_kv_bytes(ctx_ref.get());
+    GGML_ASSERT(llama_memory_trim(llama_get_memory(ctx_ref.get())) == 0);
+    GGML_ASSERT(get_kv_bytes(ctx_ref.get()) == ref_kv_before);
+
+    // Place seq 0 in cells [0..255] (page 0), seq 1 in [256..1023] (pages 1..3), seq 2 in [1024..1279] (page 4)
+    std::vector<llama_token> s0(256), s1(768), s2(256);
+    for (size_t i = 0; i < s0.size(); ++i) s0[i] = (llama_token) ((i * 3 + 1) % n_vocab);
+    for (size_t i = 0; i < s1.size(); ++i) s1[i] = (llama_token) ((i * 5 + 2) % n_vocab);
+    for (size_t i = 0; i < s2.size(); ++i) s2[i] = (llama_token) ((i * 7 + 3) % n_vocab);
+
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   s0, 0, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), s0, 0, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   s1, 0, 1) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), s1, 0, 1) == 0);
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   s2, 0, 2) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), s2, 0, 2) == 0);
+
+    GGML_ASSERT(get_kv_bytes(ctx_paged.get()) == page_bytes * 5);
+
+    // Delete middle sequence (seq 1) -> leaves pages 1, 2, 3 completely empty while page 4 is still occupied!
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()),   1, -1, -1));
+    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_paged.get()), 1, -1, -1));
+
+    // Tail cannot shrink yet because page 4 is still at the tail
+    GGML_ASSERT(get_kv_bytes(ctx_paged.get()) == page_bytes * 5);
+
+    // Now invoke llama_memory_trim -> should compact page 4 -> page 1 and shrink 5 -> 2 pages!
+    const size_t freed = llama_memory_trim(llama_get_memory(ctx_paged.get()));
+    GGML_ASSERT(freed == page_bytes * 3);
+    GGML_ASSERT(get_kv_bytes(ctx_paged.get()) == page_bytes * 2);
+
+    // Decode next tokens on BOTH surviving sequences (seq 0 and seq 2) and compare against contiguous reference!
+    for (int step = 0; step < 8; ++step) {
+        const llama_token t0 = (llama_token) ((10 + step) % n_vocab);
+        const llama_token t2 = (llama_token) ((50 + step) % n_vocab);
+
+        GGML_ASSERT(decode_tokens(ctx_ref.get(),   { t0 }, 256 + step, 0) == 0);
+        GGML_ASSERT(decode_tokens(ctx_paged.get(), { t0 }, 256 + step, 0) == 0);
+        auto l0_ref = get_last_logits(ctx_ref.get(),   n_vocab);
+        auto l0_pg  = get_last_logits(ctx_paged.get(), n_vocab);
+        GGML_ASSERT(max_abs_diff(l0_ref, l0_pg) < 1e-5f);
+        GGML_ASSERT(argmax_token(l0_ref) == argmax_token(l0_pg));
+
+        GGML_ASSERT(decode_tokens(ctx_ref.get(),   { t2 }, 256 + step, 2) == 0);
+        GGML_ASSERT(decode_tokens(ctx_paged.get(), { t2 }, 256 + step, 2) == 0);
+        auto l2_ref = get_last_logits(ctx_ref.get(),   n_vocab);
+        auto l2_pg  = get_last_logits(ctx_paged.get(), n_vocab);
+        const float d2 = max_abs_diff(l2_ref, l2_pg);
+        // Note: in ctx_ref (uncompacted), seq 2's new token lands in cell 257 BEFORE cells 1024..1279,
+        // whereas after compaction it lands in cell 513 AFTER cells 256..511, so online-softmax
+        // accumulation order can differ by ~1e-4 while remaining numerically equivalent & argmax-identical.
+        GGML_ASSERT(d2 < 1e-3f);
+        GGML_ASSERT(argmax_token(l2_ref) == argmax_token(l2_pg));
+    }
+
+    printf("  PASS (%s): interior-hole compaction freed %.2f MiB (5 -> 2 pages), surviving seqs equivalent!\n",
+           label, freed / (1024.0 * 1024.0));
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: State save & restore across clear (shrink) and restore (regrow)
+// ---------------------------------------------------------------------------
+static void test_state_save_restore(
+        llama_model * model,
+        uint32_t n_vocab,
+        bool use_fa,
+        ggml_type type_k,
+        ggml_type type_v,
+        const char * label) {
+    printf("[Test 4 - %s] Testing KV state save/restore across shrink & regrow...\n", label);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx               = 2048;
+    cp.n_batch             = 1024;
+    cp.n_ubatch            = 256;
+    cp.n_seq_max           = 1;
+    cp.n_threads           = 2;
+    cp.n_threads_batch     = 2;
+    cp.flash_attn_type     = use_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.type_k              = type_k;
+    cp.type_v              = type_v;
+    cp.kv_paged            = true;
+    cp.kv_page_size        = 256;
+    cp.kv_paged_init_pages = 1;
+
+    llama_context_ptr ctx(llama_init_from_model(model, cp));
+    GGML_ASSERT(ctx != nullptr);
+    const size_t page_bytes = get_kv_bytes(ctx.get());
+
+    std::vector<llama_token> prompt(600);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (llama_token) ((i * 11 + 5) % n_vocab);
+    GGML_ASSERT(decode_tokens(ctx.get(), prompt, 0, 0) == 0);
+    GGML_ASSERT(get_kv_bytes(ctx.get()) == page_bytes * 3);
+
+    // Save seq 0 state
+    std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
+    const size_t n_saved = llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0);
+    GGML_ASSERT(n_saved == state.size());
+
+    // Decode reference next token before clear
+    GGML_ASSERT(decode_tokens(ctx.get(), { 7 }, 600, 0) == 0);
+    const auto logits_orig = get_last_logits(ctx.get(), n_vocab);
+
+    // Clear (shrinks 3 -> 1 page)
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    GGML_ASSERT(get_kv_bytes(ctx.get()) == page_bytes * 1);
+
+    // Restore state (must regrow 1 -> 3 pages on demand)
+    const size_t n_loaded = llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 0);
+    GGML_ASSERT(n_loaded == state.size());
+    GGML_ASSERT(get_kv_bytes(ctx.get()) == page_bytes * 3);
+
+    // Decode same next token after restore -> bit-exact match!
+    GGML_ASSERT(decode_tokens(ctx.get(), { 7 }, 600, 0) == 0);
+    const auto logits_restored = get_last_logits(ctx.get(), n_vocab);
+    const float diff = max_abs_diff(logits_orig, logits_restored);
+    GGML_ASSERT(diff == 0.0f);
+
+    printf("  PASS (%s): state save/restore shrunk 3->1->3 pages, diff=%.3e\n", label, diff);
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Env-var activation (LLAMA_KV_PAGED=1, BLOCK_SIZE=512, INIT_PAGES=2)
+// ---------------------------------------------------------------------------
+static void test_env_var_knobs(llama_model * model) {
+    printf("[Test 5] Testing env-var activation (LLAMA_KV_PAGED=1)...\n");
+
+    setenv("LLAMA_KV_PAGED", "1", 1);
+    setenv("LLAMA_KV_PAGED_BLOCK_SIZE", "512", 1);
+    setenv("LLAMA_KV_PAGED_INIT_PAGES", "2", 1);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 4096;
+    cp.n_batch         = 256;
+    cp.n_ubatch        = 256;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.kv_paged        = false; // leave struct default false; env var enables it!
+
+    llama_context_ptr ctx_env(llama_init_from_model(model, cp));
+    GGML_ASSERT(ctx_env != nullptr);
+    const size_t kv_env = get_kv_bytes(ctx_env.get());
+
+    unsetenv("LLAMA_KV_PAGED");
+    unsetenv("LLAMA_KV_PAGED_BLOCK_SIZE");
+    unsetenv("LLAMA_KV_PAGED_INIT_PAGES");
+
+    llama_context_ptr ctx_full(llama_init_from_model(model, cp));
+    GGML_ASSERT(ctx_full != nullptr);
+    const size_t kv_full = get_kv_bytes(ctx_full.get());
+
+    // 2 pages * 512 = 1024 cells out of 4096 = exactly 1/4 of full!
+    GGML_ASSERT(kv_env * 4 == kv_full);
+
+    printf("  PASS: env LLAMA_KV_PAGED=1 allocated %.2f MiB (25%% of %.2f MiB full)\n",
+           kv_env / (1024.0 * 1024.0), kv_full / (1024.0 * 1024.0));
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Non-unified multi-stream KV (kv_unified=false, n_seq_max=2) + seq_cp
+// ---------------------------------------------------------------------------
+static void test_multistream(llama_model * model, uint32_t n_vocab) {
+    printf("[Test 6] Testing non-unified multi-stream KV + seq_cp equivalence...\n");
+
+    auto make_ctx = [&](bool paged) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = 2048;
+        cp.n_batch             = 512;
+        cp.n_ubatch            = 256;
+        cp.n_seq_max           = 2;
+        cp.kv_unified          = false;
+        cp.n_threads           = 2;
+        cp.n_threads_batch     = 2;
+        cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kv_paged            = paged;
+        cp.kv_page_size        = 256;
+        cp.kv_paged_init_pages = 1;
+        llama_context_ptr c(llama_init_from_model(model, cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx(false);
+    auto ctx_paged = make_ctx(true);
+
+    std::vector<llama_token> prompt(300);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (llama_token) ((i * 13 + 7) % n_vocab);
+
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   prompt, 0, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), prompt, 0, 0) == 0);
+
+    // Copy stream 0 -> stream 1
+    llama_memory_seq_cp(llama_get_memory(ctx_ref.get()),   0, 1, -1, -1);
+    llama_memory_seq_cp(llama_get_memory(ctx_paged.get()), 0, 1, -1, -1);
+
+    // Decode different continuations on stream 0 and stream 1
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   { 11 }, 300, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), { 11 }, 300, 0) == 0);
+    GGML_ASSERT(max_abs_diff(get_last_logits(ctx_ref.get(), n_vocab), get_last_logits(ctx_paged.get(), n_vocab)) < 1e-5f);
+
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   { 29 }, 300, 1) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), { 29 }, 300, 1) == 0);
+    GGML_ASSERT(max_abs_diff(get_last_logits(ctx_ref.get(), n_vocab), get_last_logits(ctx_paged.get(), n_vocab)) < 1e-5f);
+
+    printf("  PASS: non-unified multi-stream + seq_cp exact match!\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Context shift (seq_rm + seq_add RoPE K-shift) equivalence
+// ---------------------------------------------------------------------------
+static void test_k_shift(llama_model * model, uint32_t n_vocab) {
+    printf("[Test 7] Testing context shift (seq_rm + seq_add RoPE K-shift) equivalence...\n");
+
+    auto make_ctx = [&](bool paged) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = 2048;
+        cp.n_batch             = 1024;
+        cp.n_ubatch            = 256;
+        cp.n_seq_max           = 1;
+        cp.n_threads           = 2;
+        cp.n_threads_batch     = 2;
+        cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kv_paged            = paged;
+        cp.kv_page_size        = 256;
+        cp.kv_paged_init_pages = 1;
+        llama_context_ptr c(llama_init_from_model(model, cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx(false);
+    auto ctx_paged = make_ctx(true);
+
+    std::vector<llama_token> prompt(600);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (llama_token) ((i * 17 + 3) % n_vocab);
+
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   prompt, 0, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), prompt, 0, 0) == 0);
+
+    // Classic context-shift: keep first 32 sink tokens, drop [32, 232), shift [232, inf) by -200
+    GGML_ASSERT(llama_memory_seq_rm (llama_get_memory(ctx_ref.get()),   0, 32, 232));
+    GGML_ASSERT(llama_memory_seq_rm (llama_get_memory(ctx_paged.get()), 0, 32, 232));
+    llama_memory_seq_add(llama_get_memory(ctx_ref.get()),   0, 232, -1, -200);
+    llama_memory_seq_add(llama_get_memory(ctx_paged.get()), 0, 232, -1, -200);
+
+    // Next decode triggers build_graph_shift + RoPE K-shift on paged KV, then attends shifted keys
+    float max_diff = 0.0f;
+    for (int step = 0; step < 16; ++step) {
+        const llama_token tok = (llama_token) ((step * 9 + 1) % n_vocab);
+        GGML_ASSERT(decode_tokens(ctx_ref.get(),   { tok }, 400 + step, 0) == 0);
+        GGML_ASSERT(decode_tokens(ctx_paged.get(), { tok }, 400 + step, 0) == 0);
+        auto l_ref = get_last_logits(ctx_ref.get(),   n_vocab);
+        auto l_pg  = get_last_logits(ctx_paged.get(), n_vocab);
+        max_diff = std::max(max_diff, max_abs_diff(l_ref, l_pg));
+        GGML_ASSERT(argmax_token(l_ref) == argmax_token(l_pg));
+    }
+    GGML_ASSERT(max_diff < 1e-5f);
+
+    printf("  PASS: RoPE K-shift (seq_rm + seq_add) equivalence verified (max_diff=%.3e)!\n", max_diff);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: SWA dry-run no-shrink & equivalence (Gemma3 iSWA with SWA eviction)
+// ---------------------------------------------------------------------------
+static void test_swa_dryrun_no_shrink() {
+    printf("[Test 8] Testing Gemma3 iSWA dry-run no-shrink & SWA eviction equivalence...\n");
+
+    const uint32_t n_vocab = 128;
+    const uint32_t n_layer = 4;
+    const uint32_t n_embd  = 256;
+    const uint32_t n_head  = 4;
+    const uint32_t n_ff    = 384;
+    const uint32_t n_ctx   = 2048;
+
+    gguf_context_ptr gguf_ctx(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_GEMMA3, gguf_ctx.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llm_arch_name(LLM_ARCH_GEMMA3));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                    n_vocab);
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,                n_ctx);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,              n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                   n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,           n_ff);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,       uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,          n_embd / n_head);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,        n_embd / n_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,   1e-5f);
+    ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                10000.0f);
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,      uint32_t(256));
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,               "no_vocab");
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.progress_callback = silent_progress;
+    std::vector<ggml_backend_dev_t> devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs.push_back(dev);
+            break;
+        }
+    }
+    devs.push_back(nullptr);
+    mparams.devices = devs.data();
+
+    size_t seed = 9001;
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data_det, &seed, mparams));
+    GGML_ASSERT(model != nullptr);
+
+    auto make_ctx = [&](bool paged) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx               = n_ctx;
+        cp.n_batch             = 1024;
+        cp.n_ubatch            = 128;
+        cp.n_seq_max           = 1;
+        cp.swa_full            = false; // exercise ring-buffer SWA eviction + prepare() dry-run!
+        cp.n_threads           = 2;
+        cp.n_threads_batch     = 2;
+        cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.kv_paged            = paged;
+        cp.kv_page_size        = 256;
+        cp.kv_paged_init_pages = 1;
+        llama_context_ptr c(llama_init_from_model(model.get(), cp));
+        GGML_ASSERT(c != nullptr);
+        return c;
+    };
+
+    auto ctx_ref   = make_ctx(false);
+    auto ctx_paged = make_ctx(true);
+
+    // Multi-ubatch prefill (900 tokens > SWA window 256) repeatedly triggers SWA eviction inside prepare() & apply_ubatch()
+    std::vector<llama_token> prompt(900);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (llama_token) ((i * 19 + 5) % n_vocab);
+
+    GGML_ASSERT(decode_tokens(ctx_ref.get(),   prompt, 0, 0) == 0);
+    GGML_ASSERT(decode_tokens(ctx_paged.get(), prompt, 0, 0) == 0);
+
+    auto l_ref = get_last_logits(ctx_ref.get(),   n_vocab);
+    auto l_pg  = get_last_logits(ctx_paged.get(), n_vocab);
+    float max_diff = max_abs_diff(l_ref, l_pg);
+    GGML_ASSERT(argmax_token(l_ref) == argmax_token(l_pg));
+
+    // Continue decoding 32 more tokens across SWA wrap-arounds
+    for (int step = 0; step < 32; ++step) {
+        const llama_token tok = (llama_token) ((step * 7 + 3) % n_vocab);
+        GGML_ASSERT(decode_tokens(ctx_ref.get(),   { tok }, 900 + step, 0) == 0);
+        GGML_ASSERT(decode_tokens(ctx_paged.get(), { tok }, 900 + step, 0) == 0);
+        l_ref = get_last_logits(ctx_ref.get(),   n_vocab);
+        l_pg  = get_last_logits(ctx_paged.get(), n_vocab);
+        max_diff = std::max(max_diff, max_abs_diff(l_ref, l_pg));
+        GGML_ASSERT(argmax_token(l_ref) == argmax_token(l_pg));
+    }
+    GGML_ASSERT(max_diff < 1e-5f);
+
+    printf("  PASS: Gemma3 iSWA dry-run + SWA wrap-around bit-exact (max_diff=%.3e)!\n", max_diff);
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Qwen4exp QSA front seq_rm + llama_memory_trim() invariant safety
+// ---------------------------------------------------------------------------
+static void test_qsa_front_rm_trim_safety() {
+    printf("[Test 9] Testing Qwen4exp QSA front seq_rm + llama_memory_trim() safety...\n");
+
+    const uint32_t n_vocab     = 128;
+    const uint32_t n_layer     = 2;
+    const uint32_t n_embd      = 256;
+    const uint32_t n_head      = 2;
+    const uint32_t n_embd_head = n_embd / n_head;
+    const uint32_t n_ff        = 384;
+    const uint32_t n_ctx       = 2048;
+
+    gguf_context_ptr gguf_ctx(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf_ctx.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llm_arch_name(LLM_ARCH_QWEN4EXP));
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                    n_vocab);
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,                n_ctx);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,              n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                   n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,           n_ff);
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,       uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,       n_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,   1e-5f);
+    ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                10000.0f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,       std::vector<uint32_t>({n_embd_head/4, n_embd_head/4, n_embd_head/4, n_embd_head/4}));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        uint32_t(4));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,     uint32_t(8));
+    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,     std::vector<uint32_t>(n_layer, 4));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,  uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,  n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,       uint32_t(8));
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,    n_ff);
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                  uint32_t(2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,             uint32_t(1));
+    ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,           uint32_t(1));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,                uint32_t(256));
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,               uint32_t(4));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,                uint32_t(128));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,            n_head);
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,               uint32_t(2));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,               "no_vocab");
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.progress_callback = silent_progress;
+    std::vector<ggml_backend_dev_t> devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs.push_back(dev);
+            break;
+        }
+    }
+    devs.push_back(nullptr);
+    mparams.devices = devs.data();
+
+    size_t seed = 4242;
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data_det, &seed, mparams));
+    GGML_ASSERT(model != nullptr);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx               = n_ctx;
+    cp.n_batch             = 1024;
+    cp.n_ubatch            = 256;
+    cp.n_seq_max           = 1;
+    cp.n_threads           = 2;
+    cp.n_threads_batch     = 2;
+    cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.kv_paged            = true;
+    cp.kv_page_size        = 256;
+    cp.kv_paged_init_pages = 1;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx != nullptr);
+
+    // Prefill 600 tokens (pages 0..2: cells 0..599, pos 0..599)
+    std::vector<llama_token> prompt(600);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (llama_token) ((i * 13 + 1) % n_vocab);
+    GGML_ASSERT(decode_tokens(ctx.get(), prompt, 0, 0) == 0);
+
+    // Remove front positions [0, 300) WITHOUT seq_add -> page 0 is completely empty,
+    // while live cells at indices 300..599 still have pos 300..599.
+    // Note: hybrid recurrent layer may refuse partial seq_rm; test on seq_rm if accepted,
+    // AND verify trim() preserves QSA's pos < n_kv invariant on subsequent decode!
+    const bool rm_ok = llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 0, 300);
+    (void) rm_ok;
+    (void) llama_memory_trim(llama_get_memory(ctx.get()));
+
+    // Subsequent decode MUST NOT trip `qsa: cell position runs past the cell window`!
+    GGML_ASSERT(decode_tokens(ctx.get(), { 17 }, 600, 0) == 0);
+
+    // Also verify full clear + trim frees back to 1 page and subsequent turn works cleanly
+    llama_memory_clear(llama_get_memory(ctx.get()), false);
+    (void) llama_memory_trim(llama_get_memory(ctx.get()));
+    GGML_ASSERT(decode_tokens(ctx.get(), { 1, 2, 3, 4 }, 0, 0) == 0);
+
+    printf("  PASS: Qwen4exp QSA trim() preserves pos < n_kv invariant!\n");
+}
+
+int main() {
+    ggml_backend_load_all();
+
+    // Small fast model for correctness, compaction, state restore, multi-stream tests
+    const uint32_t n_vocab = 128;
+    auto small_model = make_model(
+            /*n_layer=*/    4,
+            /*n_embd=*/     256,
+            /*n_head=*/     4,
+            /*n_head_kv=*/  2,
+            /*n_ff=*/       384,
+            /*n_vocab=*/    n_vocab,
+            /*n_ctx_train=*/4096,
+            /*seed=*/       2026);
+
+    test_equivalence(small_model.get(), n_vocab, true,  GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=ON  F16/F16");
+    test_equivalence(small_model.get(), n_vocab, false, GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=OFF F16/F16 (v_trans)");
+    test_equivalence(small_model.get(), n_vocab, true,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "FA=ON  Q8_0/Q8_0 (Hadamard)");
+
+    test_compaction_and_trim(small_model.get(), n_vocab, true,  GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=ON  F16/F16");
+    test_compaction_and_trim(small_model.get(), n_vocab, false, GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=OFF F16/F16 (v_trans)");
+    test_compaction_and_trim(small_model.get(), n_vocab, true,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "FA=ON  Q8_0/Q8_0");
+
+    test_state_save_restore(small_model.get(), n_vocab, true,  GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=ON  F16/F16");
+    test_state_save_restore(small_model.get(), n_vocab, false, GGML_TYPE_F16,  GGML_TYPE_F16,  "FA=OFF F16/F16 (v_trans)");
+    test_state_save_restore(small_model.get(), n_vocab, true,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "FA=ON  Q8_0/Q8_0");
+
+    test_env_var_knobs(small_model.get());
+    test_multistream(small_model.get(), n_vocab);
+    test_k_shift(small_model.get(), n_vocab);
+    test_swa_dryrun_no_shrink();
+    test_qsa_front_rm_trim_safety();
+
+    test_memory_scaling_32k();
+
+    printf("\nALL PAGED KV CACHE TESTS PASSED!\n");
+    return 0;
+}

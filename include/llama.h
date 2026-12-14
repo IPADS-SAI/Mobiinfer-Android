@@ -410,6 +410,13 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // On-demand paged KV cache allocation:
+        // When enabled (or LLAMA_KV_PAGED=1), KV backing buffers start at `kv_paged_init_pages`
+        // pages of `kv_page_size` tokens and grow/reclaim physical memory on demand up to `n_ctx`.
+        uint32_t kv_page_size;        // tokens per KV page (0 = default 256, aligned to n_pad/256)
+        uint32_t kv_paged_init_pages; // initial resident KV pages (0 = default 1)
+        bool     kv_paged;            // enable on-demand paged KV cache allocation
     };
 
     struct llama_model_tensor_override {
@@ -736,6 +743,11 @@ extern "C" {
     LLAMA_API void llama_memory_clear(
             llama_memory_t mem,
                       bool data);
+
+    // Compact and reclaim unused physical KV pages (memory-pressure trim).
+    // Returns the number of bytes freed from backing buffers, or 0 if no pages were reclaimed.
+    LLAMA_API size_t llama_memory_trim(
+            llama_memory_t mem);
 
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
