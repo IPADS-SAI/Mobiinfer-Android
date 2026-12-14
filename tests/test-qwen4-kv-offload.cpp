@@ -991,6 +991,22 @@ static void test_path_b_parallel_odirect_and_coherence() {
                     }
                 }
                 check(qsa4_ok, "parallel QSA gather bit-exact with compress_ratio=4 crossing 64-tok block boundaries");
+
+                // compress_ratio=1 (rem_cells scatter-gather across 64-token block boundaries)
+                const uint32_t cr1_cells[8] = { 0, 63, 64, 127, 128, 195, 511, 514 };
+                auto gv1 = streamer.gather_qsa_blocks(2, cr1_cells, 8, 1, 0, 0, 0);
+                bool qsa1_ok = (gv1.n_tokens == 8);
+                if (qsa1_ok) {
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const uint32_t orig = cr1_cells[i];
+                        if (!verify_row_full(gv1.k_data + (size_t) i * k_row,
+                                             gv1.v_data + (size_t) i * v_row,
+                                             nullptr, k_row, v_row, 0, 2, orig, expected_epoch[2][orig])) {
+                            qsa1_ok = false;
+                        }
+                    }
+                }
+                check(qsa1_ok, "parallel QSA gather bit-exact with compress_ratio=1 across block boundaries");
             }
             std::remove(path.c_str());
         }
@@ -1033,6 +1049,91 @@ static void test_path_b_parallel_odirect_and_coherence() {
                 }
             }
             check(odd_ok, "non-4K-multiple row sizes (300 B) with interleaved padding round-trip bit-exact");
+
+            // Also verify gather_qsa_blocks on full blocks + incomplete trailing block [192..195)
+            const uint32_t odd_blks[2] = { 0, 2 };
+            auto gv_tail = streamer.gather_qsa_blocks(1, odd_blks, 2, 64, 192, 3, 0);
+            bool odd_tail_ok = (gv_tail.n_tokens == 2 * 64 + 3);
+            if (odd_tail_ok) {
+                uint32_t dst = 0;
+                for (uint32_t b : odd_blks) {
+                    for (uint32_t off = 0; off < 64; ++off, ++dst) {
+                        const uint32_t orig = b * 64 + off;
+                        if (!verify_row_full(gv_tail.k_data + (size_t) dst * 300u,
+                                             gv_tail.v_data + (size_t) dst * 300u,
+                                             nullptr, 300u, 300u, 0, 1, orig, 9)) {
+                            odd_tail_ok = false;
+                        }
+                    }
+                }
+                for (uint32_t off = 0; off < 3; ++off, ++dst) {
+                    const uint32_t orig = 192 + off;
+                    if (!verify_row_full(gv_tail.k_data + (size_t) dst * 300u,
+                                         gv_tail.v_data + (size_t) dst * 300u,
+                                         nullptr, 300u, 300u, 0, 1, orig, 9)) {
+                        odd_tail_ok = false;
+                    }
+                }
+            }
+            check(odd_tail_ok, "gather_qsa_blocks bit-exact on odd row sizes (300 B) + incomplete trailing block [192..195)");
+        }
+        std::remove(path.c_str());
+    }
+
+    // 2B. Non-4K-multiple io_chunk_kb=65 + O_DIRECT + separate slabs + idx_row_bytes > 0
+    //     Regression check: resolve_chunk_kb() rounds up to 4 KiB multiple (68 KiB) so O_DIRECT never hits EINVAL.
+    {
+        const std::string path = "/tmp/test_qwen4_kv_chunk65_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 2;
+        cfg.n_ctx_max     = 512;
+        cfg.k_row_bytes   = k_row;
+        cfg.v_row_bytes   = v_row;
+        cfg.idx_row_bytes = 256;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = path;
+        cfg.n_io_threads  = 4;
+        cfg.o_direct      = 1;
+        cfg.interleave_kv = 0;
+        cfg.io_chunk_kb   = 65; // intentionally not divisible by 4!
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            // 512 tokens -> 272 KiB K, 272 KiB V, 128 KiB Idx -> forces multi-chunk O_DIRECT pwrite & pread
+            std::vector<uint8_t> kb(512u * k_row);
+            std::vector<uint8_t> vb(512u * v_row);
+            std::vector<uint8_t> ib(512u * cfg.idx_row_bytes);
+            for (uint32_t t = 0; t < 512u; ++t) {
+                fill_row(kb.data() + (size_t) t * k_row, vb.data() + (size_t) t * v_row,
+                         ib.data() + (size_t) t * cfg.idx_row_bytes, k_row, v_row, cfg.idx_row_bytes, 0, t, 77);
+            }
+            streamer.write_tokens(0, 0, 512, kb.data(), vb.data(), ib.data());
+            streamer.invalidate_slots();
+            auto v = streamer.acquire_layer(0, 512);
+            bool dense65_ok = true;
+            for (uint32_t t = 0; t < 512u; ++t) {
+                if (!verify_row_full(v.k_data + (size_t) t * k_row, v.v_data + (size_t) t * v_row,
+                                     v.idx_data + (size_t) t * cfg.idx_row_bytes,
+                                     k_row, v_row, cfg.idx_row_bytes, 0, t, 77)) {
+                    dense65_ok = false;
+                    break;
+                }
+            }
+            // Also exercise multi-chunk O_DIRECT read_slab_range in gather_qsa_blocks (4 contiguous blocks = 136 KiB > 68 KiB)
+            const uint32_t blks[4] = { 1, 2, 3, 4 }; // coalesced 256-tok run starting at odd block (half-page unaligned!)
+            auto gv = streamer.gather_qsa_blocks(0, blks, 4, 64, 0, 0, 1);
+            bool qsa65_ok = (gv.n_tokens == 256);
+            if (qsa65_ok) {
+                for (uint32_t i = 0; i < 256u; ++i) {
+                    if (!verify_row_full(gv.k_data + (size_t) i * k_row, gv.v_data + (size_t) i * v_row,
+                                         nullptr, k_row, v_row, 0, 0, 64u + i, 77)) {
+                        qsa65_ok = false;
+                        break;
+                    }
+                }
+            }
+            check(dense65_ok && qsa65_ok,
+                  "io_chunk_kb=65 + O_DIRECT + separate slabs + idx_row_bytes>0 rounds to 4 KiB multiple without EINVAL");
         }
         std::remove(path.c_str());
     }
@@ -1221,6 +1322,24 @@ static void test_path_b_parallel_odirect_and_coherence() {
         unsetenv("LLAMA_KV_OFFLOAD_IO_THREADS");
         unsetenv("LLAMA_KV_OFFLOAD_O_DIRECT");
         unsetenv("LLAMA_KV_OFFLOAD_INTERLEAVE_KV");
+        unsetenv("LLAMA_KV_OFFLOAD_CHUNK_KB");
+
+        // Overflow clamp test: 2^32 in env must clamp to 32 threads (never wrap to 0 on uint32_t cast!)
+        setenv("LLAMA_KV_OFFLOAD_IO_THREADS", "4294967296", 1);
+        setenv("LLAMA_KV_OFFLOAD_CHUNK_KB", "4294967296", 1);
+        {
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers   = 2;
+            cfg.n_ctx_max     = 256;
+            cfg.k_row_bytes   = k_row;
+            cfg.v_row_bytes   = v_row;
+            cfg.idx_row_bytes = 0;
+            cfg.n_slots       = 2;
+            cfg.backing_path  = path;
+            llama_qwen4_kv_streamer streamer(cfg);
+            check(streamer.io_threads() == 32, "LLAMA_KV_OFFLOAD_IO_THREADS=2^32 clamps to 32 without narrowing wraparound");
+        }
+        unsetenv("LLAMA_KV_OFFLOAD_IO_THREADS");
         unsetenv("LLAMA_KV_OFFLOAD_CHUNK_KB");
         std::remove(path.c_str());
     }

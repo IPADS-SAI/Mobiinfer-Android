@@ -42,6 +42,7 @@
 #include <exception>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -249,7 +250,7 @@ public:
         v_slab_bytes_       = (size_t) v_slab_u64;
         idx_slab_bytes_     = (size_t) idx_slab_u64;
         layer_stride_bytes_ = (size_t) layer_stride_u64;
-        total_file_bytes_   = (size_t) total_file_u64;
+        total_file_bytes_   = total_file_u64;
 
         const uint32_t init_cap = (cfg_.staging_cap_tokens > 0 && cfg_.staging_cap_tokens < cfg_.n_ctx_max)
             ? cfg_.staging_cap_tokens
@@ -271,9 +272,9 @@ public:
         }
 
         // Per-layer dirty generation tracking for buffered-write -> O_DIRECT-read coherence
-        layer_dirty_gen_ = std::vector<std::atomic<uint64_t>>(cfg_.n_fa_layers);
-        for (auto & g : layer_dirty_gen_) {
-            g.store(0, std::memory_order_relaxed);
+        layer_dirty_gen_.reset(new std::atomic<uint64_t>[cfg_.n_fa_layers]);
+        for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
+            layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
         }
 
         // Allocate only `n_slots` (default 2) 4 KiB-aligned staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
@@ -938,9 +939,11 @@ private:
         if (n == 0) {
             if (const char * env = std::getenv("LLAMA_KV_OFFLOAD_IO_THREADS"); env && *env) {
                 char * end = nullptr;
+                errno = 0;
                 const long v = std::strtol(env, &end, 10);
                 if (end != env && v > 0) {
-                    n = (uint32_t) v;
+                    const long clamped = std::max<long>(1l, std::min<long>(v, 32l));
+                    n = (uint32_t) clamped;
                 }
             }
         }
@@ -955,16 +958,21 @@ private:
         if (kb == 0) {
             if (const char * env = std::getenv("LLAMA_KV_OFFLOAD_CHUNK_KB"); env && *env) {
                 char * end = nullptr;
+                errno = 0;
                 const long v = std::strtol(env, &end, 10);
                 if (end != env && v > 0) {
-                    kb = (uint32_t) v;
+                    const long clamped = std::max<long>(64l, std::min<long>(v, 8192l));
+                    kb = (uint32_t) clamped;
                 }
             }
         }
         if (kb == 0) {
             kb = 1024u; // ~1 MiB per UFS I/O saturates flash channel striping while keeping per-thread bounce <= 1 MiB
         }
-        return std::max<uint32_t>(64u, std::min<uint32_t>(kb, 8192u));
+        kb = std::max<uint32_t>(64u, std::min<uint32_t>(kb, 8192u));
+        // Align up to a multiple of 4 KiB so io_chunk_bytes_ is always O_DIRECT page-aligned
+        kb = (kb + 3u) & ~3u;
+        return std::min<uint32_t>(kb, 8192u);
     }
 
     static bool resolve_bool_option(int cfg_val, const char * env_name, bool default_val) {
@@ -1112,10 +1120,16 @@ private:
             return;
         }
         const uint64_t target = buffered_write_gen_.load(std::memory_order_acquire);
+#if defined(__linux__) || defined(__ANDROID__) || (defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0)
         if (::fdatasync(fd_.get()) != 0) {
             throw std::runtime_error(std::string("llama_qwen4_kv_streamer: fdatasync failed: ") + std::strerror(errno));
         }
-#if defined(POSIX_FADV_DONTNEED)
+#else
+        if (::fsync(fd_.get()) != 0) {
+            throw std::runtime_error(std::string("llama_qwen4_kv_streamer: fsync failed: ") + std::strerror(errno));
+        }
+#endif
+#if defined(POSIX_FADV_DONTNEED) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
         // Drop clean pages left behind by small buffered appends so KV stays out of page cache.
         (void) ::posix_fadvise(fd_.get(), 0, 0, POSIX_FADV_DONTNEED);
 #endif
@@ -1281,6 +1295,9 @@ private:
             const uint64_t boff = block_offset(fa_idx, blk);
 
             pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff + sub * k_row);
+            if (o_direct_active_) {
+                mark_buffered_dirty(fa_idx);
+            }
             pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_ + sub * v_row);
             if (o_direct_active_) {
                 mark_buffered_dirty(fa_idx);
@@ -1330,6 +1347,9 @@ private:
             const uint64_t boff = block_offset(fa_idx, blk);
 
             pwrite_all_fd(fd_.get(), kp + src_tok * k_row, (size_t) (cnt * k_row), boff);
+            if (o_direct_active_) {
+                mark_buffered_dirty(fa_idx);
+            }
             pwrite_all_fd(fd_.get(), vp + src_tok * v_row, (size_t) (cnt * v_row), boff + block_k_bytes_);
             if (o_direct_active_) {
                 mark_buffered_dirty(fa_idx);
@@ -1719,17 +1739,17 @@ private:
     uint64_t  n_blocks_max_           = 0;
     size_t    kv_file_slab_bytes_     = 0;
     size_t    layer_stride_bytes_     = 0;
-    size_t    total_file_bytes_       = 0;
+    uint64_t  total_file_bytes_       = 0;
 
     std::atomic<uint32_t> staging_cap_tokens_{ 0 };
     size_t    staging_k_slab_bytes_   = 0;
     size_t    staging_v_slab_bytes_   = 0;
     size_t    staging_idx_slab_bytes_ = 0;
 
-    mutable std::atomic<uint64_t>              buffered_write_gen_{ 0 };
-    mutable std::atomic<uint64_t>              flushed_gen_{ 0 };
-    mutable std::vector<std::atomic<uint64_t>> layer_dirty_gen_;
-    mutable std::mutex                         flush_mu_;
+    mutable std::atomic<uint64_t>                buffered_write_gen_{ 0 };
+    mutable std::atomic<uint64_t>                flushed_gen_{ 0 };
+    mutable std::unique_ptr<std::atomic<uint64_t>[]> layer_dirty_gen_;
+    mutable std::mutex                           flush_mu_;
 
     std::vector<staging_slot> slots_;
     mutable std::mutex        mu_;
