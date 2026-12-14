@@ -4,7 +4,10 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-qwen4-kv-streamer.h"
 
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -116,7 +119,7 @@ public:
                  const char *   name_tag = "",
         llama_kv_paged_params   paged = {});
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -154,6 +157,7 @@ public:
     bool     ensure_buffers()           override;
     bool     is_evicted()         const override;
     uint64_t buffer_generation()  const override;
+    uint64_t clear_generation()   const override;
 
     // state write/load
 
@@ -167,6 +171,36 @@ public:
     uint32_t get_size()     const;
     uint32_t get_alloc_size() const;
     uint32_t get_n_stream() const;
+    uint32_t get_used_cells_max_p1() const;
+
+    //
+    // Active Flash KV Streaming (Tier 2 — 1-layer backend staging + 2-slot async 3:1 / QSA streamer)
+    //
+    bool   is_flash_streaming() const { return flash_streaming.load(std::memory_order_acquire); }
+    bool   can_enable_flash_streaming() const;
+    size_t estimate_flash_streaming_savings() const;
+    size_t enable_flash_streaming(const std::string & backing_path);
+    bool   disable_flash_streaming();
+    size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
+    size_t flash_streaming_host_bytes() const;
+    llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
+
+    bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }
+    bool stream_is_b2_layer(int32_t il) const;
+    bool stream_is_pre_done(int32_t il) const;
+    bool stream_is_post_done(int32_t il) const;
+    void stream_begin_ubatch(
+            const slot_info & sinfo,
+            uint32_t          n_live_before,
+            const ggml_cgraph * gf,
+            uint32_t          ubatch_n_tokens,
+            uint32_t          qsa_min_tokens,
+            const llama_hparams & hp);
+    bool stream_on_pre_attn(int32_t il);
+    bool stream_on_qsa_topk(int32_t il, ggml_tensor * top_k);
+    bool stream_on_post_attn(int32_t il);
+    void stream_end_ubatch();
+    bool stream_has_io_error() const { return stream_io_error; }
 
     bool     is_paged()        const;
     uint32_t get_page_size()   const;
@@ -361,8 +395,63 @@ private:
     };
     std::vector<ctx_buf_entry> ctxs_bufs;
 
-    bool     evicted = false;
-    uint64_t buf_gen = 0;
+    bool     evicted   = false;
+    uint64_t buf_gen   = 0;
+    uint64_t clear_gen = 0;
+
+    // Active Flash KV Streaming state (1 shared backend staging layer + 2-slot async disk streamer)
+    mutable std::mutex                       flash_streamer_mu;
+    std::atomic<bool>                        flash_streaming{ false };
+    std::unique_ptr<llama_qwen4_kv_streamer> flash_streamer;
+    std::string                              flash_backing_path;
+    ggml_backend_buffer_type_t               stream_buft        = nullptr;
+    ggml_context_ptr                         stream_ctx;
+    ggml_backend_buffer_ptr                  stream_buf;
+    ggml_tensor *                            stream_k           = nullptr;
+    ggml_tensor *                            stream_v           = nullptr;
+    ggml_tensor *                            stream_k_view      = nullptr;
+    ggml_tensor *                            stream_v_view      = nullptr;
+    uint32_t                                 stream_k_row_bytes = 0;
+    uint32_t                                 stream_v_row_bytes = 0;
+    std::atomic<size_t>                      stream_saved_bytes{ 0 };
+    llama_qwen4_kv_streamer::stats           accum_stream_stats{};
+
+    // Saved original non-paged layer tensor pointers for clean disable_flash_streaming()
+    struct saved_layer_ptrs {
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
+    };
+    std::vector<saved_layer_ptrs>            stream_orig_layers;
+
+    // Per-ubatch transient state while streaming executes inside ggml_backend_sched
+    struct stream_cell_run {
+        uint32_t pos = 0;
+        uint32_t len = 0;
+    };
+    uint32_t                     stream_active_n_live_before = 0;
+    std::vector<stream_cell_run> stream_active_written_runs;
+    std::vector<uint32_t>        stream_active_written_set;
+    std::vector<bool>            stream_active_b2_layers;
+    std::vector<bool>            stream_active_pre_done;
+    std::vector<bool>            stream_active_post_done;
+    std::vector<int32_t>         stream_active_b1_next;
+    std::vector<uint8_t>         stream_wb_k;
+    std::vector<uint8_t>         stream_wb_v;
+    std::vector<int32_t>         stream_topk_buf;
+    bool                         stream_io_error = false;
+
+    bool allocate_stream_staging(
+            uint32_t                   alloc_cells,
+            ggml_backend_buffer_type_t buft,
+            ggml_context_ptr         & out_ctx,
+            ggml_backend_buffer_ptr  & out_buf,
+            ggml_tensor             *& out_k,
+            ggml_tensor             *& out_v,
+            ggml_tensor             *& out_k_view,
+            ggml_tensor             *& out_v_view) const;
+    void teardown_flash_streamer_files();
 
     // per-buft layer groups for on-demand paged KV storage (low peak RAM during resize + bounded rpcmem FD count):
     std::vector<kv_storage_group> storage_groups;
@@ -469,6 +558,8 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    llama_kv_cache * get_kv() const { return kv; }
+    const llama_kv_cache::slot_info & get_current_sinfo() const { return sinfos[i_cur]; }
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
         kv->get_prev_tokens(ubatch, n, res);
     }

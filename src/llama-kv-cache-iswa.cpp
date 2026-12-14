@@ -133,6 +133,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     return mb;
 }
 
+uint64_t llama_kv_cache_iswa::clear_generation() const {
+    return kv_base->clear_generation() + kv_swa->clear_generation();
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 

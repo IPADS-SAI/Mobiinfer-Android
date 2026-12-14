@@ -507,7 +507,41 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    teardown_flash_streamer_files();
+}
+
+void llama_kv_cache::teardown_flash_streamer_files() {
+    std::unique_ptr<llama_qwen4_kv_streamer> old_streamer;
+    std::string old_path;
+    {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        if (flash_streamer) {
+            const auto st = flash_streamer->get_stats();
+            accum_stream_stats.prefetch_reqs      += st.prefetch_reqs;
+            accum_stream_stats.prefetch_bytes     += st.prefetch_bytes;
+            accum_stream_stats.prefetch_io_us     += st.prefetch_io_us;
+            accum_stream_stats.acquire_stall_us   += st.acquire_stall_us;
+            accum_stream_stats.append_bytes       += st.append_bytes;
+            accum_stream_stats.qsa_gather_calls   += st.qsa_gather_calls;
+            accum_stream_stats.qsa_gather_bytes   += st.qsa_gather_bytes;
+            accum_stream_stats.qsa_gather_us      += st.qsa_gather_us;
+            accum_stream_stats.qsa_pread_syscalls += st.qsa_pread_syscalls;
+            old_streamer = std::move(flash_streamer);
+        }
+        old_path = std::move(flash_backing_path);
+        flash_backing_path.clear();
+    }
+    // Join worker thread and unlink backing file outside flash_streamer_mu.
+    old_streamer.reset();
+    if (!old_path.empty()) {
+        std::remove(old_path.c_str());
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
+    ++clear_gen;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -515,6 +549,22 @@ void llama_kv_cache::clear(bool data) {
 
     sc_info.ssrc.clear();
     sc_info.sdst.clear();
+
+    if (flash_streaming) {
+        if (sync_cb) {
+            sync_cb();
+        }
+        if (flash_streamer) {
+            flash_streamer->invalidate_slots();
+        }
+        if (paged_enabled && n_pages_alloc > n_pages_min) {
+            resize_storage(n_pages_min);
+        }
+        if (data && stream_buf) {
+            ggml_backend_buffer_clear(stream_buf.get(), 0);
+        }
+        return;
+    }
 
     if (paged_enabled) {
         if (evicted) {
@@ -576,6 +626,16 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
+    const bool rm_all = (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max());
+    if (evicted) {
+        if (!rm_all) {
+            // Cannot partially truncate evicted KV buffers; force caller to
+            // restore first or perform a full clear so stale tail cannot resurrect.
+            return false;
+        }
+        ++clear_gen;
+    }
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -600,6 +660,9 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
         }
     } else {
         // match any sequence
+        if (rm_all && !evicted) {
+            ++clear_gen;
+        }
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto & cells = v_cells[s];
             auto & head  = v_heads[s];
@@ -842,6 +905,13 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (flash_streaming) {
+        if (stream_buf) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(stream_buf.get());
+            ret[buft] += ggml_backend_buffer_get_size(stream_buf.get());
+        }
+        return ret;
+    }
     if (paged_enabled) {
         for (const auto & g : storage_groups) {
             if (!g.buf) {
@@ -886,6 +956,62 @@ size_t llama_kv_cache::release_buffers() {
     }
 
     size_t freed = 0;
+    if (flash_streaming.load(std::memory_order_acquire)) {
+        if (stream_buf) {
+            freed += ggml_backend_buffer_get_size(stream_buf.get());
+        }
+        freed += flash_streaming_host_bytes();
+        flash_streaming.store(false, std::memory_order_release);
+        stream_saved_bytes.store(0, std::memory_order_release);
+        teardown_flash_streamer_files();
+        stream_buf.reset();
+        stream_ctx.reset();
+        stream_k = nullptr;
+        stream_v = nullptr;
+        stream_k_view = nullptr;
+        stream_v_view = nullptr;
+
+        if (paged_enabled) {
+            for (auto & g : storage_groups) {
+                g.buf.reset();
+                g.ctx.reset();
+            }
+            for (auto & layer : layers) {
+                layer.k = nullptr;
+                layer.v = nullptr;
+                layer.k_stream.clear();
+                layer.v_stream.clear();
+            }
+            n_pages_alloc = 0;
+            kv_size_alloc = 0;
+        } else {
+            for (size_t i = 0; i < layers.size() && i < stream_orig_layers.size(); ++i) {
+                layers[i].k        = stream_orig_layers[i].k;
+                layers[i].v        = stream_orig_layers[i].v;
+                layers[i].k_stream = stream_orig_layers[i].k_stream;
+                layers[i].v_stream = stream_orig_layers[i].v_stream;
+            }
+            stream_orig_layers.clear();
+            for (auto & entry : ctxs_bufs) {
+                if (entry.ctx) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                        t->data   = nullptr;
+                        t->buffer = nullptr;
+                    }
+                }
+                entry.buf.reset();
+            }
+        }
+
+        evicted = true;
+        clear(false);
+        ++buf_gen;
+        ++storage_gen;
+
+        LLAMA_LOG_INFO("%s: released flash-streaming KV buffers (%.2f MiB freed)\n", __func__, freed / 1024.0 / 1024.0);
+        return freed;
+    }
+
     if (paged_enabled) {
         for (auto & g : storage_groups) {
             if (g.buf) {
@@ -987,6 +1113,18 @@ bool llama_kv_cache::is_evicted() const {
 
 uint64_t llama_kv_cache::buffer_generation() const {
     return buf_gen + storage_gen;
+}
+
+uint64_t llama_kv_cache::clear_generation() const {
+    return clear_gen;
+}
+
+uint32_t llama_kv_cache::get_used_cells_max_p1() const {
+    uint32_t max_p1 = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        max_p1 = std::max(max_p1, v_cells[s].used_max_p1());
+    }
+    return max_p1;
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
@@ -1146,6 +1284,13 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (do_shift) {
+        if (flash_streaming.load(std::memory_order_acquire)) {
+            LLAMA_LOG_WARN("%s: K-shift requested during active Flash KV streaming; migrating KV back to RAM first\n", __func__);
+            if (!disable_flash_streaming()) {
+                LLAMA_LOG_ERROR("%s: failed to restore Flash KV before K-shift; aborting shift without clearing shift flags\n", __func__);
+                return false;
+            }
+        }
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
         }
@@ -1484,6 +1629,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (flash_streaming.load(std::memory_order_acquire)) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -2349,6 +2497,9 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
 }
 
 size_t llama_kv_cache::total_size() const {
+    if (flash_streaming) {
+        return stream_buf ? ggml_backend_buffer_get_size(stream_buf.get()) : 0;
+    }
     size_t size = 0;
 
     if (paged_enabled) {
@@ -2663,6 +2814,53 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
         return true;
     }
 
+    if (flash_streaming) {
+        if (old_n_pages > 0 && sync_cb) {
+            sync_cb();
+        }
+        try {
+            if (flash_streamer && new_alloc_cells > old_alloc_cells) {
+                flash_streamer->ensure_staging_capacity(new_alloc_cells);
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: failed to grow flash KV streamer staging to %u cells: %s\n",
+                    __func__, new_alloc_cells, e.what());
+            return false;
+        }
+        ggml_context_ptr        new_ctx;
+        ggml_backend_buffer_ptr new_buf;
+        ggml_tensor * new_k      = nullptr;
+        ggml_tensor * new_v      = nullptr;
+        ggml_tensor * new_k_view = nullptr;
+        ggml_tensor * new_v_view = nullptr;
+        if (!allocate_stream_staging(new_alloc_cells, stream_buft,
+                new_ctx, new_buf, new_k, new_v, new_k_view, new_v_view)) {
+            LLAMA_LOG_ERROR("%s: failed to resize flash KV staging buffer (%u cells)\n", __func__, new_alloc_cells);
+            return false;
+        }
+        stream_ctx    = std::move(new_ctx);
+        stream_buf    = std::move(new_buf);
+        stream_k      = new_k;
+        stream_v      = new_v;
+        stream_k_view = new_k_view;
+        stream_v_view = new_v_view;
+        for (auto & layer : layers) {
+            layer.k = stream_k;
+            layer.v = stream_v;
+            layer.k_stream.assign(1, stream_k_view);
+            layer.v_stream.assign(1, stream_v_view);
+        }
+        n_pages_alloc = new_n_pages;
+        kv_size_alloc = new_alloc_cells;
+        ++storage_gen;
+        ++buf_gen;
+        const size_t full_equiv = (size_t) layers.size() * (size_t) new_alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
+        const size_t cur_ram    = (stream_buf ? ggml_backend_buffer_get_size(stream_buf.get()) : 0) +
+                                  flash_streaming_host_bytes();
+        stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
+        return true;
+    }
+
     // Drain any in-flight async GPU / Hexagon DSP work before reading, copying, or freeing KV buffers.
     if (old_n_pages > 0 && sync_cb) {
         sync_cb();
@@ -2723,7 +2921,7 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
 }
 
 size_t llama_kv_cache::compact_pages() {
-    if (!paged_enabled || evicted || in_prepare || !sc_info.empty() || get_has_shift() || n_pages_alloc <= n_pages_min) {
+    if (!paged_enabled || evicted || flash_streaming || in_prepare || !sc_info.empty() || get_has_shift() || n_pages_alloc <= n_pages_min) {
         return 0;
     }
 
@@ -3142,6 +3340,49 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
 
+    if (flash_streaming && flash_streamer && !this->v_trans) {
+        uint32_t max_cell_end = 0;
+        for (const auto & range : cr.data) {
+            max_cell_end = std::max(max_cell_end, range.second);
+        }
+        for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+            auto * k = layers[ikv].k_stream[cr.strm];
+            const int32_t k_type_i = (int32_t) k->type;
+            io.write(&k_type_i, sizeof(k_type_i));
+            const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+            io.write(&k_size_row, sizeof(k_size_row));
+            if (max_cell_end > 0) {
+                const auto view = flash_streamer->acquire_layer(ikv, max_cell_end);
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
+                    io.write(view.k_data + (size_t) range.first * k_size_row, range_size * k_size_row);
+                }
+            }
+        }
+        for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+            auto * v = layers[ikv].v_stream[cr.strm];
+            if (!v) {
+                continue;
+            }
+            const int32_t v_type_i = (int32_t) v->type;
+            io.write(&v_type_i, sizeof(v_type_i));
+            const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            io.write(&v_size_row, sizeof(v_size_row));
+            if (max_cell_end > 0) {
+                const auto view = flash_streamer->acquire_layer(ikv, max_cell_end);
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
+                    io.write(view.v_data + (size_t) range.first * v_size_row, range_size * v_size_row);
+                }
+            }
+        }
+        return;
+    }
+
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
@@ -3421,6 +3662,73 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 return false;
             }
         }
+    }
+
+    if (flash_streaming && flash_streamer && !this->v_trans) {
+        std::vector<std::vector<uint8_t>> k_bufs(layers.size());
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+            auto * k = layers[ikv].k_stream[strm];
+            int32_t k_type_i_ref;
+            io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+            if ((int32_t) k->type != k_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, (int32_t) k->type, k_type_i_ref, il);
+                return false;
+            }
+            uint64_t k_size_row_ref;
+            io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+            const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+            if (k_size_row != k_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+                return false;
+            }
+            if (cell_count > 0) {
+                k_bufs[ikv].resize((size_t) cell_count * k_size_row);
+                io.read(k_bufs[ikv].data(), k_bufs[ikv].size());
+            }
+        }
+        std::vector<uint8_t> v_tmp;
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+            auto * v = layers[ikv].v_stream[strm];
+            if (!v) {
+                continue;
+            }
+            int32_t v_type_i_ref;
+            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+            if ((int32_t) v->type != v_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, (int32_t) v->type, v_type_i_ref, il);
+                return false;
+            }
+            uint64_t v_size_row_ref;
+            io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            if (v_size_row != v_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
+                return false;
+            }
+            if (cell_count > 0) {
+                v_tmp.resize((size_t) cell_count * v_size_row);
+                io.read(v_tmp.data(), v_tmp.size());
+                try {
+                    if (sinfo.is_contiguous()) {
+                        flash_streamer->write_tokens(ikv, sinfo.head(), cell_count, k_bufs[ikv].data(), v_tmp.data());
+                    } else {
+                        for (uint32_t i = 0; i < cell_count; ++i) {
+                            flash_streamer->write_tokens(ikv, sinfo.idxs[0][i], 1,
+                                    k_bufs[ikv].data() + (size_t) i * stream_k_row_bytes,
+                                    v_tmp.data() + (size_t) i * v_size_row);
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_ERROR("%s: flash streamer write failed during state_read: %s\n", __func__, e.what());
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
@@ -3731,4 +4039,739 @@ void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {
 
 void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
     kv->set_input_v_rot(dst);
+}
+
+//
+// Active Flash KV Streaming (Tier 2 — 1-layer backend staging + 2-slot async 3:1 / QSA streamer)
+//
+
+bool llama_kv_cache::allocate_stream_staging(
+        uint32_t                   alloc_cells,
+        ggml_backend_buffer_type_t buft,
+        ggml_context_ptr         & out_ctx,
+        ggml_backend_buffer_ptr  & out_buf,
+        ggml_tensor             *& out_k,
+        ggml_tensor             *& out_v,
+        ggml_tensor             *& out_k_view,
+        ggml_tensor             *& out_v_view) const {
+    if (!buft || layers.empty() || alloc_cells == 0) {
+        return false;
+    }
+    const auto & l0 = layers[0];
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ (size_t) (4u * ggml_tensor_overhead() + 1024u),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(init_params));
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), type_k_cfg, l0.n_embd_k_gqa, alloc_cells, 1);
+    ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), type_v_cfg, l0.n_embd_v_gqa, alloc_cells, 1);
+    ggml_format_name(k, "cache_%sstream_k", name_tag_str.c_str());
+    ggml_format_name(v, "cache_%sstream_v", name_tag_str.c_str());
+    ggml_tensor * kv_view = ggml_view_2d(ctx.get(), k, l0.n_embd_k_gqa, alloc_cells, k->nb[1], 0);
+    ggml_tensor * vv_view = ggml_view_2d(ctx.get(), v, l0.n_embd_v_gqa, alloc_cells, v->nb[1], 0);
+
+    ggml_backend_buffer_t raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+    if (!raw_buf) {
+        return false;
+    }
+    ggml_backend_buffer_clear(raw_buf, 0);
+
+    out_ctx    = std::move(ctx);
+    out_buf.reset(raw_buf);
+    out_k      = k;
+    out_v      = v;
+    out_k_view = kv_view;
+    out_v_view = vv_view;
+    return true;
+}
+
+bool llama_kv_cache::can_enable_flash_streaming() const {
+    if (hparams.no_alloc || evicted || flash_streaming.load(std::memory_order_acquire) || v_trans || n_stream != 1) {
+        return false;
+    }
+    if (layers.size() < 4) {
+        // 1 backend staging layer + 2 host staging slots = 3 layers; need >= 4 layers to save net RAM
+        return false;
+    }
+    if (!sc_info.empty() || get_has_shift()) {
+        return false;
+    }
+    const auto & l0 = layers[0];
+    if (!l0.k || !l0.v || !l0.k->buffer || !l0.v->buffer) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft0 = ggml_backend_buffer_get_type(l0.k->buffer);
+    ggml_backend_dev_t dev0 = model.dev_layer(l0.il);
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.v || !layer.k->buffer || !layer.v->buffer) {
+            return false;
+        }
+        if (layer.k->type != l0.k->type || layer.v->type != l0.v->type ||
+            layer.n_embd_k_gqa != l0.n_embd_k_gqa || layer.n_embd_v_gqa != l0.n_embd_v_gqa) {
+            return false;
+        }
+        if (ggml_backend_buffer_get_type(layer.k->buffer) != buft0 ||
+            ggml_backend_buffer_get_type(layer.v->buffer) != buft0) {
+            return false;
+        }
+        // Guard against cross-backend split->inputs static copies: every Full-Attn
+        // layer must execute on the same device and that device must directly support buft0.
+        ggml_backend_dev_t dev = model.dev_layer(layer.il);
+        if (dev != dev0) {
+            return false;
+        }
+        if (dev && !ggml_backend_dev_supports_buft(dev, buft0)) {
+            return false;
+        }
+    }
+    return estimate_flash_streaming_savings() > 0;
+}
+
+size_t llama_kv_cache::estimate_flash_streaming_savings() const {
+    if (hparams.no_alloc || evicted || flash_streaming || layers.size() < 4 || !layers[0].k || !layers[0].v) {
+        return 0;
+    }
+    const uint32_t alloc_cells = get_alloc_size();
+    const size_t k_row = ggml_row_size(layers[0].k->type, layers[0].n_embd_k_gqa);
+    const size_t v_row = ggml_row_size(layers[0].v->type, layers[0].n_embd_v_gqa);
+    const size_t cur_backend = total_size();
+    const size_t k_slab = ((size_t) alloc_cells * k_row + 4095u) & ~size_t(4095u);
+    const size_t v_slab = ((size_t) alloc_cells * v_row + 4095u) & ~size_t(4095u);
+    const size_t one_backend = (size_t) alloc_cells * (k_row + v_row);
+    const size_t two_host    = 2u * (k_slab + v_slab);
+    const size_t stream_ram  = one_backend + two_host;
+    return cur_backend > stream_ram ? cur_backend - stream_ram : 0;
+}
+
+size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) {
+    if (!can_enable_flash_streaming() || backing_path.empty()) {
+        return 0;
+    }
+
+    if (sync_cb) {
+        sync_cb();
+    }
+
+    const uint32_t alloc_cells = get_alloc_size();
+    const uint32_t n_live      = get_used_cells_max_p1();
+    const size_t   old_backend = total_size();
+
+    const auto & l0 = layers[0];
+    ggml_backend_buffer_type_t buft0 = ggml_backend_buffer_get_type(l0.k->buffer);
+    const uint32_t k_row = (uint32_t) ggml_row_size(l0.k->type, l0.n_embd_k_gqa);
+    const uint32_t v_row = (uint32_t) ggml_row_size(l0.v->type, l0.n_embd_v_gqa);
+
+    llama_qwen4_kv_streamer::config cfg{};
+    cfg.n_fa_layers        = (uint32_t) layers.size();
+    cfg.n_ctx_max          = kv_size_max;
+    cfg.k_row_bytes        = k_row;
+    cfg.v_row_bytes        = v_row;
+    cfg.idx_row_bytes      = 0; // Indexer K stays resident in backend RAM for QSA top-k scoring
+    cfg.n_slots            = 2;
+    cfg.staging_cap_tokens = alloc_cells;
+    cfg.backing_path       = backing_path;
+
+    std::unique_ptr<llama_qwen4_kv_streamer> new_streamer;
+    try {
+        new_streamer = std::make_unique<llama_qwen4_kv_streamer>(cfg);
+        if (n_live > 0) {
+            std::vector<uint8_t> k_tmp((size_t) n_live * k_row);
+            std::vector<uint8_t> v_tmp((size_t) n_live * v_row);
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                ggml_backend_tensor_get(layers[ikv].k, k_tmp.data(), 0, k_tmp.size());
+                ggml_backend_tensor_get(layers[ikv].v, v_tmp.data(), 0, v_tmp.size());
+                new_streamer->write_tokens(ikv, 0, n_live, k_tmp.data(), v_tmp.data());
+            }
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: failed to initialize flash KV streamer at '%s': %s (keeping RAM KV intact)\n",
+                __func__, backing_path.c_str(), e.what());
+        new_streamer.reset();
+        std::remove(backing_path.c_str());
+        return 0;
+    }
+
+    ggml_context_ptr        new_ctx;
+    ggml_backend_buffer_ptr new_buf;
+    ggml_tensor * new_k      = nullptr;
+    ggml_tensor * new_v      = nullptr;
+    ggml_tensor * new_k_view = nullptr;
+    ggml_tensor * new_v_view = nullptr;
+    if (!allocate_stream_staging(alloc_cells, buft0,
+            new_ctx, new_buf, new_k, new_v, new_k_view, new_v_view)) {
+        LLAMA_LOG_WARN("%s: failed to allocate 1-layer flash KV staging buffer (keeping RAM KV intact)\n", __func__);
+        new_streamer.reset();
+        std::remove(backing_path.c_str());
+        return 0;
+    }
+
+    const size_t new_backend = ggml_backend_buffer_get_size(new_buf.get());
+    const size_t host_ram    = new_streamer->staging_ram_bytes();
+    if (old_backend <= new_backend + host_ram) {
+        LLAMA_LOG_INFO("%s: flash KV streaming would not save net RAM (old=%zu <= new_backend=%zu + host=%zu)\n",
+                __func__, old_backend, new_backend, host_ram);
+        new_buf.reset();
+        new_ctx.reset();
+        new_streamer.reset();
+        std::remove(backing_path.c_str());
+        return 0;
+    }
+
+    // Commit: release full N-layer backend buffers and point all layers to the 1-layer staging tensor
+    if (paged_enabled) {
+        for (auto & g : storage_groups) {
+            if (g.ctx) {
+                for (ggml_tensor * t = ggml_get_first_tensor(g.ctx.get()); t != nullptr; t = ggml_get_next_tensor(g.ctx.get(), t)) {
+                    t->data   = nullptr;
+                    t->buffer = nullptr;
+                }
+            }
+            g.buf.reset();
+            g.ctx.reset();
+        }
+    } else {
+        stream_orig_layers.resize(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            stream_orig_layers[i].k        = layers[i].k;
+            stream_orig_layers[i].v        = layers[i].v;
+            stream_orig_layers[i].k_stream = layers[i].k_stream;
+            stream_orig_layers[i].v_stream = layers[i].v_stream;
+        }
+        for (auto & entry : ctxs_bufs) {
+            if (entry.ctx) {
+                for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                    t->data   = nullptr;
+                    t->buffer = nullptr;
+                }
+            }
+            entry.buf.reset();
+        }
+    }
+
+    stream_buft        = buft0;
+    stream_ctx         = std::move(new_ctx);
+    stream_buf         = std::move(new_buf);
+    stream_k           = new_k;
+    stream_v           = new_v;
+    stream_k_view      = new_k_view;
+    stream_v_view      = new_v_view;
+    stream_k_row_bytes = k_row;
+    stream_v_row_bytes = v_row;
+    const size_t net_saved = old_backend - (new_backend + host_ram);
+    {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        flash_streamer     = std::move(new_streamer);
+        flash_backing_path = backing_path;
+        flash_streaming.store(true, std::memory_order_release);
+        stream_saved_bytes.store(net_saved, std::memory_order_release);
+    }
+
+    for (auto & layer : layers) {
+        layer.k = stream_k;
+        layer.v = stream_v;
+        layer.k_stream.assign(1, stream_k_view);
+        layer.v_stream.assign(1, stream_v_view);
+    }
+
+    ++buf_gen;
+    ++storage_gen;
+
+    LLAMA_LOG_INFO("%s: activated active Flash KV streaming (%zu layers -> 1 backend + 2 host slots, "
+                   "n_live=%u/%u, old=%.2f MiB, staging=%.2f+%.2f MiB, net_saved=%.2f MiB, path=%s)\n",
+                   __func__, layers.size(), n_live, alloc_cells,
+                   old_backend / (1024.0 * 1024.0),
+                   new_backend / (1024.0 * 1024.0),
+                   host_ram / (1024.0 * 1024.0),
+                   net_saved / (1024.0 * 1024.0),
+                   backing_path.c_str());
+    return net_saved;
+}
+
+bool llama_kv_cache::disable_flash_streaming() {
+    if (!flash_streaming) {
+        return true;
+    }
+
+    if (sync_cb) {
+        sync_cb();
+    }
+
+    const uint32_t alloc_cells = get_alloc_size();
+    const uint32_t n_live      = get_used_cells_max_p1();
+
+    if (paged_enabled) {
+        std::vector<uint8_t> staging;
+        for (size_t g = 0; g < storage_groups.size(); ++g) {
+            if (!resize_storage_group(storage_groups[g], /*old_alloc_cells=*/ 0, alloc_cells, /*copy_cells=*/ 0, staging)) {
+                for (size_t rb = 0; rb < g; ++rb) {
+                    storage_groups[rb].buf.reset();
+                    storage_groups[rb].ctx.reset();
+                }
+                for (auto & layer : layers) {
+                    layer.k = stream_k;
+                    layer.v = stream_v;
+                    layer.k_stream.assign(1, stream_k_view);
+                    layer.v_stream.assign(1, stream_v_view);
+                }
+                LLAMA_LOG_WARN("%s: OOM reallocating full paged KV buffers; retaining Flash KV streaming\n", __func__);
+                return false;
+            }
+        }
+    } else {
+        for (size_t e = 0; e < ctxs_bufs.size(); ++e) {
+            auto & entry = ctxs_bufs[e];
+            ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), entry.buft);
+            if (!new_buf) {
+                for (size_t rb = 0; rb < e; ++rb) {
+                    if (ctxs_bufs[rb].ctx) {
+                        for (ggml_tensor * t = ggml_get_first_tensor(ctxs_bufs[rb].ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctxs_bufs[rb].ctx.get(), t)) {
+                            t->data   = nullptr;
+                            t->buffer = nullptr;
+                        }
+                    }
+                    ctxs_bufs[rb].buf.reset();
+                }
+                LLAMA_LOG_WARN("%s: OOM reallocating full KV buffers; retaining Flash KV streaming\n", __func__);
+                return false;
+            }
+            ggml_backend_buffer_clear(new_buf, 0);
+            entry.buf.reset(new_buf);
+        }
+        for (size_t i = 0; i < layers.size() && i < stream_orig_layers.size(); ++i) {
+            layers[i].k        = stream_orig_layers[i].k;
+            layers[i].v        = stream_orig_layers[i].v;
+            layers[i].k_stream = stream_orig_layers[i].k_stream;
+            layers[i].v_stream = stream_orig_layers[i].v_stream;
+        }
+    }
+
+    if (n_live > 0 && flash_streamer) {
+        try {
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                const auto view = flash_streamer->acquire_layer(ikv, n_live);
+                ggml_backend_tensor_set(layers[ikv].k, view.k_data, 0, (size_t) n_live * stream_k_row_bytes);
+                ggml_backend_tensor_set(layers[ikv].v, view.v_data, 0, (size_t) n_live * stream_v_row_bytes);
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: failed to read back Flash KV layers during restore: %s\n", __func__, e.what());
+            // Roll back to active streaming cleanly so data is not lost
+            if (paged_enabled) {
+                for (auto & g : storage_groups) {
+                    g.buf.reset();
+                    g.ctx.reset();
+                }
+            } else {
+                for (auto & entry : ctxs_bufs) {
+                    if (entry.ctx) {
+                        for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                            t->data   = nullptr;
+                            t->buffer = nullptr;
+                        }
+                    }
+                    entry.buf.reset();
+                }
+            }
+            for (auto & layer : layers) {
+                layer.k = stream_k;
+                layer.v = stream_v;
+                layer.k_stream.assign(1, stream_k_view);
+                layer.v_stream.assign(1, stream_v_view);
+            }
+            return false;
+        }
+    }
+
+    flash_streaming.store(false, std::memory_order_release);
+    stream_saved_bytes.store(0, std::memory_order_release);
+    teardown_flash_streamer_files();
+    stream_orig_layers.clear();
+    stream_buf.reset();
+    stream_ctx.reset();
+    stream_k           = nullptr;
+    stream_v           = nullptr;
+    stream_k_view      = nullptr;
+    stream_v_view      = nullptr;
+    ++buf_gen;
+    ++storage_gen;
+
+    LLAMA_LOG_INFO("%s: restored full %zu-layer RAM KV buffers (n_live=%u/%u, %.2f MiB)\n",
+                   __func__, layers.size(), n_live, alloc_cells, total_size() / (1024.0 * 1024.0));
+    return true;
+}
+
+size_t llama_kv_cache::flash_streaming_host_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
+        ? flash_streamer->staging_ram_bytes() : 0;
+}
+
+llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    llama_qwen4_kv_streamer::stats out = accum_stream_stats;
+    if (flash_streamer) {
+        const auto cur = flash_streamer->get_stats();
+        out.prefetch_reqs      += cur.prefetch_reqs;
+        out.prefetch_bytes     += cur.prefetch_bytes;
+        out.prefetch_io_us     += cur.prefetch_io_us;
+        out.acquire_stall_us   += cur.acquire_stall_us;
+        out.append_bytes       += cur.append_bytes;
+        out.qsa_gather_calls   += cur.qsa_gather_calls;
+        out.qsa_gather_bytes   += cur.qsa_gather_bytes;
+        out.qsa_gather_us      += cur.qsa_gather_us;
+        out.qsa_pread_syscalls += cur.qsa_pread_syscalls;
+    }
+    return out;
+}
+
+bool llama_kv_cache::stream_is_b2_layer(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    const size_t fa = (size_t) it->second;
+    return fa < stream_active_b2_layers.size() && stream_active_b2_layers[fa];
+}
+
+bool llama_kv_cache::stream_is_pre_done(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const size_t fa = (size_t) it->second;
+    return fa < stream_active_pre_done.size() && stream_active_pre_done[fa];
+}
+
+bool llama_kv_cache::stream_is_post_done(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const size_t fa = (size_t) it->second;
+    return fa < stream_active_post_done.size() && stream_active_post_done[fa];
+}
+
+void llama_kv_cache::stream_begin_ubatch(
+        const slot_info & sinfo,
+        uint32_t          n_live_before,
+        const ggml_cgraph * gf,
+        uint32_t          ubatch_n_tokens,
+        uint32_t          qsa_min_tokens,
+        const llama_hparams & hp) {
+    stream_io_error = false;
+    stream_active_n_live_before = n_live_before;
+    stream_active_written_runs.clear();
+    stream_active_written_set.clear();
+    stream_active_b2_layers.assign(layers.size(), false);
+    stream_active_pre_done.assign(layers.size(), false);
+    stream_active_post_done.assign(layers.size(), false);
+    stream_active_b1_next.assign(layers.size(), -1);
+
+    if (!flash_streaming || !flash_streamer) {
+        return;
+    }
+
+    if (sinfo.n_stream() > 0 && !sinfo.idxs[0].empty()) {
+        stream_active_written_set = sinfo.idxs[0];
+        std::sort(stream_active_written_set.begin(), stream_active_written_set.end());
+        stream_active_written_set.erase(
+            std::unique(stream_active_written_set.begin(), stream_active_written_set.end()),
+            stream_active_written_set.end());
+        for (uint32_t idx : stream_active_written_set) {
+            if (!stream_active_written_runs.empty() &&
+                stream_active_written_runs.back().pos + stream_active_written_runs.back().len == idx) {
+                stream_active_written_runs.back().len += 1;
+            } else {
+                stream_active_written_runs.push_back({ idx, 1 });
+            }
+        }
+    }
+
+    // Mode B2 (QSA Block-Sparse Top-K Gather): active when decode (n_tokens == 1), context exceeds
+    // qsa_min_tokens, and the built graph actually contains "indexer_top_k-<il>" for layer il.
+    if (ubatch_n_tokens == 1 && n_live_before > qsa_min_tokens && gf != nullptr) {
+        constexpr const char * kPrefix = "indexer_top_k-";
+        constexpr size_t kPrefixLen = 14;
+        auto * gf_mut = const_cast<ggml_cgraph *>(gf);
+        const int n_nodes = ggml_graph_n_nodes(gf_mut);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf_mut, i);
+            if (!node || std::strncmp(node->name, kPrefix, kPrefixLen) != 0) {
+                continue;
+            }
+            const char * num_str = node->name + kPrefixLen;
+            char * end = nullptr;
+            const long il_l = std::strtol(num_str, &end, 10);
+            if (end == num_str || *end != '\0' || il_l < 0 || il_l > std::numeric_limits<int32_t>::max()) {
+                continue;
+            }
+            const int32_t il = (int32_t) il_l;
+            const auto it = map_layer_ids.find(il);
+            if (it != map_layer_ids.end() && il >= 0 && (size_t) il < hp.dsv4_compress_ratios.size() &&
+                hp.dsv4_compress_ratios[il] > 0) {
+                stream_active_b2_layers[(size_t) it->second] = true;
+            }
+        }
+    }
+
+    int32_t first_b1 = -1;
+    int32_t prev_b1  = -1;
+    for (size_t fa = 0; fa < layers.size(); ++fa) {
+        if (!stream_active_b2_layers[fa]) {
+            if (first_b1 < 0) {
+                first_b1 = (int32_t) fa;
+            }
+            if (prev_b1 >= 0) {
+                stream_active_b1_next[(size_t) prev_b1] = (int32_t) fa;
+            }
+            prev_b1 = (int32_t) fa;
+        }
+    }
+
+    // Kick async prefetch of the first B1 Full-Attn layer while the preceding 3 GDN+MoE layers run!
+    if (first_b1 >= 0 && n_live_before > 0) {
+        try {
+            flash_streamer->prefetch_layer_async((uint32_t) first_b1, n_live_before);
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: initial prefetch_layer_async(%d) failed: %s\n", __func__, first_b1, e.what());
+            stream_io_error = true;
+        }
+    }
+}
+
+bool llama_kv_cache::stream_on_pre_attn(int32_t il) {
+    if (!flash_streaming || !flash_streamer || stream_io_error) {
+        return !stream_io_error;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const uint32_t fa = (uint32_t) it->second;
+    if (fa < stream_active_pre_done.size()) {
+        if (stream_active_pre_done[fa]) {
+            return true;
+        }
+        stream_active_pre_done[fa] = true;
+    }
+    if (fa < stream_active_b2_layers.size() && stream_active_b2_layers[fa]) {
+        // B2 QSA sparse mode: skip dense upload here; gather only top-k blocks at indexer_top_k-<il>.
+        return true;
+    }
+    if (stream_active_n_live_before == 0) {
+        return true;
+    }
+    if (sync_cb && stream_buft != ggml_backend_cpu_buffer_type()) {
+        sync_cb();
+    }
+    try {
+        const auto view = flash_streamer->acquire_layer(fa, stream_active_n_live_before);
+        ggml_backend_tensor_set(stream_k, view.k_data, 0, (size_t) stream_active_n_live_before * stream_k_row_bytes);
+        ggml_backend_tensor_set(stream_v, view.v_data, 0, (size_t) stream_active_n_live_before * stream_v_row_bytes);
+        const int32_t next_b1 = fa < stream_active_b1_next.size() ? stream_active_b1_next[fa] : -1;
+        if (next_b1 >= 0) {
+            flash_streamer->prefetch_layer_async((uint32_t) next_b1, stream_active_n_live_before);
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: acquire/upload layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
+        stream_io_error = true;
+        return false;
+    }
+    return true;
+}
+
+bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
+    if (!flash_streaming || !flash_streamer || stream_io_error || !top_k) {
+        return !stream_io_error;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const uint32_t fa = (uint32_t) it->second;
+    if (fa >= stream_active_b2_layers.size() || !stream_active_b2_layers[fa]) {
+        return true;
+    }
+    if (stream_active_n_live_before == 0) {
+        return true;
+    }
+    if (top_k->type != GGML_TYPE_I32) {
+        LLAMA_LOG_ERROR("%s: unexpected top_k tensor type %d (expected I32) at layer il=%d\n",
+                __func__, (int) top_k->type, il);
+        stream_io_error = true;
+        return false;
+    }
+    const size_t n_elems = (size_t) ggml_nelements(top_k);
+    if (n_elems == 0) {
+        return true;
+    }
+    if (sync_cb && (stream_buft != ggml_backend_cpu_buffer_type() ||
+                    (top_k->buffer && !ggml_backend_buffer_is_host(top_k->buffer)))) {
+        sync_cb();
+    }
+    stream_topk_buf.resize(n_elems);
+    ggml_backend_tensor_get(top_k, stream_topk_buf.data(), 0, n_elems * sizeof(int32_t));
+
+    std::vector<uint32_t> hist_cells;
+    hist_cells.reserve(n_elems);
+    for (int32_t c : stream_topk_buf) {
+        if (c < 0 || (uint32_t) c >= stream_active_n_live_before) {
+            continue;
+        }
+        if (std::binary_search(stream_active_written_set.begin(), stream_active_written_set.end(), (uint32_t) c)) {
+            continue;
+        }
+        hist_cells.push_back((uint32_t) c);
+    }
+    if (hist_cells.empty()) {
+        return true;
+    }
+    std::sort(hist_cells.begin(), hist_cells.end());
+    hist_cells.erase(std::unique(hist_cells.begin(), hist_cells.end()), hist_cells.end());
+
+    const uint32_t r = (il >= 0 && (size_t) il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0)
+        ? (uint32_t) hparams.dsv4_compress_ratios[il]
+        : 1u;
+
+    std::vector<uint32_t> full_blocks;
+    std::vector<uint32_t> rem_cells;
+    size_t i = 0;
+    while (i < hist_cells.size()) {
+        const uint32_t c = hist_cells[i];
+        if (r > 1 && (c % r) == 0 && i + r <= hist_cells.size() && hist_cells[i + r - 1] == c + r - 1) {
+            full_blocks.push_back(c / r);
+            i += r;
+        } else {
+            rem_cells.push_back(c);
+            ++i;
+        }
+    }
+
+    auto scatter_runs = [&](const llama_qwen4_kv_streamer::layer_view & view,
+                            const std::vector<stream_cell_run> & runs) {
+        uint64_t dst_tok = 0;
+        for (const auto & run : runs) {
+            const size_t k_len = (size_t) run.len * stream_k_row_bytes;
+            const size_t v_len = (size_t) run.len * stream_v_row_bytes;
+            ggml_backend_tensor_set(stream_k, view.k_data + (size_t) dst_tok * stream_k_row_bytes,
+                                    (size_t) run.pos * stream_k_row_bytes, k_len);
+            ggml_backend_tensor_set(stream_v, view.v_data + (size_t) dst_tok * stream_v_row_bytes,
+                                    (size_t) run.pos * stream_v_row_bytes, v_len);
+            dst_tok += run.len;
+        }
+    };
+
+    try {
+        bool rem_is_tail = !rem_cells.empty();
+        if (rem_is_tail) {
+            for (size_t j = 1; j < rem_cells.size(); ++j) {
+                if (rem_cells[j] != rem_cells[j - 1] + 1) {
+                    rem_is_tail = false;
+                    break;
+                }
+            }
+            if (rem_is_tail && !full_blocks.empty() && rem_cells[0] < (full_blocks.back() + 1) * r) {
+                rem_is_tail = false;
+            }
+        }
+
+        const uint32_t slot_id = fa % 2u;
+        if (!full_blocks.empty() || rem_is_tail) {
+            const uint32_t tail_start = rem_is_tail ? rem_cells[0] : 0;
+            const uint32_t tail_len   = rem_is_tail ? (uint32_t) rem_cells.size() : 0;
+            const auto view = flash_streamer->gather_qsa_blocks(
+                fa, full_blocks.empty() ? nullptr : full_blocks.data(), (uint32_t) full_blocks.size(),
+                r, tail_start, tail_len, slot_id);
+            std::vector<stream_cell_run> runs;
+            runs.reserve(full_blocks.size() + 1);
+            for (uint32_t b : full_blocks) {
+                const uint32_t p = b * r;
+                if (!runs.empty() && runs.back().pos + runs.back().len == p) {
+                    runs.back().len += r;
+                } else {
+                    runs.push_back({ p, r });
+                }
+            }
+            if (tail_len > 0) {
+                if (!runs.empty() && runs.back().pos + runs.back().len == tail_start) {
+                    runs.back().len += tail_len;
+                } else {
+                    runs.push_back({ tail_start, tail_len });
+                }
+            }
+            scatter_runs(view, runs);
+        }
+
+        if (!rem_is_tail && !rem_cells.empty()) {
+            const auto view = flash_streamer->gather_qsa_blocks(
+                fa, rem_cells.data(), (uint32_t) rem_cells.size(), 1, 0, 0, slot_id);
+            std::vector<stream_cell_run> runs;
+            for (uint32_t c : rem_cells) {
+                if (!runs.empty() && runs.back().pos + runs.back().len == c) {
+                    runs.back().len += 1;
+                } else {
+                    runs.push_back({ c, 1 });
+                }
+            }
+            scatter_runs(view, runs);
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: gather_qsa_blocks layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
+        stream_io_error = true;
+        return false;
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::stream_on_post_attn(int32_t il) {
+    if (!flash_streaming || !flash_streamer || stream_io_error) {
+        return !stream_io_error;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const uint32_t fa = (uint32_t) it->second;
+    if (fa < stream_active_post_done.size()) {
+        if (stream_active_post_done[fa]) {
+            return true;
+        }
+        stream_active_post_done[fa] = true;
+    }
+    if (stream_active_written_runs.empty()) {
+        return true;
+    }
+    if (sync_cb && stream_buft != ggml_backend_cpu_buffer_type()) {
+        sync_cb();
+    }
+    try {
+        for (const auto & run : stream_active_written_runs) {
+            const size_t k_len = (size_t) run.len * stream_k_row_bytes;
+            const size_t v_len = (size_t) run.len * stream_v_row_bytes;
+            stream_wb_k.resize(k_len);
+            stream_wb_v.resize(v_len);
+            ggml_backend_tensor_get(stream_k, stream_wb_k.data(), (size_t) run.pos * stream_k_row_bytes, k_len);
+            ggml_backend_tensor_get(stream_v, stream_wb_v.data(), (size_t) run.pos * stream_v_row_bytes, v_len);
+            flash_streamer->write_tokens(fa, run.pos, run.len, stream_wb_k.data(), stream_wb_v.data());
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: write_tokens layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
+        stream_io_error = true;
+        return false;
+    }
+    return true;
+}
+
+void llama_kv_cache::stream_end_ubatch() {
+    stream_active_written_runs.clear();
+    stream_active_written_set.clear();
+    stream_active_b2_layers.clear();
+    stream_active_pre_done.clear();
+    stream_active_post_done.clear();
+    stream_active_b1_next.clear();
+    stream_active_n_live_before = 0;
 }

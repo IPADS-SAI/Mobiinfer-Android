@@ -135,7 +135,8 @@ public:
         uint32_t    k_row_bytes   = 1024;   // e.g., 512 elems * 2B (F16) or 544B (Q8_0)
         uint32_t    v_row_bytes   = 1024;
         uint32_t    idx_row_bytes = 256;    // 0 if indexer_k stays resident in HTP RAM
-        uint32_t    n_slots       = 2;      // double-buffered staging slots (2 of 10 layers -> -80% KV RAM)
+        uint32_t    n_slots            = 2; // double-buffered staging slots (2 of 10 layers -> -80% KV RAM)
+        uint32_t    staging_cap_tokens = 0; // 0 = n_ctx_max; >0 bounds initial host staging RAM for paged KV
         std::string backing_path;
     };
 
@@ -195,6 +196,12 @@ public:
         layer_stride_bytes_ = (size_t) layer_stride_u64;
         total_file_bytes_   = (size_t) total_file_u64;
 
+        const uint32_t init_cap = (cfg_.staging_cap_tokens > 0 && cfg_.staging_cap_tokens < cfg_.n_ctx_max)
+            ? cfg_.staging_cap_tokens
+            : cfg_.n_ctx_max;
+        staging_cap_tokens_.store(init_cap, std::memory_order_release);
+        compute_staging_slabs(init_cap, staging_k_slab_bytes_, staging_v_slab_bytes_, staging_idx_slab_bytes_);
+
         fd_.reset(::open(cfg_.backing_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644));
         if (!fd_.valid()) {
             throw std::runtime_error(std::string("llama_qwen4_kv_streamer: open failed: ") + std::strerror(errno));
@@ -206,10 +213,10 @@ public:
         // Allocate only `n_slots` (default 2) staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
         slots_.resize(cfg_.n_slots);
         for (auto & s : slots_) {
-            s.k_buf.assign(k_slab_bytes_, 0);
-            s.v_buf.assign(v_slab_bytes_, 0);
-            if (idx_slab_bytes_ > 0) {
-                s.idx_buf.assign(idx_slab_bytes_, 0);
+            s.k_buf.assign(staging_k_slab_bytes_, 0);
+            s.v_buf.assign(staging_v_slab_bytes_, 0);
+            if (staging_idx_slab_bytes_ > 0) {
+                s.idx_buf.assign(staging_idx_slab_bytes_, 0);
             }
         }
 
@@ -233,7 +240,8 @@ public:
 
     // Exact RAM footprint of the 2-slot staging pool vs full 10-layer resident KV cache
     size_t staging_ram_bytes() const {
-        return (size_t) cfg_.n_slots * (k_slab_bytes_ + v_slab_bytes_ + idx_slab_bytes_);
+        std::lock_guard<std::mutex> lk(mu_);
+        return (size_t) cfg_.n_slots * (staging_k_slab_bytes_ + staging_v_slab_bytes_ + staging_idx_slab_bytes_);
     }
 
     size_t full_resident_ram_bytes() const {
@@ -241,9 +249,47 @@ public:
     }
 
     size_t saved_ram_bytes() const {
-        return full_resident_ram_bytes() > staging_ram_bytes()
-            ? full_resident_ram_bytes() - staging_ram_bytes()
+        const size_t st = staging_ram_bytes();
+        return full_resident_ram_bytes() > st
+            ? full_resident_ram_bytes() - st
             : 0;
+    }
+
+    const std::string & backing_path() const { return cfg_.backing_path; }
+    uint32_t            n_fa_layers()  const { return cfg_.n_fa_layers; }
+    uint32_t            n_ctx_max()    const { return cfg_.n_ctx_max; }
+
+    // Grow host staging slots on demand when paged KV capacity expands.
+    void ensure_staging_capacity(uint32_t required_tokens) {
+        if (required_tokens > cfg_.n_ctx_max) {
+            throw std::out_of_range("llama_qwen4_kv_streamer::ensure_staging_capacity exceeds n_ctx_max");
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        if (required_tokens <= staging_cap_tokens_.load(std::memory_order_acquire)) {
+            return;
+        }
+        cv_done_.wait(lk, [&] {
+            for (const auto & s : slots_) {
+                if (s.in_flight) return false;
+            }
+            return true;
+        });
+        if (required_tokens <= staging_cap_tokens_.load(std::memory_order_acquire)) {
+            return;
+        }
+        size_t new_k = 0, new_v = 0, new_idx = 0;
+        compute_staging_slabs(required_tokens, new_k, new_v, new_idx);
+        for (auto & s : slots_) {
+            s.k_buf.resize(new_k, 0);
+            s.v_buf.resize(new_v, 0);
+            if (new_idx > 0) {
+                s.idx_buf.resize(new_idx, 0);
+            }
+        }
+        staging_k_slab_bytes_   = new_k;
+        staging_v_slab_bytes_   = new_v;
+        staging_idx_slab_bytes_ = new_idx;
+        staging_cap_tokens_.store(required_tokens, std::memory_order_release);
     }
 
     // Write contiguous token range [pos_start, pos_start + n_new) for full-attn layer `fa_idx` to backing store
@@ -266,6 +312,10 @@ public:
         }
         if (idx_slab_bytes_ > 0 && idx_src == nullptr) {
             throw std::invalid_argument("llama_qwen4_kv_streamer::write_tokens null idx_src when idx enabled");
+        }
+
+        if (pos_start + n_new > staging_cap_tokens_.load(std::memory_order_acquire)) {
+            ensure_staging_capacity(pos_start + n_new);
         }
 
         const uint32_t slot_id = fa_idx % cfg_.n_slots;
@@ -363,6 +413,9 @@ public:
         if (fa_idx >= cfg_.n_fa_layers || n_tokens > cfg_.n_ctx_max) {
             throw std::out_of_range("llama_qwen4_kv_streamer::prefetch_layer_async out of range");
         }
+        if (n_tokens > staging_cap_tokens_.load(std::memory_order_acquire)) {
+            ensure_staging_capacity(n_tokens);
+        }
         const uint32_t slot_id = fa_idx % cfg_.n_slots;
         std::unique_lock<std::mutex> lk(mu_);
         // Wait if this staging slot is currently in-flight for a previous layer or write
@@ -387,6 +440,9 @@ public:
     layer_view acquire_layer(uint32_t fa_idx, uint32_t n_tokens) {
         if (fa_idx >= cfg_.n_fa_layers || n_tokens > cfg_.n_ctx_max) {
             throw std::out_of_range("llama_qwen4_kv_streamer::acquire_layer out of range");
+        }
+        if (n_tokens > staging_cap_tokens_.load(std::memory_order_acquire)) {
+            ensure_staging_capacity(n_tokens);
         }
         const uint32_t slot_id = fa_idx % cfg_.n_slots;
         const auto t0 = std::chrono::steady_clock::now();
@@ -505,6 +561,9 @@ public:
             total_toks_u64 += r.len;
         }
         const uint32_t total_toks = (uint32_t) total_toks_u64;
+        if (total_toks > staging_cap_tokens_.load(std::memory_order_acquire)) {
+            ensure_staging_capacity(total_toks);
+        }
 
         // Claim slot_id exclusively via in_flight so no concurrent prefetch/write can overwrite slot.{k,v}_buf.
         // Always clears dense_ready so a subsequent acquire_layer() never mistakes sparse data for a dense prefix.
@@ -763,13 +822,28 @@ private:
         }
     }
 
+    void compute_staging_slabs(uint32_t cap_tokens, size_t & out_k, size_t & out_v, size_t & out_idx) const {
+        const uint64_t k_raw   = checked_mul_u64(cap_tokens, cfg_.k_row_bytes, "staging_k_slab");
+        const uint64_t v_raw   = checked_mul_u64(cap_tokens, cfg_.v_row_bytes, "staging_v_slab");
+        const uint64_t idx_raw = cfg_.idx_row_bytes > 0
+            ? checked_mul_u64(cap_tokens, cfg_.idx_row_bytes, "staging_idx_slab")
+            : 0;
+        out_k   = (size_t) checked_align_up_u64(k_raw, 4096);
+        out_v   = (size_t) checked_align_up_u64(v_raw, 4096);
+        out_idx = idx_raw > 0 ? (size_t) checked_align_up_u64(idx_raw, 4096) : 0;
+    }
+
     config    cfg_;
     scoped_fd fd_;
-    size_t    k_slab_bytes_       = 0;
-    size_t    v_slab_bytes_       = 0;
-    size_t    idx_slab_bytes_     = 0;
-    size_t    layer_stride_bytes_ = 0;
-    size_t    total_file_bytes_   = 0;
+    size_t    k_slab_bytes_           = 0;
+    size_t    v_slab_bytes_           = 0;
+    size_t    idx_slab_bytes_         = 0;
+    size_t    layer_stride_bytes_     = 0;
+    size_t    total_file_bytes_       = 0;
+    std::atomic<uint32_t> staging_cap_tokens_{ 0 };
+    size_t    staging_k_slab_bytes_   = 0;
+    size_t    staging_v_slab_bytes_   = 0;
+    size_t    staging_idx_slab_bytes_ = 0;
 
     std::vector<staging_slot> slots_;
     mutable std::mutex        mu_;

@@ -254,6 +254,10 @@ uint64_t llama_memory_hybrid_idx::buffer_generation() const {
     return llama_memory_hybrid::buffer_generation() + (mem_idx ? mem_idx->buffer_generation() : 0);
 }
 
+uint64_t llama_memory_hybrid_idx::clear_generation() const {
+    return llama_memory_hybrid::clear_generation() + (mem_idx ? mem_idx->clear_generation() : 0);
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 

@@ -112,6 +112,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
     return mb;
 }
 
+uint64_t llama_kv_cache_dsa::clear_generation() const {
+    return kv_mla->clear_generation() + kv_lid->clear_generation();
+}
+
 llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,

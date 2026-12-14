@@ -222,6 +222,7 @@ extern "C" int mobiinfer_low_vmem_required();
 // hook registration (defined in tools/server/server-context.cpp).
 extern "C" void mobiinfer_pressure_set_elastic(int active);
 extern "C" void mobiinfer_pressure_set_kv_paged(int active);
+extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
 extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx);
 extern "C" uint64_t mobiinfer_pressure_submit_sync(int32_t low_mb, int32_t high_mb,
                                                    int32_t need_mb, int32_t cooldown_ms,
@@ -1831,6 +1832,7 @@ bool MoeRuntime::start() {
         return false;
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
+    mobiinfer_apply_kv_offload_dir(impl->server->get_llama_context());
     // Register the worker-thread pressure hook when elastic resize or paged KV
     // is active; default-off (4K non-elastic) has strictly zero callback overhead.
     mobiinfer_pressure_set_elastic(impl->elastic_active ? 1 : 0);
@@ -2191,6 +2193,23 @@ MoeWindowStats MoeRuntime::moeWindowStats() const {
     stats.generation = llama_moe_window_generation(ctx);
     stats.unique_experts = llama_moe_total_unique(ctx);
     stats.miss_experts = llama_moe_total_miss(ctx);
+    const llama_pressure_stats ps = llama_context_get_pressure_stats(ctx);
+    stats.pressure_tier            = ps.pressure_tier;
+    stats.kv_offload_mode          = ps.kv_offload_mode;
+    stats.kv_trimmed_bytes         = ps.kv_trimmed_bytes;
+    stats.kv_offloaded_bytes       = ps.kv_offloaded_bytes;
+    stats.last_kv_trimmed_bytes    = ps.last_kv_trimmed_bytes;
+    stats.last_kv_offloaded_bytes  = ps.last_kv_offloaded_bytes;
+    stats.last_moe_freed_bytes     = ps.last_moe_freed_bytes;
+    stats.last_step_us             = ps.last_step_us;
+    stats.moe_slots_cur            = ps.moe_window_slots_cur;
+    stats.moe_slots_max            = ps.moe_window_slots_max;
+    stats.streamer_prefetch_io_us    = ps.streamer_prefetch_io_us;
+    stats.streamer_acquire_stall_us  = ps.streamer_acquire_stall_us;
+    stats.streamer_qsa_gather_us     = ps.streamer_qsa_gather_us;
+    stats.streamer_bytes_read        = ps.streamer_bytes_read;
+    stats.streamer_prefetch_reqs     = ps.streamer_prefetch_reqs;
+    stats.streamer_qsa_gather_calls  = ps.streamer_qsa_gather_calls;
     return stats;
 }
 
@@ -2206,6 +2225,22 @@ std::string MoeRuntime::moeWindowStatsJson() const {
         << ",\"generation\":" << stats.generation
         << ",\"unique\":" << stats.unique_experts
         << ",\"miss\":" << stats.miss_experts
+        << ",\"pressure_tier\":" << stats.pressure_tier
+        << ",\"kv_offload_mode\":" << stats.kv_offload_mode
+        << ",\"kv_trimmed_bytes\":" << stats.kv_trimmed_bytes
+        << ",\"kv_offloaded_bytes\":" << stats.kv_offloaded_bytes
+        << ",\"last_kv_trimmed_bytes\":" << stats.last_kv_trimmed_bytes
+        << ",\"last_kv_offloaded_bytes\":" << stats.last_kv_offloaded_bytes
+        << ",\"last_moe_freed_bytes\":" << stats.last_moe_freed_bytes
+        << ",\"last_step_us\":" << stats.last_step_us
+        << ",\"moe_window_slots_cur\":" << stats.moe_slots_cur
+        << ",\"moe_window_slots_max\":" << stats.moe_slots_max
+        << ",\"streamer_prefetch_io_us\":" << stats.streamer_prefetch_io_us
+        << ",\"streamer_acquire_stall_us\":" << stats.streamer_acquire_stall_us
+        << ",\"streamer_qsa_gather_us\":" << stats.streamer_qsa_gather_us
+        << ",\"streamer_bytes_read\":" << stats.streamer_bytes_read
+        << ",\"streamer_prefetch_reqs\":" << stats.streamer_prefetch_reqs
+        << ",\"streamer_qsa_gather_calls\":" << stats.streamer_qsa_gather_calls
         << "}";
     return out.str();
 }

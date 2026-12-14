@@ -6,11 +6,16 @@
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <functional>
 #include <map>
+#include <mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
 struct llama_model;
@@ -195,6 +200,20 @@ struct llama_context {
     size_t moe_release_window_slabs(size_t target_bytes);
     size_t moe_restore_window_slabs(size_t target_bytes);
     int64_t moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    void    set_kv_offload_dir(const char * dir);
+    void    set_pressure_idle(bool idle);
+    llama_pressure_stats get_pressure_stats() const;
+    size_t  kv_flash_offload(bool idle_full_evict);
+    bool    kv_flash_restore();
+
+    // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
+    // tests can attach a Tier-3 MoE delegate to verify strict Tier 1->2->3 ordering and reverse restore.
+    struct moe_pressure_test_delegate {
+        std::function<int64_t(int32_t, int32_t, int32_t, int32_t)> step;
+        std::function<bool()>                                      is_shrunk;
+        std::function<std::pair<int32_t, int32_t>()>               slots;
+    };
+    void set_moe_pressure_test_delegate(moe_pressure_test_delegate delegate);
     // 0 restores hparams top-k. Clamped to [1, hparams.n_expert_used].
     void set_n_expert_used(int32_t n);
     int32_t n_expert_used() const;
@@ -429,6 +448,34 @@ private:
     // last observed memory buffer generation (invalidates cached graph when KV/RS buffers are released/reallocated)
     uint64_t mem_buf_gen_prev = 0;
 
+    // Three-tier KV-First pressure ladder & Flash KV offload state
+    struct kv_pressure_state {
+        std::string           offload_dir;
+        std::string           idle_file_path;
+        llama_kv_offload_mode mode                     = LLAMA_KV_OFFLOAD_MODE_NONE;
+        bool                  pressure_idle            = false;
+        size_t                offloaded_bytes          = 0;
+        uint64_t              offload_clear_gen        = 0;
+        int32_t               last_tier                = LLAMA_PRESSURE_TIER_NONE;
+        uint64_t              kv_trimmed_total         = 0;
+        uint64_t              last_kv_trimmed          = 0;
+        uint64_t              last_kv_offloaded        = 0;
+        uint64_t              last_moe_freed           = 0;
+        uint64_t              last_step_us             = 0;
+        int64_t               kv_restore_high_since_us = 0;
+        llama_qwen4_kv_streamer::stats accum_streamer_stats{};
+        moe_pressure_test_delegate     moe_test_delegate;
+    };
+    mutable std::mutex pressure_stats_mu;
+    kv_pressure_state  kv_pressure;
+
+    class llama_kv_cache * get_attn_kv_cache() const;
+    std::string            resolve_kv_offload_dir() const;
+    size_t                 sync_live_kv_offload_state();
+    bool                   ensure_kv_resident_from_idle_offload();
+    int64_t                run_tier3_moe_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    bool                   is_tier3_moe_shrunk() const;
+
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;
 
@@ -498,7 +545,7 @@ private:
     size_t elastic_compute_lent_bytes = 0;
 
     uint32_t elastic_compute_cap() const;
-    void shrink_elastic_compute(const char * reason, bool restore_chunks = true);
+    size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true);
     friend struct llama_context_test_access;
 
     ggml_backend_t backend_cpu = nullptr;
