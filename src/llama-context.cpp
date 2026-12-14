@@ -564,6 +564,46 @@ llama_context::~llama_context() {
     ggml_opt_free(opt_ctx);
 }
 
+uint32_t llama_context::elastic_compute_cap() const {
+    if (!moe_slots || !moe_slots->chunk_paging_enabled() || cparams.n_ubatch <= 256) {
+        return 0;
+    }
+    const char * env = std::getenv("LLAMA_ELASTIC_COMPUTE_UBATCH");
+    if (!env || !*env) {
+        return 0;
+    }
+    const int val = std::atoi(env);
+    if (val <= 0 || (uint32_t) val >= cparams.n_ubatch) {
+        return 0;
+    }
+    return (uint32_t) val;
+}
+
+void llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks) {
+    if (!elastic_compute_grown && elastic_compute_lent_bytes == 0) {
+        return;
+    }
+    synchronize();
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    if (sched) {
+        const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+    }
+    const size_t lent = elastic_compute_lent_bytes;
+    elastic_compute_lent_bytes = 0;
+    elastic_compute_grown = false;
+    if (restore_chunks && lent > 0 && moe_slots) {
+        const size_t restored = moe_slots->restore_window_slabs(lent);
+        LLAMA_LOG_INFO("%s: elastic compute shrink (%s, restored %.1f / %.1f MiB to chunk_paging)\n",
+                __func__, reason, restored / (1024.0 * 1024.0), lent / (1024.0 * 1024.0));
+    } else {
+        LLAMA_LOG_INFO("%s: elastic compute shrink (%s)\n", __func__, reason);
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -579,6 +619,8 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t ec_cap = elastic_compute_cap();
+    const uint32_t n_tokens_reserve = (ec_cap > 0 && ec_cap < n_tokens) ? ec_cap : n_tokens;
 
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
 
@@ -588,6 +630,11 @@ void llama_context::sched_reserve() {
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+    if (elastic_compute_lent_bytes > 0 && moe_slots) {
+        (void) moe_slots->restore_window_slabs(elastic_compute_lent_bytes);
+        elastic_compute_lent_bytes = 0;
+    }
+    elastic_compute_grown = false;
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -739,14 +786,14 @@ void llama_context::sched_reserve() {
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get(),
+        auto * gf = graph_reserve(n_tokens_reserve, n_seqs, n_tokens_reserve, mctx.get(),
                 model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-                gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
+                gf = graph_reserve(n_tokens_reserve, n_seqs, n_tokens_reserve, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -774,7 +821,7 @@ void llama_context::sched_reserve() {
         //
         // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
         //
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), model.hparams.no_alloc);
+        auto * gf = graph_reserve(n_tokens_reserve, n_seqs, n_tokens_reserve, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
@@ -796,13 +843,13 @@ void llama_context::sched_reserve() {
     if (n_nodes_pp == n_nodes_tg) {
         LLAMA_LOG_INFO("%s: graph nodes  = %d\n", __func__, n_nodes_pp);
     } else {
-        LLAMA_LOG_INFO("%s: graph nodes  = %d (with bs=%d), %d (with bs=1)\n", __func__, n_nodes_pp, n_tokens, n_nodes_tg);
+        LLAMA_LOG_INFO("%s: graph nodes  = %d (with bs=%d), %d (with bs=1)\n", __func__, n_nodes_pp, n_tokens_reserve, n_nodes_tg);
     }
 
     if (n_splits_pp == n_splits_tg) {
         LLAMA_LOG_INFO("%s: graph splits = %d\n", __func__, n_splits_pp);
     } else {
-        LLAMA_LOG_INFO("%s: graph splits = %d (with bs=%d), %d (with bs=1)\n", __func__, n_splits_pp, n_tokens, n_splits_tg);
+        LLAMA_LOG_INFO("%s: graph splits = %d (with bs=%d), %d (with bs=1)\n", __func__, n_splits_pp, n_tokens_reserve, n_splits_tg);
     }
 
     const int64_t t_end_us = ggml_time_us();
@@ -933,8 +980,10 @@ bool llama_context::memory_update(bool optimize) {
 
         const uint32_t n_seqs = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t ec_cap = elastic_compute_cap();
+        const uint32_t n_tokens_reserve = (ec_cap > 0 && ec_cap < n_tokens) ? ec_cap : n_tokens;
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
+        auto * gf = graph_reserve(n_tokens_reserve, n_seqs, n_tokens_reserve, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -1536,6 +1585,7 @@ void llama_context::park_moe_expert_memory() {
     if (!moe_slots) {
         return;
     }
+    shrink_elastic_compute("park_moe_expert_memory", /*restore_chunks=*/false);
     synchronize();
     moe_slots->park_expert_memory();
 }
@@ -1719,15 +1769,15 @@ struct fw_probe_guard {
     bool                    do_sync;
     int64_t                 t0;
     llama_moe_slot_runtime * slots;
-    ggml_backend_sched_t    sched;
+    const ggml_backend_sched_ptr * sched_ptr;
     int                     rows;
     int                     gtype;
     llama_moe_slot_runtime::counters c0;
 
     fw_probe_guard(bool on_, bool do_sync_, llama_moe_slot_runtime * slots_,
-                   ggml_backend_sched_t sched_, int rows_, int gtype_)
+                   const ggml_backend_sched_ptr * sched_ptr_, int rows_, int gtype_)
         : on(on_), do_sync(do_sync_), t0(on_ ? ggml_time_us() : 0), slots(slots_),
-          sched(sched_), rows(rows_), gtype(gtype_), c0{} {
+          sched_ptr(sched_ptr_), rows(rows_), gtype(gtype_), c0{} {
         if (on && slots) {
             c0 = slots->counters_snapshot();
         }
@@ -1737,8 +1787,8 @@ struct fw_probe_guard {
         if (!on) {
             return;
         }
-        if (do_sync && sched) {
-            ggml_backend_sched_synchronize(sched);
+        if (do_sync && sched_ptr && *sched_ptr) {
+            ggml_backend_sched_synchronize(sched_ptr->get());
         }
         const double ms = (ggml_time_us() - t0) / 1000.0;
         if (!slots) {
@@ -1786,7 +1836,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const char * p = std::getenv("LLAMA_FW_PROBE_SYNC");
         return p && *p && *p != '0';
     }();
-    fw_probe_guard fw_guard(fw_probe, fw_probe_sync, moe_slots.get(), sched.get(),
+    fw_probe_guard fw_guard(fw_probe, fw_probe_sync, moe_slots.get(), &sched,
                             (int) ubatch.n_tokens, (int) gtype);
 
     if (mctx) {
@@ -1797,6 +1847,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+    }
+
+    // Elastic HTP compute buffer: keep only a small (~256-token) permanent compute
+    // buffer at idle/decode, temporarily borrowing shrinkable chunk_paging slabs
+    // during wide (>cap) prefill bursts and reclaiming the large compute buffer
+    // immediately once inference returns to <=cap (decode / short prompts).
+    const uint32_t ec_cap = elastic_compute_cap();
+    if (ec_cap > 0) {
+        if (ubatch.n_tokens > ec_cap && !elastic_compute_grown) {
+            synchronize();
+            // Lend ~512 MiB (~10 growth chunks for u1024) so almost all 40 layers keep
+            // >=3 resident chunks (preserving ~95%+ prefill RAM hits on Chunks 1+)
+            // while keeping net burst footprint within the device memory budget.
+            const size_t extra_bytes = (size_t) (cparams.n_ubatch - ec_cap) * 650000ULL;
+            elastic_compute_lent_bytes = moe_slots->release_window_slabs(extra_bytes);
+            elastic_compute_grown = true;
+            LLAMA_LOG_INFO("%s: elastic compute grow for n_tokens=%u (cap=%u, lent %.1f MiB from chunk_paging)\n",
+                    __func__, ubatch.n_tokens, ec_cap, elastic_compute_lent_bytes / (1024.0 * 1024.0));
+        } else if (elastic_compute_grown && ubatch.n_tokens <= ec_cap) {
+            shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
 
@@ -1836,6 +1907,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+            if (elastic_compute_grown) {
+                shrink_elastic_compute("build_graph_failed", /*restore_chunks=*/true);
+            }
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
@@ -1857,6 +1931,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            if (elastic_compute_grown) {
+                shrink_elastic_compute("alloc_graph_failed", /*restore_chunks=*/true);
+            }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -1918,6 +1995,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        if (elastic_compute_grown) {
+            shrink_elastic_compute("graph_compute_failed", /*restore_chunks=*/true);
+        }
         ret = status;
         return nullptr;
     }
@@ -4903,6 +4983,9 @@ size_t llama_context::moe_restore_window_slabs(size_t target_bytes) {
 int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
     if (!moe_slots || moe_slots->decode_in_flight()) {
         return 0;
+    }
+    if (elastic_compute_grown) {
+        shrink_elastic_compute("pressure_step", /*restore_chunks=*/false);
     }
     static const bool timing = [] {
         const char * v = std::getenv("LLAMA_MOE_TIMING");

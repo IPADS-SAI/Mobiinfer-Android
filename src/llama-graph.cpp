@@ -1578,7 +1578,7 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
         const bool use_all =
             llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows) &&
-            moe_slots->prefill_cache_warmed();
+            (moe_slots->prefill_cache_warmed() || ubatch.n_tokens >= 768);
         if (!use_all) {
             if (cur_gate_inp != nullptr) {
                 cur_logits = build_lora_mm(cur_gate_inp, router_input);

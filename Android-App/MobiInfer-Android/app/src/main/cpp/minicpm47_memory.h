@@ -313,27 +313,33 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
 
     const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
     const bool is_q2k_layer = layer0_bytes < 300LL * kMiB;
+    const bool high_budget_16g =
+        !probe.eager_mmproj &&
+        probe.context_size <= 16384 &&
+        (probe.budget_mb >= 12000 || (is_16g_device && probe.budget_mb >= 10200));
 
     // Prefill ubatch / batch / bank count:
-    // - The high-budget non-elastic Qwen4 Q2_K tier reserves u1024/b1024
-    //   with two prefill banks. Short text requests use smaller batches.
-    // - Elastic Qwen4 Q2_K (chunk_paging=1) caps at u256/b512, saving ~302 MiB of
-    //   permanent non-reclaimable HTP compute buffer so co-resident workloads
-    //   retain ~7 more resident MoE chunks.
-    // - Non-Qwen4 Q2_K MoE bundles (Qwen3.5 Q2_K, MiniCPM Q2_K) on >=8 GB budgets
-    //   without eager mmproj also promote to u256/b512 (+54.4% pp1024 prefill on
-    //   vivo SM8850 with zero decode regression; offset by PR #55 skipping unused
-    //   MTP layer 40). Tight budgets (<8 GB) and Q3/Q4/vision keep u128/b512.
+    // - High-budget 16 GB text Qwen4 Q2_K (ctx <= 16K, both elastic chunk_paging=1 and
+    //   non-elastic) unlocks u1024/b1024 with 2 prefill banks (keep u1024 ceiling so
+    //   SM8850 v81 8 MiB VTCM act_f16_cache never spills). Under chunk_paging=1, elastic
+    //   compute reserves 256 tokens permanently, leaving K=4x43 (W=172, ~3.4 GiB reclaimable).
+    // - High-budget 16 GB text Qwen4 Q3_K (ctx <= 16K) unlocks u512/b1024 with 2 prefill
+    //   banks (K=4, ~3.0 GiB reclaimable).
+    // - 32K context, eager mmproj, 12 GB / tight budgets (<10.2 GB), and non-Qwen4 Q2_K
+    //   MoE bundles keep u256/b512 (or u128/b256 on tight budgets) with 1 bank.
     int ubatch = 128;
     int batch = 512;
     int prefill_banks = 1;
     if (probe.is_qwen4) {
-        // Above 16K context (e.g. 32K), cap ubatch to 256 even on non-elastic 16 GB
-        // so Qwen4's F32 QSA attention mask/score scratch buffers ([n_kv, ubatch])
-        // stay ~84 MiB instead of spiking to ~384 MiB at u1024.
-        if (!probe.chunk_paging && is_q2k_layer && probe.context_size <= 16384 &&
-            (probe.budget_mb >= 12000 || (is_16g_device && probe.budget_mb >= 10200))) {
+        // Above 16K context (e.g. 32K), cap ubatch to 256 even on 16 GB so Qwen4's
+        // F32 QSA attention mask/score scratch buffers ([n_kv, ubatch]) stay ~84 MiB
+        // instead of spiking to ~384 MiB at u1024.
+        if (is_q2k_layer && high_budget_16g) {
             ubatch = 1024;
+            batch = 1024;
+            prefill_banks = 2;
+        } else if (!is_q2k_layer && high_budget_16g) {
+            ubatch = 512;
             batch = 1024;
             prefill_banks = 2;
         } else if ((is_q2k_layer && probe.budget_mb >= 8000) || probe.budget_mb >= 10000) {
@@ -361,7 +367,12 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
         ? (layer0_bytes * (int64_t) prefill_banks)
         : 0;
-    const int64_t compute_bytes = (int64_t) ubatch * 1237320LL;
+    // Under chunk_paging with wide prefill (ubatch > 256), LLAMA_ELASTIC_COMPUTE_UBATCH=256
+    // reserves only a 256-token (~308 MiB) permanent HTP compute buffer at idle/decode and
+    // temporarily borrows shrinkable growth chunks during >256-token prefill bursts,
+    // preserving a wide decode window (W~168-172 on 16 GB Qwen4 Q2_K) with zero decode regression.
+    const int resident_compute_ubatch = (probe.chunk_paging && ubatch > 256) ? 256 : ubatch;
+    const int64_t compute_bytes = (int64_t) resident_compute_ubatch * 1237320LL;
     const int64_t rs_bytes = probe.is_qwen4
         ? ((int64_t) std::max(1, eff_draft) * 48234496LL)
         : 173015040LL;
@@ -370,10 +381,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         const int64_t base_4k_f16_kv = 4096LL * moe_kv_bytes_per_token(probe, /*target_q8_0=*/false);
         const int64_t target_kv = (int64_t) probe.context_size * moe_kv_bytes_per_token(probe, probe.kv_q8_0);
         const int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
-        // Attention KQ mask ([n_kv, ubatch] F16) plus Qwen4 QSA F32 mask/score working tensors.
+        // Attention KQ mask ([n_kv, ubatch] F16) plus Qwen4 QSA F32 mask/score working tensors
+        // live inside the sched compute buffer, whose resident allocation uses resident_compute_ubatch.
         const int64_t extra_tokens = (int64_t) probe.context_size - 4096LL;
         const int64_t mask_bytes_per_tok_row = probe.is_qwen4 ? 12LL : 2LL;
-        const int64_t extra_mask_bytes = extra_tokens * (int64_t) ubatch * mask_bytes_per_tok_row;
+        const int64_t extra_mask_bytes = extra_tokens * (int64_t) resident_compute_ubatch * mask_bytes_per_tok_row;
         extra_ctx_bytes = extra_kv_bytes + extra_mask_bytes;
     }
     const int64_t kv_rt_bytes = 440401920LL + extra_ctx_bytes;

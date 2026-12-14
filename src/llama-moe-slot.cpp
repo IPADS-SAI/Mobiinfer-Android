@@ -11450,7 +11450,7 @@ struct llama_moe_slot_runtime::impl {
 
     int prefill_warm_rows() const {
         const char * value = std::getenv("LLAMA_MOE_PREFILL_WARM_ROWS");
-        return value ? std::max(0, std::min(256, std::atoi(value))) : (default_global ? 8 : 0);
+        return value ? std::max(0, std::min(1024, std::atoi(value))) : (default_global ? 8 : 0);
     }
 
     // Preserve recently used prefill experts in the physically separate decode
@@ -11519,12 +11519,65 @@ struct llama_moe_slot_runtime::impl {
         }
 
         const int64_t start = now_ns();
-        std::vector<uint8_t> seen((size_t) n_expert, 0);
         std::vector<prewarm_place> placed;
         size_t copied = 0, verified = 0;
         const bool verify = verify_slot_enabled();
         const char * rank_order = std::getenv("LLAMA_MOE_PREFILL_WARM_RANK_FIRST");
         const bool rank_first = rank_order && *rank_order && *rank_order != '0';
+        struct warm_cand {
+            int32_t expert;
+            int32_t src_slot;
+            uint32_t freq;
+            uint32_t rank_score;
+            int32_t last_row;
+        };
+        std::vector<warm_cand> cands;
+        cands.reserve((size_t) std::min(n_expert, std::max(capacity, 1)));
+        if (n_rows >= 512) {
+            // Wide prefill chunk: rank experts by frequency across all `rows`
+            // (breaking ties by higher-rank weight, then recency) so subsequent
+            // chunks maximize RAM hits and steady-state decode starts hot.
+            std::vector<warm_cand> stats_by_exp((size_t) n_expert, { -1, -1, 0, 0, -1 });
+            const int row_begin = n_rows - rows;
+            for (int row = row_begin; row < n_rows; ++row) {
+                const size_t row_base = (size_t) row * ranks;
+                for (size_t rank = 0; rank < ranks; ++rank) {
+                    const size_t index = row_base + rank;
+                    const int32_t expert = experts[index];
+                    if (expert < 0 || expert >= n_expert) continue;
+                    auto & st_e = stats_by_exp[(size_t) expert];
+                    st_e.expert = expert;
+                    st_e.src_slot = slots[index];
+                    st_e.freq += 1;
+                    st_e.rank_score += (uint32_t) (ranks - rank);
+                    st_e.last_row = row;
+                }
+            }
+            for (const auto & st_e : stats_by_exp) {
+                if (st_e.freq > 0) {
+                    cands.push_back(st_e);
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const warm_cand & a, const warm_cand & b) {
+                if (a.freq != b.freq) return a.freq > b.freq;
+                if (a.rank_score != b.rank_score) return a.rank_score > b.rank_score;
+                if (a.last_row != b.last_row) return a.last_row > b.last_row;
+                return a.expert < b.expert;
+            });
+        } else {
+            // Slot selection only: required experts and routing weights are unchanged.
+            // Default traversal preserves the previous reverse-row order exactly.
+            std::vector<uint8_t> seen((size_t) n_expert, 0);
+            for (size_t candidate = 0; candidate < (size_t) rows * ranks; ++candidate) {
+                const int row = n_rows - 1 - (int) (rank_first ? candidate % rows : candidate / ranks);
+                const size_t rank = rank_first ? candidate / rows : candidate % ranks;
+                const size_t index = (size_t) row * ranks + rank;
+                const int32_t expert = experts[index];
+                if (expert < 0 || expert >= n_expert || seen[(size_t) expert]) continue;
+                seen[(size_t) expert] = 1;
+                cands.push_back({ expert, slots[index], 1, 0, row });
+            }
+        }
         struct warm_job {
             int expert;
             int src_slot;
@@ -11535,16 +11588,10 @@ struct llama_moe_slot_runtime::impl {
         std::vector<warm_job> jobs;
         jobs.reserve((size_t) capacity);
         int32_t next_warm_slot = 0;
-        // Slot selection only: required experts and routing weights are unchanged.
-        // Default traversal preserves the previous reverse-row order exactly.
-        for (size_t candidate = 0; candidate < (size_t) rows * ranks &&
-                (int) placed.size() < capacity; ++candidate) {
-                const int row = n_rows - 1 - (int) (rank_first ? candidate % rows : candidate / ranks);
-                const size_t rank = rank_first ? candidate / rows : candidate % ranks;
-                const size_t index = (size_t) row * ranks + rank;
-                const int expert = experts[index];
-                if (seen[(size_t) expert]) continue;
-                seen[(size_t) expert] = 1;
+        for (const auto & cand : cands) {
+                if ((int) placed.size() >= capacity) break;
+                const int expert = cand.expert;
+                const int src_slot = cand.src_slot;
                 int dst_slot = (int) placed.size();
                 if (st.shared_binding_base) {
                     while (next_warm_slot < capacity && !st.claim_physical_slot(next_warm_slot)) ++next_warm_slot;
@@ -11565,7 +11612,7 @@ struct llama_moe_slot_runtime::impl {
                     trace_managed_claim(st, managed, warm_context);
                 }
                 for (const auto & family : families) {
-                    if (slots[index] < 0 || slots[index] >= family.src->tensor->ne[2]) {
+                    if (src_slot < 0 || src_slot >= family.src->tensor->ne[2]) {
                         if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
                         throw std::runtime_error("prefill warm slot out of range");
                     }
@@ -11580,7 +11627,7 @@ struct llama_moe_slot_runtime::impl {
                         throw std::runtime_error("prefill warm slot out of range");
                     }
                 }
-                jobs.push_back({ expert, slots[index], dst_slot, managed, warm_context });
+                jobs.push_back({ expert, src_slot, dst_slot, managed, warm_context });
                 placed.push_back({ layer, expert, dst_slot });
         }
 
@@ -13276,65 +13323,88 @@ struct llama_moe_slot_runtime::impl {
         const int64_t t0 = now_ns();
         llama_moe_io_span_timing io;
 
-        // a) 离线 tiled 包：每 family 的 tiled 字节数由后端给出；文件里每专家 stride
-        //    必须恰好等于各 family tiled 字节之和，否则不是可合并的布局。
-        const char * packed_dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
-        if (packed_dir && *packed_dir) {
-            using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
-            std::vector<size_t> fam_bytes((size_t) n_fam, 0);
+        const tiled_span & tiled = window_mode ? state.dec_tiled : state.tiled;
+
+        // a) Offline tiled bundle: match read_expert_directv() by keying off
+        //    tiled.stride (covers both manifest-discovered App bundles and
+        //    LLAMA_MOE_HTP_PACKED_DIR).
+        if (tiled.stride) {
+            if (global_slots || (direct_buft && direct_small) ||
+                (tiled.index && verify_crc_enabled()) ||
+                (window_mode && (state.shared_binding_base || k8_view_live((size_t) trace_layer)))) {
+                return false;
+            }
             size_t packed_stride = 0;
             for (int f = 0; f < n_fam; ++f) {
                 const binding & b = bindings[order[(size_t) f]];
-                auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b.tensor->buffer));
-                auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, b.entry->compact_q3k ?
-                    "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert") : nullptr;
-                if (!pack) {
+                if (!b.tiled_bytes) {
                     return false;
                 }
-                const size_t bytes = pack(nullptr, nullptr, b.tensor->type, b.tensor->ne[0], b.tensor->ne[1]);
-                if (!bytes) {
-                    return false;
-                }
-                fam_bytes[(size_t) f] = bytes;
-                packed_stride += bytes;
+                packed_stride += b.tiled_bytes;
             }
-            // 注意：tiled 包的每专家文件 stride = 各 family **tiled** 字节之和，
-            // 与 manifest 里的 raw expert_stride（state.*_pack_stride）不是一回事
-            // （Q3_K/Q4_K 的 tiled 尺寸都不同）。单专家路径也是用 packed_stride 算
-            // 文件 offset 的，这里必须一致。
-            if (packed_stride == 0) {
+            if (packed_stride != tiled.stride) {
                 return false;
             }
             for (int e = 0; e < k; ++e) {
+                const int32_t slot_use = items[e].slot;
                 for (int f = 0; f < n_fam; ++f) {
                     const binding & b = bindings[order[(size_t) f]];
-                    iov.push_back({ (uint8_t *) b.tensor->data + (size_t) items[e].slot * fam_bytes[(size_t) f],
-                                    fam_bytes[(size_t) f] });
-                    total += fam_bytes[(size_t) f];
+                    ggml_tensor * target = b.tensor;
+                    int32_t local_slot = slot_use;
+                    if (window_mode) {
+                        const int fam0 = (order[(size_t) f] < state.dec_bind_fams.size())
+                            ? state.dec_bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
+                        auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) trace_layer, fam0) : nullptr;
+                        if (vp && vp->size() == (size_t) this->k8_backings && (*vp)[0] && (*vp)[0]->ne[2] > 0) {
+                            const int per = (int) (*vp)[0]->ne[2];
+                            const int g = slot_use / per;
+                            if (g < 0 || g >= this->k8_backings || !(*vp)[(size_t) g] || !(*vp)[(size_t) g]->buffer) {
+                                return false;
+                            }
+                            target = (*vp)[(size_t) g];
+                            local_slot = slot_use % per;
+                        } else {
+                            auto kit = k8_base.find(target);
+                            if (kit != k8_base.end()) {
+                                target = kit->second;
+                            }
+                        }
+                    } else {
+                        auto kit = k8_base.find(target);
+                        if (kit != k8_base.end()) {
+                            target = kit->second;
+                        }
+                    }
+                    if (!target || !target->data || local_slot < 0 || local_slot >= target->ne[2]) {
+                        return false;
+                    }
+                    iov.push_back({ (uint8_t *) target->data + (size_t) local_slot * b.tiled_bytes, b.tiled_bytes });
+                    total += b.tiled_bytes;
                 }
             }
-            const size_t slash = path.find_last_of("/");
-            const std::string packed_path = std::string(packed_dir) + "/" +
-                path.substr(slash == std::string::npos ? 0 : slash + 1);
-            const size_t offset = (size_t) pos0 * packed_stride;
+            const size_t offset = (size_t) pos0 * tiled.stride;
             if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(
                     moe_o_direct(), offset, total)) {
                 return false;   // O_DIRECT 非对齐 -> 调用方逐专家回退（RK-3）
             }
-            const int fd = fd_for(packed_path);
-            readv_span(fd, offset, iov.data(), (int) iov.size(), &io);
+            auto & cached_fd = window_mode ? state.dec_tiled_fd : state.tiled_fd;
+            int packed_fd = cached_fd.load(std::memory_order_acquire);
+            if (packed_fd < 0) {
+                packed_fd = fd_for(tiled.path);
+                cached_fd.store(packed_fd, std::memory_order_release);
+            }
+            readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
 #if defined(__linux__)
             const char * drop_pages = std::getenv("LLAMA_MOE_DROP_CACHED_EXPERT_PAGES");
             if (window_mode && drop_pages && *drop_pages != '0') {
-                const int advice_error = posix_fadvise(fd, offset, packed_stride * (off_t) k, POSIX_FADV_DONTNEED);
+                const int advice_error = posix_fadvise(packed_fd, offset, (off_t) total, POSIX_FADV_DONTNEED);
                 if (advice_error) {
                     moe_log("expert page-cache advice failed: %s", std::strerror(advice_error));
                 }
             }
 #endif
             if (verify_slot_enabled() &&
-                !verify_slot_bytes(packed_path, offset, iov.data(), (int) iov.size())) {
+                !verify_slot_bytes(tiled.path, offset, iov.data(), (int) iov.size())) {
                 throw std::runtime_error("offline tiled merged expert slot verification failed");
             }
             out.scatter = false;

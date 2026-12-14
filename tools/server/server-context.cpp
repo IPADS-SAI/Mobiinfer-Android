@@ -2753,7 +2753,7 @@ private:
             const int32_t ubatch = llama_n_ubatch(ctx_tgt);
             const int32_t uncached = slot.task->n_tokens() - slot.n_prompt_tokens_cache;
             // Keep the choice for the full request, including the final prompt chunk.
-            const int32_t limit = uncached <= ubatch ? params_base.prefill_short_batch : ubatch;
+            const int32_t limit = uncached <= params_base.prefill_short_batch ? params_base.prefill_short_batch : ubatch;
             if (slot.n_prompt_tokens_processed == 0) {
                 SLT_INF(slot, "adaptive prefill: uncached=%d cached=%d chunk_limit=%d\n",
                         uncached, slot.n_prompt_tokens_cache, limit);
@@ -3506,7 +3506,10 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        // For streaming MoE models, splitting a final <= n_ubatch chunk into a separate
+                        // tail pass (e.g. 768 + 256) adds an entire redundant 40-layer UFS expert sweep;
+                        // multi-chunk prompts still create a checkpoint before their final chunk below.
+                        if (do_checkpoint && params_base.moe_experts.empty()) {
                             const int tail = std::max(4, prefill_warm_tail());
                             const int checkpoint_offsets[] = {tail + n_ubatch, tail};
 
@@ -3544,8 +3547,11 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints
-                        if (!n_before_user_known && !near_prompt_end) {
+                        // skip ordinary mid-prompt checkpoints; with a single checkpoint slot on
+                        // streaming MoE models, also skip the penultimate near-end checkpoint that
+                        // the final prompt chunk would immediately overwrite.
+                        if (!n_before_user_known &&
+                                (!near_prompt_end || (!params_base.moe_experts.empty() && params_base.n_ctx_checkpoints <= 1))) {
                             do_checkpoint = false;
                         }
                     }
