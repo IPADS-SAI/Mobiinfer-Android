@@ -26,6 +26,8 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include <pthread.h>
+#include <sched.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -56,6 +58,97 @@ static bool env_flag_enabled(const char * name) {
     const char * v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
 }
+
+#ifdef __ANDROID__
+// Detect heterogeneous non-prime cores (e.g. cpu0..5 on 6+2 Snapdragon SoCs)
+// so MobiInfer's background HTP dispatch/poll & CPU helper threads leave prime
+// cores dedicated to foreground UI and co-resident app rendering.
+struct NonPrimeCpuTopology {
+    bool cpumask[GGML_MAX_N_THREADS] = {false};
+    cpu_set_t set;
+    int non_prime_count = 0;
+
+    NonPrimeCpuTopology() {
+        CPU_ZERO(&set);
+        const long conf_cpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (conf_cpus < 6 || conf_cpus > 64 || conf_cpus > CPU_SETSIZE || conf_cpus > GGML_MAX_N_THREADS) {
+            return;
+        }
+        long freqs[64] = {0};
+        long max_freq = 0;
+        int n_cpus = 0;
+        for (int c = 0; c < (int) conf_cpus; ++c) {
+            char path[128];
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            FILE * fp = std::fopen(path, "rb");
+            if (!fp) continue;
+            long f = 0;
+            if (std::fscanf(fp, "%ld", &f) == 1 && f > 0) {
+                freqs[c] = f;
+                if (f > max_freq) max_freq = f;
+                ++n_cpus;
+            }
+            std::fclose(fp);
+        }
+        // Require frequencies for every configured CPU so transiently offline
+        // prime cores at startup can never be misclassified as homogeneous.
+        if (n_cpus == (int) conf_cpus && max_freq > 0) {
+            for (int c = 0; c < (int) conf_cpus; ++c) {
+                if (freqs[c] > 0 && freqs[c] < max_freq) {
+                    cpumask[c] = true;
+                    CPU_SET(c, &set);
+                    ++non_prime_count;
+                }
+            }
+        }
+    }
+};
+
+static const NonPrimeCpuTopology & get_non_prime_topology() {
+    static const NonPrimeCpuTopology topo;
+    return topo;
+}
+
+static bool pin_non_prime_enabled() {
+    const char * v = std::getenv("LLAMA_MOE_PIN_NON_PRIME");
+    return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0);
+}
+
+static void apply_non_prime_cpumask(common_cpu_params & cp) {
+    if (!pin_non_prime_enabled()) {
+        return;
+    }
+    const auto & topo = get_non_prime_topology();
+    if (topo.non_prime_count < 4) {
+        return;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return;
+    }
+    cpu_set_t effective;
+    CPU_ZERO(&effective);
+    CPU_AND(&effective, &topo.set, &allowed);
+
+    bool merged[GGML_MAX_N_THREADS] = {false};
+    int merged_count = 0;
+    for (int i = 0; i < GGML_MAX_N_THREADS && i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &effective) && (!cp.mask_valid || cp.cpumask[i])) {
+            merged[i] = true;
+            ++merged_count;
+        }
+    }
+    const int min_required = std::max(4, cp.n_threads);
+    if (merged_count < min_required) {
+        return;
+    }
+    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+        cp.cpumask[i] = merged[i];
+    }
+    cp.mask_valid = true;
+}
+#endif
 
 // Hexagon HTP FLASH_ATTN_EXT (HMX & HVX), SET_ROWS, GET_ROWS, and HADAMARD
 // natively accelerate F16 and Q8_0 KV caches; Q4_0 is unsupported on HTP.
@@ -109,6 +202,8 @@ static void unset_managed_elastic_envs() {
         "LLAMA_DFLASH_DEFER_PROCESS",
         "LLAMA_MOE_SPEC_DEMOTE",
         "LLAMA_GRAPH_CACHE_SIZE",
+        "LLAMA_MOE_PIN_NON_PRIME",
+        "LLAMA_MOE_IO_NICE",
     };
     for (const char * name : kManagedElasticEnvs) {
         unsetenv(name);
@@ -807,6 +902,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override("debug.mobiinfer.dflash_defer_process", "LLAMA_DFLASH_DEFER_PROCESS");
     apply_debug_env_override("debug.mobiinfer.moe_spec_demote", "LLAMA_MOE_SPEC_DEMOTE");
     apply_debug_env_override("debug.mobiinfer.graph_cache_size", "LLAMA_GRAPH_CACHE_SIZE");
+    apply_debug_env_override("debug.mobiinfer.pin_non_prime", "LLAMA_MOE_PIN_NON_PRIME");
+    apply_debug_env_override("debug.mobiinfer.io_nice", "LLAMA_MOE_IO_NICE");
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
     bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
 
@@ -1153,6 +1250,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 #endif
     p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
     p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
+#ifdef __ANDROID__
+    apply_non_prime_cpumask(p.cpuparams);
+    apply_non_prime_cpumask(p.cpuparams_batch);
+#endif
     p.mmproj_use_gpu = impl->vision_htp;
     if (impl->vision_htp) {
         // Pin vision explicitly to HTP0 so a co-registered Vulkan GPU never steals
@@ -1176,6 +1277,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             p.speculative.draft.n_max = resolved_n_max;
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
             p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
+#ifdef __ANDROID__
+            apply_non_prime_cpumask(p.speculative.draft.cpuparams);
+            apply_non_prime_cpumask(p.speculative.draft.cpuparams_batch);
+#endif
             LOGi("MoE runtime: speculative type = draft-mtp (target MTP head, no draft model, n_max=%d)",
                  p.speculative.draft.n_max);
         } else if (!resolved_draft_path.empty()) {
@@ -1248,6 +1353,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             }
             p.speculative.draft.cpuparams.n_threads = p.speculative.draft.cpuparams_batch.n_threads = 4;
             p.speculative.draft.cpuparams.poll = p.speculative.draft.cpuparams_batch.poll = cpu_poll;
+#ifdef __ANDROID__
+            apply_non_prime_cpumask(p.speculative.draft.cpuparams);
+            apply_non_prime_cpumask(p.speculative.draft.cpuparams_batch);
+#endif
             LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f)",
                  resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min);
         }
@@ -1737,6 +1846,27 @@ bool MoeRuntime::start() {
              window.pool_bytes / 1024.0 / 1024.0, (unsigned long long) window.generation);
     }
     impl->worker = std::thread([this] {
+#ifdef __ANDROID__
+        pthread_setname_np(pthread_self(), "mobiinfer-infer");
+        if (pin_non_prime_enabled()) {
+            const auto & topo = get_non_prime_topology();
+            if (topo.non_prime_count >= 4) {
+                cpu_set_t allowed;
+                CPU_ZERO(&allowed);
+                if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+                    cpu_set_t effective;
+                    CPU_ZERO(&effective);
+                    CPU_AND(&effective, &topo.set, &allowed);
+                    const int eff_count = CPU_COUNT(&effective);
+                    if (eff_count >= 4) {
+                        const int rc = sched_setaffinity(0, sizeof(effective), &effective);
+                        LOGi("MoE runtime: inference worker pinned to %d non-prime CPUs (rc=%d)",
+                             eff_count, rc);
+                    }
+                }
+            }
+        }
+#endif
         try {
             impl->server->start_loop();
         } catch (const std::exception & e) {

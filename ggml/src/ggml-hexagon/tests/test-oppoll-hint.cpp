@@ -217,6 +217,73 @@ int main() {
     expect_graph("Qwen3-MoE 128-token prefill", {prefill128[0], prefill128[1], prefill128[2], prefill128[3]}, false);
     expect_graph("Qwen3-MoE 1-token draft decode", {draft1[0], draft1[1], draft1[2]}, true);
 
+    // ---------------------------------------------------------------------
+    // ggml_hexagon_bw_decode_hint: Qwen4/Qwen3.5 hybrid + DFlash2 decode vs prefill
+    // ---------------------------------------------------------------------
+    {
+        ggml_hexagon_bw_decode_hint h;
+        const int64_t w2d[4]  = {2048, 2048, 1, 1};
+        const int64_t a6[4]   = {2048, 6, 1, 1};
+        const int64_t a1[4]   = {2048, 1, 1, 1};
+        const int64_t w3d[4]  = {128, 64, 32, 1};   // 3D batched GDN/indexer weight
+        const int64_t a3d[4]  = {128, 24, 32, 1};   // 4 heads * 6 tokens, 32 streams
+        const int64_t ex1[4]  = {512, 8, 6, 1};
+        const int64_t ids6[4] = {8, 6, 1, 1};
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a6, nullptr);
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w3d, a3d, nullptr); // skipped (3D)
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT_ID, w2d, ex1, ids6);
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a1, nullptr);  // 1-row lm_head
+        expect(h.is_decode(), true, "bw_decode: Qwen4 6-row verify + 3D indexer + 1-row lm_head -> decode");
+    }
+    {
+        // DFlash2 draft mixes 5-row target ctx projection with 8-row block projection.
+        ggml_hexagon_bw_decode_hint h;
+        const int64_t w2d[4] = {2048, 2048, 1, 1};
+        const int64_t a5[4]  = {2048, 5, 1, 1};
+        const int64_t a8[4]  = {2048, 8, 1, 1};
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a5, nullptr);
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a8, nullptr);
+        expect(h.is_decode(), true, "bw_decode: DFlash2 mixed 5+8 rows -> decode");
+    }
+    {
+        // 128-token prefill must still be guarded (is_decode == false).
+        ggml_hexagon_bw_decode_hint h;
+        const int64_t w2d[4]    = {2048, 2048, 1, 1};
+        const int64_t a128[4]   = {2048, 128, 1, 1};
+        const int64_t ex128[4]  = {512, 8, 128, 1};
+        const int64_t ids128[4] = {8, 128, 1, 1};
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a128, nullptr);
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT_ID, w2d, ex128, ids128);
+        expect(h.is_decode(), false, "bw_decode: 128-token prefill -> guarded");
+    }
+    {
+        // Even one 16-row prefill node mixed with 1-row lm_head must be guarded.
+        ggml_hexagon_bw_decode_hint h;
+        const int64_t w2d[4] = {2048, 2048, 1, 1};
+        const int64_t a16[4] = {2048, 16, 1, 1};
+        const int64_t a1[4]  = {2048, 1, 1, 1};
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a16, nullptr);
+        ggml_hexagon_bw_decode_add_node(h, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, a1, nullptr);
+        expect(h.is_decode(), false, "bw_decode: 16-row prefill + 1-row lm_head -> guarded");
+    }
+    {
+        // Null or non-positive src1 dims must conservatively guard (is_decode == false).
+        ggml_hexagon_bw_decode_hint h1;
+        const int64_t w2d[4] = {2048, 2048, 1, 1};
+        ggml_hexagon_bw_decode_add_node(h1, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, nullptr, nullptr);
+        expect(h1.is_decode(), false, "bw_decode: null src1_ne -> guarded");
+
+        ggml_hexagon_bw_decode_hint h2;
+        const int64_t bad_ne2[4] = {2048, 4, 0, 1};
+        ggml_hexagon_bw_decode_add_node(h2, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, bad_ne2, nullptr);
+        expect(h2.is_decode(), false, "bw_decode: non-positive src1 ne[2] -> guarded");
+
+        ggml_hexagon_bw_decode_hint h3;
+        const int64_t bad_ne3[4] = {2048, 4, 1, -1};
+        ggml_hexagon_bw_decode_add_node(h3, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, w2d, bad_ne3, nullptr);
+        expect(h3.is_decode(), false, "bw_decode: non-positive src1 ne[3] -> guarded");
+    }
+
     if (g_failures != 0) {
         std::printf("oppoll-hint: %d failure(s)\n", g_failures);
         return 1;

@@ -782,6 +782,10 @@ struct ggml_hexagon_session {
 
     // P1-I.1: Per-session adaptive DMA transfer pacing controller
     htp_bw_controller bw_ctrl;
+    bool     bw_decode            = false;
+    bool     open_batch_bw_decode = false;
+    std::unordered_map<uint64_t, uint8_t> batch_bw_decode;
+    int      bw_last_logged_level = 0;
 
     // Host-only RTT trace.  Everything is inert when rtt_enabled == false:
     // no FILE, no ring allocation, no clock_gettime, no fprintf.
@@ -885,8 +889,22 @@ struct ggml_hexagon_session {
     void flush_async();
     void flush_batch(size_t min_ops = 1);
     void flush_peers();
-    void flush_pending(bool all = true);
+    void flush_pending(bool all = true, bool yield_cpu_poll = false);
     bool is_idle() const;
+
+    // Synchronize runtime DMA pacing mode and drop stale decode/logging state on transitions.
+    void sync_bw_mode() {
+        const bool changed = this->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
+        if (changed) {
+            this->bw_decode            = false;
+            this->open_batch_bw_decode = false;
+        }
+        if (!this->bw_ctrl.is_active()) {
+            this->bw_decode            = false;
+            this->open_batch_bw_decode = false;
+            this->bw_last_logged_level = 0;
+        }
+    }
 
     ggml_hexagon_shared_buffer * mmap_tensor(const ggml_tensor * t);
     bool clone_buffer(const ggml_hexagon_shared_buffer*);
@@ -2655,9 +2673,10 @@ void ggml_hexagon_session::flush_async() {
     flush_batch();
 }
 
-void ggml_hexagon_session::flush_pending(bool all) {
+void ggml_hexagon_session::flush_pending(bool all, bool yield_cpu_poll) {
+    const bool sub_yield_poll = yield_cpu_poll || this->bw_ctrl.should_yield_cpu_poll();
     for (auto & sub : this->mdev.sessions) {
-        sub->flush_pending(all);
+        sub->flush_pending(all, sub_yield_poll);
         if (sub->last_error > HTP_STATUS_OK) {
             this->last_error = sub->last_error.load();
         }
@@ -2685,7 +2704,15 @@ void ggml_hexagon_session::flush_pending(bool all) {
             const auto it = this->batch_spin.find(next_seq);
             batch_poll_decode = (it != this->batch_spin.end() && it->second != 0);
         }
-        const uint32_t timeo = ggml_hexagon_oppoll_spin(opt_oppoll, batch_poll_decode) ? 0 : DSPQUEUE_TIMEOUT;
+        bool batch_is_bw_decode = batch_poll_decode;
+        if (this->mdev.idx == 0 && !this->batch_bw_decode.empty()) {
+            const uint64_t next_seq = this->batch_rsp_seq.load() + 1;
+            const auto it = this->batch_bw_decode.find(next_seq);
+            batch_is_bw_decode = (it != this->batch_bw_decode.end() && it->second != 0);
+        }
+        const bool spin_poll = ggml_hexagon_oppoll_spin(opt_oppoll, batch_poll_decode) &&
+                               !(yield_cpu_poll || this->bw_ctrl.should_yield_cpu_poll());
+        const uint32_t timeo = spin_poll ? 0 : DSPQUEUE_TIMEOUT;
 
         // Record the first host poll for the next expected sequence only once;
         // busy polling must not keep overwriting this timestamp.
@@ -2744,14 +2771,26 @@ void ggml_hexagon_session::flush_pending(bool all) {
         // (prefill guard prevents prefill chunks from poisoning the decode baseline;
         // mdev sub-sessions receive pacing flags broadcast from the primary session).
         if (this->mdev.idx == 0) {
-            this->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
+            this->sync_bw_mode();
             if (this->bw_ctrl.is_active()) {
-                this->bw_ctrl.on_batch_complete(rsp.dma_stats, rsp.usecs, batch_poll_decode);
+                this->bw_ctrl.on_batch_complete(rsp.dma_stats, rsp.usecs, batch_is_bw_decode);
+                if (this->bw_ctrl.ddr_level != this->bw_last_logged_level) {
+                    GGML_LOG_INFO("ggml-hex: %s DMA pacing ddr_level %d->%d (fg_ddr=%.1f GB/s dsp_wait=%.1f/%.1f cyc/KiB pace_ap=%u yield_poll=%d)\n",
+                                  this->c_name(), this->bw_last_logged_level, this->bw_ctrl.ddr_level,
+                                  this->bw_ctrl.ewma_fg_ddr_gbps,
+                                  this->bw_ctrl.ewma_dsp_wait_cyc_kb, this->bw_ctrl.dsp_wait_base_cyc_kb,
+                                  this->bw_ctrl.desired_pace_ap(true),
+                                  this->bw_ctrl.should_yield_cpu_poll() ? 1 : 0);
+                    this->bw_last_logged_level = this->bw_ctrl.ddr_level;
+                }
             }
         }
 
         if (!this->batch_spin.empty()) {
             this->batch_spin.erase(rsp.seq);
+        }
+        if (this->mdev.idx == 0 && !this->batch_bw_decode.empty()) {
+            this->batch_bw_decode.erase(rsp.seq);
         }
 
         if (this->rtt_enabled) {
@@ -2828,7 +2867,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     const uint64_t seq = ++this->batch_req_seq;
 
-    this->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
+    this->sync_bw_mode();
     const bool bw_active    = this->bw_ctrl.is_active();
     const bool track_decode = (opt_oppoll == 2) || bw_active;
 
@@ -2841,9 +2880,12 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
             sub->batch_spin[seq] = spin;
         }
     }
+    if (bw_active && this->mdev.idx == 0) {
+        this->batch_bw_decode[seq] = this->bw_decode ? 1 : 0;
+    }
 
-    const uint32_t pace_ap    = bw_active ? this->bw_ctrl.desired_pace_ap(this->poll_decode)    : 0u;
-    const uint32_t pace_flags = bw_active ? this->bw_ctrl.desired_pace_flags(this->poll_decode) : 0u;
+    const uint32_t pace_ap    = bw_active ? this->bw_ctrl.desired_pace_ap(this->bw_decode)    : 0u;
+    const uint32_t pace_flags = bw_active ? this->bw_ctrl.desired_pace_flags(this->bw_decode) : 0u;
 
     op_batch->update_mdev_group(this->mdev.idx);
 
@@ -2862,7 +2904,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
         op_batch->update_mdev_group(sub->mdev.idx);
 
         if (!sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq)) {
-            sub->flush_pending(false);
+            sub->flush_pending(false, this->bw_ctrl.should_yield_cpu_poll());
             sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq);
         }
         sub_req.dma_pace_ap    = pace_ap;
@@ -2898,7 +2940,8 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     // The next ops (if any) still belong to the graph that was just being
     // enqueued, so its combined hint describes the newly opened batch.
-    this->open_batch_poll = this->poll_decode;
+    this->open_batch_poll      = this->poll_decode;
+    this->open_batch_bw_decode = this->bw_decode;
 }
 
 void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
@@ -4015,6 +4058,24 @@ static void ggml_hexagon_oppoll_add_htp_node(ggml_hexagon_oppoll_hint & hint, co
     ggml_hexagon_oppoll_add_node(hint, GGML_HEXAGON_OPPOLL_OP_MUL_MAT, t->src[1]->ne, nullptr);
 }
 
+static void ggml_hexagon_bw_decode_add_htp_node(ggml_hexagon_bw_decode_hint & hint, const htp_opnode & node) {
+    const ggml_tensor * t = node.node;
+    if (t == nullptr || t->src[0] == nullptr || t->src[1] == nullptr) {
+        return;
+    }
+    if (t->op == GGML_OP_MUL_MAT_ID) {
+        const ggml_tensor * ids = t->src[2];
+        ggml_hexagon_bw_decode_add_node(hint, GGML_HEXAGON_OPPOLL_OP_MUL_MAT_ID,
+                                        t->src[0]->ne, t->src[1]->ne, ids ? ids->ne : nullptr);
+        return;
+    }
+    if (t->op != GGML_OP_MUL_MAT) {
+        return;
+    }
+    ggml_hexagon_bw_decode_add_node(hint, GGML_HEXAGON_OPPOLL_OP_MUL_MAT,
+                                    t->src[0]->ne, t->src[1]->ne, nullptr);
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -4116,11 +4177,16 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     // batch in flush_batch), so a 4-row verify graph is classified as decode
     // while a 128-token prefill is classified as non-decode.  A graph with no
     // compute nodes leaves the open batch state untouched.
-    sess->bw_ctrl.sync_mode(g_dma_pace_mode.load(std::memory_order_acquire));
-    if ((opt_oppoll == 2 || sess->bw_ctrl.is_active()) && !nodes_ptr->empty()) {
-        ggml_hexagon_oppoll_hint hint;
+    sess->sync_bw_mode();
+    const bool bw_active = sess->bw_ctrl.is_active();
+    if ((opt_oppoll == 2 || bw_active) && !nodes_ptr->empty()) {
+        ggml_hexagon_oppoll_hint    hint;
+        ggml_hexagon_bw_decode_hint bw_hint;
         for (const auto & node : *nodes_ptr) {
             ggml_hexagon_oppoll_add_htp_node(hint, node);
+            if (bw_active) {
+                ggml_hexagon_bw_decode_add_htp_node(bw_hint, node);
+            }
         }
         bool graph_poll = hint.poll_decode();
         if (sess->op_batch->n_ops > 0) {
@@ -4131,8 +4197,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->poll_decode     = graph_poll;
         sess->open_batch_poll = graph_poll;
         sess->n_tokens        = hint.have_candidate ? (uint32_t) hint.n_tokens : 0;
-        HEX_VERBOSE("ggml-hex: oppoll=%d poll_decode=%d n_tokens=%d\n",
-                    opt_oppoll, sess->poll_decode ? 1 : 0, (int) sess->n_tokens);
+        if (bw_active) {
+            bool graph_bw_decode = bw_hint.is_decode();
+            if (sess->op_batch->n_ops > 0) {
+                graph_bw_decode = graph_bw_decode && sess->open_batch_bw_decode;
+            }
+            sess->bw_decode            = graph_bw_decode;
+            sess->open_batch_bw_decode = graph_bw_decode;
+        } else {
+            sess->bw_decode            = false;
+            sess->open_batch_bw_decode = false;
+        }
+        HEX_VERBOSE("ggml-hex: oppoll=%d poll_decode=%d bw_decode=%d n_tokens=%d\n",
+                    opt_oppoll, sess->poll_decode ? 1 : 0, sess->bw_decode ? 1 : 0, (int) sess->n_tokens);
     }
 
     for (const auto & node : *nodes_ptr) {
