@@ -224,6 +224,8 @@ static void hvx_fast_softmax_f32(const uint8_t * restrict src, uint8_t * restric
     }
 
     sum_vec = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_vec));
+    // Broadcast element 0 so equal inputs across different mod-32 vector slots get bit-identical probabilities.
+    sum_vec = Q6_V_vsplat_R(Q6_R_vextract_VR(sum_vec, 0));
 
     HVX_VectorPred pos_sum   = Q6_Q_vcmp_gt_VwVw(sum_vec, Q6_V_vzero());
     HVX_Vector     v4        = hvx_vec_inverse_f32(sum_vec);

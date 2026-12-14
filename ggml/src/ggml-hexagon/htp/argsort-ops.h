@@ -9,6 +9,116 @@
 #include "hex-fastdiv.h"
 #include "htp-vtcm.h"
 
+// Op variants on HTP_OP_TOP_K selected via op_params[15] (0 = plain TOP_K/ARGSORT).
+// Zero wire-ABI changes: reuses HTP_OP_TOP_K, htp_op_desc::dst[0..1], and htp_sort_kernel_params.
+#define HTP_SORT_VARIANT_NONE          0
+// Fused MoE Router 4->1 (+ optional SCALE):
+//   SOFT_MAX(logits [E, M]) -> TOP_K(probs, k) -> GET_ROWS(probs, idx) -> ROWNORM(cmin, cmax) [* w_scale]
+//   src[0]  = logits [E, M] F32
+//   dsts[0] = topk_idx [k, M] I32
+//   dsts[1] = weights  [k, M] (or [1, k, M]) F32
+//   params[0] = cmin (f32 bits), params[1] = cmax (f32 bits), params[2] = w_scale (f32 bits)
+//   params[3] = HTP_ROUTER_FLAG_* bitmask
+#define HTP_SORT_VARIANT_MOE_ROUTER    1
+// Fused Lookahead Multi-Source TOP_K + CONCAT(dim=0) (+ CONT):
+//   src[0..n_srcs-1] = logits_s [E, M] F32
+//   dsts[0]          = concat_idx [n_srcs * k, M] I32
+//   params[0] = n_srcs (2..HTP_TOP_K_MULTI_MAX_SRCS), params[1] = k_per_src (1..32)
+#define HTP_SORT_VARIANT_MULTI_CONCAT  2
+
+#define HTP_ROUTER_FLAG_NORM           (1u << 0)
+#define HTP_ROUTER_FLAG_SCALE          (1u << 1)
+
+#define HTP_ROUTER_MAX_E               512u
+#define HTP_ROUTER_MAX_K               32u
+#define HTP_ROUTER_CHUNK_MAX_ROWS      128u
+
+#define HTP_TOP_K_MULTI_MAX_SRCS       8u
+#define HTP_TOP_K_MULTI_MAX_ROW_SRCS   128u // caps chunk_rows * n_srcs <= 128 (~256 KiB VTCM max)
+
+struct htp_router_vtcm_layout {
+    size_t   total_bytes;
+    size_t   off_vals;
+    size_t   off_idxs;
+    size_t   off_weights;
+    size_t   off_keys;
+    uint32_t row_stride_elems;
+    uint32_t row_stride_bytes;
+    uint32_t chunk_rows;
+    uint32_t n_hvx;
+};
+
+static inline void htp_router_vtcm_layout_build(
+    struct htp_router_vtcm_layout * L,
+    uint32_t ne00,
+    uint32_t nrows,
+    uint32_t n_hvx) {
+
+    memset(L, 0, sizeof(*L));
+    const uint32_t row_stride_elems = (ne00 + 31u) & ~31u;
+    const uint32_t row_stride_bytes = row_stride_elems * (uint32_t) sizeof(float);
+    const uint32_t chunk_rows       = nrows < HTP_ROUTER_CHUNK_MAX_ROWS ? nrows : HTP_ROUTER_CHUNK_MAX_ROWS;
+    const uint32_t workers          = n_hvx > 0u ? n_hvx : 1u;
+
+    L->row_stride_elems = row_stride_elems;
+    L->row_stride_bytes = row_stride_bytes;
+    L->chunk_rows       = chunk_rows;
+    L->n_hvx            = workers;
+
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_vals,    (size_t) chunk_rows * row_stride_bytes);
+    VTCM_LAYOUT_ALLOC(off, off_idxs,    (size_t) chunk_rows * 128u);
+    VTCM_LAYOUT_ALLOC(off, off_weights, (size_t) chunk_rows * 128u);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_keys, (size_t) workers * row_stride_bytes, ne00 != 256u);
+    L->total_bytes = off;
+}
+
+struct htp_topk_multi_vtcm_layout {
+    size_t   total_bytes;
+    size_t   off_vals;
+    size_t   off_out;
+    size_t   off_keys;
+    size_t   vals_per_src_bytes;
+    uint32_t row_stride_elems;
+    uint32_t row_stride_bytes;
+    uint32_t out_slot_bytes;
+    uint32_t chunk_rows;
+    uint32_t n_srcs;
+    uint32_t n_hvx;
+};
+
+static inline void htp_topk_multi_vtcm_layout_build(
+    struct htp_topk_multi_vtcm_layout * L,
+    uint32_t ne00,
+    uint32_t k_per_src,
+    uint32_t n_srcs,
+    uint32_t nrows,
+    uint32_t n_hvx) {
+
+    memset(L, 0, sizeof(*L));
+    const uint32_t row_stride_elems = (ne00 + 31u) & ~31u;
+    const uint32_t row_stride_bytes = row_stride_elems * (uint32_t) sizeof(float);
+    const uint32_t max_rows_cap     = (n_srcs > 0u && HTP_TOP_K_MULTI_MAX_ROW_SRCS >= n_srcs)
+                                      ? (HTP_TOP_K_MULTI_MAX_ROW_SRCS / n_srcs) : 1u;
+    const uint32_t chunk_rows       = nrows < max_rows_cap ? nrows : max_rows_cap;
+    const uint32_t out_slot_bytes   = (((n_srcs * k_per_src * (uint32_t) sizeof(int32_t)) + 127u) & ~127u);
+    const uint32_t workers          = n_hvx > 0u ? n_hvx : 1u;
+
+    L->row_stride_elems   = row_stride_elems;
+    L->row_stride_bytes   = row_stride_bytes;
+    L->out_slot_bytes     = out_slot_bytes;
+    L->chunk_rows         = chunk_rows;
+    L->n_srcs             = n_srcs;
+    L->n_hvx              = workers;
+    L->vals_per_src_bytes = (size_t) chunk_rows * row_stride_bytes;
+
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_vals, (size_t) n_srcs * L->vals_per_src_bytes);
+    VTCM_LAYOUT_ALLOC(off, off_out,  (size_t) chunk_rows * out_slot_bytes);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_keys, (size_t) workers * row_stride_bytes, ne00 != 256u);
+    L->total_bytes = off;
+}
+
 struct htp_sort_kernel_params {
     uint32_t n_hvx;
     uint32_t order;             // GGML_SORT_ORDER_ASC (0) or GGML_SORT_ORDER_DESC (1)

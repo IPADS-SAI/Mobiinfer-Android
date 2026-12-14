@@ -2375,6 +2375,9 @@ struct ggml_hexagon_opbatch {
         if (last_node.opcode == HTP_OP_SSM_CONV && try_fuse_concat_cpy_ssm_conv()) {
             return true;
         }
+        if (last_node.opcode == HTP_OP_DIV && try_fuse_moe_router()) {
+            return true;
+        }
 
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
@@ -2494,6 +2497,43 @@ struct ggml_hexagon_opbatch {
         n_ops = start + sub_n;
         sync_op_desc(n_ops - 1);
         HEX_VERBOSE("ggml-hex: %s fused top-k-mask %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_moe_router() {
+        if (n_ops < 4) return false;
+        uint32_t flags_buf[6];
+        const unsigned int start = n_ops > 6u ? (n_ops - 6u) : 0u;
+        const unsigned int count = n_ops - start;
+        for (unsigned int i = 0; i < count; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = count;
+        if (!htp_fusion_try_fuse_moe_router(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused moe-router %s (N=%zu, #%u)\n",
+                    sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
+        return true;
+    }
+
+    bool try_fuse_topk_concat() {
+        if (n_ops < 3) return false;
+        uint32_t flags_buf[3];
+        const unsigned int start = n_ops - 3u;
+        for (unsigned int i = 0; i < 3u; ++i) {
+            flags_buf[i] = h_ops[start + i].flags;
+        }
+        unsigned int sub_n = 3u;
+        if (!htp_fusion_try_fuse_topk_concat(sess, &ops[start], sub_n, flags_buf)) {
+            return false;
+        }
+        n_ops = start + sub_n;
+        sync_op_desc(n_ops - 1);
+        HEX_VERBOSE("ggml-hex: %s fused topk-concat %s (N=%zu, #%u)\n",
                     sess->c_name(), ops[n_ops - 1].name().c_str(), ops[n_ops - 1].fused.size() + 1, n_ops - 1);
         return true;
     }
@@ -3057,6 +3097,10 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
         if (!op_batch->try_fuse_top_k_mask()) {
             op_batch->try_fuse_dflash2_conv();
         }
+    } else if (opt_opfusion && node.opcode == HTP_OP_DIV) {
+        op_batch->try_fuse_moe_router();
+    } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
+        op_batch->try_fuse_topk_concat();
     }
 }
 
@@ -4346,6 +4390,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     if (!sess->op_batch->try_fuse_top_k_mask()) {
                         sess->op_batch->try_fuse_dflash2_conv();
                     }
+                } else if (opt_opfusion && node.opcode == HTP_OP_DIV) {
+                    sess->op_batch->try_fuse_moe_router();
+                } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
+                    sess->op_batch->try_fuse_topk_concat();
                 }
                 ++cursor;
                 continue;
@@ -6498,6 +6546,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_q4_dsp_boundary = getenv("LLAMA_Q4_DSP_BOUNDARY");
     const char * str_q4_boundary_op_mask = getenv("LLAMA_Q4_BOUNDARY_OP_MASK");
     const char * str_fuse_wnorm = getenv("GGML_HEXAGON_FUSE_WNORM");
+    const char * str_fuse_router = getenv("GGML_HEXAGON_FUSE_ROUTER");
     const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
@@ -6599,6 +6648,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         opt_q4_boundary_op_mask = (int) mask;
     }
     opt_fuse_wnorm = str_fuse_wnorm ? atoi(str_fuse_wnorm)                : opt_fuse_wnorm;
+    opt_fuse_router = str_fuse_router ? atoi(str_fuse_router)             : opt_fuse_router;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_opbufstat = str_opbufstat ? (atoi(str_opbufstat) != 0)            : 0;
