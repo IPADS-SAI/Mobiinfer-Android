@@ -15,10 +15,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <sys/system_properties.h>
 #include <unistd.h>
 #include <vector>
 
+#include "android_env_guard.h"
 #include "logging.h"
 #include "chat.h"
 #include "nlohmann/json.hpp"
@@ -96,9 +96,7 @@ static_assert(sizeof(htp_probe::domains_info)     == 24, "fastrpc_domains_info A
 static_assert(sizeof(htp_probe::system_req_payload) == 32, "system_req_payload ABI");
 
 static int detect_htp_sessions(std::string & soc_out) {
-    char soc[PROP_VALUE_MAX] = {0};
-    __system_property_get("ro.soc.model", soc);
-    soc_out = soc;
+    soc_out = mobiinfer::android_prop_get("ro.soc.model");
 
     const char * override = getenv("MOBIINFER_HTP_SESSIONS");
     if (override && *override) {
@@ -110,7 +108,7 @@ static int detect_htp_sessions(std::string & soc_out) {
     // platform we know brings up a second NSP gets two. Everything else
     // (8 Gen 3 / 8 Gen 5 / unknown) stays at one until proven otherwise.
     auto fallback = [&]() -> int {
-        if (strncmp(soc, "SM8750", 6) == 0) {   // Snapdragon 8 Elite (8 Gen 4)
+        if (soc_out.compare(0, 6, "SM8750") == 0) {   // Snapdragon 8 Elite (8 Gen 4)
             return 2;
         }
         return 1;
@@ -238,11 +236,10 @@ static int query_hexagon_gdn_select() {
 // so an unset property is byte-for-byte the pre-bridge path.
 static bool apply_q4_debug_property(const char * property, const char * name,
                                     const char * label) {
-    char value[PROP_VALUE_MAX] = {0};
-    __system_property_get(property, value);
-    const bool on = q4diag::apply_debug_flag(value, name);
+    const std::string value = mobiinfer::android_prop_get(property);
+    const bool on = q4diag::apply_debug_flag(value.c_str(), name);
     LOGi("%s: %s=%s -> %s=%s", label, property,
-         value[0] != '\0' ? value : "(unset)", name, on ? "1" : "(unset)");
+         !value.empty() ? value.c_str() : "(unset)", name, on ? "1" : "(unset)");
     return on;
 }
 
@@ -534,9 +531,7 @@ static bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
 }
 
 static RuntimeBackend resolve_runtime_backend_locked(std::string & desc_out) {
-    char force_prop[PROP_VALUE_MAX] = {0};
-    __system_property_get("debug.mobiinfer.force_backend", force_prop);
-    std::string force(force_prop);
+    std::string force = mobiinfer::android_prop_get("debug.mobiinfer.force_backend");
     std::transform(force.begin(), force.end(), force.begin(), [](unsigned char c) {
         return (char) std::tolower(c);
     });
@@ -676,9 +671,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         if (g_allow_htp) {
             g_htp_sessions = detect_htp_sessions(soc_model);
         } else {
-            char soc_buf[PROP_VALUE_MAX] = {0};
-            __system_property_get("ro.soc.model", soc_buf);
-            soc_model = soc_buf;
+            soc_model = mobiinfer::android_prop_get("ro.soc.model");
             g_htp_sessions = 0;
             LOGi("HTP disabled by Android chipset policy; using Standard GGUF");
         }
@@ -692,9 +685,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // ggml-cpu otherwise defaults KMP_BLOCKTIME=200 ms, which makes 3 OpenMP worker threads
         // busy-spin continuously across HTP+MoE decode (~1.6 CPU cores wasted), starving the
         // MoE pread I/O pool and raising SoC thermals during co-resident workloads.
-        char kmp_bt[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.kmp_blocktime", kmp_bt);
-        const char * kmp_val = kmp_bt[0] != '\0' ? kmp_bt : "0";
+        const std::string kmp_bt = mobiinfer::android_prop_get("debug.mobiinfer.kmp_blocktime");
+        const char * kmp_val = !kmp_bt.empty() ? kmp_bt.c_str() : "0";
         setenv("KMP_BLOCKTIME", kmp_val, 1);
         if (std::strcmp(kmp_val, "0") == 0) {
             setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
@@ -707,14 +699,10 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // Default to polling via the dedicated nonblocking DSP queue API.
         // Read before backend registration, which caches this setting once.
         // adb shell setprop debug.mobiinfer.htp_poll 0 disables polling; restart the App.
-        char poll_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.htp_poll", poll_property);
-        const bool poll = std::strcmp(poll_property, "0") != 0;
+        const bool poll = mobiinfer::android_prop_get("debug.mobiinfer.htp_poll") != "0";
         setenv("GGML_HEXAGON_OPPOLL", poll ? "1" : "0", 1);
         LOGi("HTP response wait: %s", poll ? "poll" : "blocking");
-        char profile_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.htp_profile", profile_property);
-        const bool profile = std::strcmp(profile_property, "1") == 0;
+        const bool profile = mobiinfer::android_prop_get("debug.mobiinfer.htp_profile") == "1";
         setenv("GGML_HEXAGON_PROFILE", profile ? "1" : "0", 1);
         setenv("LLAMA_PROFILE_TARGET", profile ? "1" : "0", 1);
         // Qwen4 rollback experiment toggles.  Default: no property -> native
@@ -722,97 +710,75 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         //   adb shell setprop debug.mobiinfer.qwen4_rs 3
         // and restart the App to select the bounded RS ring; 0 keeps the
         // checkpoint path.  The native code also treats unset as 0.
-        char q4_rs_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.qwen4_rs", q4_rs_property);
-        if (q4_rs_property[0] != '\0') {
-            setenv("LLAMA_QWEN4_RS", q4_rs_property, 1);
-        } else {
-            unsetenv("LLAMA_QWEN4_RS");
-        }
-        LOGi("Qwen4 RS switch: LLAMA_QWEN4_RS=%s", q4_rs_property[0] != '\0' ? q4_rs_property : "(unset)");
-        char q4_ckpt_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.q4_ckpt_trace", q4_ckpt_property);
-        if (q4_ckpt_property[0] != '\0') {
-            setenv("LLAMA_Q4_CKPT_TRACE", q4_ckpt_property, 1);
-        } else {
-            unsetenv("LLAMA_Q4_CKPT_TRACE");
-        }
-        LOGi("Qwen4 ckpt trace: LLAMA_Q4_CKPT_TRACE=%s", q4_ckpt_property[0] != '\0' ? q4_ckpt_property : "(unset)");
+        const std::string q4_rs_property = mobiinfer::android_bridge_prop_to_env(
+                "debug.mobiinfer.qwen4_rs", "LLAMA_QWEN4_RS");
+        LOGi("Qwen4 RS switch: LLAMA_QWEN4_RS=%s", !q4_rs_property.empty() ? q4_rs_property.c_str() : "(unset)");
+        const std::string q4_ckpt_property = mobiinfer::android_bridge_prop_to_env(
+                "debug.mobiinfer.q4_ckpt_trace", "LLAMA_Q4_CKPT_TRACE");
+        LOGi("Qwen4 ckpt trace: LLAMA_Q4_CKPT_TRACE=%s", !q4_ckpt_property.empty() ? q4_ckpt_property.c_str() : "(unset)");
         // Device-reachable graph/recompute/checkpoint accounting.  Off by
         // default; the trace lines go to logcat with tag "Qwen4Trace".
-        char q4_trace_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.q4_trace", q4_trace_property);
-        if (q4_trace_property[0] != '\0') {
-            setenv("LLAMA_Q4_TRACE", q4_trace_property, 1);
-        } else {
-            unsetenv("LLAMA_Q4_TRACE");
-        }
-        LOGi("Qwen4 trace: LLAMA_Q4_TRACE=%s", q4_trace_property[0] != '\0' ? q4_trace_property : "(unset)");
+        const std::string q4_trace_property = mobiinfer::android_bridge_prop_to_env(
+                "debug.mobiinfer.q4_trace", "LLAMA_Q4_TRACE");
+        LOGi("Qwen4 trace: LLAMA_Q4_TRACE=%s", !q4_trace_property.empty() ? q4_trace_property.c_str() : "(unset)");
         q4trace::init_from_env();
         // Logits rollback probe.  Off unless debug.mobiinfer.q4_probe is set.
         // Optional companion properties select the matrix subset and attach the
         // APK/model SHA-256 recorded by the device harness to every probe line.
-        auto q4_env_property = [](const char * property, const char * name) -> std::string {
-            char value[PROP_VALUE_MAX] = {0};
-            __system_property_get(property, value);
-            if (value[0] != '\0') {
-                setenv(name, value, 1);
-            } else {
-                unsetenv(name);
-            }
-            return std::string(value);
-        };
-        q4_env_property("debug.mobiinfer.q4_fused_rs_verify", "LLAMA_Q4_FUSED_RS_VERIFY");
-        q4_env_property("debug.mobiinfer.q4_hc_group_norm", "LLAMA_Q4_HC_GROUP_NORM");
-        const auto q4_target_sync=q4_env_property("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
-        if((q4_target_sync=="0" || q4_target_sync=="1" || q4_target_sync=="2" || q4_target_sync=="3") && q4_trace_property[0]=='1')
+        using mobiinfer::android_bridge_prop_to_env;
+        android_bridge_prop_to_env("debug.mobiinfer.q4_fused_rs_verify", "LLAMA_Q4_FUSED_RS_VERIFY");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_hc_group_norm", "LLAMA_Q4_HC_GROUP_NORM");
+        const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
+        if ((q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
+            !q4_trace_property.empty() && q4_trace_property[0] == '1') {
             setenv("LLAMA_Q4_TARGET_SYNC_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_TARGET_SYNC_DIR");
-        q4_env_property("debug.mobiinfer.q4_fa_fixed_bc", "LLAMA_Q4_FA_FIXED_BC");
-        const auto q4_fa_num=q4_env_property("debug.mobiinfer.q4_fa_numerics", "LLAMA_Q4_FA_NUMERICS");
-        if(q4_fa_num=="1" || q4_fa_num=="2")setenv("LLAMA_Q4_FA_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        } else {
+            unsetenv("LLAMA_Q4_TARGET_SYNC_DIR");
+        }
+        android_bridge_prop_to_env("debug.mobiinfer.q4_fa_fixed_bc", "LLAMA_Q4_FA_FIXED_BC");
+        const auto q4_fa_num = android_bridge_prop_to_env("debug.mobiinfer.q4_fa_numerics", "LLAMA_Q4_FA_NUMERICS");
+        if (q4_fa_num == "1" || q4_fa_num == "2") setenv("LLAMA_Q4_FA_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
         else unsetenv("LLAMA_Q4_FA_NUMERICS_DIR");
-        const auto q4_hc_dump=q4_env_property("debug.mobiinfer.q4_hc_norm_dump", "LLAMA_Q4_HC_NORM_DUMP");
-        if(q4_hc_dump=="1")setenv("LLAMA_Q4_HC_NORM_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
+        const auto q4_hc_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_hc_norm_dump", "LLAMA_Q4_HC_NORM_DUMP");
+        if (q4_hc_dump == "1") setenv("LLAMA_Q4_HC_NORM_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
         else unsetenv("LLAMA_Q4_HC_NORM_DIR");
-        q4_env_property("debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
-        q4_env_property("debug.mobiinfer.q4_verify_slot", "LLAMA_MOE_VERIFY_SLOT");
-        q4_env_property("debug.mobiinfer.q4_dsp_boundary", "LLAMA_Q4_DSP_BOUNDARY");
-        q4_env_property("debug.mobiinfer.q4_boundary_op_mask", "LLAMA_Q4_BOUNDARY_OP_MASK");
-        q4_env_property("debug.mobiinfer.q4_rs_host_buffer", "LLAMA_Q4_RS_HOST_BUFFER");
-        const auto q4_indexer_num = q4_env_property("debug.mobiinfer.q4_indexer_numerics", "LLAMA_Q4_INDEXER_NUMERICS");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_verify_slot", "LLAMA_MOE_VERIFY_SLOT");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_dsp_boundary", "LLAMA_Q4_DSP_BOUNDARY");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_boundary_op_mask", "LLAMA_Q4_BOUNDARY_OP_MASK");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_rs_host_buffer", "LLAMA_Q4_RS_HOST_BUFFER");
+        const auto q4_indexer_num = android_bridge_prop_to_env("debug.mobiinfer.q4_indexer_numerics", "LLAMA_Q4_INDEXER_NUMERICS");
         if (q4_indexer_num == "1" || q4_indexer_num == "2")
             setenv("LLAMA_Q4_INDEXER_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
         else unsetenv("LLAMA_Q4_INDEXER_NUMERICS_DIR");
-        const auto q4_state_dump = q4_env_property("debug.mobiinfer.q4_gdn_state_dump", "LLAMA_Q4_GDN_STATE_DUMP");
+        const auto q4_state_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_gdn_state_dump", "LLAMA_Q4_GDN_STATE_DUMP");
         if (q4_state_dump == "1") setenv("LLAMA_Q4_GDN_STATE_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
         else unsetenv("LLAMA_Q4_GDN_STATE_DIR");
-        q4_env_property("debug.mobiinfer.q4_fa_select", "GGML_HEXAGON_FA_SELECT");
-        q4_env_property("debug.mobiinfer.q4_io_timing", "LLAMA_Q4_IO_TIMING");
-        char q4_dsp_profile_prop[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.q4_dsp_profile", q4_dsp_profile_prop);
-        if (q4_dsp_profile_prop[0] != '\0') {
-            setenv("GGML_HEXAGON_PROFILE", q4_dsp_profile_prop, 1);
+        android_bridge_prop_to_env("debug.mobiinfer.q4_fa_select", "GGML_HEXAGON_FA_SELECT");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_io_timing", "LLAMA_Q4_IO_TIMING");
+        const std::string q4_dsp_profile_prop = mobiinfer::android_prop_get("debug.mobiinfer.q4_dsp_profile");
+        if (!q4_dsp_profile_prop.empty()) {
+            setenv("GGML_HEXAGON_PROFILE", q4_dsp_profile_prop.c_str(), 1);
         }
-        if (std::strcmp(q4_dsp_profile_prop, "1") == 0) {
+        if (q4_dsp_profile_prop == "1") {
             setenv("LLAMA_Q4_DSP_PROFILE_PATH", "/data/user/0/com.mobiinfer.demo/files/q4-ops.tsv", 1);
         } else {
             unsetenv("LLAMA_Q4_DSP_PROFILE_PATH");
         }
-        q4_env_property("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
-        q4_env_property("debug.mobiinfer.qwen4_ple_hoist", "LLAMA_QWEN4_PLE_HOIST");
-        q4_env_property("debug.mobiinfer.gallocr_fusion_layout", "GGML_GALLOCR_FUSION_LAYOUT");
-        q4_env_property("debug.mobiinfer.gallocr_ssm_conv", "GGML_GALLOCR_FUSION_SSM_CONV");
-        q4_env_property("debug.mobiinfer.hex_opfusion", "GGML_HEXAGON_OPFUSION");
-        q4_env_property("debug.mobiinfer.hex_4row", "GGML_HEXAGON_4ROW");
-        q4_env_property("debug.mobiinfer.hmx_smallm_pipe", "GGML_HEXAGON_HMX_SMALLM_PIPELINE");
-        q4_env_property("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
-        const std::string q4_probe       = q4_env_property("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
-        const std::string q4_probe_cases = q4_env_property("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
-        const std::string q4_probe_refs  = q4_env_property("debug.mobiinfer.q4_probe_refs",  "LLAMA_Q4_PROBE_REFS");
-        const std::string q4_probe_rep   = q4_env_property("debug.mobiinfer.q4_probe_repeat","LLAMA_Q4_PROBE_REPEAT");
-        const std::string q4_apk_sha     = q4_env_property("debug.mobiinfer.q4_apk_sha",     "LLAMA_Q4_APK_SHA256");
-        const std::string q4_model_sha   = q4_env_property("debug.mobiinfer.q4_model_sha",   "LLAMA_Q4_MODEL_SHA256");
+        android_bridge_prop_to_env("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
+        android_bridge_prop_to_env("debug.mobiinfer.qwen4_ple_hoist", "LLAMA_QWEN4_PLE_HOIST");
+        android_bridge_prop_to_env("debug.mobiinfer.gallocr_fusion_layout", "GGML_GALLOCR_FUSION_LAYOUT");
+        android_bridge_prop_to_env("debug.mobiinfer.gallocr_ssm_conv", "GGML_GALLOCR_FUSION_SSM_CONV");
+        android_bridge_prop_to_env("debug.mobiinfer.hex_opfusion", "GGML_HEXAGON_OPFUSION");
+        android_bridge_prop_to_env("debug.mobiinfer.hex_4row", "GGML_HEXAGON_4ROW");
+        android_bridge_prop_to_env("debug.mobiinfer.hmx_smallm_pipe", "GGML_HEXAGON_HMX_SMALLM_PIPELINE");
+        android_bridge_prop_to_env("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
+        const std::string q4_probe       = android_bridge_prop_to_env("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
+        const std::string q4_probe_cases = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
+        const std::string q4_probe_refs  = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_refs",  "LLAMA_Q4_PROBE_REFS");
+        const std::string q4_probe_rep   = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_repeat","LLAMA_Q4_PROBE_REPEAT");
+        const std::string q4_apk_sha     = android_bridge_prop_to_env("debug.mobiinfer.q4_apk_sha",     "LLAMA_Q4_APK_SHA256");
+        const std::string q4_model_sha   = android_bridge_prop_to_env("debug.mobiinfer.q4_model_sha",   "LLAMA_Q4_MODEL_SHA256");
         LOGi("Qwen4 probe: LLAMA_Q4_PROBE=%s cases=%s refs=%s repeat=%s",
              q4_probe.empty() ? "(unset)" : q4_probe.c_str(),
              q4_probe_cases.empty() ? "(unset)" : q4_probe_cases.c_str(),
@@ -829,9 +795,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // ggml_backend_load_all_from_path() below: ggml_hexagon_init() caches
         // it once when the HTP backend registers.  Unset/invalid leaves the
         // library default (2 = HMX -> HVX) in place.
-        char q4_gdn_select_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.q4_gdn_select", q4_gdn_select_property);
-        const q4diag::gdn_select_decision q4_gdn = q4diag::resolve_gdn_select(q4_gdn_select_property);
+        const std::string q4_gdn_select_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_gdn_select");
+        const q4diag::gdn_select_decision q4_gdn = q4diag::resolve_gdn_select(q4_gdn_select_property.c_str());
         std::string q4_gdn_env = "(unset, library default 2)";
         if (q4_gdn.set_env) {
             q4_gdn_env = std::to_string(q4_gdn.effective);
@@ -840,34 +805,33 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             unsetenv("GGML_HEXAGON_GDN_SELECT");
         }
         LOGi("Qwen4 GDN select: debug.mobiinfer.q4_gdn_select=%s -> GGML_HEXAGON_GDN_SELECT=%s effective=%d (%s)%s",
-             q4_gdn_select_property[0] != '\0' ? q4_gdn_select_property : "(unset)",
+             !q4_gdn_select_property.empty() ? q4_gdn_select_property.c_str() : "(unset)",
              q4_gdn_env.c_str(), q4_gdn.effective, q4diag::gdn_select_mode(q4_gdn.effective),
-             (q4_gdn_select_property[0] != '\0' && !q4_gdn.valid) ? " [invalid value, using library default]" : "");
+             (!q4_gdn_select_property.empty() && !q4_gdn.valid) ? " [invalid value, using library default]" : "");
         // HMX availability needs a live HTP session; ggml-hex logs it right
         // after htp_iface_hwinfo() at session open (search "Q4 GDN select").
-        char q4_force_ckpt_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.q4_force_ckpt", q4_force_ckpt_property);
-        const bool q4_force_ckpt = q4diag::parse_force_ckpt(q4_force_ckpt_property);
+        const std::string q4_force_ckpt_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_force_ckpt");
+        const bool q4_force_ckpt = q4diag::parse_force_ckpt(q4_force_ckpt_property.c_str());
         if (q4_force_ckpt) {
             setenv("LLAMA_Q4_FORCE_CKPT", "1", 1);
         } else {
             unsetenv("LLAMA_Q4_FORCE_CKPT");
         }
         LOGi("Qwen4 force checkpoint: debug.mobiinfer.q4_force_ckpt=%s -> LLAMA_Q4_FORCE_CKPT=%s",
-             q4_force_ckpt_property[0] != '\0' ? q4_force_ckpt_property : "(unset)",
+             !q4_force_ckpt_property.empty() ? q4_force_ckpt_property.c_str() : "(unset)",
              q4_force_ckpt ? "1" : "(unset)");
         // Default-off rollback-plane readback.  Native code reads the env once
         // (src/q4-rs-dump.h); unset/0 leaves every dump path compiled but idle.
-        char q4_rs_dump_property[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.q4_rs_dump", q4_rs_dump_property);
-        if (q4_rs_dump_property[0] != '\0' && std::strcmp(q4_rs_dump_property, "0") != 0) {
+        const std::string q4_rs_dump_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_rs_dump");
+        const bool q4_rs_dump = !q4_rs_dump_property.empty() && q4_rs_dump_property != "0";
+        if (q4_rs_dump) {
             setenv("LLAMA_Q4_RS_DUMP", "1", 1);
         } else {
             unsetenv("LLAMA_Q4_RS_DUMP");
         }
         LOGi("Qwen4 RS dump: debug.mobiinfer.q4_rs_dump=%s -> LLAMA_Q4_RS_DUMP=%s",
-             q4_rs_dump_property[0] != '\0' ? q4_rs_dump_property : "(unset)",
-             (q4_rs_dump_property[0] != '\0' && std::strcmp(q4_rs_dump_property, "0") != 0) ? "1" : "(unset)");
+             !q4_rs_dump_property.empty() ? q4_rs_dump_property.c_str() : "(unset)",
+             q4_rs_dump ? "1" : "(unset)");
         // Default-off speculative-decoder diagnostics.  The env vars are read
         // lazily by common/speculative.cpp (function-local static), so they
         // must be exported here, before the first draft()/accept().  The
@@ -895,25 +859,19 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // mode 0 (off, 0% speed regression); background / multi-window switches
         // to mode 3 (hybrid). Setting debug.mobiinfer.dma_pace_mode pins the
         // mode for benchmarking so Activity lifecycle callbacks do not override it.
-        char dma_pace_prop[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.dma_pace_mode", dma_pace_prop);
-        if (dma_pace_prop[0] != '\0') {
-            setenv("GGML_HEXAGON_DMA_PACE_MODE", dma_pace_prop, 1);
-            g_dma_pace_prop_override.store(true, std::memory_order_release);
-        } else {
-            unsetenv("GGML_HEXAGON_DMA_PACE_MODE");
-            g_dma_pace_prop_override.store(false, std::memory_order_release);
-        }
-        q4_env_property("debug.mobiinfer.dma_pace_l1", "GGML_HEXAGON_DMA_PACE_L1");
-        q4_env_property("debug.mobiinfer.dma_pace_l2", "GGML_HEXAGON_DMA_PACE_L2");
-        q4_env_property("debug.mobiinfer.dma_pace_force", "GGML_HEXAGON_DMA_PACE_FORCE");
-        q4_env_property("debug.mobiinfer.dma_pace_single_flight", "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT");
-        q4_env_property("debug.mobiinfer.dma_pace_auto_max", "GGML_HEXAGON_DMA_PACE_AUTO_MAX");
-        q4_env_property("debug.mobiinfer.dma_pace_auto_thresh", "GGML_HEXAGON_DMA_PACE_AUTO_THRESH");
-        q4_env_property("debug.mobiinfer.dma_pace_hw_l1", "GGML_HEXAGON_DMA_PACE_HW_L1");
-        q4_env_property("debug.mobiinfer.dma_pace_hw_l2", "GGML_HEXAGON_DMA_PACE_HW_L2");
+        const std::string dma_pace_prop = android_bridge_prop_to_env(
+                "debug.mobiinfer.dma_pace_mode", "GGML_HEXAGON_DMA_PACE_MODE");
+        g_dma_pace_prop_override.store(!dma_pace_prop.empty(), std::memory_order_release);
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_l1", "GGML_HEXAGON_DMA_PACE_L1");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_l2", "GGML_HEXAGON_DMA_PACE_L2");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_force", "GGML_HEXAGON_DMA_PACE_FORCE");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_single_flight", "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_auto_max", "GGML_HEXAGON_DMA_PACE_AUTO_MAX");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_auto_thresh", "GGML_HEXAGON_DMA_PACE_AUTO_THRESH");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_hw_l1", "GGML_HEXAGON_DMA_PACE_HW_L1");
+        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_hw_l2", "GGML_HEXAGON_DMA_PACE_HW_L2");
         LOGi("HTP adaptive DMA pacing: debug.mobiinfer.dma_pace_mode=%s (pinned=%d)",
-             dma_pace_prop[0] != '\0' ? dma_pace_prop : "(unset, lifecycle-managed)",
+             !dma_pace_prop.empty() ? dma_pace_prop.c_str() : "(unset, lifecycle-managed)",
              g_dma_pace_prop_override.load(std::memory_order_acquire) ? 1 : 0);
         if (profile) {
             // Keep detailed DSP records in common_log's runtime.log instead of
@@ -1040,16 +998,9 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         const char *path = env->GetStringUTFChars(jexperts_path, nullptr);
         g_experts_path = path;
         env->ReleaseStringUTFChars(jexperts_path, path);
-        setenv("LLAMA_MOE_HTP_PACKED_DIR", g_experts_path.c_str(), 1);
-        setenv("LLAMA_MOE_DECODE_WINDOW", "64", 1);
-        setenv("LLAMA_MOE_WINDOW_MAX_ROWS", "8", 1);
-        setenv("LLAMA_MOE_IO_POOL", "1", 1);
-        setenv("LLAMA_MOE_IO_THREADS", "4", 1);
-        setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1", 1);
-        setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "4", 1);
-        setenv("LLAMA_MOE_PREFILL_WARM_ROWS", "0", 1);
-        model_params.moe_experts_path = g_experts_path.c_str();
-        model_params.moe_slot_bank = 64;
+        // MoeRuntime owns and RAII-guards all LLAMA_MOE_* env vars (including
+        // LLAMA_MOE_HTP_PACKED_DIR and LLAMA_MOE_IO_POOL) so unload / model
+        // switch leaves zero sticky MoE state in the process environment.
         LOGi("MoE expert bundle: %s; using MoE runtime", g_experts_path.c_str());
     } else {
         unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
@@ -1419,11 +1370,9 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
     bool use_q8_kv = [&]() {
-        char kv_prop[PROP_VALUE_MAX] = {0};
-        __system_property_get("debug.mobiinfer.kv_type", kv_prop);
-        if (kv_prop[0] != '\0') {
-            return std::strcmp(kv_prop, "q8_0") == 0 || std::strcmp(kv_prop, "Q8_0") == 0 ||
-                   std::strcmp(kv_prop, "q8") == 0;
+        const std::string kv_prop = mobiinfer::android_prop_get("debug.mobiinfer.kv_type");
+        if (!kv_prop.empty()) {
+            return kv_prop == "q8_0" || kv_prop == "Q8_0" || kv_prop == "q8";
         }
         return moe_should_use_q8_kv(effective_n_ctx, low_vmem);
     }();
@@ -2962,18 +2911,7 @@ Java_com_mobiinfer_demo_LlamaEngine_generateNextToken(
 // Debug runs can override the pressure thresholds without rebuilding
 // (and without faking MemAvailable). Read-only system properties, never stored.
 static int pressure_prop_int(const char * name, int fallback, bool allow_zero = false) {
-#ifdef __ANDROID__
-    char value[PROP_VALUE_MAX] = {0};
-    __system_property_get(name, value);
-    if (value[0] != '\0') {
-        const int parsed = atoi(value);
-        if (allow_zero ? parsed >= 0 : parsed > 0) return parsed;
-    }
-#else
-    (void) name;
-    (void) allow_zero;
-#endif
-    return fallback;
+    return mobiinfer::android_prop_get_int(name, fallback, allow_zero);
 }
 
 // Single-owner pressure controller hand-off.
@@ -3442,9 +3380,10 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
         if (elastic_on || kv_paged_on) {
             const auto outcome = g_moe_runtime->pressureStep(
                     low_mb, high_mb, need_mb, cooldown_ms, (int64_t) requested_at_ms);
-            // Only report executed=1 when elastic resize is active or paged KV trim
-            // actually reclaimed bytes so non-elastic watchers stop polling on idle.
-            values[0] = (outcome.executed && (elastic_on || outcome.delta_bytes > 0)) ? 1 : 0;
+            // Only report executed=1 when elastic resize is active or paged KV
+            // trim/offload/restore actually changed resident bytes so idle
+            // non-elastic watchers avoid spurious work.
+            values[0] = (outcome.executed && (elastic_on || outcome.delta_bytes != 0)) ? 1 : 0;
             values[1] = outcome.busy ? 1 : 0;
             values[2] = outcome.delta_bytes;
             values[3] = (jlong) outcome.stats.window_bytes;
@@ -3532,6 +3471,7 @@ static void unload_native_state() {
     g_experts_path.clear();
     g_loaded_model_path.clear();
     g_loaded_mmproj_path.clear();
+    unsetenv("MTMD_BACKEND_DEVICE");
 }
 
 extern "C"

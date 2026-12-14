@@ -1,0 +1,531 @@
+package com.mobiinfer.demo
+
+import android.util.Log
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.FileReader
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Coordinates Android memory-pressure callbacks, the co-resident `/proc/meminfo`
+ * watcher, and bounded multi-step elastic / KV-offload recovery loops.
+ *
+ * Concurrency guarantees:
+ * - All native pressure steps run exclusively on [ownerDispatcher] (via
+ *   [ownerScope] / `withContext(ownerDispatcher)`), serialized with inference
+ *   and model lifecycle operations.
+ * - Background co-resident polling runs inside a dedicated lifecycle-bound
+ *   [watchScope] (`SupervisorJob + watchDispatcher`) cancelled in [shutdown],
+ *   never in an untracked orphan `CoroutineScope`.
+ * - The multi-step recovery loop in [triggerElasticCheck] stores its [Job]
+ *   handle and is cancelled immediately on [onInferenceStarted], [detach],
+ *   [shutdown], or a superseding check.
+ * - Pressure monitoring activates whenever either Elastic Resize or Paged KV
+ *   is active (`isElasticResizeEnabled() || isKvPagedActive()`), matching the
+ *   native `moe_runtime.cpp` hook condition (`elastic_active || kv_paged_active`).
+ */
+internal class MemoryPressureController(
+    private val ownerDispatcher: CoroutineDispatcher,
+    private val ownerScope: CoroutineScope,
+    private val isNativeLoaded: () -> Boolean,
+    private val isModelReadyState: () -> Boolean,
+    private val isElasticResizeEnabled: () -> Boolean,
+    private val isKvPagedActive: () -> Boolean,
+    private val nativePressureStep: (lowMb: Int, highMb: Int, needMb: Int, cooldownMs: Int, requestedAtMs: Long) -> LongArray,
+    private val nativePressureNotify: (requestedAtMs: Long) -> Unit,
+    private val nativeSetElasticCoResident: (coResident: Boolean) -> Unit,
+    private val nativePressureHandledAtMs: () -> Long,
+    private val nativePressureCancel: () -> Unit,
+    private val nativeMoeStats: () -> String,
+    private val pressureOwner: MoeMemoryPressure.Owner? = null,
+    private val watchDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val readMemAvailableMb: () -> Int = ::readProcMemAvailableMb,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val watchPollIntervalMs: Long = 100L,
+    private val stepCooldownMs: Int = LlamaEngine.PRESSURE_COOLDOWN_MS,
+    private val retryExtraDelayMs: Long = 100L,
+    private val logInfo: (String) -> Unit = { msg -> Log.i(TAG, msg) },
+    private val logWarn: (String, Throwable?) -> Unit = { msg, t ->
+        if (t != null) Log.w(TAG, msg, t) else Log.w(TAG, msg)
+    },
+    private val logError: (String, Throwable?) -> Unit = { msg, t ->
+        if (t != null) Log.e(TAG, msg, t) else Log.e(TAG, msg)
+    },
+) : MoeMemoryPressure.Owner {
+
+    companion object {
+        private const val TAG = "MemoryPressureCtrl"
+
+        internal fun readProcMemAvailableMb(): Int {
+            return try {
+                BufferedReader(FileReader("/proc/meminfo")).use { br ->
+                    repeat(8) {
+                        val line = br.readLine() ?: return -1
+                        if (line.startsWith("MemAvailable:")) {
+                            val parts = line.trim().split(Regex("\\s+"))
+                            val kb = parts.getOrNull(1)?.toLongOrNull() ?: return -1
+                            return (kb / 1024L).toInt()
+                        }
+                    }
+                    -1
+                }
+            } catch (_: Throwable) {
+                -1
+            }
+        }
+    }
+
+    private val watchScope = CoroutineScope(watchDispatcher + SupervisorJob())
+    private val jobLock = Any()
+    private val pressureScheduled = AtomicBoolean(false)
+
+    @Volatile
+    private var pressureEpoch = 0L
+
+    @Volatile
+    private var inferenceActive = false
+
+    @Volatile
+    private var nativeModelReady = false
+
+    @Volatile
+    private var elasticCoResident = false
+
+    @Volatile
+    private var coResidentWatchJob: Job? = null
+
+    @Volatile
+    private var elasticCheckJob: Job? = null
+
+    internal val isWatcherActive: Boolean
+        get() = coResidentWatchJob?.isActive == true
+
+    internal val isElasticCheckActive: Boolean
+        get() = elasticCheckJob?.isActive == true
+
+    internal val isWatchScopeActive: Boolean
+        get() = watchScope.isActive
+
+    internal fun isPressureMonitoringEnabled(): Boolean =
+        isElasticResizeEnabled() || isKvPagedActive()
+
+    override fun onPressureRequested(request: MoePressureRequest) {
+        if (!nativeModelReady) return
+        if (request.reason.actionable) {
+            runCatching { nativePressureNotify(request.requestedAtMs) }
+        }
+        if (!pressureScheduled.compareAndSet(false, true)) return
+        ownerScope.launch {
+            try {
+                consumePendingPressure()
+            } finally {
+                pressureScheduled.set(false)
+            }
+            // Close the narrow lost-wakeup window if another request arrived
+            // between takeIfCurrent() and finally.
+            val pending = MoeMemoryPressure.snapshot().pending
+            if (pending != null && nativeModelReady && !inferenceActive) {
+                onPressureRequested(pending)
+            }
+        }
+    }
+
+    fun onInferenceStarted() {
+        inferenceActive = true
+        cancelElasticCheck()
+    }
+
+    suspend fun onInferenceFinished() {
+        inferenceActive = false
+        runCatching { consumePendingPressure() }
+        if (nativeModelReady && isPressureMonitoringEnabled()) {
+            triggerElasticCheck(elasticCoResident, "post_generate")
+        }
+    }
+
+    suspend fun consumePendingPressure() {
+        if (!nativeModelReady || inferenceActive) return
+        if (!isModelReadyState()) return
+        val epoch = pressureEpoch
+        if (epoch <= 0L) return
+        val request = MoeMemoryPressure.takeIfCurrent(epoch) ?: return
+        if (!request.reason.actionable) {
+            logInfo(
+                "MoE pressure hint consumed without budget action: " +
+                    "id=${request.id} reason=${request.reason} epoch=${request.epoch}"
+            )
+            return
+        }
+        if (!nativeModelReady || inferenceActive) {
+            MoeMemoryPressure.requeue(request)
+            return
+        }
+        val handled = runCatching { nativePressureHandledAtMs() }.getOrDefault(0L)
+        if (handled >= request.requestedAtMs) {
+            logInfo(
+                "MoE pressure request id=${request.id} already handled on the " +
+                    "decode-owner thread (handled_ms=$handled, requested_ms=${request.requestedAtMs})"
+            )
+            return
+        }
+        executePressureStep(request)
+    }
+
+    private fun executePressureStep(request: MoePressureRequest) {
+        val queuedMs = clockMs() - request.requestedAtMs
+        val result = try {
+            nativePressureStep(
+                LlamaEngine.PRESSURE_LOW_MB,
+                LlamaEngine.PRESSURE_HIGH_MB,
+                LlamaEngine.PRESSURE_NEED_MB,
+                stepCooldownMs,
+                request.requestedAtMs,
+            )
+        } catch (e: Throwable) {
+            logError("MoE pressure step failed (id=${request.id})", e)
+            return
+        }
+        if (result.size < 7) {
+            logWarn("MoE pressure step returned malformed result size=${result.size}", null)
+            return
+        }
+        val executed = result[0] == 1L
+        val busy = result[1] == 1L
+        val deltaBytes = result[2]
+        val windowBytes = result[3]
+        val poolBytes = result[4]
+        val fullBytes = result[5]
+        val generation = result[6]
+        val kvTrimmedBytes = if (result.size >= 10) result[7] else 0L
+        val kvOffloadedBytes = if (result.size >= 10) result[8] else 0L
+        val pressureTier = if (result.size >= 10) result[9] else 0L
+        logInfo(
+            "MoE pressure step id=${request.id} epoch=${request.epoch} " +
+                "reason=${request.reason} attempts=${request.attempts} queued_ms=$queuedMs " +
+                "executed=$executed busy=$busy tier=$pressureTier delta_bytes=$deltaBytes " +
+                "kv_trimmed_bytes=$kvTrimmedBytes kv_offloaded_bytes=$kvOffloadedBytes " +
+                "window_bytes=$windowBytes pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation"
+        )
+        if (busy) {
+            MoeMemoryPressure.requeue(request)
+        }
+    }
+
+    private fun logMoeStats(prefix: String) {
+        val stats = try {
+            nativeMoeStats()
+        } catch (e: Throwable) {
+            logWarn("$prefix: nativeMoeStats failed", e)
+            return
+        }
+        logInfo("$prefix: $stats")
+    }
+
+    private fun stopWatcher() {
+        synchronized(jobLock) {
+            coResidentWatchJob?.cancel()
+            coResidentWatchJob = null
+        }
+    }
+
+    private fun cancelElasticCheck() {
+        synchronized(jobLock) {
+            elasticCheckJob?.cancel()
+            elasticCheckJob = null
+        }
+    }
+
+    private fun startOrStopCoResidentWatcher() {
+        val shouldWatch = nativeModelReady && elasticCoResident && isPressureMonitoringEnabled()
+        if (!shouldWatch) {
+            stopWatcher()
+            return
+        }
+        synchronized(jobLock) {
+            if (coResidentWatchJob?.isActive == true) return
+            if (!watchScope.isActive) return
+            coResidentWatchJob = watchScope.launch {
+                val selfJob = coroutineContext[Job]
+                try {
+                    runCoResidentWatchLoop()
+                } finally {
+                    synchronized(jobLock) {
+                        if (coResidentWatchJob === selfJob) {
+                            coResidentWatchJob = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runCoResidentWatchLoop() {
+        val initialElastic = isElasticResizeEnabled()
+        var lastWindowBytes = if (initialElastic) -1L else 0L
+        var lastFullBytes = if (initialElastic) -1L else 0L
+        var lastKvOffloadedBytes = if (initialElastic) -1L else 0L
+        var lastPressureTier = 0L
+        var sawInferenceActive = false
+        var shrinkExhausted = false
+        var shrinkBackoffMs = 0L
+        var shrinkBackoffUntilMs = 0L
+        var growBackoffUntilMs = 0L
+
+        while (kotlinx.coroutines.currentCoroutineContext().isActive &&
+            nativeModelReady &&
+            elasticCoResident &&
+            isPressureMonitoringEnabled()
+        ) {
+            delay(watchPollIntervalMs)
+            if (inferenceActive) {
+                sawInferenceActive = true
+                continue
+            }
+            val elasticEnabled = isElasticResizeEnabled()
+            val kvPagedEnabled = isKvPagedActive()
+            if (sawInferenceActive) {
+                // Refresh snapshot after decode finishes so idle regrowth can see
+                // cache reductions or KV offload performed on the decode worker thread.
+                sawInferenceActive = false
+                lastWindowBytes = if (elasticEnabled) -1L else 0L
+                lastFullBytes = if (elasticEnabled) -1L else 0L
+                lastKvOffloadedBytes = -1L
+                shrinkExhausted = false
+                shrinkBackoffMs = 0L
+                shrinkBackoffUntilMs = 0L
+                growBackoffUntilMs = 0L
+            }
+            val availMb = readMemAvailableMb()
+            if (availMb < 0) continue
+            val nowMs = clockMs()
+            if (availMb >= LlamaEngine.PRESSURE_LOW_MB) {
+                shrinkExhausted = false
+                shrinkBackoffMs = 0L
+                shrinkBackoffUntilMs = 0L
+            }
+            if (availMb < LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB) {
+                growBackoffUntilMs = 0L
+            }
+            val needShrink = availMb < LlamaEngine.PRESSURE_LOW_MB &&
+                !shrinkExhausted &&
+                nowMs >= shrinkBackoffUntilMs &&
+                (lastWindowBytes != 0L || lastPressureTier < 2L)
+            val hasElasticWindowToGrow = elasticEnabled &&
+                (lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
+            val needGrow = availMb >= LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
+                nowMs >= growBackoffUntilMs &&
+                (lastKvOffloadedBytes != 0L || hasElasticWindowToGrow)
+            if (!needShrink && !needGrow) continue
+            val res = withContext(ownerDispatcher) {
+                if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
+                runCatching {
+                    nativePressureStep(
+                        LlamaEngine.PRESSURE_LOW_MB,
+                        LlamaEngine.PRESSURE_HIGH_MB,
+                        LlamaEngine.PRESSURE_NEED_MB,
+                        stepCooldownMs,
+                        nowMs,
+                    )
+                }.getOrNull()
+            } ?: continue
+            if (res.size >= 7) {
+                if (res[0] != 0L) {
+                    val prevTier = lastPressureTier
+                    lastWindowBytes = res[3]
+                    lastFullBytes = res[5]
+                    if (res.size >= 10) {
+                        lastKvOffloadedBytes = res[8]
+                        lastPressureTier = res[9]
+                    } else {
+                        lastKvOffloadedBytes = 0L
+                    }
+                    if (res[2] != 0L) {
+                        val kvTrim = if (res.size >= 10) res[7] else 0L
+                        val kvOff = if (res.size >= 10) res[8] else 0L
+                        val tier = if (res.size >= 10) res[9] else 0L
+                        logInfo(
+                            "MoE co-resident ${watchPollIntervalMs}ms watcher: avail_mb=$availMb tier=$tier " +
+                                "delta_bytes=${res[2]} kv_trim=$kvTrim kv_offload=$kvOff " +
+                                "window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}"
+                        )
+                    }
+                    if (needShrink) {
+                        if (res[2] == 0L && lastPressureTier <= prevTier) {
+                            shrinkBackoffMs = if (shrinkBackoffMs <= 0L) 2000L else minOf(5000L, shrinkBackoffMs * 2L)
+                            shrinkBackoffUntilMs = nowMs + shrinkBackoffMs
+                            if (shrinkBackoffMs >= 5000L) {
+                                shrinkExhausted = true
+                            }
+                        } else {
+                            shrinkBackoffMs = 0L
+                            shrinkBackoffUntilMs = 0L
+                            shrinkExhausted = false
+                        }
+                    } else if (needGrow) {
+                        growBackoffUntilMs = if (res[2] == 0L) {
+                            nowMs + stepCooldownMs + retryExtraDelayMs
+                        } else {
+                            0L
+                        }
+                    }
+                    if (res[5] <= 0L && lastKvOffloadedBytes <= 0L && !kvPagedEnabled) {
+                        // full_bytes <= 0 and no offloaded KV with paged KV off means
+                        // no elastic MoE window or Flash KV offload is active.
+                        break
+                    }
+                } else if (res[1] == 0L) {
+                    if (!kvPagedEnabled) {
+                        // executed=false && busy=false without paged KV means the loaded
+                        // runtime does not support elastic resize (e.g. qwen3moe); stop polling.
+                        break
+                    }
+                    // Under paged KV (without elastic resize), a no-op probe reports
+                    // executed=false && busy=false when no bytes moved; keep watching for
+                    // future pressure changes with standard backoff.
+                    if (needGrow) {
+                        lastKvOffloadedBytes = 0L
+                        growBackoffUntilMs = nowMs + stepCooldownMs + retryExtraDelayMs
+                    } else if (needShrink) {
+                        shrinkBackoffMs = if (shrinkBackoffMs <= 0L) 2000L else minOf(5000L, shrinkBackoffMs * 2L)
+                        shrinkBackoffUntilMs = nowMs + shrinkBackoffMs
+                        if (shrinkBackoffMs >= 5000L) {
+                            shrinkExhausted = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun updateElasticCoResidency(coResident: Boolean) {
+        val changed = elasticCoResident != coResident
+        elasticCoResident = coResident
+        if (isNativeLoaded()) {
+            runCatching { nativeSetElasticCoResident(coResident) }
+        }
+        startOrStopCoResidentWatcher()
+        if (!nativeModelReady || !isPressureMonitoringEnabled()) return
+        if (changed || coResident) {
+            triggerElasticCheck(coResident, if (coResident) "co_resident" else "foreground_resume")
+        }
+    }
+
+    internal fun triggerElasticCheck(coResident: Boolean, tag: String) {
+        if (!nativeModelReady || !isPressureMonitoringEnabled()) return
+        val nowMs = clockMs()
+        if (inferenceActive) {
+            // Active decode/prefill: notify the decode-owner worker safe point.
+            if (coResident) {
+                runCatching { nativePressureNotify(nowMs) }
+            }
+            return
+        }
+        synchronized(jobLock) {
+            elasticCheckJob?.cancel()
+            elasticCheckJob = ownerScope.launch {
+                val selfJob = coroutineContext[Job]
+                try {
+                    runElasticCheckSteps(coResident, tag, nowMs)
+                } finally {
+                    synchronized(jobLock) {
+                        if (elasticCheckJob === selfJob) {
+                            elasticCheckJob = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runElasticCheckSteps(coResident: Boolean, tag: String, nowMs: Long) {
+        if (!nativeModelReady || inferenceActive || !isPressureMonitoringEnabled()) return
+        val lowMb = if (coResident) LlamaEngine.PRESSURE_LOW_MB else LlamaEngine.PRESSURE_STANDALONE_LOW_MB
+        val highMb = if (coResident) LlamaEngine.PRESSURE_HIGH_MB else LlamaEngine.PRESSURE_STANDALONE_HIGH_MB
+        val needMb = if (coResident) LlamaEngine.PRESSURE_NEED_MB else LlamaEngine.PRESSURE_STANDALONE_NEED_MB
+        var result = runCatching {
+            nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, nowMs)
+        }.getOrNull() ?: return
+        val logResult: (LongArray) -> Unit = { r ->
+            if (r.size >= 7 && r[2] != 0L) {
+                val kvTrim = if (r.size >= 10) r[7] else 0L
+                val kvOff = if (r.size >= 10) r[8] else 0L
+                val tier = if (r.size >= 10) r[9] else 0L
+                logInfo(
+                    "MoE elastic check ($tag, coResident=$coResident): tier=$tier " +
+                        "delta_bytes=${r[2]} kv_trim=$kvTrim kv_offload=$kvOff " +
+                        "window_bytes=${r[3]} full_bytes=${r[5]} gen=${r[6]}"
+                )
+            }
+        }
+        logResult(result)
+        // On foreground resume / post-generate, multi-stage reverse restore
+        // (MoE chunks first, then Flash KV back to RAM) needs bounded follow-up
+        // steps separated by stepCooldownMs so standalone regrow completes
+        // fully while idle instead of stopping halfway.
+        if (!coResident && result.size >= 7) {
+            var zeroDeltaStreak = if (result[2] == 0L) 1 else 0
+            val maxSteps = 8
+            for (step in 1..maxSteps) {
+                val moeShrunk = result[5] > 0L && result[3] < result[5]
+                val hasOffloadedKv = result.size >= 10 && result[8] > 0L
+                if (!moeShrunk && !hasOffloadedKv) {
+                    break
+                }
+                if (zeroDeltaStreak >= 2) {
+                    break
+                }
+                delay(stepCooldownMs.toLong() + retryExtraDelayMs)
+                if (!nativeModelReady || inferenceActive || elasticCoResident || !isPressureMonitoringEnabled()) {
+                    return
+                }
+                val retryMs = clockMs()
+                result = runCatching {
+                    nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, retryMs)
+                }.getOrNull() ?: return
+                if (result.size < 7) break
+                logResult(result)
+                zeroDeltaStreak = if (result[2] == 0L) zeroDeltaStreak + 1 else 0
+            }
+        }
+    }
+
+    fun attach() {
+        nativeModelReady = true
+        pressureEpoch = MoeMemoryPressure.attach(pressureOwner ?: this)
+        runCatching { nativeSetElasticCoResident(elasticCoResident) }
+        logInfo("MoE pressure owner attached epoch=$pressureEpoch coResident=$elasticCoResident")
+        logMoeStats("MoE window stats after load")
+        startOrStopCoResidentWatcher()
+        if (elasticCoResident && isPressureMonitoringEnabled()) {
+            triggerElasticCheck(true, "post_load_co_resident")
+        }
+    }
+
+    fun detach() {
+        if (nativeModelReady || pressureEpoch != 0L) {
+            logInfo("MoE pressure owner detach; snapshot=${MoeMemoryPressure.snapshot()}")
+        }
+        nativeModelReady = false
+        pressureEpoch = 0L
+        cancelElasticCheck()
+        stopWatcher()
+        if (isNativeLoaded()) {
+            runCatching { nativePressureCancel() }
+        }
+        MoeMemoryPressure.detach(pressureOwner ?: this)
+    }
+
+    fun shutdown() {
+        detach()
+        watchScope.cancel()
+    }
+}

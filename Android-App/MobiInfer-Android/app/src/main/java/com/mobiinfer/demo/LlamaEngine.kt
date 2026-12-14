@@ -1,8 +1,6 @@
 package com.mobiinfer.demo
 
-import android.app.ActivityManager
 import android.content.Context
-import android.content.SharedPreferences
 import android.os.Build
 import android.util.Log
 import androidx.annotation.Keep
@@ -12,12 +10,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,17 +28,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.FileLock
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.roundToInt
 
 sealed class LlamaState {
     object Uninitialized : LlamaState()
@@ -141,25 +133,10 @@ class LlamaEngine private constructor(
         // chats stable.
         const val DEFAULT_PREDICT_LENGTH = 1024
 
-        const val MODEL_SUBDIR = "models"
+        const val MODEL_SUBDIR = ModelStorage.MODEL_SUBDIR
 
-        private const val PREFS_NAME = "model_prefs"
-        private const val KEY_SELECTED_MODEL = "selected_model_id"
-        // Tracks the built-in default that has already been force-applied so a
-        // changed DEFAULT_MODEL rolls the stored selection forward exactly
-        // once, instead of on every launch (which would clobber a user's
-        // manual choice).
-        private const val KEY_DEFAULT_MODEL_APPLIED = "default_model_applied_id"
-        private const val KEY_IMAGE_MAX_SLICE = "image_max_slice_nums"
-        private const val KEY_IMAGE_SCALE_FACTOR = "image_scale_factor"
-        private const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
-        private const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
-        private const val KEY_CONTEXT_SIZE = "context_size_tokens"
-        private const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
-        private const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
-        const val MIN_MEMORY_BUDGET_MB = 5200
-        const val DEFAULT_MEMORY_BUDGET_MB = 10200
-        private const val MEMORY_RESERVE_MB = 3072
+        const val MIN_MEMORY_BUDGET_MB = ModelPrefsStore.MIN_MEMORY_BUDGET_MB
+        const val DEFAULT_MEMORY_BUDGET_MB = ModelPrefsStore.DEFAULT_MEMORY_BUDGET_MB
 
         // Hard deadlines for the blocking native load path. Mapping the ~19 GB
         // bundle over slow UFS plus DSP setup is normally well under a minute;
@@ -167,12 +144,12 @@ class LlamaEngine private constructor(
         const val LOAD_TIMEOUT_SECONDS = 180L
         const val PREPARE_TIMEOUT_SECONDS = 120L
 
-        const val MIN_CONTEXT_SIZE = 1024
-        const val DEFAULT_CONTEXT_SIZE = 4096
-        const val MAX_CONTEXT_SIZE = 16384
-        const val MAX_LONG_CONTEXT_SIZE = 32768
-        const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
-        const val CONTEXT_SIZE_STEP = 1024
+        const val MIN_CONTEXT_SIZE = ModelPrefsStore.MIN_CONTEXT_SIZE
+        const val DEFAULT_CONTEXT_SIZE = ModelPrefsStore.DEFAULT_CONTEXT_SIZE
+        const val MAX_CONTEXT_SIZE = ModelPrefsStore.MAX_CONTEXT_SIZE
+        const val MAX_LONG_CONTEXT_SIZE = ModelPrefsStore.MAX_LONG_CONTEXT_SIZE
+        const val MAX_ULTRA_LONG_CONTEXT_SIZE = ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE
+        const val CONTEXT_SIZE_STEP = ModelPrefsStore.CONTEXT_SIZE_STEP
 
         // Adaptive DMA transfer pacing modes (P1-I.1):
         //   0 = off (foreground active chat, zero overhead)
@@ -194,305 +171,25 @@ class LlamaEngine private constructor(
         const val PRESSURE_STANDALONE_NEED_MB = 70
         const val PRESSURE_COOLDOWN_MS = 500
 
-        /**
-         * Upper bound for the runtime memory budget on this device.
-         *
-         * The model, vision encoder, context and expert cache all live in this
-         * budget, so we leave a reserve for Android, the UI and the HTP driver.
-         * The product ceiling is 13 decimal GB, including on larger devices.
-         */
-        fun getMaxMemoryBudgetMb(context: Context): Int {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val info = ActivityManager.MemoryInfo()
-            am.getMemoryInfo(info)
-            val totalMb = (info.totalMem / 1_000_000L).toInt()
-            val reserveMb = maxOf(MEMORY_RESERVE_MB, totalMb / 5)
-            val usableMb = ((totalMb - reserveMb) / 100) * 100
-            return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
-        }
+        const val MIN_IMAGE_GEN_SIDE = ModelPrefsStore.MIN_IMAGE_GEN_SIDE
+        const val MAX_IMAGE_GEN_SIDE = ModelPrefsStore.MAX_IMAGE_GEN_SIDE
+        const val IMAGE_GEN_SIDE_STEP = ModelPrefsStore.IMAGE_GEN_SIDE_STEP
+        const val MIN_IMAGE_GEN_STEPS = ModelPrefsStore.MIN_IMAGE_GEN_STEPS
+        const val MAX_IMAGE_GEN_STEPS = ModelPrefsStore.MAX_IMAGE_GEN_STEPS
+        const val DEFAULT_IMAGE_GEN_SIDE = ModelPrefsStore.DEFAULT_IMAGE_GEN_SIDE
+        const val DEFAULT_IMAGE_GEN_STEPS = ModelPrefsStore.DEFAULT_IMAGE_GEN_STEPS
+        const val DEFAULT_IMAGE_GEN_CFG = ModelPrefsStore.DEFAULT_IMAGE_GEN_CFG
+        const val RANDOM_IMAGE_SEED = ModelPrefsStore.RANDOM_IMAGE_SEED
+        const val IMAGE_SEED_MAX = ModelPrefsStore.IMAGE_SEED_MAX
 
-        fun getMemoryBudgetMb(context: Context): Int {
-            val maxMb = getMaxMemoryBudgetMb(context)
-            val preferences = prefs(context)
-            val stored = when {
-                // v3 changed the default (8000 -> 10200, which is what unlocks
-                // W80/P8). Keep an explicit v2 choice (users may have lowered it
-                // to avoid OOM / HTP mapping limits) instead of silently
-                // resetting it; only fresh installs get the new default.
-                preferences.contains(KEY_MEMORY_BUDGET_MB) ->
-                    preferences.getInt(KEY_MEMORY_BUDGET_MB, DEFAULT_MEMORY_BUDGET_MB)
-                preferences.contains("minicpm47_memory_budget_v2_mb") ->
-                    preferences.getInt("minicpm47_memory_budget_v2_mb", DEFAULT_MEMORY_BUDGET_MB)
-                else -> DEFAULT_MEMORY_BUDGET_MB
-            }
-            val bounded = stored.coerceIn(MIN_MEMORY_BUDGET_MB, maxMb)
-            if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
-                preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
-                    .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
-            }
-            return bounded
-        }
-
-        fun setMemoryBudgetMb(context: Context, value: Int) {
-            val maxMb = getMaxMemoryBudgetMb(context)
-            require(value in MIN_MEMORY_BUDGET_MB..maxMb && value % 100 == 0)
-            val current = prefs(context).getInt(KEY_MEMORY_BUDGET_MB, DEFAULT_MEMORY_BUDGET_MB)
-            val editor = prefs(context).edit().putInt(KEY_MEMORY_BUDGET_MB, value)
-            // The budget is consumed by the native load path, so the model has
-            // to be loaded again before the new value can take effect.
-            if (value != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
-            editor.apply()
-        }
-
-        fun getMaxContextSize(context: Context): Int {
-            val modelMax = getSelectedModel(context).maxContextSize
-            if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val info = ActivityManager.MemoryInfo()
-            am.getMemoryInfo(info)
-            val totalRamMb = info.totalMem / 1_000_000L
-            return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
-        }
-
-        fun getContextSize(context: Context): Int = PrefillProgress.alignContextSize(
-            rawSize = prefs(context).getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE),
-            minSize = MIN_CONTEXT_SIZE,
-            maxSize = getMaxContextSize(context),
-            step = CONTEXT_SIZE_STEP
-        )
-
-        fun setContextSize(context: Context, value: Int) {
-            require(value in MIN_CONTEXT_SIZE..getMaxContextSize(context) && value % CONTEXT_SIZE_STEP == 0)
-            val current = getContextSize(context)
-            val editor = prefs(context).edit().putInt(KEY_CONTEXT_SIZE, value)
-            if (value != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
-            editor.apply()
-        }
-
-        fun isElasticResizeEnabled(context: Context): Boolean =
-            prefs(context).getBoolean(KEY_ELASTIC_RESIZE, false)
-
-        fun setElasticResizeEnabled(context: Context, enabled: Boolean) {
-            val current = isElasticResizeEnabled(context)
-            val editor = prefs(context).edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
-            if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
-            editor.apply()
-        }
-
-        fun isForegroundDmaPacingEnabled(context: Context): Boolean =
-            prefs(context).getBoolean(KEY_DMA_PACING, false)
-
-        fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) {
-            prefs(context).edit().putBoolean(KEY_DMA_PACING, enabled).apply()
-        }
-
-        /** Returns true once after a load-time setting changed. */
-        fun consumeRuntimeReloadPending(context: Context): Boolean {
-            val prefs = prefs(context)
-            val pending = prefs.getBoolean(KEY_RUNTIME_RELOAD, false)
-            if (pending) prefs.edit().putBoolean(KEY_RUNTIME_RELOAD, false).apply()
-            return pending
-        }
-        private const val KEY_MODEL_SWITCHED = "model_switched"
-        private const val KEY_ENABLE_THINKING = "enable_thinking"
-
-        // Text-to-image generation defaults. Kept in prefs (not per-model) so a
-        // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
-        // preference is tracked per checkpoint build (see getImageGenSteps)
-        // because the 8-step turbo DiT and the 4-step distill DiT differ.
-        private const val KEY_IMAGE_WIDTH = "image_gen_width"
-        private const val KEY_IMAGE_HEIGHT = "image_gen_height"
-        private const val KEY_IMAGE_STEPS = "image_gen_steps"
-        private const val KEY_IMAGE_ENCODE_MS = "image_timing_encode_ms"
-        private const val KEY_IMAGE_PER_STEP_MS = "image_timing_per_step_ms"
-        private const val KEY_IMAGE_DECODE_MS = "image_timing_decode_ms"
-        private const val KEY_IMAGE_TIMING_STEPS = "image_timing_steps"
-        private const val KEY_IMAGE_TIMING_WIDTH = "image_timing_width"
-        private const val KEY_IMAGE_TIMING_HEIGHT = "image_timing_height"
-        private const val KEY_IMAGE_TIMING_CFG = "image_timing_cfg"
-        private const val KEY_IMAGE_TIMING_PROMPT_CHARS = "image_timing_prompt_chars"
-        private const val KEY_IMAGE_TIMING_MODEL = "image_timing_model"
-        private const val KEY_IMAGE_CFG = "image_gen_cfg"
-        private const val KEY_IMAGE_NEGATIVE = "image_gen_negative_prompt"
-        private const val KEY_IMAGE_SEED = "image_gen_seed"
-        private const val KEY_IMAGE_LAST_SEED = "image_gen_last_seed"
-        private const val KEY_IMAGE_CHAT_TOOL = "image_gen_chat_tool"
-        // Per (model id, file name) ownership of a shared accessory file.
-        private const val KEY_SHARED_EXTRA = "image_extra_owner"
-        const val MIN_IMAGE_GEN_SIDE = 256
-        const val MAX_IMAGE_GEN_SIDE = 1024
-        const val IMAGE_GEN_SIDE_STEP = 64
-        // Below 4 denoising steps the MOSS flow path cannot form an image, so
-        // the slider and every stored value are clamped to this floor.
-        const val MIN_IMAGE_GEN_STEPS = 4
-        const val MAX_IMAGE_GEN_STEPS = 50
-        const val DEFAULT_IMAGE_GEN_SIDE = 256
-        // Fallbacks only: a checkpoint with its own training step count / CFG
-        // carries them in ModelInfo.defaultSteps / defaultCfg.
-        const val DEFAULT_IMAGE_GEN_STEPS = 8
-        const val DEFAULT_IMAGE_GEN_CFG = 1.0f
-        // -1 means "pick a fresh random seed for every image". Any other value
-        // is reused verbatim so the same prompt can be reproduced.
-        const val RANDOM_IMAGE_SEED = -1L
-
-        /**
-         * Seeds are shown and typed as four digits: long enough to feel like a
-         * code one can share, short enough to read out loud. The picker stays
-         * inside 0..9999 so every seed fits the field.
-         */
-        const val IMAGE_SEED_MAX = 9999L
+        const val MIN_IMAGE_SLICE = ModelPrefsStore.MIN_IMAGE_SLICE
+        const val MAX_IMAGE_SLICE = ModelPrefsStore.MAX_IMAGE_SLICE
+        const val DEFAULT_IMAGE_SLICE = ModelPrefsStore.DEFAULT_IMAGE_SLICE
+        const val MIN_IMAGE_SCALE_FACTOR = ModelPrefsStore.MIN_IMAGE_SCALE_FACTOR
+        const val MAX_IMAGE_SCALE_FACTOR = ModelPrefsStore.MAX_IMAGE_SCALE_FACTOR
+        const val DEFAULT_IMAGE_SCALE_FACTOR = ModelPrefsStore.DEFAULT_IMAGE_SCALE_FACTOR
 
         fun randomImageSeed(): Long = java.util.Random().nextInt(10_000).toLong()
-
-        // Shared accessory file names an in-process download is currently
-        // writing. Deletion checks this so it never unlinks a file mid-transfer.
-        // Kept static (not per engine instance) because the model manager and
-        // the home screen use different instances, and the one deleting a model
-        // is usually not the one downloading it.
-        private val liveSharedDownloads = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-
-        fun getImageGenWidth(context: Context): Int =
-            prefs(context).getInt(KEY_IMAGE_WIDTH, DEFAULT_IMAGE_GEN_SIDE)
-                .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-
-        fun setImageGenWidth(context: Context, width: Int) {
-            val clamped = width.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-            prefs(context).edit().putInt(KEY_IMAGE_WIDTH, clamped).apply()
-        }
-
-        fun getImageGenHeight(context: Context): Int =
-            prefs(context).getInt(KEY_IMAGE_HEIGHT, DEFAULT_IMAGE_GEN_SIDE)
-                .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-
-        fun setImageGenHeight(context: Context, height: Int) {
-            val clamped = height.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
-            prefs(context).edit().putInt(KEY_IMAGE_HEIGHT, clamped).apply()
-        }
-
-        fun getImageGenSteps(context: Context): Int =
-            getImageGenSteps(context, getSelectedModel(context))
-
-        /**
-         * Step count for [model]'s checkpoint. A checkpoint with its own
-         * [ModelInfo.defaultSteps] (turbo DiT 8, distill DiT 4) reports its
-         * training step count until the user overrides it; a checkpoint without
-         * one keeps the legacy app-wide preference unchanged.
-         */
-        fun getImageGenSteps(context: Context, model: ModelInfo): Int {
-            val prefs = prefs(context)
-            val modelDefault = model.defaultSteps
-            val stored = if (modelDefault != null) {
-                if (prefs.getBoolean(stepsOverriddenKeyFor(model.id), false)) {
-                    prefs.getInt(stepsKeyFor(model.id), modelDefault)
-                } else {
-                    modelDefault
-                }
-            } else {
-                prefs.getInt(KEY_IMAGE_STEPS, DEFAULT_IMAGE_GEN_STEPS)
-            }
-            return stored.coerceIn(MIN_IMAGE_GEN_STEPS, MAX_IMAGE_GEN_STEPS)
-        }
-
-        fun setImageGenSteps(context: Context, steps: Int) {
-            setImageGenSteps(context, getSelectedModel(context), steps)
-        }
-
-        /**
-         * Records [steps] as an explicit choice. Unlike [getImageGenSteps] it
-         * keeps the user's number verbatim, because the UI writes the value it
-         * just displayed back on refresh.
-         */
-        fun setImageGenSteps(context: Context, model: ModelInfo, steps: Int) {
-            val clamped = steps.coerceIn(MIN_IMAGE_GEN_STEPS, MAX_IMAGE_GEN_STEPS)
-            val prefs = prefs(context)
-            val modelDefault = model.defaultSteps
-            if (modelDefault == null) {
-                prefs.edit().putInt(KEY_IMAGE_STEPS, clamped).apply()
-                return
-            }
-            prefs.edit()
-                .putInt(stepsKeyFor(model.id), clamped)
-                .putBoolean(stepsOverriddenKeyFor(model.id), true)
-                .apply()
-        }
-
-        /** Drops the user's overrides so the checkpoint's own defaults apply. */
-        fun resetImageGenSteps(context: Context) {
-            val model = getSelectedModel(context)
-            val editor = prefs(context).edit()
-            if (model.defaultSteps == null) {
-                editor.remove(KEY_IMAGE_STEPS)
-            } else {
-                editor.remove(stepsKeyFor(model.id))
-                editor.remove(stepsOverriddenKeyFor(model.id))
-            }
-            if (model.defaultCfg == null) {
-                editor.remove(KEY_IMAGE_CFG)
-            } else {
-                editor.remove(cfgKeyFor(model.id))
-                editor.remove(cfgOverriddenKeyFor(model.id))
-            }
-            editor.apply()
-        }
-
-        private fun stepsKeyFor(modelId: String): String = "$KEY_IMAGE_STEPS.$modelId"
-
-        private fun stepsOverriddenKeyFor(modelId: String): String =
-            "$KEY_IMAGE_STEPS.$modelId.custom"
-
-        private fun cfgKeyFor(modelId: String): String = "$KEY_IMAGE_CFG.$modelId"
-
-        private fun cfgOverriddenKeyFor(modelId: String): String =
-            "$KEY_IMAGE_CFG.$modelId.custom"
-
-        /**
-         * CFG scale for the selected checkpoint. Like the step count, a model
-         * with its own [ModelInfo.defaultCfg] (guided checkpoints 3.0, distilled
-         * ones 1.0) uses that until the user moves the slider.
-         */
-        fun getImageGenCfg(context: Context): Float =
-            getImageGenCfg(context, getSelectedModel(context))
-
-        fun getImageGenCfg(context: Context, model: ModelInfo): Float {
-            val prefs = prefs(context)
-            val modelDefault = model.defaultCfg
-            val stored = if (modelDefault != null) {
-                if (prefs.getBoolean(cfgOverriddenKeyFor(model.id), false)) {
-                    prefs.getFloat(cfgKeyFor(model.id), modelDefault)
-                } else {
-                    modelDefault
-                }
-            } else {
-                prefs.getFloat(KEY_IMAGE_CFG, DEFAULT_IMAGE_GEN_CFG)
-            }
-            return stored.coerceIn(1f, 15f)
-        }
-
-        fun setImageGenCfg(context: Context, cfg: Float) {
-            setImageGenCfg(context, getSelectedModel(context), cfg)
-        }
-
-        fun setImageGenCfg(context: Context, model: ModelInfo, cfg: Float) {
-            // Keep one decimal place so the UI never shows 3.0000001.
-            val stepped = (cfg.coerceIn(1f, 15f) * 10).roundToInt() / 10f
-            val prefs = prefs(context)
-            if (model.defaultCfg == null) {
-                prefs.edit().putFloat(KEY_IMAGE_CFG, stepped).apply()
-                return
-            }
-            prefs.edit()
-                .putFloat(cfgKeyFor(model.id), stepped)
-                .putBoolean(cfgOverriddenKeyFor(model.id), true)
-                .apply()
-        }
-
-        /** Seed of the most recently drawn picture (for "reuse this seed"). */
-        fun getLastImageSeed(context: Context): Long =
-            prefs(context).getLong(KEY_IMAGE_LAST_SEED, RANDOM_IMAGE_SEED)
-
-        fun setLastImageSeed(context: Context, seed: Long) {
-            prefs(context).edit().putLong(KEY_IMAGE_LAST_SEED, seed).apply()
-        }
 
         /**
          * Milliseconds the last draw spent in each phase, used to predict the
@@ -503,99 +200,55 @@ class LlamaEngine private constructor(
             val encodeMs: Long,
             val perStepMs: Long,
             val decodeMs: Long,
-            // Settings the measurement was taken under. Without them the numbers
-            // can only be reused for the exact same draw: one step at 512x512
-            // costs about four times what it costs at 256x256, and CFG > 1 runs
-            // the denoiser twice per step.
             val steps: Int = 0,
             val width: Int = 0,
             val height: Int = 0,
             val cfg: Float = 0f,
             val promptChars: Int = 0,
-            // Which checkpoint produced the measurement. fp16 and q4 builds of
-            // the same model differ by several times in both load and per-step
-            // cost, so a number measured on one is worthless for the other.
             val modelId: String = ""
         )
 
-        fun getImageTiming(context: Context): ImageTiming {
-            val p = prefs(context)
-            return ImageTiming(
-                encodeMs = p.getLong(KEY_IMAGE_ENCODE_MS, 0L),
-                perStepMs = p.getLong(KEY_IMAGE_PER_STEP_MS, 0L),
-                decodeMs = p.getLong(KEY_IMAGE_DECODE_MS, 0L),
-                steps = p.getInt(KEY_IMAGE_TIMING_STEPS, 0),
-                width = p.getInt(KEY_IMAGE_TIMING_WIDTH, 0),
-                height = p.getInt(KEY_IMAGE_TIMING_HEIGHT, 0),
-                cfg = p.getFloat(KEY_IMAGE_TIMING_CFG, 0f),
-                promptChars = p.getInt(KEY_IMAGE_TIMING_PROMPT_CHARS, 0),
-                modelId = p.getString(KEY_IMAGE_TIMING_MODEL, "").orEmpty()
-            )
-        }
+        // Preferences delegating facade (backed by ModelPrefsStore).
+        fun getMaxMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMaxMemoryBudgetMb(context)
+        fun getMemoryBudgetMb(context: Context): Int = ModelPrefsStore.getMemoryBudgetMb(context)
+        fun setMemoryBudgetMb(context: Context, value: Int) = ModelPrefsStore.setMemoryBudgetMb(context, value)
 
-        fun setImageTiming(context: Context, timing: ImageTiming) {
-            if (timing.encodeMs <= 0 || timing.perStepMs <= 0 || timing.decodeMs <= 0) return
-            prefs(context).edit()
-                .putLong(KEY_IMAGE_ENCODE_MS, timing.encodeMs)
-                .putLong(KEY_IMAGE_PER_STEP_MS, timing.perStepMs)
-                .putLong(KEY_IMAGE_DECODE_MS, timing.decodeMs)
-                .putInt(KEY_IMAGE_TIMING_STEPS, timing.steps)
-                .putInt(KEY_IMAGE_TIMING_WIDTH, timing.width)
-                .putInt(KEY_IMAGE_TIMING_HEIGHT, timing.height)
-                .putFloat(KEY_IMAGE_TIMING_CFG, timing.cfg)
-                .putInt(KEY_IMAGE_TIMING_PROMPT_CHARS, timing.promptChars)
-                .putString(KEY_IMAGE_TIMING_MODEL, timing.modelId)
-                .apply()
-        }
+        fun getMaxContextSize(context: Context): Int = ModelPrefsStore.getMaxContextSize(context, getActiveBackend())
+        fun getContextSize(context: Context): Int = ModelPrefsStore.getContextSize(context, getActiveBackend())
+        fun setContextSize(context: Context, value: Int) = ModelPrefsStore.setContextSize(context, getActiveBackend(), value)
 
-        fun getImageGenSeed(context: Context): Long =
-            prefs(context).getLong(KEY_IMAGE_SEED, RANDOM_IMAGE_SEED)
+        fun isElasticResizeEnabled(context: Context): Boolean = ModelPrefsStore.isElasticResizeEnabled(context)
+        fun setElasticResizeEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setElasticResizeEnabled(context, enabled)
 
-        /** Clamps to sdcpp's 32-bit seed range; negative keeps it random. */
-        fun setImageGenSeed(context: Context, seed: Long) {
-            val stored = if (seed < 0) RANDOM_IMAGE_SEED else seed and 0xffffffffL
-            prefs(context).edit().putLong(KEY_IMAGE_SEED, stored).apply()
-        }
+        fun isForegroundDmaPacingEnabled(context: Context): Boolean = ModelPrefsStore.isForegroundDmaPacingEnabled(context)
+        fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setForegroundDmaPacingEnabled(context, enabled)
 
-        /**
-         * Whether chat models are told about the generate_image tool. Off by
-         * default so regular chat stays concise (~190 fewer system-prompt tokens
-         * and closer to speculative-draft training distribution); users can
-         * enable it in ModelManagerActivity. The chat-side text-to-image switch
-         * (for image checkpoints) is unaffected.
-         */
-        fun isImageToolEnabled(context: Context): Boolean =
-            getActiveBackend().isHexagonNpu && prefs(context).getBoolean(KEY_IMAGE_CHAT_TOOL, false)
+        fun consumeRuntimeReloadPending(context: Context): Boolean = ModelPrefsStore.consumeRuntimeReloadPending(context)
 
-        fun setImageToolEnabled(context: Context, enabled: Boolean) {
-            prefs(context).edit().putBoolean(KEY_IMAGE_CHAT_TOOL, enabled).apply()
-        }
-
-        fun getImageNegativePrompt(context: Context): String =
-            prefs(context).getString(KEY_IMAGE_NEGATIVE, "") ?: ""
-
-        fun setImageNegativePrompt(context: Context, prompt: String) {
-            prefs(context).edit().putString(KEY_IMAGE_NEGATIVE, prompt.trim()).apply()
-        }
-
-        /** Directory holding generated PNGs (outside cacheDir so history survives). */
-        fun imageOutputDir(context: Context): File =
-            File(context.filesDir, "generated_images").apply { mkdirs() }
-
-        // MiniCPM-V's hard upper bound on slice count.  Values higher than 9
-        // get clamped by clip.cpp::get_best_grid anyway; we cap on the UI
-        // side to keep the slider semantics honest.
-        const val MIN_IMAGE_SLICE = 1
-        const val MAX_IMAGE_SLICE = 9
-        // Out-of-the-box we run with MiniCPM-V's full slice budget (9 =
-        // the model's built-in default) so first-launch image quality
-        // matches what the model card promises.  Users who care about
-        // prefill latency drop the chat-page slider down to 1 (no
-        // slicing, ~9x fewer image tokens).
-        const val DEFAULT_IMAGE_SLICE = MAX_IMAGE_SLICE
-        const val MIN_IMAGE_SCALE_FACTOR = 0.1f
-        const val MAX_IMAGE_SCALE_FACTOR = 1.0f
-        const val DEFAULT_IMAGE_SCALE_FACTOR = 0.5f
+        fun getImageGenWidth(context: Context): Int = ModelPrefsStore.getImageGenWidth(context)
+        fun setImageGenWidth(context: Context, width: Int) = ModelPrefsStore.setImageGenWidth(context, width)
+        fun getImageGenHeight(context: Context): Int = ModelPrefsStore.getImageGenHeight(context)
+        fun setImageGenHeight(context: Context, height: Int) = ModelPrefsStore.setImageGenHeight(context, height)
+        fun getImageGenSteps(context: Context): Int = ModelPrefsStore.getImageGenSteps(context, getSelectedModel(context))
+        fun getImageGenSteps(context: Context, model: ModelInfo): Int = ModelPrefsStore.getImageGenSteps(context, model)
+        fun setImageGenSteps(context: Context, steps: Int) = ModelPrefsStore.setImageGenSteps(context, getSelectedModel(context), steps)
+        fun setImageGenSteps(context: Context, model: ModelInfo, steps: Int) = ModelPrefsStore.setImageGenSteps(context, model, steps)
+        fun resetImageGenSteps(context: Context) = ModelPrefsStore.resetImageGenSteps(context, getSelectedModel(context))
+        fun getImageGenCfg(context: Context): Float = ModelPrefsStore.getImageGenCfg(context, getSelectedModel(context))
+        fun getImageGenCfg(context: Context, model: ModelInfo): Float = ModelPrefsStore.getImageGenCfg(context, model)
+        fun setImageGenCfg(context: Context, cfg: Float) = ModelPrefsStore.setImageGenCfg(context, getSelectedModel(context), cfg)
+        fun setImageGenCfg(context: Context, model: ModelInfo, cfg: Float) = ModelPrefsStore.setImageGenCfg(context, model, cfg)
+        fun getLastImageSeed(context: Context): Long = ModelPrefsStore.getLastImageSeed(context)
+        fun setLastImageSeed(context: Context, seed: Long) = ModelPrefsStore.setLastImageSeed(context, seed)
+        fun getImageTiming(context: Context): ImageTiming = ModelPrefsStore.getImageTiming(context)
+        fun setImageTiming(context: Context, timing: ImageTiming) = ModelPrefsStore.setImageTiming(context, timing)
+        fun getImageGenSeed(context: Context): Long = ModelPrefsStore.getImageGenSeed(context)
+        fun setImageGenSeed(context: Context, seed: Long) = ModelPrefsStore.setImageGenSeed(context, seed)
+        fun isImageToolEnabled(context: Context): Boolean = ModelPrefsStore.isImageToolEnabled(context, getActiveBackend())
+        fun setImageToolEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setImageToolEnabled(context, enabled)
+        fun getImageNegativePrompt(context: Context): String = ModelPrefsStore.getImageNegativePrompt(context)
+        fun setImageNegativePrompt(context: Context, prompt: String) = ModelPrefsStore.setImageNegativePrompt(context, prompt)
+        fun imageOutputDir(context: Context): File = ModelPrefsStore.imageOutputDir(context)
 
         fun getInstance(context: Context): LlamaEngine =
             instance ?: synchronized(this) {
@@ -605,639 +258,53 @@ class LlamaEngine private constructor(
                 LlamaEngine(context, nativeLibDir).also { instance = it }
             }
 
-        private fun prefs(context: Context): SharedPreferences =
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-        fun getSelectedModel(context: Context): ModelInfo {
-            val backend = getActiveBackend()
-            val defaultModel = ModelInfo.defaultModelFor(backend)
-            val modelId = prefs(context).getString(KEY_SELECTED_MODEL, defaultModel.id) ?: defaultModel.id
-            return ModelInfo.findModelFor(modelId, backend) ?: defaultModel
-        }
-
-        fun setSelectedModel(context: Context, modelId: String) {
-            // A manual choice must survive the next default-model rollover.
-            prefs(context).edit()
-                .putString(KEY_SELECTED_MODEL, modelId)
-                .putString(KEY_DEFAULT_MODEL_APPLIED, modelId)
-                .apply()
-        }
-
-        /**
-         * Rolls the stored model selection forward to [ModelInfo.defaultModelFor]
-         * once, on the first launch of a build that ships it, or when the stored
-         * selection is an NPU-only bundle on a non-Snapdragon device.
-         */
-        fun applyDefaultModelIfNeeded(context: Context) {
-            if (!_backendProbed.value) return
-            val backend = getActiveBackend()
-            val targetDefault = ModelInfo.defaultModelFor(backend)
-            val prefs = prefs(context)
-            val current = prefs.getString(KEY_SELECTED_MODEL, null)
-            val currentSupported = ModelInfo.findModelFor(current, backend)
-            if (current != null && currentSupported == null) {
-                // Stored selection is NPU-only and unsupported on this device;
-                // fall back cleanly to the GPU/CPU default.
-                prefs.edit()
-                    .putString(KEY_SELECTED_MODEL, targetDefault.id)
-                    .putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
-                    .apply()
-                return
-            }
-            val prevApplied = prefs.getString(KEY_DEFAULT_MODEL_APPLIED, null)
-            if (prevApplied == targetDefault.id) return
-            val editor = prefs.edit().putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
-            val untouchedDefault = current != null &&
-                prevApplied != null &&
-                current == prevApplied &&
-                (currentSupported == null || !modelsExist(context, currentSupported))
-            if (current == null || untouchedDefault) {
-                editor.putString(KEY_SELECTED_MODEL, targetDefault.id)
-            }
-            editor.apply()
-        }
-
-        fun markModelSwitched(context: Context) {
-            prefs(context).edit().putBoolean(KEY_MODEL_SWITCHED, true).apply()
-        }
-
-        fun consumeModelSwitched(context: Context): Boolean {
-            val switched = prefs(context).getBoolean(KEY_MODEL_SWITCHED, false)
-            if (switched) {
-                prefs(context).edit().putBoolean(KEY_MODEL_SWITCHED, false).apply()
-            }
-            return switched
-        }
-
-        // Slice cap is persisted globally (not per-model) - users keep
-        // their preferred speed / quality trade-off across model swaps,
-        // and v4 / v4.6 / 2.6 all use the same slicing semantics.
-        fun getImageMaxSliceNums(context: Context): Int =
-            prefs(context).getInt(KEY_IMAGE_MAX_SLICE, DEFAULT_IMAGE_SLICE)
-                .coerceIn(MIN_IMAGE_SLICE, MAX_IMAGE_SLICE)
-
-        fun setImageMaxSliceNumsPref(context: Context, n: Int) {
-            val clamped = n.coerceIn(MIN_IMAGE_SLICE, MAX_IMAGE_SLICE)
-            prefs(context).edit().putInt(KEY_IMAGE_MAX_SLICE, clamped).apply()
-        }
-
-        fun getImageScaleFactor(context: Context): Float {
-            val modelDefault = getSelectedModel(context).defaultImageScaleFactor
-            return prefs(context).getFloat(KEY_IMAGE_SCALE_FACTOR, modelDefault)
-                .coerceIn(MIN_IMAGE_SCALE_FACTOR, MAX_IMAGE_SCALE_FACTOR)
-        }
-
-        fun setImageScaleFactorPref(context: Context, factor: Float) {
-            val clamped = factor.coerceIn(MIN_IMAGE_SCALE_FACTOR, MAX_IMAGE_SCALE_FACTOR)
-            val stepped = (clamped * 10).roundToInt() / 10f
-            prefs(context).edit().putFloat(KEY_IMAGE_SCALE_FACTOR, stepped).apply()
-        }
-
-        fun getEnableThinking(context: Context): Boolean =
-            prefs(context).getBoolean(KEY_ENABLE_THINKING, false)
-
-        fun setEnableThinkingPref(context: Context, enable: Boolean) {
-            prefs(context).edit().putBoolean(KEY_ENABLE_THINKING, enable).apply()
-        }
-
-        fun modelDir(context: Context): String =
-            File(context.filesDir, MODEL_SUBDIR).absolutePath
-
-        fun modelDirFor(context: Context, model: ModelInfo): String =
-            File(modelDir(context), model.effectiveDirName).absolutePath
-
-        fun modelPath(context: Context): String = modelPath(context, getSelectedModel(context))
-
-        fun modelPath(context: Context, model: ModelInfo): String =
-            File(modelDirFor(context, model), model.ggufFileName).absolutePath
-
-        fun mmprojPath(context: Context): String? {
-            val model = getSelectedModel(context)
-            val mmproj = model.mmprojFileName ?: return null
-            return File(modelDirFor(context, model), mmproj).absolutePath
-        }
-
-        fun acousticPath(context: Context): String? {
-            val model = getSelectedModel(context)
-            val acoustic = model.acousticFileName ?: return null
-            return File(modelDirFor(context, model), acoustic).absolutePath
-        }
-
-        // MOSS-Image accessory file paths (derived from extraFiles order:
-        // [text encoder, VAE, tokenizer]). Return null if the model has no
-        // matching extra files configured.
-        fun imageTextEncoderPath(context: Context): String? =
-            imageTextEncoderPath(context, getSelectedModel(context))
-
-        fun imageVaePath(context: Context): String? =
-            imageVaePath(context, getSelectedModel(context))
-
-        fun imageTokenizerPath(context: Context): String? =
-            imageTokenizerPath(context, getSelectedModel(context))
-
-        fun imageTextEncoderPath(context: Context, model: ModelInfo): String? =
-            imageExtraPath(context, model, 0)
-
-        fun imageVaePath(context: Context, model: ModelInfo): String? =
-            imageExtraPath(context, model, 1)
-
-        fun imageTokenizerPath(context: Context, model: ModelInfo): String? =
-            imageExtraPath(context, model, 2)
-
-        private fun imageExtraPath(context: Context, model: ModelInfo, index: Int): String? {
-            val name = model.extraFiles.getOrNull(index) ?: return null
-            return extraFilePath(context, name).absolutePath
-        }
-
-        // Shared accessory files (MOSS-Image text encoder / VAE / tokenizer).
-        // They are identical for every checkpoint of the same family and are
-        // by far the largest part of the q4 download, so they live once in
-        // `<models>/shared/` instead of once per model directory.
-        //
-        // The shared blob alone does not make a model complete: a q4 download
-        // populates the files while the fp16 DiT is still missing, so
-        // ownership is tracked per (model id, file name) in prefs. Files left
-        // in a per-model directory by an older build are adopted on first use
-        // (see adoptLegacyExtraFile), so existing installs do not pay twice.
-        private fun sharedExtraDir(context: Context): File =
-            File(modelDir(context), "shared").apply { mkdirs() }
-
-        /** On-disk location of a shared accessory file, regardless of the model. */
-        fun extraFilePath(context: Context, name: String): File =
-            File(sharedExtraDir(context), name)
-
-        /** True when [name] is present on disk and not still being written. */
-        fun hasExtraFile(context: Context, name: String): Boolean {
-            val f = extraFilePath(context, name)
-            return f.isFile && f.length() > 0L && !File(f.path + ".part").exists()
-        }
-
-        /** True when [model] has claimed [name] (downloaded it, or it was adopted). */
-        fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean =
-            hasExtraFile(context, name) &&
-                prefs(context).getBoolean(extraOwnerKey(model.id, name), false)
-
-        /**
-         * Claims [name] for [model] when a sibling model already installed the
-         * shared copy, so switching to a checkpoint whose 5.6 GB of accessories
-         * are already on disk does not present itself as "not downloaded".
-         *
-         * The claim used to be written only from the download path, which made
-         * completeness depend on the user having pressed Download at least once
-         * for *that* model: a model selected some other way (a preset switch, a
-         * restored selection) stayed permanently incomplete even though every
-         * byte was present, and its only remedy was fetching them again.
-         *
-         * Two things keep this honest:
-         *  - the file must be fully present (non-empty, no `.part` beside it),
-         *    which [hasExtraFile] already checks;
-         *  - no download of that name may be in flight, otherwise the claim
-         *    would adopt a half-written file that the writer is still replacing.
-         */
-        private fun adoptIfAlreadyInstalled(context: Context, model: ModelInfo, name: String) {
-            if (prefs(context).getBoolean(extraOwnerKey(model.id, name), false)) return
-            if (liveSharedDownloads.contains(name)) return
-            if (!hasExtraFile(context, name)) return
-            claimExtraFile(context, model, name)
-            Log.i(TAG, "Adopted shared $name for ${model.id}: already installed")
-        }
-
-        private fun extraOwnerKey(modelId: String, name: String): String =
-            "$KEY_SHARED_EXTRA.$modelId.$name"
-
-        private fun claimExtraFile(context: Context, model: ModelInfo, name: String) {
-            prefs(context).edit().putBoolean(extraOwnerKey(model.id, name), true).apply()
-        }
-
-        /**
-         * Summed size of [model]'s accessory files that are already installed
-         * (by this model or by another one), i.e. bytes it will not fetch again.
-         */
-        fun sharedExtraBytes(context: Context, model: ModelInfo): Long =
-            model.extraFiles.sumOf { name ->
-                val f = extraFilePath(context, name)
-                if (hasExtraFile(context, name)) f.length() else 0L
-            }
-
-        /** Bytes [model] still has to fetch; drives the download progress bar. */
-        fun downloadBytes(context: Context, model: ModelInfo): Long =
-            model.downloadBytes(sharedExtraBytes(context, model))
-
-        /**
-         * Bytes [model] has to fetch for files it owns itself (checkpoint,
-         * mmproj, bundle payloads) — the [downloadBytes] total without the
-         * accessory files, whether or not those are already installed.
-         *
-         * This is the denominator for row progress and pairs with
-         * [ownDownloadedBytes], so both sides of the ratio exclude the shared
-         * text encoder / VAE / tokenizer. Computing it as
-         * `downloadBytes - sharedExtraBytes` at the call site would read the
-         * preference twice and break if a download finished in between.
-         */
-        fun ownNeededBytes(context: Context, model: ModelInfo): Long =
-            model.downloadBytes(0L)
-
-        /**
-         * Bytes already on disk that count towards [downloadBytes] without
-         * being fetched again: shared accessory files plus any payload file
-         * that is fully present. Seeded into the progress bar so it does not
-         * start at 0% when most of the footprint is reused.
-         */
-        private fun installedReusedBytes(context: Context, model: ModelInfo, sharedExtra: Long): Long {
-            if (model.bundleManifestFile != null) return 0L
-            val dir = File(modelDirFor(context, model))
-            fun present(name: String, expected: Long?): Long {
-                val f = File(dir, name)
-                if (!f.isFile || f.length() == 0L) return 0L
-                if (expected != null && f.length() != expected) return 0L
-                return f.length()
-            }
-            return sharedExtra +
-                present(model.ggufFileName, model.ggufBytes) +
-                (model.mmprojFileName?.let { present(it, model.mmprojBytes) } ?: 0L) +
-                (model.acousticFileName?.let { present(it, model.acousticBytes) } ?: 0L)
-        }
-
-        /**
-         * Deletes [model]'s shared accessory files that no other model still
-         * claims. Called after a model is deleted so the shared copy is not
-         * orphaned, while a second checkpoint keeps it alive.
-         * Returns true when something was actually removed.
-         */
-        fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean {
-            if (model.extraFiles.isEmpty()) return false
-            var removed = false
-            for (name in model.extraFiles) {
-                // A download of this file is still running (possibly for
-                // another model): unlinking it now would strand that writer on
-                // a deleted inode. Leave it; the owning model re-releases it
-                // the next time it is deleted.
-                if (liveSharedDownloads.contains(name)) {
-                    Log.i(TAG, "Keeping shared $name: a download is still writing it")
-                    continue
-                }
-                dropExtraOwnership(context, model, name)
-                if (extraOwners(context, name).isNotEmpty()) continue
-                val file = extraFilePath(context, name)
-                File(file.path + ".part").let { if (it.exists()) removed = it.delete() || removed }
-                File(file.path + ".tmp").let { if (it.exists()) removed = it.delete() || removed }
-                if (!file.exists()) continue
-                if (file.delete()) {
-                    removed = true
-                    Log.i(TAG, "Released shared $name (last owner ${model.id} deleted)")
-                } else {
-                    Log.w(TAG, "Could not delete shared $name; keeping its ownership record")
-                    claimExtraFile(context, model, name)
-                    removed = true
-                }
-            }
-            return removed
-        }
-
-        /** Model ids that currently claim [name]. */
-        private fun extraOwners(context: Context, name: String): List<String> {
-            val prefs = prefs(context)
-            return ModelInfo.AVAILABLE_MODELS
-                .filter { it.extraFiles.contains(name) && prefs.getBoolean(extraOwnerKey(it.id, name), false) }
-                .map { it.id }
-        }
-
-        private fun dropExtraOwnership(context: Context, model: ModelInfo, name: String) {
-            prefs(context).edit().remove(extraOwnerKey(model.id, name)).apply()
-        }
-
-        /**
-         * Moves a same-sized copy of [name] from a per-model directory into the
-         * shared location. Runs under the cross-process download lock, so the
-         * rename cannot race another process adopting the same file.
-         */
-        private fun adoptLegacyExtraFile(context: Context, model: ModelInfo, name: String): Boolean {
-            val shared = extraFilePath(context, name)
-            if (hasExtraFile(context, name)) {
-                claimExtraFile(context, model, name)
-                return true
-            }
-            val expected = model.extraFileBytes[name]
-            val legacy = File(modelDirFor(context, model), name)
-            if (!legacy.isFile || legacy.length() == 0L) return false
-            if (expected != null && legacy.length() != expected) return false
-            return try {
-                val moved = legacy.renameTo(shared)
-                if (moved) {
-                    Log.i(TAG, "Adopted $name from ${model.id}/ into shared/")
-                } else {
-                    // Different filesystem or a stale handle: copy, then drop.
-                    legacy.copyTo(shared, overwrite = true)
-                    legacy.delete()
-                    Log.i(TAG, "Copied $name from ${model.id}/ into shared/")
-                }
-                val ok = hasExtraFile(context, name)
-                if (ok) claimExtraFile(context, model, name)
-                ok
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not adopt $name from ${model.id}/: ${e.message}")
-                false
-            }
-        }
-
-        fun modelsExist(context: Context): Boolean =
-            modelsExist(context, getSelectedModel(context))
-
-        /** Per-model completeness check (any model, not just the selection). */
-        fun modelsExist(context: Context, model: ModelInfo): Boolean {
-            val dir = File(modelDirFor(context, model))
-            if (missingExpertFile(context, model) != null) return false
-            if (!File(dir, model.ggufFileName).exists()) return false
-            if (model.extraFiles.isNotEmpty()) {
-                return model.extraFiles.all { name ->
-                    adoptIfAlreadyInstalled(context, model, name)
-                    hasExtraFile(context, model, name)
-                }
-            }
-            if (model.isTextOnly) return true
-            if (model.isTts) {
-                val acoustic = model.acousticFileName ?: return true
-                return File(dir, acoustic).exists()
-            }
-            val mmproj = model.mmprojFileName ?: return true
-            return File(dir, mmproj).exists()
-        }
-
-        /**
-         * Bytes this model owns on its own, i.e. everything under its
-         * directory (downloads, partial `.tmp` files, bundle payloads) without
-         * the shared accessory files. This is the numerator for row progress:
-         * shared files are excluded from [downloadBytes] as well, so both sides
-         * of the ratio talk about the same bytes.
-         */
-        fun ownDownloadedBytes(context: Context, model: ModelInfo): Long {
-            val dir = File(modelDirFor(context, model))
-            if (!dir.exists()) return 0L
-            var total = 0L
-            dir.walkTopDown().forEach { if (it.isFile) total += it.length() }
-            return total
-        }
-
-        /**
-         * Includes unfinished image accessories under shared/, where their
-         * HTTP Range checkpoints live. An installed accessory owned only by
-         * another model does not turn a never-started row into a paused row.
-         */
-        private fun partialDownloadBytes(context: Context, model: ModelInfo): Long =
-            ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
-                val file = extraFilePath(context, name)
-                when {
-                    hasExtraFile(context, model, name) -> file.length()
-                    else -> File(file.path + ".tmp").length()
-                }
-            }
-
-        /** Download state recoverable from disk, including after a process restart. */
-        fun partialDownloadProgress(context: Context, model: ModelInfo): DownloadProgress? {
-            val partial = partialDownloadBytes(context, model)
-            if (partial <= 0L) return null
-
-            val bytes = if (model.isImage) {
-                // Match the running progress bar: fully available shared files
-                // contribute even when a sibling checkpoint installed them.
-                ownDownloadedBytes(context, model) + model.extraFiles.sumOf { name ->
-                    val file = extraFilePath(context, name)
-                    if (hasExtraFile(context, name)) file.length() else File(file.path + ".tmp").length()
-                }
-            } else {
-                partial
-            }
-            return pausedDownloadProgress(context, bytes, model.installedBytes)
-        }
-
-        fun pausedDownloadProgress(context: Context, bytes: Long, totalBytes: Long): DownloadProgress =
-            DownloadProgress(
-                context.getString(
-                    R.string.model_paused_size,
-                    android.text.format.Formatter.formatShortFileSize(context, bytes)
-                ),
-                bytes,
-                totalBytes
-            )
-
-        // Cache of (file length + mtime) -> SHA-256 plus per-path lock so
-        // concurrent UI refreshes coalesce on one hash pass and transient I/O
-        // races (concurrent delete/download) never crash the caller.
-        private val fileSha256Cache =
-            java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
-        private val fileSha256Locks =
-            java.util.concurrent.ConcurrentHashMap<String, Any>()
-
-        private fun cachedSha256(file: File): String? {
-            val key = file.absolutePath
-            val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
-            synchronized(lock) {
-                if (!file.isFile || !file.canRead()) return null
-                val fingerprint = "${file.length()}:${file.lastModified()}"
-                val cached = fileSha256Cache[key]
-                if (cached != null && cached.first == fingerprint) {
-                    return cached.second
-                }
-                val digest = runCatching { computeDigest(file, "SHA-256") }.getOrNull()
-                    ?: return null
-                fileSha256Cache[key] = fingerprint to digest
-                return digest
-            }
-        }
-
-        /**
-         * True when [model] is fully present on disk but its installed expert
-         * manifest differs from [ModelInfo.expertsManifestSha256] (for example,
-         * a legacy non-compact Qwen4 Q3_K download after switching to Q3_K Compact).
-         */
-        fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean {
-            val expected = model.expertsManifestSha256 ?: return false
-            val expertsDir = model.expertsDirectory ?: return false
-            if (!modelsExist(context, model)) return false
-            val manifest = File(File(modelDirFor(context, model), expertsDir), "manifest.json")
-            val digest = cachedSha256(manifest) ?: return false
-            return !digest.equals(expected, ignoreCase = true)
-        }
-
-        /**
-         * True when [model] is fully present on disk but its installed draft
-         * differs from [ModelInfo.draftSha256] (e.g. an older DFlash2 draft
-         * before on-policy Q2_K fine-tuning).
-         */
-        fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean {
-            val expected = model.draftSha256 ?: return false
-            val draftName = model.draftFileName ?: return false
-            if (!modelsExist(context, model)) return false
-            val draft = File(modelDirFor(context, model), draftName)
-            val digest = cachedSha256(draft) ?: return model.draftOptionalForInference
-            return !digest.equals(expected, ignoreCase = true)
-        }
-
-        /**
-         * True when [model] is fully present on disk (so it remains runnable
-         * and deletable) but either its expert manifest or its draft GGUF
-         * differs from the pinned upstream SHA-256.
-         */
-        fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
-            hasExpertsManifestUpdate(context, model) || hasDraftUpdate(context, model)
-
-        private fun missingExpertFile(context: Context, model: ModelInfo): File? {
-            // Bundle payloads are enumerated by the SHA256SUMS manifest, so the
-            // draft GGUF (if any) is not otherwise tracked here; check it too,
-            // otherwise a missing draft would look like a complete download.
-            model.missingRequiredDraftFile(File(modelDirFor(context, model)))?.let { return it }
-            val name = model.expertsDirectory ?: return null
-            val dir = File(modelDirFor(context, model), name)
-            return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
-                File(dir, "layer_%03d.bin".format(java.util.Locale.ROOT, it))
-            }).firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
-        }
-
-        // Rename map for files that were previously sideloaded with a
-        // different name and now need to match the iOS demo's filenames so a
-        // re-push isn't required. Keyed by ModelInfo.id; values are
-        // (oldName -> newName) pairs scoped to that model's sub-directory.
-        // Maps any historical filename (left) to the current canonical name
-        // (right) for files that may already exist in a user's per-model
-        // sub-directory. Each entry is consulted on app start; if a left-hand
-        // file is found it is renamed to the right-hand one. MD5 checks then
-        // either accept it or trigger a re-download. Keep the rename targets
-        // in sync with [ModelInfo.AVAILABLE_MODELS].
-        private val LEGACY_FILE_RENAMES: Map<String, List<Pair<String, String>>> = mapOf(
-            "minicpm-v-4_6-instruct" to listOf(
-                // Earliest sideloaded LLM name, then our previous demo name,
-                // both rolled forward to the released HF filename. The GGUF
-                // content is byte-stable across these names (LFS-hashed on
-                // HF, MD5-pinned on OBS) so renaming is safe.
-                "MiniCPM-V4.6-instruct-Q4_K_M.gguf" to "MiniCPM-V-4_6-Q4_K_M.gguf",
-                "minicpmv46-llm-Q4_K_M.gguf" to "MiniCPM-V-4_6-Q4_K_M.gguf"
-                // NOTE: deliberately *not* renaming the legacy mmproj
-                // filenames here; their bytes are not necessarily compatible
-                // with the demo's current clip.cpp. They are purged outright
-                // by [STALE_MMPROJ_NAMES] below.
-            ),
-            "minicpm5-0.9b" to listOf(
-                // Pre-release name (`0.9B`) → post-release HF/MS name (`1B`).
-                // The pre-release gguf came from a pre-public OBS bucket and
-                // may be byte-identical to or slightly different from the
-                // OpenBMB-published HF/MS variant; the downstream MD5/LFS
-                // check inside downloadFile will accept the matching bytes
-                // or quietly trigger a re-download, so renaming is always
-                // safe.
-                "MiniCPM5-0.9B-Q4_K_M.gguf" to "MiniCPM5-1B-Q4_K_M.gguf"
-            ),
-            "voxcpm2" to listOf(
-                // BaseLM was quantized from F16 to Q4_K_M (~3.1 GB → ~1.0 GB).
-                "VoxCPM2-BaseLM-F16.gguf" to "VoxCPM2-BaseLM-Q4_K_M.gguf"
-            )
+        fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
+        fun setSelectedModel(context: Context, modelId: String) = ModelPrefsStore.setSelectedModel(context, modelId)
+        fun applyDefaultModelIfNeeded(context: Context) = ModelPrefsStore.applyDefaultModelIfNeeded(
+            context,
+            backendProbed = _backendProbed.value,
+            activeBackend = getActiveBackend(),
+            modelsExistCheck = { model -> modelsExist(context, model) }
         )
+        fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
+        fun consumeModelSwitched(context: Context): Boolean = ModelPrefsStore.consumeModelSwitched(context)
+        fun getImageMaxSliceNums(context: Context): Int = ModelPrefsStore.getImageMaxSliceNums(context)
+        fun setImageMaxSliceNumsPref(context: Context, n: Int) = ModelPrefsStore.setImageMaxSliceNumsPref(context, n)
+        fun getImageScaleFactor(context: Context): Float = ModelPrefsStore.getImageScaleFactor(context, getActiveBackend())
+        fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
+        fun getEnableThinking(context: Context): Boolean = ModelPrefsStore.getEnableThinking(context)
+        fun setEnableThinkingPref(context: Context, enable: Boolean) = ModelPrefsStore.setEnableThinkingPref(context, enable)
 
-        // Pre-v2.0 the v4.6 mmproj came from a temporary OBS bucket and went
-        // through several incompatible revisions (pre-release / sealed
-        // minicpmv4_6 / demo-merger). To keep the rollout clean we purge any
-        // file that matches a known stale name; modelsExist() then reports
-        // "missing" and the new HF/MS racing download fetches the canonical
-        // OpenBMB-published `mmproj-model-f16.gguf` (whose MD5 is pinned in
-        // ModelInfo and verified after download).
-        private val STALE_MMPROJ_NAMES: Map<String, List<String>> = mapOf(
-            "minicpm-v-4_6-instruct" to listOf(
-                "mmproj-v46-model-f16.gguf",
-                // v1.7-v1.9 demo: bytes converted on the Support-iOS-Demo
-                // branch (clip.projector_type=merger). Upstream master mtmd
-                // accepts the original minicpmv4_6 projector natively so we
-                // no longer need this re-conversion; the file would also
-                // fail the new MD5 anyway.
-                "mmproj-model-merger-f16.gguf"
-                // Intentionally NOT listing "mmproj-model-f16.gguf" here:
-                // that IS the canonical name from v2.0 onwards. If a user
-                // has a stale copy from an even earlier OBS revision sitting
-                // under that name, the MD5 check inside downloadFile will
-                // delete it and re-download cleanly.
-            )
-        )
-
-        // One-shot migration: previously all model files lived flat under models/.
-        // With multiple models (v4, v4.6, ...) some filenames collide (e.g. mmproj-model-f16.gguf),
-        // so each model now gets its own subdirectory keyed by ModelInfo.id.
-        // Also handles renaming files that have been sideloaded under a
-        // legacy name (see [LEGACY_FILE_RENAMES]).
-        fun migrateLegacyLayoutIfNeeded(context: Context) {
-            val rootDir = File(modelDir(context))
-            if (!rootDir.exists()) return
-
-            for (model in ModelInfo.AVAILABLE_MODELS) {
-                val targetDir = File(rootDir, model.id)
-                val flatGguf = File(rootDir, model.ggufFileName)
-                val flatMmproj = model.mmprojFileName?.let { File(rootDir, it) }
-                if (flatGguf.exists() || (flatMmproj != null && flatMmproj.exists())) {
-                    if (!targetDir.exists()) targetDir.mkdirs()
-                    if (flatGguf.exists()) {
-                        val dst = File(targetDir, model.ggufFileName)
-                        if (!dst.exists() && flatGguf.renameTo(dst)) {
-                            Log.i(TAG, "Migrated legacy ${model.ggufFileName} into ${model.id}/")
-                        }
-                    }
-                    if (flatMmproj != null && flatMmproj.exists() && model.mmprojFileName != null) {
-                        val dst = File(targetDir, model.mmprojFileName)
-                        if (!dst.exists() && flatMmproj.renameTo(dst)) {
-                            Log.i(TAG, "Migrated legacy ${model.mmprojFileName} into ${model.id}/")
-                        }
-                    }
-                }
-
-                LEGACY_FILE_RENAMES[model.id]?.let { renames ->
-                    val perModelDir = File(rootDir, model.id)
-                    if (!perModelDir.exists()) return@let
-                    for ((oldName, newName) in renames) {
-                        val src = File(perModelDir, oldName)
-                        val dst = File(perModelDir, newName)
-                        if (src.exists() && !dst.exists() && src.renameTo(dst)) {
-                            Log.i(TAG, "Renamed legacy ${model.id}/$oldName -> $newName")
-                        }
-                    }
-                }
-
-                // Purge any stale mmproj cached under a previous filename:
-                // the OBS object behind that name has been re-converted at
-                // least once and the cached bytes may be incompatible with
-                // the demo's current clip.cpp (would crash inside
-                // mtmd_init_from_file). Companion .tmp from a partial old
-                // download is dropped too. This is intentionally one-way -
-                // we never try to "rescue" the bytes by renaming.
-                STALE_MMPROJ_NAMES[model.id]?.let { stale ->
-                    val perModelDir = File(rootDir, model.id)
-                    if (!perModelDir.exists()) return@let
-                    for (name in stale) {
-                        val f = File(perModelDir, name)
-                        if (f.exists() && f.delete()) {
-                            Log.i(TAG, "Purged stale mmproj ${model.id}/$name (incompatible OBS revision)")
-                        }
-                        val tmp = File(perModelDir, "$name.tmp")
-                        if (tmp.exists() && tmp.delete()) {
-                            Log.i(TAG, "Purged stale mmproj tmp ${model.id}/$name.tmp")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Maps a selected [ModelInfo] to the matching MiniCPM-V family version
-        // tag that the (legacy) fork mtmd-ios.h would have returned via
-        // mtmd_get_minicpmv_version.  Used in [loadModel] to push the value
-        // down to native after loadMmproj.
-        //   - 46  : MiniCPM-V-4.6 instruct (the demo's only V-4.6 build)
-        //   - 5   : MiniCPM-V-4 (corresponds to upstream `clip.minicpmv_version=5`)
-        //   - 0   : no match / unknown -> native treats as "no vision-version
-        //           gating; use default n_ctx + plain assistant prefix"
-        // Kept in the companion object so [downloadModels] / [loadModel] /
-        // any future callers can reuse the same mapping without re-grepping
-        // model ids in three places.
-        fun inferMinicpmvVersion(model: ModelInfo): Int = when (model.id) {
-            "minicpm-v-4_7"          -> 47
-            "minicpm-v-4_6-instruct" -> 46
-            "minicpm-v-4"            -> 5
-            else                     -> 0
-        }
+        // Storage & integrity delegating facade (backed by ModelStorage).
+        fun modelDir(context: Context): String = ModelStorage.modelDir(context)
+        fun modelDirFor(context: Context, model: ModelInfo): String = ModelStorage.modelDirFor(context, model)
+        fun modelPath(context: Context): String = ModelStorage.modelPath(context, getSelectedModel(context))
+        fun modelPath(context: Context, model: ModelInfo): String = ModelStorage.modelPath(context, model)
+        fun mmprojPath(context: Context): String? = ModelStorage.mmprojPath(context, getSelectedModel(context))
+        fun acousticPath(context: Context): String? = ModelStorage.acousticPath(context, getSelectedModel(context))
+        fun imageTextEncoderPath(context: Context): String? = ModelStorage.imageTextEncoderPath(context, getSelectedModel(context))
+        fun imageVaePath(context: Context): String? = ModelStorage.imageVaePath(context, getSelectedModel(context))
+        fun imageTokenizerPath(context: Context): String? = ModelStorage.imageTokenizerPath(context, getSelectedModel(context))
+        fun imageTextEncoderPath(context: Context, model: ModelInfo): String? = ModelStorage.imageTextEncoderPath(context, model)
+        fun imageVaePath(context: Context, model: ModelInfo): String? = ModelStorage.imageVaePath(context, model)
+        fun imageTokenizerPath(context: Context, model: ModelInfo): String? = ModelStorage.imageTokenizerPath(context, model)
+        fun extraFilePath(context: Context, name: String): File = ModelStorage.extraFilePath(context, name)
+        fun hasExtraFile(context: Context, name: String): Boolean = ModelStorage.hasExtraFile(context, name)
+        fun hasExtraFile(context: Context, model: ModelInfo, name: String): Boolean = ModelStorage.hasExtraFile(context, model, name)
+        fun sharedExtraBytes(context: Context, model: ModelInfo): Long = ModelStorage.sharedExtraBytes(context, model)
+        fun downloadBytes(context: Context, model: ModelInfo): Long = ModelStorage.downloadBytes(context, model)
+        fun ownNeededBytes(context: Context, model: ModelInfo): Long = ModelStorage.ownNeededBytes(model)
+        fun releaseExtraFiles(context: Context, model: ModelInfo): Boolean = ModelStorage.releaseExtraFiles(context, model)
+        fun modelsExist(context: Context): Boolean = ModelStorage.modelsExist(context, getSelectedModel(context))
+        fun modelsExist(context: Context, model: ModelInfo): Boolean = ModelStorage.modelsExist(context, model)
+        fun ownDownloadedBytes(context: Context, model: ModelInfo): Long = ModelStorage.ownDownloadedBytes(context, model)
+        fun partialDownloadProgress(context: Context, model: ModelInfo): DownloadProgress? = ModelStorage.partialDownloadProgress(context, model)
+        fun pausedDownloadProgress(context: Context, bytes: Long, totalBytes: Long): DownloadProgress = ModelStorage.pausedDownloadProgress(context, bytes, totalBytes)
+        fun hasExpertsManifestUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasExpertsManifestUpdate(context, model)
+        fun hasDraftUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasDraftUpdate(context, model)
+        fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean = ModelStorage.hasBundleUpdate(context, model)
+        fun migrateLegacyLayoutIfNeeded(context: Context) = ModelStorage.migrateLegacyLayoutIfNeeded(context)
+        fun inferMinicpmvVersion(model: ModelInfo): Int = ModelStorage.inferMinicpmvVersion(model)
 
         // Per-file source descriptor used by [downloadFileMultiSource] / racing.
         private data class FileSource(val label: String, val url: URL)
@@ -1455,7 +522,7 @@ class LlamaEngine private constructor(
             // checkpoint that reuses them the ratio started above 100% and the
             // bar sat at full while the model was still downloading. Count the
             // reused bytes on both sides.
-            val reused = installedReusedBytes(context, model, sharedExtra)
+            val reused = ModelStorage.installedReusedBytes(context, model, sharedExtra)
             val sink = ProgressSink(
                 context, model.downloadBytes(sharedExtra) + reused,
                 coroutineContext[kotlinx.coroutines.Job], onProgress
@@ -1597,7 +664,7 @@ class LlamaEngine private constructor(
                     ?: throw RuntimeException("Model ${model.id} has extraFiles but no ModelScope repo")
                 for (name in model.extraFiles) {
                     if (hasExtraFile(context, name)) {
-                        claimExtraFile(context, model, name)
+                        ModelPrefsStore.claimExtraFile(context, model, name)
                         // Already on disk: it is part of grandTotal minus
                         // sharedExtraBytes, so it adds nothing to the bar; only
                         // say so, or the user wonders where the 6 GB went.
@@ -1605,7 +672,7 @@ class LlamaEngine private constructor(
                         Log.i(TAG, "$name already installed in shared/, skipping download")
                         continue
                     }
-                    if (adoptLegacyExtraFile(context, model, name)) {
+                    if (ModelStorage.adoptLegacyExtraFile(context, model, name)) {
                         sink.message(context.getString(R.string.download_file_ready, name))
                         continue
                     }
@@ -1638,15 +705,15 @@ class LlamaEngine private constructor(
                     )
                     continue
                 }
-                liveSharedDownloads.add(file.name)
+                ModelStorage.liveSharedDownloads.add(file.name)
                 try {
                     downloadFileMultiSource(
-                        context, sharedExtraDir(context), file.name, file.sources, file.md5, sink,
+                        context, ModelStorage.sharedExtraDir(context), file.name, file.sources, file.md5, sink,
                         expectedBytes = file.bytes,
                     )
-                    claimExtraFile(context, model, file.name)
+                    ModelPrefsStore.claimExtraFile(context, model, file.name)
                 } finally {
-                    liveSharedDownloads.remove(file.name)
+                    ModelStorage.liveSharedDownloads.remove(file.name)
                 }
             }
 
@@ -2172,24 +1239,6 @@ class LlamaEngine private constructor(
             return header.substring(slash + 1).trim().toLongOrNull()
         }
 
-        // Streaming MD5 over a file. Buffer size kept small enough to avoid
-        // memory pressure on cheaper devices while still being decently fast
-        // (~150MB/s on the test phone for the 1GB mmproj).
-        private fun computeDigest(file: File, algorithm: String): String {
-            val md = MessageDigest.getInstance(algorithm)
-            FileInputStream(file).use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    md.update(buffer, 0, read)
-                }
-            }
-            return md.digest().joinToString("") { "%02x".format(it) }
-        }
-
-        private fun computeMd5(file: File): String = computeDigest(file, "MD5")
-
         // Whether [file] matches the first non-null expectation. Callers only
         // invoke this with at least one expectation set. Hash beats size:
         // SHA-256 > MD5 > exact byte length.
@@ -2199,8 +1248,8 @@ class LlamaEngine private constructor(
             expectedSha256: String?,
             expectedBytes: Long?,
         ): Boolean = when {
-            expectedSha256 != null -> computeDigest(file, "SHA-256").equals(expectedSha256, ignoreCase = true)
-            expectedMd5 != null -> computeMd5(file).equals(expectedMd5, ignoreCase = true)
+            expectedSha256 != null -> ModelStorage.computeDigest(file, "SHA-256").equals(expectedSha256, ignoreCase = true)
+            expectedMd5 != null -> ModelStorage.computeMd5(file).equals(expectedMd5, ignoreCase = true)
             expectedBytes != null -> file.length() == expectedBytes
             else -> true
         }
@@ -2220,7 +1269,7 @@ class LlamaEngine private constructor(
             when {
                 expectedSha256 != null -> {
                     sink.message(context.getString(R.string.download_verifying_sha256, source, file.name))
-                    val actual = computeDigest(file, "SHA-256")
+                    val actual = ModelStorage.computeDigest(file, "SHA-256")
                     if (!actual.equals(expectedSha256, ignoreCase = true)) {
                         Log.e(TAG, "${file.name} SHA-256 mismatch: expected $expectedSha256, got $actual")
                         file.delete()
@@ -2233,7 +1282,7 @@ class LlamaEngine private constructor(
                 }
                 expectedMd5 != null -> {
                     sink.message(context.getString(R.string.download_verifying_md5, source, file.name))
-                    val actual = computeMd5(file)
+                    val actual = ModelStorage.computeMd5(file)
                     if (!actual.equals(expectedMd5, ignoreCase = true)) {
                         Log.e(TAG, "${file.name} MD5 mismatch: expected $expectedMd5, got $actual")
                         file.delete()
@@ -2350,14 +1399,28 @@ class LlamaEngine private constructor(
     private val llamaDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val llamaScope = CoroutineScope(llamaDispatcher + SupervisorJob())
 
-    // Context-owner pressure requests (serialized on llamaDispatcher).
-    private val pressureScheduled = AtomicBoolean(false)
     @Volatile
-    private var pressureEpoch = 0L
+    private var loadedElasticResize = false
     @Volatile
-    private var inferenceActive = false
-    @Volatile
-    private var nativeModelReady = false
+    private var loadedKvPaged = false
+
+    private val pressureController: MemoryPressureController by lazy {
+        MemoryPressureController(
+            ownerDispatcher = llamaDispatcher,
+            ownerScope = llamaScope,
+            isNativeLoaded = { nativeLoaded },
+            isModelReadyState = { _state.value is LlamaState.ModelReady },
+            isElasticResizeEnabled = { loadedElasticResize },
+            isKvPagedActive = { loadedKvPaged },
+            nativePressureStep = ::nativePressureStep,
+            nativePressureNotify = ::nativePressureNotify,
+            nativeSetElasticCoResident = ::nativeSetElasticCoResident,
+            nativePressureHandledAtMs = ::nativePressureHandledAtMs,
+            nativePressureCancel = ::nativePressureCancel,
+            nativeMoeStats = ::nativeMoeStats,
+            pressureOwner = this,
+        )
+    }
 
     private class NativeCallTimeoutException(
         message: String,
@@ -2664,7 +1727,7 @@ class LlamaEngine private constructor(
                 _readyForSystemPrompt = false
                 appliedSystemPrompt = null
                 _state.value = LlamaState.LoadingModel
-                val missingExpert = missingExpertFile(context, modelInfo)
+                val missingExpert = ModelStorage.missingExpertFile(context, modelInfo)
                 require(missingExpert == null) { "Missing or unreadable expert file: $missingExpert" }
                 // Experts live under the per-model root (not necessarily next to
                 // the GGUF, which may be in a `models/` subdirectory), and only
@@ -2678,10 +1741,14 @@ class LlamaEngine private constructor(
                         "${modelInfo.displayName} vision weights are missing or unreadable"
                     }
                 }
+                val elasticEnabled = isElasticResizeEnabled(context)
+                val requestedContextSize = getContextSize(context)
+                loadedElasticResize = elasticEnabled
+                loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
-                setElasticResizeEnabledNative(isElasticResizeEnabled(context))
+                setElasticResizeEnabledNative(elasticEnabled)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, getMemoryBudgetMb(context), getContextSize(context))
+                    load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
                 }.let {
                     if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -3113,342 +2180,24 @@ class LlamaEngine private constructor(
     }
 
     // ------------------------------------------------------------------
-    // MoE memory pressure controller (owner callbacks & safe points).
+    // MoE memory pressure controller (delegated to MemoryPressureController).
     // ------------------------------------------------------------------
-    override fun onPressureRequested(request: MoePressureRequest) {
-        if (!nativeModelReady) return
-        if (request.reason.actionable) {
-            runCatching { nativePressureNotify(request.requestedAtMs) }
-        }
-        if (!pressureScheduled.compareAndSet(false, true)) return
-        llamaScope.launch {
-            try {
-                consumePendingPressure()
-            } finally {
-                pressureScheduled.set(false)
-            }
-            // Close the narrow lost-wakeup window if another request arrived
-            // between takeIfCurrent() and finally.
-            val pending = MoeMemoryPressure.snapshot().pending
-            if (pending != null && nativeModelReady && !inferenceActive) {
-                onPressureRequested(pending)
-            }
-        }
-    }
+    override fun onPressureRequested(request: MoePressureRequest) =
+        pressureController.onPressureRequested(request)
 
-    private suspend fun consumePendingPressure() {
-        if (!nativeModelReady || inferenceActive) return
-        if (_state.value !is LlamaState.ModelReady) return
-        val epoch = pressureEpoch
-        if (epoch <= 0L) return
-        val request = MoeMemoryPressure.takeIfCurrent(epoch) ?: return
-        if (!request.reason.actionable) {
-            Log.i(TAG, "MoE pressure hint consumed without budget action: " +
-                "id=${request.id} reason=${request.reason} epoch=${request.epoch}")
-            return
-        }
-        if (!nativeModelReady || inferenceActive) {
-            MoeMemoryPressure.requeue(request)
-            return
-        }
-        val handled = runCatching { nativePressureHandledAtMs() }.getOrDefault(0L)
-        if (handled >= request.requestedAtMs) {
-            Log.i(TAG, "MoE pressure request id=${request.id} already handled on the " +
-                "decode-owner thread (handled_ms=$handled, requested_ms=${request.requestedAtMs})")
-            return
-        }
-        executePressureStep(request)
-    }
+    private suspend fun consumePendingPressure() =
+        pressureController.consumePendingPressure()
 
-    private fun executePressureStep(request: MoePressureRequest) {
-        val queuedMs = (System.nanoTime() / 1_000_000L) - request.requestedAtMs
-        val result = try {
-            nativePressureStep(
-                PRESSURE_LOW_MB,
-                PRESSURE_HIGH_MB,
-                PRESSURE_NEED_MB,
-                PRESSURE_COOLDOWN_MS,
-                request.requestedAtMs,
-            )
-        } catch (e: Throwable) {
-            Log.e(TAG, "MoE pressure step failed (id=${request.id})", e)
-            return
-        }
-        if (result.size < 7) {
-            Log.w(TAG, "MoE pressure step returned malformed result size=${result.size}")
-            return
-        }
-        val executed = result[0] == 1L
-        val busy = result[1] == 1L
-        val deltaBytes = result[2]
-        val windowBytes = result[3]
-        val poolBytes = result[4]
-        val fullBytes = result[5]
-        val generation = result[6]
-        val kvTrimmedBytes = if (result.size >= 10) result[7] else 0L
-        val kvOffloadedBytes = if (result.size >= 10) result[8] else 0L
-        val pressureTier = if (result.size >= 10) result[9] else 0L
-        Log.i(TAG, "MoE pressure step id=${request.id} epoch=${request.epoch} " +
-            "reason=${request.reason} attempts=${request.attempts} queued_ms=$queuedMs " +
-            "executed=$executed busy=$busy tier=$pressureTier delta_bytes=$deltaBytes " +
-            "kv_trimmed_bytes=$kvTrimmedBytes kv_offloaded_bytes=$kvOffloadedBytes " +
-            "window_bytes=$windowBytes pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation")
-        if (busy) {
-            MoeMemoryPressure.requeue(request)
-        }
-    }
+    fun updateElasticCoResidency(coResident: Boolean) =
+        pressureController.updateElasticCoResidency(coResident)
 
-    private fun logMoeStats(prefix: String) {
-        val stats = try {
-            nativeMoeStats()
-        } catch (e: Throwable) {
-            Log.w(TAG, "$prefix: nativeMoeStats failed", e)
-            return
-        }
-        Log.i(TAG, "$prefix: $stats")
-    }
-
-    @Volatile
-    private var elasticCoResident: Boolean = false
-
-    @Volatile
-    private var coResidentWatchJob: Job? = null
-
-    private fun readMemAvailableMb(): Int {
-        return try {
-            java.io.BufferedReader(java.io.FileReader("/proc/meminfo")).use { br ->
-                repeat(8) {
-                    val line = br.readLine() ?: return -1
-                    if (line.startsWith("MemAvailable:")) {
-                        val parts = line.trim().split(Regex("\\s+"))
-                        val kb = parts.getOrNull(1)?.toLongOrNull() ?: return -1
-                        return (kb / 1024L).toInt()
-                    }
-                }
-                -1
-            }
-        } catch (_: Throwable) {
-            -1
-        }
-    }
-
-    private fun startOrStopCoResidentWatcher() {
-        val shouldWatch = nativeModelReady && elasticCoResident && isElasticResizeEnabled(context)
-        if (!shouldWatch) {
-            coResidentWatchJob?.cancel()
-            coResidentWatchJob = null
-            return
-        }
-        if (coResidentWatchJob?.isActive == true) return
-        coResidentWatchJob = CoroutineScope(Dispatchers.IO).launch {
-            var lastWindowBytes = -1L
-            var lastFullBytes = -1L
-            var lastKvOffloadedBytes = -1L
-            var lastPressureTier = 0L
-            var sawInferenceActive = false
-            var shrinkExhausted = false
-            var shrinkBackoffMs = 0L
-            var shrinkBackoffUntilMs = 0L
-            var growBackoffUntilMs = 0L
-            while (isActive && nativeModelReady && elasticCoResident && isElasticResizeEnabled(context)) {
-                delay(100L)
-                if (inferenceActive) {
-                    sawInferenceActive = true
-                    continue
-                }
-                if (sawInferenceActive) {
-                    // Refresh snapshot after decode finishes so idle regrowth can see
-                    // cache reductions or KV offload performed on the decode worker thread.
-                    sawInferenceActive = false
-                    lastWindowBytes = -1L
-                    lastFullBytes = -1L
-                    lastKvOffloadedBytes = -1L
-                    shrinkExhausted = false
-                    shrinkBackoffMs = 0L
-                    shrinkBackoffUntilMs = 0L
-                    growBackoffUntilMs = 0L
-                }
-                val availMb = readMemAvailableMb()
-                if (availMb < 0) continue
-                val nowMs = System.nanoTime() / 1_000_000L
-                if (availMb >= PRESSURE_LOW_MB) {
-                    shrinkExhausted = false
-                    shrinkBackoffMs = 0L
-                    shrinkBackoffUntilMs = 0L
-                }
-                if (availMb < PRESSURE_HIGH_MB + PRESSURE_NEED_MB) {
-                    growBackoffUntilMs = 0L
-                }
-                val needShrink = availMb < PRESSURE_LOW_MB &&
-                    !shrinkExhausted &&
-                    nowMs >= shrinkBackoffUntilMs &&
-                    (lastWindowBytes != 0L || lastPressureTier < 2L)
-                val needGrow = availMb >= PRESSURE_HIGH_MB + PRESSURE_NEED_MB &&
-                    nowMs >= growBackoffUntilMs &&
-                    (lastKvOffloadedBytes != 0L || lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
-                if (!needShrink && !needGrow) continue
-                val res = withContext(llamaDispatcher) {
-                    if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
-                    runCatching {
-                        nativePressureStep(
-                            PRESSURE_LOW_MB,
-                            PRESSURE_HIGH_MB,
-                            PRESSURE_NEED_MB,
-                            PRESSURE_COOLDOWN_MS,
-                            nowMs,
-                        )
-                    }.getOrNull()
-                } ?: continue
-                if (res.size >= 7) {
-                    if (res[0] != 0L) {
-                        val prevTier = lastPressureTier
-                        lastWindowBytes = res[3]
-                        lastFullBytes = res[5]
-                        if (res.size >= 10) {
-                            lastKvOffloadedBytes = res[8]
-                            lastPressureTier = res[9]
-                        } else {
-                            lastKvOffloadedBytes = 0L
-                        }
-                        if (res[2] != 0L) {
-                            val kvTrim = if (res.size >= 10) res[7] else 0L
-                            val kvOff = if (res.size >= 10) res[8] else 0L
-                            val tier = if (res.size >= 10) res[9] else 0L
-                            Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb tier=$tier " +
-                                "delta_bytes=${res[2]} kv_trim=$kvTrim kv_offload=$kvOff " +
-                                "window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
-                        }
-                        if (needShrink) {
-                            if (res[2] == 0L && lastPressureTier <= prevTier) {
-                                shrinkBackoffMs = if (shrinkBackoffMs <= 0L) 2000L else minOf(5000L, shrinkBackoffMs * 2L)
-                                shrinkBackoffUntilMs = nowMs + shrinkBackoffMs
-                                if (shrinkBackoffMs >= 5000L) {
-                                    shrinkExhausted = true
-                                }
-                            } else {
-                                shrinkBackoffMs = 0L
-                                shrinkBackoffUntilMs = 0L
-                                shrinkExhausted = false
-                            }
-                        } else if (needGrow) {
-                            growBackoffUntilMs = if (res[2] == 0L) {
-                                nowMs + PRESSURE_COOLDOWN_MS + 100L
-                            } else {
-                                0L
-                            }
-                        }
-                        if (res[5] <= 0L && lastKvOffloadedBytes <= 0L) {
-                            // full_bytes <= 0 and no offloaded KV means no elastic MoE window
-                            // or Flash KV offload is active; stop polling after the trim step.
-                            break
-                        }
-                    } else if (res[1] == 0L) {
-                        // executed=false && busy=false means the loaded runtime does not
-                        // support elastic resize (e.g. qwen3moe); stop polling.
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    fun updateElasticCoResidency(coResident: Boolean) {
-        val changed = elasticCoResident != coResident
-        elasticCoResident = coResident
-        if (nativeLoaded) {
-            runCatching { nativeSetElasticCoResident(coResident) }
-        }
-        startOrStopCoResidentWatcher()
-        if (!nativeModelReady || !isElasticResizeEnabled(context)) return
-        if (changed || coResident) {
-            triggerElasticCheck(coResident, if (coResident) "co_resident" else "foreground_resume")
-        }
-    }
-
-    private fun triggerElasticCheck(coResident: Boolean, tag: String) {
-        if (!nativeModelReady || !isElasticResizeEnabled(context)) return
-        val nowMs = System.nanoTime() / 1_000_000L
-        if (inferenceActive) {
-            // Active decode/prefill: notify the decode-owner worker safe point.
-            if (coResident) {
-                runCatching { nativePressureNotify(nowMs) }
-            }
-            return
-        }
-        llamaScope.launch {
-            if (!nativeModelReady || inferenceActive || !isElasticResizeEnabled(context)) return@launch
-            val lowMb = if (coResident) PRESSURE_LOW_MB else PRESSURE_STANDALONE_LOW_MB
-            val highMb = if (coResident) PRESSURE_HIGH_MB else PRESSURE_STANDALONE_HIGH_MB
-            val needMb = if (coResident) PRESSURE_NEED_MB else PRESSURE_STANDALONE_NEED_MB
-            var result = runCatching {
-                nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, nowMs)
-            }.getOrNull() ?: return@launch
-            val logResult: (LongArray) -> Unit = { r ->
-                if (r.size >= 7 && r[2] != 0L) {
-                    val kvTrim = if (r.size >= 10) r[7] else 0L
-                    val kvOff = if (r.size >= 10) r[8] else 0L
-                    val tier = if (r.size >= 10) r[9] else 0L
-                    Log.i(TAG, "MoE elastic check ($tag, coResident=$coResident): tier=$tier " +
-                        "delta_bytes=${r[2]} kv_trim=$kvTrim kv_offload=$kvOff " +
-                        "window_bytes=${r[3]} full_bytes=${r[5]} gen=${r[6]}")
-                }
-            }
-            logResult(result)
-            // On foreground resume / post-generate, multi-stage reverse restore
-            // (MoE chunks first, then Flash KV back to RAM) needs bounded follow-up
-            // steps separated by PRESSURE_COOLDOWN_MS so standalone regrow completes
-            // fully while idle instead of stopping halfway.
-            if (!coResident && result.size >= 7) {
-                var zeroDeltaStreak = if (result[2] == 0L) 1 else 0
-                val maxSteps = 8
-                for (step in 1..maxSteps) {
-                    val moeShrunk = result[5] > 0L && result[3] < result[5]
-                    val hasOffloadedKv = result.size >= 10 && result[8] > 0L
-                    if (!moeShrunk && !hasOffloadedKv) {
-                        break
-                    }
-                    if (zeroDeltaStreak >= 2) {
-                        break
-                    }
-                    delay(PRESSURE_COOLDOWN_MS + 100L)
-                    if (!nativeModelReady || inferenceActive || elasticCoResident || !isElasticResizeEnabled(context)) {
-                        return@launch
-                    }
-                    val retryMs = System.nanoTime() / 1_000_000L
-                    result = runCatching {
-                        nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, retryMs)
-                    }.getOrNull() ?: return@launch
-                    if (result.size < 7) break
-                    logResult(result)
-                    zeroDeltaStreak = if (result[2] == 0L) zeroDeltaStreak + 1 else 0
-                }
-            }
-        }
-    }
-
-    private fun attachPressureOwner() {
-        nativeModelReady = true
-        pressureEpoch = MoeMemoryPressure.attach(this)
-        runCatching { nativeSetElasticCoResident(elasticCoResident) }
-        Log.i(TAG, "MoE pressure owner attached epoch=$pressureEpoch coResident=$elasticCoResident")
-        logMoeStats("MoE window stats after load")
-        startOrStopCoResidentWatcher()
-        if (elasticCoResident && isElasticResizeEnabled(context)) {
-            triggerElasticCheck(true, "post_load_co_resident")
-        }
-    }
+    private fun attachPressureOwner() =
+        pressureController.attach()
 
     private fun detachPressureOwner() {
-        if (nativeModelReady || pressureEpoch != 0L) {
-            Log.i(TAG, "MoE pressure owner detach; snapshot=${MoeMemoryPressure.snapshot()}")
-        }
-        nativeModelReady = false
-        pressureEpoch = 0L
-        startOrStopCoResidentWatcher()
-        if (nativeLoaded) {
-            runCatching { nativePressureCancel() }
-        }
-        MoeMemoryPressure.detach(this)
+        pressureController.detach()
+        loadedElasticResize = false
+        loadedKvPaged = false
     }
 
     private fun readUriBytes(uriString: String): ByteArray? = try {
@@ -3468,7 +2217,7 @@ class LlamaEngine private constructor(
         }
 
         try {
-            inferenceActive = true
+            pressureController.onInferenceStarted()
             _cancelGeneration = false
             _prefillProgress.value = null
             Log.i(TAG, "Sending user prompt...")
@@ -3514,11 +2263,7 @@ class LlamaEngine private constructor(
             throw e
         } finally {
             _prefillProgress.value = null
-            inferenceActive = false
-            runCatching { consumePendingPressure() }
-            if (nativeModelReady && isElasticResizeEnabled(context)) {
-                triggerElasticCheck(elasticCoResident, "post_generate")
-            }
+            pressureController.onInferenceFinished()
         }
     }.flowOn(llamaDispatcher)
 
@@ -3632,11 +2377,14 @@ class LlamaEngine private constructor(
         _cancelGeneration = true
         if (_nativeCallTimedOut) {
             Log.w(TAG, "Skipping native destroy after timeout; restart the app")
+            pressureController.shutdown()
             llamaScope.cancel()
             return
         }
         runBlocking(llamaDispatcher) {
-            detachPressureOwner()
+            pressureController.shutdown()
+            loadedElasticResize = false
+            loadedKvPaged = false
             _readyForSystemPrompt = false
             appliedSystemPrompt = null
             _mmprojLoaded = false
