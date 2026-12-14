@@ -112,8 +112,10 @@ struct htp_mm_context {
          const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
          const float * restrict sz0, const float * restrict sz1);
 
-    // Optional 4-row tiled dot (Q2_K, Q3_K, Q4_0, Q4_1/Q4_K, Q5_K): reuses weight unpack across four activation rows.
+    // Optional 4-row tiled dot (Q2_K, Q3_K, Q4_0, Q4_1/Q4_K, Q5_K, Q6_K): reuses weight unpack across four activation rows.
     // Default is NULL, in which case the 32x2 + 32x1 path is used.
+    // use_32x4_for_3 controls whether a 3-row remainder dispatches to 32x4 with a dummy 4th row
+    // (faster on Q4_0/Q4_K/Q5_K) or falls through to 32x2 + 32x1 (faster on Q2_K/Q3_K/Q6_K).
     void (*vec_dot_32x4)(const uint32_t n,
          float * restrict s0, float * restrict s1, float * restrict s2, float * restrict s3,
          const void * restrict vx,
@@ -122,6 +124,7 @@ struct htp_mm_context {
          uint32_t valid_rows,
          const float * restrict sz0, const float * restrict sz1,
          const float * restrict sz2, const float * restrict sz3);
+    bool use_32x4_for_3;
 
     // Precomputed values
     uint32_t src0_nrows_per_hvx;
@@ -757,7 +760,7 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                                     act_col0, act_col1, act_col2, act_col3, valid_rows,
                                     src2_ptr0, src2_ptr1, src2_ptr2, src2_ptr3);
             }
-            if (ir1 + 2 < act_nrows) {
+            if (mmctx->use_32x4_for_3 && ir1 + 2 < act_nrows) {
                 float dummy_dst[32] __attribute__((aligned(128)));
                 const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (ir1+0) * act_stride);
                 const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1+1) * act_stride);
@@ -1007,7 +1010,7 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
                                         act_col0, act_col1, act_col2, act_col3, valid_rows,
                                         NULL, NULL, NULL, NULL);
                 }
-                if (ir1 + 2 < act_nrows) {
+                if (mmctx->use_32x4_for_3 && ir1 + 2 < act_nrows) {
                     float dummy_dst[32] __attribute__((aligned(128)));
                     const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (ir1+0) * act_stride);
                     const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (ir1+1) * act_stride);
@@ -1609,7 +1612,7 @@ static void hvx_mm_4d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                                             act_col0, act_col1, act_col2, act_col3, valid_rows,
                                             NULL, NULL, NULL, NULL);
                     }
-                    if (ir1 + 2 < batch_nrows) {
+                    if (mmctx->use_32x4_for_3 && ir1 + 2 < batch_nrows) {
                         float dummy_dst[32] __attribute__((aligned(128)));
                         const uint8_t * restrict act_col0 = (const uint8_t *) (act_data + (chunk_m_offset + ir1 + 0) * act_stride);
                         const uint8_t * restrict act_col1 = (const uint8_t *) (act_data + (chunk_m_offset + ir1 + 1) * act_stride);
@@ -2135,7 +2138,7 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
                                act_col0, act_col1, act_col2, act_col3, valid_rows,
                                NULL, NULL, NULL, NULL);
             }
-            if (cid + 2 < cne1) {
+            if (mmctx->use_32x4_for_3 && cid + 2 < cne1) {
                 float dummy_dst[32] __attribute__((aligned(128)));
                 struct mmid_row_mapping r0 = MMID_MATRIX_ROW(c_a, cid);
                 struct mmid_row_mapping r1 = MMID_MATRIX_ROW(c_a, cid + 1);
@@ -2487,7 +2490,7 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
                                  act_col0, act_col1, act_col2, act_col3, valid_rows,
                                  NULL, NULL, NULL, NULL);
             }
-            if (cid + 2 < cne1) {
+            if (mmctx->use_32x4_for_3 && cid + 2 < cne1) {
                 float dummy_dst[32] __attribute__((aligned(128)));
                 struct mmid_row_mapping r0 = MMID_MATRIX_ROW(c_a, cid);
                 struct mmid_row_mapping r1 = MMID_MATRIX_ROW(c_a, cid + 1);
@@ -2563,20 +2566,23 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
     const struct htp_mm_kernel_params * kparams =
         (mmctx->octx != NULL) ? (const struct htp_mm_kernel_params *) mmctx->octx->kernel_params : NULL;
     const bool enable_32x4 = !(kparams && kparams->disable_vec_dot_32x4);
-    mmctx->vec_dot_32x4 = NULL;
+    mmctx->vec_dot_32x4   = NULL;
+    mmctx->use_32x4_for_3 = false;
     switch (type) {
         case HTP_TYPE_Q4_0:
-            mmctx->type         = "q4_0_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q4_0_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q4_0_32x2;
-            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q4_0_32x4 : NULL;
+            mmctx->type           = "q4_0_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_q4_0_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_q4_0_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q4_0_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
-            mmctx->type         = "q4_1_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q4_1_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q4_1_32x2;
-            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q4_1_32x4 : NULL;
+            mmctx->type           = "q4_1_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_q4_1_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_q4_1_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q4_1_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_Q8_0:
             mmctx->type         = "q8_0_tiled-f32";
@@ -2584,10 +2590,11 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x2 = tiled_vec_dot_q8_0_32x2;
             return 0;
         case HTP_TYPE_Q5_K:
-            mmctx->type         = "q5_k_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q5_k_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q5_k_32x2;
-            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q5_k_32x4 : NULL;
+            mmctx->type           = "q5_k_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_q5_k_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_q5_k_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q5_k_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_Q6_K:
             mmctx->type         = "q6_k_tiled-f32";
@@ -6491,7 +6498,7 @@ static int op_matmul_id_impl(struct htp_ops_context * octx, bool slab) {
     const struct htp_tensor * restrict act_up = NULL;
     const bool swiglu_mmid = octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID;
     if (swiglu_mmid) {
-        if (slab && octx->op != HTP_OP_MUL_MAT_ID_SLAB_N) {
+        if (slab && octx->op != HTP_OP_MUL_MAT_ID_SLAB_N && octx->op != HTP_OP_MUL_MAT_ID_CHUNKS) {
             return HTP_STATUS_NO_SUPPORT;
         }
         act_up = octx->src[3];
@@ -6689,6 +6696,8 @@ static bool chunk_routes_fit(const struct htp_tensor * ids, uint32_t n_slots, ui
 int op_matmul_id_chunks(struct htp_ops_context * octx) {
     const struct htp_tensor * ids = octx->src[2];
     if (!ids || !octx->src[0]) return HTP_STATUS_INVAL_PARAMS;
+    const bool swiglu_mmid = (octx->op_params[15] == HTP_MM_VARIANT_SWIGLU_MMID);
+    const struct htp_tensor * routes = swiglu_mmid ? octx->src[4] : octx->src[3];
     const struct htp_mm_kernel_params * kp = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const uint32_t n = kp->slab_n_slots;
     const uint32_t flags = kp->slab_n_local0;
@@ -6697,7 +6706,7 @@ int op_matmul_id_chunks(struct htp_ops_context * octx) {
         return op_matmul_id_impl(octx, false);
     }
     struct htp_context * ctx = octx->ctx;
-    const int st = htp_fill_chunk_routes(ctx, 0, octx->src[0], ids, octx->src[3], n);
+    const int st = htp_fill_chunk_routes(ctx, 0, octx->src[0], ids, routes, n);
     if (st != HTP_STATUS_OK) return st;
     ctx->slab_table_n = n;
     const int status = op_matmul_id_impl(octx, true);

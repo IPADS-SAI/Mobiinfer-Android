@@ -3199,8 +3199,10 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
         return false;
     }
     const bool slab_n = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB_N;
-    if ((!slab_n && (cur.opcode != HTP_OP_MUL_MAT_ID || cur.inputs.size() != 3)) ||
+    const bool chunks = cur.opcode == HTP_OP_MUL_MAT_ID_CHUNKS;
+    if ((!slab_n && !chunks && (cur.opcode != HTP_OP_MUL_MAT_ID || cur.inputs.size() != 3)) ||
         (slab_n && (cur.inputs.size() < 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
+        (chunks && (cur.inputs.size() != 4 || cur.inputs.size() + 1 > HTP_OP_MAX_INPUTS)) ||
         cur.params[15] != HTP_MM_VARIANT_NONE || cur.outputs.size() != 1) {
         return false;
     }
@@ -3373,9 +3375,11 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
         up   = prev.add_dummy(up_dummy);
     }
 
-    prev.opcode  = slab_n ? HTP_OP_MUL_MAT_ID_SLAB_N : HTP_OP_MUL_MAT_ID;
+    prev.opcode  = slab_n ? HTP_OP_MUL_MAT_ID_SLAB_N
+                 : chunks ? HTP_OP_MUL_MAT_ID_CHUNKS
+                          : HTP_OP_MUL_MAT_ID;
     prev.inputs  = { down_exps, gate, ids, up };
-    if (slab_n) {
+    if (slab_n || chunks) {
         for (size_t i = 3; i < cur.inputs.size(); ++i) {
             prev.inputs.push_back(cur.inputs[i]);
         }
@@ -3605,6 +3609,9 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
                     fuse_mul_mat_id_nx(sess, prev, cur)) ||
                    (htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID) && fuse_swiglu_mul_mat_id(sess, prev, cur));
         case HTP_OP_MUL_MAT_ID_CHUNKS:
+            return (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
+                    fuse_mul_mat_id_slab_nx(sess, prev, cur)) ||
+                   (htp_fusion_enabled(HTP_FUSE_SWIGLU_MUL_MAT_ID) && fuse_swiglu_mul_mat_id(sess, prev, cur));
         case HTP_OP_MUL_MAT_ID_SLAB:
             return htp_fusion_enabled(HTP_FUSE_MUL_MAT_ID_NX) && ggml_hexagon_slab_nx_fuse_enabled() &&
                    fuse_mul_mat_id_slab_nx(sess, prev, cur);
