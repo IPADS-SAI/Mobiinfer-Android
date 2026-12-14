@@ -1169,6 +1169,39 @@ private:
             if (cparams.n_batch > 128) {
                 cparams.n_batch = 128;
             }
+            // Protect draft context at ultra-long target contexts (64K-128K):
+            // - Never exceed the draft model's native n_ctx_train.
+            // - Non-SWA drafts (e.g. DSpark / simple draft) keep F16 KV, which would
+            //   consume 640-1280 MiB at 64K-128K; cap their per-slot context at 32K
+            //   (or LLAMA_DRAFT_MAX_CTX) so speculative decoding smoothly falls back to
+            //   lossless target decoding past the safe ceiling. SWA drafts (e.g. Qwen4
+            //   DFlash2 with n_swa=2048) keep a constant ~11 MiB KV cache and stay full.
+            {
+                const uint32_t dft_n_ctx_train = (uint32_t) llama_model_n_ctx_train(model_dft.get());
+                const bool dft_has_swa = llama_model_n_swa(model_dft.get()) > 0 && !cparams.swa_full;
+                const uint32_t n_par = std::max<uint32_t>(1u, cparams.n_seq_max);
+                uint32_t dft_slot_ctx = cparams.n_ctx > 0 ? (cparams.n_ctx / n_par) : 0;
+                uint32_t dft_cap = dft_slot_ctx;
+                if (dft_n_ctx_train > 0 && dft_cap > dft_n_ctx_train) {
+                    dft_cap = dft_n_ctx_train;
+                }
+                if (!dft_has_swa && dft_cap > 32768u) {
+                    uint32_t non_swa_cap = 32768u;
+                    if (const char * env = std::getenv("LLAMA_DRAFT_MAX_CTX"); env && *env) {
+                        const int v = std::atoi(env);
+                        if (v > 0) {
+                            non_swa_cap = (uint32_t) v;
+                        }
+                    }
+                    dft_cap = std::min(dft_cap, non_swa_cap);
+                }
+                if (dft_cap > 0 && dft_cap < dft_slot_ctx) {
+                    SRV_INF("capping draft context size %u -> %u per slot (n_ctx_train=%u, swa=%d); "
+                            "speculative decoding will auto-fallback past draft limit\n",
+                            dft_slot_ctx, dft_cap, dft_n_ctx_train, dft_has_swa ? 1 : 0);
+                    cparams.n_ctx = dft_cap * n_par;
+                }
+            }
             // a DFlash/DSpark draft ships no token embedding or lm head of its own and reads both
             // from the target model through this link
             cparams.ctx_other = ctx_tgt;
@@ -3495,7 +3528,9 @@ private:
                             res = input_tokens.process_chunk(ctx_dft.get(), mctx, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), slot.id, n_tokens_out);
                             slot.t_vision_encode += (mtmd_get_vision_encode_time_us(mctx) - vision_start) / 1e3;
                             if (res != 0) {
-                                GGML_ABORT("failed to process multi-modal data on draft context\n");
+                                SLT_WRN(slot, "failed to process multi-modal data on draft context (res = %d); "
+                                              "clearing draft KV and continuing with target-only decoding\n", res);
+                                llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), slot.id, -1, -1);
                             }
                         }
 

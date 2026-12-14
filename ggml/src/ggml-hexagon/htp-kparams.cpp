@@ -457,35 +457,45 @@ static bool htp_kparams_solve_flash_attn(
                     Bc = fixed;
                 }
             }
-            kparams->kernel_type = HTP_FA_KERNEL_HMX;
-            if (logit_softcap == 0.0f) {
-                kparams->scale         = scale * (float) M_LOG2E;
-                kparams->logit_softcap = 0.0f;
-            } else {
-                kparams->scale         = scale;
-                kparams->logit_softcap = logit_softcap * (float) M_LOG2E;
+            const uint32_t hmx_kv_blocks = (uint32_t) ((nek1 + Bc - 1) / Bc);
+            if (hmx_kv_blocks <= FA_MAX_KV_BLOCKS) {
+                kparams->kernel_type = HTP_FA_KERNEL_HMX;
+                if (logit_softcap == 0.0f) {
+                    kparams->scale         = scale * (float) M_LOG2E;
+                    kparams->logit_softcap = 0.0f;
+                } else {
+                    kparams->scale         = scale;
+                    kparams->logit_softcap = logit_softcap * (float) M_LOG2E;
+                }
+                kparams->Br                  = Br;
+                kparams->Bc                  = Bc;
+                kparams->n_kv_blocks         = (uint16_t) hmx_kv_blocks;
+                kparams->n_hvx               = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
+                kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
+                kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
+                kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head);
+                kparams->u.hmx.mask_broadcast = (mask != nullptr && mask->ne[2] == 1) ? 1 : 0;
+                kparams->u.hmx.div_G         = init_fastdiv_values(G);
+                if (mask) {
+                    kparams->src3_div2 = init_fastdiv_values(mask->ne[2]);
+                    kparams->src3_div3 = init_fastdiv_values(mask->ne[3]);
+                }
+                return true;
             }
-            kparams->Br                  = Br;
-            kparams->Bc                  = Bc;
-            kparams->n_kv_blocks         = (nek1 + Bc - 1) / Bc;
-            kparams->n_hvx               = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? n_hvx : 1;
-            kparams->u.hmx.g_br          = hex_align_up(G * Br, 32);
-            kparams->u.hmx.pipeline      = (kparams->n_kv_blocks >= 3 && n_hvx >= 2) ? 1 : 0;
-            kparams->vtcm_size           = hmx_fa_compute_vtcm_usage(G, DK_pad, DV_pad, Br, Bc, kparams->n_hvx, kparams->u.hmx.pipeline != 0, (q->type == GGML_TYPE_F32), sinks != nullptr, n_head);
-            kparams->u.hmx.mask_broadcast = (mask != nullptr && mask->ne[2] == 1) ? 1 : 0;
-            kparams->u.hmx.div_G         = init_fastdiv_values(G);
-            if (mask) {
-                kparams->src3_div2 = init_fastdiv_values(mask->ne[2]);
-                kparams->src3_div3 = init_fastdiv_values(mask->ne[3]);
-            }
-            return true;
         }
+    }
+
+    const uint32_t hvx_kv_blocks = (uint32_t) ((k->ne[1] + 64 - 1) / 64);
+    if (hvx_kv_blocks > FA_MAX_KV_BLOCKS) {
+        HEX_VERBOSE("ggml-hex: skip flash_attn_ext because n_kv_blocks (%u) > FA_MAX_KV_BLOCKS (%u)\n",
+                    hvx_kv_blocks, (uint32_t) FA_MAX_KV_BLOCKS);
+        return false;
     }
 
     kparams->kernel_type = HTP_FA_KERNEL_HVX;
     kparams->Br          = 1;
     kparams->Bc          = 64;
-    kparams->n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
+    kparams->n_kv_blocks = (uint16_t) hvx_kv_blocks;
     kparams->n_hvx       = n_hvx;
 
     const size_t size_q_row_padded = hex_round_up(q->ne[0] * ((q->type == GGML_TYPE_F32) ? 4 : 2), 128);

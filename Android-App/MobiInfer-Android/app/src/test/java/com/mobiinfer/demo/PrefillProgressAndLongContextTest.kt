@@ -9,12 +9,25 @@ import org.junit.Test
 class PrefillProgressAndLongContextTest {
 
     @Test
-    fun hybridGdnModelsUnlock32kContextWhileLegacyAndFullAttnStayCapped() {
+    fun qwen4Unlocks128kWhileOtherHybridGdnStay32kAndLegacyCapped() {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
-        val hybrid32kIds = listOf(
+        val qwen4UltraIds = listOf(
             "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b",
+            "qwen4-35b-a3b"
+        )
+        for (id in qwen4UltraIds) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertTrue("$id should be hybrid GDN", m.isHybridGdn)
+            assertTrue("$id should unlock ultra-long 128K context", m.supportsUltraLongContext)
+            assertEquals("$id should support 128K context", 131072, m.maxContextSize)
+            assertEquals(
+                listOf(4096, 8192, 16384, 32768, 65536, 131072),
+                PrefillProgress.contextPresetsFor(m.maxContextSize)
+            )
+        }
+
+        val hybrid32kIds = listOf(
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km",
@@ -24,6 +37,7 @@ class PrefillProgressAndLongContextTest {
         for (id in hybrid32kIds) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertTrue("$id should be hybrid GDN", m.isHybridGdn)
+            assertFalse("$id should stay at 32K tier", m.supportsUltraLongContext)
             assertEquals("$id should support 32K context", 32768, m.maxContextSize)
             assertEquals(listOf(4096, 8192, 16384, 32768), PrefillProgress.contextPresetsFor(m.maxContextSize))
         }
@@ -34,6 +48,7 @@ class PrefillProgressAndLongContextTest {
 
         val qwen30b = requireNotNull(modelsById["qwen3-30b-a3b"])
         assertFalse(qwen30b.isHybridGdn)
+        assertFalse(qwen30b.supportsUltraLongContext)
         assertEquals(16384, qwen30b.maxContextSize)
         assertEquals(listOf(4096, 8192, 16384), PrefillProgress.contextPresetsFor(qwen30b.maxContextSize))
 
@@ -43,13 +58,56 @@ class PrefillProgressAndLongContextTest {
     }
 
     @Test
-    fun q8KvCompressionMatchesNativeThreshold() {
+    fun ramTierSafetyGateAndPagedKvHintsMatchNativeThresholds() {
+        // RAM-tier cap for Qwen4 128K
+        assertEquals(131072, PrefillProgress.effectiveMaxContextSize(131072, 16_000L))
+        assertEquals(131072, PrefillProgress.effectiveMaxContextSize(131072, 12_000L))
+        assertEquals(65536,  PrefillProgress.effectiveMaxContextSize(131072, 10_000L))
+        assertEquals(32768,  PrefillProgress.effectiveMaxContextSize(131072, 8_000L))
+        // Non-ultra-long models stay unchanged regardless of RAM
+        assertEquals(32768,  PrefillProgress.effectiveMaxContextSize(32768, 16_000L))
+        assertEquals(16384,  PrefillProgress.effectiveMaxContextSize(16384, 8_000L))
+
+        // Q8_0 + paged KV thresholds
         assertFalse(PrefillProgress.usesQ8KvCache(1024))
         assertFalse(PrefillProgress.usesQ8KvCache(4096))
         assertFalse(PrefillProgress.usesQ8KvCache(8192))
         assertTrue(PrefillProgress.usesQ8KvCache(9216))
         assertTrue(PrefillProgress.usesQ8KvCache(16384))
         assertTrue(PrefillProgress.usesQ8KvCache(32768))
+        assertTrue(PrefillProgress.usesQ8KvCache(65536))
+        assertTrue(PrefillProgress.usesQ8KvCache(131072))
+
+        assertFalse(PrefillProgress.usesPagedKvCache(4096))
+        assertTrue(PrefillProgress.usesPagedKvCache(8192))
+        assertTrue(PrefillProgress.usesPagedKvCache(16384))
+        assertTrue(PrefillProgress.usesPagedKvCache(131072))
+
+        assertFalse(PrefillProgress.isUltraLongContext(32768))
+        assertTrue(PrefillProgress.isUltraLongContext(65536))
+        assertTrue(PrefillProgress.isUltraLongContext(131072))
+
+        // P0-2: Non-1024-aligned / out-of-range persisted context sizes snap cleanly onto the Slider step grid
+        assertEquals(4096, PrefillProgress.alignContextSize(4096, 2048, 32768, 1024))
+        assertEquals(5120, PrefillProgress.alignContextSize(5000, 2048, 32768, 1024))
+        assertEquals(3072, PrefillProgress.alignContextSize(3500, 2048, 32768, 1024))
+        assertEquals(32768, PrefillProgress.alignContextSize(40000, 2048, 32768, 1024))
+        assertEquals(2048, PrefillProgress.alignContextSize(1000, 2048, 32768, 1024))
+        assertEquals(131072, PrefillProgress.alignContextSize(200000, 2048, 131072, 1024))
+        assertEquals(4096, PrefillProgress.alignContextSize(131072, 2048, 4096, 1024))
+        for (raw in listOf(0, 1024, 2049, 3333, 5000, 17000, 33333, 65000, 99999, 131072, 262144)) {
+            for (maxSz in listOf(4096, 32768, 65536, 131072)) {
+                val aligned = PrefillProgress.alignContextSize(raw, 2048, maxSz, 1024)
+                assertTrue("aligned=$aligned must be in [2048, $maxSz]", aligned in 2048..maxSz)
+                assertEquals("aligned=$aligned must sit on 1024 step grid", 0, (aligned - 2048) % 1024)
+            }
+        }
+
+        // Qwen4 peak KV estimate: ~765 MiB @ 64K, ~1530 MiB @ 128K
+        val kv64k = PrefillProgress.estimatedQwen4PeakKvMb(65536)
+        val kv128k = PrefillProgress.estimatedQwen4PeakKvMb(131072)
+        assertTrue("64K KV estimate ($kv64k MiB) should be ~765 MiB", kv64k in 750..780)
+        assertTrue("128K KV estimate ($kv128k MiB) should be ~1530 MiB", kv128k in 1510..1550)
     }
 
     @Test

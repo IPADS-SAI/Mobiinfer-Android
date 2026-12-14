@@ -103,6 +103,8 @@ struct MoeMemoryProbe {
     bool is_qwen4 = false;               // Qwen4 uses bounded RS ring + wider prefill ubatch on Q2_K
     bool is_hybrid_gdn = true;           // True for 75% GDN + 25% full-attn hybrids (Qwen4/Qwen3.5/MiniCPM); false for all-attn (Qwen3-30B)
     bool kv_q8_0 = false;                // True when target KV cache uses native Hexagon Q8_0 quantization
+    bool kv_paged = false;               // True when on-demand paged KV cache allocation is active
+    bool draft_swa = false;              // True when draft uses fixed-window SWA KV (e.g. Qwen4 DFlash2 n_swa=2048)
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
@@ -119,14 +121,14 @@ inline bool moe_should_use_q8_kv(int context_size, bool low_vmem) {
     return !low_vmem && context_size > 8192;
 }
 
-// Auto-enable on-demand paged KV cache above 4K context (8K / 16K / 32K) so users
-// who pick long context in Android don't pay full 16K-32K KV RAM upfront on short chats.
+// Auto-enable on-demand paged KV cache above 4K context (8K / 16K / 32K / 64K / 128K) on
+// non-low-VMEM devices so users who pick long context don't pay full KV RAM upfront on short chats.
 // Default geometry: 256-token pages with 2 initial resident pages (512 tokens).
 inline constexpr uint32_t kDefaultKvPageSize       = 256u;
 inline constexpr uint32_t kDefaultKvPagedInitPages = 2u;
 
-inline bool moe_should_use_paged_kv(int context_size) {
-    return context_size > 4096;
+inline bool moe_should_use_paged_kv(int context_size, bool low_vmem = false) {
+    return !low_vmem && context_size > 4096;
 }
 
 struct KvPagedPolicy {
@@ -143,9 +145,10 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
         uint32_t     cfg_kv_paged_init_pages = 0,
         const char * env_kv_paged = nullptr,
         const char * env_kv_page_size = nullptr,
-        const char * env_kv_paged_init_pages = nullptr) {
+        const char * env_kv_paged_init_pages = nullptr,
+        bool         low_vmem = false) {
     KvPagedPolicy out{};
-    bool enabled = has_cfg_kv_paged ? cfg_kv_paged : moe_should_use_paged_kv(context_size);
+    bool enabled = has_cfg_kv_paged ? cfg_kv_paged : moe_should_use_paged_kv(context_size, low_vmem);
 
     if (env_kv_paged && *env_kv_paged) {
         if ((env_kv_paged[0] == '0' && env_kv_paged[1] == '\0') ||
@@ -160,6 +163,16 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
         } else {
             enabled = std::atoi(env_kv_paged) != 0;
         }
+    }
+
+    // Hard safety gates:
+    // - Low-VMEM (Hexagon v73 and older) devices never enable paged KV.
+    // - Ultra-long contexts (>32K) always force paged KV so cold start never reserves
+    //   0.77-1.53 GiB of contiguous KV RAM upfront (cannot be bypassed by config/env).
+    if (low_vmem) {
+        enabled = false;
+    } else if (context_size > 32768) {
+        enabled = true;
     }
 
     auto parse_pos_u32 = [](const char * s) -> uint32_t {
@@ -395,7 +408,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const bool is_q2k_layer = avg_layer_bytes < 300LL * kMiB;
     const bool high_budget_16g =
         !probe.eager_mmproj &&
-        probe.context_size <= 16384 &&
+        (probe.context_size <= 16384 || (probe.is_qwen4 && probe.kv_paged)) &&
         (probe.budget_mb >= 12000 || (is_16g_device && probe.budget_mb >= 10200));
 
     // Prefill ubatch / batch / bank count:
@@ -457,14 +470,39 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         : 173015040LL;
     int64_t extra_ctx_bytes = 0;
     if (probe.context_size > 4096) {
+        // Compute effective per-token KV bytes. When paged KV + SWA draft are active on Qwen4:
+        // - Qwen4 indexer is K-only (128 elems -> 136 B/tok/layer Q8_0, 256 B/tok/layer F16; PR #60 dropped dead idx_v)
+        // - Qwen4 DFlash2 has SWA=2048 (constant ~11.25 MiB KV regardless of n_ctx)
+        // Legacy non-paged callers keep moe_kv_bytes_per_token() unchanged.
+        int64_t bpt_target = moe_kv_bytes_per_token(probe, probe.kv_q8_0);
+        if (probe.kv_paged && probe.is_qwen4) {
+            const int n_attn_layers = probe.is_hybrid_gdn ? std::max(1, n_layers / 4) : n_layers;
+            const int64_t attn_bpt = probe.kv_q8_0 ? 1088LL : 2048LL;
+            const int64_t idx_k_bpt = probe.kv_q8_0 ? 136LL : 256LL;
+            bpt_target = (int64_t) n_attn_layers * (attn_bpt + idx_k_bpt);
+            if (probe.draft_n_max > 0 && !probe.draft_swa) {
+                bpt_target += 5LL * 2048LL;
+            }
+        }
         const int64_t base_4k_f16_kv = 4096LL * moe_kv_bytes_per_token(probe, /*target_q8_0=*/false);
-        const int64_t target_kv = (int64_t) probe.context_size * moe_kv_bytes_per_token(probe, probe.kv_q8_0);
+        // Under on-demand paged KV + elastic chunk_paging, cold start only allocates 1 page (~4 MiB)
+        // and elastic expert chunks yield RAM dynamically as KV grows toward 64K-128K. Reserve a
+        // 32K working-set ceiling upfront so short/medium chats keep a wide MoE decode window.
+        const int64_t budgeted_ctx = (probe.kv_paged && probe.chunk_paging)
+            ? std::min<int64_t>(probe.context_size, 32768LL)
+            : (int64_t) probe.context_size;
+        const int64_t target_kv = budgeted_ctx * bpt_target;
         const int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
         // Attention KQ mask ([n_kv, ubatch] F16) plus Qwen4 QSA F32 mask/score working tensors
-        // live inside the sched compute buffer, whose resident allocation uses resident_compute_ubatch.
-        const int64_t extra_tokens = (int64_t) probe.context_size - 4096LL;
+        // live inside the sched compute buffer. With adaptive ubatch capping (n_kv * u <= 16M
+        // for QSA), the peak mask/QSA working set stays bounded even at 64K-128K.
+        const int64_t extra_tokens = std::max<int64_t>(0, budgeted_ctx - 4096LL);
         const int64_t mask_bytes_per_tok_row = probe.is_qwen4 ? 12LL : 2LL;
-        const int64_t extra_mask_bytes = extra_tokens * (int64_t) resident_compute_ubatch * mask_bytes_per_tok_row;
+        int64_t eff_mask_ubatch = resident_compute_ubatch;
+        if (probe.is_qwen4 && probe.kv_paged && budgeted_ctx > 16384LL) {
+            eff_mask_ubatch = std::min<int64_t>(eff_mask_ubatch, std::max<int64_t>(128LL, (16LL * 1024LL * 1024LL) / budgeted_ctx));
+        }
+        const int64_t extra_mask_bytes = extra_tokens * eff_mask_ubatch * mask_bytes_per_tok_row;
         extra_ctx_bytes = extra_kv_bytes + extra_mask_bytes;
     }
     const int64_t kv_rt_bytes = 440401920LL + extra_ctx_bytes;

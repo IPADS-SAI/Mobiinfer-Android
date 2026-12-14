@@ -171,6 +171,7 @@ class LlamaEngine private constructor(
         const val DEFAULT_CONTEXT_SIZE = 4096
         const val MAX_CONTEXT_SIZE = 16384
         const val MAX_LONG_CONTEXT_SIZE = 32768
+        const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
         const val CONTEXT_SIZE_STEP = 1024
 
         // Adaptive DMA transfer pacing modes (P1-I.1):
@@ -243,12 +244,22 @@ class LlamaEngine private constructor(
             editor.apply()
         }
 
-        fun getMaxContextSize(context: Context): Int =
-            getSelectedModel(context).maxContextSize
+        fun getMaxContextSize(context: Context): Int {
+            val modelMax = getSelectedModel(context).maxContextSize
+            if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            val totalRamMb = info.totalMem / 1_000_000L
+            return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+        }
 
-        fun getContextSize(context: Context): Int = prefs(context)
-            .getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE)
-            .coerceIn(MIN_CONTEXT_SIZE, getMaxContextSize(context))
+        fun getContextSize(context: Context): Int = PrefillProgress.alignContextSize(
+            rawSize = prefs(context).getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE),
+            minSize = MIN_CONTEXT_SIZE,
+            maxSize = getMaxContextSize(context),
+            step = CONTEXT_SIZE_STEP
+        )
 
         fun setContextSize(context: Context, value: Int) {
             require(value in MIN_CONTEXT_SIZE..getMaxContextSize(context) && value % CONTEXT_SIZE_STEP == 0)

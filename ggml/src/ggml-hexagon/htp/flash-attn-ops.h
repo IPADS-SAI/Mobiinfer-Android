@@ -149,7 +149,7 @@ struct hmx_fa_vtcm_layout {
     size_t total_bytes;
 };
 
-#define FA_MAX_KV_BLOCKS 1024
+#define FA_MAX_KV_BLOCKS 4096
 
 // Build the VTCM layout.
 

@@ -47,6 +47,9 @@ struct hvx_fa_ddr_spad {
     uint16_t thread_active_blocks[HTP_MAX_NHVX][FA_MAX_KV_BLOCKS] __attribute__((aligned(128)));
 };
 
+_Static_assert(sizeof(struct hvx_fa_ddr_spad) <= HTP_DDR_SPAD_SIZE,
+               "hvx_fa_ddr_spad exceeds HTP_DDR_SPAD_SIZE");
+
 struct hmx_fa_ddr_spad {
     uint16_t active_blocks[FA_MAX_KV_BLOCKS];
     __fp16   slopes[] __attribute__((aligned(128))); // [g_br]
@@ -190,6 +193,8 @@ struct hmx_fa_context {
 };
 
 // Scan mask rows [q_start, q_start + n_rows_q) and build compact list of KV blocks with any entry != -inf.
+// When the full mask rows exceed scratch_bytes (e.g. 64K-128K context where one F16 row is 128-256 KiB),
+// scans in contiguous KV-block stripes so sparse QSA/SWA attention still skips all -inf blocks.
 static uint32_t fa_scan_active_blocks(
         dma_queue *               dma_q,
         const struct htp_tensor * mask,
@@ -203,52 +208,80 @@ static uint32_t fa_scan_active_blocks(
         void *                    vtcm_scratch,
         size_t                    scratch_bytes,
         uint16_t *                active_blocks) {
-    const size_t row_bytes  = (size_t) nek1 * sizeof(__fp16);
-    const size_t row_stride = hex_round_up(row_bytes, 128);
-
-    if (!mask || n_kv_blocks <= 1 || n_kv_blocks > FA_MAX_KV_BLOCKS ||
-        (size_t) n_rows_q * row_stride > scratch_bytes) {
+    const uint32_t clamped_blocks = MIN(n_kv_blocks, (uint32_t) FA_MAX_KV_BLOCKS);
+    if (!mask || n_kv_blocks <= 1 || n_kv_blocks > FA_MAX_KV_BLOCKS || n_rows_q == 0 || Bc == 0) {
         #pragma clang loop vectorize(disable)
-        for (uint32_t b = 0; b < n_kv_blocks; ++b) {
+        for (uint32_t b = 0; b < clamped_blocks; ++b) {
             active_blocks[b] = (uint16_t) b;
         }
-        return n_kv_blocks;
+        return clamped_blocks;
     }
 
-    const dma_addr_t m_src = mask->data + q_start * mask->nb[1] + im2 * mask->nb[2] + im3 * mask->nb[3];
-    dma_queue_push(dma_q, dma_make_data(vtcm_scratch, m_src), row_stride, mask->nb[1], row_bytes, n_rows_q);
-    const uint8_t * m_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
+    const size_t min_blk_stride = hex_round_up((size_t) Bc * sizeof(__fp16), 128);
+    if ((size_t) n_rows_q * min_blk_stride > scratch_bytes) {
+        #pragma clang loop vectorize(disable)
+        for (uint32_t b = 0; b < clamped_blocks; ++b) {
+            active_blocks[b] = (uint16_t) b;
+        }
+        return clamped_blocks;
+    }
 
+    const size_t max_row_stride = (scratch_bytes / n_rows_q) & ~(size_t) 127;
+    const size_t max_cols_chunk = max_row_stride / sizeof(__fp16);
+    uint32_t chunk_blocks = (uint32_t) (max_cols_chunk / Bc);
+    if (chunk_blocks == 0) {
+        chunk_blocks = 1;
+    }
+    if (chunk_blocks > n_kv_blocks) {
+        chunk_blocks = n_kv_blocks;
+    }
+
+    const dma_addr_t m_row_base = mask->data +
+                                  (size_t) q_start * mask->nb[1] +
+                                  (size_t) im2 * mask->nb[2] +
+                                  (size_t) im3 * mask->nb[3];
     const HVX_Vector v_ninf   = Q6_Vh_vsplat_R(0xFC00);
     uint32_t         n_active = 0;
 
-    for (uint32_t b = 0; b < n_kv_blocks; ++b) {
-        const uint32_t col0 = b * Bc;
-        const uint32_t cols = MIN(Bc, nek1 - col0);
+    for (uint32_t b_start = 0; b_start < n_kv_blocks; b_start += chunk_blocks) {
+        const uint32_t b_end        = MIN(b_start + chunk_blocks, n_kv_blocks);
+        const uint32_t col_base     = b_start * Bc;
+        const uint32_t chunk_cols   = MIN((b_end - b_start) * Bc, nek1 - col_base);
+        const size_t   chunk_bytes  = (size_t) chunk_cols * sizeof(__fp16);
+        const size_t   chunk_stride = hex_round_up(chunk_bytes, 128);
 
-        for (uint32_t r = 0; r < n_rows_q; ++r) {
-            const __fp16 * row_ptr = (const __fp16 *) (m_buf + r * row_stride) + col0;
-            HVX_Vector v_any = Q6_V_vzero();
-            uint32_t c = 0;
-            for (; c + 64 <= cols; c += 64) {
-                const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
-                v_any = Q6_V_vor_VV(v_any, Q6_V_vxor_VV(v_m, v_ninf));
-            }
-            if (c < cols) {
-                const uint32_t rem = cols - c;
-                const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
-                const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
-                const HVX_Vector v_diff = Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf));
-                v_any = Q6_V_vor_VV(v_any, v_diff);
-            }
-            v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 64));
-            v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 32));
-            v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 16));
-            v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 8));
-            v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 4));
-            if (Q6_R_vextract_VR(v_any, 0) != 0) {
-                active_blocks[n_active++] = (uint16_t) b;
-                break;
+        const dma_addr_t m_src = m_row_base + (size_t) col_base * sizeof(__fp16);
+        dma_queue_push(dma_q, dma_make_data(vtcm_scratch, m_src), chunk_stride, mask->nb[1], chunk_bytes, n_rows_q);
+        const uint8_t * m_buf = (const uint8_t *) dma_queue_pop(dma_q).dst;
+
+        for (uint32_t b = b_start; b < b_end; ++b) {
+            const uint32_t rel_col0 = (b - b_start) * Bc;
+            const uint32_t cols     = MIN(Bc, chunk_cols - rel_col0);
+
+            for (uint32_t r = 0; r < n_rows_q; ++r) {
+                const __fp16 * row_ptr = (const __fp16 *) (m_buf + (size_t) r * chunk_stride) + rel_col0;
+                HVX_Vector v_any = Q6_V_vzero();
+                uint32_t c = 0;
+                for (; c + 64 <= cols; c += 64) {
+                    const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
+                    v_any = Q6_V_vor_VV(v_any, Q6_V_vxor_VV(v_m, v_ninf));
+                }
+                if (c < cols) {
+                    const uint32_t rem = cols - c;
+                    const HVX_VectorPred q_rem = Q6_Q_vsetq2_R(rem * sizeof(__fp16));
+                    const HVX_Vector v_m = *(const HVX_Vector *) (row_ptr + c);
+                    const HVX_Vector v_diff = Q6_V_vand_QV(q_rem, Q6_V_vxor_VV(v_m, v_ninf));
+                    v_any = Q6_V_vor_VV(v_any, v_diff);
+                }
+                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 64));
+                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 32));
+                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 16));
+                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 8));
+                v_any = Q6_V_vor_VV(v_any, Q6_V_vror_VR(v_any, 4));
+                if (Q6_R_vextract_VR(v_any, 0) != 0) {
+                    active_blocks[n_active++] = (uint16_t) b;
+                    break;
+                }
             }
         }
     }

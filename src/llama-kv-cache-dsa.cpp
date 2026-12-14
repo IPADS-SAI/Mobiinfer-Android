@@ -62,6 +62,14 @@ size_t llama_kv_cache_dsa::trim() {
     return kv_mla->trim() + kv_lid->trim();
 }
 
+uint32_t llama_kv_cache_dsa::get_used_cells_max_p1() const {
+    return std::max(kv_mla->get_used_cells_max_p1(), kv_lid->get_used_cells_max_p1());
+}
+
+uint32_t llama_kv_cache_dsa::get_n_kv_alloc() const {
+    return std::max(kv_mla->get_n_kv_alloc(), kv_lid->get_n_kv_alloc());
+}
+
 void llama_kv_cache_dsa::set_sync_cb(sync_cb_t cb) {
     kv_mla->set_sync_cb(cb);
     kv_lid->set_sync_cb(std::move(cb));

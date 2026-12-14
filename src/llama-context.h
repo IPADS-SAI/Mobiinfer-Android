@@ -89,6 +89,7 @@ struct llama_context {
     uint32_t n_ctx_seq() const;
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
+    uint32_t effective_ubatch_for_n_kv(uint32_t n_kv) const;
     uint32_t n_seq_max() const;
 
     uint32_t n_threads()       const;
@@ -543,8 +544,12 @@ private:
     bool sched_need_reserve = true;
     bool elastic_compute_grown = false;
     size_t elastic_compute_lent_bytes = 0;
+    uint32_t last_effective_ubatch = 0;
 
     uint32_t elastic_compute_cap() const;
+    static bool is_wide_elastic_compute_for_cap(bool has_qsa, uint32_t ec_cap, uint32_t n_tokens, uint32_t n_kv);
+    bool is_wide_elastic_compute(uint32_t n_tokens, uint32_t n_kv) const;
+    uint32_t estimate_upcoming_n_kv(const llama_batch & batch_inp, uint32_t n_tokens_all) const;
     size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true);
     friend struct llama_context_test_access;
 

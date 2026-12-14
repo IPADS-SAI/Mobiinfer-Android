@@ -961,6 +961,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     MoeMemoryProbe probe{};
     probe.budget_mb = memory_budget_mb;
     probe.context_size = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    if (low_vmem && probe.context_size > 4096) {
+        LOGw("MoE runtime: clamping context_size %d -> 4096 on low-VMEM Hexagon device", probe.context_size);
+        probe.context_size = 4096;
+    } else if (!qwen4 && probe.context_size > 32768) {
+        LOGw("MoE runtime: clamping context_size %d -> 32768 (64K-128K is only unlocked for Qwen4)",
+             probe.context_size);
+        probe.context_size = 32768;
+    } else if (probe.context_size > 131072) {
+        LOGw("MoE runtime: clamping context_size %d -> 131072 (app ceiling)", probe.context_size);
+        probe.context_size = 131072;
+    }
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
     probe.eager_mmproj = impl->benchmark_eager_mmproj;
@@ -1073,6 +1084,23 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
              cfg_cache_type_v.c_str(), ggml_type_name(resolved_kv_v));
     }
     probe.kv_q8_0 = (resolved_kv_k == GGML_TYPE_Q8_0 && resolved_kv_v == GGML_TYPE_Q8_0);
+    // Unified paged KV policy (respects runtime.json, env, low_vmem, and >32K safety gate).
+    const KvPagedPolicy kv_paged_policy = moe_resolve_kv_paged_policy(
+            probe.context_size, has_cfg_kv_paged, cfg_kv_paged,
+            cfg_kv_page_size, cfg_kv_paged_init_pages,
+            std::getenv("LLAMA_KV_PAGED"),
+            std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
+            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"),
+            low_vmem);
+    if (probe.context_size > 32768 && !low_vmem) {
+        if (resolved_kv_k != GGML_TYPE_Q8_0 || resolved_kv_v != GGML_TYPE_Q8_0) {
+            LOGw("MoE runtime: forcing Q8_0 KV cache for ultra-long context (%d)", probe.context_size);
+            resolved_kv_k = GGML_TYPE_Q8_0;
+            resolved_kv_v = GGML_TYPE_Q8_0;
+            probe.kv_q8_0 = true;
+        }
+    }
+    probe.kv_paged = kv_paged_policy.enabled;
     const bool is_q2k_layer = probe.layer0_bytes > 0 && probe.layer0_bytes < 300LL * 1024 * 1024;
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
@@ -1141,6 +1169,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     probe.draft_n_max = resolved_n_max;
+    probe.draft_swa = (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
     const MoeMemoryPlan plan = moe_plan_memory(probe);
@@ -1190,12 +1219,6 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    const KvPagedPolicy kv_paged_policy = moe_resolve_kv_paged_policy(
-            probe.context_size, has_cfg_kv_paged, cfg_kv_paged,
-            cfg_kv_page_size, cfg_kv_paged_init_pages,
-            std::getenv("LLAMA_KV_PAGED"),
-            std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
-            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"));
     LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
