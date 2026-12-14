@@ -551,10 +551,14 @@ void llama_kv_cache::teardown_flash_streamer_files() {
             accum_stream_stats.prefetch_io_us     += st.prefetch_io_us;
             accum_stream_stats.acquire_stall_us   += st.acquire_stall_us;
             accum_stream_stats.append_bytes       += st.append_bytes;
-            accum_stream_stats.qsa_gather_calls   += st.qsa_gather_calls;
-            accum_stream_stats.qsa_gather_bytes   += st.qsa_gather_bytes;
-            accum_stream_stats.qsa_gather_us      += st.qsa_gather_us;
-            accum_stream_stats.qsa_pread_syscalls += st.qsa_pread_syscalls;
+            accum_stream_stats.qsa_gather_calls    += st.qsa_gather_calls;
+            accum_stream_stats.qsa_gather_bytes    += st.qsa_gather_bytes;
+            accum_stream_stats.qsa_gather_us       += st.qsa_gather_us;
+            accum_stream_stats.qsa_pread_syscalls  += st.qsa_pread_syscalls;
+            accum_stream_stats.qsa_cache_hits      += st.qsa_cache_hits;
+            accum_stream_stats.qsa_cache_misses    += st.qsa_cache_misses;
+            accum_stream_stats.qsa_cache_evictions += st.qsa_cache_evictions;
+            accum_stream_stats.qsa_cache_bytes      = 0;
             old_streamer = std::move(flash_streamer);
         }
         old_path = std::move(flash_backing_path);
@@ -664,6 +668,10 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
         ++clear_gen;
     }
 
+    uint32_t rm_min_cell = std::numeric_limits<uint32_t>::max();
+    uint32_t rm_max_cell = 0;
+    bool     rm_any_cell = false;
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -679,6 +687,9 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
+                rm_min_cell = std::min(rm_min_cell, i);
+                rm_max_cell = std::max(rm_max_cell, i);
+                rm_any_cell = true;
             }
         }
 
@@ -707,12 +718,23 @@ bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
+                rm_min_cell = std::min(rm_min_cell, i);
+                rm_max_cell = std::max(rm_max_cell, i);
+                rm_any_cell = true;
             }
 
             // If we freed up a slot, set head to it so searching can start there.
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+        }
+    }
+
+    if (flash_streaming.load(std::memory_order_acquire) && flash_streamer) {
+        if (rm_all) {
+            flash_streamer->clear_qsa_cache();
+        } else if (rm_any_cell) {
+            flash_streamer->invalidate_tokens_all_layers(rm_min_cell, rm_max_cell - rm_min_cell + 1u);
         }
     }
 
@@ -817,13 +839,23 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
     uint32_t new_head = cells.size();
+    uint32_t rm_min_cell = std::numeric_limits<uint32_t>::max();
+    uint32_t rm_max_cell = 0;
+    bool     rm_any_cell = false;
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.seq_keep(i, seq_id)) {
             if (new_head == cells.size()) {
                 new_head = i;
             }
+            rm_min_cell = std::min(rm_min_cell, i);
+            rm_max_cell = std::max(rm_max_cell, i);
+            rm_any_cell = true;
         }
+    }
+
+    if (flash_streaming.load(std::memory_order_acquire) && flash_streamer && rm_any_cell) {
+        flash_streamer->invalidate_tokens_all_layers(rm_min_cell, rm_max_cell - rm_min_cell + 1u);
     }
 
     // If we freed up a slot, set head to it so searching can start there.
@@ -2865,8 +2897,12 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
             sync_cb();
         }
         try {
-            if (flash_streamer && new_alloc_cells > old_alloc_cells) {
-                flash_streamer->ensure_staging_capacity(new_alloc_cells);
+            if (flash_streamer) {
+                if (new_alloc_cells > old_alloc_cells) {
+                    flash_streamer->ensure_staging_capacity(new_alloc_cells);
+                } else if (new_alloc_cells < old_alloc_cells) {
+                    flash_streamer->invalidate_tokens_all_layers(new_alloc_cells, old_alloc_cells - new_alloc_cells);
+                }
             }
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: failed to grow flash KV streamer staging to %u cells: %s\n",
@@ -4476,7 +4512,28 @@ bool llama_kv_cache::disable_flash_streaming() {
 size_t llama_kv_cache::flash_streaming_host_bytes() const {
     std::lock_guard<std::mutex> lk(flash_streamer_mu);
     return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
-        ? flash_streamer->staging_ram_bytes() : 0;
+        ? (flash_streamer->staging_ram_bytes() + flash_streamer->qsa_cache_bytes()) : 0;
+}
+
+size_t llama_kv_cache::flash_streaming_qsa_cache_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
+        ? flash_streamer->qsa_cache_bytes() : 0;
+}
+
+size_t llama_kv_cache::release_flash_qsa_cache() {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer) {
+        return 0;
+    }
+    const size_t freed = flash_streamer->qsa_cache_bytes();
+    flash_streamer->set_qsa_cache_bytes(0);
+    const uint32_t alloc_cells = get_alloc_size();
+    const size_t full_equiv = (size_t) layers.size() * (size_t) alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
+    const size_t cur_ram    = (stream_buf ? ggml_backend_buffer_get_size(stream_buf.get()) : 0) +
+                              flash_streamer->staging_ram_bytes();
+    stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
+    return freed;
 }
 
 llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
@@ -4484,15 +4541,21 @@ llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
     llama_qwen4_kv_streamer::stats out = accum_stream_stats;
     if (flash_streamer) {
         const auto cur = flash_streamer->get_stats();
-        out.prefetch_reqs      += cur.prefetch_reqs;
-        out.prefetch_bytes     += cur.prefetch_bytes;
-        out.prefetch_io_us     += cur.prefetch_io_us;
-        out.acquire_stall_us   += cur.acquire_stall_us;
-        out.append_bytes       += cur.append_bytes;
-        out.qsa_gather_calls   += cur.qsa_gather_calls;
-        out.qsa_gather_bytes   += cur.qsa_gather_bytes;
-        out.qsa_gather_us      += cur.qsa_gather_us;
-        out.qsa_pread_syscalls += cur.qsa_pread_syscalls;
+        out.prefetch_reqs       += cur.prefetch_reqs;
+        out.prefetch_bytes      += cur.prefetch_bytes;
+        out.prefetch_io_us      += cur.prefetch_io_us;
+        out.acquire_stall_us    += cur.acquire_stall_us;
+        out.append_bytes        += cur.append_bytes;
+        out.qsa_gather_calls    += cur.qsa_gather_calls;
+        out.qsa_gather_bytes    += cur.qsa_gather_bytes;
+        out.qsa_gather_us       += cur.qsa_gather_us;
+        out.qsa_pread_syscalls  += cur.qsa_pread_syscalls;
+        out.qsa_cache_hits      += cur.qsa_cache_hits;
+        out.qsa_cache_misses    += cur.qsa_cache_misses;
+        out.qsa_cache_evictions += cur.qsa_cache_evictions;
+        out.qsa_cache_bytes      = cur.qsa_cache_bytes;
+    } else {
+        out.qsa_cache_bytes      = 0;
     }
     return out;
 }

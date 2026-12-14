@@ -1346,6 +1346,360 @@ static void test_path_b_parallel_odirect_and_coherence() {
     }
 }
 
+static void test_qsa_hot_block_lru_cache() {
+    std::printf("\n=== Path-B QSA Hot-Block RAM LRU Cache (Hit/Evict/Coherence/Concurrency) ===\n");
+
+    auto fill_row = [](uint8_t * kr, uint8_t * vr, uint32_t k_row, uint32_t v_row,
+                       uint32_t fa, uint32_t tok, uint32_t epoch) {
+        const uint8_t tk = (uint8_t) ((fa * 31u + tok * 7u + epoch * 13u + 3u) & 0xFFu);
+        const uint8_t tv = (uint8_t) ((fa * 53u + tok * 11u + epoch * 17u + 9u) & 0xFFu);
+        std::memset(kr, tk, k_row);
+        std::memset(vr, tv, v_row);
+        std::memcpy(kr, &fa, 4);
+        std::memcpy(kr + 4, &tok, 4);
+        std::memcpy(kr + 8, &epoch, 4);
+        std::memcpy(vr, &tok, 4);
+        std::memcpy(vr + 4, &fa, 4);
+        std::memcpy(vr + 8, &epoch, 4);
+    };
+
+    auto verify_row = [](const uint8_t * kr, const uint8_t * vr, uint32_t k_row, uint32_t v_row,
+                         uint32_t fa, uint32_t tok, uint32_t epoch) -> bool {
+        uint32_t g0 = 0, g1 = 0, g2 = 0;
+        std::memcpy(&g0, kr, 4);
+        std::memcpy(&g1, kr + 4, 4);
+        std::memcpy(&g2, kr + 8, 4);
+        if (g0 != fa || g1 != tok || g2 != epoch) return false;
+        std::memcpy(&g0, vr, 4);
+        std::memcpy(&g1, vr + 4, 4);
+        std::memcpy(&g2, vr + 8, 4);
+        if (g0 != tok || g1 != fa || g2 != epoch) return false;
+        const uint8_t tk = (uint8_t) ((fa * 31u + tok * 7u + epoch * 13u + 3u) & 0xFFu);
+        const uint8_t tv = (uint8_t) ((fa * 53u + tok * 11u + epoch * 17u + 9u) & 0xFFu);
+        return kr[k_row - 1] == tk && vr[v_row - 1] == tv;
+    };
+
+    const uint32_t k_row = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0, 512); // 544 B
+    const uint32_t v_row = k_row;
+    const size_t block_bytes = 64u * ((size_t) k_row + (size_t) v_row);   // 69,632 B (68 KiB)
+
+    // 1. Hit / Miss / Strict LRU Eviction / Byte Ceiling + Partial Overwrite Invalidation
+    //    verified on BOTH interleaved and separate slab layouts.
+    for (int interleave : { 1, 0 }) {
+        const std::string path = "/tmp/test_qwen4_qsa_lru_" + std::to_string(interleave) + "_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers           = 4;
+        cfg.n_ctx_max             = 1024;
+        cfg.k_row_bytes           = k_row;
+        cfg.v_row_bytes           = v_row;
+        cfg.idx_row_bytes         = 0;
+        cfg.n_slots               = 2;
+        cfg.backing_path          = path;
+        cfg.n_io_threads          = 4;
+        cfg.o_direct              = 1;
+        cfg.interleave_kv         = interleave;
+        cfg.block_tokens          = 64;
+        cfg.qsa_block_cache_bytes = 4u * block_bytes; // Exact 4-block budget!
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            check(streamer.qsa_cache_capacity_bytes() == 4u * block_bytes, "QSA LRU capacity matches config");
+            check(streamer.qsa_cache_bytes() == 0, "QSA LRU starts empty at 0 bytes");
+
+            std::vector<std::vector<uint32_t>> expected_epoch(cfg.n_fa_layers, std::vector<uint32_t>(cfg.n_ctx_max, 0));
+            auto do_write = [&](uint32_t fa, uint32_t pos, uint32_t cnt, uint32_t epoch) {
+                std::vector<uint8_t> kb((size_t) cnt * k_row);
+                std::vector<uint8_t> vb((size_t) cnt * v_row);
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    fill_row(kb.data() + (size_t) i * k_row, vb.data() + (size_t) i * v_row,
+                             k_row, v_row, fa, pos + i, epoch);
+                    expected_epoch[fa][pos + i] = epoch;
+                }
+                streamer.write_tokens(fa, pos, cnt, kb.data(), vb.data());
+            };
+
+            for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+                do_write(fa, 0, 515, 1); // 8 full blocks + 3 tail tokens
+            }
+
+            // Cold gather of 4 blocks -> 4 misses, 0 hits, 0 evictions, cache == 4 blocks
+            const uint32_t b0123[4] = { 0, 1, 2, 3 };
+            auto gv0 = streamer.gather_qsa_blocks(0, b0123, 4, 64, 0, 0, 0);
+            auto st0 = streamer.get_stats();
+            bool ok0 = (gv0.n_tokens == 256);
+            for (uint32_t t = 0; ok0 && t < 256; ++t) {
+                if (!verify_row(gv0.k_data + (size_t) t * k_row, gv0.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[0][t])) ok0 = false;
+            }
+            check(ok0, "QSA LRU cold gather bit-exact");
+            check(st0.qsa_cache_hits == 0 && st0.qsa_cache_misses == 4 && st0.qsa_cache_evictions == 0,
+                  "QSA LRU cold gather counts 0 hits, 4 misses, 0 evictions");
+            check(st0.qsa_cache_bytes == 4u * block_bytes, "QSA LRU live bytes == 4 blocks");
+
+            // Repeat same 4 blocks -> 100% RAM hit (0 new syscalls, 0 new disk bytes!)
+            auto gv1 = streamer.gather_qsa_blocks(0, b0123, 4, 64, 0, 0, 0);
+            auto st1 = streamer.get_stats();
+            bool ok1 = (gv1.n_tokens == 256);
+            for (uint32_t t = 0; ok1 && t < 256; ++t) {
+                if (!verify_row(gv1.k_data + (size_t) t * k_row, gv1.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[0][t])) ok1 = false;
+            }
+            check(ok1, "QSA LRU warm 100% hit gather bit-exact");
+            check(st1.qsa_cache_hits == 4 && st1.qsa_cache_misses == 4, "QSA LRU 100% hit incremented hits by 4");
+            check(st1.qsa_pread_syscalls == st0.qsa_pread_syscalls && st1.qsa_gather_bytes == st0.qsa_gather_bytes,
+                  "QSA LRU 100% hit performs 0 pread syscalls and 0 UFS bytes");
+
+            // Promote {0, 1} to MRU so {2, 3} are LRU, then gather {4, 5} -> must evict {2, 3}
+            const uint32_t b01[2] = { 0, 1 };
+            (void) streamer.gather_qsa_blocks(0, b01, 2, 64, 0, 0, 0);
+            const uint32_t b45[2] = { 4, 5 };
+            auto gv45 = streamer.gather_qsa_blocks(0, b45, 2, 64, 0, 0, 0);
+            auto st2 = streamer.get_stats();
+            check(st2.qsa_cache_evictions == 2 && st2.qsa_cache_bytes == 4u * block_bytes,
+                  "QSA LRU evicts exactly 2 LRU blocks and respects byte ceiling");
+            check(gv45.n_tokens == 128 &&
+                  verify_row(gv45.k_data, gv45.v_data, k_row, v_row, 0, 4u * 64u, 1) &&
+                  verify_row(gv45.k_data + 127u * k_row, gv45.v_data + 127u * v_row, k_row, v_row, 0, 6u * 64u - 1u, 1),
+                  "QSA LRU post-eviction gather bit-exact");
+
+            // Verify {0, 1} survived (2 hits, 0 misses) while {2, 3} were evicted (2 misses)
+            const uint64_t hits_before = st2.qsa_cache_hits;
+            const uint64_t miss_before = st2.qsa_cache_misses;
+            (void) streamer.gather_qsa_blocks(0, b01, 2, 64, 0, 0, 0);
+            auto st3 = streamer.get_stats();
+            check(st3.qsa_cache_hits == hits_before + 2 && st3.qsa_cache_misses == miss_before,
+                  "QSA LRU kept MRU blocks {0, 1} resident");
+            const uint32_t b23[2] = { 2, 3 };
+            (void) streamer.gather_qsa_blocks(0, b23, 2, 64, 0, 0, 0);
+            auto st4 = streamer.get_stats();
+            check(st4.qsa_cache_misses == miss_before + 2 && st4.qsa_cache_bytes == 4u * block_bytes,
+                  "QSA LRU evicted LRU blocks {2, 3} accurately");
+
+            // Write invalidation: single-token mid-block overwrite + cross-block partial overwrite
+            (void) streamer.gather_qsa_blocks(0, b0123, 4, 64, 0, 0, 0); // cache now holds {0, 1, 2, 3}
+            do_write(0, 64 + 17, 1, 2); // single token inside block 1
+            check(streamer.qsa_cache_bytes() == 3u * block_bytes,
+                  "single-token write immediately invalidates exact affected block in QSA LRU");
+            do_write(0, 50, 30, 3); // crosses block 0 [50..64) and block 1 [64..80)
+            check(streamer.qsa_cache_bytes() == 2u * block_bytes,
+                  "cross-block partial write immediately invalidates both affected blocks");
+
+            auto gv_inv = streamer.gather_qsa_blocks(0, b0123, 4, 64, 0, 0, 0);
+            bool ok_inv = (gv_inv.n_tokens == 256);
+            for (uint32_t t = 0; ok_inv && t < 256; ++t) {
+                if (!verify_row(gv_inv.k_data + (size_t) t * k_row, gv_inv.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[0][t])) ok_inv = false;
+            }
+            check(ok_inv, "QSA LRU post-partial-write gather 100% bit-exact (zero stale bytes)");
+
+            // Tail block caching + single-token tail append invalidation
+            const uint32_t b0[1] = { 0 };
+            (void) streamer.gather_qsa_blocks(0, b0, 1, 64, 512, 3, 0); // caches tail block 8
+            do_write(0, 515, 1, 4); // append token 515 into block 8
+            auto gv_tail = streamer.gather_qsa_blocks(0, b0, 1, 64, 512, 4, 0);
+            bool ok_tail = (gv_tail.n_tokens == 68);
+            for (uint32_t i = 0; ok_tail && i < 4; ++i) {
+                if (!verify_row(gv_tail.k_data + (size_t) (64u + i) * k_row,
+                                gv_tail.v_data + (size_t) (64u + i) * v_row,
+                                k_row, v_row, 0, 512u + i, expected_epoch[0][512u + i])) ok_tail = false;
+            }
+            check(ok_tail, "QSA LRU tail block append invalidation bit-exact");
+
+            // Dense async prefetch reuses warm hot blocks without thrashing LRU cache
+            streamer.invalidate_slots();
+            check(streamer.qsa_cache_bytes() == 0, "invalidate_slots clears QSA LRU cache to 0 bytes");
+            (void) streamer.gather_qsa_blocks(0, b0123, 4, 64, 0, 0, 0); // warm {0, 1, 2, 3}
+            const auto st_pre_b1 = streamer.get_stats();
+            streamer.prefetch_layer_async(0, 515);
+            auto dv = streamer.acquire_layer(0, 515);
+            const auto st_post_b1 = streamer.get_stats();
+            bool ok_b1 = (dv.n_tokens == 515);
+            for (uint32_t t = 0; ok_b1 && t < 515; ++t) {
+                if (!verify_row(dv.k_data + (size_t) t * k_row, dv.v_data + (size_t) t * v_row,
+                                k_row, v_row, 0, t, expected_epoch[0][t])) ok_b1 = false;
+            }
+            check(ok_b1, "dense prefetch_layer_async with warm QSA LRU cache is 100% bit-exact");
+            check(st_post_b1.qsa_cache_hits == st_pre_b1.qsa_cache_hits + 4,
+                  "dense prefetch served all 4 warm hot blocks directly from RAM LRU");
+            check(st_post_b1.prefetch_bytes < (uint64_t) 515u * (k_row + v_row),
+                  "dense prefetch reduced cold storage bytes read via hot-block cache hits");
+            check(streamer.qsa_cache_bytes() == 4u * block_bytes,
+                  "dense prefetch did not thrash QSA LRU cache");
+
+            // Explicit invalidation & dynamic budget release to 0
+            streamer.invalidate_tokens(0, 64, 1);
+            check(streamer.qsa_cache_bytes() == 3u * block_bytes, "invalidate_tokens evicts targeted block");
+            streamer.invalidate_layer(0);
+            check(streamer.qsa_cache_bytes() == 0, "invalidate_layer clears layer blocks to 0");
+            (void) streamer.gather_qsa_blocks(0, b0123, 4, 64, 0, 0, 0);
+            check(streamer.qsa_cache_bytes() == 4u * block_bytes, "QSA LRU refilled after invalidate_layer");
+            streamer.set_qsa_cache_bytes(2u * block_bytes);
+            check(streamer.qsa_cache_bytes() == 2u * block_bytes, "set_qsa_cache_bytes shrinks live RAM immediately");
+            streamer.set_qsa_cache_bytes(0);
+            check(streamer.qsa_cache_bytes() == 0 && streamer.qsa_cache_capacity_bytes() == 0,
+                  "set_qsa_cache_bytes(0) releases 100% cache RAM and disables cache immediately");
+        }
+        std::remove(path.c_str());
+    }
+
+    // 2. Disabled (0), sub-block budget, and LLAMA_QWEN4_KV_QSA_CACHE_MB env resolution & overflow clamp
+    {
+        const std::string path = "/tmp/test_qwen4_qsa_lru_env_" + std::to_string(getpid()) + ".bin";
+        unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
+        {
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers = 2; cfg.n_ctx_max = 256; cfg.k_row_bytes = k_row; cfg.v_row_bytes = v_row;
+            cfg.idx_row_bytes = 0; cfg.n_slots = 2; cfg.backing_path = path;
+            llama_qwen4_kv_streamer s(cfg);
+            check(s.qsa_cache_capacity_bytes() == 0 && s.qsa_cache_bytes() == 0,
+                  "default config with unset env disables QSA cache safely (0 B)");
+            const uint32_t blks[2] = { 0, 1 };
+            (void) s.gather_qsa_blocks(0, blks, 2, 64, 0, 0, 0);
+            const auto st = s.get_stats();
+            check(st.qsa_cache_hits == 0 && st.qsa_cache_misses == 0 && st.qsa_cache_bytes == 0,
+                  "disabled QSA cache reports 0 hits, 0 misses, 0 bytes");
+        }
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "16", 1);
+        {
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers = 2; cfg.n_ctx_max = 256; cfg.k_row_bytes = k_row; cfg.v_row_bytes = v_row;
+            cfg.idx_row_bytes = 0; cfg.n_slots = 2; cfg.backing_path = path;
+            llama_qwen4_kv_streamer s_auto(cfg);
+            check(s_auto.qsa_cache_capacity_bytes() == 16ull * 1024ull * 1024ull,
+                  "LLAMA_QWEN4_KV_QSA_CACHE_MB=16 applied when config uses kQsaCacheBytesAuto");
+
+            cfg.qsa_block_cache_bytes = 0;
+            llama_qwen4_kv_streamer s_off(cfg);
+            check(s_off.qsa_cache_capacity_bytes() == 0,
+                  "explicit qsa_block_cache_bytes=0 overrides LLAMA_QWEN4_KV_QSA_CACHE_MB");
+
+            cfg.qsa_block_cache_bytes = 1024; // smaller than 1 block (69,632 B)
+            llama_qwen4_kv_streamer s_tiny(cfg);
+            const uint32_t blks[2] = { 0, 1 };
+            (void) s_tiny.gather_qsa_blocks(0, blks, 2, 64, 0, 0, 0);
+            check(s_tiny.qsa_cache_bytes() == 0, "sub-block budget safely caches 0 blocks without exceeding cap");
+        }
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "999999999999", 1);
+        {
+            llama_qwen4_kv_streamer::config cfg{};
+            cfg.n_fa_layers = 2; cfg.n_ctx_max = 256; cfg.k_row_bytes = k_row; cfg.v_row_bytes = v_row;
+            cfg.idx_row_bytes = 0; cfg.n_slots = 2; cfg.backing_path = path;
+            llama_qwen4_kv_streamer s_clamp(cfg);
+            check(s_clamp.qsa_cache_capacity_bytes() == 1024ull * 1024ull * 1024ull,
+                  "LLAMA_QWEN4_KV_QSA_CACHE_MB overflow clamps safely to 1024 MiB");
+        }
+        unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
+        std::remove(path.c_str());
+    }
+
+    // 3. Multi-threaded concurrency & coherence stress:
+    //    Thread A: dense prefetch/acquire (slot 0, even layers)
+    //    Thread B: write_tokens + gather_qsa_blocks (slot 1, odd layers, bit-exact epoch check)
+    //    Thread C: concurrent budget resize / clear_qsa_cache / invalidate_tokens / stats polling
+    {
+        const std::string path = "/tmp/test_qwen4_qsa_lru_mt_" + std::to_string(getpid()) + ".bin";
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers           = 4;
+        cfg.n_ctx_max             = 512;
+        cfg.k_row_bytes           = k_row;
+        cfg.v_row_bytes           = v_row;
+        cfg.idx_row_bytes         = 0;
+        cfg.n_slots               = 2;
+        cfg.backing_path          = path;
+        cfg.n_io_threads          = 6;
+        cfg.o_direct              = 1;
+        cfg.interleave_kv         = 1;
+        cfg.qsa_block_cache_bytes = 8u * block_bytes;
+
+        {
+            llama_qwen4_kv_streamer streamer(cfg);
+            std::vector<uint8_t> kb(512u * k_row), vb(512u * v_row);
+            for (uint32_t fa = 0; fa < 4; ++fa) {
+                for (uint32_t t = 0; t < 512u; ++t) {
+                    fill_row(kb.data() + (size_t) t * k_row, vb.data() + (size_t) t * v_row, k_row, v_row, fa, t, 100);
+                }
+                streamer.write_tokens(fa, 0, 512, kb.data(), vb.data());
+            }
+
+            std::atomic<bool> stop_c{ false };
+            std::atomic<bool> ok{ true };
+
+            std::thread th_a([&] {
+                try {
+                    const uint32_t blks[4] = { 0, 2, 4, 6 };
+                    for (int iter = 0; iter < 50; ++iter) {
+                        const uint32_t fa = (iter & 1) ? 2u : 0u;
+                        auto gv = streamer.gather_qsa_blocks(fa, blks, 4, 64, 0, 0, 0);
+                        if (!verify_row(gv.k_data, gv.v_data, k_row, v_row, fa, 0, 100) ||
+                            !verify_row(gv.k_data + 192u * k_row, gv.v_data + 192u * v_row, k_row, v_row, fa, 384, 100)) {
+                            ok.store(false);
+                        }
+                        streamer.prefetch_layer_async(fa, 512);
+                        auto dv = streamer.acquire_layer(fa, 512);
+                        if (!verify_row(dv.k_data, dv.v_data, k_row, v_row, fa, 0, 100) ||
+                            !verify_row(dv.k_data + 511u * k_row, dv.v_data + 511u * v_row, k_row, v_row, fa, 511, 100)) {
+                            ok.store(false);
+                        }
+                    }
+                } catch (...) {
+                    ok.store(false);
+                }
+            });
+
+            std::thread th_b([&] {
+                try {
+                    const uint32_t blks[4] = { 0, 3, 5, 7 };
+                    std::vector<uint8_t> k1(k_row), v1(v_row);
+                    for (int iter = 0; iter < 60; ++iter) {
+                        const uint32_t fa = (iter & 1) ? 3u : 1u;
+                        const uint32_t ep = 2000u + (uint32_t) iter;
+                        fill_row(k1.data(), v1.data(), k_row, v_row, fa, 448, ep);
+                        streamer.write_tokens(fa, 448, 1, k1.data(), v1.data());
+                        auto gv = streamer.gather_qsa_blocks(fa, blks, 4, 64, 0, 0, 1);
+                        if (!verify_row(gv.k_data + 192u * k_row, gv.v_data + 192u * v_row, k_row, v_row, fa, 448, ep) ||
+                            !verify_row(gv.k_data + 193u * k_row, gv.v_data + 193u * v_row, k_row, v_row, fa, 449, 100)) {
+                            ok.store(false);
+                        }
+                    }
+                } catch (...) {
+                    ok.store(false);
+                }
+            });
+
+            std::thread th_c([&] {
+                try {
+                    int iter = 0;
+                    while (!stop_c.load(std::memory_order_acquire)) {
+                        const size_t cap = (iter % 3 == 0) ? 0u : ((iter % 3 == 1) ? 4u * block_bytes : 8u * block_bytes);
+                        streamer.set_qsa_cache_bytes(cap);
+                        if (iter % 5 == 0) {
+                            streamer.clear_qsa_cache();
+                        }
+                        if (iter % 7 == 0) {
+                            streamer.invalidate_tokens_all_layers(0, 64);
+                        }
+                        const auto st = streamer.get_stats();
+                        if (st.qsa_cache_bytes > 8u * block_bytes) {
+                            ok.store(false);
+                        }
+                        ++iter;
+                        std::this_thread::yield();
+                    }
+                } catch (...) {
+                    ok.store(false);
+                }
+            });
+
+            th_a.join();
+            th_b.join();
+            stop_c.store(true, std::memory_order_release);
+            th_c.join();
+            check(ok.load(), "QSA LRU 3-thread concurrent gather + write + prefetch + dynamic clear/resize stress bit-exact & deadlock-free");
+        }
+        std::remove(path.c_str());
+    }
+}
+
 struct llama_context_test_access {
     static void force_shrink_elastic_compute(llama_context * ctx) {
         ctx->elastic_compute_grown = true;
@@ -1490,6 +1844,7 @@ int main() {
     test_compact_f16s_size_savings();
     test_path_b_3to1_kv_streamer();
     test_path_b_parallel_odirect_and_coherence();
+    test_qsa_hot_block_lru_cache();
 
     // 7. Unified non-prime thread affinity & worker naming primitives (llama-thread-affinity.h)
     {

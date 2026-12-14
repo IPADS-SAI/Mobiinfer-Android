@@ -185,6 +185,8 @@ public:
     bool   disable_flash_streaming();
     size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
     size_t flash_streaming_host_bytes() const;
+    size_t flash_streaming_qsa_cache_bytes() const;
+    size_t release_flash_qsa_cache();
     llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
 
     bool has_layer_id(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }

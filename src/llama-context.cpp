@@ -6059,6 +6059,37 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             return finish((int64_t) tier1_freed);
         }
 
+        // Tier 2B (pre-Tier 3): If active Flash KV streaming is already enabled and pressure escalates
+        // further, immediately release the QSA hot-block RAM LRU cache back to 0 bytes before
+        // shrinking MoE expert slots (skipped only when we are about to perform full IDLE_EVICT).
+        size_t tier2_qsa_cache_freed = 0;
+        if (llama_kv_cache * attn_kv = get_attn_kv_cache(); attn_kv && attn_kv->is_flash_streaming()) {
+            bool want_idle_now = false;
+            {
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                want_idle_now = kv_pressure.pressure_idle;
+            }
+            if (const char * fm = std::getenv("LLAMA_KV_OFFLOAD_FORCE_MODE"); fm && *fm) {
+                if (std::strcmp(fm, "idle") == 0) {
+                    want_idle_now = true;
+                } else if (std::strcmp(fm, "streaming") == 0) {
+                    want_idle_now = false;
+                }
+            }
+            if (!want_idle_now) {
+                tier2_qsa_cache_freed = attn_kv->release_flash_qsa_cache();
+                if (tier2_qsa_cache_freed > 0) {
+                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    kv_pressure.kv_trimmed_total += tier2_qsa_cache_freed;
+                    kv_pressure.last_kv_trimmed  += tier2_qsa_cache_freed;
+                    kv_pressure.last_tier         = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;
+                }
+                if (tier1_freed + tier2_qsa_cache_freed >= deficit_bytes) {
+                    return finish((int64_t) (tier1_freed + tier2_qsa_cache_freed));
+                }
+            }
+        }
+
         // Tier 2: Qwen4 Flash KV priority offload (STRICTLY BEFORE MoE expert slot shrink!)
         const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
                 kv_pressure_env_flag("LLAMA_KV_OFFLOAD_ALL_ARCH", false);
@@ -6115,11 +6146,24 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                             kv_pressure.last_tier         = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;
                         }
                         // Return before Tier 3 so MoE expert slots remain 100% protected!
-                        return finish((int64_t) (tier1_freed + tier2_freed));
+                        return finish((int64_t) (tier1_freed + tier2_qsa_cache_freed + tier2_freed));
                     }
                     LLAMA_LOG_WARN("%s: Tier 2 Flash KV offload (%s) unavailable/failed; falling back to Tier 3 MoE shrink\n",
                             __func__, want_idle_evict ? "idle" : "streaming");
                 }
+            }
+        }
+
+        // If still streaming (e.g. IDLE_EVICT failed or below threshold), ensure QSA hot-block RAM
+        // cache is released to 0 bytes before Tier 3 shrinks MoE expert slots.
+        if (llama_kv_cache * attn_kv = get_attn_kv_cache(); attn_kv && attn_kv->is_flash_streaming()) {
+            const size_t extra_qsa_freed = attn_kv->release_flash_qsa_cache();
+            if (extra_qsa_freed > 0) {
+                tier2_qsa_cache_freed += extra_qsa_freed;
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                kv_pressure.kv_trimmed_total += extra_qsa_freed;
+                kv_pressure.last_kv_trimmed  += extra_qsa_freed;
+                kv_pressure.last_tier         = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;
             }
         }
 
@@ -6130,7 +6174,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             kv_pressure.last_moe_freed = (uint64_t) moe_rc;
             kv_pressure.last_tier      = LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK;
         }
-        return finish((int64_t) tier1_freed + moe_rc);
+        return finish((int64_t) (tier1_freed + tier2_qsa_cache_freed) + moe_rc);
     }
 
     // ------------------------------------------------------------------
