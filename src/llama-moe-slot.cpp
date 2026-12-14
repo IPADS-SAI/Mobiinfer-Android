@@ -15060,6 +15060,26 @@ struct llama_moe_slot_runtime::impl {
         return std::atoi(v) != 0;
     }
 
+    llama_moe::prefill_dec_ram_hit_context make_prefill_dec_ram_hit_ctx(
+            const layer_state & st, bool window_mode) const {
+        llama_moe::prefill_dec_ram_hit_context ctx;
+        ctx.enabled              = st.enabled;
+        ctx.window_mode          = window_mode;
+        ctx.dec_overlaps_prefill = st.dec_overlaps_prefill;
+        ctx.slab_released        = st.slab_released;
+        ctx.has_dec_bindings     = !st.dec_bindings.empty();
+        ctx.bindings_match       = st.bindings.size() == st.dec_bindings.size();
+        ctx.shared_binding_base  = st.shared_binding_base != 0;
+        ctx.has_k8_split         = has_k8_split();
+        ctx.feature_enabled      = prefill_dec_ram_hit_enabled();
+        ctx.manager              = st.manager.get();
+        return ctx;
+    }
+
+    bool prefill_dec_ram_hit_eligible(const layer_state & st, bool window_mode = false) const {
+        return llama_moe::prefill_dec_ram_hit_eligible(make_prefill_dec_ram_hit_ctx(st, window_mode));
+    }
+
     bool prefill_pf_active() const {
         if (!shared_bank || model.moe_prefill_banks() < 2 || n_slots != n_expert) {
             return false;
@@ -15621,24 +15641,13 @@ struct llama_moe_slot_runtime::impl {
             }
         } ram_hit_guard{ ram_hit_pool, ram_hit_overlapped };
 
-        if (!window_mode && !state.dec_overlaps_prefill && !state.dec_bindings.empty() &&
-            !state.shared_binding_base && !has_k8_split() &&
-            prefill_dec_ram_hit_enabled() && state.bindings.size() == state.dec_bindings.size()) {
+        const auto ram_hit_ctx = make_prefill_dec_ram_hit_ctx(state, window_mode);
+        if (llama_moe::prefill_dec_ram_hit_eligible(ram_hit_ctx)) {
             hits.reserve((size_t) n);
             ssd_misses.reserve((size_t) n);
             for (const auto & item : pending) {
-                int32_t src_slot = -1;
-                if (state.manager) {
-                    const auto o = state.manager->lookup(item.expert);
-                    if (o.state == llama_moe::slot_manager::phase::resident && o.request.slot >= 0) {
-                        src_slot = o.request.slot;
-                    }
-                } else {
-                    const int32_t s = cached_slot(state, item.expert, true);
-                    if (s >= 0) {
-                        src_slot = s;
-                    }
-                }
+                const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                    ram_hit_ctx, item.expert, [&](int32_t slot) { return state.window_slot_backed(slot); });
                 if (src_slot >= 0) {
                     hits.push_back({ src_slot, item.slot });
                 } else {
@@ -15648,6 +15657,8 @@ struct llama_moe_slot_runtime::impl {
             if (!hits.empty()) {
                 fams.reserve(state.bindings.size());
                 bool ok = true;
+                const size_t il_idx = (size_t) (&state - layers.data());
+                const bool paging_layer = chunk_paging && pager && chunk_paging_pl(il_idx) >= 0;
                 for (const auto & dst : state.bindings) {
                     auto src = std::find_if(state.dec_bindings.begin(), state.dec_bindings.end(),
                         [&](const binding & b) { return b.entry == dst.entry; });
@@ -15668,7 +15679,6 @@ struct llama_moe_slot_runtime::impl {
                         const int fam_idx = std::min<int>((int) std::distance(state.dec_bindings.begin(), src),
                                                           (int) state.dec_bind_fams.size() - 1);
                         const int fam_id = fam_idx >= 0 ? state.dec_bind_fams[(size_t) fam_idx] : -1;
-                        const size_t il_idx = (size_t) (&state - layers.data());
                         if (il_idx < window_arenas.size() && window_arenas[il_idx]) {
                             for (auto & ke : window_arenas[il_idx]->k8_entries) {
                                 if (ke.il == il_idx && ke.fam == fam_id &&
@@ -15680,6 +15690,10 @@ struct llama_moe_slot_runtime::impl {
                             }
                         }
                     }
+                    if (paging_layer && (!groups || per <= 0)) {
+                        ok = false;
+                        break;
+                    }
                     for (const auto & h : hits) {
                         if (h.dst_slot < 0 || h.dst_slot >= dst.tensor->ne[2]) {
                             ok = false;
@@ -15688,6 +15702,7 @@ struct llama_moe_slot_runtime::impl {
                         if (groups && per > 0) {
                             const int32_t g = h.src_slot / per;
                             if (h.src_slot < 0 || g < 0 || (size_t) g >= groups->size() ||
+                                !state.window_slot_backed(h.src_slot) ||
                                 !(*groups)[(size_t) g] || !(*groups)[(size_t) g]->data ||
                                 !(*groups)[(size_t) g]->buffer ||
                                 !ggml_backend_buffer_is_host_addressable((*groups)[(size_t) g]->buffer)) {
@@ -16772,24 +16787,17 @@ struct llama_moe_slot_runtime::impl {
             bool check_ram_hit = false;
             if (target >= 0 && target < (int) layers.size()) {
                 const auto & tgt = layers[(size_t) target];
-                check_ram_hit = tgt.enabled && !tgt.dec_overlaps_prefill &&
-                    !tgt.dec_bindings.empty() && !tgt.shared_binding_base &&
-                    !has_k8_split() && prefill_dec_ram_hit_enabled() &&
-                    tgt.bindings.size() == tgt.dec_bindings.size() && tgt.dec_warmed_once;
+                check_ram_hit = prefill_dec_ram_hit_eligible(tgt) && tgt.dec_warmed_once;
             }
             if (check_ram_hit) {
                 auto & tgt = layers[(size_t) target];
                 std::lock_guard<std::mutex> lk(tgt.mutex);
+                const auto ram_hit_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
                 ram_hits.reserve((size_t) n_expert);
                 for (int32_t e = 0; e < n_expert; ++e) {
                     if (pf_score[(size_t) e] == 0) continue;
-                    bool is_hit = false;
-                    if (tgt.manager) {
-                        const auto o = tgt.manager->lookup(e);
-                        is_hit = (o.state == llama_moe::slot_manager::phase::resident && o.request.slot >= 0);
-                    } else {
-                        is_hit = (cached_slot(tgt, e, true) >= 0);
-                    }
+                    const bool is_hit = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                        ram_hit_ctx, e, [&](int32_t slot) { return tgt.window_slot_backed(slot); }) >= 0;
                     if (is_hit) {
                         ram_hits.push_back(e);
                     } else {
@@ -17659,7 +17667,7 @@ bool llama_moe_slot_runtime::prefill_split_overlap_enabled() const {
 
 bool llama_moe_slot_runtime::prefill_cache_warmed() const {
     for (const auto & st : pimpl->layers) {
-        if (st.enabled && !st.dec_overlaps_prefill) {
+        if (pimpl->prefill_dec_ram_hit_eligible(st)) {
             return st.dec_warmed_once;
         }
     }
@@ -18246,8 +18254,7 @@ void llama_moe_slot_runtime::process(
         }
     }
 
-    const bool need_ram_cache_warm = !window_mode && !state.dec_overlaps_prefill &&
-        pimpl->prefill_dec_ram_hit_enabled() && !state.dec_bindings.empty() &&
+    const bool need_ram_cache_warm = pimpl->prefill_dec_ram_hit_eligible(state, window_mode) &&
         n_rows > 8 && pimpl->prefill_warm_rows() > 0 && !state.dec_warmed_once;
     if (!window_mode && !(pimpl->direct_prefetch && lookahead_step) && (((pimpl->prefill_warm_enabled || need_ram_cache_warm) && pimpl->prefill_warm_rows() > 0) || phase_reuse) && pimpl->lookahead.enabled) {
         // Drain before taking a layer lock: the worker also locks its target.

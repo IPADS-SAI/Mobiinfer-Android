@@ -1029,6 +1029,216 @@ static void test_slot_manager_spec_demote() {
     std::printf("[PASS] test_slot_manager_spec_demote (probation & LRU demotion, pin/persistent guards)\n");
 }
 
+static void test_prefill_dec_ram_hit_unmanaged_p0() {
+    constexpr int32_t kExperts    = 32;
+    constexpr int32_t kChunks     = 4;
+    constexpr int32_t kChunkSlots = 4;
+    constexpr int32_t kWindow     = kChunks * kChunkSlots; // 16
+    constexpr size_t  kBytesPerEx = 64;
+
+    // Ground-truth SSD weights: distinct non-poison byte pattern per expert.
+    std::vector<uint8_t> ssd_weights((size_t) kExperts * kBytesPerEx);
+    for (int32_t e = 0; e < kExperts; ++e) {
+        std::memset(ssd_weights.data() + (size_t) e * kBytesPerEx,
+                    (int) (0x10 + (e & 0x7F)), kBytesPerEx);
+    }
+
+    auto make_base_ctx = [](const llama_moe::slot_manager * mgr) {
+        llama_moe::prefill_dec_ram_hit_context ctx;
+        ctx.enabled              = true;
+        ctx.window_mode          = false;
+        ctx.dec_overlaps_prefill = false;
+        ctx.slab_released        = false;
+        ctx.has_dec_bindings     = true;
+        ctx.bindings_match       = true;
+        ctx.shared_binding_base  = false;
+        ctx.has_k8_split         = false;
+        ctx.feature_enabled      = true;
+        ctx.manager              = mgr;
+        return ctx;
+    };
+
+    // 1. Unmanaged cold-start sync prefill + chunk_paging=1 (`manager == nullptr`,
+    //    e.g. LLAMA_MOE_EXPERT_READY=0 or LLAMA_MOE_GLOBAL_POOL=1).
+    //    Sync prefill populates `expert_to_slot[e] = bank_slot` BEFORE calling
+    //    `install_pending()`. With `manager == nullptr`, the old fallback read
+    //    `expert_to_slot` as a decode slot and copied uninitialized poison bytes.
+    {
+        std::vector<uint8_t> dec_window((size_t) kWindow * kBytesPerEx, 0xDE); // uninitialized poison
+        std::vector<uint8_t> prefill_bank((size_t) kExperts * kBytesPerEx, 0x00);
+        std::vector<int32_t> expert_to_slot((size_t) kExperts, -1);
+
+        const std::vector<int32_t> batch_experts = { 3, 7, 12, 19, 25, 30 };
+        struct pending_item { int32_t expert; int32_t bank_slot; };
+        std::vector<pending_item> pending;
+        for (size_t i = 0; i < batch_experts.size(); ++i) {
+            const int32_t e = batch_experts[i];
+            const int32_t bank_slot = (int32_t) i; // 0..5, all < kWindow!
+            // Exact sync-prefill ordering in llama-moe-slot.cpp: expert_to_slot is
+            // written with the prefill bank slot BEFORE install_pending() runs.
+            expert_to_slot[(size_t) e] = bank_slot;
+            pending.push_back({ e, bank_slot });
+        }
+
+        // Confirm the legacy bug condition: every pending expert has a non-negative
+        // `expert_to_slot[e]` that falls inside [0, kWindow) despite cold decode RAM.
+        for (const auto & item : pending) {
+            assert(expert_to_slot[(size_t) item.expert] >= 0);
+            assert(expert_to_slot[(size_t) item.expert] < kWindow);
+        }
+
+        const auto unmanaged_ctx = make_base_ctx(nullptr);
+        assert(!llama_moe::prefill_dec_ram_hit_eligible(unmanaged_ctx));
+
+        int dec_ram_hits = 0;
+        int ssd_reads = 0;
+        for (const auto & item : pending) {
+            const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                unmanaged_ctx, item.expert, [](int32_t) { return true; });
+            if (src_slot >= 0) {
+                ++dec_ram_hits;
+                std::memcpy(prefill_bank.data() + (size_t) item.bank_slot * kBytesPerEx,
+                            dec_window.data() + (size_t) src_slot * kBytesPerEx,
+                            kBytesPerEx);
+            } else {
+                ++ssd_reads;
+                std::memcpy(prefill_bank.data() + (size_t) item.bank_slot * kBytesPerEx,
+                            ssd_weights.data() + (size_t) item.expert * kBytesPerEx,
+                            kBytesPerEx);
+            }
+        }
+        assert(dec_ram_hits == 0);
+        assert(ssd_reads == (int) pending.size());
+        for (const auto & item : pending) {
+            assert(std::memcmp(prefill_bank.data() + (size_t) item.bank_slot * kBytesPerEx,
+                               ssd_weights.data() + (size_t) item.expert * kBytesPerEx,
+                               kBytesPerEx) == 0);
+        }
+    }
+
+    // 2. Managed decode window (`manager != nullptr`, LLAMA_MOE_EXPERT_READY=1):
+    //    Resident decode experts MUST still hit `dec_ram_hit` at 100% speed even
+    //    when `expert_to_slot` holds unrelated prefill bank indices, while loading,
+    //    queued, absent, out-of-range, unbacked, and reset slots MUST miss cleanly.
+    {
+        std::mutex mtx;
+        llama_moe::slot_manager mgr(mtx, kExperts, kWindow, kWindow, /*unified=*/true);
+        std::unique_lock<std::mutex> lk(mtx);
+
+        // Simulate chunk_paging: chunks 0..2 backed (slots 0..11), chunk 3 unbacked (12..15).
+        uint8_t k8_missing = (uint8_t) (1u << 3);
+        mgr.set_slot_backed_range(3 * kChunkSlots, 4 * kChunkSlots, false);
+        auto window_slot_backed = [&](int32_t slot) {
+            const int32_t g = slot / kChunkSlots;
+            return slot >= 0 && g >= 0 && g < kChunks && !(k8_missing & (1u << g));
+        };
+
+        std::vector<uint8_t> dec_window((size_t) kWindow * kBytesPerEx, 0xDE);
+        std::vector<uint8_t> prefill_bank((size_t) kExperts * kBytesPerEx, 0x00);
+
+        // Install 3 resident experts into the managed decode window (and copy their true weights).
+        const std::vector<int32_t> resident_experts = { 5, 11, 23 };
+        std::vector<int32_t> expected_dec_slot((size_t) kExperts, -1);
+        for (int32_t e : resident_experts) {
+            auto r = mgr.acquire(e, {1, 0}, llama_moe::slot_manager::origin::prewarm, true);
+            assert(r.owner && r.request.slot >= 0);
+            std::memcpy(dec_window.data() + (size_t) r.request.slot * kBytesPerEx,
+                        ssd_weights.data() + (size_t) e * kBytesPerEx,
+                        kBytesPerEx);
+            assert(mgr.complete(r.request));
+            expected_dec_slot[(size_t) e] = r.request.slot;
+        }
+        // Expert 7 is still loading (not ready!), expert 9 is only queued.
+        auto r_loading = mgr.acquire(7, {2, 0});
+        assert(r_loading.owner);
+        auto r_queued = mgr.enqueue(9, {2, 0});
+        assert(r_queued.action == llama_moe::slot_manager::outcome::created);
+
+        const auto managed_ctx = make_base_ctx(&mgr);
+        assert(llama_moe::prefill_dec_ram_hit_eligible(managed_ctx));
+
+        // Guard flags must each disable eligibility independently.
+        {
+            auto c = managed_ctx; c.enabled = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.window_mode = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.dec_overlaps_prefill = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.slab_released = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.has_dec_bindings = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.shared_binding_base = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.has_k8_split = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.feature_enabled = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.bindings_match = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+        }
+
+        // Out-of-range expert IDs must return -1 without throwing.
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, -1, window_slot_backed) == -1);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, kExperts, window_slot_backed) == -1);
+        // Non-resident states (loading, queued, absent) must miss.
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 7, window_slot_backed) == -1);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 9, window_slot_backed) == -1);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 2, window_slot_backed) == -1);
+
+        // Run a prefill batch containing resident (5, 11, 23) + non-resident (7, 9, 2)
+        // with prefill bank slots deliberately differing from decode slots.
+        const std::vector<int32_t> batch = { 2, 5, 7, 9, 11, 23 };
+        int dec_ram_hits = 0;
+        int ssd_reads = 0;
+        for (size_t bi = 0; bi < batch.size(); ++bi) {
+            const int32_t e = batch[bi];
+            const int32_t bank_slot = (int32_t) (kExperts - 1 - bi);
+            const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                managed_ctx, e, window_slot_backed);
+            if (src_slot >= 0) {
+                assert(src_slot == expected_dec_slot[(size_t) e]);
+                ++dec_ram_hits;
+                std::memcpy(prefill_bank.data() + (size_t) bank_slot * kBytesPerEx,
+                            dec_window.data() + (size_t) src_slot * kBytesPerEx,
+                            kBytesPerEx);
+            } else {
+                ++ssd_reads;
+                std::memcpy(prefill_bank.data() + (size_t) bank_slot * kBytesPerEx,
+                            ssd_weights.data() + (size_t) e * kBytesPerEx,
+                            kBytesPerEx);
+            }
+            assert(std::memcmp(prefill_bank.data() + (size_t) bank_slot * kBytesPerEx,
+                               ssd_weights.data() + (size_t) e * kBytesPerEx,
+                               kBytesPerEx) == 0);
+        }
+        assert(dec_ram_hits == 3);
+        assert(ssd_reads == 3);
+
+        // Layer-level unbacked mask (`window_slot_backed` == false) must block RAM hits
+        // even before manager unback runs (belt-and-suspenders guard).
+        const int32_t chunk_of_5 = expected_dec_slot[5] / kChunkSlots;
+        k8_missing |= (uint8_t) (1u << chunk_of_5);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 5, window_slot_backed) == -1);
+        k8_missing &= (uint8_t) ~(1u << chunk_of_5);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 5, window_slot_backed) == expected_dec_slot[5]);
+
+        // Unbacking the chunk in `slot_manager` evicts residents -> must miss.
+        assert(mgr.fail(r_loading.request, {})); // clear loading writer before unback/reset
+        mgr.set_slot_backed_range(chunk_of_5 * kChunkSlots, (chunk_of_5 + 1) * kChunkSlots, false);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 5, [](int32_t) { return true; }) == -1);
+
+        // After reset_binding() (e.g. park/unpark), all remaining experts must miss.
+        mgr.reset_binding();
+        for (int32_t e : resident_experts) {
+            assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, e, [](int32_t) { return true; }) == -1);
+        }
+    }
+
+    std::printf("[PASS] test_prefill_dec_ram_hit_unmanaged_p0 (unmanaged=0 hits, managed=100%% hits, chunk-unback/reset safe)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1044,6 +1254,7 @@ int main() {
     test_select_preferred_draft_policy();
     test_adaptive_speculative_controller();
     test_slot_manager_spec_demote();
+    test_prefill_dec_ram_hit_unmanaged_p0();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }
