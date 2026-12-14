@@ -32,8 +32,13 @@ enum htp_lid_kernel_type {
     HTP_LID_KERNEL_HMX = 1,
 };
 
+#define HTP_LID_FLAG_UNIT_WEIGHTS (1u << 0) // w omitted: all head weights = 1.0f
+#define HTP_LID_FLAG_NO_MASK      (1u << 1) // mask omitted: output raw sum_h relu(q_h . k)
+#define HTP_LID_FLAG_MASK_F32     (1u << 2) // mask tensor is F32 (handles 0, 1e9, -inf) instead of F16
+
 struct htp_lid_kernel_params {
     uint8_t  kernel_type;       // enum htp_lid_kernel_type
+    uint8_t  flags;             // bitmask of HTP_LID_FLAG_*
     uint32_t n_hvx;
     uint32_t n_tokens_tile;     // tokens per Q tile
     uint32_t n_kv_blocks;       // HVX: per stream, HMX: per run of n_qsets sets
@@ -87,36 +92,48 @@ struct htp_lid_vtcm_layout {
     size_t total_bytes;
 };
 
-static inline void htp_lid_vtcm_layout_build(struct htp_lid_vtcm_layout * L, size_t D, size_t n_head, size_t n_tok, size_t n_hvx, size_t k_row_size) {
+static inline void htp_lid_vtcm_layout_build_ex(struct htp_lid_vtcm_layout * L, size_t D, size_t n_head, size_t n_tok, size_t n_hvx, size_t k_row_size, uint8_t flags) {
+    const bool   has_w  = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) == 0;
+    const size_t m_elem = (flags & HTP_LID_FLAG_NO_MASK) ? 0
+                        : ((flags & HTP_LID_FLAG_MASK_F32) ? sizeof(float) : sizeof(uint16_t));
+
     L->size_q_row  = hex_round_up(D * sizeof(uint16_t), 128);
     L->size_qs_row = hex_round_up(D * sizeof(float), 128);
     L->size_k_row  = hex_round_up(D * sizeof(uint16_t), 128);
     L->size_k_raw_row = L->size_k_row > hex_round_up(k_row_size, 128) ? L->size_k_row : hex_round_up(k_row_size, 128);
-    L->size_m_row  = hex_round_up(HTP_LID_KV_BLOCK * sizeof(uint16_t), 128);
+    L->size_m_row  = m_elem ? hex_round_up(HTP_LID_KV_BLOCK * m_elem, 128) : 0;
     L->size_o_row  = hex_round_up(HTP_LID_KV_BLOCK * sizeof(float), 128);
 
-    L->size_qs    = 2 * (n_head * L->size_qs_row + hex_round_up(n_head * sizeof(float), 128)) + L->size_q_row;
+    L->size_qs    = 2 * (n_head * L->size_qs_row + (has_w ? hex_round_up(n_head * sizeof(float), 128) : 0)) + L->size_q_row;
     L->size_k_buf = HTP_LID_KV_BLOCK * L->size_k_raw_row;
     L->size_kt    = (2 * hex_round_up(D, HTP_LID_KV_BLOCK) + 2 * HTP_LID_KV_BLOCK + D / 32) * 128;
-    L->size_m_buf = n_tok * L->size_m_row;
+    L->size_m_buf = m_elem ? (n_tok * L->size_m_row) : 0;
     L->size_o_buf = n_tok * L->size_o_row;
 
     size_t off = 0;
     VTCM_LAYOUT_ALLOC(off, off_q,  n_tok * n_head * D * 128);
-    VTCM_LAYOUT_ALLOC(off, off_w,  n_tok * n_head * 128);
+    VTCM_LAYOUT_ALLOC(off, off_w,  has_w ? (n_tok * n_head * 128) : 0);
     VTCM_LAYOUT_ALLOC(off, off_qs, n_hvx * L->size_qs);
     VTCM_LAYOUT_ALLOC(off, off_k,  n_hvx * HTP_LID_N_BUF * L->size_k_buf);
     VTCM_LAYOUT_ALLOC(off, off_kt, n_hvx * L->size_kt);
-    VTCM_LAYOUT_ALLOC(off, off_m,  n_hvx * HTP_LID_N_BUF * L->size_m_buf);
+    VTCM_LAYOUT_ALLOC(off, off_m,  m_elem ? (n_hvx * HTP_LID_N_BUF * L->size_m_buf) : 0);
     VTCM_LAYOUT_ALLOC(off, off_o,  n_hvx * HTP_LID_N_BUF * L->size_o_buf);
 
     L->total_bytes = off;
 }
 
-static inline size_t htp_lid_compute_vtcm_usage(size_t D, size_t n_head, size_t n_tok, size_t n_hvx, size_t k_row_size) {
+static inline void htp_lid_vtcm_layout_build(struct htp_lid_vtcm_layout * L, size_t D, size_t n_head, size_t n_tok, size_t n_hvx, size_t k_row_size) {
+    htp_lid_vtcm_layout_build_ex(L, D, n_head, n_tok, n_hvx, k_row_size, 0);
+}
+
+static inline size_t htp_lid_compute_vtcm_usage_ex(size_t D, size_t n_head, size_t n_tok, size_t n_hvx, size_t k_row_size, uint8_t flags) {
     struct htp_lid_vtcm_layout L;
-    htp_lid_vtcm_layout_build(&L, D, n_head, n_tok, n_hvx, k_row_size);
+    htp_lid_vtcm_layout_build_ex(&L, D, n_head, n_tok, n_hvx, k_row_size, flags);
     return L.total_bytes;
+}
+
+static inline size_t htp_lid_compute_vtcm_usage(size_t D, size_t n_head, size_t n_tok, size_t n_hvx, size_t k_row_size) {
+    return htp_lid_compute_vtcm_usage_ex(D, n_head, n_tok, n_hvx, k_row_size, 0);
 }
 
 // HMX path. K is the activation (kv rows), Q the weights (one output channel per (token, head)).
@@ -155,8 +172,12 @@ struct htp_lid_hmx_vtcm_layout {
     size_t total_bytes;
 };
 
-static inline void htp_lid_hmx_vtcm_layout_build(struct htp_lid_hmx_vtcm_layout * L,
-                                                  size_t D, size_t n_head, size_t n_tok, size_t Bc, size_t n_qsets, size_t n_hvx, size_t k_row_size) {
+static inline void htp_lid_hmx_vtcm_layout_build_ex(struct htp_lid_hmx_vtcm_layout * L,
+                                                     size_t D, size_t n_head, size_t n_tok, size_t Bc, size_t n_qsets, size_t n_hvx, size_t k_row_size, uint8_t flags) {
+    const bool   has_w  = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) == 0;
+    const size_t m_elem = (flags & HTP_LID_FLAG_NO_MASK) ? 0
+                        : ((flags & HTP_LID_FLAG_MASK_F32) ? sizeof(float) : sizeof(uint16_t));
+
     L->n_ch  = (uint32_t) ((n_tok * n_head + 31) / 32);
     L->n_u   = (uint32_t) ((n_tok + 31) / 32);
     L->n_dot = (uint32_t) (D / 32);
@@ -167,10 +188,10 @@ static inline void htp_lid_hmx_vtcm_layout_build(struct htp_lid_hmx_vtcm_layout 
     L->size_qh_row = hex_round_up(D * sizeof(uint16_t), 128);
     L->size_k_row  = hex_round_up(D * sizeof(uint16_t), 128);
     L->size_k_raw_row = L->size_k_row > hex_round_up(k_row_size, 128) ? L->size_k_row : hex_round_up(k_row_size, 128);
-    L->size_m_row  = hex_round_up(Bc * sizeof(uint16_t), 128);
+    L->size_m_row  = m_elem ? hex_round_up(Bc * m_elem, 128) : 0;
     L->size_o_row  = hex_round_up(Bc * sizeof(float), 128);
     L->size_qs     = 2 * 32 * L->size_qs_row + 32 * L->size_qh_row + hex_round_up(Bc / 64 * 128, 128);
-    L->size_w      = hex_round_up(n_tok * n_head * sizeof(float), 128);
+    L->size_w      = has_w ? hex_round_up(n_tok * n_head * sizeof(float), 128) : 0;
 
     const size_t tile = HMX_FP16_TILE_SIZE;
 
@@ -185,13 +206,13 @@ static inline void htp_lid_hmx_vtcm_layout_build(struct htp_lid_hmx_vtcm_layout 
     VTCM_LAYOUT_ALLOC(off, off_o[1],   (size_t) L->n_rt * L->n_u * tile);
     VTCM_LAYOUT_ALLOC(off, off_sc,     n_qsets * L->n_ch * 256);
     VTCM_LAYOUT_ALLOC(off, off_sc_id,  256);
-    VTCM_LAYOUT_ALLOC(off, off_w,      n_qsets * L->size_w);
+    VTCM_LAYOUT_ALLOC(off, off_w,      has_w ? (n_qsets * L->size_w) : 0);
     VTCM_LAYOUT_ALLOC(off, off_qs,     n_hvx * L->size_qs);
     for (int i = 0; i < 2; i++) {
         VTCM_LAYOUT_ALLOC(off, off_k_raw[i], Bc * L->size_k_raw_row);
     }
     for (int i = 0; i < 4; i++) {
-        VTCM_LAYOUT_ALLOC(off, off_m[i], n_tok * L->size_m_row);
+        VTCM_LAYOUT_ALLOC(off, off_m[i], m_elem ? (n_tok * L->size_m_row) : 0);
     }
     for (int i = 0; i < 2; i++) {
         VTCM_LAYOUT_ALLOC(off, off_out[i], n_tok * L->size_o_row);
@@ -200,10 +221,19 @@ static inline void htp_lid_hmx_vtcm_layout_build(struct htp_lid_hmx_vtcm_layout 
     L->total_bytes = off;
 }
 
-static inline size_t htp_lid_hmx_compute_vtcm_usage(size_t D, size_t n_head, size_t n_tok, size_t Bc, size_t n_qsets, size_t n_hvx, size_t k_row_size) {
+static inline void htp_lid_hmx_vtcm_layout_build(struct htp_lid_hmx_vtcm_layout * L,
+                                                  size_t D, size_t n_head, size_t n_tok, size_t Bc, size_t n_qsets, size_t n_hvx, size_t k_row_size) {
+    htp_lid_hmx_vtcm_layout_build_ex(L, D, n_head, n_tok, Bc, n_qsets, n_hvx, k_row_size, 0);
+}
+
+static inline size_t htp_lid_hmx_compute_vtcm_usage_ex(size_t D, size_t n_head, size_t n_tok, size_t Bc, size_t n_qsets, size_t n_hvx, size_t k_row_size, uint8_t flags) {
     struct htp_lid_hmx_vtcm_layout L;
-    htp_lid_hmx_vtcm_layout_build(&L, D, n_head, n_tok, Bc, n_qsets, n_hvx, k_row_size);
+    htp_lid_hmx_vtcm_layout_build_ex(&L, D, n_head, n_tok, Bc, n_qsets, n_hvx, k_row_size, flags);
     return L.total_bytes;
+}
+
+static inline size_t htp_lid_hmx_compute_vtcm_usage(size_t D, size_t n_head, size_t n_tok, size_t Bc, size_t n_qsets, size_t n_hvx, size_t k_row_size) {
+    return htp_lid_hmx_compute_vtcm_usage_ex(D, n_head, n_tok, Bc, n_qsets, n_hvx, k_row_size, 0);
 }
 
 #ifdef __cplusplus

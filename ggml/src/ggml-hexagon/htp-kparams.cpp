@@ -5349,25 +5349,54 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     const struct ggml_tensor * w,
     const struct ggml_tensor * m,
     const struct ggml_tensor * op,
+    uint8_t flags,
     struct htp_lid_kernel_params * kparams
 ) {
     if (opt_li_select < 1) {
         return false;
     }
 
+    if (!q || !k || !op) {
+        return false;
+    }
+    const bool has_w = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) == 0;
+    const bool has_m = (flags & HTP_LID_FLAG_NO_MASK) == 0;
+    if ((has_w && !w) || (has_m && !m)) {
+        return false;
+    }
+
+    if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
     if (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) {
         return false;
+    }
+    if (has_w && w->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (has_m) {
+        const enum ggml_type want_m_type = (flags & HTP_LID_FLAG_MASK_F32) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        if (m->type != want_m_type) {
+            return false;
+        }
     }
 
     if (q->ne[0] % 32 != 0 ||
         !ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) ||
-        !ggml_is_contiguous_rows(w) || !ggml_is_contiguous_rows(m) ||
+        (has_w && !ggml_is_contiguous_rows(w)) || (has_m && !ggml_is_contiguous_rows(m)) ||
         !ggml_is_contiguous_rows(op)) {
+        return false;
+    }
+    if (k->ne[0] != q->ne[0] || k->ne[1] != 1 || k->ne[3] != q->ne[3] ||
+        op->ne[0] != k->ne[2] || op->ne[1] != q->ne[2] || op->ne[2] != 1 || op->ne[3] != q->ne[3]) {
+        return false;
+    }
+    if (has_m && (m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2] || m->ne[2] != 1 || m->ne[3] <= 0)) {
         return false;
     }
 
     const uint32_t n_kv_blocks = (k->ne[2] + HTP_LID_KV_BLOCK - 1) / HTP_LID_KV_BLOCK;
-    if (n_kv_blocks == 0 || q->ne[2] == 0) {
+    if (n_kv_blocks == 0 || q->ne[1] <= 0 || q->ne[2] <= 0 || q->ne[3] <= 0) {
         return false;
     }
 
@@ -5376,9 +5405,11 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     const uint32_t n_tokens   = q->ne[2];
     const size_t   k_row_size = ggml_row_size(k->type, D);
 
+    memset(kparams, 0, sizeof(*kparams));
+    kparams->flags      = flags;
     kparams->k_row_size = (uint32_t) k_row_size;
     kparams->div_n_head = init_fastdiv_values(n_head);
-    kparams->div_m_ne3  = init_fastdiv_values((uint32_t) m->ne[3]);
+    kparams->div_m_ne3  = init_fastdiv_values(has_m ? (uint32_t) m->ne[3] : 1u);
 
     if (opt_li_select >= 2 && htp_session_n_hmx(sess) > 0 && D % HMX_FP16_TILE_N_COLS == 0) {
         const uint32_t n_hvx     = htp_session_n_hvx(sess);
@@ -5386,7 +5417,7 @@ static bool htp_kparams_solve_lightning_indexer_impl(
         const uint32_t n_dot     = D / HMX_FP16_TILE_N_COLS;
 
         auto vtcm_usage = [&](uint32_t n_tok, uint32_t kv_block, uint32_t n_qsets) {
-            return htp_lid_hmx_compute_vtcm_usage(D, n_head, n_tok, kv_block, n_qsets, n_hvx, k_row_size);
+            return htp_lid_hmx_compute_vtcm_usage_ex(D, n_head, n_tok, kv_block, n_qsets, n_hvx, k_row_size, flags);
         };
 
         uint32_t n_tok = (std::min)(n_tokens, (uint32_t) HTP_LID_HMX_TOKENS_MAX);
@@ -5446,11 +5477,11 @@ static bool htp_kparams_solve_lightning_indexer_impl(
 
     const uint32_t n_hvx = (std::min)(htp_session_n_hvx(sess), n_kv_blocks);
     uint32_t n_tok = (std::min)((uint32_t) q->ne[2], (uint32_t) HTP_LID_TOKENS_MAX);
-    while (n_tok > 1 && htp_lid_compute_vtcm_usage(D, n_head, n_tok, n_hvx, k_row_size) > htp_session_vtcm_size(sess)) {
+    while (n_tok > 1 && htp_lid_compute_vtcm_usage_ex(D, n_head, n_tok, n_hvx, k_row_size, flags) > htp_session_vtcm_size(sess)) {
         n_tok /= 2;
     }
 
-    const size_t vtcm_size = htp_lid_compute_vtcm_usage(D, n_head, n_tok, n_hvx, k_row_size);
+    const size_t vtcm_size = htp_lid_compute_vtcm_usage_ex(D, n_head, n_tok, n_hvx, k_row_size, flags);
     if (vtcm_size > htp_session_vtcm_size(sess)) {
         return false;
     }
@@ -5470,6 +5501,19 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     return true;
 }
 
+bool htp_kparams_solve_lightning_indexer_ex(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * q,
+    const struct ggml_tensor * k,
+    const struct ggml_tensor * w,
+    const struct ggml_tensor * m,
+    const struct ggml_tensor * dst,
+    uint8_t flags,
+    struct htp_lid_kernel_params * kparams
+) {
+    return htp_kparams_solve_lightning_indexer_impl(sess, q, k, w, m, dst, flags, kparams);
+}
+
 static bool htp_kparams_solve_lightning_indexer(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -5479,9 +5523,184 @@ static bool htp_kparams_solve_lightning_indexer(
         struct ggml_tensor q_c, k_c, w_c, m_c, d_c;
         htp_lightning_indexer_collapse_tensors(op->src[0], op->src[1], op->src[2], op->src[3], op,
                                                &q_c, &k_c, &w_c, &m_c, &d_c);
-        return htp_kparams_solve_lightning_indexer_impl(sess, &q_c, &k_c, &w_c, &m_c, &d_c, kparams);
+        return htp_kparams_solve_lightning_indexer_impl(sess, &q_c, &k_c, &w_c, &m_c, &d_c, 0, kparams);
     }
-    return htp_kparams_solve_lightning_indexer_impl(sess, op->src[0], op->src[1], op->src[2], op->src[3], op, kparams);
+    return htp_kparams_solve_lightning_indexer_impl(sess, op->src[0], op->src[1], op->src[2], op->src[3], op, 0, kparams);
+}
+
+bool htp_kparams_solve_get_rows_mean_pool(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
+    uint32_t pool_ratio,
+    float pool_scale,
+    struct htp_get_rows_kernel_params * kparams
+) {
+    if (!src0 || !src1 || !dst || !kparams) {
+        return false;
+    }
+    if (htp_session_mdev_count(sess) > 1) {
+        return false;
+    }
+    if (ggml_hexagon_tensor_is_tiled(src0) || (src0->view_src && ggml_hexagon_tensor_is_tiled(src0->view_src))) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64)) {
+        return false;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            break;
+        default:
+            return false;
+    }
+    if (pool_ratio == 0 || pool_ratio > HTP_QSA_POOL_MAX_R) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] != 1 ||
+        src1->ne[0] <= 0 || src1->ne[1] <= 0 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        (src1->ne[0] % pool_ratio) != 0) {
+        return false;
+    }
+    const size_t src0_row_size = htp_tensor_get_row_size((int) src0->type, (uint32_t) src0->ne[0]);
+    if (src0_row_size == 0 || !ggml_is_contiguous_rows(src0) || src0->nb[1] < src0_row_size) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const uint32_t blocks_per_stream = (uint32_t) (src1->ne[0] / pool_ratio);
+    const uint32_t total_blocks      = blocks_per_stream * (uint32_t) src1->ne[1];
+    if (total_blocks == 0 || dst->ne[0] != src0->ne[0] ||
+        (uint64_t) dst->ne[1] * (uint64_t) dst->ne[2] * (uint64_t) dst->ne[3] != (uint64_t) total_blocks) {
+        return false;
+    }
+
+    const size_t   vtcm_budget = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx     = htp_session_n_hvx(sess);
+    uint32_t       n_hvx       = (std::min)(max_hvx, total_blocks);
+    struct htp_get_rows_mean_pool_vtcm_layout layout;
+    while (n_hvx > 1) {
+        htp_get_rows_mean_pool_vtcm_layout_build(&layout, (int) src0->type, (uint32_t) src0->ne[0], pool_ratio, (int) src1->type, n_hvx);
+        if (layout.total_bytes <= vtcm_budget) {
+            break;
+        }
+        n_hvx--;
+    }
+    htp_get_rows_mean_pool_vtcm_layout_build(&layout, (int) src0->type, (uint32_t) src0->ne[0], pool_ratio, (int) src1->type, n_hvx);
+    if (n_hvx == 0 || layout.total_bytes == 0 || layout.total_bytes > vtcm_budget) {
+        return false;
+    }
+
+    memset(kparams, 0, sizeof(*kparams));
+    kparams->kernel_type = HTP_GET_ROWS_KERNEL_MEAN_POOL;
+    kparams->n_hvx       = n_hvx;
+    kparams->total_tasks = total_blocks;
+    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+    kparams->div_ne10    = init_fastdiv_values(blocks_per_stream);
+    kparams->div_ne02    = init_fastdiv_values((uint32_t) src0->ne[2]);
+    kparams->pool_ratio  = pool_ratio;
+    kparams->pool_scale  = pool_scale;
+    return true;
+}
+
+bool htp_kparams_solve_get_rows_expand_add(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * score,
+    const struct ggml_tensor * cell_blk,
+    const struct ggml_tensor * mask,
+    const struct ggml_tensor * dst,
+    struct htp_get_rows_kernel_params * kparams
+) {
+    if (!score || !cell_blk || !mask || !dst || !kparams) {
+        return false;
+    }
+    if (htp_session_mdev_count(sess) > 1) {
+        return false;
+    }
+    if (score->type != GGML_TYPE_F32 || cell_blk->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_F32 ||
+        (mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16)) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(score) || !ggml_is_contiguous_rows(cell_blk) ||
+        !ggml_is_contiguous_rows(mask)  || !ggml_is_contiguous_rows(dst)) {
+        return false;
+    }
+    const int64_t n_blk    = score->ne[0];
+    const int64_t n_tps    = score->ne[1];
+    const int64_t n_stream = score->ne[2];
+    const int64_t n_kv     = dst->ne[0];
+    if (n_blk <= 0 || n_tps <= 0 || n_stream <= 0 || n_kv <= 0 ||
+        score->ne[3] != 1 || cell_blk->ne[2] != 1 || cell_blk->ne[3] != 1 ||
+        mask->ne[3] != 1 || dst->ne[3] != 1 ||
+        cell_blk->ne[0] != n_kv || cell_blk->ne[1] != n_stream ||
+        mask->ne[0] != n_kv || mask->ne[1] != n_tps || mask->ne[2] != n_stream ||
+        dst->ne[1]  != n_tps || dst->ne[2]  != n_stream) {
+        return false;
+    }
+
+    const size_t   vtcm_budget  = htp_session_vtcm_size(sess);
+    const uint32_t max_hvx      = htp_session_n_hvx(sess);
+    const uint32_t n_rows       = (uint32_t) (n_tps * n_stream);
+    const uint32_t chunk_elems  = HTP_QSA_EXPAND_CHUNK;
+    const uint32_t chunks_total = (uint32_t) ((n_kv + chunk_elems - 1) / chunk_elems);
+
+    struct htp_get_rows_expand_add_vtcm_layout layout;
+    uint32_t parallel_rows = 0;
+    uint32_t n_hvx         = 0;
+
+    if (n_rows > 1) {
+        uint32_t nh = (std::min)(max_hvx, n_rows);
+        while (nh > 1) {
+            htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 1u, nh);
+            if (layout.total_bytes <= vtcm_budget) {
+                break;
+            }
+            nh--;
+        }
+        htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 1u, nh);
+        if (nh >= 2 && layout.total_bytes <= vtcm_budget) {
+            parallel_rows = 1u;
+            n_hvx         = nh;
+        }
+    }
+
+    if (n_hvx == 0) {
+        uint32_t nh = (std::min)(max_hvx, chunks_total);
+        while (nh > 1) {
+            htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 0u, nh);
+            if (layout.total_bytes <= vtcm_budget) {
+                break;
+            }
+            nh--;
+        }
+        htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 0u, nh);
+        if (nh == 0 || layout.total_bytes == 0 || layout.total_bytes > vtcm_budget) {
+            return false;
+        }
+        parallel_rows = 0u;
+        n_hvx         = nh;
+    }
+
+    memset(kparams, 0, sizeof(*kparams));
+    kparams->kernel_type = HTP_GET_ROWS_KERNEL_EXPAND_ADD;
+    kparams->flags       = parallel_rows ? HTP_GET_ROWS_FLAG_EXPAND_PAR_ROWS : 0u;
+    kparams->n_hvx       = n_hvx;
+    kparams->total_tasks = n_rows;
+    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+    kparams->div_ne10    = init_fastdiv_values((uint32_t) n_tps);
+    kparams->pool_ratio  = chunk_elems;
+    return true;
 }
 template <auto SolveFn>
 static inline bool htp_kparams_invoke(
@@ -5699,9 +5918,13 @@ bool htp_kparams_solve(
         return htp_kparams_solve_dsv4_hc_post_impl(sess, src0, src1, src2, src3, dst, node.kparams<htp_dsv4_hc_post_kernel_params>());
     }
     if (node.opcode == HTP_OP_LIGHTNING_INDEXER) {
-        const ggml_tensor * src2 = node.inputs.size() > 2 ? node.inputs[2] : nullptr;
-        const ggml_tensor * src3 = node.inputs.size() > 3 ? node.inputs[3] : nullptr;
-        return htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, src2, src3, dst, node.kparams<htp_lid_kernel_params>());
+        const auto * kp = node.kparams<htp_lid_kernel_params>();
+        const uint8_t flags = kp->flags;
+        const ggml_tensor * w = (flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? nullptr : (node.inputs.size() > 2 ? node.inputs[2] : nullptr);
+        const ggml_tensor * m = (flags & HTP_LID_FLAG_NO_MASK) ? nullptr :
+                                ((flags & HTP_LID_FLAG_UNIT_WEIGHTS) ? (node.inputs.size() > 2 ? node.inputs[2] : nullptr)
+                                                                     : (node.inputs.size() > 3 ? node.inputs[3] : nullptr));
+        return htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, w, m, dst, flags, node.kparams<htp_lid_kernel_params>());
     }
     if (node.opcode == HTP_OP_TOP_K_MASK) {
         const ggml_tensor * src2 = node.inputs.size() > 2 ? node.inputs[2] : nullptr;
