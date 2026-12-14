@@ -320,13 +320,16 @@ data class ModelInfo(
             id == "q2k-full"
 
     /**
-     * True for Qwen4-35B-A3B variants (1M native context, 10 full-attention layers,
-     * QSA sparse attention + SWA-2048 DFlash2 draft), which safely unlock 64K–128K
-     * with mandatory on-demand paged KV (~4 MiB startup) + Q8_0 KV compression.
+     * True for Qwen4-35B-A3B and Qwen3.5-35B-A3B variants (256K–1M native context,
+     * 10 full-attention layers), which safely unlock 64K–128K with mandatory
+     * on-demand paged KV (~4–5 MiB startup) + Q8_0 KV compression.
      */
     val supportsUltraLongContext: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
-            id == "qwen4-35b-a3b"
+            id == "qwen4-35b-a3b" ||
+            id == "qwen35-35b-a3b" ||
+            id == "qwen35-35b-a3b-q2k" ||
+            id == "qwen35-35b-a3b-q3km"
 
     /** Maximum context length supported by this model in the Android app. */
     val maxContextSize: Int

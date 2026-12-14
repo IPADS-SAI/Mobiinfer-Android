@@ -102,7 +102,7 @@ data class PrefillProgress(
 
         /**
          * RAM-tier safety gate for ultra-long contexts (>32K):
-         * - >= 11 GB physical RAM (12 GB / 16 GB devices): unlocks up to 128K for Qwen4
+         * - >= 11 GB physical RAM (12 GB / 16 GB devices): unlocks up to 128K for Qwen4 / Qwen3.5
          * - >= 9 GB physical RAM: caps at 64K
          * - < 9 GB physical RAM (8 GB devices): caps at 32K to prevent OOM
          */
@@ -122,5 +122,22 @@ data class PrefillProgress(
          */
         fun estimatedQwen4PeakKvMb(contextSize: Int): Int =
             ((contextSize.toLong() * 12_240L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+
+        /**
+         * Estimated peak Qwen3.5 Q8_0 KV footprint in MiB at full [contextSize]
+         * (10 full-attention layers * 1088 B KV = 10,880 B/tok; no QSA indexer;
+         * DSpark draft auto-suspends and clears its F16 KV above 32K, so target
+         * Q8_0 KV dominates at 64K–128K: ~680 MiB @ 64K, ~1360 MiB @ 128K).
+         */
+        fun estimatedQwen35PeakKvMb(contextSize: Int): Int =
+            ((contextSize.toLong() * 10_880L + (1024L * 1024L - 1L)) / (1024L * 1024L)).toInt()
+
+        /** Model-aware peak Q8_0 KV footprint estimate in MiB for ultra-long context hints. */
+        fun estimatedUltraLongPeakKvMb(contextSize: Int, modelId: String?): Int =
+            if (modelId?.startsWith("qwen35-") == true) {
+                estimatedQwen35PeakKvMb(contextSize)
+            } else {
+                estimatedQwen4PeakKvMb(contextSize)
+            }
     }
 }

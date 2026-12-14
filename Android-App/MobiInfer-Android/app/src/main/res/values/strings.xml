@@ -252,7 +252,7 @@
     <string name="dma_pacing_enabled_toast">已开启流畅防掉帧模式（前台立即生效）</string>
     <string name="dma_pacing_disabled_toast">已切换为前台极速模式</string>
     <string name="context_size_title">上下文长度</string>
-    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen4 支持最高 64K–128K 超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV）。</string>
+    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen4 / Qwen3.5 支持最高 64K–128K 超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV）。</string>
     <string name="context_size_value">%1$d tokens</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
