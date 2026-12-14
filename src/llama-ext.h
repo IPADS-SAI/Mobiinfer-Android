@@ -239,6 +239,27 @@ LLAMA_API int32_t llama_dflash_selector_decode_chain(
         llama_token          * out_tokens,
         int32_t                max_tokens);
 
+// Extended host chain decode with stricter cumulative threshold p_min_ext for extension
+// positions strictly beyond n_base (0 = disable extension threshold).
+LLAMA_API int32_t llama_dflash_selector_decode_chain_ex(
+        struct llama_context * ctx,
+        int32_t                block_idx,
+        llama_token            anchor_token,
+        float                  p_min,
+        int32_t                n_base,
+        float                  p_min_ext,
+        llama_token          * out_tokens,
+        int32_t                max_tokens);
+
+// Enable/disable fused target-feature encode + KV cache injection inside llama_decode()
+// for LLM_ARCH_DFLASH embd batches (eliminates the separate llama_encode RPC & D2H/H2D roundtrip).
+LLAMA_API void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable);
+
+// Post-verify feedback to MoE expert slot cache: demotes newly-missed experts that were
+// only requested by rejected speculative rows (> n_accepted) so they are evicted before
+// genuinely hot experts. Safe no-op on non-MoE contexts.
+LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
+
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model

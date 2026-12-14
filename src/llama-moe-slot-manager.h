@@ -428,6 +428,23 @@ public:
         if (promoted) ++probation.promotions;
         return promoted;
     }
+    // Demote a resident, unpinned expert so it is evicted before genuinely hot experts
+    // (used after speculative verify for newly-missed experts pulled in solely by rejected rows).
+    bool demote(int32_t expert) {
+        if (expert < 0 || (size_t) expert >= entries.size()) return false;
+        auto & e = entries[(size_t) expert];
+        if (e.value.state != phase::resident || e.pins || e.persistent) return false;
+        const int32_t slot_idx = e.value.request.slot;
+        if (slot_idx < 0 || (size_t) slot_idx >= slots.size()) return false;
+        auto & s = slots[(size_t) slot_idx];
+        remove(slot_idx);
+        s.age = 0;
+        if (pf_probation) {
+            s.pf_unselected = true;
+        }
+        make_available(expert);
+        return true;
+    }
     void set_hints(const std::vector<int32_t> & ids) {
         while (hinted_count) {
             const int32_t expert = hinted[--hinted_count]; auto & e = entries[expert];

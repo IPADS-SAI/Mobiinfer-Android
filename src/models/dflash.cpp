@@ -960,17 +960,36 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                     ext_factor, attn_factor, beta_fast, beta_slow);
     };
 
-    // KV cache injection
+    // KV cache injection (either pre-encoded inp_g or fused raw concatenated target features)
     if (ubatch.embd) {
-        auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+        ggml_tensor * inp_g = nullptr;
+        if (params.dflash_fused_inject) {
+            auto inp = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp_enc());
 
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(inp->embd);
+            inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp_enc(), n_tokens);
+            ggml_set_input(inp->embd);
 
-        ggml_tensor * inp_g = inp->embd;
-        cb(inp_g, "inp_g_embeddings", -1);
+            ggml_tensor * cur = inp->embd;
+            cb(cur, "inp_embd", -1);
 
-        res->add_input(std::move(inp));
+            res->add_input(std::move(inp));
+
+            cur = build_lora_mm(model.fc, cur);
+            cb(cur, "fc_out", -1);
+
+            inp_g = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
+            cb(inp_g, "enc_norm_out", -1);
+        } else {
+            auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+
+            inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(inp->embd);
+
+            inp_g = inp->embd;
+            cb(inp_g, "inp_g_embeddings", -1);
+
+            res->add_input(std::move(inp));
+        }
 
         for (int il = 0; il < n_layer; ++il) {
             const auto & layer = model.layers[il];

@@ -468,6 +468,11 @@ endif()
 add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
 target_include_directories(test-moe-memory-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
 llama_test(test-moe-memory-plan)
+
+add_executable(test-sched-graph-cache test-sched-graph-cache.cpp)
+target_link_libraries(test-sched-graph-cache PRIVATE ggml)
+llama_test(test-sched-graph-cache)
+set_tests_properties(test-sched-graph-cache PROPERTIES TIMEOUT 30)
 set_tests_properties(test-moe-memory-plan PROPERTIES TIMEOUT 10)
 
 add_executable(test-moe-pool-plan test-moe-pool-plan.cpp)

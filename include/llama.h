@@ -1093,6 +1093,7 @@ extern "C" {
     LLAMA_API size_t llama_moe_pool_bytes(const struct llama_context * ctx);
     LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
     LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
+    LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

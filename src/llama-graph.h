@@ -693,6 +693,10 @@ struct llm_graph_params {
     int32_t a4_aux_rows   = 0;
     int32_t a4_block_rows = 0;
 
+    // Fused DFlash feature encode (fc + output_norm_enc) + KV cache injection inside
+    // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
+    bool    dflash_fused_inject = false;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -800,6 +804,7 @@ struct llm_graph_params {
             a4_head_k == other.a4_head_k &&
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
+            dflash_fused_inject == other.dflash_fused_inject &&
             cross == other.cross;
     }
 };

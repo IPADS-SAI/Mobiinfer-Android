@@ -52,6 +52,12 @@ struct common_speculative_draft_params {
 
     // optional per-step confidence cutoff override (< 0.0f uses static params.p_min)
     float p_min = -1.0f;
+
+    // optional effective resident MoE window width in slots (<= 0 = unknown / non-MoE)
+    int32_t eff_window_slots = -1;
+
+    // true when elastic chunk paging has shrunk the window below its full budget under pressure
+    bool window_pressure_shrunk = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -61,6 +67,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch);
+
+// true if every active speculative implementation supports deferring process() until
+// after target verify sampling so only the accepted prefix rows are encoded/injected.
+bool common_speculative_can_defer_process(const common_speculative * spec);
 
 // true if any implementation requires target post-norm embeddings to be extracted
 bool common_speculative_need_embd(common_speculative * spec);

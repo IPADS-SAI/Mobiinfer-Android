@@ -5,6 +5,7 @@
 #endif
 
 #include "minicpm47_moe_config.h"
+#include "../common/speculative-adaptive.h"
 #include "../src/llama-moe-config.h"
 #include "../src/llama-moe-slot-manager.h"
 
@@ -838,6 +839,196 @@ static void test_select_preferred_draft_policy() {
     std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpark/DFlash Q4_0 > Q8_0)\n");
 }
 
+static void test_adaptive_speculative_controller() {
+    // 1. Disabled mode passes through static cap and p_min without extension gating.
+    {
+        common_speculative_adaptive_config cfg{};
+        cfg.enabled = false;
+        cfg.n_base = 5;
+        cfg.n_max_cap = 5;
+        cfg.p_min_base = 0.20f;
+        common_speculative_adaptive_state st{};
+        st.reset(cfg);
+        auto p = st.plan_step(cfg, -1, -1.0f, 160);
+        assert(p.n_max == 5);
+        assert(p.p_min == 0.20f);
+        assert(p.p_min_ext == 0.0f);
+        auto p2 = st.plan_step(cfg, 2, 0.35f, 48);
+        assert(p2.n_max == 2);
+        assert(p2.p_min == 0.35f);
+    }
+
+    // 2. Qwen4 Q3_K adaptive expansion on high-confidence streaks (3 -> 4 -> 5 -> 6)
+    //    and contraction on prose (6 -> ... -> 2) with low-conf p_min activation.
+    {
+        common_speculative_adaptive_config cfg{};
+        cfg.enabled = true;
+        cfg.n_base = 3;
+        cfg.n_min_adapt = 2;
+        cfg.n_max_cap = 6;
+        cfg.p_min_base = 0.30f;
+        cfg.p_min_low = 0.35f;
+        cfg.p_min_ext = 0.30f;
+        common_speculative_adaptive_state st{};
+        st.reset(cfg);
+        assert(st.n_cur == 3);
+
+        // High-confidence full-accept streak expands smoothly up to cap=6
+        for (int step = 0; step < 8; ++step) {
+            auto p = st.plan_step(cfg, -1, -1.0f, 160);
+            st.on_verified(p.n_max);
+            st.on_accept(cfg, p.n_max, p.n_max);
+        }
+        assert(st.n_cur == 6);
+        auto expanded = st.plan_step(cfg, -1, -1.0f, 160);
+        assert(expanded.n_max == 6);
+        assert(expanded.n_base_pos == 3);
+        assert(expanded.p_min_ext == 0.30f);
+
+        // Full-budget Q3_K window W=92 (not pressure-shrunk) stays uncapped at n_max=6
+        auto full92 = st.plan_step(cfg, -1, -1.0f, 92, /*window_pressure_shrunk=*/false);
+        assert(full92.n_max == 6);
+
+        // Shrunk elastic window W <= 96 under pressure caps step to <= 3 (and tight W <= 64 always caps to <= 2)
+        auto shrunk96 = st.plan_step(cfg, -1, -1.0f, 96, /*window_pressure_shrunk=*/true);
+        assert(shrunk96.n_max == 3);
+        assert(shrunk96.p_min >= 0.30f);
+        auto shrunk64 = st.plan_step(cfg, -1, -1.0f, 64, /*window_pressure_shrunk=*/false);
+        assert(shrunk64.n_max == 2);
+        assert(shrunk64.p_min >= 0.35f);
+
+        // Caller truncation near context/EOS limit is always respected
+        auto eof_cap = st.plan_step(cfg, 1, -1.0f, 160);
+        assert(eof_cap.n_max == 1);
+
+        // Single isolated miss during a high-acceptance code streak must NOT contract n_cur
+        st.on_accept(cfg, 6, 1);
+        assert(st.n_cur == 6);
+
+        // Low-acceptance prose streak contracts to floor and activates p_min_low
+        for (int step = 0; step < 12; ++step) {
+            auto p = st.plan_step(cfg, -1, -1.0f, 160);
+            st.on_verified(p.n_max);
+            st.on_accept(cfg, p.n_max, 0);
+        }
+        assert(st.n_cur == cfg.n_min_adapt);
+        auto contracted = st.plan_step(cfg, -1, -1.0f, 160);
+        assert(contracted.n_max == cfg.n_min_adapt);
+        assert(contracted.p_min == 0.35f);
+        assert(contracted.p_min_ext == 0.0f);
+
+        // Reset restores initial state cleanly across requests
+        st.reset(cfg);
+        assert(st.n_cur == 3);
+        assert(st.hi_streak == 0 && st.lo_streak == 0);
+    }
+
+    // 3. Qwen4 Q2_K extension threshold p_min_ext only activates above n_base=5
+    {
+        common_speculative_adaptive_config cfg{};
+        cfg.enabled = true;
+        cfg.n_base = 5;
+        cfg.n_min_adapt = 2;
+        cfg.n_max_cap = 6;
+        cfg.p_min_base = 0.0f;
+        cfg.p_min_low = 0.25f;
+        cfg.p_min_ext = 0.40f;
+        common_speculative_adaptive_state st{};
+        st.reset(cfg);
+        auto base_p = st.plan_step(cfg, -1, -1.0f, 172);
+        assert(base_p.n_max == 5);
+        assert(base_p.p_min == 0.0f);
+        assert(base_p.p_min_ext == 0.0f);
+
+        // 2 consecutive high-acceptance steps expand 5 -> 6 with p_min_ext = 0.40
+        st.on_accept(cfg, 5, 5);
+        st.on_accept(cfg, 5, 5);
+        assert(st.n_cur == 6);
+        auto ext_p = st.plan_step(cfg, -1, -1.0f, 172);
+        assert(ext_p.n_max == 6);
+        assert(ext_p.n_base_pos == 5);
+        assert(ext_p.p_min == 0.0f);
+        assert(ext_p.p_min_ext == 0.40f);
+    }
+
+    // 4. Adaptive defaults policy helper in minicpm47_moe_config.h
+    {
+        using namespace minicpm47;
+        DraftDefaultsInput q4q2{};
+        q4q2.is_dflash = true; q4q2.qwen4 = true; q4q2.is_q2k_layer = true;
+        assert(!default_adaptive_draft_enabled(q4q2));
+        assert(default_adaptive_draft_n_max_cap(q4q2, 10200) == 6);
+        assert(default_adaptive_draft_n_max_cap(q4q2, 7200) == 5);
+        assert(default_adaptive_draft_p_min_ext(q4q2) == 0.55f);
+
+        DraftDefaultsInput q4q3{};
+        q4q3.is_dflash = true; q4q3.qwen4 = true; q4q3.is_q2k_layer = false;
+        assert(default_adaptive_draft_enabled(q4q3));
+        assert(default_adaptive_draft_n_base(q4q3, 10200) == 5);
+        assert(default_adaptive_draft_n_base(q4q3, 7200) == 3);
+        assert(default_adaptive_draft_n_max_cap(q4q3, 10200) == 6);
+        assert(default_adaptive_draft_n_max_cap(q4q3, 7200) == 3);
+        assert(default_adaptive_draft_p_min_ext(q4q3) == 0.25f);
+
+        DraftDefaultsInput q35{};
+        q35.is_dspark = true; q35.qwen35 = true;
+        assert(default_adaptive_draft_enabled(q35));
+        assert(default_adaptive_draft_n_max_cap(q35, 10200) == 7);
+        assert(default_adaptive_draft_n_max_cap(q35, 7200) == 5);
+        assert(default_adaptive_draft_p_min_ext(q35) == 0.45f);
+
+        DraftDefaultsInput mc{};
+        mc.is_dspark = true;
+        assert(!default_adaptive_draft_enabled(mc));
+        assert(default_adaptive_draft_n_max_cap(mc, 10200) == 3);
+    }
+
+    std::printf("[PASS] test_adaptive_speculative_controller (expansion, contraction, shrunk W<=96, p_min_ext)\n");
+}
+
+static void test_slot_manager_spec_demote() {
+    for (bool pf_probation : {false, true}) {
+        std::mutex mtx;
+        llama_moe::slot_manager mgr(mtx, /*experts=*/16, /*count=*/3, /*cache=*/3,
+                                    /*unified=*/true, /*pf_limit=*/3, pf_probation);
+        std::unique_lock<std::mutex> lk(mtx);
+
+        // Load hot experts 1 and 2, then speculative-rejected expert 9 (newest by age!)
+        for (int32_t e : {1, 2, 9}) {
+            auto r = mgr.acquire(e, {1, 0});
+            assert(r.owner);
+            assert(mgr.complete(r.request));
+        }
+        // Expert 9 is newest (age=3), expert 1 is oldest (age=1).
+        // Demote rejected expert 9: next demand miss MUST evict 9, NOT hot expert 1!
+        assert(mgr.demote(9));
+        auto r4 = mgr.acquire(4, {2, 0});
+        assert(r4.owner);
+        assert(r4.victim.expert == 9);
+        assert(mgr.complete(r4.request));
+        assert(mgr.resident_slot(1) >= 0);
+        assert(mgr.resident_slot(2) >= 0);
+        assert(mgr.resident_slot(9) < 0);
+
+        // Pinned and persistent experts must NOT be demoted.
+        mgr.pin(1);
+        assert(!mgr.demote(1));
+        mgr.unpin(1);
+        mgr.set_persistent(2, true);
+        assert(!mgr.demote(2));
+        mgr.set_persistent(2, false);
+
+        // Re-touching a demoted expert promotes it back ahead of older entries.
+        assert(mgr.demote(4));
+        mgr.touch(4);
+        auto r5 = mgr.acquire(5, {3, 0});
+        assert(r5.owner);
+        assert(r5.victim.expert == 1); // oldest hot expert, NOT re-touched 4
+        assert(mgr.complete(r5.request));
+    }
+    std::printf("[PASS] test_slot_manager_spec_demote (probation & LRU demotion, pin/persistent guards)\n");
+}
+
 } // namespace
 
 int main() {
@@ -851,6 +1042,8 @@ int main() {
     test_speculative_defaults_policy();
     test_chunk_paging_htp_policy();
     test_select_preferred_draft_policy();
+    test_adaptive_speculative_controller();
+    test_slot_manager_spec_demote();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

@@ -327,6 +327,14 @@ llama_context::llama_context(
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        const char * LLAMA_GRAPH_CACHE_SIZE = getenv("LLAMA_GRAPH_CACHE_SIZE");
+        if (LLAMA_GRAPH_CACHE_SIZE && *LLAMA_GRAPH_CACHE_SIZE) {
+            graph_cache_cap = std::clamp(atoi(LLAMA_GRAPH_CACHE_SIZE), 1, 16);
+        }
+        if (graph_reuse_disable) {
+            graph_cache_cap = 1;
+        }
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -544,6 +552,7 @@ llama_context::~llama_context() {
         // before the scheduler and buffers go away even if the caller never read the aux output.
         synchronize();
     }
+    graph_cache_clear();
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -586,13 +595,14 @@ void llama_context::shrink_elastic_compute(const char * reason, bool restore_chu
         return;
     }
     synchronize();
-    if (gf_res_prev) {
-        gf_res_prev->reset();
-    }
     if (sched) {
+        graph_cache_clear();
         const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
         sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                 max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+        graph_cache_init(max_nodes);
+    } else {
+        graph_cache_invalidate();
     }
     const size_t lent = elastic_compute_lent_bytes;
     elastic_compute_lent_bytes = 0;
@@ -628,10 +638,11 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev.reset(new llm_graph_result(max_nodes));
+    graph_cache_clear();
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+    graph_cache_init(max_nodes);
     if (elastic_compute_lent_bytes > 0 && moe_slots) {
         (void) moe_slots->restore_window_slabs(elastic_compute_lent_bytes);
         elastic_compute_lent_bytes = 0;
@@ -794,7 +805,9 @@ void llama_context::sched_reserve() {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
+                graph_cache_clear();
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+                graph_cache_init(max_nodes);
                 gf = graph_reserve(n_tokens_reserve, n_seqs, n_tokens_reserve, mctx.get());
             }
             if (!gf) {
@@ -966,7 +979,7 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
         //       reset the graph result only if the memory module did reset the scheduler
-        gf_res_prev->reset();
+        graph_cache_invalidate();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1813,6 +1826,66 @@ struct fw_probe_guard {
 };
 } // namespace
 
+void llama_context::graph_cache_init(size_t max_nodes) {
+    graph_cache_clear();
+    graph_cache_max_nodes = max_nodes;
+    graph_cache.resize(1);
+    graph_cache[0].res.reset(new llm_graph_result(max_nodes));
+    graph_cache[0].sched_slot = nullptr;
+    graph_cache[0].alloc_gen  = 0;
+    graph_cache[0].last_used  = 0;
+    graph_cache[0].valid      = false;
+    active_graph_slot = 0;
+}
+
+void llama_context::graph_cache_activate(int idx) {
+    GGML_ASSERT(idx >= 0 && idx < (int) graph_cache.size());
+    if (idx == active_graph_slot) {
+        return;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+        ggml_backend_sched_graph_slot_t slot = graph_cache[idx].sched_slot;
+        GGML_ASSERT(slot != nullptr);
+        ggml_backend_sched_slot_swap(sched.get(), slot);
+        graph_cache[active_graph_slot].sched_slot = slot;
+        graph_cache[idx].sched_slot = nullptr;
+    }
+    active_graph_slot = idx;
+}
+
+void llama_context::graph_cache_invalidate() {
+    if (graph_cache.empty()) {
+        return;
+    }
+    if (active_graph_slot != 0) {
+        graph_cache_activate(0);
+    }
+    for (auto & entry : graph_cache) {
+        entry.valid = false;
+        if (entry.res) {
+            entry.res->reset();
+        }
+    }
+}
+
+void llama_context::graph_cache_clear() {
+    if (!graph_cache.empty()) {
+        if (active_graph_slot != 0 && sched) {
+            graph_cache_activate(0);
+        }
+        for (auto & entry : graph_cache) {
+            if (entry.sched_slot) {
+                ggml_backend_sched_slot_free(entry.sched_slot);
+                entry.sched_slot = nullptr;
+            }
+            entry.valid = false;
+        }
+        graph_cache.clear();
+    }
+    active_graph_slot = 0;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (moe_slots) {
         moe_slots->ensure_unparked();
@@ -1825,7 +1898,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         const uint64_t mem_gen = memory->buffer_generation();
         if (mem_gen != mem_buf_gen_prev) {
-            gf_res_prev->reset();
+            graph_cache_invalidate();
             mem_buf_gen_prev = mem_gen;
         }
     }
@@ -1873,25 +1946,99 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    auto * res = gf_res_prev.get();
-    auto * gf  = res->get_gf();
+    const uint64_t cur_alloc_gen = ggml_backend_sched_get_alloc_gen(sched.get());
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams_probe = graph_params(graph_cache[active_graph_slot].res.get(), ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+    int hit_idx = -1;
+    if (!graph_reuse_disable) {
+        if (graph_cache[active_graph_slot].valid &&
+            graph_cache[active_graph_slot].alloc_gen == cur_alloc_gen &&
+            graph_cache[active_graph_slot].res->can_reuse(gparams_probe)) {
+            hit_idx = active_graph_slot;
+        } else if (graph_cache.size() > 1) {
+            for (int i = 0; i < (int) graph_cache.size(); ++i) {
+                if (i == active_graph_slot) {
+                    continue;
+                }
+                auto & e = graph_cache[i];
+                if (e.valid && e.alloc_gen == cur_alloc_gen && e.res->can_reuse(gparams_probe)) {
+                    hit_idx = i;
+                    break;
+                }
+            }
+        }
+    }
 
-        // with pipeline parallelism, the previous graph_compute_async may still be running
-        // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
-        // that the previous compute is still reading.
-        if (cparams.pipeline_parallel) {
+    llm_graph_result * res = nullptr;
+    if (hit_idx >= 0) {
+        //LLAMA_LOG_DEBUG("%s: reusing cached graph slot %d\n", __func__, hit_idx);
+        if (hit_idx != active_graph_slot) {
+            graph_cache_activate(hit_idx);
+        } else if (cparams.pipeline_parallel) {
+            // with pipeline parallelism, the previous graph_compute_async may still be running
+            // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
+            // that the previous compute is still reading.
             ggml_backend_sched_synchronize(sched.get());
         }
-
+        res = graph_cache[hit_idx].res.get();
+        graph_cache[hit_idx].last_used = ++graph_cache_tick;
         n_reused++;
     } else {
+        int target_idx = 0;
+        const bool can_multi_cache =
+            !graph_reuse_disable &&
+            graph_cache_cap > 1 &&
+            ubatch.n_tokens <= 16;
+
+        if (can_multi_cache) {
+            // Slots 1..graph_cache_cap-1 are dedicated to small decode/draft graphs (n_tokens <= 16)
+            // so prefill (slot 0) never evicts hot decode graphs and decode slots stay compact.
+            int empty_idx = -1;
+            int lru_idx   = -1;
+            uint64_t lru_tick = UINT64_MAX;
+            for (int i = 1; i < (int) graph_cache.size(); ++i) {
+                auto & e = graph_cache[i];
+                if (!e.valid || e.alloc_gen != cur_alloc_gen) {
+                    empty_idx = i;
+                    break;
+                }
+                if (e.last_used < lru_tick) {
+                    lru_tick = e.last_used;
+                    lru_idx  = i;
+                }
+            }
+            if (empty_idx >= 0) {
+                target_idx = empty_idx;
+            } else if ((int) graph_cache.size() < graph_cache_cap) {
+                const size_t n_copies = (size_t) std::max(1, ggml_backend_sched_get_n_copies(sched.get()));
+                ggml_backend_sched_graph_slot_t new_slot =
+                    ggml_backend_sched_slot_new(sched.get(), 4u * 1024u * 1024u * n_copies);
+                if (new_slot != nullptr) {
+                    graph_cache_entry entry;
+                    entry.res.reset(new llm_graph_result(graph_cache_max_nodes));
+                    entry.sched_slot = new_slot;
+                    entry.alloc_gen  = 0;
+                    entry.last_used  = 0;
+                    entry.valid      = false;
+                    target_idx = (int) graph_cache.size();
+                    graph_cache.push_back(std::move(entry));
+                } else {
+                    target_idx = (lru_idx >= 0) ? lru_idx : 0;
+                }
+            } else {
+                target_idx = (lru_idx >= 0) ? lru_idx : 0;
+            }
+        }
+
+        graph_cache_activate(target_idx);
+        res = graph_cache[target_idx].res.get();
+        graph_cache[target_idx].valid = false;
+
+        const auto gparams = graph_params(res, ubatch, mctx, gtype);
+
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -1899,6 +2046,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        ggml_cgraph * gf = nullptr;
         q4rsdump::begin_graph();
         {
             q4gdnstate::graph_binding capture_binding(this);
@@ -1939,6 +2087,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+
+        const uint64_t post_alloc_gen = ggml_backend_sched_get_alloc_gen(sched.get());
+        if (post_alloc_gen != cur_alloc_gen) {
+            // Underlying galloc buffer was reallocated or reset; invalidate all other cached slots.
+            for (int i = 0; i < (int) graph_cache.size(); ++i) {
+                if (i != target_idx) {
+                    graph_cache[i].valid = false;
+                }
+            }
+        }
+        graph_cache[target_idx].alloc_gen = post_alloc_gen;
+        graph_cache[target_idx].last_used = ++graph_cache_tick;
+        graph_cache[target_idx].valid     = true;
     }
 
     // set the input data for the input tensors
@@ -2388,7 +2549,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? hparams.n_embd_out() : hparams.n_embd_inp();
+    const int64_t n_embd  = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
+        ? hparams.n_embd_out()
+        : (model.arch == LLM_ARCH_DFLASH && batch_inp.embd && dflash_fused_inject
+            ? hparams.n_embd_inp_enc()
+            : hparams.n_embd_inp());
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -2455,7 +2620,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             LLAMA_LOG_ERROR("%s: failed to reallocate evicted memory buffers before decode\n", __func__);
             return -2;
         }
-        gf_res_prev->reset();
+        graph_cache_invalidate();
         mem_buf_gen_prev = memory->buffer_generation();
     }
 
@@ -3248,7 +3413,9 @@ int32_t llama_context::dflash_selector_decode_chain(
         llama_token   anchor_token,
         float         p_min,
         llama_token * out_tokens,
-        int32_t       max_tokens) {
+        int32_t       max_tokens,
+        int32_t       n_base,
+        float         p_min_ext) {
     synchronize();
     dflash_sel.async_pending = false;
 
@@ -3346,14 +3513,19 @@ int32_t llama_context::dflash_selector_decode_chain(
             }
         }
 
-        if (p_min > 0.0f) {
+        if (p_min > 0.0f || p_min_ext > 0.0f) {
             float sum = 0.0f;
             for (int32_t k = 0; k < top_k; ++k) {
                 sum += std::exp(scores[k] - scores[best_k]);
             }
             cum_p *= 1.0f / sum;
-            if (i >= 2 && cum_p < p_min) {
-                break;
+            if (i >= 2) {
+                const float thr = (n_base > 0 && i > n_base && p_min_ext > 0.0f)
+                    ? std::max(p_min, p_min_ext)
+                    : p_min;
+                if (thr > 0.0f && cum_p < thr) {
+                    break;
+                }
             }
         }
 
@@ -3463,10 +3635,9 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    // when the scheduler is reset, we cannot reuse the old graph, so we invalidate all cached graphs and restore slot 0
+    graph_cache_invalidate();
     ggml_backend_sched_reset(sched.get());
-
-    // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
-    gf_res_prev->reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3565,6 +3736,7 @@ llm_graph_params llama_context::graph_params(
         /*.a4_head_k    =*/ dflash_a4_state.head_k,
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
+        /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4324,7 +4496,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS) != 0 && memory != nullptr) {
         memory->release_buffers();
-        gf_res_prev->reset();
+        graph_cache_invalidate();
         mem_buf_gen_prev = memory->buffer_generation();
     }
 
@@ -4373,7 +4545,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
             if (!memory->ensure_buffers()) {
                 throw std::runtime_error("failed to reallocate memory buffers before state_read");
             }
-            gf_res_prev->reset();
+            graph_cache_invalidate();
             mem_buf_gen_prev = memory->buffer_generation();
         }
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
@@ -4402,7 +4574,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
             if (!memory->ensure_buffers()) {
                 throw std::runtime_error("failed to reallocate memory buffers before state_seq_read");
             }
-            gf_res_prev->reset();
+            graph_cache_invalidate();
             mem_buf_gen_prev = memory->buffer_generation();
         }
         memory->state_read(io, seq_id, flags);
@@ -4587,7 +4759,8 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = gf_res_prev.get();
+            graph_cache_invalidate();
+            auto * res = graph_cache[0].res.get();
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
@@ -5237,6 +5410,18 @@ const float * llama_aux_top_k_vals(llama_context * ctx, llama_seq_id seq_id) {
     return ctx->get_aux_top_k_vals(seq_id);
 }
 
+void llama_context::moe_spec_feedback(int32_t n_accepted) {
+    if (moe_slots) {
+        moe_slots->spec_feedback(n_accepted);
+    }
+}
+
+void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted) {
+    if (ctx) {
+        ctx->moe_spec_feedback(n_accepted);
+    }
+}
+
 int32_t llama_dflash_selector_decode_chain(
         llama_context * ctx,
         int32_t         block_idx,
@@ -5248,6 +5433,28 @@ int32_t llama_dflash_selector_decode_chain(
         return -1;
     }
     return ctx->dflash_selector_decode_chain(block_idx, anchor_token, p_min, out_tokens, max_tokens);
+}
+
+int32_t llama_dflash_selector_decode_chain_ex(
+        llama_context * ctx,
+        int32_t         block_idx,
+        llama_token     anchor_token,
+        float           p_min,
+        int32_t         n_base,
+        float           p_min_ext,
+        llama_token   * out_tokens,
+        int32_t         max_tokens) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+    return ctx->dflash_selector_decode_chain(
+            block_idx, anchor_token, p_min, out_tokens, max_tokens, n_base, p_min_ext);
+}
+
+void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable) {
+    if (ctx != nullptr) {
+        ctx->set_dflash_fused_inject(enable);
+    }
 }
 
 uint32_t llama_n_aux_rows(const llama_context * ctx) {

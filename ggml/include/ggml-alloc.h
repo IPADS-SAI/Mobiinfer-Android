@@ -73,6 +73,11 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// Monotonic generation counter incremented whenever any backing buffer is freed/reallocated
+// or reset by a stateful backend buffer. Callers caching allocated graphs can compare this
+// generation to confirm all cached tensor->data addresses remain valid.
+GGML_API uint64_t ggml_gallocr_get_alloc_gen(ggml_gallocr_t galloc);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

@@ -148,6 +148,54 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
     return auto_p_min > 0.0f ? auto_p_min : 0.0f;
 }
 
+// Dynamic adaptive speculative decoding policy (calibrated on SM8850 / SM8750 devices):
+//   - Qwen4 Q3_K DFlash2 (>= 9 GB): starts at n_base=5, expands to n_max_cap=6 on code/JSON
+//     (+20.8% on zh_fib, +9.5% on agent_json) and contracts to 3 on sustained prose while
+//     keeping LLAMA_QWEN4_RS=6 < 7 so q4_fused_verify & FP16 GDN snapshots stay enabled.
+//   - Qwen3.5 Q2_K DSpark (>= 9 GB): starts at n_base=5, expands to n_max_cap=7 on high-confidence
+//     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
+//   - Qwen4 Q2_K DFlash2 (full budget, W~172): static n_max=5, p_min=0.00 is already Pareto-optimal
+//     (7-row verify adds MoE cost on zh_fib and prose p_min pruning loses accepted tokens on zh_qa),
+//     so adaptive length stays opt-in via LLAMA_SPEC_ADAPTIVE=1 while keeping fused/deferred process
+//     and multi-slot graph caching enabled.
+inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
+    return (in.is_dflash && in.qwen4 && !in.is_q2k_layer) || (in.is_dspark && in.qwen35);
+}
+
+inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budget_mb) {
+    const int base = default_draft_n_max(in);
+    if (budget_mb >= 9000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
+        // On full-budget Q3_K (where p_min=0.30 already prunes uncertain tails per step),
+        // starting at n_base=5 lets code/JSON hit n=6 immediately while prose contracts to 3.
+        return std::max(base, 5);
+    }
+    return base;
+}
+
+inline int default_adaptive_draft_n_max_cap(const DraftDefaultsInput & in, int budget_mb) {
+    const int base = default_draft_n_max(in);
+    if (budget_mb < 9000) {
+        return base;
+    }
+    if (in.is_dflash && in.qwen4) {
+        return std::max(base, 6);
+    }
+    if (in.is_dspark && in.qwen35) {
+        return std::max(base, 7);
+    }
+    return base;
+}
+
+inline float default_adaptive_draft_p_min_ext(const DraftDefaultsInput & in) {
+    if (in.is_dflash && in.qwen4) {
+        return in.is_q2k_layer ? 0.55f : 0.25f;
+    }
+    if (in.is_dspark && in.qwen35) {
+        return 0.45f;
+    }
+    return -1.0f;
+}
+
 // Chunk paging requires all three MoE expert tensor families to share one HTP buffer
 // type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
 // splits layers across two buffer types and must fall back to standard dynamic window.
