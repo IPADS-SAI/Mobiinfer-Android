@@ -94,17 +94,19 @@ static void merge_dirty_ranges(struct htp_context * ctx) {
 }
 
 void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
-    const struct htp_tensor * pending[HTP_OP_MAX_OUTPUTS];
+    struct htp_dirty_range pending[HTP_DCACHE_MAX_BATCH_TENSORS];
     uint32_t n_pending = 0;
 
+    if (n > HTP_DCACHE_MAX_BATCH_TENSORS) {
+        n = HTP_DCACHE_MAX_BATCH_TENSORS;
+    }
+
     for (uint32_t i = 0; i < n; i++) {
-        const struct htp_tensor * t = tensors[i];
-        if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
+        uint32_t t_start = 0;
+        uint32_t t_end   = 0;
+        if (!htp_dcache_tensor_range(tensors[i], &t_start, &t_end)) {
             continue;
         }
-
-        uint32_t t_start = t->data;
-        uint32_t t_end   = t_start + t->size;
 
         bool merged = false;
         for (uint32_t j = 0; j < HTP_MAX_DIRTY_RANGES; j++) {
@@ -121,7 +123,9 @@ void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_te
         }
 
         if (!merged) {
-            pending[n_pending++] = t;
+            pending[n_pending].start = t_start;
+            pending[n_pending].end   = t_end;
+            n_pending++;
         }
     }
 
@@ -146,9 +150,7 @@ void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_te
     if (n_pending <= n_empty) {
         for (uint32_t i = 0; i < n_pending; i++) {
             uint32_t idx = empty_indices[i];
-            struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
-            r->start = pending[i]->data;
-            r->end   = pending[i]->data + pending[i]->size;
+            ctx->dirty_ranges[idx] = pending[i];
         }
         merge_dirty_ranges(ctx);
         return;
@@ -165,9 +167,7 @@ void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_te
     if (total_evict_size > HTP_DCACHE_FLUSH_ALL_THRESHOLD) {
         flush_all_dcache(ctx);
         for (uint32_t i = 0; i < n_pending; i++) {
-            struct htp_dirty_range * r = &ctx->dirty_ranges[i];
-            r->start = pending[i]->data;
-            r->end   = pending[i]->data + pending[i]->size;
+            ctx->dirty_ranges[i] = pending[i];
         }
         merge_dirty_ranges(ctx);
         return;
@@ -183,8 +183,8 @@ void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_te
             struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
 
             struct l2flush_range * rg = &task.ranges[i];
-            rg->start = hex_align_down((size_t) r->start, HEX_L2_LINE_SIZE);
-            rg->end   = hex_align_up((size_t) r->end, HEX_L2_LINE_SIZE);
+            rg->start = hex_align_down((size_t) r->start, HEX_DCACHE_LINE_SIZE);
+            rg->end   = hex_align_up((size_t) r->end, HEX_DCACHE_LINE_SIZE);
             rg->block_first = block_acc;
             rg->n_blocks = (rg->end - rg->start + HTP_DCACHE_BLOCK_SIZE - 1) / HTP_DCACHE_BLOCK_SIZE;
             block_acc += rg->n_blocks;
@@ -208,29 +208,18 @@ void htp_dcache_mark_dirty_tensors(struct htp_context * ctx, const struct htp_te
 
     for (uint32_t i = 0; i < n_evict; i++) {
         uint32_t idx = active_indices[i];
-        struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
-        r->start = pending[i]->data;
-        r->end   = pending[i]->data + pending[i]->size;
+        ctx->dirty_ranges[idx] = pending[i];
     }
 
     for (uint32_t i = 0; i < n_empty; i++) {
         uint32_t idx = empty_indices[i];
-        struct htp_dirty_range * r = &ctx->dirty_ranges[idx];
-        r->start = pending[n_evict + i]->data;
-        r->end   = pending[n_evict + i]->data + pending[n_evict + i]->size;
+        ctx->dirty_ranges[idx] = pending[n_evict + i];
     }
 
     merge_dirty_ranges(ctx);
 }
 
-static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor * t) {
-    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
-        return;
-    }
-
-    uint32_t t_start = t->data;
-    uint32_t t_end   = t_start + t->size;
-
+static void make_range_clean(struct htp_context * ctx, uint32_t t_start, uint32_t t_end) {
     for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; i++) {
         struct htp_dirty_range * r = &ctx->dirty_ranges[i];
         if (!r->start) continue;
@@ -248,14 +237,7 @@ static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor 
     }
 }
 
-static inline bool is_tensor_dirty(struct htp_context * ctx, const struct htp_tensor * t) {
-    if (!t || (t->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
-        return false;
-    }
-
-    uint32_t t_start = t->data;
-    uint32_t t_end   = t_start + t->size;
-
+static inline bool is_range_dirty(struct htp_context * ctx, uint32_t t_start, uint32_t t_end) {
     for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; i++) {
         struct htp_dirty_range * r = &ctx->dirty_ranges[i];
         if (!r->start) continue;
@@ -276,8 +258,8 @@ static void flush_dirty_ranges(struct htp_context * ctx, const struct htp_dirty_
         for (uint32_t i = 0; i < n_ranges; i++) {
             const struct htp_dirty_range * r = &ranges[i];
             struct l2flush_range * rg = &task.ranges[i];
-            rg->start = hex_align_down((size_t) r->start, HEX_L2_LINE_SIZE);
-            rg->end   = hex_align_up((size_t) r->end, HEX_L2_LINE_SIZE);
+            rg->start = hex_align_down((size_t) r->start, HEX_DCACHE_LINE_SIZE);
+            rg->end   = hex_align_up((size_t) r->end, HEX_DCACHE_LINE_SIZE);
             rg->block_first = block_acc;
             rg->n_blocks = (rg->end - rg->start + HTP_DCACHE_BLOCK_SIZE - 1) / HTP_DCACHE_BLOCK_SIZE;
             block_acc += rg->n_blocks;
@@ -326,18 +308,22 @@ void htp_dcache_flush_dirty_ranges(struct htp_context * ctx) {
 }
 
 void htp_dcache_flush_dirty_tensors(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
-    const struct htp_tensor * dirty_tensors[HTP_OP_MAX_INPUTS];
-    struct htp_dirty_range ranges[HTP_OP_MAX_INPUTS];
+    struct htp_dirty_range ranges[HTP_DCACHE_MAX_BATCH_TENSORS];
     uint32_t n_dirty = 0;
     uint64_t total_dirty = 0;
 
+    if (n > HTP_DCACHE_MAX_BATCH_TENSORS) {
+        n = HTP_DCACHE_MAX_BATCH_TENSORS;
+    }
+
     for (uint32_t i = 0; i < n; i++) {
-        const struct htp_tensor * t = tensors[i];
-        if (is_tensor_dirty(ctx, t)) {
-            dirty_tensors[n_dirty++] = t;
-            ranges[n_dirty - 1].start = t->data;
-            ranges[n_dirty - 1].end   = t->data + t->size;
-            total_dirty += t->size;
+        uint32_t t_start = 0;
+        uint32_t t_end   = 0;
+        if (htp_dcache_tensor_range(tensors[i], &t_start, &t_end) && is_range_dirty(ctx, t_start, t_end)) {
+            ranges[n_dirty].start = t_start;
+            ranges[n_dirty].end   = t_end;
+            n_dirty++;
+            total_dirty += (uint64_t) (t_end - t_start);
         }
     }
 
@@ -352,6 +338,6 @@ void htp_dcache_flush_dirty_tensors(struct htp_context * ctx, const struct htp_t
 
     flush_dirty_ranges(ctx, ranges, n_dirty, total_dirty);
     for (uint32_t i = 0; i < n_dirty; i++) {
-        make_tensor_clean(ctx, dirty_tensors[i]);
+        make_range_clean(ctx, ranges[i].start, ranges[i].end);
     }
 }

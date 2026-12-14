@@ -427,6 +427,10 @@ add_executable(test-htp-slab-table test-htp-slab-table.cpp)
 llama_test(test-htp-slab-table)
 set_tests_properties(test-htp-slab-table PROPERTIES TIMEOUT 30)
 
+add_executable(test-htp-dcache test-htp-dcache.cpp)
+llama_test(test-htp-dcache)
+set_tests_properties(test-htp-dcache PROPERTIES TIMEOUT 30)
+
 # Elastic window / HTP slab device harnesses.
 llama_build(moe-window-resize.cpp)
 llama_build(test-htp-many-mmaps.cpp)

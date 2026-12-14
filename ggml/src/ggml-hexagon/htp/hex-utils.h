@@ -65,11 +65,13 @@ static inline void hex_l2fetch_block(const void * addr, size_t size) {
 
 static inline void hex_l2flush(void * addr, size_t size) {
     if (size == 0) return;
-    const uint32_t s = ((uint32_t) addr) & ~(HEX_L2_LINE_SIZE - 1);
-    const uint32_t e = (((uint32_t) addr) + size + HEX_L2_LINE_SIZE - 1) & ~(HEX_L2_LINE_SIZE - 1);
-    for (uint32_t i = s; i < e; i += HEX_L2_LINE_SIZE) {
-        Q6_dccleaninva_A((void *) i);
+    uint32_t s = 0;
+    uint32_t n_lines = 0;
+    hex_dcache_line_range((uint32_t) (uintptr_t) addr, (uint32_t) size, &s, &n_lines);
+    for (uint32_t k = 0; k < n_lines; ++k) {
+        Q6_dccleaninva_A((void *) (uintptr_t) (s + k * HEX_DCACHE_LINE_SIZE));
     }
+    asm volatile("syncht" : : : "memory");
 }
 
 static inline void hex_pause() {
