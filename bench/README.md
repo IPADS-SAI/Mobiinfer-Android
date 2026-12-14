@@ -1,5 +1,9 @@
 # bench/ — 端侧 MoE 端到端 bench 脚本（单一来源）
 
+评估推理与其他负载的资源争用，见[五类前台负载回放](coexistence/README.md)和
+[运行时兼容性与性能准入提案](../docs/mobiinfer-runtime-contract.md)。
+回放工具可在 Linux 独立自检，Android 对照使用 ADB 和两份独立构建。
+
 这里放 bench 流程的**仓库权威副本**（`bench.sh` / `bench-nubia.sh` / `sweep.sh` /
 `dropcache.py` / `devlock`）；nubia 的 `bench-nubia.sh` 是 `bench.sh` 的薄 wrapper
 （改 `REL`/`ARCH`/`HOSTBUF`/`EXPERTS` 默认值，并在 bench 前打印解析身份），
