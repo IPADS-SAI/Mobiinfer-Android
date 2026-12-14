@@ -538,6 +538,84 @@ int op_get_rows(struct htp_ops_context * octx) {
     const uint32_t elem_size = (grctx.idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
     const size_t src1_bytes  = (size_t) total_tasks * elem_size;
 
+    // Single-thread flat-DMA VTCM gather fast path for small contiguous 1-element F32 SAMETYPE GET_ROWS
+    // (e.g. MoE router top-k probs gather: 1:256:6 x 8:6 -> 1:8:6, 40x/step):
+    // collapses 49 tiny 4-byte DMAs + work_queue_run wakeup into 3 flat DMAs + VTCM scalar gather (0-ULP bit-exact).
+    {
+        const uint32_t ne01 = octx->src[0]->ne[1];
+        const uint32_t ne02 = octx->src[0]->ne[2];
+        const uint32_t ne03 = octx->src[0]->ne[3];
+        const uint32_t ne10 = octx->src[1]->ne[0];
+        const uint32_t ne11 = octx->src[1]->ne[1];
+        const uint32_t ne12 = octx->src[1]->ne[2];
+        const uint32_t ne13 = octx->src[1]->ne[3];
+        if (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE &&
+            octx->ctx->mdev.count <= 1 &&
+            !htp_tensor_is_extended(octx->src[0]) &&
+            !htp_tensor_is_extended(octx->src[1]) &&
+            !htp_tensor_is_extended(octx->dst) &&
+            octx->src[0]->type == HTP_TYPE_F32 &&
+            octx->dst->type == HTP_TYPE_F32 &&
+            ne00 == 1u &&
+            ne02 > 0u &&
+            ne03 == 1u &&
+            ne12 == 1u &&
+            ne13 == 1u &&
+            total_tasks == ne10 * ne11 &&
+            octx->src[0]->nb[0] == sizeof(float) &&
+            octx->src[0]->nb[1] == sizeof(float) &&
+            octx->src[0]->nb[2] == (uint32_t) ne01 * sizeof(float) &&
+            octx->dst->nb[0] == sizeof(float) &&
+            octx->dst->nb[1] == sizeof(float) &&
+            octx->dst->nb[2] == (uint32_t) ne10 * sizeof(float) &&
+            htp_tensor_is_contiguous(octx->src[1], elem_size)) {
+            const size_t s0_bytes  = (size_t) ne01 * ne02 * sizeof(float);
+            const size_t dst_bytes = (size_t) total_tasks * sizeof(float);
+            const size_t s0_al     = hex_round_up(s0_bytes, 128u);
+            const size_t s1_al     = hex_round_up(src1_bytes, 128u);
+            const size_t dst_al    = hex_round_up(dst_bytes, 128u);
+            if (s0_bytes <= 16384u && dst_bytes <= 4096u &&
+                s0_al + s1_al + dst_al <= octx->ctx->vtcm_size) {
+                uint8_t * const vtcm_s0  = grctx.vtcm_base;
+                uint8_t * const vtcm_s1  = vtcm_s0 + s0_al;
+                uint8_t * const vtcm_dst = vtcm_s1 + s1_al;
+                dma_queue * dma0 = octx->ctx->dma[0];
+                dma_queue_push(dma0, dma_make_data(vtcm_s0, octx->src[0]->data), s0_bytes, s0_bytes, s0_bytes, 1);
+                dma_queue_push(dma0, dma_make_data(vtcm_s1, octx->src[1]->data), src1_bytes, src1_bytes, src1_bytes, 1);
+                dma_queue_pop(dma0);
+                dma_queue_pop(dma0);
+
+                const float * restrict s0_f = (const float *) vtcm_s0;
+                float * restrict dst_f      = (float *) vtcm_dst;
+                const bool is_i64           = (grctx.idx_type == HTP_TYPE_I64);
+                const uint8_t * restrict s1_b = vtcm_s1;
+                const uint32_t idx_stride   = is_i64 ? 8u : 4u;
+
+                for (uint32_t i11 = 0; i11 < ne11; ++i11) {
+                    const uint32_t i02 = (ne02 == ne11) ? i11 : (i11 % ne02);
+                    const float * restrict src_row = s0_f + (size_t) i02 * ne01;
+                    float * restrict dst_row       = dst_f + (size_t) i11 * ne10;
+                    const uint8_t * restrict idx_row = s1_b + (size_t) i11 * ne10 * idx_stride;
+                    for (uint32_t i10 = 0; i10 < ne10; ++i10) {
+                        const uint64_t raw_i01 = is_i64
+                            ? *(const uint64_t *) (idx_row + (size_t) i10 * 8u)
+                            : (uint64_t) *(const uint32_t *) (idx_row + (size_t) i10 * 4u);
+                        if (__builtin_expect(raw_i01 >= (uint64_t) ne01, 0)) {
+                            FARF(ERROR, "get-rows: out-of-bounds row index (ne01=%u, total_tasks=%u)\n",
+                                 octx->src[0]->ne[1], total_tasks);
+                            return HTP_STATUS_INVAL_PARAMS;
+                        }
+                        dst_row[i10] = src_row[(uint32_t) raw_i01];
+                    }
+                }
+
+                dma_queue_push(dma0, dma_make_data(octx->dst->data, vtcm_dst), dst_bytes, dst_bytes, dst_bytes, 1);
+                dma_queue_flush(dma0);
+                return HTP_STATUS_OK;
+            }
+        }
+    }
+
     if (!htp_tensor_is_extended(octx->src[1]) && src1_bytes <= 128 &&
         htp_tensor_is_contiguous(octx->src[1], elem_size)) {
         grctx.src1_data  = (const void *) (uintptr_t) octx->src[1]->data;
