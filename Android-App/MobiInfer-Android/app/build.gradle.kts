@@ -406,6 +406,20 @@ val htpSkels: List<String> =
     (project.findProperty("htpSkels") as String?)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
         ?: listOf("v73", "v75", "v79", "v81", "v85")
 
+val htpLtoRaw: String? = project.findProperty("htpLto") as String?
+val htpLto: String =
+    htpLtoRaw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        ?: "full"
+require(htpLto in setOf("full", "thin", "off")) {
+    "Invalid -PhtpLto='$htpLtoRaw': expected one of full, thin, off"
+}
+
+val htpLinkThreads: Int =
+    (project.findProperty("htpLinkThreads") as String?)?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+        raw.toIntOrNull()?.takeIf { it >= 1 }
+            ?: error("Invalid -PhtpLinkThreads='$raw': expected a positive integer")
+    } ?: 4
+
 tasks.register("buildHtpSkels") {
     group = "native"
     description = "Build libggml-htp-v*.so DSP skels and stage them in jniLibs"
@@ -425,6 +439,8 @@ tasks.register("buildHtpSkels") {
 
     inputs.dir(htpSrc)
     inputs.property("htpSkels", htpSkels)
+    inputs.property("htpLto", htpLto)
+    inputs.property("htpLinkThreads", htpLinkThreads)
     inputs.property("hexagonSdk", File(hexagonSdk).canonicalPath)
     inputs.property("hexagonTools", File(hexagonTools).canonicalPath)
     outputs.files(outputsList)
@@ -458,6 +474,8 @@ tasks.register("buildHtpSkels") {
                 "-DCMAKE_TOOLCHAIN_FILE=${htpSrc.absolutePath}/cmake-toolchain.cmake",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DDSP_VERSION=$ver",
+                "-DHTP_LTO=$htpLto",
+                "-DHTP_LINK_THREADS=$htpLinkThreads",
                 "-DPREBUILT_LIB_DIR=toolv19_$ver",
                 "-DHEXAGON_SDK_ROOT=$hexagonSdk",
                 "-DHEXAGON_TOOLS_ROOT=$hexagonTools",
