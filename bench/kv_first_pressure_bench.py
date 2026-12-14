@@ -387,7 +387,7 @@ def parse_telemetry_from_logs(log_text: str, timings: Optional[Dict[str, Any]] =
             tier_events.append((m.start(), "tier1_kv_trim", {"freed_bytes": kvt_v}))
         elif kvt_v > 0:
             kv_trim_event_bytes += kvt_v
-        if kvo_v > 0 and delta_v > 0 and (tier_v == 2 or mode_v in (1, 2)):
+        if kvo_v > 0 and delta_v > 0 and moe_v == 0 and (tier_v == 2 or mode_v in (1, 2)):
             pr71_kv_offload_bytes_series.append(kvo_v)
             tier_events.append((m.start(), "tier2_kv_offload", {"offloaded_bytes": kvo_v, "mode": mode_v}))
             if mode_v == 2 and m_step_ms:

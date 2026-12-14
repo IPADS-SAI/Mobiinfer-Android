@@ -489,6 +489,9 @@ int main(int argc, char ** argv) {
         } else if (arg == "--help") {
             std::fprintf(stderr, "Usage: %s --ctx 16384|32768|65536|131072 --kv-type q8_0|f16 --backing <path> [--only-b1|--only-b2] [--keep-file]\n", argv[0]);
             return 0;
+        } else {
+            std::fprintf(stderr, "Unknown or incomplete argument: %s\n", arg.c_str());
+            return 2;
         }
     }
 
