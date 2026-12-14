@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #if __HVX_ARCH__ > 79
-#define HMX_QUEUE_POLL_COUNT 2000
+#define HMX_QUEUE_POLL_COUNT 8000
 #else
 #define HMX_QUEUE_POLL_COUNT 1
 #endif
@@ -49,6 +49,7 @@ struct hmx_queue_s {
     uint32_t         capacity;
 
     atomic_uint      seqn;      // incremented for all pushes, used with futex
+    atomic_uint      sleeping;  // 1 when worker thread is about to sleep / sleeping in futex_wait
     qurt_thread_t    thread;
     htp_thread_t     th;
     void *           stack;
@@ -83,10 +84,12 @@ static inline bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
     FARF(HIGH, "hmx-queue-push: iw %u func %p data %p\n", iw, d.func, d.data);
 
     q->desc[iw] = d;
-    atomic_store(&q->idx_write, (iw + 1) & q->idx_mask);
-    // wake up our thread
-    atomic_fetch_add(&q->seqn, 1);
-    qurt_futex_wake(&q->seqn, 1);
+    atomic_store_explicit(&q->idx_write, (iw + 1) & q->idx_mask, memory_order_release);
+    // publish seqn and wake worker only if it entered futex sleep
+    atomic_fetch_add_explicit(&q->seqn, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&q->sleeping, memory_order_seq_cst)) {
+        qurt_futex_wake(&q->seqn, 1);
+    }
 
     return true;
 }

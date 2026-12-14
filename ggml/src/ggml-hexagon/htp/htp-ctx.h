@@ -141,6 +141,7 @@ struct htp_context {
 
     bool                   hmx_enabled;
     bool                   etm;
+    atomic_bool            dcache_clean_at_idle;
     uint32_t               profiler;
 
     uint8_t *              vtcm_base;

@@ -569,6 +569,7 @@ static void vtcm_acquire(struct htp_context * ctx) {
 }
 
 static void vtcm_release(struct htp_context * ctx) {
+    atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
     if (atomic_load(&ctx->vtcm_valid)) {
         atomic_store(&ctx->vtcm_valid, false);
         atomic_store(&ctx->vtcm_needs_release, false);
@@ -1181,10 +1182,12 @@ AEEResult htp_iface_hap_cmd(remote_handle64 handle, const htp_iface_hap_payload 
     if (!h || !h->ctx) {
         return AEE_EBADPARM;
     }
+    atomic_store_explicit(&h->ctx->dcache_clean_at_idle, false, memory_order_release);
     struct htp_hap_cmd c;
     memset(&c, 0, sizeof(c));
     memcpy(&c, cmd, sizeof(c));
     const int err = htp_hap_probe_exec(&c, h->ctx);
+    atomic_store_explicit(&h->ctx->dcache_clean_at_idle, false, memory_order_release);
     if (err != 0) {
         return err;
     }
@@ -1835,7 +1838,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     return octx->status;
 }
 
-static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
+static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf, bool * workers_hot) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
@@ -1876,9 +1879,12 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
     }
 
-    // Clean cache at the start of the batch
+    // Clean cache at the start of the batch unless the previous batch ended with FLUSH_INVALIDATE_ALL
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
-    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    if (!atomic_load_explicit(&ctx->dcache_clean_at_idle, memory_order_acquire)) {
+        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    }
+    atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
     hex_l2fetch_block(ctx, ctx->footprint);
     memset(ctx->dirty_ranges, 0, sizeof(ctx->dirty_ranges));
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
@@ -1908,9 +1914,12 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         dma_ring_configure_pace(ctx->dma[t]->ring0, ctx->dma_pace_ap_cyc_per_kb, ctx->dma_pace_flags);
     }
 
-    work_queue_wakeup(ctx->hvx_queue);
-    if (ctx->hmx_queue) {
-        hmx_queue_wakeup(ctx->hmx_queue);
+    if (!*workers_hot) {
+        work_queue_wakeup(ctx->hvx_queue);
+        if (ctx->hmx_queue) {
+            hmx_queue_wakeup(ctx->hmx_queue);
+        }
+        *workers_hot = true;
     }
 
     int op_status = HTP_STATUS_OK;
@@ -1938,11 +1947,16 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
     }
 
-    if (ctx->hmx_queue) {
-        hmx_queue_suspend(ctx->hmx_queue);
+    if (ctx->mdev.count > 1 || atomic_load(&ctx->vtcm_needs_release)) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+        work_queue_suspend(ctx->hvx_queue);
+        *workers_hot = false;
+    } else if (ctx->hmx_queue && !hmx_queue_empty(ctx->hmx_queue)) {
         hmx_queue_flush(ctx->hmx_queue);
     }
-    work_queue_suspend(ctx->hvx_queue);
 
     // P1-I.1: Aggregate per-thread DMA64 slack telemetry into opbatch response.
     struct htp_dma_stats dma_stats;
@@ -1975,6 +1989,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     // Flush remaining dirty tensors at the end of the batch
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    if (ctx->mdev.count <= 1) {
+        atomic_store_explicit(&ctx->dcache_clean_at_idle, true, memory_order_release);
+    }
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_mdev_group_barrier(octx);
@@ -2014,12 +2031,27 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
+#define DSPQUEUE_HOT_SPIN_USEC     500
+#define DSPQUEUE_PEEK_TIMEOUT_USEC 1000
+
+static inline void process_ops_suspend_workers(struct htp_context * ctx, bool * workers_hot) {
+    if (*workers_hot) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+        work_queue_suspend(ctx->hvx_queue);
+        *workers_hot = false;
+    }
+}
 
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
-    uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+    uint32_t poll_count  = DSPQUEUE_POLL_COUNT;
+    bool     workers_hot = false;
+    uint64_t idle_qt     = 0;
 
     vtcm_acquire(ctx);
 
@@ -2033,11 +2065,37 @@ static void process_ops(struct htp_context * ctx) {
 
         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
         if (err == AEE_EWOULDBLOCK) {
-            if (--poll_count) {
-                qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
-                continue;
+            if (workers_hot) {
+                const uint64_t now_qt = HAP_perf_get_qtimer_count();
+                if (idle_qt == 0) {
+                    idle_qt = now_qt;
+                }
+                if (HAP_perf_qtimer_count_to_us(now_qt - idle_qt) < DSPQUEUE_HOT_SPIN_USEC) {
+                    hex_pause();
+                    continue;
+                }
+                process_ops_suspend_workers(ctx, &workers_hot);
             }
-            break;
+            if (poll_count == 0) {
+                break;
+            }
+            if (ctx->main_thread != 0) {
+                uint32_t pflags = 0, pnbufs = 0, pmsglen = 0;
+                const int perr = dspqueue_peek(queue, &pflags, &pnbufs, &pmsglen, DSPQUEUE_PEEK_TIMEOUT_USEC);
+                if (perr == 0) {
+                    continue;
+                }
+                if (perr != AEE_EWOULDBLOCK && perr != AEE_EEXPIRED) {
+                    FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) perr);
+                    break;
+                }
+                const uint32_t step = DSPQUEUE_PEEK_TIMEOUT_USEC / DSPQUEUE_POLL_TIMEOUT_USEC;
+                poll_count = (poll_count > step) ? (poll_count - step) : 0;
+            } else {
+                --poll_count;
+                qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
+            }
+            continue;
         }
 
         if (err != 0) {
@@ -2052,10 +2110,12 @@ static void process_ops(struct htp_context * ctx) {
 
         // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
+        idle_qt    = 0;
 
-        process_opbatch(ctx, &req, &dbuf);
+        process_opbatch(ctx, &req, &dbuf, &workers_hot);
     }
 
+    process_ops_suspend_workers(ctx, &workers_hot);
     vtcm_release(ctx);
 }
 

@@ -1706,7 +1706,9 @@ bool htp_fusion_try_fuse_l2_gdn(
     if (gdn.inputs.size() < 6 || gdn.inputs.size() > 8 || gdn.outputs.empty()) return false;
 
     const auto * kp = gdn.kparams<htp_gdn_kernel_params>();
-    if (kp->kernel_type != HTP_GDN_KERNEL_HMX_CHUNKED || kp->S_v != 128 || kp->l2_norm_qk != 0) return false;
+    const bool supported_kernel = (kp->kernel_type == HTP_GDN_KERNEL_HMX_CHUNKED) ||
+                                  (kp->kernel_type == HTP_GDN_KERNEL_HVX_RECURRENT && !kp->kda);
+    if (!supported_kernel || kp->S_v != 128 || kp->l2_norm_qk != 0) return false;
 
     const ggml_tensor * gdn_q = gdn.inputs[0];
     const ggml_tensor * gdn_k = gdn.inputs[1];
