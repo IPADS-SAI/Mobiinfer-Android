@@ -902,6 +902,20 @@ static bool htp_kparams_solve_hmx_mm(
     return true;
 }
 
+// On >=10 MiB VTCM devices (e.g. 12 MiB v85), allow deeper HVX weight prefetch rings
+// up to HTP_MM_MAX_PREFETCH (32) while reserving >=1 MiB headroom for VTCM pinning.
+// Strictly preserves 16-deep ring on <=8 MiB VTCM (v73/v75/v79/v81).
+static inline uint32_t htp_hvx_max_prefetch_for_vtcm(size_t vtcm_budget) {
+    return (vtcm_budget >= 10u * 1024u * 1024u) ? (uint32_t) HTP_MM_MAX_PREFETCH : 16u;
+}
+
+static inline size_t htp_hvx_prefetch_vtcm_cap(size_t vtcm_budget, uint32_t d) {
+    if (d > 16u && vtcm_budget > 1024u * 1024u) {
+        return vtcm_budget - 1024u * 1024u;
+    }
+    return vtcm_budget;
+}
+
 static void htp_kparams_solve_hvx_mm(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * src0,
@@ -946,14 +960,14 @@ static void htp_kparams_solve_hvx_mm(
             kparams->act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
 
             struct htp_mm_hvx_vtcm_layout L;
-            uint32_t max_prefetch    = (src1_nrows > 1024) ? 2 : 16;
+            uint32_t max_prefetch    = (src1_nrows > 1024) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
             uint32_t best_n_prefetch = 2;
             for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                 htp_mm_hvx_vtcm_layout_build(
                     &L, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
                     0, src0->nb[1], kparams->act_row_size, 0, d, true, false
                 );
-                if (L.total_bytes <= vtcm_budget) {
+                if (L.total_bytes <= htp_hvx_prefetch_vtcm_cap(vtcm_budget, d)) {
                     best_n_prefetch = d;
                     break;
                 }
@@ -973,14 +987,14 @@ static void htp_kparams_solve_hvx_mm(
                                       ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
 
                 struct htp_mm_hvx_vtcm_layout L;
-                uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+                uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
                 uint32_t best_n_prefetch = 2;
                 for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                     htp_mm_hvx_vtcm_layout_build(
                         &L, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
                         dst->nb[1], src0->nb[1], src1->nb[1], src2_row_size, d, false, false
                     );
-                    if (L.total_bytes <= vtcm_budget) {
+                    if (L.total_bytes <= htp_hvx_prefetch_vtcm_cap(vtcm_budget, d)) {
                         best_n_prefetch = d;
                         break;
                     }
@@ -1158,8 +1172,8 @@ static bool htp_kparams_solve_matmul_impl(
 finalize:
     kparams->div_ne12_ne1         = init_fastdiv_values(ne12 * ne11);
     kparams->div_ne1              = init_fastdiv_values(ne11);
-    kparams->div_r2               = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3               = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_r2               = init_fastdiv_values((ne02 > 0 && ne12 >= ne02) ? (ne12 / ne02) : 1);
+    kparams->div_r3               = init_fastdiv_values((ne03 > 0 && ne13 >= ne03) ? (ne13 / ne03) : 1);
     kparams->div_ne12             = init_fastdiv_values(ne12);
     kparams->disable_vec_dot_32x4 = htp_mm_disable_vec_dot_32x4();
 
@@ -1392,7 +1406,7 @@ bool htp_kparams_solve_mmnx(
         const size_t act_row_size  = htp_mm_tiled_act_row_size(wtype, ne10);
         const size_t src0_row_size = src0->nb[1];
 
-        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : htp_hvx_max_prefetch_for_vtcm(vtcm_budget);
         uint32_t best_n_prefetch = 2;
         for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
             struct htp_mm_hvx_vtcm_layout L;
@@ -1400,7 +1414,7 @@ bool htp_kparams_solve_mmnx(
                 &L, HTP_MM_KERNEL_HVX_QUANT_ROW, wtype, ne10, act_nrows, n_hvx,
                 0, src0_row_size, act_row_size, 0, d, false, true
             );
-            if (L.total_bytes <= vtcm_budget) {
+            if (L.total_bytes <= htp_hvx_prefetch_vtcm_cap(vtcm_budget, d)) {
                 best_n_prefetch = d;
                 break;
             }
@@ -1430,8 +1444,8 @@ bool htp_kparams_solve_mmnx(
 finalize:
     kparams->div_ne12_ne1         = init_fastdiv_values(ne12 * ne11);
     kparams->div_ne1              = init_fastdiv_values(ne11);
-    kparams->div_r2               = init_fastdiv_values(ne02 > 0 ? ne12 / ne02 : 1);
-    kparams->div_r3               = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
+    kparams->div_r2               = init_fastdiv_values((ne02 > 0 && ne12 >= ne02) ? (ne12 / ne02) : 1);
+    kparams->div_r3               = init_fastdiv_values((ne03 > 0 && ne13 >= ne03) ? (ne13 / ne03) : 1);
     kparams->div_ne12             = init_fastdiv_values(ne12);
     kparams->disable_vec_dot_32x4 = htp_mm_disable_vec_dot_32x4();
     return (size_t) kparams->vtcm_size <= vtcm_budget;

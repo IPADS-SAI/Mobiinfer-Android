@@ -1759,6 +1759,17 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
             }
         }
 
+        // Single-use non-output RESHAPE over a fuseable MUL_MAT (e.g. hc_up MUL_MAT
+        // -> ggml_reshape_3d -> DSV4_HC_PRE): tag the reshape itself fuseable so
+        // fuse_mul_mat_dsv4_hc_pre verifies view safety and rejects multi-use or OUTPUT views.
+        if (op == GGML_OP_RESHAPE && node->view_src != nullptr && node->view_offs == 0 &&
+            node->view_src->op == GGML_OP_MUL_MAT &&
+            ggml_hexagon_tensor_is_fuseable(node->view_src) &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(graph, i) == 1) {
+            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+        }
+
         // QSA / MLA sparse attention top-k mask pattern:
         //   FILL(-inf) -> single-use VIEW([1, n_kv, n_batch, n_stream]) ->
         //   SET_ROWS(zeros, top_k_3d, view1) -> single-use VIEW([n_kv, n_batch, 1, n_stream]) -> ADD(..., kq_mask)
@@ -3754,7 +3765,12 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
 
     const auto * pk = prev.kparams<htp_mm_kernel_params>();
     const auto * ck = cur.kparams<htp_dsv4_hc_pre_kernel_params>();
-    if (pk->kernel_type != HTP_MM_KERNEL_HMX_2D || !pk->n_hmx || pk->tile_size <= 0) return false;
+    const bool is_hmx = (pk->kernel_type == HTP_MM_KERNEL_HMX_2D && pk->n_hmx && pk->tile_size > 0);
+    const bool is_hvx = (!pk->n_hmx &&
+                         (pk->kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK ||
+                          pk->kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW) &&
+                         pk->tile_size > 0);
+    if (!is_hmx && !is_hvx) return false;
     if (ck->kernel_type != HTP_DSV4_HC_PRE_KERNEL_GATED) return false;
 
     const ggml_tensor * weight = prev.inputs[0];
@@ -3766,7 +3782,11 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
 
     if (!weight || !act || !g_mm || !hc_x || !hc_g || !hc_dst) return false;
     if (!ggml_hexagon_tensor_is_fuseable(g_mm)) return false;
-    if (!htp_same_tensor_data(hc_g, g_mm)) return false;
+    if (!ggml_is_contiguous(hc_g)) return false;
+    if (hc_g != g_mm &&
+        !(hc_g->view_src == g_mm && hc_g->view_offs == 0 && ggml_hexagon_tensor_is_fuseable(hc_g))) {
+        return false;
+    }
 
     // Exact hc_{attn,ffn}_up + DSV4_HC_PRE gated shape: W=[256, 8192] tiled quant, act=[256, M] f32, x=[2048, 4, M] f32 -> dst=[2048, M] f32
     if (weight->ne[0] != 256 || weight->ne[1] != 8192 || weight->ne[2] != 1 || weight->ne[3] != 1) return false;
@@ -3785,9 +3805,8 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
     if (pk->aligned_tile_size <= 0) return false;
     if (act->type != GGML_TYPE_F32 || act->ne[0] != 256 || act->ne[2] != 1 || act->ne[3] != 1) return false;
     const int64_t nt = act->ne[1];
-    // pk->kernel_type == HTP_MM_KERNEL_HMX_2D already enforces the HMX small-M threshold
-    // (nt >= 4 on v81/v85, nt >= 5 on v79), so speculative decode batches fuse automatically.
     if (nt < 1) return false;
+    if (is_hvx && nt > 4) return false;
     if (hc_x->type != GGML_TYPE_F32 || hc_x->ne[0] != 2048 || hc_x->ne[1] != 4 || hc_x->ne[2] != nt || hc_x->ne[3] != 1) return false;
     if (hc_dst->type != GGML_TYPE_F32 || hc_dst->ne[0] != 2048 || hc_dst->ne[1] != nt || hc_dst->ne[2] != 1 || hc_dst->ne[3] != 1) return false;
     if (!ggml_is_contiguous(act) || !ggml_is_contiguous(hc_x) || !ggml_is_contiguous(hc_dst) || !ggml_is_contiguous(g_mm)) return false;
@@ -3800,39 +3819,93 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
     const uint32_t n_hvx   = std::min<uint32_t>(max_hvx > 0 ? max_hvx : 1u, 8u);
     const size_t vtcm_cap  = htp_session_vtcm_size(sess);
 
-    // Choose m_chunk in {64, 128} (preferring 64 when nt <= 64 to trim VTCM footprint,
-    // and 128 on wider prefill batches) that fits in VTCM and covers raw 1-stream weight DMA in out_bytes.
-    const size_t raw_stream_bytes = 64u * 8u * (size_t) pk->aligned_tile_size;
-    const int32_t mc_order[2] = { nt <= 64 ? 64 : 128, nt <= 64 ? 128 : 64 };
-    int32_t chosen_mc = 0;
-    size_t  chosen_vtcm = 0;
-    for (int32_t mc : mc_order) {
-        const size_t out_bytes = (size_t) mc * 2048u * sizeof(uint16_t);
-        if (out_bytes < raw_stream_bytes) continue;
-        const size_t vtcm_need =
-            2048u +                                                // scales
-            4u * 2048u * 256u * sizeof(uint16_t) +                 // 4 MB FP16 weights
-            (size_t) mc * 256u * sizeof(uint16_t) +                // act FP16
-            2u * out_bytes +                                       // out[0..1] FP16
-            (size_t) mc * 2048u * sizeof(float) +                  // acc FP32
-            2u * (size_t) n_hvx * 2u * 2u * 2048u * sizeof(float); // x_dma + d_dma
-        if (vtcm_need <= vtcm_cap) {
-            chosen_mc   = mc;
-            chosen_vtcm = vtcm_need;
-            break;
-        }
-    }
-    if (chosen_mc == 0) return false;
-
     htp_mm_kernel_params new_kp = *pk;
-    new_kp.kernel_type     = HTP_MM_KERNEL_HMX_2D_HC_PRE;
-    new_kp.n_hvx           = (uint8_t) n_hvx;
-    new_kp.n_act_hvx       = (uint8_t) n_hvx;
-    new_kp.m_chunk         = chosen_mc;
-    new_kp.n_chunk         = 2048;
-    new_kp.vtcm_size       = (int32_t) chosen_vtcm;
-    new_kp.div_n_act_hvx   = init_fastdiv_values(n_hvx);
-    new_kp.div_ne00_padded = init_fastdiv_values(256);
+
+    if (is_hvx) {
+        // HVX fused M=1..4 decode path: double-buffer 4 stream tiles per column block (8 tiles)
+        // with fallback to 4 tiles if VTCM is tight. Eliminates intermediate g DDR round-trip.
+        uint32_t chosen_prefetch = 0;
+        size_t   chosen_vtcm     = 0;
+        const uint32_t pf_order[2] = { 8u, 4u };
+        for (uint32_t pf : pf_order) {
+            struct htp_mm_hc_pre_hvx_layout L;
+            htp_mm_hc_pre_hvx_layout_build(&L, (int) weight->type, (uint32_t) nt, n_hvx, pf);
+            if (L.total_bytes <= vtcm_cap) {
+                chosen_prefetch = pf;
+                chosen_vtcm     = L.total_bytes;
+                break;
+            }
+        }
+        if (chosen_prefetch == 0) return false;
+
+        new_kp.kernel_type = HTP_MM_KERNEL_HVX_2D_HC_PRE;
+        new_kp.n_hmx       = 0;
+        new_kp.n_hvx       = (uint8_t) n_hvx;
+        new_kp.n_prefetch  = (uint8_t) chosen_prefetch;
+        new_kp.m_chunk     = 0;
+        new_kp.n_chunk     = 2048;
+        new_kp.vtcm_size   = (int32_t) chosen_vtcm;
+    } else if (nt <= 32) {
+        // Streaming single-pass HMX path for M <= 32: double-buffers 1-stream (2048 cols) or
+        // half-stream (1024 cols) FP16 weights so peak VTCM fits 4 MiB v73/v75/v79 devices
+        // while preserving full VTCM pinning headroom on 8/12 MiB v81/v85.
+        const uint32_t tile_k         = htp_tensor_get_tile_k((int) weight->type);
+        const uint32_t n_weight_tiles = 256u / tile_k;
+        const uint32_t cc_order[2]    = { 2048u, 1024u };
+        uint32_t chosen_cc   = 0;
+        size_t   chosen_vtcm = 0;
+        for (uint32_t cc : cc_order) {
+            struct htp_mm_hc_pre_hmx_sp_layout L;
+            htp_mm_hc_pre_hmx_sp_layout_build(&L, (uint32_t) nt, cc, n_weight_tiles, (uint32_t) pk->aligned_tile_size);
+            if (L.total_bytes <= vtcm_cap) {
+                chosen_cc   = cc;
+                chosen_vtcm = L.total_bytes;
+                break;
+            }
+        }
+        if (chosen_cc == 0) return false;
+
+        new_kp.kernel_type     = HTP_MM_KERNEL_HMX_2D_HC_PRE;
+        new_kp.n_hvx           = (uint8_t) n_hvx;
+        new_kp.n_act_hvx       = (uint8_t) n_hvx;
+        new_kp.m_chunk         = HTP_MM_HMX_TILE_N_ROWS;
+        new_kp.n_chunk         = (int32_t) chosen_cc;
+        new_kp.vtcm_size       = (int32_t) chosen_vtcm;
+        new_kp.div_n_act_hvx   = init_fastdiv_values(n_hvx);
+        new_kp.div_ne00_padded = init_fastdiv_values(256);
+    } else {
+        // Prefill (M > 32): choose m_chunk in {64, 128} that fits in VTCM and covers raw 1-stream weight DMA in out_bytes.
+        const size_t raw_stream_bytes = 64u * 8u * (size_t) pk->aligned_tile_size;
+        const int32_t mc_order[2] = { nt <= 64 ? 64 : 128, nt <= 64 ? 128 : 64 };
+        int32_t chosen_mc = 0;
+        size_t  chosen_vtcm = 0;
+        for (int32_t mc : mc_order) {
+            const size_t out_bytes = (size_t) mc * 2048u * sizeof(uint16_t);
+            if (out_bytes < raw_stream_bytes) continue;
+            const size_t vtcm_need =
+                2048u +                                                // scales
+                4u * 2048u * 256u * sizeof(uint16_t) +                 // 4 MB FP16 weights
+                (size_t) mc * 256u * sizeof(uint16_t) +                // act FP16
+                2u * out_bytes +                                       // out[0..1] FP16
+                (size_t) mc * 2048u * sizeof(float) +                  // acc FP32
+                2u * (size_t) n_hvx * 2u * 2u * 2048u * sizeof(float); // x_dma + d_dma
+            if (vtcm_need <= vtcm_cap) {
+                chosen_mc   = mc;
+                chosen_vtcm = vtcm_need;
+                break;
+            }
+        }
+        if (chosen_mc == 0) return false;
+
+        new_kp.kernel_type     = HTP_MM_KERNEL_HMX_2D_HC_PRE;
+        new_kp.n_hvx           = (uint8_t) n_hvx;
+        new_kp.n_act_hvx       = (uint8_t) n_hvx;
+        new_kp.m_chunk         = chosen_mc;
+        new_kp.n_chunk         = 2048;
+        new_kp.vtcm_size       = (int32_t) chosen_vtcm;
+        new_kp.div_n_act_hvx   = init_fastdiv_values(n_hvx);
+        new_kp.div_ne00_padded = init_fastdiv_values(256);
+    }
 
     prev.inputs.push_back(hc_x);
     prev.outputs[0] = hc_dst;

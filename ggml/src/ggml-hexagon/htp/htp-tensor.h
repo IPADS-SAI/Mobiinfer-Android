@@ -10,6 +10,11 @@
 
 #define HTP_TENSOR_MDEV_LINE_SIZE   128
 
+// DSP-local internal flag (bit 31, never sent over wire) indicating tensor data resides in VTCM.
+#ifndef HTP_TENSOR_VTCM_PINNED
+#define HTP_TENSOR_VTCM_PINNED      (1U << 31)
+#endif
+
 // Currently HMX requires 32x32 tile formats (do not change)
 #define HTP_TENSOR_TILE_N_COLS      32
 #define HTP_TENSOR_TILE_N_ROWS      32
