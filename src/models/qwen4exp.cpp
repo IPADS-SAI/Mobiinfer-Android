@@ -969,6 +969,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
+    // Expand top_k before building the sparse KQ mask so the 4 mask ops
+    // (FILL(0), FILL(-inf), SET_ROWS, ADD) are emitted adjacently for
+    // HTP_OP_TOP_K_MASK fusion instead of interleaving the indexer subgraph
+    // between FILL(0) and FILL(-inf).
+    ggml_build_forward_expand(gf, top_k);
+
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
     // prepare new kq mask - starts filled with -INFINITY
@@ -1313,141 +1319,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 }
 
 #if defined(__linux__)
-// Ask the kernel to fault in the PLE rows ahead of GET_ROWS.  This does not
-// change which rows are read or their contents; it only moves the I/O earlier.
-// Decode-only: a prefill ubatch can select thousands of rows and the syscall
-// storm would outweigh the benefit.
-// Prefetch PLE rows via MADV_WILLNEED before ggml_get_rows touches them.
-// Same rows, same bytes, same values; only moves the I/O earlier and raises QD.
-class q4_ple_madvise_pool {
-public:
-    static constexpr int kMaxWorkers = 7; // + caller thread = 8 total threads
-
-    q4_ple_madvise_pool() = default;
-
-    ~q4_ple_madvise_pool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
-        }
-        cv_work_.notify_all();
-        for (auto & w : workers_) {
-            if (w.joinable()) {
-                w.join();
-            }
-        }
-    }
-
-    q4_ple_madvise_pool(const q4_ple_madvise_pool &) = delete;
-    q4_ple_madvise_pool & operator=(const q4_ple_madvise_pool &) = delete;
-
-    int run_sync(const q4_ple_prefetch_span * spans, size_t n_spans) {
-        if (n_spans < 16) {
-            for (size_t i = 0; i < n_spans; ++i) {
-                (void) madvise(reinterpret_cast<void *>(spans[i].begin), spans[i].bytes, MADV_WILLNEED);
-            }
-            return 1;
-        }
-        const int total_threads = (int) std::min<size_t>((size_t) kMaxWorkers + 1, n_spans / 2);
-        const int need_workers  = total_threads - 1;
-        ensure_workers(need_workers);
-
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cur_spans_      = spans;
-            cur_n_spans_    = n_spans;
-            cur_threads_    = total_threads;
-            done_count_     = 0;
-            active_workers_ = need_workers;
-            ++gen_;
-        }
-        cv_work_.notify_all();
-
-        const size_t hi0 = n_spans / (size_t) total_threads;
-        for (size_t i = 0; i < hi0; ++i) {
-            (void) madvise(reinterpret_cast<void *>(spans[i].begin), spans[i].bytes, MADV_WILLNEED);
-        }
-
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [&]() { return done_count_ >= active_workers_; });
-        cur_spans_   = nullptr;
-        cur_n_spans_ = 0;
-        cur_threads_ = 0;
-        return total_threads;
-    }
-
-private:
-    void ensure_workers(int count) {
-        if ((int) workers_.size() >= count) {
-            return;
-        }
-        uint64_t init_gen = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            init_gen = gen_;
-        }
-        while ((int) workers_.size() < count) {
-            const int tid = (int) workers_.size() + 1;
-            workers_.emplace_back([this, tid, init_gen]() { worker_loop(tid, init_gen); });
-        }
-    }
-
-    void worker_loop(int tid, uint64_t seen_gen) {
-        for (;;) {
-            const q4_ple_prefetch_span * spans = nullptr;
-            size_t n_spans = 0;
-            int total_threads = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
-                if (stop_) {
-                    return;
-                }
-                seen_gen = gen_;
-                if (tid >= cur_threads_) {
-                    continue;
-                }
-                spans         = cur_spans_;
-                n_spans       = cur_n_spans_;
-                total_threads = cur_threads_;
-            }
-
-            const size_t lo = (n_spans * (size_t) tid) / (size_t) total_threads;
-            const size_t hi = (n_spans * (size_t) (tid + 1)) / (size_t) total_threads;
-            for (size_t i = lo; i < hi; ++i) {
-                (void) madvise(reinterpret_cast<void *>(spans[i].begin), spans[i].bytes, MADV_WILLNEED);
-            }
-
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (++done_count_ >= active_workers_) {
-                    cv_done_.notify_one();
-                }
-            }
-        }
-    }
-
-    std::mutex                   mu_;
-    std::condition_variable      cv_work_;
-    std::condition_variable      cv_done_;
-    std::vector<std::thread>     workers_;
-    const q4_ple_prefetch_span * cur_spans_      = nullptr;
-    size_t                       cur_n_spans_    = 0;
-    int                          cur_threads_    = 0;
-    int                          active_workers_ = 0;
-    int                          done_count_     = 0;
-    uint64_t                     gen_            = 0;
-    bool                         stop_           = false;
-};
-
 // Prefetch PLE rows via MADV_WILLNEED before ggml_get_rows touches them.
 // Same rows, same bytes, same values; only moves the I/O earlier and raises QD.
 static void ple_prefetch_rows(
         const ggml_tensor * table,
         const std::vector<int32_t> & idx,
-        std::vector<std::thread> * async_workers = nullptr,
-        q4_ple_madvise_pool * sync_pool = nullptr) {
+        q4_ple_madvise_pool * pool = nullptr,
+        bool async_prefill = false) {
     static const bool enabled = [] {
         const char * e = std::getenv("LLAMA_QWEN4_PLE_PREFETCH");
         // The Android bridge always sets the variable (default "1"); a direct
@@ -1484,62 +1362,31 @@ static void ple_prefetch_rows(
     if (idx.size() > 256) {
         // Prefill path: thousands of scattered rows in the 11.5 GiB mmap'd PLE table.
         // Without parallel prefetch, Layer 1 stalls ~700ms on serial QD=1 page faults.
-        // Coalesce unique pages and issue MADV_WILLNEED across 8 async threads so the
-        // madvise syscalls overlap with Layer 0 DSP execution (joined in ~llm_graph_input_ple
-        // or next set_input).
+        // Coalesce unique pages and submit MADV_WILLNEED to the persistent worker pool
+        // (async when overlapping Layer 0 DSP execution, or sync when PLE GET_ROWS is
+        // hoisted before Layer 0), avoiding per-ubatch std::thread spawn/join churn.
         const size_t cap = std::min<size_t>(idx.size() * 2 + 16, 65536);
         std::vector<uintptr_t> pages(cap);
-        auto spans = std::make_shared<std::vector<q4_ple_prefetch_span>>(cap);
+        std::vector<q4_ple_prefetch_span> spans(cap);
         const q4_ple_prefetch_plan plan = q4_ple_prefetch_compute(
                 reinterpret_cast<uintptr_t>(table->data), table_bytes,
                 row_bytes, row_stride, idx.data(), idx.size(), (size_t) page,
-                pages.data(), pages.size(), spans->data(), spans->size());
+                pages.data(), pages.size(), spans.data(), spans.size());
         if (plan.n_spans > 0) {
-            spans->resize(plan.n_spans);
-            const int n_th = (int) std::min<size_t>(8, plan.n_spans);
-            int used_threads = n_th;
-            if (async_workers != nullptr) {
-                for (auto & w : *async_workers) {
-                    if (w.joinable()) {
-                        w.join();
-                    }
-                }
-                async_workers->clear();
-                async_workers->reserve((size_t) n_th);
-                for (int t = 0; t < n_th; ++t) {
-                    const size_t lo = (plan.n_spans * (size_t) t) / (size_t) n_th;
-                    const size_t hi = (plan.n_spans * (size_t) (t + 1)) / (size_t) n_th;
-                    async_workers->emplace_back([spans, lo, hi]() {
-                        for (size_t i = lo; i < hi; ++i) {
-                            (void) madvise(reinterpret_cast<void *>((*spans)[i].begin), (*spans)[i].bytes, MADV_WILLNEED);
-                        }
-                    });
-                }
-            } else if (sync_pool != nullptr) {
-                used_threads = sync_pool->run_sync(spans->data(), plan.n_spans);
-            } else if (n_th > 1) {
-                std::vector<std::thread> workers;
-                workers.reserve((size_t) n_th);
-                for (int t = 0; t < n_th; ++t) {
-                    const size_t lo = (plan.n_spans * (size_t) t) / (size_t) n_th;
-                    const size_t hi = (plan.n_spans * (size_t) (t + 1)) / (size_t) n_th;
-                    workers.emplace_back([&, lo, hi]() {
-                        for (size_t i = lo; i < hi; ++i) {
-                            (void) madvise(reinterpret_cast<void *>((*spans)[i].begin), (*spans)[i].bytes, MADV_WILLNEED);
-                        }
-                    });
-                }
-                for (auto & w : workers) {
-                    w.join();
-                }
+            spans.resize(plan.n_spans);
+            int used_threads = 1;
+            const bool ran_async = async_prefill && pool != nullptr;
+            if (ran_async) {
+                used_threads = pool->submit_async(std::move(spans));
+            } else if (pool != nullptr) {
+                used_threads = pool->run_sync(spans.data(), plan.n_spans);
             } else {
-                used_threads = 1;
                 for (size_t i = 0; i < plan.n_spans; ++i) {
-                    (void) madvise(reinterpret_cast<void *>((*spans)[i].begin), (*spans)[i].bytes, MADV_WILLNEED);
+                    (void) madvise(reinterpret_cast<void *>(spans[i].begin), spans[i].bytes, MADV_WILLNEED);
                 }
             }
             LLAMA_LOG_INFO("%s: prefill rows=%zu pages=%zu madvise=%zu threads=%d async=%d\n",
-                    __func__, idx.size(), plan.n_pages, plan.n_spans, used_threads, async_workers != nullptr ? 1 : 0);
+                    __func__, idx.size(), plan.n_pages, plan.n_spans, used_threads, ran_async ? 1 : 0);
         }
         return;
     }
@@ -1554,8 +1401,8 @@ static void ple_prefetch_rows(
         return;
     }
 
-    if (sync_pool != nullptr && plan.n_spans >= 16) {
-        sync_pool->run_sync(spans.data(), plan.n_spans);
+    if (pool != nullptr && plan.n_spans >= 16) {
+        pool->run_sync(spans.data(), plan.n_spans);
     } else {
         for (size_t i = 0; i < plan.n_spans; ++i) {
             (void) madvise(reinterpret_cast<void *>(spans[i].begin), spans[i].bytes, MADV_WILLNEED);
@@ -1574,8 +1421,7 @@ static void ple_prefetch_rows(
     }
 }
 #else
-class q4_ple_madvise_pool {};
-static void ple_prefetch_rows(const ggml_tensor *, const std::vector<int32_t> &, std::vector<std::thread> * = nullptr, q4_ple_madvise_pool * = nullptr) {}
+static void ple_prefetch_rows(const ggml_tensor *, const std::vector<int32_t> &, q4_ple_madvise_pool * = nullptr, bool = false) {}
 #endif
 
 // PLE n-gram hash embedding: each token gathers ple_n_heads rows of a shared table.
@@ -1589,11 +1435,7 @@ public:
                         bool sync_prefetch = false) :
         pmodel(pmodel), mctx(mctx), sync_prefetch(sync_prefetch) {}
     virtual ~llm_graph_input_ple() {
-        for (auto & w : prefetch_workers) {
-            if (w.joinable()) {
-                w.join();
-            }
-        }
+        madvise_pool.drain();
     }
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -1617,7 +1459,6 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
-    std::vector<std::thread> prefetch_workers;
     q4_ple_madvise_pool      madvise_pool;
 };
 
@@ -1686,7 +1527,7 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     // Start those reads now, before the scheduler reaches the gather, so they
     // overlap the first HTP splits (or complete synchronously when hoisted on
     // prefill).  Same rows, same bytes, same values.
-    ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, sync_prefetch ? nullptr : &prefetch_workers, &madvise_pool);
+    ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, &madvise_pool, /*async_prefill=*/!sync_prefetch);
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }

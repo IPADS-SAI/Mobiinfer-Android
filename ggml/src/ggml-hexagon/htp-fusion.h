@@ -17,7 +17,7 @@ enum htp_fusion_flags {
     HTP_FUSE_RMS_NORM_SCALE  = (1 << 11), // 2048
     HTP_FUSE_SSM_CONV_SILU   = (1 << 12), // 4096
     HTP_FUSE_RMS_NORM_MUL_ADD = (1 << 13), // 8192
-    HTP_FUSE_SORT_COPY       = (1 << 14), // 16384 - reserved, rule rejected (TOP_K kernel is slower; see htp-fusion.cpp)
+    HTP_FUSE_TOP_K_MASK      = (1 << 14), // 16384 - QSA/MLA FILL(-inf)+FILL(0)+SET_ROWS+ADD -> TOP_K_MASK (reuses retired SORT_COPY bit)
     HTP_FUSE_CONCAT_COPY     = (1 << 15), // 32768
     HTP_FUSE_SUM_CLAMP       = (1 << 16), // 65536
     HTP_FUSE_ROWNORM_DIV     = (1 << 17), // 131072
@@ -58,5 +58,6 @@ bool htp_fusion_try_fuse_l2_gdn(const struct ggml_hexagon_session * sess, struct
 bool htp_fusion_try_fuse_concat_cpy_ssm_conv(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int n_ops, const uint32_t * op_flags, unsigned int & rm_idx0, unsigned int & rm_idx1);
 bool htp_fusion_try_fuse_conv_snap(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 bool htp_fusion_try_fuse_dflash2_conv(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
+bool htp_fusion_try_fuse_top_k_mask(const struct ggml_hexagon_session * sess, struct htp_opnode * ops, unsigned int & n_ops, const uint32_t * op_flags);
 
 #endif // HTP_FUSION_H

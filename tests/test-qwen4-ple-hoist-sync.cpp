@@ -10,10 +10,16 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "../src/qwen4-ple-prefetch.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond, msg)                                                      \
@@ -470,6 +476,124 @@ int main() {
     CHECK( q4_should_hoist_ple_pred("2",     8 * 7),    "mode 2 hoists decode");
     CHECK( q4_should_hoist_ple_pred("2",     8 * 1024), "mode 2 hoists prefill unconditionally");
     std::printf("mode=0: off | mode=1 (default): hoist <=256 rows (decode/verify), preserve Layer-1 async madvise overlap on prefill | mode=2: always hoist\n");
+
+#if defined(__linux__)
+    // -----------------------------------------------------------------------
+    // (e) Persistent async q4_ple_madvise_pool (submit_async / run_sync / drain)
+    // -----------------------------------------------------------------------
+    std::printf("\n=== (e) Persistent Async q4_ple_madvise_pool ===\n");
+    {
+        struct mock_advise_ctx {
+            std::mutex mu;
+            std::vector<uint32_t> hits;
+            std::set<std::thread::id> worker_tids;
+            std::atomic<int> delay_us{0};
+            std::atomic<size_t> total_calls{0};
+        } mctx;
+
+        auto mock_advise = [](uintptr_t begin, size_t bytes, void * ud) {
+            auto * c = static_cast<mock_advise_ctx *>(ud);
+            const int d = c->delay_us.load(std::memory_order_relaxed);
+            if (d > 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(d));
+            }
+            const size_t idx = (size_t) (begin / 4096u);
+            if (bytes == 4096u) {
+                std::lock_guard<std::mutex> lk(c->mu);
+                if (idx < c->hits.size()) {
+                    c->hits[idx]++;
+                }
+                c->worker_tids.insert(std::this_thread::get_id());
+            }
+            c->total_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        auto make_spans = [](size_t n) {
+            std::vector<q4_ple_prefetch_span> s(n);
+            for (size_t i = 0; i < n; ++i) {
+                s[i] = { (uintptr_t) (i * 4096u), 4096u };
+            }
+            return s;
+        };
+
+        {
+            q4_ple_madvise_pool pool(mock_advise, &mctx);
+            const std::thread::id main_tid = std::this_thread::get_id();
+
+            // 1. 40 consecutive submit_async() batches: exact 1x coverage per span,
+            //    worker pool never grows past kMaxWorkers, zero new threads spawned after warmup.
+            std::set<std::thread::id> seen_after_warmup;
+            for (int iter = 0; iter < 40; ++iter) {
+                const size_t n = (iter % 5 == 0) ? 3u : (iter % 5 == 1) ? 16u : (iter % 5 == 2) ? 64u : 257u;
+                {
+                    std::lock_guard<std::mutex> lk(mctx.mu);
+                    mctx.hits.assign(n, 0);
+                }
+                const int used = pool.submit_async(make_spans(n));
+                CHECK(used == (int) std::min<size_t>(q4_ple_madvise_pool::kMaxWorkers, n),
+                      "submit_async returned unexpected thread count");
+                pool.drain();
+                for (size_t i = 0; i < n; ++i) {
+                    CHECK(mctx.hits[i] == 1u, "submit_async span must be advised exactly once");
+                }
+                CHECK(pool.worker_count() <= (size_t) q4_ple_madvise_pool::kMaxWorkers,
+                      "persistent worker_count exceeded kMaxWorkers");
+                if (iter == 5) {
+                    std::lock_guard<std::mutex> lk(mctx.mu);
+                    seen_after_warmup = mctx.worker_tids;
+                    CHECK(seen_after_warmup.count(main_tid) == 0,
+                          "submit_async must execute strictly on background worker threads");
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mctx.mu);
+                CHECK(mctx.worker_tids.size() <= (size_t) q4_ple_madvise_pool::kMaxWorkers,
+                      "no thread churn: distinct worker thread IDs must stay <= kMaxWorkers");
+            }
+
+            // 2. Alternating submit_async -> run_sync -> submit_async without explicit drain between them
+            //    (each call must internally drain the previous in-flight async job).
+            mctx.delay_us.store(100, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(mctx.mu);
+                mctx.hits.assign(48, 0);
+            }
+            pool.submit_async(make_spans(48));
+
+            std::vector<q4_ple_prefetch_span> sync_spans = make_spans(32);
+            // Offset sync_spans indices to [48..79] so we can check both async and sync coverage cleanly.
+            for (size_t i = 0; i < 32; ++i) sync_spans[i].begin = (uintptr_t) ((48 + i) * 4096u);
+            {
+                std::lock_guard<std::mutex> lk(mctx.mu);
+                mctx.hits.resize(80, 0);
+            }
+            mctx.delay_us.store(0, std::memory_order_relaxed);
+            const int sync_th = pool.run_sync(sync_spans.data(), sync_spans.size());
+            CHECK(sync_th == q4_ple_madvise_pool::kMaxWorkers, "run_sync must use persistent workers");
+            for (size_t i = 0; i < 80; ++i) {
+                CHECK(mctx.hits[i] == 1u, "alternating async->sync must complete every span once");
+            }
+        }
+
+        // 3. Destructor drains an in-flight slow async job before returning (safe against table unmap).
+        {
+            mock_advise_ctx dctx;
+            dctx.hits.assign(32, 0);
+            dctx.delay_us.store(200, std::memory_order_relaxed);
+            {
+                q4_ple_madvise_pool pool(mock_advise, &dctx);
+                pool.submit_async(make_spans(32));
+                // Immediately destroy pool while workers are sleeping inside advise_fn!
+            }
+            CHECK(dctx.total_calls.load() == 32u,
+                  "destructor must drain all in-flight async madvise spans before returning");
+            for (size_t i = 0; i < 32; ++i) {
+                CHECK(dctx.hits[i] == 1u, "destructor-drained span must complete exactly once");
+            }
+        }
+        std::printf("persistent async pool: 40x submit_async, async<->sync alternation, destructor drain PASS\n");
+    }
+#endif
 
     std::printf("\nALL TESTS PASSED\n");
     return 0;

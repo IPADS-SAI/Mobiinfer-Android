@@ -80,6 +80,7 @@ bool htp_kparams_solve_matmul_add(const struct ggml_hexagon_session *, const str
 bool htp_kparams_solve_mmnx(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, int32_t, struct htp_mm_kernel_params *) { return false; }
 bool htp_kparams_solve_mmidnx(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, int32_t, struct htp_mm_kernel_params *) { return false; }
 bool htp_kparams_solve_repeat_get_rows(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_get_rows_kernel_params *) { return false; }
+bool htp_kparams_solve_top_k_mask(const struct ggml_hexagon_session *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, struct htp_top_k_mask_kernel_params *) { return false; }
 
 extern "C" {
 

@@ -312,7 +312,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         : std::clamp<int64_t>((layer0_bytes * 43LL) / 10LL, 1300000000LL, 1850000000LL);
 
     const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
-    const bool is_q2k_layer = layer0_bytes < 300LL * kMiB;
+    const int64_t avg_layer_bytes = probe.total_expert_bytes > 0
+        ? (total_expert_bytes / n_layers)
+        : layer0_bytes;
+    const bool is_q2k_layer = avg_layer_bytes < 300LL * kMiB;
     const bool high_budget_16g =
         !probe.eager_mmproj &&
         probe.context_size <= 16384 &&

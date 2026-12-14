@@ -78,6 +78,7 @@ std::string htp_opnode::name() const {
         case HTP_OP_MUL_MAT_ID_CHUNKS_NX: return "MUL_MAT_ID_CHUNKS_NX";
         case HTP_OP_MUL_MAT_ID_CHUNKS:    return "MUL_MAT_ID_CHUNKS";
         case HTP_OP_MUL_MAT_ID_REGISTRY:  return "MUL_MAT_ID_REGISTRY";
+        case HTP_OP_TOP_K_MASK:           return "TOP_K_MASK";
         case HTP_OP_ADD:
         case HTP_OP_SUB:
         case HTP_OP_MUL:

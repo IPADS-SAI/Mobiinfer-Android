@@ -3309,17 +3309,31 @@ struct llama_moe_slot_runtime::impl {
     bool audit_spare = false;
     bool in_shared_tick = false;
     std::atomic<uint64_t> global_access_age{0};
-    std::array<size_t, 3> chunk_pool_slot_bytes{};
+    struct chunk_pool_group {
+        std::array<ggml_tensor *, 3>     src{};
+        std::array<bool, 3>              compact{};
+        std::array<size_t, 3>            slot_bytes{};
+        ggml_backend_buffer_type_t       buft = nullptr;
+        size_t                           chunk_bytes = 0; // per-chunk bytes for this layout group
+        int32_t                          n_layers = 0;    // paging layers belonging to this group
+        int32_t                          init_target = 0; // full partitioned pool target
+        int32_t                          target = 0;      // current target (shrinks/restores under pressure)
+        int32_t                          alive = 0;       // alive growth entries in this group
+        int32_t                          floor = 0;       // pressure trim floor for this group
+    };
     struct chunk_pool_entry {
         ggml_context *             ctx = nullptr;
         ggml_backend_buffer_t      buf = nullptr;
         std::array<ggml_tensor *, 3> tensors{};
         size_t                     bytes = 0;   // 该 chunk 的 3 family buffer 字节
         std::unique_ptr<llama_moe::shared_chunk_slots> slots;
+        int32_t                    group = 0;   // layout partition id in chunk_pool_groups
         bool                       unmap_failed = false;  // DSP unmap 未确认：quarantine
         bool                       unmapped_only = false; // unmap-only 诊断：buffer 仍在
     };
     std::vector<chunk_pool_entry>    chunk_pool;
+    std::vector<chunk_pool_group>    chunk_pool_groups;
+    std::vector<int32_t>             chunk_pool_layer_group;       // [il] -> group id (-1 if not paging)
     llama_moe::pool_ledger           chunk_pool_ledger;           // free / vacant / [layer][chunk] owner
     size_t                           chunk_pool_bytes = 0;         // 池总映射字节（DSP mapped）
     size_t                           chunk_pool_host_retained_bytes = 0; // unmap-only：DSP 已 unmap、host buffer 仍保留
@@ -3331,9 +3345,6 @@ struct llama_moe_slot_runtime::impl {
     int32_t                          chunk_pool_floor = 0;         // 压力 trim 的保留下限
     bool                             chunk_paging_pool_trim = true;
     int32_t                          chunk_paging_map_reserve = 8;   // MAX_MAPS 之外的 scoped 余量
-    std::array<ggml_tensor *, 3>     chunk_pool_src{};
-    std::array<bool, 3>              chunk_pool_compact{};
-    ggml_backend_buffer_type_t       chunk_pool_buft = nullptr;
     /// 当前实际映射的 chunk 字节和（账本口径：window_bytes 保持"配置全窗"不变，
     /// 这里是 paging 的独立统计；llama_moe_decode_window_bytes 仍是配置全窗）。
     size_t chunk_paging_mapped_bytes = 0;
@@ -6610,19 +6621,80 @@ struct llama_moe_slot_runtime::impl {
         }
     }
 
+    int32_t pool_group_of(size_t il) const {
+        return il < chunk_pool_layer_group.size() ? chunk_pool_layer_group[il] : -1;
+    }
+
+    int32_t find_free_pos_for_group(int32_t gid) const {
+        if (gid < 0) return -1;
+        for (int32_t pos = (int32_t) chunk_pool_ledger.free.size() - 1; pos >= 0; --pos) {
+            const int32_t idx = chunk_pool_ledger.free[(size_t) pos];
+            if (idx >= 0 && (size_t) idx < chunk_pool.size() && chunk_pool[(size_t) idx].group == gid) {
+                return pos;
+            }
+        }
+        return -1;
+    }
+
+    bool has_free_for_group(int32_t gid) const {
+        return find_free_pos_for_group(gid) >= 0;
+    }
+
+    int32_t select_group_for_restore(int32_t preferred_gid) const {
+        if (chunk_pool_groups.empty()) return -1;
+        if (preferred_gid >= 0) {
+            if ((size_t) preferred_gid >= chunk_pool_groups.size()) return -1;
+            const auto & grp = chunk_pool_groups[(size_t) preferred_gid];
+            return grp.alive < grp.target ? preferred_gid : -1;
+        }
+        std::vector<int32_t> alive(chunk_pool_groups.size());
+        std::vector<int32_t> target(chunk_pool_groups.size());
+        for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
+            alive[g]  = chunk_pool_groups[g].alive;
+            target[g] = chunk_pool_groups[g].target;
+        }
+        return llama_moe::select_pool_group_for_restore(alive, target);
+    }
+
+    int32_t select_group_for_target_grow() const {
+        if (chunk_pool_groups.empty()) return -1;
+        std::vector<int32_t> cur(chunk_pool_groups.size());
+        std::vector<int32_t> cap(chunk_pool_groups.size());
+        for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
+            cur[g] = chunk_pool_groups[g].target;
+            cap[g] = chunk_pool_groups[g].init_target;
+        }
+        return llama_moe::select_pool_group_for_restore(cur, cap);
+    }
+
+    void sync_pool_group_targets_to_alive() {
+        for (auto & grp : chunk_pool_groups) {
+            grp.target = grp.alive;
+        }
+    }
+
+    void restore_pool_group_targets_full() {
+        for (auto & grp : chunk_pool_groups) {
+            grp.target = grp.init_target;
+        }
+    }
+
     /// 半全局池：init 时创建 N 个 chunk（3 family），每个 buffer 只 map 一次；
     /// 之后 alloc/free 只做 slab bind/unbind，不再做 HAP map/free。
-    bool make_pool_entry(chunk_pool_entry & pc) {
+    bool make_pool_entry(chunk_pool_entry & pc, int32_t gid) {
+        if (gid < 0 || (size_t) gid >= chunk_pool_groups.size()) return false;
+        const auto & grp = chunk_pool_groups[(size_t) gid];
+        pc.group = gid;
         ggml_init_params ip = { 3 * ggml_tensor_overhead(), nullptr, true };
         pc.ctx = ggml_init(ip);
         if (!pc.ctx) return false;
         for (size_t fi = 0; fi < pc.tensors.size(); ++fi) {
-            const ggml_tensor * src = chunk_pool_src[fi];
+            const ggml_tensor * src = grp.src[fi];
             ggml_tensor * t = ggml_new_tensor_3d(pc.ctx, src->type,
                     src->ne[0], src->ne[1], chunk_slots);
-            if (!t || !moe_mark_compact_if_needed(chunk_pool_buft, t, chunk_pool_compact[fi])) {
+            if (!t || !moe_mark_compact_if_needed(grp.buft, t, grp.compact[fi])) {
                 for (size_t fj = 0; fj < fi; ++fj) {
-                    moe_unmark_compact(chunk_pool_buft, pc.tensors[fj]);
+                    moe_unmark_compact(grp.buft, pc.tensors[fj]);
                 }
                 ggml_free(pc.ctx);
                 pc.ctx = nullptr;
@@ -6631,11 +6703,11 @@ struct llama_moe_slot_runtime::impl {
             ggml_set_name(t, (std::string(ggml_get_name(src)) + ".pool").c_str());
             pc.tensors[fi] = t;
         }
-        pc.buf = ggml_backend_alloc_ctx_tensors_from_buft(pc.ctx, chunk_pool_buft);
+        pc.buf = ggml_backend_alloc_ctx_tensors_from_buft(pc.ctx, grp.buft);
         if (!pc.buf || std::any_of(pc.tensors.begin(), pc.tensors.end(),
                 [&](const ggml_tensor * t) { return !t || t->buffer != pc.buf; })) {
             for (ggml_tensor * pt : pc.tensors) {
-                moe_unmark_compact(chunk_pool_buft, pt);
+                moe_unmark_compact(grp.buft, pt);
             }
             if (pc.buf) ggml_backend_buffer_free(pc.buf);
             pc.buf = nullptr;
@@ -6674,13 +6746,41 @@ struct llama_moe_slot_runtime::impl {
 
     /// 压力 release：把一个**空闲**池 chunk unmap+free，真正把内存还回 OS。
     /// 只处理 owner==-1（已在 free 栈里）的 chunk；floor 以下不动。
-    size_t trim_chunk_pool_one() {
+    size_t trim_chunk_pool_one(int32_t preferred_idx = -1) {
         if (!chunk_paging_pool_trim || chunk_pool_ledger.free.empty()) return 0;
         if (decode_active.load(std::memory_order_relaxed) != 0) return 0;
         lookahead.drain();
         drain_prefill_workers(true);
         if (chunk_pool_alive <= chunk_pool_floor) return 0;
-        const int32_t idx = chunk_pool_ledger.free.back();
+        int32_t free_pos = -1;
+        if (preferred_idx >= 0) {
+            for (int32_t pos = (int32_t) chunk_pool_ledger.free.size() - 1; pos >= 0; --pos) {
+                if (chunk_pool_ledger.free[(size_t) pos] == preferred_idx) {
+                    free_pos = pos;
+                    break;
+                }
+            }
+            if (free_pos < 0) return 0;
+        } else if (chunk_pool_groups.size() <= 1) {
+            free_pos = (int32_t) chunk_pool_ledger.free.size() - 1;
+        } else {
+            int32_t best_surplus = 0;
+            for (int32_t pos = (int32_t) chunk_pool_ledger.free.size() - 1; pos >= 0; --pos) {
+                const int32_t cand_idx = chunk_pool_ledger.free[(size_t) pos];
+                if (cand_idx < 0 || (size_t) cand_idx >= chunk_pool.size()) continue;
+                const int32_t gid = chunk_pool[(size_t) cand_idx].group;
+                if (gid < 0 || (size_t) gid >= chunk_pool_groups.size()) continue;
+                const int32_t surplus = chunk_pool_groups[(size_t) gid].alive - chunk_pool_groups[(size_t) gid].floor;
+                if (surplus > best_surplus) {
+                    best_surplus = surplus;
+                    free_pos = pos;
+                }
+            }
+            if (free_pos < 0) {
+                free_pos = (int32_t) chunk_pool_ledger.free.size() - 1;
+            }
+        }
+        const int32_t idx = chunk_pool_ledger.free[(size_t) free_pos];
         auto & pc = chunk_pool[(size_t) idx];
         if (!pc.buf || !pc.ctx) return 0;
         if (pc.unmap_failed) return 0;
@@ -6695,8 +6795,9 @@ struct llama_moe_slot_runtime::impl {
                     (int) idx);
             return 0;
         }
-        chunk_pool_ledger.free.pop_back();
+        chunk_pool_ledger.free.erase(chunk_pool_ledger.free.begin() + free_pos);
         const size_t bytes = pc.bytes;
+        const int32_t pc_gid = pc.group;
         const auto procs = lookup_fixedva_procs(pc.buf);
         const bool inject_fail = moe_chunk_paging_fail_pool_unmap();
         const bool unmapped = !inject_fail && procs.ext_unmap && procs.ext_unmap(pc.buf);
@@ -6752,26 +6853,34 @@ struct llama_moe_slot_runtime::impl {
                     "clamped", (int) idx, bytes, chunk_pool_bytes);
         }
         --chunk_pool_alive;
+        if (pc_gid >= 0 && (size_t) pc_gid < chunk_pool_groups.size() &&
+            chunk_pool_groups[(size_t) pc_gid].alive > 0) {
+            --chunk_pool_groups[(size_t) pc_gid].alive;
+        }
         chunk_pool_ledger.vacant.push_back(idx);
         pool_check_invariants("trim");
         sync_pool_pager_budget();
         recompute_window_bytes();
         if (chunk_paging_trace) {
-            moe_profile_log("{\"ev\":\"chunk-pool-trim\",\"pool\":%d,\"alive\":%d,"
+            moe_profile_log("{\"ev\":\"chunk-pool-trim\",\"pool\":%d,\"group\":%d,\"alive\":%d,"
                     "\"bytes_freed\":%zu,\"mapped_bytes\":%zu,\"generation\":%llu}",
-                    (int) idx, (int) chunk_pool_alive, bytes, chunk_paging_mapped_bytes,
+                    (int) idx, (int) pc_gid, (int) chunk_pool_alive, bytes, chunk_paging_mapped_bytes,
                     (unsigned long long) window_generation);
         }
         return bytes;
     }
 
     /// 压力 restore：把 trim 掉的池 chunk 重新创建并 map 一次（只补到 target）。
-    size_t restore_chunk_pool_one(int64_t pressure_reserve_kib = 0) {
+    size_t restore_chunk_pool_one(int64_t pressure_reserve_kib = 0, int32_t preferred_gid = -1) {
         if (chunk_paging_alloc_blocked || chunk_pool_alive >= chunk_pool_target) return 0;
+        const int32_t gid = select_group_for_restore(preferred_gid);
+        if (gid < 0) return 0;
+        auto & grp = chunk_pool_groups[(size_t) gid];
+        const size_t need_bytes = grp.chunk_bytes > 0 ? grp.chunk_bytes : chunk_paging_chunk_bytes;
         if (default_global && chunk_pool_share_slots) {
             const int64_t reserve_kib = std::max({pressure_reserve_kib, chunk_paging_grow_floor_kb,
                     (int64_t) moe_chunk_paging_grow_high_mb() * 1024});
-            if (pressure_read_avail_kb() < reserve_kib + (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024))
+            if (pressure_read_avail_kb() < reserve_kib + (int64_t) ((need_bytes + 1023) / 1024))
                 return 0;
         }
         int32_t idx = -1;
@@ -6803,7 +6912,7 @@ struct llama_moe_slot_runtime::impl {
         }
         if (reuse) chunk_pool_ledger.vacant.pop_back();
         chunk_pool_entry pc;
-        if (!make_pool_entry(pc)) {
+        if (!make_pool_entry(pc, gid)) {
             if (reuse) chunk_pool_ledger.vacant.push_back(idx);
             return 0;
         }
@@ -6821,13 +6930,14 @@ struct llama_moe_slot_runtime::impl {
         chunk_pool_ledger.free.push_back(idx);
         chunk_pool_bytes += chunk_pool[(size_t) idx].bytes;
         ++chunk_pool_alive;
+        ++grp.alive;
         pool_check_invariants("restore");
         sync_pool_pager_budget();
         recompute_window_bytes();
         if (chunk_paging_trace) {
-            moe_profile_log("{\"ev\":\"chunk-pool-restore\",\"pool\":%d,\"alive\":%d,"
+            moe_profile_log("{\"ev\":\"chunk-pool-restore\",\"pool\":%d,\"group\":%d,\"alive\":%d,"
                     "\"bytes\":%zu,\"mapped_bytes\":%zu,\"generation\":%llu}",
-                    (int) idx, (int) chunk_pool_alive, chunk_pool[(size_t) idx].bytes,
+                    (int) idx, (int) gid, (int) chunk_pool_alive, chunk_pool[(size_t) idx].bytes,
                     chunk_paging_mapped_bytes, (unsigned long long) window_generation);
         }
         return chunk_pool[(size_t) idx].bytes;
@@ -6850,12 +6960,17 @@ struct llama_moe_slot_runtime::impl {
             }
         }
         for (size_t il = 0; il < chunk_pool_ledger.owner.size(); ++il) {
+            const int32_t expect_gid = pool_group_of(il);
             for (size_t g = 0; g < chunk_pool_ledger.owner[il].size(); ++g) {
                 const int32_t idx = chunk_pool_ledger.owner[il][(size_t) g];
                 if (idx < 0) continue;
                 if ((size_t) idx >= chunk_pool.size()) {
                     moe_log("POOLDBG %s: owner out of range layer=%zu g=%zu idx=%d", where, il, g, (int) idx);
                     continue;
+                }
+                if (expect_gid >= 0 && chunk_pool[(size_t) idx].group != expect_gid) {
+                    moe_log("POOLDBG %s: owner group mismatch layer=%zu g=%zu idx=%d expect=%d got=%d",
+                            where, il, g, (int) idx, (int) expect_gid, (int) chunk_pool[(size_t) idx].group);
                 }
                 if (mark[(size_t) idx]++ != 0 && !chunk_pool_share_slots) {
                     moe_log("POOLDBG %s: owner duplicates free/vacant/owner idx=%d layer=%zu g=%zu",
@@ -6873,6 +6988,17 @@ struct llama_moe_slot_runtime::impl {
             } else if (mark[(size_t) idx]++ != 0) {
                 moe_log("POOLDBG %s: vacant duplicates free/owner idx=%d", where, (int) idx);
             }
+        }
+        int32_t sum_alive = 0, sum_target = 0;
+        for (const auto & grp : chunk_pool_groups) {
+            sum_alive  += grp.alive;
+            sum_target += grp.target;
+        }
+        if (sum_alive != chunk_pool_alive) {
+            moe_log("POOLDBG %s: group alive sum %d != chunk_pool_alive %d", where, (int) sum_alive, (int) chunk_pool_alive);
+        }
+        if (sum_target != chunk_pool_target) {
+            moe_log("POOLDBG %s: group target sum %d != chunk_pool_target %d", where, (int) sum_target, (int) chunk_pool_target);
         }
     }
 
@@ -6910,24 +7036,87 @@ struct llama_moe_slot_runtime::impl {
         if (arena0.k8_entries.size() != 3) {
             throw std::runtime_error("chunk-pool: requires the 3-family split layout");
         }
-        // A pool entry carries the first layer's physical tensor layout. Each
-        // participating layer must address identical rows in all three families.
+        // Partition participating layers into layout-compatible pool groups by
+        // (fam, compact_q3k, type, shape, stride, buffer_type). Homogeneous
+        // models produce a single group; mixed-precision MoE bundles (e.g.
+        // Q3_K compact + Q2_K) get one partition per layout signature so layers
+        // never share incompatible physical backings.
+        chunk_pool_groups.clear();
+        chunk_pool_layer_group.assign(layers.size(), -1);
+        std::vector<int32_t> group_rep_layer;
+        const size_t base_n = (size_t) std::max(1, pager->base_chunks());
         for (int32_t il : chunk_paging_layers) {
             const auto & arena = window_arenas.at((size_t) il);
             if (!arena || arena->k8_entries.size() != arena0.k8_entries.size()) {
                 throw std::runtime_error(format("chunk-pool: incompatible family count at layer %d", il));
             }
-            for (size_t i = 0; i < arena0.k8_entries.size(); ++i) {
-                const auto & a = arena0.k8_entries[i];
-                const auto & b = arena->k8_entries[i];
-                if (a.fam != b.fam || a.compact_q3k != b.compact_q3k || !a.view || !b.view || a.view->type != b.view->type ||
-                    !ggml_are_same_shape(a.view, b.view) || !ggml_are_same_stride(a.view, b.view) ||
-                    ggml_backend_buffer_get_type(a.view->buffer) != ggml_backend_buffer_get_type(b.view->buffer)) {
-                    throw std::runtime_error(format("chunk-pool: incompatible weight layout at layer %d family %zu", il, i));
+            for (size_t i = 0; i < arena->k8_entries.size(); ++i) {
+                const auto & e = arena->k8_entries[i];
+                if (!e.view || !e.view->buffer) {
+                    throw std::runtime_error(format("chunk-pool: missing weight tensor at layer %d family %zu", il, i));
                 }
             }
+            int32_t matched_gid = -1;
+            for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
+                const auto & rep = *window_arenas.at((size_t) group_rep_layer[g]);
+                bool same = true;
+                for (size_t i = 0; i < rep.k8_entries.size(); ++i) {
+                    const auto & a = rep.k8_entries[i];
+                    const auto & b = arena->k8_entries[i];
+                    if (a.fam != b.fam || a.compact_q3k != b.compact_q3k ||
+                        a.view->type != b.view->type ||
+                        !ggml_are_same_shape(a.view, b.view) || !ggml_are_same_stride(a.view, b.view) ||
+                        ggml_backend_buffer_get_type(a.view->buffer) != ggml_backend_buffer_get_type(b.view->buffer)) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    matched_gid = (int32_t) g;
+                    break;
+                }
+            }
+            if (matched_gid < 0) {
+                matched_gid = (int32_t) chunk_pool_groups.size();
+                chunk_pool_group grp;
+                grp.buft = ggml_backend_buffer_get_type(arena->k8_entries[0].view->buffer);
+                grp.chunk_bytes = arena->bytes / base_n;
+                for (size_t fi = 0; fi < grp.src.size(); ++fi) {
+                    grp.src[fi]     = arena->k8_entries[fi].view;
+                    grp.compact[fi] = arena->k8_entries[fi].compact_q3k;
+                    if (chunk_pool_share_slots) {
+                        const char * dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+                        if (!dir || !*dir)
+                            throw std::runtime_error("chunk-pool: shared slots require offline tiled weights");
+                        grp.slot_bytes[fi] = moe_packed_slot_bytes(grp.buft, grp.src[fi], grp.compact[fi]);
+                        if (!grp.slot_bytes[fi]) throw std::runtime_error("chunk-pool: unsupported shared weight layout");
+                    }
+                }
+                chunk_pool_groups.push_back(grp);
+                group_rep_layer.push_back(il);
+            }
+            chunk_pool_groups[(size_t) matched_gid].n_layers++;
+            chunk_pool_layer_group[(size_t) il] = matched_gid;
         }
         const int32_t n = chunk_paging_pool_chunks_eff;
+        const int32_t extra_per_layer = std::max<int32_t>(0, pager->chunks_per_layer() - pager->base_chunks());
+        std::vector<int32_t> group_layers(chunk_pool_groups.size(), 0);
+        std::vector<int32_t> group_caps(chunk_pool_groups.size(), 0);
+        for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
+            group_layers[g] = chunk_pool_groups[g].n_layers;
+            group_caps[g]   = chunk_pool_groups[g].n_layers * extra_per_layer;
+        }
+        const auto part_targets = llama_moe::partition_chunk_pool_targets(n, group_layers, group_caps);
+        const auto part_floors  = llama_moe::partition_chunk_pool_targets(
+                std::min(chunk_pool_floor, n), group_layers, part_targets);
+        int32_t total_target = 0;
+        for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
+            chunk_pool_groups[g].init_target = part_targets[g];
+            chunk_pool_groups[g].target      = part_targets[g];
+            chunk_pool_groups[g].alive       = 0;
+            chunk_pool_groups[g].floor       = part_floors[g];
+            total_target += part_targets[g];
+        }
         // owner 的列数必须是 pager 的 chunks_per_layer()，不能假设等于 chunk_slots：
         // W/chunk_slots 可以大于 chunk_slots（小 top-k 时 K 也可能大于它）。
         chunk_pool_ledger.init(layers.size(), (size_t) pager->chunks_per_layer());
@@ -6941,21 +7130,8 @@ struct llama_moe_slot_runtime::impl {
         const size_t base_entries = chunk_pool_share_slots
                 ? chunk_paging_layers.size() * (size_t) pager->base_chunks()
                 : 0;
-        chunk_pool.reserve(base_entries + (size_t) n);
-        chunk_pool_ledger.free.reserve((size_t) n);
-        chunk_pool_buft = ggml_backend_buffer_get_type(arena0.k8_entries[0].view->buffer);
-        for (size_t fi = 0; fi < chunk_pool_src.size(); ++fi) {
-            chunk_pool_src[fi] = arena0.k8_entries[fi].view;
-            chunk_pool_compact[fi] = arena0.k8_entries[fi].compact_q3k;
-            if (chunk_pool_share_slots) {
-                const auto * src = chunk_pool_src[fi];
-                const char * dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
-                if (!dir || !*dir)
-                    throw std::runtime_error("chunk-pool: shared slots require offline tiled weights");
-                chunk_pool_slot_bytes[fi] = moe_packed_slot_bytes(chunk_pool_buft, src, chunk_pool_compact[fi]);
-                if (!chunk_pool_slot_bytes[fi]) throw std::runtime_error("chunk-pool: unsupported shared weight layout");
-            }
-        }
+        chunk_pool.reserve(base_entries + (size_t) total_target);
+        chunk_pool_ledger.free.reserve((size_t) total_target);
         const char * pressure_mode = std::getenv("LLAMA_MOE_GLOBAL_PRESSURE");
         global_pressure = chunk_pool_share_slots && chunk_paging_pool_trim &&
                           (pressure_mode ? std::strcmp(pressure_mode, "1") == 0 : default_global);
@@ -6976,6 +7152,7 @@ struct llama_moe_slot_runtime::impl {
             for (int32_t il : chunk_paging_layers) {
                 auto & st = layers[(size_t) il];
                 auto & arena = *window_arenas[(size_t) il];
+                const int32_t gid = chunk_pool_layer_group[(size_t) il];
                 if (st.dec_pack_order.size() != st.shared_pack_order.size())
                     throw std::runtime_error("chunk-pool: missing packed family order");
                 for (size_t i = 0; i < st.shared_pack_order.size(); ++i) {
@@ -6994,6 +7171,7 @@ struct llama_moe_slot_runtime::impl {
                 st.spare_base_slots.store((int32_t) std::max<int64_t>(0, pager->base_slots() - floor));
                 for (int32_t g = 0; g < pager->base_chunks(); ++g) {
                     chunk_pool_entry pc;
+                    pc.group = gid;
                     for (size_t f = 0; f < pc.tensors.size(); ++f)
                         pc.tensors[f] = arena.k8_entries[f].peers[(size_t) g];
                     pc.slots.reset(new llama_moe::shared_chunk_slots(st.k8_group_width));
@@ -7007,17 +7185,25 @@ struct llama_moe_slot_runtime::impl {
                 }
             }
         }
-        chunk_pool_target = n;
-        chunk_pool_alive = chunk_pool_share_slots ? 0 : n;
+        chunk_pool_target = total_target;
+        chunk_pool_alive = 0;
         size_t total_bytes = 0;
-        for (int32_t i = 0; i < chunk_pool_alive; ++i) {
-            chunk_pool_entry pc;
-            if (!make_pool_entry(pc)) {
-                throw std::runtime_error("chunk-pool: entry creation failed");
+        if (!chunk_pool_share_slots) {
+            for (size_t gid = 0; gid < chunk_pool_groups.size(); ++gid) {
+                auto & grp = chunk_pool_groups[gid];
+                for (int32_t i = 0; i < grp.init_target; ++i) {
+                    chunk_pool_entry pc;
+                    if (!make_pool_entry(pc, (int32_t) gid)) {
+                        throw std::runtime_error("chunk-pool: entry creation failed");
+                    }
+                    total_bytes += pc.bytes;
+                    const int32_t idx = (int32_t) chunk_pool.size();
+                    chunk_pool_ledger.free.push_back(idx);
+                    chunk_pool.push_back(std::move(pc));
+                    ++grp.alive;
+                    ++chunk_pool_alive;
+                }
             }
-            total_bytes += pc.bytes;
-            chunk_pool_ledger.free.push_back(i);
-            chunk_pool.push_back(std::move(pc));
         }
         chunk_pool_bytes = total_bytes;
         if (default_global && chunk_pool_share_slots) {
@@ -7026,17 +7212,27 @@ struct llama_moe_slot_runtime::impl {
             }
         }
         recompute_window_bytes();
-        moe_log("chunk-paging: pool chunks=%d bytes=%.2f MiB mapped=%.2f MiB host_retained=%.2f MiB "
+        if (chunk_pool_groups.size() > 1) {
+            for (size_t g = 0; g < chunk_pool_groups.size(); ++g) {
+                const auto & grp = chunk_pool_groups[g];
+                moe_log("chunk-paging: pool group[%zu] layers=%d target=%d alive=%d floor=%d "
+                        "type=%s compact_q3k=%d chunk_bytes=%.2f MiB",
+                        g, (int) grp.n_layers, (int) grp.target, (int) grp.alive, (int) grp.floor,
+                        ggml_type_name(grp.src[0]->type), (int) grp.compact[0],
+                        (double) grp.chunk_bytes / 1024.0 / 1024.0);
+            }
+        }
+        moe_log("chunk-paging: pool chunks=%d groups=%zu bytes=%.2f MiB mapped=%.2f MiB host_retained=%.2f MiB "
                 "(base %d + pool %d maps)",
-                n, (double) chunk_pool_bytes / 1024.0 / 1024.0,
+                total_target, chunk_pool_groups.size(), (double) chunk_pool_bytes / 1024.0 / 1024.0,
                 (double) chunk_paging_mapped_bytes / 1024.0 / 1024.0,
                 (double) chunk_pool_host_retained_bytes / 1024.0 / 1024.0,
                 (int) chunk_paging_layers.size(), chunk_pool_alive);
         if (chunk_paging_trace) {
-            moe_profile_log("{\"ev\":\"chunk-paging-pool\",\"chunks\":%d,\"bytes\":%zu,"
+            moe_profile_log("{\"ev\":\"chunk-paging-pool\",\"chunks\":%d,\"groups\":%zu,\"bytes\":%zu,"
                     "\"mapped_bytes\":%zu,\"host_retained_bytes\":%zu,\"free\":%d,"
                     "\"generation\":%llu}",
-                    n, chunk_pool_bytes, chunk_paging_mapped_bytes,
+                    total_target, chunk_pool_groups.size(), chunk_pool_bytes, chunk_paging_mapped_bytes,
                     chunk_pool_host_retained_bytes,
                     (int) chunk_pool_ledger.free.size(),
                     (unsigned long long) window_generation);
@@ -7063,15 +7259,14 @@ struct llama_moe_slot_runtime::impl {
             if (pc.ctx) ggml_free(pc.ctx);
         }
         chunk_pool.clear();
+        chunk_pool_groups.clear();
+        chunk_pool_layer_group.clear();
         chunk_pool_ledger.clear();
         chunk_pool_bytes = 0;
         chunk_pool_host_retained_bytes = 0;
         chunk_pool_target = 0;
         chunk_pool_alive = 0;
         chunk_pool_budget_cap = 0;
-        chunk_pool_src = {};
-        chunk_pool_compact = {};
-        chunk_pool_buft = nullptr;
     }
 
     /// 清掉所有与「哪些层参与分页」相关的运行期状态（不碰 pager / 池本身）。
@@ -7906,11 +8101,13 @@ struct llama_moe_slot_runtime::impl {
     /// 返回 true 表示 victim 已释放并进入 free list；false 表示没有安全 victim。
     bool k8_steal_global_pool_chunk(size_t target_il) {
         if (!chunk_paging_global_pool) return false;
+        const int32_t target_gid = pool_group_of(target_il);
         int32_t best_il = -1, best_chunk = -1;
         bool best_empty = false;
         int64_t best_age = 0;
         for (size_t il2 = 0; il2 < layers.size(); ++il2) {
             if (il2 == target_il || il2 >= window_arenas.size() || !window_arenas[il2]) continue;
+            if (target_gid >= 0 && pool_group_of(il2) != target_gid) continue;
             const int32_t vpl = chunk_paging_pl(il2);
             if (vpl < 0) continue;
             auto & st2 = layers[il2];
@@ -7968,10 +8165,15 @@ struct llama_moe_slot_runtime::impl {
         if (!lock.try_lock()) return 0;   // 竞争时不做任何 mutation；下个边界重试
         if (!pager->can_alloc(pl, chunk)) return 0;
         if (chunk_pool_ledger.owner[il][(size_t) chunk] >= 0) return 0;
+        const int32_t gid = pool_group_of(il);
+        if (gid < 0 || (size_t) gid >= chunk_pool_groups.size()) return 0;
+        const auto & grp = chunk_pool_groups[(size_t) gid];
         int32_t idx = -1, reservation = 0;
+        int32_t free_pos = -1;
         const int32_t binding_id = st.shared_binding_base + chunk;
         if (chunk_pool_share_slots) {
             for (size_t i = 0; i < chunk_pool.size(); ++i) {
+                if (chunk_pool[i].group != gid) continue;
                 const auto & slots = chunk_pool[i].slots;
                 if (!slots || slots->bindings == 0 || slots->bindings >= st.k8_group_width) continue;
                 if (slots->loan_budget && (slots->loan_budget == &st.spare_base_slots ||
@@ -7988,20 +8190,23 @@ struct llama_moe_slot_runtime::impl {
                 if (idx >= 0) break;
             }
         }
-        if (global_spare_target && idx < 0 && chunk_pool_ledger.free.empty() &&
-                chunk_pool_alive >= chunk_pool_target && in_shared_tick) {
+        if (global_spare_target && idx < 0 && !has_free_for_group(gid) &&
+                grp.alive >= grp.target && in_shared_tick) {
             int off = 0;
             if (borrow_cold_slot(il, chunk, idx, off)) reservation = off + 1;
             else idx = -1;
         }
         const bool reuse = idx >= 0;
         if (!reuse) {
-            if (chunk_pool_share_slots && chunk_pool_ledger.free.empty() && chunk_pool_alive < chunk_pool_target) {
-                if (!restore_chunk_pool_one()) return 0;
+            free_pos = find_free_pos_for_group(gid);
+            if (chunk_pool_share_slots && free_pos < 0 && grp.alive < grp.target) {
+                if (!restore_chunk_pool_one(0, gid)) return 0;
+                free_pos = find_free_pos_for_group(gid);
             }
-            if (chunk_pool_ledger.free.empty() && !k8_steal_global_pool_chunk(il)) return 0;
-            if (chunk_pool_ledger.free.empty()) return 0;
-            idx = chunk_pool_ledger.free.back();
+            if (free_pos < 0 && !k8_steal_global_pool_chunk(il)) return 0;
+            if (free_pos < 0) free_pos = find_free_pos_for_group(gid);
+            if (free_pos < 0) return 0;
+            idx = chunk_pool_ledger.free[(size_t) free_pos];
         }
         auto & pc = chunk_pool[(size_t) idx];
         if (chunk_pool_share_slots && !pc.slots)
@@ -8011,7 +8216,7 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }
         st.shared_reservation[(size_t) chunk] = reservation;
-        if (!reuse) chunk_pool_ledger.free.pop_back();
+        if (!reuse) chunk_pool_ledger.free.erase(chunk_pool_ledger.free.begin() + free_pos);
         if (pc.slots) {
             if (chunk_paging_trace) moe_log("chunk-slot-bind layer=%zu chunk=%d physical=%d bindings=%d",
                                             il, chunk, idx, pc.slots->bindings + 1);
@@ -8025,7 +8230,7 @@ struct llama_moe_slot_runtime::impl {
         chunk_paging_alloc_failures = 0;
         recompute_window_bytes();
         pool_check_invariants("alloc");
-        return chunk_paging_chunk_bytes;
+        return pc.bytes > 0 ? pc.bytes : (grp.chunk_bytes > 0 ? grp.chunk_bytes : chunk_paging_chunk_bytes);
     }
 
     // Called only after DSP synchronization and prefetch drain. Per-base-layer
@@ -8056,16 +8261,19 @@ struct llama_moe_slot_runtime::impl {
     // The recipient claims the offset before the old cache entry is invalidated.
     bool borrow_cold_slot(size_t il, int group, int & index, int & offset) {
         auto & target = layers[il];
+        const int32_t target_gid = pool_group_of(il);
         const int bound = chunk_pool_ledger.owner_at(il, group);
         const int width = target.k8_group_width;
         uint64_t oldest = UINT64_MAX;
         int donor = -1, victim = -1;
         for (int other : chunk_paging_layers) {
             if ((size_t) other == il) continue;
+            if (target_gid >= 0 && pool_group_of((size_t) other) != target_gid) continue;
             auto & st = layers[(size_t) other];
             for (int g = 0; g < pager->chunks_per_layer(); ++g) {
                 const int idx = chunk_pool_ledger.owner_at(other, g);
                 if (idx < 0 || (bound >= 0 && idx != bound)) continue;
+                if (target_gid >= 0 && chunk_pool[(size_t) idx].group != target_gid) continue;
                 auto * shared = st.shared_chunks[(size_t) g];
                 if (!shared || (shared->loan_budget && shared->loan_budget == &target.spare_base_slots)) continue;
                 for (int off = 0; off < width; ++off) {
@@ -8212,16 +8420,23 @@ struct llama_moe_slot_runtime::impl {
             }
             if (old->loan_budget) vacant = std::min(vacant, old->loan_budget->load());
             if (mine + vacant >= st.k8_group_width / 2) continue;
-            if (global_spare_target && !vacant && chunk_pool_alive >= chunk_pool_target &&
-                    chunk_pool_ledger.free.empty()) {
+            const int32_t gid = pool_group_of(il);
+            if (gid < 0 || (size_t) gid >= chunk_pool_groups.size()) return false;
+            const auto & grp = chunk_pool_groups[(size_t) gid];
+            if (global_spare_target && !vacant && grp.alive >= grp.target &&
+                    !has_free_for_group(gid)) {
                 int idx = -1, off = -1;
                 if (!borrow_cold_slot(il, g, idx, off)) continue;
                 st.shared_reservation[(size_t) g] = off + 1;
                 return true;
             }
-            if (chunk_pool_ledger.free.empty() &&
-                (chunk_pool_alive >= chunk_pool_target || !restore_chunk_pool_one())) return false;
-            const int32_t next = chunk_pool_ledger.free.back();
+            int32_t free_pos = find_free_pos_for_group(gid);
+            if (free_pos < 0) {
+                if (grp.alive >= grp.target || !restore_chunk_pool_one(0, gid)) return false;
+                free_pos = find_free_pos_for_group(gid);
+                if (free_pos < 0) return false;
+            }
+            const int32_t next = chunk_pool_ledger.free[(size_t) free_pos];
             auto & pc = chunk_pool[(size_t) next];
             if (!pc.slots) pc.slots.reset(new llama_moe::shared_chunk_slots(st.k8_group_width));
             auto & arena = *window_arenas[il];
@@ -8236,7 +8451,7 @@ struct llama_moe_slot_runtime::impl {
                 for (size_t f = 0; f < pc.tensors.size(); ++f) {
                     auto * dst = pc.tensors[f];
                     auto * src = arena.k8_entries[f].peers[(size_t) g];
-                    const size_t stride = chunk_pool_slot_bytes[f];
+                    const size_t stride = grp.slot_bytes[f];
                     std::memcpy((char *) dst->data + offset * stride, (char *) src->data + offset * stride, stride);
                 }
                 if (verify_slot_enabled()) {
@@ -8245,7 +8460,7 @@ struct llama_moe_slot_runtime::impl {
                     GGML_ASSERT(st.dec_pack_order.size() == 3);
                     for (size_t i = 0; i < 3; ++i) {
                         const size_t f = st.shared_pack_order[i];
-                        const size_t bytes = chunk_pool_slot_bytes[f];
+                        const size_t bytes = grp.slot_bytes[f];
                         weights[i] = {(char *) pc.tensors[f]->data + offset * bytes, bytes};
                         packed_stride += bytes;
                     }
@@ -8264,7 +8479,7 @@ struct llama_moe_slot_runtime::impl {
             }
             --old->bindings;
             pc.slots->bindings = 1;
-            chunk_pool_ledger.free.pop_back();
+            chunk_pool_ledger.free.erase(chunk_pool_ledger.free.begin() + free_pos);
             chunk_pool_ledger.owner[il][(size_t) g] = next;
             st.shared_chunks[(size_t) g] = pc.slots.get();
             st.shared_reservation[(size_t) g] = 0;
@@ -8342,11 +8557,15 @@ struct llama_moe_slot_runtime::impl {
             moe_log("GLOBALDBG free victim_layer=%zu chunk=%d pool=%d free=%zu resident=%d",
                     il, (int) chunk, idx, chunk_pool_ledger.free.size(), pager->resident_chunks());
         }
+        const int32_t rel_gid = pool_group_of(il);
+        const size_t rel_bytes = (rel_gid >= 0 && (size_t) rel_gid < chunk_pool_groups.size() &&
+                                  chunk_pool_groups[(size_t) rel_gid].chunk_bytes > 0)
+                ? chunk_pool_groups[(size_t) rel_gid].chunk_bytes : chunk_paging_chunk_bytes;
         pager->apply_free(pl, chunk, chunk_paging_age);
         recompute_window_bytes();
-        chunk_paging_trace_line("free", il, chunk, chunk_paging_chunk_bytes, "warm");
+        chunk_paging_trace_line("free", il, chunk, rel_bytes, "warm");
         pool_check_invariants("free");
-        return chunk_paging_chunk_bytes;
+        return rel_bytes;
     }
 
     size_t k8_alloc_chunk(size_t il, int32_t chunk, const char * reason) {
@@ -9665,8 +9884,9 @@ struct llama_moe_slot_runtime::impl {
                     int old=st.slot_to_expert[(size_t)dst];
                     if (old>=0) {st.expert_to_slot[(size_t)old]=kSlotFree; ++dropped;}
                     auto & ents=window_arenas[(size_t)il]->k8_entries;
+                    const auto & rgrp = chunk_pool_groups[(size_t) pool_group_of((size_t) il)];
                     for (size_t f=0;f<ents.size();++f) {
-                        const auto stride=chunk_pool_slot_bytes[f];
+                        const auto stride=rgrp.slot_bytes[f];
                         memcpy((char*)ents[f].peers[(size_t)(dst/st.k8_group_width)]->data+(dst%st.k8_group_width)*stride,
                                (char*)ents[f].peers[(size_t)g]->data+off*stride,stride);
                     }
@@ -9683,7 +9903,7 @@ struct llama_moe_slot_runtime::impl {
             }
             if (chunk_pool_ledger.free.empty() || chunk_pool_ledger.free.back()!=v.idx)
                 throw std::runtime_error("wrong free backing");
-            const size_t n=trim_chunk_pool_one();
+            const size_t n=trim_chunk_pool_one(v.idx);
             if (!n) {
                 if (experimental) throw std::runtime_error("experimental physical trim failed");
                 return freed;
@@ -9691,6 +9911,7 @@ struct llama_moe_slot_runtime::impl {
             freed+=n;
         }
         chunk_pool_target=chunk_pool_alive;
+        sync_pool_group_targets_to_alive();
         sync_pool_pager_budget();
         reclaim_finished=experimental;
         moe_log("reclaim-experiment mode=%s before=%d after=%d bytes=%zu moved=%d dropped=%d hot=%d warm=%d",
@@ -10254,7 +10475,15 @@ struct llama_moe_slot_runtime::impl {
             if (avail_mb < low_mb) {
                 pressure_high_since_us = 0;
                 const int64_t deficit_kb = (int64_t) low_mb * 1024 - avail_kb;
-                const size_t reclaimable = (size_t) std::max(0, chunk_pool_alive - chunk_pool_floor) * chunk_paging_chunk_bytes;
+                size_t reclaimable = 0;
+                if (!chunk_pool_groups.empty()) {
+                    for (const auto & grp : chunk_pool_groups) {
+                        const size_t cb = grp.chunk_bytes > 0 ? grp.chunk_bytes : chunk_paging_chunk_bytes;
+                        reclaimable += (size_t) std::max(0, grp.alive - grp.floor) * cb;
+                    }
+                } else {
+                    reclaimable = (size_t) std::max(0, chunk_pool_alive - chunk_pool_floor) * chunk_paging_chunk_bytes;
+                }
                 if (default_global && shared_bank && deficit_kb > (int64_t) (reclaimable / 1024)) {
                     const size_t mapped = chunk_paging_mapped_bytes;
                     suspended_base_bytes = mapped - chunk_pool_bytes;
@@ -10272,11 +10501,13 @@ struct llama_moe_slot_runtime::impl {
                     return (int64_t) (mapped - std::min(mapped, paging_quarantined_bytes));
                 }
                 chunk_pool_target = chunk_pool_alive;
+                sync_pool_group_targets_to_alive();
                 sync_pool_pager_budget();
                 if (now < pressure_next_release_us || chunk_pool_alive <= chunk_pool_floor) return 0;
                 pressure_next_release_us = now + cooldown_us;
                 const auto freed = chunk_pool_ledger.free.empty() ? reclaim_growth_pages(1, false) : trim_chunk_pool_one();
                 chunk_pool_target = chunk_pool_alive;
+                sync_pool_group_targets_to_alive();
                 sync_pool_pager_budget();
                 if (freed) ++pressure_restore_chunks;
                 return freed;
@@ -10292,13 +10523,21 @@ struct llama_moe_slot_runtime::impl {
                 // Restore the ordinary demand-growth allowance without mapping
                 // spare pages that were never resident before pressure.
                 chunk_pool_target = chunk_paging_pool_chunks_eff;
+                restore_pool_group_targets_full();
                 sync_pool_pager_budget();
                 return 0;
             }
+            const int32_t grow_gid = select_group_for_target_grow();
+            if (grow_gid < 0) return 0;
             ++chunk_pool_target;
-            const auto added = restore_chunk_pool_one(((int64_t) high_mb + std::max(0, need_mb)) * 1024);
-            if (!added) --chunk_pool_target;
-            else --pressure_restore_chunks;
+            ++chunk_pool_groups[(size_t) grow_gid].target;
+            const auto added = restore_chunk_pool_one(((int64_t) high_mb + std::max(0, need_mb)) * 1024, grow_gid);
+            if (!added) {
+                --chunk_pool_target;
+                --chunk_pool_groups[(size_t) grow_gid].target;
+            } else {
+                --pressure_restore_chunks;
+            }
             sync_pool_pager_budget();
             pressure_next_restore_us = now + cooldown_us;
             return -(int64_t)added;

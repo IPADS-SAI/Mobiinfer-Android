@@ -3649,19 +3649,21 @@ static bool htp_top_k_mask_row_flat(const struct ggml_tensor * t, const struct g
            (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1] * t->ne[2]);
 }
 
-static bool htp_kparams_solve_top_k_mask(
+bool htp_kparams_solve_top_k_mask(
     const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * op,
+    const struct ggml_tensor * mask,
+    const struct ggml_tensor * top_k,
+    const struct ggml_tensor * score,
+    const struct ggml_tensor * blocks,
+    const struct ggml_tensor * extra,
+    const struct ggml_tensor * dst,
     struct htp_top_k_mask_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
 
-    const struct ggml_tensor * mask   = op->src[0];
-    const struct ggml_tensor * top_k  = op->src[1];
-    const struct ggml_tensor * score  = op->src[2];
-    const struct ggml_tensor * blocks = op->src[3];
-    const struct ggml_tensor * extra  = op->src[4];
-    const struct ggml_tensor * dst    = op;
+    if (!mask || !top_k || !dst) {
+        return false;
+    }
 
     if ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) || dst->type != mask->type) {
         return false;
@@ -3802,6 +3804,14 @@ static bool htp_kparams_solve_top_k_mask(
     }
 
     return true;
+}
+
+static bool htp_kparams_solve_top_k_mask_op(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_top_k_mask_kernel_params * kparams
+) {
+    return htp_kparams_solve_top_k_mask(sess, op->src[0], op->src[1], op->src[2], op->src[3], op->src[4], op, kparams);
 }
 
 static bool htp_kparams_solve_fill(
@@ -5587,6 +5597,12 @@ bool htp_kparams_solve(
         const ggml_tensor * src3 = node.inputs.size() > 3 ? node.inputs[3] : nullptr;
         return htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, src2, src3, dst, node.kparams<htp_lid_kernel_params>());
     }
+    if (node.opcode == HTP_OP_TOP_K_MASK) {
+        const ggml_tensor * src2 = node.inputs.size() > 2 ? node.inputs[2] : nullptr;
+        const ggml_tensor * src3 = node.inputs.size() > 3 ? node.inputs[3] : nullptr;
+        const ggml_tensor * src4 = node.inputs.size() > 4 ? node.inputs[4] : nullptr;
+        return htp_kparams_solve_top_k_mask(sess, src0, src1, src2, src3, src4, dst, node.kparams<htp_top_k_mask_kernel_params>());
+    }
 
     return htp_kparams_solve(sess, node.node, node.kernel_params);
 }
@@ -5686,7 +5702,7 @@ bool htp_kparams_solve(
             return htp_kparams_invoke<htp_kparams_solve_cumsum>(sess, op, kparams);
 
         case HTP_OP_TOP_K_MASK:
-            return htp_kparams_invoke<htp_kparams_solve_top_k_mask>(sess, op, kparams);
+            return htp_kparams_invoke<htp_kparams_solve_top_k_mask_op>(sess, op, kparams);
 
         case HTP_OP_FILL:
             return htp_kparams_invoke<htp_kparams_solve_fill>(sess, op, kparams);

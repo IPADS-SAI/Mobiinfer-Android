@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace llama_moe {
 
@@ -185,5 +186,133 @@ inline bool pressure_restore_watermark_ok(int64_t avail_kb, int64_t grow_high_kb
             ((int64_t) high_mb + (need_mb > 0 ? (int64_t) need_mb : 0)) * 1024;
     const int64_t reserve_kb = std::max(grow_high_kb, caller_reserve_kb);
     return avail_kb >= reserve_kb + std::max<int64_t>(0, next_chunk_kb);
+}
+
+/// Partition `total_chunks` across heterogeneous weight-layout groups
+/// proportionally to `group_layers[g]` (largest-remainder / Hamilton method),
+/// capping each group at `group_caps[g]`. When `total_chunks` is at least the
+/// number of eligible groups (`group_layers[g] > 0 && cap > 0`), every
+/// eligible group is guaranteed at least 1 chunk so no quantization tier is
+/// starved of elastic growth. Sum of returned targets equals
+/// `min(total_chunks, sum(eligible caps))`.
+inline std::vector<int32_t> partition_chunk_pool_targets(
+        int32_t total_chunks,
+        const std::vector<int32_t> & group_layers,
+        const std::vector<int32_t> & group_caps) {
+    const size_t G = group_layers.size();
+    std::vector<int32_t> out(G, 0);
+    if (G == 0 || total_chunks <= 0) {
+        return out;
+    }
+    auto cap_of = [&](size_t g) -> int32_t {
+        return g < group_caps.size() ? std::max<int32_t>(0, group_caps[g]) : total_chunks;
+    };
+    int64_t total_cap = 0;
+    size_t eligible = 0;
+    for (size_t g = 0; g < G; ++g) {
+        if (group_layers[g] > 0 && cap_of(g) > 0) {
+            total_cap += cap_of(g);
+            ++eligible;
+        }
+    }
+    if (total_cap <= 0 || eligible == 0) {
+        return out;
+    }
+    int32_t remaining = (int32_t) std::min<int64_t>(total_chunks, total_cap);
+
+    while (remaining > 0) {
+        int64_t active_layers = 0;
+        for (size_t g = 0; g < G; ++g) {
+            if (group_layers[g] > 0 && out[g] < cap_of(g)) {
+                active_layers += group_layers[g];
+            }
+        }
+        if (active_layers <= 0) break;
+
+        struct rem_entry {
+            size_t  gid;
+            int64_t rem;
+            int32_t layers;
+        };
+        std::vector<rem_entry> rems;
+        rems.reserve(G);
+        int32_t assigned_round = 0;
+        for (size_t g = 0; g < G; ++g) {
+            const int32_t cap = cap_of(g);
+            if (group_layers[g] <= 0 || out[g] >= cap) continue;
+            const int64_t num = (int64_t) remaining * group_layers[g];
+            const int32_t add = (int32_t) std::min<int64_t>(num / active_layers, cap - out[g]);
+            out[g] += add;
+            assigned_round += add;
+            if (out[g] < cap) {
+                rems.push_back({ g, num % active_layers, group_layers[g] });
+            }
+        }
+        remaining -= assigned_round;
+        if (remaining <= 0 || rems.empty()) break;
+
+        std::sort(rems.begin(), rems.end(), [](const rem_entry & a, const rem_entry & b) {
+            if (a.rem != b.rem) return a.rem > b.rem;
+            if (a.layers != b.layers) return a.layers > b.layers;
+            return a.gid < b.gid;
+        });
+        int32_t gave = 0;
+        for (const auto & r : rems) {
+            if (remaining <= 0) break;
+            if (out[r.gid] < cap_of(r.gid)) {
+                ++out[r.gid];
+                --remaining;
+                ++gave;
+            }
+        }
+        if (gave == 0) break;
+    }
+
+    // Guarantee >= 1 chunk per eligible group when total budget allows.
+    const int32_t budget_total = (int32_t) std::min<int64_t>(total_chunks, total_cap);
+    if (budget_total >= (int32_t) eligible) {
+        for (size_t g = 0; g < G; ++g) {
+            if (group_layers[g] <= 0 || cap_of(g) <= 0 || out[g] > 0) continue;
+            size_t donor = G;
+            for (size_t d = 0; d < G; ++d) {
+                if (out[d] > 1 && (donor == G || out[d] > out[donor])) {
+                    donor = d;
+                }
+            }
+            if (donor < G) {
+                --out[donor];
+                ++out[g];
+            }
+        }
+    }
+    return out;
+}
+
+/// Select the most under-filled group (`alive < target`) for pool restore.
+/// Compares fill ratios `alive / target` using exact cross-multiplication
+/// (`a.alive * b.target < b.alive * a.target`), tie-breaking by largest deficit
+/// `(target - alive)` then smallest group id. Returns -1 if all groups are full.
+inline int32_t select_pool_group_for_restore(
+        const std::vector<int32_t> & group_alive,
+        const std::vector<int32_t> & group_target) {
+    int32_t best = -1;
+    const size_t G = std::min(group_alive.size(), group_target.size());
+    for (size_t g = 0; g < G; ++g) {
+        if (group_target[g] <= 0 || group_alive[g] >= group_target[g]) continue;
+        if (best < 0) {
+            best = (int32_t) g;
+            continue;
+        }
+        const int64_t lhs = (int64_t) group_alive[g] * group_target[(size_t) best];
+        const int64_t rhs = (int64_t) group_alive[(size_t) best] * group_target[g];
+        if (lhs != rhs) {
+            if (lhs < rhs) best = (int32_t) g;
+        } else {
+            const int32_t def_g = group_target[g] - group_alive[g];
+            const int32_t def_b = group_target[(size_t) best] - group_alive[(size_t) best];
+            if (def_g > def_b) best = (int32_t) g;
+        }
+    }
+    return best;
 }
 } // namespace llama_moe
