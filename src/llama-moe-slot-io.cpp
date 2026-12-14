@@ -2598,6 +2598,7 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
                 std::lock_guard<std::mutex> lock(st.mutex);
                 if ((size_t) c.slot < st.slot_to_expert.size() &&
                     st.slot_to_expert[(size_t) c.slot] == kSlotPending) {
+                    clear_legacy_pf_fresh(st, c.slot, false);
                     st.slot_to_expert[(size_t) c.slot] = kSlotFree;
                 }
             }

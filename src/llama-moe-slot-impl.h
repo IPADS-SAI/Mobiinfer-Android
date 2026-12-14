@@ -17,6 +17,7 @@
 #include "llama-moe-live-union.h"
 #include "llama-moe-io-admission.h"
 #include "llama-moe-prefetch-schedule.h"
+#include "llama-moe-adaptive-prefetch.h"
 #include "llama-moe-prefetch-merge.h"
 #include "llama-moe-merge-read-hardening.h"
 #include "llama-moe-merge-gate.h"
@@ -1113,6 +1114,39 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<bool> stage2_flip_pending{false};
     std::atomic<uint64_t> stage2_dsp_hits{0};
     std::atomic<uint64_t> stage2_dsp_misses{0};
+
+    // Adaptive lookahead depth controller & per-step telemetry (main thread except atomic eff_depth).
+    llama_moe::adaptive_lookahead_controller adaptive_lookahead;
+    std::atomic<int32_t> adaptive_eff_depth{0};
+    int32_t lookahead_configured_read_n = 0;
+    llama_moe::adaptive_step_telemetry step_telemetry;
+    uint64_t adaptive_prev_pf_pub = 0;
+    std::atomic<uint64_t> legacy_pf_wasted_evict{0};
+    std::atomic<uint64_t> legacy_pf_used{0};
+
+    int32_t effective_lookahead_depth() const {
+        if (!lookahead.enabled) {
+            return 0;
+        }
+        return adaptive_lookahead.enabled()
+            ? adaptive_eff_depth.load(std::memory_order_acquire)
+            : lookahead.depth;
+    }
+
+    void configure_adaptive_lookahead(int32_t configured_depth) {
+        llama_moe::adaptive_lookahead_config acfg;
+        acfg.enabled           = env.lookahead_adaptive;
+        acfg.window_steps      = env.lookahead_adaptive_window;
+        acfg.min_residency_pct = env.lookahead_adaptive_min_residency;
+        adaptive_lookahead.configure(configured_depth, acfg);
+        const int32_t eff = adaptive_lookahead.enabled() ? adaptive_lookahead.effective_depth() : configured_depth;
+        adaptive_eff_depth.store(eff, std::memory_order_release);
+        adaptive_prev_pf_pub = lookahead.n_pred_published.load(std::memory_order_relaxed);
+    }
+
+    void reset_step_telemetry(bool keep_cleared = false) {
+        step_telemetry.reset(keep_cleared);
+    }
     std::unordered_map<ggml_tensor *, ggml_tensor *> pf_route_tables;
 
     struct pf_delta_group {
@@ -1298,6 +1332,7 @@ struct llama_moe_slot_runtime::impl {
         /// 主路径命中，这里统计 worker 的产出）。
         uint64_t n_prefetch_published = 0;
         std::vector<int32_t> slot_to_expert;
+        std::vector<uint8_t> slot_pf_fresh;
         std::vector<int32_t> expert_to_slot;
         /// 逻辑 expert id -> 打包文件里的 position（identity 时是 0..n-1）。
         /// **只有文件 offset 用它**；slot/LRU/router 仍然全部用逻辑 id。
@@ -1784,9 +1819,14 @@ struct llama_moe_slot_runtime::impl {
                         moe_handoff_context context, bool success, std::exception_ptr error = {});
     lookahead_expert_prefetch::read_result install_managed_prefetch(int layer, int32_t expert, llama_moe::slot_manager::ticket request);
     void clear_layer_cache(layer_state & st);
+    void clear_legacy_pf_fresh(layer_state & st, int32_t slot, bool count_wasted) {
+        if (llama_moe::clear_legacy_pf_fresh_slot(st.slot_pf_fresh, slot, count_wasted)) {
+            legacy_pf_wasted_evict.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     int32_t claim_slot_in_window(layer_state & st, int32_t expert, bool cache_only,
                                  const moe_handoff_context * trace_context = nullptr);
-    bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot);
+    bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot, bool mark_pf_fresh = true);
 
     int prefill_warm_rows() const {
         return env.prefill_warm_rows_present ? env.prefill_warm_rows_val : (default_global ? 8 : 0);

@@ -2626,6 +2626,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_one() {
             st.protected_experts[(size_t) e] = 0;
             ++evicted;
         }
+        clear_legacy_pf_fresh(st, s, e >= 0);
         st.slot_to_expert[(size_t) s] = kSlotFree;
         st.slot_age[(size_t) s] = 0;
     }

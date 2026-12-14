@@ -724,6 +724,7 @@ int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count, bool exper
                 }
                 if (dst<0) {++dropped; continue;}
                 int old=st.slot_to_expert[(size_t)dst];
+                clear_legacy_pf_fresh(st, dst, old >= 0);
                 if (old>=0) {st.expert_to_slot[(size_t)old]=kSlotFree; ++dropped;}
                 auto & ents=window_arenas[(size_t)il]->k8_entries;
                 const auto & rgrp = chunk_pool_groups[(size_t) pool_group_of((size_t) il)];
@@ -734,6 +735,14 @@ int64_t llama_moe_slot_runtime::impl::reclaim_growth_pages(int count, bool exper
                 }
                 prewarm_placed.erase(std::remove_if(prewarm_placed.begin(),prewarm_placed.end(),
                     [&](const prewarm_place & p){return p.layer==il && p.slot==dst;}),prewarm_placed.end());
+                const bool src_fresh = (size_t) src < st.slot_pf_fresh.size() && st.slot_pf_fresh[(size_t) src] != 0;
+                clear_legacy_pf_fresh(st, src, false);
+                if (src_fresh) {
+                    if (st.slot_pf_fresh.size() < st.slot_to_expert.size()) {
+                        st.slot_pf_fresh.resize(st.slot_to_expert.size(), 0);
+                    }
+                    st.slot_pf_fresh[(size_t) dst] = 1;
+                }
                 st.slot_to_expert[(size_t)dst]=e; st.expert_to_slot[(size_t)e]=dst;
                 st.slot_age[(size_t)dst]=st.slot_age[(size_t)src]; st.slot_to_expert[(size_t)src]=kSlotFree;
                 ++moved;
@@ -1319,6 +1328,10 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         }
         lookahead.enabled = suspended_prefetch > 0;
         lookahead.window_mode = true;
+        if (lookahead.enabled) {
+            lookahead.read_n = lookahead_configured_read_n;
+        }
+        configure_adaptive_lookahead(lookahead.enabled ? lookahead.depth : 0);
         suspended_layer_width.clear();
         pressure_full_bytes = current_pressure_target();
         pressure_restore_chunks = 0;

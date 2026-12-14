@@ -70,6 +70,10 @@ static void clear_test_envs() {
         "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
         "LLAMA_MOE_LOOKAHEAD_HORIZON",
+        "LLAMA_MOE_LOOKAHEAD_ADAPTIVE",
+        "LLAMA_MOE_LOOKAHEAD_ADAPTIVE_WINDOW",
+        "LLAMA_MOE_LOOKAHEAD_ADAPTIVE_MIN_RESIDENCY",
+        "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE",
         "LLAMA_MOE_PREFILL_PREFETCH",
         "LLAMA_MOE_PREFILL_SPLIT",
         "LLAMA_MOE_PREFILL_DEC_RAM_HIT",
@@ -144,6 +148,10 @@ static void test_per_instance_isolation() {
     EXPECT_TRUE(c1.io_pool);
     EXPECT_EQ(c1.o_direct_mode, 1);
     EXPECT_EQ(c1.lookahead_horizon, 2);
+    EXPECT_TRUE(c1.lookahead_adaptive);
+    EXPECT_EQ(c1.lookahead_adaptive_window, 4);
+    EXPECT_EQ(c1.lookahead_adaptive_min_residency, 60);
+    EXPECT_TRUE(!c1.dsp_slot_map_stage2_warm_promote);
     EXPECT_TRUE(c1.prefill_dec_ram_hit);
     EXPECT_TRUE(!c1.prefill_prefetch);
     EXPECT_TRUE(c1.prewarm_pin);
@@ -157,6 +165,10 @@ static void test_per_instance_isolation() {
     set_env("LLAMA_MOE_IO_POOL", "off");
     set_env("LLAMA_MOE_O_DIRECT", "0");
     set_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "4");
+    set_env("LLAMA_MOE_LOOKAHEAD_ADAPTIVE", "0");
+    set_env("LLAMA_MOE_LOOKAHEAD_ADAPTIVE_WINDOW", "8");
+    set_env("LLAMA_MOE_LOOKAHEAD_ADAPTIVE_MIN_RESIDENCY", "80");
+    set_env("LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", "true");
     set_env("LLAMA_MOE_PREFILL_DEC_RAM_HIT", "0");
     set_env("LLAMA_MOE_PREFILL_PREFETCH", "1");
     set_env("LLAMA_MOE_PREFILL_PF_BUDGET", "off");
@@ -170,6 +182,10 @@ static void test_per_instance_isolation() {
     EXPECT_TRUE(!c2.io_pool);
     EXPECT_EQ(c2.o_direct_mode, 0);
     EXPECT_EQ(c2.lookahead_horizon, 4);
+    EXPECT_TRUE(!c2.lookahead_adaptive);
+    EXPECT_EQ(c2.lookahead_adaptive_window, 8);
+    EXPECT_EQ(c2.lookahead_adaptive_min_residency, 80);
+    EXPECT_TRUE(c2.dsp_slot_map_stage2_warm_promote);
     EXPECT_TRUE(!c2.prefill_dec_ram_hit);
     EXPECT_TRUE(c2.prefill_prefetch);
     EXPECT_TRUE(c2.prefill_pf_budget_mult == 0.0);

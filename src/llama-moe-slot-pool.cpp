@@ -1812,6 +1812,7 @@ void llama_moe_slot_runtime::impl::pool_clear_chunk_slots(layer_state & st, size
         if (e >= 0 && e < (int32_t) st.protected_experts.size()) {
             st.protected_experts[(size_t) e] = 0;
         }
+        clear_legacy_pf_fresh(st, s, e >= 0);
         st.slot_to_expert[(size_t) s] = kSlotFree;
         st.slot_age[(size_t) s] = 0;
     }
@@ -2032,6 +2033,7 @@ bool llama_moe_slot_runtime::impl::borrow_cold_slot(size_t il, int group, int & 
     const int owner = st.shared_binding_base + g;
     if (!shared.transfer(offset, owner, target.shared_binding_base + group)) return false;
     const int expert = st.slot_to_expert[(size_t) victim];
+    clear_legacy_pf_fresh(st, victim, expert >= 0);
     st.expert_to_slot[(size_t) expert] = kSlotFree;
     st.slot_to_expert[(size_t) victim] = kSlotFree;
     st.slot_age[(size_t) victim] = 0;
@@ -2098,6 +2100,7 @@ int llama_moe_slot_runtime::impl::take_cold_offer(int il, int lo, int hi, uint64
             donor.slot_age[(size_t) ds] != offer.age || donor.protected_experts[(size_t) e] ||
             donor.pinned_experts[(size_t) e] ||
             !shared->transfer(offer.offset, offer.owner, target.shared_binding_base + offer.group)) continue;
+        clear_legacy_pf_fresh(donor, ds, e >= 0);
         donor.expert_to_slot[(size_t) e] = kSlotFree;
         donor.slot_to_expert[(size_t) ds] = kSlotFree;
         donor.slot_age[(size_t) ds] = 0;
@@ -2566,6 +2569,7 @@ size_t llama_moe_slot_runtime::impl::k8_release_chunk(size_t il, int32_t chunk) 
             st.expert_to_slot[(size_t) e] = kSlotFree;
             st.protected_experts[(size_t) e] = 0;
         }
+        clear_legacy_pf_fresh(st, s, e >= 0);
         st.slot_to_expert[(size_t) s] = kSlotFree;
         st.slot_age[(size_t) s] = 0;
     }
