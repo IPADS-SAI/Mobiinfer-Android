@@ -18,7 +18,7 @@ SERIAL=${SERIAL:-${ANDROID_SERIAL:-}}
 LADDR=${LADDR:-2223}          # 本机端口
 PADDR=${PADDR:-18022}         # 手机 sshd 端口
 USER_HOST=${USER_HOST:-}      # 例如 <termux-user>@127.0.0.1
-REMOTE_ROOT=${REMOTE_ROOT:-/data/data/com.termux/files/home/moe-exp}
+REMOTE_ROOT=${REMOTE_ROOT:-/data/data/com.termux/files/home/csm/moe-exp}
 TERMUX=${TERMUX:-/data/data/com.termux/files/usr}
 PKG=${PKG:-com.termux}
 

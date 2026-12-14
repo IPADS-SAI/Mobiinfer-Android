@@ -740,7 +740,7 @@ def main() -> int:
         "-P",
         "--adb-port",
         type=int,
-        default=int(os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")),
+        default=int(os.environ.get("ANDROID_ADB_SERVER_PORT") or "5037"),
         help="ADB server port (default: $ANDROID_ADB_SERVER_PORT or 5037)",
     )
     ap.add_argument(
