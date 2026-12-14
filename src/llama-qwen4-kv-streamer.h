@@ -116,7 +116,8 @@ static inline qwen4_state_footprint qwen4_compute_footprint(
 //
 class llama_qwen4_kv_streamer {
 public:
-    static constexpr size_t kDirectAlign = 4096;
+    static constexpr size_t kDirectAlign       = 4096;
+    static constexpr size_t kQsaCacheBytesAuto = ~size_t(0);
 
     struct config {
         uint32_t    n_fa_layers        = 10;
@@ -133,6 +134,8 @@ public:
         int         interleave_kv      = -1;    // -1 = auto (LLAMA_KV_OFFLOAD_INTERLEAVE_KV or default on), 0 = split, 1 = interleaved
         uint32_t    block_tokens       = 64;    // tokens per interleaved K+V block (64 -> exact 4 KiB aligned on Qwen4 Q8_0 & F16)
         uint32_t    io_chunk_kb        = 0;     // 0 = auto (LLAMA_KV_OFFLOAD_CHUNK_KB or default 1024 KiB)
+        // Bounded RAM LRU cache for hot 64-token QSA blocks (kQsaCacheBytesAuto = consult LLAMA_QWEN4_KV_QSA_CACHE_MB, default 0; 0 = disabled):
+        size_t      qsa_block_cache_bytes = kQsaCacheBytesAuto;
     };
 
     struct layer_view {
@@ -154,6 +157,10 @@ public:
         uint64_t qsa_gather_bytes    = 0;
         uint64_t qsa_gather_us       = 0;
         uint64_t qsa_pread_syscalls  = 0;
+        uint64_t qsa_cache_hits      = 0;
+        uint64_t qsa_cache_misses    = 0;
+        uint64_t qsa_cache_bytes     = 0; // live RAM bytes currently occupied by QSA hot-block LRU cache
+        uint64_t qsa_cache_evictions = 0;
     };
 
     explicit llama_qwen4_kv_streamer(const config & cfg);
@@ -174,6 +181,19 @@ public:
     bool                interleaved_kv()  const;
     uint32_t            io_threads()      const;
     uint32_t            block_tokens()    const;
+    size_t              qsa_cache_bytes() const;
+    size_t              qsa_cache_capacity_bytes() const;
+
+    // Dynamically adjust QSA hot-block cache RAM ceiling (0 = immediately evict & disable).
+    void set_qsa_cache_bytes(size_t max_bytes);
+
+    // Immediately drop and free all cached QSA blocks (live bytes -> 0) while retaining configured budget.
+    void clear_qsa_cache();
+
+    // Invalidate cached blocks overlapping [pos_start, pos_start + n_tokens) (e.g. truncation / seq_rm / rollback).
+    void invalidate_tokens(uint32_t fa_idx, uint32_t pos_start, uint32_t n_tokens);
+    void invalidate_tokens_all_layers(uint32_t pos_start, uint32_t n_tokens);
+    void invalidate_layer(uint32_t fa_idx);
 
     // Grow host staging slots on demand when paged KV capacity expands.
     void ensure_staging_capacity(uint32_t required_tokens);

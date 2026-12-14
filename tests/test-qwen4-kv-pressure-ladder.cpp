@@ -258,6 +258,7 @@ static void reset_pressure_env() {
     unsetenv("LLAMA_KV_OFFLOAD_MIN_MB");
     unsetenv("LLAMA_KV_OFFLOAD_MIN_TOKENS");
     unsetenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS");
+    unsetenv("LLAMA_QWEN4_KV_QSA_CACHE_MB");
     unsetenv("LLAMA_KV_OFFLOAD_IDLE_COMPACT");
     unsetenv("LLAMA_KV_OFFLOAD_FORCE_MODE");
     unsetenv("LLAMA_KV_OFFLOAD_ALL_ARCH");
@@ -1390,6 +1391,161 @@ static void test_idle_evict_ensure_resident_and_failure_recovery(const std::stri
     check(count_files_in_dir(tmp_dir) == 0, "Test 13 zero leaked backing files");
 }
 
+// ---------------------------------------------------------------------------
+// Test 14: B2 QSA Hot-Block RAM LRU Cache E2E in llama_decode + Speculative Rollback
+//          Invalidation + Immediate Release to 0 Bytes under Extreme Pressure & IDLE_EVICT
+// ---------------------------------------------------------------------------
+static void test_b2_qsa_hot_block_cache_e2e_and_pressure_release(const std::string & tmp_dir) {
+    std::printf("\n=== Test 14: B2 QSA Hot-Block LRU Cache E2E + Rollback + Pressure/IDLE_EVICT Release ===\n");
+    reset_pressure_env();
+    setenv("LLAMA_QWEN4_RS", "6", 1);
+    setenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS", "24", 1);
+    setenv("LLAMA_KV_OFFLOAD_MIN_BYTES", "1024", 1);
+    setenv("LLAMA_KV_OFFLOAD_IDLE_COMPACT", "0", 1);
+
+    auto gguf_ctx = build_qwen4_gguf(/*n_layer=*/16, /*n_ctx=*/512);
+    auto model = init_cpu_model(gguf_ctx.get(), 1414);
+    check(model != nullptr, "Test 14 model init ok");
+
+    auto cparams = make_qwen4_cparams(512, GGML_TYPE_Q8_0, /*paged=*/true, /*page_size=*/64);
+    cparams.n_threads = 1;
+    cparams.n_threads_batch = 1;
+
+    std::vector<llama_token> prompt(72);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (llama_token) ((i * 29 + 11) % 126 + 1);
+    }
+
+    // 1. Compare cache=0 vs cache=4 MiB on 12 B2 decode steps + speculative multi-row verify & rollback
+    uint64_t bytes_read_no_cache = 0;
+    {
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "0", 1);
+        llama_context_ptr ctx_nocache(llama_init_from_model(model.get(), cparams));
+        llama_context_set_kv_offload_dir(ctx_nocache.get(), tmp_dir.c_str());
+        auto l0 = decode_tokens_and_get_last_logits(ctx_nocache.get(), model.get(), prompt, 0);
+        check(llama_context_kv_flash_offload(ctx_nocache.get(), false) > 0, "Test 14 cache=0 streaming enabled");
+        (void) greedy_continue(ctx_nocache.get(), model.get(), argmax_token(l0), (llama_pos) prompt.size(), 12);
+        auto * hmem = dynamic_cast<llama_memory_hybrid_idx *>(ctx_nocache->get_memory());
+        check(hmem && hmem->get_mem_attn(), "Test 14 cache=0 hybrid memory valid");
+        if (hmem && hmem->get_mem_attn()) {
+            const auto sst = hmem->get_mem_attn()->flash_streaming_stats();
+            bytes_read_no_cache = sst.qsa_gather_bytes;
+            check(sst.qsa_cache_hits == 0 && sst.qsa_cache_bytes == 0, "Test 14 cache=0 has 0 hits and 0 cache bytes");
+        }
+    }
+
+    {
+        setenv("LLAMA_QWEN4_KV_QSA_CACHE_MB", "4", 1);
+        llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cparams));
+        llama_context_ptr ctx_lru(llama_init_from_model(model.get(), cparams));
+        llama_context_set_kv_offload_dir(ctx_lru.get(), tmp_dir.c_str());
+
+        auto lref0 = decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), prompt, 0);
+        auto llru0 = decode_tokens_and_get_last_logits(ctx_lru.get(), model.get(), prompt, 0);
+        {
+            float dmax = 0.0f; double drms = 0.0;
+            compare_logits(lref0, llru0, dmax, drms);
+            check(dmax == 0.0f, "Test 14 prefill logits match 0.000e+00");
+        }
+
+        check(llama_context_kv_flash_offload(ctx_lru.get(), false) > 0, "Test 14 cache=4MB streaming enabled");
+
+        llama_pos cur_pos = (llama_pos) prompt.size();
+        llama_token next_tok = argmax_token(lref0);
+        auto [rt1, rl1] = greedy_continue(ctx_ref.get(), model.get(), next_tok, cur_pos, 12);
+        auto [lt1, ll1] = greedy_continue(ctx_lru.get(), model.get(), next_tok, cur_pos, 12);
+
+        float dmax1 = 0.0f; double drms1 = 0.0;
+        compare_logits(rl1, ll1, dmax1, drms1);
+        auto * hmem = dynamic_cast<llama_memory_hybrid_idx *>(ctx_lru->get_memory());
+        llama_kv_cache * attn_kv = hmem ? hmem->get_mem_attn() : nullptr;
+        check(attn_kv != nullptr, "Test 14 cache=4MB attn_kv valid");
+        if (attn_kv) {
+            const auto sst = attn_kv->flash_streaming_stats();
+            std::printf("  [QSA-LRU E2E] hits=%llu misses=%llu live=%.1f KiB | qsa_bytes %llu -> %llu | max_diff=%.3e\n",
+                        (unsigned long long) sst.qsa_cache_hits,
+                        (unsigned long long) sst.qsa_cache_misses,
+                        sst.qsa_cache_bytes / 1024.0,
+                        (unsigned long long) bytes_read_no_cache,
+                        (unsigned long long) sst.qsa_gather_bytes,
+                        (double) dmax1);
+            check(dmax1 == 0.0f && lt1 == rt1, "Test 14 B2 QSA hot-block LRU decode is 0.000e+00 bit-exact");
+            check(sst.qsa_cache_hits > 0, "Test 14 B2 QSA hot-block LRU recorded cache hits");
+            check(sst.qsa_cache_bytes > 0, "Test 14 B2 QSA hot-block LRU holds live cached blocks");
+            check(sst.qsa_gather_bytes < bytes_read_no_cache, "Test 14 B2 QSA hot-block LRU strictly reduced storage bytes read");
+        }
+
+        // 2. Speculative 4-token verify + partial seq_rm rollback (invalidates rolled-back cache blocks!)
+        cur_pos += 12;
+        std::vector<llama_token> spec_toks = { rt1.back(), 17, 42, 93 };
+        (void) decode_tokens_and_get_last_logits(ctx_ref.get(), model.get(), spec_toks, cur_pos);
+        (void) decode_tokens_and_get_last_logits(ctx_lru.get(), model.get(), spec_toks, cur_pos);
+        // Reject last 2 tokens and rewrite with alternate tokens
+        check(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, cur_pos + 2, -1), "Test 14 ref seq_rm ok");
+        check(llama_memory_seq_rm(llama_get_memory(ctx_lru.get()), 0, cur_pos + 2, -1), "Test 14 lru seq_rm ok");
+        auto [rt2, rl2] = greedy_continue(ctx_ref.get(), model.get(), (llama_token) 61, cur_pos + 2, 6);
+        auto [lt2, ll2] = greedy_continue(ctx_lru.get(), model.get(), (llama_token) 61, cur_pos + 2, 6);
+        float dmax2 = 0.0f; double drms2 = 0.0;
+        compare_logits(rl2, ll2, dmax2, drms2);
+        std::printf("  [QSA-LRU SpecRollback] max_diff=%.3e\n", (double) dmax2);
+        check(dmax2 == 0.0f && lt2 == rt2, "Test 14 post-rollback B2 QSA hot-block LRU decode is 0.000e+00 bit-exact");
+
+        // 3. Extreme memory pressure while streaming -> QSA hot-block cache immediately drops to 0 bytes!
+        if (attn_kv) {
+            check(attn_kv->flash_streaming_qsa_cache_bytes() > 0, "Test 14 cache populated before extreme pressure");
+        }
+        setenv("LLAMA_MOE_TEST_MEMAVAIL_KB", "400000", 1); // 390 MB < low_mb=1000
+        setenv("LLAMA_MOE_TEST_NOW_MS", "2000", 1);
+        const int64_t pressure_freed = llama_moe_pressure_step(ctx_lru.get(), 1000, 2200, 400, 500);
+        check(pressure_freed > 0, "Test 14 extreme pressure reclaimed QSA hot-block cache RAM");
+        if (attn_kv) {
+            check(attn_kv->flash_streaming_qsa_cache_bytes() == 0,
+                  "Test 14 extreme pressure released QSA hot-block cache immediately to 0 bytes");
+            check(attn_kv->flash_streaming_stats().qsa_cache_bytes == 0,
+                  "Test 14 stats.qsa_cache_bytes == 0 after extreme pressure");
+        }
+        // Further decode after pressure release stays 0.000e+00 bit-exact and does not regrow cache!
+        auto [rt3, rl3] = greedy_continue(ctx_ref.get(), model.get(), rt2.back(), cur_pos + 8, 4);
+        auto [lt3, ll3] = greedy_continue(ctx_lru.get(), model.get(), lt2.back(), cur_pos + 8, 4);
+        float dmax3 = 0.0f; double drms3 = 0.0;
+        compare_logits(rl3, ll3, dmax3, drms3);
+        check(dmax3 == 0.0f && lt3 == rt3, "Test 14 post-pressure decode remains 0.000e+00 bit-exact");
+        if (attn_kv) {
+            check(attn_kv->flash_streaming_qsa_cache_bytes() == 0,
+                  "Test 14 QSA cache stays at 0 bytes under sustained extreme pressure");
+        }
+
+        // 4. Restore -> re-enable streaming with cache warm -> IDLE_EVICT releases cache to 0 bytes immediately!
+        check(llama_context_kv_flash_restore(ctx_lru.get()), "Test 14 restore before IDLE_EVICT check ok");
+        check(llama_context_kv_flash_offload(ctx_lru.get(), false) > 0, "Test 14 re-enable streaming ok");
+        auto [rt4, rl4] = greedy_continue(ctx_ref.get(), model.get(), rt3.back(), cur_pos + 12, 3);
+        auto [lt4, ll4] = greedy_continue(ctx_lru.get(), model.get(), lt3.back(), cur_pos + 12, 3);
+        float dmax4 = 0.0f; double drms4 = 0.0;
+        compare_logits(rl4, ll4, dmax4, drms4);
+        check(dmax4 == 0.0f && lt4 == rt4, "Test 14 re-warmed QSA cache decode 0.000e+00 bit-exact");
+        if (attn_kv) {
+            check(attn_kv->flash_streaming_qsa_cache_bytes() > 0, "Test 14 QSA cache re-warmed before IDLE_EVICT");
+        }
+
+        const size_t idle_freed = llama_context_kv_flash_offload(ctx_lru.get(), /*idle_full_evict=*/true);
+        check(idle_freed > 0, "Test 14 IDLE_EVICT freed streaming + QSA cache RAM");
+        if (attn_kv) {
+            check(attn_kv->flash_streaming_qsa_cache_bytes() == 0 && attn_kv->flash_streaming_stats().qsa_cache_bytes == 0,
+                  "Test 14 IDLE_EVICT immediately zeroed QSA hot-block cache");
+        }
+
+        // Transparent auto-restore on llama_decode stays 0.000e+00 bit-exact
+        auto [rt5, rl5] = greedy_continue(ctx_ref.get(), model.get(), rt4.back(), cur_pos + 15, 3);
+        auto [lt5, ll5] = greedy_continue(ctx_lru.get(), model.get(), lt4.back(), cur_pos + 15, 3);
+        float dmax5 = 0.0f; double drms5 = 0.0;
+        compare_logits(rl5, ll5, dmax5, drms5);
+        check(dmax5 == 0.0f && lt5 == rt5, "Test 14 post-IDLE_EVICT auto-restore decode 0.000e+00 bit-exact");
+    }
+
+    reset_pressure_env();
+    check(count_files_in_dir(tmp_dir) == 0, "Test 14 zero leaked backing files");
+}
+
 int main() {
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
@@ -1417,6 +1573,7 @@ int main() {
         test_concurrent_stats_polling_stress(tmp_dir);
         test_chunked_flash_streaming_transfer_lossless(tmp_dir);
         test_idle_evict_ensure_resident_and_failure_recovery(tmp_dir);
+        test_b2_qsa_hot_block_cache_e2e_and_pressure_release(tmp_dir);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;
