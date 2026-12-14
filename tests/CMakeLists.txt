@@ -471,6 +471,13 @@ add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
 target_include_directories(test-moe-memory-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
 llama_test(test-moe-memory-plan)
 
+if (UNIX)
+    add_executable(test-android-env-guard test-android-env-guard.cpp)
+    target_include_directories(test-android-env-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    llama_test(test-android-env-guard)
+    set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
+endif()
+
 add_executable(test-sched-graph-cache test-sched-graph-cache.cpp)
 target_link_libraries(test-sched-graph-cache PRIVATE ggml)
 llama_test(test-sched-graph-cache)
