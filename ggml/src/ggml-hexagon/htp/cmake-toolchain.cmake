@@ -142,8 +142,18 @@ else()
     message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
 endif()
 
+# Forward LTO and XQF codegen flags to the linker driver so eld runs LTO codegen
+# with the same target attributes and XQF compliance (-mllvm -enable-xqf-gen=true
+# on v79+) as the compile step. Backend -mllvm options are not encoded in LLVM
+# bitcode; omitting them at link time silently disables XQF compliance during LTO.
+set(_HTP_LD_LTO_FLAGS)
+if (_HTP_LTO_CFLAG)
+    set(_HTP_LD_LTO_FLAGS "${_HTP_LTO_CFLAG} ${XQF_ARGS}")
+endif()
+
 set(PIC_SHARED_LD_FLAGS
     ${ARCH_FLAGS}
+    ${_HTP_LD_LTO_FLAGS}
     -G0
     -fpic
     -Wl,-Bsymbolic
