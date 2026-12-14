@@ -6283,8 +6283,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             }
         }
 
-        // Tier 2: Qwen4 Flash KV priority offload (STRICTLY BEFORE MoE expert slot shrink!)
+        // Tier 2: Hybrid GDN (Qwen4 / Qwen3.5) Flash KV priority offload (STRICTLY BEFORE MoE expert slot shrink!)
         const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
+                (model.arch == LLM_ARCH_QWEN35MOE) ||
+                (model.arch == LLM_ARCH_QWEN35) ||
                 kv_pressure_env_flag("LLAMA_KV_OFFLOAD_ALL_ARCH", false);
         if (arch_eligible && memory && !memory->is_evicted()) {
             bool want_idle_evict = false;

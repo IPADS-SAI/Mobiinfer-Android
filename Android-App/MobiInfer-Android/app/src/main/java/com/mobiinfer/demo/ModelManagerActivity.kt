@@ -448,7 +448,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
         when {
             PrefillProgress.isUltraLongContext(tokens) -> {
-                val peakGb = PrefillProgress.estimatedQwen4PeakKvMb(tokens) / 1024.0
+                val modelId = LlamaEngine.getSelectedModel(this).id
+                val peakGb = PrefillProgress.estimatedUltraLongPeakKvMb(tokens, modelId) / 1024.0
                 kvHintView.text = getString(R.string.context_size_ultra_long_hint, peakGb)
                 kvHintView.visibility = View.VISIBLE
             }

@@ -9,14 +9,17 @@ import org.junit.Test
 class PrefillProgressAndLongContextTest {
 
     @Test
-    fun qwen4Unlocks128kWhileOtherHybridGdnStay32kAndLegacyCapped() {
+    fun qwen4AndQwen35Unlock128kWhileOtherHybridGdnStay32kAndLegacyCapped() {
         val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
 
-        val qwen4UltraIds = listOf(
+        val ultraLongIds = listOf(
             "qwen4-35b-a3b-q2k",
-            "qwen4-35b-a3b"
+            "qwen4-35b-a3b",
+            "qwen35-35b-a3b",
+            "qwen35-35b-a3b-q2k",
+            "qwen35-35b-a3b-q3km"
         )
-        for (id in qwen4UltraIds) {
+        for (id in ultraLongIds) {
             val m = requireNotNull(modelsById[id]) { "Missing model $id" }
             assertTrue("$id should be hybrid GDN", m.isHybridGdn)
             assertTrue("$id should unlock ultra-long 128K context", m.supportsUltraLongContext)
@@ -28,9 +31,6 @@ class PrefillProgressAndLongContextTest {
         }
 
         val hybrid32kIds = listOf(
-            "qwen35-35b-a3b",
-            "qwen35-35b-a3b-q2k",
-            "qwen35-35b-a3b-q3km",
             "sage-a1.5",
             "q2k-full"
         )
@@ -106,8 +106,18 @@ class PrefillProgressAndLongContextTest {
         // Qwen4 peak KV estimate: ~765 MiB @ 64K, ~1530 MiB @ 128K
         val kv64k = PrefillProgress.estimatedQwen4PeakKvMb(65536)
         val kv128k = PrefillProgress.estimatedQwen4PeakKvMb(131072)
-        assertTrue("64K KV estimate ($kv64k MiB) should be ~765 MiB", kv64k in 750..780)
-        assertTrue("128K KV estimate ($kv128k MiB) should be ~1530 MiB", kv128k in 1510..1550)
+        assertTrue("64K Qwen4 KV estimate ($kv64k MiB) should be ~765 MiB", kv64k in 750..780)
+        assertTrue("128K Qwen4 KV estimate ($kv128k MiB) should be ~1530 MiB", kv128k in 1510..1550)
+
+        // Qwen3.5 peak KV estimate (no indexer-K): ~680 MiB @ 64K, ~1360 MiB @ 128K
+        val q35Kv64k = PrefillProgress.estimatedQwen35PeakKvMb(65536)
+        val q35Kv128k = PrefillProgress.estimatedQwen35PeakKvMb(131072)
+        assertEquals(680, q35Kv64k)
+        assertEquals(1360, q35Kv128k)
+        assertEquals(q35Kv64k, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "qwen35-35b-a3b-q2k"))
+        assertEquals(q35Kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen35-35b-a3b"))
+        assertEquals(kv64k, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "qwen4-35b-a3b-q2k"))
+        assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b"))
     }
 
     @Test

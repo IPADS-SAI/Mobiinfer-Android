@@ -913,11 +913,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     MoeMemoryProbe probe{};
     probe.budget_mb = memory_budget_mb;
     probe.context_size = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    const bool ultra_long_ctx_model = qwen4 || qwen35;
     if (low_vmem && probe.context_size > 4096) {
         LOGw("MoE runtime: clamping context_size %d -> 4096 on low-VMEM Hexagon device", probe.context_size);
         probe.context_size = 4096;
-    } else if (!qwen4 && probe.context_size > 32768) {
-        LOGw("MoE runtime: clamping context_size %d -> 32768 (64K-128K is only unlocked for Qwen4)",
+    } else if (!ultra_long_ctx_model && probe.context_size > 32768) {
+        LOGw("MoE runtime: clamping context_size %d -> 32768 (64K-128K is only unlocked for Qwen4 / Qwen3.5)",
              probe.context_size);
         probe.context_size = 32768;
     } else if (probe.context_size > 131072) {

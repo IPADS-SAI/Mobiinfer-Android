@@ -613,6 +613,106 @@ static void test_qwen4_64k_128k_paged() {
     }
 }
 
+static void test_qwen35_64k_128k_paged() {
+    // 16 GB Qwen3.5 Q2_K elastic + paged KV + Q8_0 KV @ 32K, 64K, 128K:
+    // - 4K remains F16 non-paged with unchanged W (zero regression).
+    // - 16K/32K/64K/128K use Q8_0 + paged KV; elastic chunk_paging caps working-set
+    //   budget at 32K so short/medium turns keep a wide MoE decode window (W >= 132, K=4).
+    const auto p4k_base = moe_plan_memory(make_qwen35(10200, 16, 310378496LL, 1295504224LL, /*elastic=*/true));
+    for (int ctx : { 32768, 65536, 131072 }) {
+        auto p = make_qwen35(10200, 16, 310378496LL, 1295504224LL, /*elastic=*/true);
+        p.context_size = ctx;
+        p.kv_q8_0 = true;
+        p.kv_paged = true;
+        p.draft_swa = false;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.kv_q8_0 && plan.ubatch == 256 && plan.chunk.k == 4 && plan.total_slots >= 132,
+              "Qwen3.5 Q2_K 16G elastic paged %dK: u=%d K=%d W=%d", ctx / 1024, plan.ubatch, plan.chunk.k, plan.total_slots);
+        CHECK(plan.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen3.5 Q2_K 16G elastic paged %dK within 10.2 GB (est=%.2f GB)", ctx / 1024, plan.estimated_bytes / 1e9);
+        // Elastic paged working set stays identical across 32K/64K/128K (554 MiB extra_ctx)
+        CHECK(plan.extra_ctx_bytes == 554LL * kMiB,
+              "Qwen3.5 Q2_K elastic paged %dK extra_ctx=%.1f MiB (expected 554.0 MiB)",
+              ctx / 1024, plan.extra_ctx_bytes / (double) kMiB);
+    }
+
+    // 32K Q8_0 + paged vs F16 non-paged: Q8_0 saves exactly 300 MiB and preserves more MoE slots W
+    {
+        auto p_f16 = make_qwen35(10200, 16, 310378496LL, 1295504224LL, /*elastic=*/true);
+        p_f16.context_size = 32768;
+        p_f16.kv_q8_0 = false;
+        p_f16.kv_paged = false;
+        auto p_q8 = p_f16;
+        p_q8.kv_q8_0 = true;
+        p_q8.kv_paged = true;
+        const auto plan_f16 = moe_plan_memory(p_f16);
+        const auto plan_q8  = moe_plan_memory(p_q8);
+        CHECK(plan_f16.extra_ctx_bytes - plan_q8.extra_ctx_bytes == 300LL * kMiB,
+              "Qwen3.5 32K Q8_0 saves exact 300 MiB vs F16 (got %.1f MiB)",
+              (plan_f16.extra_ctx_bytes - plan_q8.extra_ctx_bytes) / (double) kMiB);
+        CHECK(plan_q8.total_slots > plan_f16.total_slots && plan_q8.total_slots <= p4k_base.total_slots,
+              "Qwen3.5 32K Q8_0 W=%d > F16 W=%d (4K=%d)",
+              plan_q8.total_slots, plan_f16.total_slots, p4k_base.total_slots);
+    }
+
+    // 12 GB Qwen3.5 Q2_K elastic + paged KV @ 64K / 128K: safe K=4 chunk geometry
+    for (int ctx : { 65536, 131072 }) {
+        auto p = make_qwen35(8500, 12, 310378496LL, 1295504224LL, /*elastic=*/true);
+        p.context_size = ctx;
+        p.kv_q8_0 = true;
+        p.kv_paged = true;
+        const auto plan = moe_plan_memory(p);
+        CHECK(plan.chunk.k == 4 && plan.total_slots >= 100 && plan.estimated_bytes <= 8500LL * kDecMB,
+              "Qwen3.5 Q2_K 12G elastic paged %dK: K=%d W=%d est=%.2f GB",
+              ctx / 1024, plan.chunk.k, plan.total_slots, plan.estimated_bytes / 1e9);
+    }
+
+    // Non-elastic 16 GB Qwen3.5 Q2_K @ 64K / 128K paged KV:
+    // server-context.cpp caps non-SWA DSpark draft at 32K (320 MiB max), so extra_ctx must
+    // NOT over-reserve 640-1280 MiB for draft KV!
+    {
+        auto p64 = make_qwen35(10200, 16, 310378496LL, 1295504224LL, /*elastic=*/false);
+        p64.context_size = 65536;
+        p64.kv_q8_0 = true;
+        p64.kv_paged = true;
+        const auto plan64 = moe_plan_memory(p64);
+        // Target 64K Q8_0 = 680 MiB + Draft 32K F16 = 320 MiB - Base 4K = 120 MiB -> 880 MiB KV + 30 MiB mask = 910 MiB
+        CHECK(plan64.extra_ctx_bytes == 910LL * kMiB,
+              "Qwen3.5 64K non-elastic Q8_0+paged extra_ctx=%.1f MiB (expected 910.0 MiB)",
+              plan64.extra_ctx_bytes / (double) kMiB);
+        CHECK(plan64.total_slots >= 136 && plan64.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen3.5 64K non-elastic Q8_0+paged W=%d est=%.2f GB",
+              plan64.total_slots, plan64.estimated_bytes / 1e9);
+
+        auto p128 = p64;
+        p128.context_size = 131072;
+        const auto plan128 = moe_plan_memory(p128);
+        // Target 128K Q8_0 = 1360 MiB + Draft 32K F16 = 320 MiB - Base 4K = 120 MiB -> 1560 MiB KV + 62 MiB mask = 1622 MiB
+        CHECK(plan128.extra_ctx_bytes == 1622LL * kMiB,
+              "Qwen3.5 128K non-elastic Q8_0+paged extra_ctx=%.1f MiB (expected 1622.0 MiB)",
+              plan128.extra_ctx_bytes / (double) kMiB);
+        CHECK(plan128.total_slots >= 120 && plan128.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen3.5 128K non-elastic Q8_0+paged W=%d est=%.2f GB",
+              plan128.total_slots, plan128.estimated_bytes / 1e9);
+    }
+
+    // Qwen3.5 Q3_K_M & Q4_K_M @ 64K/128K elastic Q8_0+paged stay valid within 16 GB budget
+    {
+        auto q3 = make_qwen35(10200, 16, 430000000LL, 1550000000LL, /*elastic=*/true);
+        q3.context_size = 131072; q3.kv_q8_0 = true; q3.kv_paged = true;
+        auto q4 = make_qwen35(10200, 16, 545000000LL, 1800000000LL, /*elastic=*/true);
+        q4.context_size = 131072; q4.kv_q8_0 = true; q4.kv_paged = true;
+        const auto pq3 = moe_plan_memory(q3);
+        const auto pq4 = moe_plan_memory(q4);
+        CHECK(pq3.chunk.k == 4 && pq3.cache_slots >= 8 && pq3.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen3.5 Q3_K_M 16G 128K elastic: K=%d W=%d est=%.2f GB",
+              pq3.chunk.k, pq3.total_slots, pq3.estimated_bytes / 1e9);
+        CHECK(pq4.chunk.k == 4 && pq4.cache_slots >= 8 && pq4.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen3.5 Q4_K_M 16G 128K elastic: K=%d W=%d est=%.2f GB",
+              pq4.chunk.k, pq4.total_slots, pq4.estimated_bytes / 1e9);
+    }
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
@@ -620,6 +720,7 @@ int main() {
     test_monotonicity_and_special_models();
     test_mixed_quant_bundle();
     test_qwen4_64k_128k_paged();
+    test_qwen35_64k_128k_paged();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
