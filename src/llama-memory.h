@@ -145,6 +145,8 @@ struct llama_memory_i {
     virtual bool     is_evicted()         const { return false; }
     // monotonically incremented whenever backing buffers are released or reallocated
     virtual uint64_t buffer_generation()  const { return 0; }
+    // monotonically incremented whenever clear() or full seq_rm(-1, -1, -1) invalidates state
+    virtual uint64_t clear_generation()   const { return 0; }
 
     //
     // state write/read

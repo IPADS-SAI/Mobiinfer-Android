@@ -79,6 +79,7 @@ public:
     bool     ensure_buffers()           override;
     bool     is_evicted()         const override;
     uint64_t buffer_generation()  const override;
+    uint64_t clear_generation()   const override;
 
     // state write/load
 

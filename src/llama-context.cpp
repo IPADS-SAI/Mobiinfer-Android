@@ -6,7 +6,9 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-moe-slot.h"
 #include "llama-model.h"
@@ -18,6 +20,7 @@
 #include "q4-hc-norm-probe.h"
 #include "q4-fa-numerics.h"
 
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -26,6 +29,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <unistd.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -542,6 +546,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (!kv_pressure.idle_file_path.empty()) {
+        std::remove(kv_pressure.idle_file_path.c_str());
+        kv_pressure.idle_file_path.clear();
+    }
     if (sched) {
         if (moe_slots) {
             // Finish reads from the slot runtime before releasing its context lease.
@@ -590,12 +598,18 @@ uint32_t llama_context::elastic_compute_cap() const {
     return (uint32_t) val;
 }
 
-void llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks) {
+size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks) {
     if (!elastic_compute_grown && elastic_compute_lent_bytes == 0) {
-        return;
+        return 0;
     }
     synchronize();
+    size_t compute_before = 0;
     if (sched) {
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (backend) {
+                compute_before += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            }
+        }
         graph_cache_clear();
         const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
         sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
@@ -604,15 +618,28 @@ void llama_context::shrink_elastic_compute(const char * reason, bool restore_chu
     } else {
         graph_cache_invalidate();
     }
+    size_t compute_after = 0;
+    if (sched) {
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (backend) {
+                compute_after += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            }
+        }
+    }
+    const size_t compute_freed = compute_before > compute_after ? compute_before - compute_after : 0;
     const size_t lent = elastic_compute_lent_bytes;
     elastic_compute_lent_bytes = 0;
     elastic_compute_grown = false;
     if (restore_chunks && lent > 0 && moe_slots) {
         const size_t restored = moe_slots->restore_window_slabs(lent);
-        LLAMA_LOG_INFO("%s: elastic compute shrink (%s, restored %.1f / %.1f MiB to chunk_paging)\n",
-                __func__, reason, restored / (1024.0 * 1024.0), lent / (1024.0 * 1024.0));
+        LLAMA_LOG_INFO("%s: elastic compute shrink (%s, compute_freed=%.1f MiB, restored %.1f / %.1f MiB to chunk_paging)\n",
+                __func__, reason, compute_freed / (1024.0 * 1024.0),
+                restored / (1024.0 * 1024.0), lent / (1024.0 * 1024.0));
+        return compute_freed > restored ? compute_freed - restored : 0;
     } else {
-        LLAMA_LOG_INFO("%s: elastic compute shrink (%s)\n", __func__, reason);
+        LLAMA_LOG_INFO("%s: elastic compute shrink (%s, compute_freed=%.1f MiB)\n",
+                __func__, reason, compute_freed / (1024.0 * 1024.0));
+        return compute_freed;
     }
 }
 
@@ -1914,6 +1941,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     fw_probe_guard fw_guard(fw_probe, fw_probe_sync, moe_slots.get(), &sched,
                             (int) ubatch.n_tokens, (int) gtype);
 
+    llama_kv_cache * stream_kv = get_attn_kv_cache();
+    const bool kv_streaming_now = stream_kv && stream_kv->is_flash_streaming();
+    const uint32_t stream_n_live_before = kv_streaming_now ? stream_kv->get_used_cells_max_p1() : 0;
+
     if (mctx) {
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
@@ -1922,6 +1953,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+        if (memory) {
+            const uint64_t mem_gen_after = memory->buffer_generation();
+            if (mem_gen_after != mem_buf_gen_prev) {
+                graph_cache_invalidate();
+                mem_buf_gen_prev = mem_gen_after;
+            }
         }
     }
 
@@ -2123,6 +2161,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // graph can touch it.  No-op when the env gate is off.
     q4rsdump::check_pending("pre_compute");
 
+    ggml_backend_sched_eval_callback active_cb = cparams.cb_eval;
+    void * active_cb_ud = cparams.cb_eval_user_data;
+
     if (model.arch == LLM_ARCH_QWEN4EXP && cparams.cb_eval == q4_target_split_fence) {
         const char * scope = std::getenv("LLAMA_Q4_TARGET_SYNC_SCOPE");
         const int mode = scope && std::strcmp(scope, "3") == 0 ? 3 :
@@ -2141,8 +2182,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                                (mode == 3 && ubatch.n_tokens <= 8));
         // Set this for every graph, including reuse and transitions back to
         // wide prefill. Keep cparams (and all non-automatic callbacks) intact.
-        ggml_backend_sched_set_eval_callback(sched.get(), guarded ? cparams.cb_eval : nullptr,
-                                            cparams.cb_eval_user_data);
+        active_cb = guarded ? cparams.cb_eval : nullptr;
+        ggml_backend_sched_set_eval_callback(sched.get(), active_cb, active_cb_ud);
         if (const char * dir = std::getenv("LLAMA_Q4_TARGET_SYNC_DIR"); dir && *dir) {
             char path[1024];const int n = std::snprintf(path,sizeof(path),"%s/q4-target-sync.jsonl",dir);
             if (n < 0 || size_t(n) >= sizeof(path)) throw std::runtime_error("target sync trace path too long");
@@ -2155,13 +2196,153 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    struct kv_stream_cb_ctx {
+        llama_kv_cache *                 kv      = nullptr;
+        ggml_backend_sched_eval_callback prev_cb = nullptr;
+        void *                           prev_ud = nullptr;
+    };
+    struct kv_stream_hook_guard {
+        ggml_backend_sched_t             sched   = nullptr;
+        llama_kv_cache *                 kv      = nullptr;
+        ggml_backend_sched_eval_callback prev_cb = nullptr;
+        void *                           prev_ud = nullptr;
+        bool                             active  = false;
+
+        void install(ggml_backend_sched_t s, llama_kv_cache * k,
+                     ggml_backend_sched_eval_callback cb, void * cb_ud,
+                     ggml_backend_sched_eval_callback old_cb, void * old_ud) {
+            sched   = s;
+            kv      = k;
+            prev_cb = old_cb;
+            prev_ud = old_ud;
+            ggml_backend_sched_set_eval_callback(sched, cb, cb_ud);
+            active  = true;
+        }
+
+        void release() {
+            if (active) {
+                if (kv) {
+                    kv->stream_end_ubatch();
+                }
+                if (sched) {
+                    ggml_backend_sched_set_eval_callback(sched, prev_cb, prev_ud);
+                }
+                active = false;
+            }
+        }
+
+        ~kv_stream_hook_guard() {
+            release();
+        }
+    };
+    auto kv_stream_eval_cb = [](ggml_tensor * t, bool ask, void * ud) -> bool {
+        auto parse_layer_suffix = [](const char * s, int32_t & out_il) -> bool {
+            if (!s || *s < '0' || *s > '9') {
+                return false;
+            }
+            char * end = nullptr;
+            const long v = std::strtol(s, &end, 10);
+            if (end == s || *end != '\0' || v < 0 || v > std::numeric_limits<int32_t>::max()) {
+                return false;
+            }
+            out_il = (int32_t) v;
+            return true;
+        };
+        auto * ctx = static_cast<kv_stream_cb_ctx *>(ud);
+        if (ctx && ctx->kv && ctx->kv->stream_has_io_error()) {
+            return false;
+        }
+        if (t && ctx && ctx->kv) {
+            int32_t il = -1;
+            if (std::strncmp(t->name, "Qcur-", 5) == 0 && parse_layer_suffix(t->name + 5, il)) {
+                if (ctx->kv->has_layer_id(il) && !ctx->kv->stream_is_b2_layer(il) && !ctx->kv->stream_is_pre_done(il)) {
+                    if (ask) {
+                        return true;
+                    }
+                    if (!ctx->kv->stream_on_pre_attn(il)) {
+                        return false;
+                    }
+                    if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
+                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                    }
+                    return true;
+                }
+            } else if (std::strncmp(t->name, "indexer_top_k-", 14) == 0 && parse_layer_suffix(t->name + 14, il)) {
+                if (ctx->kv->stream_is_b2_layer(il)) {
+                    if (ask) {
+                        return true;
+                    }
+                    if (!ctx->kv->stream_on_qsa_topk(il, t)) {
+                        return false;
+                    }
+                    if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
+                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                    }
+                    return true;
+                }
+            } else if ((std::strncmp(t->name, "kqv_out-", 8) == 0 && parse_layer_suffix(t->name + 8, il)) ||
+                       (std::strncmp(t->name, "attn_pregate-", 13) == 0 && parse_layer_suffix(t->name + 13, il))) {
+                if (ctx->kv->has_layer_id(il) && !ctx->kv->stream_is_post_done(il)) {
+                    if (ask) {
+                        return true;
+                    }
+                    if (!ctx->kv->stream_on_post_attn(il)) {
+                        return false;
+                    }
+                    if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
+                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                    }
+                    return true;
+                }
+            }
+        }
+        return ctx && ctx->prev_cb ? ctx->prev_cb(t, ask, ctx->prev_ud) : false;
+    };
+
+    kv_stream_cb_ctx stream_cb_ctx{ stream_kv, active_cb, active_cb_ud };
+    kv_stream_hook_guard stream_guard;
+    if (kv_streaming_now && mctx) {
+        const llama_kv_cache::slot_info * sinfo_ptr = nullptr;
+        if (auto * mhyb = dynamic_cast<llama_memory_hybrid_context *>(mctx)) {
+            if (mhyb->get_attn()) {
+                sinfo_ptr = &mhyb->get_attn()->get_current_sinfo();
+            }
+        } else if (auto * mkv = dynamic_cast<llama_kv_cache_context *>(mctx)) {
+            sinfo_ptr = &mkv->get_current_sinfo();
+        }
+        if (sinfo_ptr) {
+            uint32_t qsa_min_tokens = 16384u;
+            if (const char * env_qsa = std::getenv("LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS"); env_qsa && *env_qsa) {
+                const long v = std::strtol(env_qsa, nullptr, 10);
+                if (v > 0) {
+                    qsa_min_tokens = (uint32_t) v;
+                }
+            }
+            stream_kv->stream_begin_ubatch(*sinfo_ptr, stream_n_live_before, res->get_gf(),
+                    ubatch.n_tokens, qsa_min_tokens, model.hparams);
+            if (stream_kv->stream_has_io_error()) {
+                stream_kv->stream_end_ubatch();
+                LLAMA_LOG_ERROR("%s: failed to initialize Flash KV stream for ubatch\n", __func__);
+                if (elastic_compute_grown) {
+                    shrink_elastic_compute("stream_begin_failed", /*restore_chunks=*/true);
+                }
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+            stream_guard.install(sched.get(), stream_kv, kv_stream_eval_cb, &stream_cb_ctx, active_cb, active_cb_ud);
+        }
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+    const bool stream_err = stream_guard.active && stream_kv->stream_has_io_error();
+    stream_guard.release();
+    if (status != GGML_STATUS_SUCCESS || stream_err) {
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d)\n",
+                __func__, status, stream_err ? 1 : 0);
         if (elastic_compute_grown) {
             shrink_elastic_compute("graph_compute_failed", /*restore_chunks=*/true);
         }
-        ret = status;
+        ret = stream_err ? GGML_STATUS_FAILED : status;
         return nullptr;
     }
 
@@ -2614,6 +2795,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
     output_swaps.clear();
+
+    if (!ensure_kv_resident_from_idle_offload()) {
+        LLAMA_LOG_ERROR("%s: failed to restore idle-offloaded KV state before decode\n", __func__);
+        return -2;
+    }
 
     if (memory && memory->is_evicted()) {
         if (!memory->ensure_buffers()) {
@@ -4516,6 +4702,9 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     }
 
     if (memory != nullptr) {
+        if (!ensure_kv_resident_from_idle_offload()) {
+            throw std::runtime_error("failed to restore idle-offloaded KV state before state_write");
+        }
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
     }
@@ -4560,6 +4749,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        if (!ensure_kv_resident_from_idle_offload()) {
+            throw std::runtime_error("failed to restore idle-offloaded KV state before state_seq_write");
+        }
         memory->state_write(io, seq_id, flags);
     }
 
@@ -5156,30 +5348,732 @@ size_t llama_context::moe_restore_window_slabs(size_t target_bytes) {
     return moe_slots->restore_window_slabs(target_bytes);
 }
 
-int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
-    if (!moe_slots || moe_slots->decode_in_flight()) {
+namespace {
+static bool kv_pressure_env_flag(const char * name, bool default_val) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) {
+        return default_val;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
+        std::strcmp(v, "yes") == 0 || std::strcmp(v, "on") == 0) {
+        return true;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+        std::strcmp(v, "no") == 0 || std::strcmp(v, "off") == 0) {
+        return false;
+    }
+    return std::atoi(v) != 0;
+}
+
+static int64_t kv_pressure_now_us() {
+    if (const char * v = std::getenv("LLAMA_MOE_TEST_NOW_MS"); v && *v) {
+        char * end = nullptr;
+        const long long ms = std::strtoll(v, &end, 10);
+        if (end && !*end) {
+            return (int64_t) ms * 1000;
+        }
+    }
+    return (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static long kv_pressure_read_avail_kb() {
+    if (const char * v = std::getenv("LLAMA_MOE_TEST_MEMAVAIL_KB"); v && *v) {
+        char * end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end && !*end) {
+            return n;
+        }
+    }
+    FILE * f = std::fopen("/proc/meminfo", "r");
+    if (!f) {
+        return -1;
+    }
+    char line[128];
+    long avail_kb = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        long kb = 0;
+        if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
+            avail_kb = kb;
+            break;
+        }
+    }
+    std::fclose(f);
+    return avail_kb;
+}
+
+static size_t kv_memory_live_bytes(const llama_memory_i * mem) {
+    if (!mem) {
         return 0;
     }
-    if (elastic_compute_grown) {
-        shrink_elastic_compute("pressure_step", /*restore_chunks=*/false);
+    size_t total = 0;
+    for (const auto & kv : mem->memory_breakdown()) {
+        total += kv.second;
     }
-    static const bool timing = [] {
-        const char * v = std::getenv("LLAMA_MOE_TIMING");
-        return v && *v && *v != '0';
-    }();
-    const int64_t t0 = timing ? (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
+    return total;
+}
+
+static std::atomic<uint64_t> g_kv_offload_file_seq{ 1 };
+} // namespace
+
+llama_kv_cache * llama_context::get_attn_kv_cache() const {
+    if (!memory) {
+        return nullptr;
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return hyb->get_mem_attn();
+    }
+    return dynamic_cast<llama_kv_cache *>(memory.get());
+}
+
+std::string llama_context::resolve_kv_offload_dir() const {
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        if (!kv_pressure.offload_dir.empty()) {
+            return kv_pressure.offload_dir;
+        }
+    }
+    if (const char * env_dir = std::getenv("LLAMA_KV_OFFLOAD_DIR"); env_dir && *env_dir) {
+        return std::string(env_dir);
+    }
+    if (const char * tmp = std::getenv("TMPDIR"); tmp && *tmp) {
+        return std::string(tmp);
+    }
+    return "/tmp";
+}
+
+void llama_context::set_kv_offload_dir(const char * dir) {
+    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+    kv_pressure.offload_dir = (dir && *dir) ? std::string(dir) : std::string();
+}
+
+void llama_context::set_pressure_idle(bool idle) {
+    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+    kv_pressure.pressure_idle = idle;
+}
+
+void llama_context::set_moe_pressure_test_delegate(moe_pressure_test_delegate delegate) {
+    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+    kv_pressure.moe_test_delegate = std::move(delegate);
+}
+
+size_t llama_context::sync_live_kv_offload_state() {
+    llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+    size_t stored_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        mode_cur     = kv_pressure.mode;
+        stored_bytes = kv_pressure.offloaded_bytes;
+    }
+    if (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+        const llama_kv_cache * attn_kv = get_attn_kv_cache();
+        if (!attn_kv || !attn_kv->is_flash_streaming()) {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
+            kv_pressure.offloaded_bytes = 0;
+            if (kv_pressure.last_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+            }
+            return 0;
+        }
+        const size_t live_saved = attn_kv->flash_streaming_saved_bytes();
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.offloaded_bytes = live_saved;
+        return live_saved;
+    }
+    if (mode_cur == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
+        if (memory && !memory->is_evicted()) {
+            std::string stale_path;
+            {
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                stale_path                  = std::move(kv_pressure.idle_file_path);
+                kv_pressure.idle_file_path.clear();
+                kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
+                kv_pressure.offloaded_bytes = 0;
+                if (kv_pressure.last_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                    kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+                }
+            }
+            if (!stale_path.empty()) {
+                std::remove(stale_path.c_str());
+            }
+            return 0;
+        }
+        return stored_bytes;
+    }
+    return 0;
+}
+
+bool llama_context::is_tier3_moe_shrunk() const {
+    if (moe_slots) {
+        const size_t full   = moe_slots->pressure_full_bytes();
+        const size_t mapped = moe_slots->chunk_paging_mapped_bytes();
+        const size_t cur    = mapped > 0 ? mapped : moe_slots->decode_window_bytes();
+        return full > 0 && cur < full;
+    }
+    std::function<bool()> fn;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        fn = kv_pressure.moe_test_delegate.is_shrunk;
+    }
+    if (fn) {
+        return fn();
+    }
+    return false;
+}
+
+int64_t llama_context::run_tier3_moe_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
+    if (moe_slots) {
+        return moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms);
+    }
+    std::function<int64_t(int32_t, int32_t, int32_t, int32_t)> fn;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        fn = kv_pressure.moe_test_delegate.step;
+    }
+    if (fn) {
+        return fn(low_mb, high_mb, need_mb, cooldown_ms);
+    }
+    return 0;
+}
+
+bool llama_context::ensure_kv_resident_from_idle_offload() {
+    llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+    uint64_t saved_clear_gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        mode_cur        = kv_pressure.mode;
+        saved_clear_gen = kv_pressure.offload_clear_gen;
+    }
+    if (mode_cur != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
+        return true;
+    }
+    if (memory && (!memory->is_evicted() || memory->clear_generation() != saved_clear_gen)) {
+        // User cleared or externally reloaded memory while idle-evicted: discard the stale Flash snapshot.
+        std::string stale_path;
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            stale_path                  = std::move(kv_pressure.idle_file_path);
+            kv_pressure.idle_file_path.clear();
+            kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
+            kv_pressure.offloaded_bytes = 0;
+            if (kv_pressure.last_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+            }
+        }
+        if (!stale_path.empty()) {
+            std::remove(stale_path.c_str());
+        }
+        return true;
+    }
+    return kv_flash_restore();
+}
+
+size_t llama_context::kv_flash_offload(bool idle_full_evict) {
+    if (!memory) {
+        return 0;
+    }
     synchronize();
-    const int64_t t1 = timing ? (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
-    const int64_t rc = moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms);
-    if (timing) {
-        const int64_t t2 = (int64_t) (std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-        fprintf(stderr, "PRESSURE-TIME sync_ms=%.3f step_ms=%.3f total_ms=%.3f delta=%lld\n",
-                (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (t2 - t0) / 1000.0, (long long) rc);
+    const size_t live_prev_offloaded = sync_live_kv_offload_state();
+
+    const std::string dir = resolve_kv_offload_dir();
+    const uint64_t seq    = g_kv_offload_file_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string sep = (!dir.empty() && dir.back() == '/') ? "" : "/";
+
+    llama_kv_offload_mode cur_mode = LLAMA_KV_OFFLOAD_MODE_NONE;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        cur_mode = kv_pressure.mode;
     }
-    return rc;
+
+    if (idle_full_evict) {
+        if (cur_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT || memory->is_evicted()) {
+            return 0;
+        }
+        llama_kv_cache * attn_kv = get_attn_kv_cache();
+        const size_t live_before = kv_memory_live_bytes(memory.get()) +
+                (attn_kv ? attn_kv->flash_streaming_host_bytes() : 0);
+        if (live_before == 0) {
+            return 0;
+        }
+        const std::string path = dir + sep + "llama_kv_idle_" + std::to_string((long long) getpid()) +
+                "_" + std::to_string((unsigned long long) seq) + ".bin";
+        const bool compact_recr = kv_pressure_env_flag("LLAMA_KV_OFFLOAD_IDLE_COMPACT", true);
+        const llama_state_seq_flags flags =
+                LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS |
+                (compact_recr ? LLAMA_STATE_SEQ_FLAGS_COMPACT_RECURRENT : 0u);
+        size_t written = 0;
+        try {
+            written = state_seq_save_file(/*seq_id=*/ -1, path.c_str(), nullptr, 0, flags);
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("%s: Tier 2 idle Flash KV offload failed at '%s': %s\n",
+                    __func__, path.c_str(), e.what());
+            std::remove(path.c_str());
+            return 0;
+        }
+        if (written == 0 || !memory->is_evicted()) {
+            std::remove(path.c_str());
+            return 0;
+        }
+        std::string old_idle_path;
+        const size_t total_offloaded = live_prev_offloaded + live_before;
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            if (!kv_pressure.idle_file_path.empty() && kv_pressure.idle_file_path != path) {
+                old_idle_path = std::move(kv_pressure.idle_file_path);
+            }
+            kv_pressure.idle_file_path    = path;
+            kv_pressure.mode              = LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT;
+            kv_pressure.offloaded_bytes   = total_offloaded;
+            kv_pressure.offload_clear_gen = memory->clear_generation();
+        }
+        if (!old_idle_path.empty()) {
+            std::remove(old_idle_path.c_str());
+        }
+        graph_cache_invalidate();
+        mem_buf_gen_prev = memory->buffer_generation();
+        LLAMA_LOG_INFO("%s: Tier 2 idle Flash KV offload succeeded (freed=%.2f MiB, total_offloaded=%.2f MiB, "
+                       "file=%.2f MiB, compact=%d, path=%s)\n",
+                       __func__, live_before / (1024.0 * 1024.0),
+                       total_offloaded / (1024.0 * 1024.0),
+                       written / (1024.0 * 1024.0), compact_recr ? 1 : 0, path.c_str());
+        return live_before;
+    }
+
+    // Active inference mode: activate 2-slot double-buffered Flash KV streamer on Full-Attn KV cache
+    if (cur_mode != LLAMA_KV_OFFLOAD_MODE_NONE || memory->is_evicted()) {
+        return 0;
+    }
+    llama_kv_cache * attn_kv = get_attn_kv_cache();
+    if (!attn_kv || !attn_kv->can_enable_flash_streaming()) {
+        return 0;
+    }
+    const std::string path = dir + sep + "llama_kv_stream_" + std::to_string((long long) getpid()) +
+            "_" + std::to_string((unsigned long long) seq) + ".bin";
+    const size_t saved = attn_kv->enable_flash_streaming(path);
+    if (saved == 0) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_STREAMING;
+        kv_pressure.offloaded_bytes = saved;
+    }
+    graph_cache_invalidate();
+    mem_buf_gen_prev = memory->buffer_generation();
+    return saved;
+}
+
+bool llama_context::kv_flash_restore() {
+    (void) sync_live_kv_offload_state();
+    llama_kv_offload_mode cur_mode = LLAMA_KV_OFFLOAD_MODE_NONE;
+    std::string idle_path;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        cur_mode  = kv_pressure.mode;
+        idle_path = kv_pressure.idle_file_path;
+    }
+    if (cur_mode == LLAMA_KV_OFFLOAD_MODE_NONE) {
+        return true;
+    }
+    if (!memory) {
+        return false;
+    }
+    synchronize();
+
+    if (cur_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+        llama_kv_cache * attn_kv = get_attn_kv_cache();
+        if (!attn_kv) {
+            return false;
+        }
+        if (!attn_kv->disable_flash_streaming()) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
+            kv_pressure.offloaded_bytes = 0;
+        }
+        graph_cache_invalidate();
+        mem_buf_gen_prev = memory->buffer_generation();
+        return true;
+    }
+
+    if (cur_mode == LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT) {
+        if (idle_path.empty()) {
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t n_tok_dummy = 0;
+        size_t n_read = 0;
+        try {
+            n_read = state_seq_load_file(/*seq_id=*/ -1, idle_path.c_str(),
+                    nullptr, 0, &n_tok_dummy, /*flags=*/ 0);
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: failed to reload idle Flash KV state from '%s': %s\n",
+                    __func__, idle_path.c_str(), e.what());
+            return false;
+        }
+        if (n_read == 0 || memory->is_evicted()) {
+            LLAMA_LOG_ERROR("%s: reload of idle Flash KV state returned 0 bytes from '%s'\n",
+                    __func__, idle_path.c_str());
+            return false;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        LLAMA_LOG_INFO("%s: restored idle Flash KV state (file=%.2f MiB, ram=%.2f MiB, elapsed=%.2f ms)\n",
+                __func__, n_read / (1024.0 * 1024.0),
+                kv_memory_live_bytes(memory.get()) / (1024.0 * 1024.0), ms);
+        std::remove(idle_path.c_str());
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.idle_file_path.clear();
+            kv_pressure.mode            = LLAMA_KV_OFFLOAD_MODE_NONE;
+            kv_pressure.offloaded_bytes = 0;
+        }
+        graph_cache_invalidate();
+        mem_buf_gen_prev = memory->buffer_generation();
+        return true;
+    }
+
+    return true;
+}
+
+llama_pressure_stats llama_context::get_pressure_stats() const {
+    llama_pressure_stats st{};
+    llama_kv_offload_mode mode_snap = LLAMA_KV_OFFLOAD_MODE_NONE;
+    std::function<std::pair<int32_t, int32_t>()> slots_fn;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        mode_snap                  = kv_pressure.mode;
+        st.pressure_tier           = kv_pressure.last_tier;
+        st.kv_offload_mode         = (int32_t) mode_snap;
+        st.kv_trimmed_bytes        = kv_pressure.kv_trimmed_total;
+        st.kv_offloaded_bytes      = kv_pressure.offloaded_bytes;
+        st.last_kv_trimmed_bytes   = kv_pressure.last_kv_trimmed;
+        st.last_kv_offloaded_bytes = kv_pressure.last_kv_offloaded;
+        st.last_moe_freed_bytes    = kv_pressure.last_moe_freed;
+        st.last_step_us            = kv_pressure.last_step_us;
+        slots_fn                   = kv_pressure.moe_test_delegate.slots;
+    }
+
+    if (moe_slots) {
+        const int32_t max_w = moe_slots->decode_window();
+        const size_t full   = moe_slots->pressure_full_bytes();
+        const size_t mapped = moe_slots->chunk_paging_mapped_bytes();
+        const size_t cur    = mapped > 0 ? mapped : moe_slots->decode_window_bytes();
+        st.moe_window_slots_max = max_w;
+        if (full > 0 && max_w > 0) {
+            st.moe_window_slots_cur = (int32_t) std::llround((double) max_w * (double) std::min(cur, full) / (double) full);
+        } else {
+            st.moe_window_slots_cur = max_w;
+        }
+    } else if (slots_fn) {
+        const auto p = slots_fn();
+        st.moe_window_slots_cur = p.first;
+        st.moe_window_slots_max = p.second;
+    }
+
+    const llama_kv_cache * attn_kv = get_attn_kv_cache();
+    if (attn_kv) {
+        if (mode_snap == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+            if (attn_kv->is_flash_streaming()) {
+                // Always report live post-growth savings while streaming is active.
+                st.kv_offloaded_bytes = attn_kv->flash_streaming_saved_bytes();
+            } else {
+                st.kv_offload_mode    = LLAMA_KV_OFFLOAD_MODE_NONE;
+                st.kv_offloaded_bytes = 0;
+                if (st.pressure_tier == LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
+                    st.pressure_tier = LLAMA_PRESSURE_TIER_NONE;
+                }
+            }
+        }
+        const auto sst = attn_kv->flash_streaming_stats();
+        st.streamer_prefetch_io_us    = sst.prefetch_io_us;
+        st.streamer_acquire_stall_us  = sst.acquire_stall_us;
+        st.streamer_qsa_gather_us     = sst.qsa_gather_us;
+        st.streamer_bytes_read        = sst.prefetch_bytes + sst.qsa_gather_bytes;
+        st.streamer_prefetch_reqs     = sst.prefetch_reqs;
+        st.streamer_qsa_gather_calls  = sst.qsa_gather_calls;
+    } else if (mode_snap == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
+        st.kv_offload_mode    = LLAMA_KV_OFFLOAD_MODE_NONE;
+        st.kv_offloaded_bytes = 0;
+    }
+    return st;
+}
+
+int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms) {
+    if (low_mb <= 0 || high_mb <= low_mb) {
+        return 0;
+    }
+    if (moe_slots && moe_slots->decode_in_flight()) {
+        return 0;
+    }
+    bool has_test_step = false;
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        has_test_step = (bool) kv_pressure.moe_test_delegate.step;
+    }
+    const bool has_tier3 = (moe_slots != nullptr) || has_test_step;
+    if (!has_tier3 && !memory) {
+        return 0;
+    }
+
+    const auto wall_t0 = std::chrono::steady_clock::now();
+    const bool kv_first = kv_pressure_env_flag("LLAMA_KV_FIRST_PRESSURE", true);
+    if (!kv_first) {
+        if (!has_tier3) {
+            return 0;
+        }
+        if (elastic_compute_grown) {
+            shrink_elastic_compute("pressure_step", /*restore_chunks=*/false);
+        }
+        synchronize();
+        const int64_t rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
+        const bool shrunk_now = is_tier3_moe_shrunk();
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.last_kv_trimmed   = 0;
+            kv_pressure.last_kv_offloaded = 0;
+            kv_pressure.last_moe_freed    = rc > 0 ? (uint64_t) rc : 0;
+            kv_pressure.last_tier         = rc > 0 ? LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK :
+                                            (shrunk_now ? LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK : LLAMA_PRESSURE_TIER_NONE);
+            kv_pressure.last_step_us      = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - wall_t0).count();
+        }
+        return rc;
+    }
+
+    const long avail_kb = kv_pressure_read_avail_kb();
+    if (avail_kb < 0) {
+        return 0;
+    }
+    const int64_t now_us   = kv_pressure_now_us();
+    const int64_t avail_mb = avail_kb / 1024;
+    const int64_t restore_high_mb = (int64_t) high_mb + std::max(0, need_mb);
+
+    // Refresh live streaming/evicted state before making tier decisions.
+    const size_t live_offloaded = sync_live_kv_offload_state();
+
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.last_kv_trimmed   = 0;
+        kv_pressure.last_kv_offloaded = 0;
+        kv_pressure.last_moe_freed    = 0;
+    }
+
+    auto finish = [&](int64_t delta) -> int64_t {
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.last_step_us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - wall_t0).count();
+        }
+        if (delta != 0) {
+            const auto st = get_pressure_stats();
+            LLAMA_LOG_INFO("pressure-ladder: avail=%lldMB low=%d high=%d need=%d tier=%d mode=%d "
+                           "delta=%lld kv_trim=%zu kv_offload=%zu moe_freed=%zu moe_slots=%d/%d "
+                           "step_ms=%.2f streamer(io_us=%llu stall_us=%llu qsa_us=%llu read_bytes=%llu)\n",
+                           (long long) avail_mb, low_mb, high_mb, need_mb,
+                           st.pressure_tier, st.kv_offload_mode, (long long) delta,
+                           (size_t) st.last_kv_trimmed_bytes, (size_t) st.kv_offloaded_bytes,
+                           (size_t) st.last_moe_freed_bytes,
+                           st.moe_window_slots_cur, st.moe_window_slots_max,
+                           st.last_step_us / 1000.0,
+                           (unsigned long long) st.streamer_prefetch_io_us,
+                           (unsigned long long) st.streamer_acquire_stall_us,
+                           (unsigned long long) st.streamer_qsa_gather_us,
+                           (unsigned long long) st.streamer_bytes_read);
+        }
+        return delta;
+    };
+
+    // ------------------------------------------------------------------
+    // SHRINK PATH (avail_mb < low_mb): Strict Tier 1 -> Tier 2 -> Tier 3
+    // ------------------------------------------------------------------
+    if (avail_mb < low_mb) {
+        kv_pressure.kv_restore_high_since_us = 0;
+        synchronize();
+
+        const size_t deficit_bytes = (size_t) ((int64_t) low_mb * 1024 - avail_kb) * 1024ULL;
+
+        // Tier 1: Lossless zero-slowdown reclaim (elastic compute buffer + unused paged KV pages)
+        size_t tier1_compute_freed = 0;
+        if (elastic_compute_grown) {
+            tier1_compute_freed = shrink_elastic_compute("pressure_step_tier1", /*restore_chunks=*/false);
+        }
+        size_t tier1_kv_freed = 0;
+        if (memory && !memory->is_evicted()) {
+            tier1_kv_freed = memory->trim();
+        }
+        const size_t tier1_freed = tier1_compute_freed + tier1_kv_freed;
+        if (tier1_freed > 0) {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.kv_trimmed_total += tier1_kv_freed;
+            kv_pressure.last_kv_trimmed   = tier1_kv_freed;
+            kv_pressure.last_tier         = LLAMA_PRESSURE_TIER_KV_TRIM;
+        }
+        if (tier1_freed > 0 && tier1_freed >= deficit_bytes) {
+            // Tier 1 completely satisfied memory deficit: 0% decode slowdown, MoE slots untouched!
+            return finish((int64_t) tier1_freed);
+        }
+
+        // Tier 2: Qwen4 Flash KV priority offload (STRICTLY BEFORE MoE expert slot shrink!)
+        const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
+                kv_pressure_env_flag("LLAMA_KV_OFFLOAD_ALL_ARCH", false);
+        if (arch_eligible && memory && !memory->is_evicted()) {
+            bool want_idle_evict = false;
+            llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+            {
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                want_idle_evict = kv_pressure.pressure_idle;
+                mode_cur        = kv_pressure.mode;
+            }
+            if (const char * fm = std::getenv("LLAMA_KV_OFFLOAD_FORCE_MODE"); fm && *fm) {
+                if (std::strcmp(fm, "idle") == 0) {
+                    want_idle_evict = true;
+                } else if (std::strcmp(fm, "streaming") == 0) {
+                    want_idle_evict = false;
+                }
+            }
+
+            const bool can_try_tier2 = want_idle_evict
+                ? (mode_cur != LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT)
+                : (mode_cur == LLAMA_KV_OFFLOAD_MODE_NONE);
+
+            if (can_try_tier2) {
+                size_t min_bytes = 32ULL * 1024ULL * 1024ULL; // default 32 MiB
+                if (const char * eb = std::getenv("LLAMA_KV_OFFLOAD_MIN_BYTES"); eb && *eb) {
+                    const long long v = std::strtoll(eb, nullptr, 10);
+                    if (v >= 0) min_bytes = (size_t) v;
+                } else if (const char * em = std::getenv("LLAMA_KV_OFFLOAD_MIN_MB"); em && *em) {
+                    const long long v = std::strtoll(em, nullptr, 10);
+                    if (v >= 0) min_bytes = (size_t) v * 1024ULL * 1024ULL;
+                }
+                uint32_t min_tokens = 2048u;
+                if (const char * et = std::getenv("LLAMA_KV_OFFLOAD_MIN_TOKENS"); et && *et) {
+                    const long v = std::strtol(et, nullptr, 10);
+                    if (v >= 0) min_tokens = (uint32_t) v;
+                }
+
+                llama_kv_cache * attn_kv = get_attn_kv_cache();
+                const uint32_t n_kv_live = attn_kv ? attn_kv->get_used_cells_max_p1() : 0;
+                const size_t reclaimable = want_idle_evict
+                    ? (kv_memory_live_bytes(memory.get()) + (attn_kv ? attn_kv->flash_streaming_host_bytes() : 0))
+                    : (attn_kv ? attn_kv->estimate_flash_streaming_savings() : 0);
+
+                const bool meets_threshold = reclaimable > 0 &&
+                        (reclaimable >= min_bytes || n_kv_live >= min_tokens);
+
+                if (meets_threshold) {
+                    const size_t tier2_freed = kv_flash_offload(want_idle_evict);
+                    if (tier2_freed > 0) {
+                        {
+                            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                            kv_pressure.last_kv_offloaded = tier2_freed;
+                            kv_pressure.last_tier         = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;
+                        }
+                        // Return before Tier 3 so MoE expert slots remain 100% protected!
+                        return finish((int64_t) (tier1_freed + tier2_freed));
+                    }
+                    LLAMA_LOG_WARN("%s: Tier 2 Flash KV offload (%s) unavailable/failed; falling back to Tier 3 MoE shrink\n",
+                            __func__, want_idle_evict ? "idle" : "streaming");
+                }
+            }
+        }
+
+        // Tier 3: MoE expert slot shrink (LAST RESORT when Tier 1 + Tier 2 are exhausted/ineligible/failed)
+        const int64_t moe_rc = has_tier3 ? run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
+        if (moe_rc > 0) {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.last_moe_freed = (uint64_t) moe_rc;
+            kv_pressure.last_tier      = LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK;
+        }
+        return finish((int64_t) tier1_freed + moe_rc);
+    }
+
+    // ------------------------------------------------------------------
+    // RESTORE PATH (avail_mb >= high_mb + need_mb):
+    // Strict reverse order: MoE expert slots FIRST, Flash KV SECOND!
+    // ------------------------------------------------------------------
+    if (avail_mb >= restore_high_mb) {
+        synchronize();
+
+        // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery)
+        const bool moe_shrunk_before = is_tier3_moe_shrunk();
+        if (has_tier3) {
+            const int64_t moe_rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
+            if (moe_rc < 0) {
+                kv_pressure.kv_restore_high_since_us = 0;
+                const bool shrunk_after = is_tier3_moe_shrunk();
+                {
+                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    if (shrunk_after) {
+                        kv_pressure.last_tier = LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK;
+                    } else if (kv_pressure.mode != LLAMA_KV_OFFLOAD_MODE_NONE) {
+                        kv_pressure.last_tier = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;
+                    } else {
+                        kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+                    }
+                }
+                return finish(moe_rc);
+            }
+            if (moe_shrunk_before || is_tier3_moe_shrunk()) {
+                // MoE is still below full capacity (e.g., waiting for cooldown): do NOT restore KV ahead of MoE!
+                kv_pressure.kv_restore_high_since_us = 0;
+                return finish(0);
+            }
+        }
+
+        // Step R2: MoE slots are at 100% full capacity — now restore Flash KV back into RAM if headroom allows
+        llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            mode_cur = kv_pressure.mode;
+        }
+        if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE) {
+            const size_t restore_bytes = live_offloaded;
+            const int64_t reserve_kb = restore_high_mb * 1024;
+            const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
+            if (avail_kb < reserve_kb + need_kv_kb) {
+                kv_pressure.kv_restore_high_since_us = 0;
+                return finish(0);
+            }
+            const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
+            if (cooldown_us > 0) {
+                if (kv_pressure.kv_restore_high_since_us == 0) {
+                    kv_pressure.kv_restore_high_since_us = now_us;
+                    return finish(0);
+                }
+                if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
+                    return finish(0);
+                }
+            }
+            if (kv_flash_restore()) {
+                kv_pressure.kv_restore_high_since_us = 0;
+                {
+                    std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+                }
+                return finish(-(int64_t) restore_bytes);
+            }
+            kv_pressure.kv_restore_high_since_us = 0;
+            return finish(0);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(pressure_stats_mu);
+            kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
+        }
+        return finish(0);
+    }
+
+    // Hysteresis band (low_mb <= avail_mb < high_mb + need_mb): preserve existing pool pre-grow / idle pool trim
+    kv_pressure.kv_restore_high_since_us = 0;
+    if (moe_slots) {
+        synchronize();
+        return finish(moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms));
+    }
+    return finish(0);
 }
 
 uint64_t llama_context::moe_layer_generation(int32_t layer) const {
@@ -5278,6 +6172,30 @@ size_t llama_moe_restore_window_slabs(llama_context * ctx, size_t target_bytes) 
 int64_t llama_moe_pressure_step(llama_context * ctx, int32_t low_mb, int32_t high_mb,
                                 int32_t need_mb, int32_t cooldown_ms) {
     return ctx ? ctx->moe_pressure_step(low_mb, high_mb, need_mb, cooldown_ms) : 0;
+}
+
+void llama_context_set_kv_offload_dir(llama_context * ctx, const char * dir) {
+    if (ctx) {
+        ctx->set_kv_offload_dir(dir);
+    }
+}
+
+void llama_context_set_pressure_idle(llama_context * ctx, bool idle) {
+    if (ctx) {
+        ctx->set_pressure_idle(idle);
+    }
+}
+
+llama_pressure_stats llama_context_get_pressure_stats(const llama_context * ctx) {
+    return ctx ? ctx->get_pressure_stats() : llama_pressure_stats{};
+}
+
+size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict) {
+    return ctx ? ctx->kv_flash_offload(idle_full_evict) : 0;
+}
+
+bool llama_context_kv_flash_restore(llama_context * ctx) {
+    return ctx ? ctx->kv_flash_restore() : false;
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {

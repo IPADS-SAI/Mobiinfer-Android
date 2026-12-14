@@ -2541,6 +2541,7 @@ class LlamaEngine private constructor(
     private external fun nativePressureHandledAtMs(): Long
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
+    private external fun nativeSetCacheDir(cacheDir: String)
 
     private fun nativeErrorSuffix(): String {
         if (!nativeLoaded) return ""
@@ -2571,6 +2572,7 @@ class LlamaEngine private constructor(
 
                 System.loadLibrary("mobiinfer")
                 init(nativeLibDir, allowHtp = !isMediaTekDevice())
+                runCatching { nativeSetCacheDir(context.cacheDir.absolutePath) }
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
@@ -3172,10 +3174,14 @@ class LlamaEngine private constructor(
         val poolBytes = result[4]
         val fullBytes = result[5]
         val generation = result[6]
+        val kvTrimmedBytes = if (result.size >= 10) result[7] else 0L
+        val kvOffloadedBytes = if (result.size >= 10) result[8] else 0L
+        val pressureTier = if (result.size >= 10) result[9] else 0L
         Log.i(TAG, "MoE pressure step id=${request.id} epoch=${request.epoch} " +
             "reason=${request.reason} attempts=${request.attempts} queued_ms=$queuedMs " +
-            "executed=$executed busy=$busy delta_bytes=$deltaBytes window_bytes=$windowBytes " +
-            "pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation")
+            "executed=$executed busy=$busy tier=$pressureTier delta_bytes=$deltaBytes " +
+            "kv_trimmed_bytes=$kvTrimmedBytes kv_offloaded_bytes=$kvOffloadedBytes " +
+            "window_bytes=$windowBytes pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation")
         if (busy) {
             MoeMemoryPressure.requeue(request)
         }
@@ -3226,7 +3232,13 @@ class LlamaEngine private constructor(
         coResidentWatchJob = CoroutineScope(Dispatchers.IO).launch {
             var lastWindowBytes = -1L
             var lastFullBytes = -1L
+            var lastKvOffloadedBytes = -1L
+            var lastPressureTier = 0L
             var sawInferenceActive = false
+            var shrinkExhausted = false
+            var shrinkBackoffMs = 0L
+            var shrinkBackoffUntilMs = 0L
+            var growBackoffUntilMs = 0L
             while (isActive && nativeModelReady && elasticCoResident && isElasticResizeEnabled(context)) {
                 delay(100L)
                 if (inferenceActive) {
@@ -3235,18 +3247,35 @@ class LlamaEngine private constructor(
                 }
                 if (sawInferenceActive) {
                     // Refresh snapshot after decode finishes so idle regrowth can see
-                    // cache reductions performed on the decode worker thread.
+                    // cache reductions or KV offload performed on the decode worker thread.
                     sawInferenceActive = false
                     lastWindowBytes = -1L
                     lastFullBytes = -1L
+                    lastKvOffloadedBytes = -1L
+                    shrinkExhausted = false
+                    shrinkBackoffMs = 0L
+                    shrinkBackoffUntilMs = 0L
+                    growBackoffUntilMs = 0L
                 }
                 val availMb = readMemAvailableMb()
                 if (availMb < 0) continue
-                val needShrink = availMb < PRESSURE_LOW_MB && lastWindowBytes != 0L
-                val needGrow = availMb >= PRESSURE_HIGH_MB + PRESSURE_NEED_MB &&
-                    (lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
-                if (!needShrink && !needGrow) continue
                 val nowMs = System.nanoTime() / 1_000_000L
+                if (availMb >= PRESSURE_LOW_MB) {
+                    shrinkExhausted = false
+                    shrinkBackoffMs = 0L
+                    shrinkBackoffUntilMs = 0L
+                }
+                if (availMb < PRESSURE_HIGH_MB + PRESSURE_NEED_MB) {
+                    growBackoffUntilMs = 0L
+                }
+                val needShrink = availMb < PRESSURE_LOW_MB &&
+                    !shrinkExhausted &&
+                    nowMs >= shrinkBackoffUntilMs &&
+                    (lastWindowBytes != 0L || lastPressureTier < 2L)
+                val needGrow = availMb >= PRESSURE_HIGH_MB + PRESSURE_NEED_MB &&
+                    nowMs >= growBackoffUntilMs &&
+                    (lastKvOffloadedBytes != 0L || lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
+                if (!needShrink && !needGrow) continue
                 val res = withContext(llamaDispatcher) {
                     if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
                     runCatching {
@@ -3261,15 +3290,45 @@ class LlamaEngine private constructor(
                 } ?: continue
                 if (res.size >= 7) {
                     if (res[0] != 0L) {
+                        val prevTier = lastPressureTier
                         lastWindowBytes = res[3]
                         lastFullBytes = res[5]
-                        if (res[2] != 0L) {
-                            Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb " +
-                                "delta_bytes=${res[2]} window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
+                        if (res.size >= 10) {
+                            lastKvOffloadedBytes = res[8]
+                            lastPressureTier = res[9]
+                        } else {
+                            lastKvOffloadedBytes = 0L
                         }
-                        if (res[5] <= 0L) {
-                            // full_bytes <= 0 means no elastic MoE window is active (e.g. dense
-                            // or non-elastic paged-KV model); stop polling after the trim step.
+                        if (res[2] != 0L) {
+                            val kvTrim = if (res.size >= 10) res[7] else 0L
+                            val kvOff = if (res.size >= 10) res[8] else 0L
+                            val tier = if (res.size >= 10) res[9] else 0L
+                            Log.i(TAG, "MoE co-resident 100ms watcher: avail_mb=$availMb tier=$tier " +
+                                "delta_bytes=${res[2]} kv_trim=$kvTrim kv_offload=$kvOff " +
+                                "window_bytes=${res[3]} full_bytes=${res[5]} gen=${res[6]}")
+                        }
+                        if (needShrink) {
+                            if (res[2] == 0L && lastPressureTier <= prevTier) {
+                                shrinkBackoffMs = if (shrinkBackoffMs <= 0L) 2000L else minOf(5000L, shrinkBackoffMs * 2L)
+                                shrinkBackoffUntilMs = nowMs + shrinkBackoffMs
+                                if (shrinkBackoffMs >= 5000L) {
+                                    shrinkExhausted = true
+                                }
+                            } else {
+                                shrinkBackoffMs = 0L
+                                shrinkBackoffUntilMs = 0L
+                                shrinkExhausted = false
+                            }
+                        } else if (needGrow) {
+                            growBackoffUntilMs = if (res[2] == 0L) {
+                                nowMs + PRESSURE_COOLDOWN_MS + 100L
+                            } else {
+                                0L
+                            }
+                        }
+                        if (res[5] <= 0L && lastKvOffloadedBytes <= 0L) {
+                            // full_bytes <= 0 and no offloaded KV means no elastic MoE window
+                            // or Flash KV offload is active; stop polling after the trim step.
                             break
                         }
                     } else if (res[1] == 0L) {
@@ -3313,23 +3372,45 @@ class LlamaEngine private constructor(
             var result = runCatching {
                 nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, nowMs)
             }.getOrNull() ?: return@launch
-            // On foreground resume / post-generate, the first call above arms the
-            // sustained-high cooldown timer (pressure_high_since_us) and returns delta=0.
-            // Follow up once after PRESSURE_COOLDOWN_MS so standalone regrow completes
-            // immediately while idle without waiting for the next prompt.
-            if (!coResident && result.size >= 7 && result[2] == 0L && result[5] > 0L && result[3] < result[5]) {
-                delay(PRESSURE_COOLDOWN_MS + 100L)
-                if (!nativeModelReady || inferenceActive || elasticCoResident || !isElasticResizeEnabled(context)) {
-                    return@launch
+            val logResult: (LongArray) -> Unit = { r ->
+                if (r.size >= 7 && r[2] != 0L) {
+                    val kvTrim = if (r.size >= 10) r[7] else 0L
+                    val kvOff = if (r.size >= 10) r[8] else 0L
+                    val tier = if (r.size >= 10) r[9] else 0L
+                    Log.i(TAG, "MoE elastic check ($tag, coResident=$coResident): tier=$tier " +
+                        "delta_bytes=${r[2]} kv_trim=$kvTrim kv_offload=$kvOff " +
+                        "window_bytes=${r[3]} full_bytes=${r[5]} gen=${r[6]}")
                 }
-                val retryMs = System.nanoTime() / 1_000_000L
-                result = runCatching {
-                    nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, retryMs)
-                }.getOrNull() ?: return@launch
             }
-            if (result.size >= 7 && result[2] != 0L) {
-                Log.i(TAG, "MoE elastic check ($tag, coResident=$coResident): " +
-                    "delta_bytes=${result[2]} window_bytes=${result[3]} full_bytes=${result[5]} gen=${result[6]}")
+            logResult(result)
+            // On foreground resume / post-generate, multi-stage reverse restore
+            // (MoE chunks first, then Flash KV back to RAM) needs bounded follow-up
+            // steps separated by PRESSURE_COOLDOWN_MS so standalone regrow completes
+            // fully while idle instead of stopping halfway.
+            if (!coResident && result.size >= 7) {
+                var zeroDeltaStreak = if (result[2] == 0L) 1 else 0
+                val maxSteps = 8
+                for (step in 1..maxSteps) {
+                    val moeShrunk = result[5] > 0L && result[3] < result[5]
+                    val hasOffloadedKv = result.size >= 10 && result[8] > 0L
+                    if (!moeShrunk && !hasOffloadedKv) {
+                        break
+                    }
+                    if (zeroDeltaStreak >= 2) {
+                        break
+                    }
+                    delay(PRESSURE_COOLDOWN_MS + 100L)
+                    if (!nativeModelReady || inferenceActive || elasticCoResident || !isElasticResizeEnabled(context)) {
+                        return@launch
+                    }
+                    val retryMs = System.nanoTime() / 1_000_000L
+                    result = runCatching {
+                        nativePressureStep(lowMb, highMb, needMb, PRESSURE_COOLDOWN_MS, retryMs)
+                    }.getOrNull() ?: return@launch
+                    if (result.size < 7) break
+                    logResult(result)
+                    zeroDeltaStreak = if (result[2] == 0L) zeroDeltaStreak + 1 else 0
+                }
             }
         }
     }

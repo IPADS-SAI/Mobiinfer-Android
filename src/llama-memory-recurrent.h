@@ -58,6 +58,7 @@ public:
     bool     ensure_buffers()           override;
     bool     is_evicted()         const override;
     uint64_t buffer_generation()  const override;
+    uint64_t clear_generation()   const override;
 
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
@@ -148,8 +149,9 @@ private:
     };
     std::vector<ctx_buf_entry> ctxs_bufs;
 
-    bool     evicted = false;
-    uint64_t buf_gen = 0;
+    bool     evicted   = false;
+    uint64_t buf_gen   = 0;
+    uint64_t clear_gen = 0;
 
     size_t total_size() const;
 

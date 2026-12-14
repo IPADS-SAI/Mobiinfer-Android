@@ -51,6 +51,8 @@ static std::string join(const std::vector<T> &values, const std::string &delim) 
 // 8 Elite (SM8750) keeping two. Overridable with MOBIINFER_HTP_SESSIONS.
 static int g_htp_sessions = 2;
 
+extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
+
 // Minimal copies of the Hexagon SDK fastrpc structs (remote.h) needed to issue
 // FASTRPC_GET_DOMAINS. Kept local so this file needs no SDK include path.
 namespace htp_probe {
@@ -1479,6 +1481,8 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     auto *context = llama_init_from_model(g_model, ctx_params);
     if (context == nullptr) {
         LOGe("%s: llama_new_context_with_model() returned null)", __func__);
+    } else {
+        mobiinfer_apply_kv_offload_dir(context);
     }
     return context;
 }
@@ -2974,6 +2978,36 @@ static std::atomic<bool>    g_pressure_pending{false};
 static std::atomic<int64_t> g_pressure_handled_ms{0};
 static std::atomic<bool>    g_pressure_co_resident{false};
 static std::atomic<int64_t> g_pressure_last_poll_ms{0};
+static std::atomic<int64_t> g_pressure_shrink_backoff_until_ms{0};
+static std::atomic<int32_t> g_pressure_shrink_backoff_ms{0};
+static std::atomic<int32_t> g_pressure_shrink_backoff_pos_max{-1};
+static std::atomic<int64_t> g_pressure_grow_backoff_until_ms{0};
+
+static std::mutex  g_kv_offload_cache_dir_mtx;
+static std::string g_kv_offload_cache_dir;
+
+extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx) {
+    if (!ctx) return;
+    // Explicit LLAMA_KV_OFFLOAD_DIR env takes precedence over app cache dir.
+    if (const char * env_dir = std::getenv("LLAMA_KV_OFFLOAD_DIR"); env_dir && *env_dir) {
+        return;
+    }
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
+        dir = g_kv_offload_cache_dir;
+    }
+    if (!dir.empty()) {
+        llama_context_set_kv_offload_dir(ctx, dir.c_str());
+    }
+}
+
+static void reset_pressure_poll_backoff() {
+    g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_release);
+    g_pressure_shrink_backoff_ms.store(0, std::memory_order_release);
+    g_pressure_shrink_backoff_pos_max.store(-1, std::memory_order_release);
+    g_pressure_grow_backoff_until_ms.store(0, std::memory_order_release);
+}
 
 static int32_t read_proc_memavailable_mb() {
     FILE * f = std::fopen("/proc/meminfo", "r");
@@ -3016,6 +3050,7 @@ extern "C" void mobiinfer_pressure_set_elastic(int active) {
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         g_pressure_elastic_active.store(on, std::memory_order_release);
         g_pressure_last_poll_ms.store(0, std::memory_order_release);
+        reset_pressure_poll_backoff();
         if (!on && !g_pressure_kv_paged_active.load(std::memory_order_acquire)) {
             g_pressure_async_ms = 0;
             g_pressure_sync_pending = false;
@@ -3090,6 +3125,11 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     int32_t cooldown = 500;
     int64_t requested = 0;
 
+    int32_t avail_mb = -1;
+    int64_t poll_now_ms = 0;
+    llama_pressure_stats pstats_pre{};
+    int32_t kv_pos_max_pre = -1;
+
     if (!g_pressure_pending.load(std::memory_order_acquire)) {
         if (!elastic_on) {
             return 0;
@@ -3097,16 +3137,16 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         // Active throttled MemAvailable check (100 ms interval, ~40 us procfs read).
         // Never calls llama_synchronize(ctx) unless a watermark is actually crossed,
         // keeping steady-state decode overhead strictly near zero while still catching
-        // foreground co-residency pressure (e.g. Genshin) even if Android never sends
-        // onTrimMemory(), and regrowing automatically once RAM frees up.
-        const int64_t now_ms = pressure_steady_ms();
+        // foreground co-residency pressure even if Android never sends onTrimMemory(),
+        // and regrowing automatically once RAM frees up.
+        poll_now_ms = pressure_steady_ms();
         const int64_t last_ms = g_pressure_last_poll_ms.load(std::memory_order_relaxed);
-        if (last_ms > 0 && now_ms - last_ms < 100) {
+        if (last_ms > 0 && poll_now_ms - last_ms < 100) {
             return 0;
         }
-        g_pressure_last_poll_ms.store(now_ms, std::memory_order_relaxed);
+        g_pressure_last_poll_ms.store(poll_now_ms, std::memory_order_relaxed);
 
-        const int32_t avail_mb = read_proc_memavailable_mb();
+        avail_mb = read_proc_memavailable_mb();
         if (avail_mb < 0) {
             return 0;
         }
@@ -3115,13 +3155,47 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
         cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
 
+        if (avail_mb >= low) {
+            g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
+            g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
+        }
+        if (avail_mb < high + need) {
+            g_pressure_grow_backoff_until_ms.store(0, std::memory_order_relaxed);
+        }
+
         const size_t mapped_bytes = llama_moe_chunk_paging_mapped_bytes(ctx);
         const size_t cur_bytes = mapped_bytes > 0 ? mapped_bytes : llama_moe_window_bytes(ctx);
         const size_t full_bytes = llama_moe_pressure_full_bytes(ctx);
-        const bool want_shrink = (avail_mb < low) && (cur_bytes > 0);
-        const bool want_grow = (avail_mb >= high + need) && (full_bytes > 0) && (cur_bytes < full_bytes);
+        pstats_pre = llama_context_get_pressure_stats(ctx);
+        const bool kv_offloaded = pstats_pre.kv_offloaded_bytes > 0 || pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_NONE;
+        const bool want_shrink = (avail_mb < low) &&
+                (cur_bytes > 0 || (!kv_offloaded && pstats_pre.pressure_tier < LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK));
+        const bool want_grow = (avail_mb >= high + need) &&
+                (((full_bytes > 0) && (cur_bytes < full_bytes)) || kv_offloaded);
         if (!want_shrink && !want_grow) {
             return 0;
+        }
+        if (llama_memory_t mem = llama_get_memory(ctx)) {
+            kv_pos_max_pre = llama_memory_seq_pos_max(mem, 0);
+        }
+        // Exponential backoff prevents 10 Hz DSP pipeline stalls when shrink or
+        // grow has already reached its floor/cooldown and cannot make progress yet.
+        if (want_shrink) {
+            const int64_t until_ms = g_pressure_shrink_backoff_until_ms.load(std::memory_order_relaxed);
+            if (until_ms > 0 && poll_now_ms < until_ms) {
+                const int32_t prev_pos = g_pressure_shrink_backoff_pos_max.load(std::memory_order_relaxed);
+                if (kv_pos_max_pre < 0 || prev_pos < 0 || kv_pos_max_pre - prev_pos < 256) {
+                    return 0;
+                }
+                // KV grew significantly since backoff started — retry immediately.
+                g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
+                g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
+            }
+        } else if (want_grow) {
+            const int64_t until_ms = g_pressure_grow_backoff_until_ms.load(std::memory_order_relaxed);
+            if (until_ms > 0 && poll_now_ms < until_ms) {
+                return 0;
+            }
         }
         is_poll = true;
     } else {
@@ -3149,6 +3223,7 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
             g_pressure_async_ms = 0;
         }
         g_pressure_pending.store(false, std::memory_order_release);
+        reset_pressure_poll_backoff();
 
         if (!is_sync && !elastic_on) {
             return 0;
@@ -3158,22 +3233,54 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
         need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
         cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+        avail_mb = read_proc_memavailable_mb();
+        pstats_pre = llama_context_get_pressure_stats(ctx);
     }
+
+    mobiinfer_apply_kv_offload_dir(ctx);
 
     int64_t delta = 0;
     if (elastic_on) {
+        // Hint idle/background vs active inference to Tier 2 Flash KV offload:
+        // sync pressure steps run only when idle (!reader), whereas poll/async steps
+        // run during active generation safe points (preferring 2-slot active streaming).
+        llama_context_set_pressure_idle(ctx, is_sync);
         llama_synchronize(ctx);
         delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
     }
-    size_t kv_freed = 0;
-    if (is_sync) {
-        // Sync pressureStep runs only when idle (no active generation): safe to
-        // compact and reclaim free physical KV pages without interrupting decode.
-        kv_freed = llama_memory_trim(llama_get_memory(ctx));
-        if (kv_freed > 0) {
-            delta += (int64_t) kv_freed;
+
+    size_t kv_freed_idle = 0;
+    if (is_sync && (!elastic_on || avail_mb < 0 || avail_mb >= low)) {
+        // Preserve lossless idle paged-KV trim when not already handled by
+        // Tier 1 shrink inside llama_moe_pressure_step() (avail_mb < low).
+        kv_freed_idle = llama_memory_trim(llama_get_memory(ctx));
+        if (kv_freed_idle > 0) {
+            delta += (int64_t) kv_freed_idle;
             LOGi("moe-pressure-worker: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
-                 (double) kv_freed / (1024.0 * 1024.0), kv_freed);
+                 (double) kv_freed_idle / (1024.0 * 1024.0), kv_freed_idle);
+        }
+    }
+
+    const llama_pressure_stats pstats = llama_context_get_pressure_stats(ctx);
+    if (is_poll) {
+        if (avail_mb >= 0 && avail_mb < low) {
+            if (delta == 0 && pstats.pressure_tier <= pstats_pre.pressure_tier) {
+                const int32_t prev_b = g_pressure_shrink_backoff_ms.load(std::memory_order_relaxed);
+                const int32_t next_b = prev_b <= 0 ? 2000 : std::min(5000, prev_b * 2);
+                g_pressure_shrink_backoff_ms.store(next_b, std::memory_order_relaxed);
+                g_pressure_shrink_backoff_until_ms.store(poll_now_ms + next_b, std::memory_order_relaxed);
+                g_pressure_shrink_backoff_pos_max.store(kv_pos_max_pre, std::memory_order_relaxed);
+            } else if (delta > 0 || pstats.pressure_tier > pstats_pre.pressure_tier) {
+                g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
+                g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
+            }
+        } else if (avail_mb >= high + need) {
+            if (delta == 0) {
+                const int32_t wait_ms = std::max<int32_t>(500, std::min<int32_t>(2000, cooldown > 0 ? cooldown : 500));
+                g_pressure_grow_backoff_until_ms.store(poll_now_ms + wait_ms, std::memory_order_relaxed);
+            } else {
+                g_pressure_grow_backoff_until_ms.store(0, std::memory_order_relaxed);
+            }
         }
     }
     MoeWindowStats stats{};
@@ -3188,14 +3295,42 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     stats.generation = llama_moe_window_generation(ctx);
     stats.unique_experts = llama_moe_total_unique(ctx);
     stats.miss_experts = llama_moe_total_miss(ctx);
+    stats.pressure_tier             = (kv_freed_idle > 0 && pstats.pressure_tier == LLAMA_PRESSURE_TIER_NONE)
+                                      ? LLAMA_PRESSURE_TIER_KV_TRIM : pstats.pressure_tier;
+    stats.kv_offload_mode           = pstats.kv_offload_mode;
+    stats.kv_trimmed_bytes          = pstats.kv_trimmed_bytes + (uint64_t) kv_freed_idle;
+    stats.kv_offloaded_bytes        = pstats.kv_offloaded_bytes;
+    stats.last_kv_trimmed_bytes     = pstats.last_kv_trimmed_bytes + (uint64_t) kv_freed_idle;
+    stats.last_kv_offloaded_bytes   = pstats.last_kv_offloaded_bytes;
+    stats.last_moe_freed_bytes      = pstats.last_moe_freed_bytes;
+    stats.last_step_us              = pstats.last_step_us;
+    stats.moe_slots_cur             = pstats.moe_window_slots_cur;
+    stats.moe_slots_max             = pstats.moe_window_slots_max;
+    stats.streamer_prefetch_io_us   = pstats.streamer_prefetch_io_us;
+    stats.streamer_acquire_stall_us = pstats.streamer_acquire_stall_us;
+    stats.streamer_qsa_gather_us    = pstats.streamer_qsa_gather_us;
+    stats.streamer_bytes_read       = pstats.streamer_bytes_read;
+    stats.streamer_prefetch_reqs    = pstats.streamer_prefetch_reqs;
+    stats.streamer_qsa_gather_calls = pstats.streamer_qsa_gather_calls;
 
     if (!is_poll || delta != 0) {
         LOGi("moe-pressure-worker: mode=%s co_resident=%d requested_ms=%lld low=%d high=%d need=%d cooldown=%d "
-             "executed=1 delta=%lld window=%zu pool=%zu full=%zu generation=%llu",
+             "executed=1 tier=%d kv_mode=%d delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d "
+             "window=%zu pool=%zu full=%zu generation=%llu step_us=%llu "
+             "streamer(io_us=%llu stall_us=%llu qsa_us=%llu read_bytes=%llu)",
              is_sync ? "sync" : (is_poll ? "poll" : "async"), co_resident ? 1 : 0,
              (long long) requested, low, high, need, cooldown,
-             (long long) delta, stats.window_bytes, stats.pool_bytes, stats.full_bytes,
-             (unsigned long long) stats.generation);
+             stats.pressure_tier, stats.kv_offload_mode, (long long) delta,
+             (unsigned long long) stats.kv_trimmed_bytes,
+             (unsigned long long) stats.kv_offloaded_bytes,
+             stats.moe_slots_cur, stats.moe_slots_max,
+             stats.window_bytes, stats.pool_bytes, stats.full_bytes,
+             (unsigned long long) stats.generation,
+             (unsigned long long) stats.last_step_us,
+             (unsigned long long) stats.streamer_prefetch_io_us,
+             (unsigned long long) stats.streamer_acquire_stall_us,
+             (unsigned long long) stats.streamer_qsa_gather_us,
+             (unsigned long long) stats.streamer_bytes_read);
     }
 
     {
@@ -3225,6 +3360,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeSetElasticCoResident(
     const bool on = co_resident != JNI_FALSE;
     g_pressure_co_resident.store(on, std::memory_order_release);
     g_pressure_last_poll_ms.store(0, std::memory_order_release);
+    reset_pressure_poll_backoff();
 }
 
 extern "C"
@@ -3238,6 +3374,7 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureNotify(
     if (requested_at_ms > g_pressure_async_ms) {
         g_pressure_async_ms = requested_at_ms;
     }
+    reset_pressure_poll_backoff();
     g_pressure_pending.store(true, std::memory_order_release);
 }
 
@@ -3262,11 +3399,32 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureCancel(
 }
 
 extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
+        JNIEnv * env, jobject /*unused*/, jstring cache_dir) {
+    if (!cache_dir) return;
+    const char * dir = env->GetStringUTFChars(cache_dir, nullptr);
+    if (dir && *dir) {
+        {
+            std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
+            g_kv_offload_cache_dir = dir;
+        }
+        LOGi("kv-offload: app cache dir registered: %s", dir);
+    }
+    if (dir) {
+        env->ReleaseStringUTFChars(cache_dir, dir);
+    }
+}
+
+extern "C"
 JNIEXPORT jlongArray JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
         JNIEnv * env, jobject /*unused*/, jint low_mb, jint high_mb, jint need_mb,
         jint cooldown_ms, jlong requested_at_ms) {
-    jlong values[7] = {0, 0, 0, 0, 0, 0, 0};
+    // Elements [0..6] preserve exact backward-compatible ABI contract;
+    // [7..9] append KV-First pressure ladder observability:
+    //   [7] = kv_trimmed_bytes, [8] = kv_offloaded_bytes, [9] = pressure_tier (0..3)
+    jlong values[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (g_moe_runtime) {
         const bool elastic_on = g_pressure_elastic_active.load(std::memory_order_acquire);
         const bool kv_paged_on = g_pressure_kv_paged_active.load(std::memory_order_acquire);
@@ -3282,11 +3440,18 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
             values[4] = (jlong) outcome.stats.pool_bytes;
             values[5] = (jlong) outcome.stats.full_bytes;
             values[6] = (jlong) outcome.stats.generation;
-            LOGi("moe-pressure: low=%d high=%d need=%d cooldown=%d busy=%d executed=%d "
-                 "delta=%lld window=%zu pool=%zu full=%zu generation=%llu",
+            values[7] = (jlong) outcome.stats.kv_trimmed_bytes;
+            values[8] = (jlong) outcome.stats.kv_offloaded_bytes;
+            values[9] = (jlong) outcome.stats.pressure_tier;
+            LOGi("moe-pressure: low=%d high=%d need=%d cooldown=%d busy=%d executed=%d tier=%d kv_mode=%d "
+                 "delta=%lld kv_trim=%llu kv_offload=%llu moe_slots=%d/%d window=%zu pool=%zu full=%zu generation=%llu",
                  low_mb, high_mb, need_mb, cooldown_ms, outcome.busy ? 1 : 0, outcome.executed ? 1 : 0,
-                 (long long) outcome.delta_bytes, outcome.stats.window_bytes,
-                 outcome.stats.pool_bytes, outcome.stats.full_bytes,
+                 outcome.stats.pressure_tier, outcome.stats.kv_offload_mode,
+                 (long long) outcome.delta_bytes,
+                 (unsigned long long) outcome.stats.kv_trimmed_bytes,
+                 (unsigned long long) outcome.stats.kv_offloaded_bytes,
+                 outcome.stats.moe_slots_cur, outcome.stats.moe_slots_max,
+                 outcome.stats.window_bytes, outcome.stats.pool_bytes, outcome.stats.full_bytes,
                  (unsigned long long) outcome.stats.generation);
         }
     } else if (g_context) {
@@ -3294,6 +3459,9 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
         const size_t kv_freed = llama_memory_trim(llama_get_memory(g_context));
         values[0] = kv_freed > 0 ? 1 : 0;
         values[2] = (jlong) kv_freed;
+        values[7] = (jlong) kv_freed;
+        values[8] = 0;
+        values[9] = kv_freed > 0 ? LLAMA_PRESSURE_TIER_KV_TRIM : LLAMA_PRESSURE_TIER_NONE;
         if (requested_at_ms > 0) {
             const int64_t prev = g_pressure_handled_ms.load(std::memory_order_relaxed);
             if ((int64_t) requested_at_ms > prev) {
@@ -3305,9 +3473,9 @@ Java_com_mobiinfer_demo_LlamaEngine_nativePressureStep(
                  (double) kv_freed / (1024.0 * 1024.0), kv_freed);
         }
     }
-    jlongArray out = env->NewLongArray(7);
+    jlongArray out = env->NewLongArray(10);
     if (!out) return nullptr;
-    env->SetLongArrayRegion(out, 0, 7, values);
+    env->SetLongArrayRegion(out, 0, 10, values);
     return out;
 }
 

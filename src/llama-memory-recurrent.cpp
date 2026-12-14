@@ -287,6 +287,7 @@ void llama_memory_recurrent::clear(bool data) {
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+    ++clear_gen;
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -301,11 +302,28 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     }
 
     const bool rm_all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
-    if (rm_all) {
+    if (evicted) {
+        if (!rm_all) {
+            // Partial truncation while backing buffers are evicted cannot safely
+            // discard or roll back the offloaded snapshot tail; force caller to
+            // restore first or perform a full clear.
+            return false;
+        }
+        if (seq_id >= (int64_t) size) {
+            return false;
+        }
         if (seq_id >= 0) {
             set_rs_idx(seq_id, 0);
         } else {
             std::fill(rs_idx.begin(), rs_idx.end(), 0);
+        }
+        ++clear_gen;
+    } else if (rm_all) {
+        if (seq_id >= 0) {
+            set_rs_idx(seq_id, 0);
+        } else {
+            std::fill(rs_idx.begin(), rs_idx.end(), 0);
+            ++clear_gen;
         }
     }
 
@@ -698,6 +716,10 @@ bool llama_memory_recurrent::is_evicted() const {
 
 uint64_t llama_memory_recurrent::buffer_generation() const {
     return buf_gen;
+}
+
+uint64_t llama_memory_recurrent::clear_generation() const {
+    return clear_gen;
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

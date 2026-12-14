@@ -1095,6 +1095,47 @@ extern "C" {
     LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
     LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
 
+    // Three-tier KV-First memory pressure ladder (Tier 1: lossless KV trim / elastic compute shrink;
+    // Tier 2: Qwen4 Flash KV offload [active 3:1/QSA streaming or idle full-evict];
+    // Tier 3: MoE expert slot shrink). Restore runs strictly in reverse: MoE slots first, Flash KV second.
+    enum llama_pressure_tier {
+        LLAMA_PRESSURE_TIER_NONE              = 0,
+        LLAMA_PRESSURE_TIER_KV_TRIM           = 1,
+        LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD  = 2,
+        LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK = 3,
+    };
+
+    enum llama_kv_offload_mode {
+        LLAMA_KV_OFFLOAD_MODE_NONE       = 0,
+        LLAMA_KV_OFFLOAD_MODE_STREAMING  = 1,
+        LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT = 2,
+    };
+
+    struct llama_pressure_stats {
+        int32_t  pressure_tier;
+        int32_t  kv_offload_mode;
+        uint64_t kv_trimmed_bytes;
+        uint64_t kv_offloaded_bytes;
+        uint64_t last_kv_trimmed_bytes;
+        uint64_t last_kv_offloaded_bytes;
+        uint64_t last_moe_freed_bytes;
+        uint64_t last_step_us;
+        int32_t  moe_window_slots_cur;
+        int32_t  moe_window_slots_max;
+        uint64_t streamer_prefetch_io_us;
+        uint64_t streamer_acquire_stall_us;
+        uint64_t streamer_qsa_gather_us;
+        uint64_t streamer_bytes_read;
+        uint64_t streamer_prefetch_reqs;
+        uint64_t streamer_qsa_gather_calls;
+    };
+
+    LLAMA_API void   llama_context_set_kv_offload_dir(struct llama_context * ctx, const char * dir);
+    LLAMA_API void   llama_context_set_pressure_idle(struct llama_context * ctx, bool idle);
+    LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
+    LLAMA_API size_t llama_context_kv_flash_offload(struct llama_context * ctx, bool idle_full_evict);
+    LLAMA_API bool   llama_context_kv_flash_restore(struct llama_context * ctx);
+
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);

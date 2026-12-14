@@ -29,6 +29,23 @@ struct MoeWindowStats {
     uint64_t generation = 0;
     int64_t  unique_experts = 0;
     int64_t  miss_experts = 0;
+    // Three-tier KV-First pressure ladder & Flash KV streamer observability
+    int32_t  pressure_tier = 0;
+    int32_t  kv_offload_mode = 0;
+    uint64_t kv_trimmed_bytes = 0;
+    uint64_t kv_offloaded_bytes = 0;
+    uint64_t last_kv_trimmed_bytes = 0;
+    uint64_t last_kv_offloaded_bytes = 0;
+    uint64_t last_moe_freed_bytes = 0;
+    uint64_t last_step_us = 0;
+    int32_t  moe_slots_cur = 0;
+    int32_t  moe_slots_max = 0;
+    uint64_t streamer_prefetch_io_us = 0;
+    uint64_t streamer_acquire_stall_us = 0;
+    uint64_t streamer_qsa_gather_us = 0;
+    uint64_t streamer_bytes_read = 0;
+    uint64_t streamer_prefetch_reqs = 0;
+    uint64_t streamer_qsa_gather_calls = 0;
 };
 
 struct MoePressureOutcome {
