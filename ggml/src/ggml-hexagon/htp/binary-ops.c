@@ -2591,6 +2591,30 @@ static inline HVX_Vector dflash2_pack_group_coeff(
         const float * restrict dyn_tap,
         uint32_t elem_start,
         uint32_t group_size) {
+    if (group_size == 16u) {
+        const uint32_t g = elem_start >> 4;
+        return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), hvx_vec_splat_f32(dyn_tap[g]), hvx_vec_splat_f32(dyn_tap[g + 1u]));
+    }
+    if (group_size == 8u) {
+        const uint32_t g = elem_start >> 3;
+        HVX_Vector v01 = Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), hvx_vec_splat_f32(dyn_tap[g + 0u]), hvx_vec_splat_f32(dyn_tap[g + 1u]));
+        HVX_Vector v23 = Q6_V_vmux_QVV(Q6_Q_vsetq_R(96), hvx_vec_splat_f32(dyn_tap[g + 2u]), hvx_vec_splat_f32(dyn_tap[g + 3u]));
+        return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), v01, v23);
+    }
+    if (group_size == 4u) {
+        const uint32_t g = elem_start >> 2;
+        HVX_Vector v  = *(const HVX_UVector *) (dyn_tap + g);
+        HVX_Vector v2 = Q6_V_lo_W(Q6_W_vshuff_VVR(v, v, -4));
+        return Q6_V_lo_W(Q6_W_vshuff_VVR(v2, v2, -4));
+    }
+    if (group_size == 2u) {
+        const uint32_t g = elem_start >> 1;
+        HVX_Vector v = *(const HVX_UVector *) (dyn_tap + g);
+        return Q6_V_lo_W(Q6_W_vshuff_VVR(v, v, -4));
+    }
+    if (group_size == 1u) {
+        return *(const HVX_UVector *) (dyn_tap + elem_start);
+    }
     float __attribute__((aligned(128))) cbuf[32];
     uint32_t g   = elem_start / group_size;
     uint32_t rem = group_size - (elem_start - g * group_size);
@@ -2621,11 +2645,12 @@ static __attribute__((noinline)) void hvx_dflash2_conv_tok_k2_aligned(
         const uint32_t v0   = g * vecs_per_group;
         const HVX_Vector c0 = hvx_vec_splat_f32(dyn0[g]);
         const HVX_Vector c1 = hvx_vec_splat_f32(dyn1[g]);
-        const HVX_Vector * x0 = vx0 + v0;
-        const HVX_Vector * x1 = vx1 + v0;
-        const HVX_Vector * b0 = vb0 + v0;
-        const HVX_Vector * b1 = vb1 + v0;
-        HVX_Vector * out      = vd  + v0;
+        const HVX_Vector * restrict x0 = vx0 + v0;
+        const HVX_Vector * restrict x1 = vx1 + v0;
+        const HVX_Vector * restrict b0 = vb0 + v0;
+        const HVX_Vector * restrict b1 = vb1 + v0;
+        HVX_Vector * restrict out      = vd  + v0;
+        #pragma unroll(2)
         for (uint32_t j = 0; j < vecs_per_group; ++j) {
             HVX_Vector p0b = dflash2_hvx_mul_f32(x0[j], b0[j]);
             HVX_Vector p0d = dflash2_hvx_mul_f32(x0[j], c0);
@@ -2650,9 +2675,10 @@ static __attribute__((noinline)) void hvx_dflash2_conv_tok_t0_aligned(
     for (uint32_t g = 0; g < n_groups; ++g) {
         const uint32_t v0   = g * vecs_per_group;
         const HVX_Vector c0 = hvx_vec_splat_f32(dyn0[g]);
-        const HVX_Vector * x0 = vx0 + v0;
-        const HVX_Vector * b0 = vb0 + v0;
-        HVX_Vector * out      = vd  + v0;
+        const HVX_Vector * restrict x0 = vx0 + v0;
+        const HVX_Vector * restrict b0 = vb0 + v0;
+        HVX_Vector * restrict out      = vd  + v0;
+        #pragma unroll(2)
         for (uint32_t j = 0; j < vecs_per_group; ++j) {
             HVX_Vector p0b = dflash2_hvx_mul_f32(x0[j], b0[j]);
             HVX_Vector p0d = dflash2_hvx_mul_f32(x0[j], c0);
