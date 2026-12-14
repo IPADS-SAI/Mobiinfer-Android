@@ -44,6 +44,9 @@ std::string htp_opnode::name() const {
     if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV && !fused.empty()) {
         return "DFLASH2_CONV";
     }
+    if (opcode == HTP_OP_ADD && params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV_ADD && !fused.empty()) {
+        return "DFLASH2_CONV+ADD";
+    }
     if (opcode == HTP_OP_GLU_SIGMOID && params[15] == HTP_GLU_VARIANT_RMS_SIGMOID && !fused.empty()) {
         return "RMS_NORM+SIGMOID+MUL";
     }

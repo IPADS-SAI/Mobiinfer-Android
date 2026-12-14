@@ -578,7 +578,7 @@ static void test_part2_conv_fusion() {
 
     const std::vector<conv_case> cases = {
         { 256, 64, 2, 7, 1, 0, 1,                                       false }, // K=2, BINARY_NX ON (10 -> 1)
-        { 256, 64, 2, 7, 1, 1, 1,                                       true  }, // K=2, side=1 + residual ADD (11 -> 2)
+        { 256, 64, 2, 7, 1, 1, 1,                                       true  }, // K=2, side=1 + residual ADD (11 -> 1)
         { 256, 64, 2, 7, 1, 0, HTP_FUSE_DFLASH2_CONV,                   false }, // K=2, BINARY_NX OFF (11 -> 1)
         { 256, 64, 2, 2, 1, 1, 1,                                       true  }, // T==K==2 (n_draft=1) + residual ADD (guard fuse_binary_nx!)
         { 256, 64, 3, 7, 1, 0, 1,                                       false }, // K=3 incremental (16 -> 1)
@@ -589,8 +589,11 @@ static void test_part2_conv_fusion() {
         { 256, 64, 8, 9, 1, 1, 1,                                       false }, // K=8 incremental (max kernel, 46 -> 1)
         { 256, 64, 3, 7, 1, 1, HTP_FUSE_DFLASH2_CONV,                   false }, // K=3, BINARY_NX OFF (18 -> 1)
         { 256, 64, 2, 5, 2, 0, 1,                                       false }, // multi-block n_blocks=2
-        { 256, 16, 2, 7, 1, 0, 1,                                       false }, // unaligned group_size=16 (<32)
+        { 256, 16, 2, 7, 1, 0, 1,                                       false }, // group_size=16 (HVX g16 fast path)
+        { 256, 16, 2, 6, 1, 1, 1,                                       true  }, // group_size=16, side=1 + residual ADD (11 -> 1)
         { 256,  8, 3, 6, 2, 1, 1,                                       false }, // unaligned group_size=8, K=3, n_blocks=2
+        { 256,  4, 2, 6, 1, 0, 1,                                       false }, // group_size=4 (tail HVX_UVector guard pad)
+        { 512,  2, 2, 6, 1, 1, 1,                                       true  }, // group_size=2, dyn_floats=512 (max L1 stage + guard pad)
         { 256, 32, 2, 7, 1, 0, 1,                                       false }, // group_size=32
     };
 
@@ -621,33 +624,35 @@ static void test_part2_conv_fusion() {
         opt_opfusion = c.opfusion_mask;
         auto ops = run_fusion_pipeline(&sess, gf, arena);
 
-        const size_t expected_ops = c.append_residual_add ? 2u : 1u;
+        const size_t expected_ops      = 1u;
+        const int32_t expected_variant = c.append_residual_add ? HTP_BINARY_VARIANT_DFLASH2_CONV_ADD
+                                                               : HTP_BINARY_VARIANT_DFLASH2_CONV;
+        const char * expected_name     = c.append_residual_add ? "DFLASH2_CONV+ADD" : "DFLASH2_CONV";
+        const size_t expected_inputs   = c.append_residual_add ? 4u : 3u;
         bool match_ok = (ops.size() == expected_ops) &&
                         (ops[0].opcode == HTP_OP_ADD) &&
-                        (ops[0].params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV) &&
+                        (ops[0].params[15] == expected_variant) &&
                         (ops[0].params[0] == (int32_t) c.group_size) &&
                         (ops[0].params[1] == (int32_t) n_groups) &&
                         (ops[0].params[2] == (int32_t) c.K) &&
                         (ops[0].params[3] == (int32_t) c.block_size) &&
                         (ops[0].params[4] == (int32_t) c.n_blocks) &&
-                        (ops[0].name() == "DFLASH2_CONV") &&
-                        (ops[0].inputs.size() == 3) &&
+                        (ops[0].name() == expected_name) &&
+                        (ops[0].inputs.size() == expected_inputs) &&
                         (ops[0].outputs.size() == 1);
-        if (c.append_residual_add && ops.size() == 2u) {
-            match_ok = match_ok &&
-                       (ops[1].opcode == HTP_OP_ADD) &&
-                       (ops[1].params[15] == HTP_BINARY_VARIANT_NONE) &&
-                       (ops[1].inputs.size() == 2);
-        }
 
         // Populate input tensors and verify 0-ULP numerical parity using the EXACT
         // fused op descriptor pointers/strides!
         float * h_ptr = (float *) hidden->data;
         float * d_ptr = (float *) dynamic->data;
         float * b_ptr = (float *) base->data;
+        float * r_ptr = res_in ? (float *) res_in->data : nullptr;
         for (int64_t i = 0; i < c.H * T; ++i)             h_ptr[i] = deterministic_val(10000 * ci + i + 3);
         for (int64_t i = 0; i < 2 * c.K * n_groups * T; ++i) d_ptr[i] = deterministic_val(20000 * ci + i + 11);
         for (int64_t i = 0; i < c.H * c.K * 2; ++i)       b_ptr[i] = deterministic_val(30000 * ci + i + 17);
+        if (r_ptr) {
+            for (int64_t i = 0; i < c.H * T; ++i)         r_ptr[i] = deterministic_val(40000 * ci + i + 23);
+        }
 
         std::vector<float> y_unfused((size_t) (c.H * T), 0.0f);
         std::vector<float> y_fused  ((size_t) (c.H * T), 0.0f);
@@ -655,6 +660,11 @@ static void test_part2_conv_fusion() {
                                  (uint32_t) c.H, (uint32_t) c.group_size, (uint32_t) n_groups,
                                  (uint32_t) c.K, (uint32_t) c.block_size, (uint32_t) c.n_blocks,
                                  (uint32_t) c.side);
+        if (r_ptr) {
+            for (int64_t i = 0; i < c.H * T; ++i) {
+                y_unfused[(size_t) i] = y_unfused[(size_t) i] + r_ptr[i];
+            }
+        }
 
         if (match_ok) {
             const ggml_tensor * f_hidden = ops[0].inputs[0];
@@ -671,6 +681,12 @@ static void test_part2_conv_fusion() {
                                        (uint32_t) ops[0].params[2],
                                        (uint32_t) ops[0].params[3],
                                        (uint32_t) ops[0].params[4]);
+            if (c.append_residual_add) {
+                const float * f_res = (const float *) ops[0].inputs[3]->data;
+                for (int64_t i = 0; i < c.H * T; ++i) {
+                    y_fused[(size_t) i] = y_fused[(size_t) i] + f_res[i];
+                }
+            }
         }
 
         bool num_ok = match_ok;
@@ -800,16 +816,67 @@ static void test_part2_conv_fusion() {
         opt_opfusion = 1;
         auto ops = run_fusion_pipeline(&sess, gf, arena);
 
-        // Expect exactly 5 ops: [MUL_MAT(proj), DFLASH2_CONV(side0), MUL_MAT(body), DFLASH2_CONV(side1), ADD(res)]
+        // Expect exactly 4 ops: [MUL_MAT(proj), DFLASH2_CONV(side0), MUL_MAT(body), DFLASH2_CONV+ADD(side1+res)]
         const bool both_sides_fused =
-            ops.size() == 5u &&
+            ops.size() == 4u &&
             ops[0].opcode == HTP_OP_MUL_MAT &&
             ops[1].opcode == HTP_OP_ADD && ops[1].params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV &&
             ops[2].opcode == HTP_OP_MUL_MAT &&
-            ops[3].opcode == HTP_OP_ADD && ops[3].params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV &&
-            ops[4].opcode == HTP_OP_ADD && ops[4].params[15] == HTP_BINARY_VARIANT_NONE;
+            ops[3].opcode == HTP_OP_ADD && ops[3].params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV_ADD &&
+            ops[3].inputs.size() == 4u;
         check(both_sides_fused,
-              "side=0 (after conv_proj MUL_MAT) + body MUL_MAT + side=1 + residual ADD fuse 23->5 ops");
+              "side=0 (after conv_proj MUL_MAT) + body MUL_MAT + side=1 + residual ADD fuse 23->4 ops");
+        ggml_free(ctx);
+    }
+
+    // --- DFLASH2_CONV+ADD negative guard tests (OUTPUT or multi-use conv_out reshape must NOT fuse ADD) ---
+    {
+        ggml_init_params ip = { 8u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph  * gf  = ggml_new_graph_custom(ctx, 256, false);
+
+        const int64_t H = 256, gsz = 16, K = 2, blk = 6, nblk = 1;
+        const int64_t G = H / gsz, T = blk * nblk;
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * K * G, T);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, K, 2);
+        ggml_tensor * res_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_tensor * conv_out = build_dflash2_conv_graph(ctx, gf, hidden, dynamic, base, nblk, K, gsz, 1);
+        ggml_set_output(conv_out);
+        ggml_tensor * out = ggml_add(ctx, conv_out, res_in);
+        ggml_build_forward_expand(gf, out);
+
+        mock_arena arena(16u * 1024u * 1024u);
+        opt_opfusion = 1;
+        auto ops = run_fusion_pipeline(&sess, gf, arena);
+        check(ops.size() == 2u &&
+              ops[0].params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV &&
+              ops[1].params[15] == HTP_BINARY_VARIANT_NONE,
+              "neg: conv_out reshape marked OUTPUT prevents DFLASH2_CONV+ADD fusion");
+        ggml_free(ctx);
+    }
+    {
+        ggml_init_params ip = { 8u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph  * gf  = ggml_new_graph_custom(ctx, 256, false);
+
+        const int64_t H = 256, gsz = 16, K = 2, blk = 6, nblk = 1;
+        const int64_t G = H / gsz, T = blk * nblk;
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * K * G, T);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, K, 2);
+        ggml_tensor * res_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_tensor * conv_out = build_dflash2_conv_graph(ctx, gf, hidden, dynamic, base, nblk, K, gsz, 1);
+        ggml_tensor * out0 = ggml_add(ctx, conv_out, res_in);
+        ggml_tensor * out1 = ggml_add(ctx, conv_out, out0);
+        ggml_build_forward_expand(gf, out1);
+
+        mock_arena arena(16u * 1024u * 1024u);
+        opt_opfusion = 1;
+        auto ops = run_fusion_pipeline(&sess, gf, arena);
+        check(ops.size() >= 2u &&
+              ops[0].params[15] == HTP_BINARY_VARIANT_DFLASH2_CONV,
+              "neg: multi-use conv_out reshape prevents DFLASH2_CONV+ADD fusion");
         ggml_free(ctx);
     }
 

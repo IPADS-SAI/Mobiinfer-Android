@@ -731,6 +731,99 @@ static ggml_tensor * build_dflash2_conv(
 // positions [1 .. block_size - 1] per block (row 0 / anchor is never read).
 // When deferred_logit_scale > 0, positive f_logit_scale is applied to unary
 // logits after GET_ROWS (strictly order-preserving for TOP_K).
+static bool dflash_host_table_ok(const ggml_tensor * t) {
+    if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->extra != nullptr) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    if (t->type == GGML_TYPE_F32) {
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    return traits != nullptr && traits->to_float != nullptr;
+}
+
+static bool dflash_host_shortlist_ok(const ggml_tensor * t) {
+    return t == nullptr ||
+           (t->buffer != nullptr &&
+            t->data != nullptr &&
+            t->extra == nullptr &&
+            t->type == GGML_TYPE_I32 &&
+            ggml_is_contiguous(t) &&
+            ggml_backend_buffer_is_host(t->buffer));
+}
+
+// Host-side embedding gather for DFlash2 noise blocks when tok_embd is host-resident:
+// dequantizes unique token rows (caching repeated rows such as the 5x MASK token) and uploads
+// F32 [n_embd, n_tokens] directly into the device input tensor, eliminating the CPU GET_ROWS
+// graph split and cross-backend copy barrier.
+class llm_graph_input_dflash_embd : public llm_graph_input_i {
+public:
+    llm_graph_input_dflash_embd(const ggml_tensor * tok_embd, int64_t n_embd)
+        : tok_embd(tok_embd), n_embd(n_embd) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch->token != nullptr && embd != nullptr);
+        const int64_t n_tokens = ubatch->n_tokens;
+        GGML_ASSERT(embd->ne[0] == n_embd && embd->ne[1] == n_tokens);
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        scratch.resize((size_t) n_tokens * (size_t) n_embd);
+        float * dst = scratch.data();
+
+        const auto * traits = tok_embd->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(tok_embd->type);
+        const uint8_t * base = (const uint8_t *) tok_embd->data;
+        const size_t nb1 = tok_embd->nb[1];
+        const int64_t n_vocab = tok_embd->ne[1];
+
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int32_t tid = ubatch->token[i];
+            GGML_ASSERT(tid >= 0 && tid < n_vocab);
+            float * out_row = dst + (size_t) i * (size_t) n_embd;
+
+            if (tid == cached_tid && (int64_t) cached_row.size() == n_embd) {
+                std::memcpy(out_row, cached_row.data(), row_bytes);
+                continue;
+            }
+            if (i > 0 && tid == ubatch->token[i - 1]) {
+                std::memcpy(out_row, dst + (size_t) (i - 1) * (size_t) n_embd, row_bytes);
+                if (cached_tid != tid) {
+                    cached_tid = tid;
+                    cached_row.assign(out_row, out_row + n_embd);
+                }
+                continue;
+            }
+
+            const uint8_t * src_row = base + (size_t) tid * nb1;
+            if (tok_embd->type == GGML_TYPE_F32) {
+                std::memcpy(out_row, src_row, row_bytes);
+            } else {
+                traits->to_float(src_row, out_row, n_embd);
+            }
+        }
+
+        ggml_backend_tensor_set(embd, dst, 0, (size_t) n_tokens * row_bytes);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.token != nullptr && !params.ubatch.embd &&
+               embd != nullptr && embd->ne[1] == params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * embd = nullptr; // F32 [n_embd, n_tokens]
+
+private:
+    const ggml_tensor * tok_embd   = nullptr;
+    const int64_t       n_embd     = 0;
+    int32_t             cached_tid = -1;
+    std::vector<float>  cached_row;
+    std::vector<float>  scratch;
+};
+
+// DFlash2 bilinear chain selector: builds top-k candidate shortlist and predecessor-conditioned
+// score lattice on the draft graph (or hands off minimal device tensors to the host chain).
 static void build_dflash2_selector(
         llm_graph_context & g,
         const llama_model & model,
@@ -751,7 +844,14 @@ static void build_dflash2_selector(
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    if (!tokens) {
+
+    const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
+    const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
+    const bool host_chain_ok = sel_cpu &&
+            dflash_host_table_ok(model.dflash_selector_prev) &&
+            dflash_host_table_ok(model.dflash_selector_next) &&
+            dflash_host_shortlist_ok(model.dflash_shortlist_ids);
+    if (!tokens && !host_chain_ok) {
         return;
     }
 
@@ -774,32 +874,6 @@ static void build_dflash2_selector(
     ggml_tensor * unary_raw   = ggml_get_rows(ctx0, logits_rows, local_cand);
     ggml_tensor * gate        = gate_in ? gate_in : g.build_lora_mm(model.dflash_selector_hidden, embd_in);
 
-    auto host_table_ok = [](const ggml_tensor * t) {
-        if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->extra != nullptr) {
-            return false;
-        }
-        if (!ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t)) {
-            return false;
-        }
-        if (t->type == GGML_TYPE_F32) {
-            return true;
-        }
-        const auto * traits = ggml_get_type_traits(t->type);
-        return traits != nullptr && traits->to_float != nullptr;
-    };
-    const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
-    const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
-    const bool shortlist_ok = model.dflash_shortlist_ids == nullptr ||
-            (model.dflash_shortlist_ids->buffer != nullptr &&
-             model.dflash_shortlist_ids->data != nullptr &&
-             model.dflash_shortlist_ids->extra == nullptr &&
-             model.dflash_shortlist_ids->type == GGML_TYPE_I32 &&
-             ggml_is_contiguous(model.dflash_shortlist_ids) &&
-             ggml_backend_buffer_is_host(model.dflash_shortlist_ids->buffer));
-    const bool host_chain_ok = sel_cpu &&
-            host_table_ok(model.dflash_selector_prev) &&
-            host_table_ok(model.dflash_selector_next) &&
-            shortlist_ok;
     if (host_chain_ok) {
         // Direct host chain selector: keep only TOP_K + GET_ROWS + selector_hidden on the
         // device graph (zero HTP->CPU 35-node graph split), and evaluate the greedy predecessor
@@ -1039,18 +1113,46 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         tok_embd = model_other->tok_embd;
     }
 
-    auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+    const char * sel_cpu_env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
+    const bool sel_cpu = sel_cpu_env && *sel_cpu_env && *sel_cpu_env != '0';
+    const bool dflash_use_host_embd =
+            ubatch.token != nullptr &&
+            ubatch.embd == nullptr &&
+            model.dflash_selector_hidden != nullptr &&
+            model.dspark_markov_w1 == nullptr &&
+            sel_cpu &&
+            tok_embd->ne[0] == n_embd &&
+            dflash_host_table_ok(tok_embd) &&
+            dflash_host_table_ok(model.dflash_selector_prev) &&
+            dflash_host_table_ok(model.dflash_selector_next) &&
+            dflash_host_shortlist_ok(model.dflash_shortlist_ids);
 
-    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    ggml_set_input(inp->tokens);
-    res->t_inp_tokens = inp->tokens;
+    ggml_tensor * inp_tokens = nullptr;
+    ggml_tensor * inpL       = nullptr;
+    if (dflash_use_host_embd) {
+        auto inp = std::make_unique<llm_graph_input_dflash_embd>(tok_embd, n_embd);
 
-    ggml_tensor * inp_tokens = inp->tokens;
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(inp->embd);
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
-    cb(inpL, "inp_noise_embd", -1);
+        inpL = inp->embd;
+        cb(inpL, "inp_noise_embd", -1);
 
-    res->add_input(std::move(inp));
+        res->add_input(std::move(inp));
+    } else {
+        auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tokens);
+        res->t_inp_tokens = inp->tokens;
+
+        inp_tokens = inp->tokens;
+
+        inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+        cb(inpL, "inp_noise_embd", -1);
+
+        res->add_input(std::move(inp));
+    }
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -1287,7 +1389,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         // Hoist the selector hidden projection into the body batch (before result_output):
         // it depends only on selector_embd (not logits/TOP_K/GET_ROWS), eliminating a
         // standalone host<->DSP sync round-trip when selector ops are isolated.
-        if (model.dflash_selector_hidden && inp_tokens && selector_embd) {
+        if (model.dflash_selector_hidden && (inp_tokens || dflash_use_host_embd) && selector_embd) {
             selector_gate = build_lora_mm(model.dflash_selector_hidden, selector_embd);
             ggml_build_forward_expand(gf, selector_gate);
         }
