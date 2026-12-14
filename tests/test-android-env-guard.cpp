@@ -208,6 +208,7 @@ static void test_moe_full_env_matrix_zero_sticky_residue() {
         "LLAMA_MOE_DYNAMIC_WINDOW",
         "LLAMA_MOE_OWNERSHIP_GROUP",
         "LLAMA_MOE_CHUNK_PAGING",
+        "LLAMA_MOE_SHARED_PF_DEC_POOL",
         "LLAMA_MOE_CHUNK_SLOTS",
         "LLAMA_MOE_K8_BACKINGS",
         "LLAMA_MOE_CHUNK_BUDGET_CHUNKS",
