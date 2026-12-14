@@ -6,6 +6,7 @@
 #include <HAP_perf.h>
 
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define GGML_COMMON_DECL_C
@@ -43,6 +44,7 @@ struct get_rows_context {
     uint32_t src0_row_size;
     uint32_t dst_row_size;
     int idx_type;
+    atomic_uint oob_flag;
 };
 
 #define get_rows_preamble                      \
@@ -117,6 +119,10 @@ static void get_rows_thread_sametype(const htp_thread_t * th, unsigned int nth, 
         const uint32_t i10 = rem - i11 * ne10;
 
         const uint32_t i01 = grctx->read_index(grctx->src1_data, i, grctx->idx_type);
+        if (__builtin_expect(i01 >= ne01, 0)) {
+            atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);
+            break;
+        }
         assert(i01 < ne01);
 
         const uint32_t q02 = fastdiv(i11, &kparams->div_ne02);
@@ -143,7 +149,7 @@ struct get_rows_flat_task {
 
 static inline struct get_rows_flat_task get_rows_flat_calc_task(
     const struct htp_ops_context * octx,
-    const struct get_rows_context * grctx,
+    struct get_rows_context * grctx,
     uint32_t i,
     bool need_src0
 ) {
@@ -160,7 +166,11 @@ static inline struct get_rows_flat_task get_rows_flat_calc_task(
     task.dst_data  = octx->dst->data + i10*nb1 + i11*nb2 + i12*nb3;
 
     if (need_src0) {
-        const uint32_t i01 = grctx->read_index(grctx->src1_data, i, grctx->idx_type);
+        uint32_t i01 = grctx->read_index(grctx->src1_data, i, grctx->idx_type);
+        if (__builtin_expect(i01 >= ne01, 0)) {
+            atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);
+            i01 = 0;
+        }
         assert(i01 < ne01);
 
         const uint32_t q02 = fastdiv(i11, &kparams->div_ne02);
@@ -246,7 +256,7 @@ struct get_rows_tiled_task {
 
 static inline struct get_rows_tiled_task get_rows_tiled_calc_task(
     const struct htp_ops_context * octx,
-    const struct get_rows_context * grctx,
+    struct get_rows_context * grctx,
     uint32_t i,
     uint32_t n_k_tiles,
     uint32_t tile_size
@@ -258,7 +268,11 @@ static inline struct get_rows_tiled_task get_rows_tiled_calc_task(
     const uint32_t rem = i - i12 * ne11 * ne10;
     const uint32_t i11 = fastdiv(rem, &kparams->div_ne10);
     const uint32_t i10 = rem - i11 * ne10;
-    const uint32_t i01 = grctx->read_index(grctx->src1_data, i, grctx->idx_type);
+    uint32_t i01 = grctx->read_index(grctx->src1_data, i, grctx->idx_type);
+    if (__builtin_expect(i01 >= ne01, 0)) {
+        atomic_store_explicit(&grctx->oob_flag, 1u, memory_order_relaxed);
+        i01 = 0;
+    }
     assert(i01 < ne01);
 
     const uint32_t q02 = fastdiv(i11, &kparams->div_ne02);
@@ -396,6 +410,10 @@ int op_get_rows(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
+    if (octx->src[0]->ne[1] == 0) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
     const struct htp_tensor * dst = octx->dst;
     const uint32_t total_tasks    = kparams->total_tasks;
     const uint32_t dst_row_size   = (kparams->kernel_type == HTP_GET_ROWS_KERNEL_SAMETYPE) ? src0_row_size : ne00 * sizeof(float);
@@ -435,6 +453,7 @@ int op_get_rows(struct htp_ops_context * octx) {
     grctx.src0_row_size = src0_row_size;
     grctx.dst_row_size  = dst_row_size;
     grctx.idx_type      = octx->src[1]->type;
+    atomic_init(&grctx.oob_flag, 0u);
 
     htp_get_rows_vtcm_layout_build(&grctx.vtcm_layout, kparams->kernel_type, octx->src[0]->type, ne00, total_tasks, grctx.idx_type, n_hvx);
 
@@ -507,5 +526,10 @@ int op_get_rows(struct htp_ops_context * octx) {
          kparams->kernel_type, n_hvx);
 
     work_queue_run(octx->ctx->hvx_queue, q_func, &grctx, n_hvx);
+    if (__builtin_expect(atomic_load_explicit(&grctx.oob_flag, memory_order_relaxed) != 0u, 0)) {
+        FARF(ERROR, "get-rows: out-of-bounds row index (ne01=%u, total_tasks=%u)\n",
+             octx->src[0]->ne[1], total_tasks);
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     return HTP_STATUS_OK;
 }

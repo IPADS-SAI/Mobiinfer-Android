@@ -1773,6 +1773,10 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
             dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
     }
 
+    // Clean/invalidate any stale dirty cache lines overlapping dsts before
+    // execute_op so a DMA-writing kernel cannot later be clobbered by a dirty
+    // cache-line writeback from an earlier cached-writing op.
+    htp_dcache_flush_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
     htp_dcache_mark_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
 
     htp_mdev_group_barrier(octx);
