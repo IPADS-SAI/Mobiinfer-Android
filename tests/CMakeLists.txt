@@ -496,3 +496,10 @@ target_include_directories(test-moe-release-compaction PRIVATE ${CMAKE_CURRENT_S
 llama_test(test-moe-release-compaction)
 set_tests_properties(test-moe-release-compaction PROPERTIES TIMEOUT 10)
 
+add_executable(test-moe-shared-pf-dec-pool test-moe-shared-pf-dec-pool.cpp)
+target_include_directories(test-moe-shared-pf-dec-pool PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+llama_test(test-moe-shared-pf-dec-pool)
+set_tests_properties(test-moe-shared-pf-dec-pool PROPERTIES TIMEOUT 10)
+

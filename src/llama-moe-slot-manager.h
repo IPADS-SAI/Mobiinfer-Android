@@ -358,6 +358,25 @@ public:
         if (e.value.state == phase::loading) return {e.value.request, {}, {}, outcome::joined, false};
         return start(expert, who, producer, false, cache_only);
     }
+    // Zero-evict acquire for shared prefill cold-fill: reuses resident experts
+    // or claims ONLY a genuinely empty backed slot from heaps[0] (never evicts).
+    result acquire_free_no_evict(int32_t expert, provenance producer, origin who = origin::prewarm, bool cache_only = true) {
+        check_expert(expert); auto & e = entries[expert];
+        if (e.value.state == phase::resident) return {e.value.request, {}, {}, outcome::reused, false};
+        if (e.value.state == phase::loading) return {e.value.request, {}, {}, outcome::joined, false};
+        const int regions = cache_only ? 1 : (unified ? 3 : 1);
+        const int32_t s = pick_pair(0, regions);
+        if (s < 0) return {{}, e.value.request, {}, outcome::capacity, false};
+        const ticket previous = e.value.state == phase::queued ? e.value.request : ticket{};
+        remove(s);
+        slots[s].owner = {};
+        slots[s].pf_unselected = false;
+        const uint64_t g = ++generation;
+        const ticket t = {expert, s, binding, g};
+        e.value = {phase::loading, t, who, producer}; e.error = {};
+        slots[s].owner = t; ++loading_count;
+        return {t, previous, {}, previous ? outcome::promoted : outcome::created, true, false};
+    }
     result start_queued(ticket t) {
         if (!current(t) || entries[t.expert].value.state != phase::queued) return {{}, t, {}, outcome::stale, false};
         const auto producer = entries[t.expert].value.producer;

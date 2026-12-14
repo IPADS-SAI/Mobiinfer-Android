@@ -6675,9 +6675,14 @@ int op_matmul_id_slab_n(struct htp_ops_context * octx) {
 }
 
 // The small I32 route tensor stores (fd, byte offset) pairs.
-// Support up to 8 verify rows (e.g. DFlash2 n_max=6 -> 7 rows, up to 8 rows).
-static bool chunk_routes_fit(const struct htp_tensor * ids, uint32_t n_slots, uint32_t bank_slots) {
-    return ids && ids->ne[1] > 0 && ids->ne[1] <= 8 &&
+// Legacy baseless-direct supports up to 8 verify rows (flags == 0);
+// shared zero-copy prefill sets HTP_CHUNK_ROUTES_FLAG_WIDE to route any M (1..1024+).
+static bool chunk_routes_fit(const struct htp_tensor * ids, uint32_t n_slots, uint32_t bank_slots, uint32_t flags) {
+    if (!ids || ids->ne[1] == 0) return false;
+    if (flags & HTP_CHUNK_ROUTES_FLAG_WIDE) {
+        return n_slots > 0 && n_slots <= HTP_SLAB_TABLE_MAX;
+    }
+    return ids->ne[1] <= 8 &&
            (bank_slots <= n_slots || ids->ne[0] <= n_slots / ids->ne[1]);
 }
 
@@ -6686,7 +6691,11 @@ int op_matmul_id_chunks(struct htp_ops_context * octx) {
     if (!ids) return HTP_STATUS_INVAL_PARAMS;
     const struct htp_mm_kernel_params * kp = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const uint32_t n = kp->slab_n_slots;
-    if (!chunk_routes_fit(ids, n, octx->src[0]->ne[2])) return op_matmul_id_impl(octx, false);
+    const uint32_t flags = kp->slab_n_local0;
+    if (!chunk_routes_fit(ids, n, octx->src[0]->ne[2], flags)) {
+        if (flags & HTP_CHUNK_ROUTES_FLAG_WIDE) return HTP_STATUS_INVAL_PARAMS;
+        return op_matmul_id_impl(octx, false);
+    }
     struct htp_context * ctx = octx->ctx;
     const int st = htp_fill_chunk_routes(ctx, 0, octx->src[0], ids, octx->src[3], n);
     if (st != HTP_STATUS_OK) return st;
@@ -6758,7 +6767,13 @@ int op_matmul_id_nx(struct htp_ops_context * octx) {
     mmctx->act = act;
 
     const bool chunks = octx->op == HTP_OP_MUL_MAT_ID_CHUNKS_NX;
-    const bool slab = kparams->slab_n_slots > 0 && (!chunks || chunk_routes_fit(ids, kparams->slab_n_slots, src0->ne[2]));
+    const uint32_t chunk_flags = chunks ? kparams->slab_n_local0 : 0u;
+    const bool wide_chunks = chunks && ((chunk_flags & HTP_CHUNK_ROUTES_FLAG_WIDE) != 0u);
+    const bool slab = kparams->slab_n_slots > 0 &&
+                      (!chunks || chunk_routes_fit(ids, kparams->slab_n_slots, src0->ne[2], chunk_flags));
+    if (wide_chunks && !slab) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     if (chunks && slab) {
         if (n_weights != 2) return HTP_STATUS_INVAL_PARAMS;
         for (uint32_t w = 0; w < n_weights; ++w) {

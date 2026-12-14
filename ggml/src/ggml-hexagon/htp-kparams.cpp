@@ -1,6 +1,7 @@
 #define _USE_MATH_DEFINES
 
 #include "htp-kparams.h"
+#include "ggml-hexagon-elastic.h"
 #include "htp-mm-dispatch.h"
 #include "htp-opnode.h"
 #include "ggml-impl.h"
@@ -1085,7 +1086,14 @@ static bool htp_kparams_solve_matmul_impl(
     }
 
     if (hmx_eligible) {
-        if (htp_kparams_solve_hmx_mm(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams)) {
+        int hmx_ne02 = ne02;
+        if (is_matmul_id) {
+            ggml_hexagon_slab_meta slab_meta;
+            if (ggml_hexagon_slab_meta_get(src0, &slab_meta) && (int) slab_meta.n_slots > hmx_ne02) {
+                hmx_ne02 = (int) slab_meta.n_slots;
+            }
+        }
+        if (htp_kparams_solve_hmx_mm(sess, src0, src1, dst, wtype, ne00_padded, ne01_tiled, hmx_ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched, src2_size, vtcm_budget, kparams)) {
             goto finalize;
         }
     }

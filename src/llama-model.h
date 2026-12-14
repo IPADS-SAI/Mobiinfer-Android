@@ -697,6 +697,8 @@ struct llama_model {
 
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
+    void moe_set_prefill_bank_slots(int32_t slots) const;
+    int32_t moe_prefill_bank_slots() const;
     void moe_set_prefill_bank_bytes(size_t bytes) const;
     size_t moe_prefill_bank_bytes() const;
     /// 每层 decode 窗口宽度（slot 数），0 = 未启用。
@@ -704,6 +706,7 @@ struct llama_model {
     int32_t moe_decode_window() const;
     // Experimental Qwen3.5/Qwen4 MoE layout: overlap prefill and decode expert storage.
     bool moe_phase_reuse() const;
+    bool moe_shared_pf_dec_pool() const;
     int32_t moe_prefill_banks() const;
     bool moe_dynamic_window() const;
     bool moe_claim_dynamic_context() const;
