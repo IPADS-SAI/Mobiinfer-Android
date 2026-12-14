@@ -1060,6 +1060,7 @@ struct llama_model::impl {
     bool moe_shared_decode = false;
     std::atomic<bool> moe_shared_bank_in_use{false};
     size_t moe_prefill_bank_bytes = 0;
+    int32_t moe_prefill_bank_slots = 0;
     mutable std::atomic<int> moe_dynamic_contexts{0};
 };
 
@@ -2226,6 +2227,14 @@ int32_t llama_model::moe_slot_bank_size() const {
     return pimpl->moe_experts ? params.moe_slot_bank : 0;
 }
 
+void llama_model::moe_set_prefill_bank_slots(int32_t slots) const {
+    pimpl->moe_prefill_bank_slots = slots;
+}
+
+int32_t llama_model::moe_prefill_bank_slots() const {
+    return pimpl->moe_prefill_bank_slots > 0 ? pimpl->moe_prefill_bank_slots : moe_slot_bank_size();
+}
+
 void llama_model::moe_set_prefill_bank_bytes(size_t bytes) const {
     pimpl->moe_prefill_bank_bytes = bytes;
 }
@@ -2245,6 +2254,16 @@ bool llama_model::moe_phase_reuse() const {
     const char * value = std::getenv("LLAMA_MOE_PHASE_REUSE");
     return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
            value && *value && *value != '0';
+}
+
+bool llama_model::moe_shared_pf_dec_pool() const {
+    if (!moe_dynamic_window() || moe_decode_window() <= 0 ||
+        moe_slot_bank_size() != (int32_t) hparams.n_expert ||
+        hparams.n_expert <= 0 || hparams.n_expert > 256) {
+        return false;
+    }
+    const char * value = std::getenv("LLAMA_MOE_SHARED_PF_DEC_POOL");
+    return value && *value && *value != '0';
 }
 
 bool llama_model::moe_dynamic_window() const {
@@ -3240,7 +3259,6 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     const bool phase_reuse = moe_phase_reuse();
     const bool dynamic_window = moe_dynamic_window();
     const int64_t n_pf_banks = moe_prefill_banks();
-    const int64_t prefill_total = prefill_cap * n_pf_banks;
 
     const llm_tensor fam_ids[4] = {
         LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
@@ -3258,6 +3276,74 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             }
         }
     }
+
+    // Shared zero-evict Prefill/Decode pool: when enabled on a backend supporting
+    // wide indirect chunk routes (Hexagon v81/v85 DMA64), allocate only a 1-slot
+    // descriptor stub per prefill bank (~1 MiB) instead of 256-slot permanent idle
+    // banks (252-768 MiB). Decode-resident experts are read in-place via chunk_routes,
+    // and missing experts stream through reclaimable delta chunks freed on Decode.
+    bool shared_pf_stub = false;
+    if (moe_shared_pf_dec_pool() && dynamic_window && dec_enabled) {
+        const char * cp_env = std::getenv("LLAMA_MOE_CHUNK_PAGING");
+        const char * bl_env = std::getenv("LLAMA_MOE_BASELESS_POOL");
+        const char * pk_env = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+        const bool chunk_paging_on = cp_env && std::strcmp(cp_env, "1") == 0;
+        const bool baseless_on     = bl_env && std::strcmp(bl_env, "1") == 0;
+        const bool has_packed_dir  = pk_env && *pk_env;
+        const char * reject_reason = nullptr;
+
+        if (phase_reuse) {
+            reject_reason = "incompatible with phase_reuse";
+        } else if (!chunk_paging_on) {
+            reject_reason = "requires LLAMA_MOE_CHUNK_PAGING=1";
+        } else if (baseless_on) {
+            reject_reason = "incompatible with LLAMA_MOE_BASELESS_POOL=1";
+        } else if (!has_packed_dir) {
+            reject_reason = "requires offline tiled weights (LLAMA_MOE_HTP_PACKED_DIR)";
+        } else if (prefill_cap <= 0 || prefill_cap > 256 || prefill_cap < (int64_t) hparams.n_expert) {
+            reject_reason = "prefill slot bank must cover all experts in 1..256";
+        }
+
+        bool all_wide_supported = (reject_reason == nullptr);
+        bool saw_group = false;
+        for (int fi = 0; fi < 4 && all_wide_supported; ++fi) {
+            for (const auto & kv : groups[fi]) {
+                saw_group = true;
+                if (std::get<0>(kv.first) == 0) {
+                    all_wide_supported = false;
+                    reject_reason = "zero bytes_per_expert in manifest";
+                    break;
+                }
+                ggml_backend_dev_t dev = std::get<2>(kv.first);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                using wide_ok_fn = bool (*)(ggml_backend_buffer_type_t);
+                auto wide_ok = reg ? (wide_ok_fn) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_routes_wide_supported") : nullptr;
+                auto bind_w  = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_routes_bind_wide") : nullptr;
+                auto unbind  = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_routes_unbind") : nullptr;
+                auto cfd     = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_chunk_fd") : nullptr;
+                auto bsync   = reg ? ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_buffer_sync") : nullptr;
+                ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
+                if (!wide_ok || !buft || !wide_ok(buft) || !bind_w || !unbind || !cfd || !bsync) {
+                    all_wide_supported = false;
+                    reject_reason = "backend lacks wide chunk-routes / buffer-sync procs";
+                    break;
+                }
+            }
+        }
+        shared_pf_stub = saw_group && all_wide_supported;
+        if (!shared_pf_stub) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_SHARED_PF_DEC_POOL=1 requested, falling back to full %lld-slot prefill bank(s) (%s)\n",
+                           __func__, (long long) prefill_cap, reject_reason ? reject_reason : "no MoE groups");
+        }
+    }
+    const int64_t prefill_alloc_cap = shared_pf_stub ? 1 : prefill_cap;
+    const int64_t prefill_total = prefill_alloc_cap * n_pf_banks;
+
     // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
     // 稍后统一改写成 base 上的 view。
     std::map<std::string, int64_t> group_slots;
@@ -3278,7 +3364,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
         const auto it = group_slots.find(name.str());
-        return it == group_slots.end() ? prefill_cap : it->second;
+        return it == group_slots.end() ? prefill_alloc_cap : it->second;
     };
 
     auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
@@ -3430,7 +3516,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                     if (t) {
                         const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
                         ml.alias_expert_slot_tensor(
-                            t, base, (size_t) (pf_base_slot + bank_id * prefill_cap) * e->bytes_per_expert);
+                            t, base, (size_t) (pf_base_slot + bank_id * prefill_alloc_cap) * e->bytes_per_expert);
                     }
                 }
 
@@ -3443,7 +3529,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
                         ggml_set_name(base, (orig + ".base").c_str());
                         const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
                         L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, pf_base_slot + bank_id * prefill_cap, prefill_cap, e->bytes_per_expert);
+                            orig.c_str(), base, pf_base_slot + bank_id * prefill_alloc_cap, prefill_alloc_cap, e->bytes_per_expert);
                     }
                     n_win++;
                     if (dec_enabled && !dynamic_window) {
@@ -3462,7 +3548,14 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             }
         }
 
+        moe_set_prefill_bank_slots((int32_t) prefill_alloc_cap);
         moe_set_prefill_bank_bytes(resident);
+        if (shared_pf_stub) {
+            LLAMA_LOG_INFO("%s: shared Prefill/Decode pool enabled: prefill bank stub=%lld slot(s)/bank (%.2f MiB resident vs %.2f MiB full)\n",
+                           __func__, (long long) prefill_alloc_cap,
+                           resident / 1024.0 / 1024.0,
+                           (double) resident * (double) prefill_cap / (double) prefill_alloc_cap / 1024.0 / 1024.0);
+        }
         if (phase_reuse && dec_enabled && !dynamic_window) {
             LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill banks placed at pool tail; disjoint layers retain prefill warming\n", __func__);
         }

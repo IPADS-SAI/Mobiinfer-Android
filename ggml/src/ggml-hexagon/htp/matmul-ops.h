@@ -115,11 +115,15 @@ struct htp_mm_kernel_params {
 
     // Indirect slab/chunk addressing params (slab_n_slots == 0 for normal MUL_MAT_ID).
     uint32_t slab_n_slots;
-    uint32_t slab_n_local0;    // weight 0 (src[0]) logical slot count
+    uint32_t slab_n_local0;    // weight 0 (src[0]) logical slot count; CHUNKS: HTP_CHUNK_ROUTES_FLAG_*
     uint32_t slab_n_local0_1;  // SLAB_NX local count; SLAB_N inactive-group mask
     uint32_t slab_n_weights;   // SLAB_N: merged weight count (N<=8)
     uint8_t  disable_vec_dot_32x4; // 1 = disable 4-row HVX tiled dot (GGML_HEXAGON_4ROW=0 or GGML_HEXAGON_Q2K_4ROW=0)
 };
+
+// Flags carried in htp_mm_kernel_params::slab_n_local0 for HTP_OP_MUL_MAT_ID_CHUNKS(_NX).
+// Zero wire-ABI impact (slab_n_local0 was previously 0 for CHUNKS ops).
+#define HTP_CHUNK_ROUTES_FLAG_WIDE (1u << 0) // allow M > 8 (wide prefill) and bank->ne[2] < slab_n_slots
 
 #if defined(__cplusplus)
 static_assert(sizeof(struct htp_mm_kernel_params) <= 128, "htp_matmul_kernel_params is too large for kernel_params blob");

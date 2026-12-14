@@ -4006,7 +4006,8 @@ static void ggml_hexagon_opnode_solve_slab_kparams(htp_opnode & node) {
     GGML_ASSERT(ggml_hexagon_slab_meta_get(w0, &meta));
     auto * mkp = node.kparams<htp_mm_kernel_params>();
     if (node.opcode == HTP_OP_MUL_MAT_ID_CHUNKS) {
-        mkp->slab_n_slots = meta.n_slots;
+        mkp->slab_n_slots  = meta.n_slots;
+        mkp->slab_n_local0 = meta.n_local0;
     } else if (node.opcode == HTP_OP_MUL_MAT_ID_REGISTRY) {
         mkp->slab_n_slots    = meta.registry_slots;
         mkp->slab_n_local0   = meta.registry_id;
@@ -5801,20 +5802,45 @@ static bool ggml_backend_slab_registry_register(ggml_tensor * t, uint64_t id, in
     return true;
 }
 
-static bool ggml_backend_chunk_routes_bind(ggml_tensor * bank, ggml_tensor * routes) {
+static bool ggml_backend_chunk_routes_wide_supported(ggml_backend_buffer_type_t buft) {
+    return opt_dma64 && buft && buft->iface.get_alignment == ggml_backend_hexagon_buffer_type_get_alignment;
+}
+
+static bool ggml_backend_chunk_routes_bind_impl(ggml_tensor * bank, ggml_tensor * routes, bool wide) {
     if (!bank || !routes || !bank->buffer || !routes->buffer ||
             !ggml_backend_buffer_is_hexagon(bank->buffer) || !ggml_backend_buffer_is_hexagon(routes->buffer) ||
             routes->type != GGML_TYPE_I32 || routes->ne[0] != 2 || routes->ne[1] < 1 ||
-            routes->ne[1] > HTP_SLAB_TABLE_MAX || routes->ne[1] > bank->ne[2] ||
-            !ggml_is_contiguous(routes)) return false;
+            routes->ne[1] > HTP_SLAB_TABLE_MAX || (!wide && routes->ne[1] > bank->ne[2]) ||
+            (wide && !opt_dma64) || !ggml_is_contiguous(routes)) return false;
     {
         std::lock_guard<std::mutex> lock(g_hexagon_slab_meta_mutex);
         ggml_hexagon_slab_meta meta;
         meta.chunk_routes   = routes;
         meta.n_slots        = (uint32_t) routes->ne[1];
+        meta.n_local0       = wide ? HTP_CHUNK_ROUTES_FLAG_WIDE : 0u;
         meta.bind_buffer    = bank->buffer;
         meta.member_buffers = { bank->buffer, routes->buffer };
         g_hexagon_slab_meta[bank] = std::move(meta);
+    }
+    g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+static bool ggml_backend_chunk_routes_bind(ggml_tensor * bank, ggml_tensor * routes) {
+    return ggml_backend_chunk_routes_bind_impl(bank, routes, false);
+}
+
+static bool ggml_backend_chunk_routes_bind_wide(ggml_tensor * bank, ggml_tensor * routes) {
+    return ggml_backend_chunk_routes_bind_impl(bank, routes, true);
+}
+
+static bool ggml_backend_chunk_routes_unbind(ggml_tensor * bank) {
+    if (!bank) return false;
+    ggml_hexagon_slab_meta meta;
+    if (!ggml_hexagon_slab_meta_get(bank, &meta) || !meta.chunk_routes) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_hexagon_slab_meta_mutex);
+        g_hexagon_slab_meta.erase(bank);
     }
     g_hexagon_slab_binding_gen.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -5824,6 +5850,26 @@ static int ggml_backend_chunk_fd(ggml_backend_buffer_t buffer) {
     if (!buffer || !ggml_backend_buffer_is_hexagon(buffer)) return -1;
     auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
     return sbuf && sbuf->mapped ? sbuf->fd() : -1;
+}
+
+static bool ggml_backend_hexagon_buffer_sync(ggml_backend_buffer_t buffer) {
+    if (!buffer || !ggml_backend_buffer_is_hexagon(buffer)) return false;
+    auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(buffer->context);
+    if (!sbuf || !sbuf->sess) return false;
+    auto * sess = sbuf->sess;
+    std::vector<ggml_hexagon_session *> peers;
+    {
+        std::lock_guard<std::mutex> lk(sess->flush_mtx);
+        peers.assign(sess->phys_peers.begin(), sess->phys_peers.end());
+        sess->flush_sync(true);
+    }
+    for (auto * peer : peers) {
+        if (peer && peer != sess) {
+            std::lock_guard<std::mutex> plk(peer->flush_mtx);
+            peer->flush_sync(true);
+        }
+    }
+    return true;
 }
 
 static bool ggml_backend_slab_registry_bind(ggml_tensor * w0, uint64_t id, int64_t family, int64_t slots) {
@@ -6002,8 +6048,20 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_chunk_routes_bind") == 0) {
         return (void *) ggml_backend_chunk_routes_bind;
     }
+    if (strcmp(name, "ggml_backend_chunk_routes_bind_wide") == 0) {
+        return (void *) ggml_backend_chunk_routes_bind_wide;
+    }
+    if (strcmp(name, "ggml_backend_chunk_routes_unbind") == 0) {
+        return (void *) ggml_backend_chunk_routes_unbind;
+    }
+    if (strcmp(name, "ggml_backend_chunk_routes_wide_supported") == 0) {
+        return (void *) ggml_backend_chunk_routes_wide_supported;
+    }
     if (strcmp(name, "ggml_backend_chunk_fd") == 0) {
         return (void *) ggml_backend_chunk_fd;
+    }
+    if (strcmp(name, "ggml_backend_buffer_sync") == 0) {
+        return (void *) ggml_backend_hexagon_buffer_sync;
     }
     if (strcmp(name, "ggml_backend_slab_registry_bind") == 0) {
         return (void *) ggml_backend_slab_registry_bind;

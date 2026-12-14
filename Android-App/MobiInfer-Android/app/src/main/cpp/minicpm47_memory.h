@@ -106,6 +106,7 @@ struct MoeMemoryProbe {
     bool eager_mmproj = false;           // True when mmproj is loaded upfront; false = deferred until image
     bool phase_reuse = true;             // Prefill bank overlaps decode pool when chunk_paging is off
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
+    bool shared_pf_dec_pool = false;     // Design A+: zero-copy shared prefill/decode pool + reclaimable delta chunks
     bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
 };
 
@@ -235,8 +236,12 @@ struct MoeMemoryPlan {
     int64_t extra_ctx_bytes = 0;
     int64_t pool_bytes = 0;
     int64_t estimated_bytes = 0;
+    int64_t decode_estimated_bytes = 0;  // Steady-state Decode RAM (reclaimable prefill delta released)
+    int prefill_delta_slots = 0;         // Worst-case missing experts per layer during Prefill (0 = legacy full bank)
+    int64_t prefill_delta_bytes = 0;     // Peak temporary Prefill delta staging bytes (0 during Decode)
     bool kv_q8_0 = false;
     bool phase_reuse = true;
+    bool shared_pf_dec_pool = false;
     MoeChunkGeometry chunk{};
 };
 
@@ -371,6 +376,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         plan.fixed_bytes = 4650000000LL;
         plan.pool_bytes = (int64_t) plan.total_slots * slot_bytes;
         plan.estimated_bytes = plan.fixed_bytes + plan.pool_bytes;
+        plan.decode_estimated_bytes = plan.estimated_bytes;
+        plan.shared_pf_dec_pool = false;
         return plan;
     }
 
@@ -437,9 +444,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     //   - RS rollback ring (Qwen4: ~46 MiB * n_max; GDN/MiniCPM/Qwen3.5: ~165 MiB)
     //   - KV(4k) + HTP/Java runtime baseline (~420 MiB) + exact extra KV & KQ mask above 4096 ctx
     const int eff_draft = std::max(0, probe.draft_n_max);
-    const int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
-        ? (layer0_bytes * (int64_t) prefill_banks)
-        : 0;
+    bool use_shared_pf_pool = probe.chunk_paging && probe.shared_pf_dec_pool && !probe.low_vmem;
+    const int64_t expert_bytes = std::max<int64_t>(1, layer0_bytes / n_expert);
     // Under chunk_paging with wide prefill (ubatch > 256), LLAMA_ELASTIC_COMPUTE_UBATCH=256
     // reserves only a 256-token (~308 MiB) permanent HTP compute buffer at idle/decode and
     // temporarily borrows shrinkable growth chunks during >256-token prefill bursts,
@@ -463,10 +469,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     }
     const int64_t kv_rt_bytes = 440401920LL + extra_ctx_bytes;
     const int64_t mm_bytes = probe.eager_mmproj ? std::max<int64_t>(0, probe.mmproj_bytes) : 0;
-    const int64_t fixed_bytes = dense_bytes
+    const int64_t non_bank_fixed = dense_bytes
         + std::max<int64_t>(0, probe.draft_bytes)
         + mm_bytes
-        + bank_bytes
         + compute_bytes
         + rs_bytes
         + kv_rt_bytes;
@@ -474,40 +479,101 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     // Derive total window slots directly from remaining budget / exact slot_bytes.
     // Match LlamaEngine.kt's decimal MB convention (1 MB = 1,000,000 B).
     const int64_t budget_bytes = (int64_t) probe.budget_mb * 1000000LL;
-    const int64_t avail_bytes = budget_bytes - fixed_bytes;
     const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
-    const int raw_w = int(std::clamp<int64_t>(avail_bytes / slot_bytes, min_slots, n_expert));
-
-    int prefetch = moe_prefetch_for_window(raw_w);
-    if (prefetch > raw_w - 8) {
-        prefetch = 0;
-    }
-
     const int verify_rows = eff_draft > 0 ? std::clamp(eff_draft + 1, 1, 8) : 1;
-    int total_w = raw_w;
-    MoeChunkGeometry chunk{};
-    if (probe.chunk_paging) {
-        chunk = moe_select_chunk_geometry(raw_w, prefetch, verify_rows, n_expert_used, n_expert);
-        if (chunk.k == 0 && prefetch > 0) {
-            // If prefetch pushed need_base over the shrinkable threshold on a tight
-            // budget, retry with prefetch=0 before giving up on chunk_paging.
-            const auto retry = moe_select_chunk_geometry(raw_w, 0, verify_rows, n_expert_used, n_expert);
-            if (retry.k > 0) {
-                prefetch = 0;
-                chunk = retry;
+
+    int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
+        ? (layer0_bytes * (int64_t) prefill_banks)
+        : 0;
+    int prefill_delta_slots = 0;
+    int64_t prefill_delta_bytes = 0;
+
+    auto solve_window = [&](int64_t cur_fixed, int & out_total_w, int & out_prefetch, MoeChunkGeometry & out_chunk) {
+        const int64_t avail_bytes = budget_bytes - cur_fixed;
+        const int raw_w = int(std::clamp<int64_t>(avail_bytes / slot_bytes, min_slots, n_expert));
+        int pf = moe_prefetch_for_window(raw_w);
+        if (pf > raw_w - 8) {
+            pf = 0;
+        }
+        int tw = raw_w;
+        MoeChunkGeometry cg{};
+        if (probe.chunk_paging) {
+            cg = moe_select_chunk_geometry(raw_w, pf, verify_rows, n_expert_used, n_expert);
+            if (cg.k == 0 && pf > 0) {
+                const auto retry = moe_select_chunk_geometry(raw_w, 0, verify_rows, n_expert_used, n_expert);
+                if (retry.k > 0) {
+                    pf = 0;
+                    cg = retry;
+                }
+            }
+            if (cg.k > 0) {
+                tw = cg.total_slots;
+            }
+        } else if (raw_w >= 16) {
+            const int aligned = (raw_w / 4) * 4;
+            if (aligned - pf >= 8) {
+                tw = aligned;
             }
         }
-        if (chunk.k > 0) {
-            total_w = chunk.total_slots;
+        out_total_w = tw;
+        out_prefetch = pf;
+        out_chunk = cg;
+    };
+
+    int total_w = min_slots;
+    int prefetch = 0;
+    MoeChunkGeometry chunk{};
+    if (use_shared_pf_pool) {
+        // Shared Zero-Evict Prefill/Decode Pool (Design A+):
+        //   - Permanent prefill stub = 1 slot/bank (~1-1.5 MiB)
+        //   - Peak temporary prefill delta = ceil((n_expert - cache_slots)/cs) * cs * expert_bytes * banks
+        //   - Released on Decode -> 0 MiB idle prefill delta during Decode!
+        // Monotonic fixed-point solve: if stub + delta ever meets or exceeds legacy_bank_bytes
+        // (e.g. tight budget with coarse chunk rounding), fall back cleanly to legacy accounting.
+        const int64_t legacy_bank_bytes = layer0_bytes * (int64_t) prefill_banks;
+        const int64_t stub_bytes = (int64_t) prefill_banks * expert_bytes;
+        int64_t cur_bank = stub_bytes;
+        bool converged = false;
+        for (int it = 0; it < 16; ++it) {
+            solve_window(non_bank_fixed + cur_bank, total_w, prefetch, chunk);
+            const int cache_w = std::max(0, total_w - prefetch);
+            const int delta_s = std::max(1, n_expert - cache_w);
+            const int cs = chunk.chunk_slots > 0 ? chunk.chunk_slots : delta_s;
+            const int delta_chunks = (delta_s + cs - 1) / cs;
+            const int64_t d_bytes = (int64_t) delta_chunks * (int64_t) cs * expert_bytes * (int64_t) prefill_banks;
+            const int64_t next_bank = stub_bytes + d_bytes;
+            if (next_bank >= legacy_bank_bytes) {
+                use_shared_pf_pool = false;
+                break;
+            }
+            prefill_delta_slots = delta_s;
+            prefill_delta_bytes = d_bytes;
+            const int64_t peak = non_bank_fixed + next_bank + (int64_t) total_w * slot_bytes;
+            if (next_bank <= cur_bank && peak <= budget_bytes) {
+                cur_bank = next_bank;
+                converged = true;
+                break;
+            }
+            if (total_w <= min_slots && next_bank == cur_bank) {
+                converged = true;
+                break;
+            }
+            cur_bank = std::max(cur_bank, next_bank);
         }
-    } else if (raw_w >= 16) {
-        // Align non-chunk-paging window down to a 4-slot boundary (clean DMA/tile
-        // alignment and exact W=188 (172+16) on 16 GB Qwen4 Q2_K).
-        const int aligned = (raw_w / 4) * 4;
-        if (aligned - prefetch >= 8) {
-            total_w = aligned;
+        if (use_shared_pf_pool && converged) {
+            bank_bytes = cur_bank;
+        } else {
+            use_shared_pf_pool = false;
+            prefill_delta_slots = 0;
+            prefill_delta_bytes = 0;
+            bank_bytes = legacy_bank_bytes;
+            solve_window(non_bank_fixed + bank_bytes, total_w, prefetch, chunk);
         }
+    } else {
+        solve_window(non_bank_fixed + bank_bytes, total_w, prefetch, chunk);
     }
+
+    const int64_t fixed_bytes = non_bank_fixed + bank_bytes;
 
     plan.bank = 256;
     plan.batch = batch;
@@ -519,10 +585,14 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.verify_rows = verify_rows;
     plan.kv_q8_0 = probe.kv_q8_0;
     plan.phase_reuse = probe.phase_reuse;
+    plan.shared_pf_dec_pool = use_shared_pf_pool;
+    plan.prefill_delta_slots = prefill_delta_slots;
+    plan.prefill_delta_bytes = prefill_delta_bytes;
     plan.fixed_bytes = fixed_bytes;
     plan.extra_ctx_bytes = extra_ctx_bytes;
     plan.pool_bytes = (int64_t) total_w * slot_bytes;
     plan.estimated_bytes = fixed_bytes + plan.pool_bytes;
+    plan.decode_estimated_bytes = plan.estimated_bytes - prefill_delta_bytes;
     plan.chunk = chunk;
     return plan;
 }

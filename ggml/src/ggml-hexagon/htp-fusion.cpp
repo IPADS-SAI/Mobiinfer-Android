@@ -481,7 +481,7 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
     ggml_hexagon_slab_meta ma;
     ggml_hexagon_slab_meta mb;
     if (!ggml_hexagon_slab_meta_get(w0_a, &ma) || !ggml_hexagon_slab_meta_get(w0_b, &mb)) return false;
-    if (chunks ? (!ma.chunk_routes || !mb.chunk_routes) : (!ma.peer || !mb.peer)) return false;
+    if (chunks ? (!ma.chunk_routes || !mb.chunk_routes || ma.n_local0 != mb.n_local0) : (!ma.peer || !mb.peer)) return false;
     if (ma.n_slots != mb.n_slots) return false;
 
     struct htp_mm_kernel_params kparams {};

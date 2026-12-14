@@ -251,7 +251,7 @@ static uint64_t chunk_range_locked(struct htp_context * ctx, uint32_t fd, uint32
 
 static int fill_chunk_routes_locked(struct htp_context * ctx, uint32_t family, const struct htp_tensor * bank,
                              const struct htp_tensor * ids, const struct htp_tensor * routes, uint32_t n) {
-    if (!bank || !ids || !routes || !n || n > HTP_SLAB_TABLE_MAX || n > bank->ne[2] ||
+    if (!bank || !ids || !routes || !n || n > HTP_SLAB_TABLE_MAX ||
             ids->type != HTP_TYPE_I32 || routes->type != HTP_TYPE_I32 ||
             htp_tensor_is_extended(ids) || htp_tensor_is_extended(routes) ||
             routes->size < n * 2 * sizeof(int32_t) || !bank->nb[2]) return HTP_STATUS_INVAL_PARAMS;
@@ -265,14 +265,19 @@ static int fill_chunk_routes_locked(struct htp_context * ctx, uint32_t family, c
             if ((uint32_t) slot >= n) return HTP_STATUS_INVAL_PARAMS;
             if (htp_slab_entry_valid(&ctx->slab_table[family][slot])) continue;
             const int32_t fd = pairs[2 * slot];
+            const int32_t off = pairs[2 * slot + 1];
             uint64_t base = bank->data;
             uint32_t local = (uint32_t) slot;
             if (fd != -1) {
-                const int32_t off = pairs[2 * slot + 1];
                 if (fd < 0 || off < 0) return HTP_STATUS_INVAL_PARAMS;
                 base = chunk_range_locked(ctx, (uint32_t) fd, (uint32_t) off, bank->nb[2]);
                 if (!base) return HTP_STATUS_INVAL_PARAMS;
                 local = 0;
+            } else {
+                // fd == -1: route into bank itself. off >= 0 selects an explicit local bank slot
+                // (compact delta bank); off < 0 keeps legacy identity slot indexing.
+                local = (off >= 0) ? (uint32_t) off : (uint32_t) slot;
+                if (local >= bank->ne[2]) return HTP_STATUS_INVAL_PARAMS;
             }
             htp_slab_entry_set(&ctx->slab_table[family][slot], base, local, true);
         }

@@ -63,6 +63,7 @@ struct pool_ledger {
     std::vector<int32_t> vacant;
     std::vector<int32_t> quarantined;  // unmap 未确认：不可复用，仍 mapped
     std::vector<int32_t> unmapped;     // unmap-only 诊断：DSP 已 unmap，host buffer 保留
+    std::vector<int32_t> pf_borrowed;  // shared prefill delta pool 临时借用，切 decode 归还
     std::vector<std::vector<int32_t>> owner;
 
     void init(size_t n_layers, size_t chunks_per_layer) {
@@ -70,9 +71,10 @@ struct pool_ledger {
         vacant.clear();
         quarantined.clear();
         unmapped.clear();
+        pf_borrowed.clear();
         owner.assign(n_layers, std::vector<int32_t>(chunks_per_layer, -1));
     }
-    void clear() { free.clear(); vacant.clear(); quarantined.clear(); unmapped.clear(); owner.clear(); }
+    void clear() { free.clear(); vacant.clear(); quarantined.clear(); unmapped.clear(); pf_borrowed.clear(); owner.clear(); }
 
     bool valid_layer(size_t il) const { return il < owner.size(); }
     bool valid_chunk(size_t il, size_t g) const {
@@ -106,6 +108,13 @@ struct pool_ledger {
     void push_vacant(int32_t idx) { vacant.push_back(idx); }
     void push_quarantined(int32_t idx) { quarantined.push_back(idx); }
     void push_unmapped(int32_t idx) { unmapped.push_back(idx); }
+    void push_pf_borrowed(int32_t idx) { pf_borrowed.push_back(idx); }
+    bool remove_pf_borrowed(int32_t idx) {
+        auto it = std::find(pf_borrowed.begin(), pf_borrowed.end(), idx);
+        if (it == pf_borrowed.end()) return false;
+        pf_borrowed.erase(it);
+        return true;
+    }
 
     /// Debug/unit-test invariant: indices in range, no duplicate free/vacant/owner,
     /// and no owner pointing at a vacant/trimmed entry.
@@ -137,6 +146,7 @@ struct pool_ledger {
         for (int32_t idx : vacant) if (!note(idx, "vacant")) return false;
         for (int32_t idx : quarantined) if (!note(idx, "quarantined")) return false;
         for (int32_t idx : unmapped) if (!note(idx, "unmapped")) return false;
+        for (int32_t idx : pf_borrowed) if (!note(idx, "pf_borrowed")) return false;
         return true;
     }
 };
