@@ -271,6 +271,7 @@ public:
         return s >= 0 && (size_t) s < slots.size() && slots[(size_t) s].backed;
     }
     int32_t backed_slots() const { return backed_count; }
+    int32_t expert_count() const { return (int32_t) entries.size(); }
     bool is_pinned(int32_t expert) const {
         return expert >= 0 && (size_t) expert < entries.size() &&
                (entries[(size_t) expert].pins > 0 || entries[(size_t) expert].persistent);
@@ -497,5 +498,68 @@ public:
         changed.notify_all();
     }
 };
+
+// Eligibility parameters for copying an expert from the decode window into the
+// prefill bank (`dec_ram_hit`) during `!window_mode`.
+struct prefill_dec_ram_hit_context {
+    bool enabled              = false; // layer enabled
+    bool window_mode          = false; // must be false (prefill bank path)
+    bool dec_overlaps_prefill = false; // decode storage must be disjoint from prefill bank
+    bool slab_released        = false; // decode window must still be live
+    bool has_dec_bindings     = false; // !state.dec_bindings.empty()
+    bool bindings_match       = false; // state.bindings.size() == state.dec_bindings.size()
+    bool shared_binding_base  = false; // shared-slot chunk pool borrows slots across layers
+    bool has_k8_split         = false; // k8 split views are incompatible
+    bool feature_enabled      = false; // LLAMA_MOE_PREFILL_DEC_RAM_HIT != 0
+    const slot_manager * manager = nullptr;
+};
+
+// Only a layer backed by an independent `slot_manager` (`LLAMA_MOE_EXPERT_READY=1`)
+// maintains a decode-window residency table disjoint from the prefill bank's
+// `expert_to_slot`. Unmanaged layers (`manager == nullptr`, including
+// `LLAMA_MOE_EXPERT_READY=0`, `LLAMA_MOE_GLOBAL_POOL=1`, and shared-slot chunk
+// pools) time-multiplex `expert_to_slot` with prefill bank slot indices:
+// synchronous prefill writes bank slots into `expert_to_slot` before calling
+// `install_pending()`, and `warm_from_prefill()` records placements only in
+// `prewarm_placed`. Reading `expert_to_slot` during `!window_mode` would treat
+// a prefill bank slot as a decode slot and `memcpy` uninitialized or
+// wrong-expert weights into the prefill bank.
+inline bool prefill_dec_ram_hit_eligible(const prefill_dec_ram_hit_context & ctx) {
+    return ctx.enabled &&
+           !ctx.window_mode &&
+           ctx.manager != nullptr &&
+           !ctx.dec_overlaps_prefill &&
+           !ctx.slab_released &&
+           ctx.has_dec_bindings &&
+           ctx.bindings_match &&
+           !ctx.shared_binding_base &&
+           !ctx.has_k8_split &&
+           ctx.feature_enabled;
+}
+
+// Resolve the decode-window slot currently holding `expert` for prefill RAM->Bank
+// copy, or -1 if `expert` is not an authoritative, backed resident in `ctx.manager`.
+// `slot_backed` lets callers enforce layer-level chunk-paging backing masks
+// (`layer_state::window_slot_backed`) alongside `slot_manager::is_backed`.
+template <typename SlotBackedFn>
+inline int32_t resolve_prefill_dec_ram_hit_slot(
+        const prefill_dec_ram_hit_context & ctx,
+        int32_t expert,
+        SlotBackedFn && slot_backed) {
+    if (!prefill_dec_ram_hit_eligible(ctx)) {
+        return -1;
+    }
+    if (expert < 0 || expert >= ctx.manager->expert_count()) {
+        return -1;
+    }
+    const auto o = ctx.manager->lookup(expert);
+    if (o.state != slot_manager::phase::resident || o.request.slot < 0) {
+        return -1;
+    }
+    if (!ctx.manager->is_backed(o.request.slot) || !slot_backed(o.request.slot)) {
+        return -1;
+    }
+    return o.request.slot;
+}
 
 } // namespace llama_moe
