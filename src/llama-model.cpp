@@ -1033,12 +1033,11 @@ struct llama_model::impl {
     // model memory mapped files
     llama_mmaps mappings;
 
-    // objects representing data potentially being locked in memory
-    llama_mlocks mlock_bufs;
-    llama_mlocks mlock_mmaps;
-
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+
+    // Members are destroyed in reverse order. Unlock before releasing the backing buffers.
+    llama_mlocks mlock_bufs;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -1651,7 +1650,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(!demand_page_ple, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // On early return these locks must be released before the loader drops its mappings.
+    llama_mlocks mlock_mmaps;
+    ml.init_mappings(!demand_page_ple, use_mlock ? &mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -1688,6 +1689,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
 
         std::vector<ggml_backend_buffer_ptr> bufs;
+        std::unique_ptr<llama_mlock> mlock_buf;
         if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
@@ -1722,13 +1724,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
+            bufs.emplace_back(buf);
             if (use_mlock && ggml_backend_buffer_is_host(buf)) {
-                pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                auto & mlock_buf = pimpl->mlock_bufs.back();
+                mlock_buf = std::make_unique<llama_mlock>();
                 mlock_buf->init   (ggml_backend_buffer_get_base(buf));
                 mlock_buf->grow_to(ggml_backend_buffer_get_size(buf));
             }
-            bufs.emplace_back(buf);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 buf_map.emplace(idx, buf);
             }
@@ -1741,6 +1742,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+        if (mlock_buf) {
+            pimpl->mlock_bufs.emplace_back(std::move(mlock_buf));
+        }
 
         ctx_buf_maps.emplace_back(ctx, buf_map);
     }
@@ -1775,7 +1779,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
-        if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+        if (!ml.load_all_data(ctx, buf_map, use_mlock ? &mlock_mmaps : nullptr, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
     }

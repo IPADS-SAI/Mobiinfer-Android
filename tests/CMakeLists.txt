@@ -254,6 +254,14 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 
 llama_build_and_test(test-arg-parser.cpp)
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test-mlock-lifetime test-mlock-lifetime.cpp)
+    target_include_directories(test-mlock-lifetime PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-mlock-lifetime PRIVATE llama)
+    llama_test(test-mlock-lifetime)
+    set_tests_properties(test-mlock-lifetime PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
   llama_build_and_test(test-opt.cpp)

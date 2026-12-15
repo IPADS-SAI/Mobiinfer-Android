@@ -735,6 +735,10 @@ struct llama_mlock::impl {
 
     impl() : addr(NULL), size(0), page_offset(0), failed_already(false) {}
 
+    ~impl() {
+        unlock();
+    }
+
     void init(void * ptr) {
         GGML_ASSERT(addr == NULL && size == 0);
         const size_t granularity = lock_granularity();
@@ -743,11 +747,15 @@ struct llama_mlock::impl {
         addr = reinterpret_cast<void *>(start - page_offset);
     }
 
-    void fail() {
+    void unlock() {
         if (size > 0) {
             raw_unlock(addr, size);
             size = 0;
         }
+    }
+
+    void fail() {
+        unlock();
         failed_already = true;
     }
 
@@ -799,6 +807,7 @@ llama_mlock::~llama_mlock() = default;
 
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
+void llama_mlock::release_to_mapping() { pimpl->size = 0; }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mlock::SUPPORTED = true;

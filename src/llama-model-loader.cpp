@@ -2210,6 +2210,10 @@ bool llama_model_loader::load_all_data(
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
+                if (lmlocks) {
+                    // The locked prefix can span pages about to be unmapped and reused.
+                    lmlocks->at(idx)->release_to_mapping();
+                }
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
