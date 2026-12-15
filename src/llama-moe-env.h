@@ -93,6 +93,11 @@ struct llama_moe_env_config {
     bool        io_pool                  = true;  // LLAMA_MOE_IO_POOL
     int         o_direct_mode            = 1;     // LLAMA_MOE_O_DIRECT (0=buffered, 1=direct)
     bool        o_direct_auto_warn       = false; // true if LLAMA_MOE_O_DIRECT="auto"
+    bool        io_zerocopy_direct       = true;  // LLAMA_MOE_IO_ZEROCOPY_DIRECT (auto-probe direct O_DIRECT to target)
+    int         io_subexpert_split       = 1;     // LLAMA_MOE_IO_SUBEXPERT_SPLIT (0=off, 1=auto when prefetch inactive, 2=always)
+    int         io_aio_mode              = 0;     // LLAMA_MOE_IO_AIO (0=off [cross-vendor safe default], 1=auto pipelined libaio, 2..8=explicit splits)
+    bool        io_demand_priority       = true;  // LLAMA_MOE_IO_DEMAND_PRIORITY (demand nice=0 + homogeneous non-prime Perf affinity)
+    bool        prefetch_cancel_stale    = true;  // LLAMA_MOE_PREFETCH_CANCEL_STALE (cancel queued <=L prefetch tasks even when refresh=0)
     bool        pin_non_prime            = false; // LLAMA_MOE_PIN_NON_PRIME (default on Android: true)
     int         io_nice                  = 0;     // LLAMA_MOE_IO_NICE (default on Android: 4)
     bool        expert_ready             = false; // LLAMA_MOE_EXPERT_READY == "1"
