@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -855,6 +856,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int benchmark_cache_slots = -1;
     int cfg_draft_n_max = -1;
     float cfg_draft_p_min = -1.0f;
+    bool has_cfg_spec_ddtree = false;
+    bool cfg_spec_ddtree = false;
+    int cfg_spec_ddtree_rows = -1;
+    float cfg_spec_ddtree_temp = -1.0f;
+    int cfg_spec_ddtree_top_k = -1;
     int cfg_batch = 0;
     bool config_had_batch = false;
     int cfg_ubatch = -1;
@@ -940,6 +946,33 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_draft_n_max = config.value("draft_n_max", cfg_draft_n_max);
         if (config.contains("draft_p_min")) {
             cfg_draft_p_min = config.value("draft_p_min", -1.0f);
+        }
+        if (config.contains("spec_ddtree")) {
+            if (config["spec_ddtree"].is_boolean()) {
+                has_cfg_spec_ddtree = true;
+                cfg_spec_ddtree = config["spec_ddtree"].get<bool>();
+            } else if (config["spec_ddtree"].is_number_integer()) {
+                has_cfg_spec_ddtree = true;
+                cfg_spec_ddtree = config["spec_ddtree"].get<int>() != 0;
+            }
+        }
+        if (config.contains("spec_ddtree_rows") && config["spec_ddtree_rows"].is_number_integer()) {
+            const int v = config["spec_ddtree_rows"].get<int>();
+            if (v >= 2 && v <= 8) {
+                cfg_spec_ddtree_rows = v;
+            }
+        }
+        if (config.contains("spec_ddtree_temp") && config["spec_ddtree_temp"].is_number()) {
+            const float v = config["spec_ddtree_temp"].get<float>();
+            if (std::isfinite(v) && v > 1e-4f) {
+                cfg_spec_ddtree_temp = v;
+            }
+        }
+        if (config.contains("spec_ddtree_top_k") && config["spec_ddtree_top_k"].is_number_integer()) {
+            const int v = config["spec_ddtree_top_k"].get<int>();
+            if (v >= 1 && v <= 16) {
+                cfg_spec_ddtree_top_k = v;
+            }
         }
         if (config.contains("batch")) {
             config_had_batch = true;
@@ -1228,6 +1261,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override(env, "debug.mobiinfer.shrunk_draft_nmax", "LLAMA_MOE_SHRUNK_DRAFT_NMAX");
     apply_debug_env_override(env, "debug.mobiinfer.dflash_causal", "LLAMA_DFLASH_CAUSAL");
     apply_debug_env_override(env, "debug.mobiinfer.spec_adaptive", "LLAMA_SPEC_ADAPTIVE");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree", "LLAMA_SPEC_DDTREE");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_rows", "LLAMA_SPEC_DDTREE_ROWS");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_temp", "LLAMA_SPEC_DDTREE_TEMP");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_topk", "LLAMA_SPEC_DDTREE_TOPK");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_max_depth", "LLAMA_SPEC_DDTREE_MAX_DEPTH");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_min_prob", "LLAMA_SPEC_DDTREE_MIN_PROB");
     apply_debug_env_override(env, "debug.mobiinfer.dflash_fused_inject", "LLAMA_DFLASH_FUSED_INJECT");
     apply_debug_env_override(env, "debug.mobiinfer.dflash_defer_process", "LLAMA_DFLASH_DEFER_PROCESS");
     apply_debug_env_override(env, "debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
@@ -1701,6 +1740,25 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             if (cfg_draft_p_min >= 0.0f && cfg_draft_p_min <= 1.0f) {
                 p.speculative.draft.p_min = cfg_draft_p_min;
             }
+            {
+                minicpm47::DraftDefaultsInput dft_ddtree{};
+                dft_ddtree.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+                dft_ddtree.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+                dft_ddtree.qwen4        = qwen4;
+                dft_ddtree.qwen35       = qwen35;
+                dft_ddtree.sage         = sage;
+                dft_ddtree.is_q2k_layer = is_q2k_layer;
+                const bool default_ddtree = minicpm47::default_spec_ddtree_enabled(dft_ddtree, low_vmem);
+                p.speculative.draft.ddtree_enabled = has_cfg_spec_ddtree ? cfg_spec_ddtree : default_ddtree;
+                p.speculative.draft.ddtree_max_rows = minicpm47::resolve_spec_ddtree_max_rows(
+                        cfg_spec_ddtree_rows, p.speculative.draft.n_max);
+                if (cfg_spec_ddtree_temp > 1e-4f) {
+                    p.speculative.draft.ddtree_temp = cfg_spec_ddtree_temp;
+                }
+                if (cfg_spec_ddtree_top_k >= 1) {
+                    p.speculative.draft.ddtree_top_k = cfg_spec_ddtree_top_k;
+                }
+            }
             if (qwen4) {
                 auto set_default_env = [&](const char * name, const char * val) {
                     if (env.set_if_unset(name, val)) {
@@ -1738,8 +1796,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             apply_non_prime_cpumask(p.speculative.draft.cpuparams);
             apply_non_prime_cpumask(p.speculative.draft.cpuparams_batch);
 #endif
-            LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f)",
-                 resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min);
+            const auto eff_ddtree = common_speculative_resolve_ddtree_config(p.speculative.draft);
+            LOGi("MoE runtime: draft = %s (n_max=%d p_min=%.2f ddtree=%d rows=%d temp=%.2f top_k=%d)",
+                 resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min,
+                 eff_ddtree.enabled ? 1 : 0, eff_ddtree.effective_max_rows(),
+                 (double) eff_ddtree.effective_temp(), eff_ddtree.effective_top_k());
         }
     }
 

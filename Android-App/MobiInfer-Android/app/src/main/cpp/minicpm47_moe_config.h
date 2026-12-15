@@ -196,6 +196,31 @@ inline float default_adaptive_draft_p_min_ext(const DraftDefaultsInput & in) {
     return -1.0f;
 }
 
+// Conditional Dynamic DDTree (Best-First Heap speculative draft tree, zero-rebuild
+// canonical DFS + fused tree SSM_CONV/SiLU/snapshot on HTP).
+// Remains opt-in by default (enable via runtime.json `"spec_ddtree": true` or
+// `debug.mobiinfer.spec_ddtree=1` / `LLAMA_SPEC_DDTREE=1`): on high-entropy prose
+// (zh_qa) DDTree delivers +5.3%..+9.9% tok/s (and passes 8K paged-KV NIAH with 0 SSR),
+// but on low-entropy code (zh_fib) branching steps currently regress throughput
+// (-4.8%..-14.6%) and alter greedy temp=0 output hashes vs linear chain verification.
+inline bool default_spec_ddtree_enabled(const DraftDefaultsInput & in, bool low_vmem) {
+    (void) in;
+    (void) low_vmem;
+    return false;
+}
+
+// Resolve DDTree total verify rows m (1 root + m-1 draft nodes).
+// Explicit runtime.json override [2, 8] wins; otherwise bind to draft_n_max + 1
+// clamped to [2, 6] so Q3_K/Q4_K narrow drafts (n_max=3 -> RS=3 -> m=4) satisfy
+// can_use_single_seq_tree() while Q2_K (n_max=5 -> RS=5 -> m=6) matches verify_rows=6.
+inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
+    if (cfg_rows >= 2 && cfg_rows <= 8) {
+        return cfg_rows;
+    }
+    const int auto_rows = draft_n_max > 0 ? (draft_n_max + 1) : 6;
+    return auto_rows < 2 ? 2 : (auto_rows > 6 ? 6 : auto_rows);
+}
+
 // Chunk paging requires all three MoE expert tensor families to share one HTP buffer
 // type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
 // splits layers across two buffer types and must fall back to standard dynamic window.
