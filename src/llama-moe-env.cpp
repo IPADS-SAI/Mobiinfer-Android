@@ -1,5 +1,6 @@
 #include "llama-moe-env.h"
 #include "llama-moe-config.h"
+#include "llama-moe-io-timing.h"
 
 #include <algorithm>
 #include <cctype>
@@ -320,7 +321,19 @@ llama_moe_env_config llama_moe_env_config::from_env() {
         }
     }
     cfg.io_zerocopy_direct    = flag("LLAMA_MOE_IO_ZEROCOPY_DIRECT", true);
-    cfg.io_subexpert_split    = int_clamped("LLAMA_MOE_IO_SUBEXPERT_SPLIT", 1, 0, 2);
+    cfg.io_subexpert_split    = parse_int_with_android_prop(
+            "debug.mobiinfer.moe_io_subexpert_split", "LLAMA_MOE_IO_SUBEXPERT_SPLIT", 1, 0, 2);
+    {
+        const char * raw = std::getenv("LLAMA_MOE_IO_CHUNK_STEAL");
+#if defined(__ANDROID__)
+        char prop_val[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.moe_io_chunk_steal", prop_val);
+        if (prop_val[0]) {
+            raw = prop_val;
+        }
+#endif
+        cfg.io_chunk_steal = llama_moe_parse_chunk_steal_mode(raw);
+    }
     cfg.io_aio_mode           = int_clamped("LLAMA_MOE_IO_AIO", 0, 0, 8);
     cfg.io_demand_priority    = flag("LLAMA_MOE_IO_DEMAND_PRIORITY", true);
     cfg.prefetch_cancel_stale = flag("LLAMA_MOE_PREFETCH_CANCEL_STALE", true);

@@ -3750,12 +3750,470 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         }
     };
 
+    const bool demand_pauses_prefetch =
+        window_mode && adaptive_lookahead.demand_gate().inflight() > 0;
+    const bool bg_prefetch_active = llama_moe_bg_prefetch_active(
+        window_mode, lookahead.enabled, demand_pauses_prefetch, env.prefill_prefetch);
+
     t.n_th = std::max(1, std::min(env.io_threads, (int) n_units));
     const int64_t wall0 = now_ns();
     handoff_trace.emit("DEMAND_WAVE_SUBMIT", trace_context, -1, -1, n, t.bytes);
-    if (t.n_th == 1) {
+
+    bool chunk_steal_done = false;
+#ifndef _WIN32
+    const bool chunk_steal_policy =
+        env.io_chunk_steal > 0 &&
+        window_mode &&
+        !merge_active &&
+        env.io_threads >= 2 &&
+        io_pool.pool_enabled() &&
+        moe_o_direct() &&
+        read_mode() == 0 &&
+        read_delay_us() == 0 &&
+        !(direct_buft && direct_small) &&
+        (!io_budget || n_units == 1) &&
+        (env.io_chunk_steal >= 2 || !bg_prefetch_active);
+
+    if (chunk_steal_policy) {
+        const auto layout = select_io_layout(state, window_mode);
+        const std::vector<binding> & bindings = *layout.bindings;
+        const std::vector<size_t>  & order    = *layout.order;
+        const tiled_span           & tiled    = *layout.tiled;
+        const int32_t state_idx = (int32_t) (&state - layers.data());
+        const int n_fam = (int) order.size();
+        const int zc_state = env.io_zerocopy_direct
+            ? g_o_direct_target_state.load(std::memory_order_relaxed) : 2;
+        const int target_splits =
+            (tiled.stride > 0 && n_fam > 0 && n_fam <= 8 &&
+             !k8_view_live((size_t) state_idx) && zc_state != 1)
+                ? llama_moe_compute_chunk_steal_splits(env.io_threads, n_units, tiled.stride)
+                : 1;
+
+        bool layout_ok = (target_splits >= 2);
+        if (layout_ok) {
+            size_t packed_stride = 0;
+            for (int f = 0; f < n_fam; ++f) {
+                const binding & b = bindings[order[(size_t) f]];
+                if (!b.tiled_bytes) {
+                    layout_ok = false;
+                    break;
+                }
+                packed_stride += b.tiled_bytes;
+            }
+            if (packed_stride != tiled.stride) {
+                layout_ok = false;
+            }
+        }
+        const bool shared = window_mode && state.shared_binding_base != 0;
+        if (layout_ok && shared) {
+            if (state.k8_group_width <= 0 ||
+                (size_t) state_idx >= window_arenas.size() || !window_arenas[(size_t) state_idx] ||
+                state.shared_pack_order.size() < (size_t) n_fam) {
+                layout_ok = false;
+            }
+        }
+
+        struct steal_unit_ctx {
+            size_t       wave_unit   = 0;
+            int32_t      expert      = -1;
+            int32_t      expert_pos  = -1;
+            int32_t      slot        = -1;
+            size_t       file_offset = 0;
+            struct iovec iov[8]      = {};
+            bool         has_permit  = false;
+            int64_t      done_ns     = 0;
+        };
+
+        std::vector<steal_unit_ctx> planned;
+        if (layout_ok) {
+            // Order experts by ascending file position for flash spatial locality.
+            std::vector<size_t> steal_order(n_units);
+            std::iota(steal_order.begin(), steal_order.end(), (size_t) 0);
+            if (n_units > 1) {
+                std::stable_sort(steal_order.begin(), steal_order.end(),
+                    [&](size_t a, size_t b) {
+                        const int32_t ea = pending[(size_t) unit_first[a]].expert;
+                        const int32_t eb = pending[(size_t) unit_first[b]].expert;
+                        const int32_t pa = (ea >= 0 && (size_t) ea < state.expert_to_pos.size())
+                            ? state.expert_to_pos[(size_t) ea] : -1;
+                        const int32_t pb = (eb >= 0 && (size_t) eb < state.expert_to_pos.size())
+                            ? state.expert_to_pos[(size_t) eb] : -1;
+                        return pa < pb;
+                    });
+            }
+
+            planned.reserve(n_units);
+            for (size_t idx = 0; idx < n_units && layout_ok; ++idx) {
+                const size_t u = steal_order[idx];
+                if (unit_count[u] != 1) {
+                    layout_ok = false;
+                    break;
+                }
+                const auto & item = pending[(size_t) unit_first[u]];
+                if (item.expert < 0 || (size_t) item.expert >= state.expert_to_pos.size() || item.slot < 0) {
+                    layout_ok = false;
+                    break;
+                }
+                const int32_t expert_pos = state.expert_to_pos[(size_t) item.expert];
+                if (expert_pos < 0 ||
+                    (tiled.index && verify_crc_enabled() &&
+                     (size_t) expert_pos >= tiled.index->checksums.size())) {
+                    layout_ok = false;
+                    break;
+                }
+                const size_t packed_offset = (size_t) expert_pos * tiled.stride;
+                if ((packed_offset & 4095u) != 0) {
+                    layout_ok = false;
+                    break;
+                }
+
+                steal_unit_ctx ctx;
+                ctx.wave_unit   = u;
+                ctx.expert      = item.expert;
+                ctx.expert_pos  = expert_pos;
+                ctx.slot        = item.slot;
+                ctx.file_offset = packed_offset;
+
+                for (int f = 0; f < n_fam; ++f) {
+                    const binding & b = bindings[order[(size_t) f]];
+                    ggml_tensor * target = b.tensor;
+                    int32_t local_slot = item.slot;
+                    int fam0 = (order[(size_t) f] < state.dec_bind_fams.size())
+                        ? state.dec_bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
+                    int k8_g = 0, k8_per = 0;
+                    bool is_k8_peer = false;
+                    if (shared) {
+                        const size_t entry_idx = state.shared_pack_order[(size_t) f];
+                        const auto & k8_entries = window_arenas[(size_t) state_idx]->k8_entries;
+                        const int32_t group = item.slot / state.k8_group_width;
+                        if (entry_idx >= k8_entries.size() ||
+                            group < 0 || (size_t) group >= k8_entries[entry_idx].peers.size()) {
+                            layout_ok = false;
+                            break;
+                        }
+                        target = k8_entries[entry_idx].peers[(size_t) group];
+                        local_slot = item.slot % state.k8_group_width;
+                    } else {
+                        auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) state_idx, fam0) : nullptr;
+                        if (vp && vp->size() == (size_t) this->k8_backings && (*vp)[0] && (*vp)[0]->ne[2] > 0) {
+                            k8_per = (int) (*vp)[0]->ne[2];
+                            k8_g   = item.slot / k8_per;
+                            if (k8_g < 0 || k8_g >= this->k8_backings ||
+                                !(*vp)[(size_t) k8_g] || !(*vp)[(size_t) k8_g]->buffer) {
+                                layout_ok = false;
+                                break;
+                            }
+                            target     = (*vp)[(size_t) k8_g];
+                            local_slot = item.slot % k8_per;
+                            is_k8_peer = true;
+                        } else {
+                            auto kit = k8_base.find(target);
+                            if (kit != k8_base.end()) {
+                                target = kit->second;
+                            }
+                        }
+                    }
+                    if (!target || !target->data || local_slot < 0 || local_slot >= target->ne[2]) {
+                        layout_ok = false;
+                        break;
+                    }
+                    uint8_t * ptr = (uint8_t *) target->data + (size_t) local_slot * b.tiled_bytes;
+                    if (is_k8_peer && target->buffer && ggml_backend_buffer_is_host_addressable(target->buffer)) {
+                        const uintptr_t buf_base = (uintptr_t) ggml_backend_buffer_get_base(target->buffer);
+                        const size_t sz = ggml_backend_buffer_get_size(target->buffer);
+                        const uintptr_t a = (uintptr_t) ptr;
+                        if (a < buf_base || a + b.tiled_bytes > buf_base + sz) {
+                            layout_ok = false;
+                            break;
+                        }
+                    }
+                    ctx.iov[f] = { ptr, b.tiled_bytes };
+#if defined(__linux__)
+                    if (is_k8_peer && !shared && !state.dec_bind_fams.empty() && k8_backtrace_enabled()) {
+                        k8_io_note((int) state_idx, item.expert, item.slot, item.slot,
+                                   fam0, k8_g, local_slot, k8_per, ptr, b.tiled_bytes, target);
+                    }
+#endif
+                }
+                if (layout_ok) {
+                    planned.push_back(ctx);
+                }
+            }
+            // If zero-copy O_DIRECT has not yet been probed on this process and the
+            // first unit is 4 KiB-aligned, let one wave run through readv_span_direct
+            // so g_o_direct_target_state latches (1=RAM zerocopy, 2=ION bounce).
+            if (layout_ok && zc_state == 0 && !planned.empty() &&
+                llama_moe_iov_direct_aligned(planned[0].iov, n_fam, 4096u)) {
+                layout_ok = false;
+            }
+        }
+
+        if (layout_ok && !planned.empty()) {
+            std::vector<uint8_t> managed_done(n_units, 0);
+            std::vector<steal_unit_ctx> active;
+            active.reserve(planned.size());
+            std::vector<llama_moe_chunk_unit_desc> active_descs;
+            active_descs.reserve(planned.size());
+            llama_moe::io_admission::permit single_permit;
+
+            try {
+                const int packed_fd = tiled_fd_for(*this, layout);
+                for (auto & ctx : planned) {
+                    const size_t u = ctx.wave_unit;
+                    const auto & item = pending[(size_t) unit_first[u]];
+                    auto c = handoff_request(trace_context, item.request);
+                    c.io_id = item.io_id;
+                    handoff_trace.emit("IO_OWNER", c, item.expert, item.slot,
+                        (int32_t) llama_moe::slot_manager::origin::demand);
+                    if (item.request) {
+                        ++manager_reads;
+                        ++manager_demand_reads;
+                        if (item.retry) ++manager_retry_reads;
+                        if (io_budget && n_units == 1) {
+                            const io_trace_payload payload{c, item.slot, 0};
+                            single_permit = io_budget->acquire(
+                                {state_idx, item.request.expert, item.request.binding, item.request.generation},
+                                llama_moe::io_admission::origin::demand, &payload);
+                            ctx.has_permit = true;
+                        }
+                    }
+
+                    const int64_t check_start = now_ns();
+                    const bool cached = global_slots &&
+                        packed_slot_copy(state_idx, item.expert, item.slot, ctx.iov, (size_t) n_fam, false);
+                    if (cached) {
+                        const int64_t elapsed = now_ns() - check_start;
+                        stats.pread_ns.fetch_add(elapsed, std::memory_order_relaxed);
+                        dts[u] = elapsed;
+                        unit_io[u].unit_total_ns = elapsed;
+                        if (ctx.has_permit) {
+                            single_permit.reset();
+                            ctx.has_permit = false;
+                        }
+                        if (item.request) {
+                            std::lock_guard<std::mutex> lock(state.mutex);
+                            if (!finish_managed(state, item.request, c, true)) {
+                                throw std::runtime_error("demand expert request lost its slot ownership");
+                            }
+                            managed_done[u] = 1;
+                        }
+                        handoff_trace.emit("DEMAND_READY", c, item.expert, item.slot);
+                        if (pf_ready_dst && item.slot >= 0 && item.slot < 512) {
+                            pf_ready_dst->ready[(size_t) item.slot].store(1, std::memory_order_release);
+                            const int rc = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
+                            if ((rc & 15) == 0) {
+                                std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                                prefill_pf_cv.notify_all();
+                            }
+                        }
+                        continue;
+                    }
+
+                    io_bytes_all.fetch_add(tiled.stride, std::memory_order_relaxed);
+                    io_calls_all.fetch_add(1, std::memory_order_relaxed);
+                    active.push_back(ctx);
+                }
+
+                if (active.empty()) {
+                    chunk_steal_done = true;
+                } else {
+                    for (const auto & act : active) {
+                        active_descs.push_back({
+                            packed_fd, act.file_offset, tiled.stride, act.iov, n_fam
+                        });
+                    }
+                    std::vector<llama_moe_chunk_task> chunk_tasks;
+                    std::vector<int> unit_chunks;
+                    const size_t total_chunks = llama_moe_build_chunk_tasks(
+                        active_descs.data(), active_descs.size(), target_splits, chunk_tasks, unit_chunks);
+
+                    if (total_chunks > 0) {
+                        std::vector<llama_moe_io_span_timing> chunk_io;
+                        std::vector<std::exception_ptr> active_errs;
+
+                        auto launch_workers = [&](int n_workers, const auto & worker_fn) -> bool {
+                            const bool ran = io_pool.run(n_workers, [&]() {
+                                try {
+                                    worker_fn();
+                                } catch (...) {
+                                }
+                            });
+                            if (ran) {
+                                return true;
+                            }
+                            std::vector<std::thread> threads;
+                            threads.reserve((size_t) n_workers);
+                            try {
+                                for (int th = 0; th < n_workers; ++th) {
+                                    threads.emplace_back([&]() {
+                                        try {
+                                            worker_fn();
+                                        } catch (...) {
+                                        }
+                                    });
+                                }
+                            } catch (...) {
+                                for (auto & th : threads) th.join();
+                                worker_fn();
+                                return true;
+                            }
+                            for (auto & th : threads) th.join();
+                            return true;
+                        };
+
+                        auto on_pread_err = [&](size_t at, ssize_t result, int err) {
+                            throw std::runtime_error(format(
+                                "failed to read MoE experts (O_DIRECT) at offset %zu: %s",
+                                at, result < 0 ? std::strerror(err) : "short read"));
+                        };
+
+                        auto on_unit_complete = [&](size_t a) {
+                            auto & act = active[a];
+                            const size_t u = act.wave_unit;
+                            const auto & item = pending[(size_t) unit_first[u]];
+                            auto c = handoff_request(trace_context, item.request);
+                            c.io_id = item.io_id;
+
+                            if (tiled.index && verify_crc_enabled()) {
+                                if (need_crc_verify(state_idx, act.expert)) {
+                                    const int64_t crc_start = now_ns();
+                                    uint32_t checksum = 0;
+                                    for (int f = 0; f < n_fam; ++f) {
+                                        checksum = llama_moe_expert_crc32(
+                                            checksum, act.iov[f].iov_base, act.iov[f].iov_len);
+                                    }
+                                    stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
+                                    stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                                    if (checksum != tiled.index->checksums.at((size_t) act.expert_pos)) {
+                                        throw std::runtime_error(format(
+                                            "MoE expert CRC mismatch: %s, expert %d",
+                                            tiled.path.c_str(), act.expert));
+                                    }
+                                    note_crc_verified(state_idx, act.expert);
+                                } else {
+                                    stats.crc_skipped.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                            if (verify_slot_enabled() &&
+                                !verify_slot_bytes(tiled.path, act.file_offset, act.iov, n_fam)) {
+                                throw std::runtime_error("offline tiled expert slot verification failed");
+                            }
+#if defined(__linux__)
+                            if (packed_fd >= 0 && window_mode && env.drop_cached_expert_pages) {
+                                const int advice_error = posix_fadvise(
+                                    packed_fd, act.file_offset, tiled.stride, POSIX_FADV_DONTNEED);
+                                if (advice_error) {
+                                    moe_log("expert page-cache advice failed: %s", std::strerror(advice_error));
+                                }
+                            }
+#endif
+                            if (global_slots) {
+                                packed_slot_copy(state_idx, act.expert, act.slot, act.iov, (size_t) n_fam, true);
+                            }
+                            stats.n_bytes.fetch_add(tiled.stride, std::memory_order_relaxed);
+                            stats.n_miss.fetch_add(1, std::memory_order_relaxed);
+                            if (act.has_permit) {
+                                single_permit.reset();
+                                act.has_permit = false;
+                            }
+                            if (item.request) {
+                                std::lock_guard<std::mutex> lock(state.mutex);
+                                if (!finish_managed(state, item.request, c, true)) {
+                                    throw std::runtime_error("demand expert request lost its slot ownership");
+                                }
+                                managed_done[u] = 1;
+                            }
+                            handoff_trace.emit("DEMAND_READY", c, act.expert, act.slot);
+                            if (pf_ready_dst && act.slot >= 0 && act.slot < 512) {
+                                pf_ready_dst->ready[(size_t) act.slot].store(1, std::memory_order_release);
+                                const int rc = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
+                                if ((rc & 15) == 0) {
+                                    std::lock_guard<std::mutex> lk(prefill_pf_mtx);
+                                    prefill_pf_cv.notify_all();
+                                }
+                            }
+                            act.done_ns = now_ns();
+                        };
+
+                        auto on_unit_error = [&](size_t a, std::exception_ptr eptr) {
+                            auto & act = active[a];
+                            const size_t u = act.wave_unit;
+                            const auto & item = pending[(size_t) unit_first[u]];
+                            if (act.has_permit) {
+                                single_permit.reset();
+                                act.has_permit = false;
+                            }
+                            if (item.request && !managed_done[u]) {
+                                std::lock_guard<std::mutex> lock(state.mutex);
+                                finish_managed(state, item.request,
+                                    handoff_request(trace_context, item.request), false, eptr);
+                                managed_done[u] = 1;
+                            }
+                        };
+
+                        const bool ran_steal = llama_moe_run_chunk_steal(
+                            active_descs.data(), active_descs.size(),
+                            chunk_tasks, unit_chunks, env.io_threads,
+                            launch_workers, on_pread_err, on_unit_complete, on_unit_error,
+                            chunk_io, active_errs);
+
+                        if (ran_steal) {
+                            for (size_t c = 0; c < total_chunks; ++c) {
+                                const size_t u = active[chunk_tasks[c].unit_idx].wave_unit;
+                                unit_io[u].pread_ns    += chunk_io[c].pread_ns;
+                                unit_io[u].copy_ns     += chunk_io[c].copy_ns;
+                                unit_io[u].pread_calls += chunk_io[c].pread_calls;
+                                unit_io[u].pread_bytes += chunk_io[c].pread_bytes;
+                                unit_io[u].copy_bytes  += chunk_io[c].copy_bytes;
+                            }
+                            for (size_t a = 0; a < active.size(); ++a) {
+                                const size_t u = active[a].wave_unit;
+                                if (active_errs[a]) {
+                                    errs[u] = active_errs[a];
+                                } else {
+                                    unit_io[u].direct_ok = 1;
+                                    const int64_t thread_read_ns = unit_io[u].pread_ns + unit_io[u].copy_ns;
+                                    unit_io[u].unit_total_ns = std::max<int64_t>(0, active[a].done_ns - wall0);
+                                    dts[u] = thread_read_ns;
+                                    stats.pread_ns.fetch_add(thread_read_ns, std::memory_order_relaxed);
+                                    if (env.q4_io_timing) {
+                                        io_direct.pread_calls.fetch_add(unit_io[u].pread_calls, std::memory_order_relaxed);
+                                        io_direct.pread_bytes.fetch_add(unit_io[u].pread_bytes, std::memory_order_relaxed);
+                                        io_direct.copy_bytes.fetch_add(unit_io[u].copy_bytes, std::memory_order_relaxed);
+                                        io_direct.direct_ok.fetch_add(1, std::memory_order_relaxed);
+                                        io_direct.pread_ns.fetch_add(unit_io[u].pread_ns, std::memory_order_relaxed);
+                                        io_direct.copy_ns.fetch_add(unit_io[u].copy_ns, std::memory_order_relaxed);
+                                    }
+                                }
+                            }
+                            t.n_th = std::max(1, std::min(env.io_threads, (int) total_chunks));
+                            chunk_steal_done = true;
+                        }
+                    }
+                }
+            } catch (...) {
+                const std::exception_ptr eptr = std::current_exception();
+                single_permit.reset();
+                for (size_t u = 0; u < n_units; ++u) {
+                    const auto & item = pending[(size_t) unit_first[u]];
+                    if (item.request && !managed_done[u]) {
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                        finish_managed(state, item.request,
+                            handoff_request(trace_context, item.request), false, eptr);
+                        managed_done[u] = 1;
+                    }
+                }
+                errs[0] = eptr;
+                chunk_steal_done = true;
+            }
+        }
+    }
+#endif // !defined(_WIN32)
+
+    if (chunk_steal_done) {
+        // Handled by flat 256-512 KiB sub-expert chunk work-stealing above.
+    } else if (t.n_th == 1) {
         scoped_wave_units wave_hint((int) n_units);
-        const bool bg_prefetch_active = window_mode ? lookahead.enabled : env.prefill_prefetch;
         const bool allow_split = env.io_threads >= 2 &&
             (env.io_subexpert_split >= 2 || (env.io_subexpert_split == 1 && !bg_prefetch_active));
         scoped_pool_split pool_split(allow_split);
