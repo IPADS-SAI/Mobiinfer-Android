@@ -1,5 +1,6 @@
 #include "minicpm47_moe_config.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -63,6 +64,9 @@ int main() {
     CHECK(resolve_spec_ddtree_max_rows(-1, 6) == 6);
     CHECK(resolve_spec_ddtree_max_rows(-1, 0) == 6);
     CHECK(resolve_spec_ddtree_max_rows(-1, 1) == 2);
+    CHECK(resolve_spec_ddtree_max_rows(-1, -1) == 6);
+    CHECK(resolve_spec_ddtree_max_rows(-1, INT_MIN) == 6);
+    CHECK(resolve_spec_ddtree_max_rows(-1, INT_MAX) == 6);
 
     // Explicit valid overrides in [2, 8] win; out-of-range overrides fall back to auto.
     CHECK(resolve_spec_ddtree_max_rows(8, 5) == 8);

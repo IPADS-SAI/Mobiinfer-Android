@@ -8,7 +8,7 @@
 #
 # Optional env overrides:
 #   QWEN4_RAM_PROFILE=auto|16g|12g  Auto-select W=192 (16 GB text) vs W=160 (mmproj) / W=144 (12 GB)
-#   DRAFT_GGUF=/path/to/draft.gguf  Draft model override (e.g. SL80K_FT) when 3rd arg is omitted
+#   DRAFT_GGUF=/path/to/draft.gguf  Draft model override (e.g. Qwen4-35B-A3B-Dflash2-Q4_0.gguf) when 3rd arg is omitted
 #   SPEC_DRAFT_N_MAX=5              Draft token horizon n_max (default: 5)
 #   LLAMA_SPEC_DDTREE=0|1           Enable/disable Conditional Dynamic DDTree (default: inherited)
 #   LLAMA_MOE_O_DIRECT=0|1          Enable O_DIRECT unbuffered expert reads (default: inherited)
@@ -61,9 +61,17 @@ if [ "$ram_profile" = "auto" ]; then
     mem_total_kb=0
     if [ -r /proc/meminfo ]; then
         mem_total_kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)
+        if [ -z "$mem_total_kb" ]; then
+            while IFS=' ' read -r key val _; do
+                if [ "$key" = "MemTotal:" ]; then
+                    mem_total_kb=$val
+                    break
+                fi
+            done < /proc/meminfo
+        fi
     fi
     # >= 13 GiB (13631488 kB) indicates a 16 GB+ phone.
-    if [ "${mem_total_kb:-0}" -ge 13631488 ]; then
+    if [ "${mem_total_kb:-0}" -ge 13631488 ] 2>/dev/null; then
         ram_profile="16g"
     else
         ram_profile="12g"
@@ -98,6 +106,18 @@ else
     default_ubatch=256
 fi
 
+spec_draft_n_max=${SPEC_DRAFT_N_MAX:-5}
+default_window_max_rows=6
+if [ "$spec_draft_n_max" -ge 1 ] 2>/dev/null; then
+    candidate_rows=$((spec_draft_n_max + 1))
+    if [ "$candidate_rows" -gt "$default_window_max_rows" ]; then
+        default_window_max_rows=$candidate_rows
+    fi
+    if [ "$default_window_max_rows" -gt 8 ]; then
+        default_window_max_rows=8
+    fi
+fi
+
 export LLAMA_MOE_HTP_PACKED_DIR="$bundle/experts-htp-tiled"
 export LLAMA_MOE_DYNAMIC_WINDOW="${LLAMA_MOE_DYNAMIC_WINDOW:-1}"
 export LLAMA_MOE_CHUNK_PAGING="${LLAMA_MOE_CHUNK_PAGING:-1}"
@@ -115,7 +135,7 @@ export LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="${LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH:
 export LLAMA_MOE_LOOKAHEAD_HORIZON="${LLAMA_MOE_LOOKAHEAD_HORIZON:-2}"
 export LLAMA_MOE_PREFETCH_QUEUE="${LLAMA_MOE_PREFETCH_QUEUE:-4}"
 export LLAMA_MOE_PREFETCH_MAX_ROWS="${LLAMA_MOE_PREFETCH_MAX_ROWS:-8}"
-export LLAMA_MOE_WINDOW_MAX_ROWS="${LLAMA_MOE_WINDOW_MAX_ROWS:-6}"
+export LLAMA_MOE_WINDOW_MAX_ROWS="${LLAMA_MOE_WINDOW_MAX_ROWS:-$default_window_max_rows}"
 export LLAMA_MOE_EXPERT_READY="${LLAMA_MOE_EXPERT_READY:-1}"
 export LLAMA_MOE_PREFETCH_REFRESH="${LLAMA_MOE_PREFETCH_REFRESH:-1}"
 export LLAMA_MOE_PHASE_REUSE="${LLAMA_MOE_PHASE_REUSE:-0}"
@@ -141,7 +161,6 @@ export MB_MEDIA_EMBD_BATCH="${MB_MEDIA_EMBD_BATCH:-1}"
 export LLAMA_DSPARK_MEDIA_FEATURES="${LLAMA_DSPARK_MEDIA_FEATURES:-1}"
 export LLAMA_DSPARK_TARGET_POSITIONS="${LLAMA_DSPARK_TARGET_POSITIONS:-1}"
 
-spec_draft_n_max=${SPEC_DRAFT_N_MAX:-5}
 server_temp=${SERVER_TEMP:-0}
 server_fa=${SERVER_FLASH_ATTN:-on}
 server_batch=${SERVER_BATCH:-$default_batch}

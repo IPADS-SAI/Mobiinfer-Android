@@ -957,9 +957,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             }
         }
         if (config.contains("spec_ddtree_rows") && config["spec_ddtree_rows"].is_number_integer()) {
-            const int v = config["spec_ddtree_rows"].get<int>();
+            const int64_t v = config["spec_ddtree_rows"].get<int64_t>();
             if (v >= 2 && v <= 8) {
-                cfg_spec_ddtree_rows = v;
+                cfg_spec_ddtree_rows = static_cast<int>(v);
             }
         }
         if (config.contains("spec_ddtree_temp") && config["spec_ddtree_temp"].is_number()) {
@@ -969,9 +969,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             }
         }
         if (config.contains("spec_ddtree_top_k") && config["spec_ddtree_top_k"].is_number_integer()) {
-            const int v = config["spec_ddtree_top_k"].get<int>();
+            const int64_t v = config["spec_ddtree_top_k"].get<int64_t>();
             if (v >= 1 && v <= 16) {
-                cfg_spec_ddtree_top_k = v;
+                cfg_spec_ddtree_top_k = static_cast<int>(v);
             }
         }
         if (config.contains("batch")) {
@@ -1801,6 +1801,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                  resolved_draft_path.c_str(), p.speculative.draft.n_max, p.speculative.draft.p_min,
                  eff_ddtree.enabled ? 1 : 0, eff_ddtree.effective_max_rows(),
                  (double) eff_ddtree.effective_temp(), eff_ddtree.effective_top_k());
+            if (eff_ddtree.enabled && qwen4 &&
+                eff_ddtree.effective_max_rows() - 1 > p.speculative.draft.n_max) {
+                LOGw("MoE runtime: DDTree max_rows=%d exceeds draft n_max+1=%d (RS ring depth); "
+                     "DDTree will fall back to linear verification unless LLAMA_QWEN4_RS >= %d",
+                     eff_ddtree.effective_max_rows(), p.speculative.draft.n_max + 1,
+                     eff_ddtree.effective_max_rows() - 1);
+            }
         }
     }
 

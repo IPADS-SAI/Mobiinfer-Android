@@ -217,8 +217,10 @@ inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
     if (cfg_rows >= 2 && cfg_rows <= 8) {
         return cfg_rows;
     }
-    const int auto_rows = draft_n_max > 0 ? (draft_n_max + 1) : 6;
-    return auto_rows < 2 ? 2 : (auto_rows > 6 ? 6 : auto_rows);
+    if (draft_n_max <= 0 || draft_n_max >= 5) {
+        return 6;
+    }
+    return draft_n_max + 1;
 }
 
 // Chunk paging requires all three MoE expert tensor families to share one HTP buffer
