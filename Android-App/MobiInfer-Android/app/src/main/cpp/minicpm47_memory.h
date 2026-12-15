@@ -88,7 +88,7 @@ inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
 // geometry from one unified formula across all models (Qwen4, Qwen3.5, MiniCPM-4.7,
 // Sage-A1.5, Qwen3-30B) and quantizations (Q2_K, Q3_K, Q3_K_M, Q4_K_M).
 struct MoeMemoryProbe {
-    int budget_mb = 10200;               // Slider / device budget (minimum 5200 MB)
+    int budget_mb = 10200;               // Slider / device budget (min 5200 MB; 3800 MB when low_ram_slimming is enabled)
     int context_size = 4096;             // Target KV context length
     int64_t phys_ram_bytes = 0;          // Device physical RAM in bytes (0 = unknown)
     int n_active_layers = 40;            // Active MoE layers allocated in decode window

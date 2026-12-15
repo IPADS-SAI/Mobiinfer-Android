@@ -1135,13 +1135,23 @@ private:
 
                 auto mparams_dft = common_model_params_to_llama(params_dft);
                 auto cparams_dft = common_context_params_to_llama(params_dft);
-                // Cap draft batch/ubatch to 128 so large target prefill ubatches (288/512/1024)
-                // do not waste 200-900 MiB of HTP compute buffer on the draft context.
-                if (cparams_dft.n_ubatch > 128) {
-                    cparams_dft.n_ubatch = 128;
+                // Cap draft batch/ubatch to 128 (or max(32, n_seq_max * (n_max + 1)) for non-A4 DFlash)
+                // so large target prefill ubatches (288/512/1024) do not waste HTP compute buffer.
+                const bool fit_dflash_non_a4 =
+                    !params_base.speculative.a4_selected() &&
+                    std::find(params_base.speculative.types.begin(),
+                              params_base.speculative.types.end(),
+                              COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+                const uint64_t fit_dft_n_par = std::max<uint32_t>(1u, cparams_dft.n_seq_max);
+                const uint64_t fit_dft_block = (uint64_t) std::max<int32_t>(1, params_base.speculative.draft.n_max) + 1u;
+                const uint32_t fit_dft_cap = fit_dflash_non_a4
+                    ? (uint32_t) std::min<uint64_t>(128u, std::max<uint64_t>(32u, fit_dft_n_par * fit_dft_block))
+                    : 128u;
+                if (cparams_dft.n_ubatch > fit_dft_cap) {
+                    cparams_dft.n_ubatch = fit_dft_cap;
                 }
-                if (cparams_dft.n_batch > 128) {
-                    cparams_dft.n_batch = 128;
+                if (cparams_dft.n_batch > fit_dft_cap) {
+                    cparams_dft.n_batch = fit_dft_cap;
                 }
                 if (spec_mtp) {
                     cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
@@ -1288,7 +1298,11 @@ private:
                 std::find(params_base.speculative.types.begin(),
                           params_base.speculative.types.end(),
                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
-            const uint32_t dft_ubatch_cap = is_dflash_non_a4 ? 32u : 128u;
+            const uint64_t dft_n_par = std::max<uint32_t>(1u, cparams.n_seq_max);
+            const uint64_t dft_block = (uint64_t) std::max<int32_t>(1, params_base.speculative.draft.n_max) + 1u;
+            const uint32_t dft_min_cap = (uint32_t) std::min<uint64_t>(
+                128u, std::max<uint64_t>(32u, dft_n_par * dft_block));
+            const uint32_t dft_ubatch_cap = is_dflash_non_a4 ? dft_min_cap : 128u;
             if (cparams.n_ubatch > dft_ubatch_cap) {
                 cparams.n_ubatch = dft_ubatch_cap;
             }
