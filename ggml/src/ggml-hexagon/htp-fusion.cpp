@@ -18,6 +18,7 @@ int opt_fuse_router = 1;
 #include <unordered_set>
 
 int opt_fuse_attn_rope = 1;
+int opt_fuse_qsa_expand_add = 0;
 
 static inline bool htp_fuse_attn_rope_enabled() {
     return opt_opfusion == 1 && opt_fuse_attn_rope != 0;
@@ -2071,7 +2072,8 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
 
         // QSA Part C: CONT(PERMUTE(score, 1,0,2,3)) -> GET_ROWS(..., cell_blk) ->
         // CONT(PERMUTE(..., 1,0,2,3)) -> [CAST(kq_mask->F32) + RESHAPE] -> ADD_INPLACE.
-        if (op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
+        if (opt_fuse_qsa_expand_add != 0 &&
+            op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
             node->src[0] != nullptr && node->src[1] != nullptr) {
             ggml_tensor * exp0 = node->src[0];
             if (exp0->op == GGML_OP_CONT && exp0->view_src == nullptr &&
@@ -5981,7 +5983,7 @@ bool htp_fusion_try_fuse_qsa_expand_add(
         struct htp_opnode * ops,
         unsigned int & n_ops,
         const uint32_t * op_flags) {
-    if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_QSA_LONGCTX)) return false;
+    if (!opt_opfusion || !opt_fuse_qsa_expand_add || !htp_fusion_enabled(HTP_FUSE_QSA_LONGCTX)) return false;
     if (htp_session_mdev_count(sess) > 1) return false;
     if (n_ops < 4) return false;
 

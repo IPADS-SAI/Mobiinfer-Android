@@ -2543,7 +2543,7 @@ struct ggml_hexagon_opbatch {
     }
 
     bool try_fuse_qsa_expand_add() {
-        if (n_ops < 4 || n_tens + 4u > n_tens_max) return false;
+        if (!opt_fuse_qsa_expand_add || n_ops < 4 || n_tens + 4u > n_tens_max) return false;
         uint32_t flags_buf[5];
         const unsigned int start = n_ops > 5u ? (n_ops - 5u) : 0u;
         const unsigned int count = n_ops - start;
@@ -6650,6 +6650,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_fuse_wnorm = getenv("GGML_HEXAGON_FUSE_WNORM");
     const char * str_fuse_router = getenv("GGML_HEXAGON_FUSE_ROUTER");
     const char * str_fuse_attn_rope = getenv("GGML_HEXAGON_FUSE_ATTN_ROPE");
+    const char * str_fuse_qsa_expand_add = getenv("GGML_HEXAGON_FUSE_QSA_EXPAND_ADD");
     const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
@@ -6763,6 +6764,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_fuse_wnorm = str_fuse_wnorm ? atoi(str_fuse_wnorm)                : opt_fuse_wnorm;
     opt_fuse_router = str_fuse_router ? atoi(str_fuse_router)             : opt_fuse_router;
     opt_fuse_attn_rope = str_fuse_attn_rope ? atoi(str_fuse_attn_rope)    : opt_fuse_attn_rope;
+    opt_fuse_qsa_expand_add = str_fuse_qsa_expand_add ? atoi(str_fuse_qsa_expand_add) : opt_fuse_qsa_expand_add;
     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
     opt_opbufstat = str_opbufstat ? (atoi(str_opbufstat) != 0)            : 0;

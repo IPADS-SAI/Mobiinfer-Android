@@ -391,9 +391,103 @@ static size_t count_op(const std::vector<htp_opnode> & ops, htp_op_code code) {
 }
 
 // ---------------------------------------------------------------------------
+// T0: Default behavior (opt_fuse_qsa_expand_add == 0):
+//     Part A (LIGHTNING_INDEXER), Part B (MEAN_POOL), RMS_NORM_MUL+ROPE, and
+//     TOP_K+CONT all fire by default, while Part C (EXPAND_ADD) stays gated off
+//     and its intermediate tensors are NOT tagged HTP_TENSOR_FUSEABLE.
+// ---------------------------------------------------------------------------
+static void test_t0_default_expand_add_gated_off() {
+    CHECK(opt_fuse_qsa_expand_add == 0,
+          "T0: opt_fuse_qsa_expand_add must default to 0 (got %d)", opt_fuse_qsa_expand_add);
+
+    ggml_hexagon_session sess{};
+    sess.vtcm_size = 4u * 1024u * 1024u;
+    sess.n_hvx     = 4;
+    sess.n_hmx     = 1;
+    opt_opfusion   = 1;
+    opt_li_select  = 2;
+
+    auto count_get_rows_kind = [](const std::vector<htp_opnode> & ops, uint8_t kind) {
+        size_t n = 0;
+        for (const auto & o : ops) {
+            if (o.opcode == HTP_OP_GET_ROWS &&
+                o.kparams<htp_get_rows_kernel_params>()->kernel_type == kind) {
+                n++;
+            }
+        }
+        return n;
+    };
+
+    // Normal 8K (blk_bias=true, kq_mask_f16=true): 6 + 4 unfused Part C = 10 ops
+    {
+        test_arena arena;
+        auto h = build_qsa_graph(arena, 128, 8, 4, 8192, 1, 1,
+                                 GGML_TYPE_F16, /*blk_bias=*/true, /*kq_mask_f16=*/true,
+                                 /*tree_dirty=*/false, 2048);
+        auto fused = run_fusion_pipeline(&sess, h.gf);
+        CHECK(fused.size() == 10u,
+              "T0 normal default: expected 10 ops (Parts A+B+TOP_K fused, Part C bypassed), got %zu", fused.size());
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 1u,
+              "T0 normal default: Part B MEAN_POOL must fire by default");
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 0u,
+              "T0 normal default: Part C EXPAND_ADD must be bypassed by default");
+        CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 1u,
+              "T0 normal default: Part A LIGHTNING_INDEXER must fire by default");
+        CHECK(count_op(fused, HTP_OP_ROPE) == 2u,
+              "T0 normal default: RMS_NORM_MUL+ROPE must fire by default");
+        CHECK(!fused.empty() && fused.back().opcode == HTP_OP_TOP_K && fused.back().outputs[0] == h.top_k,
+              "T0 normal default: TOP_K+CONT must fire by default");
+        CHECK(!ggml_hexagon_tensor_is_fuseable(h.score_t) &&
+              !ggml_hexagon_tensor_is_fuseable(h.gr_exp)  &&
+              !ggml_hexagon_tensor_is_fuseable(h.exp0)    &&
+              !ggml_hexagon_tensor_is_fuseable(h.mcast),
+              "T0 normal default: Part C intermediates must not be tagged HTP_TENSOR_FUSEABLE when gated off");
+    }
+
+    // tree_dirty 32K: 10 + 4 unfused Part C = 14 ops
+    {
+        test_arena arena;
+        auto h = build_qsa_graph(arena, 128, 8, 4, 32768, 6, 1,
+                                 GGML_TYPE_F16, /*blk_bias=*/true, /*kq_mask_f16=*/true,
+                                 /*tree_dirty=*/true, 2048);
+        auto fused = run_fusion_pipeline(&sess, h.gf);
+        CHECK(fused.size() == 14u,
+              "T0 tree_dirty default: expected 14 ops, got %zu", fused.size());
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 2u,
+              "T0 tree_dirty default: both MEAN_POOL ops must fire");
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 0u,
+              "T0 tree_dirty default: EXPAND_ADD must be bypassed by default");
+        CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 2u,
+              "T0 tree_dirty default: both LIGHTNING_INDEXER ops must fire");
+        CHECK(!fused.empty() && fused.back().opcode == HTP_OP_TOP_K && fused.back().outputs[0] == h.top_k,
+              "T0 tree_dirty default: TOP_K+CONT must fire by default");
+    }
+
+    // !blk_bias 8K: 6 + 3 unfused Part C (4-op F32 path) = 9 ops
+    {
+        test_arena arena;
+        auto h = build_qsa_graph(arena, 128, 8, 4, 8192, 1, 1,
+                                 GGML_TYPE_F16, /*blk_bias=*/false, /*kq_mask_f16=*/false,
+                                 /*tree_dirty=*/false, 2048);
+        auto fused = run_fusion_pipeline(&sess, h.gf);
+        CHECK(fused.size() == 9u,
+              "T0 !blk_bias default: expected 9 ops, got %zu", fused.size());
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 1u,
+              "T0 !blk_bias default: MEAN_POOL must fire");
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 0u,
+              "T0 !blk_bias default: EXPAND_ADD must be bypassed");
+        CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 1u,
+              "T0 !blk_bias default: LIGHTNING_INDEXER must fire");
+    }
+
+    std::printf("PASS: T0 default opt_fuse_qsa_expand_add=0 keeps Parts A+B+TOP_K active and bypasses Part C cleanly\n");
+}
+
+// ---------------------------------------------------------------------------
 // T1: Full QSA long-context fusion across 8K / 32K / 64K / 128K, r=4/8/16, F16/Q8_0/F32 K
 // ---------------------------------------------------------------------------
 static void test_t1_longctx_positive() {
+    opt_fuse_qsa_expand_add = 1;
     ggml_hexagon_session sess{};
     sess.vtcm_size = 4u * 1024u * 1024u; // conservative 4 MiB v73/v75/v79 floor
     sess.n_hvx     = 4;
@@ -480,6 +574,7 @@ static void test_t1_longctx_positive() {
                   "Part C TOP_K+CONT mismatch");
         }
     }
+    opt_fuse_qsa_expand_add = 0;
     std::printf("PASS: T1 long-context 8K/32K/64K/128K (r=4/8/16, F16/Q8_0/F32 K, HMX/HVX, 4MiB VTCM): 28..52 -> 6 ops/layer\n");
 }
 
@@ -487,6 +582,7 @@ static void test_t1_longctx_positive() {
 // T2: Speculative tree_dirty full QSA graph (both main + dirty chains fused!)
 // ---------------------------------------------------------------------------
 static void test_t2_tree_dirty() {
+    opt_fuse_qsa_expand_add = 1;
     ggml_hexagon_session sess{};
     sess.vtcm_size = 4u * 1024u * 1024u;
     sess.n_hvx     = 4;
@@ -520,6 +616,7 @@ static void test_t2_tree_dirty() {
         CHECK(count_op(fused, HTP_OP_CONCAT) == 1u, "tree_dirty should keep 1 CONCAT op");
         CHECK(count_op(fused, HTP_OP_TOP_K) == 1u, "tree_dirty should emit 1 fused TOP_K op");
     }
+    opt_fuse_qsa_expand_add = 0;
     std::printf("PASS: T2 tree_dirty (r=4/8/16): 45..93 -> 10 ops/layer (-35..-83 ops/layer = -350..-830 ops/step!)\n");
 }
 
@@ -527,6 +624,7 @@ static void test_t2_tree_dirty() {
 // T3: !blk_bias (non-causal / alibi fallback) -> NO_MASK Lightning Indexer + 4-op F32 EXPAND_ADD
 // ---------------------------------------------------------------------------
 static void test_t3_no_blk_bias() {
+    opt_fuse_qsa_expand_add = 1;
     ggml_hexagon_session sess{};
     opt_li_select = 2;
     test_arena arena;
@@ -548,6 +646,7 @@ static void test_t3_no_blk_bias() {
               fused[4].inputs[2]->type == GGML_TYPE_F32,
               "!blk_bias Part C should be 4-op F32 EXPAND_ADD");
     }
+    opt_fuse_qsa_expand_add = 0;
     std::printf("PASS: T3 !blk_bias fallback: UNIT_WEIGHTS|NO_MASK + 4-op F32 EXPAND_ADD\n");
 }
 
@@ -582,6 +681,7 @@ static void test_t4_dense_skip_untouched() {
 // T5: Negative / Safety Guards (OUTPUT flags, multi-use views, opt_li_select=0, flags=0, mdev>1)
 // ---------------------------------------------------------------------------
 static void test_t5_negative_guards() {
+    opt_fuse_qsa_expand_add = 1;
     ggml_hexagon_session sess{};
     opt_opfusion  = 1;
     opt_li_select = 2;
@@ -765,10 +865,12 @@ static void test_t5_negative_guards() {
         }
     }
 
+    opt_fuse_qsa_expand_add = 0;
     std::printf("PASS: T5 all 13 negative & safety guards (OUTPUT/view/multi-use/opt_li_select/flag/mdev/extended/tiled)\n");
 }
 
 int main() {
+    test_t0_default_expand_add_gated_off();
     test_t1_longctx_positive();
     test_t2_tree_dirty();
     test_t3_no_blk_bias();
