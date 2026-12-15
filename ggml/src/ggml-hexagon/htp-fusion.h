@@ -56,6 +56,14 @@ extern int opt_fuse_router;
 // Set GGML_HEXAGON_FUSE_ATTN_ROPE=0 to disable (kept for bisection).
 extern int opt_fuse_attn_rope;
 
+// Opt-in via env, default OFF: QSA Part C EXPAND_ADD fusion
+// (CONT+GET_ROWS+CONT+[CAST]+ADD -> HTP_GET_ROWS_KERNEL_EXPAND_ADD).
+// Disabled by default because the current scalar per-row gather loop in
+// get-rows-ops.c regresses 8K/16K prefill and decode on real silicon.
+// Set GGML_HEXAGON_FUSE_QSA_EXPAND_ADD=1 to enable for testing/future
+// vectorized gather work.
+extern int opt_fuse_qsa_expand_add;
+
 bool htp_fusion_can_stack(const struct ggml_tensor * a);
 bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor * b);
 int  htp_fusion_max(const struct ggml_cgraph * graph, int idx);
