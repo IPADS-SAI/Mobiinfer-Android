@@ -2569,6 +2569,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (moe_slots && ubatch.n_tokens >= 512) {
             moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
         }
+        if (moe_slots) {
+            static_assert(sizeof(llama_token) == sizeof(int32_t) && sizeof(llama_pos) == sizeof(int32_t),
+                          "llama_token and llama_pos must match int32_t");
+            const bool single_seq = (ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1);
+            const int32_t seq_id  = (single_seq && ubatch.seq_id_unq) ? (int32_t) ubatch.seq_id_unq[0] : -1;
+            moe_slots->begin_ubatch(ubatch.token, ubatch.pos, (int32_t) ubatch.n_tokens, single_seq, seq_id);
+        }
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated

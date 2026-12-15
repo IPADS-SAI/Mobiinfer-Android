@@ -489,6 +489,13 @@ target_link_libraries(test-moe-adaptive-prefetch PRIVATE Threads::Threads)
 llama_test(test-moe-adaptive-prefetch)
 set_tests_properties(test-moe-adaptive-prefetch PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-lookahead-momentum test-moe-lookahead-momentum.cpp)
+target_include_directories(test-moe-lookahead-momentum PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-moe-lookahead-momentum PRIVATE Threads::Threads)
+target_compile_features(test-moe-lookahead-momentum PRIVATE cxx_std_17)
+llama_test(test-moe-lookahead-momentum)
+set_tests_properties(test-moe-lookahead-momentum PROPERTIES TIMEOUT 30)
+
 # T-0326：opbuf 复用位图 64 位 helper（纯头文件）：0/31/32/63 边界、位独立性、
 # 越界索引安全、全 64 位置位/清除。不需要模型、后端或 DSP。
 add_executable(test-opbuf-mask test-opbuf-mask.cpp)
