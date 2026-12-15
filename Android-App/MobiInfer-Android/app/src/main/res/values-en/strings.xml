@@ -30,11 +30,12 @@
 
     <string name="welcome_desc">I can help you learn, get inspired, and work faster — and I can also understand images for you.</string>
     <string name="welcome_desc_text">I can help you learn, get inspired, and work faster — ask me anything.</string>
-    <string name="suggestion_1">Python Fibonacci sequence</string>
-    <string name="suggestion_1_prompt">Write a Python function that returns the first n terms of the Fibonacci sequence. Include clear comments and an example call.</string>
+    <string name="suggestion_1">Python binary search tree</string>
+    <string name="suggestion_1_prompt">Implement a binary search tree in Python with recursive insertion, search, and in-order traversal. Store each value only once. Output only one Markdown code block labeled python. Use four spaces for indentation and try to keep each line within 28 characters. Do not include examples, comments, or explanations.</string>
     <string name="suggestion_2">What is in this picture?</string>
     <string name="image_only_prompt">Describe this image in detail and point out the key information.</string>
-    <string name="suggestion_1_text">What is artificial intelligence?</string>
+    <string name="suggestion_1_text">Summarize the\nclass chat</string>
+    <string name="suggestion_text_prompt">Read this class group chat and write a short reminder for Grandma about the school trip. Use the latest confirmed details from the teacher. Ignore guesses and messages about other grades. Use four lines for departure, pickup, what to bring, and what parents need to do.\n\nMonday, Ms. Lin: Our tentative plan is to visit the botanical garden on April 18. Meet at the south gate at 8:30 am and return there at 4 pm. This is only a survey, so please wait before arranging time off.\nA parent: I saw a message about a science museum on April 17. Are we leaving at 7:40?\nMs. Lin: That is for fifth grade. Our class is in third grade.\nTuesday, Ms. Lin: The greenhouse is closed for repairs. We are looking at Riverbend Nature Park instead. Please wait for the bus company to confirm.\nA parent: Can we meet the bus at the park instead of coming back to school?\nMs. Lin: All children must return to school with the class.\nWednesday, Ms. Lin: Wear the spring uniform and sneakers. Pack a water bottle, tissues and a trash bag. The school will provide lunch and utensils. Submit the permission form in the class app by 8 pm on April 16, even if your child is not attending. If it rains, check the group announcement at 6:30 am on the day of the trip.\nA parent: Should we still meet at the south gate?\nThursday, Ms. Lin: Final plan for our class. We are going to Riverbend Nature Park on April 19. Meet at the north gate of the school at 8:10 am. Pick up children at the east gate of the school at 3:40 pm. The instructions from Wednesday still apply.</string>
     <string name="suggestion_2_text">Write a short poem about spring.</string>
     <string name="model_management">Model Management</string>
     <string name="image_scale_title">Image scale</string>
