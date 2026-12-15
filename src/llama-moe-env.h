@@ -12,6 +12,8 @@
 //   5. Live test-injection helpers (clock/memavail/fault hooks) read on demand so tests
 //      that toggle env vars mid-runtime continue to work identically.
 
+#include "llama-moe-decode-split.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -141,6 +143,7 @@ struct llama_moe_env_config {
     bool        dsp_slot_map_stage2      = false; // LLAMA_MOE_DSP_SLOT_MAP_STAGE2 (HTP_OP_MOE_MAP_SLOTS + miss resume)
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
     bool        dsp_slot_map_stage2_warm_promote = false; // LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE (opt-in: promote partial layers when adaptive depth hits 0)
+    llama_moe::decode_split::mode decode_split_overlap = llama_moe::decode_split::mode::auto_mode; // LLAMA_MOE_DECODE_SPLIT_OVERLAP (0=off, 1=on, auto)
 
     // ── 2. Prefill & Shared Pool ─────────────────────────────────────────────
     bool        prefill_prefetch          = false; // LLAMA_MOE_PREFILL_PREFETCH

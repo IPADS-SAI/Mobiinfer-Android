@@ -1856,6 +1856,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         !up_exps_s && !gate_exps_s && !down_exps_s;
     ggml_tensor * selected_experts_mm = selected_experts;
     ggml_tensor * prefill_ids_a = nullptr;
+    ggml_tensor * decode_ids_a = nullptr;
+    bool decode_split_overlap = false;
     if (prefill_split_overlap) {
         prefill_ids_a = moe_slots->build_prefill_phase_a(ctx0, selected_experts, il);
         cb(prefill_ids_a, "ffn_moe_slots_a", il);
@@ -1866,6 +1868,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * dsp_slot_table = (layer_decode_window && !split_experts)
             ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
             : nullptr;
+        const bool can_decode_split = layer_decode_window && !split_experts &&
+            type_op == LLM_FFN_SILU && arch != LLM_ARCH_STEP35 &&
+            !weight_before_ffn && !gate_up_exps &&
+            up_exps && gate_exps && down_exps &&
+            !up_exps_b && !gate_exps_b && !down_exps_b &&
+            !up_exps_s && !gate_exps_s && !down_exps_s &&
+            (!loras || loras->empty());
         if (dsp_slot_table != nullptr) {
             // Zero-CPU-split DSP fast-path for all-resident layers: translate top-k
             // expert IDs directly on HTP0 via I32->I32 GGML_OP_GET_ROWS.
@@ -1888,6 +1897,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 : ggml_cont(ctx0, selected_experts);
             selected_experts_mm = moe_slots->build_stage2_slot_ids_tensor(ctx0, ids_in, il);
             cb(selected_experts_mm, "ffn_moe_slots_dsp2", il);
+        } else if (can_decode_split && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens)) {
+            decode_split_overlap = true;
+            decode_ids_a = moe_slots->build_decode_phase_a(ctx0, selected_experts, il);
+            cb(decode_ids_a, "ffn_moe_slots_dec_a", il);
         } else {
             selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
             cb(selected_experts_mm, "ffn_moe_slots", il);
@@ -1948,7 +1961,50 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
 
+    if (decode_split_overlap) {
+        // Intra-layer decode Hit-DSP || Miss-UFS overlap:
+        // Phase A runs full FFN (gate + up fused SLAB_NX, swiglu + down fused SWIGLU_MMID)
+        // on already-resident experts (`decode_ids_a`, misses masked to -1) while the background
+        // I/O driver reads missed experts from UFS in parallel.
+        // Note: fresh gate_b/up_b tensors (with op_params[0]=1) keep gate_a/up_a and gate_b/up_b
+        // single-use and view-free so HTP VTCM transient pinning fires in both phases; only down_b
+        // uses ggml_mul_mat_id_inplace to scatter missed rows straight into down_a with bit-exact parity.
+        ggml_tensor * up_a = ggml_mul_mat_id(ctx0, up_exps, cur, decode_ids_a);
+        up_a->op_params[0] = 1;
+        cb(up_a, "ffn_moe_up_a", il);
 
+        ggml_tensor * gate_a = ggml_mul_mat_id(ctx0, gate_exps, cur, decode_ids_a);
+        gate_a->op_params[0] = 1;
+        cb(gate_a, "ffn_moe_gate_a", il);
+
+        ggml_tensor * act_a = ggml_swiglu_split(ctx0, gate_a, up_a);
+        cb(act_a, "ffn_moe_swiglu_a", il);
+
+        ggml_tensor * down_a = ggml_mul_mat_id(ctx0, down_exps, act_a, decode_ids_a);
+        down_a->op_params[0] = 1;
+        cb(down_a, "ffn_moe_down_a", il);
+
+        ggml_build_forward_expand(gf, down_a);
+
+        // 4-byte dependency view enforces Phase A DSP completion before Phase B publish/wait.
+        ggml_tensor * dep_a = ggml_view_1d(ctx0, down_a, 1, 0);
+        ggml_tensor * ids_b = moe_slots->build_decode_phase_b(ctx0, decode_ids_a, dep_a, il);
+        cb(ids_b, "ffn_moe_slots_dec_b", il);
+
+        ggml_tensor * up_b = ggml_mul_mat_id(ctx0, up_exps, cur, ids_b);
+        up_b->op_params[0] = 1;
+        cb(up_b, "ffn_moe_up_b", il);
+
+        ggml_tensor * gate_b = ggml_mul_mat_id(ctx0, gate_exps, cur, ids_b);
+        gate_b->op_params[0] = 1;
+        cb(gate_b, "ffn_moe_gate_b", il);
+
+        ggml_tensor * act_b = ggml_swiglu_split(ctx0, gate_b, up_b);
+        cb(act_b, "ffn_moe_swiglu_b", il);
+
+        experts = ggml_mul_mat_id_inplace(ctx0, down_exps, act_b, ids_b, down_a);
+        cb(experts, "ffn_moe_down", il);
+    } else {
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts_mm); // [n_ff*2, n_expert_used, n_tokens]
@@ -2124,6 +2180,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         experts = ggml_mul(ctx0, experts, s);
         cb(experts, "ffn_moe_down_scaled", il);
     }
+    } // !decode_split_overlap
 
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
