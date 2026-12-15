@@ -22,9 +22,7 @@
 
 ## 最新动态
 
-- [2026.12.11] 🌍 **`main` 分支（下个版本发布）— 全平台 Android 后端与 Qwen4 DFlash2 `m2v13` 草稿升级**：
-  - 新增 **Vulkan 移动 GPU / ARM KleidiAI CPU 自动回退**（`Hexagon NPU → Vulkan GPU → ARM CPU`，要求 Android 7.0+、`arm64-v8a`），非骁龙手机自动切换标准未重排 GGUF 仓库（`Qwen4` / `Qwen3.5` / `Qwen3-VL-4B`），超出物理内存比例的大模型自动走文件映射纯 `mmap` 避免整包匿名内存拷贝导致的 OOM
-  - **Qwen4-35B-A3B（Q2_K）** 默认 DFlash2 草稿升级为 **`m2v13-selQ8-Q4_0`**（6.1K 双语 on-policy Q2_K 轨迹 + `Q4_0` STE QAT 联合微调）：vivo 8 Elite Gen5 实机多领域同频对比接受率再提 **`+5.37 pp`（微平均）/ `+6.23 pp`（宏平均）**、解码再快 **`+13.0%`**（C++ 编码接受率最高达 `79.2%`），老用户支持 284 MB 增量更新（源码构建可用，正式 APK 将随下个 Release 发布）
+- [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：**Qwen4-35B-A3B（Q2_K）**成为默认主线模型，骁龙 8 Elite Gen5 解码达 **34.1 tok/s**、长上下文 Prefill 达 **253–509 tok/s**；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
