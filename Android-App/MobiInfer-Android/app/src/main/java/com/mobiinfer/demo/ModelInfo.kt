@@ -453,11 +453,12 @@ data class ModelInfo(
                     descriptionResName = "model_desc_qwen4_q2k_std",
                 )
             ),
-            // Qwen4-35B-A3B Q3_K Compact tier. Keeps the legacy `qwen4-35b-a3b`
-            // id so users with an earlier non-compact Q3_K or Q8_0 DFlash2 download
-            // stay runnable, can delete it cleanly, or tap Update to fetch the
-            // smaller on-policy m2v15-q3k-selQ8-Q4_0 draft (-127.5 MiB RAM, +16..46%
-            // decode speed on SM8975).
+            // Qwen4-35B-A3B Q3_K Compact v2 tier (Q4_K_M dense + Q4_0 PLE + imatrix Q3_K
+            // compact experts: WT2 PPL 11.23 → 7.90, HumanEval +1.22 pp). Keeps the legacy
+            // `qwen4-35b-a3b` id so users with an earlier non-compact Q3_K or Q8_0 DFlash2
+            // download stay runnable, can delete it cleanly, or tap Update to fetch the
+            // upgraded dense backbone and on-policy m2v15-q3k-selQ8-Q4_0 draft (-127.5 MiB
+            // RAM, +16..46% decode speed on SM8975).
             ModelInfo(
                 id = "qwen4-35b-a3b",
                 displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
@@ -468,10 +469,10 @@ data class ModelInfo(
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
                 draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
                 draftOptionalForInference = true,
-                totalBytes = 28_185_060_621L,
+                totalBytes = 28_446_475_490L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "98700c472e0e75e786293ffbaf00e06731ee93c078c28988e564dd9e23b0b82e"
+                expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
             ),
             // Qwen4-35B-A3B Q4_K high-precision tier (imatrix Q4_K 40-layer Hexagon
             // experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+
