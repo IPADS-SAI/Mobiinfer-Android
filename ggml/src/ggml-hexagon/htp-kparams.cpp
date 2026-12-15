@@ -763,6 +763,12 @@ static bool htp_matmul_is_hmx_eligible(
         return false;
     }
 
+    // Single-row untiled weights (e.g. shared-expert gate [K, 1] F32) suffer severe
+    // 32x32 HMX tile padding waste and prevent HVX MUL_MAT+SIGMOID / FFN_SWIGLU_SGATE fusion.
+    if (!is_matmul_id && !is_tiled && ne01 == 1) {
+        return false;
+    }
+
     const int m = is_matmul_id ? ne12 : ne11;
     const int min_rows = is_matmul_id ? HTP_MM_HMX_MIN_NROWS : dense_hmx_min_rows;
     if (m <= min_rows) {
@@ -856,13 +862,15 @@ static bool htp_kparams_solve_hmx_mm(
         // On >8 MiB VTCM devices (e.g. 12 MiB v85), large-K (>= 8192) narrow-M
         // pipelined dense HMX ops suffer oversized A0 prologue chunks (and for
         // N=256 Q2_K, n_chunk == N collapses the double-buffered pipeline to 1
-        // serial chunk). Capping the solver budget to 6 MiB keeps >= 2 chunks
-        // in flight while preserving full VTCM for wide-N (e.g. lm_head) and
-        // large-M prefill.
+        // serial chunk, while 6 MiB still yields n_chunk=128 = 2 chunks / 50%
+        // prologue). Capping to 3.5 MiB for narrow-N (<= 512) keeps 4 chunks in
+        // flight (n_chunk=64) while 6 MiB handles wider-N up to 16384.
         if (!is_matmul_id && pipeline && m_for_solver <= 32 &&
                 ne00_padded >= 8192 && ne01_padded <= 16384 &&
                 vtcm_budget > 8u * 1024u * 1024u) {
-            solve_vtcm_budget = 6u * 1024u * 1024u;
+            solve_vtcm_budget = (ne01_padded <= 512)
+                ? (3u * 1024u * 1024u + 512u * 1024u)
+                : (6u * 1024u * 1024u);
         }
         const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
         if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, src2_size, solve_vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
@@ -1031,16 +1039,17 @@ static void htp_kparams_solve_hvx_mm(
         }
         struct htp_mm_hvx_vtcm_layout L;
         uint32_t m_chunk = 0;
+        const uint32_t flat_prefetch = (src0->ne[1] <= 2) ? 2u : 16u;
         if (htp_mm_hvx_solve_vtcm_params(
                 ktype, wtype, ne10, src1_nrows, n_hvx,
-                dst->nb[1], src0->nb[1], src1->nb[1], src2_row_size, 16, vtcm_budget,
+                dst->nb[1], src0->nb[1], src1->nb[1], src2_row_size, flat_prefetch, vtcm_budget,
                 &L, &m_chunk)) {
             kparams->kernel_type    = ktype;
             kparams->m_chunk        = (m_chunk < (uint32_t) src1_nrows) ? m_chunk : 0;
             kparams->act_row_size   = hex_round_up(ne10 * act_elem, 128);
             kparams->vtcm_size      = L.total_bytes;
             kparams->vtcm_bias_size = L.bias_bytes;
-            kparams->n_prefetch     = 16;
+            kparams->n_prefetch     = flat_prefetch;
             return;
         }
     }
@@ -5721,6 +5730,15 @@ void htp_opnode_collapse(const struct ggml_hexagon_session * sess, htp_opnode & 
             return;
         }
         if (!ggml_are_same_shape(node.inputs[0], node.outputs[0])) {
+            return;
+        }
+        // Preserve [1, M] shape on fuseable MUL_MAT-fed SIGMOID (e.g. shared_expert_gate)
+        // so fuse_mul_mat_sigmoid() matches [1, M] and unlocks FFN_SWIGLU_SGATE fusion.
+        if (node.opcode == HTP_OP_UNARY_SIGMOID &&
+            node.inputs[0]->ne[0] == 1 && node.inputs[0]->ne[1] > 1 &&
+            node.inputs[0]->ne[2] == 1 && node.inputs[0]->ne[3] == 1 &&
+            ggml_hexagon_tensor_is_fuseable(node.inputs[0]) &&
+            node.node && node.node->src[0] && node.node->src[0]->op == GGML_OP_MUL_MAT) {
             return;
         }
         const size_t elem_size = ggml_type_size(node.inputs[0]->type);

@@ -4746,8 +4746,9 @@ static std::vector<int> ggml_hexagon_graph_optimize_reorder(const std::vector<no
             continue;
         }
 
-        // that many nodes forward to search for stackable nodes that can reuse VTCM
-        constexpr int N_FORWARD = 64;
+        // Look ahead far enough to stack sibling MUL_MATs sharing src1 across
+        // speculative-verify GDN snapshot chains (e.g. ssm_beta/alpha/qkv + attn_gate).
+        constexpr int N_FORWARD = 192;
 
         htp_opvec<int, N_FORWARD> stack;
         stack.push_back(i0);
