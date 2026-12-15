@@ -5407,7 +5407,10 @@ bool htp_fusion_try_fuse_ffn_sgate(const struct ggml_hexagon_session * sess, str
         sg_dst->ne[2] != 1 || sg_dst->ne[3] != 1) {
         return false;
     }
-    if (htp_session_tensor_is_extended(sess, sgate_w) || htp_session_tensor_is_extended(sess, sg_dst)) {
+    // sgate_w is loaded solely via 64-bit DMA64 (dma_queue_push in hmx_mm_ffn_swiglu_2d_f32),
+    // so DMA64-extended weight buffers are safe. sg_dst is written directly by HVX and must
+    // remain within the 32-bit DSP VA window.
+    if (htp_session_tensor_is_extended(sess, sg_dst)) {
         return false;
     }
     if (htp_tensors_overlap(sg_dst, ffn_dst) || htp_tensors_overlap(sg_dst, act) ||
@@ -5417,6 +5420,9 @@ bool htp_fusion_try_fuse_ffn_sgate(const struct ggml_hexagon_session * sess, str
 
     htp_mm_kernel_params kp = *ffn_op.kparams<htp_mm_kernel_params>();
     if (!htp_solve_ffn_swiglu_vtcm(sess, gate_w, down_w, (uint32_t) m, /*has_sgate=*/ true, kp)) {
+        return false;
+    }
+    if (kp.n_chunk < gate_w->ne[1]) {
         return false;
     }
 

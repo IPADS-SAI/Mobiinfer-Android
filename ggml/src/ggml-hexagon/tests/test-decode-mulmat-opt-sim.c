@@ -35,6 +35,8 @@ static uint32_t g_hmx_job_count = 0;
 static uint32_t g_hmx_col_tiles_log[64];
 static uint32_t g_hmx_col_tiles_n = 0;
 static uint64_t g_dma_bytes_total = 0;
+static uint32_t g_dma_ext_src_hits = 0;
+static uint64_t g_dma_ext_expected_src = 0;
 
 static void sim_core_dot_chunk_fp16(
         __fp16 * restrict output,
@@ -119,6 +121,15 @@ bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
 void hmx_queue_pop(hmx_queue_t q) { (void) q; }
 void hmx_queue_flush(hmx_queue_t q) { (void) q; }
 void sim_dma_record(size_t bytes) { g_dma_bytes_total += (uint64_t) bytes; }
+void sim_dma_record_src(dma_addr_t src) {
+#if __HVX_ARCH__ > 79
+    if (g_dma_ext_expected_src != 0 && (uint64_t) src == g_dma_ext_expected_src) {
+        g_dma_ext_src_hits++;
+    }
+#else
+    (void) src;
+#endif
+}
 
 int htp_registry_begin_op(struct htp_context * ctx, uint32_t id, uint32_t * out_epoch) {
     (void) ctx; (void) id; if (out_epoch) *out_epoch = 0; return 0;
@@ -312,7 +323,36 @@ static int test_ffn_swiglu_pipelined(void) {
         CHECK(memcmp(&sg1[m0], &sg2[m0], sizeof(float)) == 0, "sg determinism mismatch at %lu", (unsigned long) m0);
     }
 
-    // Run 3: FFN_SWIGLU without sgate (production Qwen4 M=6 path)
+    // Run 3: FFN_SWIGLU_SGATE with 40-bit DMA64-extended sgate_w (v81+/v85+)
+#if __HVX_ARCH__ > 79
+    {
+        struct htp_tensor tsgw_ext = tsgw;
+        tsgw_ext.data = (0x2AULL << 32) | (uint64_t) (uintptr_t) sgw;
+        octx.op_params[15] = HTP_MM_VARIANT_FFN_SWIGLU_SGATE;
+        octx.src[4] = &tsgw_ext;
+        octx.dsts[0] = &tdst2;
+        octx.dsts[1] = &tsg2;
+        kp.n_chunk = (int32_t) N_FF;
+        kp.down_n_chunk = (int32_t) D_OUT;
+        memset(dst2, 0, (size_t) M * D_OUT * sizeof(float));
+        memset(sg2, 0, (size_t) M * sizeof(float));
+        g_dma_ext_expected_src = tsgw_ext.data;
+        g_dma_ext_src_hits = 0;
+        rc = hmx_mm_ffn_swiglu_2d_f32(&octx, &kp);
+        g_dma_ext_expected_src = 0;
+        CHECK(rc == HTP_STATUS_OK, "ffn_swiglu_sgate ext_va rc=%d", rc);
+        CHECK(dma0.head == dma0.tail, "ffn_swiglu_sgate ext_va DMA queue not drained");
+        CHECK(g_dma_ext_src_hits == 1u, "expected 1 40-bit DMA64 sgate_w fetch, got %lu", (unsigned long) g_dma_ext_src_hits);
+        for (uint32_t i = 0; i < M * D_OUT; ++i) {
+            CHECK(memcmp(&dst1[i], &dst2[i], sizeof(float)) == 0, "ext_va dst mismatch at %lu", (unsigned long) i);
+        }
+        for (uint32_t m0 = 0; m0 < M; ++m0) {
+            CHECK(memcmp(&sg1[m0], &sg2[m0], sizeof(float)) == 0, "ext_va sg mismatch at %lu", (unsigned long) m0);
+        }
+    }
+#endif
+
+    // Run 4: FFN_SWIGLU without sgate (production Qwen4 M=6 path)
     octx.op_params[15] = HTP_MM_VARIANT_FFN_SWIGLU;
     octx.src[4] = NULL; octx.dsts[1] = NULL;
     octx.dsts[0] = &tdst2;

@@ -100,7 +100,6 @@ struct htp_gdn_hmx_vtcm_layout {
     size_t off_s_state;
     size_t off_s_f16;
     size_t off_s_col_tiles;
-    size_t off_s_update_f32;
     size_t off_s_update_tiles;
 
     size_t off_q_f32[2];
@@ -112,20 +111,11 @@ struct htp_gdn_hmx_vtcm_layout {
     size_t off_b_raw[2];
     size_t off_o_f32[2];
 
-    size_t off_v_inter_f32;
-    size_t off_o_inter_f32;
-    size_t off_o_intra_f32;
-    size_t off_k_f16;
-    size_t off_v_prime_f16;
-    size_t off_delta_f16;
-    size_t off_d_f16;
-
     size_t off_q_row_tiles;
     size_t off_q_prime_row_tiles;
-    size_t off_k_row_tiles;
+    size_t off_k_row_tiles[2];
     size_t off_k_col_tiles;
     size_t off_k_prime_row_tiles;
-    size_t off_k_col_tiles_64x128;
     size_t off_kk_tiles;
     size_t off_qk_tiles;
     size_t off_v_inter_tiles;
@@ -134,18 +124,13 @@ struct htp_gdn_hmx_vtcm_layout {
     size_t off_a_row_tiles;
     size_t off_v_prime_col_tiles;
     size_t off_delta_tiles;
-    size_t off_delta_col_tiles;
     size_t off_o_intra_tiles;
     size_t off_d_row_tiles;
 
-    size_t off_gamma;
-    size_t off_lambda_init;
+    size_t off_gamma[2];
+    size_t off_lambda_init[2];
     size_t off_decay_m;
     size_t off_decay_a;
-    size_t off_rows_kk;
-    size_t off_rows_qk;
-    size_t off_rows_inv;
-    size_t off_rows_a;
 
     size_t off_hvx_scratch;
     size_t off_scales_1;
@@ -154,7 +139,6 @@ struct htp_gdn_hmx_vtcm_layout {
     size_t state_f16_bytes;
     size_t state_tiles_bytes;
     size_t dma_chunk_bytes;
-    size_t act_f16_bytes;
     size_t tile_64xSv_bytes;
     size_t tile_64x64_bytes;
 
@@ -188,18 +172,15 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     const size_t dma_chunk_sz   = hex_round_up(chunk_size * S_v * sizeof(float), 2048);
     const size_t dma_scalar_sz  = hex_round_up(chunk_size * sizeof(float), 128);
 
-    const size_t act_f16_sz     = hex_round_up(chunk_size * S_v * sizeof(__fp16), 2048);
     const size_t tile_64xSv_sz  = 2 * n_sv_tiles * 2048;
     const size_t tile_64x64_sz  = 4 * 2048;
 
     const size_t decay_sz       = 64 * 64 * sizeof(__fp16);
-    const size_t row_vecs_sz    = 64 * 128;
 
     L->state_f32_bytes   = state_f32_sz;
     L->state_f16_bytes   = state_f16_sz;
     L->state_tiles_bytes = state_tiles_sz;
     L->dma_chunk_bytes   = dma_chunk_sz;
-    L->act_f16_bytes     = act_f16_sz;
     L->tile_64xSv_bytes  = tile_64xSv_sz;
     L->tile_64x64_bytes  = tile_64x64_sz;
 
@@ -209,8 +190,6 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_s_f16,          bh * state_f16_sz);
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_s_col_tiles,    bh * state_tiles_sz);
-    VTCM_LAYOUT_ALLOC(off, off_s_update_f32,   bh * state_f32_sz);
-    off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_s_update_tiles, bh * state_tiles_sz);
 
     VTCM_LAYOUT_ALLOC(off, off_q_f32[0], bh * dma_chunk_sz);
@@ -231,21 +210,13 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_o_f32[0], bh * dma_chunk_sz);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_f32[1], bh * dma_chunk_sz, pipeline);
 
-    VTCM_LAYOUT_ALLOC(off, off_v_inter_f32, bh * dma_chunk_sz);
-    VTCM_LAYOUT_ALLOC(off, off_o_inter_f32, bh * dma_chunk_sz);
-    VTCM_LAYOUT_ALLOC(off, off_o_intra_f32, bh * dma_chunk_sz);
-    VTCM_LAYOUT_ALLOC(off, off_k_f16,       bh * act_f16_sz);
-    VTCM_LAYOUT_ALLOC(off, off_v_prime_f16, bh * act_f16_sz);
-    VTCM_LAYOUT_ALLOC(off, off_delta_f16,   bh * act_f16_sz);
-    VTCM_LAYOUT_ALLOC(off, off_d_f16,       bh * act_f16_sz);
-
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_q_row_tiles,        bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_q_prime_row_tiles,  bh * tile_64xSv_sz);
-    VTCM_LAYOUT_ALLOC(off, off_k_row_tiles,        bh * tile_64xSv_sz);
+    VTCM_LAYOUT_ALLOC(off, off_k_row_tiles[0],     bh * tile_64xSv_sz);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_k_row_tiles[1], bh * tile_64xSv_sz, pipeline);
     VTCM_LAYOUT_ALLOC(off, off_k_col_tiles,        bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_k_prime_row_tiles,  bh * tile_64xSv_sz);
-    VTCM_LAYOUT_ALLOC(off, off_k_col_tiles_64x128, bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_kk_tiles,           bh * tile_64x64_sz);
     VTCM_LAYOUT_ALLOC(off, off_qk_tiles,           bh * tile_64x64_sz);
     VTCM_LAYOUT_ALLOC(off, off_v_inter_tiles,      bh * tile_64xSv_sz);
@@ -254,18 +225,15 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_a_row_tiles,        bh * tile_64x64_sz);
     VTCM_LAYOUT_ALLOC(off, off_v_prime_col_tiles,  bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_delta_tiles,        bh * tile_64xSv_sz);
-    VTCM_LAYOUT_ALLOC(off, off_delta_col_tiles,    bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_o_intra_tiles,      bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_d_row_tiles,        bh * tile_64xSv_sz);
 
-    VTCM_LAYOUT_ALLOC(off, off_gamma,       bh * hex_round_up(chunk_size * sizeof(float), 128));
-    VTCM_LAYOUT_ALLOC(off, off_lambda_init, bh * hex_round_up(chunk_size * sizeof(float), 128));
-    VTCM_LAYOUT_ALLOC(off, off_decay_m,     bh * decay_sz);
-    VTCM_LAYOUT_ALLOC(off, off_decay_a,     bh * decay_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_kk,     bh * row_vecs_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_qk,     bh * row_vecs_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_inv,    bh * row_vecs_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_a,      bh * row_vecs_sz);
+    VTCM_LAYOUT_ALLOC(off, off_gamma[0],           bh * dma_scalar_sz);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_gamma[1],  bh * dma_scalar_sz, pipeline);
+    VTCM_LAYOUT_ALLOC(off, off_lambda_init[0],     bh * dma_scalar_sz);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_lambda_init[1], bh * dma_scalar_sz, pipeline);
+    VTCM_LAYOUT_ALLOC(off, off_decay_m,            bh * decay_sz);
+    VTCM_LAYOUT_ALLOC(off, off_decay_a,            bh * decay_sz);
 
     const size_t hvx_scratch_sz = 64 * 128;
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);

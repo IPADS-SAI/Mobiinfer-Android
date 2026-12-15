@@ -68,7 +68,14 @@ uint32_t     htp_session_n_hvx(const ggml_hexagon_session * s) { return s->n_hvx
 uint32_t     htp_session_n_hmx(const ggml_hexagon_session * s) { return s->n_hmx; }
 uint32_t     htp_session_mdev_count(const ggml_hexagon_session * s) { return s->mdev_count; }
 bool         htp_session_has_capability(const ggml_hexagon_session * s, uint32_t cap) { return (s->caps & cap) != 0; }
-bool         htp_session_tensor_is_extended(const ggml_hexagon_session *, const ggml_tensor *) { return false; }
+static const ggml_tensor * g_mock_ext_tensor_0 = nullptr;
+static const ggml_tensor * g_mock_ext_tensor_1 = nullptr;
+
+bool htp_session_tensor_is_extended(const ggml_hexagon_session *, const ggml_tensor * t) {
+    if (!t) return false;
+    if (t == g_mock_ext_tensor_0 || t == g_mock_ext_tensor_1) return true;
+    return opt_dma64 && ((ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_WEIGHT) != 0);
+}
 
 bool ggml_hexagon_tensor_extra_is_owned(const ggml_tensor * t) { return t && t->extra != nullptr; }
 bool ggml_hexagon_tensor_is_pending_compact(const ggml_tensor *) { return false; }
@@ -128,8 +135,12 @@ static void run_try_fuse_seq(const ggml_hexagon_session & sess, std::vector<htp_
     batch.push_back(node);
 }
 
-static void test_cut_b_shexp_end_to_end(int64_t m, bool expect_ffn_sgate) {
+static void test_cut_b_shexp_end_to_end(int64_t m, bool expect_ffn_sgate, bool dma64_weights, size_t vtcm_mb = 12) {
     ggml_hexagon_session sess;
+    sess.vtcm_size = vtcm_mb * 1024u * 1024u;
+    opt_dma64 = dma64_weights;
+    g_mock_ext_tensor_0 = nullptr;
+    g_mock_ext_tensor_1 = nullptr;
     std::vector<uint8_t> mem(4u * 1024u * 1024u);
     struct ggml_init_params ip = { mem.size(), mem.data(), true };
     ggml_context * ctx = ggml_init(ip);
@@ -186,8 +197,12 @@ static void test_cut_b_shexp_end_to_end(int64_t m, bool expect_ffn_sgate) {
         check(batch.size() == 1 &&
               batch[0].opcode == HTP_OP_MUL_MAT_NX &&
               batch[0].params[15] == HTP_MM_VARIANT_FFN_SWIGLU_SGATE &&
-              batch[0].inputs.size() == 5 && batch[0].outputs.size() == 2,
-              "M=6 real kparams+collapse fuses 6-op Shared Expert into 1 FFN_SWIGLU_SGATE op");
+              batch[0].inputs.size() == 5 && batch[0].outputs.size() == 2 &&
+              batch[0].inputs[4] == sgate_w &&
+              batch[0].kparams<htp_mm_kernel_params>()->n_chunk == 512,
+              dma64_weights
+                  ? "M=6 DMA64-extended sgate_w fuses 6-op Shared Expert into 1 FFN_SWIGLU_SGATE op"
+                  : "M=6 real kparams+collapse fuses 6-op Shared Expert into 1 FFN_SWIGLU_SGATE op");
     } else {
         // Prefill M>32: NX_SWIGLU + down + MUL_MAT[SIGMOID] (gate_inp + sigmoid fused into 1 op!)
         check(!batch.empty() &&
@@ -196,6 +211,21 @@ static void test_cut_b_shexp_end_to_end(int64_t m, bool expect_ffn_sgate) {
               "Prefill M>32 fuses [2048,1] MUL_MAT + SIGMOID into 1 HTP_MM_VARIANT_SIGMOID op");
     }
 
+    // Negative guard: extended sg_dst MUST still reject FFN_SWIGLU_SGATE (HVX direct store).
+    if (expect_ffn_sgate && dma64_weights) {
+        g_mock_ext_tensor_0 = sg_out;
+        std::vector<htp_opnode> neg_batch;
+        for (const auto & n : solved) {
+            run_try_fuse_seq(sess, neg_batch, n);
+        }
+        check(neg_batch.size() >= 2 &&
+              neg_batch[0].opcode == HTP_OP_MUL_MAT_NX &&
+              neg_batch[0].params[15] == HTP_MM_VARIANT_FFN_SWIGLU,
+              "M=6 extended sg_dst stays rejected by FFN_SWIGLU_SGATE guard");
+        g_mock_ext_tensor_0 = nullptr;
+    }
+
+    opt_dma64 = false;
     ggml_free(ctx);
 }
 
@@ -244,9 +274,11 @@ static void test_narrow_n_large_k_chunk64() {
 
 int main() {
     std::printf("=== Decode MUL_MAT host kparams & fusion contract tests ===\n");
-    test_cut_b_shexp_end_to_end(6, true);
-    test_cut_b_shexp_end_to_end(39, false);
-    test_cut_b_shexp_end_to_end(512, false);
+    test_cut_b_shexp_end_to_end(6, true, false, 12);
+    test_cut_b_shexp_end_to_end(6, true, true, 12);
+    test_cut_b_shexp_end_to_end(6, true, true, 8);
+    test_cut_b_shexp_end_to_end(39, false, true, 12);
+    test_cut_b_shexp_end_to_end(512, false, true, 12);
     test_cut_b_non_fuseable_sigmoid_still_collapses();
     test_narrow_n_large_k_chunk64();
 
