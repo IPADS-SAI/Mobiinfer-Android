@@ -39,6 +39,21 @@ inline int normalize_prefetch_depth(int bank, int requested) {
     return bank >= 2 * depth + 8 ? depth : 0;
 }
 
+// Proportional low-W prefetch slot scaling: when decode_window <= 48 and neither
+// prefetch depth nor explicit chunk geometry was manually overridden, cap default
+// prefetch_slots (<= 2 at W <= 32, <= 4 at 32 < W <= 48) so small decode windows
+// do not reserve excessive prefetch slots at the expense of window_max_rows or RAM.
+inline int32_t scale_low_w_prefetch_slots(
+        int32_t decode_window,
+        int32_t prefetch_slots,
+        bool    explicit_override) {
+    if (explicit_override || decode_window <= 0 || prefetch_slots <= 0 || decode_window > 48) {
+        return prefetch_slots;
+    }
+    const int32_t cap = decode_window <= 32 ? 2 : 4;
+    return std::min(prefetch_slots, cap);
+}
+
 // LLAMA_MOE_PREFILL_WARM_THREADS: auto uses all available workers up to four.
 // Row count affects pacing, not the number of workers.
 inline int resolve_prefill_warm_threads(int env_threads, int io_threads, size_t n_jobs) {

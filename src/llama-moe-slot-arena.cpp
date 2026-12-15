@@ -692,6 +692,7 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
         state.dec_bind_fams.clear();
         state.dec_pack_ok = false;
         state.dec_tiled_fd.store(-1, std::memory_order_release);
+        crc_verified.clear_layer((int32_t) il);
         k8_bind_active = false;
         for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
         const auto & layer = model.layers[il];
@@ -835,10 +836,19 @@ int32_t llama_moe_slot_runtime::impl::compute_window_max_rows_for(const std::vec
         // pins; split/legacy budgets on the cache region only. Preflight,
         // staging and the resolver must use the same rule. A usable==0 layer
         // (e.g. all experts pinned) still limits the batch to one row.
-        const int32_t usable = (live_union_active && prefetch_unified)
-                ? std::max<int32_t>(0, widths[il] - (int32_t) std::count(
-                        layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1))
+        const int32_t pins = (live_union_active && prefetch_unified)
+                ? (int32_t) std::count(layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1)
+                : 0;
+        int32_t usable = (live_union_active && prefetch_unified)
+                ? std::max<int32_t>(0, widths[il] - pins)
                 : std::max<int32_t>(0, widths[il] - prefetch);
+        if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
+            const int32_t backed = chunk_paging_base_chunks * chunk_slots;
+            const int32_t backed_usable = (live_union_active && prefetch_unified)
+                    ? std::max<int32_t>(0, backed - pins)
+                    : std::max<int32_t>(0, backed - prefetch);
+            usable = std::min(usable, backed_usable);
+        }
         if (!have_capacity || usable < cache_min) {
             cache_min = usable;
             have_capacity = true;
@@ -1391,7 +1401,14 @@ bool llama_moe_slot_runtime::impl::manager_budget_ok(const std::vector<char> & a
     // Same capacity rule as the staging/init gates: unified live-union may use
     // the whole staged window (c+K), split/legacy only the cache region.
     auto usable_of = [&](int32_t w) {
-        return (live_union_active && prefetch_unified) ? w : std::max<int32_t>(0, w - staged_prefetch);
+        int32_t u = (live_union_active && prefetch_unified) ? w : std::max<int32_t>(0, w - staged_prefetch);
+        if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
+            const int32_t backed = chunk_paging_base_chunks * chunk_slots;
+            u = std::min(u, (live_union_active && prefetch_unified)
+                    ? backed
+                    : std::max<int32_t>(0, backed - staged_prefetch));
+        }
+        return u;
     };
     int32_t cache_min = 0;
     bool have_capacity = false;
@@ -1469,6 +1486,7 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
     st.dec_pack_order.clear();
     st.dec_pack_ok = false;
     st.dec_tiled_fd.store(-1, std::memory_order_release);
+    crc_verified.clear_layer((int32_t) (&st - layers.data()));
     st.dec_pack_base = 0;
     st.dec_pack_stride = 0;
     st.dec_pack_path.clear();
@@ -2551,7 +2569,8 @@ llama_moe_slot_runtime::impl::k8_victim llama_moe_slot_runtime::impl::k8_pick_vi
     int live = 0;
     for (int g = 0; g < k8_backings; ++g) live += st.window_slot_backed(g * per);
     const int pins = (int) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), (uint8_t) 1);
-    const int floor = prefetch_slots + pins + std::min(n_expert - pins,
+    const int pf_reserve = (live_union_active && prefetch_unified) ? 0 : prefetch_slots;
+    const int floor = pf_reserve + pins + std::min(n_expert - pins,
             window_max_rows * (int) model.hparams.n_expert_used);
     if ((live - 1) * per < floor) return {};
     int victim = -1;

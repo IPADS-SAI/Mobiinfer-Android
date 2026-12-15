@@ -20,7 +20,7 @@ int64_t chunk_pager::required_base_slots(const config & cfg) {
     // rows == 1 也走同一公式（单行仍需要 top_k 个 slot），与 runtime 的
     // chunk_required_base_slots() 同源。
     return chunk_required_base_slots(cfg.rows, cfg.n_expert_used, cfg.n_expert,
-                                     cfg.prefetch_slots);
+                                     cfg.prefetch_slots, cfg.live_union);
 }
 
 int32_t chunk_pager::base_chunks_for(const config & cfg, int32_t chunks_per_layer) {
@@ -28,7 +28,7 @@ int32_t chunk_pager::base_chunks_for(const config & cfg, int32_t chunks_per_laye
         return 1;
     }
     int64_t chunks = chunk_base_chunks_for(cfg.slots_per_chunk, cfg.rows, cfg.n_expert_used,
-                                           cfg.n_expert, cfg.prefetch_slots);
+                                           cfg.n_expert, cfg.prefetch_slots, cfg.live_union);
     // 不允许把整窗都当 base 推导：必须按 required_base_slots() 另行校验，
     // 装不下就让构造函数拒绝，而不是这里静默截断成"能放下多少算多少"。
     chunks = std::min<int64_t>(chunks, (int64_t) std::max(1, chunks_per_layer - 1));
@@ -91,7 +91,7 @@ chunk_pager::chunk_pager(const config & cfg) {
                  std::to_string(base_chunks_) + " gives " + std::to_string(base_slots_) +
                  " base slots but rows=" + std::to_string(cfg.rows) + " x top_k=" +
                  std::to_string(cfg.n_expert_used) + " + prefetch " +
-                 std::to_string(cfg.prefetch_slots) + " needs " + std::to_string(need));
+                 std::to_string(cfg.live_union ? 0 : cfg.prefetch_slots) + " needs " + std::to_string(need));
         }
     }
 

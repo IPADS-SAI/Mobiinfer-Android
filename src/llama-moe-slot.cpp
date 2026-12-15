@@ -18,10 +18,12 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     layers(model.layers.size()),
     userdata(model.layers.size()),
     handoff_trace(env) {
+    moe_set_io_demand_priority(env.io_demand_priority);
     io_pool.configure(env);
     warm_pool.configure(env);
     ram_hit_pool.configure(env);
     decode_split_driver.configure(env);
+    crc_verified.init((int32_t) layers.size(), n_expert);
     if (env.o_direct_auto_warn) {
         fprintf(stderr, "[moe-ssd] O_DIRECT: \"auto\" 已删除（实测输给全开），按 1 处理\n");
     }
@@ -41,6 +43,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         bool active = true;
         ~construction_guard() {
             if (active && self->dynamic_window) {
+                self->adaptive_lookahead.demand_gate().close();
                 self->lookahead.stop();
                 self->clear_model_dec_pointers();
                 self->free_arenas();
@@ -265,6 +268,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             suspended_rows = window_max_rows;
             configured_prefetch = prefetch_slots;
             chunk_paging = false;
+            live_union_active = false;
             decode_window = 0;
             prefetch_slots = 0;
             window_max_rows = 1;
@@ -289,6 +293,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                     // free_arenas() is the same teardown path used when an
                     // arena build fails; rebuild before binding dec tensors.
                     chunk_paging = false;
+                    live_union_active = false;
                     default_global = false;
                     chunk_paging_global_pool = false;
                     chunk_pool_share_slots = false;
@@ -296,6 +301,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                     advance_spare = false;
                     audit_spare = false;
                     clear_chunk_paging_state();
+                    compute_window_max_rows();
                     clear_model_dec_pointers();
                     free_arenas();
                     build_arenas();
@@ -496,6 +502,23 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
     decode_window = want;
     // 预读暂存区大小 = 预读深度（K）。没开预读就是 0，等于退回「只有缓存区」。
     prefetch_slots = lookahead.enabled ? std::max(0, (int32_t) lookahead.depth) : 0;
+    if (lookahead.enabled && dynamic_window && decode_window <= 48) {
+        const bool explicit_geom_or_depth =
+            env.lookahead_depth_present || !env.chunk_slots_raw.empty() || !env.k8_backings_raw.empty();
+        const int32_t scaled_pf = llama_moe::config::scale_low_w_prefetch_slots(
+            decode_window, prefetch_slots, explicit_geom_or_depth);
+        if (scaled_pf < prefetch_slots) {
+            moe_log("decode-cache: low-W=%d scaled default prefetch_slots %d -> %d",
+                    (int) decode_window, (int) prefetch_slots, (int) scaled_pf);
+            prefetch_slots = scaled_pf;
+            lookahead.set_depth(scaled_pf);
+            if (lookahead.read_n > scaled_pf) {
+                lookahead.read_n = scaled_pf;
+                lookahead_configured_read_n = lookahead.read_n;
+            }
+            configure_adaptive_lookahead(lookahead.enabled ? lookahead.depth : 0);
+        }
+    }
     if (dynamic_window) {
         configured_prefetch = prefetch_slots;
     }
@@ -633,7 +656,12 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
 /// （在 process() 里它就是 capacity；这里只是给 init 的静态夹紧复用同一份定义。）
 int32_t llama_moe_slot_runtime::impl::demand_capacity(const layer_state & st) const {
     const int32_t w = st.window_width > 0 ? st.window_width : decode_window + prefetch_slots;
-    return prefetch_unified ? w : std::max<int32_t>(0, w - prefetch_slots);
+    int32_t cap = prefetch_unified ? w : std::max<int32_t>(0, w - prefetch_slots);
+    if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
+        const int32_t backed = chunk_paging_base_chunks * chunk_slots;
+        cap = std::min(cap, prefetch_unified ? backed : std::max<int32_t>(0, backed - prefetch_slots));
+    }
+    return cap;
 }
 
 
@@ -654,12 +682,11 @@ int32_t llama_moe_slot_runtime::impl::demand_capacity(const layer_state & st) co
 /// 所以窗口批次上「装不下」不可达 —— 这也正是**不允许**在运行期临时改槽空间的
 /// 原因：图已经按每层 `.dec` 张量建好了，改槽段就会读错专家权重。
 void llama_moe_slot_runtime::impl::resolve_live_union_rows() {
-    // 只在 **managed 路径**（slot manager + 无 MATMUL_SPLIT）下放宽。
-    // legacy 路径的 deferred 分配不按专家去重（同一专家跨行会各占一个槽，见 process()
-    // 的 kSlotPending 分支），准入若用去重并集 |U| 会低估真实物理占用 —— 例如
-    // W24/K8=32、4 行 top8、split4：|U|=20 但实际分配 16+4*4=32 槽。
-    // 因此 legacy 保持旧的保守夹紧（rows × top_k 原始位置数）。
-    if (!env.live_union || !slot_manager_enabled() ||
+    // Allow live-union under managed slot_manager OR chunk_paging (both forbid
+    // matmul_split > 0, deduplicate via expert_to_slot, and support runtime
+    // yield_prefetch() when |U| > avail + evictable).
+    const bool eligible = slot_manager_enabled() || (chunk_paging && prefetch_unified);
+    if (!env.live_union || !eligible ||
         decode_window <= 0 || matmul_split > 0) {
         live_union_active = false;
         return;
@@ -706,6 +733,18 @@ void llama_moe_slot_runtime::impl::resolve_live_union_rows() {
     // 纯函数（src/llama-moe-live-union.h）：最坏并集仍装得进 cap_min 的最大批宽。
     const int32_t rows = llama_moe::live_union_max_rows(rows_want, n_used, n_expert, cap_min);
     const int32_t prev = window_max_rows;
+    if (chunk_paging && prefetch_unified) {
+        // Under chunk_paging, base_chunks omitted static +prefetch_slots assuming
+        // runtime live_union_admit + yield_prefetch(). Keep live_union_active=true
+        // even when rows == prev, and clamp downward if prewarm pins tightened cap_min.
+        window_max_rows = rows;
+        live_union_active = true;
+        moe_log("live-union: on (chunk_paging) 窗口批宽 1..%d（原 1..%d；"
+                "base容量 min=%d，pins=%d，最坏并集 %d；运行期按本批实际并集复核）",
+                (int) window_max_rows, (int) prev, (int) cap_min + (int) pins_max, (int) pins_max,
+                (int) std::min(rows * n_used, n_expert));
+        return;
+    }
     if (rows <= prev) {
         if (live_union_active && rows < prev) {
             // Capacity shrank after a release/pool resize and the pin-aware
@@ -739,7 +778,10 @@ llama_moe_slot_runtime::impl::~impl() {
     abort_all_decode_split();
     prefill_warm_stop();
     prefill_pf_stop();
-    if (direct_prefetch) lookahead.stop();
+    if (direct_prefetch) {
+        adaptive_lookahead.demand_gate().close();
+        lookahead.stop();
+    }
     if (decode_split_layers_total.load(std::memory_order_relaxed) > 0) {
         moe_log("decode-split-summary: layers=%llu split=%llu all_hit=%llu all_miss=%llu "
                 "phase_a=%llu phase_b=%llu io=%.1fms wait_b=%.1fms hidden=%.1fms",
@@ -856,6 +898,17 @@ llama_moe_slot_runtime::impl::~impl() {
                 (unsigned long long) dg.demand_scopes,
                 (unsigned long long) dg.prefetch_waits,
                 (unsigned long long) dg.prefetch_passed);
+    }
+    {
+        const uint64_t crc_r = stats.crc_reads.load(std::memory_order_relaxed);
+        const uint64_t crc_s = stats.crc_skipped.load(std::memory_order_relaxed);
+        if (crc_r > 0 || crc_s > 0) {
+            moe_log("crc-verify-summary: once=%d verified=%llu skipped=%llu crc_ms=%.2f",
+                    (int) env.verify_crc_once,
+                    (unsigned long long) crc_r,
+                    (unsigned long long) crc_s,
+                    (double) stats.crc_ns.load(std::memory_order_relaxed) / 1e6);
+        }
     }
     lookahead.report_completed();
     llama_moe::slot_manager::probation_counters probation;
@@ -5441,12 +5494,20 @@ void llama_moe_slot_runtime::process_decode_phase_a(
                 auto needed = pimpl_raw->io_budget
                     ? pimpl_raw->io_budget->begin_needed(ds.io_needed_copy.data(), ds.io_needed_count, &ds.needed_trace)
                     : llama_moe::io_admission::needed_scope{};
-                ds.timing = pimpl_raw->install_pending(state, ds.pending, /*window_mode=*/true);
+                {
+                    auto demand_guard = !ds.pending.empty()
+                        ? pimpl_raw->adaptive_lookahead.demand_gate().acquire_demand()
+                        : llama_moe::demand_priority_gate::demand_scope{};
+                    ds.timing = pimpl_raw->install_pending(state, ds.pending, /*window_mode=*/true);
+                }
                 for (int32_t e : ds.joined_experts) {
                     auto & r = state.requests[(size_t) e];
                     r.request = pimpl_raw->wait_managed(state, r.request, ds.trace_context, ds.timing);
                 }
             } else {
+                auto demand_guard = !ds.pending.empty()
+                    ? pimpl_raw->adaptive_lookahead.demand_gate().acquire_demand()
+                    : llama_moe::demand_priority_gate::demand_scope{};
                 ds.timing = pimpl_raw->install_pending(state, ds.pending, /*window_mode=*/true);
             }
             ds.timing.wall_ns = now_ns() - ds.io_begin_ns;

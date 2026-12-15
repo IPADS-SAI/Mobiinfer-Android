@@ -614,6 +614,7 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     cfg.sweep_path                 = str("LLAMA_MOE_SWEEP");
     cfg.verify_slot                = flag("LLAMA_MOE_VERIFY_SLOT", false);
     cfg.verify_crc                 = flag("LLAMA_MOE_VERIFY_CRC", true);
+    cfg.verify_crc_once            = flag("LLAMA_MOE_VERIFY_CRC_ONCE", true);
     cfg.verify_slab_release        = flag("LLAMA_MOE_VERIFY_SLAB_RELEASE", false);
     if (flag("LLAMA_MOE_DUMMY_READ", false)) {
         cfg.read_mode = 1;

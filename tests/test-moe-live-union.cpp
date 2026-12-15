@@ -7,10 +7,13 @@
 // 以及 docs/live-union.md 里写的那条不变量（avail + evictable = 本层可容纳量）。
 
 #include "../src/llama-moe-live-union.h"
+#include "../src/llama-moe-chunk-pager.h"
+#include "../src/llama-moe-config.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 using llama_moe::admission_decision;
 using llama_moe::decide_admission;
@@ -160,6 +163,102 @@ int main() {
         }
     }
     std::printf("ok   static invariant sweep: want 1..8 × per_row 1..8 × cap 0..80\n");
+
+    // ── chunk_paging + live_union: unbacked slot skip & W=32/40/48/64/80 ────
+    {
+        // W=32 total (24+8, K=4, cs=8): max base = 3*8 = 24 slots.
+        // Without live_union: rows=3 needs 3*8+8=32 > 24 (only M=2 fits).
+        // With live_union: rows=3 needs 3*8=24 <= 24 (M=3 fits!).
+        if (llama_moe::chunk_required_base_slots(3, 8, 256, 8, false) != 32 ||
+            llama_moe::chunk_required_base_slots(3, 8, 256, 8, true)  != 24 ||
+            llama_moe::chunk_geometry_has_growth_page(32, 8, 4, 3, 8, 256, 8, false) ||
+            !llama_moe::chunk_geometry_has_growth_page(32, 8, 4, 3, 8, 256, 8, true)) {
+            ++failures;
+            std::printf("FAIL W=32 chunk_paging + live_union geometry check\n");
+        }
+        // W=40 total (32+8, K=4, cs=10): max base = 3*10 = 30 slots -> M=3 fits with live_union!
+        if (llama_moe::chunk_geometry_has_growth_page(40, 10, 4, 3, 8, 256, 8, false) ||
+            !llama_moe::chunk_geometry_has_growth_page(40, 10, 4, 3, 8, 256, 8, true)) {
+            ++failures;
+            std::printf("FAIL W=40 chunk_paging + live_union geometry check\n");
+        }
+        // W=48 total (40+8, K=4, cs=12): max base = 3*12 = 36 slots -> M=4 fits with live_union!
+        if (llama_moe::chunk_geometry_has_growth_page(48, 12, 4, 4, 8, 256, 8, false) ||
+            !llama_moe::chunk_geometry_has_growth_page(48, 12, 4, 4, 8, 256, 8, true)) {
+            ++failures;
+            std::printf("FAIL W=48 chunk_paging + live_union geometry check\n");
+        }
+        // W=64 total (56+8, K=4, cs=16): max base = 3*16 = 48 slots -> M=6 fits with live_union!
+        if (llama_moe::chunk_geometry_has_growth_page(64, 16, 4, 6, 8, 256, 8, false) ||
+            !llama_moe::chunk_geometry_has_growth_page(64, 16, 4, 6, 8, 256, 8, true)) {
+            ++failures;
+            std::printf("FAIL W=64 chunk_paging + live_union geometry check\n");
+        }
+        // W=80+8=88 (K=8, cs=11): rows=8 base chunks drops from 7 -> 6 with live_union.
+        if (llama_moe::chunk_base_chunks_for(11, 8, 8, 256, 8, false) != 7 ||
+            llama_moe::chunk_base_chunks_for(11, 8, 8, 256, 8, true)  != 6) {
+            ++failures;
+            std::printf("FAIL W=80 chunk_paging + live_union base_chunks reduction\n");
+        }
+
+        // Simulate unmanaged live_union_view skipping unbacked slots under chunk_paging:
+        // 40 logical slots (4 chunks x 10), chunks 0..2 backed (30 slots), chunk 3 unbacked (10 slots).
+        constexpr int32_t kFree = -1, kPending = -2;
+        std::vector<int32_t> slot_to_expert(40, kFree);
+        std::vector<uint8_t> backed(40, 1);
+        for (int32_t s = 30; s < 40; ++s) backed[(size_t) s] = 0; // unbacked growth chunk
+        // Fill slots 0..21 with non-requested evictable residents, 22..29 with 8 in-flight prefetches.
+        for (int32_t s = 0; s < 22; ++s) slot_to_expert[(size_t) s] = 100 + s;
+        for (int32_t s = 22; s < 30; ++s) slot_to_expert[(size_t) s] = kPending;
+
+        auto count_view = [&](const std::vector<uint8_t> & req, int32_t & out_cap, int32_t & out_avail, int32_t & out_evict) {
+            int32_t cap = 0, inflight = 0, evict = 0;
+            for (int32_t k = 0; k < 40; ++k) {
+                if (!backed[(size_t) k]) continue;
+                ++cap;
+                const int32_t e = slot_to_expert[(size_t) k];
+                if (e == kPending) { ++inflight; continue; }
+                if (e == kFree) continue;
+                if (!req[(size_t) e]) ++evict;
+            }
+            out_cap = cap;
+            out_avail = std::max<int32_t>(0, cap - inflight - evict);
+            out_evict = evict;
+        };
+
+        std::vector<uint8_t> req(256, 0);
+        for (int32_t e = 0; e < 24; ++e) req[(size_t) e] = 1; // |U| = 24 (3 rows x top-8)
+        int32_t cap = 0, avail = 0, evict = 0;
+        count_view(req, cap, avail, evict);
+        // Only 30 backed slots; 8 pending -> avail=0, evict=22 -> 24 > 22 -> bank (must yield_prefetch!)
+        if (cap != 30 || avail != 0 || evict != 22 ||
+            decide_admission(24, avail, evict).v != verdict::bank) {
+            ++failures;
+            std::printf("FAIL unbacked-slot live_union_view pre-yield check\n");
+        }
+        // After yield_prefetch(): pending slots drain to kFree (or publish).
+        for (int32_t s = 22; s < 30; ++s) slot_to_expert[(size_t) s] = kFree;
+        count_view(req, cap, avail, evict);
+        const auto post = decide_admission(24, avail, evict);
+        if (cap != 30 || avail != 8 || evict != 22 ||
+            post.v != verdict::evict || post.evict != 16) {
+            ++failures;
+            std::printf("FAIL unbacked-slot live_union_view post-yield check\n");
+        }
+
+        // Low-W default prefetch_slots scaling (W <= 48 when not explicitly overridden)
+        if (llama_moe::config::scale_low_w_prefetch_slots(32, 8, false) != 2 ||
+            llama_moe::config::scale_low_w_prefetch_slots(40, 8, false) != 4 ||
+            llama_moe::config::scale_low_w_prefetch_slots(48, 8, false) != 4 ||
+            llama_moe::config::scale_low_w_prefetch_slots(64, 8, false) != 8 ||
+            llama_moe::config::scale_low_w_prefetch_slots(32, 8, true)  != 8 ||
+            llama_moe::config::scale_low_w_prefetch_slots(48, 8, true)  != 8 ||
+            llama_moe::config::scale_low_w_prefetch_slots(32, 0, false) != 0) {
+            ++failures;
+            std::printf("FAIL scale_low_w_prefetch_slots checks\n");
+        }
+        std::printf("ok   chunk_paging + live_union + unbacked-skip + low-W prefetch scaling\n");
+    }
 
     if (failures) {
         std::printf("\n%d FAILURE(S)\n", failures);

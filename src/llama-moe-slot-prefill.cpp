@@ -328,6 +328,19 @@ llama_moe_slot_runtime::impl::admission_view llama_moe_slot_runtime::impl::live_
     v.capacity = demand_capacity(st);
     if (st.manager) {
         const auto o = st.manager->occupancy_of(requested.data());
+        if (chunk_paging) {
+            if (prefetch_unified) {
+                v.capacity = st.manager->backed_slots();
+            } else {
+                const int32_t w = st.window_width > 0 ? st.window_width : decode_window + prefetch_slots;
+                const int32_t cap = std::max<int32_t>(0, w - prefetch_slots);
+                int32_t backed = 0;
+                for (int32_t k = 0; k < cap; ++k) {
+                    if (st.manager->is_backed(k) && st.window_slot_backed(k)) ++backed;
+                }
+                v.capacity = backed;
+            }
+        }
         v.inflight  = o.loading;
         v.hold      = o.pinned;
         // 常驻但既不受保护、也不属于本批的，就是可淘汰池。manager 里 loading 的
@@ -335,8 +348,13 @@ llama_moe_slot_runtime::impl::admission_view llama_moe_slot_runtime::impl::live_
         v.evictable = o.evictable;
         return v;
     }
-    const int32_t hi = std::min<int32_t>(st.window_start + v.capacity, (int32_t) st.slot_to_expert.size());
+    const int32_t w = st.window_width > 0 ? st.window_width : decode_window + prefetch_slots;
+    const int32_t full_cap = prefetch_unified ? w : std::max<int32_t>(0, w - prefetch_slots);
+    const int32_t hi = std::min<int32_t>(st.window_start + full_cap, (int32_t) st.slot_to_expert.size());
+    v.capacity = 0;
     for (int32_t k = st.window_start; k < hi; ++k) {
+        if (!st.window_slot_backed(k)) { continue; }
+        ++v.capacity;
         const int32_t e = st.slot_to_expert[(size_t) k];
         if (e == kSlotPending) { ++v.inflight; continue; }   // 预读 worker 已认领、内容未写完
         if (e == kSlotFree)   { continue; }
@@ -1619,23 +1637,42 @@ struct shared_pf_installer {
         rt.readv_span(packed_fd, run_off, run_iov, (int) total_iov);
 
         if (state.tiled.index && rt.verify_crc_enabled()) {
-            const int64_t crc0 = now_ns();
+            const int32_t layer_idx = (int32_t) (&state - rt.layers.data());
             const size_t per_exp_iov = (k == 1u) ? total_iov : n_fam;
+            uint64_t verified = 0;
+            uint64_t skipped  = 0;
+            int64_t  crc_ns_local = 0;
             for (uint32_t j = 0; j < k; ++j) {
                 const auto & it = io_plan.sorted_items[run.first + j];
+                if (!rt.need_crc_verify(layer_idx, it.expert)) {
+                    ++skipped;
+                    continue;
+                }
+                const int64_t crc0 = now_ns();
                 uint32_t checksum = 0;
                 for (size_t f = 0; f < per_exp_iov; ++f) {
                     const auto & v = run_iov[(size_t) j * per_exp_iov + f];
                     checksum = llama_moe_expert_crc32(checksum, v.iov_base, v.iov_len);
                 }
+                crc_ns_local += now_ns() - crc0;
                 if (checksum != state.tiled.index->checksums.at((size_t) it.pos)) {
+                    rt.stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                    rt.stats.crc_reads.fetch_add(verified + 1, std::memory_order_relaxed);
+                    if (skipped) rt.stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
                     throw std::runtime_error(format(
                         "MoE expert CRC mismatch: %s, expert %d",
                         state.tiled.path.c_str(), it.expert));
                 }
+                rt.note_crc_verified(layer_idx, it.expert);
+                ++verified;
             }
-            rt.stats.crc_ns.fetch_add(now_ns() - crc0, std::memory_order_relaxed);
-            rt.stats.crc_reads.fetch_add((uint64_t) k, std::memory_order_relaxed);
+            if (verified) {
+                rt.stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                rt.stats.crc_reads.fetch_add(verified, std::memory_order_relaxed);
+            }
+            if (skipped) {
+                rt.stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
+            }
         }
 
         if (rt.verify_slot_enabled() &&
@@ -1795,18 +1832,24 @@ struct shared_pf_installer {
                     const size_t off = (size_t) dj.pos * state.tiled.stride;
                     rt.readv_span(fd, off, dj.iov, (int) dj.n_fam);
                     if (state.tiled.index && rt.verify_crc_enabled()) {
-                        const int64_t crc0 = now_ns();
-                        uint32_t checksum = 0;
-                        for (size_t f = 0; f < dj.n_fam; ++f) {
-                            checksum = llama_moe_expert_crc32(checksum, dj.iov[f].iov_base, dj.iov[f].iov_len);
+                        const int32_t layer_idx = (int32_t) (&state - rt.layers.data());
+                        if (rt.need_crc_verify(layer_idx, dj.expert)) {
+                            const int64_t crc0 = now_ns();
+                            uint32_t checksum = 0;
+                            for (size_t f = 0; f < dj.n_fam; ++f) {
+                                checksum = llama_moe_expert_crc32(checksum, dj.iov[f].iov_base, dj.iov[f].iov_len);
+                            }
+                            rt.stats.crc_ns.fetch_add(now_ns() - crc0, std::memory_order_relaxed);
+                            rt.stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                            if (checksum != state.tiled.index->checksums.at((size_t) dj.pos)) {
+                                throw std::runtime_error(format(
+                                    "MoE expert CRC mismatch: %s, expert %d",
+                                    state.tiled.path.c_str(), dj.expert));
+                            }
+                            rt.note_crc_verified(layer_idx, dj.expert);
+                        } else {
+                            rt.stats.crc_skipped.fetch_add(1, std::memory_order_relaxed);
                         }
-                        if (checksum != state.tiled.index->checksums.at((size_t) dj.pos)) {
-                            throw std::runtime_error(format(
-                                "MoE expert CRC mismatch: %s, expert %d",
-                                state.tiled.path.c_str(), dj.expert));
-                        }
-                        rt.stats.crc_ns.fetch_add(now_ns() - crc0, std::memory_order_relaxed);
-                        rt.stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
                     }
                     if (rt.verify_slot_enabled() &&
                         !rt.verify_slot_bytes(state.tiled.path, off, dj.iov, (int) dj.n_fam)) {

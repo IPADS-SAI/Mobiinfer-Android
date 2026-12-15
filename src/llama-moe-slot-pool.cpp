@@ -18,6 +18,7 @@ struct paging_base_plan {
     int32_t rows = 1;
     int32_t n_expert_used = 0;
     int32_t prefetch_slots = 0;
+    bool    live_union = false;
     int64_t required_slots = 0;
     int32_t base_chunks = 1;
 };
@@ -51,6 +52,7 @@ struct paging_pager_request {
     int32_t n_expert_used = 0;
     int32_t n_expert = 0;
     int32_t prefetch_slots = 0;
+    bool    live_union = false;
     int64_t hot_age = 0;
     int32_t grow_burst = 1;
     int64_t grow_floor_kb = 0;
@@ -82,25 +84,27 @@ struct paging_pager_plan {
 }
 
 paging_base_plan make_paging_base_plan(int32_t rows, int32_t n_expert_used,
-        int32_t n_expert, int32_t prefetch_slots, int32_t slots_per_chunk) {
+        int32_t n_expert, int32_t prefetch_slots, int32_t slots_per_chunk,
+        bool live_union = false) {
     paging_base_plan plan;
     plan.rows = std::max<int32_t>(1, rows);
     plan.n_expert_used = n_expert_used;
     plan.prefetch_slots = prefetch_slots;
+    plan.live_union = live_union;
     plan.required_slots = llama_moe::chunk_required_base_slots(
-            plan.rows, n_expert_used, n_expert, prefetch_slots);
+            plan.rows, n_expert_used, n_expert, prefetch_slots, live_union);
     plan.base_chunks = llama_moe::chunk_base_chunks_for(
-            slots_per_chunk, plan.rows, n_expert_used, n_expert, prefetch_slots);
+            slots_per_chunk, plan.rows, n_expert_used, n_expert, prefetch_slots, live_union);
     return plan;
 }
 
 bool auto_paging_layers_supported(const std::vector<paging_layer_input> & enabled_layers,
         int32_t auto_slots, int32_t auto_k8, int32_t auto_rows, int32_t auto_top,
-        int32_t n_expert, int32_t prefetch_slots) {
+        int32_t n_expert, int32_t prefetch_slots, bool live_union = false) {
     for (const auto & layer : enabled_layers) {
         if (layer.width != 88 || !layer.has_tiled_path ||
                 !llama_moe::chunk_geometry_has_growth_page(layer.width, auto_slots,
-                        auto_k8, auto_rows, auto_top, n_expert, prefetch_slots)) {
+                        auto_k8, auto_rows, auto_top, n_expert, prefetch_slots, live_union)) {
             return false;
         }
     }
@@ -186,7 +190,8 @@ void validate_paging_base_capacity(const paging_layout_plan & layout,
         const paging_base_plan & base, int32_t chunk_slots,
         int32_t & out_base_chunks) {
     out_base_chunks = base.base_chunks;
-    const int64_t need = base.required_slots - (int64_t) base.prefetch_slots;
+    const int32_t pf_reserve = base.live_union ? 0 : base.prefetch_slots;
+    const int64_t need = base.required_slots - (int64_t) pf_reserve;
     if (base.base_chunks > layout.chunks_per_layer - 1) {
         reject_chunk_paging(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
                 "(worst-case union %lld + prefetch reserve %d), but the window only has "
@@ -195,7 +200,7 @@ void validate_paging_base_capacity(const paging_layout_plan & layout,
                 "LLAMA_MOE_WINDOW_MAX_ROWS / LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
                 (int) base.rows, (int) base.n_expert_used,
                 (long long) base.required_slots, (long long) need,
-                (int) base.prefetch_slots, (int) layout.chunks_per_layer,
+                (int) pf_reserve, (int) layout.chunks_per_layer,
                 (int) chunk_slots, (int) (layout.chunks_per_layer * chunk_slots),
                 (int) base.base_chunks));
     }
@@ -206,7 +211,7 @@ void validate_paging_base_capacity(const paging_layout_plan & layout,
                 "%lld; chunk paging cannot cover this batch width",
                 (int) base.rows, (int) base.n_expert_used,
                 (long long) base.required_slots, (long long) need,
-                (int) base.prefetch_slots, (long long) base_slots));
+                (int) pf_reserve, (long long) base_slots));
     }
 }
 
@@ -287,13 +292,15 @@ paging_pager_plan build_paging_pager_plan(const paging_pager_request & in) {
     cfg.slots_per_chunk = in.slots_per_chunk;
     cfg.max_resident_chunks = 0;
     cfg.hot_age = in.hot_age;
-    // P1：base chunk 数由批宽推导（rows × top_k + 预读保留位）。
-    // 0 = 让 pager 按 required_base_slots() 自己推导。
-    cfg.base_chunks = 0;
+    // P1: pass the validated runtime base chunk count so chunk_pager matches
+    // chunk_paging_base_chunks (including MAX_MAPS resident-capacity preservation
+    // under live_union). 0 falls back to chunk_pager auto-derivation.
+    cfg.base_chunks = in.base_chunks;
     cfg.rows = in.rows;
     cfg.n_expert_used = in.n_expert_used;
     cfg.n_expert = in.n_expert;
     cfg.prefetch_slots = in.prefetch_slots;
+    cfg.live_union = in.live_union;
     cfg.grow_burst = in.grow_burst;
     cfg.grow_floor_kb = in.grow_floor_kb;
 
@@ -421,13 +428,14 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             !layers[il].tiled.path.empty() });
     }
 
+    const bool paging_live_union = env.live_union && prefetch_unified && matmul_split == 0;
     if (default_global) {
         const int32_t auto_slots = env.chunk_slots(true);
         const int32_t auto_k8 = k8_backings;
         const int32_t auto_rows = std::max<int32_t>(1, window_max_rows);
         const int32_t auto_top = (int32_t) model.hparams.n_expert_used;
         default_global = auto_paging_layers_supported(enabled_layers, auto_slots,
-                auto_k8, auto_rows, auto_top, n_expert, prefetch_slots);
+                auto_k8, auto_rows, auto_top, n_expert, prefetch_slots, paging_live_union);
         if (env.has_legacy_paging_blocker()) {
             default_global = false;
         }
@@ -437,7 +445,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             const int32_t auto_map_reserve = env.chunk_map_reserve();
             const int32_t auto_pool_chunks = env.chunk_pool_chunks(true);
             const auto auto_base = make_paging_base_plan(
-                    auto_rows, auto_top, n_expert, prefetch_slots, auto_slots);
+                    auto_rows, auto_top, n_expert, prefetch_slots, auto_slots, paging_live_union);
             if (auto_layers > 0 &&
                     llama_moe::auto_paging_byte_gate_applies(
                             default_global, env.global_pool) &&
@@ -519,16 +527,53 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     //   这与 decode-cache 路径的既有 floor 公式一致（k8_pick_victim）：
     //     floor = prefetch_slots + pins + min(rows*top_k, n_expert)
     //   paging 下 pins 恒为 0（managed 被 reject），故保留位 = prefetch_slots。
-    const auto base = make_paging_base_plan(
-            window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots);
+    // When live_union is active with unified LRU under chunk_paging, runtime
+    // live_union_admit yields in-flight prefetch whenever |U| > avail + evictable.
+    // Omit static +prefetch_slots from the required base floor and bound
+    // window_max_rows to the maximum guaranteed base capacity (chunks - 1) * chunk_slots.
+    if (paging_live_union) {
+        live_union_active = true;
+        const int32_t max_base_slots = std::max<int32_t>(1, layout.chunks_per_layer - 1) * chunk_slots;
+        const int32_t rows_want = std::max(1, env.window_max_rows);
+        const int32_t lu_rows = llama_moe::live_union_max_rows(rows_want, n_used, n_expert, max_base_slots);
+        if (lu_rows != window_max_rows) {
+            moe_log("chunk-paging: live-union resolved window_max_rows %d -> %d (max_base=%d slots, chunks=%d×%d)",
+                    (int) window_max_rows, (int) lu_rows, (int) max_base_slots,
+                    (int) layout.chunks_per_layer, (int) chunk_slots);
+            window_max_rows = lu_rows;
+        }
+    }
+    chunk_paging_max_maps = env.chunk_max_maps();
+    chunk_paging_map_reserve = env.chunk_map_reserve();
+    chunk_paging_pool_chunks = env.chunk_pool_chunks(default_global);
+    auto base = make_paging_base_plan(
+            window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots, paging_live_union);
+    if (paging_live_union) {
+        const auto pf_base = make_paging_base_plan(
+                window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots, false);
+        const int32_t n_pl = (int32_t) chunk_paging_layers.size();
+        if (llama_moe::chunk_live_union_should_keep_pf_base(
+                n_pl, layout.chunks_per_layer, base.base_chunks, pf_base.base_chunks,
+                chunk_paging_max_maps, chunk_paging_map_reserve, chunk_paging_pool_chunks,
+                chunk_paging_budget_mb, chunk_paging_budget_chunks_cfg)) {
+            const int64_t growth_maps = std::max<int64_t>(0,
+                    (int64_t) chunk_paging_max_maps - chunk_paging_map_reserve - n_pl);
+            const int64_t total = (int64_t) n_pl * layout.chunks_per_layer;
+            const int64_t lu_eff = std::min(total, (int64_t) n_pl * base.base_chunks + growth_maps);
+            const int64_t pf_eff = std::min(total, (int64_t) n_pl * pf_base.base_chunks + growth_maps);
+            moe_log("chunk-paging: live-union keeping base_chunks=%d (instead of %d) under MAX_MAPS=%d "
+                    "to preserve resident cap %lld -> %lld chunks",
+                    (int) pf_base.base_chunks, (int) base.base_chunks, (int) chunk_paging_max_maps,
+                    (long long) lu_eff, (long long) pf_eff);
+            base = pf_base;
+        }
+    }
     validate_paging_base_capacity(layout, base, chunk_slots, chunk_paging_base_chunks);
     chunk_paging_ops_max = env.chunk_ops_max(default_global);
     chunk_paging_grow_burst = env.chunk_grow_burst(default_global);
-    chunk_paging_max_maps = env.chunk_max_maps();
     chunk_paging_test_no_tick_grow = llama_moe::env::live_test_no_tick_grow();
     chunk_paging_test_force_shortage = llama_moe::env::live_test_force_chunk_shortage();
     chunk_paging_test_fail_pool_publish = env.test_fail_pool_publish;
-    chunk_paging_pool_chunks = env.chunk_pool_chunks(default_global);
     chunk_paging_pool_churn = env.chunk_pool_churn;
     chunk_paging_global_pool = default_global && !env.global_pool_present ? chunk_paging_pool_chunks > 0 : env.global_pool;
     chunk_pool_share_slots = env.chunk_pool_share_slots_present ? env.chunk_pool_share_slots : (default_global && chunk_paging_global_pool);
@@ -560,7 +605,6 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             (default_global && chunk_pool_share_slots && !env.chunk_pool_trim_present);
     chunk_paging_pool_unmap_only = env.chunk_pool_unmap_only;
     chunk_paging_pool_dormant = env.chunk_pool_dormant_trim();
-    chunk_paging_map_reserve = env.chunk_map_reserve();
     chunk_pool_floor = env.chunk_pool_floor();
     chunk_paging_tick_ms = env.chunk_tick_ms(default_global);
     chunk_paging_grow_floor_kb = (int64_t) env.chunk_grow_floor_mb() * 1024;
@@ -1172,10 +1216,11 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
                 st.shared_pack_order[i] = (size_t) (entry - entries.begin());
             }
             if (reclaim_experiment == "temperature-drop") st.placement_classes = &reclaim_classes[(size_t)il*n_expert];
-            // Preserve the worst simultaneous decode union and pending
-            // prefetch capacity while lending holes from any base group.
-            const int64_t floor = std::min<int64_t>(n_expert,
-                    (int64_t) window_max_rows * model.hparams.n_expert_used) + prefetch_slots;
+            // Preserve the worst simultaneous decode union (plus pending
+            // prefetch capacity when live_union is inactive) while lending holes from any base group.
+            const int64_t floor = llama_moe::chunk_required_base_slots(
+                    window_max_rows, (int32_t) model.hparams.n_expert_used, n_expert,
+                    prefetch_slots, live_union_active && prefetch_unified);
             st.spare_base_slots.store((int32_t) std::max<int64_t>(0, pager->base_slots() - floor));
             for (int32_t g = 0; g < pager->base_chunks(); ++g) {
                 chunk_pool_entry pc;
@@ -1457,6 +1502,7 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     request.n_expert_used = (int32_t) model.hparams.n_expert_used;
     request.n_expert = (int32_t) n_expert;
     request.prefetch_slots = (int32_t) prefetch_slots;
+    request.live_union = live_union_active && prefetch_unified;
     request.hot_age = chunk_paging_hot_age;
     request.grow_burst = chunk_paging_grow_burst;
     request.grow_floor_kb = chunk_paging_grow_floor_kb;

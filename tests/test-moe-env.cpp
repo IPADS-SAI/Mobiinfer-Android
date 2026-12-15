@@ -100,6 +100,7 @@ static void clear_test_envs() {
         "LLAMA_MOE_MERGE_READS",
         "LLAMA_MOE_MERGE_PREFETCH",
         "LLAMA_MOE_PREWARM_PIN",
+        "LLAMA_MOE_VERIFY_CRC_ONCE",
     };
     for (const char * n : names) {
         unset_env(n);
@@ -157,6 +158,8 @@ static void test_per_instance_isolation() {
     EXPECT_EQ(c1.io_aio_mode, 0);
     EXPECT_TRUE(c1.io_demand_priority);
     EXPECT_TRUE(c1.prefetch_cancel_stale);
+    EXPECT_TRUE(c1.verify_crc);
+    EXPECT_TRUE(c1.verify_crc_once);
     EXPECT_EQ(c1.lookahead_horizon, 2);
     EXPECT_TRUE(c1.lookahead_adaptive);
     EXPECT_EQ(c1.lookahead_adaptive_window, 4);
