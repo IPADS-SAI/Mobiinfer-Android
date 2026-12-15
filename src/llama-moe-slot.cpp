@@ -173,6 +173,9 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     // 只分配缓存区、预读永远写不进去（usedpf=0，decode 慢约 18%）。
     lookahead.init((int32_t) n_slots, n_expert, last_moe_layer, env,
         [this](int layer, int expert, int slot, bool to_window, llama_moe::slot_manager::ticket request) {
+            if (!adaptive_lookahead.demand_gate().wait_if_demand_active()) {
+                return lookahead_expert_prefetch::read_result::skipped;
+            }
             if (direct_prefetch) return prefetch_direct_expert(layer, expert);
             if (to_window && layers[(size_t) layer].manager) return install_managed_prefetch(layer, expert, request);
             if (to_window) {
@@ -182,20 +185,39 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             return lookahead_expert_prefetch::read_result::published;
         }, handoff_trace.enabled() ? &handoff_trace : nullptr);
     lookahead.read_batch_fn = [this](const std::vector<lookahead_expert_prefetch::task> & batch) {
+        if (!adaptive_lookahead.demand_gate().wait_if_demand_active()) {
+            return std::vector<lookahead_expert_prefetch::read_result>(
+                batch.size(), lookahead_expert_prefetch::read_result::skipped);
+        }
         return install_prefetch_batch(batch);
     };
     lookahead_configured_read_n = lookahead.read_n;
     configure_adaptive_lookahead(lookahead.enabled ? lookahead.depth : 0);
+    adaptive_lookahead.set_pack_bytes(stride0);
     if (lookahead.enabled) {
-        moe_log("adaptive-lookahead: enabled=%d configured=%d effective=%d window=%d min_residency=%d%% stage2_warm_promote=%d",
+        moe_log("adaptive-lookahead: enabled=%d configured=%d effective=%d window=%d min_residency=%d%% stage2_warm_promote=%d pack_kib=%zu uncached_cap=%d/%d",
                 (int) adaptive_lookahead.enabled(),
                 (int) adaptive_lookahead.configured_depth(),
                 (int) effective_lookahead_depth(),
                 (int) env.lookahead_adaptive_window,
                 (int) env.lookahead_adaptive_min_residency,
-                (int) env.dsp_slot_map_stage2_warm_promote);
+                (int) env.dsp_slot_map_stage2_warm_promote,
+                (size_t) (stride0 / 1024u),
+                (int) adaptive_lookahead.effective_uncached_cap(true, effective_lookahead_depth()),
+                (int) adaptive_lookahead.effective_uncached_cap(false, effective_lookahead_depth()));
     }
     resolve_decode_window();
+    if (decode_window > 0 && n_expert > 0) {
+        const double init_res_pct =
+            100.0 * (double) std::min<int32_t>(decode_window + prefetch_slots, n_expert) / (double) n_expert;
+        adaptive_lookahead.set_pack_profile(stride0, init_res_pct);
+        if (lookahead.enabled) {
+            moe_log("adaptive-lookahead: profile pack_kib=%zu init_res=%.1f%% uncached_cap=%d/%d",
+                    (size_t) (stride0 / 1024u), init_res_pct,
+                    (int) adaptive_lookahead.effective_uncached_cap(true, effective_lookahead_depth()),
+                    (int) adaptive_lookahead.effective_uncached_cap(false, effective_lookahead_depth()));
+        }
+    }
     k8_split_layers = env.k8_split_layers(layers.size());
     fixedva_layers = env.fixedva_layers();
     if (!fixedva_layers.empty()) {
@@ -341,7 +363,26 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     // 必须在 prewarm_init() 之后：pins 会影响「最坏并集还装不装得下」。
     resolve_live_union_rows();
     try { init_slot_managers(); init_io_admission(); init_h1_front(); init_prefetch_refresh(); }
-    catch (...) { lookahead.stop(); if (io_budget) io_budget->close(); throw; }
+    catch (...) { adaptive_lookahead.demand_gate().close(); lookahead.stop(); if (io_budget) io_budget->close(); throw; }
+    // Default H1_FRONT policy for early-layer L1 coverage:
+    // When LLAMA_MOE_PREFETCH_H1_FRONT is unset (not explicitly disabled by the
+    // user), horizon >= 2, active window lookahead, and L1 is partial-resident
+    // (W < n_expert), enable L0 -> L1 front-layer prefetch automatically.
+    // This covers L1 even under refresh=1 (where L1 otherwise has no L(-1) far stage).
+    if (!h1_front && env.prefetch_h1_front_raw.empty() &&
+        managers_active() && matmul_split == 0 && !io_budget &&
+        lookahead.enabled && lookahead.window_mode && lookahead.read_n > 0 &&
+        env.lookahead_horizon >= 2 && first_moe_layer >= 0 &&
+        first_moe_layer + 1 <= last_moe_layer &&
+        layers[(size_t) (first_moe_layer + 1)].enabled &&
+        layers[(size_t) (first_moe_layer + 1)].window_width < n_expert &&
+        (int64_t) layers[(size_t) (first_moe_layer + 1)].window_width * 100 <= (int64_t) n_expert * 60) {
+        h1_front = true;
+        moe_log("h1-front: auto-enabled=1 first_moe_layer=%d target_l1=%d w=%d/%d refresh=%d",
+                first_moe_layer, first_moe_layer + 1,
+                (int) layers[(size_t) (first_moe_layer + 1)].window_width,
+                (int) n_expert, (int) lookahead.refresh);
+    }
     init_shared_pf_routes();
     init_dsp_slot_tables();
     {
@@ -792,6 +833,7 @@ llama_moe_slot_runtime::impl::~impl() {
             moe_log("horizon-recall: %s", s.c_str());
         }
     }
+    adaptive_lookahead.demand_gate().close();
     lookahead.stop();
     if (dynamic_window) {
         // The claim must cover the whole lifetime: workers are joined and
@@ -808,6 +850,13 @@ llama_moe_slot_runtime::impl::~impl() {
             (unsigned long long) admission.cancelled, (unsigned long long) admission.boosted,
             (unsigned long long) admission.demand_grants, (unsigned long long) admission.needed_grants,
             (unsigned long long) admission.background_grants, admission.active, admission.waiting);
+    {
+        const auto dg = adaptive_lookahead.demand_gate().snapshot();
+        moe_log("demand-priority-gate-summary: scopes=%llu pf_waits=%llu pf_passed=%llu",
+                (unsigned long long) dg.demand_scopes,
+                (unsigned long long) dg.prefetch_waits,
+                (unsigned long long) dg.prefetch_passed);
+    }
     lookahead.report_completed();
     llama_moe::slot_manager::probation_counters probation;
     for (const auto & st : layers) if (st.manager) {
@@ -3008,6 +3057,19 @@ void llama_moe_slot_runtime::set_lookahead_prefetch_depth(int depth) {
         ? pimpl->env.prefetch_read : cur_depth;
     pimpl->lookahead.read_n = pimpl->lookahead_configured_read_n;
     pimpl->configure_adaptive_lookahead(cur_depth);
+    {
+        size_t ref_pack_bytes = 0;
+        for (const auto & st : pimpl->layers) {
+            if (st.enabled && st.pack_bytes > 0) {
+                ref_pack_bytes = st.pack_bytes;
+                break;
+            }
+        }
+        const double cur_res_pct = (pimpl->decode_window > 0 && pimpl->n_expert > 0)
+            ? (100.0 * (double) std::min<int32_t>(pimpl->decode_window + pimpl->prefetch_slots, pimpl->n_expert) / (double) pimpl->n_expert)
+            : 0.0;
+        pimpl->adaptive_lookahead.set_pack_profile(ref_pack_bytes, cur_res_pct);
+    }
     pimpl->dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     if (pimpl->managers_active()) for (auto & state : pimpl->layers) {
         if (!state.manager) continue;
@@ -4006,9 +4068,15 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
                 {
                     auto needed = io_budget ? io_budget->begin_needed(io_needed_snapshot.data(), io_needed_count, &needed_trace) :
                         llama_moe::io_admission::needed_scope{};
-                    timing = install_pending(state, pending, true);
+                    {
+                        auto demand_guard = !pending.empty()
+                            ? adaptive_lookahead.demand_gate().acquire_demand()
+                            : llama_moe::demand_priority_gate::demand_scope{};
+                        timing = install_pending(state, pending, true);
+                    }
                     // All own misses are in flight/completed before joining only the
                     // selected Loading generations; queued PF was stolen above.
+                    // demand_guard is already released so joined prefetches are never delayed.
                     for (size_t i = 0; i < state.manager->selected_size(); ++i) {
                         const int32_t expert = state.manager->selected_ids()[i];
                         auto & r = state.requests[(size_t) expert];
@@ -4025,7 +4093,12 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
                 }
             } catch (...) { process_lock.acquire(); throw; }
             timing.wall_ns = now_ns() - begin;
-        } else timing = install_pending(state, pending, window_mode);
+        } else {
+            auto demand_guard = !pending.empty()
+                ? adaptive_lookahead.demand_gate().acquire_demand()
+                : llama_moe::demand_priority_gate::demand_scope{};
+            timing = install_pending(state, pending, window_mode);
+        }
         loading.complete();
     }
     if (audit_spare && window_mode) {
@@ -4294,9 +4367,16 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
             }
         }
         auto & pred = state.scratch_pred_out;
-        llama_moe::config::expand_predicted_experts(
-                all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
-                pred, state.scratch_pred_seen);
+        const bool far_horizon = (kb > 0);
+        if (rows > 1) {
+            llama_moe::precision_filter_predicted_experts(
+                    all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
+                    far_horizon, pred);
+        } else {
+            llama_moe::config::expand_predicted_experts(
+                    all_ids.data(), rows, ranks_total, kb, block_stride, active_width, n_expert,
+                    pred, state.scratch_pred_seen);
+        }
         if (pred.empty()) {
             continue;
         }
@@ -4338,10 +4418,12 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
         // Optional first-layer coverage only: the original farthest job
         // keeps its read budget and still follows H1 in the existing loop.
         const bool refresh_far = lookahead.refresh && horizon > 1 && kb + 1 == horizon && target < last_moe_layer;
-        const bool refresh_near = lookahead.refresh && horizon > 1 && kb == 0 && target < last_moe_layer;
+        const bool refresh_near = lookahead.refresh && horizon > 1 && kb == 0 && target < last_moe_layer && !extra_h1_front;
         const bool near_fill_arm = near_fill && chunk_pool_share_slots &&
             !extra_h1_front && kb == 0 && horizon > 1;
         const bool regular_arm = (kb + 1 == horizon || extra_h1_front);
+        const int32_t total_uncached_cap = adaptive_lookahead.effective_uncached_cap(false, eff_pf_depth);
+        const int32_t far_uncached_cap   = adaptive_lookahead.effective_uncached_cap(true,  eff_pf_depth);
         // Under chunk_paging, adapt speculative lookahead to each target layer's live capacity:
         //   - Full layer (k8_missing == 0): unchanged full lookahead.
         //   - Base-only layer (e.g. 2/4 chunks = 94 slots): skip lookahead I/O completely
@@ -4393,13 +4475,59 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
             // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
             // or when the target layer is served by the DSP slot fast-path (Stage-1/Stage-2).
         } else if (refresh_far || refresh_near) {
-            // An empty need_read still closes/refines the near stage. The
-            // manager is authoritative for coalesced/Loading/Resident IDs.
-            if (lookahead.arm_refreshed(target, pred, graph_epoch, n_rows, refresh_near)) {
-                auto & armed = state.scratch_armed;
-                lookahead.refreshed_predictions_into(target, graph_epoch, armed);
+            // Precision-gated uncached budget cap before entering arm_refreshed:
+            //   - far  (k >= 2): submit at most `far_uncached_cap` uncached high-confidence experts.
+            //   - near (k == 1): keep confirmed far-armed experts (so cancel_refresh_tasks does not
+            //     cancel still-valid far work) and add at most `total_uncached_cap - already_spent`
+            //     new uncached experts.
+            // Always invoke arm_refreshed even when need_read is empty so the epoch plan is
+            // registered (far) or refined/cancelled (near).
+            auto & need_read = state.scratch_need_read;
+            need_read.clear();
+            if (need_read.capacity() < pred.size()) {
+                need_read.reserve(pred.size());
+            }
+            auto & prior_armed = state.scratch_armed;
+            if (refresh_near) {
+                lookahead.refreshed_predictions_into(target, graph_epoch, prior_armed);
+            } else {
+                prior_armed.clear();
+            }
+            const int32_t already_spent = refresh_near ? (int32_t) prior_armed.size() : 0;
+            const int32_t new_budget = refresh_near
+                ? std::max<int32_t>(0, total_uncached_cap - already_spent)
+                : far_uncached_cap;
+            int32_t new_added = 0;
+            size_t cached_skipped = 0;
+            {
+                auto & tgt = layers[(size_t) target];
+                std::lock_guard<std::mutex> lk(tgt.mutex);
+                for (int32_t e : pred) {
+                    if (e < 0 || e >= n_expert) {
+                        continue;
+                    }
+                    if (refresh_near &&
+                        std::find(prior_armed.begin(), prior_armed.end(), e) != prior_armed.end()) {
+                        need_read.push_back(e);
+                        continue;
+                    }
+                    if (cached_slot(tgt, e, true) >= 0) {
+                        ++cached_skipped;
+                        continue;
+                    }
+                    if (new_added < new_budget) {
+                        need_read.push_back(e);
+                        ++new_added;
+                    }
+                }
+            }
+            if (cached_skipped > 0) {
+                lookahead.n_pred_cached.fetch_add(cached_skipped, std::memory_order_relaxed);
+            }
+            if (lookahead.arm_refreshed(target, need_read, graph_epoch, n_rows, refresh_near)) {
+                lookahead.refreshed_predictions_into(target, graph_epoch, prior_armed);
                 std::lock_guard<std::mutex> lk(pred_mtx);
-                predicted[(size_t) target].assign(armed.begin(), armed.end());
+                predicted[(size_t) target].assign(prior_armed.begin(), prior_armed.end());
             }
         } else if (near_fill_arm || regular_arm) {
             // arm 前先去掉**目标层缓存里已有**的预测专家。
@@ -4443,6 +4571,9 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
                     lookahead.arm(target, need_read, graph_epoch, n_rows);
                 }
             } else if (regular_arm && !need_read.empty()) {
+                if (total_uncached_cap > 0 && (int32_t) need_read.size() > total_uncached_cap) {
+                    need_read.resize((size_t) total_uncached_cap);
+                }
                 if (extra_h1_front) {
                     ++h1_front_attempted;
                     h1_front_candidate_ids += need_read.size();

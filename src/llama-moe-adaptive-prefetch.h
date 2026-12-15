@@ -17,8 +17,12 @@
 // hit rate, exact prefetch hit utility, and partial-layer residency, with
 // hysteresis deadbands and fast cold-shift / long-prefill recovery.
 
+#include "llama-moe-io-admission.h"
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -50,6 +54,14 @@ struct adaptive_lookahead_config {
     // Step-up recovery thresholds (with clean hysteresis deadbands)
     double   up_from_zero_miss_pct   = 8.0;  // hit <= 92% (vs zero_self_hit >= 93.5% -> >= 1.5pp + 2-consec-step guard)
     double   up_to_high_miss_pct     = 16.0; // hit <= 84%
+
+    // Per-expert packed byte size (0 = unset / legacy behavior) and initial
+    // partial-layer residency % (0 = unset). High-byte packs (Q4_K ~1.79 MiB,
+    // Q3_K ~1.30 MiB) or low-residency windows (W=32/64/80/96 out of 256)
+    // tighten per-layer uncached prefetch caps to stay within UFS x DSP overlap
+    // and prevent cache-thrashing demand_victims evictions.
+    size_t   pack_bytes_per_expert   = 0;
+    double   initial_residency_pct   = 0.0;
 };
 
 struct adaptive_lookahead_sample {
@@ -77,6 +89,8 @@ class adaptive_lookahead_controller {
 public:
     static constexpr size_t kMaxWindow = 32;
     static constexpr size_t kMaxTiers  = 3;
+    static constexpr size_t kHighBytePackThreshold = 1536u * 1024u; // >= 1.50 MiB (Q4_K)
+    static constexpr size_t kMidBytePackThreshold  = 1228u * 1024u; // >= 1.20 MiB (Q3_K)
 
     struct stats {
         int32_t  configured_depth   = 0;
@@ -114,7 +128,39 @@ public:
         stats_.effective_depth  = effective_depth();
         stats_.n_tiers          = n_tiers_;
         stats_.tier_depths      = tiers_;
+        reset_uncached_caps(effective_depth());
     }
+
+    void set_pack_bytes(size_t pack_bytes) {
+        cfg_.pack_bytes_per_expert = pack_bytes;
+        reset_uncached_caps(effective_depth());
+    }
+
+    void set_pack_profile(size_t pack_bytes, double residency_pct) {
+        cfg_.pack_bytes_per_expert = pack_bytes;
+        cfg_.initial_residency_pct = std::max(0.0, std::min(100.0, residency_pct));
+        last_residency_pct_        = cfg_.initial_residency_pct;
+        reset_uncached_caps(effective_depth());
+    }
+
+    size_t pack_bytes() const { return cfg_.pack_bytes_per_expert; }
+
+    int32_t effective_uncached_cap(bool far_horizon, int32_t depth_override = -1) const {
+        const int32_t d = depth_override >= 0 ? depth_override : effective_depth();
+        if (d <= 0) {
+            return 0;
+        }
+        const int32_t cap = far_horizon
+            ? uncached_far_cap_.load(std::memory_order_relaxed)
+            : uncached_total_cap_.load(std::memory_order_relaxed);
+        if (cap <= 0) {
+            return far_horizon ? std::max<int32_t>(1, d - std::min<int32_t>(2, d)) : d;
+        }
+        return std::min<int32_t>(d, cap);
+    }
+
+    demand_priority_gate & demand_gate() noexcept { return demand_gate_; }
+    const demand_priority_gate & demand_gate() const noexcept { return demand_gate_; }
 
     bool enabled() const {
         return cfg_.enabled && configured_depth_ > 0 && n_tiers_ > 1;
@@ -165,6 +211,7 @@ public:
             ++stats_.transitions_up;
             ++stats_.prefill_resets;
             stats_.effective_depth = effective_depth();
+            reset_uncached_caps(effective_depth());
             dec.changed   = true;
             dec.new_depth = effective_depth();
             dec.reason    = severe_clear ? "prefill_cache_clear" : "long_prefill_rearm";
@@ -192,8 +239,11 @@ public:
 
         const double residency_pct = sample.residency_den > 0
             ? (100.0 * (double) sample.residency_num / (double) sample.residency_den)
-            : 0.0;
+            : last_residency_pct_;
         dec.residency_pct = residency_pct;
+        if (sample.residency_den > 0) {
+            last_residency_pct_ = residency_pct;
+        }
 
         // 1. Check fast cold-shift / miss-spike recovery (step UP).
         // Require up_min_samples consecutive steps above the step-up miss
@@ -227,10 +277,27 @@ public:
                 steps_since_change_ = 0;
                 ++stats_.transitions_up;
                 stats_.effective_depth = effective_depth();
+                reset_uncached_caps(effective_depth());
                 dec.changed   = true;
                 dec.new_depth = effective_depth();
                 dec.reason    = from_zero ? "miss_spike_from_zero" : "miss_spike_to_high";
                 return dec;
+            }
+        }
+
+        // Update waste-aware per-layer uncached caps continuously once at least
+        // 2 decode steps have been observed.
+        if (win_count_ >= 2) {
+            uint64_t r_pub = 0;
+            uint64_t r_use = 0;
+            for (size_t i = 0; i < win_count_; ++i) {
+                const auto & s = recent_sample(i);
+                r_pub += s.pf_published;
+                r_use += s.pf_used;
+            }
+            if (r_pub >= cfg_.severe_waste_min_pub) {
+                const double r_pf_hit = 100.0 * (double) std::min(r_use, r_pub) / (double) r_pub;
+                update_uncached_caps_for_utility(effective_depth(), r_pf_hit);
             }
         }
 
@@ -270,13 +337,30 @@ public:
         const char * reason = "steady";
 
         if (next_depth > 0) {
-            // High -> Mid (e.g. 16 -> 4): trim low-confidence tail ranks
+            // High -> Mid (e.g. 16 -> 4): trim low-confidence tail ranks.
+            // Also step down when the cache is already self-sufficient and prefetch
+            // contributes negligible hits (pf_share < cap), even if precision-gated
+            // prefetches have high pf_hit%.
+            const bool tight_regime =
+                cfg_.pack_bytes_per_expert >= kHighBytePackThreshold ||
+                (last_residency_pct_ > 0.0 && last_residency_pct_ <= 40.0);
+            const double severe_waste_thresh = tight_regime
+                ? std::max(cfg_.severe_waste_pf_hit_pct, 38.0)
+                : cfg_.severe_waste_pf_hit_pct;
+            // Guard against 16 <-> 4 oscillation when hit_pct is near or below the
+            // step-up threshold (100 - up_to_high_miss_pct): in low-residency regimes,
+            // let effective_uncached_cap() throttle UFS smoothly without calling drain().
+            const double severe_waste_min_hit = tight_regime
+                ? (100.0 - cfg_.up_to_high_miss_pct + 4.0)
+                : 0.0;
             if (hit_pct >= cfg_.trim_hit_rate_pct &&
-                (sum_pf_pub == 0 || pf_hit_pct < cfg_.trim_pf_hit_pct)) {
+                (sum_pf_pub == 0 || pf_hit_pct < cfg_.trim_pf_hit_pct ||
+                 (self_hit_pct >= cfg_.zero_self_hit_pct && pf_share_pct < cfg_.zero_pf_share_cap_pct))) {
                 step_down = true;
                 reason = "high_hit_low_pf_util";
             } else if (sum_pf_pub >= cfg_.severe_waste_min_pub &&
-                       pf_hit_pct < cfg_.severe_waste_pf_hit_pct) {
+                       pf_hit_pct < severe_waste_thresh &&
+                       hit_pct >= severe_waste_min_hit) {
                 step_down = true;
                 reason = "severe_pf_waste";
             }
@@ -303,6 +387,7 @@ public:
             steps_since_change_ = 0;
             ++stats_.transitions_down;
             stats_.effective_depth = effective_depth();
+            reset_uncached_caps(effective_depth());
             dec.changed   = true;
             dec.new_depth = effective_depth();
             dec.reason    = reason;
@@ -349,6 +434,92 @@ private:
         return win_[idx];
     }
 
+    void reset_uncached_caps(int32_t depth) {
+        if (depth <= 0) {
+            uncached_total_cap_.store(0, std::memory_order_relaxed);
+            uncached_far_cap_.store(0, std::memory_order_relaxed);
+            return;
+        }
+        const double res = last_residency_pct_;
+        int32_t total = depth;
+        int32_t far   = std::max<int32_t>(1, depth - std::min<int32_t>(2, depth));
+        if (res > 0.0 && res <= 20.0) {
+            // Extreme low-RAM (e.g. W=32/256 = 12.5%): protect tiny cache from eviction thrash
+            total = std::min<int32_t>(depth, 3);
+            far   = std::min<int32_t>(total, 1);
+        } else if (cfg_.pack_bytes_per_expert >= kHighBytePackThreshold ||
+                   (res > 0.0 && res <= 40.0)) {
+            // High-byte pack (Q4_K) or low-residency window (W=64/80/96)
+            total = std::min<int32_t>(depth, 4);
+            far   = std::min<int32_t>(total, 2);
+        } else if (cfg_.pack_bytes_per_expert >= kMidBytePackThreshold) {
+            total = std::min<int32_t>(depth, 6);
+            far   = std::min<int32_t>(total, 3);
+        } else if (cfg_.pack_bytes_per_expert > 0) {
+            total = std::min<int32_t>(depth, 8);
+            far   = std::min<int32_t>(total, 4);
+        }
+        uncached_total_cap_.store(total, std::memory_order_relaxed);
+        uncached_far_cap_.store(far, std::memory_order_relaxed);
+    }
+
+    void update_uncached_caps_for_utility(int32_t depth, double pf_hit_pct) {
+        if (depth <= 0 || (cfg_.pack_bytes_per_expert == 0 && last_residency_pct_ <= 0.0)) {
+            return;
+        }
+        const double res = last_residency_pct_;
+        int32_t total = depth;
+        int32_t far   = std::max<int32_t>(1, depth - std::min<int32_t>(2, depth));
+        if (res > 0.0 && res <= 20.0) {
+            if (pf_hit_pct < 42.0) {
+                total = std::min<int32_t>(depth, 2);
+                far   = std::min<int32_t>(total, 1);
+            } else if (pf_hit_pct >= 62.0) {
+                total = std::min<int32_t>(depth, 4);
+                far   = std::min<int32_t>(total, 2);
+            } else {
+                total = std::min<int32_t>(depth, 3);
+                far   = std::min<int32_t>(total, 1);
+            }
+        } else if (cfg_.pack_bytes_per_expert >= kHighBytePackThreshold ||
+                   (res > 0.0 && res <= 40.0)) {
+            if (pf_hit_pct < 38.0) {
+                total = std::min<int32_t>(depth, 2);
+                far   = std::min<int32_t>(total, 1);
+            } else if (pf_hit_pct < 52.0) {
+                total = std::min<int32_t>(depth, 3);
+                far   = std::min<int32_t>(total, 1);
+            } else {
+                total = std::min<int32_t>(depth, 4);
+                far   = std::min<int32_t>(total, 2);
+            }
+        } else if (cfg_.pack_bytes_per_expert >= kMidBytePackThreshold) {
+            if (pf_hit_pct < 38.0) {
+                total = std::min<int32_t>(depth, 3);
+                far   = std::min<int32_t>(total, 1);
+            } else if (pf_hit_pct < 50.0) {
+                total = std::min<int32_t>(depth, 4);
+                far   = std::min<int32_t>(total, 2);
+            } else {
+                total = std::min<int32_t>(depth, 6);
+                far   = std::min<int32_t>(total, 3);
+            }
+        } else {
+            if (pf_hit_pct < 35.0) {
+                total = std::min<int32_t>(depth, 4);
+                far   = std::min<int32_t>(total, 2);
+            } else if (pf_hit_pct < 48.0) {
+                total = std::min<int32_t>(depth, 6);
+                far   = std::min<int32_t>(total, 3);
+            } else {
+                total = std::min<int32_t>(depth, 8);
+                far   = std::min<int32_t>(total, 4);
+            }
+        }
+        uncached_total_cap_.store(total, std::memory_order_relaxed);
+        uncached_far_cap_.store(far, std::memory_order_relaxed);
+    }
+
     adaptive_lookahead_config cfg_{};
     int32_t configured_depth_ = 0;
     int32_t n_tiers_          = 1;
@@ -358,7 +529,11 @@ private:
     size_t  win_head_           = 0;
     size_t  win_count_          = 0;
     int32_t steps_since_change_ = 0;
+    double  last_residency_pct_ = 0.0;
     stats   stats_{};
+    std::atomic<int32_t> uncached_total_cap_{0};
+    std::atomic<int32_t> uncached_far_cap_{0};
+    demand_priority_gate demand_gate_;
 };
 
 // Clear a legacy (unmanaged) decode-window slot's freshly-prefetched flag.

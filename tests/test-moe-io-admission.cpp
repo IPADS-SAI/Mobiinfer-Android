@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -159,11 +160,89 @@ static void no_hot_allocations_and_off_branch() {
     for(int i=0;i<1000;++i){if(off){auto lease=off->acquire(key(1),admission::origin::demand);}auto wanted=key(i%32,(uint64_t)i+1);auto scope=gate.begin_needed(&wanted,1);auto lease=gate.acquire(wanted,admission::origin::prefetch);}
     count_new=false;CHECK(new_count==0);balanced(gate);
 }
+static void demand_priority_gate_pauses_and_resumes() {
+    llama_moe::demand_priority_gate gate;
+    CHECK(gate.inflight() == 0);
+    // Fast path: passes immediately with zero allocations when demand_inflight == 0.
+    new_count = 0; count_new = true;
+    for (int i = 0; i < 64; ++i) CHECK(gate.wait_if_demand_active());
+    count_new = false; CHECK(new_count == 0);
+
+    // Active demand pauses prefetch workers until demand_scope releases.
+    std::atomic<bool> worker_entered{false};
+    std::atomic<bool> worker_passed{false};
+    {
+        auto d1 = gate.acquire_demand();
+        auto d2 = gate.acquire_demand();
+        CHECK(gate.inflight() == 2);
+        std::thread pf([&] {
+            worker_entered.store(true, std::memory_order_release);
+            const bool ok = gate.wait_if_demand_active();
+            CHECK(ok);
+            worker_passed.store(true, std::memory_order_release);
+        });
+        while (!worker_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+        // Release first nested demand scope: still 1 in flight -> prefetch must remain paused.
+        d1.reset();
+        CHECK(gate.inflight() == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(!worker_passed.load(std::memory_order_acquire));
+        // Release last demand scope -> prefetch resumes immediately.
+        d2.reset();
+        CHECK(gate.inflight() == 0);
+        pf.join();
+        CHECK(worker_passed.load(std::memory_order_acquire));
+    }
+
+    // Exception safety: demand_scope unwinds cleanly.
+    try {
+        auto d = gate.acquire_demand();
+        CHECK(gate.inflight() == 1);
+        throw std::runtime_error("simulated preadv EIO");
+    } catch (const std::runtime_error &) {}
+    CHECK(gate.inflight() == 0);
+    CHECK(gate.wait_if_demand_active());
+
+    // Stress test: concurrent demand scopes + 4 prefetch workers (zero lost wakeups).
+    std::atomic<bool> done{false};
+    std::vector<std::thread> workers;
+    for (int w = 0; w < 4; ++w) {
+        workers.emplace_back([&] {
+            while (!done.load(std::memory_order_acquire)) {
+                CHECK(gate.wait_if_demand_active());
+            }
+        });
+    }
+    for (int iter = 0; iter < 500; ++iter) {
+        auto d = gate.acquire_demand();
+        if ((iter & 7) == 0) std::this_thread::yield();
+    }
+    done.store(true, std::memory_order_release);
+    for (auto & t : workers) t.join();
+    CHECK(gate.inflight() == 0);
+
+    // close() wakes parked prefetch workers and returns false.
+    {
+        auto d = gate.acquire_demand();
+        std::atomic<bool> pf_returned_false{false};
+        std::thread pf([&] {
+            if (!gate.wait_if_demand_active()) pf_returned_false.store(true, std::memory_order_release);
+        });
+        while (gate.snapshot().prefetch_waits == 0) std::this_thread::yield();
+        gate.close();
+        pf.join();
+        CHECK(pf_returned_false.load(std::memory_order_acquire));
+    }
+    CHECK(!gate.wait_if_demand_active());
+    const auto st = gate.snapshot();
+    CHECK(st.demand_scopes >= 503 && st.prefetch_waits >= 1 && st.prefetch_passed >= 65);
+}
 int main(){
     struct test{const char*name;void(*run)();};const test tests[]={
         {"cap",cap_and_no_new_threads},{"inherited FIFO",inherited_priority_and_fifo},{"late needed ABA",late_needed_and_exact_aba},
         {"8:1 fairness",fairness_eight_to_one},{"exception demotion",scope_exception_demotes},{"lease exception",lease_move_and_exception},
         {"exceptional close",close_cancels_not_active_io},{"manager join and retry",combined_manager_join_and_failure},
-        {"normal stop",normal_stop_drains_without_cancellation},{"scope validation",invalid_scope_is_transactional},{"hot no allocations",no_hot_allocations_and_off_branch}};
+        {"normal stop",normal_stop_drains_without_cancellation},{"scope validation",invalid_scope_is_transactional},{"hot no allocations",no_hot_allocations_and_off_branch},
+        {"demand priority gate",demand_priority_gate_pauses_and_resumes}};
     for(const auto&t:tests){t.run();std::printf("PASS %s\n",t.name);}std::printf("%zu tests passed\n",sizeof(tests)/sizeof(tests[0]));
 }

@@ -72,4 +72,171 @@ public:
     }
 };
 
+// Precision-gated multi-token lookahead candidate filter.
+//
+// Motivation:
+//   During speculative verification (rows = M, e.g. 6), an unfiltered union of
+//   top-depth experts across all M rows produces 40-60+ candidates per layer
+//   and ranks noisy single-token tail guesses ahead of experts agreed upon by
+//   multiple rows. On high-byte packs (Q4_K ~1.8 MiB/expert) this wastes
+//   59%+ of UFS prefetch reads and evicts hot resident experts.
+//
+// Scoring:
+//   Each valid expert within the scanned rank window accumulates rank weights
+//   across distinct rows plus a cross-token consensus bonus:
+//     score(e) = sum_{r in rows(e)} rank_weight(best_rank_in_row)
+//                + (votes(e) > 1 ? (votes(e) - 1) * 8 : 0)
+//   Confidence gate (rows > 1):
+//     - far_horizon (k >= 2): scans top-6 ranks; admits only votes >= 2 OR best_rank <= 1.
+//     - near (k == 1):        scans top-8 ranks; admits only votes >= 2 OR best_rank <= 3.
+//   Single-row (rows == 1): preserves deduplicated rank order up to scan_width.
+//   Zero heap allocations on steady-state decode for n_expert <= 512.
+inline void precision_filter_predicted_experts(
+        const int32_t * all_ids,
+        int32_t rows,
+        int32_t ranks_total,
+        int32_t kb,
+        int32_t block_stride,
+        int32_t active_width,
+        int32_t n_expert,
+        bool far_horizon,
+        std::vector<int32_t> & pred,
+        int32_t max_candidates = 0) {
+    pred.clear();
+    if (!all_ids || rows <= 0 || block_stride <= 0 || active_width <= 0 ||
+        ranks_total <= 0 || kb < 0 || n_expert <= 0) {
+        return;
+    }
+    if ((uint64_t) kb + 1 > (uint64_t) ranks_total / (uint64_t) block_stride) {
+        return;
+    }
+    const int32_t width = std::min(block_stride, active_width);
+    const size_t base = (size_t) kb * (size_t) block_stride;
+
+    static constexpr int32_t kRankWeights[8] = { 16, 12, 9, 7, 5, 4, 3, 2 };
+    auto rank_weight = [](int32_t r) -> int32_t {
+        return (r >= 0 && r < 8) ? kRankWeights[r] : 1;
+    };
+
+    if (rows == 1) {
+        const int32_t scan_w = std::min<int32_t>(width, far_horizon ? 4 : 8);
+        const int32_t out_cap = max_candidates > 0 ? std::min(scan_w, max_candidates) : scan_w;
+        for (int32_t rank = 0; rank < scan_w && (int32_t) pred.size() < out_cap; ++rank) {
+            const int32_t expert = all_ids[base + (size_t) rank];
+            if (expert < 0 || expert >= n_expert) {
+                continue;
+            }
+            if (std::find(pred.begin(), pred.end(), expert) == pred.end()) {
+                pred.push_back(expert);
+            }
+        }
+        return;
+    }
+
+    const int32_t scan_w = std::min<int32_t>(width, far_horizon ? 6 : 8);
+    const int32_t max_single_rank = far_horizon ? 1 : 3;
+
+    struct candidate {
+        int32_t expert     = -1;
+        int32_t score      = 0;
+        int16_t votes      = 0;
+        int16_t best_rank  = 0x7fff;
+        int32_t first_pos  = 0x7fffffff;
+    };
+
+    // Fast zero-allocation stack storage for standard MoE expert counts (<= 512).
+    static constexpr int32_t kStackMaxExperts = 512;
+    std::array<int16_t, kStackMaxExperts> stack_idx{};
+    std::array<int16_t, kStackMaxExperts> stack_row_mark{};
+    std::array<candidate, kStackMaxExperts> stack_cands{};
+    std::vector<int16_t> heap_idx;
+    std::vector<int16_t> heap_row_mark;
+    std::vector<candidate> heap_cands;
+
+    int16_t * expert_to_cand = nullptr;
+    int16_t * row_mark = nullptr;
+    candidate * cands = nullptr;
+    if (n_expert <= kStackMaxExperts) {
+        std::fill_n(stack_idx.data(), n_expert, (int16_t) -1);
+        std::fill_n(stack_row_mark.data(), n_expert, (int16_t) -1);
+        expert_to_cand = stack_idx.data();
+        row_mark       = stack_row_mark.data();
+        cands          = stack_cands.data();
+    } else {
+        heap_idx.assign((size_t) n_expert, (int16_t) -1);
+        heap_row_mark.assign((size_t) n_expert, (int16_t) -1);
+        heap_cands.resize((size_t) n_expert);
+        expert_to_cand = heap_idx.data();
+        row_mark       = heap_row_mark.data();
+        cands          = heap_cands.data();
+    }
+
+    int32_t n_cands = 0;
+    for (int32_t row = 0; row < rows; ++row) {
+        const size_t row_off = (size_t) row * (size_t) ranks_total + base;
+        for (int32_t rank = 0; rank < scan_w; ++rank) {
+            const int32_t expert = all_ids[row_off + (size_t) rank];
+            if (expert < 0 || expert >= n_expert) {
+                continue;
+            }
+            // Deduplicate repeated appearances within the same row (keep best rank).
+            if (row_mark[expert] == (int16_t) row) {
+                continue;
+            }
+            row_mark[expert] = (int16_t) row;
+            int16_t ci = expert_to_cand[expert];
+            const int32_t pos = rank * rows + row;
+            if (ci < 0) {
+                ci = (int16_t) n_cands++;
+                expert_to_cand[expert] = ci;
+                cands[ci].expert    = expert;
+                cands[ci].score     = 0;
+                cands[ci].votes     = 0;
+                cands[ci].best_rank = (int16_t) rank;
+                cands[ci].first_pos = pos;
+            } else {
+                if ((int16_t) rank < cands[ci].best_rank) {
+                    cands[ci].best_rank = (int16_t) rank;
+                }
+                if (pos < cands[ci].first_pos) {
+                    cands[ci].first_pos = pos;
+                }
+            }
+            cands[ci].score += rank_weight(rank);
+            ++cands[ci].votes;
+        }
+    }
+
+    // Apply cross-token consensus bonus and precision confidence gate in-place.
+    int32_t kept = 0;
+    for (int32_t i = 0; i < n_cands; ++i) {
+        auto & c = cands[i];
+        if (c.votes < 2 && c.best_rank > max_single_rank) {
+            continue;
+        }
+        if (c.votes > 1) {
+            c.score += ((int32_t) c.votes - 1) * 8;
+        }
+        if (kept != i) {
+            cands[kept] = c;
+        }
+        ++kept;
+    }
+
+    std::sort(cands, cands + kept, [](const candidate & a, const candidate & b) {
+        if (a.score != b.score)         return a.score > b.score;
+        if (a.votes != b.votes)         return a.votes > b.votes;
+        if (a.best_rank != b.best_rank) return a.best_rank < b.best_rank;
+        return a.first_pos < b.first_pos;
+    });
+
+    const int32_t emit_n = (max_candidates > 0 && kept > max_candidates) ? max_candidates : kept;
+    if ((int32_t) pred.capacity() < emit_n) {
+        pred.reserve((size_t) emit_n);
+    }
+    for (int32_t i = 0; i < emit_n; ++i) {
+        pred.push_back(cands[i].expert);
+    }
+}
+
 } // namespace llama_moe
