@@ -37,8 +37,8 @@ class ModelInfoDualRepoTest {
         assertEquals("qwen4-35b-a3b-q2k", def.effectiveDirName)
         assertNotNull(def.bundleManifestFile)
         assertNotNull(def.draftFileName)
-        assertEquals("40ae90499ae02551028e070c6df4d46e168c8dd59444f155f8ec6d1d7754b5ec", def.draftSha256)
-        assertEquals(24_855_672_875L, def.totalBytes)
+        assertEquals("fb4847281fa61af03bfb8003c1b3900e20f6d5375eaca2f7996d557a1049dc3e", def.draftSha256)
+        assertEquals(25_015_114_132L, def.totalBytes)
 
         val q3k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b", RuntimeBackend.NPU_HEXAGON))
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact", q3k.msRepo)

@@ -426,9 +426,10 @@ data class ModelInfo(
         // Sage-A1.5, Qwen3-30B-A3B). The upstream demo's other variants
         // (V-4, V-4.6, MiniCPM5-1B/2B, VoxCPM2) are intentionally omitted.
         val AVAILABLE_MODELS = listOf(
-            // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-v6 dense, Q4_0 STE QAT
-            // + bilingual on-policy DFlash2 m2v14-selQ8-Q4_0 draft). Default
-            // selection for new Snapdragon installs (~24.9 GB).
+            // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-Q4_0 dense, DFlash2
+            // SL80K_v22 Q4_0 draft; rescues Fast-LES-v6 HumanEval +12.81 pp,
+            // WT2 PPL 12.74 -> 9.09, zh_qa +30.7%). Default selection for new
+            // Snapdragon installs (~25.0 GB).
             ModelInfo(
                 id = "qwen4-35b-a3b-q2k",
                 displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
@@ -437,8 +438,8 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "40ae90499ae02551028e070c6df4d46e168c8dd59444f155f8ec6d1d7754b5ec",
-                totalBytes = 24_855_672_875L,
+                draftSha256 = "fb4847281fa61af03bfb8003c1b3900e20f6d5375eaca2f7996d557a1049dc3e",
+                totalBytes = 25_015_114_132L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
