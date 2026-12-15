@@ -747,6 +747,25 @@ static void test_low_ram_base_slimming() {
         CHECK(threw, "below 3800 MB throws even with low_ram_slimming");
     }
 
+    // Low-VMEM (Hexagon v73) on 6-8 GB phones accepts the 3800 MB UI floor even when
+    // low_ram_slimming is false, returning the compact fixed cache plan (and 3700 MB throws).
+    {
+        auto p_lv = make_minicpm_q3(3800, 6, false, false);
+        p_lv.low_vmem = true;
+        p_lv.low_ram_slimming = false;
+        const auto plan_lv = moe_plan_memory(p_lv);
+        CHECK(plan_lv.budget_mb == 3800 && plan_lv.bank == 16 && plan_lv.ubatch == 2 &&
+              plan_lv.cache_slots == 8 && plan_lv.prefetch == 0,
+              "low_vmem @ 3800MB compact plan budget=%d bank=%d ubatch=%d cache=%d pf=%d",
+              plan_lv.budget_mb, plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
+
+        auto p_lv_low = p_lv;
+        p_lv_low.budget_mb = 3700;
+        bool threw_lv = false;
+        try { (void) moe_plan_memory(p_lv_low); } catch (const std::invalid_argument &) { threw_lv = true; }
+        CHECK(threw_lv, "low_vmem below 3800 MB throws");
+    }
+
     // Fixed-budget A/B: 5200 MB and 6000 MB Qwen4 Q2_K unlock >= +8 extra resident slots W
     // purely from 100%-lossless base RAM reclamation (same budget, zero quality loss).
     for (int b_mb : { 5200, 6000 }) {
