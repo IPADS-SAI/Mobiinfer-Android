@@ -2667,13 +2667,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_moe_io_telemetry io_snap{};
             const bool have_io_telem = io_adapt_cfg.enabled &&
                     llama_moe_get_io_telemetry(params.ctx_tgt, &io_snap);
-            // When the principled MoE I/O-aware controller owns n_max, bypass legacy
+            const bool use_io_adapt = have_io_telem && n_seq == 1;
+            // When the principled MoE I/O-aware controller owns n_max (single-seq), bypass legacy
             // adapt_state's hardcoded eff_window_slots <= 64 -> 2 clamp so they don't conflict.
+            // Multi-sequence batches retain legacy adapt_state low-window guards.
             auto plan = adapt_state[seq_id].plan_step(
                     adapt_cfg, dp.n_max, dp.p_min,
-                    have_io_telem ? -1 : dp.eff_window_slots,
-                    have_io_telem ? false : dp.window_pressure_shrunk);
-            if (have_io_telem && n_seq == 1) {
+                    use_io_adapt ? -1 : dp.eff_window_slots,
+                    use_io_adapt ? false : dp.window_pressure_shrunk);
+            if (use_io_adapt) {
                 const int32_t caller_cap = plan.n_max;
                 plan.n_max = io_adapt_state[seq_id].plan_k(
                         io_adapt_cfg, caller_cap, io_snap.window_width, io_snap.window_max_rows);

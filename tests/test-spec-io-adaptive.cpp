@@ -297,6 +297,46 @@ void test_non_monotonic_kernel_valley_escape() {
     CHECK_MSG(k_last == 1, "Non-monotonic W=64 prose valley should settle at k=1, got k=" + std::to_string(k_last));
 }
 
+void test_min_draft_zero_periodic_probe_recovery() {
+    common_speculative_io_adaptive_config cfg{};
+    cfg.min_draft           = 0;
+    cfg.zero_probe_interval = 16;
+    common_speculative_io_adaptive_state st{};
+    st.reset();
+
+    // Phase 1: Extremely low acceptance + heavy Flash I/O at W=32 -> contracts all the way to k=0.
+    for (int step = 0; step < 20; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/32, /*max_rows=*/5);
+        if (k > 0) {
+            const auto obs = make_step_obs(k, /*n_acc=*/0, 75.0f, 1.10f, 65.0f, 0.72f, 32, 5);
+            st.observe(cfg, obs, 5);
+        }
+    }
+    CHECK_MSG(st.k_cur == 0, "Expected k_cur==0 under zero-accept heavy-IO regime, got " + std::to_string(st.k_cur));
+
+    // Phase 2: While k_cur==0, skipping drafts must periodically emit a k=1 probe (every 16 skipped steps),
+    // and when those probes observe high code acceptance, the controller must recover out of k=0!
+    int n_probes = 0;
+    int32_t k_final = 0;
+    for (int step = 0; step < 96; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/32, /*max_rows=*/5);
+        if (k > 0) {
+            ++n_probes;
+            const auto obs = make_step_obs(k, /*n_acc=*/k, 45.0f, 0.65f, 80.0f, 0.80f, 32, 5);
+            st.observe(cfg, obs, 5);
+        }
+        k_final = st.k_cur;
+    }
+    CHECK_MSG(n_probes >= 3, "Expected periodic k=1 probes to fire, got " + std::to_string(n_probes));
+    CHECK_MSG(k_final >= 1, "Expected recovery out of k=0 on high-accept probes, got k_cur=" + std::to_string(k_final));
+
+    // Phase 3: Hard window_max_rows == 1 (k_eff_max == 0) must NEVER probe k=1 even over 32 steps.
+    st.reset();
+    for (int step = 0; step < 32; ++step) {
+        CHECK(st.plan_k(cfg, /*caller=*/5, /*W=*/12, /*max_rows=*/1) == 0);
+    }
+}
+
 void test_env_parsing_and_c_api_null_safety() {
     {
         ScopedEnvVar e1("LLAMA_SPEC_IO_ADAPTIVE", "0");
@@ -334,6 +374,7 @@ int main() {
     test_high_w_zero_regression();
     test_hysteresis_and_sanitization();
     test_non_monotonic_kernel_valley_escape();
+    test_min_draft_zero_periodic_probe_recovery();
     test_env_parsing_and_c_api_null_safety();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);

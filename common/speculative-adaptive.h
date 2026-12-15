@@ -605,6 +605,7 @@ struct common_speculative_io_adaptive_config {
     float   row_compute_frac     = 0.05f;  // marginal HTP compute cost per extra verify row relative to T_base
     float   draft_overhead_frac  = 0.12f;  // draft forward-pass cost relative to T_base (charged for k > 0)
     float   ema_alpha            = 0.25f;  // EWMA smoothing for timing / I/O counters
+    int32_t zero_probe_interval  = 16;     // probe k=1 after this many skipped k=0 steps (when min_draft==0)
 };
 
 inline common_speculative_io_adaptive_config common_speculative_io_adaptive_apply_env(
@@ -677,6 +678,7 @@ struct common_speculative_io_adaptive_state {
     int32_t k_cur            = -1;     // -1 = uninitialized (follows caller cap on step 0)
     int32_t steps_since_chg  = 0;
     int32_t last_k_cap       = 0;
+    int32_t zero_skip_streak = 0;      // consecutive skipped k=0 plans while k_eff_max >= 1
 
     // Online acceptance probability estimators
     float   acc_succ_ema     = 0.65f;
@@ -700,9 +702,10 @@ struct common_speculative_io_adaptive_state {
     common_speculative_io_adaptive_stats stats;
 
     void reset() {
-        k_cur           = -1;
-        steps_since_chg = 0;
-        last_k_cap      = 0;
+        k_cur            = -1;
+        steps_since_chg  = 0;
+        last_k_cap       = 0;
+        zero_skip_streak = 0;
         acc_succ_ema    = 0.65f;
         acc_trials_ema  = 1.00f;
         for (int32_t i = 0; i < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++i) {
@@ -814,13 +817,27 @@ struct common_speculative_io_adaptive_state {
         int32_t k_out = k_eff_max;
         if (k_eff_max == 0) {
             k_out = 0;
+            zero_skip_streak = 0;
         } else if (k_cur >= 0) {
             const int32_t k_lo = std::min<int32_t>(std::max<int32_t>(0, cfg.min_draft), k_eff_max);
             k_out = std::clamp<int32_t>(k_cur, k_lo, k_eff_max);
+            if (k_out == 0) {
+                // Prevent permanent k=0 lock-in when min_draft==0 by periodically probing k=1
+                // so observe() can re-sample acceptance and recover upward on regime shifts.
+                const int32_t probe_iv = std::max<int32_t>(1, cfg.zero_probe_interval);
+                ++zero_skip_streak;
+                if (zero_skip_streak >= probe_iv) {
+                    zero_skip_streak = 0;
+                    k_out = 1;
+                }
+            } else {
+                zero_skip_streak = 0;
+            }
         } else {
             // Cold start: start at window-safe ceiling so step 0 never hits the bank-mode cliff.
             k_cur = k_eff_max;
             k_out = k_eff_max;
+            zero_skip_streak = 0;
         }
 
         ++stats.n_plans;
