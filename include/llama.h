@@ -1121,6 +1121,18 @@ extern "C" {
                                                       int32_t max_chunks, int32_t max_ms);
     LLAMA_API int64_t llama_moe_total_unique(const struct llama_context * ctx);
     LLAMA_API int64_t llama_moe_total_miss(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_window_max_rows(const struct llama_context * ctx);
+    struct llama_moe_io_telemetry {
+        int64_t total_unique;
+        int64_t total_miss;
+        int64_t total_wait_ns;
+        int64_t total_pread_bytes;
+        int32_t window_width;
+        int32_t window_max_rows;
+    };
+    LLAMA_API bool llama_moe_get_io_telemetry(
+            const struct llama_context * ctx,
+            struct llama_moe_io_telemetry * out);
     LLAMA_API size_t llama_moe_pool_bytes(const struct llama_context * ctx);
     LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
     LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);

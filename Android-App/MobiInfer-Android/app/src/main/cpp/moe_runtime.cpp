@@ -858,6 +858,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     float cfg_draft_p_min = -1.0f;
     bool has_cfg_spec_ddtree = false;
     bool cfg_spec_ddtree = false;
+    bool has_cfg_spec_io_adaptive = false;
+    bool cfg_spec_io_adaptive = true;
+    int  cfg_spec_io_adaptive_min = -1;
     int cfg_spec_ddtree_rows = -1;
     float cfg_spec_ddtree_temp = -1.0f;
     int cfg_spec_ddtree_top_k = -1;
@@ -946,6 +949,21 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_draft_n_max = config.value("draft_n_max", cfg_draft_n_max);
         if (config.contains("draft_p_min")) {
             cfg_draft_p_min = config.value("draft_p_min", -1.0f);
+        }
+        if (config.contains("spec_io_adaptive")) {
+            if (config["spec_io_adaptive"].is_boolean()) {
+                has_cfg_spec_io_adaptive = true;
+                cfg_spec_io_adaptive = config["spec_io_adaptive"].get<bool>();
+            } else if (config["spec_io_adaptive"].is_number_integer()) {
+                has_cfg_spec_io_adaptive = true;
+                cfg_spec_io_adaptive = config["spec_io_adaptive"].get<int>() != 0;
+            }
+        }
+        if (config.contains("spec_io_adaptive_min") && config["spec_io_adaptive_min"].is_number_integer()) {
+            const int64_t v = config["spec_io_adaptive_min"].get<int64_t>();
+            if (v >= 0 && v <= 16) {
+                cfg_spec_io_adaptive_min = static_cast<int>(v);
+            }
         }
         if (config.contains("spec_ddtree")) {
             if (config["spec_ddtree"].is_boolean()) {
@@ -1260,7 +1278,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     apply_debug_env_override(env, "debug.mobiinfer.shrunk_draft_pmin", "LLAMA_MOE_SHRUNK_DRAFT_PMIN");
     apply_debug_env_override(env, "debug.mobiinfer.shrunk_draft_nmax", "LLAMA_MOE_SHRUNK_DRAFT_NMAX");
     apply_debug_env_override(env, "debug.mobiinfer.dflash_causal", "LLAMA_DFLASH_CAUSAL");
+    if (has_cfg_spec_io_adaptive) {
+        env.set("LLAMA_SPEC_IO_ADAPTIVE", cfg_spec_io_adaptive ? "1" : "0");
+    }
+    if (cfg_spec_io_adaptive_min >= 0) {
+        env.set("LLAMA_SPEC_IO_ADAPTIVE_MIN", std::to_string(cfg_spec_io_adaptive_min));
+    }
     apply_debug_env_override(env, "debug.mobiinfer.spec_adaptive", "LLAMA_SPEC_ADAPTIVE");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_io_adaptive", "LLAMA_SPEC_IO_ADAPTIVE");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_io_adaptive_min", "LLAMA_SPEC_IO_ADAPTIVE_MIN");
+    apply_debug_env_override(env, "debug.mobiinfer.spec_io_adaptive_win_cap", "LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP");
     apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree", "LLAMA_SPEC_DDTREE");
     apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_rows", "LLAMA_SPEC_DDTREE_ROWS");
     apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_temp", "LLAMA_SPEC_DDTREE_TEMP");

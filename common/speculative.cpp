@@ -1191,6 +1191,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_speculative_adaptive_len_config          adapt_len_cfg;
     common_speculative_adaptive_len_stats           adapt_len_stats;
 
+    // MoE I/O-aware online adaptive speculative depth controller (LLAMA_SPEC_IO_ADAPTIVE, default ON for MoE)
+    common_speculative_io_adaptive_config              io_adapt_cfg;
+    std::vector<common_speculative_io_adaptive_state>  io_adapt_state;
+    std::vector<int64_t>                               io_step_start_us;
+    std::vector<llama_moe_io_telemetry>                io_step_snap;
+    std::vector<int32_t>                               io_step_caller_cap;
+    std::vector<int32_t>                               io_last_verified;
+    std::vector<uint8_t>                               io_step_active;
+
     // Zero-cost prompt N-gram pre-matcher (LLAMA_SPEC_NGRAM_PREMATCH, default OFF)
     common_speculative_ngram_config                 ngram_cfg;
     std::vector<common_speculative_ngram_state>     ngram_state;
@@ -1699,6 +1708,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     adapt_len_cfg.allowed_k_mask);
         }
 
+        // Configure MoE I/O-aware adaptive speculative depth controller (non-A4 DFlash2 / DSpark).
+        // Complete no-op on non-MoE models (llama_moe_get_io_telemetry returns false).
+        io_adapt_cfg = common_speculative_resolve_io_adaptive_config();
+        if (a4_armed || this->params.n_max < 1) {
+            io_adapt_cfg.enabled = false;
+        }
+        io_adapt_state.resize(n_seq);
+        io_step_start_us.assign(n_seq, 0);
+        io_step_snap.assign(n_seq, llama_moe_io_telemetry{});
+        io_step_caller_cap.assign(n_seq, 0);
+        io_last_verified.assign(n_seq, 0);
+        io_step_active.assign(n_seq, 0);
+        for (auto & st : io_adapt_state) {
+            st.reset();
+        }
+        if (io_adapt_cfg.enabled) {
+            llama_moe_io_telemetry io_probe{};
+            if (llama_moe_get_io_telemetry(this->params.ctx_tgt, &io_probe)) {
+                LOG_INF("%s: - io-adaptive spec enabled: min=%d, win_cap=%d (W=%d, max_rows=%d), hyst=%.2f, high_hit=%.2f, miss_exp=%.2f\n",
+                        __func__, io_adapt_cfg.min_draft, io_adapt_cfg.win_cap_enabled ? 1 : 0,
+                        io_probe.window_width, io_probe.window_max_rows,
+                        (double) io_adapt_cfg.hysteresis, (double) io_adapt_cfg.high_hit_bypass,
+                        (double) io_adapt_cfg.miss_exp);
+            }
+        }
+
         // Configure zero-cost prompt N-gram pre-matcher (non-A4 DFlash2 / DSpark, default OFF).
         ngram_cfg = common_speculative_resolve_ngram_prematch_config();
         if (a4_armed || this->params.n_max < 1) {
@@ -1782,6 +1817,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
         adapt_state[seq_id].reset(adapt_cfg);
+        io_adapt_state[seq_id].reset();
+        io_step_start_us[seq_id] = 0;
+        io_step_caller_cap[seq_id] = 0;
+        io_last_verified[seq_id] = 0;
+        io_step_active[seq_id] = 0;
         ngram_last_step[seq_id] = 0;
         if (ngram_cfg.enabled) {
             ngram_state[seq_id].reset(ngram_cfg, prompt);
@@ -2624,8 +2664,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            const auto plan = adapt_state[seq_id].plan_step(
-                    adapt_cfg, dp.n_max, dp.p_min, dp.eff_window_slots, dp.window_pressure_shrunk);
+            llama_moe_io_telemetry io_snap{};
+            const bool have_io_telem = io_adapt_cfg.enabled &&
+                    llama_moe_get_io_telemetry(params.ctx_tgt, &io_snap);
+            // When the principled MoE I/O-aware controller owns n_max, bypass legacy
+            // adapt_state's hardcoded eff_window_slots <= 64 -> 2 clamp so they don't conflict.
+            auto plan = adapt_state[seq_id].plan_step(
+                    adapt_cfg, dp.n_max, dp.p_min,
+                    have_io_telem ? -1 : dp.eff_window_slots,
+                    have_io_telem ? false : dp.window_pressure_shrunk);
+            if (have_io_telem && n_seq == 1) {
+                const int32_t caller_cap = plan.n_max;
+                plan.n_max = io_adapt_state[seq_id].plan_k(
+                        io_adapt_cfg, caller_cap, io_snap.window_width, io_snap.window_max_rows);
+                io_step_start_us[seq_id]   = ggml_time_us();
+                io_step_snap[seq_id]       = io_snap;
+                io_step_caller_cap[seq_id] = caller_cap;
+                io_last_verified[seq_id]   = 0;
+                io_step_active[seq_id]     = 1;
+                if (plan.n_max <= 0) {
+                    io_step_active[seq_id] = 0;
+                    dp.result->clear();
+                    continue;
+                }
+            } else {
+                io_step_active[seq_id] = 0;
+            }
             // For multi-sequence batches, keep the draft block size uniform across sequences so
             // DFlash2/DSpark block-reshape invariants hold; per-sequence truncation still applies.
             const int32_t n_draft = (n_seq == 1) ? plan.n_max : params.n_max;
@@ -3239,6 +3303,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             ngram_state[seq_id].on_verified((int32_t) n_verified);
         } else {
             adapt_state[seq_id].on_verified((int32_t) n_verified);
+            if (io_step_active[seq_id]) {
+                io_last_verified[seq_id] = (int32_t) n_verified;
+            }
         }
         if (!a4_armed) {
             return;
@@ -3265,6 +3332,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             ngram_last_step[seq_id] = 0;
         }
         adapt_state[seq_id].last_n_verified = 0;
+        io_step_active[seq_id]   = 0;
+        io_last_verified[seq_id] = 0;
         if (!a4_armed) {
             return;
         }
@@ -3289,6 +3358,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 ngram_last_step[seq_id] = 0;
             } else {
                 adapt_state[seq_id].on_accept(adapt_cfg, 0, (int32_t) n_accepted);
+                if (io_adapt_cfg.enabled && io_step_active[seq_id]) {
+                    llama_moe_io_telemetry io_after{};
+                    if (llama_moe_get_io_telemetry(params.ctx_tgt, &io_after)) {
+                        const int64_t now_us = ggml_time_us();
+                        common_speculative_io_adaptive_observation obs{};
+                        obs.k_verified      = io_last_verified[seq_id];
+                        obs.n_accepted      = (int32_t) n_accepted;
+                        obs.step_ms         = (now_us > io_step_start_us[seq_id])
+                                ? (float) (now_us - io_step_start_us[seq_id]) / 1000.0f
+                                : 0.0f;
+                        obs.d_unique        = std::max<int64_t>(0, io_after.total_unique - io_step_snap[seq_id].total_unique);
+                        obs.d_miss          = std::max<int64_t>(0, io_after.total_miss   - io_step_snap[seq_id].total_miss);
+                        obs.d_io_ms         = (io_after.total_wait_ns > io_step_snap[seq_id].total_wait_ns)
+                                ? (float) (io_after.total_wait_ns - io_step_snap[seq_id].total_wait_ns) / 1e6f
+                                : 0.0f;
+                        obs.window_width    = io_after.window_width;
+                        obs.window_max_rows = io_after.window_max_rows;
+                        io_adapt_state[seq_id].observe(io_adapt_cfg, obs, io_step_caller_cap[seq_id]);
+                    }
+                    io_step_active[seq_id]   = 0;
+                    io_last_verified[seq_id] = 0;
+                }
             }
         }
         if (!a4_armed) {
@@ -3397,6 +3488,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     name,
                     adapt_len_stats.n_calls, adapt_len_stats.n_truncated,
                     adapt_len_stats.avg_k_selected(), adapt_len_stats.draft_rows_saved_ratio() * 100.0);
+        }
+        if (io_adapt_cfg.enabled) {
+            common_speculative_io_adaptive_stats agg{};
+            for (const auto & st : io_adapt_state) {
+                agg.add_from(st.stats);
+            }
+            if (agg.n_plans > 0) {
+                const auto & s0 = io_adapt_state[0];
+                LOG_INF("statistics %16s: io-adaptive plans=%" PRIu64 " updates=%" PRIu64
+                        " avg_k=%.2f win_clamps=%" PRIu64 " contr=%" PRIu64 " exp=%" PRIu64
+                        " hi_hit=%" PRIu64 " hit=%.1f%% miss1=%.1f t_miss=%.2fms t_base=%.1fms p_geo=%.2f\n",
+                        name,
+                        agg.n_plans, agg.n_updates,
+                        agg.avg_k_planned(), agg.n_win_clamps, agg.n_contractions, agg.n_expansions,
+                        agg.n_high_hit_keeps,
+                        (1.0 - (double) s0.miss_rate_ema) * 100.0,
+                        (double) s0.miss1_ema, (double) s0.t_miss_ema, (double) s0.t_base_ema,
+                        (double) s0.p_geo());
+            }
         }
         if (ngram_cfg.enabled) {
             common_speculative_ngram_stats agg{};
@@ -4610,6 +4720,11 @@ common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
 common_speculative_adaptive_len_config common_speculative_resolve_adaptive_len_config() {
     common_speculative_adaptive_len_config cfg{};
     return common_speculative_adaptive_len_apply_env(cfg);
+}
+
+common_speculative_io_adaptive_config common_speculative_resolve_io_adaptive_config() {
+    common_speculative_io_adaptive_config cfg{};
+    return common_speculative_io_adaptive_apply_env(cfg);
 }
 
 common_speculative_ngram_config common_speculative_resolve_ngram_prematch_config() {

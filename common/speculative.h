@@ -15,6 +15,9 @@ common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
 // Resolve effective intra-step Entropy-Adaptive Verification Length config from LLAMA_SPEC_ADAPTIVE_LEN* env vars.
 common_speculative_adaptive_len_config common_speculative_resolve_adaptive_len_config();
 
+// Resolve effective MoE I/O-Aware Adaptive Speculative Depth (n_max) config from LLAMA_SPEC_IO_ADAPTIVE* env vars.
+common_speculative_io_adaptive_config common_speculative_resolve_io_adaptive_config();
+
 // Resolve effective Zero-Cost Prompt N-gram Pre-Matcher config from LLAMA_SPEC_NGRAM_PREMATCH* env vars.
 common_speculative_ngram_config common_speculative_resolve_ngram_prematch_config();
 

@@ -6087,6 +6087,24 @@ int64_t llama_context::moe_total_miss() const {
     return moe_slots ? moe_slots->total_miss() : 0;
 }
 
+int32_t llama_context::moe_window_max_rows() const {
+    return (moe_slots && moe_slots->decode_window() > 0) ? moe_slots->window_max_rows() : 0;
+}
+
+bool llama_context::moe_get_io_telemetry(llama_moe_io_telemetry * out) const {
+    if (!moe_slots || !out) {
+        return false;
+    }
+    const int32_t win_w = (int32_t) moe_slots->decode_window();
+    out->total_unique      = moe_slots->total_unique();
+    out->total_miss        = moe_slots->total_demand_miss();
+    out->total_wait_ns     = moe_slots->total_wait_ns();
+    out->total_pread_bytes = moe_slots->total_pread_bytes();
+    out->window_width      = win_w;
+    out->window_max_rows   = win_w > 0 ? (int32_t) moe_slots->window_max_rows() : 0;
+    return true;
+}
+
 size_t llama_context::moe_pool_bytes() const {
     return moe_slots ? moe_slots->pool_bytes() : 0;
 }
@@ -6977,6 +6995,14 @@ int64_t llama_moe_total_unique(const llama_context * ctx) {
 
 int64_t llama_moe_total_miss(const llama_context * ctx) {
     return ctx ? ctx->moe_total_miss() : 0;
+}
+
+int32_t llama_moe_window_max_rows(const llama_context * ctx) {
+    return ctx ? ctx->moe_window_max_rows() : 0;
+}
+
+bool llama_moe_get_io_telemetry(const llama_context * ctx, struct llama_moe_io_telemetry * out) {
+    return ctx ? ctx->moe_get_io_telemetry(out) : false;
 }
 
 size_t llama_moe_pool_bytes(const llama_context * ctx) {

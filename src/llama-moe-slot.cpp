@@ -1978,6 +1978,19 @@ int64_t llama_moe_slot_runtime::total_miss() const {
     return (int64_t) pimpl->stats.n_miss.load(std::memory_order_relaxed);
 }
 
+int64_t llama_moe_slot_runtime::total_demand_miss() const {
+    return (int64_t) pimpl->demand_miss_sum.load(std::memory_order_relaxed);
+}
+
+int64_t llama_moe_slot_runtime::total_wait_ns() const {
+    return pimpl->install_ns.load(std::memory_order_relaxed) +
+           pimpl->lookahead.n_wait_ns.load(std::memory_order_relaxed);
+}
+
+int64_t llama_moe_slot_runtime::total_pread_bytes() const {
+    return (int64_t) pimpl->stats.n_bytes.load(std::memory_order_relaxed);
+}
+
 size_t llama_moe_slot_runtime::pool_bytes() const {
     if (pimpl->global_slots) {
         std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
@@ -3511,6 +3524,7 @@ void llama_moe_slot_runtime::impl::process_prefill_split(
     prefill_split_phase_a_slots.fetch_add(cnt_a, std::memory_order_relaxed);
     prefill_split_phase_b_slots.fetch_add(cnt_b, std::memory_order_relaxed);
     bank_miss += (uint64_t) n_miss;
+    demand_miss_sum.fetch_add((uint64_t) n_miss, std::memory_order_relaxed);
 
     if (phase_b_states.size() < layers.size()) {
         phase_b_states.resize(layers.size());
@@ -3689,6 +3703,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         slots[i] = experts[i];
     }
     bank_miss += (uint64_t) n_miss;
+    demand_miss_sum.fetch_add((uint64_t) n_miss, std::memory_order_relaxed);
     install_ns.fetch_add(wait_ns, std::memory_order_relaxed);
 
     safe_slots.commit(slots);
@@ -4626,6 +4641,7 @@ void llama_moe_slot_runtime::impl::process_record_and_log_layer(
     const int n_used = (int) expert_ids->ne[0];
     const int n_miss = (int) pending.size();
     const int n_hit = n_unique - n_miss;
+    demand_miss_sum.fetch_add((uint64_t) n_miss, std::memory_order_relaxed);
     // Count every layer and batch, including multi-token draft verification.
     // Periodic ubatch diagnostics sample batches and cannot establish this rate.
     if (window_mode) {

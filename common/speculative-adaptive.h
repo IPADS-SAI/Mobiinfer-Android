@@ -558,3 +558,430 @@ inline common_speculative_adaptive_len_decision common_speculative_adaptive_len_
     dec.truncated        = (best_k < k_cap);
     return dec;
 }
+
+// -----------------------------------------------------------------------------
+// I/O-Aware Online Adaptive Speculative Depth (n_max) Controller for MoE Decode
+// -----------------------------------------------------------------------------
+//
+// In low-RAM MoE decode regimes (e.g., W=32..64 slots/layer, 60%-88% hit rate),
+// verifying k draft tokens (m = k + 1 rows) widens the per-layer union of unique
+// experts as ~m^gamma (gamma ~ 0.85), multiplying Flash I/O misses by 2x-4x.
+// Furthermore, whenever m = k + 1 exceeds the MoE decode window capacity bound
+// `window_max_rows`, the entire verify batch falls back to cold bank mode (0%
+// decode-window reuse, 2x+ step latency cliff).
+//
+// This controller maximizes predicted steady-state token throughput:
+//     TPS(k) = E[AL(k)] / T_step(k)
+// where:
+//   - Hard window safety cap: when decode window is active (window_width > 0 &&
+//     window_max_rows > 0), k <= max(0, window_max_rows - 1).
+//   - E[AL(k)] = 1 + sum_{j=1..k} prod_{i=0..j-1} p_hat_i, estimated online from
+//     per-position conditional survival EWMA + unbiased censored-geometric rate
+//     (trials = min(n_acc + 1, k_ver)).
+//   - T_step(k) = T_base * (1 + c_row * k + I[k>0] * c_draft)
+//               + miss1_ema * (k + 1)^miss_exp * t_miss_ema
+//   - High-hit-rate bypass: when hit_rate >= high_hit_bypass (default 0.94) and
+//     io_frac <= high_hit_max_io_frac (default 0.15), keeps full k = k_eff_max
+//     for zero regression in DRAM-resident regimes (e.g., W >= 128).
+//
+// Key invariants:
+//   - 100% mathematically lossless: only adjusts draft depth k; never prunes
+//     experts or alters target verification / sampling.
+//   - Zero heap allocations, < 1 us per step, no-op when MoE telemetry is absent.
+//   - Controlled via LLAMA_SPEC_IO_ADAPTIVE (default ON = 1; set 0 for A/B OFF).
+
+static constexpr int32_t COMMON_SPEC_IO_ADAPTIVE_MAX_K = 16;
+
+struct common_speculative_io_adaptive_config {
+    bool    enabled              = true;   // LLAMA_SPEC_IO_ADAPTIVE (default ON for MoE decode)
+    bool    win_cap_enabled      = true;   // LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP (hard cap <= window_max_rows-1)
+    int32_t min_draft            = 1;      // LLAMA_SPEC_IO_ADAPTIVE_MIN (floor when window_max_rows >= 2)
+    float   hysteresis           = 0.04f;  // LLAMA_SPEC_IO_ADAPTIVE_HYST (min relative TPS gain to change k)
+    float   jump_gain_thresh     = 0.15f;  // relative TPS gain above which k jumps directly (skips 1-step ramp)
+    int32_t cooldown_steps       = 2;      // minimum steps between non-urgent k adjustments
+    float   high_hit_bypass      = 0.94f;  // LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT (keep full k when hit_rate >= this)
+    float   high_hit_max_io_frac = 0.15f;  // and I/O wait fraction <= this
+    float   miss_exp             = 0.85f;  // LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP (misses(m) ~ miss1 * m^gamma)
+    float   row_compute_frac     = 0.05f;  // marginal HTP compute cost per extra verify row relative to T_base
+    float   draft_overhead_frac  = 0.12f;  // draft forward-pass cost relative to T_base (charged for k > 0)
+    float   ema_alpha            = 0.25f;  // EWMA smoothing for timing / I/O counters
+};
+
+inline common_speculative_io_adaptive_config common_speculative_io_adaptive_apply_env(
+        common_speculative_io_adaptive_config cfg) {
+    if (const char * v = std::getenv("LLAMA_SPEC_IO_ADAPTIVE"); v != nullptr && *v != '\0') {
+        cfg.enabled = common_speculative_adaptive_parse_bool_env(v, cfg.enabled);
+    }
+    if (const char * v = std::getenv("LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP"); v != nullptr && *v != '\0') {
+        cfg.win_cap_enabled = common_speculative_adaptive_parse_bool_env(v, cfg.win_cap_enabled);
+    }
+    int32_t iv = 0;
+    if (common_speculative_adaptive_parse_i32_env(std::getenv("LLAMA_SPEC_IO_ADAPTIVE_MIN"), iv) && iv >= 0) {
+        cfg.min_draft = std::clamp<int32_t>(iv, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+    }
+    if (common_speculative_adaptive_parse_i32_env(std::getenv("LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN"), iv) && iv >= 0) {
+        cfg.cooldown_steps = std::clamp<int32_t>(iv, 0, 32);
+    }
+    float fv = 0.0f;
+    if (common_speculative_adaptive_parse_f32_env(std::getenv("LLAMA_SPEC_IO_ADAPTIVE_HYST"), fv) &&
+        fv >= 0.0f && fv <= 0.50f) {
+        cfg.hysteresis = fv;
+    }
+    if (common_speculative_adaptive_parse_f32_env(std::getenv("LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT"), fv) &&
+        fv >= 0.50f && fv <= 1.0f) {
+        cfg.high_hit_bypass = fv;
+    }
+    if (common_speculative_adaptive_parse_f32_env(std::getenv("LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP"), fv) &&
+        fv >= 0.20f && fv <= 1.50f) {
+        cfg.miss_exp = fv;
+    }
+    return cfg;
+}
+
+struct common_speculative_io_adaptive_observation {
+    int32_t k_verified      = 0;     // draft tokens actually verified (m = k_verified + 1 rows)
+    int32_t n_accepted      = 0;     // draft tokens accepted in [0, k_verified]
+    float   step_ms         = 0.0f;  // wall latency of draft + verify step (ms)
+    int64_t d_unique        = 0;     // delta MoE unique expert requests during step
+    int64_t d_miss          = 0;     // delta MoE demand expert misses during step
+    float   d_io_ms         = 0.0f;  // delta MoE wait/install wall latency (ms)
+    int32_t window_width    = 0;     // current decode window slots/layer (0 if bank-only)
+    int32_t window_max_rows = 0;     // decode window row capacity limit (0 if no window)
+};
+
+struct common_speculative_io_adaptive_stats {
+    uint64_t n_plans          = 0;
+    uint64_t n_updates        = 0;
+    uint64_t n_win_clamps     = 0;
+    uint64_t n_contractions   = 0;
+    uint64_t n_expansions     = 0;
+    uint64_t n_high_hit_keeps = 0;
+    uint64_t sum_k_planned    = 0;
+
+    void add_from(const common_speculative_io_adaptive_stats & o) {
+        n_plans          += o.n_plans;
+        n_updates        += o.n_updates;
+        n_win_clamps     += o.n_win_clamps;
+        n_contractions   += o.n_contractions;
+        n_expansions     += o.n_expansions;
+        n_high_hit_keeps += o.n_high_hit_keeps;
+        sum_k_planned    += o.sum_k_planned;
+    }
+
+    double avg_k_planned() const {
+        return n_plans > 0 ? static_cast<double>(sum_k_planned) / static_cast<double>(n_plans) : 0.0;
+    }
+};
+
+struct common_speculative_io_adaptive_state {
+    int32_t k_cur            = -1;     // -1 = uninitialized (follows caller cap on step 0)
+    int32_t steps_since_chg  = 0;
+    int32_t last_k_cap       = 0;
+
+    // Online acceptance probability estimators
+    float   acc_succ_ema     = 0.65f;
+    float   acc_trials_ema   = 1.00f;
+    float   p_pos_num[COMMON_SPEC_IO_ADAPTIVE_MAX_K] = {};
+    float   p_pos_den[COMMON_SPEC_IO_ADAPTIVE_MAX_K] = {};
+
+    // Online MoE I/O & compute latency estimators
+    bool    has_io_sample    = false;
+    float   miss1_ema        = 0.0f;   // 1-row equivalent demand misses per step
+    float   miss_rate_ema    = 0.0f;   // d_demand_miss / d_unique
+    float   t_miss_ema       = 0.65f;  // wall ms per demand expert miss
+    float   t_base_ema       = 65.0f;  // 1-row non-I/O compute+RPC latency (ms)
+    float   io_frac_ema      = 0.0f;   // d_io_ms / step_ms
+
+    // Direct per-k observed step wall-latency EWMA (captures non-monotonic hardware dispatch
+    // cliffs such as HVX vs HMX row thresholds without requiring SoC-specific tables).
+    float   obs_step_ms_ema[COMMON_SPEC_IO_ADAPTIVE_MAX_K + 1] = {};
+    uint32_t obs_step_cnt  [COMMON_SPEC_IO_ADAPTIVE_MAX_K + 1] = {};
+
+    common_speculative_io_adaptive_stats stats;
+
+    void reset() {
+        k_cur           = -1;
+        steps_since_chg = 0;
+        last_k_cap      = 0;
+        acc_succ_ema    = 0.65f;
+        acc_trials_ema  = 1.00f;
+        for (int32_t i = 0; i < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++i) {
+            p_pos_num[i] = 0.0f;
+            p_pos_den[i] = 0.0f;
+        }
+        has_io_sample   = false;
+        miss1_ema       = 0.0f;
+        miss_rate_ema   = 0.0f;
+        t_miss_ema      = 0.65f;
+        t_base_ema      = 65.0f;
+        io_frac_ema     = 0.0f;
+        for (int32_t i = 0; i <= COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++i) {
+            obs_step_ms_ema[i] = 0.0f;
+            obs_step_cnt[i]    = 0;
+        }
+        stats           = {};
+    }
+
+    static int32_t compute_win_cap(
+            const common_speculative_io_adaptive_config & cfg,
+            int32_t caller_n_max,
+            int32_t window_width,
+            int32_t window_max_rows) {
+        const int32_t cap = std::clamp<int32_t>(caller_n_max, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        if (!cfg.win_cap_enabled || window_width <= 0 || window_max_rows <= 0) {
+            return cap;
+        }
+        const int32_t k_win = std::max<int32_t>(0, window_max_rows - 1);
+        return std::min<int32_t>(cap, k_win);
+    }
+
+    float p_geo() const {
+        if (acc_trials_ema <= 1e-4f) {
+            return 0.65f;
+        }
+        return std::clamp(acc_succ_ema / acc_trials_ema, 0.05f, 0.96f);
+    }
+
+    float predict_eal(int32_t k) const {
+        if (k <= 0) {
+            return 1.0f;
+        }
+        const int32_t klim = std::min<int32_t>(k, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        const float pg = p_geo();
+        constexpr float kPriorWeight = 1.25f;
+        constexpr float kTailDecay   = 0.92f;
+        float eal  = 1.0f;
+        float surv = 1.0f;
+        int32_t untested_depth = 0;
+        for (int32_t j = 0; j < klim; ++j) {
+            float p_prior = pg;
+            if (p_pos_den[j] < 0.5f) {
+                ++untested_depth;
+                if (untested_depth > 1) {
+                    p_prior *= std::pow(kTailDecay, static_cast<float>(untested_depth - 1));
+                }
+            } else {
+                untested_depth = 0;
+            }
+            const float pj = std::clamp(
+                    (p_pos_num[j] + kPriorWeight * p_prior) / (p_pos_den[j] + kPriorWeight),
+                    0.02f, 0.98f);
+            surv *= pj;
+            eal  += surv;
+        }
+        return eal;
+    }
+
+    float predict_step_ms(const common_speculative_io_adaptive_config & cfg, int32_t k) const {
+        const int32_t kk = std::clamp<int32_t>(k, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        const float m = static_cast<float>(kk + 1);
+        const float comp_mult = 1.0f
+                + cfg.row_compute_frac * static_cast<float>(kk)
+                + (kk > 0 ? cfg.draft_overhead_frac : 0.0f);
+        const float t_comp = std::max(5.0f, t_base_ema) * comp_mult;
+        const float t_io   = std::max(0.0f, miss1_ema)
+                * std::pow(m, cfg.miss_exp)
+                * std::clamp(t_miss_ema, 0.05f, 8.0f);
+        const float t_model = std::max(1.0f, t_comp + t_io);
+        const uint32_t cnt = obs_step_cnt[kk];
+        if (cnt > 0 && obs_step_ms_ema[kk] >= 1.0f) {
+            const float w = std::min(0.85f, static_cast<float>(cnt) / static_cast<float>(cnt + 1u));
+            return std::max(1.0f, (1.0f - w) * t_model + w * obs_step_ms_ema[kk]);
+        }
+        return t_model;
+    }
+
+    float predict_tps(const common_speculative_io_adaptive_config & cfg, int32_t k) const {
+        return predict_eal(k) / predict_step_ms(cfg, k);
+    }
+
+    int32_t plan_k(
+            const common_speculative_io_adaptive_config & cfg,
+            int32_t caller_n_max,
+            int32_t window_width,
+            int32_t window_max_rows) {
+        const int32_t cap_raw = std::clamp<int32_t>(caller_n_max, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        if (!cfg.enabled || cap_raw <= 0) {
+            return cap_raw;
+        }
+
+        const int32_t k_eff_max = compute_win_cap(cfg, cap_raw, window_width, window_max_rows);
+        if (k_eff_max < cap_raw) {
+            ++stats.n_win_clamps;
+        }
+        last_k_cap = k_eff_max;
+
+        int32_t k_out = k_eff_max;
+        if (k_eff_max == 0) {
+            k_out = 0;
+        } else if (k_cur >= 0) {
+            const int32_t k_lo = std::min<int32_t>(std::max<int32_t>(0, cfg.min_draft), k_eff_max);
+            k_out = std::clamp<int32_t>(k_cur, k_lo, k_eff_max);
+        } else {
+            // Cold start: start at window-safe ceiling so step 0 never hits the bank-mode cliff.
+            k_cur = k_eff_max;
+            k_out = k_eff_max;
+        }
+
+        ++stats.n_plans;
+        stats.sum_k_planned += static_cast<uint64_t>(std::max<int32_t>(0, k_out));
+        return k_out;
+    }
+
+    void observe(
+            const common_speculative_io_adaptive_config & cfg,
+            const common_speculative_io_adaptive_observation & obs,
+            int32_t caller_n_max) {
+        if (!cfg.enabled || caller_n_max <= 0) {
+            return;
+        }
+
+        const int32_t k_eff_max = compute_win_cap(cfg, caller_n_max, obs.window_width, obs.window_max_rows);
+        const int32_t k_lo      = (k_eff_max == 0) ? 0 : std::min<int32_t>(std::max<int32_t>(0, cfg.min_draft), k_eff_max);
+        if (k_cur < 0) {
+            k_cur = k_eff_max;
+        }
+
+        // 1. Update acceptance estimators (censored-geometric + per-position conditional survival).
+        const int32_t kv = std::clamp<int32_t>(obs.k_verified, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
+        if (kv > 0) {
+            const int32_t na     = std::clamp<int32_t>(obs.n_accepted, 0, kv);
+            const int32_t trials = std::min<int32_t>(na + 1, kv);
+            constexpr float kAccDecay = 0.85f;
+            acc_succ_ema   = kAccDecay * acc_succ_ema   + static_cast<float>(na);
+            acc_trials_ema = kAccDecay * acc_trials_ema + static_cast<float>(trials);
+
+            const float pg_now = p_geo();
+            // Decay tested positions quickly (~8 steps); decay untested tail positions slowly so
+            // steady prose remembers low tail survival without thrashing, unless p_geo surged
+            // (prose -> code transition) in which case fade stale tail quickly for prompt recovery.
+            const float untested_decay = (pg_now >= 0.72f) ? 0.75f : 0.96f;
+            for (int32_t j = 0; j < COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++j) {
+                const float d = (j < kv) ? 0.88f : untested_decay;
+                p_pos_num[j] *= d;
+                p_pos_den[j] *= d;
+            }
+            const int32_t n_tested = std::min<int32_t>(na + 1, kv);
+            for (int32_t j = 0; j < n_tested; ++j) {
+                if (j < na) {
+                    p_pos_num[j] += 1.0f;
+                }
+                p_pos_den[j] += 1.0f;
+            }
+        }
+
+        // 2. Update MoE I/O & compute latency EWMAs.
+        const float m = static_cast<float>(kv + 1);
+        const float alpha = std::clamp(cfg.ema_alpha, 0.05f, 0.80f);
+        const bool valid_moe = obs.d_unique >= 8 && obs.d_miss >= 0;
+        const bool valid_ms  = std::isfinite(obs.step_ms) && obs.step_ms >= 2.0f && obs.step_ms <= 10000.0f;
+        const float io_ms    = (std::isfinite(obs.d_io_ms) && obs.d_io_ms >= 0.0f) ? obs.d_io_ms : 0.0f;
+
+        if (valid_moe) {
+            const float mr = std::clamp(
+                    static_cast<float>(obs.d_miss) / static_cast<float>(obs.d_unique), 0.0f, 1.0f);
+            const float m1 = static_cast<float>(obs.d_miss) / std::pow(m, cfg.miss_exp);
+            if (!has_io_sample) {
+                miss_rate_ema = mr;
+                miss1_ema     = m1;
+            } else {
+                miss_rate_ema = (1.0f - alpha) * miss_rate_ema + alpha * mr;
+                miss1_ema     = (1.0f - alpha) * miss1_ema     + alpha * m1;
+            }
+            if (obs.d_miss >= 4 && io_ms > 0.1f) {
+                const float tm = std::clamp(io_ms / static_cast<float>(obs.d_miss), 0.05f, 8.0f);
+                t_miss_ema = has_io_sample ? ((1.0f - alpha) * t_miss_ema + alpha * tm) : tm;
+            }
+            if (valid_ms) {
+                const float io_f = std::clamp(io_ms / obs.step_ms, 0.0f, 0.98f);
+                const float comp_mult = 1.0f
+                        + cfg.row_compute_frac * static_cast<float>(kv)
+                        + (kv > 0 ? cfg.draft_overhead_frac : 0.0f);
+                const float t_comp_obs = std::max(5.0f, obs.step_ms - io_ms);
+                const float tb = std::clamp(t_comp_obs / comp_mult, 5.0f, 2000.0f);
+                if (!has_io_sample) {
+                    io_frac_ema = io_f;
+                    t_base_ema  = tb;
+                } else {
+                    io_frac_ema = (1.0f - alpha) * io_frac_ema + alpha * io_f;
+                    t_base_ema  = (1.0f - alpha) * t_base_ema  + alpha * tb;
+                }
+            }
+            has_io_sample = true;
+        }
+        if (valid_ms && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
+            if (obs_step_cnt[kv] == 0) {
+                obs_step_ms_ema[kv] = obs.step_ms;
+            } else {
+                obs_step_ms_ema[kv] = (1.0f - alpha) * obs_step_ms_ema[kv] + alpha * obs.step_ms;
+            }
+            ++obs_step_cnt[kv];
+        }
+
+        ++stats.n_updates;
+        ++steps_since_chg;
+
+        // Hard safety clamp takes immediate effect regardless of cooldown/warmup.
+        if (k_cur > k_eff_max) {
+            k_cur = k_eff_max;
+            steps_since_chg = 0;
+            ++stats.n_contractions;
+            return;
+        }
+        if (k_eff_max == 0 || !has_io_sample || stats.n_updates < 2) {
+            return;
+        }
+
+        // 3. High-hit-rate bypass: when MoE cache is DRAM-resident, hold full k_eff_max (zero regression).
+        const float hit_rate = 1.0f - miss_rate_ema;
+        int32_t k_best = k_cur;
+        bool high_hit_bypass = false;
+        if (hit_rate >= cfg.high_hit_bypass && io_frac_ema <= cfg.high_hit_max_io_frac) {
+            k_best = k_eff_max;
+            high_hit_bypass = true;
+            ++stats.n_high_hit_keeps;
+        } else {
+            float best_tps = -1.0f;
+            for (int32_t k = k_lo; k <= k_eff_max; ++k) {
+                const float tps = predict_tps(cfg, k);
+                if (best_tps < 0.0f || tps > best_tps + 1e-7f) {
+                    best_tps = tps;
+                    k_best   = k;
+                }
+            }
+        }
+
+        if (k_best == k_cur) {
+            return;
+        }
+
+        const float tps_cur  = predict_tps(cfg, k_cur);
+        const float tps_best = predict_tps(cfg, k_best);
+        const float rel_gain = (tps_cur > 1e-7f) ? ((tps_best - tps_cur) / tps_cur) : 0.0f;
+
+        if (!high_hit_bypass && rel_gain < cfg.hysteresis) {
+            return;
+        }
+
+        const bool urgent_jump = high_hit_bypass || (rel_gain >= cfg.jump_gain_thresh);
+        if (!urgent_jump && steps_since_chg < cfg.cooldown_steps) {
+            return;
+        }
+
+        const int32_t prev_k = k_cur;
+        if (urgent_jump) {
+            k_cur = k_best;
+        } else {
+            k_cur = (k_best > k_cur) ? (k_cur + 1) : (k_cur - 1);
+        }
+        k_cur = std::clamp<int32_t>(k_cur, k_lo, k_eff_max);
+        if (k_cur != prev_k) {
+            steps_since_chg = 0;
+            if (k_cur < prev_k) {
+                ++stats.n_contractions;
+            } else {
+                ++stats.n_expansions;
+            }
+        }
+    }
+};
