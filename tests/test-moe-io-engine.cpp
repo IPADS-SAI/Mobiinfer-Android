@@ -10,16 +10,20 @@
 #endif
 
 #include "llama-moe-io-timing.h"
+#include "llama-moe-crc-cache.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -323,11 +327,274 @@ static void test_mt_splits_and_slice_scatter() {
     CHECK(std::memcmp(d2.data(), src.data() + d0.size() + d1.size(), d2.size()) == 0);
 }
 
+static uint32_t test_crc32_update(uint32_t crc, const void * data, size_t len) {
+    const uint8_t * p = (const uint8_t *) data;
+    uint32_t c = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) {
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t) (-(int32_t) (c & 1u)));
+        }
+    }
+    return ~c;
+}
+
+static void test_demand_gate_and_chunk_steal_policy() {
+    // 1. Demand-priority gate unblocks mt_split / chunk_steal when lookahead is paused.
+    //    (window_mode=true, lookahead=true, demand_gate=false) -> bg prefetch active
+    CHECK(llama_moe_bg_prefetch_active(true, true, false, false) == true);
+    //    (window_mode=true, lookahead=true, demand_gate=true) -> paused by demand gate -> NOT active
+    CHECK(llama_moe_bg_prefetch_active(true, true, true, false) == false);
+    //    (window_mode=true, lookahead=false, demand_gate=false) -> NOT active
+    CHECK(llama_moe_bg_prefetch_active(true, false, false, true) == false);
+    //    (window_mode=false, prefill_prefetch=true) -> follows prefill_prefetch
+    CHECK(llama_moe_bg_prefetch_active(false, false, true, true) == true);
+    CHECK(llama_moe_bg_prefetch_active(false, true, false, false) == false);
+
+    // 2. LLAMA_MOE_IO_CHUNK_STEAL env parser
+    CHECK(llama_moe_parse_chunk_steal_mode(nullptr) == 1);
+    CHECK(llama_moe_parse_chunk_steal_mode("") == 1);
+    CHECK(llama_moe_parse_chunk_steal_mode("0") == 0);
+    CHECK(llama_moe_parse_chunk_steal_mode("false") == 0);
+    CHECK(llama_moe_parse_chunk_steal_mode("off") == 0);
+    CHECK(llama_moe_parse_chunk_steal_mode("1") == 1);
+    CHECK(llama_moe_parse_chunk_steal_mode("true") == 1);
+    CHECK(llama_moe_parse_chunk_steal_mode("on") == 1);
+    CHECK(llama_moe_parse_chunk_steal_mode("2") == 2);
+    CHECK(llama_moe_parse_chunk_steal_mode("99") == 2);   // clamped to 2
+    CHECK(llama_moe_parse_chunk_steal_mode("-3") == 0);   // clamped to 0
+    CHECK(llama_moe_parse_chunk_steal_mode("bogus") == 1); // fallback default 1
+
+    // 3. Per-expert chunk split sizing across Q2_K/Q4_K sizes & miss counts
+    CHECK(llama_moe_compute_chunk_steal_splits(1, 3, 1024u * 1024u) == 1);          // single thread
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 0, 1024u * 1024u) == 1);          // 0 units
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 17, 1024u * 1024u) == 1);         // > max_units (16)
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 3, 384u * 1024u) == 1);           // < 480 KiB
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 3, 1024u * 1024u + 64u) == 1);    // non-4K aligned
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 3, 512u * 1024u) == 2);           // 512 KiB -> 2 x 256 KiB
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 3, 768u * 1024u) == 3);           // 768 KiB -> 3 x 256 KiB
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 1, 1008u * 1024u) == 4);          // Q2_K 1008 KiB -> 4 x 252 KiB
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 1, 1024u * 1024u) == 4);          // Q2_K 1024 KiB -> 4 x 256 KiB
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 5, 1024u * 1024u) == 4);          // Q2_K n_miss=5 -> 20 chunks
+    CHECK(llama_moe_compute_chunk_steal_splits(4, 16, 1920u * 1024u) == 4);         // Q4_K 1.88 MiB -> 4 x 480 KiB
+    CHECK(llama_moe_compute_chunk_steal_splits(2, 3, 1920u * 1024u) == 2);          // capped by 2 threads
+}
+
+static void test_chunk_steal_multithreaded_parity_and_crc() {
+    // Create a 10 MiB temp file containing 10 distinct 1 MiB experts (Q2_K stride)
+    char tmpl[] = "/tmp/test-moe-chunk-steal-XXXXXX";
+    const int fd_rw = mkstemp(tmpl);
+    CHECK(fd_rw >= 0);
+    if (fd_rw < 0) return;
+
+    const size_t n_experts_file = 10;
+    const size_t stride = 1024u * 1024u; // 1 MiB (4K aligned)
+    const size_t file_size = n_experts_file * stride;
+    std::vector<uint8_t> ref(file_size);
+    std::vector<uint32_t> expected_crc(n_experts_file, 0);
+    for (size_t e = 0; e < n_experts_file; ++e) {
+        uint8_t * base = ref.data() + e * stride;
+        for (size_t i = 0; i < stride; ++i) {
+            base[i] = (uint8_t) ((i * 131u + (e + 1u) * 53u + (i >> 10) * 19u) & 0xFFu);
+        }
+        expected_crc[e] = test_crc32_update(0, base, stride);
+    }
+    size_t written = 0;
+    while (written < file_size) {
+        const ssize_t w = write(fd_rw, ref.data() + written, file_size - written);
+        CHECK(w > 0);
+        if (w <= 0) break;
+        written += (size_t) w;
+    }
+    CHECK(written == file_size);
+    close(fd_rw);
+
+    int fd = -1;
+#ifdef O_DIRECT
+    fd = open(tmpl, O_RDONLY | O_CLOEXEC | O_DIRECT);
+#endif
+    if (fd < 0) {
+        fd = open(tmpl, O_RDONLY | O_CLOEXEC);
+    }
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        unlink(tmpl);
+        return;
+    }
+
+    auto launch_threads = [](int n_workers, const auto & worker_fn) -> bool {
+        std::vector<std::thread> threads;
+        threads.reserve((size_t) n_workers);
+        for (int t = 0; t < n_workers; ++t) {
+            threads.emplace_back([&]() { worker_fn(); });
+        }
+        for (auto & t : threads) t.join();
+        return true;
+    };
+    auto on_pread_err = [](size_t at, ssize_t r, int err) {
+        throw std::runtime_error("pread failed at " + std::to_string(at) +
+                                 " r=" + std::to_string(r) + " err=" + std::to_string(err));
+    };
+
+    // Non-uniform 3-family iov split summing to exactly 1 MiB
+    const size_t s0 = 333333;
+    const size_t s1 = 444444;
+    const size_t s2 = stride - s0 - s1;
+
+    llama_moe::verified_crc_bitmap crc_bmp;
+    crc_bmp.init(1, (int32_t) n_experts_file);
+
+    // 1. Exact scatter parity + completion barrier firing exactly once for n_miss = 1, 2, 3, 5, 6, 7, 9
+    for (size_t n_miss : { (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 5, (size_t) 6, (size_t) 7, (size_t) 9 }) {
+        std::vector<std::vector<uint8_t>> b0(n_miss), b1(n_miss), b2(n_miss);
+        std::vector<struct iovec> iovs(n_miss * 3);
+        std::vector<llama_moe_chunk_unit_desc> descs(n_miss);
+        for (size_t u = 0; u < n_miss; ++u) {
+            b0[u].assign(s0, 0xAA);
+            b1[u].assign(s1, 0xBB);
+            b2[u].assign(s2, 0xCC);
+            iovs[u * 3 + 0] = { b0[u].data(), s0 };
+            iovs[u * 3 + 1] = { b1[u].data(), s1 };
+            iovs[u * 3 + 2] = { b2[u].data(), s2 };
+            descs[u] = { fd, u * stride, stride, &iovs[u * 3], 3 };
+        }
+
+        const int splits = llama_moe_compute_chunk_steal_splits(4, n_miss, stride);
+        CHECK(splits == 4);
+        std::vector<llama_moe_chunk_task> tasks;
+        std::vector<int> unit_chunks;
+        const size_t total_chunks = llama_moe_build_chunk_tasks(
+            descs.data(), n_miss, splits, tasks, unit_chunks);
+        CHECK(total_chunks == n_miss * 4u);
+
+        auto complete_cnt = std::unique_ptr<std::atomic<int>[]>(new std::atomic<int>[n_miss]);
+        auto error_cnt    = std::unique_ptr<std::atomic<int>[]>(new std::atomic<int>[n_miss]);
+        for (size_t u = 0; u < n_miss; ++u) {
+            complete_cnt[u].store(0, std::memory_order_relaxed);
+            error_cnt[u].store(0, std::memory_order_relaxed);
+        }
+        std::atomic<int> crc_computed{0};
+        std::atomic<int> crc_skipped{0};
+
+        std::vector<llama_moe_io_span_timing> chunk_io;
+        std::vector<std::exception_ptr> unit_errs;
+        const bool ok = llama_moe_run_chunk_steal(
+            descs.data(), n_miss, tasks, unit_chunks, 4,
+            launch_threads,
+            on_pread_err,
+            [&](size_t u) {
+                complete_cnt[u].fetch_add(1, std::memory_order_relaxed);
+                if (!crc_bmp.is_verified(0, (int32_t) u)) {
+                    uint32_t crc = 0;
+                    for (int f = 0; f < 3; ++f) {
+                        crc = test_crc32_update(crc, iovs[u * 3 + (size_t) f].iov_base,
+                                                iovs[u * 3 + (size_t) f].iov_len);
+                    }
+                    if (crc != expected_crc[u]) {
+                        throw std::runtime_error("unexpected CRC mismatch");
+                    }
+                    crc_bmp.mark_verified(0, (int32_t) u);
+                    crc_computed.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    crc_skipped.fetch_add(1, std::memory_order_relaxed);
+                }
+            },
+            [&](size_t u, std::exception_ptr) {
+                error_cnt[u].fetch_add(1, std::memory_order_relaxed);
+            },
+            chunk_io, unit_errs);
+        CHECK(ok);
+        for (size_t u = 0; u < n_miss; ++u) {
+            CHECK(!unit_errs[u]);
+            CHECK(complete_cnt[u].load() == 1);
+            CHECK(error_cnt[u].load() == 0);
+            const uint8_t * exp_base = ref.data() + u * stride;
+            CHECK(std::memcmp(b0[u].data(), exp_base, s0) == 0);
+            CHECK(std::memcmp(b1[u].data(), exp_base + s0, s1) == 0);
+            CHECK(std::memcmp(b2[u].data(), exp_base + s0 + s1, s2) == 0);
+        }
+        // Verify CRC verified-once bitmap works across waves:
+        // On n_miss=1 -> 1 computed; on n_miss=9 -> experts 0..6 already verified (7 skipped, 2 computed).
+        if (n_miss == 1) {
+            CHECK(crc_computed.load() == 1 && crc_skipped.load() == 0);
+        } else if (n_miss == 9) {
+            CHECK(crc_computed.load() == 2 && crc_skipped.load() == 7);
+        }
+    }
+
+    // 2. CRC32 corruption catch + pread error + exception unwind cleanup
+    {
+        const size_t n_miss = 3;
+        std::vector<std::vector<uint8_t>> bufs(n_miss);
+        std::vector<struct iovec> iovs(n_miss);
+        std::vector<llama_moe_chunk_unit_desc> descs(n_miss);
+        for (size_t u = 0; u < n_miss; ++u) {
+            bufs[u].assign(stride, 0);
+            iovs[u] = { bufs[u].data(), stride };
+            // Unit 0: healthy; Unit 1: healthy read but forced CRC mismatch; Unit 2: out-of-range EOF pread error
+            const size_t off = (u == 2) ? (n_experts_file + 2u) * stride : u * stride;
+            descs[u] = { fd, off, stride, &iovs[u], 1 };
+        }
+        std::vector<llama_moe_chunk_task> tasks;
+        std::vector<int> unit_chunks;
+        CHECK(llama_moe_build_chunk_tasks(descs.data(), n_miss, 4, tasks, unit_chunks) == 12u);
+
+        auto complete_cnt = std::unique_ptr<std::atomic<int>[]>(new std::atomic<int>[n_miss]);
+        auto error_cnt    = std::unique_ptr<std::atomic<int>[]>(new std::atomic<int>[n_miss]);
+        for (size_t u = 0; u < n_miss; ++u) {
+            complete_cnt[u].store(0, std::memory_order_relaxed);
+            error_cnt[u].store(0, std::memory_order_relaxed);
+        }
+
+        std::vector<llama_moe_io_span_timing> chunk_io;
+        std::vector<std::exception_ptr> unit_errs;
+        const bool ok = llama_moe_run_chunk_steal(
+            descs.data(), n_miss, tasks, unit_chunks, 4,
+            launch_threads,
+            on_pread_err,
+            [&](size_t u) {
+                complete_cnt[u].fetch_add(1, std::memory_order_relaxed);
+                uint32_t crc = test_crc32_update(0, bufs[u].data(), stride);
+                uint32_t want = expected_crc[u];
+                if (u == 1) {
+                    want ^= 0xDEADBEEFu; // simulate corruption on unit 1
+                }
+                if (crc != want) {
+                    throw std::runtime_error("MoE expert CRC mismatch");
+                }
+            },
+            [&](size_t u, std::exception_ptr eptr) {
+                CHECK((bool) eptr);
+                error_cnt[u].fetch_add(1, std::memory_order_relaxed);
+            },
+            chunk_io, unit_errs);
+        CHECK(ok);
+        // Unit 0: succeeded cleanly
+        CHECK(!unit_errs[0]);
+        CHECK(complete_cnt[0].load() == 1);
+        CHECK(error_cnt[0].load() == 0);
+        CHECK(std::memcmp(bufs[0].data(), ref.data(), stride) == 0);
+        // Unit 1: CRC mismatch caught in on_unit_complete -> on_unit_error called exactly once
+        CHECK((bool) unit_errs[1]);
+        CHECK(complete_cnt[1].load() == 1);
+        CHECK(error_cnt[1].load() == 1);
+        // Unit 2: pread EOF error -> on_unit_complete skipped, on_unit_error called exactly once
+        CHECK((bool) unit_errs[2]);
+        CHECK(complete_cnt[2].load() == 0);
+        CHECK(error_cnt[2].load() == 1);
+    }
+
+    close(fd);
+    unlink(tmpl);
+}
+
 int main() {
     test_alignment_check();
     test_scatter_range_out_of_order();
     test_aio_splits_and_lpt_and_cap();
     test_mt_splits_and_slice_scatter();
+    test_demand_gate_and_chunk_steal_policy();
+    test_chunk_steal_multithreaded_parity_and_crc();
     test_perf_core_classifier();
     test_zerocopy_and_pipelined_aio_file_io();
 
