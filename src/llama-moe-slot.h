@@ -85,6 +85,9 @@ public:
     size_t pool_bytes() const;
     int64_t total_unique() const;
     int64_t total_miss() const;
+    int64_t total_demand_miss() const;
+    int64_t total_wait_ns() const;
+    int64_t total_pread_bytes() const;
     size_t pressure_full_bytes() const;
     static void map_custom_deferred(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
                                     int ith, int nth, void * userdata);

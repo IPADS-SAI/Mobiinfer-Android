@@ -1575,6 +1575,7 @@ struct llama_moe_slot_runtime::impl {
     // 诊断：各层「用到的专家并集」大小之和（= 图里真正要做的 (行,专家) matvec 次数）。
     // 用来区分 ε 是「按并集大小（kernel 次数）」还是「按字节」增长。
     std::atomic<int64_t> unique_sum{0};
+    std::atomic<uint64_t> demand_miss_sum{0};
     // 诊断：逐层 miss 累计（只统计 decode 步）。用来判断「每层均匀 1.x 个」还是
     // 「少数层很多」—— 前者意味着 40 次串行等待，后者只需解决几层。
     std::vector<uint64_t> miss_per_layer;

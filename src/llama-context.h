@@ -201,6 +201,8 @@ struct llama_context {
     size_t moe_pool_bytes() const;
     int64_t moe_total_unique() const;
     int64_t moe_total_miss() const;
+    int32_t moe_window_max_rows() const;
+    bool    moe_get_io_telemetry(llama_moe_io_telemetry * out) const;
     size_t moe_pressure_full_bytes() const;
     bool moe_resize_window(int32_t width);
     bool moe_resize_window_layers(const int32_t * widths, int32_t n_widths);

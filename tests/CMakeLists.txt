@@ -210,6 +210,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-spec-ddtree PROPERTIES TIMEOUT 60)
     llama_build_and_test(test-spec-adaptive-ngram.cpp)
     set_tests_properties(test-spec-adaptive-ngram PROPERTIES TIMEOUT 60)
+    llama_build_and_test(test-spec-io-adaptive.cpp)
+    set_tests_properties(test-spec-io-adaptive PROPERTIES TIMEOUT 60)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

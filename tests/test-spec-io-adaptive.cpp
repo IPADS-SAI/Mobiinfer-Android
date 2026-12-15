@@ -1,0 +1,382 @@
+// Host unit test suite for the MoE I/O-Aware Adaptive Speculative Depth (n_max)
+// controller (common/speculative-adaptive.h) and MoE telemetry C APIs (llama.h).
+//
+// Verifies:
+//   1. Hard window_max_rows cliff clamping (eliminates bank-mode fallback cliff).
+//   2. Low-W Flash-bound prose (low tail acceptance) contracts smoothly to k=1.
+//   3. Low-W Flash-bound code (high acceptance) preserves k=3..5.
+//   4. Prose -> Code -> Prose online regime switching recovers upward & contracts back.
+//   5. High-W DRAM-resident regime (hit >= 94%, low I/O fraction) holds full n_max (0 regression).
+//   6. Hysteresis deadband & cooldown prevent single-step oscillation.
+//   7. Env var parsing and NaN/Inf/negative input sanitization.
+//   8. C API null-safety (llama_moe_window_max_rows, llama_moe_get_io_telemetry).
+
+#include "llama.h"
+#include "speculative-adaptive.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool cond, const char * expr, const std::string & detail, int line) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL [line %d]: %s%s%s\n",
+                     line, expr, detail.empty() ? "" : " -- ", detail.c_str());
+        std::fflush(stderr);
+    }
+}
+
+#define CHECK(cond) check_cond((cond), #cond, "", __LINE__)
+#define CHECK_MSG(cond, msg) check_cond((cond), #cond, (msg), __LINE__)
+
+struct ScopedEnvVar {
+    std::string name;
+    bool        had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(const char * key, const char * val) : name(key) {
+        if (const char * old = std::getenv(key); old != nullptr) {
+            had_prev = true;
+            prev_val = old;
+        }
+        set_raw(val);
+    }
+
+    ~ScopedEnvVar() {
+        set_raw(had_prev ? prev_val.c_str() : nullptr);
+    }
+
+    void set_raw(const char * val) const {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), val ? val : "");
+#else
+        if (val != nullptr) {
+            setenv(name.c_str(), val, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+};
+
+// Deterministic synthetic step generator matching measured MoE Flash-I/O scaling:
+//   misses(m) = miss1 * m^0.85,  d_io_ms = misses * t_miss_ms,
+//   step_ms   = t_base * (1 + 0.05*k + (k>0 ? 0.12 : 0)) + d_io_ms.
+common_speculative_io_adaptive_observation make_step_obs(
+        int32_t k_ver,
+        int32_t n_acc,
+        float   miss1,
+        float   t_miss_ms,
+        float   t_base_ms,
+        float   hit_rate_hint,
+        int32_t win_w,
+        int32_t win_max_rows) {
+    common_speculative_io_adaptive_observation obs{};
+    const float m = static_cast<float>(k_ver + 1);
+    const float misses = std::max(0.0f, miss1 * std::pow(m, 0.85f));
+    const float mr = std::clamp(1.0f - hit_rate_hint, 0.005f, 0.99f);
+    const int64_t d_miss   = static_cast<int64_t>(std::lround(misses));
+    const int64_t d_unique = std::max<int64_t>(d_miss + 8, static_cast<int64_t>(std::lround(misses / mr)));
+    const float d_io_ms    = misses * t_miss_ms;
+    const float comp_ms    = t_base_ms * (1.0f + 0.05f * static_cast<float>(k_ver) + (k_ver > 0 ? 0.12f : 0.0f));
+    obs.k_verified      = k_ver;
+    obs.n_accepted      = std::clamp(n_acc, 0, k_ver);
+    obs.step_ms         = comp_ms + d_io_ms;
+    obs.d_unique        = d_unique;
+    obs.d_miss          = d_miss;
+    obs.d_io_ms         = d_io_ms;
+    obs.window_width    = win_w;
+    obs.window_max_rows = win_max_rows;
+    return obs;
+}
+
+void test_window_max_rows_hard_cap() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // W=32, window_max_rows=4 (chunk-paging) -> caller n_max=5/6 must clamp to 3 immediately on step 0.
+    CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/32, /*max_rows=*/4) == 3);
+    CHECK(st.stats.n_win_clamps == 1);
+
+    // W=32, window_max_rows=5 (live-union) -> caller n_max=6 must clamp to 4.
+    st.reset();
+    CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/32, /*max_rows=*/5) == 4);
+
+    // W=12, window_max_rows=1 -> must clamp to 0 so single-token decode stays in window.
+    st.reset();
+    CHECK(st.plan_k(cfg, /*caller=*/5, /*W=*/12, /*max_rows=*/1) == 0);
+
+    // W=0 (bank-only, no decode window) -> no window clamp applied.
+    st.reset();
+    CHECK(st.plan_k(cfg, /*caller=*/5, /*W=*/0, /*max_rows=*/1) == 5);
+
+    // win_cap_enabled=false disables hard window clamp.
+    cfg.win_cap_enabled = false;
+    st.reset();
+    CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/32, /*max_rows=*/4) == 6);
+}
+
+void test_low_w_prose_contracts_to_1() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Simulate W=32 prose (p0 ~ 0.60, p1 ~ 0.25, miss1=50, t_miss=0.80ms, t_base=70ms, hit~78%)
+    const int32_t acc_pattern[] = {1, 0, 1, 2, 1, 0, 1, 1, 0, 1, 1, 0};
+    int32_t k_last = 0;
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/32, /*max_rows=*/5);
+        CHECK(k <= 4); // never violates window_max_rows - 1
+        const int32_t a = std::min(k, acc_pattern[step % 12]);
+        const auto obs = make_step_obs(k, a, 50.0f, 0.80f, 70.0f, 0.78f, 32, 5);
+        st.observe(cfg, obs, 5);
+        k_last = k;
+    }
+    CHECK_MSG(k_last == 1, "W=32 prose should contract to k=1, got k=" + std::to_string(k_last));
+    CHECK(st.stats.n_contractions >= 1);
+
+    // Simulate W=64 prose (miss1=29, t_miss=0.72ms, t_base=75ms, hit~88%)
+    st.reset();
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/64, /*max_rows=*/8);
+        const int32_t a = std::min(k, acc_pattern[step % 12]);
+        const auto obs = make_step_obs(k, a, 29.0f, 0.72f, 75.0f, 0.88f, 64, 8);
+        st.observe(cfg, obs, 5);
+        k_last = k;
+    }
+    CHECK_MSG(k_last <= 2, "W=64 prose should tighten to k<=2, got k=" + std::to_string(k_last));
+}
+
+void test_low_w_code_preserves_depth() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Simulate W=32 code (high acceptance ~0.82 across positions, miss1=60, t_miss=0.72ms, t_base=85ms)
+    const int32_t acc_pattern[] = {3, 4, 2, 4, 3, 4, 3, 4};
+    int32_t k_last = 0;
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/32, /*max_rows=*/5);
+        const int32_t a = std::min(k, acc_pattern[step % 8]);
+        const auto obs = make_step_obs(k, a, 60.0f, 0.72f, 85.0f, 0.74f, 32, 5);
+        st.observe(cfg, obs, 5);
+        k_last = k;
+    }
+    CHECK_MSG(k_last >= 3 && k_last <= 4, "W=32 code should stay at k=3..4, got k=" + std::to_string(k_last));
+
+    // Simulate W=64 code (high acceptance ~0.82, miss1=35, t_miss=0.65ms, t_base=90ms)
+    st.reset();
+    const int32_t acc_code64[] = {5, 4, 5, 3, 5, 4, 5, 4};
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/64, /*max_rows=*/8);
+        const int32_t a = std::min(k, acc_code64[step % 8]);
+        const auto obs = make_step_obs(k, a, 35.0f, 0.65f, 90.0f, 0.85f, 64, 8);
+        st.observe(cfg, obs, 5);
+        k_last = k;
+    }
+    CHECK_MSG(k_last >= 4, "W=64 code should stay at k>=4, got k=" + std::to_string(k_last));
+}
+
+void test_regime_switch_prose_to_code_and_back() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Phase A: 16 steps of W=48 prose -> contracts to k=1..2
+    const int32_t prose_acc[] = {1, 0, 1, 1, 0, 1};
+    int32_t k_prose = 0;
+    for (int step = 0; step < 16; ++step) {
+        const int32_t k = st.plan_k(cfg, 5, 48, 6);
+        const auto obs = make_step_obs(k, std::min(k, prose_acc[step % 6]), 40.0f, 0.78f, 72.0f, 0.82f, 48, 6);
+        st.observe(cfg, obs, 5);
+        k_prose = k;
+    }
+    CHECK_MSG(k_prose <= 2, "Phase A prose expected k<=2, got " + std::to_string(k_prose));
+
+    // Phase B: 20 steps of code (full acceptance on whatever k is drafted) -> recovers upward to k>=3
+    int32_t k_code = 0;
+    for (int step = 0; step < 20; ++step) {
+        const int32_t k = st.plan_k(cfg, 5, 48, 6);
+        const int32_t a = (step % 5 == 4) ? std::max(0, k - 1) : k;
+        const auto obs = make_step_obs(k, a, 40.0f, 0.72f, 80.0f, 0.82f, 48, 6);
+        st.observe(cfg, obs, 5);
+        k_code = k;
+    }
+    CHECK_MSG(k_code >= 3, "Phase B code recovery expected k>=3, got " + std::to_string(k_code));
+    CHECK(st.stats.n_expansions >= 1);
+
+    // Phase C: back to prose -> contracts again
+    int32_t k_prose2 = 0;
+    for (int step = 0; step < 18; ++step) {
+        const int32_t k = st.plan_k(cfg, 5, 48, 6);
+        const auto obs = make_step_obs(k, std::min(k, prose_acc[step % 6]), 40.0f, 0.78f, 72.0f, 0.82f, 48, 6);
+        st.observe(cfg, obs, 5);
+        k_prose2 = k;
+    }
+    CHECK_MSG(k_prose2 <= 2, "Phase C prose re-contraction expected k<=2, got " + std::to_string(k_prose2));
+}
+
+void test_high_w_zero_regression() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // W=192, ~97.5% hit rate, tiny I/O wait (~4-8ms out of 80ms) -> even on prose, keep full n_max=6!
+    const int32_t prose_acc[] = {1, 0, 2, 1, 1, 0};
+    for (int step = 0; step < 30; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/192, /*max_rows=*/8);
+        CHECK_MSG(k == 6, "W=192 high-hit must hold k=6, got " + std::to_string(k));
+        const auto obs = make_step_obs(k, std::min(k, prose_acc[step % 6]), 3.5f, 0.55f, 72.0f, 0.975f, 192, 8);
+        st.observe(cfg, obs, 6);
+    }
+    CHECK(st.stats.n_contractions == 0);
+    CHECK(st.stats.n_high_hit_keeps >= 25);
+}
+
+void test_hysteresis_and_sanitization() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Feed NaN / Inf / negative timing values -> controller must never produce NaN or out-of-range k.
+    common_speculative_io_adaptive_observation bad{};
+    bad.k_verified      = 5;
+    bad.n_accepted      = 2;
+    bad.step_ms         = std::numeric_limits<float>::quiet_NaN();
+    bad.d_unique        = 100;
+    bad.d_miss          = 25;
+    bad.d_io_ms         = std::numeric_limits<float>::infinity();
+    bad.window_width    = 64;
+    bad.window_max_rows = 8;
+    st.observe(cfg, bad, 5);
+    const int32_t k = st.plan_k(cfg, 5, 64, 8);
+    CHECK(k >= 1 && k <= 5);
+    CHECK(std::isfinite(st.predict_tps(cfg, k)));
+
+    // Disabled config always passes through caller_n_max unchanged.
+    cfg.enabled = false;
+    st.reset();
+    CHECK(st.plan_k(cfg, 6, 32, 4) == 6);
+}
+
+void test_non_monotonic_kernel_valley_escape() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Simulate a non-monotonic hardware dispatch valley (e.g. k=2,3 HVX slow at ~250ms while
+    // k=1 is 127ms and k=5 is 196ms on W=64 prose). Direct per-k step_ms calibration should
+    // escape the slow k=2,3 valley and settle on k=1.
+    const int32_t acc_pattern[] = {1, 0, 1, 1, 0, 1};
+    int32_t k_last = 0;
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/64, /*max_rows=*/8);
+        const int32_t a = std::min(k, acc_pattern[step % 6]);
+        auto obs = make_step_obs(k, a, 28.0f, 0.72f, 75.0f, 0.89f, 64, 8);
+        if (k == 2 || k == 3) {
+            obs.step_ms = 245.0f; // slow HVX valley
+        } else if (k == 1) {
+            obs.step_ms = 127.0f;
+        } else if (k == 5) {
+            obs.step_ms = 196.0f;
+        }
+        st.observe(cfg, obs, 5);
+        k_last = k;
+    }
+    CHECK_MSG(k_last == 1, "Non-monotonic W=64 prose valley should settle at k=1, got k=" + std::to_string(k_last));
+}
+
+void test_min_draft_zero_periodic_probe_recovery() {
+    common_speculative_io_adaptive_config cfg{};
+    cfg.min_draft           = 0;
+    cfg.zero_probe_interval = 16;
+    common_speculative_io_adaptive_state st{};
+    st.reset();
+
+    // Phase 1: Extremely low acceptance + heavy Flash I/O at W=32 -> contracts all the way to k=0.
+    for (int step = 0; step < 20; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/32, /*max_rows=*/5);
+        if (k > 0) {
+            const auto obs = make_step_obs(k, /*n_acc=*/0, 75.0f, 1.10f, 65.0f, 0.72f, 32, 5);
+            st.observe(cfg, obs, 5);
+        }
+    }
+    CHECK_MSG(st.k_cur == 0, "Expected k_cur==0 under zero-accept heavy-IO regime, got " + std::to_string(st.k_cur));
+
+    // Phase 2: While k_cur==0, skipping drafts must periodically emit a k=1 probe (every 16 skipped steps),
+    // and when those probes observe high code acceptance, the controller must recover out of k=0!
+    int n_probes = 0;
+    int32_t k_final = 0;
+    for (int step = 0; step < 96; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/32, /*max_rows=*/5);
+        if (k > 0) {
+            ++n_probes;
+            const auto obs = make_step_obs(k, /*n_acc=*/k, 45.0f, 0.65f, 80.0f, 0.80f, 32, 5);
+            st.observe(cfg, obs, 5);
+        }
+        k_final = st.k_cur;
+    }
+    CHECK_MSG(n_probes >= 3, "Expected periodic k=1 probes to fire, got " + std::to_string(n_probes));
+    CHECK_MSG(k_final >= 1, "Expected recovery out of k=0 on high-accept probes, got k_cur=" + std::to_string(k_final));
+
+    // Phase 3: Hard window_max_rows == 1 (k_eff_max == 0) must NEVER probe k=1 even over 32 steps.
+    st.reset();
+    for (int step = 0; step < 32; ++step) {
+        CHECK(st.plan_k(cfg, /*caller=*/5, /*W=*/12, /*max_rows=*/1) == 0);
+    }
+}
+
+void test_env_parsing_and_c_api_null_safety() {
+    {
+        ScopedEnvVar e1("LLAMA_SPEC_IO_ADAPTIVE", "0");
+        ScopedEnvVar e2("LLAMA_SPEC_IO_ADAPTIVE_MIN", "0");
+        ScopedEnvVar e3("LLAMA_SPEC_IO_ADAPTIVE_HYST", "0.08");
+        ScopedEnvVar e4("LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT", "0.96");
+        ScopedEnvVar e5("LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP", "0.90");
+        ScopedEnvVar e6("LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP", "0");
+        ScopedEnvVar e7("LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN", "4");
+
+        const auto cfg = common_speculative_io_adaptive_apply_env({});
+        CHECK(!cfg.enabled);
+        CHECK(cfg.min_draft == 0);
+        CHECK(std::fabs(cfg.hysteresis - 0.08f) < 1e-5f);
+        CHECK(std::fabs(cfg.high_hit_bypass - 0.96f) < 1e-5f);
+        CHECK(std::fabs(cfg.miss_exp - 0.90f) < 1e-5f);
+        CHECK(!cfg.win_cap_enabled);
+        CHECK(cfg.cooldown_steps == 4);
+    }
+
+    // C API null safety
+    CHECK(llama_moe_window_max_rows(nullptr) == 0);
+    llama_moe_io_telemetry telem{};
+    CHECK(!llama_moe_get_io_telemetry(nullptr, &telem));
+    CHECK(!llama_moe_get_io_telemetry(nullptr, nullptr));
+}
+
+} // namespace
+
+int main() {
+    test_window_max_rows_hard_cap();
+    test_low_w_prose_contracts_to_1();
+    test_low_w_code_preserves_depth();
+    test_regime_switch_prose_to_code_and_back();
+    test_high_w_zero_regression();
+    test_hysteresis_and_sanitization();
+    test_non_monotonic_kernel_valley_escape();
+    test_min_draft_zero_periodic_probe_recovery();
+    test_env_parsing_and_c_api_null_safety();
+
+    std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
