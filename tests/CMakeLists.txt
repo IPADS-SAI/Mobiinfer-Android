@@ -442,6 +442,11 @@ target_include_directories(test-moe-env PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJ
 llama_test(test-moe-env)
 set_tests_properties(test-moe-env PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-io-engine test-moe-io-engine.cpp)
+target_include_directories(test-moe-io-engine PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_test(test-moe-io-engine)
+set_tests_properties(test-moe-io-engine PROPERTIES TIMEOUT 30)
+
 add_executable(test-moe-dsp-slot-fastpath test-moe-dsp-slot-fastpath.cpp ../src/llama-moe-env.cpp)
 target_include_directories(test-moe-dsp-slot-fastpath PRIVATE
     ${PROJECT_SOURCE_DIR}/src

@@ -319,6 +319,11 @@ llama_moe_env_config llama_moe_env_config::from_env() {
             cfg.o_direct_mode = 1;
         }
     }
+    cfg.io_zerocopy_direct    = flag("LLAMA_MOE_IO_ZEROCOPY_DIRECT", true);
+    cfg.io_subexpert_split    = int_clamped("LLAMA_MOE_IO_SUBEXPERT_SPLIT", 1, 0, 2);
+    cfg.io_aio_mode           = int_clamped("LLAMA_MOE_IO_AIO", 0, 0, 8);
+    cfg.io_demand_priority    = flag("LLAMA_MOE_IO_DEMAND_PRIORITY", true);
+    cfg.prefetch_cancel_stale = flag("LLAMA_MOE_PREFETCH_CANCEL_STALE", true);
 #if defined(__ANDROID__)
     cfg.pin_non_prime = flag("LLAMA_MOE_PIN_NON_PRIME", true);
     cfg.io_nice       = int_clamped("LLAMA_MOE_IO_NICE", 4, 0, 19);

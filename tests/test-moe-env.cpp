@@ -58,6 +58,11 @@ static void clear_test_envs() {
         "LLAMA_MOE_IO_THREADS",
         "LLAMA_MOE_IO_POOL",
         "LLAMA_MOE_O_DIRECT",
+        "LLAMA_MOE_IO_ZEROCOPY_DIRECT",
+        "LLAMA_MOE_IO_SUBEXPERT_SPLIT",
+        "LLAMA_MOE_IO_AIO",
+        "LLAMA_MOE_IO_DEMAND_PRIORITY",
+        "LLAMA_MOE_PREFETCH_CANCEL_STALE",
         "LLAMA_MOE_PIN_NON_PRIME",
         "LLAMA_MOE_IO_NICE",
         "LLAMA_MOE_EXPERT_READY",
@@ -147,6 +152,11 @@ static void test_per_instance_isolation() {
     EXPECT_EQ(c1.io_threads, 4);
     EXPECT_TRUE(c1.io_pool);
     EXPECT_EQ(c1.o_direct_mode, 1);
+    EXPECT_TRUE(c1.io_zerocopy_direct);
+    EXPECT_EQ(c1.io_subexpert_split, 1);
+    EXPECT_EQ(c1.io_aio_mode, 0);
+    EXPECT_TRUE(c1.io_demand_priority);
+    EXPECT_TRUE(c1.prefetch_cancel_stale);
     EXPECT_EQ(c1.lookahead_horizon, 2);
     EXPECT_TRUE(c1.lookahead_adaptive);
     EXPECT_EQ(c1.lookahead_adaptive_window, 4);
@@ -164,6 +174,11 @@ static void test_per_instance_isolation() {
     set_env("LLAMA_MOE_IO_THREADS", "8");
     set_env("LLAMA_MOE_IO_POOL", "off");
     set_env("LLAMA_MOE_O_DIRECT", "0");
+    set_env("LLAMA_MOE_IO_ZEROCOPY_DIRECT", "0");
+    set_env("LLAMA_MOE_IO_SUBEXPERT_SPLIT", "2");
+    set_env("LLAMA_MOE_IO_AIO", "4");
+    set_env("LLAMA_MOE_IO_DEMAND_PRIORITY", "0");
+    set_env("LLAMA_MOE_PREFETCH_CANCEL_STALE", "0");
     set_env("LLAMA_MOE_LOOKAHEAD_HORIZON", "4");
     set_env("LLAMA_MOE_LOOKAHEAD_ADAPTIVE", "0");
     set_env("LLAMA_MOE_LOOKAHEAD_ADAPTIVE_WINDOW", "8");
@@ -181,6 +196,11 @@ static void test_per_instance_isolation() {
     EXPECT_EQ(c2.io_threads, 8);
     EXPECT_TRUE(!c2.io_pool);
     EXPECT_EQ(c2.o_direct_mode, 0);
+    EXPECT_TRUE(!c2.io_zerocopy_direct);
+    EXPECT_EQ(c2.io_subexpert_split, 2);
+    EXPECT_EQ(c2.io_aio_mode, 4);
+    EXPECT_TRUE(!c2.io_demand_priority);
+    EXPECT_TRUE(!c2.prefetch_cancel_stale);
     EXPECT_EQ(c2.lookahead_horizon, 4);
     EXPECT_TRUE(!c2.lookahead_adaptive);
     EXPECT_EQ(c2.lookahead_adaptive_window, 8);
