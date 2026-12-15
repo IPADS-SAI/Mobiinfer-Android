@@ -123,6 +123,7 @@ void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, c
     }
 }
 // instantiate for external usage:
+template void llama_model_saver::add_kv<std::vector<int32_t>>(const enum llm_kv, const std::vector<int32_t> &, const bool);
 template void llama_model_saver::add_kv<std::vector<uint32_t>>(const enum llm_kv, const std::vector<uint32_t> &, const bool);
 template void llama_model_saver::add_kv<std::vector<float>>(const enum llm_kv, const std::vector<float> &, const bool);
 template void llama_model_saver::add_kv<std::vector<uint64_t>>(const enum llm_kv, const std::vector<uint64_t> &, const bool);
@@ -215,6 +216,17 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EMBEDDING_LENGTH_OUT,          hparams.n_embd_out_impl);
     }
     add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer);
+    if (model->arch == LLM_ARCH_DFLASH) {
+        add_kv(LLM_KV_TARGET_LAYERS,           model->target_layer_ids);
+        add_kv(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size);
+        add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
+        add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size);
+        add_kv(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank);
+        add_kv(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k);
+        if (hparams.n_swa > 0) {
+            add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
+        }
+    }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
     add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
@@ -424,6 +436,16 @@ void llama_model_saver::add_kv_from_model() {
 }
 
 void llama_model_saver::add_tensors_from_model() {
+    // A DFlash draft can borrow embeddings and the output head from its target.
+    // Save only its own weights, including fusion and optional draft heads.
+    if (model->arch == LLM_ARCH_DFLASH) {
+        for (const auto & entry : model->tensors_by_name) {
+            add_tensor(entry.second);
+        }
+        return;
+    }
+
+
     if (model->output != nullptr &&
             std::string(model->output->name) != std::string(model->tok_embd->name)) {
         add_tensor(model->tok_embd); // some models use the same tensor for tok_embd and output

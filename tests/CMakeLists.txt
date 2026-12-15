@@ -253,6 +253,16 @@ llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp)
+llama_build_and_test(test-load-mode-params.cpp)
+target_compile_features(test-load-mode-params PRIVATE cxx_std_17)
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test-mlock-lifetime test-mlock-lifetime.cpp)
+    target_include_directories(test-mlock-lifetime PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-mlock-lifetime PRIVATE llama)
+    llama_test(test-mlock-lifetime)
+    set_tests_properties(test-mlock-lifetime PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
@@ -263,6 +273,33 @@ llama_build_and_test(test-backend-ops.cpp)
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model" ARGS "${MODEL_DEST}")
 set_tests_properties(test-model-load-cancel PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+llama_build_and_test(test-decode-shared-abort.cpp LABEL "model" ARGS "${MODEL_DEST}")
+set_tests_properties(test-decode-shared-abort PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND LLAMA_BUILD_TOOLS)
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    find_program(STRACE_EXECUTABLE strace)
+    if (LLAMA_SANITIZE_ADDRESS OR GGML_SANITIZE_ADDRESS OR LLAMA_SANITIZE_THREAD OR GGML_SANITIZE_THREAD)
+        message(STATUS "Skipping load-mode syscall tests: sanitizers interfere with tracing and mlock")
+    elseif (Python3_Interpreter_FOUND AND STRACE_EXECUTABLE)
+        foreach(mode mapping locking dio)
+            # The direct I/O test also compiles a client against the shared library.
+            if (mode STREQUAL "dio" AND NOT BUILD_SHARED_LIBS)
+                message(STATUS "Skipping test-load-mode-dio: shared libllama required")
+                continue()
+            endif()
+            llama_test_cmd("${Python3_EXECUTABLE}" NAME test-load-mode-${mode} LABEL "model"
+                ARGS "${CMAKE_CURRENT_SOURCE_DIR}/test-load-mode-${mode}.py"
+                     --binary "$<TARGET_FILE:llama-completion>" --model "${MODEL_DEST}")
+            set_tests_properties(test-load-mode-${mode} PROPERTIES
+                FIXTURES_REQUIRED test-download-model ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}" TIMEOUT 180)
+        endforeach()
+    else()
+        message(STATUS "Skipping load-mode syscall tests: Python 3.8+ and strace required")
+    endif()
+endif()
+
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
 
@@ -374,6 +411,16 @@ add_executable(test-moe-prefetch-merge test-moe-prefetch-merge.cpp)
 target_include_directories(test-moe-prefetch-merge PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_test(test-moe-prefetch-merge)
 set_tests_properties(test-moe-prefetch-merge PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-prefetch-rank-order test-moe-prefetch-rank-order.cpp)
+target_compile_features(test-moe-prefetch-rank-order PRIVATE cxx_std_17)
+llama_test(test-moe-prefetch-rank-order)
+set_tests_properties(test-moe-prefetch-rank-order PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-prefill-scatter test-moe-prefill-scatter.cpp)
+target_link_libraries(test-moe-prefill-scatter PRIVATE ggml)
+llama_test(test-moe-prefill-scatter)
+set_tests_properties(test-moe-prefill-scatter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
 # R4a 随机差分 + 系统化失败注入 + 8 线程并发 batch + 调用方边界约定。
 # 纯 host（固定 seed；TIMEOUT 60s 兜住并发死锁）。

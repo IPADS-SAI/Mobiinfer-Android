@@ -5,6 +5,383 @@
 
 using namespace llama_moe_detail;
 
+namespace {
+
+// 配置阶段收集的启用层摘要：避免 auto 与显式校验各扫一遍 layer_state。
+struct paging_layer_input {
+    size_t  il = 0;
+    int32_t width = 0;
+    bool    has_tiled_path = false;
+};
+
+struct paging_base_plan {
+    int32_t rows = 1;
+    int32_t n_expert_used = 0;
+    int32_t prefetch_slots = 0;
+    int64_t required_slots = 0;
+    int32_t base_chunks = 1;
+};
+
+struct paging_layout_plan {
+    int32_t width = 0;
+    int32_t chunks_per_layer = 0;
+};
+
+struct paging_mode_constraints {
+    bool     dynamic_window = false;
+    int32_t  decode_window = 0;
+    int32_t  ownership_group = 0;
+    bool     has_fixedva_layers = false;
+    int32_t  matmul_split = 0;
+    bool     has_k8_split = false;
+    llm_arch arch = LLM_ARCH_UNKNOWN;
+};
+
+struct paging_arena_layer_plan {
+    uint8_t k8_missing = 0;
+};
+
+struct paging_pager_request {
+    int32_t n_layers = 0;
+    int32_t width = 0;
+    int32_t slots_per_chunk = 0;
+    int32_t chunks_per_layer = 0;
+    int32_t base_chunks = 1;
+    int32_t rows = 1;
+    int32_t n_expert_used = 0;
+    int32_t n_expert = 0;
+    int32_t prefetch_slots = 0;
+    int64_t hot_age = 0;
+    int32_t grow_burst = 1;
+    int64_t grow_floor_kb = 0;
+    int32_t budget_mb = 0;
+    int32_t budget_chunks_cfg = 0;
+    int32_t max_maps = 0;
+    int32_t map_reserve = 0;
+    int32_t pool_chunks = 0;
+    bool    pool_churn = false;
+    bool    global_pool = false;
+    bool    share_slots = false;
+    size_t  base_bytes = 0;
+};
+
+struct paging_pager_plan {
+    llama_moe::chunk_pager::config cfg;
+    int32_t pool_chunks_eff = 0;
+    bool    sets_pool_chunks_eff = false;
+    int32_t pool_budget_cap = 0;
+    bool    sets_pool_budget_cap = false;
+    size_t  chunk_bytes = 0;
+    size_t  full_bytes = 0;
+    size_t  mapped_bytes = 0;
+    bool    global_pool_empty_error = false;
+};
+
+[[noreturn]] void reject_chunk_paging(const std::string & why) {
+    throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING=1 rejected: " + why);
+}
+
+paging_base_plan make_paging_base_plan(int32_t rows, int32_t n_expert_used,
+        int32_t n_expert, int32_t prefetch_slots, int32_t slots_per_chunk) {
+    paging_base_plan plan;
+    plan.rows = std::max<int32_t>(1, rows);
+    plan.n_expert_used = n_expert_used;
+    plan.prefetch_slots = prefetch_slots;
+    plan.required_slots = llama_moe::chunk_required_base_slots(
+            plan.rows, n_expert_used, n_expert, prefetch_slots);
+    plan.base_chunks = llama_moe::chunk_base_chunks_for(
+            slots_per_chunk, plan.rows, n_expert_used, n_expert, prefetch_slots);
+    return plan;
+}
+
+bool auto_paging_layers_supported(const std::vector<paging_layer_input> & enabled_layers,
+        int32_t auto_slots, int32_t auto_k8, int32_t auto_rows, int32_t auto_top,
+        int32_t n_expert, int32_t prefetch_slots) {
+    for (const auto & layer : enabled_layers) {
+        if (layer.width != 88 || !layer.has_tiled_path ||
+                !llama_moe::chunk_geometry_has_growth_page(layer.width, auto_slots,
+                        auto_k8, auto_rows, auto_top, n_expert, prefetch_slots)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void validate_paging_mode(const paging_mode_constraints & c, const llama_moe_env_config & env) {
+    if (!c.dynamic_window) {
+        reject_chunk_paging("requires a dynamic per-layer decode window (LLAMA_MOE_DECODE_WINDOW + dynamic arena)");
+    }
+    if (c.decode_window <= 0) {
+        reject_chunk_paging("requires an active decode window");
+    }
+    if (c.ownership_group != 1) {
+        reject_chunk_paging("requires LLAMA_MOE_OWNERSHIP_GROUP=1 (one arena per layer)");
+    }
+    if (c.has_fixedva_layers) {
+        reject_chunk_paging("incompatible with LLAMA_MOE_FIXEDVA_LAYERS");
+    }
+    if (c.matmul_split > 0) {
+        reject_chunk_paging("incompatible with LLAMA_MOE_MATMUL_SPLIT");
+    }
+    if (c.has_k8_split) {
+        reject_chunk_paging("incompatible with LLAMA_MOE_K8_SPLIT_LAYERS / LLAMA_MOE_K8_LAYER");
+    }
+    if (env.k8_reclaim) {
+        reject_chunk_paging("incompatible with LLAMA_MOE_K8_RECLAIM (legacy per-chunk reclaim)");
+    }
+    if (env.k8_view) {
+        reject_chunk_paging("incompatible with LLAMA_MOE_K8_VIEW");
+    }
+    if (const char * bad_slab = env.first_incompatible_slab_env()) {
+        reject_chunk_paging(std::string("incompatible with ") + bad_slab);
+    }
+    if (c.arch != LLM_ARCH_QWEN35MOE && c.arch != LLM_ARCH_QWEN4EXP) {
+        reject_chunk_paging("requires the qwen35moe/qwen4exp decode layout (3 split families)");
+    }
+}
+
+paging_layout_plan plan_paging_layout(const std::vector<paging_layer_input> & enabled_layers,
+        int32_t chunk_slots, int32_t k8_backings, std::vector<int32_t> & out_layers) {
+    paging_layout_plan plan;
+    out_layers.clear();
+    for (const auto & layer : enabled_layers) {
+        const int32_t w = layer.width;
+        if (w <= 0) {
+            reject_chunk_paging(format("enabled MoE layer %zu has no decode window", layer.il));
+        }
+        if (plan.width == 0) {
+            plan.width = w;
+        } else if (w != plan.width) {
+            reject_chunk_paging("per-layer window widths (LLAMA_MOE_LAYER_WINDOWS) are not supported");
+        }
+        if (w % chunk_slots != 0) {
+            reject_chunk_paging(format("window width %d must be a multiple of LLAMA_MOE_CHUNK_SLOTS=%d",
+                    (int) w, (int) chunk_slots));
+        }
+        const int32_t chunks = w / chunk_slots;
+        if (chunks < 2) {
+            reject_chunk_paging(format("window width %d / chunk slots %d = %d chunk(s): chunk paging needs >= 2",
+                    (int) w, (int) chunk_slots, (int) chunks));
+        }
+        if (chunks > 8) {
+            reject_chunk_paging(format("window width %d / chunk slots %d = %d chunks exceeds the "
+                    "HTP_OP_MAX_INPUTS-2 limit (8)", (int) w, (int) chunk_slots, (int) chunks));
+        }
+        if (chunks != k8_backings) {
+            reject_chunk_paging(format("window width %d / chunk slots %d = %d chunks, but "
+                    "LLAMA_MOE_K8_BACKINGS=%d; chunk paging requires them equal "
+                    "(set LLAMA_MOE_K8_BACKINGS=%d to match)",
+                    (int) w, (int) chunk_slots, (int) chunks, (int) k8_backings, (int) chunks));
+        }
+        out_layers.push_back((int32_t) layer.il);
+    }
+    if (out_layers.empty()) {
+        reject_chunk_paging("no enabled MoE layer with a decode window");
+    }
+    plan.chunks_per_layer = plan.width / chunk_slots;
+    return plan;
+}
+
+void validate_paging_base_capacity(const paging_layout_plan & layout,
+        const paging_base_plan & base, int32_t chunk_slots,
+        int32_t & out_base_chunks) {
+    out_base_chunks = base.base_chunks;
+    const int64_t need = base.required_slots - (int64_t) base.prefetch_slots;
+    if (base.base_chunks > layout.chunks_per_layer - 1) {
+        reject_chunk_paging(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
+                "(worst-case union %lld + prefetch reserve %d), but the window only has "
+                "%d chunks × %d slots = %d slots; a base of %d chunk(s) would leave "
+                "nothing to page. Increase LLAMA_MOE_DECODE_WINDOW or lower "
+                "LLAMA_MOE_WINDOW_MAX_ROWS / LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
+                (int) base.rows, (int) base.n_expert_used,
+                (long long) base.required_slots, (long long) need,
+                (int) base.prefetch_slots, (int) layout.chunks_per_layer,
+                (int) chunk_slots, (int) (layout.chunks_per_layer * chunk_slots),
+                (int) base.base_chunks));
+    }
+    const int64_t base_slots = (int64_t) base.base_chunks * chunk_slots;
+    if (base.required_slots > base_slots) {
+        reject_chunk_paging(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
+                "(worst-case union %lld + prefetch reserve %d), base chunks give only "
+                "%lld; chunk paging cannot cover this batch width",
+                (int) base.rows, (int) base.n_expert_used,
+                (long long) base.required_slots, (long long) need,
+                (int) base.prefetch_slots, (long long) base_slots));
+    }
+}
+
+paging_arena_layer_plan validate_paging_arena_layer(size_t il,
+        const moe_window_arena & arena, int32_t chunks, int32_t per, int32_t K,
+        int32_t base_chunks, ggml_backend_buffer_type_t & family_buft) {
+    if (arena.k8_view) {
+        throw std::runtime_error("chunk-paging: K8 view layout is not supported");
+    }
+    if (arena.k8_entries.size() != 3 || arena.parts.size() != (size_t) chunks) {
+        throw std::runtime_error(format(
+            "chunk-paging: layer %zu requires the 3-family split layout with one part "
+            "per chunk (entries=%zu parts=%zu chunks=%d)",
+            il, arena.k8_entries.size(), arena.parts.size(), (int) chunks));
+    }
+    bool fam_seen[4] = { false, false, false, false };
+    for (const auto & ke : arena.k8_entries) {
+        if (ke.fam <= 0 || ke.fam >= 4 || fam_seen[ke.fam]) {
+            throw std::runtime_error(format(
+                "chunk-paging: layer %zu requires exactly families gate/up/down (fam=%d)",
+                il, ke.fam));
+        }
+        fam_seen[ke.fam] = true;
+        if (!ke.view || !ke.view->buffer || ke.view->ne[2] != per) {
+            throw std::runtime_error(format(
+                "chunk-paging: layer %zu family %d base chunk is not a %d-slot backing",
+                il, ke.fam, (int) per));
+        }
+        if (ke.peers.size() != (size_t) K || ke.peers[0] != ke.view) {
+            throw std::runtime_error(format(
+                "chunk-paging: layer %zu family %d peer table must have K=%d entries",
+                il, ke.fam, (int) K));
+        }
+        for (int32_t b = 0; b < base_chunks; ++b) {
+            if (b >= (int32_t) ke.peers.size() || !ke.peers[(size_t) b] ||
+                    !ke.peers[(size_t) b]->buffer) {
+                throw std::runtime_error(format(
+                    "chunk-paging: layer %zu family %d base chunk %d is not backed "
+                    "(base chunks=%d, K=%d)",
+                    il, ke.fam, (int) b, (int) base_chunks, (int) K));
+            }
+        }
+        if (!moe_slab_bind_sparse_proc(ke.view)) {
+            throw std::runtime_error(
+                "chunk-paging: backend has no ggml_backend_slab_bind_sparse");
+        }
+        auto buft = ggml_backend_buffer_get_type(ke.view->buffer);
+        if (!family_buft) {
+            family_buft = buft;
+        } else if (family_buft != buft) {
+            throw std::runtime_error(
+                "chunk-paging: the 3 families must share one buffer type "
+                "(a chunk is a single backing)");
+        }
+    }
+    if (arena.parts[0].tensors.size() != (size_t) (3 * base_chunks)) {
+        throw std::runtime_error(format(
+            "chunk-paging: layer %zu base part must hold exactly 3×%d tensors (got %zu)",
+            il, (int) base_chunks, arena.parts[0].tensors.size()));
+    }
+    const auto procs = lookup_fixedva_procs(arena.parts[0].buf);
+    if (!procs.ext_prepare || !procs.ext_unmap) {
+        throw std::runtime_error(
+            "chunk-paging: requires ggml_backend_extended_prepare_buffer and "
+            "ggml_backend_extended_unmap_buffer");
+    }
+    const uint32_t base_mask = (1u << std::max(1, std::min(base_chunks, K))) - 1u;
+    paging_arena_layer_plan plan;
+    plan.k8_missing = (uint8_t) (((1u << K) - 1u) & ~base_mask);
+    return plan;
+}
+
+paging_pager_plan build_paging_pager_plan(const paging_pager_request & in) {
+    paging_pager_plan out;
+    auto & cfg = out.cfg;
+    cfg.n_layers = in.n_layers;
+    cfg.slots_per_layer = in.width;
+    cfg.slots_per_chunk = in.slots_per_chunk;
+    cfg.max_resident_chunks = 0;
+    cfg.hot_age = in.hot_age;
+    // P1：base chunk 数由批宽推导（rows × top_k + 预读保留位）。
+    // 0 = 让 pager 按 required_base_slots() 自己推导。
+    cfg.base_chunks = 0;
+    cfg.rows = in.rows;
+    cfg.n_expert_used = in.n_expert_used;
+    cfg.n_expert = in.n_expert;
+    cfg.prefetch_slots = in.prefetch_slots;
+    cfg.grow_burst = in.grow_burst;
+    cfg.grow_floor_kb = in.grow_floor_kb;
+
+    const int32_t base_n = std::max(1, in.base_chunks);
+    // 单 chunk 字节必须按 n_pl 和 base_n 均分，物理 arena 总和与 auto gate 同源。
+    out.chunk_bytes = llama_moe::pool_chunk_bytes_from_base(
+            in.base_bytes, in.n_layers, base_n);
+    out.full_bytes = in.base_bytes * (size_t) in.chunks_per_layer / (size_t) base_n;
+    out.mapped_bytes = in.base_bytes;
+    if (in.budget_mb > 0) {
+        const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, out.chunk_bytes);
+        int64_t want = ((int64_t) in.budget_mb * 1024 * 1024) / chunk_bytes;
+        want = std::max<int64_t>((int64_t) in.n_layers * (int64_t) base_n, want);
+        want = std::min<int64_t>((int64_t) in.n_layers * in.chunks_per_layer, want);
+        cfg.max_resident_chunks = (int32_t) want;
+    }
+    if (in.budget_chunks_cfg > 0) {
+        int64_t want = (int64_t) in.budget_chunks_cfg;
+        want = std::max<int64_t>((int64_t) in.n_layers * (int64_t) base_n, want);
+        want = std::min<int64_t>((int64_t) in.n_layers * in.chunks_per_layer, want);
+        if (cfg.max_resident_chunks == 0 || want < cfg.max_resident_chunks) {
+            cfg.max_resident_chunks = (int32_t) want;
+        }
+        if (cfg.max_resident_chunks > 0) {
+            out.full_bytes = out.chunk_bytes * (size_t) cfg.max_resident_chunks;
+        }
+    }
+    if (in.max_maps > 0) {
+        const int64_t base_total = (int64_t) in.n_layers * base_n;
+        const int64_t map_budget = (int64_t) in.max_maps - in.map_reserve;
+        const int64_t growth_maps = std::max<int64_t>(0, map_budget - in.n_layers);
+        const int64_t total = (int64_t) in.n_layers * in.chunks_per_layer;
+        const int64_t eff = std::min(total, base_total + growth_maps);
+        if (in.n_layers > map_budget) {
+            moe_log("chunk-paging: %d permanent mappings exceed MAX_MAPS(%d)-reserve(%d); growth disabled",
+                    (int) in.n_layers, (int) in.max_maps, (int) in.map_reserve);
+        }
+        if (eff < total && (cfg.max_resident_chunks == 0 || eff < cfg.max_resident_chunks)) {
+            cfg.max_resident_chunks = (int32_t) eff;
+            moe_log("chunk-paging: resident maps capped at %d chunks (full window %d); "
+                    "set LLAMA_MOE_CHUNK_MAX_MAPS=0 to disable", (int) eff, (int) total);
+        }
+    }
+    if (in.pool_chunks > 0) {
+        const int64_t max_extra = (int64_t) in.n_layers * (int64_t) (in.chunks_per_layer - base_n);
+        const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, out.chunk_bytes);
+        const auto plan = llama_moe::plan_chunk_pool(
+                in.pool_chunks, in.n_layers, in.chunks_per_layer, in.budget_mb,
+                (size_t) chunk_bytes, in.max_maps, in.map_reserve,
+                in.pool_churn, base_n);
+        const int64_t eff = plan.pool_chunks;
+        out.pool_chunks_eff = (int32_t) eff;
+        out.sets_pool_chunks_eff = true;
+        if (eff < in.pool_chunks) {
+            moe_log("chunk-paging: pool chunks clamped %d -> %d (window extra=%d, "
+                    "max_maps=%d reserve=%d budget_mb=%d)",
+                    (int) in.pool_chunks, (int) eff, (int) max_extra,
+                    (int) in.max_maps, (int) in.map_reserve, (int) in.budget_mb);
+        }
+        if (eff <= 0) {
+            if (in.global_pool) {
+                out.global_pool_empty_error = true;
+            } else {
+                moe_log("chunk-paging: pool disabled by clamps (request=%d)",
+                        (int) in.pool_chunks);
+            }
+        } else if (in.share_slots) {
+            out.sets_pool_budget_cap = true;
+            out.pool_budget_cap = cfg.max_resident_chunks;
+            moe_log("chunk-paging: shared pool physical limit=%d base chunks=%d",
+                    (int) eff, in.n_layers * base_n);
+        } else if (in.pool_churn) {
+            cfg.max_resident_chunks = plan.resident_budget;
+            out.sets_pool_budget_cap = true;
+            out.pool_budget_cap = cfg.max_resident_chunks;
+            moe_log("chunk-paging: pool enabled chunks=%d budget_chunks=%d (churn ON; pager prefers empty, lock-fail empty-only)",
+                    (int) eff, (int) cfg.max_resident_chunks);
+        } else {
+            cfg.max_resident_chunks = 0;
+            moe_log("chunk-paging: pool enabled chunks=%d budget_chunks=unlimited "
+                    "(pool-exhausted => growth stops, no churn)", (int) eff);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 
 // ── LLAMA_MOE_CHUNK_PAGING：init / 状态刷新 / 边界事务 ────────────────────
 //
@@ -26,41 +403,48 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             model.hparams.n_expert_used <= 8 && ownership_group == 1 &&
             !has_k8_split() && fixedva_layers.empty() && !slot_manager_enabled() &&
             matmul_split == 0;
+    const bool explicit_paging = env.chunk_paging_enabled();
+    if (!default_global && !explicit_paging) {
+        chunk_paging = false;
+        return;
+    }
+
+    std::vector<paging_layer_input> enabled_layers;
+    enabled_layers.reserve(layers.size());
+    for (size_t il = 0; il < layers.size(); ++il) {
+        if (!layers[il].enabled) {
+            continue;
+        }
+        enabled_layers.push_back(paging_layer_input{
+            il,
+            il < layer_width.size() ? layer_width[il] : 0,
+            !layers[il].tiled.path.empty() });
+    }
+
     if (default_global) {
         const int32_t auto_slots = env.chunk_slots(true);
         const int32_t auto_k8 = k8_backings;
         const int32_t auto_rows = std::max<int32_t>(1, window_max_rows);
         const int32_t auto_top = (int32_t) model.hparams.n_expert_used;
-        for (size_t il = 0; il < layers.size(); ++il) {
-            if (!layers[il].enabled) continue;
-            if (il >= layer_width.size() || layer_width[il] != 88 ||
-                layers[il].tiled.path.empty() ||
-                !llama_moe::chunk_geometry_has_growth_page(layer_width[il], auto_slots,
-                        auto_k8, auto_rows, auto_top, n_expert, prefetch_slots)) {
-                default_global = false;
-                break;
-            }
-        }
+        default_global = auto_paging_layers_supported(enabled_layers, auto_slots,
+                auto_k8, auto_rows, auto_top, n_expert, prefetch_slots);
         if (env.has_legacy_paging_blocker()) {
             default_global = false;
         }
         if (default_global && !env.global_pool) {
-            int32_t auto_layers = 0;
-            for (const auto & st : layers) {
-                if (st.enabled) ++auto_layers;
-            }
+            const int32_t auto_layers = (int32_t) enabled_layers.size();
             const int32_t auto_max_maps = env.chunk_max_maps();
             const int32_t auto_map_reserve = env.chunk_map_reserve();
             const int32_t auto_pool_chunks = env.chunk_pool_chunks(true);
-            const int32_t auto_base_chunks = llama_moe::chunk_base_chunks_for(
-                    auto_slots, auto_rows, auto_top, n_expert, prefetch_slots);
+            const auto auto_base = make_paging_base_plan(
+                    auto_rows, auto_top, n_expert, prefetch_slots, auto_slots);
             if (auto_layers > 0 &&
                     llama_moe::auto_paging_byte_gate_applies(
                             default_global, env.global_pool) &&
                     !llama_moe::pool_auto_growth_capacity(auto_pool_chunks, auto_layers,
                             auto_slots > 0 ? 88 / auto_slots : 0, /*budget_mb=*/0,
                             /*chunk_bytes=*/1, auto_max_maps, auto_map_reserve,
-                            auto_base_chunks)) {
+                            auto_base.base_chunks)) {
                 default_global = false;
                 moe_log("chunk-paging: auto selection disabled: MAX_MAPS=%d reserve=%d "
                         "leave no growth map; keeping the per-layer window",
@@ -68,7 +452,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
             }
         }
     }
-    chunk_paging = default_global || env.chunk_paging_enabled();
+    chunk_paging = default_global || explicit_paging;
     if (!chunk_paging) {
         return;
     }
@@ -81,41 +465,16 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     moe_log("chunk-paging: init check window_mode=%d enabled=%d chunk_paging=%d",
             (int) lookahead.window_mode, (int) lookahead.enabled, (int) chunk_paging);
 
-    auto reject = [](const std::string & why) {
-        throw std::runtime_error("LLAMA_MOE_CHUNK_PAGING=1 rejected: " + why);
-    };
-    if (!dynamic_window) {
-        reject("requires a dynamic per-layer decode window (LLAMA_MOE_DECODE_WINDOW + dynamic arena)");
-    }
-    if (decode_window <= 0) {
-        reject("requires an active decode window");
-    }
-    if (ownership_group != 1) {
-        reject("requires LLAMA_MOE_OWNERSHIP_GROUP=1 (one arena per layer)");
-    }
-    if (!fixedva_layers.empty()) {
-        reject("incompatible with LLAMA_MOE_FIXEDVA_LAYERS");
-    }
-    if (matmul_split > 0) {
-        reject("incompatible with LLAMA_MOE_MATMUL_SPLIT");
-    }
-    if (has_k8_split()) {
-        reject("incompatible with LLAMA_MOE_K8_SPLIT_LAYERS / LLAMA_MOE_K8_LAYER");
-    }
-    {
-        if (env.k8_reclaim) {
-            reject("incompatible with LLAMA_MOE_K8_RECLAIM (legacy per-chunk reclaim)");
-        }
-        if (env.k8_view) {
-            reject("incompatible with LLAMA_MOE_K8_VIEW");
-        }
-        if (const char * bad_slab = env.first_incompatible_slab_env()) {
-            reject(std::string("incompatible with ") + bad_slab);
-        }
-    }
-    if (model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) {
-        reject("requires the qwen35moe/qwen4exp decode layout (3 split families)");
-    }
+    paging_mode_constraints mode;
+    mode.dynamic_window = dynamic_window;
+    mode.decode_window = decode_window;
+    mode.ownership_group = ownership_group;
+    mode.has_fixedva_layers = !fixedva_layers.empty();
+    mode.matmul_split = matmul_split;
+    mode.has_k8_split = has_k8_split();
+    mode.arch = model.arch;
+    validate_paging_mode(mode, env);
+
     // 批宽（P1）：paging v1 只服务单 token decode —— 因为每层**只有 chunk 0 常驻**，
     // 而 base 只有 chunk_slots 个 slot，装不下 rows>1 时最坏 rows × top_k 的专家并集。
     //
@@ -132,52 +491,15 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     //   多 base chunk 只动"哪些 chunk 常驻"，不动页表几何，rows=1 零变化。
     const int32_t n_used = (int32_t) model.hparams.n_expert_used;
     if (chunk_slots < n_used) {
-        reject(format("LLAMA_MOE_CHUNK_SLOTS=%d must be >= n_expert_used=%d "
+        reject_chunk_paging(format("LLAMA_MOE_CHUNK_SLOTS=%d must be >= n_expert_used=%d "
                       "(one decode row must fit in one chunk)", (int) chunk_slots, (int) n_used));
     }
     // 每个 chunk 一个 peer 段（slab_bind_sparse 的 n_weights）= W / chunk_slots，
     // 必须与 LLAMA_MOE_K8_BACKINGS 一致（read/upload 路径按 moe_k8_backings()
     // 校验 peer 表长度）。env 未设时默认 8 → W80/10 正好 8。
-    const int K = k8_backings;
-    int32_t width_ref = 0;
-    chunk_paging_layers.clear();
-    for (size_t il = 0; il < layers.size(); ++il) {
-        if (!layers[il].enabled) {
-            continue;
-        }
-        const int32_t w = il < layer_width.size() ? layer_width[il] : 0;
-        if (w <= 0) {
-            reject(format("enabled MoE layer %zu has no decode window", il));
-        }
-        if (width_ref == 0) {
-            width_ref = w;
-        } else if (w != width_ref) {
-            reject("per-layer window widths (LLAMA_MOE_LAYER_WINDOWS) are not supported");
-        }
-        if (w % chunk_slots != 0) {
-            reject(format("window width %d must be a multiple of LLAMA_MOE_CHUNK_SLOTS=%d",
-                          (int) w, (int) chunk_slots));
-        }
-        const int chunks = w / chunk_slots;
-        if (chunks < 2) {
-            reject(format("window width %d / chunk slots %d = %d chunk(s): chunk paging needs >= 2",
-                          (int) w, (int) chunk_slots, chunks));
-        }
-        if (chunks > 8) {
-            reject(format("window width %d / chunk slots %d = %d chunks exceeds the "
-                          "HTP_OP_MAX_INPUTS-2 limit (8)", (int) w, (int) chunk_slots, chunks));
-        }
-        if (chunks != K) {
-            reject(format("window width %d / chunk slots %d = %d chunks, but "
-                          "LLAMA_MOE_K8_BACKINGS=%d; chunk paging requires them equal "
-                          "(set LLAMA_MOE_K8_BACKINGS=%d to match)",
-                          (int) w, (int) chunk_slots, chunks, K, chunks));
-        }
-        chunk_paging_layers.push_back((int32_t) il);
-    }
-    if (chunk_paging_layers.empty()) {
-        reject("no enabled MoE layer with a decode window");
-    }
+    const int32_t K = k8_backings;
+    const auto layout = plan_paging_layout(
+            enabled_layers, chunk_slots, K, chunk_paging_layers);
     // P1：每层 base 容量必须装得下"本批最坏并集" min(rows × top_k, n_expert)。
     // rows == 1 也按同一公式（单行 = top_k 个 slot，不是 0），与
     // chunk_pager::required_base_slots() 逐项一致 —— 两边曾经分叉：这里把
@@ -197,38 +519,9 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     //   这与 decode-cache 路径的既有 floor 公式一致（k8_pick_victim）：
     //     floor = prefetch_slots + pins + min(rows*top_k, n_expert)
     //   paging 下 pins 恒为 0（managed 被 reject），故保留位 = prefetch_slots。
-    {
-        const int32_t chunks_per_layer = width_ref / chunk_slots;
-        const int32_t rows = std::max<int32_t>(1, window_max_rows);
-        // 需求 = 最坏并集 + 预读暂存区（见上）。prefetch_unified 时预读也复用同一段
-        // 窗口，但它仍会把 slot 标成 kSlotPending 占住，所以两种模式都要留。
-        // 与自动选择共用同一组 helper，避免两边公式再次分叉。
-        const int64_t need_slots = llama_moe::chunk_required_base_slots(
-                rows, n_used, n_expert, prefetch_slots);
-        const int64_t need = need_slots - (int64_t) prefetch_slots;
-        chunk_paging_base_chunks = llama_moe::chunk_base_chunks_for(
-                chunk_slots, rows, n_used, n_expert, prefetch_slots);
-        if (chunk_paging_base_chunks > chunks_per_layer - 1) {
-            reject(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
-                          "(worst-case union %lld + prefetch reserve %d), but the window only has "
-                          "%d chunks × %d slots = %d slots; a base of %d chunk(s) would leave "
-                          "nothing to page. Increase LLAMA_MOE_DECODE_WINDOW or lower "
-                          "LLAMA_MOE_WINDOW_MAX_ROWS / LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
-                          (int) rows, (int) n_used, (long long) need_slots, (long long) need,
-                          (int) prefetch_slots, (int) chunks_per_layer, (int) chunk_slots,
-                          (int) (chunks_per_layer * chunk_slots),
-                          (int) chunk_paging_base_chunks));
-        }
-        // base 容量的硬校验：必须同时装下最坏并集**和**预读保留位。
-        const int64_t base_slots = (int64_t) chunk_paging_base_chunks * chunk_slots;
-        if (need_slots > base_slots) {
-            reject(format("rows=%d × n_expert_used=%d needs %lld slots/layer "
-                          "(worst-case union %lld + prefetch reserve %d), base chunks give only "
-                          "%lld; chunk paging cannot cover this batch width",
-                          (int) rows, (int) n_used, (long long) need_slots, (long long) need,
-                          (int) prefetch_slots, (long long) base_slots));
-        }
-    }
+    const auto base = make_paging_base_plan(
+            window_max_rows, n_used, n_expert, prefetch_slots, chunk_slots);
+    validate_paging_base_capacity(layout, base, chunk_slots, chunk_paging_base_chunks);
     chunk_paging_ops_max = env.chunk_ops_max(default_global);
     chunk_paging_grow_burst = env.chunk_grow_burst(default_global);
     chunk_paging_max_maps = env.chunk_max_maps();
@@ -253,11 +546,11 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     if (chunk_pool_share_slots && (!chunk_paging_global_pool || chunk_paging_pool_chunks <= 0))
         throw std::runtime_error("chunk-pool: shared slots require a global pool with positive capacity");
     if (slot_manager_enabled() && (chunk_paging_pool_chunks > 0 || chunk_pool_share_slots)) {
-        reject("managed slots (LLAMA_MOE_EXPERT_READY=1) are incompatible with chunk pool / shared slots");
+        reject_chunk_paging("managed slots (LLAMA_MOE_EXPERT_READY=1) are incompatible with chunk pool / shared slots");
     }
     chunk_paging_global_floor = env.global_floor();
     if (chunk_paging_global_pool && chunk_paging_pool_chunks <= 0) {
-        reject("LLAMA_MOE_GLOBAL_POOL=1 requires LLAMA_MOE_CHUNK_POOL_CHUNKS>0");
+        reject_chunk_paging("LLAMA_MOE_GLOBAL_POOL=1 requires LLAMA_MOE_CHUNK_POOL_CHUNKS>0");
     }
     chunk_paging_pool_debug = env.chunk_pool_debug;
     chunk_paging_release_compact_plan = env.chunk_pool_release_compact_plan;
@@ -273,7 +566,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     chunk_paging_grow_floor_kb = (int64_t) env.chunk_grow_floor_mb() * 1024;
     chunk_paging_grow_headroom = env.chunk_grow_headroom;
     if (chunk_paging_grow_headroom && chunk_paging_grow_floor_kb <= 0) {
-        reject("LLAMA_MOE_CHUNK_GROW_HEADROOM=1 requires LLAMA_MOE_CHUNK_GROW_FLOOR_MB>0 "
+        reject_chunk_paging("LLAMA_MOE_CHUNK_GROW_HEADROOM=1 requires LLAMA_MOE_CHUNK_GROW_FLOOR_MB>0 "
                "(headroom growth must know how much memory it may use)");
     }
     {
@@ -285,7 +578,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
         const int32_t hi = env.chunk_grow_high_mb();
         const int32_t lo = env.chunk_shrink_low_mb();
         if (lo >= hi) {
-            reject(format("LLAMA_MOE_CHUNK_SHRINK_LOW_MB=%d must be < "
+            reject_chunk_paging(format("LLAMA_MOE_CHUNK_SHRINK_LOW_MB=%d must be < "
                           "LLAMA_MOE_CHUNK_GROW_HIGH_MB=%d (hysteresis band would be empty)",
                           (int) lo, (int) hi));
         }
@@ -1109,16 +1402,17 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     // 当成 slot 数去比对 base tensor 的 ne[2]（=10），init 直接拒绝。
     const int32_t per = chunk_slots;
     const int32_t chunks = width / chunk_slots;
+    const int32_t base_n = std::max(1, chunk_paging_base_chunks);
 
     chunk_paging_layer_slot.assign(layers.size(), -1);
     for (int32_t pl = 0; pl < n_pl; ++pl) {
         chunk_paging_layer_slot[(size_t) chunk_paging_layers[(size_t) pl]] = pl;
     }
 
+    // 每层布局核实：只验证 arena 拓扑并返回本层页表掩码，随后再发布到 layer 状态。
     ggml_backend_buffer_type_t family_buft = nullptr;
     for (int32_t pl = 0; pl < n_pl; ++pl) {
         const size_t il = (size_t) chunk_paging_layers[(size_t) pl];
-        auto & st = layers[il];
         if (il >= window_arenas.size()) {
             throw std::runtime_error(format("chunk-paging: layer %zu has no arena slot "
                     "(arenas=%zu)", il, window_arenas.size()));
@@ -1127,204 +1421,63 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
         if (!arena) {
             throw std::runtime_error(format("chunk-paging: layer %zu has no arena", il));
         }
-        if (arena->k8_view) {
-            throw std::runtime_error("chunk-paging: K8 view layout is not supported");
-        }
-        if (arena->k8_entries.size() != 3 || arena->parts.size() != (size_t) chunks) {
-            throw std::runtime_error(format(
-                "chunk-paging: layer %zu requires the 3-family split layout with one part "
-                "per chunk (entries=%zu parts=%zu chunks=%d)",
-                il, arena->k8_entries.size(), arena->parts.size(), (int) chunks));
-        }
-        bool fam_seen[4] = { false, false, false, false };
-        for (const auto & ke : arena->k8_entries) {
-            if (ke.fam <= 0 || ke.fam >= 4 || fam_seen[ke.fam]) {
-                throw std::runtime_error(format(
-                    "chunk-paging: layer %zu requires exactly families gate/up/down (fam=%d)",
-                    il, ke.fam));
-            }
-            fam_seen[ke.fam] = true;
-            if (!ke.view || !ke.view->buffer || ke.view->ne[2] != per) {
-                throw std::runtime_error(format(
-                    "chunk-paging: layer %zu family %d base chunk is not a %d-slot backing",
-                    il, ke.fam, (int) per));
-            }
-            if (ke.peers.size() != (size_t) K || ke.peers[0] != ke.view) {
-                throw std::runtime_error(format(
-                    "chunk-paging: layer %zu family %d peer table must have K=%d entries",
-                    il, ke.fam, (int) K));
-            }
-            // P1：base chunk 0..base-1 都必须已绑定（rows>1 时不止 chunk 0）。
-            const int32_t n_base_this = std::max(1, chunk_paging_base_chunks);
-            for (int32_t b = 0; b < n_base_this; ++b) {
-                if (b >= (int32_t) ke.peers.size() || !ke.peers[(size_t) b] ||
-                    !ke.peers[(size_t) b]->buffer) {
-                    throw std::runtime_error(format(
-                        "chunk-paging: layer %zu family %d base chunk %d is not backed "
-                        "(base chunks=%d, K=%d)",
-                        il, ke.fam, (int) b, (int) n_base_this, (int) K));
-                }
-            }
-            if (!moe_slab_bind_sparse_proc(ke.view)) {
-                throw std::runtime_error(
-                    "chunk-paging: backend has no ggml_backend_slab_bind_sparse");
-            }
-            auto buft = ggml_backend_buffer_get_type(ke.view->buffer);
-            if (!family_buft) {
-                family_buft = buft;
-            } else if (family_buft != buft) {
-                throw std::runtime_error(
-                    "chunk-paging: the 3 families must share one buffer type "
-                    "(a chunk is a single backing)");
-            }
-        }
-        // P1：base part 张量数 = 3 family × base_chunks（rows==1 时仍是 3）。
-        if (arena->parts[0].tensors.size() != (size_t) (3 * std::max(1, chunk_paging_base_chunks))) {
-            throw std::runtime_error(format(
-                "chunk-paging: layer %zu base part must hold exactly 3×%d tensors (got %zu)",
-                il, (int) std::max(1, chunk_paging_base_chunks),
-                arena->parts[0].tensors.size()));
-        }
-        const auto procs = lookup_fixedva_procs(arena->parts[0].buf);
-        if (!procs.ext_prepare || !procs.ext_unmap) {
-            throw std::runtime_error(
-                "chunk-paging: requires ggml_backend_extended_prepare_buffer and "
-                "ggml_backend_extended_unmap_buffer");
-        }
+        const auto layer_plan = validate_paging_arena_layer(
+                il, *arena, chunks, per, K, base_n, family_buft);
+        auto & st = layers[il];
         st.k8_group_width = per;
         st.k8_backings = K;
         if (global_spare_target) st.global_clock = &global_access_age;
         if (chunk_pool_share_slots) st.shared_binding_base = 1 + (int32_t) il * 8;
         // 只常驻 base chunk（chunk 0..base-1）；其余 chunk 的 slot 在页表里标记为
-        // absent（inactive）。base 数见上面 P1 的公式（rows==1 时也要
+        // absent（inactive）。base 数见配置阶段的 P1 公式（rows==1 时也要
         // 覆盖 top_k + 预读保留位，不再恒为 1）。
-        const uint32_t base_mask = (1u << std::max(1, std::min(chunk_paging_base_chunks, K))) - 1u;
-        st.k8_missing = (uint8_t) (((1u << K) - 1u) & ~base_mask);
+        st.k8_missing = layer_plan.k8_missing;
     }
 
-    // 预算：默认 0 = 全窗（容量与今天一致，只是延迟分配 + 可逐 chunk 回收）。
-    llama_moe::chunk_pager::config cfg;
-    cfg.n_layers = n_pl;
-    cfg.slots_per_layer = width;
-    cfg.slots_per_chunk = chunk_slots;
-    cfg.max_resident_chunks = 0;
-    cfg.hot_age = chunk_paging_hot_age;
-    // P1：base chunk 数由批宽推导（rows × top_k + 预读保留位，rows==1 也计入）。
-    // 0 = 让 pager 按 required_base_slots() 自己推导（与这里的公式同源）。
-    // base_chunks_for() 推导装不下时会截到 chunks/layer-1，随后构造器的 base
-    // 容量校验会拒绝 —— 不允许"静默少 base、运行期再抛容量不足"。
-    cfg.base_chunks = 0;
-    cfg.rows = std::max<int32_t>(1, window_max_rows);
-    cfg.n_expert_used = (int32_t) model.hparams.n_expert_used;
-    cfg.n_expert = (int32_t) n_expert;
-    // 让 pager 的自动推导与上面的显式 base_chunks 用同一套规则（见 P1 的 base 容量）。
-    cfg.prefetch_slots = (int32_t) prefetch_slots;
-    cfg.grow_burst = chunk_paging_grow_burst;
-    // P2：内存富余门限（0 = 关闭，默认路径不读 /proc、行为不变）。
-    cfg.grow_floor_kb = chunk_paging_grow_floor_kb;
+    // P1：base_bytes 含 base_chunks 个 chunk，单 chunk 字节按 n_pl 和 base_n
+    // 均分；与 chunk_paging_auto_byte_gate() 使用同一个 helper/口径。
+    const size_t base_bytes = chunk_paging_base_bytes_from_arenas();
+    paging_pager_request request;
+    request.n_layers = n_pl;
+    request.width = width;
+    request.slots_per_chunk = chunk_slots;
+    request.chunks_per_layer = chunks;
+    request.base_chunks = base_n;
+    request.rows = std::max<int32_t>(1, window_max_rows);
+    request.n_expert_used = (int32_t) model.hparams.n_expert_used;
+    request.n_expert = (int32_t) n_expert;
+    request.prefetch_slots = (int32_t) prefetch_slots;
+    request.hot_age = chunk_paging_hot_age;
+    request.grow_burst = chunk_paging_grow_burst;
+    request.grow_floor_kb = chunk_paging_grow_floor_kb;
+    request.budget_mb = chunk_paging_budget_mb;
+    request.budget_chunks_cfg = chunk_paging_budget_chunks_cfg;
+    request.max_maps = chunk_paging_max_maps;
+    request.map_reserve = chunk_paging_map_reserve;
+    request.pool_chunks = chunk_paging_pool_chunks;
+    request.pool_churn = chunk_paging_pool_churn;
+    request.global_pool = chunk_paging_global_pool;
+    request.share_slots = chunk_pool_share_slots;
+    request.base_bytes = base_bytes;
+    const auto pager_plan = build_paging_pager_plan(request);
+    const auto & cfg = pager_plan.cfg;
+    const size_t chunk_bytes_one = pager_plan.chunk_bytes;
 
-    size_t base_bytes = 0;
-    for (int32_t pl = 0; pl < n_pl; ++pl) {
-        base_bytes += window_arenas[(size_t) chunk_paging_layers[(size_t) pl]]->bytes;
-    }
-    // P1：base_bytes 现在含 **base_chunks 个** chunk（rows>1 时 >1）。单 chunk 字节
-    // 必须按 base_chunks 均分，否则 rows=4 时全窗字节会被放大 4 倍（账本/预算/
-    // 压力目标全部失真）。
-    const size_t base_n = (size_t) std::max(1, chunk_paging_base_chunks);
-    // Keep this exact formula shared with chunk_paging_auto_byte_gate():
-    // both use the physical arena get_size bytes divided by n_pl/base_n.
-    // The auto gate must not use layer_window_bytes_per_slot()'s raw
-    // prefill estimate, which is ~16% smaller on the W80/D8 model.
-    const size_t chunk_bytes_one = llama_moe::pool_chunk_bytes_from_base(
-            base_bytes, n_pl, (int32_t) base_n);
     // 账本口径（ROADMAP §4.3 / moe-window-resize / check-w80-pressure 依赖）：
     // window_bytes 保持"配置全窗字节"不变；paging 自己的"当前映射字节"另记。
-    chunk_paging_full_bytes = base_bytes * (size_t) chunks / base_n;
-    chunk_paging_mapped_bytes = base_bytes;
-    chunk_paging_chunk_bytes = chunk_bytes_one;
-    window_bytes = chunk_paging_full_bytes;
-    if (chunk_paging_budget_mb > 0) {
-        const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, chunk_bytes_one);
-        int64_t want = ((int64_t) chunk_paging_budget_mb * 1024 * 1024) / chunk_bytes;
-        want = std::max<int64_t>((int64_t) n_pl * (int64_t) base_n, want);   // 不低于 base 下限
-        want = std::min<int64_t>((int64_t) n_pl * chunks, want);             // 不超过全窗
-        cfg.max_resident_chunks = (int32_t) want;
+    chunk_paging_full_bytes = pager_plan.full_bytes;
+    chunk_paging_mapped_bytes = pager_plan.mapped_bytes;
+    chunk_paging_chunk_bytes = pager_plan.chunk_bytes;
+    window_bytes = pager_plan.full_bytes;
+    if (pager_plan.sets_pool_chunks_eff) {
+        chunk_paging_pool_chunks_eff = pager_plan.pool_chunks_eff;
     }
-    if (chunk_paging_budget_chunks_cfg > 0) {
-        int64_t want = (int64_t) chunk_paging_budget_chunks_cfg;
-        want = std::max<int64_t>((int64_t) n_pl * (int64_t) base_n, want);
-        want = std::min<int64_t>((int64_t) n_pl * chunks, want);
-        if (cfg.max_resident_chunks == 0 || want < cfg.max_resident_chunks) {
-            cfg.max_resident_chunks = (int32_t) want;
-        }
-        if (cfg.max_resident_chunks > 0) {
-            chunk_paging_full_bytes = chunk_bytes_one * (size_t) cfg.max_resident_chunks;
-            window_bytes = chunk_paging_full_bytes;
-        }
+    if (pager_plan.sets_pool_budget_cap) {
+        chunk_pool_budget_cap = pager_plan.pool_budget_cap;
     }
-    // 映射数上限（防 HAP/DSP 侧大量小映射卡死；见 DEVICE-RESULTS §11.2/§12）。
-    // 与显式预算取较小者；默认 224。
-    // Each layer's permanent chunks share parts[0]. Only a growth chunk
-    // consumes another mapping. The pager budget is in logical chunks.
-    if (chunk_paging_max_maps > 0) {
-        const int64_t base_total = (int64_t) n_pl * base_n;
-        const int64_t map_budget = (int64_t) chunk_paging_max_maps - chunk_paging_map_reserve;
-        const int64_t growth_maps = std::max<int64_t>(0, map_budget - n_pl);
-        const int64_t total = (int64_t) n_pl * chunks;
-        const int64_t eff = std::min(total, base_total + growth_maps);
-        if (n_pl > map_budget) {
-            moe_log("chunk-paging: %d permanent mappings exceed MAX_MAPS(%d)-reserve(%d); growth disabled",
-                    (int) n_pl, (int) chunk_paging_max_maps, (int) chunk_paging_map_reserve);
-        }
-        if (eff < total && (cfg.max_resident_chunks == 0 || eff < cfg.max_resident_chunks)) {
-            cfg.max_resident_chunks = (int32_t) eff;
-            moe_log("chunk-paging: resident maps capped at %d chunks (full window %d); "
-                    "set LLAMA_MOE_CHUNK_MAX_MAPS=0 to disable", (int) eff, (int) total);
-        }
-    }
-    // 半全局池：池 chunk 在 init 一次性映射；pager 的常驻上限 = base + 池大小，
-    // 池耗尽时 next() 会先 free（返回池 chunk）再 alloc（全局 churn）。
-    if (chunk_paging_pool_chunks > 0) {
-        const int64_t max_extra = (int64_t) n_pl * (int64_t) (chunks - base_n);
-        // P1：单 chunk 字节要除以 base_chunks（base_bytes 含 base_chunks 个 chunk）。
-        const int64_t chunk_bytes = (int64_t) std::max<size_t>(1, chunk_bytes_one);
-        const auto plan = llama_moe::plan_chunk_pool(
-                chunk_paging_pool_chunks, n_pl, chunks, chunk_paging_budget_mb,
-                (size_t) chunk_bytes, chunk_paging_max_maps, chunk_paging_map_reserve,
-                chunk_paging_pool_churn, base_n);
-        const int64_t eff = plan.pool_chunks;
-        chunk_paging_pool_chunks_eff = (int32_t) eff;
-        if (eff < chunk_paging_pool_chunks) {
-            moe_log("chunk-paging: pool chunks clamped %d -> %d (window extra=%d, "
-                    "max_maps=%d reserve=%d budget_mb=%d)",
-                    (int) chunk_paging_pool_chunks, (int) eff, (int) max_extra,
-                    (int) chunk_paging_max_maps, (int) chunk_paging_map_reserve,
-                    (int) chunk_paging_budget_mb);
-        }
-        if (eff <= 0) {
-            if (chunk_paging_global_pool) {
-                throw std::runtime_error("LLAMA_MOE_GLOBAL_POOL=1 but pool chunks clamp to 0; "
-                                         "increase LLAMA_MOE_CHUNK_POOL_CHUNKS / MAX_MAPS");
-            }
-            moe_log("chunk-paging: pool disabled by clamps (request=%d)",
-                    (int) chunk_paging_pool_chunks);
-        } else if (chunk_pool_share_slots) {
-            chunk_pool_budget_cap = cfg.max_resident_chunks;
-            moe_log("chunk-paging: shared pool physical limit=%d base chunks=%d",
-                    (int) eff, n_pl * base_n);
-        } else if (chunk_paging_pool_churn) {
-            // 池满后允许 pager free→alloc（跨层重平衡）。pager 的 free 候选**优先空 chunk**，
-            // 但允许回收 occupied warm chunk；只有在 mutex 获取失败时才强制 empty-only。
-            cfg.max_resident_chunks = plan.resident_budget;
-            chunk_pool_budget_cap = cfg.max_resident_chunks;
-            moe_log("chunk-paging: pool enabled chunks=%d budget_chunks=%d (churn ON; pager prefers empty, lock-fail empty-only)",
-                    (int) eff, (int) cfg.max_resident_chunks);
-        } else {
-            // 固定池、贪心分配，池耗尽后停止增长（不做预算 churn）。
-            cfg.max_resident_chunks = 0;
-            moe_log("chunk-paging: pool enabled chunks=%d budget_chunks=unlimited "
-                    "(pool-exhausted => growth stops, no churn)", (int) eff);
-        }
+    if (pager_plan.global_pool_empty_error) {
+        throw std::runtime_error("LLAMA_MOE_GLOBAL_POOL=1 but pool chunks clamp to 0; "
+                                 "increase LLAMA_MOE_CHUNK_POOL_CHUNKS / MAX_MAPS");
     }
     pager.reset(new llama_moe::chunk_pager(cfg));
     if (pager->base_chunks() != chunk_paging_base_chunks) {

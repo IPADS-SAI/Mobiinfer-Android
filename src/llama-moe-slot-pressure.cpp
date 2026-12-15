@@ -5,6 +5,553 @@
 
 using namespace llama_moe_detail;
 
+namespace {
+
+template <typename Impl>
+void finalize_window_resize(Impl & self) {
+    self.recompute_window_bytes();
+    ++self.window_generation;
+    self.compute_window_max_rows();
+    self.resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
+    self.lookahead.window_mode = self.prefetch_slots > 0;
+}
+
+
+enum class paging_motion : uint8_t {
+    hold = 0,
+    release_pool_trim,
+    release_pool_unbind,
+    release_chunks,
+    restore_pool,
+    restore_chunks,
+};
+
+
+paging_motion select_paging_motion(llama_moe::chunk_pager::verdict verdict,
+                                   llama_moe::pool_pressure_action pool_action,
+                                   bool pool_mode, bool restore_ready) {
+    if (pool_mode) {
+        if (pool_action == llama_moe::pool_pressure_action::trim_one) {
+            return paging_motion::release_pool_trim;
+        }
+        if (pool_action == llama_moe::pool_pressure_action::restore_one) {
+            return paging_motion::restore_pool;
+        }
+        if (pool_action == llama_moe::pool_pressure_action::unbind_logical &&
+            verdict == llama_moe::chunk_pager::verdict::free_one) {
+            return paging_motion::release_pool_unbind;
+        }
+        return paging_motion::hold;
+    }
+    if (verdict == llama_moe::chunk_pager::verdict::free_one) {
+        return paging_motion::release_chunks;
+    }
+    if (verdict == llama_moe::chunk_pager::verdict::grow_one && restore_ready) {
+        return paging_motion::restore_chunks;
+    }
+    return paging_motion::hold;
+}
+
+
+bool paging_motion_releases(paging_motion motion) {
+    return motion == paging_motion::release_pool_trim ||
+            motion == paging_motion::release_pool_unbind ||
+            motion == paging_motion::release_chunks;
+}
+
+
+bool paging_motion_restores(paging_motion motion) {
+    return motion == paging_motion::restore_pool ||
+            motion == paging_motion::restore_chunks;
+}
+
+
+struct paging_pressure_input {
+    int64_t avail_kb = 0;
+    int32_t low_mb = 0;
+    int32_t high_mb = 0;
+    int32_t need_mb = 0;
+    size_t current_bytes = 0;
+    size_t pressure_full_bytes = 0;
+    bool pool_mode = false;
+    int32_t full_budget = 0;
+    int32_t pager_budget = 0;
+    int32_t resident = 0;
+    int32_t base_total = 0;
+    int32_t shortage_sum = 0;
+    bool can_grow = false;
+    int8_t last_dir = 0;
+    bool watermarks_explicit = false;
+    bool prealloc = false;
+    size_t chunk_bytes = 0;
+    llama_moe::chunk_pager::watermarks configured_watermarks;
+    llama_moe::pool_pressure_state pool_state;
+};
+
+
+struct paging_pressure_plan {
+    llama_moe::chunk_pager::decide_input decide_in;
+    llama_moe::chunk_pager::watermarks wm;
+    llama_moe::chunk_pager::decision decision;
+    llama_moe::pool_pressure_action pool_action = llama_moe::pool_pressure_action::hold;
+    int64_t low_eff_kb = 0;
+    bool restore_watermark_ok = false;
+    bool pool_mode = false;
+    int32_t full_budget = 0;
+    paging_motion motion = paging_motion::hold;
+};
+
+
+/// 纯决策：把 pager 统一水位、池物理动作、调用方恢复水位合成唯一动作。
+paging_pressure_plan decide_paging_pressure(const paging_pressure_input & in) {
+    paging_pressure_plan out;
+    auto & di = out.decide_in;
+    di.memavail_kb  = in.avail_kb;
+    di.shortage_sum = in.shortage_sum;
+    di.resident     = in.resident;
+    di.budget       = in.pool_mode ? in.pager_budget : in.full_budget;
+    di.base_total   = in.base_total;
+    di.can_grow     = in.can_grow;
+    di.override_low_kb = (int64_t) in.low_mb * 1024;   // 外部覆盖
+    di.last_dir     = in.last_dir;
+    out.wm = in.configured_watermarks;
+    if (!in.watermarks_explicit && !in.pool_mode) {
+        // 未显式配置 SHRINK_LOW_MB / GROW_HIGH_MB 时直接遵从调用方水位，
+        // 避免 16 GB 大模型默认 1536/3072 MiB 把正常低余量误判为持续受压。
+        out.wm.shrink_low_kb = (int64_t) in.low_mb * 1024;
+        out.wm.grow_high_kb  = (int64_t) in.high_mb * 1024;
+        if (in.prealloc) {
+            out.wm.grow_needs_shortage = false;
+        }
+    }
+    if (!out.wm.valid()) {
+        out.wm = llama_moe::chunk_pager::watermarks{};
+    }
+    out.decision = llama_moe::chunk_pager::decide(di, out.wm);
+    out.low_eff_kb = std::max(out.wm.shrink_low_kb, di.override_low_kb);
+    out.restore_watermark_ok = llama_moe::pressure_restore_watermark_ok(
+            in.avail_kb, out.wm.grow_high_kb, in.high_mb, in.need_mb,
+            (int64_t) ((in.chunk_bytes + 1023) / 1024));
+    if (in.pool_mode) {
+        out.pool_action = llama_moe::decide_pool_pressure(in.avail_kb < out.low_eff_kb,
+                out.restore_watermark_ok, in.pool_state);
+    }
+    const bool restore_ready = in.current_bytes < in.pressure_full_bytes &&
+            out.restore_watermark_ok;
+    out.motion = select_paging_motion(out.decision.v, out.pool_action,
+            in.pool_mode, restore_ready);
+    out.pool_mode = in.pool_mode;
+    out.full_budget = in.full_budget;
+    return out;
+}
+
+
+template <typename Impl>
+void record_paging_pressure_plan(Impl & self,
+                                 const paging_pressure_plan & plan,
+                                 int64_t avail_kb, int32_t low_mb) {
+    const auto & di = plan.decide_in;
+    if (!self.chunk_paging_low_override_logged && plan.low_eff_kb != di.override_low_kb) {
+        self.chunk_paging_low_override_logged = true;
+        moe_log("chunk-paging: release threshold uses max(SHRINK_LOW_MB=%lld, "
+                "caller low_mb=%lld) = %lld MB; caller asked for %d MB but the "
+                "unified watermark is stricter (set LLAMA_MOE_CHUNK_SHRINK_LOW_MB=%d "
+                "to match the caller)",
+                (long long) (plan.wm.shrink_low_kb / 1024),
+                (long long) (di.override_low_kb / 1024), (long long) (plan.low_eff_kb / 1024),
+                (int) low_mb, (int) low_mb);
+    }
+    if (self.chunk_paging_trace && plan.decision.v != llama_moe::chunk_pager::verdict::hold) {
+        moe_profile_log("{\"ev\":\"chunk-paging-watermark\",\"decision\":\"%s\","
+                "\"memavail_kb\":%lld,\"shortage\":%d,\"resident\":%d,\"budget\":%d,"
+                "\"base_total\":%d,\"grow_high_kb\":%lld,\"shrink_low_kb\":%lld,"
+                "\"override_low_kb\":%lld}",
+                plan.decision.name(), (long long) avail_kb, (int) di.shortage_sum,
+                (int) di.resident, (int) di.budget, (int) di.base_total,
+                (long long) plan.wm.grow_high_kb, (long long) plan.wm.shrink_low_kb,
+                (long long) di.override_low_kb);
+    }
+    self.chunk_paging_last_dir = plan.decision.dir;
+}
+
+
+template <typename Impl>
+int64_t restore_suspended_pressure(Impl & self,
+                                   long avail_kb, int32_t high_mb, int32_t need_mb,
+                                   int32_t cooldown_ms, int64_t now) {
+    if (self.paging_quarantined_bytes) return 0;
+    const int64_t reserve_kb = std::max<int64_t>((int64_t) high_mb + std::max(0, need_mb),
+            self.env.chunk_grow_high_mb()) * 1024;
+    if (avail_kb < std::max(reserve_kb, self.chunk_paging_grow_floor_kb) +
+            (int64_t) ((self.suspended_base_bytes + 1023) / 1024)) {
+        self.pressure_high_since_us = 0;
+        return 0;
+    }
+    if (!self.pressure_high_since_us) self.pressure_high_since_us = now;
+    if (now - self.pressure_high_since_us < (int64_t) std::max(0, cooldown_ms) * 1000) return 0;
+    self.lookahead.drain();
+    self.drain_prefill_workers(true);
+    self.layer_width = self.suspended_layer_width;
+    self.decode_window = self.suspended_decode_window;
+    self.prefetch_slots = self.suspended_prefetch;
+    self.window_max_rows = self.suspended_rows;
+    self.chunk_paging = true;
+    try {
+        self.restore_layer_window_layout();
+        self.build_arenas();
+        std::string why;
+        if (!self.bind_decode_tensors(why)) throw std::runtime_error(why);
+        self.init_chunk_paging(true);
+        self.init_chunk_pool(reserve_kb);
+    } catch (const std::exception & e) {
+        self.drop_decode_window_locked();
+        self.pager.reset();
+        self.chunk_paging = false;
+        self.pressure_high_since_us = 0;
+        moe_log("chunk-paging: bank retained after restore failure: %s", e.what());
+        return 0;
+    }
+    self.lookahead.enabled = self.suspended_prefetch > 0;
+    self.lookahead.window_mode = true;
+    if (self.lookahead.enabled) {
+        self.lookahead.read_n = self.lookahead_configured_read_n;
+    }
+    self.configure_adaptive_lookahead(self.lookahead.enabled ? self.lookahead.depth : 0);
+    self.suspended_layer_width.clear();
+    self.pressure_full_bytes = self.current_pressure_target();
+    self.pressure_restore_chunks = 0;
+    self.pressure_high_since_us = 0;
+    ++self.window_generation;
+    moe_log("chunk-paging: restored from shared bank, mapped=%zu", self.chunk_paging_mapped_bytes);
+    return -(int64_t) self.chunk_paging_mapped_bytes;
+}
+
+
+template <typename Impl>
+int64_t execute_global_pressure_low(Impl & self,
+                                    int64_t avail_kb, int32_t low_mb,
+                                    int64_t now, int64_t cooldown_us) {
+    self.release_pf_delta_pool();
+    self.pressure_high_since_us = 0;
+    const int64_t deficit_kb = (int64_t) low_mb * 1024 - avail_kb;
+    size_t reclaimable = 0;
+    if (!self.chunk_pool_groups.empty()) {
+        for (const auto & grp : self.chunk_pool_groups) {
+            const size_t cb = grp.chunk_bytes > 0 ? grp.chunk_bytes : self.chunk_paging_chunk_bytes;
+            reclaimable += (size_t) std::max(0, grp.alive - grp.floor) * cb;
+        }
+    } else {
+        reclaimable = (size_t) std::max(0, self.chunk_pool_alive - self.chunk_pool_floor) *
+                self.chunk_paging_chunk_bytes;
+    }
+    if (self.default_global && self.shared_bank && !self.pf_delta_pool_active &&
+        deficit_kb > (int64_t) (reclaimable / 1024)) {
+        const size_t mapped = self.chunk_paging_mapped_bytes;
+        self.suspended_base_bytes = mapped - self.chunk_pool_bytes;
+        self.suspended_layer_width = self.layer_width;
+        self.suspended_decode_window = self.decode_window;
+        self.suspended_prefetch = self.prefetch_slots;
+        self.suspended_rows = self.window_max_rows;
+        self.drop_decode_window_locked();
+        self.lookahead.enabled = false;
+        self.pager.reset();
+        self.chunk_paging = false;
+        self.was_window = false;
+        self.chunk_paging_mapped_bytes = 0;
+        moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
+        return (int64_t) (mapped - std::min(mapped, self.paging_quarantined_bytes));
+    }
+    self.chunk_pool_target = self.chunk_pool_alive;
+    self.sync_pool_group_targets_to_alive();
+    self.sync_pool_pager_budget();
+    if (now < self.pressure_next_release_us || self.chunk_pool_alive <= self.chunk_pool_floor) return 0;
+    self.pressure_next_release_us = now + cooldown_us;
+    const auto freed = self.chunk_pool_ledger.free.empty()
+            ? self.reclaim_growth_pages(1, false) : self.trim_chunk_pool_one();
+    self.chunk_pool_target = self.chunk_pool_alive;
+    self.sync_pool_group_targets_to_alive();
+    self.sync_pool_pager_budget();
+    if (freed) ++self.pressure_restore_chunks;
+    return freed;
+}
+
+
+template <typename Impl>
+int64_t execute_global_pressure_high(Impl & self,
+                                     long avail_mb, int32_t high_mb, int32_t need_mb,
+                                     int64_t now, int64_t cooldown_us) {
+    if (avail_mb < (int64_t) high_mb + std::max(0, need_mb)) {
+        self.pressure_high_since_us = 0;
+        return 0;
+    }
+    if (self.chunk_pool_target >= self.chunk_paging_pool_chunks_eff) return 0;
+    if (!self.pressure_high_since_us) self.pressure_high_since_us = now;
+    if (now - self.pressure_high_since_us < cooldown_us ||
+        now < self.pressure_next_restore_us) return 0;
+    if (!self.pressure_restore_chunks) {
+        // Restore the ordinary demand-growth allowance without mapping
+        // spare pages that were never resident before pressure.
+        self.chunk_pool_target = self.chunk_paging_pool_chunks_eff;
+        self.restore_pool_group_targets_full();
+        self.sync_pool_pager_budget();
+        return 0;
+    }
+    const int32_t grow_gid = self.select_group_for_target_grow();
+    if (grow_gid < 0) return 0;
+    ++self.chunk_pool_target;
+    ++self.chunk_pool_groups[(size_t) grow_gid].target;
+    const auto added = self.restore_chunk_pool_one(
+            ((int64_t) high_mb + std::max(0, need_mb)) * 1024, grow_gid);
+    if (!added) {
+        --self.chunk_pool_target;
+        --self.chunk_pool_groups[(size_t) grow_gid].target;
+    } else {
+        --self.pressure_restore_chunks;
+    }
+    self.sync_pool_pager_budget();
+    self.pressure_next_restore_us = now + cooldown_us;
+    return -(int64_t) added;
+}
+
+
+template <typename Impl>
+bool try_pregrow_fallback_pool(Impl & self,
+                               long avail_mb, int32_t low_mb, int64_t now,
+                               int64_t cooldown_us) {
+    const long prelow = low_mb + self.pool_prelow_mb;
+    if (avail_mb >= low_mb && avail_mb < prelow &&
+        self.pool_target_depth > (int32_t) self.fallback_pool.size() &&
+        now >= self.pressure_next_pregrow_us) {
+        const size_t added = self.grow_pool_to(self.pool_target_depth);
+        if (added > 0) {
+            self.pressure_next_pregrow_us = now + cooldown_us;
+            if (moe_resize_profile()) {
+                moe_profile_log("{\"ev\":\"slab-pool-pregrow\",\"bytes_alloc\":%zu,"
+                                "\"pool\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
+                                added, self.fallback_pool.size(), self.window_bytes,
+                                (unsigned long long) self.window_generation);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+
+template <typename Impl>
+int64_t execute_paging_release(Impl & self,
+                               const paging_pressure_plan & plan, paging_motion motion,
+                               int64_t now, int64_t cooldown_us, int64_t avail_kb,
+                               llama_moe::pressure_gate_state & gate_state) {
+    self.pressure_high_since_us = 0;
+    size_t freed = 0;
+    if (plan.pool_mode) {
+        if (motion == paging_motion::release_pool_trim) {
+            // target 保持不变：压力回落后 restore 分支要把这些 backing
+            // 重新映射回来。trim_chunk_pool_one 自己会 sync 逻辑预算。
+            freed = self.trim_chunk_pool_one();
+        } else {
+            if (!self.chunk_paging_pool_dormant) {
+                (void) self.chunk_paging_free_next();
+            }
+            freed = self.trim_chunk_pool_one();
+        }
+    } else {
+        const int64_t t_rel = now_ns();
+        const size_t deficit_bytes = plan.low_eff_kb > avail_kb
+                ? (size_t) (plan.low_eff_kb - avail_kb) * 1024 : 0;
+        int32_t n_freed = 0;
+        for (;;) {
+            const size_t one = self.chunk_paging_free_next();
+            if (one == 0) break;
+            freed += one;
+            ++n_freed;
+            if (deficit_bytes == 0 || freed >= deficit_bytes) break;
+        }
+        if (n_freed > 0) {
+            // Cancel any pending progressive boot and tighten both pager and
+            // runtime budgets to current resident count so neither progressive
+            // boot nor subsequent decode ticks re-allocate freed chunks (thrash).
+            if (self.progressive_boot.pending()) {
+                self.progressive_boot.cancel();
+            }
+            self.chunk_paging_budget_chunks = self.pager->resident_chunks();
+            self.pager->set_budget(self.chunk_paging_budget_chunks);
+            const double rel_ms = (now_ns() - t_rel) / 1e6;
+            moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
+                    (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
+                    (int) self.pager->resident_chunks(), (int) plan.full_budget);
+        }
+    }
+    if (freed > 0) {
+        if (self.progressive_boot.pending()) {
+            self.progressive_boot.cancel();
+        }
+        // 成功收缩：下一次释放要等 cooldown；恢复从"现在"起算等待期，
+        // 不允许紧接着的增长绕过去。
+        llama_moe::pressure_note_release(gate_state, now, cooldown_us);
+        llama_moe::pressure_note_restore(gate_state, now, cooldown_us);
+        self.pressure_next_release_us = gate_state.next_release_us;
+        self.pressure_next_restore_us = gate_state.next_restore_us;
+        if (moe_resize_profile()) {
+            moe_profile_log("{\"ev\":\"chunk-paging-shrink\",\"reason\":\"shrink_lowmem\","
+                            "\"memavail_kb\":%lld,\"freed\":%zu,\"resident\":%d}",
+                            (long long) avail_kb, freed, (int) self.pager->resident_chunks());
+        }
+        return (int64_t) freed;
+    }
+    // 没有可释放的 chunk：释放尝试也算一次映射决策，按 cooldown 节流，
+    // 避免每个回调都去扫一遍页表；不动 restore 时钟。
+    llama_moe::pressure_note_release(gate_state, now, cooldown_us);
+    self.pressure_next_release_us = gate_state.next_release_us;
+    return 0;
+}
+
+
+template <typename Impl>
+int64_t execute_paging_restore(Impl & self,
+                               const paging_pressure_plan & plan,
+                               int32_t high_mb, int32_t need_mb, int64_t avail_kb,
+                               int64_t now, int32_t cooldown_ms,
+                               llama_moe::pressure_gate_state & gate_state) {
+    // 恢复一个 chunk：只认 restore 时钟（上面的 gate 已校验）。
+    const size_t target = self.restore_step_mb > 0
+            ? ((size_t) self.restore_step_mb << 20) : 0;
+    size_t alloc = 0;
+    if (plan.pool_mode) {
+        // restore_watermark_ok 已同时核对内部水位和调用方 high+need；
+        // 池恢复不再经过 pager 预算（trim 后预算可能已缩到 base）。
+        alloc = self.restore_chunk_pool_one(
+                ((int64_t) high_mb + std::max(0, need_mb)) * 1024);
+    } else {
+        const int64_t t_grow = now_ns();
+        const int64_t floor_kb = std::max(plan.wm.grow_high_kb,
+                ((int64_t) high_mb + std::max(0, need_mb)) * 1024);
+        const int64_t chunk_kb = (int64_t) ((self.chunk_paging_chunk_bytes + 1023) / 1024);
+        const int32_t prev_budget = self.pager->budget();
+        self.pager->set_budget(plan.full_budget);
+        int32_t n_alloc = 0;
+        for (;;) {
+            if (n_alloc > 0) {
+                if (target > 0 && alloc >= target) break;
+                const long cur_avail = pressure_read_avail_kb();
+                if (cur_avail < 0 || cur_avail - chunk_kb < floor_kb) break;
+            }
+            const size_t one = self.chunk_paging_alloc_next();
+            if (one == 0) break;
+            alloc += one;
+            ++n_alloc;
+        }
+        if (n_alloc > 0) {
+            if (self.pager->resident_chunks() < plan.full_budget) {
+                self.pager->set_budget(self.pager->resident_chunks());
+            }
+            const double grow_ms = (now_ns() - t_grow) / 1e6;
+            moe_log("chunk-paging: pressure-grow %d chunk(s), %.2f MiB allocated in %.1f ms (%.2f ms/chunk), resident=%d/%d",
+                    (int) n_alloc, alloc / 1024.0 / 1024.0, grow_ms, grow_ms / n_alloc,
+                    (int) self.pager->resident_chunks(), (int) plan.full_budget);
+        } else {
+            self.pager->set_budget(prev_budget);
+        }
+    }
+    if (alloc > 0) {
+        self.pressure_high_since_us = 0;
+        const int64_t gap_us = (target > 0 ? (int64_t) self.restore_gap_ms
+                                           : (int64_t) cooldown_ms) * 1000;
+        // 刚恢复完：既不允许立刻再恢复，也不允许下一次低水位回调在
+        // restore_gap 内把刚恢复的 chunk 又释放掉（旧实现会丢掉
+        // next_release_us 的保护，导致反复 alloc/free）。
+        llama_moe::pressure_note_restore(gate_state, now, gap_us);
+        llama_moe::pressure_note_release(gate_state, now, gap_us);
+        self.pressure_next_restore_us = gate_state.next_restore_us;
+        self.pressure_next_release_us = gate_state.next_release_us;
+        if (moe_resize_profile()) {
+            moe_profile_log("{\"ev\":\"chunk-paging-grow\",\"reason\":\"%s\","
+                            "\"memavail_kb\":%lld,\"alloc\":%zu,\"resident\":%d}",
+                            plan.decision.name(), (long long) avail_kb, alloc,
+                            (int) self.pager->resident_chunks());
+        }
+        return -(int64_t) alloc;
+    }
+    return 0;
+}
+
+
+template <typename Impl>
+int64_t execute_non_paging_pressure(Impl & self,
+                                    long avail_mb, int32_t low_mb, int32_t high_mb,
+                                    int32_t need_mb, int32_t cooldown_ms, size_t current_bytes,
+                                    int64_t now, int64_t cooldown_us) {
+    llama_moe::non_paging_pressure_input in;
+    in.now_us           = now;
+    in.avail_mb         = avail_mb;
+    in.low_mb           = low_mb;
+    in.high_mb          = high_mb;
+    in.need_mb          = need_mb;
+    in.restore_delay_ms = self.restore_delay_ms;
+    in.restore_step_mb  = self.restore_step_mb;
+    in.current_bytes    = current_bytes;
+    in.full_bytes       = self.pressure_full_bytes;
+
+    llama_moe::non_paging_pressure_state pst;
+    pst.gate.next_release_us = self.pressure_next_release_us;
+    pst.gate.next_restore_us = self.pressure_next_restore_us;
+    pst.high_since_us        = self.pressure_high_since_us;
+
+    const auto dec = llama_moe::decide_non_paging_pressure(in, pst);
+    self.pressure_high_since_us = pst.high_since_us;
+    if (dec.action == llama_moe::non_paging_action::release) {
+        const size_t freed = !self.k8_reclaim_layers.empty()
+                ? self.k8_release_one() : self.release_window_slabs(dec.target_bytes);
+        llama_moe::note_non_paging_release_result(pst, now, cooldown_us, freed);
+        self.pressure_next_release_us = pst.gate.next_release_us;
+        self.pressure_next_restore_us = pst.gate.next_restore_us;
+        if (freed > 0) {
+            return (int64_t) freed;
+        }
+    } else if (dec.action == llama_moe::non_paging_action::restore) {
+        const size_t alloc = !self.k8_reclaim_layers.empty()
+                ? self.k8_restore_one() : self.restore_window_slabs(dec.target_bytes);
+        if (alloc > 0) {
+            llama_moe::note_non_paging_restore_result(
+                    pst, now, dec.target_bytes, self.restore_gap_ms, cooldown_ms, alloc);
+            self.pressure_high_since_us   = pst.high_since_us;
+            self.pressure_next_restore_us = pst.gate.next_restore_us;
+            self.pressure_next_release_us = pst.gate.next_release_us;
+            return -(int64_t) alloc;
+        }
+    }
+    return 0;
+}
+
+
+template <typename Impl>
+void trim_idle_fallback_pool(Impl & self,
+                             long avail_mb, int32_t low_mb, int64_t now,
+                             int64_t cooldown_us) {
+    if (llama_moe::should_trim_idle_fallback_pool(
+            self.pool_base_depth, self.fallback_pool.size(), avail_mb, low_mb,
+            self.pool_trim_mb, now, self.pressure_next_trim_us)) {
+        size_t trimmed = 0;
+        while ((int32_t) self.fallback_pool.size() > self.pool_base_depth) {
+            trimmed += self.fallback_pool.back()->bytes;
+            self.fallback_pool.pop_back();
+        }
+        if (trimmed > 0) {
+            self.recompute_window_bytes();
+            self.pressure_next_trim_us = now + cooldown_us;
+            if (moe_resize_profile()) {
+                moe_profile_log("{\"ev\":\"slab-pool-trim\",\"bytes_freed\":%zu,"
+                                "\"pool\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
+                                trimmed, self.fallback_pool.size(), self.window_bytes,
+                                (unsigned long long) self.window_generation);
+            }
+        }
+    }
+}
+
+} // namespace
+
 
 int32_t llama_moe_slot_runtime::impl::fallback_width_env() const {
     if (fallback_width_profile > 0) {
@@ -224,11 +771,7 @@ size_t llama_moe_slot_runtime::impl::release_pool(size_t target_bytes) {
         fallback_active[il] = std::move(sc.active);
         if (il < layer_generation.size()) ++layer_generation[il];
     }
-    recompute_window_bytes();
-    ++window_generation;
-    compute_window_max_rows();
-    resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
-    lookahead.window_mode = prefetch_slots > 0;
+    finalize_window_resize(*this);
     moe_log("decode-cache: slab-pool release %d layer(s) (warm_reused=%d) to %d slots, %.2f MiB freed",
             (int) st.size(), warm_reused, (int) fbw,
             (before > window_bytes ? before - window_bytes : 0) / 1024.0 / 1024.0);
@@ -364,11 +907,7 @@ size_t llama_moe_slot_runtime::impl::restore_pool(size_t target_bytes) {
             fallback_pool.pop_back();
         }
     }
-    recompute_window_bytes();
-    ++window_generation;
-    compute_window_max_rows();
-    resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
-    lookahead.window_mode = prefetch_slots > 0;
+    finalize_window_resize(*this);
     moe_log("decode-cache: slab-pool restore %d layer(s), %.2f MiB active",
             (int) st.size(), window_bytes / 1024.0 / 1024.0);
     return before < window_bytes ? window_bytes - before : 0;
@@ -1299,51 +1838,7 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     }
     const int64_t now = pressure_now_us();
     if (!suspended_layer_width.empty()) {
-        if (paging_quarantined_bytes) return 0;
-        const int64_t reserve_kb = std::max<int64_t>((int64_t) high_mb + std::max(0, need_mb),
-                env.chunk_grow_high_mb()) * 1024;
-        if (avail_kb < std::max(reserve_kb, chunk_paging_grow_floor_kb) +
-                (int64_t) ((suspended_base_bytes + 1023) / 1024)) {
-            pressure_high_since_us = 0;
-            return 0;
-        }
-        if (!pressure_high_since_us) pressure_high_since_us = now;
-        if (now - pressure_high_since_us < (int64_t) std::max(0, cooldown_ms) * 1000) return 0;
-        lookahead.drain();
-        drain_prefill_workers(true);
-        layer_width = suspended_layer_width;
-        decode_window = suspended_decode_window;
-        prefetch_slots = suspended_prefetch;
-        window_max_rows = suspended_rows;
-        chunk_paging = true;
-        try {
-            restore_layer_window_layout();
-            build_arenas();
-            std::string why;
-            if (!bind_decode_tensors(why)) throw std::runtime_error(why);
-            init_chunk_paging(true);
-            init_chunk_pool(reserve_kb);
-        } catch (const std::exception & e) {
-            drop_decode_window_locked();
-            pager.reset();
-            chunk_paging = false;
-            pressure_high_since_us = 0;
-            moe_log("chunk-paging: bank retained after restore failure: %s", e.what());
-            return 0;
-        }
-        lookahead.enabled = suspended_prefetch > 0;
-        lookahead.window_mode = true;
-        if (lookahead.enabled) {
-            lookahead.read_n = lookahead_configured_read_n;
-        }
-        configure_adaptive_lookahead(lookahead.enabled ? lookahead.depth : 0);
-        suspended_layer_width.clear();
-        pressure_full_bytes = current_pressure_target();
-        pressure_restore_chunks = 0;
-        pressure_high_since_us = 0;
-        ++window_generation;
-        moe_log("chunk-paging: restored from shared bank, mapped=%zu", chunk_paging_mapped_bytes);
-        return -(int64_t) chunk_paging_mapped_bytes;
+        return restore_suspended_pressure(*this, avail_kb, high_mb, need_mb, cooldown_ms, now);
     }
     if (chunk_pool_share_slots && !was_window) return 0;
     if (pressure_full_bytes == 0) pressure_full_bytes = current_pressure_target();
@@ -1360,274 +1855,56 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         if (!was_window || !chunk_pool_ledger.quarantined.empty() ||
                 decode_active.load(std::memory_order_relaxed)) return 0;
         if (avail_mb < low_mb) {
-            release_pf_delta_pool();
-            pressure_high_since_us = 0;
-            const int64_t deficit_kb = (int64_t) low_mb * 1024 - avail_kb;
-            size_t reclaimable = 0;
-            if (!chunk_pool_groups.empty()) {
-                for (const auto & grp : chunk_pool_groups) {
-                    const size_t cb = grp.chunk_bytes > 0 ? grp.chunk_bytes : chunk_paging_chunk_bytes;
-                    reclaimable += (size_t) std::max(0, grp.alive - grp.floor) * cb;
-                }
-            } else {
-                reclaimable = (size_t) std::max(0, chunk_pool_alive - chunk_pool_floor) * chunk_paging_chunk_bytes;
-            }
-            if (default_global && shared_bank && !pf_delta_pool_active && deficit_kb > (int64_t) (reclaimable / 1024)) {
-                const size_t mapped = chunk_paging_mapped_bytes;
-                suspended_base_bytes = mapped - chunk_pool_bytes;
-                suspended_layer_width = layer_width;
-                suspended_decode_window = decode_window;
-                suspended_prefetch = prefetch_slots;
-                suspended_rows = window_max_rows;
-                drop_decode_window_locked();
-                lookahead.enabled = false;
-                pager.reset();
-                chunk_paging = false;
-                was_window = false;
-                chunk_paging_mapped_bytes = 0;
-                moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
-                return (int64_t) (mapped - std::min(mapped, paging_quarantined_bytes));
-            }
-            chunk_pool_target = chunk_pool_alive;
-            sync_pool_group_targets_to_alive();
-            sync_pool_pager_budget();
-            if (now < pressure_next_release_us || chunk_pool_alive <= chunk_pool_floor) return 0;
-            pressure_next_release_us = now + cooldown_us;
-            const auto freed = chunk_pool_ledger.free.empty() ? reclaim_growth_pages(1, false) : trim_chunk_pool_one();
-            chunk_pool_target = chunk_pool_alive;
-            sync_pool_group_targets_to_alive();
-            sync_pool_pager_budget();
-            if (freed) ++pressure_restore_chunks;
-            return freed;
+            return execute_global_pressure_low(*this, avail_kb, low_mb, now, cooldown_us);
         }
-        if (avail_mb < (int64_t)high_mb + std::max(0, need_mb)) {
-            pressure_high_since_us = 0;
-            return 0;
-        }
-        if (chunk_pool_target >= chunk_paging_pool_chunks_eff) return 0;
-        if (!pressure_high_since_us) pressure_high_since_us = now;
-        if (now - pressure_high_since_us < cooldown_us || now < pressure_next_restore_us) return 0;
-        if (!pressure_restore_chunks) {
-            // Restore the ordinary demand-growth allowance without mapping
-            // spare pages that were never resident before pressure.
-            chunk_pool_target = chunk_paging_pool_chunks_eff;
-            restore_pool_group_targets_full();
-            sync_pool_pager_budget();
-            return 0;
-        }
-        const int32_t grow_gid = select_group_for_target_grow();
-        if (grow_gid < 0) return 0;
-        ++chunk_pool_target;
-        ++chunk_pool_groups[(size_t) grow_gid].target;
-        const auto added = restore_chunk_pool_one(((int64_t) high_mb + std::max(0, need_mb)) * 1024, grow_gid);
-        if (!added) {
-            --chunk_pool_target;
-            --chunk_pool_groups[(size_t) grow_gid].target;
-        } else {
-            --pressure_restore_chunks;
-        }
-        sync_pool_pager_budget();
-        pressure_next_restore_us = now + cooldown_us;
-        return -(int64_t)added;
+        return execute_global_pressure_high(*this, avail_mb, high_mb, need_mb, now, cooldown_us);
     }
     // paging：window_bytes 是配置全窗口径（不随 chunk 增删变），恢复判据要用电
     // 当前实际映射字节，否则释放后永远看不到"低于满额"。
     const size_t current_bytes = chunk_paging ? chunk_paging_mapped_bytes : window_bytes;
     // 压力接近但还没到 low：若池深度不足，先在余量还在时预扩，保证真正
     // release 时零新分配（否则第一次会退化成分配 small window）。
-    const long prelow = low_mb + pool_prelow_mb;
-    if (avail_mb >= low_mb && avail_mb < prelow && pool_target_depth > (int32_t) fallback_pool.size() &&
-        now >= pressure_next_pregrow_us) {
-        const size_t added = grow_pool_to(pool_target_depth);
-        if (added > 0) {
-            pressure_next_pregrow_us = now + cooldown_us;
-            if (moe_resize_profile()) {
-                moe_profile_log("{\"ev\":\"slab-pool-pregrow\",\"bytes_alloc\":%zu,"
-                                "\"pool\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
-                                added, fallback_pool.size(), window_bytes,
-                                (unsigned long long) window_generation);
-            }
-            return 0;
-        }
-    }
-    // ── P2 统一水位判定 ────────────────────────────────────────────────
-    // chunk paging 开时，**释放与增长共用 chunk_pager::decide()**（纯函数），
-    // 而不是这里各写一套阈值。这样：
-    //   - 不会"一边释放一边增长"（decide 里释放判定先于增长判定）；
-    //   - 外部 low_mb 保留为**覆盖口子**：它只抬高释放下限，不影响增长阈值；
-    //   - 内存紧张时即使有 shortage 也不增长（增长同样受 decide 管）。
-    // 非 paging 路径完全不变（还是走下面的 low_mb/high_mb）。
+    if (try_pregrow_fallback_pool(*this, avail_mb, low_mb, now, cooldown_us)) return 0;
     if (chunk_paging && pager) {
-        const bool pool_mode = chunk_paging_pool_chunks_eff > 0;
-        const int32_t full_budget = chunk_paging_full_budget_chunks > 0
+        paging_pressure_input in;
+        in.avail_kb = avail_kb;
+        in.low_mb = low_mb;
+        in.high_mb = high_mb;
+        in.need_mb = need_mb;
+        in.current_bytes = current_bytes;
+        in.pressure_full_bytes = pressure_full_bytes;
+        in.pool_mode = chunk_paging_pool_chunks_eff > 0;
+        in.full_budget = chunk_paging_full_budget_chunks > 0
                 ? chunk_paging_full_budget_chunks : pager->budget();
-        int32_t shortage_sum = 0;
+        in.pager_budget = pager->budget();
+        in.resident = pager->resident_chunks();
+        in.base_total = pager->n_layers() * pager->base_chunks();
+        in.shortage_sum = 0;
         for (int32_t pl = 0; pl < pager->n_layers(); ++pl) {
-            shortage_sum += pager->pending_shortage(pl);
+            in.shortage_sum += pager->pending_shortage(pl);
         }
-        llama_moe::chunk_pager::decide_input di;
-        di.memavail_kb  = avail_kb;
-        di.shortage_sum = shortage_sum;
-        di.resident     = pager->resident_chunks();
-        di.budget       = pool_mode ? pager->budget() : full_budget;
-        di.base_total   = pager->n_layers() * pager->base_chunks();
-        di.can_grow     = pager->has_absent_any() && !chunk_paging_alloc_blocked;
-        di.override_low_kb = (int64_t) low_mb * 1024;   // 外部覆盖
-        di.last_dir     = chunk_paging_last_dir;
-        llama_moe::chunk_pager::watermarks wm = chunk_paging_watermarks;
-        if (!chunk_paging_watermarks_explicit && !pool_mode) {
-            // 未显式配置 SHRINK_LOW_MB / GROW_HIGH_MB 时直接遵从调用方水位，
-            // 避免 16 GB 大模型默认 1536/3072 MiB 把正常低余量误判为持续受压。
-            wm.shrink_low_kb = (int64_t) low_mb * 1024;
-            wm.grow_high_kb  = (int64_t) high_mb * 1024;
-            if (chunk_paging_prealloc) {
-                wm.grow_needs_shortage = false;
-            }
-        }
-        if (!wm.valid()) {
-            wm = llama_moe::chunk_pager::watermarks{};
-        }
-        const auto d = llama_moe::chunk_pager::decide(di, wm);
-        const int64_t low_eff_kb = std::max(wm.shrink_low_kb, di.override_low_kb);
-        // P1：恢复必须同时满足内部增长水位和调用方保留量（high_mb + need_mb），
-        // 并给下一个 chunk 留出映射空间；全部用 64 位 KiB 计算。
-        const bool restore_watermark_ok = llama_moe::pressure_restore_watermark_ok(
-                avail_kb, wm.grow_high_kb, high_mb, need_mb,
-                (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024));
-        // P1：显式池的物理映射量与 pager 的逻辑常驻量不是一回事。初始池所有
-        // growth backing 都在 free 栈上时 resident == base_total，不能因此拒绝
-        // trim；反过来 trim 后逻辑预算缩到 base，也不能阻止物理池恢复。
-        llama_moe::pool_pressure_action pool_action = llama_moe::pool_pressure_action::hold;
-        if (pool_mode) {
-            llama_moe::pool_pressure_state ps;
-            ps.alive          = chunk_pool_alive;
-            ps.target         = chunk_pool_target;
-            ps.floor          = chunk_pool_floor;
-            ps.free_entries   = chunk_pool_ledger.free.size();
-            ps.trim_enabled   = chunk_paging_pool_trim;
-            ps.decode_active  = decode_active.load(std::memory_order_relaxed) != 0;
-            ps.alloc_blocked  = chunk_paging_alloc_blocked;
-            pool_action = llama_moe::decide_pool_pressure(avail_kb < low_eff_kb,
-                    restore_watermark_ok, ps);
-        }
-        // 可观测性：统一判据生效后，实际释放下限 = max(shrink_low, 调用方 low_mb)。
-        // 若两者不一致，说明**实际行为与调用方期望不同**（例如调用方传 800 MB
-        // 但 SHRINK_LOW_MB 是 1536 → 会在 1536 就释放，比调用方想的更早）。
-        // 这行只做解释，不改逻辑；每次 pressure_step 最多打一次，避免刷屏。
-        {
-            if (!chunk_paging_low_override_logged && low_eff_kb != di.override_low_kb) {
-                chunk_paging_low_override_logged = true;
-                moe_log("chunk-paging: release threshold uses max(SHRINK_LOW_MB=%lld, "
-                        "caller low_mb=%lld) = %lld MB; caller asked for %d MB but the "
-                        "unified watermark is stricter (set LLAMA_MOE_CHUNK_SHRINK_LOW_MB=%d "
-                        "to match the caller)",
-                        (long long) (wm.shrink_low_kb / 1024),
-                        (long long) (di.override_low_kb / 1024), (long long) (low_eff_kb / 1024),
-                        (int) low_mb, (int) low_mb);
-            }
-        }
-        if (chunk_paging_trace && d.v != llama_moe::chunk_pager::verdict::hold) {
-            moe_profile_log("{\"ev\":\"chunk-paging-watermark\",\"decision\":\"%s\","
-                    "\"memavail_kb\":%lld,\"shortage\":%d,\"resident\":%d,\"budget\":%d,"
-                    "\"base_total\":%d,\"grow_high_kb\":%lld,\"shrink_low_kb\":%lld,"
-                    "\"override_low_kb\":%lld}",
-                    d.name(), (long long) avail_kb, (int) shortage_sum, (int) di.resident,
-                    (int) di.budget, (int) di.base_total, (long long) wm.grow_high_kb,
-                    (long long) wm.shrink_low_kb, (long long) di.override_low_kb);
-        }
-        chunk_paging_last_dir = d.dir;
-        // 释放与恢复各自按自己的截止时间放行（llama_moe::pressure_time_gate）：
-        // 旧代码用 release 时钟放行释放、成功后却只推 restore 时钟 → 连续
-        // 低水位回调会在同一 cooldown 内反复释放；增长分支读的又是 release
-        // 时钟 → 刚收缩完就能绕过刚设置的恢复等待期。hold / 冷却中直接返回。
-        bool want_release = d.v == llama_moe::chunk_pager::verdict::free_one;
-        bool want_restore = d.v == llama_moe::chunk_pager::verdict::grow_one &&
-                current_bytes < pressure_full_bytes && restore_watermark_ok;
-        if (pool_mode) {
-            // 物理池动作优先：free 栈还有空闲 backing 时只 trim，不需要解除
-            // 逻辑绑定；只有 free 栈耗尽才让 pager 选一个可回收的常驻 chunk。
-            if (pool_action == llama_moe::pool_pressure_action::trim_one) {
-                want_release = true;
-                want_restore = false;
-            } else if (pool_action == llama_moe::pool_pressure_action::restore_one) {
-                want_release = false;
-                want_restore = true;
-            } else if (pool_action == llama_moe::pool_pressure_action::unbind_logical) {
-                want_release = d.v == llama_moe::chunk_pager::verdict::free_one;
-                want_restore = false;
-            } else {
-                want_release = false;
-                want_restore = false;
-            }
-        }
+        in.can_grow = pager->has_absent_any() && !chunk_paging_alloc_blocked;
+        in.last_dir = chunk_paging_last_dir;
+        in.watermarks_explicit = chunk_paging_watermarks_explicit;
+        in.prealloc = chunk_paging_prealloc;
+        in.chunk_bytes = chunk_paging_chunk_bytes;
+        in.configured_watermarks = chunk_paging_watermarks;
+        in.pool_state.alive = chunk_pool_alive;
+        in.pool_state.target = chunk_pool_target;
+        in.pool_state.floor = chunk_pool_floor;
+        in.pool_state.free_entries = chunk_pool_ledger.free.size();
+        in.pool_state.trim_enabled = chunk_paging_pool_trim;
+        in.pool_state.decode_active = decode_active.load(std::memory_order_relaxed) != 0;
+        in.pool_state.alloc_blocked = chunk_paging_alloc_blocked;
+        const paging_pressure_plan plan = decide_paging_pressure(in);
+        record_paging_pressure_plan(*this, plan, avail_kb, low_mb);
         llama_moe::pressure_gate_state gate_state;
         gate_state.next_release_us = pressure_next_release_us;
         gate_state.next_restore_us = pressure_next_restore_us;
         const auto gate = llama_moe::pressure_time_gate(now, gate_state,
-                want_release, want_restore);
+                paging_motion_releases(plan.motion), paging_motion_restores(plan.motion));
         if (gate == llama_moe::pressure_gate::release) {
-            pressure_high_since_us = 0;
-            size_t freed = 0;
-            if (pool_mode) {
-                if (pool_action == llama_moe::pool_pressure_action::trim_one) {
-                    // target 保持不变：压力回落后 restore 分支要把这些 backing
-                    // 重新映射回来。trim_chunk_pool_one 自己会 sync 逻辑预算。
-                    freed = trim_chunk_pool_one();
-                } else {
-                    if (!chunk_paging_pool_dormant) {
-                        (void) chunk_paging_free_next();
-                    }
-                    freed = trim_chunk_pool_one();
-                }
-            } else {
-                const int64_t t_rel = now_ns();
-                const size_t deficit_bytes = low_eff_kb > avail_kb
-                        ? (size_t) (low_eff_kb - avail_kb) * 1024 : 0;
-                int32_t n_freed = 0;
-                for (;;) {
-                    const size_t one = chunk_paging_free_next();
-                    if (one == 0) break;
-                    freed += one;
-                    ++n_freed;
-                    if (deficit_bytes == 0 || freed >= deficit_bytes) break;
-                }
-                if (n_freed > 0) {
-                    // Cancel any pending progressive boot and tighten both pager and
-                    // runtime budgets to current resident count so neither progressive
-                    // boot nor subsequent decode ticks re-allocate freed chunks (thrash).
-                    if (progressive_boot.pending()) {
-                        progressive_boot.cancel();
-                    }
-                    chunk_paging_budget_chunks = pager->resident_chunks();
-                    pager->set_budget(chunk_paging_budget_chunks);
-                    const double rel_ms = (now_ns() - t_rel) / 1e6;
-                    moe_log("chunk-paging: pressure-shrink %d chunk(s), %.2f MiB freed in %.1f ms (%.2f ms/chunk), resident=%d/%d",
-                            (int) n_freed, freed / 1024.0 / 1024.0, rel_ms, rel_ms / n_freed,
-                            (int) pager->resident_chunks(), (int) full_budget);
-                }
-            }
-            if (freed > 0) {
-                if (progressive_boot.pending()) {
-                    progressive_boot.cancel();
-                }
-                // 成功收缩：下一次释放要等 cooldown；恢复从"现在"起算等待期，
-                // 不允许紧接着的增长绕过去。
-                llama_moe::pressure_note_release(gate_state, now, cooldown_us);
-                llama_moe::pressure_note_restore(gate_state, now, cooldown_us);
-                pressure_next_release_us = gate_state.next_release_us;
-                pressure_next_restore_us = gate_state.next_restore_us;
-                if (moe_resize_profile()) {
-                    moe_profile_log("{\"ev\":\"chunk-paging-shrink\",\"reason\":\"shrink_lowmem\","
-                            "\"memavail_kb\":%lld,\"freed\":%zu,\"resident\":%d}",
-                            (long long) avail_kb, freed, (int) pager->resident_chunks());
-                }
-                return (int64_t) freed;
-            }
-            // 没有可释放的 chunk：释放尝试也算一次映射决策，按 cooldown 节流，
-            // 避免每个回调都去扫一遍页表；不动 restore 时钟。
-            llama_moe::pressure_note_release(gate_state, now, cooldown_us);
-            pressure_next_release_us = gate_state.next_release_us;
-            return 0;
+            return execute_paging_release(*this, plan, plan.motion, now, cooldown_us, avail_kb, gate_state);
         }
         if (gate == llama_moe::pressure_gate::hold) {
             // 判据要求变更但仍在冷却：本轮**不做任何映射变更**（既不释放也不
@@ -1635,64 +1912,8 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
             pressure_high_since_us = 0;
         }
         if (gate == llama_moe::pressure_gate::restore) {
-            // 恢复一个 chunk：只认 restore 时钟（上面的 gate 已校验）。
-            const size_t target = restore_step_mb > 0 ? ((size_t) restore_step_mb << 20) : 0;
-            size_t alloc = 0;
-            if (pool_mode) {
-                // restore_watermark_ok 已同时核对内部水位和调用方 high+need；
-                // 池恢复不再经过 pager 预算（trim 后预算可能已缩到 base）。
-                alloc = restore_chunk_pool_one(
-                        ((int64_t) high_mb + std::max(0, need_mb)) * 1024);
-            } else {
-                const int64_t t_grow = now_ns();
-                const int64_t floor_kb = std::max(wm.grow_high_kb,
-                        ((int64_t) high_mb + std::max(0, need_mb)) * 1024);
-                const int64_t chunk_kb = (int64_t) ((chunk_paging_chunk_bytes + 1023) / 1024);
-                const int32_t prev_budget = pager->budget();
-                pager->set_budget(full_budget);
-                int32_t n_alloc = 0;
-                for (;;) {
-                    if (n_alloc > 0) {
-                        if (target > 0 && alloc >= target) break;
-                        const long cur_avail = pressure_read_avail_kb();
-                        if (cur_avail < 0 || cur_avail - chunk_kb < floor_kb) break;
-                    }
-                    const size_t one = chunk_paging_alloc_next();
-                    if (one == 0) break;
-                    alloc += one;
-                    ++n_alloc;
-                }
-                if (n_alloc > 0) {
-                    if (pager->resident_chunks() < full_budget) {
-                        pager->set_budget(pager->resident_chunks());
-                    }
-                    const double grow_ms = (now_ns() - t_grow) / 1e6;
-                    moe_log("chunk-paging: pressure-grow %d chunk(s), %.2f MiB allocated in %.1f ms (%.2f ms/chunk), resident=%d/%d",
-                            (int) n_alloc, alloc / 1024.0 / 1024.0, grow_ms, grow_ms / n_alloc,
-                            (int) pager->resident_chunks(), (int) full_budget);
-                } else {
-                    pager->set_budget(prev_budget);
-                }
-            }
-            if (alloc > 0) {
-                pressure_high_since_us = 0;
-                const int64_t gap_us = (target > 0 ? (int64_t) restore_gap_ms : (int64_t) cooldown_ms) * 1000;
-                // 刚恢复完：既不允许立刻再恢复，也不允许下一次低水位回调在
-                // restore_gap 内把刚恢复的 chunk 又释放掉（旧实现会丢掉
-                // next_release_us 的保护，导致反复 alloc/free）。
-                llama_moe::pressure_note_restore(gate_state, now, gap_us);
-                llama_moe::pressure_note_release(gate_state, now, gap_us);
-                pressure_next_restore_us = gate_state.next_restore_us;
-                pressure_next_release_us = gate_state.next_release_us;
-                if (moe_resize_profile()) {
-                    moe_profile_log("{\"ev\":\"chunk-paging-grow\",\"reason\":\"%s\","
-                            "\"memavail_kb\":%lld,\"alloc\":%zu,\"resident\":%d}",
-                            d.name(), (long long) avail_kb, alloc,
-                            (int) pager->resident_chunks());
-                }
-                return -(int64_t) alloc;
-            }
-            return 0;
+            return execute_paging_restore(*this, plan, high_mb, need_mb, avail_kb, now,
+                    cooldown_ms, gate_state);
         }
         // d.v == hold：不改变 chunk 常驻数，继续走到池预扩/trim（只动空闲池）。
         if (current_bytes >= pressure_full_bytes) {
@@ -1701,70 +1922,14 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     } else {
         // 非 paging 路径：统一走 llama_moe::decide_non_paging_pressure +
         // note_non_paging_{release,restore}_result，保持与 paging 同源的双向冷却语义。
-        llama_moe::non_paging_pressure_input in;
-        in.now_us           = now;
-        in.avail_mb         = avail_mb;
-        in.low_mb           = low_mb;
-        in.high_mb          = high_mb;
-        in.need_mb          = need_mb;
-        in.restore_delay_ms = restore_delay_ms;
-        in.restore_step_mb  = restore_step_mb;
-        in.current_bytes    = current_bytes;
-        in.full_bytes       = pressure_full_bytes;
-
-        llama_moe::non_paging_pressure_state pst;
-        pst.gate.next_release_us = pressure_next_release_us;
-        pst.gate.next_restore_us = pressure_next_restore_us;
-        pst.high_since_us        = pressure_high_since_us;
-
-        const auto dec = llama_moe::decide_non_paging_pressure(in, pst);
-        pressure_high_since_us = pst.high_since_us;
-        if (dec.action == llama_moe::non_paging_action::release) {
-            const size_t freed = !k8_reclaim_layers.empty()
-                    ? k8_release_one() : release_window_slabs(dec.target_bytes);
-            llama_moe::note_non_paging_release_result(pst, now, cooldown_us, freed);
-            pressure_next_release_us = pst.gate.next_release_us;
-            pressure_next_restore_us = pst.gate.next_restore_us;
-            if (freed > 0) {
-                return (int64_t) freed;
-            }
-        } else if (dec.action == llama_moe::non_paging_action::restore) {
-            const size_t alloc = !k8_reclaim_layers.empty()
-                    ? k8_restore_one() : restore_window_slabs(dec.target_bytes);
-            if (alloc > 0) {
-                llama_moe::note_non_paging_restore_result(
-                        pst, now, dec.target_bytes, restore_gap_ms, cooldown_ms, alloc);
-                pressure_high_since_us   = pst.high_since_us;
-                pressure_next_restore_us = pst.gate.next_restore_us;
-                pressure_next_release_us = pst.gate.next_release_us;
-                return -(int64_t) alloc;
-            }
-        }
-        // hold（冷却中/迟滞等待）：不动映射，继续走到下面的池 trim（只动空闲池）。
-    }  // !(chunk_paging && pager)：分页 hold 不再落入旧的非分页压力控制器
+        const int64_t rc = execute_non_paging_pressure(*this, avail_mb, low_mb, high_mb,
+                need_mb, cooldown_ms, current_bytes, now, cooldown_us);
+        if (rc != 0) return rc;
+    }
     // 压力回落且无 active fallback：把预扩出来的多余池缓存缩回基线深度，
     // 降低下次无压时的常驻内存；下次接近压力仍可再 pre-grow。
     // 池缓存是未被任何层引用的空闲窗口，压力回落后即使窗口还没全部恢复也可以 trim。
-    if (llama_moe::should_trim_idle_fallback_pool(
-            pool_base_depth, fallback_pool.size(), avail_mb, low_mb,
-            pool_trim_mb, now, pressure_next_trim_us)) {
-        size_t trimmed = 0;
-        while ((int32_t) fallback_pool.size() > pool_base_depth) {
-            trimmed += fallback_pool.back()->bytes;
-            fallback_pool.pop_back();
-        }
-        if (trimmed > 0) {
-            recompute_window_bytes();
-            pressure_next_trim_us = now + cooldown_us;
-            if (moe_resize_profile()) {
-                moe_profile_log("{\"ev\":\"slab-pool-trim\",\"bytes_freed\":%zu,"
-                                "\"pool\":%zu,\"window_bytes\":%zu,\"generation\":%llu}",
-                                trimmed, fallback_pool.size(), window_bytes,
-                                (unsigned long long) window_generation);
-            }
-            return 0;
-        }
-    }
+    trim_idle_fallback_pool(*this, avail_mb, low_mb, now, cooldown_us);
     return 0;
 }
 
@@ -1903,11 +2068,7 @@ size_t llama_moe_slot_runtime::impl::release_window_slabs(size_t target_bytes) {
     if (n_groups == 0) {
         return 0;
     }
-    recompute_window_bytes();
-    ++window_generation;
-    compute_window_max_rows();
-    resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
-    lookahead.window_mode = prefetch_slots > 0;
+    finalize_window_resize(*this);
     moe_log("decode-cache: slab-release %d group(s), %.2f MiB freed, window %.2f MiB left, generation %llu",
             (int) n_groups, released / 1024.0 / 1024.0, window_bytes / 1024.0 / 1024.0,
             (unsigned long long) window_generation);
@@ -2074,11 +2235,7 @@ size_t llama_moe_slot_runtime::impl::restore_window_slabs(size_t target_bytes) {
         drop_decode_window_locked();
         return 0;
     }
-    recompute_window_bytes();
-    ++window_generation;
-    compute_window_max_rows();
-    resolve_live_union_rows();   // 释放/恢复不改物理宽度：live-union 行数需按当前容量重算
-    lookahead.window_mode = prefetch_slots > 0;
+    finalize_window_resize(*this);
     moe_log("decode-cache: slab-restore %d group(s), %.2f MiB allocated, window %.2f MiB, generation %llu",
             (int) created.size(), allocated / 1024.0 / 1024.0, window_bytes / 1024.0 / 1024.0,
             (unsigned long long) window_generation);

@@ -1583,6 +1583,519 @@ void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
     }
 }
 
+namespace {
+
+constexpr size_t n_async_upload_buffers = 4;
+
+// Single owner of temporary asynchronous-upload resources (staging host buffers,
+// events and the temporary upload backend). Cleanup is idempotent and always
+// waits for submitted transfers before freeing the buffers/backend.
+struct llama_async_upload {
+    ggml_backend_t backend = nullptr;
+    std::vector<ggml_backend_event_t> events;
+    std::vector<ggml_backend_buffer_t> host_buffers;
+    std::vector<void *> host_ptrs;
+
+    llama_async_upload() = default;
+    llama_async_upload(const llama_async_upload &) = delete;
+    llama_async_upload & operator=(const llama_async_upload &) = delete;
+
+    ~llama_async_upload() {
+        cleanup();
+    }
+
+    void cleanup() {
+        for (auto * event : events) {
+            ggml_backend_event_synchronize(event);
+            ggml_backend_event_free(event);
+        }
+        events.clear();
+        for (auto * buf : host_buffers) {
+            ggml_backend_buffer_free(buf);
+        }
+        host_buffers.clear();
+        host_ptrs.clear();
+        if (backend) {
+            ggml_backend_free(backend);
+            backend = nullptr;
+        }
+    }
+
+    bool init(const char * func, const llama_model_loader & loader, const llama_buf_map & bufs, size_t buffer_size) {
+        cleanup();
+        if (loader.use_mmap || loader.check_tensors) {
+            return false;
+        }
+        // When not using mmaped io use async uploads from pinned memory to GPU memory.
+        // First determine if the backend supports the necessary features for async uploads.
+        auto * buf = bufs.count(0) ? bufs.at(0) : nullptr;
+        if (!buf) {
+            LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
+            return false;
+        }
+
+        auto * buft = ggml_backend_buffer_get_type(buf);
+        auto * dev = ggml_backend_buft_get_device(buft);
+        if (!dev) {
+            LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
+                ggml_backend_buft_name(buft));
+            return false;
+        }
+
+        if (buft != ggml_backend_dev_buffer_type(dev)) {
+            LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
+                ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
+            return false;
+        }
+
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
+            LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
+                ggml_backend_dev_name(dev));
+            return false;
+        }
+
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (!host_buft) {
+            LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
+                ggml_backend_dev_name(dev));
+            return false;
+        }
+
+        // If the backend is supported, create pinned memory buffers and events for synchronisation.
+        events.reserve(n_async_upload_buffers);
+        host_buffers.reserve(n_async_upload_buffers);
+        host_ptrs.reserve(n_async_upload_buffers);
+        for (size_t idx = 0; idx < n_async_upload_buffers; ++idx) {
+            auto * host_buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+
+            if (!host_buf) {
+                LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
+                    ggml_backend_dev_name(dev));
+                cleanup();
+                return false;
+            }
+
+            host_buffers.emplace_back(host_buf);
+            host_ptrs.emplace_back(ggml_backend_buffer_get_base(host_buf));
+
+            auto * event = ggml_backend_event_new(dev);
+            if (!event) {
+                LLAMA_LOG_DEBUG("%s: failed to create event for async uploads for device %s\n", func,
+                    ggml_backend_dev_name(dev));
+                cleanup();
+                return false;
+            }
+
+            events.emplace_back(event);
+        }
+
+        backend = ggml_backend_dev_init(dev, nullptr);
+        if (!backend) {
+            LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
+                ggml_backend_dev_name(dev));
+            cleanup();
+            return false;
+        }
+
+        return true;
+    }
+};
+
+static bool is_parallel_set_buffer(ggml_backend_buffer_t buf) {
+    if (!buf) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_host(buf)) {
+        return true;
+    }
+    const char * name = ggml_backend_buffer_name(buf);
+    return name != nullptr && std::strncmp(name, "HTP", 3) == 0;
+}
+
+struct parallel_mmap_item {
+    ggml_tensor * cur;
+    uint8_t *     data;
+    size_t        n_size;
+};
+
+#if defined(__unix__) || defined(__APPLE__)
+struct parallel_pread_item {
+    ggml_tensor * cur;
+    int           fd;
+    size_t        offs;
+    size_t        n_size;
+    bool          is_host;
+};
+#endif
+
+// Shared state for parallel batches: progress reporting/cancellation is
+// serialized by cb_mtx, errors and exceptions are recorded once, and the owner
+// joins all workers before propagating anything to the caller.
+struct parallel_progress {
+    llama_progress_callback progress_callback;
+    void * progress_callback_user_data;
+    size_t size_data;
+    std::atomic<size_t> done_bytes;
+    std::atomic<bool> cancelled;
+    std::mutex cb_mtx;
+    std::exception_ptr worker_exc;
+    std::string err_msg;
+
+    parallel_progress(size_t size_done, size_t size_data,
+            llama_progress_callback progress_callback, void * progress_callback_user_data)
+        : progress_callback(progress_callback),
+          progress_callback_user_data(progress_callback_user_data),
+          size_data(size_data),
+          done_bytes(size_done),
+          cancelled(false) {
+    }
+
+    bool is_cancelled() const {
+        return cancelled.load(std::memory_order_relaxed);
+    }
+
+    void mark_cancelled() {
+        cancelled.store(true, std::memory_order_relaxed);
+    }
+
+    void record_error(const std::string & msg) {
+        std::lock_guard<std::mutex> lk(cb_mtx);
+        if (err_msg.empty()) {
+            err_msg = msg;
+        }
+        mark_cancelled();
+    }
+
+    void record_exception() {
+        std::lock_guard<std::mutex> lk(cb_mtx);
+        if (!worker_exc) {
+            worker_exc = std::current_exception();
+        }
+        mark_cancelled();
+    }
+
+    void advance_progress(size_t n_size) {
+        if (progress_callback) {
+            std::lock_guard<std::mutex> lk(cb_mtx);
+            const size_t cur_done = done_bytes.fetch_add(n_size, std::memory_order_relaxed) + n_size;
+            if (!is_cancelled()) {
+                if (!progress_callback((float) cur_done / size_data, progress_callback_user_data)) {
+                    mark_cancelled();
+                }
+            }
+        } else {
+            done_bytes.fetch_add(n_size, std::memory_order_relaxed);
+        }
+    }
+};
+
+template<typename Item>
+static size_t partition_parallel_items(const std::vector<Item> & items, std::vector<size_t> & range_starts) {
+    size_t total_bytes = 0;
+    for (const auto & it : items) {
+        total_bytes += it.n_size;
+    }
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t n_threads = (items.size() >= 4)
+        ? std::min<size_t>({ size_t(4), hw, items.size() })
+        : 1;
+    range_starts.assign(n_threads + 1, items.size());
+    range_starts[0] = 0;
+    size_t acc = 0;
+    size_t cur_t = 1;
+    for (size_t i = 0; i < items.size() && cur_t < n_threads; ++i) {
+        acc += items[i].n_size;
+        if (acc * n_threads >= total_bytes * cur_t) {
+            range_starts[cur_t++] = i + 1;
+        }
+    }
+    return n_threads;
+}
+
+template<typename Item, typename Body>
+static bool run_parallel_batch(
+        const std::vector<Item> & items,
+        size_t & size_done,
+        size_t size_data,
+        llama_progress_callback progress_callback,
+        void * progress_callback_user_data) {
+    std::vector<size_t> range_starts;
+    const size_t n_threads = partition_parallel_items(items, range_starts);
+    parallel_progress progress(size_done, size_data, progress_callback, progress_callback_user_data);
+
+    auto worker = [&](size_t ti) {
+        try {
+            Body body;
+            const size_t i0 = range_starts[ti];
+            const size_t i1 = range_starts[ti + 1];
+            for (size_t idx = i0; idx < i1 && !progress.is_cancelled(); ++idx) {
+                const auto & it = items[idx];
+                if (!body.process(progress, it)) {
+                    return;
+                }
+                progress.advance_progress(it.n_size);
+                if (progress.is_cancelled()) {
+                    return;
+                }
+            }
+        } catch (...) {
+            progress.record_exception();
+        }
+    };
+
+    if (n_threads <= 1) {
+        worker(0);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads - 1);
+        try {
+            for (size_t t = 0; t + 1 < n_threads; ++t) {
+                workers.emplace_back(worker, t);
+            }
+            worker(n_threads - 1);
+        } catch (...) {
+            // A later launch may fail while earlier workers are still joinable.
+            progress.record_exception();
+        }
+        for (auto & th : workers) {
+            th.join();
+        }
+    }
+
+    size_done = progress.done_bytes.load(std::memory_order_relaxed);
+    if (progress.worker_exc) {
+        std::rethrow_exception(progress.worker_exc);
+    }
+    if (!progress.err_msg.empty()) {
+        throw std::runtime_error(progress.err_msg);
+    }
+    return !progress.cancelled.load(std::memory_order_relaxed);
+}
+
+struct parallel_mmap_body {
+    bool process(parallel_progress &, const parallel_mmap_item & it) const {
+        ggml_backend_tensor_set(it.cur, it.data, 0, it.n_size);
+        return true;
+    }
+};
+
+#if defined(__unix__) || defined(__APPLE__)
+struct parallel_pread_body {
+    // Bound per-worker bounce buffer so large tensors (e.g., lm_head) never spike peak RAM.
+    static constexpr size_t kPreadChunkMax = 16u * 1024u * 1024u;
+    std::vector<uint8_t> local_buf;
+
+    static bool pread_all(int fd, uint8_t * dst, size_t n, size_t off) {
+        size_t done = 0;
+        while (done < n) {
+            const ssize_t r = ::pread(fd, dst + done, n - done, (off_t) (off + done));
+            if (r > 0) {
+                done += (size_t) r;
+            } else if (r == -1 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool process(parallel_progress & progress, const parallel_pread_item & it) {
+        if (it.is_host) {
+            if (!pread_all(it.fd, reinterpret_cast<uint8_t *>(it.cur->data), it.n_size, it.offs)) {
+                progress.record_error(format("failed to pread tensor '%s'", ggml_get_name(it.cur)));
+                return false;
+            }
+            return true;
+        }
+        const size_t buf_cap = std::min(it.n_size, kPreadChunkMax);
+        if (local_buf.size() < buf_cap) {
+            local_buf.resize(buf_cap);
+        }
+        for (size_t off = 0; off < it.n_size && !progress.is_cancelled(); ) {
+            const size_t chunk = std::min(it.n_size - off, buf_cap);
+            if (!pread_all(it.fd, local_buf.data(), chunk, it.offs + off)) {
+                progress.record_error(format("failed to pread tensor '%s'", ggml_get_name(it.cur)));
+                return false;
+            }
+            ggml_backend_tensor_set(it.cur, local_buf.data(), off, chunk);
+            off += chunk;
+        }
+        return !progress.is_cancelled();
+    }
+};
+#endif
+
+static bool progress_allows(llama_progress_callback progress_callback, void * progress_callback_user_data, size_t done, size_t total) {
+    if (!progress_callback) {
+        return true;
+    }
+    return progress_callback((float) done / total, progress_callback_user_data);
+}
+
+static bool load_mmap_tensor(
+        llama_model_loader & ml,
+        ggml_tensor * cur,
+        const llama_model_loader::llama_tensor_weight & weight,
+        size_t n_size,
+        llama_buf_map & bufs,
+        llama_mlocks * lmlocks,
+        llama_progress_callback progress_callback,
+        void * progress_callback_user_data,
+        std::vector<std::future<std::pair<ggml_tensor *, bool>>> & validation_result,
+        std::vector<parallel_mmap_item> & mmap_set_items) {
+    const auto & mapping = ml.mappings.at(weight.idx);
+    ggml_backend_buffer_t buf_mmap = nullptr;
+    if (bufs.count(weight.idx)) {
+        buf_mmap = bufs.at(weight.idx);
+    }
+    uint8_t * data = (uint8_t *) mapping->addr() + weight.offs;
+
+    if (ml.check_tensors) {
+        validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
+            return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+        }));
+    }
+
+    GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
+    if (buf_mmap && cur->data == nullptr) {
+        if (!progress_allows(progress_callback, progress_callback_user_data, ml.size_done, ml.size_data)) {
+            return false;
+        }
+        ggml_backend_tensor_alloc(buf_mmap, cur, data);
+        if (lmlocks) {
+            const auto & lmlock = lmlocks->at(weight.idx);
+            lmlock->grow_to(weight.offs + n_size);
+        }
+
+        auto & mmap_used = ml.mmaps_used[weight.idx];
+        mmap_used.first  = std::min(mmap_used.first,  weight.offs);
+        mmap_used.second = std::max(mmap_used.second, weight.offs + n_size);
+        ml.size_done += n_size;
+    } else if (!ml.check_tensors && is_parallel_set_buffer(cur->buffer)) {
+        mmap_set_items.push_back({ cur, data, n_size });
+    } else {
+        if (!progress_allows(progress_callback, progress_callback_user_data, ml.size_done, ml.size_data)) {
+            return false;
+        }
+        ggml_backend_tensor_set(cur, data, 0, n_size);
+        ml.size_done += n_size;
+    }
+    return true;
+}
+
+static bool load_file_tensor(
+        llama_model_loader & ml,
+        ggml_tensor * cur,
+        const llama_model_loader::llama_tensor_weight & weight,
+        size_t n_size,
+        size_t & buffer_idx,
+        size_t buffer_size,
+        llama_async_upload & uploads,
+        llama_progress_callback progress_callback,
+        void * progress_callback_user_data,
+        std::vector<no_init<uint8_t>> & read_buf,
+        std::vector<std::future<std::pair<ggml_tensor *, bool>>> & validation_result
+#if defined(__unix__) || defined(__APPLE__)
+        ,
+        std::vector<parallel_pread_item> & pread_items
+#endif
+        ) {
+    const auto & file = ml.files.at(weight.idx);
+    ggml_backend_t upload_backend = uploads.backend;
+
+#if defined(__unix__) || defined(__APPLE__)
+    if (!ml.check_tensors && !upload_backend && !file->has_direct_io() && file->file_id() >= 0 && is_parallel_set_buffer(cur->buffer)) {
+        pread_items.push_back({ cur, file->file_id(), weight.offs, n_size, ggml_backend_buffer_is_host(cur->buffer) });
+        return true;
+    }
+#endif
+
+    if (!progress_allows(progress_callback, progress_callback_user_data, ml.size_done, ml.size_data)) {
+        return false;
+    }
+
+    if (ggml_backend_buffer_is_host(cur->buffer)) {
+        file->seek(weight.offs, SEEK_SET);
+        file->read_raw(cur->data, n_size);
+        if (ml.check_tensors) {
+            validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+            }));
+        }
+    } else {
+        // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
+        if (upload_backend) {
+            size_t offset = weight.offs;
+            size_t alignment = file->read_alignment();
+            size_t aligned_offset = offset & ~(alignment - 1);
+            size_t offset_from_alignment = offset - aligned_offset;
+            file->seek(aligned_offset, SEEK_SET);
+
+            // Calculate aligned read boundaries
+            size_t read_start = aligned_offset;
+            size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
+
+            size_t bytes_read = 0;
+            size_t data_read = 0;  // Actual tensor data copied (excluding padding)
+
+            while (bytes_read < read_end - read_start) {
+                size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
+
+                // Align the destination pointer within the pinned buffer
+                uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(uploads.host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
+
+                // Wait for previous upload to complete before reusing buffer
+                ggml_backend_event_synchronize(uploads.events[buffer_idx]);
+
+                // Read aligned chunk from file
+                file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+
+                // Calculate actual data portion (excluding alignment padding)
+                uintptr_t ptr_data = ptr_dest_aligned;
+                size_t data_to_copy = read_size;
+
+                // Skip alignment padding at start of first chunk
+                if (bytes_read == 0) {
+                    ptr_data += offset_from_alignment;
+                    data_to_copy -= offset_from_alignment;
+                }
+
+                // Trim alignment padding at end of last chunk
+                if (aligned_offset + bytes_read + read_size > offset + n_size) {
+                    data_to_copy -= (read_end - (offset + n_size));
+                }
+
+                // Async upload actual data to GPU
+                ggml_backend_tensor_set_async(upload_backend, cur,
+                                              reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+                ggml_backend_event_record(uploads.events[buffer_idx], upload_backend);
+
+                data_read += data_to_copy;
+                bytes_read += read_size;
+
+                ++buffer_idx;
+                buffer_idx %= n_async_upload_buffers;
+            }
+        } else {
+            read_buf.resize(n_size);
+            file->seek(weight.offs, SEEK_SET);
+            file->read_raw(read_buf.data(), n_size);
+            ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
+            if (ml.check_tensors && !ggml_validate_row_data(cur->type, read_buf.data(), n_size)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+        }
+    }
+
+    ml.size_done += n_size;
+    return true;
+}
+
+} // namespace
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         llama_buf_map & bufs,
@@ -1600,10 +2113,6 @@ bool llama_model_loader::load_all_data(
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
-    constexpr size_t n_buffers = 4;
-
     size_t alignment = 1;
     for (const auto & file : files) {
         alignment = std::max(file->read_alignment(), alignment);
@@ -1613,119 +2122,20 @@ bool llama_model_loader::load_all_data(
     // 64MB works well for NVMe drives
     const size_t buffer_size = alignment != 1 ? 64 * 1024 * 1024 + 2 * alignment : 1 * 1024 * 1024;
 
-    std::vector<ggml_backend_buffer_t> host_buffers;
-    std::vector<ggml_backend_event_t> events;
-    std::vector<void *> host_ptrs;
-    size_t buffer_idx = 0; // buffer to use for async loads
-    ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
-            return nullptr;
-        }
-        // When not using mmaped io use async uploads from pinned memory to GPU memory.
-        // First determine if the backend supports the necessary features for async uploads.
-        auto * buf = bufs.count(0) ? bufs.at(0) : nullptr;
-        if (!buf) {
-            LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
-            return nullptr;
-        }
-
-        auto * buft = ggml_backend_buffer_get_type(buf);
-        auto * dev = ggml_backend_buft_get_device(buft);
-        if (!dev) {
-            LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
-                ggml_backend_buft_name(buft));
-            return nullptr;
-        }
-
-        if (buft != ggml_backend_dev_buffer_type(dev)) {
-            LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
-                ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(dev, &props);
-        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
-            LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
-        if (!host_buft) {
-            LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        // If the backend is supported, create pinned memory buffers and events for synchronisation.
-        for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
-
-            if (!buf) {
-                LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
-                    ggml_backend_dev_name(dev));
-                return nullptr;
-            }
-
-            host_buffers.emplace_back(buf);
-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
-
-            auto * event = ggml_backend_event_new(dev);
-            if (!event) {
-                LLAMA_LOG_DEBUG("%s: failed to create event for async uploads for device %s\n", func,
-                    ggml_backend_dev_name(dev));
-                return nullptr;
-            }
-
-            events.emplace_back(event);
-        }
-
-        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-        if (!backend) {
-            LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        return backend;
-    }(__func__);
-
-    if (upload_backend) {
+    llama_async_upload uploads;
+    if (uploads.init(__func__, *this, bufs, buffer_size)) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
-            ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
+            ggml_backend_dev_name(ggml_backend_get_device(uploads.backend)),
             ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs.at(0))),
-            ggml_backend_name(upload_backend));
+            ggml_backend_name(uploads.backend));
     }
 
-    auto is_parallel_set_buffer = [](ggml_backend_buffer_t buf) -> bool {
-        if (!buf) {
-            return false;
-        }
-        if (ggml_backend_buffer_is_host(buf)) {
-            return true;
-        }
-        const char * name = ggml_backend_buffer_name(buf);
-        return name != nullptr && std::strncmp(name, "HTP", 3) == 0;
-    };
-
-    struct parallel_mmap_item {
-        ggml_tensor * cur;
-        uint8_t *     data;
-        size_t        n_size;
-    };
     std::vector<parallel_mmap_item> mmap_set_items;
 
 #if defined(__unix__) || defined(__APPLE__)
-    struct parallel_pread_item {
-        ggml_tensor * cur;
-        int           fd;
-        size_t        offs;
-        size_t        n_size;
-        bool          is_host;
-    };
     std::vector<parallel_pread_item> pread_items;
 #endif
+    size_t buffer_idx = 0; // buffer to use for async loads
 
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
@@ -1734,140 +2144,22 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
-        size_t n_size = ggml_nbytes(cur);
+        const size_t n_size = ggml_nbytes(cur);
 
+        bool ok = true;
         if (use_mmap) {
-            const auto & mapping = mappings.at(weight->idx);
-            ggml_backend_buffer_t buf_mmap = nullptr;
-            if (bufs.count(weight->idx)) {
-                buf_mmap = bufs.at(weight->idx);
-            }
-            uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
-
-            if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
-                }));
-            }
-
-            GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
-            if (buf_mmap && cur->data == nullptr) {
-                if (progress_callback) {
-                    if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                        return false;
-                    }
-                }
-                ggml_backend_tensor_alloc(buf_mmap, cur, data);
-                if (lmlocks) {
-                    const auto & lmlock = lmlocks->at(weight->idx);
-                    lmlock->grow_to(weight->offs + n_size);
-                }
-
-                auto & mmap_used = mmaps_used[weight->idx];
-                mmap_used.first  = std::min(mmap_used.first,  weight->offs);
-                mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
-                size_done += n_size;
-            } else if (!check_tensors && is_parallel_set_buffer(cur->buffer)) {
-                mmap_set_items.push_back({ cur, data, n_size });
-            } else {
-                if (progress_callback) {
-                    if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                        return false;
-                    }
-                }
-                ggml_backend_tensor_set(cur, data, 0, n_size);
-                size_done += n_size;
-            }
+            ok = load_mmap_tensor(*this, cur, *weight, n_size, bufs, lmlocks, progress_callback, progress_callback_user_data,
+                    validation_result, mmap_set_items);
         } else {
-            const auto & file = files.at(weight->idx);
-
+            ok = load_file_tensor(*this, cur, *weight, n_size, buffer_idx, buffer_size, uploads, progress_callback,
+                    progress_callback_user_data, read_buf, validation_result
 #if defined(__unix__) || defined(__APPLE__)
-            if (!check_tensors && !upload_backend && !file->has_direct_io() && file->file_id() >= 0 && is_parallel_set_buffer(cur->buffer)) {
-                pread_items.push_back({ cur, file->file_id(), weight->offs, n_size, ggml_backend_buffer_is_host(cur->buffer) });
-                continue;
-            }
+                    , pread_items
 #endif
-
-            if (progress_callback) {
-                if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
-                    return false;
-                }
-            }
-
-            if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
-                if (check_tensors) {
-                    validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
-                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
-                    }));
-                }
-            } else {
-                // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
-                if (upload_backend) {
-                    size_t offset = weight->offs;
-                    alignment = file->read_alignment();
-                    size_t aligned_offset = offset & ~(alignment - 1);
-                    size_t offset_from_alignment = offset - aligned_offset;
-                    file->seek(aligned_offset, SEEK_SET);
-
-                    // Calculate aligned read boundaries
-                    size_t read_start = aligned_offset;
-                    size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
-
-                    size_t bytes_read = 0;
-                    size_t data_read = 0;  // Actual tensor data copied (excluding padding)
-
-                    while (bytes_read < read_end - read_start) {
-                        size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
-
-                        // Align the destination pointer within the pinned buffer
-                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
-
-                        // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
-
-                        // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
-
-                        // Calculate actual data portion (excluding alignment padding)
-                        uintptr_t ptr_data = ptr_dest_aligned;
-                        size_t data_to_copy = read_size;
-
-                        // Skip alignment padding at start of first chunk
-                        if (bytes_read == 0) {
-                            ptr_data += offset_from_alignment;
-                            data_to_copy -= offset_from_alignment;
-                        }
-
-                        // Trim alignment padding at end of last chunk
-                        if (aligned_offset + bytes_read + read_size > offset + n_size) {
-                            data_to_copy -= (read_end - (offset + n_size));
-                        }
-
-                        // Async upload actual data to GPU
-                        ggml_backend_tensor_set_async(upload_backend, cur,
-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
-
-                        data_read += data_to_copy;
-                        bytes_read += read_size;
-
-                        ++buffer_idx;
-                        buffer_idx %= n_buffers;
-                    }
-                } else {
-                    read_buf.resize(n_size);
-                    file->seek(weight->offs, SEEK_SET);
-                    file->read_raw(read_buf.data(), n_size);
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, read_buf.data(), n_size)) {
-                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
-                    }
-                }
-            }
-
-            size_done += n_size;
+                    );
+        }
+        if (!ok) {
+            return false;
         }
     }
 
@@ -1876,78 +2168,8 @@ bool llama_model_loader::load_all_data(
             [](const parallel_mmap_item & a, const parallel_mmap_item & b) {
                 return a.data < b.data;
             });
-        size_t total_bytes = 0;
-        for (const auto & it : mmap_set_items) {
-            total_bytes += it.n_size;
-        }
-        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-        const size_t n_threads = (mmap_set_items.size() >= 4)
-            ? std::min<size_t>({ size_t(4), hw, mmap_set_items.size() })
-            : 1;
-        std::vector<size_t> range_starts(n_threads + 1, mmap_set_items.size());
-        range_starts[0] = 0;
-        {
-            size_t acc = 0;
-            size_t cur_t = 1;
-            for (size_t i = 0; i < mmap_set_items.size() && cur_t < n_threads; ++i) {
-                acc += mmap_set_items[i].n_size;
-                if (acc * n_threads >= total_bytes * cur_t) {
-                    range_starts[cur_t++] = i + 1;
-                }
-            }
-        }
-        std::atomic<size_t> done_bytes{size_done};
-        std::atomic<bool>   cancelled{false};
-        std::mutex          cb_mtx;
-        std::exception_ptr  worker_exc;
-
-        auto worker = [&](size_t ti) {
-            try {
-                const size_t i0 = range_starts[ti];
-                const size_t i1 = range_starts[ti + 1];
-                for (size_t idx = i0; idx < i1 && !cancelled.load(std::memory_order_relaxed); ++idx) {
-                    const auto & it = mmap_set_items[idx];
-                    ggml_backend_tensor_set(it.cur, it.data, 0, it.n_size);
-                    if (progress_callback) {
-                        std::lock_guard<std::mutex> lk(cb_mtx);
-                        const size_t cur_done = done_bytes.fetch_add(it.n_size, std::memory_order_relaxed) + it.n_size;
-                        if (!cancelled.load(std::memory_order_relaxed)) {
-                            if (!progress_callback((float) cur_done / size_data, progress_callback_user_data)) {
-                                cancelled.store(true, std::memory_order_relaxed);
-                                return;
-                            }
-                        }
-                    } else {
-                        done_bytes.fetch_add(it.n_size, std::memory_order_relaxed);
-                    }
-                }
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(cb_mtx);
-                if (!worker_exc) {
-                    worker_exc = std::current_exception();
-                }
-                cancelled.store(true, std::memory_order_relaxed);
-            }
-        };
-
-        if (n_threads <= 1) {
-            worker(0);
-        } else {
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads - 1);
-            for (size_t t = 0; t + 1 < n_threads; ++t) {
-                workers.emplace_back(worker, t);
-            }
-            worker(n_threads - 1);
-            for (auto & th : workers) {
-                th.join();
-            }
-        }
-        size_done = done_bytes.load(std::memory_order_relaxed);
-        if (worker_exc) {
-            std::rethrow_exception(worker_exc);
-        }
-        if (cancelled.load(std::memory_order_relaxed)) {
+        if (!run_parallel_batch<parallel_mmap_item, parallel_mmap_body>(
+                mmap_set_items, size_done, size_data, progress_callback, progress_callback_user_data)) {
             return false;
         }
     }
@@ -1958,145 +2180,15 @@ bool llama_model_loader::load_all_data(
             [](const parallel_pread_item & a, const parallel_pread_item & b) {
                 return a.fd != b.fd ? a.fd < b.fd : a.offs < b.offs;
             });
-        size_t total_bytes = 0;
-        for (const auto & it : pread_items) {
-            total_bytes += it.n_size;
-        }
-        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-        const size_t n_threads = (pread_items.size() >= 4)
-            ? std::min<size_t>({ size_t(4), hw, pread_items.size() })
-            : 1;
-        std::vector<size_t> range_starts(n_threads + 1, pread_items.size());
-        range_starts[0] = 0;
-        {
-            size_t acc = 0;
-            size_t cur_t = 1;
-            for (size_t i = 0; i < pread_items.size() && cur_t < n_threads; ++i) {
-                acc += pread_items[i].n_size;
-                if (acc * n_threads >= total_bytes * cur_t) {
-                    range_starts[cur_t++] = i + 1;
-                }
-            }
-        }
-        std::atomic<size_t> done_bytes{size_done};
-        std::atomic<bool>   cancelled{false};
-        std::mutex          cb_mtx;
-        std::string         err_msg;
-        std::exception_ptr  worker_exc;
-
-        auto pread_all = [](int fd, uint8_t * dst, size_t n, size_t off) -> bool {
-            size_t done = 0;
-            while (done < n) {
-                const ssize_t r = ::pread(fd, dst + done, n - done, (off_t) (off + done));
-                if (r > 0) {
-                    done += (size_t) r;
-                } else if (r == -1 && errno == EINTR) {
-                    continue;
-                } else {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        // Bound per-worker bounce buffer so large tensors (e.g., lm_head) never spike peak RAM.
-        constexpr size_t kPreadChunkMax = 16u * 1024u * 1024u;
-
-        auto worker = [&](size_t ti) {
-            try {
-                const size_t i0 = range_starts[ti];
-                const size_t i1 = range_starts[ti + 1];
-                std::vector<uint8_t> local_buf;
-                for (size_t idx = i0; idx < i1 && !cancelled.load(std::memory_order_relaxed); ++idx) {
-                    const auto & it = pread_items[idx];
-                    if (it.is_host) {
-                        if (!pread_all(it.fd, reinterpret_cast<uint8_t *>(it.cur->data), it.n_size, it.offs)) {
-                            std::lock_guard<std::mutex> lk(cb_mtx);
-                            if (err_msg.empty()) {
-                                err_msg = format("failed to pread tensor '%s'", ggml_get_name(it.cur));
-                            }
-                            cancelled.store(true, std::memory_order_relaxed);
-                            return;
-                        }
-                    } else {
-                        const size_t buf_cap = std::min(it.n_size, kPreadChunkMax);
-                        if (local_buf.size() < buf_cap) {
-                            local_buf.resize(buf_cap);
-                        }
-                        for (size_t off = 0; off < it.n_size && !cancelled.load(std::memory_order_relaxed); ) {
-                            const size_t chunk = std::min(it.n_size - off, buf_cap);
-                            if (!pread_all(it.fd, local_buf.data(), chunk, it.offs + off)) {
-                                std::lock_guard<std::mutex> lk(cb_mtx);
-                                if (err_msg.empty()) {
-                                    err_msg = format("failed to pread tensor '%s'", ggml_get_name(it.cur));
-                                }
-                                cancelled.store(true, std::memory_order_relaxed);
-                                return;
-                            }
-                            ggml_backend_tensor_set(it.cur, local_buf.data(), off, chunk);
-                            off += chunk;
-                        }
-                        if (cancelled.load(std::memory_order_relaxed)) {
-                            return;
-                        }
-                    }
-                    if (progress_callback) {
-                        std::lock_guard<std::mutex> lk(cb_mtx);
-                        const size_t cur_done = done_bytes.fetch_add(it.n_size, std::memory_order_relaxed) + it.n_size;
-                        if (!cancelled.load(std::memory_order_relaxed)) {
-                            if (!progress_callback((float) cur_done / size_data, progress_callback_user_data)) {
-                                cancelled.store(true, std::memory_order_relaxed);
-                                return;
-                            }
-                        }
-                    } else {
-                        done_bytes.fetch_add(it.n_size, std::memory_order_relaxed);
-                    }
-                }
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(cb_mtx);
-                if (!worker_exc) {
-                    worker_exc = std::current_exception();
-                }
-                cancelled.store(true, std::memory_order_relaxed);
-            }
-        };
-
-        if (n_threads <= 1) {
-            worker(0);
-        } else {
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads - 1);
-            for (size_t t = 0; t + 1 < n_threads; ++t) {
-                workers.emplace_back(worker, t);
-            }
-            worker(n_threads - 1);
-            for (auto & th : workers) {
-                th.join();
-            }
-        }
-        size_done = done_bytes.load(std::memory_order_relaxed);
-        if (worker_exc) {
-            std::rethrow_exception(worker_exc);
-        }
-        if (!err_msg.empty()) {
-            throw std::runtime_error(err_msg);
-        }
-        if (cancelled.load(std::memory_order_relaxed)) {
+        if (!run_parallel_batch<parallel_pread_item, parallel_pread_body>(
+                pread_items, size_done, size_data, progress_callback, progress_callback_user_data)) {
             return false;
         }
     }
 #endif
 
     // free temporary resources used for async uploads
-    for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
-        ggml_backend_event_free(event);
-    }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
-    }
-    ggml_backend_free(upload_backend);
+    uploads.cleanup();
 
     // check validation results
     bool validation_failed = false;
@@ -2118,6 +2210,10 @@ bool llama_model_loader::load_all_data(
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
+                if (lmlocks) {
+                    // The locked prefix can span pages about to be unmapped and reused.
+                    lmlocks->at(idx)->release_to_mapping();
+                }
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());

@@ -64,6 +64,9 @@ struct llama_mlock {
     void init(void * ptr);
     void grow_to(size_t target_size);
 
+    // After loading, unmapping each fragment releases its locks.
+    void release_to_mapping();
+
     static const bool SUPPORTED;
 
 private:
