@@ -582,6 +582,10 @@ extern "C" {
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
+    // Release heavy tokenizer lookup tables (BPE merges, token_to_id map, piece cache) on a
+    // model that only operates on token IDs (e.g. a speculative draft model after vocab check).
+    // Preserves n_tokens, id_to_token text/attrs, and all special token IDs.
+    LLAMA_API void                       llama_model_compact_draft_vocab(struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
     LLAMA_API int32_t llama_model_n_ctx_train(const struct llama_model * model);

@@ -22,6 +22,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -1718,7 +1723,44 @@ struct parallel_mmap_item {
     ggml_tensor * cur;
     uint8_t *     data;
     size_t        n_size;
+    int           fd        = -1;
+    size_t        offs      = 0;
+    bool          drop_page = false;
 };
+
+static void release_uploaded_file_pages(uint8_t * data, int fd, size_t offs, size_t n_size) {
+#if defined(__linux__)
+    static const size_t page_size = []() -> size_t {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? (size_t) ps : 4096u;
+    }();
+    if (n_size < page_size) {
+        return;
+    }
+    // Align strictly inward so boundary pages shared with adjacent CPU-mapped
+    // tensors (e.g. token_embd / per_layer_token_embd) are never disturbed.
+    if (data != nullptr) {
+        const uintptr_t addr  = reinterpret_cast<uintptr_t>(data);
+        const uintptr_t p_beg = (addr + page_size - 1u) & ~(page_size - 1u);
+        const uintptr_t p_end = (addr + n_size) & ~(page_size - 1u);
+        if (p_end > p_beg) {
+            (void) madvise(reinterpret_cast<void *>(p_beg), p_end - p_beg, MADV_DONTNEED);
+        }
+    }
+    if (fd >= 0) {
+        const size_t off_beg = (offs + page_size - 1u) & ~(page_size - 1u);
+        const size_t off_end = (offs + n_size) & ~(page_size - 1u);
+        if (off_end > off_beg) {
+            (void) posix_fadvise(fd, (off_t) off_beg, (off_t) (off_end - off_beg), POSIX_FADV_DONTNEED);
+        }
+    }
+#else
+    (void) data;
+    (void) fd;
+    (void) offs;
+    (void) n_size;
+#endif
+}
 
 #if defined(__unix__) || defined(__APPLE__)
 struct parallel_pread_item {
@@ -1877,6 +1919,9 @@ static bool run_parallel_batch(
 struct parallel_mmap_body {
     bool process(parallel_progress &, const parallel_mmap_item & it) const {
         ggml_backend_tensor_set(it.cur, it.data, 0, it.n_size);
+        if (it.drop_page) {
+            release_uploaded_file_pages(it.data, it.fd, it.offs, it.n_size);
+        }
         return true;
     }
 };
@@ -1922,6 +1967,9 @@ struct parallel_pread_body {
             }
             ggml_backend_tensor_set(it.cur, local_buf.data(), off, chunk);
             off += chunk;
+        }
+        if (!progress.is_cancelled() && !it.is_host) {
+            release_uploaded_file_pages(nullptr, it.fd, it.offs, it.n_size);
         }
         return !progress.is_cancelled();
     }
@@ -1975,12 +2023,20 @@ static bool load_mmap_tensor(
         mmap_used.second = std::max(mmap_used.second, weight.offs + n_size);
         ml.size_done += n_size;
     } else if (!ml.check_tensors && is_parallel_set_buffer(cur->buffer)) {
-        mmap_set_items.push_back({ cur, data, n_size });
+        const bool can_drop = !lmlocks && cur->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(cur->buffer) && cur->data != data;
+        const int fd = (can_drop && weight.idx < ml.files.size()) ? ml.files.at(weight.idx)->file_id() : -1;
+        mmap_set_items.push_back({ cur, data, n_size, fd, weight.offs, can_drop });
     } else {
         if (!progress_allows(progress_callback, progress_callback_user_data, ml.size_done, ml.size_data)) {
             return false;
         }
         ggml_backend_tensor_set(cur, data, 0, n_size);
+        if (!lmlocks && !ml.check_tensors && cur->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(cur->buffer) && cur->data != data) {
+            const int fd = weight.idx < ml.files.size() ? ml.files.at(weight.idx)->file_id() : -1;
+            release_uploaded_file_pages(data, fd, weight.offs, n_size);
+        }
         ml.size_done += n_size;
     }
     return true;

@@ -1465,6 +1465,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.phase_reuse = phase_reuse && !dynamic_window && !chunk_paging_on && arch_supports_elastic;
     probe.chunk_paging = chunk_paging_on;
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
+    probe.low_ram_slimming = !low_vmem && memory_budget_mb <= kLowRamSlimmingMaxBudgetMb;
 
     // Resolve target KV cache quantization (F16 for <=8K, auto Q8_0 for 16K-32K on
     // non-low-VMEM HTP). Draft KV stays F16 because DFlash KV injection does not apply
@@ -1490,7 +1491,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             std::getenv("LLAMA_KV_PAGED"),
             std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
             std::getenv("LLAMA_KV_PAGED_INIT_PAGES"),
-            low_vmem);
+            low_vmem,
+            memory_budget_mb);
     if (probe.context_size > 32768 && !low_vmem) {
         if (resolved_kv_k != GGML_TYPE_Q8_0 || resolved_kv_v != GGML_TYPE_Q8_0) {
             LOGw("MoE runtime: forcing Q8_0 KV cache for ultra-long context (%d)", probe.context_size);
@@ -1655,6 +1657,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         p.prefill_short_batch = benchmark_ubatch / 2;
     }
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
+    if (probe.low_ram_slimming) {
+        // Avoid retaining 64-140 MiB of serialized GDN recurrent state in the server
+        // prompt cache under tight 4-7.5 GB budgets.
+        p.cache_ram_mib = 0;
+    }
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
     p.devices = {htp0, htp1, nullptr};
@@ -1919,9 +1926,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     } else {
         env.unset("LLAMA_MOE_SHARED_PF_DEC_POOL");
     }
-    if (chunk_paging_on && p.n_ubatch > 256) {
-        env.set("LLAMA_ELASTIC_COMPUTE_UBATCH", "256");
-        LOGi("MoE runtime: elastic HTP compute buffer enabled (resident_cap=256, burst_ubatch=%d)", p.n_ubatch);
+    const int ec_cap = (chunk_paging_on && plan.elastic_compute_cap > 0 && p.n_ubatch > plan.elastic_compute_cap)
+        ? plan.elastic_compute_cap
+        : ((chunk_paging_on && p.n_ubatch > 256) ? 256 : 0);
+    if (ec_cap > 0) {
+        env.set_int("LLAMA_ELASTIC_COMPUTE_UBATCH", ec_cap);
+        LOGi("MoE runtime: elastic HTP compute buffer enabled (resident_cap=%d, burst_ubatch=%d)", ec_cap, p.n_ubatch);
     } else {
         env.unset("LLAMA_ELASTIC_COMPUTE_UBATCH");
     }
@@ -2174,8 +2184,11 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
         LOGi("MoE runtime: %s updated n_ubatch=%d n_batch=%d prefill_short_batch=%d",
              reason, params.n_ubatch, params.n_batch, params.prefill_short_batch);
     }
-    if (chunk_paging_active && params.n_ubatch > 256) {
-        env_guard.set("LLAMA_ELASTIC_COMPUTE_UBATCH", "256");
+    const int resize_ec_cap = (chunk_paging_active && out_plan.elastic_compute_cap > 0 && params.n_ubatch > out_plan.elastic_compute_cap)
+        ? out_plan.elastic_compute_cap
+        : ((chunk_paging_active && params.n_ubatch > 256) ? 256 : 0);
+    if (resize_ec_cap > 0) {
+        env_guard.set_int("LLAMA_ELASTIC_COMPUTE_UBATCH", resize_ec_cap);
     } else {
         env_guard.unset("LLAMA_ELASTIC_COMPUTE_UBATCH");
     }

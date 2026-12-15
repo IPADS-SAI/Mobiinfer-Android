@@ -713,6 +713,63 @@ static void test_qwen35_64k_128k_paged() {
     }
 }
 
+static void test_low_ram_base_slimming() {
+    // Low-RAM budgets <= 7500 MB auto-enable lossless F16 paged KV at 4K context
+    // while keeping high-budget 4K behavior untouched.
+    CHECK(moe_should_use_paged_kv(4096, false, 6000),  "4K low-RAM (6GB) enables paged KV");
+    CHECK(moe_should_use_paged_kv(4096, false, 4000),  "4K low-RAM (4GB) enables paged KV");
+    CHECK(!moe_should_use_paged_kv(4096, false, 10200), "4K high-RAM (10.2GB) keeps non-paged KV");
+    CHECK(!moe_should_use_paged_kv(4096, true, 6000),  "low_vmem disables paged KV even at 6GB");
+
+    const auto p_low_policy = moe_resolve_kv_paged_policy(
+            4096, false, false, 0, 0, nullptr, nullptr, nullptr, false, 6000);
+    CHECK(p_low_policy.enabled && p_low_policy.page_size == 256u && p_low_policy.init_pages == 2u,
+          "6GB 4K paged policy enabled=%d ps=%u ip=%u",
+          (int) p_low_policy.enabled, p_low_policy.page_size, p_low_policy.init_pages);
+
+    // 4.0 GB budget works cleanly with low_ram_slimming (and below 3800 MB still throws).
+    {
+        auto p4g = make_qwen4_q2k(4000, 8, /*elastic=*/true);
+        p4g.shared_pf_dec_pool = true;
+        p4g.kv_paged = true;
+        p4g.low_ram_slimming = true;
+        const auto plan4g = moe_plan_memory(p4g);
+        CHECK(plan4g.elastic_compute_cap == kLowRamElasticComputeCap,
+              "4GB slimming sets elastic_compute_cap=%d", plan4g.elastic_compute_cap);
+        CHECK(plan4g.total_slots >= 24 && plan4g.estimated_bytes <= 4000LL * kDecMB,
+              "4GB Qwen4 Q2_K slimming unlocks W=%d est=%.2f GB",
+              plan4g.total_slots, plan4g.estimated_bytes / 1e9);
+
+        auto p_too_low = p4g;
+        p_too_low.budget_mb = 3700;
+        bool threw = false;
+        try { (void) moe_plan_memory(p_too_low); } catch (const std::invalid_argument &) { threw = true; }
+        CHECK(threw, "below 3800 MB throws even with low_ram_slimming");
+    }
+
+    // Fixed-budget A/B: 5200 MB and 6000 MB Qwen4 Q2_K unlock >= +8 extra resident slots W
+    // purely from 100%-lossless base RAM reclamation (same budget, zero quality loss).
+    for (int b_mb : { 5200, 6000 }) {
+        auto base = make_qwen4_q2k(b_mb, 8, /*elastic=*/true);
+        base.shared_pf_dec_pool = true;
+        const auto p_base = moe_plan_memory(base);
+
+        auto slim = base;
+        slim.kv_paged = true;
+        slim.low_ram_slimming = true;
+        const auto p_slim = moe_plan_memory(slim);
+
+        CHECK(p_slim.elastic_compute_cap == kLowRamElasticComputeCap,
+              "%dMB slimming sets elastic_compute_cap=%d", b_mb, p_slim.elastic_compute_cap);
+        CHECK(p_slim.total_slots >= p_base.total_slots + 8,
+              "%dMB fixed-budget slimming unlocks extra W: %d -> %d (+%d)",
+              b_mb, p_base.total_slots, p_slim.total_slots, p_slim.total_slots - p_base.total_slots);
+        CHECK(p_slim.estimated_bytes <= (int64_t) b_mb * kDecMB,
+              "%dMB slimming stays within budget (est=%.2f GB)",
+              b_mb, p_slim.estimated_bytes / 1e9);
+    }
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
@@ -721,6 +778,7 @@ int main() {
     test_mixed_quant_bundle();
     test_qwen4_64k_128k_paged();
     test_qwen35_64k_128k_paged();
+    test_low_ram_base_slimming();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

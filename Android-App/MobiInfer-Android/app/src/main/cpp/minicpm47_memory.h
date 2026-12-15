@@ -88,7 +88,7 @@ inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
 // geometry from one unified formula across all models (Qwen4, Qwen3.5, MiniCPM-4.7,
 // Sage-A1.5, Qwen3-30B) and quantizations (Q2_K, Q3_K, Q3_K_M, Q4_K_M).
 struct MoeMemoryProbe {
-    int budget_mb = 10200;               // Slider / device budget (minimum 5200 MB)
+    int budget_mb = 10200;               // Slider / device budget (min 5200 MB; 3800 MB when low_ram_slimming is enabled)
     int context_size = 4096;             // Target KV context length
     int64_t phys_ram_bytes = 0;          // Device physical RAM in bytes (0 = unknown)
     int n_active_layers = 40;            // Active MoE layers allocated in decode window
@@ -110,6 +110,7 @@ struct MoeMemoryProbe {
     bool chunk_paging = false;           // Elastic chunk paging (dedicated bank + K-aligned window)
     bool shared_pf_dec_pool = false;     // Design A+: zero-copy shared prefill/decode pool + reclaimable delta chunks
     bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
+    bool low_ram_slimming = false;       // 100%-lossless low-RAM slimming (u16 elastic compute, compact draft/sched/vocab, 4K paged KV)
 };
 
 // Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-32K).
@@ -127,8 +128,18 @@ inline bool moe_should_use_q8_kv(int context_size, bool low_vmem) {
 inline constexpr uint32_t kDefaultKvPageSize       = 256u;
 inline constexpr uint32_t kDefaultKvPagedInitPages = 2u;
 
-inline bool moe_should_use_paged_kv(int context_size, bool low_vmem = false) {
-    return !low_vmem && context_size > 4096;
+inline constexpr int kLowRamSlimmingMinMb       = 3800;
+inline constexpr int kLowRamSlimmingMaxBudgetMb = 7500;
+inline constexpr int kLowRamElasticComputeCap   = 16;
+
+inline bool moe_should_use_paged_kv(int context_size, bool low_vmem = false, int budget_mb = 0) {
+    if (low_vmem) {
+        return false;
+    }
+    if (context_size > 4096) {
+        return true;
+    }
+    return budget_mb > 0 && budget_mb <= kLowRamSlimmingMaxBudgetMb && context_size >= 2048;
 }
 
 struct KvPagedPolicy {
@@ -146,9 +157,10 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
         const char * env_kv_paged = nullptr,
         const char * env_kv_page_size = nullptr,
         const char * env_kv_paged_init_pages = nullptr,
-        bool         low_vmem = false) {
+        bool         low_vmem = false,
+        int          budget_mb = 0) {
     KvPagedPolicy out{};
-    bool enabled = has_cfg_kv_paged ? cfg_kv_paged : moe_should_use_paged_kv(context_size, low_vmem);
+    bool enabled = has_cfg_kv_paged ? cfg_kv_paged : moe_should_use_paged_kv(context_size, low_vmem, budget_mb);
 
     if (env_kv_paged && *env_kv_paged) {
         if ((env_kv_paged[0] == '0' && env_kv_paged[1] == '\0') ||
@@ -255,6 +267,7 @@ struct MoeMemoryPlan {
     bool kv_q8_0 = false;
     bool phase_reuse = true;
     bool shared_pf_dec_pool = false;
+    int elastic_compute_cap = 0;         // Resident HTP compute cap (0 = disabled, 16 = low-RAM slimming, 256 = wide u1024)
     MoeChunkGeometry chunk{};
 };
 
@@ -347,8 +360,13 @@ inline int moe_prefetch_for_window(int total_w) {
 }
 
 inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
-    if (probe.budget_mb < MiniCPM47MemoryConfig::min_mb) {
-        throw std::invalid_argument("MoE memory budget must be at least 5200 MB");
+    const int min_budget_mb = probe.low_ram_slimming
+        ? kLowRamSlimmingMinMb
+        : MiniCPM47MemoryConfig::min_mb;
+    if (probe.budget_mb < min_budget_mb) {
+        throw std::invalid_argument(probe.low_ram_slimming
+            ? "MoE memory budget must be at least 3800 MB"
+            : "MoE memory budget must be at least 5200 MB");
     }
 
     constexpr int64_t kMiB = 1024LL * 1024LL;
@@ -463,7 +481,15 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     // reserves only a 256-token (~308 MiB) permanent HTP compute buffer at idle/decode and
     // temporarily borrows shrinkable growth chunks during >256-token prefill bursts,
     // preserving a wide decode window (W~168-172 on 16 GB Qwen4 Q2_K) with zero decode regression.
-    const int resident_compute_ubatch = (probe.chunk_paging && ubatch > 256) ? 256 : ubatch;
+    // Under low_ram_slimming, shrink the decode compute buffer down to u16 (~20 MiB), reclaiming
+    // ~105-225 MiB of ION RAM during decode and converting it directly into extra W slots.
+    int elastic_compute_cap = 0;
+    if (probe.low_ram_slimming && probe.chunk_paging && ubatch > kLowRamElasticComputeCap) {
+        elastic_compute_cap = kLowRamElasticComputeCap;
+    } else if (probe.chunk_paging && ubatch > 256) {
+        elastic_compute_cap = 256;
+    }
+    const int resident_compute_ubatch = elastic_compute_cap > 0 ? elastic_compute_cap : ubatch;
     const int64_t compute_bytes = (int64_t) resident_compute_ubatch * 1237320LL;
     const int64_t rs_bytes = probe.is_qwen4
         ? ((int64_t) std::max(1, eff_draft) * 48234496LL)
@@ -517,7 +543,21 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         const int64_t extra_mask_bytes = extra_tokens * eff_mask_ubatch * mask_bytes_per_tok_row;
         extra_ctx_bytes = extra_kv_bytes + extra_mask_bytes;
     }
-    const int64_t kv_rt_bytes = 440401920LL + extra_ctx_bytes;
+    int64_t base_kv_rt_bytes = 440401920LL; // Legacy 420 MiB baseline
+    if (probe.low_ram_slimming) {
+        // Conservative credit for 100%-lossless systems slimming:
+        //   - fused-GDN max_nodes + lazy gf_res_reserve + graph_cache_cap=8 (~-100 MiB RssAnon)
+        //   - compacted draft tokenizer tables (~-45 MiB RssAnon)
+        //   - DFlash2 draft u32 compute cap (~-30 MiB ION)
+        //   - post-upload mmap MADV_DONTNEED (~-30 MiB RssFile)
+        //   Total conservative permanent credit: 185 MiB (193,986,560 B).
+        base_kv_rt_bytes -= 193986560LL;
+        // On-demand paged F16 KV at <=4K context starts with 2 pages (512 tok = ~11 MiB vs 90 MiB).
+        if (probe.kv_paged && probe.context_size <= 4096) {
+            base_kv_rt_bytes -= 78643200LL; // 75 MiB
+        }
+    }
+    const int64_t kv_rt_bytes = base_kv_rt_bytes + extra_ctx_bytes;
     const int64_t mm_bytes = probe.eager_mmproj ? std::max<int64_t>(0, probe.mmproj_bytes) : 0;
     const int64_t non_bank_fixed = dense_bytes
         + std::max<int64_t>(0, probe.draft_bytes)
@@ -636,6 +676,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.kv_q8_0 = probe.kv_q8_0;
     plan.phase_reuse = probe.phase_reuse;
     plan.shared_pf_dec_pool = use_shared_pf_pool;
+    plan.elastic_compute_cap = elastic_compute_cap;
     plan.prefill_delta_slots = prefill_delta_slots;
     plan.prefill_delta_bytes = prefill_delta_bytes;
     plan.fixed_bytes = fixed_bytes;

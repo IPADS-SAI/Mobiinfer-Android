@@ -594,7 +594,7 @@ llama_context::~llama_context() {
 }
 
 uint32_t llama_context::elastic_compute_cap() const {
-    if (!moe_slots || !moe_slots->chunk_paging_enabled() || cparams.n_ubatch <= 256) {
+    if (model.arch == LLM_ARCH_DFLASH || cparams.n_ubatch <= 16) {
         return 0;
     }
     const char * env = std::getenv("LLAMA_ELASTIC_COMPUTE_UBATCH");
@@ -754,7 +754,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+    size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
@@ -920,6 +920,17 @@ void llama_context::sched_reserve() {
         }
 
         cparams.auto_fgdn = false;
+
+        // If auto_fgdn fell back to unfused GDN, expand max_nodes before reserving the pp graph.
+        const size_t post_fgdn_max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+        if (post_fgdn_max_nodes > max_nodes) {
+            max_nodes = post_fgdn_max_nodes;
+            LLAMA_LOG_DEBUG("%s: unfused GDN fallback expanded max_nodes = %zu\n", __func__, max_nodes);
+            graph_cache_clear();
+            gf_res_reserve.reset(new llm_graph_result(max_nodes));
+            sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+            graph_cache_init(max_nodes);
+        }
     }
 
     // reserve worst-case graph
@@ -1000,6 +1011,10 @@ void llama_context::sched_reserve() {
     }
 
     const int64_t t_end_us = ggml_time_us();
+
+    // Release one-shot reservation metadata buffer (~4-14 MiB RSS); get_gf_res_reserve()
+    // lazily recreates it if K-shift or a later reserve needs it.
+    gf_res_reserve.reset();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
@@ -2178,11 +2193,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const bool wide_compute = is_wide_elastic_compute(ubatch.n_tokens, cur_n_kv);
         if (wide_compute && !elastic_compute_grown) {
             synchronize();
-            // Lend ~512 MiB (~10 growth chunks for u1024) so almost all 40 layers keep
-            // >=3 resident chunks (preserving ~95%+ prefill RAM hits on Chunks 1+)
-            // while keeping net burst footprint within the device memory budget.
-            const size_t extra_bytes = (size_t) (cparams.n_ubatch - ec_cap) * 650000ULL;
-            elastic_compute_lent_bytes = moe_slots->release_window_slabs(extra_bytes);
+            // Lend growth chunks from chunk_paging so wide prefill bursts stay within budget
+            // without permanently bloating the decode HTP compute buffer.
+            if (moe_slots && moe_slots->chunk_paging_enabled()) {
+                const uint64_t bytes_per_tok = cparams.n_ubatch > 256 ? 650000ULL : 980000ULL;
+                const size_t extra_bytes = (size_t) (cparams.n_ubatch - ec_cap) * bytes_per_tok;
+                elastic_compute_lent_bytes = moe_slots->release_window_slabs(extra_bytes);
+            } else {
+                elastic_compute_lent_bytes = 0;
+            }
             elastic_compute_grown = true;
             LLAMA_LOG_INFO("%s: elastic compute grow for n_tokens=%u n_kv=%u (cap=%u, lent %.1f MiB from chunk_paging)\n",
                     __func__, ubatch.n_tokens, cur_n_kv, ec_cap, elastic_compute_lent_bytes / (1024.0 * 1024.0));
@@ -4535,6 +4554,11 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
+        if (cparams.fused_gdn_ar && cparams.fused_gdn_ch) {
+            // Fused GDN uses a single op per layer regardless of n_tokens (~5.4K nodes on 40L Qwen4);
+            // 10 * n_tensors (~10.2K) keeps ~1.9x headroom while cutting sched/graph_cache RSS >3x.
+            return std::max<uint32_t>(8192u, 10u * model.n_tensors());
+        }
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, (model.hparams.dflash_selector_rank ? 12u : 8u)*model.n_tensors());
@@ -4545,6 +4569,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
+    if (!gf_res_reserve) {
+        const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+        gf_res_reserve.reset(new llm_graph_result(max_nodes));
+    }
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
@@ -4582,7 +4610,7 @@ ggml_cgraph * llama_context::graph_reserve(
         ubatch.output[i] = true;
     }
 
-    auto * res = gf_res_reserve.get();
+    auto * res = get_gf_res_reserve();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), /*reserve=*/ true);
 
