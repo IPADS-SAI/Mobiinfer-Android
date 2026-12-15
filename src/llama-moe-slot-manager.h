@@ -252,9 +252,9 @@ public:
     slot_manager(std::mutex & mutex, int32_t experts, int32_t count, int32_t cache, bool unified, int32_t pf_limit = -1,
                  bool pf_probation = false, evict_policy policy_ = evict_policy::lru, uint32_t decay_period_ = 0) :
         mutex(mutex), entries((size_t) experts), slots((size_t) count), selected((size_t) experts),
-        hinted((size_t) experts), prefetch_limit(pf_limit < 0 ? count : pf_limit), cache_slots(cache),
-        backed_count(count), unified(unified),
-        pf_probation(pf_probation), policy(policy_), decay_period(decay_period_) {
+        hinted((size_t) experts), policy(policy_), decay_period(decay_period_),
+        prefetch_limit(pf_limit < 0 ? count : pf_limit), cache_slots(cache),
+        backed_count(count), unified(unified), pf_probation(pf_probation) {
         if (policy == evict_policy::lfu) freq.assign((size_t) experts, 0);
         if (experts <= 0 || count <= 0 || cache < 0 || cache > count) throw std::invalid_argument("invalid MoE slot-manager dimensions");
         for (size_t h = 0; h < (pf_probation ? heaps.size() : 6); ++h) heaps[h].reserve((size_t) count);

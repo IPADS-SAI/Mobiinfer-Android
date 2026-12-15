@@ -972,7 +972,7 @@ struct llama_moe_slot_runtime::impl {
     bool    chunk_paging_pool_debug = false;   // 池调试日志
     bool    chunk_paging_release_compact_plan = false;
     int     chunk_paging_release_compact_budget = 4;
-    int64_t chunk_paging_release_compact_hot_age = 64;
+    uint64_t chunk_paging_release_compact_hot_age = 64;
     bool chunk_pool_share_slots = false;
     int32_t global_spare_target = 0;
     bool advance_spare = false;
@@ -2078,6 +2078,7 @@ struct llama_moe_slot_runtime::impl {
         bool committed = false;
         safe_slot_ids_guard(impl * o, ggml_tensor * d) : owner(o), dst(d) {}
         ~safe_slot_ids_guard();
+        void commit(const std::vector<int32_t> & ids);
     };
     void process_begin_round();
     void process_release_previous_protected(const moe_handoff_context & trace_context);
@@ -2095,20 +2096,16 @@ struct llama_moe_slot_runtime::impl {
         llama_moe::shared_slot_cache * shared_decode, int32_t n_used,
         std::array<uint8_t, 512> * exp_min_row, int32_t & resident_at_lookup,
         const moe_handoff_context & trace_context);
-    void process_prefill_split(int layer, int32_t n_rows, const ggml_tensor * expert_ids,
-                               const ggml_tensor * lookahead_pred,
-                               std::vector<int32_t> & experts, std::vector<int32_t> & slots,
-                               size_t count, const std::vector<uint8_t> & requested,
-                               moe_handoff_lock_scope & process_lock, moe_handoff_span & callback,
-                               safe_slot_ids_guard & safe_slots,
-                               bool need_ram_cache_warm, ggml_tensor * slot_ids);
-    void process_prefill_chained(int layer, int32_t n_rows, const ggml_tensor * expert_ids,
-                                 const ggml_tensor * lookahead_pred, layer_state & state,
-                                 std::vector<int32_t> & experts, std::vector<int32_t> & slots,
-                                 size_t count, const std::vector<uint8_t> & requested,
-                                 moe_handoff_lock_scope & process_lock, moe_handoff_span & callback,
-                                 safe_slot_ids_guard & safe_slots,
-                                 bool need_ram_cache_warm, ggml_tensor * slot_ids);
+    void process_prefill_split(
+        int layer, layer_state & state, int32_t n_rows, int n_unique,
+        const ggml_tensor * expert_ids, const ggml_tensor * lookahead_pred,
+        moe_handoff_lock_scope & process_lock, moe_handoff_span & callback,
+        safe_slot_ids_guard & safe_slots, bool need_ram_cache_warm);
+    void process_prefill_chained(
+        int layer, layer_state & state, int32_t n_rows, int n_unique,
+        const ggml_tensor * expert_ids, const ggml_tensor * lookahead_pred,
+        moe_handoff_lock_scope & process_lock, moe_handoff_span & callback,
+        safe_slot_ids_guard & safe_slots, bool need_ram_cache_warm);
     void process_live_union_admit(
         int layer, layer_state & state, int32_t n_rows, int32_t union_size,
         moe_handoff_lock_scope & process_lock);
@@ -2145,7 +2142,7 @@ struct llama_moe_slot_runtime::impl {
         int layer, layer_state & state, const ggml_tensor * expert_ids, int n_unique,
         int32_t resident_at_lookup, bool window_mode, bool managed, const install_timing & timing);
     void process_publish_tail(
-        int layer, layer_state & state, ggml_tensor * slot_ids, const ggml_tensor * lookahead_pred,
+        int layer, layer_state & state, const ggml_tensor * lookahead_pred,
         int32_t n_rows, bool window_mode, bool prefill_pf_mode, bool need_ram_cache_warm,
         llama_moe::shared_slot_cache * shared_decode, safe_slot_ids_guard & safe_slots);
 
