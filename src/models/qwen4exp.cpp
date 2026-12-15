@@ -1275,8 +1275,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         }
     }
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    ggml_tensor * state = nullptr;
+    if (mctx_cur->is_deferred_gdn_commit()) {
+        // Single-slot deferred-commit GDN: ssm_states_all holds only row 0 (up-to-date live
+        // FP32 state, flushed before this graph), while conv states still use rs_idx > 0.
+        // Zero row 0 if starting a fresh sequence (rs_z >= 0), then view row 0 directly.
+        const int32_t rs_zero = mctx_cur->get_rs_z();
+        ggml_tensor * states_2d = ggml_reshape_2d(ctx0, ssm_states_all, hparams.n_embd_s(), ssm_states_all->ne[1]);
+        ggml_tensor * state_zero = ggml_view_1d(ctx0, states_2d,
+                hparams.n_embd_s() * (rs_zero >= 0),
+                rs_zero * states_2d->nb[1] * (rs_zero >= 0));
+        ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
+        state = ggml_reshape_4d(ctx0, states_2d, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    } else {
+        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+    }
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
@@ -1306,6 +1320,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv", il);
     cb(v_conv, "v_conv", il);
 
+    ggml_tensor * k_raw = k_conv;
     const float eps_norm = hparams.f_norm_rms_eps;
 
     q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
@@ -1322,7 +1337,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, k_raw);
 
     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 

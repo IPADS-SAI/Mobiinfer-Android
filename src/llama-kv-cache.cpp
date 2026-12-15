@@ -389,12 +389,15 @@ llama_kv_cache::llama_kv_cache(
 
     if (paged_enabled) {
         // Partition each buffer type's layers into groups:
-        // - Baseline 8 groups keeps Hexagon rpcmem FD count small (well below HTP_OP_MAX_BUFS=256)
-        //   and bounds temporary resize peak RAM overhead to ~12.5%.
-        // - For ultra-long contexts (64K-128K) where 8 groups would exceed ~160 MiB per group,
-        //   scale group count up (capped at 32 per buft) so each single rpcmem/ION allocation
-        //   and resize spike stays well below opt_mbuf_static and Android ION fragmentation cliffs.
-        constexpr size_t k_min_groups_per_buft     = 8;
+        // - Size small caches (e.g. QSA indexer 10 MiB full, draft SWA 11.25 MiB full, 4K F16
+        //   attention 80 MiB full) down to 1-2 groups (~40 MiB full target per group) so they do
+        //   not shatter into 5-8 separate 2 MiB-aligned ION/DMA-BUF allocations on Hexagon.
+        // - Mid/long contexts (8K-32K) scale up to 8 baseline groups to keep temporary resize
+        //   peak RAM overhead bounded (~12.5%) and rpcmem FD count small (<< HTP_OP_MAX_BUFS=256).
+        // - Ultra-long contexts (64K-128K) where 8 groups would exceed ~160 MiB per group scale
+        //   up (capped at 32 per buft) to stay well below opt_mbuf_static and ION fragmentation cliffs.
+        constexpr size_t k_min_group_full_bytes    = 40u * 1024u * 1024u;
+        constexpr size_t k_base_groups_per_buft    = 8;
         constexpr size_t k_abs_max_groups_per_buft = 32;
         constexpr size_t k_target_max_group_bytes  = 160u * 1024u * 1024u;
         for (auto & [buft, idx_list] : paged_buft_layers) {
@@ -413,7 +416,11 @@ llama_kv_cache::llama_kv_cache(
             if (buft_max >= 64u * 1024u * 1024u) {
                 target_group_bytes = std::min(target_group_bytes, buft_max / 2);
             }
-            size_t desired_groups = k_min_groups_per_buft;
+            size_t desired_groups = 1;
+            if (total_full_bytes > k_min_group_full_bytes) {
+                const size_t floor_groups = (total_full_bytes + k_min_group_full_bytes - 1) / k_min_group_full_bytes;
+                desired_groups = std::min(floor_groups, k_base_groups_per_buft);
+            }
             if (total_full_bytes > target_group_bytes) {
                 const size_t size_groups = (total_full_bytes + target_group_bytes - 1) / target_group_bytes;
                 desired_groups = std::max(desired_groups, size_groups);

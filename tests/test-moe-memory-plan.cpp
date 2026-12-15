@@ -736,7 +736,7 @@ static void test_low_ram_base_slimming() {
         const auto plan4g = moe_plan_memory(p4g);
         CHECK(plan4g.elastic_compute_cap == kLowRamElasticComputeCap,
               "4GB slimming sets elastic_compute_cap=%d", plan4g.elastic_compute_cap);
-        CHECK(plan4g.total_slots >= 24 && plan4g.estimated_bytes <= 4000LL * kDecMB,
+        CHECK(plan4g.total_slots >= 28 && plan4g.estimated_bytes <= 4000LL * kDecMB,
               "4GB Qwen4 Q2_K slimming unlocks W=%d est=%.2f GB",
               plan4g.total_slots, plan4g.estimated_bytes / 1e9);
 
@@ -786,6 +786,13 @@ static void test_low_ram_base_slimming() {
         CHECK(p_slim.estimated_bytes <= (int64_t) b_mb * kDecMB,
               "%dMB slimming stays within budget (est=%.2f GB)",
               b_mb, p_slim.estimated_bytes / 1e9);
+
+        auto slim_dd = slim;
+        slim_dd.ddtree_enabled = true;
+        const auto p_slim_dd = moe_plan_memory(slim_dd);
+        CHECK(p_slim_dd.fixed_bytes >= p_slim.fixed_bytes + 100LL * 1024LL * 1024LL,
+              "%dMB ddtree_enabled reserves full RS bytes without deferred-commit credit (%lld vs %lld)",
+              b_mb, (long long) p_slim_dd.fixed_bytes, (long long) p_slim.fixed_bytes);
     }
 }
 

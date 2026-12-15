@@ -880,7 +880,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        ggml_tensor *        k_raw) {
     const auto * mctx_cur   = inp->mctx;
     const auto   kv_head    = mctx_cur->get_head();
     const uint32_t mem_size = mctx_cur->get_size();
@@ -893,6 +894,71 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const bool keep = cparams.n_rs_seq > 0;
     const bool tree_verify = ubatch.n_tree_nodes > 0 && n_seqs == 1 && n_seq_tokens == (int64_t) ubatch.n_tree_nodes;
     GGML_ASSERT(!tree_verify || (keep && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1));
+
+    // Single-slot deferred-commit GDN:
+    // - Prefill (n_seq_tokens > K) and single-token decode (n_seq_tokens == 1): run exact K=1
+    //   and write new_state directly into single-row ssm_states_all (fused by fuse_gdn_cpy).
+    // - Multi-token verify (2 <= n_seq_tokens <= K): run exact K=1 WITHOUT overwriting
+    //   ssm_states_all (preserving exact FP32 S_pre in-place), and record tiny (k_raw, v, g, b)
+    //   replay tapes (~4.3 MiB across 30 layers) for exact FP32 commit once accepted length is known.
+    if (mctx_cur->is_deferred_gdn_commit()) {
+        GGML_ASSERT(!tree_verify);
+        const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+        auto attn_out = build_delta_net(q, k, v, g, b, s, il);
+        ggml_tensor * output    = attn_out.first;
+        ggml_tensor * new_state = attn_out.second;
+        cb(output, "attn_output", il);
+        cb(new_state, "new_state", il);
+
+        const bool defer_write = keep && n_seqs == 1 && n_seq_tokens >= 2 && n_seq_tokens <= K;
+        if (!defer_write) {
+            ggml_build_forward_expand(gf,
+                    ggml_cpy(ctx0, new_state,
+                        ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                            kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+        } else {
+            ggml_tensor * tk = mctx_cur->get_s_tape_k_l(il);
+            ggml_tensor * tv = mctx_cur->get_s_tape_v_l(il);
+            ggml_tensor * tg = mctx_cur->get_s_tape_g_l(il);
+            ggml_tensor * tb = mctx_cur->get_s_tape_b_l(il);
+            GGML_ASSERT(tk != nullptr && tv != nullptr && tg != nullptr && tb != nullptr);
+            ggml_tensor * k_src = k_raw != nullptr ? k_raw : k;
+            // Ensure GDN consumes L2_NORM(q, k) and GDN_GATE_BETA(g, b) before tape copies
+            // so all HTP fusions (fuse_l2_gdn, fuse_gdn_gate_beta) stay 100% intact.
+            ggml_build_forward_expand(gf, output);
+
+            ggml_tensor * copy_k_src = k_src;
+            ggml_tensor * copy_k_dst = ggml_view_4d(ctx0, tk, tk->ne[0], tk->ne[1], n_seq_tokens, 1,
+                    tk->nb[1], tk->nb[2], tk->nb[3], 0);
+            if (k_src->nb[0] == ggml_element_size(k_src) &&
+                k_src->nb[1] == (size_t) k_src->ne[0] * ggml_element_size(k_src)) {
+                const int64_t row_k = tk->ne[0] * tk->ne[1];
+                copy_k_src = ggml_view_2d(ctx0, k_src, row_k, n_seq_tokens, k_src->nb[2], 0);
+                copy_k_dst = ggml_view_2d(ctx0, tk,    row_k, n_seq_tokens, tk->nb[2],    0);
+            }
+
+            ggml_tensor * copy_v_src = v;
+            ggml_tensor * copy_v_dst = ggml_view_4d(ctx0, tv, tv->ne[0], tv->ne[1], n_seq_tokens, 1,
+                    tv->nb[1], tv->nb[2], tv->nb[3], 0);
+            if (v->nb[0] == ggml_element_size(v) &&
+                v->nb[1] == (size_t) v->ne[0] * ggml_element_size(v)) {
+                const int64_t row_v = tv->ne[0] * tv->ne[1];
+                copy_v_src = ggml_view_2d(ctx0, v,  row_v, n_seq_tokens, v->nb[2],  0);
+                copy_v_dst = ggml_view_2d(ctx0, tv, row_v, n_seq_tokens, tv->nb[2], 0);
+            }
+
+            ggml_tensor * dst_g = ggml_view_4d(ctx0, tg, tg->ne[0], tg->ne[1], n_seq_tokens, 1,
+                    tg->nb[1], tg->nb[2], tg->nb[3], 0);
+            ggml_tensor * dst_b = ggml_view_4d(ctx0, tb, tb->ne[0], tb->ne[1], n_seq_tokens, 1,
+                    tb->nb[1], tb->nb[2], tb->nb[3], 0);
+
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, copy_k_src, copy_k_dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, copy_v_src, copy_v_dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, g,          dst_g));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, b,          dst_b));
+        }
+        return output;
+    }
     // QWEN4EXP keeps the *main* recurrent op on the exact K=1 path used by
     // RS=0 and computes the rollback snapshots on a separate side op.  The
     // K=1 op is the fused/HMX path that the prefill and the verifier already
