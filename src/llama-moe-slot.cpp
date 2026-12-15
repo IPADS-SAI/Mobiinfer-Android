@@ -2791,16 +2791,16 @@ llama_moe_slot_runtime::impl::safe_slot_ids_guard::~safe_slot_ids_guard() {
     }
 }
 
-void llama_moe_slot_runtime::impl::process_maybe_begin_round(int layer) {
+void llama_moe_slot_runtime::impl::process_begin_round() {
     auto * pimpl = this;
-    if (layer == pimpl->first_moe_layer && !pimpl->stage2_step_active) {
+    if (!pimpl->stage2_step_active) {
         pimpl->reset_step_telemetry(/*keep_cleared=*/true);
         ++pimpl->graph_epoch;
         if (pimpl->global_slots) pimpl->sample_packed_pressure();
     }
     // 每张图的 I/O 计时窗口：从第一个 MoE 层进入 process() 到最后一个 MoE 层结束。
     // 只用于诊断，不改变任何读路径/调度。
-    if (pimpl->env.q4_io_timing && layer == pimpl->first_moe_layer) {
+    if (pimpl->env.q4_io_timing) {
         pimpl->io_round_active = true;
         pimpl->io_round_begin_ns = now_ns();
         pimpl->io_round_self_start = q4_read_self_io();
@@ -2816,21 +2816,19 @@ void llama_moe_slot_runtime::impl::process_maybe_begin_round(int layer) {
 
 void llama_moe_slot_runtime::impl::process_release_previous_protected(const moe_handoff_context & trace_context) {
     auto * pimpl = this;
-    if (pimpl->protected_layer >= 0) {
-        auto & previous = pimpl->layers[(size_t) pimpl->protected_layer];
-        std::lock_guard<std::mutex> release(previous.mutex);
-        if (previous.manager) {
-            if (pimpl->handoff_trace.enabled()) {
-                auto c = trace_context; c.layer = pimpl->protected_layer; c.domain = "window";
-                for (size_t i = 0; i < previous.manager->selected_size(); ++i) {
-                    const int32_t e = previous.manager->selected_ids()[i]; const auto resident = previous.manager->lookup(e);
-                    pimpl->handoff_trace.emit("LEASE_RELEASE", handoff_request(c, resident.request), e, resident.request.slot);
-                }
+    auto & previous = pimpl->layers[(size_t) pimpl->protected_layer];
+    std::lock_guard<std::mutex> release(previous.mutex);
+    if (previous.manager) {
+        if (pimpl->handoff_trace.enabled()) {
+            auto c = trace_context; c.layer = pimpl->protected_layer; c.domain = "window";
+            for (size_t i = 0; i < previous.manager->selected_size(); ++i) {
+                const int32_t e = previous.manager->selected_ids()[i]; const auto resident = previous.manager->lookup(e);
+                pimpl->handoff_trace.emit("LEASE_RELEASE", handoff_request(c, resident.request), e, resident.request.slot);
             }
-            previous.manager->release_selected();
-        } else std::fill(previous.protected_experts.begin(), previous.protected_experts.end(), 0);
-        pimpl->protected_layer = -1;
-    }
+        }
+        previous.manager->release_selected();
+    } else std::fill(previous.protected_experts.begin(), previous.protected_experts.end(), 0);
+    pimpl->protected_layer = -1;
 }
 
 void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t t_enter_ns, int32_t n_rows, bool window_mode, bool phase_window, bool prefill_pf_mode, bool prefill_split_mode, bool prefill_pf_chained) {
@@ -2915,108 +2913,99 @@ bool llama_moe_slot_runtime::impl::process_prepare_layer_phase(layer_state & sta
     return need_ram_cache_warm;
 }
 
-void llama_moe_slot_runtime::impl::process_enter_window_phase(int layer, layer_state & state, bool phase_window) {
+void llama_moe_slot_runtime::impl::process_enter_window_phase(int layer, layer_state & state) {
     auto * pimpl = this;
-    if (phase_window && !pimpl->was_window) {
-        for (auto & st : pimpl->layers) {
-            if (!st.enabled) {
-                continue;
-            }
-            // Under shared zero-evict prefill routes with disjoint decode arenas,
-            // prefill never writes to Decode's slot_to_expert / expert_to_slot map,
-            // so preserve Decode residents & cold-fills directly without clearing.
-            if (pimpl->pf_shared_routes_active && !st.dec_overlaps_prefill) {
-                continue;
-            }
-            // 当前层（layer 0）的 mutex 已经被上面那个 lock_guard 持有了，
-            // 再锁一次会**自死锁**（std::mutex 不可重入）。它由下面那段直接清。
-            if (&st == &state) {
-                continue;
-            }
-            std::lock_guard<std::mutex> lk(st.mutex);
-            pimpl->clear_layer_cache(st);
+    for (auto & st : pimpl->layers) {
+        if (!st.enabled) {
+            continue;
         }
-        // 当前层自己在锁内清（不用再锁）
-        if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
-            pimpl->clear_layer_cache(state);
+        // Under shared zero-evict prefill routes with disjoint decode arenas,
+        // prefill never writes to Decode's slot_to_expert / expert_to_slot map,
+        // so preserve Decode residents & cold-fills directly without clearing.
+        if (pimpl->pf_shared_routes_active && !st.dec_overlaps_prefill) {
+            continue;
         }
-
-        // 缓存预热：窗口刚开、缓存刚清空（每轮生成都会走到这里一次）。
-        //
-        // 若这轮已经在 prefill 之前调过 `prewarm_experts()`（App 的正常路径），
-        // 那批专家**已经读进窗口**且 prefill 碰不到它（decode 段与 prefill 段物理分离），
-        // 这里只需**重新发布映射**（纯整数操作、零 I/O）；否则退回「现在读」的老路径。
-        // 此刻 layer 0 的锁已被本函数持有，两个函数对当前层都不再加锁。
-        if (pimpl->prewarm_ready) {
-            const size_t n_before = pimpl->prewarm_placed.size();
-            pimpl->publish_prewarm_placed(layer);
-            moe_log("prewarm: 重挂 %zu 个已预热专家（无 I/O，数据活过 prefill）", n_before);
-        } else {
-            pimpl->prewarm_windows(layer);
+        // 当前层（layer 0）的 mutex 已经被上面那个 lock_guard 持有了，
+        // 再锁一次会**自死锁**（std::mutex 不可重入）。它由下面那段直接清。
+        if (&st == &state) {
+            continue;
         }
-        // Both paths have installed live mappings. Window computation can now
-        // evict these slots, so their placement snapshot must not be republished
-        // after a later prefill (including the initialization seq-rm probe).
-        pimpl->prewarm_ready = false;
-        pimpl->prewarm_placed.clear();
+        std::lock_guard<std::mutex> lk(st.mutex);
+        pimpl->clear_layer_cache(st);
     }
-    // 阶段判据必须是 `window_mode` 而不是 `decode`：投机验证（批宽 = n_max+1）与
-    // 单 token decode 属于**同一个阶段**，它们之间不能清缓存 —— 否则窗口每步都被
-    // 清空，跨轮复用无从谈起（实测那样会让窗口命中率归零）。
-    pimpl->was_window.store(phase_window, std::memory_order_release);
+    // 当前层自己在锁内清（不用再锁）
+    if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
+        pimpl->clear_layer_cache(state);
+    }
+
+    // 缓存预热：窗口刚开、缓存刚清空（每轮生成都会走到这里一次）。
+    //
+    // 若这轮已经在 prefill 之前调过 `prewarm_experts()`（App 的正常路径），
+    // 那批专家**已经读进窗口**且 prefill 碰不到它（decode 段与 prefill 段物理分离），
+    // 这里只需**重新发布映射**（纯整数操作、零 I/O）；否则退回「现在读」的老路径。
+    // 此刻 layer 0 的锁已被本函数持有，两个函数对当前层都不再加锁。
+    if (pimpl->prewarm_ready) {
+        const size_t n_before = pimpl->prewarm_placed.size();
+        pimpl->publish_prewarm_placed(layer);
+        moe_log("prewarm: 重挂 %zu 个已预热专家（无 I/O，数据活过 prefill）", n_before);
+    } else {
+        pimpl->prewarm_windows(layer);
+    }
+    // Both paths have installed live mappings. Window computation can now
+    // evict these slots, so their placement snapshot must not be republished
+    // after a later prefill (including the initialization seq-rm probe).
+    pimpl->prewarm_ready = false;
+    pimpl->prewarm_placed.clear();
 }
 
-llama_moe::shared_slot_cache * llama_moe_slot_runtime::impl::process_prepare_shared_decode(layer_state & state, bool decode, bool window_mode, int32_t n_rows) {
+void llama_moe_slot_runtime::impl::process_clear_shared_decode(layer_state & state, int32_t n_rows) {
     auto * pimpl = this;
-    auto * shared_decode = decode ? pimpl->shared_decode_cache.get() : nullptr;
-    if (shared_decode) {
-        pimpl->shared_decode_active = true;
-    } else if (pimpl->shared_bank && !window_mode) {
-        pimpl->clear_shared_decode();
-        if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
-            pimpl->clear_layer_cache(state);
-            if (!state.manager || state.dec_overlaps_prefill) {
-                ++pimpl->step_telemetry.cleared_decode_layers;
-            }
-        }
-        if (pimpl->shared_decode_cache && n_rows > 1 && !pimpl->warned_multi_row_shared) {
-            pimpl->warned_multi_row_shared = true;
-            moe_log("shared-decode: a %d-row batch clears the shared ClassLRU map; shared decode "
-                    "only caches single-row decode (prefill clears it once, --spec-type makes "
-                    "speculative verification clear it every decode step)", n_rows);
+    pimpl->clear_shared_decode();
+    if (!(pimpl->pf_shared_routes_active && !state.dec_overlaps_prefill)) {
+        pimpl->clear_layer_cache(state);
+        if (!state.manager || state.dec_overlaps_prefill) {
+            ++pimpl->step_telemetry.cleared_decode_layers;
         }
     }
-    return shared_decode;
+    if (pimpl->shared_decode_cache && n_rows > 1 && !pimpl->warned_multi_row_shared) {
+        pimpl->warned_multi_row_shared = true;
+        moe_log("shared-decode: a %d-row batch clears the shared ClassLRU map; shared decode "
+                "only caches single-row decode (prefill clears it once, --spec-type makes "
+                "speculative verification clear it every decode step)", n_rows);
+    }
 }
 
-void llama_moe_slot_runtime::impl::process_record_window_miss(layer_state & state, bool window_mode, const ggml_tensor * expert_ids, const std::vector<int32_t> & experts, size_t count) {
-    auto * pimpl = this;
-    if (window_mode && expert_ids->ne[1] == 1) {
-        pimpl->miss_pos_steps++;
-        for (size_t i = 0; i < count && i < 16; ++i) {
-            if (experts[i] >= 0 && experts[i] < pimpl->n_expert &&
-                pimpl->cached_slot(state, experts[i], window_mode) < 0) {
-                pimpl->miss_pos[i]++;
-            }
+inline void llama_moe_slot_runtime::impl::process_record_window_miss(layer_state & state) {
+    const auto & experts = state.scratch_experts;
+    miss_pos_steps++;
+    for (size_t i = 0; i < experts.size() && i < 16; ++i) {
+        if (experts[i] >= 0 && experts[i] < n_expert &&
+            cached_slot(state, experts[i], /*window_mode=*/true) < 0) {
+            miss_pos[i]++;
         }
     }
 }
 
-void llama_moe_slot_runtime::impl::process_build_demand_request(int layer, layer_state & state, bool window_mode, bool managed, llama_moe::shared_slot_cache * shared_decode, const std::vector<int32_t> & experts, size_t count, bool track_spec_rows, int32_t n_used_spec, std::array<uint8_t, 512> & exp_min_row, std::vector<uint8_t> & requested, int32_t & resident_at_lookup, int & n_unique_requested, const moe_handoff_context & trace_context) {
+int llama_moe_slot_runtime::impl::process_build_demand_request(
+        int layer, layer_state & state, bool window_mode, bool managed,
+        llama_moe::shared_slot_cache * shared_decode, int32_t n_used,
+        std::array<uint8_t, 512> * exp_min_row, int32_t & resident_at_lookup,
+        const moe_handoff_context & trace_context) {
     auto * pimpl = this;
-    for (size_t i = 0; i < count; ++i) {
+    const auto & experts = state.scratch_experts;
+    auto & requested = state.scratch_requested;
+    int n_unique = 0;
+    for (size_t i = 0; i < experts.size(); ++i) {
         if (experts[i] < 0 || experts[i] >= pimpl->n_expert) {
             throw std::runtime_error("MoE expert id is out of range");
         }
-        if (track_spec_rows && (size_t) experts[i] < exp_min_row.size()) {
-            const uint8_t row_idx = (uint8_t) (i / (size_t) n_used_spec);
-            if (row_idx < exp_min_row[(size_t) experts[i]]) {
-                exp_min_row[(size_t) experts[i]] = row_idx;
-            }
+        if (exp_min_row && (size_t) experts[i] < exp_min_row->size()) {
+            auto & first_row = (*exp_min_row)[(size_t) experts[i]];
+            first_row = std::min(first_row, (uint8_t) (i / (size_t) n_used));
         }
         if (pimpl->handoff_trace.enabled()) pimpl->handoff_trace.emit("DEMAND_ROUTE", trace_context, experts[i], -1, (int32_t) i);
         if (!requested[(size_t) experts[i]]) {
-            ++n_unique_requested;
+            ++n_unique;
             if (managed) {
                 state.requests[(size_t) experts[i]] = {};
                 resident_at_lookup += state.manager->resident_slot(experts[i]) >= 0 ? 1 : 0;
@@ -3032,9 +3021,10 @@ void llama_moe_slot_runtime::impl::process_build_demand_request(int layer, layer
             if (shared_decode) {
                 shared_decode->touch(layer, experts[i]);
             }
+            requested[experts[i]] = 1;
         }
-        requested[experts[i]] = 1;
     }
+    return n_unique;
 }
 
 void llama_moe_slot_runtime::impl::process_prefill_split(int layer, int32_t n_rows, const ggml_tensor * expert_ids, const ggml_tensor * lookahead_pred, std::vector<int32_t> & experts, std::vector<int32_t> & slots, size_t count, const std::vector<uint8_t> & requested, moe_handoff_lock_scope & process_lock, moe_handoff_span & callback, safe_slot_ids_guard & safe_slots, bool need_ram_cache_warm, ggml_tensor * slot_ids) {
@@ -3423,81 +3413,70 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(int layer, int32_t n_
         return;
 }
 
-void llama_moe_slot_runtime::impl::process_live_union_admit(int layer, layer_state & state, int32_t n_rows, bool window_mode, const std::vector<uint8_t> & requested, moe_handoff_lock_scope & process_lock) {
-    auto * pimpl = this;
-    if (pimpl->live_union_active && window_mode) {
-        const int32_t union_size = (int32_t) std::count(requested.begin(), requested.end(), (uint8_t) 1);
-        const auto decision = pimpl->live_union_admit(state, layer, n_rows, union_size, requested, process_lock);
-        if (decision.v == llama_moe::admission_decision::verdict::bank) {
-            // **按静态不变量不可达**：resolve_live_union_rows() 保证
-            //   min(window_max_rows × top_k, n_expert) + pins <= 每层物理容量，
-            // 而 |U| <= min(rows × top_k, n_expert)、在途预读也已经在上面让位了。
-            // 真到了这里说明不变量被破坏（例如运行期改了窗口宽度/预读深度）。
-            // 此时**不能**退到 bank：图已经按每层 `.dec` 张量建好，改槽段会静默
-            // 读错专家权重。宁可在这里干净地停下 —— 位置在发布之前，没有半发布。
-            throw std::runtime_error(format(
-                "live-union: layer %d rows %d union %d cannot fit the window (%d slots); "
-                "the graph was built with per-layer decode tensors, so falling back to the bank "
-                "would read the wrong expert weights. Reduce LLAMA_MOE_WINDOW_MAX_ROWS or pins.",
-                layer, (int) n_rows, (int) union_size, (int) pimpl->demand_capacity(state)));
-        }
+void llama_moe_slot_runtime::impl::process_live_union_admit(
+        int layer, layer_state & state, int32_t n_rows, int32_t union_size,
+        moe_handoff_lock_scope & process_lock) {
+    const auto decision = live_union_admit(state, layer, n_rows, union_size, state.scratch_requested, process_lock);
+    if (decision.v == llama_moe::admission_decision::verdict::bank) {
+        // **按静态不变量不可达**：resolve_live_union_rows() 保证
+        //   min(window_max_rows × top_k, n_expert) + pins <= 每层物理容量，
+        // 而 |U| <= min(rows × top_k, n_expert)、在途预读也已经在上面让位了。
+        // 真到了这里说明不变量被破坏（例如运行期改了窗口宽度/预读深度）。
+        // 此时**不能**退到 bank：图已经按每层 `.dec` 张量建好，改槽段会静默
+        // 读错专家权重。宁可在这里干净地停下 —— 位置在发布之前，没有半发布。
+        throw std::runtime_error(format(
+            "live-union: layer %d rows %d union %d cannot fit the window (%d slots); "
+            "the graph was built with per-layer decode tensors, so falling back to the bank "
+            "would read the wrong expert weights. Reduce LLAMA_MOE_WINDOW_MAX_ROWS or pins.",
+            layer, (int) n_rows, (int) union_size, (int) demand_capacity(state)));
     }
 }
 
 void llama_moe_slot_runtime::impl::process_record_recall(int layer, const std::vector<uint8_t> & requested) {
     auto * pimpl = this;
-    if (pimpl->lookahead.enabled && layer < (int) pimpl->pred_hist.size()) {
-        std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-        const auto & hist = pimpl->pred_hist[(size_t) layer];
-        const size_t hlen = pimpl->pred_hist_len[(size_t) layer];
-        for (size_t hi = 0; hi < hlen; ++hi) {
-            const auto & entry = hist[hi];
-            const int32_t k = layer - entry.first;
-            if (k < 1 || k > 8) {
-                continue;
-            }
-            uint64_t hit = 0;
-            for (int32_t e : entry.second) {
-                if (e >= 0 && e < pimpl->n_expert && requested[(size_t) e]) {
-                    hit++;
-                }
-            }
-            pimpl->recall_hit[k]  += hit;
-            pimpl->recall_pred[k] += entry.second.size();
+    std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
+    const auto & hist = pimpl->pred_hist[(size_t) layer];
+    const size_t hlen = pimpl->pred_hist_len[(size_t) layer];
+    for (size_t hi = 0; hi < hlen; ++hi) {
+        const auto & entry = hist[hi];
+        const int32_t k = layer - entry.first;
+        if (k < 1 || k > 8) {
+            continue;
         }
-        pimpl->pred_hist_len[(size_t) layer] = 0;
+        uint64_t hit = 0;
+        for (int32_t e : entry.second) {
+            if (e >= 0 && e < pimpl->n_expert && requested[(size_t) e]) {
+                hit++;
+            }
+        }
+        pimpl->recall_hit[k]  += hit;
+        pimpl->recall_pred[k] += entry.second.size();
+    }
+    pimpl->pred_hist_len[(size_t) layer] = 0;
+}
+
+void llama_moe_slot_runtime::impl::process_take_lookahead_hits(int layer, layer_state & state) {
+    const auto & requested = state.scratch_requested;
+    std::vector<lookahead_expert_prefetch::hit> hits;
+    lookahead.take(layer, hits);
+    for (const auto & h : hits) {
+        if (h.expert < 0 || h.expert >= n_expert) {
+            continue;
+        }
+        if (!requested[(size_t) h.expert] || state.expert_to_slot[h.expert] >= 0) {
+            continue;
+        }
+        state.slot_to_expert[h.slot] = h.expert;
+        state.expert_to_slot[h.expert] = h.slot;
+        state.slot_age[h.slot] = state.touch_age();
+        lookahead.n_hits.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
-void llama_moe_slot_runtime::impl::process_prepare_lookahead_layer(int layer, layer_state & state, bool window_mode, bool lookahead_step, int32_t eff_pf_depth, const std::vector<uint8_t> & requested) {
-    auto * pimpl = this;
-    if (eff_pf_depth > 0 && !lookahead_step) {
-        pimpl->lookahead.reset();
-    }
-    // 非窗口模式：在这里取预读结果（命中已在乒乓区，需搬到目标 slot）。
-    // 窗口模式的结果由 worker 直接写进目标窗口了，这里无事可做。
-    if (lookahead_step && !window_mode && !pimpl->direct_prefetch) {
-        std::vector<lookahead_expert_prefetch::hit> hits;
-        pimpl->lookahead.take(layer, hits);
-        for (const auto & h : hits) {
-            if (h.expert < 0 || h.expert >= pimpl->n_expert) {
-                continue;
-            }
-            if (!requested[(size_t) h.expert] || state.expert_to_slot[h.expert] >= 0) {
-                continue;
-            }
-            state.slot_to_expert[h.slot] = h.expert;
-            state.expert_to_slot[h.expert] = h.slot;
-            state.slot_age[h.slot] = state.touch_age();
-            pimpl->lookahead.n_hits.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-}
-
-std::pair<int32_t, int32_t> llama_moe_slot_runtime::impl::process_compute_alloc_range(layer_state & state, bool window_mode, bool lookahead_step) {
-    auto * pimpl = this;
+inline std::pair<int32_t, int32_t> llama_moe_slot_runtime::impl::process_compute_alloc_range(
+        const layer_state & state, bool window_mode, bool lookahead_step) {
     int32_t alloc_lo = 0;
-    int32_t alloc_hi = pimpl->n_slots;
+    int32_t alloc_hi = n_slots;
     if (window_mode) {
         alloc_lo = state.window_start;
         // 分区模式：主路径只从缓存区分配，暂存区留给预读（互不挤占）。
@@ -3505,56 +3484,58 @@ std::pair<int32_t, int32_t> llama_moe_slot_runtime::impl::process_compute_alloc_
         // 不会被「预读区每步重填」冲掉。
         // 边界用**本层宽度**（各层不同，见 layer_state::window_width）。
         const int32_t w_il = state.window_width > 0
-            ? state.window_width : (pimpl->decode_window + pimpl->prefetch_slots);
+            ? state.window_width : (decode_window + prefetch_slots);
         alloc_hi = state.window_start + w_il -
-                   (pimpl->prefetch_unified ? 0 : pimpl->prefetch_slots);
-    } else if (lookahead_step && !pimpl->lookahead.window_mode) {
-        alloc_hi = pimpl->lookahead.slot_floor();
+                   (prefetch_unified ? 0 : prefetch_slots);
+    } else if (lookahead_step && !lookahead.window_mode) {
+        alloc_hi = lookahead.slot_floor();
     }
     return {alloc_lo, alloc_hi};
 }
 
-bool llama_moe_slot_runtime::impl::process_prepare_keep_hints(int layer, layer_state & state, bool window_mode, int32_t eff_pf_depth, bool managed) {
-    auto * pimpl = this;
-    auto & keep = state.scratch_keep;
-    bool has_keep = false;
-    if (window_mode && eff_pf_depth > 0) {
-        auto & pred = state.scratch_pred_in;
-        pred.clear();
-        {
-            std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-            auto & armed = pimpl->predicted[(size_t) layer];
-            auto & hint  = pimpl->pred_hint[(size_t) layer];
-            if (!armed.empty()) {
-                pred.insert(pred.end(), armed.begin(), armed.end());
-                armed.clear();             // 用完即清且保留容量
-            }
-            if (!hint.empty()) {
-                pred.insert(pred.end(), hint.begin(), hint.end());
-                hint.clear();              // 用完即清且保留容量
-            }
+bool llama_moe_slot_runtime::impl::process_prepare_keep_hints(int layer, layer_state & state, bool managed) {
+    auto & pred = state.scratch_pred_in;
+    pred.clear();
+    {
+        std::lock_guard<std::mutex> lk(pred_mtx);
+        auto & armed = predicted[(size_t) layer];
+        auto & hint  = pred_hint[(size_t) layer];
+        if (!armed.empty()) {
+            pred.insert(pred.end(), armed.begin(), armed.end());
+            armed.clear();             // 用完即清且保留容量
         }
-        if (managed) state.manager->set_hints(pred);
-        if (!managed && !pred.empty()) {
-            if (keep.size() != (size_t) pimpl->n_expert) {
-                keep.resize((size_t) pimpl->n_expert);
-            }
-            if (!keep.empty()) {
-                std::memset(keep.data(), 0, keep.size());
-            }
-            for (int32_t e : pred) {
-                if (e >= 0 && e < pimpl->n_expert) {
-                    keep[(size_t) e] = 1;
-                }
-            }
-            has_keep = true;
+        if (!hint.empty()) {
+            pred.insert(pred.end(), hint.begin(), hint.end());
+            hint.clear();              // 用完即清且保留容量
         }
     }
-    return has_keep;
+    if (managed) {
+        state.manager->set_hints(pred);
+        return false;
+    }
+    if (pred.empty()) {
+        return false;
+    }
+    auto & keep = state.scratch_keep;
+    keep.assign((size_t) n_expert, 0);
+    for (int32_t e : pred) {
+        if (e >= 0 && e < n_expert) {
+            keep[(size_t) e] = 1;
+        }
+    }
+    return true;
 }
 
-void llama_moe_slot_runtime::impl::process_build_pending(int layer, layer_state & state, bool window_mode, bool managed, bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode, const std::vector<int32_t> & experts, std::vector<int32_t> & slots, size_t count, const std::vector<uint8_t> & requested, int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep, bool & paging_evicted, const moe_handoff_context & trace_context) {
+void llama_moe_slot_runtime::impl::process_build_pending(
+        int layer, layer_state & state, bool window_mode, bool managed,
+        bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
+        int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep,
+        bool & paging_evicted, const moe_handoff_context & trace_context) {
     auto * pimpl = this;
+    const auto & experts = state.scratch_experts;
+    const auto & requested = state.scratch_requested;
+    const size_t count = experts.size();
+    auto & slots = state.scratch_slots;
     auto & pending = state.scratch_pending;
     const auto & keep = state.scratch_keep;
     auto & defer_list = pimpl->deferred[(size_t) layer];
@@ -3732,9 +3713,9 @@ void llama_moe_slot_runtime::impl::process_build_pending(int layer, layer_state 
     }
 }
 
-size_t llama_moe_slot_runtime::impl::process_prepare_install_budget(int layer, layer_state & state, bool managed, const moe_handoff_context & trace_context, io_trace_payload & needed_trace) {
+size_t llama_moe_slot_runtime::impl::process_prepare_install_budget(int layer, layer_state & state, const moe_handoff_context & trace_context, io_trace_payload & needed_trace) {
     auto * pimpl = this;
-    if (managed && pimpl->handoff_trace.enabled()) {
+    if (pimpl->handoff_trace.enabled()) {
         for (size_t i = 0; i < state.manager->selected_size(); ++i) {
             const int32_t expert = state.manager->selected_ids()[i];
             const auto request = state.requests[(size_t) expert].request;
@@ -3742,7 +3723,7 @@ size_t llama_moe_slot_runtime::impl::process_prepare_install_budget(int layer, l
         }
     }
     size_t io_needed_count = 0;
-    if (managed && pimpl->io_budget) {
+    if (pimpl->io_budget) {
         needed_trace.context.binding = state.manager->binding_generation();
         for (size_t i = 0; i < state.manager->selected_size(); ++i) {
             const int32_t expert = state.manager->selected_ids()[i]; const auto & r = state.requests[(size_t) expert];
@@ -3754,8 +3735,12 @@ size_t llama_moe_slot_runtime::impl::process_prepare_install_budget(int layer, l
     return io_needed_count;
 }
 
-llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::process_install_demand(int layer, layer_state & state, bool managed, bool window_mode, const std::vector<int32_t> & experts, std::vector<int32_t> & slots, std::vector<pending_install> & pending, size_t count, moe_handoff_lock_scope & process_lock, const moe_handoff_context & trace_context, io_trace_payload & needed_trace, size_t io_needed_count) {
+llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::process_install_demand(
+        int layer, layer_state & state, bool managed, bool window_mode,
+        moe_handoff_lock_scope & process_lock, const moe_handoff_context & trace_context,
+        io_trace_payload & needed_trace, size_t io_needed_count) {
     auto * pimpl = this;
+    auto & pending = state.scratch_pending;
     if (pimpl->direct_buft && pimpl->direct_small) pimpl->route_resident_experts(layer, pending);
 
     // Reading in expert-file order changes only the I/O schedule. Slot assignments
@@ -3786,7 +3771,9 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
                     }
                 } // Needed scope is cleared before taking L, including exceptions.
                 process_lock.acquire();
-                for (size_t pos = 0; pos < count; ++pos) {
+                const auto & experts = state.scratch_experts;
+                auto & slots = state.scratch_slots;
+                for (size_t pos = 0; pos < experts.size(); ++pos) {
                     const int32_t expert = experts[pos]; const auto o = state.manager->lookup(expert);
                     if (o.state != llama_moe::slot_manager::phase::resident) throw std::runtime_error("selected MoE request did not become Resident");
                     slots[pos] = o.request.slot;
@@ -3804,65 +3791,75 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::proce
     return timing;
 }
 
-void llama_moe_slot_runtime::impl::process_post_install_paging(int layer, layer_state & state, bool window_mode, const std::vector<int32_t> & slots, size_t count, int32_t n_rows, int32_t alloc_lo, int32_t alloc_hi, bool managed, bool paging_evicted) {
+void llama_moe_slot_runtime::impl::process_post_install_paging(
+        int layer, layer_state & state, int32_t n_rows, int32_t alloc_lo,
+        int32_t alloc_hi, bool managed, bool paging_evicted) {
     auto * pimpl = this;
-    if (pimpl->chunk_paging && window_mode) {
-        ++pimpl->chunk_paging_install_seen;
-        if (!paging_evicted) {
-            ++pimpl->chunk_paging_install_no_evict;
+    const auto & slots = state.scratch_slots;
+    const size_t count = slots.size();
+    ++pimpl->chunk_paging_install_seen;
+    if (!paging_evicted) {
+        ++pimpl->chunk_paging_install_no_evict;
+    }
+    if (pimpl->chunk_paging_install_seen <= 8) {
+        int32_t mn = 1 << 30, mx = -1;
+        for (size_t pos = 0; pos < count; ++pos) if (slots[pos] >= 0) { mn = std::min(mn, slots[pos]); mx = std::max(mx, slots[pos]); }
+        moe_log("chunk-paging: install seen=%llu layer=%zu count=%zu evicted=%d slots=[%d,%d] no_evict=%llu",
+                (unsigned long long) pimpl->chunk_paging_install_seen, layer, count,
+                (int) paging_evicted, mn, mx,
+                (unsigned long long) pimpl->chunk_paging_install_no_evict);
+    }
+    for (size_t pos = 0; pos < count; ++pos) {
+        if (slots[pos] >= 0) {
+            pimpl->chunk_paging_touch((int32_t) layer, slots[pos]);
         }
-        if (pimpl->chunk_paging_install_seen <= 8) {
-            int32_t mn = 1 << 30, mx = -1;
-            for (size_t pos = 0; pos < count; ++pos) if (slots[pos] >= 0) { mn = std::min(mn, slots[pos]); mx = std::max(mx, slots[pos]); }
-            moe_log("chunk-paging: install seen=%llu layer=%zu count=%zu evicted=%d slots=[%d,%d] no_evict=%llu",
-                    (unsigned long long) pimpl->chunk_paging_install_seen, layer, count,
-                    (int) paging_evicted, mn, mx,
-                    (unsigned long long) pimpl->chunk_paging_install_no_evict);
+    }
+    // Ask for an addressable peer while this layer still has slack.
+    // The safe boundary coalesces requests before publishing DSP peers.
+    bool low = false;
+    if (!paging_evicted && pimpl->global_spare_target && state.k8_missing) {
+        const int needed = std::min(pimpl->global_spare_target, state.k8_group_width);
+        int free = 0;
+        for (int slot = alloc_lo; slot < alloc_hi && free < needed; ++slot) {
+            if (!state.window_slot_backed(slot) || state.slot_to_expert[(size_t) slot] != kSlotFree) continue;
+            const int g = slot / state.k8_group_width;
+            auto * shared = state.shared_chunks[(size_t) g];
+            if (!shared) continue;
+            const int id = state.shared_binding_base + g;
+            const int owner = shared->owners[(size_t) (slot % state.k8_group_width)].load();
+            if (owner == id || (!owner && (id == shared->primary || !shared->loan_budget ||
+                                            shared->loan_budget->load() > 0))) ++free;
         }
-        for (size_t pos = 0; pos < count; ++pos) {
-            if (slots[pos] >= 0) {
-                pimpl->chunk_paging_touch((int32_t) layer, slots[pos]);
-            }
-        }
-        // Ask for an addressable peer while this layer still has slack.
-        // The safe boundary coalesces requests before publishing DSP peers.
-        bool low = false;
-        if (!paging_evicted && pimpl->global_spare_target && state.k8_missing) {
-            const int needed = std::min(pimpl->global_spare_target, state.k8_group_width);
-            int free = 0;
-            for (int slot = alloc_lo; slot < alloc_hi && free < needed; ++slot) {
-                if (!state.window_slot_backed(slot) || state.slot_to_expert[(size_t) slot] != kSlotFree) continue;
-                const int g = slot / state.k8_group_width;
-                auto * shared = state.shared_chunks[(size_t) g];
-                if (!shared) continue;
-                const int id = state.shared_binding_base + g;
-                const int owner = shared->owners[(size_t) (slot % state.k8_group_width)].load();
-                if (owner == id || (!owner && (id == shared->primary || !shared->loan_budget ||
-                                                shared->loan_budget->load() > 0))) ++free;
-            }
-            low = free < needed;
-        }
-        if (pimpl->advance_spare) state.needs_spare |= paging_evicted || low;
-        if (paging_evicted || low) {
-            pimpl->chunk_paging_note_shortage((int32_t) layer);
-        }
-        if (pimpl->chunk_paging_trace) {
-            moe_profile_log("{\"ev\":\"chunk-paging-path\",\"tick\":%lld,\"layer\":%zu,"
-                    "\"rows\":%zu,\"count\":%zu,\"evicted\":%d,\"window_mode\":1,"
-                    "\"managed\":%d,\"generation\":%llu}",
-                    (long long) pimpl->chunk_paging_tick_seq, layer, (size_t) n_rows, count,
-                    (int) paging_evicted, managed ? 1 : 0, (unsigned long long) pimpl->window_generation);
-        }
+        low = free < needed;
+    }
+    if (pimpl->advance_spare) state.needs_spare |= paging_evicted || low;
+    if (paging_evicted || low) {
+        pimpl->chunk_paging_note_shortage((int32_t) layer);
+    }
+    if (pimpl->chunk_paging_trace) {
+        moe_profile_log("{\"ev\":\"chunk-paging-path\",\"tick\":%lld,\"layer\":%zu,"
+                "\"rows\":%zu,\"count\":%zu,\"evicted\":%d,\"window_mode\":1,"
+                "\"managed\":%d,\"generation\":%llu}",
+                (long long) pimpl->chunk_paging_tick_seq, layer, (size_t) n_rows, count,
+                (int) paging_evicted, managed ? 1 : 0, (unsigned long long) pimpl->window_generation);
     }
 }
 
-void llama_moe_slot_runtime::impl::process_finish_window_layer(int layer, layer_state & state, bool window_mode, bool managed, bool track_spec_rows, const std::array<uint8_t, 512> & exp_min_row, const std::vector<int32_t> & experts, const std::vector<int32_t> & slots, size_t count, const std::vector<uint8_t> & requested, const std::vector<pending_install> & pending, bool shared_decode, int32_t eff_pf_depth, size_t io_needed_count, const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock) {
+void llama_moe_slot_runtime::impl::process_finish_window_layer(
+        int layer, layer_state & state, bool window_mode, bool managed,
+        const std::array<uint8_t, 512> * exp_min_row, int n_unique, bool shared_decode,
+        int32_t eff_pf_depth, size_t io_needed_count,
+        const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock) {
     auto * pimpl = this;
-    if (track_spec_rows) {
+    const auto & experts = state.scratch_experts;
+    const auto & slots = state.scratch_slots;
+    const auto & pending = state.scratch_pending;
+    const size_t count = experts.size();
+    if (exp_min_row) {
         for (const auto & entry : pending) {
             const int32_t e = entry.expert;
-            if (e >= 0 && (size_t) e < exp_min_row.size()) {
-                const uint8_t mr = exp_min_row[(size_t) e];
+            if (e >= 0 && (size_t) e < exp_min_row->size()) {
+                const uint8_t mr = (*exp_min_row)[(size_t) e];
                 if (mr > 0 && mr < 0xFF &&
                     (size_t) state.spec_miss_count < llama_moe_slot_runtime::impl::layer_state::kMaxSpecMiss) {
                     const size_t idx = state.spec_miss_count++;
@@ -3876,7 +3873,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(int layer, layer_
     bool any_pf_fresh_used = false;
     uint32_t layer_pf_fresh_hits = 0;
     for (size_t step = 0; step < count; ++step) {
-        const size_t i = track_spec_rows ? (count - 1 - step) : step;
+        const size_t i = exp_min_row ? (count - 1 - step) : step;
         if (slots[i] < 0) {
             throw std::runtime_error("MoE expert was not installed");
         }
@@ -3914,7 +3911,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(int layer, layer_
         }
     }
     if (window_mode && !managed) {
-        state.protected_experts = requested;
+        state.protected_experts = state.scratch_requested;
         pimpl->protected_layer = layer;
     }
     if (window_mode && pimpl->env.dsp_slot_fastpath &&
@@ -3924,7 +3921,7 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(int layer, layer_
     }
     if (window_mode) {
         ++pimpl->step_telemetry.decode_layers;
-        pimpl->step_telemetry.unique += (uint32_t) std::count(requested.begin(), requested.end(), (uint8_t) 1);
+        pimpl->step_telemetry.unique += (uint32_t) n_unique;
         pimpl->step_telemetry.misses += (uint32_t) pending.size();
         pimpl->step_telemetry.pf_used += layer_pf_fresh_hits;
     }
@@ -3981,247 +3978,244 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(int layer, layer_
     }
 }
 
-void llama_moe_slot_runtime::impl::process_accumulate_pending_runs(layer_state & state) {
-    auto * pimpl = this;
-    auto & pending = state.scratch_pending;
-    if (!pending.empty()) {
-        // 仅统计，不影响读取路径。按层取增量，避免 cur 累计后重复计数。
-        const auto st = llama_moe_slot_runtime::impl::accumulate_runs(
-            pending, state.expert_to_pos, pimpl->merge_max_experts());
-        llama_moe_slot_runtime::impl::add_runs(pimpl->cur.runs, st);
-        llama_moe_slot_runtime::impl::add_runs(pimpl->g_runs, st);
-    }
+inline void llama_moe_slot_runtime::impl::process_accumulate_pending_runs(const layer_state & state) {
+    // Count this layer's runs once, independently of the running batch total.
+    const auto runs = accumulate_runs(state.scratch_pending, state.expert_to_pos, merge_max_experts());
+    add_runs(cur.runs, runs);
+    add_runs(g_runs, runs);
 }
 
-void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, layer_state & state, bool lookahead_step, const ggml_tensor * lookahead_pred, int32_t eff_pf_depth, int32_t n_rows, const moe_handoff_context & trace_context) {
+void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, layer_state & state, const ggml_tensor * lookahead_pred, int32_t eff_pf_depth, int32_t n_rows, const moe_handoff_context & trace_context) {
     auto * pimpl = this;
-    if (lookahead_step && lookahead_pred) {
-        // pred 的形状是 [horizon*depth, rows]：ne0 上连着 horizon 个目标层，
-        // 第 kb 块（0 基）= 目标层 `layer + kb + 1`。horizon==1 时与旧行为完全一致。
-        const int32_t ranks_total = (int32_t) lookahead_pred->ne[0];
-        const int32_t rows        = (int32_t) lookahead_pred->ne[1];
-        const int32_t depth       = std::max(1, pimpl->lookahead.depth);
-        const int32_t horizon_env = pimpl->env.lookahead_horizon;
-        // 建图侧按 depth 插了 H 块、运行侧按 horizon 切块；两边不一致会**沿 ne0 切错**，
-        // 把第 A 层的分数当成第 B 层的。所以这里以**张量实际宽度**为准夹紧：
-        // ranks_total 必须是 depth 的整数倍，horizon 不能超过实际块数。
-        int32_t horizon = std::max(1, std::min(horizon_env, ranks_total / depth));
-        if (ranks_total % depth != 0) {
-            // 预测张量宽度不是 depth 的整数倍 —— 只能按 1 块处理（防御）。
-            horizon = 1;
+    // pred 的形状是 [horizon*depth, rows]：ne0 上连着 horizon 个目标层，
+    // 第 kb 块（0 基）= 目标层 `layer + kb + 1`。horizon==1 时与旧行为完全一致。
+    const int32_t ranks_total = (int32_t) lookahead_pred->ne[0];
+    const int32_t rows        = (int32_t) lookahead_pred->ne[1];
+    const int32_t depth       = std::max(1, pimpl->lookahead.depth);
+    const int32_t horizon_env = pimpl->env.lookahead_horizon;
+    // 建图侧按 depth 插了 H 块、运行侧按 horizon 切块；两边不一致会**沿 ne0 切错**，
+    // 把第 A 层的分数当成第 B 层的。所以这里以**张量实际宽度**为准夹紧：
+    // ranks_total 必须是 depth 的整数倍，horizon 不能超过实际块数。
+    int32_t horizon = std::max(1, std::min(horizon_env, ranks_total / depth));
+    if (ranks_total % depth != 0) {
+        // 预测张量宽度不是 depth 的整数倍 —— 只能按 1 块处理（防御）。
+        horizon = 1;
+    }
+    if (horizon != horizon_env) {
+        // 出现这种夹紧有**两种正常来源**，不能笼统解释成"尾部层现象"：
+        //   1. qwen35moe 的建图循环 `k <= horizon && il + k < n_layer` —— 靠后的层
+        //      能建出的块数依次是 H-1、H-2……（H=8 时尾部 7…1 块）；
+        //   2. qwen3moe 等只建 1 块预测的路径 —— **每一层**都会退到 1 块。
+        // 日志带 layer，且只打前 16 条；**限流后可见条数不等于实际次数**，
+        // 所以另有 per-runtime 的累计计数 g_n_horizon_clamped，收尾打一行 summary。
+        static std::atomic<int> clamp_logs{0};
+        pimpl->g_n_horizon_clamped.fetch_add(1, std::memory_order_relaxed);
+        const int n_logged = clamp_logs.fetch_add(1, std::memory_order_relaxed);
+        if (n_logged < 16) {   // 量化前 16 条，避免每层每步刷屏
+            moe_log("lookahead-horizon: layer=%d 只建出 %d 块（请求 %d，depth=%d），夹到 %d%s",
+                    (int) layer, (int) (ranks_total / depth), (int) horizon_env, (int) depth,
+                    (int) horizon, n_logged == 15 ? "（后续同类日志已节流）" : "");
         }
-        if (horizon != horizon_env) {
-            // 出现这种夹紧有**两种正常来源**，不能笼统解释成"尾部层现象"：
-            //   1. qwen35moe 的建图循环 `k <= horizon && il + k < n_layer` —— 靠后的层
-            //      能建出的块数依次是 H-1、H-2……（H=8 时尾部 7…1 块）；
-            //   2. qwen3moe 等只建 1 块预测的路径 —— **每一层**都会退到 1 块。
-            // 日志带 layer，且只打前 16 条；**限流后可见条数不等于实际次数**，
-            // 所以另有 per-runtime 的累计计数 g_n_horizon_clamped，收尾打一行 summary。
-            static std::atomic<int> clamp_logs{0};
-            pimpl->g_n_horizon_clamped.fetch_add(1, std::memory_order_relaxed);
-            const int n_logged = clamp_logs.fetch_add(1, std::memory_order_relaxed);
-            if (n_logged < 16) {   // 量化前 16 条，避免每层每步刷屏
-                moe_log("lookahead-horizon: layer=%d 只建出 %d 块（请求 %d，depth=%d），夹到 %d%s",
-                        (int) layer, (int) (ranks_total / depth), (int) horizon_env, (int) depth,
-                        (int) horizon, n_logged == 15 ? "（后续同类日志已节流）" : "");
+    }
+
+    auto & all_ids = state.scratch_all_ids;
+    {
+        auto c = trace_context; c.source = "prediction";
+        moe_handoff_span get(pimpl->handoff_trace, "PRED_GET_BEGIN", "PRED_GET_DONE", c);
+        pimpl->read_i32_ids(lookahead_pred, all_ids); get.complete();
+    }
+
+    for (int32_t kb = 0; kb < horizon; ++kb) {
+        const int32_t target = layer + kb + 1;
+        if (target > pimpl->last_moe_layer) {
+            break;
+        }
+        const bool extra_h1_front = pimpl->h1_front && layer == pimpl->first_moe_layer && kb == 0 && horizon > 1;
+        if (extra_h1_front) ++pimpl->h1_front_eligible;
+        const int32_t block_stride = ranks_total / horizon;   // 本块在张量里的 rank 步长（= configured depth）
+        const int32_t active_width = std::max<int32_t>(1, std::min(block_stride, eff_pf_depth));
+        if (pimpl->handoff_trace.enabled()) {
+            auto c = trace_context; c.layer = target; c.source = "prediction";
+            for (int32_t row = 0; row < rows; ++row) for (int32_t rank = 0; rank < active_width; ++rank) {
+                pimpl->handoff_trace.emit("PRED_CANDIDATE", c, all_ids[(size_t) row * ranks_total + kb * block_stride + rank], row, rank);
             }
         }
+        auto & pred = state.scratch_pred_out;
+        llama_moe::config::expand_predicted_experts(
+                all_ids.data(), rows, ranks_total, kb, block_stride, active_width, pimpl->n_expert,
+                pred, state.scratch_pred_seen);
+        if (pred.empty()) {
+            continue;
+        }
 
-        auto & all_ids = state.scratch_all_ids;
+        // 「缓存 + 预测」的结合点（零 I/O）：把预测留给**目标层**，
+        // 它下一步淘汰时可以避开这些条目。不是预读 —— 不读任何字节。
+        //
+        // **两份预测，语义不同，必须分开存**（评审指出过这里曾经混在一起）：
+        //   - `predicted[L]`  = **真正被 arm 的那一份**（来自 L-horizon，recall ≈71.6%）
+        //     → 这是"已经读进缓存、绝不能又被淘汰出去"的集合，保护集必须与它一致；
+        //   - `pred_hint[L]`  = 紧邻上一层给的预测（来自 L-1，recall ≈83%）
+        //     → 精度更高，但不是我们读的那一份，只作为额外的淘汰提示。
+        // 只用一个槽位时，后写覆盖先写（L-1 那份），保护集就和 arm 集分家了
+        // —— 被读进来的专家反而没有保护，这正是白读的来源。
         {
-            auto c = trace_context; c.source = "prediction";
-            moe_handoff_span get(pimpl->handoff_trace, "PRED_GET_BEGIN", "PRED_GET_DONE", c);
-            pimpl->read_i32_ids(lookahead_pred, all_ids); get.complete();
+            std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
+            if (kb + 1 == horizon) {
+                pimpl->predicted[(size_t) target].assign(pred.begin(), pred.end());
+            }
+            if (kb == 0) {
+                pimpl->pred_hint[(size_t) target].assign(pred.begin(), pred.end());
+            }
+            auto & hist = pimpl->pred_hist[(size_t) target];
+            size_t & hlen = pimpl->pred_hist_len[(size_t) target];
+            if (hlen < hist.size()) {
+                hist[hlen].first = layer;
+                hist[hlen].second.assign(pred.begin(), pred.end());
+            } else {
+                hist.emplace_back(layer, pred);
+            }
+            ++hlen;
         }
-
-        for (int32_t kb = 0; kb < horizon; ++kb) {
-            const int32_t target = layer + kb + 1;
-            if (target > pimpl->last_moe_layer) {
-                break;
-            }
-            const bool extra_h1_front = pimpl->h1_front && layer == pimpl->first_moe_layer && kb == 0 && horizon > 1;
-            if (extra_h1_front) ++pimpl->h1_front_eligible;
-            const int32_t block_stride = ranks_total / horizon;   // 本块在张量里的 rank 步长（= configured depth）
-            const int32_t active_width = std::max<int32_t>(1, std::min(block_stride, eff_pf_depth));
-            if (pimpl->handoff_trace.enabled()) {
-                auto c = trace_context; c.layer = target; c.source = "prediction";
-                for (int32_t row = 0; row < rows; ++row) for (int32_t rank = 0; rank < active_width; ++rank) {
-                    pimpl->handoff_trace.emit("PRED_CANDIDATE", c, all_ids[(size_t) row * ranks_total + kb * block_stride + rank], row, rank);
+        // **只给最远那一层 arm**。这一条是量出来的关键：
+        //   每个目标层会被 K 个来源各预测一次（层 T-1 猜它=1 层提前、T-2 猜它=2 层…），
+        //   如果每块都 arm，目标层实际读到的是 K 份预测的**并集**，密度远高于单份 →
+        //   总字节上涨（实测 h4q4 比 h1q1 多读 28%），而带宽是瓶颈，于是更慢。
+        //   只 arm 最远那份（k=horizon），每个目标层就只读一份预测，字节数与
+        //   horizon=1 相同，但**发起时刻提前了 horizon 层** —— 这正是流水要的。
+        // Optional first-layer coverage only: the original farthest job
+        // keeps its read budget and still follows H1 in the existing loop.
+        const bool refresh_far = pimpl->lookahead.refresh && horizon > 1 && kb + 1 == horizon && target < pimpl->last_moe_layer;
+        const bool refresh_near = pimpl->lookahead.refresh && horizon > 1 && kb == 0 && target < pimpl->last_moe_layer;
+        const bool near_fill_arm = pimpl->near_fill && pimpl->chunk_pool_share_slots &&
+            !extra_h1_front && kb == 0 && horizon > 1;
+        const bool regular_arm = (kb + 1 == horizon || extra_h1_front);
+        // Under chunk_paging, adapt speculative lookahead to each target layer's live capacity:
+        //   - Full layer (k8_missing == 0): unchanged full lookahead.
+        //   - Base-only layer (e.g. 2/4 chunks = 94 slots): skip lookahead I/O completely
+        //     (keep zero-I/O pred_hint) so speculative reads cannot evict hot demand experts
+        //     or saturate UFS under tight co-resident RAM pressure.
+        //   - Partially shrunk layer (e.g. 3/4 chunks = 141 slots): keep lookahead active
+        //     with a bounded top-K prediction cap (default 8; LLAMA_MOE_SHRUNK_PF_CAP=0
+        //     disables prefetch on all shrunk layers) so the ~55% prefetch hit rate still
+        //     hides per-layer demand misses without flooding UFS.
+        bool skip_shrunk_prefetch = false;
+        if (pimpl->chunk_paging && target >= 0 && (size_t) target < pimpl->layers.size() &&
+            pimpl->layers[(size_t) target].k8_missing != 0) {
+            const int32_t shrunk_pf_cap = pimpl->shrunk_pf_cap;
+            const auto & tgt_st = pimpl->layers[(size_t) target];
+            const int32_t base_slots = pimpl->pager
+                ? pimpl->pager->base_chunks() * pimpl->pager->slots_per_chunk()
+                : 0;
+            int32_t backed_slots = 0;
+            if (tgt_st.manager) {
+                backed_slots = tgt_st.manager->backed_slots();
+            } else if (pimpl->pager) {
+                const int32_t pl = pimpl->chunk_paging_pl((size_t) target);
+                if (pl >= 0) {
+                    backed_slots = pimpl->pager->resident_chunks_in_layer(pl) *
+                                   pimpl->pager->slots_per_chunk();
                 }
             }
-            auto & pred = state.scratch_pred_out;
-            llama_moe::config::expand_predicted_experts(
-                    all_ids.data(), rows, ranks_total, kb, block_stride, active_width, pimpl->n_expert,
-                    pred, state.scratch_pred_seen);
-            if (pred.empty()) {
-                continue;
-            }
-
-            // 「缓存 + 预测」的结合点（零 I/O）：把预测留给**目标层**，
-            // 它下一步淘汰时可以避开这些条目。不是预读 —— 不读任何字节。
-            //
-            // **两份预测，语义不同，必须分开存**（评审指出过这里曾经混在一起）：
-            //   - `predicted[L]`  = **真正被 arm 的那一份**（来自 L-horizon，recall ≈71.6%）
-            //     → 这是"已经读进缓存、绝不能又被淘汰出去"的集合，保护集必须与它一致；
-            //   - `pred_hint[L]`  = 紧邻上一层给的预测（来自 L-1，recall ≈83%）
-            //     → 精度更高，但不是我们读的那一份，只作为额外的淘汰提示。
-            // 只用一个槽位时，后写覆盖先写（L-1 那份），保护集就和 arm 集分家了
-            // —— 被读进来的专家反而没有保护，这正是白读的来源。
-            {
-                std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-                if (kb + 1 == horizon) {
-                    pimpl->predicted[(size_t) target].assign(pred.begin(), pred.end());
-                }
-                if (kb == 0) {
-                    pimpl->pred_hint[(size_t) target].assign(pred.begin(), pred.end());
-                }
-                auto & hist = pimpl->pred_hist[(size_t) target];
-                size_t & hlen = pimpl->pred_hist_len[(size_t) target];
-                if (hlen < hist.size()) {
-                    hist[hlen].first = layer;
-                    hist[hlen].second.assign(pred.begin(), pred.end());
-                } else {
-                    hist.emplace_back(layer, pred);
-                }
-                ++hlen;
-            }
-            // **只给最远那一层 arm**。这一条是量出来的关键：
-            //   每个目标层会被 K 个来源各预测一次（层 T-1 猜它=1 层提前、T-2 猜它=2 层…），
-            //   如果每块都 arm，目标层实际读到的是 K 份预测的**并集**，密度远高于单份 →
-            //   总字节上涨（实测 h4q4 比 h1q1 多读 28%），而带宽是瓶颈，于是更慢。
-            //   只 arm 最远那份（k=horizon），每个目标层就只读一份预测，字节数与
-            //   horizon=1 相同，但**发起时刻提前了 horizon 层** —— 这正是流水要的。
-            // Optional first-layer coverage only: the original farthest job
-            // keeps its read budget and still follows H1 in the existing loop.
-            const bool refresh_far = pimpl->lookahead.refresh && horizon > 1 && kb + 1 == horizon && target < pimpl->last_moe_layer;
-            const bool refresh_near = pimpl->lookahead.refresh && horizon > 1 && kb == 0 && target < pimpl->last_moe_layer;
-            const bool near_fill_arm = pimpl->near_fill && pimpl->chunk_pool_share_slots &&
-                !extra_h1_front && kb == 0 && horizon > 1;
-            const bool regular_arm = (kb + 1 == horizon || extra_h1_front);
-            // Under chunk_paging, adapt speculative lookahead to each target layer's live capacity:
-            //   - Full layer (k8_missing == 0): unchanged full lookahead.
-            //   - Base-only layer (e.g. 2/4 chunks = 94 slots): skip lookahead I/O completely
-            //     (keep zero-I/O pred_hint) so speculative reads cannot evict hot demand experts
-            //     or saturate UFS under tight co-resident RAM pressure.
-            //   - Partially shrunk layer (e.g. 3/4 chunks = 141 slots): keep lookahead active
-            //     with a bounded top-K prediction cap (default 8; LLAMA_MOE_SHRUNK_PF_CAP=0
-            //     disables prefetch on all shrunk layers) so the ~55% prefetch hit rate still
-            //     hides per-layer demand misses without flooding UFS.
-            bool skip_shrunk_prefetch = false;
-            if (pimpl->chunk_paging && target >= 0 && (size_t) target < pimpl->layers.size() &&
-                pimpl->layers[(size_t) target].k8_missing != 0) {
-                const int32_t shrunk_pf_cap = pimpl->shrunk_pf_cap;
-                const auto & tgt_st = pimpl->layers[(size_t) target];
-                const int32_t base_slots = pimpl->pager
-                    ? pimpl->pager->base_chunks() * pimpl->pager->slots_per_chunk()
-                    : 0;
-                int32_t backed_slots = 0;
-                if (tgt_st.manager) {
-                    backed_slots = tgt_st.manager->backed_slots();
-                } else if (pimpl->pager) {
-                    const int32_t pl = pimpl->chunk_paging_pl((size_t) target);
-                    if (pl >= 0) {
-                        backed_slots = pimpl->pager->resident_chunks_in_layer(pl) *
-                                       pimpl->pager->slots_per_chunk();
-                    }
-                }
-                // Only throttle lookahead when the layer is at base_slots or the pager is
-                // genuinely memory-pressure shrunk below its full budget (not when a full-budget
-                // non-uniform virtual-ceiling layer intentionally holds 3/4 chunks = 120-156 slots).
-                const bool pressure_shrunk = pimpl->pager &&
-                    pimpl->chunk_paging_full_budget_chunks > 0 &&
-                    pimpl->pager->resident_chunks() < pimpl->chunk_paging_full_budget_chunks;
-                if (backed_slots <= base_slots) {
+            // Only throttle lookahead when the layer is at base_slots or the pager is
+            // genuinely memory-pressure shrunk below its full budget (not when a full-budget
+            // non-uniform virtual-ceiling layer intentionally holds 3/4 chunks = 120-156 slots).
+            const bool pressure_shrunk = pimpl->pager &&
+                pimpl->chunk_paging_full_budget_chunks > 0 &&
+                pimpl->pager->resident_chunks() < pimpl->chunk_paging_full_budget_chunks;
+            if (backed_slots <= base_slots) {
+                skip_shrunk_prefetch = true;
+            } else if (pressure_shrunk) {
+                if (shrunk_pf_cap <= 0) {
                     skip_shrunk_prefetch = true;
-                } else if (pressure_shrunk) {
-                    if (shrunk_pf_cap <= 0) {
-                        skip_shrunk_prefetch = true;
-                    } else if ((int32_t) pred.size() > shrunk_pf_cap) {
-                        pred.resize((size_t) shrunk_pf_cap);
+                } else if ((int32_t) pred.size() > shrunk_pf_cap) {
+                    pred.resize((size_t) shrunk_pf_cap);
+                }
+            }
+        }
+        if (skip_shrunk_prefetch ||
+            (target >= 0 && (size_t) target < pimpl->layers.size() &&
+             (pimpl->layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire) ||
+              pimpl->layers[(size_t) target].stage2_hot.load(std::memory_order_acquire) ||
+              (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)))) {
+            // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
+            // or when the target layer is served by the DSP slot fast-path (Stage-1/Stage-2).
+        } else if (refresh_far || refresh_near) {
+            // An empty need_read still closes/refines the near stage. The
+            // manager is authoritative for coalesced/Loading/Resident IDs.
+            if (pimpl->lookahead.arm_refreshed(target, pred, pimpl->graph_epoch, n_rows, refresh_near)) {
+                auto & armed = state.scratch_armed;
+                pimpl->lookahead.refreshed_predictions_into(target, pimpl->graph_epoch, armed);
+                std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
+                pimpl->predicted[(size_t) target].assign(armed.begin(), armed.end());
+            }
+        } else if (near_fill_arm || regular_arm) {
+            // arm 前先去掉**目标层缓存里已有**的预测专家。
+            // 它们本来就不需要读（worker 也会查表跳过），但会让批次看起来更大、
+            // worker 跑得更久 —— 而队列满时 arm 是直接丢的。
+            auto & need_read = state.scratch_need_read;
+            need_read.clear();
+            if (need_read.capacity() < pred.size()) {
+                need_read.reserve(pred.size());
+            }
+            if (pimpl->direct_prefetch) {
+                std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
+                for (int32_t e : pred) {
+                    if (!pimpl->global_slots->contains(target, e)) {
+                        need_read.push_back(e);
+                    }
+                }
+            } else {
+                auto & tgt = pimpl->layers[(size_t) target];
+                std::lock_guard<std::mutex> lk(tgt.mutex);
+                for (int32_t e : pred) {
+                    if (e >= 0 && e < pimpl->n_expert && pimpl->cached_slot(tgt, e, true) < 0) {
+                        need_read.push_back(e);
                     }
                 }
             }
-            if (skip_shrunk_prefetch ||
-                (target >= 0 && (size_t) target < pimpl->layers.size() &&
-                 (pimpl->layers[(size_t) target].dsp_fastpath_ready.load(std::memory_order_acquire) ||
-                  pimpl->layers[(size_t) target].stage2_hot.load(std::memory_order_acquire) ||
-                  (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)))) {
-                // Keep pred_hint updated above; skip speculative UFS prefetch I/O while shrunk
-                // or when the target layer is served by the DSP slot fast-path (Stage-1/Stage-2).
-            } else if (refresh_far || refresh_near) {
-                // An empty need_read still closes/refines the near stage. The
-                // manager is authoritative for coalesced/Loading/Resident IDs.
-                if (pimpl->lookahead.arm_refreshed(target, pred, pimpl->graph_epoch, n_rows, refresh_near)) {
-                    auto & armed = state.scratch_armed;
-                    pimpl->lookahead.refreshed_predictions_into(target, pimpl->graph_epoch, armed);
-                    std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-                    pimpl->predicted[(size_t) target].assign(armed.begin(), armed.end());
+            pimpl->lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(),
+                                                     std::memory_order_relaxed);
+            if (near_fill_arm && !need_read.empty()) {
+                // The far job may still be installing its experts. Admit only
+                // candidates absent from that prediction, in near-gate order.
+                {
+                    std::lock_guard<std::mutex> lock(pimpl->pred_mtx);
+                    const auto & far = pimpl->predicted[(size_t) target];
+                    need_read.erase(std::remove_if(need_read.begin(), need_read.end(), [&](int32_t e) {
+                        return std::find(far.begin(), far.end(), e) != far.end();
+                    }), need_read.end());
                 }
-            } else if (near_fill_arm || regular_arm) {
-                // arm 前先去掉**目标层缓存里已有**的预测专家。
-                // 它们本来就不需要读（worker 也会查表跳过），但会让批次看起来更大、
-                // worker 跑得更久 —— 而队列满时 arm 是直接丢的。
-                auto & need_read = state.scratch_need_read;
-                need_read.clear();
-                if (need_read.capacity() < pred.size()) {
-                    need_read.reserve(pred.size());
-                }
-                if (pimpl->direct_prefetch) {
-                    std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
-                    for (int32_t e : pred) {
-                        if (!pimpl->global_slots->contains(target, e)) {
-                            need_read.push_back(e);
-                        }
-                    }
-                } else {
-                    auto & tgt = pimpl->layers[(size_t) target];
-                    std::lock_guard<std::mutex> lk(tgt.mutex);
-                    for (int32_t e : pred) {
-                        if (e >= 0 && e < pimpl->n_expert && pimpl->cached_slot(tgt, e, true) < 0) {
-                            need_read.push_back(e);
-                        }
-                    }
-                }
-                pimpl->lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(),
-                                                         std::memory_order_relaxed);
-                if (near_fill_arm && !need_read.empty()) {
-                    // The far job may still be installing its experts. Admit only
-                    // candidates absent from that prediction, in near-gate order.
-                    {
-                        std::lock_guard<std::mutex> lock(pimpl->pred_mtx);
-                        const auto & far = pimpl->predicted[(size_t) target];
-                        need_read.erase(std::remove_if(need_read.begin(), need_read.end(), [&](int32_t e) {
-                            return std::find(far.begin(), far.end(), e) != far.end();
-                        }), need_read.end());
-                    }
-                    if (!need_read.empty()) {
-                        if (need_read.size() > 2) need_read.resize(2);
-                        pimpl->lookahead.arm(target, need_read, pimpl->graph_epoch, n_rows);
-                    }
-                } else if (regular_arm && !need_read.empty()) {
-                    if (extra_h1_front) {
-                        ++pimpl->h1_front_attempted;
-                        pimpl->h1_front_candidate_ids += need_read.size();
-                        {
-                            std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-                            pimpl->predicted[(size_t) target].assign(pred.begin(), pred.end());
-                        }
-                        auto c = trace_context; c.layer = target; c.source = "prefetch";
-                        pimpl->handoff_trace.emit("H1_FRONT_ARM", c, -1, -1, (int32_t) need_read.size());
-                    }
+                if (!need_read.empty()) {
+                    if (need_read.size() > 2) need_read.resize(2);
                     pimpl->lookahead.arm(target, need_read, pimpl->graph_epoch, n_rows);
                 }
+            } else if (regular_arm && !need_read.empty()) {
+                if (extra_h1_front) {
+                    ++pimpl->h1_front_attempted;
+                    pimpl->h1_front_candidate_ids += need_read.size();
+                    {
+                        std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
+                        pimpl->predicted[(size_t) target].assign(pred.begin(), pred.end());
+                    }
+                    auto c = trace_context; c.layer = target; c.source = "prefetch";
+                    pimpl->handoff_trace.emit("H1_FRONT_ARM", c, -1, -1, (int32_t) need_read.size());
+                }
+                pimpl->lookahead.arm(target, need_read, pimpl->graph_epoch, n_rows);
             }
-            // 记下 horizon 内各目标层的预测，供该层做 recall(k) 统计与扫描记录。
-            if (pimpl->sweep_fp && target < (int) pimpl->sweep_pred.size()) {
-                pimpl->sweep_pred[target] = pred;
-            }
+        }
+        // 记下 horizon 内各目标层的预测，供该层做 recall(k) 统计与扫描记录。
+        if (pimpl->sweep_fp && target < (int) pimpl->sweep_pred.size()) {
+            pimpl->sweep_pred[target] = pred;
         }
     }
 }
 
-void llama_moe_slot_runtime::impl::process_record_and_log_layer(int layer, layer_state & state, const ggml_tensor * expert_ids, const std::vector<int32_t> & experts, const std::vector<uint8_t> & requested, int n_unique, int32_t resident_at_lookup, bool window_mode, bool managed, const install_timing & timing) {
+void llama_moe_slot_runtime::impl::process_record_and_log_layer(
+        int layer, layer_state & state, const ggml_tensor * expert_ids, int n_unique,
+        int32_t resident_at_lookup, bool window_mode, bool managed, const install_timing & timing) {
     auto * pimpl = this;
+    const auto & experts = state.scratch_experts;
+    const auto & requested = state.scratch_requested;
     auto & pending = state.scratch_pending;
     const bool decode = expert_ids->ne[1] == 1;
     // 命中率扫描：decode 记录整批的 E（真实用到）；prefill 只记**最后一个 token** 的 E
@@ -4392,8 +4386,13 @@ void llama_moe_slot_runtime::impl::process_record_and_log_layer(int layer, layer
     }
 }
 
-void llama_moe_slot_runtime::impl::process_publish_tail(int layer, layer_state & state, ggml_tensor * slot_ids, const ggml_tensor * lookahead_pred, std::vector<int32_t> & experts, std::vector<int32_t> & slots, int32_t n_rows, bool window_mode, bool prefill_pf_mode, bool need_ram_cache_warm, llama_moe::shared_slot_cache * shared_decode, safe_slot_ids_guard & safe_slots) {
+void llama_moe_slot_runtime::impl::process_publish_tail(
+        int layer, layer_state & state, ggml_tensor * slot_ids, const ggml_tensor * lookahead_pred,
+        int32_t n_rows, bool window_mode, bool prefill_pf_mode, bool need_ram_cache_warm,
+        llama_moe::shared_slot_cache * shared_decode, safe_slot_ids_guard & safe_slots) {
     auto * pimpl = this;
+    auto & experts = state.scratch_experts;
+    auto & slots = state.scratch_slots;
     {
         const int64_t t0 = now_ns();
         pimpl->write_i32_ids(slot_ids, slots);
@@ -4501,7 +4500,9 @@ void llama_moe_slot_runtime::process(
     llama_moe_slot_runtime::impl::safe_slot_ids_guard safe_slots{pimpl.get(), slot_ids};
     pimpl->ensure_unparked();
 
-    pimpl->process_maybe_begin_round(layer);
+    if (layer == pimpl->first_moe_layer) {
+        pimpl->process_begin_round();
+    }
     const moe_handoff_context trace_context = {0, pimpl->graph_epoch, layer, (int32_t) expert_ids->ne[1], "demand", 0,
         pimpl->decode_window > 0 && expert_ids->ne[1] <= pimpl->window_max_rows ? "window" : "bank"};
     moe_handoff_scope process_scope(pimpl->handoff_trace.enabled() ? &pimpl->handoff_trace : nullptr, trace_context);
@@ -4511,7 +4512,9 @@ void llama_moe_slot_runtime::process(
     // This callback depends on the preceding layer output, so the previous
     // layer weights are no longer in use. Keep current weights protected from
     // late prefetch eviction until the next dependent callback is reached.
-    pimpl->process_release_previous_protected(trace_context);
+    if (pimpl->protected_layer >= 0) {
+        pimpl->process_release_previous_protected(trace_context);
+    }
     auto & state = pimpl->layers[layer];
 
     const int32_t n_rows = (int32_t) expert_ids->ne[1];
@@ -4597,25 +4600,37 @@ void llama_moe_slot_runtime::process(
     }
     moe_handoff_lock_scope process_lock(pimpl->handoff_trace, lock, trace_context);
 
-    pimpl->process_enter_window_phase(layer, state, phase_window);
-    auto * shared_decode = pimpl->process_prepare_shared_decode(state, decode, window_mode, n_rows);
-    pimpl->process_record_window_miss(state, window_mode, expert_ids, experts, count);
+    if (phase_window && !pimpl->was_window) {
+        pimpl->process_enter_window_phase(layer, state);
+    }
+    // Single-token decode and speculative verification share a phase, even when
+    // a released layer uses the bank. Publish it on every callback.
+    pimpl->was_window.store(phase_window, std::memory_order_release);
 
-    const int32_t n_used_spec = (int32_t) expert_ids->ne[0];
-    const bool track_spec_rows = window_mode && n_rows > 1 && n_rows <= 8 && n_used_spec > 0;
-    // Unconditionally clear prior speculative miss records under state.mutex.
+    auto * shared_decode = decode ? pimpl->shared_decode_cache.get() : nullptr;
+    if (shared_decode) {
+        pimpl->shared_decode_active = true;
+    } else if (pimpl->shared_bank && !window_mode) {
+        pimpl->process_clear_shared_decode(state, n_rows);
+    }
+    if (window_mode && decode) {
+        pimpl->process_record_window_miss(state);
+    }
+
+    const int32_t n_used = (int32_t) expert_ids->ne[0];
+    // Always clear stale misses, but only initialize row tracking for speculative batches.
     state.spec_miss_count = 0;
-    std::array<uint8_t, 512> exp_min_row{};
-    if (track_spec_rows) {
-        const size_t lim = std::min<size_t>((size_t) pimpl->n_expert, exp_min_row.size());
-        std::memset(exp_min_row.data(), 0xFF, lim);
+    std::array<uint8_t, 512> row_storage;
+    const bool track_spec_rows = window_mode && n_rows > 1 && n_rows <= 8 && n_used > 0;
+    auto * exp_min_row = track_spec_rows ? &row_storage : nullptr;
+    if (exp_min_row) {
+        exp_min_row->fill(0xFF);
     }
 
     int32_t resident_at_lookup = 0;
-    int n_unique_requested = 0;
-    pimpl->process_build_demand_request(layer, state, window_mode, managed, shared_decode,
-        experts, count, track_spec_rows, n_used_spec, exp_min_row, requested,
-        resident_at_lookup, n_unique_requested, trace_context);
+    // Admission and telemetry reuse this count. Keep scratch_requested read-only after routing.
+    const int n_unique = pimpl->process_build_demand_request(layer, state, window_mode, managed,
+        shared_decode, n_used, exp_min_row, resident_at_lookup, trace_context);
 
     if (prefill_split_mode) {
         pimpl->process_prefill_split(layer, n_rows, expert_ids, lookahead_pred,
@@ -4631,7 +4646,9 @@ void llama_moe_slot_runtime::process(
     }
 
     // ── live-union 准入：在任何槽位发布前判定。──
-    pimpl->process_live_union_admit(layer, state, n_rows, window_mode, requested, process_lock);
+    if (pimpl->live_union_active && window_mode) {
+        pimpl->process_live_union_admit(layer, state, n_rows, n_unique, process_lock);
+    }
 
     if (managed) {
         state.manager->pin_selected(experts.data(), experts.size());
@@ -4655,14 +4672,20 @@ void llama_moe_slot_runtime::process(
         }
     } selected_guard{*pimpl, state, process_lock, experts, trace_context, managed};
 
-    pimpl->process_record_recall(layer, requested);
-    pimpl->process_prepare_lookahead_layer(layer, state, window_mode, lookahead_step,
-                                           eff_pf_depth, requested);
+    if (pimpl->lookahead.enabled && layer < (int) pimpl->pred_hist.size()) {
+        pimpl->process_record_recall(layer, requested);
+    }
+    if (eff_pf_depth > 0 && !lookahead_step) {
+        pimpl->lookahead.reset();
+    } else if (lookahead_step && !window_mode && !pimpl->direct_prefetch) {
+        // Window and direct prefetch already consumed their results before locking.
+        pimpl->process_take_lookahead_hits(layer, state);
+    }
     const auto alloc_range = pimpl->process_compute_alloc_range(state, window_mode, lookahead_step);
     const int32_t alloc_lo = alloc_range.first;
     const int32_t alloc_hi = alloc_range.second;
-    const bool has_keep = pimpl->process_prepare_keep_hints(
-        layer, state, window_mode, eff_pf_depth, managed);
+    const bool has_keep = window_mode && eff_pf_depth > 0 &&
+        pimpl->process_prepare_keep_hints(layer, state, managed);
 
     auto & pending = state.scratch_pending;
     pending.clear();
@@ -4671,32 +4694,34 @@ void llama_moe_slot_runtime::process(
         pending.reserve(pending_cap);
     }
     bool paging_evicted = false;
-    const int32_t n_used_row = (int32_t) expert_ids->ne[0];
     pimpl->process_build_pending(layer, state, window_mode, managed, prefill_pf_mode,
-        shared_decode, experts, slots, count, requested, n_used_row, alloc_lo, alloc_hi,
-        has_keep, paging_evicted, trace_context);
+        shared_decode, n_used, alloc_lo, alloc_hi, has_keep, paging_evicted, trace_context);
 
     llama_moe_slot_runtime::impl::io_trace_payload needed_trace{trace_context, -1, 0};
-    const size_t io_needed_count = pimpl->process_prepare_install_budget(
-        layer, state, managed, trace_context, needed_trace);
-    const int n_unique = n_unique_requested;
+    size_t io_needed_count = 0;
+    if (managed && (pimpl->io_budget || pimpl->handoff_trace.enabled())) {
+        io_needed_count = pimpl->process_prepare_install_budget(layer, state, trace_context, needed_trace);
+    }
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
     const auto timing = pimpl->process_install_demand(layer, state, managed, window_mode,
-        experts, slots, pending, count, process_lock, trace_context, needed_trace, io_needed_count);
-    pimpl->process_post_install_paging(layer, state, window_mode, slots, count, n_rows,
-                                       alloc_lo, alloc_hi, managed, paging_evicted);
-    pimpl->process_finish_window_layer(layer, state, window_mode, managed, track_spec_rows,
-        exp_min_row, experts, slots, count, requested, pending, shared_decode != nullptr,
-        eff_pf_depth, io_needed_count, trace_context, process_lock);
-    pimpl->process_accumulate_pending_runs(state);
+        process_lock, trace_context, needed_trace, io_needed_count);
+    if (pimpl->chunk_paging && window_mode) {
+        pimpl->process_post_install_paging(layer, state, n_rows, alloc_lo, alloc_hi, managed, paging_evicted);
+    }
+    pimpl->process_finish_window_layer(layer, state, window_mode, managed, exp_min_row, n_unique,
+        shared_decode != nullptr, eff_pf_depth, io_needed_count, trace_context, process_lock);
+    if (!pending.empty()) {
+        pimpl->process_accumulate_pending_runs(state);
+    }
 
-    pimpl->process_lookahead_predictions(layer, state, lookahead_step, lookahead_pred,
-                                         eff_pf_depth, n_rows, trace_context);
-    pimpl->process_record_and_log_layer(layer, state, expert_ids, experts, requested,
-        n_unique, resident_at_lookup, window_mode, managed, timing);
-    pimpl->process_publish_tail(layer, state, slot_ids, lookahead_pred, experts, slots,
-        n_rows, window_mode, prefill_pf_mode, need_ram_cache_warm, shared_decode, safe_slots);
+    if (lookahead_step && lookahead_pred) {
+        pimpl->process_lookahead_predictions(layer, state, lookahead_pred, eff_pf_depth, n_rows, trace_context);
+    }
+    pimpl->process_record_and_log_layer(layer, state, expert_ids, n_unique, resident_at_lookup,
+                                        window_mode, managed, timing);
+    pimpl->process_publish_tail(layer, state, slot_ids, lookahead_pred, n_rows, window_mode,
+        prefill_pf_mode, need_ram_cache_warm, shared_decode, safe_slots);
 
     selected_guard.success = true;
     process_lock.complete(); callback.complete();

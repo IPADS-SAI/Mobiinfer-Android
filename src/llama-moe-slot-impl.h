@@ -2079,7 +2079,7 @@ struct llama_moe_slot_runtime::impl {
         safe_slot_ids_guard(impl * o, ggml_tensor * d) : owner(o), dst(d) {}
         ~safe_slot_ids_guard();
     };
-    void process_maybe_begin_round(int layer);
+    void process_begin_round();
     void process_release_previous_protected(const moe_handoff_context & trace_context);
     void process_prepare_prefill_pf(int layer, int64_t t_enter_ns, int32_t n_rows,
                                     bool window_mode, bool phase_window, bool prefill_pf_mode,
@@ -2087,20 +2087,14 @@ struct llama_moe_slot_runtime::impl {
     bool process_prepare_layer_phase(layer_state & state, int32_t n_rows,
                                      bool phase_window, bool phase_reuse, bool window_mode,
                                      bool lookahead_step, const moe_handoff_context & trace_context);
-    void process_enter_window_phase(int layer, layer_state & state, bool phase_window);
-    llama_moe::shared_slot_cache * process_prepare_shared_decode(
-        layer_state & state, bool decode, bool window_mode, int32_t n_rows);
-    void process_record_window_miss(layer_state & state, bool window_mode,
-                                    const ggml_tensor * expert_ids,
-                                    const std::vector<int32_t> & experts, size_t count);
-    void process_build_demand_request(int layer, layer_state & state, bool window_mode,
-                                      bool managed, llama_moe::shared_slot_cache * shared_decode,
-                                      const std::vector<int32_t> & experts, size_t count,
-                                      bool track_spec_rows, int32_t n_used_spec,
-                                      std::array<uint8_t, 512> & exp_min_row,
-                                      std::vector<uint8_t> & requested,
-                                      int32_t & resident_at_lookup, int & n_unique_requested,
-                                      const moe_handoff_context & trace_context);
+    void process_enter_window_phase(int layer, layer_state & state);
+    void process_clear_shared_decode(layer_state & state, int32_t n_rows);
+    inline void process_record_window_miss(layer_state & state);
+    int process_build_demand_request(
+        int layer, layer_state & state, bool window_mode, bool managed,
+        llama_moe::shared_slot_cache * shared_decode, int32_t n_used,
+        std::array<uint8_t, 512> * exp_min_row, int32_t & resident_at_lookup,
+        const moe_handoff_context & trace_context);
     void process_prefill_split(int layer, int32_t n_rows, const ggml_tensor * expert_ids,
                                const ggml_tensor * lookahead_pred,
                                std::vector<int32_t> & experts, std::vector<int32_t> & slots,
@@ -2115,67 +2109,45 @@ struct llama_moe_slot_runtime::impl {
                                  moe_handoff_lock_scope & process_lock, moe_handoff_span & callback,
                                  safe_slot_ids_guard & safe_slots,
                                  bool need_ram_cache_warm, ggml_tensor * slot_ids);
-    void process_live_union_admit(int layer, layer_state & state, int32_t n_rows,
-                                  bool window_mode, const std::vector<uint8_t> & requested,
-                                  moe_handoff_lock_scope & process_lock);
+    void process_live_union_admit(
+        int layer, layer_state & state, int32_t n_rows, int32_t union_size,
+        moe_handoff_lock_scope & process_lock);
     void process_record_recall(int layer, const std::vector<uint8_t> & requested);
-    void process_prepare_lookahead_layer(int layer, layer_state & state, bool window_mode,
-                                         bool lookahead_step, int32_t eff_pf_depth,
-                                         const std::vector<uint8_t> & requested);
-    std::pair<int32_t, int32_t> process_compute_alloc_range(layer_state & state,
-                                                            bool window_mode, bool lookahead_step);
-    bool process_prepare_keep_hints(int layer, layer_state & state, bool window_mode,
-                                    int32_t eff_pf_depth, bool managed);
-    void process_build_pending(int layer, layer_state & state, bool window_mode, bool managed,
-                               bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
-                               const std::vector<int32_t> & experts, std::vector<int32_t> & slots,
-                               size_t count, const std::vector<uint8_t> & requested,
-                               int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi,
-                               bool has_keep, bool & paging_evicted,
-                               const moe_handoff_context & trace_context);
-    size_t process_prepare_install_budget(int layer, layer_state & state, bool managed,
+    void process_take_lookahead_hits(int layer, layer_state & state);
+    inline std::pair<int32_t, int32_t> process_compute_alloc_range(
+        const layer_state & state, bool window_mode, bool lookahead_step);
+    bool process_prepare_keep_hints(int layer, layer_state & state, bool managed);
+    void process_build_pending(
+        int layer, layer_state & state, bool window_mode, bool managed,
+        bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
+        int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep,
+        bool & paging_evicted, const moe_handoff_context & trace_context);
+    size_t process_prepare_install_budget(int layer, layer_state & state,
                                           const moe_handoff_context & trace_context,
                                           io_trace_payload & needed_trace);
-    install_timing process_install_demand(int layer, layer_state & state, bool managed,
-                                          bool window_mode, const std::vector<int32_t> & experts,
-                                          std::vector<int32_t> & slots,
-                                          std::vector<pending_install> & pending, size_t count,
-                                          moe_handoff_lock_scope & process_lock,
-                                          const moe_handoff_context & trace_context,
-                                          io_trace_payload & needed_trace,
-                                          size_t io_needed_count);
-    void process_post_install_paging(int layer, layer_state & state, bool window_mode,
-                                     const std::vector<int32_t> & slots, size_t count,
-                                     int32_t n_rows, int32_t alloc_lo, int32_t alloc_hi,
-                                     bool managed, bool paging_evicted);
-    void process_finish_window_layer(int layer, layer_state & state, bool window_mode,
-                                     bool managed, bool track_spec_rows,
-                                     const std::array<uint8_t, 512> & exp_min_row,
-                                     const std::vector<int32_t> & experts,
-                                     const std::vector<int32_t> & slots, size_t count,
-                                     const std::vector<uint8_t> & requested,
-                                     const std::vector<pending_install> & pending,
-                                     bool shared_decode, int32_t eff_pf_depth,
-                                     size_t io_needed_count,
-                                     const moe_handoff_context & trace_context,
-                                     moe_handoff_lock_scope & process_lock);
-    void process_accumulate_pending_runs(layer_state & state);
-    void process_lookahead_predictions(int layer, layer_state & state, bool lookahead_step,
+    install_timing process_install_demand(
+        int layer, layer_state & state, bool managed, bool window_mode,
+        moe_handoff_lock_scope & process_lock, const moe_handoff_context & trace_context,
+        io_trace_payload & needed_trace, size_t io_needed_count);
+    void process_post_install_paging(
+        int layer, layer_state & state, int32_t n_rows, int32_t alloc_lo,
+        int32_t alloc_hi, bool managed, bool paging_evicted);
+    void process_finish_window_layer(
+        int layer, layer_state & state, bool window_mode, bool managed,
+        const std::array<uint8_t, 512> * exp_min_row, int n_unique, bool shared_decode,
+        int32_t eff_pf_depth, size_t io_needed_count,
+        const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock);
+    inline void process_accumulate_pending_runs(const layer_state & state);
+    void process_lookahead_predictions(int layer, layer_state & state,
                                        const ggml_tensor * lookahead_pred, int32_t eff_pf_depth,
                                        int32_t n_rows, const moe_handoff_context & trace_context);
-    void process_record_and_log_layer(int layer, layer_state & state,
-                                      const ggml_tensor * expert_ids,
-                                      const std::vector<int32_t> & experts,
-                                      const std::vector<uint8_t> & requested, int n_unique,
-                                      int32_t resident_at_lookup, bool window_mode, bool managed,
-                                      const install_timing & timing);
-    void process_publish_tail(int layer, layer_state & state, ggml_tensor * slot_ids,
-                              const ggml_tensor * lookahead_pred,
-                              std::vector<int32_t> & experts, std::vector<int32_t> & slots,
-                              int32_t n_rows, bool window_mode, bool prefill_pf_mode,
-                              bool need_ram_cache_warm,
-                              llama_moe::shared_slot_cache * shared_decode,
-                              safe_slot_ids_guard & safe_slots);
+    void process_record_and_log_layer(
+        int layer, layer_state & state, const ggml_tensor * expert_ids, int n_unique,
+        int32_t resident_at_lookup, bool window_mode, bool managed, const install_timing & timing);
+    void process_publish_tail(
+        int layer, layer_state & state, ggml_tensor * slot_ids, const ggml_tensor * lookahead_pred,
+        int32_t n_rows, bool window_mode, bool prefill_pf_mode, bool need_ram_cache_warm,
+        llama_moe::shared_slot_cache * shared_decode, safe_slot_ids_guard & safe_slots);
 
     /// 只有一个 env 显式存在时才输出 merge-gate 诊断；默认路径一行都不加，
     /// 旧日志因此仍逐字节可比。
