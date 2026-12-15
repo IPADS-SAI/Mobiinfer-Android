@@ -288,13 +288,16 @@ inline layer_windows parse_layer_windows(const char * spec, int32_t n_layers, in
 
 // ── LLAMA_MOE_EVICT / LLAMA_MOE_EVICT_LAYERS ──────────────────────────────
 //
-// `LLAMA_MOE_EVICT = lru（默认）| lfu | lfu<N>`；`<N>` 是计数减半的周期，
-// 0 / 缺省 = 不衰减。
-enum class evict_policy { lru, lfu };
+// `LLAMA_MOE_EVICT = lru（默认）| lfu | lfu<N> | lrfu | lrfu<H>`；
+//   - lfu<N>: `<N>` 是计数减半周期（0 / 缺省 = 不衰减）；
+//   - lrfu<H>: Log2-space LRFU，`<H>` 是 token 半衰期（缺省 = 24）。
+enum class evict_policy { lru, lfu, lrfu };
+
+static constexpr uint32_t kDefaultLrfuHalfLife = 24;
 
 struct evict_spec {
     evict_policy policy;
-    uint32_t decay;        // 仅 lfu 有意义
+    uint32_t decay;        // lfu: decay period; lrfu: token half-life
     std::string error;     // 非空 = 调用方必须抛错（旧行为）
     std::string warning;   // 非空 = 值按旧行为解释，但配置可能写错了
 
@@ -306,8 +309,24 @@ inline evict_spec parse_evict_spec(const char * value, const char * what) {
     if (!value || !*value || std::strcmp(value, "lru") == 0) {
         return out;                     // 默认 lru
     }
+    if (std::strncmp(value, "lrfu", 4) == 0) {
+        out.policy = evict_policy::lrfu;
+        out.decay  = kDefaultLrfuHalfLife;
+        const char * suffix = value + 4;
+        if (*suffix) {
+            char * end = nullptr;
+            const unsigned long parsed = std::strtoul(suffix, &end, 10);
+            if (!(*suffix >= '0' && *suffix <= '9') || *end || parsed == 0) {
+                out.warning = std::string("half-life suffix '") + suffix +
+                              "' is not a positive integer; using " + std::to_string((unsigned long) out.decay);
+            } else {
+                out.decay = (uint32_t) std::min<unsigned long>(parsed, UINT32_MAX);
+            }
+        }
+        return out;
+    }
     if (std::strncmp(value, "lfu", 3) != 0) {
-        out.error = std::string(what) + " must be lru | lfu | lfu<N>";
+        out.error = std::string(what) + " must be lru | lfu | lfu<N> | lrfu | lrfu<H>";
         return out;
     }
 

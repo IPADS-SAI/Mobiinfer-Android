@@ -69,14 +69,19 @@ void moe_install_segv_backtrace(bool enabled) {
 
 namespace llama_moe_detail {
 
+static llama_moe::slot_manager::evict_policy map_evict_policy(llama_moe::config::evict_policy p) {
+    switch (p) {
+        case llama_moe::config::evict_policy::lfu:  return llama_moe::slot_manager::evict_policy::lfu;
+        case llama_moe::config::evict_policy::lrfu: return llama_moe::slot_manager::evict_policy::lrfu;
+        default:                                    return llama_moe::slot_manager::evict_policy::lru;
+    }
+}
+
 evict_override parse_evict_spec(const char * v, const char * what) {
     const auto parsed = llama_moe::config::parse_evict_spec(v, what);
     if (!parsed.error.empty()) throw std::runtime_error(parsed.error);
     if (!parsed.warning.empty()) moe_log("%s: %s", what, parsed.warning.c_str());
-    const auto policy = parsed.policy == llama_moe::config::evict_policy::lfu
-        ? llama_moe::slot_manager::evict_policy::lfu
-        : llama_moe::slot_manager::evict_policy::lru;
-    return {policy, parsed.decay};
+    return {map_evict_policy(parsed.policy), parsed.decay};
 }
 
 evict_override evict_policy_from_cfg(const llama_moe_env_config & cfg) {
@@ -92,10 +97,7 @@ std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_mo
         moe_log("LLAMA_MOE_EVICT_LAYERS: %s", warning.c_str());
     }
     for (const auto & kv : parsed.layers) {
-        const auto policy = kv.second.policy == llama_moe::config::evict_policy::lfu
-            ? llama_moe::slot_manager::evict_policy::lfu
-            : llama_moe::slot_manager::evict_policy::lru;
-        out[kv.first] = {policy, kv.second.decay};
+        out[kv.first] = {map_evict_policy(kv.second.policy), kv.second.decay};
     }
     return out;
 }

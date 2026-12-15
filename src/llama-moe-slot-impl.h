@@ -1363,6 +1363,25 @@ struct llama_moe_slot_runtime::impl {
         std::mutex mutex;
         std::unique_ptr<llama_moe::slot_manager> manager;
         std::vector<llama_moe::slot_manager::result> requests;
+        llama_moe::slot_manager::evict_policy unmanaged_evict_policy = llama_moe::slot_manager::evict_policy::lru;
+        llama_moe::lrfu_tracker unmanaged_lrfu;
+        bool unmanaged_evict_better(int32_t cand, int32_t cur_best) const {
+            if (cur_best < 0) return true;
+            const bool c_dem = (slot_age[(size_t) cand] == 0);
+            const bool b_dem = (slot_age[(size_t) cur_best] == 0);
+            if (c_dem != b_dem) return c_dem;
+            if (unmanaged_evict_policy == llama_moe::slot_manager::evict_policy::lrfu) {
+                const int32_t ec = slot_to_expert[(size_t) cand];
+                const int32_t eb = slot_to_expert[(size_t) cur_best];
+                const double lc = unmanaged_lrfu.score(ec);
+                const double lb = unmanaged_lrfu.score(eb);
+                if (lc != lb) return lc < lb;
+            }
+            if (slot_age[(size_t) cand] != slot_age[(size_t) cur_best]) {
+                return slot_age[(size_t) cand] < slot_age[(size_t) cur_best];
+            }
+            return cand < cur_best;
+        }
 
         // Reusable per-layer scratch buffers for process() (main graph thread only)
         // to eliminate per-layer heap alloc/free churn across 40 layers every decode step.
@@ -2131,8 +2150,8 @@ struct llama_moe_slot_runtime::impl {
         int32_t alloc_hi, bool managed, bool paging_evicted);
     void process_finish_window_layer(
         int layer, layer_state & state, bool window_mode, bool managed,
-        const std::array<uint8_t, 512> * exp_min_row, int n_unique, bool shared_decode,
-        int32_t eff_pf_depth, size_t io_needed_count,
+        const std::array<uint8_t, 512> * exp_min_row, int n_unique, int32_t n_rows, int32_t n_used,
+        bool shared_decode, int32_t eff_pf_depth, size_t io_needed_count,
         const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock);
     inline void process_accumulate_pending_runs(const layer_state & state);
     void process_lookahead_predictions(int layer, layer_state & state,

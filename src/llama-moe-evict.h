@@ -59,7 +59,7 @@ inline uint32_t parse_decimal_uint32(std::string_view text, const std::string & 
 } // namespace detail
 
 inline evict_spec parse_evict_spec(std::string_view text, const char * what, bool empty_is_default = false) {
-    const std::string error = std::string(what) + " must be lru | lfu | lfu<N>";
+    const std::string error = std::string(what) + " must be lru | lfu | lfu<N> | lrfu | lrfu<H>";
     if (text.empty() && empty_is_default) {
         return {};
     }
@@ -71,6 +71,16 @@ inline evict_spec parse_evict_spec(std::string_view text, const char * what, boo
     }
     if (text.size() > 3 && text.substr(0, 3) == "lfu") {
         return {slot_manager::evict_policy::lfu, detail::parse_decimal_uint32(text.substr(3), error)};
+    }
+    if (text == "lrfu") {
+        return {slot_manager::evict_policy::lrfu, slot_manager::kDefaultLrfuHalfLife};
+    }
+    if (text.size() > 4 && text.substr(0, 4) == "lrfu") {
+        const uint32_t hl = detail::parse_decimal_uint32(text.substr(4), error);
+        if (hl == 0) {
+            throw std::runtime_error(error);
+        }
+        return {slot_manager::evict_policy::lrfu, hl};
     }
     throw std::runtime_error(error);
 }

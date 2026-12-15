@@ -598,6 +598,24 @@ int main() {
     EXPECT_INT(evict_bad_decay.decay, 0);                        // 旧行为：解析失败 = 0
     EXPECT_TRUE(!evict_bad_decay.warning.empty());               // 但不再静默
 
+    const auto evict_lrfu = config::parse_evict_spec("lrfu", "LLAMA_MOE_EVICT");
+    EXPECT_TRUE(evict_lrfu.error.empty());
+    EXPECT_TRUE(evict_lrfu.warning.empty());
+    EXPECT_INT((int) evict_lrfu.policy, (int) config::evict_policy::lrfu);
+    EXPECT_INT(evict_lrfu.decay, config::kDefaultLrfuHalfLife);
+
+    const auto evict_lrfu32 = config::parse_evict_spec("lrfu32", "LLAMA_MOE_EVICT");
+    EXPECT_TRUE(evict_lrfu32.error.empty());
+    EXPECT_TRUE(evict_lrfu32.warning.empty());
+    EXPECT_INT((int) evict_lrfu32.policy, (int) config::evict_policy::lrfu);
+    EXPECT_INT(evict_lrfu32.decay, 32);
+
+    const auto evict_lrfu_bad = config::parse_evict_spec("lrfu0", "LLAMA_MOE_EVICT");
+    EXPECT_TRUE(evict_lrfu_bad.error.empty());
+    EXPECT_TRUE(!evict_lrfu_bad.warning.empty());
+    EXPECT_INT((int) evict_lrfu_bad.policy, (int) config::evict_policy::lrfu);
+    EXPECT_INT(evict_lrfu_bad.decay, config::kDefaultLrfuHalfLife);
+
     // ── 7. LLAMA_MOE_EVICT_LAYERS：空 / 合法 / 重复 / 非法 ───────────────────
     const auto layers_none = config::parse_evict_layers(nullptr);
     EXPECT_TRUE(layers_none.error.empty());
