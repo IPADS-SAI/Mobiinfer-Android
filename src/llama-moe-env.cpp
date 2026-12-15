@@ -903,7 +903,7 @@ void llama_moe_env_config::reject_inert_slot_manager_env() const {
     if (!evict_raw.empty() && evict_raw != "lru") {
         const auto parsed = llama_moe::config::parse_evict_spec(evict_raw.c_str(), "LLAMA_MOE_EVICT");
         reject("LLAMA_MOE_EVICT", evict_raw.c_str(),
-               parsed.error.empty() ? "" : " (value must be lru | lfu | lfu<N>)");
+               parsed.error.empty() ? "" : " (value must be lru | lfu | lfu<N> | lrfu | lrfu<H>)");
     }
     if (!evict_layers_raw.empty()) {
         reject("LLAMA_MOE_EVICT_LAYERS", evict_layers_raw.c_str(), " (per-layer eviction override)");

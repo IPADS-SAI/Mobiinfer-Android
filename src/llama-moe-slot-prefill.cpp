@@ -64,6 +64,18 @@ chunk_io_telemetry take_chunk_io_telemetry() {
 } // namespace llama_moe
 
 
+static constexpr int32_t kAutoLrfuMaxWindow = 128;
+
+static evict_override effective_global_evict(const llama_moe_env_config & cfg, int32_t window_width) {
+    if (!cfg.evict_raw.empty()) {
+        return evict_policy_from_cfg(cfg);
+    }
+    if (window_width > 0 && window_width <= kAutoLrfuMaxWindow) {
+        return {llama_moe::slot_manager::evict_policy::lrfu, llama_moe::slot_manager::kDefaultLrfuHalfLife};
+    }
+    return {llama_moe::slot_manager::evict_policy::lru, 0};
+}
+
 /// P1b：构造 slot_manager（含 pin/最坏选中预算校验），供 resize 预创建。
 std::unique_ptr<llama_moe::slot_manager> llama_moe_slot_runtime::impl::make_slot_manager(size_t il, int32_t window_width,
         int32_t prefetch, int32_t rows, std::string & why) const {
@@ -84,9 +96,13 @@ std::unique_ptr<llama_moe::slot_manager> llama_moe_slot_runtime::impl::make_slot
                      live_union_active && prefetch_unified ? "live-union capacity" : "cache", cap);
         return nullptr;
     }
+    const auto evict = effective_global_evict(env, window_width);
+    const auto evict_layers = evict_layers_from_cfg(env);
+    const auto override_it = evict_layers.find((int32_t) il);
+    const auto evict_here = override_it != evict_layers.end() ? override_it->second : evict;
     std::unique_ptr<llama_moe::slot_manager> m(new llama_moe::slot_manager(
             const_cast<std::mutex &>(st.mutex), n_expert, window_width, cache,
-            prefetch_unified, prefetch, pf_probation));
+            prefetch_unified, prefetch, pf_probation, evict_here.first, evict_here.second));
     for (int32_t e = 0; e < n_expert; ++e) {
         m->set_persistent(e, st.pinned_experts[(size_t) e] != 0);
     }
@@ -100,7 +116,42 @@ void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * 
     if (pf_probation && (!slot_manager_enabled() || decode_window <= 0 || matmul_split > 0 || first_moe_layer < 0)) {
         throw std::runtime_error("LLAMA_MOE_PF_PROBATION requires LLAMA_MOE_EXPERT_READY=1, decode window and matmul_split=0");
     }
-    if (!slot_manager_enabled() || decode_window <= 0 || matmul_split > 0) return;
+    if (!slot_manager_enabled()) {
+        if (decode_window > 0) {
+            const int32_t ref_w = decode_window + prefetch_slots;
+            const auto evict = effective_global_evict(env, ref_w);
+            const auto evict_layers = evict_layers_from_cfg(env);
+            if (evict.first != llama_moe::slot_manager::evict_policy::lru || !evict_layers.empty()) {
+                if (!evict_logged) {
+                    evict_logged = true;
+                    auto name = [](std::pair<llama_moe::slot_manager::evict_policy, uint32_t> p) {
+                        if (p.first == llama_moe::slot_manager::evict_policy::lrfu) {
+                            return format("lrfu<%u>", p.second ? p.second : llama_moe::slot_manager::kDefaultLrfuHalfLife);
+                        }
+                        return p.first == llama_moe::slot_manager::evict_policy::lfu
+                            ? (p.second ? format("lfu<%u>", p.second) : std::string("lfu")) : std::string("lru");
+                    };
+                    moe_log("evict-policy (unmanaged): global %s%s (layer_overrides=%zu)",
+                            name(evict).c_str(),
+                            (env.evict_raw.empty() && evict.first == llama_moe::slot_manager::evict_policy::lrfu) ? " [auto W<=128]" : "",
+                            evict_layers.size());
+                }
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    auto & st = layers[il];
+                    if (!st.enabled) continue;
+                    if (only && !(*only)[il]) continue;
+                    const auto it = evict_layers.find((int32_t) il);
+                    const auto here = it != evict_layers.end() ? it->second : evict;
+                    st.unmanaged_evict_policy = here.first;
+                    if (here.first == llama_moe::slot_manager::evict_policy::lrfu) {
+                        st.unmanaged_lrfu.init(n_expert, here.second);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (decode_window <= 0 || matmul_split > 0) return;
     for (size_t il = 0; il < layers.size(); ++il) {
         auto & st = layers[il];
         if (!st.enabled) continue;
@@ -122,21 +173,30 @@ void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * 
             throw std::runtime_error(format("slot-manager: permanent pin budget %d plus worst selected %d exceeds %s %d; reduce prewarm pins",
                 persistent, worst_selected, live_union_active && prefetch_unified ? "live-union capacity" : "cache", cap));
         }
-        const auto evict = evict_policy_from_cfg(env);
+        const auto evict = effective_global_evict(env, st.window_width);
         const auto evict_layers = evict_layers_from_cfg(env);
         if (!evict_logged) {
             evict_logged = true;
             auto name = [](std::pair<llama_moe::slot_manager::evict_policy, uint32_t> p) {
+                if (p.first == llama_moe::slot_manager::evict_policy::lrfu) {
+                    return format("lrfu<%u>", p.second ? p.second : llama_moe::slot_manager::kDefaultLrfuHalfLife);
+                }
                 return p.first == llama_moe::slot_manager::evict_policy::lfu
                     ? (p.second ? format("lfu<%u>", p.second) : std::string("lfu")) : std::string("lru");
             };
             std::string layers_dist;
             if (!evict_layers.empty()) {
-                size_t n_lfu = 0;
-                for (const auto & kv : evict_layers) if (kv.second.first == llama_moe::slot_manager::evict_policy::lfu) ++n_lfu;
-                layers_dist = format("，按层覆盖 %zu 层（其中 %zu 层 lfu）", evict_layers.size(), n_lfu);
+                size_t n_lfu = 0, n_lrfu = 0;
+                for (const auto & kv : evict_layers) {
+                    if (kv.second.first == llama_moe::slot_manager::evict_policy::lfu) ++n_lfu;
+                    if (kv.second.first == llama_moe::slot_manager::evict_policy::lrfu) ++n_lrfu;
+                }
+                layers_dist = format("，按层覆盖 %zu 层（其中 %zu 层 lfu，%zu 层 lrfu）",
+                                     evict_layers.size(), n_lfu, n_lrfu);
             }
-            moe_log("evict-policy: 全局 %s%s", name(evict).c_str(), layers_dist.c_str());
+            moe_log("evict-policy: 全局 %s%s%s", name(evict).c_str(),
+                    (env.evict_raw.empty() && evict.first == llama_moe::slot_manager::evict_policy::lrfu) ? " [auto W<=128]" : "",
+                    layers_dist.c_str());
         }
         const size_t layer_ix = (size_t) (&st - layers.data());
         const auto override_it = evict_layers.find((int32_t) layer_ix);
@@ -443,7 +503,6 @@ int32_t llama_moe_slot_runtime::impl::claim_slot_in_window(layer_state & st, int
 
     int32_t slot = st.first_free_slot(from, hi, true, expert);
     if (slot < 0) {
-        uint64_t oldest = UINT64_MAX;
         for (int32_t cand = from; cand < hi; ++cand) {
             if (!st.window_slot_backed(cand) || st.slot_to_expert[(size_t) cand] < 0) {
                 continue;
@@ -451,9 +510,11 @@ int32_t llama_moe_slot_runtime::impl::claim_slot_in_window(layer_state & st, int
             const int32_t resident = st.slot_to_expert[(size_t) cand];
             if (resident >= 0 && (st.protected_experts[(size_t) resident] ||
                                   st.pinned_experts[(size_t) resident])) continue;
+            const bool c_fresh = (size_t) cand < st.slot_pf_fresh.size() && st.slot_pf_fresh[(size_t) cand];
+            const bool s_fresh = slot >= 0 && (size_t) slot < st.slot_pf_fresh.size() && st.slot_pf_fresh[(size_t) slot];
             if (slot < 0 || (st.preferred_slot(cand, expert) != st.preferred_slot(slot, expert)
-                    ? st.preferred_slot(cand, expert) : st.slot_age[(size_t) cand] < oldest)) {
-                oldest = st.slot_age[(size_t) cand];
+                    ? st.preferred_slot(cand, expert)
+                    : (c_fresh != s_fresh ? !c_fresh : st.unmanaged_evict_better(cand, slot)))) {
                 slot = cand;
             }
         }

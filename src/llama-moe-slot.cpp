@@ -2322,6 +2322,12 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                 }
                 std::memset(seen_ptr, 0, (size_t) pimpl->n_expert);
                 int n_unique = 0;
+                const int32_t n_used_s2 = (int32_t) pimpl->model.hparams.n_expert_used;
+                if (managed) {
+                    st.manager->begin_step((int32_t) n_rows);
+                } else if (st.unmanaged_evict_policy == llama_moe::slot_manager::evict_policy::lrfu) {
+                    st.unmanaged_lrfu.begin_step((int32_t) n_rows);
+                }
                 for (size_t step = 0; step < count; ++step) {
                     const size_t i = track_spec_rows ? (count - 1 - step) : step;
                     const int32_t e = log_ids[i];
@@ -2337,9 +2343,10 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                     if (pimpl->chunk_paging && slot >= 0) {
                         pimpl->chunk_paging_touch((int32_t) il, slot);
                     }
+                    const int32_t rank = n_used_s2 > 0 ? (int32_t) (i % (size_t) n_used_s2) : -1;
                     if (managed) {
                         bool pf_fresh_hit = false;
-                        st.manager->touch(e, &pf_fresh_hit);
+                        st.manager->touch(e, &pf_fresh_hit, rank);
                         if (pf_fresh_hit) {
                             ++pimpl->step_telemetry.pf_used;
                         }
@@ -2350,6 +2357,9 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                             ++pimpl->step_telemetry.pf_used;
                         }
                         st.slot_age[(size_t) slot] = st.touch_age();
+                        if (st.unmanaged_evict_policy == llama_moe::slot_manager::evict_policy::lrfu) {
+                            st.unmanaged_lrfu.touch(e, rank);
+                        }
                     }
                 }
                 st.stage2_miss_streak = 0;
@@ -3633,7 +3643,6 @@ void llama_moe_slot_runtime::impl::process_build_pending(
             // 两轮挑选：第一轮只考虑「预测下一步不会用」的条目（keep[]==0），
             // 第二轮才放宽。这样预测会用的条目能多留一步 —— 零 I/O 成本的收益。
             for (int pass = 0; pass < 2 && slot < 0; ++pass) {
-                uint64_t oldest = UINT64_MAX;
                 for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
                     if (window_mode && !state.window_slot_backed(candidate)) continue;
                     const int32_t resident = state.slot_to_expert[candidate];
@@ -3652,8 +3661,7 @@ void llama_moe_slot_runtime::impl::process_build_pending(
                         continue;   // 预测下一步要用，先不动它
                     }
                     if (!requested[resident] && (slot < 0 || (window_mode && state.preferred_slot(candidate, expert) != state.preferred_slot(slot, expert)
-                            ? state.preferred_slot(candidate, expert) : state.slot_age[candidate] < oldest))) {
-                        oldest = state.slot_age[candidate];
+                            ? state.preferred_slot(candidate, expert) : state.unmanaged_evict_better(candidate, slot)))) {
                         slot = candidate;
                     }
                 }
@@ -3841,8 +3849,8 @@ void llama_moe_slot_runtime::impl::process_post_install_paging(
 
 void llama_moe_slot_runtime::impl::process_finish_window_layer(
         int layer, layer_state & state, bool window_mode, bool managed,
-        const std::array<uint8_t, 512> * exp_min_row, int n_unique, bool shared_decode,
-        int32_t eff_pf_depth, size_t io_needed_count,
+        const std::array<uint8_t, 512> * exp_min_row, int n_unique, int32_t n_rows, int32_t n_used,
+        bool shared_decode, int32_t eff_pf_depth, size_t io_needed_count,
         const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock) {
     const auto & experts = state.scratch_experts;
     const auto & slots = state.scratch_slots;
@@ -3865,14 +3873,22 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
     bool any_pf_promoted = false;
     bool any_pf_fresh_used = false;
     uint32_t layer_pf_fresh_hits = 0;
+    if (window_mode) {
+        if (managed) {
+            state.manager->begin_step(n_rows);
+        } else if (!shared_decode && state.unmanaged_evict_policy == llama_moe::slot_manager::evict_policy::lrfu) {
+            state.unmanaged_lrfu.begin_step(n_rows);
+        }
+    }
     for (size_t step = 0; step < count; ++step) {
         const size_t i = exp_min_row ? (count - 1 - step) : step;
         if (slots[i] < 0) {
             throw std::runtime_error("MoE expert was not installed");
         }
+        const int32_t rank = n_used > 0 ? (int32_t) (i % (size_t) n_used) : -1;
         if (managed) {
             bool pf_fresh_hit = false;
-            const bool promoted = state.manager->touch(experts[i], &pf_fresh_hit);
+            const bool promoted = state.manager->touch(experts[i], &pf_fresh_hit, rank);
             if (pf_fresh_hit) {
                 any_pf_fresh_used = true;
                 ++layer_pf_fresh_hits;
@@ -3894,6 +3910,9 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
                 legacy_pf_used.fetch_add(1, std::memory_order_relaxed);
             }
             state.slot_age[(size_t) slots[i]] = state.touch_age();
+            if (window_mode && state.unmanaged_evict_policy == llama_moe::slot_manager::evict_policy::lrfu) {
+                state.unmanaged_lrfu.touch(experts[i], rank);
+            }
         }
         // 诊断：这个专家来自预读区吗？预读区每步重填，所以它**用完就没了** ——
         // 下次再需要就得重读。理想情况应该把它升格到缓存区。
@@ -4697,7 +4716,7 @@ void llama_moe_slot_runtime::process(
         }
     }
     pimpl->process_finish_window_layer(layer, state, window_mode, managed, exp_min_row, n_unique,
-        shared_decode != nullptr, eff_pf_depth, io_needed_count, trace_context, process_lock);
+        n_rows, n_used, shared_decode != nullptr, eff_pf_depth, io_needed_count, trace_context, process_lock);
     if (!pending.empty()) {
         pimpl->process_accumulate_pending_runs(state);
     }
