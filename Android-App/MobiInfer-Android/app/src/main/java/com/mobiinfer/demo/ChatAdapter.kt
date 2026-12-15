@@ -528,10 +528,9 @@ class ChatAdapter(
                 btnSuggestion2.setIconResource(R.drawable.ic_image)
             }
             val s1 = ctx.getString(R.string.suggestion_1_prompt)
-            val s2 = btnSuggestion2.text.toString()
             btnSuggestion1.setOnClickListener { onSuggestionClick?.invoke(s1) }
             if (item.isTextOnly) {
-                btnSuggestion2.setOnClickListener { onSuggestionClick?.invoke(s2) }
+                btnSuggestion2.setOnClickListener { onSuggestionClick?.invoke(ctx.getString(R.string.suggestion_text_prompt)) }
             } else {
                 btnSuggestion2.setOnClickListener { onSuggestionImageClick?.invoke() }
             }
