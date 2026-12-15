@@ -2,6 +2,7 @@
 // stats/logging, public API forwarding, map_custom callbacks, and process().
 
 #include "llama-moe-slot-impl.h"
+#include "llama-moe-prefill-io.h"
 
 using namespace llama_moe_detail;
 
@@ -2857,7 +2858,7 @@ void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t
             pf_ema_htp_ns = (pf_ema_htp_ns <= 0.0)
                 ? htp_dt
                 : (0.6 * pf_ema_htp_ns + 0.4 * htp_dt);
-        } else if (layer == first_moe_layer || pf_prev_nrows != n_rows) {
+        } else if (pf_prev_nrows != n_rows) {
             pf_ema_htp_ns = 0.0;
         }
     } else if (!window_mode && pf_shared_routes_active && layer == first_moe_layer) {
@@ -3333,6 +3334,20 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
             }
         }
 
+        // Chain Layer L+1 BEFORE waiting on Layer L so early-finishing moe-io threads
+        // immediately work-steal Layer L+1 on the opposite bank ((L+1)%2 != L%2) and
+        // the worker transitions L -> L+1 with zero sleep/wake bubble.
+        if (next_target >= 0 && !next_req.empty()) {
+            prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
+            prefill_pf_next_target = next_target;
+            prefill_pf_next_req = std::move(next_req);
+            prefill_pf_busy = true;
+            prefill_pf_has_state.store(true, std::memory_order_release);
+        } else {
+            prefill_pf_next_target = -1;
+            prefill_pf_next_req.clear();
+        }
+
         prefill_pf_cv.notify_one();
 
         if (!bp.complete) {
@@ -3345,7 +3360,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     }
 
     // Defensive fallback if any requested expert failed on the worker thread.
-    // Run BEFORE chaining next_target so the worker never races with fallback_missing.
+    // Safe while next_target runs on the opposite bank ((L+1)%2 != L%2).
     std::vector<llama_moe_slot_runtime::impl::pending_install> fallback_missing;
     for (int32_t e = 0; e < n_expert; ++e) {
         if (requested[(size_t) e] && !bp.ready[(size_t) e].load(std::memory_order_acquire)) {
@@ -3354,20 +3369,6 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
     }
     if (!fallback_missing.empty()) {
         install_pending(state, fallback_missing, /*window_mode=*/false, &bp);
-    }
-
-    if (next_target >= 0 && !next_req.empty()) {
-        std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-        prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
-        prefill_pf_next_target = next_target;
-        prefill_pf_next_req = std::move(next_req);
-        prefill_pf_busy = true;
-        prefill_pf_has_state.store(true, std::memory_order_release);
-        prefill_pf_cv.notify_one();
-    } else {
-        std::lock_guard<std::mutex> lk(prefill_pf_mtx);
-        prefill_pf_next_target = -1;
-        prefill_pf_next_req.clear();
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -3380,7 +3381,8 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
 
     if (layer == last_prefill_layer && n_rows > 8) {
         const int64_t wp = prefill_pf_wait_ns.exchange(0, std::memory_order_relaxed);
-        moe_log("prefill-accel-chunk: tok=%d dec_ram_hits=%llu (%.1f MiB) pf_submitted=%llu pf_hits=%llu wait_pf=%.1fms htp_ema=%.2fms npe_ema=%.3fms",
+        const auto io_tel = llama_moe::prefill_io::take_chunk_io_telemetry();
+        moe_log("prefill-accel-chunk: tok=%d dec_ram_hits=%llu (%.1f MiB) pf_submitted=%llu pf_hits=%llu wait_pf=%.1fms htp_ema=%.2fms npe_ema=%.3fms io_runs=%llu io_exp=%llu io_min=%.1fms io_max=%.1fms steals=%llu",
                 n_rows,
                 (unsigned long long) prefill_ram_hits.load(std::memory_order_relaxed),
                 (double) prefill_ram_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
@@ -3388,7 +3390,12 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
                 (unsigned long long) prefill_pf_hits.load(std::memory_order_relaxed),
                 (double) wp / 1e6,
                 pf_ema_htp_ns / 1e6,
-                (double) pf_ema_ns_per_exp.load(std::memory_order_relaxed) / 1e6);
+                (double) pf_ema_ns_per_exp.load(std::memory_order_relaxed) / 1e6,
+                (unsigned long long) io_tel.runs,
+                (unsigned long long) io_tel.experts,
+                (double) io_tel.min_ns_sum / 1e6,
+                (double) io_tel.max_ns_sum / 1e6,
+                (unsigned long long) io_tel.steals);
     }
 
     if (!state.dec_overlaps_prefill && (prefill_warm_enabled || need_ram_cache_warm) && prefill_warm_rows() > 0) {
