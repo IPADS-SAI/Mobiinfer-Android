@@ -401,6 +401,7 @@ static bool fuse_mul_mat_id_slab_nx(const ggml_hexagon_session * sess, htp_opnod
     const bool slab_n = cur.opcode == HTP_OP_MUL_MAT_ID_SLAB_N;
     if (prev.opcode != cur.opcode ||
         (!chunks && !slab_n && cur.opcode != HTP_OP_MUL_MAT_ID_SLAB)) return false;
+    if (prev.params[0] != cur.params[0]) return false;
     if (!ggml_hexagon_slab_nx_fuse_enabled()) return false;
     if (slab_n) {
         // Multi-peer slab-N NX: K peers per family -> 2*K + 2 inputs (K = 2..4 fits HTP_OP_MAX_INPUTS=10).

@@ -1420,6 +1420,7 @@ struct llama_moe_slot_runtime::impl {
     moe_io_pool io_pool;
     moe_io_pool warm_pool{4};
     moe_io_pool ram_hit_pool{4};
+    moe_io_pool decode_split_driver{1};
 
     struct install_timing {
         int n = 0;
@@ -2064,6 +2065,35 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> experts;
         std::vector<int32_t> full_slots;
     };
+
+    struct decode_phase_b_state {
+        bool active = false;
+        bool has_b = false;
+        bool async_launched = false;
+        bool managed = false;
+        bool paging_evicted = false;
+        bool has_exp_min_row = false;
+        int32_t n_rows = 0;
+        int32_t n_used = 0;
+        int32_t n_unique = 0;
+        int32_t resident_at_lookup = 0;
+        int32_t alloc_lo = 0;
+        int32_t alloc_hi = 0;
+        int32_t eff_pf_depth = 0;
+        size_t  io_needed_count = 0;
+        int64_t io_begin_ns = 0;
+        int64_t io_done_ns = 0;
+        std::array<uint8_t, 512> exp_min_row{};
+        moe_handoff_context trace_context{};
+        io_trace_payload needed_trace{};
+        std::vector<llama_moe::io_admission::key> io_needed_copy;
+        std::vector<pending_install> pending;
+        std::vector<int32_t> joined_experts;
+        std::vector<uint8_t> is_miss;
+        std::vector<int32_t> ids_b;
+        install_timing timing{};
+        std::exception_ptr io_err;
+    };
     install_timing install_pending_shared_pf(
             layer_state & state, const std::vector<pending_install> & pending,
             bank_pf_state * pf_ready_dst);
@@ -2367,6 +2397,21 @@ struct llama_moe_slot_runtime::impl {
     std::vector<uint8_t> prefill_pf_done_mask;
     bank_pf_state bank_pf[2];
     std::vector<prefill_phase_b_state> phase_b_states;
+    std::vector<decode_phase_b_state> decode_split_states;
+    int active_decode_split_layer = -1;
+    std::atomic<uint64_t> decode_split_layers_total{0};
+    std::atomic<uint64_t> decode_split_layers_split{0};
+    std::atomic<uint64_t> decode_split_layers_all_hit{0};
+    std::atomic<uint64_t> decode_split_layers_all_miss{0};
+    std::atomic<uint64_t> decode_split_phase_a_slots{0};
+    std::atomic<uint64_t> decode_split_phase_b_slots{0};
+    std::atomic<int64_t>  decode_split_io_ns{0};
+    std::atomic<int64_t>  decode_split_wait_b_ns{0};
+    std::atomic<int64_t>  decode_split_hidden_ns{0};
+    bool decode_split_layer_enabled(int layer, int n_rows) const;
+    size_t layer_expert_bytes(const layer_state & st) const;
+    void abort_decode_split_layer(int layer);
+    void abort_all_decode_split();
     std::atomic<uint64_t> prefill_ram_hits{0};
     std::atomic<uint64_t> prefill_ram_bytes{0};
     std::atomic<uint64_t> prefill_pf_submitted{0};

@@ -428,6 +428,17 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     }
     cfg.dsp_slot_map_stage2_warm_promote = parse_bool_with_android_prop(
             "debug.mobiinfer.moe_dsp_stage2_warm_promote", "LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE", false);
+    {
+        const char * raw_split = std::getenv("LLAMA_MOE_DECODE_SPLIT_OVERLAP");
+#if defined(__ANDROID__)
+        char prop_val[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.mobiinfer.moe_decode_split_overlap", prop_val);
+        if (prop_val[0]) {
+            raw_split = prop_val;
+        }
+#endif
+        cfg.decode_split_overlap = llama_moe::decode_split::parse_mode(raw_split);
+    }
 
     // 2. Prefill & Shared Pool
     cfg.prefill_prefetch    = flag("LLAMA_MOE_PREFILL_PREFETCH", false);

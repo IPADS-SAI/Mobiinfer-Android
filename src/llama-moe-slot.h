@@ -23,6 +23,7 @@ public:
     bool lookahead_prefetch_enabled() const;
     bool prefill_prefetch_enabled() const;
     bool prefill_split_overlap_enabled() const;
+    bool decode_split_overlap_enabled(int layer, int n_rows) const;
     bool prefill_cache_warmed() const;
     void prefetch_first_layer(int n_rows);
     int  lookahead_prefetch_depth() const;
@@ -143,6 +144,12 @@ public:
     ggml_tensor * build_prefill_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
                                         ggml_tensor * dep, int layer);
     void process_prefill_phase_b(int layer, ggml_tensor * ids_b);
+    ggml_tensor * build_decode_phase_a(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
+    ggml_tensor * build_decode_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
+                                       ggml_tensor * dep, int layer);
+    void process_decode_phase_a(int layer, const ggml_tensor * expert_ids, ggml_tensor * ids_a,
+                                const ggml_tensor * lookahead_pred = nullptr);
+    void process_decode_phase_b(int layer, ggml_tensor * ids_b);
     /// 末尾保留多少个位置用于「延后读取」。0 = 关闭 A2。
     int  matmul_split() const;
 
@@ -207,6 +214,26 @@ private:
         int nth,
         void * userdata);
     static void map_custom_prefill_b(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_decode_a(
+        ggml_tensor * dst,
+        const ggml_tensor * src,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_decode_a_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_decode_b(
         ggml_tensor * dst,
         const ggml_tensor * a,
         const ggml_tensor * b,

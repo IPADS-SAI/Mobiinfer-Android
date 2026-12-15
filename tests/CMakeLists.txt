@@ -422,6 +422,17 @@ target_link_libraries(test-moe-prefill-scatter PRIVATE ggml)
 llama_test(test-moe-prefill-scatter)
 set_tests_properties(test-moe-prefill-scatter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
+add_executable(test-moe-decode-split test-moe-decode-split.cpp ../src/llama-moe-env.cpp)
+target_include_directories(test-moe-decode-split PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-decode-split PRIVATE ggml)
+target_compile_features(test-moe-decode-split PRIVATE cxx_std_17)
+llama_test(test-moe-decode-split)
+set_tests_properties(test-moe-decode-split PROPERTIES TIMEOUT 30)
+
 # R4a 随机差分 + 系统化失败注入 + 8 线程并发 batch + 调用方边界约定。
 # 纯 host（固定 seed；TIMEOUT 60s 兜住并发死锁）。
 add_executable(test-moe-prefetch-merge-fuzz test-moe-prefetch-merge-fuzz.cpp)
