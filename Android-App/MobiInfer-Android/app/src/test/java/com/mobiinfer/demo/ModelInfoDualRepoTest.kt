@@ -45,7 +45,8 @@ class ModelInfoDualRepoTest {
         assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q3k.draftFileName)
         assertEquals("01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d", q3k.draftSha256)
         assertTrue(q3k.draftOptionalForInference)
-        assertEquals(28_185_060_621L, q3k.totalBytes)
+        assertEquals(28_446_475_490L, q3k.totalBytes)
+        assertEquals("2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc", q3k.expertsManifestSha256)
 
         val q4k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
         assertEquals("Qwen4-35B-A3B (Q4_K, NPU)", q4k.displayName)
