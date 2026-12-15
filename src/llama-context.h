@@ -62,6 +62,8 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+class llama_memory_recurrent;
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -84,6 +86,10 @@ struct llama_context {
     const llama_cparams & get_cparams() const;
 
     ggml_backend_sched_t get_sched() const;
+
+    bool is_deferred_gdn_commit() const;
+    bool flush_pending_gdn_commit(bool sync_after = false);
+    void reset_gdn_commit_cache();
 
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
@@ -599,6 +605,19 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // Lightweight dedicated scheduler & cached graphs for single-slot deferred-commit GDN replay
+    struct gdn_commit_graph_entry {
+        std::vector<uint8_t> meta;
+        ggml_context_ptr     ctx;
+        ggml_cgraph *        gf = nullptr;
+    };
+    ggml_backend_sched_ptr                     gdn_commit_sched;
+    uint64_t                                   gdn_commit_buf_gen = 0;
+    uint32_t                                   gdn_commit_last_n  = 0;
+    std::map<uint32_t, gdn_commit_graph_entry> gdn_commit_graphs;
+
+    llama_memory_recurrent * get_memory_recurrent() const;
 
     bool sched_need_reserve = true;
     bool elastic_compute_grown = false;

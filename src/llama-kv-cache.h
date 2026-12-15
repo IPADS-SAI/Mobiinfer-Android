@@ -179,6 +179,7 @@ public:
     uint32_t get_n_stream() const;
     uint32_t get_used_cells_max_p1() const override;
     uint32_t get_n_kv_alloc() const override { return paged_enabled ? (n_pages_alloc * page_size) : get_size(); }
+    size_t   get_storage_group_count() const { return storage_groups.size(); }
     const std::vector<uint32_t> & get_last_tree_cells() const { return last_tree_cells; }
 
     //

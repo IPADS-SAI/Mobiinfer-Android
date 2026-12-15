@@ -901,6 +901,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_moe_hmx_pipeline = 1;
     int cfg_dflash_sel_cpu = qwen4 ? 1 : 0;
     int cfg_ctx_checkpoints = 1;
+    bool config_had_ctx_checkpoints = false;
     minicpm47::LayerWindows layer_windows;
     std::string cfg_prewarm;
     bool phase_reuse = true;
@@ -1072,7 +1073,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             const int v = config["kvsnap_max_mb"].get<int>();
             if (v >= 1 && v <= 1024) impl->kvsnap_max_bytes = static_cast<uint64_t>(v) * 1024ULL * 1024ULL;
         }
-        cfg_ctx_checkpoints = config.value("ctx_checkpoints", cfg_ctx_checkpoints);
+        if (config.contains("ctx_checkpoints")) {
+            config_had_ctx_checkpoints = true;
+            cfg_ctx_checkpoints = config.value("ctx_checkpoints", cfg_ctx_checkpoints);
+        }
         if (config.contains("benchmark_prompt_files") && config["benchmark_prompt_files"].is_array()) {
             for (const auto & item : config["benchmark_prompt_files"]) {
                 if (item.is_string() && !item.get<std::string>().empty()) {
@@ -1598,6 +1602,18 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.draft_n_max = resolved_n_max;
     probe.draft_swa = (qwen4 && impl->dspark && spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+    {
+        minicpm47::DraftDefaultsInput dft_dd{};
+        dft_dd.is_dflash    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+        dft_dd.is_dspark    = (spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+        dft_dd.qwen4        = qwen4;
+        dft_dd.qwen35       = qwen35;
+        dft_dd.sage         = sage;
+        dft_dd.is_q2k_layer = is_q2k_layer;
+        probe.ddtree_enabled = has_cfg_spec_ddtree
+            ? cfg_spec_ddtree
+            : minicpm47::default_spec_ddtree_enabled(dft_dd, low_vmem);
+    }
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
     const MoeMemoryPlan plan = moe_plan_memory(probe);
@@ -1685,9 +1701,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
     if (probe.low_ram_slimming) {
-        // Avoid retaining 64-140 MiB of serialized GDN recurrent state in the server
-        // prompt cache under tight 4-7.5 GB budgets.
+        // Avoid retaining 63-140 MiB of serialized GDN recurrent state in the server
+        // prompt cache or per-slot context checkpoints under tight 4-7.5 GB budgets.
         p.cache_ram_mib = 0;
+        if (!config_had_ctx_checkpoints) {
+            p.n_ctx_checkpoints = 0;
+        }
     }
     p.n_parallel = 1;
     p.n_gpu_layers = 99;
@@ -1809,6 +1828,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
                 set_default_env("LLAMA_Q4_FUSED_RS_VERIFY", "2");
                 set_default_env("LLAMA_Q4_RS_HOST_BUFFER", "1");
                 set_default_env("LLAMA_Q4_TARGET_SYNC_SCOPE", "3");
+                if (probe.low_ram_slimming && p.speculative.draft.n_max >= 2 && !p.speculative.draft.ddtree_enabled) {
+                    set_default_env("LLAMA_GDN_DEFERRED_COMMIT", "1");
+                }
+                apply_debug_env_override(env, "debug.mobiinfer.gdn_deferred_commit", "LLAMA_GDN_DEFERRED_COMMIT");
             }
             if ((spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
                  spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&

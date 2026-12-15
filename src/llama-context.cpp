@@ -556,6 +556,7 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    reset_gdn_commit_cache();
     if (!kv_pressure.idle_file_path.empty()) {
         std::remove(kv_pressure.idle_file_path.c_str());
         kv_pressure.idle_file_path.clear();
@@ -1021,6 +1022,9 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
+    if (gdn_commit_sched) {
+        ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    }
     if (!sched) {
         return;
     }
@@ -2101,7 +2105,197 @@ void llama_context::graph_cache_activate(int idx) {
     active_graph_slot = idx;
 }
 
+llama_memory_recurrent * llama_context::get_memory_recurrent() const {
+    if (!memory) {
+        return nullptr;
+    }
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return hyb->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(memory.get());
+}
+
+bool llama_context::is_deferred_gdn_commit() const {
+    auto * mem_recr = get_memory_recurrent();
+    return mem_recr != nullptr && mem_recr->is_deferred_gdn_commit();
+}
+
+void llama_context::reset_gdn_commit_cache() {
+    if (gdn_commit_sched) {
+        ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    }
+    gdn_commit_graphs.clear();
+    gdn_commit_sched.reset();
+    gdn_commit_buf_gen = 0;
+    gdn_commit_last_n  = 0;
+}
+
+bool llama_context::flush_pending_gdn_commit(bool sync_after) {
+    GGML_UNUSED(sync_after);
+    auto * mem_recr = get_memory_recurrent();
+    if (!mem_recr || !mem_recr->has_pending_gdn_commit()) {
+        return true;
+    }
+
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
+    const uint32_t n_commit = mem_recr->get_pending_gdn_commit_tokens();
+    const uint32_t max_commit = mem_recr->n_rs_seq + 1u;
+    if (n_commit == 0 || n_commit > max_commit) {
+        LLAMA_LOG_ERROR("%s: invalid pending GDN commit token count %u (max=%u)\n",
+                __func__, n_commit, max_commit);
+        mem_recr->clear_pending_gdn_commit();
+        return false;
+    }
+
+    const auto & hparams = model.hparams;
+    const int64_t head_k_dim  = hparams.ssm_d_state;
+    const int64_t head_v_dim  = hparams.ssm_d_state;
+    const int64_t num_k_heads = hparams.ssm_n_group;
+    const int64_t num_v_heads = hparams.ssm_dt_rank;
+    const int64_t D           = head_v_dim * head_v_dim * num_v_heads;
+
+    // Rebuild the lightweight commit graph cleanly whenever n_commit changes so
+    // ggml_backend_sched_reset + alloc_graph never sees stale compute node->buffer pointers.
+    auto build_commit_entry = [&](uint32_t n_tok) -> std::unique_ptr<gdn_commit_graph_entry> {
+        size_t n_recr_layers = 0;
+        for (const auto * s : mem_recr->s_l) {
+            if (s != nullptr) {
+                ++n_recr_layers;
+            }
+        }
+        if (n_recr_layers == 0) {
+            return nullptr;
+        }
+
+        const size_t max_nodes = std::max<size_t>(512, n_recr_layers * 16 + 64);
+        auto entry = std::make_unique<gdn_commit_graph_entry>();
+        entry->meta.resize(ggml_tensor_overhead() * (n_recr_layers * 20 + 32) + ggml_graph_overhead_custom(max_nodes, false));
+
+        ggml_init_params init_params = {
+            /*.mem_size   =*/ entry->meta.size(),
+            /*.mem_buffer =*/ entry->meta.data(),
+            /*.no_alloc   =*/ true,
+        };
+        entry->ctx.reset(ggml_init(init_params));
+        if (!entry->ctx) {
+            return nullptr;
+        }
+
+        ggml_context * ctx0 = entry->ctx.get();
+        entry->gf = ggml_new_graph_custom(ctx0, max_nodes, false);
+
+        const size_t attn_bytes = (size_t) head_v_dim * (size_t) num_v_heads * (size_t) n_tok * sizeof(float);
+        const bool need_repeat = (num_k_heads != num_v_heads) && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch);
+
+        for (size_t il = 0; il < mem_recr->s_l.size(); ++il) {
+            ggml_tensor * sl = mem_recr->s_l[il];
+            if (sl == nullptr) {
+                continue;
+            }
+            ggml_tensor * tk = mem_recr->s_tape_k_l[il];
+            ggml_tensor * tv = mem_recr->s_tape_v_l[il];
+            ggml_tensor * tg = mem_recr->s_tape_g_l[il];
+            ggml_tensor * tb = mem_recr->s_tape_b_l[il];
+            if (!tk || !tv || !tg || !tb) {
+                return nullptr;
+            }
+
+            ggml_tensor * k_raw = ggml_view_4d(ctx0, tk, head_k_dim, num_k_heads, n_tok, 1,
+                    tk->nb[1], tk->nb[2], tk->nb[3], 0);
+            // Emit distinct Q/K L2_NORM nodes (both from k_raw) so HTP fuse_l2_gdn fuses
+            // identically to verify (Q only affects discarded attn_out; state S depends only on K,V,G,B).
+            ggml_tensor * q_norm = ggml_l2_norm(ctx0, k_raw, hparams.f_norm_rms_eps);
+            ggml_tensor * k_norm = ggml_l2_norm(ctx0, k_raw, hparams.f_norm_rms_eps);
+            if (need_repeat) {
+                q_norm = ggml_repeat_4d(ctx0, q_norm, head_k_dim, num_v_heads, n_tok, 1);
+                k_norm = ggml_repeat_4d(ctx0, k_norm, head_k_dim, num_v_heads, n_tok, 1);
+            }
+
+            ggml_tensor * v_sl = ggml_view_4d(ctx0, tv, head_v_dim, num_v_heads, n_tok, 1,
+                    tv->nb[1], tv->nb[2], tv->nb[3], 0);
+            ggml_tensor * g_sl = ggml_view_4d(ctx0, tg, 1, num_v_heads, n_tok, 1,
+                    tg->nb[1], tg->nb[2], tg->nb[3], 0);
+            ggml_tensor * b_sl = ggml_view_4d(ctx0, tb, 1, num_v_heads, n_tok, 1,
+                    tb->nb[1], tb->nb[2], tb->nb[3], 0);
+
+            ggml_tensor * s_in = ggml_reshape_4d(ctx0, sl, head_v_dim, head_v_dim, num_v_heads, 1);
+            ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q_norm, k_norm, v_sl, g_sl, b_sl, s_in, /*K=*/1);
+
+            ggml_tensor * new_s = ggml_view_2d(ctx0, gdn_out, D, 1,
+                    ggml_row_size(gdn_out->type, D), attn_bytes);
+            ggml_tensor * dst_s = ggml_view_2d(ctx0, sl, D, 1, sl->nb[1], 0);
+            ggml_build_forward_expand(entry->gf, ggml_cpy(ctx0, new_s, dst_s));
+        }
+
+        return entry;
+    };
+
+    const uint64_t cur_buf_gen = mem_recr->buffer_generation();
+    if (!gdn_commit_sched || gdn_commit_buf_gen != cur_buf_gen) {
+        reset_gdn_commit_cache();
+        gdn_commit_sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                1024, /*parallel=*/ false, /*op_offload=*/ false));
+        if (!gdn_commit_sched) {
+            LLAMA_LOG_ERROR("%s: failed to create gdn_commit_sched\n", __func__);
+            return false;
+        }
+        gdn_commit_buf_gen = cur_buf_gen;
+        auto max_entry = build_commit_entry(max_commit);
+        if (!max_entry || !ggml_backend_sched_reserve(gdn_commit_sched.get(), max_entry->gf)) {
+            LLAMA_LOG_ERROR("%s: failed to reserve gdn_commit_sched (max_commit=%u)\n", __func__, max_commit);
+            reset_gdn_commit_cache();
+            return false;
+        }
+    }
+
+    if (gdn_commit_last_n != n_commit || gdn_commit_graphs.find(n_commit) == gdn_commit_graphs.end()) {
+        auto built = build_commit_entry(n_commit);
+        if (!built) {
+            LLAMA_LOG_ERROR("%s: failed to build GDN commit graph (n_commit=%u)\n", __func__, n_commit);
+            return false;
+        }
+        ggml_backend_sched_reset(gdn_commit_sched.get());
+        if (!ggml_backend_sched_alloc_graph(gdn_commit_sched.get(), built->gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate GDN commit graph (n_commit=%u)\n", __func__, n_commit);
+            gdn_commit_last_n = 0;
+            return false;
+        }
+        gdn_commit_graphs.clear();
+        gdn_commit_graphs.emplace(n_commit, std::move(*built));
+        gdn_commit_last_n = n_commit;
+    }
+    auto * entry = &gdn_commit_graphs.at(n_commit);
+
+    const int n_threads = n_commit > 1 ? cparams.n_threads_batch : cparams.n_threads;
+    ggml_threadpool_t tp = n_commit > 1 ? threadpool_batch : threadpool;
+    if (backend_cpu != nullptr) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (set_threadpool_fn) {
+            set_threadpool_fn(backend_cpu, tp);
+        }
+    }
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    const ggml_status status = ggml_backend_sched_graph_compute_async(gdn_commit_sched.get(), entry->gf);
+    ggml_backend_sched_synchronize(gdn_commit_sched.get());
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: GDN commit graph failed with status %d (n_commit=%u)\n", __func__, status, n_commit);
+        return false;
+    }
+
+    mem_recr->clear_pending_gdn_commit();
+    return true;
+}
+
 void llama_context::graph_cache_invalidate() {
+    reset_gdn_commit_cache();
     if (graph_cache.empty()) {
         return;
     }
@@ -2117,6 +2311,7 @@ void llama_context::graph_cache_invalidate() {
 }
 
 void llama_context::graph_cache_clear() {
+    reset_gdn_commit_cache();
     if (!graph_cache.empty()) {
         if (active_graph_slot != 0 && sched) {
             graph_cache_activate(0);
@@ -3001,6 +3196,11 @@ int llama_context::decode_apply_tree_verify(const decode_tree_verify & armed, co
         return -1;
     }
     if ((llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model)) &&
+            is_deferred_gdn_commit()) {
+        LLAMA_LOG_ERROR("decode: tree verify is incompatible with LLAMA_GDN_DEFERRED_COMMIT=1\n");
+        return -1;
+    }
+    if ((llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model)) &&
             (uint32_t) armed_tree_n > cparams.n_rs_seq + 1u) {
         LLAMA_LOG_ERROR("decode: hybrid/recurrent tree verify armed for %u nodes exceeds n_rs_seq+1=%u\n",
                 (unsigned) armed_tree_n, cparams.n_rs_seq + 1u);
@@ -3231,6 +3431,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
     int64_t n_tokens_prev  = 0;
 
     do {
+        if (!flush_pending_gdn_commit()) {
+            return -3;
+        }
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3284,6 +3487,9 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 }
 
 int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status) {
+    if (auto * mem_recr = get_memory_recurrent()) {
+        mem_recr->clear_pending_gdn_commit();
+    }
     // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
     llama_pos pos_min[LLAMA_MAX_SEQ];
     for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -5485,6 +5691,9 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
         if (!ensure_kv_resident_from_idle_offload()) {
             throw std::runtime_error("failed to restore idle-offloaded KV state before state_write");
         }
+        if (!flush_pending_gdn_commit(/*sync_after=*/ true)) {
+            throw std::runtime_error("failed to flush deferred GDN state before state_write");
+        }
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
     }
@@ -5531,6 +5740,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     if (memory) {
         if (!ensure_kv_resident_from_idle_offload()) {
             throw std::runtime_error("failed to restore idle-offloaded KV state before state_seq_write");
+        }
+        if (!flush_pending_gdn_commit(/*sync_after=*/ true)) {
+            throw std::runtime_error("failed to flush deferred GDN state before state_seq_write");
         }
         memory->state_write(io, seq_id, flags);
     }
@@ -6000,6 +6212,10 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+bool llama_memory_is_deferred_gdn_commit(const llama_context * ctx) {
+    return ctx != nullptr && ctx->is_deferred_gdn_commit();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

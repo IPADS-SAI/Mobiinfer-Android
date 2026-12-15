@@ -1214,17 +1214,18 @@ struct ggml_hexagon_shared_buffer {
         this->mem  = nullptr;
     }
 
-    ggml_hexagon_shared_buffer(ggml_hexagon_session * sess, size_t size, bool pinned = false) {
+    ggml_hexagon_shared_buffer(ggml_hexagon_session * sess, size_t size, bool pinned = false, bool allow_extended = true) {
         this->sess     = sess;
         this->mapped   = false;
         this->pinned   = pinned;
         this->extended = false;
         this->req_size = size;
+        this->use_32bit_mapping = !allow_extended;
 
         // Size adjustment inside the buffer class: 4K aligned data size + 4K guard page
         size_t guard_offset = (size + 4095) & ~4095;
         size_t total_size   = guard_offset + 4096;
-        if (!pinned && opt_dma64) {
+        if (!pinned && opt_dma64 && allow_extended) {
             constexpr size_t extended_align = 2 * 1024 * 1024;
             total_size = (total_size + extended_align - 1) & ~(extended_align - 1);
         }
@@ -1234,11 +1235,12 @@ struct ggml_hexagon_shared_buffer {
 
     // Clone constructor for cross-session mapping
     ggml_hexagon_shared_buffer(ggml_hexagon_session * sess, const ggml_hexagon_shared_buffer & other) {
-        this->sess   = sess;
-        this->mem    = other.mem;
-        this->mapped = false;
-        this->pinned = other.pinned;
-        this->extended = other.extended;
+        this->sess              = sess;
+        this->mem               = other.mem;
+        this->mapped            = false;
+        this->pinned            = other.pinned;
+        this->extended          = other.extended;
+        this->use_32bit_mapping = other.use_32bit_mapping;
     }
 
     ~ggml_hexagon_shared_buffer() {
@@ -1253,7 +1255,7 @@ struct ggml_hexagon_fence_buffer : public ggml_hexagon_shared_buffer {
     ggml_backend_buffer   backend_buffer{};
 
     ggml_hexagon_fence_buffer(ggml_hexagon_session * sess, ggml_backend_buffer_type_t buft, size_t size)
-        : ggml_hexagon_shared_buffer(sess, size, false /* pinned */),
+        : ggml_hexagon_shared_buffer(sess, size, false /* pinned */, false /* allow_extended */),
           slot_count(size / HTP_FENCE_SLOT_SIZE),
           slot_head(0) {
         backend_buffer.buft    = buft;
@@ -1675,7 +1677,11 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
         return nullptr;
     }
     try {
-        std::unique_ptr<ggml_hexagon_shared_buffer> sbuf(new ggml_hexagon_shared_buffer(sess, size, false));
+        // Small HTP-HOST buffers (output logits, host compute scratch, small state) do not need
+        // 36-bit extended IOVA; keeping them on 32-bit mapping avoids 2 MiB THP padding waste.
+        constexpr size_t k_small_host_32bit_limit = 2u * 1024u * 1024u;
+        const bool allow_extended = size > k_small_host_32bit_limit;
+        std::unique_ptr<ggml_hexagon_shared_buffer> sbuf(new ggml_hexagon_shared_buffer(sess, size, false, allow_extended));
         ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buffer_type, ggml_backend_hexagon_host_buffer_interface, sbuf.get(), size);
         elastic_map_note_alloc(buffer, sbuf->fd(), sbuf->size(), sbuf->fixed_va);
         sbuf.release();

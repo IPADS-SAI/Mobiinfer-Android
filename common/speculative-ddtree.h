@@ -730,6 +730,9 @@ public:
             return false;
         }
         if (llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) {
+            if (llama_memory_is_deferred_gdn_commit(ctx)) {
+                return false;
+            }
             const uint32_t needed_rs = static_cast<uint32_t>(std::max<int32_t>(1, clamped_rows - 1));
             return llama_n_rs_seq(ctx) >= needed_rs;
         }

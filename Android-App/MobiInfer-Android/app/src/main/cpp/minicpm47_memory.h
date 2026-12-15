@@ -111,6 +111,7 @@ struct MoeMemoryProbe {
     bool shared_pf_dec_pool = false;     // Design A+: zero-copy shared prefill/decode pool + reclaimable delta chunks
     bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
     bool low_ram_slimming = false;       // 100%-lossless low-RAM slimming (u16 elastic compute, compact draft/sched/vocab, 4K paged KV)
+    bool ddtree_enabled = false;         // Tree-verify speculative decoding (disables linear deferred-commit GDN)
 };
 
 // Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-32K).
@@ -492,8 +493,14 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     }
     const int resident_compute_ubatch = elastic_compute_cap > 0 ? elastic_compute_cap : ubatch;
     const int64_t compute_bytes = (int64_t) resident_compute_ubatch * 1237320LL;
+    // Under low_ram_slimming on Qwen4 with speculative draft (n_max >= 2), single-slot
+    // deferred-commit GDN keeps only 1 live FP32 S plane (~60 MiB) + conv (~18.6 MiB) +
+    // replay tape (~4.3 MiB) + commit scratch (~4 MiB) = ~88 MiB instead of 230 MiB (RS=5).
+    // Reserve a conservative 100 MiB (104,857,600 B) for deferred-commit RS.
     const int64_t rs_bytes = probe.is_qwen4
-        ? ((int64_t) std::max(1, eff_draft) * 48234496LL)
+        ? ((probe.low_ram_slimming && eff_draft >= 2 && !probe.ddtree_enabled)
+            ? 104857600LL
+            : ((int64_t) std::max(1, eff_draft) * 48234496LL))
         : 173015040LL;
     int64_t extra_ctx_bytes = 0;
     if (probe.context_size > 4096) {
@@ -551,11 +558,13 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         //   - compacted draft tokenizer tables (~-45 MiB RssAnon)
         //   - DFlash2 draft u32 compute cap (~-30 MiB ION)
         //   - post-upload mmap MADV_DONTNEED (~-30 MiB RssFile)
-        //   Total conservative permanent credit: 185 MiB (193,986,560 B).
-        base_kv_rt_bytes -= 193986560LL;
-        // On-demand paged F16 KV at <=4K context starts with 2 pages (512 tok = ~11 MiB vs 90 MiB).
+        //   - n_ctx_checkpoints=0 + small HTP-HOST/fence 32-bit align (~-55 MiB RssAnon+ION)
+        // Total conservative permanent credit: 220 MiB (230,686,720 B).
+        base_kv_rt_bytes -= 230686720LL;
+        // On-demand paged F16 KV at <=4K context starts with 2 pages (512 tok) consolidated
+        // into 1-2 rpcmem groups per cache (~18 MiB dmabuf vs ~46 MiB 8-group / ~90 MiB full).
         if (probe.kv_paged && probe.context_size <= 4096) {
-            base_kv_rt_bytes -= 78643200LL; // 75 MiB
+            base_kv_rt_bytes -= 99614720LL; // 95 MiB
         }
     }
     const int64_t kv_rt_bytes = base_kv_rt_bytes + extra_ctx_bytes;
