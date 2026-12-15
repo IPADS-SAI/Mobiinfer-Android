@@ -313,6 +313,7 @@ data class ModelInfo(
     val isHybridGdn: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -327,6 +328,7 @@ data class ModelInfo(
     val supportsUltraLongContext: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km"
@@ -347,6 +349,7 @@ data class ModelInfo(
     val supportsThinking: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -469,6 +472,24 @@ data class ModelInfo(
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "98700c472e0e75e786293ffbaf00e06731ee93c078c28988e564dd9e23b0b82e"
+            ),
+            // Qwen4-35B-A3B Q4_K high-precision tier (imatrix Q4_K 40-layer Hexagon
+            // experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+
+            // RAM Snapdragon devices).
+            ModelInfo(
+                id = "qwen4-35b-a3b-q4k",
+                displayName = "Qwen4-35B-A3B (Q4_K, NPU)",
+                descriptionResName = "model_desc_qwen4_q4k",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4k",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
+                draftOptionalForInference = true,
+                totalBytes = 34_737_929_722L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92"
             ),
             // Full Q2_K expert pack uploaded by this project. Text-only bundle:
             // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
