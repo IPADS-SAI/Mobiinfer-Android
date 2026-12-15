@@ -1,16 +1,5 @@
-/*
- * Load-mode parameter round-trip test (C02, C10, C16): compares common/arg.cpp
- * parsing, common_model_params_to_llama() in common/common.cpp, and
- * llama_load_mode string/enum round-trip. Parsing/conversion mismatches fail.
- *
- * From repository root, with configured build directory BUILD (binaries in $BUILD/bin):
- *   BUILD=${BUILD:-../build}
- *   c++ -std=c++17 -Wall -Wextra -DGGML_BACKEND_SHARED -DGGML_SHARED -DGGML_USE_CPU -DLLAMA_SHARED \
- *     -Icommon -Ivendor -Iinclude -Iggml/include tests/test-load-mode-params.cpp \
- *     -o "$BUILD/bin/test-load-mode-params" -Wl,-rpath,"$(realpath "$BUILD/bin")/" -L"$BUILD/bin" \
- *     -lllama-common -lllama -lggml -lggml-cpu -lggml-base -lssl -lcrypto -lpthread -ldl -lm
- *   "$BUILD/bin/test-load-mode-params"
- */
+// Check that CLI parsing, common_model_params_to_llama() and the public
+// load-mode string conversions agree.
 #include "arg.h"
 #include "common.h"
 #include "llama.h"

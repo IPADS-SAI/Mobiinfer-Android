@@ -1,16 +1,5 @@
-// Standalone host regression test for MoE predicted-expert candidate ordering.
-//
-// Build + run (from repository root; host g++ >= C++17, no model/device needed):
-//   g++ -std=c++17 -O2 -Wall -Wextra -o /tmp/test-moe-prefetch-rank-order tests/test-moe-prefetch-rank-order.cpp
-//   /tmp/test-moe-prefetch-rank-order
-//
-// Covers B08 (C03/C09/C17 policy): single-row duplicate retention, multi-row
-// rank-interleaved first-occurrence deduplication, invalid expert IDs, bounded
-// rank budget truncation, block slicing, out-of-slice rejection and steady-state
-// scratch reuse. It calls the production helper in src/llama-moe-config.h; no
-// expansion logic is reimplemented here. The standalone test exercises the pure
-// policy only and does NOT hit llama_moe_slot_runtime::process() (see evidence
-// REPORT for the production-branch coverage gap).
+// Check production candidate ordering, rank limits, block slicing and scratch reuse
+// independently of slot I/O. No model or device is required.
 
 #include "../src/llama-moe-config.h"
 
