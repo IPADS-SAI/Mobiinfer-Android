@@ -195,12 +195,17 @@ void pin_demand_to_non_prime_perf_if_heterogeneous() {
 // Urgent DSP-blocking demand workers (`moe-io`) run at nice=0 and prefer homogeneous
 // non-Prime Performance cores (avoiding Little-core stragglers on 3-tier SoCs), while
 // speculative background prefetch workers (`moe-prefetch`) stay at nice=+4 on Android.
+void moe_set_io_demand_priority(bool enabled) {
+    g_io_demand_priority.store(enabled, std::memory_order_relaxed);
+}
+
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice) {
     const bool is_demand = thread_name && std::strcmp(thread_name, "moe-io") == 0;
-    const int effective_nice = (is_demand && g_io_demand_priority.load(std::memory_order_relaxed)) ? 0 : io_nice;
+    const bool demand_prio = is_demand && g_io_demand_priority.load(std::memory_order_relaxed);
+    const int effective_nice = demand_prio ? 0 : io_nice;
     (void) llama_configure_worker_thread_explicit(thread_name, pin_non_prime, effective_nice);
 #if defined(__linux__)
-    if (is_demand && pin_non_prime) {
+    if (demand_prio && pin_non_prime) {
         pin_demand_to_non_prime_perf_if_heterogeneous();
     }
 #endif
@@ -1747,8 +1752,7 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
             }
             zerocopy_done = true;
         } else {
-            int expected = 0;
-            if (g_o_direct_target_state.compare_exchange_strong(expected, 2, std::memory_order_relaxed)) {
+            if (g_o_direct_target_state.exchange(2, std::memory_order_relaxed) != 2) {
                 moe_log("O_DIRECT direct-to-target: off (errno=%d %s, e.g. VM_PFNMAP/ION); using aligned scratch bounce",
                         fb_errno, fb_errno ? std::strerror(fb_errno) : "unsupported");
             }
@@ -2154,15 +2158,20 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         const int64_t read_ns = now_ns() - read_start;
         stats.pread_ns.fetch_add(read_ns, std::memory_order_relaxed);
         if (!cached && tiled.index && verify_crc_enabled()) {
-            const int64_t crc_start = now_ns();
-            uint32_t checksum = 0;
-            for (size_t i = 0; i < order.size(); ++i) {
-                checksum = llama_moe_expert_crc32(checksum, packed_iov[i].iov_base, packed_iov[i].iov_len);
-            }
-            stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
-            stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
-            if (checksum != tiled.index->checksums.at((size_t) expert_pos)) {
-                throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d", tiled.path.c_str(), expert));
+            if (need_crc_verify(state_idx, expert)) {
+                const int64_t crc_start = now_ns();
+                uint32_t checksum = 0;
+                for (size_t i = 0; i < order.size(); ++i) {
+                    checksum = llama_moe_expert_crc32(checksum, packed_iov[i].iov_base, packed_iov[i].iov_len);
+                }
+                stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                if (checksum != tiled.index->checksums.at((size_t) expert_pos)) {
+                    throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d", tiled.path.c_str(), expert));
+                }
+                note_crc_verified(state_idx, expert);
+            } else {
+                stats.crc_skipped.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (verify_slot_enabled() &&
@@ -2452,20 +2461,38 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
         const int packed_fd = tiled_fd_for(*this, layout);
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
         if (tiled.index && verify_crc_enabled()) {
-            const int64_t crc_start = now_ns();
+            uint64_t verified = 0;
+            uint64_t skipped  = 0;
+            int64_t  crc_ns_local = 0;
             for (int e = 0; e < k; ++e) {
+                if (!need_crc_verify(trace_layer, items[e].expert)) {
+                    ++skipped;
+                    continue;
+                }
+                const int64_t crc_start = now_ns();
                 uint32_t checksum = 0;
                 for (int f = 0; f < n_fam; ++f) {
                     const auto & seg = iov[(size_t) e * (size_t) n_fam + (size_t) f];
                     checksum = llama_moe_expert_crc32(checksum, seg.iov_base, seg.iov_len);
                 }
+                crc_ns_local += now_ns() - crc_start;
                 if (checksum != tiled.index->checksums.at((size_t) (pos0 + e))) {
+                    stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                    stats.crc_reads.fetch_add(verified + 1, std::memory_order_relaxed);
+                    if (skipped) stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
                     throw std::runtime_error(format("MoE expert CRC mismatch: %s, expert %d",
                                                     tiled.path.c_str(), items[e].expert));
                 }
+                note_crc_verified(trace_layer, items[e].expert);
+                ++verified;
             }
-            stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
-            stats.crc_reads.fetch_add((uint64_t) k, std::memory_order_relaxed);
+            if (verified) {
+                stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(verified, std::memory_order_relaxed);
+            }
+            if (skipped) {
+                stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
+            }
         }
 #if defined(__linux__)
         if (window_mode && env.drop_cached_expert_pages) {
@@ -2722,21 +2749,39 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
         }
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
         if (tiled.index && verify_crc_enabled()) {
-            const int64_t crc_start = now_ns();
+            uint64_t verified = 0;
+            uint64_t skipped  = 0;
+            int64_t  crc_ns_local = 0;
             for (int j = 0; j < u.count; ++j) {
+                const auto & it = items[(size_t) order[(size_t) (u.first + j)]];
+                if (!need_crc_verify(trace_layer, it.expert)) {
+                    ++skipped;
+                    continue;
+                }
+                const int64_t crc_start = now_ns();
                 uint32_t checksum = 0;
                 for (int f = 0; f < n_fam; ++f) {
                     const auto & seg = iov[(size_t) j * (size_t) n_fam + (size_t) f];
                     checksum = llama_moe_expert_crc32(checksum, seg.iov_base, seg.iov_len);
                 }
+                crc_ns_local += now_ns() - crc_start;
                 if (checksum != tiled.index->checksums.at((size_t) (pos0 + j))) {
-                    const auto & it = items[(size_t) order[(size_t) (u.first + j)]];
+                    stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                    stats.crc_reads.fetch_add(verified + 1, std::memory_order_relaxed);
+                    if (skipped) stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
                     throw std::runtime_error(format("MoE expert CRC mismatch (prefetch merged): %s, expert %d",
                                                     tiled.path.c_str(), it.expert));
                 }
+                note_crc_verified(trace_layer, it.expert);
+                ++verified;
             }
-            stats.crc_ns.fetch_add(now_ns() - crc_start, std::memory_order_relaxed);
-            stats.crc_reads.fetch_add((uint64_t) u.count, std::memory_order_relaxed);
+            if (verified) {
+                stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                stats.crc_reads.fetch_add(verified, std::memory_order_relaxed);
+            }
+            if (skipped) {
+                stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
+            }
         }
 #if defined(__linux__)
         if (window_mode && env.drop_cached_expert_pages) {

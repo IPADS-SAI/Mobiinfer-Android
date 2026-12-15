@@ -7,9 +7,13 @@
 #include "llama-moe-prefetch-schedule.h"
 #include "llama-moe-slot-manager.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
+#include <thread>
 
 static int g_failures = 0;
 
@@ -506,6 +510,92 @@ static void test_high_byte_pack_waste_aware_uncached_cap() {
     EXPECT_EQ(q2_warm.effective_depth(), 0);
 }
 
+static void test_configure_initial_residency_and_zero_pub_guard() {
+    llama_moe::adaptive_lookahead_config cfg{};
+    cfg.enabled = true;
+    cfg.pack_bytes_per_expert = 1064960u;
+    cfg.initial_residency_pct = 15.0; // <= 20% -> tight cap (3/1) immediately from configure()!
+    cfg.severe_waste_min_pub  = 0;    // edge case: must NOT divide by zero when r_pub == 0!
+
+    llama_moe::adaptive_lookahead_controller ctrl;
+    ctrl.configure(16, cfg);
+    EXPECT_EQ(ctrl.effective_uncached_cap(false), 3);
+    EXPECT_EQ(ctrl.effective_uncached_cap(true), 1);
+
+    // 2 decode steps with pf_published == 0 must not divide by zero or corrupt caps.
+    ctrl.observe_decode_step(make_sample(1200, 400, 0, 0, /*res_slots=*/32, 256));
+    ctrl.observe_decode_step(make_sample(1200, 400, 0, 0, /*res_slots=*/32, 256));
+    EXPECT_EQ(ctrl.effective_uncached_cap(false), 3);
+    EXPECT_EQ(ctrl.effective_uncached_cap(true), 1);
+
+    // Re-configuring with fresh config resets last_residency_pct_ cleanly.
+    cfg.initial_residency_pct = 75.0;
+    ctrl.configure(16, cfg);
+    EXPECT_EQ(ctrl.effective_uncached_cap(false), 8);
+    EXPECT_EQ(ctrl.effective_uncached_cap(true), 4);
+}
+
+static void test_phase_b_demand_gate_concurrency_and_unwind() {
+    llama_moe::demand_priority_gate gate;
+
+    // 1. Scoped before wait_managed(): background prefetch blocks during Phase-B
+    //    install_pending(), then wakes immediately when scope exits so a subsequent
+    //    wait_managed() on that prefetch completes with zero deadlock.
+    std::atomic<bool> pf_started{false};
+    std::atomic<bool> pf_passed{false};
+    std::atomic<bool> install_done{false};
+    std::atomic<bool> joined_ready{false};
+
+    std::thread phase_b([&]() {
+        {
+            auto demand_guard = gate.acquire_demand();
+            // Wait briefly for prefetch thread to observe active demand.
+            while (!pf_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            EXPECT_TRUE(!pf_passed.load(std::memory_order_acquire));
+            install_done.store(true, std::memory_order_release);
+        } // demand_guard released BEFORE wait_managed()!
+        while (!joined_ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread prefetch_worker([&]() {
+        pf_started.store(true, std::memory_order_release);
+        const bool ok = gate.wait_if_demand_active();
+        EXPECT_TRUE(ok);
+        EXPECT_TRUE(install_done.load(std::memory_order_acquire));
+        pf_passed.store(true, std::memory_order_release);
+        joined_ready.store(true, std::memory_order_release);
+    });
+
+    phase_b.join();
+    prefetch_worker.join();
+    EXPECT_TRUE(pf_passed.load());
+
+    // 2. Exception unwind inside Phase-B releases demand_guard cleanly.
+    try {
+        auto demand_guard = gate.acquire_demand();
+        throw std::runtime_error("simulated Phase-B UFS error");
+    } catch (const std::runtime_error &) {
+    }
+    EXPECT_TRUE(gate.wait_if_demand_active());
+
+    // 3. Shutdown close() wakes a blocked prefetch worker immediately.
+    auto hold = gate.acquire_demand();
+    std::atomic<bool> woke_false{false};
+    std::thread blocked_pf([&]() {
+        const bool ok = gate.wait_if_demand_active();
+        woke_false.store(!ok, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    gate.close();
+    blocked_pf.join();
+    EXPECT_TRUE(woke_false.load());
+}
+
 int main() {
     test_cold_stays_deep();
     test_warm_high_residency_steps_16_to_4_to_0();
@@ -519,6 +609,8 @@ int main() {
     test_step_telemetry_keep_cleared();
     test_precision_consensus_filter_far_and_near();
     test_high_byte_pack_waste_aware_uncached_cap();
+    test_configure_initial_residency_and_zero_pub_guard();
+    test_phase_b_demand_gate_concurrency_and_unwind();
 
     if (g_failures == 0) {
         std::printf("ALL test-moe-adaptive-prefetch checks PASSED\n");

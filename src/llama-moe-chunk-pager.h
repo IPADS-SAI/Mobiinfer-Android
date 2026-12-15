@@ -65,15 +65,20 @@ inline bool chunk_geometry_matches_k8(int32_t window_width, int32_t slots_per_ch
 }
 
 // Worst-case slots a layer must keep resident for one batch: the union of
-// rows × top_k experts (capped by the expert count) plus the prefetch reserve.
+// rows × top_k experts (capped by the expert count) plus the prefetch reserve
+// (omitted when live_union is active, because runtime live_union_admit yields
+// in-flight prefetch before demand allocation whenever |U| > avail + evictable).
 // Auto-selection and the runtime hard validation both use this function so they
 // cannot disagree about whether a base fits.
 inline int64_t chunk_required_base_slots(int32_t rows, int32_t n_expert_used,
-                                         int32_t n_expert, int32_t prefetch_slots) {
+                                         int32_t n_expert, int32_t prefetch_slots,
+                                         bool live_union = false) {
     const int64_t r = (int64_t) std::max(1, rows);
     int64_t need = r * (int64_t) std::max(0, n_expert_used);
     if (n_expert > 0) need = std::min<int64_t>(need, n_expert);
-    need += (int64_t) std::max(0, prefetch_slots);
+    if (!live_union) {
+        need += (int64_t) std::max(0, prefetch_slots);
+    }
     return need;
 }
 
@@ -83,10 +88,31 @@ inline int64_t chunk_required_base_slots(int32_t rows, int32_t n_expert_used,
 // diagnostic.
 inline int32_t chunk_base_chunks_for(int32_t slots_per_chunk, int32_t rows,
                                      int32_t n_expert_used, int32_t n_expert,
-                                     int32_t prefetch_slots) {
+                                     int32_t prefetch_slots, bool live_union = false) {
     if (slots_per_chunk <= 0) return 1;
-    const int64_t need = chunk_required_base_slots(rows, n_expert_used, n_expert, prefetch_slots);
+    const int64_t need = chunk_required_base_slots(rows, n_expert_used, n_expert, prefetch_slots, live_union);
     return (int32_t) std::max<int64_t>(1, (need + slots_per_chunk - 1) / slots_per_chunk);
+}
+
+// Preserve resident capacity under MAX_MAPS when live_union lowers base_chunks:
+// all base chunks of a layer share a single permanent DMA mapping, whereas each
+// growth chunk consumes its own mapping. Shrinking base_chunks while MAX_MAPS is
+// the binding ceiling (no tighter pool or byte/chunk budget) therefore reduces
+// total resident chunks (base_total + growth_maps) without saving any maps.
+inline bool chunk_live_union_should_keep_pf_base(int32_t n_layers, int32_t chunks_per_layer,
+                                                 int32_t lu_base_chunks, int32_t pf_base_chunks,
+                                                 int32_t max_maps, int32_t map_reserve,
+                                                 int32_t pool_chunks, int32_t budget_mb,
+                                                 int32_t budget_chunks_cfg) {
+    if (n_layers <= 0 || chunks_per_layer < 2) return false;
+    if (pf_base_chunks <= lu_base_chunks) return false;
+    if (pf_base_chunks > chunks_per_layer - 1) return false;
+    if (max_maps <= 0 || pool_chunks > 0 || budget_mb > 0 || budget_chunks_cfg > 0) return false;
+    const int64_t map_budget  = (int64_t) max_maps - map_reserve;
+    const int64_t growth_maps = std::max<int64_t>(0, map_budget - n_layers);
+    const int64_t lu_eff      = (int64_t) n_layers * lu_base_chunks + growth_maps;
+    const int64_t total       = (int64_t) n_layers * chunks_per_layer;
+    return lu_eff < total;
 }
 
 // Complete auto-selection predicate: K8 geometry *and* enough capacity to keep
@@ -97,11 +123,11 @@ inline int32_t chunk_base_chunks_for(int32_t slots_per_chunk, int32_t rows,
 inline bool chunk_geometry_has_growth_page(int32_t window_width, int32_t slots_per_chunk,
                                            int32_t k8_backings, int32_t rows,
                                            int32_t n_expert_used, int32_t n_expert,
-                                           int32_t prefetch_slots) {
+                                           int32_t prefetch_slots, bool live_union = false) {
     if (!chunk_geometry_matches_k8(window_width, slots_per_chunk, k8_backings)) return false;
     const int32_t chunks = window_width / slots_per_chunk;
     return chunk_base_chunks_for(slots_per_chunk, rows, n_expert_used, n_expert,
-                                 prefetch_slots) < chunks;
+                                 prefetch_slots, live_union) < chunks;
 }
 
 class chunk_pager {
@@ -145,6 +171,9 @@ public:
         // "requires more than N unique experts in one graph"（2026-12-02 真机复现）。
         // runtime 通常显式传 base_chunks；本字段保证**自动推导**路径与之一致。
         int32_t prefetch_slots = 0;
+        // When live_union is active, runtime live_union_admit yields in-flight
+        // prefetch on demand pressure, so static +prefetch_slots base reserve is omitted.
+        bool    live_union     = false;
         // 每个 shortage 信号允许连续 apply_alloc 的 chunk 数（1 = 旧行为）。
         // 目的：增长期容量爬坡太慢（每 token 只长 1 chunk）；runtime 通过
         // LLAMA_MOE_CHUNK_GROW_BURST 设置，host 测试用显式值验证语义。

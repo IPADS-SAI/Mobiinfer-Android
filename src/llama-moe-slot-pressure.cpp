@@ -196,6 +196,7 @@ int64_t restore_suspended_pressure(Impl & self,
     self.prefetch_slots = self.suspended_prefetch;
     self.window_max_rows = self.suspended_rows;
     self.chunk_paging = true;
+    self.live_union_active = self.env.live_union && self.prefetch_unified && self.matmul_split == 0;
     try {
         self.restore_layer_window_layout();
         self.build_arenas();
@@ -203,10 +204,12 @@ int64_t restore_suspended_pressure(Impl & self,
         if (!self.bind_decode_tensors(why)) throw std::runtime_error(why);
         self.init_chunk_paging(true);
         self.init_chunk_pool(reserve_kb);
+        self.resolve_live_union_rows();
     } catch (const std::exception & e) {
         self.drop_decode_window_locked();
         self.pager.reset();
         self.chunk_paging = false;
+        self.live_union_active = false;
         self.pressure_high_since_us = 0;
         moe_log("chunk-paging: bank retained after restore failure: %s", e.what());
         return 0;
@@ -256,6 +259,7 @@ int64_t execute_global_pressure_low(Impl & self,
         self.lookahead.enabled = false;
         self.pager.reset();
         self.chunk_paging = false;
+        self.live_union_active = false;
         self.was_window = false;
         self.chunk_paging_mapped_bytes = 0;
         moe_log("chunk-paging: switched to shared bank, prior mapped=%zu", mapped);
@@ -1624,9 +1628,17 @@ lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::prefetch_di
     const size_t offset = (size_t) expert_pos * tiled.stride;
     readv_span(tiled.path, offset, spans, (int) count);
     if (tiled.index && verify_crc_enabled()) {
-        uint32_t crc = 0;
-        for (size_t i = 0; i < count; ++i) crc = llama_moe_expert_crc32(crc, spans[i].iov_base, spans[i].iov_len);
-        if (crc != tiled.index->checksums.at((size_t) expert_pos)) return result::discarded;
+        if (need_crc_verify(layer, expert)) {
+            const int64_t crc0 = now_ns();
+            uint32_t crc = 0;
+            for (size_t i = 0; i < count; ++i) crc = llama_moe_expert_crc32(crc, spans[i].iov_base, spans[i].iov_len);
+            stats.crc_ns.fetch_add(now_ns() - crc0, std::memory_order_relaxed);
+            stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+            if (crc != tiled.index->checksums.at((size_t) expert_pos)) return result::discarded;
+            note_crc_verified(layer, expert);
+        } else {
+            stats.crc_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (verify_slot_enabled() && !verify_slot_bytes(tiled.path, offset, spans, (int) count)) return result::discarded;
     std::lock_guard<std::mutex> lock(packed_mutex);

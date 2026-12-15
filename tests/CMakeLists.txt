@@ -395,6 +395,7 @@ set_tests_properties(test-moe-io-admission PROPERTIES TIMEOUT 30)
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(test-moe-live-union PRIVATE cxx_std_17)
 llama_test(test-moe-live-union)
 set_tests_properties(test-moe-live-union PROPERTIES TIMEOUT 30)
 
@@ -461,6 +462,16 @@ add_executable(test-moe-io-engine test-moe-io-engine.cpp)
 target_include_directories(test-moe-io-engine PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_test(test-moe-io-engine)
 set_tests_properties(test-moe-io-engine PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-crc-cache test-moe-crc-cache.cpp)
+target_include_directories(test-moe-crc-cache PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+target_link_libraries(test-moe-crc-cache PRIVATE llama Threads::Threads)
+target_compile_features(test-moe-crc-cache PRIVATE cxx_std_17)
+llama_test(test-moe-crc-cache)
+set_tests_properties(test-moe-crc-cache PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-dsp-slot-fastpath test-moe-dsp-slot-fastpath.cpp ../src/llama-moe-env.cpp)
 target_include_directories(test-moe-dsp-slot-fastpath PRIVATE

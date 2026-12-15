@@ -117,6 +117,9 @@ public:
         cfg_.up_cooldown       = std::max<int32_t>(1, cfg_.up_cooldown);
         cfg_.up_min_samples    = std::max<int32_t>(1, std::min<int32_t>(cfg_.up_min_samples, cfg_.window_steps));
 
+        cfg_.initial_residency_pct = std::max(0.0, std::min(100.0, cfg_.initial_residency_pct));
+        last_residency_pct_        = cfg_.initial_residency_pct;
+
         configured_depth_ = std::max<int32_t>(0, depth);
         build_tiers(configured_depth_);
         tier_idx_ = 0;
@@ -295,7 +298,7 @@ public:
                 r_pub += s.pf_published;
                 r_use += s.pf_used;
             }
-            if (r_pub >= cfg_.severe_waste_min_pub) {
+            if (r_pub > 0 && r_pub >= cfg_.severe_waste_min_pub) {
                 const double r_pf_hit = 100.0 * (double) std::min(r_use, r_pub) / (double) r_pub;
                 update_uncached_caps_for_utility(effective_depth(), r_pf_hit);
             }

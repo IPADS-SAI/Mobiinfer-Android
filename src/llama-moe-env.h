@@ -251,6 +251,7 @@ struct llama_moe_env_config {
     std::string sweep_path;                        // LLAMA_MOE_SWEEP
     bool        verify_slot              = false;  // LLAMA_MOE_VERIFY_SLOT
     bool        verify_crc               = true;   // LLAMA_MOE_VERIFY_CRC
+    bool        verify_crc_once          = true;   // LLAMA_MOE_VERIFY_CRC_ONCE (skip redundant CRC32 after 1st verified read)
     bool        verify_slab_release      = false;  // LLAMA_MOE_VERIFY_SLAB_RELEASE
     int         read_mode                = 0;      // 0=normal, 1=DUMMY_READ, 2=SKIP_READ
     int         read_delay_us            = 0;      // LLAMA_MOE_READ_DELAY_US

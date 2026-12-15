@@ -15,6 +15,7 @@
 #include "llama-moe-slot-manager.h"
 #include "llama-moe-shared-cache.h"
 #include "llama-moe-live-union.h"
+#include "llama-moe-crc-cache.h"
 #include "llama-moe-io-admission.h"
 #include "llama-moe-prefetch-schedule.h"
 #include "llama-moe-adaptive-prefetch.h"
@@ -114,6 +115,7 @@ std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_mo
 
 extern std::atomic<bool> g_o_direct_ok;
 
+void moe_set_io_demand_priority(bool enabled);
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice);
 
 // Optional persistent helpers avoid pthread creation for every MoE layer.
@@ -1488,7 +1490,9 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<int64_t>  pread_ns{0};
         std::atomic<int64_t>  crc_ns{0};
         std::atomic<uint64_t> crc_reads{0};
+        std::atomic<uint64_t> crc_skipped{0};
     };
+    llama_moe::verified_crc_bitmap crc_verified;
 
     /// Q4 I/O 计时全局累计：只在 q4_io_timing_enabled() 时更新，每读单元一次。
     struct io_direct_stats {
@@ -1911,6 +1915,20 @@ struct llama_moe_slot_runtime::impl {
 
     bool verify_crc_enabled() const {
         return env.verify_crc;
+    }
+
+    bool verify_crc_once_enabled() const {
+        return env.verify_crc_once;
+    }
+
+    bool need_crc_verify(int32_t layer, int32_t expert) const noexcept {
+        return !(env.verify_crc_once && crc_verified.is_verified(layer, expert));
+    }
+
+    void note_crc_verified(int32_t layer, int32_t expert) noexcept {
+        if (env.verify_crc_once) {
+            crc_verified.mark_verified(layer, expert);
+        }
     }
     bool verify_slot_bytes(const std::string & path, size_t offset,
                            const struct iovec * iov, int niov);
