@@ -24,6 +24,9 @@
 
 #if defined(__ANDROID__)
 #include <malloc.h>
+#if !(defined(__ANDROID_API__) && __ANDROID_API__ >= 26 && defined(M_PURGE))
+#include <dlfcn.h>
+#endif
 #endif
 
 //
@@ -3994,8 +3997,23 @@ void llama_vocab::release_tokenizer_tables() {
         pimpl->cache_special_tokens.swap(empty);
     }
     pimpl->tokenizer.reset();
-#if defined(__ANDROID__) && defined(M_PURGE)
+#if defined(__ANDROID__)
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 26 && defined(M_PURGE)
     mallopt(M_PURGE, 0);
+#else
+#ifdef M_PURGE
+    constexpr int k_m_purge = M_PURGE;
+#else
+    constexpr int k_m_purge = -101;
+#endif
+    using mallopt_fn = int (*)(int, int);
+    // Bionic declares mallopt() in <malloc.h> only for __ANDROID_API__ >= 26;
+    // resolve via dlsym so minSdk=24 APKs still purge Scudo RAM on API 26+ devices.
+    static mallopt_fn fn = reinterpret_cast<mallopt_fn>(dlsym(RTLD_DEFAULT, "mallopt"));
+    if (fn) {
+        fn(k_m_purge, 0);
+    }
+#endif
 #endif
     if (n_tok_map > 0 || n_merges > 0 || n_cache > 0) {
         LLAMA_LOG_INFO("%s: released draft tokenizer tables (token_to_id=%zu, bpe_ranks=%zu, piece_cache=%zu)\n",
