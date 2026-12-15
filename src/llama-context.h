@@ -6,11 +6,16 @@
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <functional>
 #include <map>
+#include <mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
 struct llama_model;
@@ -19,6 +24,24 @@ class llama_batch_allocr;
 
 class llama_io_read_i;
 class llama_io_write_i;
+
+// Mutable per-decode state of the DFlash draft-pool (A4) arm. Owned by the draft context so that
+// two contexts cannot observe or terminate each other's arm, and so that the graph builder never
+// reads process-global mutable state.
+struct llama_dflash_a4_state {
+    bool    armed       = false;
+    bool    decode_active = false; // set for the single draft decode that owns this A4 block
+    bool    pool_mode   = false;
+    int32_t n_pool      = 0;
+    int32_t head_k      = 0;
+    int32_t aux_rows    = 0;
+    int32_t block_rows  = 0;
+    int32_t anchor      = -1;
+    llama_seq_id seq_id = -1;
+
+    std::vector<int32_t> ids_first;  // [n_pool] vocab rows of the first-candidate pool
+    std::vector<int32_t> ids_shared; // [n_pool] vocab rows of the shared 2nd/3rd pool
+};
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -66,6 +89,7 @@ struct llama_context {
     uint32_t n_ctx_seq() const;
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
+    uint32_t effective_ubatch_for_n_kv(uint32_t n_kv) const;
     uint32_t n_seq_max() const;
 
     uint32_t n_threads()       const;
@@ -87,6 +111,7 @@ struct llama_context {
 
     float * get_embeddings_pre_norm();
     float * get_embeddings_pre_norm_ith(int32_t i);
+    bool    pre_norm_valid() const { return embd_pre_norm_valid; }
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
@@ -115,13 +140,93 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+
+    // target aux LM-head rows (draft-pool A4, see llama-ext.h):
+    // enable n_rows extra head rows per sequence (0 = disable), upload one sequence's rows and
+    // read back the aux logits of the last decode. the aux rows never enter the batch.
+    // the graph is rebuilt/reserved when n_rows changes.
+    void set_aux_head(uint32_t n_rows);
+    bool set_aux_hidden(llama_seq_id seq_id, const float * data);
+    void clear_aux_seq(llama_seq_id seq_id);
+    uint32_t n_aux_rows() const;
+    float * get_aux_logits(llama_seq_id seq_id);
+
+    // T20: device top-k over the aux rows (ids + shared-pool candidate values only)
+    void            set_aux_top_k(uint32_t k);
+    uint32_t        n_aux_top_k() const;
+    const int32_t * get_aux_top_k_ids(llama_seq_id seq_id);
+    const float   * get_aux_top_k_vals(llama_seq_id seq_id);
+
+    // DFlash draft-pool A4 state, owned by this (draft) context (see src/models/dflash.cpp)
+    llama_dflash_a4_state       & dflash_a4()       { return dflash_a4_state; }
+    const llama_dflash_a4_state & dflash_a4() const { return dflash_a4_state; }
+
+    // DFlash2 direct host chain selector
+    int32_t dflash_selector_decode_chain(
+            int32_t       block_idx,
+            llama_token   anchor_token,
+            float         p_min,
+            llama_token * out_tokens,
+            int32_t       max_tokens,
+            int32_t       n_base = 0,
+            float         p_min_ext = 0.0f);
+
+    // DFlash2 direct host conditional step scorer (for DDTree Best-First expansion)
+    int32_t dflash_selector_score_step(
+            int32_t       block_idx,
+            int32_t       step_pos,
+            llama_token   pred_token,
+            llama_token * out_tokens,
+            float       * out_scores,
+            int32_t       max_k);
+
+    void set_dflash_fused_inject(bool enable) { dflash_fused_inject = enable; }
+    bool get_dflash_fused_inject() const { return dflash_fused_inject; }
+
+    void moe_spec_feedback(int32_t n_accepted);
+
     void set_causal_attn(bool value);
     void set_warmup(bool value);
     void set_moe_lookahead_prefetch_depth(int32_t depth);
     int32_t get_moe_lookahead_prefetch_depth() const;
     void park_moe_expert_memory();
     void prewarm_moe_experts();
+    int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
+    int32_t moe_window_width() const;
+    uint64_t moe_window_generation() const;
+    size_t moe_window_bytes() const;
+    size_t moe_chunk_paging_mapped_bytes() const;
+    int32_t moe_chunk_paging_resident_chunks() const;
+    size_t moe_pool_bytes() const;
+    int64_t moe_total_unique() const;
+    int64_t moe_total_miss() const;
+    size_t moe_pressure_full_bytes() const;
+    bool moe_resize_window(int32_t width);
+    bool moe_resize_window_layers(const int32_t * widths, int32_t n_widths);
+    int32_t moe_layer_cached_experts(int32_t layer) const;
+    uint64_t moe_layer_generation(int32_t layer) const;
+    uint64_t moe_layer_cache_digest(int32_t layer) const;
+    size_t moe_release_window_slabs(size_t target_bytes);
+    size_t moe_restore_window_slabs(size_t target_bytes);
+    int64_t moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    bool    moe_progressive_boot_pending() const;
+    int64_t moe_progressive_boot_step(int32_t max_chunks, int32_t max_ms);
+    void    set_kv_offload_dir(const char * dir);
+    void    set_pressure_idle(bool idle);
+    llama_pressure_stats get_pressure_stats() const;
+    size_t  kv_flash_offload(bool idle_full_evict);
+    bool    kv_flash_restore();
+    bool    ensure_kv_resident_from_idle_offload();
+
+    // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
+    // tests can attach a Tier-3 MoE delegate to verify strict Tier 1->2->3 ordering and reverse restore.
+    struct moe_pressure_test_delegate {
+        std::function<int64_t(int32_t, int32_t, int32_t, int32_t)> step;
+        std::function<bool()>                                      is_shrunk;
+        std::function<std::pair<int32_t, int32_t>()>               slots;
+    };
+    void set_moe_pressure_test_delegate(moe_pressure_test_delegate delegate);
     // 0 restores hparams top-k. Clamped to [1, hparams.n_expert_used].
     void set_n_expert_used(int32_t n);
     int32_t n_expert_used() const;
@@ -149,6 +254,7 @@ struct llama_context {
 
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+    bool set_tree_verify(const int8_t * parent_idx, int32_t n_nodes);
 
     //
     // state save/load
@@ -179,13 +285,15 @@ struct llama_context {
             const char * filepath,
            llama_token * tokens_out,
                 size_t   n_token_capacity,
-                size_t * n_token_count_out);
+                size_t * n_token_count_out,
+ llama_state_seq_flags   flags = 0);
 
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
             const char * filepath,
      const llama_token * tokens,
-                size_t   n_token_count);
+                size_t   n_token_count,
+ llama_state_seq_flags   flags = 0);
 
     //
     // perf
@@ -237,9 +345,53 @@ private:
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
+    // stack-only decode stage state (no per-context members)
+    struct decode_tree_verify {
+        uint8_t n_nodes = 0;
+        int8_t  parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    };
+
+    struct decode_batch_info {
+        uint32_t n_tokens_all  = 0;
+        uint32_t n_outputs_all = 0;
+        bool     has_samplers  = false;
+    };
+
+    void decode_consume_tree_verify(decode_tree_verify & armed);
+    int  decode_apply_tree_verify(const decode_tree_verify & armed, const llama_batch & batch_inp);
+    int  decode_prepare_input(const llama_batch & batch_inp, const decode_tree_verify & armed, decode_batch_info & info);
+    int  decode_prepare_memory(const llama_batch & batch_inp, uint32_t n_tokens_all, std::unique_ptr<llama_memory_context_i> & mctx);
+    int  decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed);
+    int  decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info);
+    int  decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status);
+    int  decode_extract_outputs(const llm_graph_result * res, const llama_ubatch & ubatch,
+                                int64_t n_outputs_prev, int64_t n_tokens_prev,
+                                int64_t n_outputs, int64_t n_outputs_all, bool has_samplers);
+    int  decode_extract_logits(const llm_graph_result * res, const llama_ubatch & ubatch,
+                               int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
+    void decode_extract_aux(const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_outputs);
+    void decode_extract_embeddings(ggml_tensor * t_embd, const llama_ubatch & ubatch,
+                                   int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
+    void decode_extract_pre_norm(ggml_tensor * t_h_pre_norm, const llama_ubatch & ubatch,
+                                 int64_t n_outputs_prev, int64_t n_tokens_prev, int64_t n_outputs);
+    void decode_copy_sampling(const llm_graph_result * res, const llama_ubatch & ubatch,
+                              int64_t n_outputs_prev, bool has_samplers);
+    void decode_publish_outputs(uint32_t n_outputs_all);
+    void decode_tick_paging();
+
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
     void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+
+    // discard pending aux uploads/outputs after a failed/cancelled decode
+    void aux_decode_abort();
+    // async-copy the aux head logits (if any) of this ubatch from the backend into aux_head.logits
+    void extract_aux_logits(const llm_graph_result * res, const llama_ubatch & ubatch);
+    // T20: async-copy the per-row aux top-k ids and the shared-pool candidate values
+    void extract_aux_top_k(const llm_graph_result * res, const llama_ubatch & ubatch);
+    // DFlash2 direct host chain selector readback
+    bool extract_dflash_sel(const llm_graph_result * res, const llama_ubatch & ubatch, size_t n_tokens_prev);
+    bool extract_dspark_sl (const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_outputs, int64_t n_outputs_prev, int64_t n_outputs_all);
 
     //
     // graph
@@ -267,7 +419,8 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                          bool             reserve = false) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -305,10 +458,106 @@ private:
     // populated only when cparams.embeddings_pre_norm is enabled and the model graph
     // sets llm_graph_result::t_h_pre_norm
     buffer_view<float> embd_pre_norm = {nullptr, 0};
+    bool embd_pre_norm_valid = false; // this decode actually wrote the pre-norm channel
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+
+    // target aux LM-head rows (draft-pool A4). Extra rows for the output head, uploaded from the
+    // host and returned in a channel fully separate from logits/embd. The rows are not batch
+    // tokens: no KV entry, no position, no output_ids entry.
+    struct aux_head_info {
+        uint32_t n_rows = 0; // rows per sequence; 0 = disabled
+
+        // host-side input rows, F32 [n_seq_max][n_rows][n_embd] (seq-major)
+        std::vector<float> hidden;
+
+        // set for sequences with a hidden upload that has not been consumed by a decode yet.
+        // An aux-logits readback is only valid for a sequence whose rows were uploaded for *this*
+        // verify; prefill decodes (or a stale upload from an earlier request) must not publish a
+        // pool source.
+        std::vector<uint8_t> hidden_valid;
+
+        // host-side aux logits of the last decode, F32 [n_seq_max][n_rows][n_vocab] (seq-major)
+        buffer_view<float> logits = {nullptr, 0};
+
+        // set for sequences whose aux logits were computed by the last decode
+        std::vector<uint8_t> logits_valid;
+
+        // T20: device top-k channel - ids [3*k] + shared-candidate values [4*k] per sequence
+        uint32_t             top_k = 0;
+        std::vector<int32_t> top_k_ids;   // [n_seq_max][3*k]
+        std::vector<float>   top_k_vals;  // [n_seq_max][4*k]
+        std::vector<uint8_t> top_k_valid; // [n_seq_max]
+    };
+
+    aux_head_info aux_head;
+
+    // last observed memory buffer generation (invalidates cached graph when KV/RS buffers are released/reallocated)
+    uint64_t mem_buf_gen_prev = 0;
+
+    // Three-tier KV-First pressure ladder & Flash KV offload state
+    struct kv_pressure_state {
+        std::string           offload_dir;
+        std::string           idle_file_path;
+        llama_kv_offload_mode mode                     = LLAMA_KV_OFFLOAD_MODE_NONE;
+        bool                  pressure_idle            = false;
+        size_t                offloaded_bytes          = 0;
+        uint64_t              offload_clear_gen        = 0;
+        int32_t               last_tier                = LLAMA_PRESSURE_TIER_NONE;
+        uint64_t              kv_trimmed_total         = 0;
+        uint64_t              last_kv_trimmed          = 0;
+        uint64_t              last_kv_offloaded        = 0;
+        uint64_t              last_moe_freed           = 0;
+        uint64_t              last_step_us             = 0;
+        int64_t               kv_restore_high_since_us = 0;
+        llama_qwen4_kv_streamer::stats accum_streamer_stats{};
+        moe_pressure_test_delegate     moe_test_delegate;
+    };
+    mutable std::mutex pressure_stats_mu;
+    kv_pressure_state  kv_pressure;
+
+    class llama_kv_cache * get_attn_kv_cache() const;
+    std::string            resolve_kv_offload_dir() const;
+    size_t                 sync_live_kv_offload_state();
+    int64_t                run_tier3_moe_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    bool                   is_tier3_moe_shrunk() const;
+
+    // draft-pool A4 arm/graph state, owned by this context
+    llama_dflash_a4_state dflash_a4_state;
+
+    struct dflash_sel_info {
+        std::vector<int32_t> cand;
+        std::vector<float>   unary;
+        std::vector<float>   gate;
+        std::vector<float>   prev_buf;
+        std::vector<float>   next_buf;
+        std::vector<float>   cond_buf;
+        std::vector<float>   scores_buf;
+        std::vector<llama_token> cands_buf;
+        int32_t n_sel_tokens  = 0;
+        int32_t sel_per_block = 0;
+        int32_t n_blocks      = 0;
+        int32_t block_size    = 0;
+        int32_t pos_offset    = 0;
+        float   logit_scale   = 0.0f;
+        bool    valid         = false;
+        bool    async_pending = false;
+    };
+
+    dflash_sel_info dflash_sel;
+    bool            dflash_fused_inject = false;
+
+    struct dspark_sl_info {
+        std::vector<llama_token> tokens;
+        std::vector<float>       logits;
+        std::vector<float>       probs;
+        bool valid         = false;
+        bool async_pending = false;
+    };
+
+    dspark_sl_info dspark_sl;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
@@ -350,6 +599,16 @@ private:
     ggml_backend_sched_ptr sched;
 
     bool sched_need_reserve = true;
+    bool elastic_compute_grown = false;
+    size_t elastic_compute_lent_bytes = 0;
+    uint32_t last_effective_ubatch = 0;
+
+    uint32_t elastic_compute_cap() const;
+    static bool is_wide_elastic_compute_for_cap(bool has_qsa, uint32_t ec_cap, uint32_t n_tokens, uint32_t n_kv);
+    bool is_wide_elastic_compute(uint32_t n_tokens, uint32_t n_kv) const;
+    uint32_t estimate_upcoming_n_kv(const llama_batch & batch_inp, uint32_t n_tokens_all) const;
+    size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true);
+    friend struct llama_context_test_access;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -370,8 +629,25 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    llm_graph_result_ptr gf_res_prev;
-    llm_graph_result_ptr gf_res_reserve;
+    struct graph_cache_entry {
+        llm_graph_result_ptr            res;
+        ggml_backend_sched_graph_slot_t sched_slot = nullptr; // nullptr for active_graph_slot (state lives in sched)
+        uint64_t                        alloc_gen  = 0;
+        uint64_t                        last_used  = 0;
+        bool                            valid      = false;
+    };
+
+    void graph_cache_init(size_t max_nodes);
+    void graph_cache_invalidate();
+    void graph_cache_clear();
+    void graph_cache_activate(int idx);
+
+    std::vector<graph_cache_entry> graph_cache;
+    int                            active_graph_slot     = 0;
+    size_t                         graph_cache_max_nodes = 0;
+    int                            graph_cache_cap       = 8;
+    uint64_t                       graph_cache_tick      = 0;
+    mutable llm_graph_result_ptr   gf_res_reserve;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -383,6 +659,10 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // optional one-shot single-sequence tree-verify topology consumed by the next decode()
+    uint8_t tree_verify_n_nodes   = 0;
+    int8_t  tree_verify_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
     // perf
     mutable int64_t t_start_us  = 0;

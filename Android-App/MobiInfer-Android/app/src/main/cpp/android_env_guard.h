@@ -1,0 +1,269 @@
+#pragma once
+
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+namespace mobiinfer {
+
+// RAII environment variable guard / registry for scoped runtime configuration.
+//
+// Every environment variable set, unset, or tracked through a ScopedEnvGuard
+// records its original process-wide state (absent or prior string value) on
+// first touch. Calling restore() — or letting the guard go out of scope,
+// including during exception unwinding — deterministically restores every
+// touched variable in reverse order so model switches and failed loads leave
+// zero sticky process environment residue.
+class ScopedEnvGuard {
+public:
+    ScopedEnvGuard() = default;
+    ~ScopedEnvGuard() noexcept { restore(); }
+
+    ScopedEnvGuard(const ScopedEnvGuard &) = delete;
+    ScopedEnvGuard & operator=(const ScopedEnvGuard &) = delete;
+
+    ScopedEnvGuard(ScopedEnvGuard && other) noexcept
+        : saved_(std::move(other.saved_))
+        , index_(std::move(other.index_)) {
+        other.saved_.clear();
+        other.index_.clear();
+    }
+
+    ScopedEnvGuard & operator=(ScopedEnvGuard && other) noexcept {
+        if (this != &other) {
+            restore();
+            saved_ = std::move(other.saved_);
+            index_ = std::move(other.index_);
+            other.saved_.clear();
+            other.index_.clear();
+        }
+        return *this;
+    }
+
+    // Snapshot the current state of `name` if not already tracked, without
+    // modifying it. Useful before invoking external helpers that mutate `name`.
+    void track(const char * name) {
+        if (!name || *name == '\0') {
+            return;
+        }
+        std::string key(name);
+        if (index_.find(key) != index_.end()) {
+            return;
+        }
+        SavedEntry entry;
+        entry.name = key;
+        if (const char * cur = std::getenv(name)) {
+            entry.existed = true;
+            entry.value = cur;
+        } else {
+            entry.existed = false;
+        }
+        const size_t pos = saved_.size();
+        saved_.push_back(std::move(entry));
+        index_.emplace(std::move(key), pos);
+    }
+
+    bool set(const char * name, const char * value) {
+        if (!name || *name == '\0') {
+            return false;
+        }
+        track(name);
+        return ::setenv(name, value ? value : "", 1) == 0;
+    }
+
+    bool set(const char * name, const std::string & value) {
+        return set(name, value.c_str());
+    }
+
+    bool set_int(const char * name, int value) {
+        return set(name, std::to_string(value));
+    }
+
+    bool set_bool(const char * name, bool value) {
+        return set(name, value ? "1" : "0");
+    }
+
+    // Set `name` to `value` only when `name` is currently unset or empty.
+    // Returns true if written, false if an existing non-empty value was kept.
+    bool set_if_unset(const char * name, const char * value) {
+        if (!name || *name == '\0') {
+            return false;
+        }
+        const char * cur = std::getenv(name);
+        if (cur != nullptr && *cur != '\0') {
+            return false;
+        }
+        return set(name, value);
+    }
+
+    bool set_if_unset(const char * name, const std::string & value) {
+        return set_if_unset(name, value.c_str());
+    }
+
+    bool unset(const char * name) {
+        if (!name || *name == '\0') {
+            return false;
+        }
+        track(name);
+        return ::unsetenv(name) == 0;
+    }
+
+    // Apply a property/override string: empty is a no-op, literal "unset"
+    // removes the variable, any other non-empty string sets it.
+    bool apply_override(const char * name, const char * value) {
+        if (!name || *name == '\0' || !value || *value == '\0') {
+            return false;
+        }
+        if (std::strcmp(value, "unset") == 0) {
+            return unset(name);
+        }
+        return set(name, value);
+    }
+
+    bool apply_override(const char * name, const std::string & value) {
+        return apply_override(name, value.c_str());
+    }
+
+    // Restore all tracked variables to their original pre-guard values in
+    // reverse order of first touch. Safe to call multiple times (idempotent).
+    void restore() noexcept {
+        for (auto it = saved_.rbegin(); it != saved_.rend(); ++it) {
+            if (it->existed) {
+                ::setenv(it->name.c_str(), it->value.c_str(), 1);
+            } else {
+                ::unsetenv(it->name.c_str());
+            }
+        }
+        saved_.clear();
+        index_.clear();
+    }
+
+    size_t size() const noexcept { return saved_.size(); }
+    bool empty() const noexcept { return saved_.empty(); }
+
+    bool tracks(const char * name) const {
+        if (!name || *name == '\0') {
+            return false;
+        }
+        return index_.find(name) != index_.end();
+    }
+
+private:
+    struct SavedEntry {
+        std::string name;
+        bool        existed = false;
+        std::string value;
+    };
+
+    std::vector<SavedEntry>                 saved_;
+    std::unordered_map<std::string, size_t> index_;
+};
+
+using ManagedEnvRegistry = ScopedEnvGuard;
+
+inline bool env_flag_enabled(const char * name) {
+    if (!name || *name == '\0') {
+        return false;
+    }
+    const char * v = std::getenv(name);
+    return v && *v &&
+           std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "off") != 0;
+}
+
+// Single shared Android system property reader used by both llama_jni.cpp and
+// moe_runtime.cpp. Returns an empty string when unset or on non-Android hosts.
+inline std::string android_prop_get(const char * prop) {
+    if (!prop || *prop == '\0') {
+        return {};
+    }
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX] = {0};
+    __system_property_get(prop, value);
+    return std::string(value);
+#else
+    return {};
+#endif
+}
+
+inline int android_prop_parse_int(const std::string & raw, int fallback, bool allow_zero = false) {
+    if (raw.empty()) {
+        return fallback;
+    }
+    errno = 0;
+    char * endptr = nullptr;
+    const long parsed = std::strtol(raw.c_str(), &endptr, 10);
+    if (errno == ERANGE || endptr == nullptr || endptr == raw.c_str()) {
+        return fallback;
+    }
+    while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) {
+        ++endptr;
+    }
+    if (*endptr != '\0') {
+        return fallback;
+    }
+    if (parsed > INT_MAX || parsed < INT_MIN) {
+        return fallback;
+    }
+    if (allow_zero ? parsed >= 0 : parsed > 0) {
+        return static_cast<int>(parsed);
+    }
+    return fallback;
+}
+
+inline int android_prop_get_int(const char * prop, int fallback, bool allow_zero = false) {
+    return android_prop_parse_int(android_prop_get(prop), fallback, allow_zero);
+}
+
+// Apply a pre-read property value to `env_name` through `guard`.
+// Empty value is a no-op; "unset" unsets; any other value sets `env_name`.
+inline bool android_apply_prop_override_value(ScopedEnvGuard & guard,
+                                              const char * env_name,
+                                              const std::string & prop_value) {
+    if (prop_value.empty()) {
+        return false;
+    }
+    return guard.apply_override(env_name, prop_value);
+}
+
+// Read an Android system property and apply it through `guard` (tracking its
+// previous env state for automatic restoration). Returns true iff the property
+// was non-empty.
+inline bool android_apply_prop_override(ScopedEnvGuard & guard,
+                                        const char * prop,
+                                        const char * env_name,
+                                        std::string * out_value = nullptr) {
+    const std::string val = android_prop_get(prop);
+    if (out_value) {
+        *out_value = val;
+    }
+    return android_apply_prop_override_value(guard, env_name, val);
+}
+
+// One-time process-init bridge: mirror an Android system property into a
+// process environment variable (setting it when non-empty, unsetting otherwise)
+// and return the raw property string.
+inline std::string android_bridge_prop_to_env(const char * prop, const char * env_name) {
+    const std::string val = android_prop_get(prop);
+    if (env_name && *env_name != '\0') {
+        if (!val.empty()) {
+            ::setenv(env_name, val.c_str(), 1);
+        } else {
+            ::unsetenv(env_name);
+        }
+    }
+    return val;
+}
+
+} // namespace mobiinfer

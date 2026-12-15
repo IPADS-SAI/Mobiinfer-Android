@@ -665,6 +665,7 @@ void ggml_compute_forward_add(
                 ggml_compute_forward_add_non_quantized(params, dst);
             } break;
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1115,6 +1116,7 @@ void ggml_compute_forward_add1(
                 }
             } break;
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1245,6 +1247,7 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -4548,6 +4551,7 @@ void ggml_compute_forward_out_prod(
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -4824,6 +4828,7 @@ void ggml_compute_forward_set(
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5048,6 +5053,7 @@ void ggml_compute_forward_get_rows(
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5774,6 +5780,7 @@ void ggml_compute_forward_clamp(
             } break;
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -9501,6 +9508,53 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(dst, 0);
+    if (n_tree_nodes > 0) {
+        GGML_ASSERT(n_tree_nodes == n_t && n_tree_nodes <= 8 && n_s == 1 && nc > 0 && nc <= 32);
+        int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        const int32_t w0 = ggml_get_op_params_i32(dst, 1);
+        const int32_t w1 = ggml_get_op_params_i32(dst, 2);
+        memcpy(&tree_parent[0], &w0, sizeof(w0));
+        memcpy(&tree_parent[4], &w1, sizeof(w1));
+        GGML_ASSERT(tree_parent[0] == -1);
+        for (int32_t t = 1; t < n_tree_nodes; ++t) {
+            GGML_ASSERT(tree_parent[t] >= 0 && tree_parent[t] < t);
+        }
+
+        const int state_cols = nc - 1;
+        int tap_col[8][32];
+        for (int t = 0; t < n_t; ++t) {
+            for (int k = 0; k < nc; ++k) {
+                int cur = t;
+                int rem = state_cols - k;
+                while (rem > 0 && cur >= 0) {
+                    cur = tree_parent[cur];
+                    --rem;
+                }
+                if (cur >= 0) {
+                    tap_col[t][k] = state_cols + cur;
+                } else {
+                    const int hist_idx = state_cols - 1 - rem;
+                    tap_col[t][k] = hist_idx < 0 ? 0 : (hist_idx >= state_cols ? state_cols - 1 : hist_idx);
+                }
+            }
+        }
+
+        const float * s_base = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]));
+        const float * c      = (const float *) ((const char *) src1->data + ir0*(src1->nb[1]));
+        for (int i2 = 0; i2 < n_t; ++i2) {
+            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]));
+            for (int i1 = 0; i1 < ir; ++i1) {
+                float sumf = 0.0f;
+                for (int i0 = 0; i0 < nc; ++i0) {
+                    sumf += s_base[tap_col[i2][i0] + i1*ncs] * c[i0 + i1*nc];
+                }
+                x[i1] = sumf;
+            }
+        }
+        return;
+    }
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
@@ -10698,6 +10752,17 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
+    const int32_t n_tree_nodes = ggml_get_op_params_i32(dst, 3);
+    const bool tree_verify = (n_tree_nodes > 0);
+    int8_t tree_parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    if (tree_verify) {
+        GGML_ASSERT(n_tree_nodes == n_tokens && n_tree_nodes <= 8 && n_seqs == 1 && K >= n_tokens);
+        const int32_t w0 = ggml_get_op_params_i32(dst, 4);
+        const int32_t w1 = ggml_get_op_params_i32(dst, 5);
+        memcpy(&tree_parent[0], &w0, sizeof(w0));
+        memcpy(&tree_parent[4], &w1, sizeof(w1));
+        GGML_ASSERT(tree_parent[0] == -1);
+    }
     // per-seq stride in floats (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
 
@@ -10752,6 +10817,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
         for (int64_t t = 0; t < n_tokens; t++) {
+            if (tree_verify && t > 0) {
+                const int8_t p = tree_parent[t];
+                GGML_ASSERT(p >= 0 && p < t);
+                if (p != t - 1) {
+                    const float * p_state = state_out_base + (int64_t) p * state_size_per_snap +
+                                            (iv3 * H + iv1) * S_v * S_v;
+                    memcpy(s_out, p_state, S_v * S_v * sizeof(float));
+                }
+            }
+
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
@@ -10797,7 +10872,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             attn_data += S_v * H; // advance to next token
 
             if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
+                const int64_t target_slot = tree_verify ? t : (n_tokens - 1 - t);
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;

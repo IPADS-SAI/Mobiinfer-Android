@@ -227,6 +227,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
+    [GGML_TYPE_Q2_0] = {
+        .from_float               = quantize_row_q2_0,
+        .vec_dot                  = ggml_vec_dot_q2_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q4_0] = {
         .from_float               = quantize_row_q4_0,
         .vec_dot                  = ggml_vec_dot_q4_0_q8_0,
@@ -1619,7 +1625,12 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 >= 0 && i02 < n_as);
+                // Partial scatter leaves masked rows for the other prefill phase.
+                if (i02 < 0) {
+                    GGML_ASSERT(dst->op_params[0] == 1);
+                    continue;
+                }
+                assert(i02 < n_as);
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
@@ -2047,6 +2058,75 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_DSV4_HC_PRE:
+            {
+                if (params->ith == 0) {
+                    const struct ggml_tensor * x = tensor->src[0];
+                    const struct ggml_tensor * w = tensor->src[1];
+                    const float scale = ggml_get_op_params_f32(tensor, 0);
+                    const bool gated  = ggml_get_op_params_i32(tensor, 1) != 0;
+                    const int64_t D = x->ne[0];
+                    const int64_t T = x->ne[2];
+                    for (int64_t t = 0; t < T; ++t) {
+                        float * dst = (float *) ((char *) tensor->data + t * tensor->nb[1]);
+                        if (gated) {
+                            for (int64_t i = 0; i < D; ++i) {
+                                float acc = 0.0f;
+                                for (int64_t c = 0; c < 4; ++c) {
+                                    const float xv = *(const float *) ((const char *) x->data + t * x->nb[2] + c * x->nb[1] + i * x->nb[0]);
+                                    const float gv = *(const float *) ((const char *) w->data + t * w->nb[2] + c * w->nb[1] + i * w->nb[0]);
+                                    const float sg = 1.0f / (1.0f + expf(-gv));
+                                    acc += xv * sg;
+                                }
+                                dst[i] = acc * scale;
+                            }
+                        } else {
+                            const float * wt = (const float *) ((const char *) w->data + t * w->nb[1]);
+                            for (int64_t i = 0; i < D; ++i) {
+                                float acc = 0.0f;
+                                for (int64_t c = 0; c < 4; ++c) {
+                                    const float xv = *(const float *) ((const char *) x->data + t * x->nb[2] + c * x->nb[1] + i * x->nb[0]);
+                                    acc += xv * wt[c];
+                                }
+                                dst[i] = acc * scale;
+                            }
+                        }
+                    }
+                }
+            } break;
+        case GGML_OP_DSV4_HC_POST:
+            {
+                if (params->ith == 0) {
+                    const struct ggml_tensor * x = tensor->src[0];
+                    const struct ggml_tensor * r = tensor->src[1];
+                    const struct ggml_tensor * p = tensor->src[2];
+                    const struct ggml_tensor * comb = tensor->src[3];
+                    const int64_t D = x->ne[0];
+                    const int64_t T = x->ne[1];
+                    for (int64_t t = 0; t < T; ++t) {
+                        const float * xt = (const float *) ((const char *) x->data + t * x->nb[1]);
+                        const float * pt = (const float *) ((const char *) p->data + t * p->nb[1]);
+                        for (int64_t c = 0; c < 4; ++c) {
+                            float * dst = (float *) ((char *) tensor->data + t * tensor->nb[2] + c * tensor->nb[1]);
+                            if (!comb) {
+                                const float * rt = (const float *) ((const char *) r->data + t * r->nb[2] + c * r->nb[1]);
+                                for (int64_t i = 0; i < D; ++i) {
+                                    dst[i] = xt[i] * pt[c] + rt[i];
+                                }
+                            } else {
+                                const float * ct = (const float *) ((const char *) comb->data + t * comb->nb[2]);
+                                const float * r0 = (const float *) ((const char *) r->data + t * r->nb[2] + 0 * r->nb[1]);
+                                const float * r1 = (const float *) ((const char *) r->data + t * r->nb[2] + 1 * r->nb[1]);
+                                const float * r2 = (const float *) ((const char *) r->data + t * r->nb[2] + 2 * r->nb[1]);
+                                const float * r3 = (const float *) ((const char *) r->data + t * r->nb[2] + 3 * r->nb[1]);
+                                for (int64_t i = 0; i < D; ++i) {
+                                    dst[i] = xt[i] * pt[c] + r0[i] * ct[c] + r1[i] * ct[4 + c] + r2[i] * ct[8 + c] + r3[i] * ct[12 + c];
+                                }
+                            }
+                        }
+                    }
+                }
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2229,6 +2309,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GATED_DELTA_NET:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
+            {
+                n_tasks = 1;
             } break;
         case GGML_OP_REPEAT:
         case GGML_OP_REPEAT_BACK:

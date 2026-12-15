@@ -1,0 +1,19 @@
+{
+  "id": "q1_0-block36-39",
+  "base_model": "/path/to/model.gguf",
+  "default_type": "Q6_K",
+  "rules": [
+    {"regex": "blk\\.(36|37|38|39)\\.ffn_(gate|up|down)_exps\\.weight", "type": "Q2_K"},
+    {"regex": "ffn_(gate|up|down)_exps\\.weight", "type": "Q1_0"}
+  ],
+  "ppl": {
+    "corpus": "/path/to/wikitext2.txt",
+    "chunks": 128,
+    "ctx": 2048,
+    "batch": 2048,
+    "ubatch": 512,
+    "threads": 16
+  },
+  "pack": {"enabled": true, "expert_order": null},
+  "quantize_threads": 16
+}

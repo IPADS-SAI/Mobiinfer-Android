@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdatomic.h>
 
+#include "htp-thread.h"
 #include "hex-utils.h"
 #include "dma-queue.h"
 #include "hmx-queue.h"
@@ -28,13 +29,22 @@
 #include "ggml-common.h"
 #include "hex-bitmap.h"
 #include "htp-ctx.h"
-#include "htp-ops.h"
 #include "htp-tensor.h"
+#include "htp-dcache.h"
+#include "htp-vtcm-pin.h"
+#include "htp-mmap-mask.h"
+#include "htp-ops.h"
 #include "htp_iface.h"
+#include "htp-caps.h"
 #include "work-queue.h"
-#include "hex-profile.h"
+#include "htp-trace.h"
 #include "allreduce-ops.h"
+#include "dsv4-hc-ops.h"
+#include "rope-ops.h"
 #include "htp-fence.h"
+#include "htp-moe-slot-map.h"
+#include "hap-va-probe.h"
+#include "slab-registry.h"
 
 #define HMX_QUEUE_CAPACITY     128
 #define HMX_QUEUE_STACK_SIZE   16384
@@ -42,26 +52,118 @@
 #define WORK_QUEUE_STACK_SIZE  16384
 #define MAIN_THREAD_STACK_SIZE 32768
 
-_Static_assert(WORK_QUEUE_MAX_N_THREADS >= HTP_MAX_NTHREADS,
-               "work-queue thread cap must be >= HTP_MAX_NTHREADS");
+atomic_uint htp_thread_count = 0;
 
 struct htp_handle {
     struct htp_context * ctx;
+    // Set by htp_iface_abi_version(); start() refuses to run until the host has
+    // proved it speaks the same wire ABI.
+    uint32_t abi_negotiated;
 };
 
-static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
+#define HTP_MMAP_LOG_INTERVAL 256
+
+static void htp_mmap_stats_log(const struct htp_context * ctx, const char * ev) {
+    const struct htp_mmap_stats * s = &ctx->mmap_stats;
+    char occupancy[256];
+    char lifecycle[256];
+
+    snprintf(occupancy, sizeof(occupancy),
+             "dsp-mmap: ev=%s dsp_live_mmaps=%u dsp_peak_mmaps=%u dsp_mmap_table=%u"
+             " dsp_live_mmap_bytes=%llu dsp_peak_mmap_bytes=%llu",
+             ev, (unsigned) s->live, (unsigned) s->peak, (unsigned) s->table_size,
+             (unsigned long long) s->live_bytes, (unsigned long long) s->peak_bytes);
+    snprintf(lifecycle, sizeof(lifecycle),
+             "dsp-mmap: ev=%s dsp_mmap_calls=%llu dsp_munmap_calls=%llu dsp_mmap_reuse=%llu"
+             " dsp_mmap_defrag=%llu dsp_mmap_drop=%llu dsp_mmap_full=%llu dsp_mmap_fail=%llu"
+             " dsp_mmap_batches=%llu",
+             ev,
+             (unsigned long long) s->n_mmap, (unsigned long long) s->n_munmap,
+             (unsigned long long) s->n_reuse, (unsigned long long) s->n_defrag,
+             (unsigned long long) s->n_drop, (unsigned long long) s->n_full,
+             (unsigned long long) s->n_fail, (unsigned long long) s->n_batches);
+
+    FARF(ALWAYS, "%s", occupancy);
+    FARF(ALWAYS, "%s", lifecycle);
+#ifdef HTP_MMAP_TRACE
+    FARF(RUNTIME_HIGH, "%s", occupancy);
+    FARF(RUNTIME_HIGH, "%s", lifecycle);
+#endif
+}
+
+static inline uint64_t htp_mmap_timer_start(void) {
+    return HAP_perf_get_qtimer_count();
+}
+
+static inline uint64_t htp_mmap_timer_stop_us(uint64_t t0) {
+    return HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - t0);
+}
+
+#ifdef HTP_MMAP_TRACE
+static void htp_mmap_trace_init(void) {
+    static bool initialized = false;
+    if (initialized) {
+        return;
+    }
+    initialized = true;
+    static const char * files[] = { HTP_MMAP_TRACE };
+    HAP_setFARFRuntimeLoggingParams(0xffff, files, 1);
+    FARF(RUNTIME_HIGH, "dsp-mmap: ev=trace-init file=%s", HTP_MMAP_TRACE);
+}
+#endif
+
+static inline void mmap_slot_lock(struct htp_context * ctx) {
+    while (__sync_lock_test_and_set(&ctx->mmap_slot_lock, 1)) { }
+}
+
+static inline void mmap_slot_unlock(struct htp_context * ctx) {
+    __sync_lock_release(&ctx->mmap_slot_lock);
+}
+
+static inline void mmap_slot_clear(struct htp_context * ctx, struct htp_mmap * m) {
+    mmap_slot_lock(ctx);
+    m->base  = 0;
+    m->fd    = -1;
+    m->flags = 0;
+    m->size  = 0;
+    mmap_slot_unlock(ctx);
+}
+
+static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags, uint64_t fixed_va, uint64_t * leak_va, uint64_t * leak_size) {
+#if __HVX_ARCH__ <= 79
+    if (fixed_va != 0) {
+        FARF(ERROR, "fixed VA 0x%llx is unsupported on v%d", (unsigned long long) fixed_va, __HVX_ARCH__);
+        return 0;
+    }
+#endif
 #if __HVX_ARCH__ > 79
-    if (flags & HTP_BUF_EXTENDED) {
+    if ((flags & HTP_BUF_EXTENDED) || fixed_va) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
         payload.request_id = HAP_MEM_MAP;
         payload.mmap.len   = size;
-        payload.mmap.prot  = HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ;
+        payload.mmap.prot  = HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ | HAP_PROT_WRITE;
         payload.mmap.flags = HAP_MEM_FLAGS_EXTENDED_MAP;
         payload.mmap.fd    = fd;
+        payload.mmap.addr  = fixed_va;
 
         if (HAP_mem_request(&payload) != 0) {
-            FARF(ERROR, "extended mmap failed : fd %u size %llu", fd, (unsigned long long) size);
+            FARF(ERROR, "extended mmap failed : fd %u size %llu fixed_va 0x%llx",
+                 fd, (unsigned long long) size, (unsigned long long) fixed_va);
+            return 0;
+        }
+        if (fixed_va && payload.mmap.dsp_va != fixed_va) {
+            FARF(ERROR, "extended fixed mmap returned wrong va : want 0x%llx got 0x%llx",
+                 (unsigned long long) fixed_va, (unsigned long long) payload.mmap.dsp_va);
+            HAP_mem_req_payload_t un;
+            memset(&un, 0, sizeof(un));
+            un.request_id    = HAP_MEM_UNMAP;
+            un.munmap.dsp_va = payload.mmap.dsp_va;
+            un.munmap.len    = size;
+            if (HAP_mem_request(&un) != 0) {
+                if (leak_va)   *leak_va   = payload.mmap.dsp_va;
+                if (leak_size) *leak_size = size;
+            }
             return 0;
         }
 
@@ -81,12 +183,12 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 
     void * va = (void *)-1;
     for (int retry = 0; retry < 2; retry++) {
-#if __HVX_ARCH__ > 73
+#if __HVX_ARCH__ > 75
         va = HAP_mmap2(NULL, (size_t) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
             FARF(ERROR, "mmap failed : size %llu exceeds 2GB limit for HAP_mmap", (unsigned long long) size);
-            abort();
+            return 0;
         }
         va = HAP_mmap(NULL, (int) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #endif
@@ -100,7 +202,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
     return 0;
 }
 
-static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
+static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
 #if __HVX_ARCH__ > 79
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
@@ -108,16 +210,136 @@ static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
         payload.request_id   = HAP_MEM_UNMAP;
         payload.munmap.dsp_va = va;
         payload.munmap.len    = size;
-        HAP_mem_request(&payload);
-        return;
+        return HAP_mem_request(&payload);
     }
 #endif
 
-#if __HVX_ARCH__ > 73
-    HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
+#if __HVX_ARCH__ > 75
+    return HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
-    HAP_munmap((void *) (uintptr_t) va, (int) size);
+    return HAP_munmap((void *) (uintptr_t) va, (int) size);
 #endif
+}
+
+// ---- fd -> mmap slot hash (open addressing + tombstone) ----
+static inline uint32_t mmap_hash_pos(uint32_t fd) {
+    return (fd * 2654435761u) % (uint32_t) HTP_MMAP_HASH_SIZE;
+}
+
+static int32_t mmap_hash_find(const struct htp_context * ctx, uint32_t fd) {
+    uint32_t h = mmap_hash_pos(fd);
+    for (uint32_t n = 0; n < HTP_MMAP_HASH_SIZE; ++n) {
+        const uint16_t v = ctx->mmap_hash[h];
+        if (v == 0) return -1;
+        if (v != HTP_MMAP_HASH_TOMB && (uint32_t) ctx->mmap[v - 1].fd == fd) {
+            return (int32_t) (v - 1);
+        }
+        h = (h + 1) % (uint32_t) HTP_MMAP_HASH_SIZE;
+    }
+    return -1;
+}
+
+static uint64_t chunk_range_locked(struct htp_context * ctx, uint32_t fd, uint32_t offset, uint32_t bytes) {
+    uint64_t address = 0;
+    const int32_t idx = mmap_hash_find(ctx, fd);
+    if (idx >= 0) {
+        const struct htp_mmap * m = &ctx->mmap[idx];
+        if (m->flags == HTP_BUF_EXTENDED && m->base && bytes && offset <= m->size &&
+                bytes <= m->size - offset) {
+            address = m->base + offset;
+        }
+    }
+    return address;
+}
+
+static int fill_chunk_routes_locked(struct htp_context * ctx, uint32_t family, const struct htp_tensor * bank,
+                             const struct htp_tensor * ids, const struct htp_tensor * routes, uint32_t n) {
+    if (!bank || !ids || !routes || !n || n > HTP_SLAB_TABLE_MAX ||
+            ids->type != HTP_TYPE_I32 || routes->type != HTP_TYPE_I32 ||
+            htp_tensor_is_extended(ids) || htp_tensor_is_extended(routes) ||
+            routes->size < n * 2 * sizeof(int32_t) || !bank->nb[2]) return HTP_STATUS_INVAL_PARAMS;
+    const int32_t * pairs = (const int32_t *) routes->data;
+    memset(ctx->slab_table[family], 0, sizeof(ctx->slab_table[family]));
+    for (uint32_t row = 0; row < ids->ne[1]; ++row) {
+        for (uint32_t i = 0; i < ids->ne[0]; ++i) {
+            const int32_t slot = *(const int32_t *) ((const uint8_t *) ids->data +
+                    row * (size_t) ids->nb[1] + i * (size_t) ids->nb[0]);
+            if (slot < 0) continue;
+            if ((uint32_t) slot >= n) return HTP_STATUS_INVAL_PARAMS;
+            if (htp_slab_entry_valid(&ctx->slab_table[family][slot])) continue;
+            const int32_t fd = pairs[2 * slot];
+            const int32_t off = pairs[2 * slot + 1];
+            uint64_t base = bank->data;
+            uint32_t local = (uint32_t) slot;
+            if (fd != -1) {
+                if (fd < 0 || off < 0) return HTP_STATUS_INVAL_PARAMS;
+                base = chunk_range_locked(ctx, (uint32_t) fd, (uint32_t) off, bank->nb[2]);
+                if (!base) return HTP_STATUS_INVAL_PARAMS;
+                local = 0;
+            } else {
+                // fd == -1: route into bank itself. off >= 0 selects an explicit local bank slot
+                // (compact delta bank); off < 0 keeps legacy identity slot indexing.
+                local = (off >= 0) ? (uint32_t) off : (uint32_t) slot;
+                if (local >= bank->ne[2]) return HTP_STATUS_INVAL_PARAMS;
+            }
+            htp_slab_entry_set(&ctx->slab_table[family][slot], base, local, true);
+        }
+    }
+    return HTP_STATUS_OK;
+}
+
+int htp_fill_chunk_routes(struct htp_context * ctx, uint32_t family, const struct htp_tensor * bank,
+                          const struct htp_tensor * ids, const struct htp_tensor * routes, uint32_t n) {
+    mmap_slot_lock(ctx);
+    const int status = fill_chunk_routes_locked(ctx, family, bank, ids, routes, n);
+    mmap_slot_unlock(ctx);
+    return status;
+}
+
+static void mmap_hash_rebuild(struct htp_context * ctx) {
+    memset(ctx->mmap_hash, 0, sizeof(ctx->mmap_hash));
+    ctx->mmap_hash_tombs = 0;
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; ++i) {
+        const struct htp_mmap * m = &ctx->mmap[i];
+        if (!m->size || (uint32_t) m->fd == (uint32_t) -1 || (m->flags & HTP_BUF_RESERVED)) continue;
+        uint32_t h = mmap_hash_pos((uint32_t) m->fd);
+        while (ctx->mmap_hash[h] != 0 && ctx->mmap_hash[h] != HTP_MMAP_HASH_TOMB) {
+            h = (h + 1) % (uint32_t) HTP_MMAP_HASH_SIZE;
+        }
+        ctx->mmap_hash[h] = (uint16_t) (i + 1);
+    }
+}
+
+static inline bool mmap_fd_present(const struct htp_context * ctx, uint32_t fd) {
+    return mmap_hash_find(ctx, fd) >= 0;
+}
+
+static void mmap_hash_insert(struct htp_context * ctx, uint32_t fd, uint32_t idx) {
+    if (fd == (uint32_t) -1) return;
+    if (ctx->mmap_hash_tombs > (uint32_t) HTP_MMAP_HASH_SIZE / 4) {
+        mmap_hash_rebuild(ctx);
+    }
+    if (mmap_hash_find(ctx, fd) >= 0) return;
+    uint32_t h = mmap_hash_pos(fd);
+    while (ctx->mmap_hash[h] != 0 && ctx->mmap_hash[h] != HTP_MMAP_HASH_TOMB) {
+        h = (h + 1) % (uint32_t) HTP_MMAP_HASH_SIZE;
+    }
+    if (ctx->mmap_hash[h] == HTP_MMAP_HASH_TOMB) ctx->mmap_hash_tombs--;
+    ctx->mmap_hash[h] = (uint16_t) (idx + 1);
+}
+
+static void mmap_hash_remove(struct htp_context * ctx, uint32_t fd) {
+    uint32_t h = mmap_hash_pos(fd);
+    for (uint32_t n = 0; n < HTP_MMAP_HASH_SIZE; ++n) {
+        const uint16_t v = ctx->mmap_hash[h];
+        if (v == 0) return;
+        if (v != HTP_MMAP_HASH_TOMB && (uint32_t) ctx->mmap[v - 1].fd == fd) {
+            ctx->mmap_hash[h] = HTP_MMAP_HASH_TOMB;
+            ctx->mmap_hash_tombs++;
+            return;
+        }
+        h = (h + 1) % (uint32_t) HTP_MMAP_HASH_SIZE;
+    }
 }
 
 AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
@@ -198,16 +420,28 @@ AEEResult htp_iface_close(remote_handle64 handle) {
             return AEE_EITEMBUSY;
         }
 
-        // release the mmaps (if any)
+        // release the mmaps (if any); on an unconfirmed unmap keep the context
+        // so the host can quarantine the backing instead of freeing a buffer
+        // the DSP may still reference.
         for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-            if (ctx->mmap[i].size) {
-                htp_munmap(ctx->mmap[i].base, ctx->mmap[i].size, ctx->mmap[i].flags);
-                ctx->mmap[i].size = 0;
-                ctx->mmap[i].base = 0;
-                ctx->mmap[i].fd   = -1;
-                ctx->mmap[i].flags = 0;
+            if (ctx->mmap[i].size && !(ctx->mmap[i].flags & HTP_BUF_RESERVED)) {
+                const uint64_t size = ctx->mmap[i].size;
+                const uint64_t t0   = htp_mmap_timer_start();
+                const int mun_err = htp_munmap(ctx->mmap[i].base, ctx->mmap[i].size, ctx->mmap[i].flags);
+                htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
+                if (mun_err != 0) {
+                    FARF(ERROR, "close: DSP munmap failed fd %u size %llu err %d; leaking ctx",
+                         ctx->mmap[i].fd, (unsigned long long) size, mun_err);
+                    return AEE_EFAILED;
+                }
+                if ((uint32_t) ctx->mmap[i].fd != (uint32_t) -1) {
+                    mmap_hash_remove(ctx, (uint32_t) ctx->mmap[i].fd);
+                }
+                htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+                mmap_slot_clear(ctx, &ctx->mmap[i]);
             }
         }
+        htp_mmap_stats_log(ctx, "close");
 
         if (ctx->profiler) {
             qurt_pmu_enable(1);
@@ -226,42 +460,75 @@ AEEResult htp_iface_close(remote_handle64 handle) {
     return AEE_SUCCESS;
 }
 
-AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
+static AEEResult htp_iface_mmap_impl(remote_handle64 handle, uint32_t fd, uint64_t size, uint32_t flags) {
     struct htp_handle * h = (struct htp_handle *) handle;
-    if (!h || !h->ctx) {
+    if (!h || !h->ctx || !size) {
         return AEE_EBADPARM;
     }
     struct htp_context * ctx = h->ctx;
 
     // See if we already have this mapping
-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        struct htp_mmap *m = &ctx->mmap[i];
-        if (m->fd == fd) {
-            return AEE_SUCCESS;
+    {
+        const int32_t hit = mmap_hash_find(ctx, fd);
+        if (hit >= 0) {
+            struct htp_mmap *m = &ctx->mmap[hit];
+            return m->size == size && m->flags == flags ? AEE_SUCCESS : AEE_EBADPARM;
         }
     }
 
     // Add new mapping
+    mmap_slot_lock(ctx);
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
         if (!m->size) {
+            m->base  = 0;
+            m->fd    = -2;
+            m->size  = 1;
+            m->flags = HTP_BUF_RESERVED;
+            mmap_slot_unlock(ctx);
             FARF(HIGH, "mmap : fd %u size %llu", fd, (unsigned long long) size);
-            uint64_t va = htp_mmap(fd, size, 0);
+            uint64_t leak_va = 0, leak_size = 0;
+            const uint64_t t0 = htp_mmap_timer_start();
+            uint64_t va = htp_mmap(fd, size, flags, 0, &leak_va, &leak_size);
+            htp_mmap_stats_on_map_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
             if (va == 0) {
+                if (leak_va) {
+                    m->base  = leak_va;
+                    m->fd    = fd;
+                    m->size  = leak_size ? leak_size : size;
+                    m->flags = flags | HTP_BUF_LEAKED;
+                    mmap_hash_insert(ctx, fd, i);
+                    FARF(ERROR, "legacy mmap leaked fixed VA 0x%llx tracked for retry", (unsigned long long) m->base);
+                    return AEE_EFAILED;
+                }
+                mmap_slot_clear(ctx, m);
                 FARF(ERROR, "mmap failed : fd %u size %llu", fd, (unsigned long long) size);
+                htp_mmap_stats_on_fail(&ctx->mmap_stats);
                 return AEE_EFAILED;
             }
 
             m->base   = va;
             m->fd     = fd;
             m->size   = size;
-            m->flags  = 0;
+            m->flags  = flags;
+            mmap_hash_insert(ctx, fd, i);
+            htp_mmap_stats_on_map(&ctx->mmap_stats, size);
 
             return AEE_SUCCESS;
         }
     }
 
+    mmap_slot_unlock(ctx);
+    htp_mmap_stats_on_full(&ctx->mmap_stats);
     return AEE_ENOMEMORY;
+}
+
+AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
+    return htp_iface_mmap_impl(handle, fd, size, 0);
+}
+
+AEEResult htp_iface_mmap_extended(remote_handle64 handle, uint32_t fd, uint64_t size) {
+    return htp_iface_mmap_impl(handle, fd, size, HTP_BUF_EXTENDED);
 }
 
 AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
@@ -271,16 +538,18 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
     }
     struct htp_context * ctx = h->ctx;
 
-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        struct htp_mmap *m = &ctx->mmap[i];
-        if (fd < 0 || m->fd == fd) {
-            FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
-            htp_munmap(m->base, m->size, m->flags);
-            m->size   = 0;
-            m->base   = NULL;
-            m->fd     = -1;
-            m->flags  = 0;
-        }
+    const int32_t hit = mmap_hash_find(ctx, fd);
+    if (hit >= 0) {
+        struct htp_mmap *m = &ctx->mmap[hit];
+        const uint64_t size = m->size;
+        FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
+        const uint64_t t0 = htp_mmap_timer_start();
+        const int err = htp_munmap(m->base, m->size, m->flags);
+        htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
+        if (err) return AEE_EFAILED;
+        mmap_hash_remove(ctx, fd);
+        mmap_slot_clear(ctx, m);
+        htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
     }
 
     return AEE_SUCCESS;
@@ -303,6 +572,7 @@ static void vtcm_acquire(struct htp_context * ctx) {
 }
 
 static void vtcm_release(struct htp_context * ctx) {
+    atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
     if (atomic_load(&ctx->vtcm_valid)) {
         atomic_store(&ctx->vtcm_valid, false);
         atomic_store(&ctx->vtcm_needs_release, false);
@@ -316,9 +586,20 @@ static int vtcm_release_callback(unsigned int rctx, void * state) {
     return 0;
 }
 
-static int vtcm_alloc(struct htp_context * ctx) {
+static unsigned int vtcm_query_size(void) {
     unsigned int vtcm_size = 8 * 1024 * 1024;  // 8MB default
-    HAP_compute_res_query_VTCM(0, &vtcm_size, NULL, NULL, NULL);
+    unsigned int vtcm_avail;
+    compute_res_vtcm_page_t total_layout, avail_layout;
+    // some images (e.g. FuSa cDSP) fail the query when the layout out-params are NULL
+    HAP_compute_res_query_VTCM(0, &vtcm_size, &total_layout, &vtcm_avail, &avail_layout);
+    return vtcm_size;
+}
+
+static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
+    unsigned int vtcm_size = vtcm_query_size();
+    if (size_override) {
+        vtcm_size = (unsigned int) size_override;
+    }
 
     compute_res_attr_t attr;
     HAP_compute_res_attr_init(&attr);
@@ -430,9 +711,14 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
 
 #undef HTP_POWER_PROFILE_ENTRY
 
-AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t max_vmem, uint32_t power_mode) {
+AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h) {
+        return AEE_EBADPARM;
+    }
+    if (h->abi_negotiated != HTP_IFACE_ABI_VERSION) {
+        FARF(ERROR, "refusing start: host/skel wire ABI not negotiated (host_abi=%u skel=%u)",
+             (unsigned) h->abi_negotiated, (unsigned) HTP_IFACE_ABI_VERSION);
         return AEE_EBADPARM;
     }
 
@@ -479,16 +765,22 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     qurt_sysenv_max_hthreads_t hw_threads;
     qurt_sysenv_get_max_hw_threads(&hw_threads);
     uint32_t hw_nhvx = (qurt_hvx_get_units() >> 8) & 0xFF;
+    uint32_t hw_nth  = hw_threads.max_hthreads;
+    if (hw_nth > HTP_MAX_NTHREADS) {
+        hw_nth = HTP_MAX_NTHREADS;
+    }
 
     if (n_hvx == 0) {
         n_hvx = hw_nhvx;
     }
-    if (n_hvx > hw_threads.max_hthreads) {
-        n_hvx = hw_threads.max_hthreads;
+    if (n_hvx > HTP_MAX_NHVX) {
+        n_hvx = HTP_MAX_NHVX;
     }
-    if (n_hvx > HTP_MAX_NTHREADS) {
-        n_hvx = HTP_MAX_NTHREADS;
+    if (n_hvx > hw_nth - 1) {
+        n_hvx = hw_nth - 1;
     }
+
+    uint32_t n_threads = hw_nth;
 
     // layout segments of our contiguous block
 
@@ -508,13 +800,13 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     size_t wq_align  = work_queue_alignof();
     size_t offset_wq = hex_align_up(offset, wq_align);
     size_t size_wq   = work_queue_sizeof(n_hvx, WORK_QUEUE_CAPACITY, WORK_QUEUE_STACK_SIZE);
-    offset = offset_wq + size_wq;
+    offset           = offset_wq + size_wq;
 
     // 4. dma_queue
     size_t dma_align = dma_queue_alignof();
     size_t offset_dma = hex_align_up(offset, dma_align);
     size_t size_dma = 0;
-    for (uint32_t i = 0; i < n_hvx; i++) {
+    for (uint32_t i = 0; i < n_threads; i++) {
         size_dma  = hex_align_up(size_dma, dma_queue_alignof());
         size_dma += dma_queue_sizeof(256);
     }
@@ -543,20 +835,25 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     h->ctx = (struct htp_context *) block;
     struct htp_context * ctx = h->ctx;
     ctx->footprint = footprint;
+    htp_mmap_stats_init(&ctx->mmap_stats, HTP_MAX_MMAPS);
 
     ctx->thread_id   = fastrpc_tid;
     ctx->thread_prio = main_prio;
     ctx->max_vmem    = max_vmem;
     ctx->dsp_queue   = dsp_queue;
 
-    err = vtcm_alloc(ctx);
+    err = vtcm_alloc(ctx, vtcm_size);
     if (err != AEE_SUCCESS) {
         FARF(ERROR, "Unable to allocate VTCM");
         htp_iface_stop(handle);
         return AEE_ENOMEMORY;
     }
 
+#ifdef HTP_MMAP_TRACE
+    htp_mmap_trace_init();
+#else
     HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
+#endif
 
     // Set client class
     {
@@ -572,6 +869,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     }
 
     // DCVS setup
+#if (__HEXAGON_ARCH__ >= 79)
+    unsigned long long dcvs_caps = 0;
+#endif
     {
         HAP_power_request_t request;
         memset(&request, 0, sizeof(request));
@@ -591,12 +891,84 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
 
 #if (__HEXAGON_ARCH__ >= 79)
+        HAP_power_request_t base_req = request;
         HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+        if (power_mode == HTP_POWER_MODE_BURST || power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE) {
+            int ddr_err = HAP_set_ddr_perf_mode(&request, 1);
+            int cpm_err = HAP_set_dcvs_v3_core_perf_mode(&request, HAP_DCVS_CLK_PERF_HIGH);
+            int bpm_err = HAP_set_dcvs_v3_bus_perf_mode(&request, HAP_DCVS_CLK_PERF_HIGH);
+            FARF(HIGH, "dcvs perf-mode: ddr=0x%x core_pm=0x%x bus_pm=0x%x",
+                 (unsigned) ddr_err, (unsigned) cpm_err, (unsigned) bpm_err);
+        }
+        {
+            HAP_dcvs_request_t cap_req;
+            memset(&cap_req, 0, sizeof(cap_req));
+            cap_req.type = HAP_DCVS_CAPABILITY_QUERY;
+            if (HAP_dcvs_config(NULL, &cap_req) == AEE_SUCCESS) {
+                dcvs_caps = cap_req.capability.capability_info;
+            }
+            FARF(HIGH, "dcvs capabilities: 0x%llx", dcvs_caps);
+        }
+        if (power_mode == HTP_POWER_MODE_BURST && (dcvs_caps & HAP_DCVS_EXP_VCORNER_PERFMODE_SUPPORT)) {
+            HAP_dcvs_request_t exp_req;
+            memset(&exp_req, 0, sizeof(exp_req));
+            exp_req.type = HAP_DCVS_SET_EXP_VCORNERS;
+            exp_req.exp_vcorners.set_core_vcorner          = 1;
+            exp_req.exp_vcorners.core_params.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.core_params.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.core_params.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.set_bus_vcorner           = 1;
+            exp_req.exp_vcorners.bus_params.min_corner     = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.bus_params.max_corner     = HAP_DCVS_EXP_VCORNER_MAX;
+            exp_req.exp_vcorners.bus_params.target_corner  = HAP_DCVS_EXP_VCORNER_MAX;
+            int exp_err = HAP_dcvs_config((void *) &request, &exp_req);
+            FARF(HIGH, "dcvs exp_vcorners(MAX): err=0x%x", (unsigned) exp_err);
+        }
+        if ((err = HAP_power_set((void *) ctx, &request)) != AEE_SUCCESS) {
+            FARF(HIGH, "dcvs extended HAP_power_set failed (0x%x), retrying base DCVS_v3", (unsigned) err);
+            err = HAP_power_set((void *) ctx, &base_req);
+        }
+#else
+        err = HAP_power_set((void *) ctx, &request);
 #endif
-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        if (err != AEE_SUCCESS) {
             htp_iface_stop(handle);
             return err;
         }
+
+#if (__HEXAGON_ARCH__ >= 79)
+        if (power_mode == HTP_POWER_MODE_BURST || power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE) {
+            HAP_power_request_t ceng_req;
+            memset(&ceng_req, 0, sizeof(ceng_req));
+            ceng_req.type               = HAP_power_set_CENG_bus;
+            ceng_req.ceng_bus.perf_mode = HAP_CLK_PERF_HIGH;
+            bool ceng_exp_ok = false;
+            if (dcvs_caps & HAP_DCVS_EXP_VCORNER_PERFMODE_SUPPORT) {
+                HAP_dcvs_request_t exp_req;
+                memset(&exp_req, 0, sizeof(exp_req));
+                exp_req.type = HAP_DCVS_SET_EXP_VCORNERS;
+                exp_req.exp_vcorners.set_ceng_vcorner          = 1;
+                exp_req.exp_vcorners.ceng_params.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+                exp_req.exp_vcorners.ceng_params.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+                exp_req.exp_vcorners.ceng_params.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+                ceng_exp_ok = (HAP_dcvs_config((void *) &ceng_req, &exp_req) == AEE_SUCCESS);
+            }
+            if (!ceng_exp_ok) {
+                ceng_req.ceng_bus.min_corner    = pwr->bus_min_corner;
+                ceng_req.ceng_bus.max_corner    = pwr->bus_max_corner;
+                ceng_req.ceng_bus.target_corner = pwr->bus_target_corner;
+            }
+            if (dcvs_caps & HAP_DCVS_EXP_PERFMODE_SUPPORT_FOR_CENG_HMX) {
+                HAP_dcvs_request_t pm_req;
+                memset(&pm_req, 0, sizeof(pm_req));
+                pm_req.type = HAP_DCVS_SET_CENG_PERF_MODE;
+                pm_req.ceng_perf_mode.perf_mode = HAP_DCVS_CLK_PERF_HIGH;
+                (void) HAP_dcvs_config((void *) &ceng_req, &pm_req);
+            }
+            int ceng_err = HAP_power_set((void *) ctx, &ceng_req);
+            FARF(HIGH, "dcvs ceng_bus: exp=%d err=0x%x", (int) ceng_exp_ok, (unsigned) ceng_err);
+        }
+#endif
 
         memset(&request, 0, sizeof(request));
         request.type         = HAP_power_set_HVX;
@@ -620,8 +992,27 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.hmx_v2.min_corner    = pwr->hmx_min_corner;
         request.hmx_v2.max_corner    = pwr->hmx_max_corner;
         request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
+#if (__HEXAGON_ARCH__ >= 79)
+        HAP_power_request_t base_req = request;
+        bool hmx_ext_set = false;
+        if ((power_mode == HTP_POWER_MODE_BURST || power_mode == HTP_POWER_MODE_HIGH_PERFORMANCE) &&
+                (dcvs_caps & HAP_DCVS_EXP_PERFMODE_SUPPORT_FOR_CENG_HMX)) {
+            HAP_dcvs_request_t pm_req;
+            memset(&pm_req, 0, sizeof(pm_req));
+            pm_req.type = HAP_DCVS_SET_HMX_PERF_MODE;
+            pm_req.hmx_perf_mode.perf_mode = HAP_DCVS_CLK_PERF_HIGH;
+            hmx_ext_set = (HAP_dcvs_config((void *) &request, &pm_req) == AEE_SUCCESS);
+        }
         FARF(ALWAYS, "Setting HMX clock\n");
         err = HAP_power_set((void *) ctx, &request);
+        if (err != AEE_SUCCESS && hmx_ext_set) {
+            FARF(HIGH, "hmx_v2 extended HAP_power_set failed (0x%x), retrying base HMX_v2", (unsigned) err);
+            err = HAP_power_set((void *) ctx, &base_req);
+        }
+#else
+        FARF(ALWAYS, "Setting HMX clock\n");
+        err = HAP_power_set((void *) ctx, &request);
+#endif
         if (err != AEE_SUCCESS) {
             FARF(ERROR, "ggml-hex: error setting HMX clock.");
             htp_iface_stop(handle);
@@ -645,16 +1036,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     }
 #endif
 
-    ctx->hmx_enabled = n_hmx;
-    ctx->hmx_queue   = NULL;
-    if (n_hmx) {
-        void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
-        ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, &ctx->trace[HTP_MAX_NTHREADS]);
-    }
-    FARF(HIGH, "HMX %s (n_hmx=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx);
-
-    ctx->n_threads = n_hvx;
-    ctx->n_threads_div = init_fastdiv_values(ctx->n_threads);
+    ctx->n_threads = n_threads;
+    ctx->n_hvx     = n_hvx;
+    ctx->n_hvx_div = init_fastdiv_values(ctx->n_hvx);
 
     // Initialize DMA queues
     uint8_t * dma_ptr_curr = (uint8_t *) ((uintptr_t) block + offset_dma);
@@ -666,11 +1050,21 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         dma_ptr_curr += size_dma_q;
     }
 
-    ctx->ddr_spad_size = 512 * 1024; // 512 KB
+    ctx->ddr_spad_size = HTP_DDR_SPAD_SIZE;
     ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
 
+    htp_thread_reset();
+
     void * wq_ptr = (void *) ((uintptr_t) block + offset_wq);
-    ctx->work_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_CAPACITY, WORK_QUEUE_STACK_SIZE);
+    ctx->hvx_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_CAPACITY, WORK_QUEUE_STACK_SIZE, ctx->dma, ctx->trace);
+
+    ctx->hmx_enabled = n_hmx;
+    ctx->hmx_queue   = NULL;
+    if (n_hmx) {
+        void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
+        ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, ctx->dma, ctx->trace);
+    }
+    FARF(HIGH, "HMX %s (n_hmx=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx);
 
     ctx->main_stack = NULL;
     ctx->main_thread = 0;
@@ -696,7 +1090,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     }
 
     FARF(HIGH, "session %u started: n-hvx %u vtcm-size %zu vtcm-rctx %u n-threads %u thread-id %d thread-prio %d \n",
-         sess_id, hw_nhvx, ctx->vtcm_size, ctx->vtcm_rctx, ctx->n_threads, ctx->thread_id, ctx->thread_prio);
+         sess_id, ctx->n_hvx, ctx->vtcm_size, ctx->vtcm_rctx, ctx->n_threads, ctx->thread_id, ctx->thread_prio);
+
+    htp_mmap_stats_log(ctx, "session-start");
 
     return AEE_SUCCESS;
 }
@@ -711,17 +1107,22 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     if (ctx->main_thread) {
         atomic_store(&ctx->killed, true);
         int status;
-        (void) qurt_thread_join(ctx->main_thread, &status);
+        const int jerr = qurt_thread_join(ctx->main_thread, &status);
+        if (jerr != 0) {
+            FARF(ERROR, "stop: qurt_thread_join failed %d; compute not quiesced", jerr);
+            return jerr;
+        }
         ctx->main_thread = 0;
     }
 
-    int err = dspqueue_close(ctx->dsp_queue); ctx->dsp_queue = NULL;
+    int err = dspqueue_close(ctx->dsp_queue);
     if (err != 0) {
         FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) err);
         return err;
     }
+    ctx->dsp_queue = NULL;
 
-    work_queue_free(ctx->work_queue);
+    work_queue_free(ctx->hvx_queue);
 
     for (int i = 0; i < ctx->n_threads; i++) {
         dma_queue_free(ctx->dma[i]);
@@ -735,11 +1136,31 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 
     vtcm_free(ctx);
 
+    int pwr_err = HAP_power_destroy((void *) ctx);
+    FARF(HIGH, "stop: HAP_power_destroy err=0x%x", (unsigned) pwr_err);
+
     if (ctx->ddr_spad_base) {
         free(ctx->ddr_spad_base);
         ctx->ddr_spad_base = NULL;
         ctx->ddr_spad_size = 0;
     }
+
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        struct htp_mmap * m = &ctx->mmap[i];
+        if (!m->size || (m->flags & HTP_BUF_RESERVED)) continue;
+        const int mun_err = htp_munmap(m->base, m->size, m->flags);
+        if (mun_err != 0) {
+            FARF(ERROR, "stop: DSP munmap failed fd %u size %llu err %d; keeping ctx for close retry",
+                 m->fd, (unsigned long long) m->size, mun_err);
+            return HTP_ERR_UNMAP_UNCONFIRMED;
+        }
+        if ((uint32_t) m->fd != (uint32_t) -1) mmap_hash_remove(ctx, (uint32_t) m->fd);
+        const uint64_t size = m->size;
+        mmap_slot_clear(ctx, m);
+        htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+    }
+
+    htp_mmap_stats_log(ctx, "session-stop");
 
     free(ctx);
     h->ctx = NULL;
@@ -757,23 +1178,120 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
     qurt_sysenv_get_max_hw_threads(&hw_threads);
     uint32_t hw_nhvx = (qurt_hvx_get_units() >> 8) & 0xFF;
 
-    uint32_t n_hvx_val = hw_nhvx;
-    if (n_hvx_val > hw_threads.max_hthreads) {
-        n_hvx_val = hw_threads.max_hthreads;
-    }
-    if (n_hvx_val > HTP_MAX_NTHREADS) {
-        n_hvx_val = HTP_MAX_NTHREADS;
+    uint32_t n_threads_val = hw_threads.max_hthreads;
+    if (n_threads_val > HTP_MAX_NTHREADS) {
+        n_threads_val = HTP_MAX_NTHREADS;
     }
 
-    // for now we force n_threads == n_hvx
-    *n_threads = n_hvx_val;
+    uint32_t n_hvx_val = hw_nhvx;
+    if (n_hvx_val > HTP_MAX_NHVX) {
+        n_hvx_val = HTP_MAX_NHVX;
+    }
+    if (n_hvx_val > n_threads_val - 1) {
+        n_hvx_val = n_threads_val - 1;
+    }
+
+    *n_threads = n_threads_val;
     *n_hvx     = n_hvx_val;
     *n_hmx     = 1;
 
-    uint32_t vtcm_sz = 8 * 1024 * 1024; // 8MB default fallback
-    HAP_compute_res_query_VTCM(0, (unsigned int *)&vtcm_sz, NULL, NULL, NULL);
-    *vtcm_size = vtcm_sz;
+    *vtcm_size = vtcm_query_size();
 
+    return AEE_SUCCESS;
+}
+
+AEEResult htp_iface_capabilities(remote_handle64 handle, uint32_t * flags) {
+    (void) handle;
+    if (!flags) {
+        return AEE_EBADPARM;
+    }
+
+    *flags = HTP_CAP_BIT_Q3K_COMPACT | HTP_CAP_ROWNORM | HTP_CAP_Q4_DSP_BOUNDARY | HTP_CAP_Q4_BOUNDARY_STEPS | HTP_CAP_MOE_MAP_SLOTS;
+    return AEE_SUCCESS;
+}
+
+AEEResult htp_iface_abi_version(remote_handle64 handle, uint32_t * abi_version) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h || !abi_version) return AEE_EBADPARM;
+    h->abi_negotiated = HTP_IFACE_ABI_VERSION;
+    *abi_version = HTP_IFACE_ABI_VERSION;
+    return AEE_SUCCESS;
+}
+
+AEEResult htp_iface_mmap_stats(remote_handle64 handle, htp_iface_mmap_counters * stats) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h || !h->ctx || !stats) {
+        return AEE_EBADPARM;
+    }
+    const struct htp_mmap_stats * s = &h->ctx->mmap_stats;
+
+    memset(stats, 0, sizeof(*stats));
+    stats->live_mmaps   = s->live;
+    stats->peak_mmaps   = s->peak;
+    stats->table_size   = s->table_size;
+    stats->reserved     = s->reserved;
+    stats->live_bytes   = s->live_bytes;
+    stats->peak_bytes   = s->peak_bytes;
+    stats->mmap_calls   = s->n_mmap;
+    stats->munmap_calls = s->n_munmap;
+    stats->reuse        = s->n_reuse;
+    stats->defrag       = s->n_defrag;
+    stats->drop         = s->n_drop;
+    stats->full         = s->n_full;
+    stats->fail         = s->n_fail;
+    stats->batches      = s->n_batches;
+    stats->map_us       = s->map_us;
+    stats->unmap_us     = s->unmap_us;
+
+    return AEE_SUCCESS;
+}
+
+AEEResult htp_iface_slab_table(remote_handle64 handle, htp_iface_slab_table_stats * stats) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h || !h->ctx || !stats) {
+        return AEE_EBADPARM;
+    }
+    const struct htp_context * ctx = h->ctx;
+
+    memset(stats, 0, sizeof(*stats));
+    stats->n_slots       = ctx->slab_last_n_slots;
+    stats->n_local0      = ctx->slab_last_n_local0;
+    stats->valid_now     = ctx->slab_table_n;
+    stats->max_slots     = HTP_SLAB_TABLE_MAX;
+    stats->n_weights     = ctx->slab_last_n_weights;
+    stats->n_local0_1    = ctx->slab_last_n_local0_1;
+    stats->reserved      = 0;
+    stats->base0         = ctx->slab_last_base0;
+    stats->base1         = ctx->slab_last_base1;
+    stats->base0_1       = ctx->slab_last_base0_1;
+    stats->base1_1       = ctx->slab_last_base1_1;
+    stats->publishes     = ctx->slab_pub_count;
+    stats->releases      = ctx->slab_rel_count;
+
+    return AEE_SUCCESS;
+}
+
+_Static_assert(sizeof(struct htp_hap_cmd) == sizeof(htp_iface_hap_payload),
+               "htp_hap_cmd must match htp_iface_hap_cmd layout");
+
+AEEResult htp_iface_hap_cmd(remote_handle64 handle, const htp_iface_hap_payload * cmd, htp_iface_hap_payload * out) {
+    if (!cmd || !out) {
+        return AEE_EBADPARM;
+    }
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h || !h->ctx) {
+        return AEE_EBADPARM;
+    }
+    atomic_store_explicit(&h->ctx->dcache_clean_at_idle, false, memory_order_release);
+    struct htp_hap_cmd c;
+    memset(&c, 0, sizeof(c));
+    memcpy(&c, cmd, sizeof(c));
+    const int err = htp_hap_probe_exec(&c, h->ctx);
+    atomic_store_explicit(&h->ctx->dcache_clean_at_idle, false, memory_order_release);
+    if (err != 0) {
+        return err;
+    }
+    memcpy(out, &c, sizeof(c));
     return AEE_SUCCESS;
 }
 
@@ -835,7 +1353,7 @@ static int op_fence(struct htp_ops_context * octx) {
     atomic_uint * sync_fence = (atomic_uint *) (uintptr_t) sync->data;
 
     if (mode == 1) {
-        htp_flush_dirty_ranges(ctx);
+        htp_dcache_flush_dirty_ranges(ctx);
 
         htp_mdev_group_barrier(octx);
 
@@ -886,6 +1404,82 @@ static int op_mdev_group(struct htp_ops_context * octx) {
     return HTP_STATUS_OK;
 }
 
+static int op_moe_map_slots(struct htp_ops_context * octx) {
+    // Stage-2 DSP slot-map is single-HTP only (real single-HTP leaves mdev.count == 0).
+    if (octx->ctx->mdev.count > 1) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
+    const struct htp_tensor * table_t = octx->src[0];
+    const struct htp_tensor * ids_t   = octx->src[1];
+    const struct htp_tensor * log_t   = octx->src[2];
+    const struct htp_tensor * dst_t   = octx->dst;
+
+    if (!table_t || !ids_t || !dst_t ||
+        table_t->type != HTP_TYPE_I16 ||
+        ids_t->type   != HTP_TYPE_I32 ||
+        dst_t->type   != HTP_TYPE_I32 ||
+        htp_tensor_is_extended(table_t) ||
+        htp_tensor_is_extended(ids_t)   ||
+        htp_tensor_is_extended(dst_t)   ||
+        !htp_tensor_is_contiguous(table_t, sizeof(int16_t)) ||
+        !htp_tensor_is_contiguous(ids_t,   sizeof(int32_t)) ||
+        !htp_tensor_is_contiguous(dst_t,   sizeof(int32_t))) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    const uint32_t n_expert = table_t->ne[0] * table_t->ne[1];
+    const uint32_t n_slots  = (uint32_t) octx->op_params[2];
+    const uint32_t n_ids    = (uint32_t) octx->op_params[3];
+    const uint32_t ids_ne   = ids_t->ne[0] * ids_t->ne[1] * ids_t->ne[2] * ids_t->ne[3];
+    const uint32_t dst_ne   = dst_t->ne[0] * dst_t->ne[1] * dst_t->ne[2] * dst_t->ne[3];
+
+    if (n_expert == 0 || n_slots == 0 || n_ids == 0 || n_ids > ids_ne || n_ids > dst_ne) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    int32_t * hit_log = NULL;
+    if (log_t != NULL) {
+        const uint32_t log_ne = log_t->ne[0] * log_t->ne[1] * log_t->ne[2] * log_t->ne[3];
+        if (log_t->type != HTP_TYPE_I32 ||
+            htp_tensor_is_extended(log_t) ||
+            !htp_tensor_is_contiguous(log_t, sizeof(int32_t)) ||
+            n_ids > log_ne) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        hit_log = (int32_t *) (uintptr_t) log_t->data;
+    }
+
+    const int16_t * table      = (const int16_t *) (uintptr_t) table_t->data;
+    const int32_t * expert_ids = (const int32_t *) (uintptr_t) ids_t->data;
+    int32_t       * slot_ids   = (int32_t *)       (uintptr_t) dst_t->data;
+
+    struct htp_moe_slot_map_result res;
+    const enum htp_moe_map_status st = htp_moe_map_slots_i16(
+            table, n_expert, expert_ids, slot_ids, n_ids, n_slots, &res);
+
+    if (st == HTP_MOE_MAP_OK) {
+        if (hit_log != NULL) {
+            memcpy(hit_log, expert_ids, (size_t) n_ids * sizeof(int32_t));
+            htp_dcache_mark_dirty_tensors(octx->ctx, &log_t, 1);
+        }
+        return HTP_STATUS_OK;
+    }
+
+    if (st == HTP_MOE_MAP_MISS) {
+        if (hit_log != NULL) {
+            hit_log[0] = -1;
+            htp_dcache_mark_dirty_tensors(octx->ctx, &log_t, 1);
+        }
+        return HTP_STATUS_MOE_MISS;
+    }
+
+    FARF(ERROR, "moe-map-slots: OOB expert/slot layer=%d pos=%u expert=%d (n_expert=%u n_slots=%u)",
+         (int) octx->op_params[0], (unsigned) res.first_miss_pos, (int) res.first_miss_expert,
+         (unsigned) n_expert, (unsigned) n_slots);
+    return HTP_STATUS_INVAL_PARAMS;
+}
+
 static int execute_op(struct htp_ops_context * octx) {
     switch (octx->op) {
         case HTP_OP_MDEV_GROUP:
@@ -905,7 +1499,21 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_MUL_MAT_ID:
             return op_matmul_id(octx);
 
+        case HTP_OP_MUL_MAT_ID_SLAB:
+            return op_matmul_id_slab(octx);
+
+        case HTP_OP_MUL_MAT_ID_SLAB_N:
+            return op_matmul_id_slab_n(octx);
+
+        case HTP_OP_MUL_MAT_ID_CHUNKS:
+            return op_matmul_id_chunks(octx);
+
+        case HTP_OP_MUL_MAT_ID_REGISTRY:
+            return op_matmul_id_registry(octx);
+
         case HTP_OP_MUL_MAT_ID_NX:
+        case HTP_OP_MUL_MAT_ID_CHUNKS_NX:
+        case HTP_OP_MUL_MAT_ID_SLAB_NX:
             return op_matmul_id_nx(octx);
 
         case HTP_OP_MUL_MAT_NX:
@@ -921,6 +1529,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_NORM:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
+        case HTP_OP_RMS_NORM_MUL_ADD:
         case HTP_OP_SCALE:
         case HTP_OP_CLAMP:
         case HTP_OP_LEAKY_RELU:
@@ -939,7 +1548,10 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_UNARY_LOG:
         case HTP_OP_UNARY_RELU:
         case HTP_OP_UNARY_STEP:
+        case HTP_OP_UNARY_CEIL:
+        case HTP_OP_UNARY_SGN:
         case HTP_OP_L2_NORM:
+        case HTP_OP_HADAMARD:
             return op_unary(octx);
 
         case HTP_OP_GLU_SWIGLU:
@@ -948,7 +1560,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_GLU_GEGLU:
         case HTP_OP_GLU_GEGLU_QUICK:
         case HTP_OP_GLU_GEGLU_ERF:
-            return op_activations(octx);
+        case HTP_OP_GLU_REGLU:
+        case HTP_OP_GLU_SIGMOID:
+            return op_glu(octx);
 
         case HTP_OP_SOFTMAX:
             return op_softmax(octx);
@@ -964,6 +1578,9 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_GET_ROWS:
             return op_get_rows(octx);
+
+        case HTP_OP_MOE_MAP_SLOTS:
+            return op_moe_map_slots(octx);
 
         case HTP_OP_SUM:
             return op_sum(octx);
@@ -993,6 +1610,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_CUMSUM:
             return op_cumsum(octx);
 
+        case HTP_OP_TOP_K_MASK:
+            return op_top_k_mask(octx);
+
         case HTP_OP_FILL:
             return op_fill(octx);
 
@@ -1011,6 +1631,13 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_IM2COL_3D:
             return op_im2col_3d(octx);
 
+        case HTP_OP_CONV_2D:
+        case HTP_OP_CONV_3D:
+            return op_conv_2d(octx);
+
+        case HTP_OP_CONV_2D_DW:
+            return op_conv_2d_dw(octx);
+
         case HTP_OP_ROLL:
             return op_roll(octx);
 
@@ -1020,14 +1647,26 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_POOL_1D:
             return op_pool_1d(octx);
 
+        case HTP_OP_DSV4_HC_PRE:
+            return op_dsv4_hc_pre(octx);
+
+        case HTP_OP_DSV4_HC_POST:
+            return op_dsv4_hc_post(octx);
+
         case HTP_OP_CONCAT:
             return op_concat(octx);
 
         case HTP_OP_GATED_DELTA_NET:
             return op_gated_delta_net(octx);
 
+        case HTP_OP_LIGHTNING_INDEXER:
+            return op_lightning_indexer(octx);
+
         case HTP_OP_TRI:
             return op_unary(octx);
+
+        case HTP_OP_UPSCALE:
+            return op_upscale(octx);
 
         case HTP_OP_INVALID:
             break;
@@ -1037,14 +1676,21 @@ static int execute_op(struct htp_ops_context * octx) {
     return HTP_STATUS_NO_SUPPORT;
 }
 
-static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct htp_buf_desc *b) {
+static inline bool reuse_buf(struct htp_context *ctx, uint64_t m_reuse[HTP_MMAP_MASK_WORDS], struct htp_buf_desc *b, struct htp_opbuf_stats *st) {
     b->base = NULL;
 
-    for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        struct htp_mmap *m = ctx->mmap + i;
-        if (m->size && m->fd == b->fd && m->flags == b->flags) {
+    _Static_assert(HTP_MAX_MMAPS <= HTP_MMAP_MASK_BITS, "m_reuse bitmap must be widened");
+
+    const uint32_t want_flags = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
+    const int32_t hit = mmap_hash_find(ctx, (uint32_t) b->fd);
+    htp_opbuf_stats_scan(st, 1);
+    if (hit >= 0) {
+        struct htp_mmap *m = ctx->mmap + hit;
+        if (m->size && !(m->flags & HTP_BUF_LEAKED) && m->fd == b->fd && m->flags == want_flags) {
             b->base   = m->base;
-            *m_reuse |= (1 << i);
+            htp_mmap_mask_set(m_reuse, (uint32_t) hit);
+            htp_mmap_stats_on_reuse(&ctx->mmap_stats);
+            htp_opbuf_stats_reuse(st);
             return true;
         }
     }
@@ -1052,81 +1698,158 @@ static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct 
     return false;
 }
 
-static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
-    if (m->size) {
-        FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu", m->fd, (unsigned long long) m->base, (unsigned long long) m->size);
-        htp_munmap(m->base, m->size, m->flags);
-        m->size = 0;
-        m->base = 0;
-        m->fd   = -1;
-        m->flags = 0;
+static inline bool drop_mmap(struct htp_context *ctx, struct htp_mmap *m, struct htp_opbuf_stats *st) {
+    if (!m->size) return true;
+    if (m->flags & HTP_BUF_RESERVED) {
+        return true;
     }
+    const uint64_t size = m->size;
+    const uint64_t t0 = htp_mmap_timer_start();
+    const int mun_err = htp_munmap(m->base, size, m->flags);
+    htp_mmap_stats_on_unmap_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
+    if (mun_err != 0) {
+        FARF(ERROR, "drop: DSP munmap failed fd %u size %llu err %d; keeping mapping",
+             m->fd, (unsigned long long) size, mun_err);
+        return false;
+    }
+    const uint32_t fd = (uint32_t) m->fd;
+    const uint64_t base = m->base;
+    if (fd != (uint32_t) -1) {
+        mmap_hash_remove(ctx, fd);
+    }
+    mmap_slot_clear(ctx, m);
+    htp_mmap_stats_on_unmap(&ctx->mmap_stats, size);
+    htp_mmap_stats_on_drop(&ctx->mmap_stats);
+    htp_opbuf_stats_drop(st, size);
+    FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu dsp_live_mmaps=%u", fd, (unsigned long long) base,
+         (unsigned long long) size, (unsigned) ctx->mmap_stats.live);
+    return true;
 }
 
-static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b, struct htp_opbuf_stats *st) {
     if (b->base) return true; // already mapped
+    const int32_t prior = mmap_hash_find(ctx, b->fd);
+    if (prior >= 0) {
+        struct htp_mmap * pm = &ctx->mmap[prior];
+        if (pm->flags & HTP_BUF_LEAKED) {
+            const uint64_t psize = pm->size;
+            const int uerr = htp_munmap(pm->base, pm->size, pm->flags);
+            if (uerr != 0) {
+                FARF(ERROR, "mmap_buf: leaked fd %u cleanup unmap failed %d", b->fd, uerr);
+                return false;
+            }
+            mmap_hash_remove(ctx, (uint32_t) b->fd);
+            mmap_slot_clear(ctx, pm);
+            htp_mmap_stats_on_unmap(&ctx->mmap_stats, psize);
+        } else {
+            FARF(ERROR, "mmap_buf: fd %u already has a tracked mapping; refusing duplicate", b->fd);
+            return false;
+        }
+    }
 
     // find unused mapping
+    mmap_slot_lock(ctx);
     for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
+        htp_opbuf_stats_scan(st, 1);
         if (!m->size) {
-            uint64_t va = htp_mmap(b->fd, b->size, b->flags);
+            m->base  = 0;
+            m->fd    = -2;
+            m->size  = 1;
+            m->flags = HTP_BUF_RESERVED;
+            mmap_slot_unlock(ctx);
+            uint64_t leak_va = 0, leak_size = 0;
+            const uint64_t t0 = htp_mmap_timer_start();
+            uint64_t va = htp_mmap(b->fd, b->size, b->flags, b->fixed_va, &leak_va, &leak_size);
+            htp_mmap_stats_on_map_us(&ctx->mmap_stats, htp_mmap_timer_stop_us(t0));
             if (va == 0) {
+                if (leak_va) {
+                    m->base  = leak_va;
+                    m->fd    = b->fd;
+                    m->size  = leak_size ? leak_size : b->size;
+                    m->flags = b->flags | HTP_BUF_LEAKED | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
+                    mmap_hash_insert(ctx, (uint32_t) b->fd, i);
+                    htp_mmap_stats_on_map(&ctx->mmap_stats, m->size);
+                    FARF(ERROR, "mmap leaked fixed VA 0x%llx tracked for retry", (unsigned long long) m->base);
+                    return false;
+                }
+                mmap_slot_clear(ctx, m);
                 FARF(HIGH, "mmap failed (will attempt defrag) : fd %u size %llu", b->fd, (unsigned long long) b->size);
+                htp_mmap_stats_on_fail(&ctx->mmap_stats);
                 return false;
             }
 
             m->base   = b->base = va;
             m->fd     = b->fd;
             m->size   = b->size;
-            m->flags  = b->flags;
+            m->flags  = b->flags | (b->fixed_va ? HTP_BUF_EXTENDED : 0);
+            mmap_hash_insert(ctx, (uint32_t) b->fd, i);
+            htp_mmap_stats_on_map(&ctx->mmap_stats, b->size);
+            htp_opbuf_stats_map(st, b->size);
 
-            FARF(ALWAYS, "mmap : fd %u base 0x%llx size %llu flags 0x%x", m->fd, (unsigned long long) m->base, (unsigned long long) m->size, m->flags);
+            FARF(ALWAYS, "mmap : fd %u base 0x%llx size %llu flags 0x%x dsp_live_mmaps=%u",
+                 m->fd, (unsigned long long) m->base, (unsigned long long) m->size, m->flags,
+                 (unsigned) ctx->mmap_stats.live);
             return true;
         }
     }
 
+    mmap_slot_unlock(ctx);
     FARF(ERROR, "mmap failed : exceeded mapping capacity limit of %u", HTP_MAX_MMAPS);
+    htp_mmap_stats_on_full(&ctx->mmap_stats);
     return false;
 }
 
-static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
-    uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
+static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs, struct htp_opbuf_stats *st) {
+    uint64_t m_reuse[HTP_MMAP_MASK_WORDS]; // mmap reuse mask (index from ctx->mmap array)
+    htp_mmap_mask_clear(m_reuse);
     uint32_t b_reuse = 0; // buf reuse count
 
     uint64_t m_vmem  = 0; // mapped vmem
     uint64_t e_vmem  = 0; // extra  vmem
 
+    htp_opbuf_stats_init(st, n_bufs, ctx->max_vmem);
+
     // See what we can reuse
     for (uint32_t i=0; i < n_bufs; i++) {
         struct htp_buf_desc *b = bufs + i;
-        if (reuse_buf(ctx, &m_reuse, b)) {
+        if (reuse_buf(ctx, m_reuse, b, st)) {
             b_reuse++;
         } else if (!(b->flags & HTP_BUF_EXTENDED)) {
             e_vmem += b->size;
         }
         FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
     }
+    st->e_vmem = e_vmem;
 
     if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
 
     // See how much vmem we have mmaped right now
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-        if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
+        if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED) && !(ctx->mmap[i].flags & HTP_BUF_RESERVED)) {
             m_vmem += ctx->mmap[i].size;
         }
     }
+    st->m_vmem = m_vmem;
 
     FARF(HIGH, "prep-bufs : pass1 mmap-vmem %zu extra-vmem %zu max-vmem %zu : n-bufs %u b-reuse %u",
             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
 
     if ((m_vmem + e_vmem) > ctx->max_vmem) {
         // Drop unused mappings
+        const uint64_t drops_before = ctx->mmap_stats.n_drop;
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            bool used = m_reuse & (1<<i);
-            if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
-                drop_mmap(ctx, ctx->mmap + i);
+            bool used = htp_mmap_mask_test(m_reuse, i);
+            if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED) && !(ctx->mmap[i].flags & HTP_BUF_RESERVED) && !(ctx->mmap[i].flags & HTP_BUF_LEAKED)) {
+                const uint64_t size = ctx->mmap[i].size;
+                if (drop_mmap(ctx, ctx->mmap + i, st)) {
+                    m_vmem -= size;
+                    if (m_vmem + e_vmem <= ctx->max_vmem) break;
+                }
             }
+        }
+        if (ctx->mmap_stats.n_drop > drops_before) {
+            htp_mmap_stats_log(ctx, "vmem-drop");
         }
     }
 
@@ -1134,7 +1857,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
     bool mmap_ok = true;
     for (uint32_t i=0; i < n_bufs; i++) {
         struct htp_buf_desc *b = bufs + i;
-        if (!mmap_buf(ctx, b)) {
+        if (!mmap_buf(ctx, b, st)) {
             mmap_ok = false;
             break;
         }
@@ -1143,19 +1866,24 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
 
     if (!mmap_ok) {
         // Attempt defragmentation: drop 32-bit mappings and remap (pass 2)
+        htp_mmap_stats_on_defrag(&ctx->mmap_stats);
+        htp_mmap_stats_log(ctx, "defrag");
+        htp_opbuf_stats_defrag(st);
         FARF(HIGH, "prep-bufs : dropping 32-bit mappings to defragment address space");
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
-                drop_mmap(ctx, ctx->mmap + i);
+            if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED) && !(ctx->mmap[i].flags & HTP_BUF_RESERVED) && !(ctx->mmap[i].flags & HTP_BUF_LEAKED)) {
+                drop_mmap(ctx, ctx->mmap + i, st);
             }
         }
 
         for (uint32_t i=0; i < n_bufs; i++) {
             struct htp_buf_desc *b = bufs + i;
             if (!(b->flags & HTP_BUF_EXTENDED)) {
-                b->base = 0;
+                if (!mmap_fd_present(ctx, b->fd)) {
+                    b->base = 0;
+                }
             }
-            if (!mmap_buf(ctx, b)) {
+            if (!mmap_buf(ctx, b, st)) {
                 FARF(ERROR, "prep-bufs : mmap failed after defragmentation (fd %u size %llu)", b->fd, (unsigned long long) b->size);
                 abort();
             }
@@ -1186,17 +1914,18 @@ static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_r
 }
 
 static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs, uint32_t n_bufs,
-                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op) {
+                       struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op, uint32_t * diagnostics,
+                       const struct htp_vtcm_pin_bank * pin_in, const struct htp_vtcm_pin_bank * pin_out) {
     memcpy(octx->op_params,     op->params, sizeof(octx->op_params));
     memcpy(octx->kernel_params, op->kernel_params, sizeof(octx->kernel_params));
-    octx->flags         = op->flags;
-    octx->op            = op->opcode;
-    octx->n_threads     = octx->ctx->n_threads;
-    octx->n_threads_div = octx->ctx->n_threads_div;
+    octx->flags     = op->flags;
+    octx->op        = op->opcode;
+    octx->n_hvx     = octx->ctx->n_hvx;
+    octx->n_hvx_div = octx->ctx->n_hvx_div;
 
     FARF(HIGH, "proc-op #%u: opcode %u flags 0x%x", idx, octx->op, octx->flags);
 
-    // Prep input tensors
+    // Prep input tensors (with optional inter-op VTCM-pinned incoming overrides)
     for (uint32_t i=0; i<HTP_OP_MAX_INPUTS; i++) {
         uint16_t src_idx = op->src[i];
         if (src_idx == 0xffff) {
@@ -1204,47 +1933,126 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
             continue;
         }
 
-        struct htp_tensor *src = tens + src_idx;
+        const struct htp_tensor * src = tens + src_idx;
+        if (pin_in) {
+            for (uint32_t k = 0; k < pin_in->count; ++k) {
+                if (pin_in->slots[k].src_slot == i && pin_in->slots[k].ti == src_idx) {
+                    src = &pin_in->slots[k].tens;
+                    break;
+                }
+            }
+        }
         octx->src[i]     = src;
 
         FARF(HIGH, "prep-src #%u: data 0x%llx size %u : %u:%u:%u:%u", op->src[i], (unsigned long long) src->data, src->size,
             src->ne[0], src->ne[1], src->ne[2], src->ne[3]);
     }
 
-    htp_tensor_flush_all(octx->ctx, octx->src, HTP_OP_MAX_INPUTS);
+    htp_dcache_flush_dirty_tensors(octx->ctx, octx->src, HTP_OP_MAX_INPUTS);
 
-    // Prep output tensors
+    // Prep output tensors (with optional inter-op VTCM-pinned outgoing overrides)
     for (uint32_t i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
         uint16_t dst_idx = op->dst[i];
         if (dst_idx == 0xffff) {
             octx->dsts[i]    = NULL;
             continue;
         }
-        struct htp_tensor *dst = tens + dst_idx;
+        const struct htp_tensor * dst = tens + dst_idx;
+        if (pin_out) {
+            for (uint32_t k = 0; k < pin_out->count; ++k) {
+                if (pin_out->slots[k].dst_slot == i && pin_out->slots[k].ti == dst_idx) {
+                    dst = &pin_out->slots[k].tens;
+                    break;
+                }
+            }
+        }
         octx->dsts[i]    = dst;
 
         FARF(HIGH, "prep-dst[%u] #%u: data 0x%llx size %u : %u:%u:%u:%u", i, dst_idx, (unsigned long long) dst->data, dst->size,
             dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
     }
 
-    htp_tensor_dirty_all(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+    // Clean/invalidate any stale dirty cache lines overlapping dsts before
+    // execute_op so a DMA-writing kernel cannot later be clobbered by a dirty
+    // cache-line writeback from an earlier cached-writing op.
+    // For narrow 2D SET_ROWS writes into a large buffer (e.g., 6-row decode
+    // into a 4-64 MiB layer KV cache), scope dcache flush/mark to the written
+    // row span so subsequent FLASH_ATTN_EXT does not trip FLUSH_ALL.
+    struct htp_tensor set_rows_scoped_dst;
+    int set_rows_scope = -1;
+    if (octx->op == HTP_OP_SET_ROWS && octx->dsts[0] != NULL && octx->dsts[1] == NULL &&
+        octx->src[0] != NULL && octx->src[1] != NULL &&
+        octx->src[1]->data != 0 && (octx->src[1]->data >> 32) == 0) {
+        set_rows_scope = htp_dcache_scope_set_rows_dst(
+                octx->src[0], octx->src[1], (const void *) (uintptr_t) octx->src[1]->data,
+                octx->dsts[0], &set_rows_scoped_dst);
+    } else if (octx->op == HTP_OP_ROPE && octx->dsts[0] != NULL && octx->dsts[1] == NULL &&
+               octx->src[0] != NULL) {
+        const struct htp_rope_kernel_params * rkp = (const struct htp_rope_kernel_params *) octx->kernel_params;
+        if ((rkp->fuse_flags & HTP_ROPE_FUSE_SET_ROWS) && rkp->row_idx_slot < HTP_OP_MAX_INPUTS) {
+            const struct htp_tensor * src_idx = octx->src[rkp->row_idx_slot];
+            if (src_idx != NULL && src_idx->data != 0 && (src_idx->data >> 32) == 0 &&
+                octx->src[0]->ne[3] == 1 && octx->dsts[0]->ne[2] == 1 && octx->dsts[0]->ne[3] == 1 &&
+                (uint64_t) octx->src[0]->ne[0] * (uint64_t) octx->src[0]->ne[1] == (uint64_t) octx->dsts[0]->ne[0]) {
+                struct htp_tensor fake_src0_2d = *octx->src[0];
+                fake_src0_2d.ne[0] = octx->dsts[0]->ne[0];
+                fake_src0_2d.ne[1] = octx->src[0]->ne[2];
+                fake_src0_2d.ne[2] = 1;
+                fake_src0_2d.ne[3] = 1;
+                set_rows_scope = htp_dcache_scope_set_rows_dst(
+                        &fake_src0_2d, src_idx, (const void *) (uintptr_t) src_idx->data,
+                        octx->dsts[0], &set_rows_scoped_dst);
+            }
+        }
+    }
+    if (set_rows_scope == 1) {
+        const struct htp_tensor * scoped_ptr = &set_rows_scoped_dst;
+        htp_dcache_flush_dirty_tensors(octx->ctx, &scoped_ptr, 1);
+        htp_dcache_mark_dirty_tensors(octx->ctx, &scoped_ptr, 1);
+    } else if (set_rows_scope < 0) {
+        htp_dcache_flush_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+        htp_dcache_mark_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+    }
 
     htp_mdev_group_barrier(octx);
 
     int status = execute_op(octx);
 
+    if (octx->flags & HTP_OPFLAGS_Q4_DSP_BOUNDARY) {
+        // Reproduce completion/cache visibility of an op-batch boundary
+        // without a host RPC round-trip. Default off, tagged DFlash only.
+        static bool announced = false;
+        if (!announced) {
+            FARF(ALWAYS, "q4-dsp-boundary active");
+            announced = true;
+        }
+        if (!(octx->flags & HTP_OPFLAGS_Q4_SKIP_HMX)) {
+            if (octx->ctx->hmx_queue) hmx_queue_flush(octx->ctx->hmx_queue);
+            *diagnostics |= HTP_PROF_Q4_BOUNDARY_HMX;
+        }
+        if (!(octx->flags & HTP_OPFLAGS_Q4_SKIP_CACHE)) {
+            if (octx->flags & HTP_OPFLAGS_Q4_RANGE_CACHE) {
+                htp_dcache_flush_dirty_ranges(octx->ctx);
+                *diagnostics |= HTP_PROF_Q4_BOUNDARY_RANGE;
+            } else {
+                qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+                memset(octx->ctx->dirty_ranges, 0, sizeof(octx->ctx->dirty_ranges));
+                *diagnostics |= HTP_PROF_Q4_BOUNDARY_CACHE;
+            }
+        }
+        *diagnostics |= HTP_PROF_Q4_BOUNDARY_APPLIED;
+    }
+
     htp_ops_context_set_status(octx, status);
 
     octx->src0_spad.src = NULL;
     octx->src1_spad.src = NULL;
-    octx->src2_spad.src = NULL;
-    octx->src3_spad.src = NULL;
     octx->dst_spad.src  = NULL;
 
     return octx->status;
 }
 
-static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
+static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf, bool * workers_hot) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
@@ -1256,7 +2064,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     const uint32_t t_size = sizeof(struct htp_tensor)    * n_tens;
     const uint32_t o_size = sizeof(struct htp_op_desc)   * n_ops;
     const uint32_t p_size = sizeof(struct htp_prof_desc) * n_ops;
-    const uint32_t tr_size = (HTP_MAX_NTHREADS + 1) * req->n_traces * sizeof(struct htp_trace_desc);
+    const uint32_t tr_size = ctx->n_threads * req->n_traces * sizeof(struct htp_trace_desc);
 
     if (dbuf->size < b_size + t_size + o_size + p_size + tr_size) {
         FARF(ERROR, "invalid opbatch memory block size %u (req %u)", dbuf->size, b_size + t_size + o_size + p_size + tr_size);
@@ -1279,53 +2087,114 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     memset(ctx->trace, 0, sizeof(ctx->trace));
     if (ctx->profiler == HTP_PROF_TRACE) {
         struct htp_trace_desc * trace_events = (struct htp_trace_desc *) (m_ptr + p_size);
-        for (int t = 0; t <= HTP_MAX_NTHREADS; t++) {
+        for (uint32_t t = 0; t < ctx->n_threads; t++) {
             ctx->trace[t].events     = &trace_events[t * req->n_traces];
             ctx->trace[t].max_events = req->n_traces;
         }
     }
 
-    // Clean cache at the start of the batch
+    // Clean cache at the start of the batch unless the previous batch ended with FLUSH_INVALIDATE_ALL
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
-    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    if (!atomic_load_explicit(&ctx->dcache_clean_at_idle, memory_order_acquire)) {
+        qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    }
+    atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
     hex_l2fetch_block(ctx, ctx->footprint);
     memset(ctx->dirty_ranges, 0, sizeof(ctx->dirty_ranges));
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
-    prep_op_bufs(ctx, bufs, n_bufs);
+    struct htp_opbuf_stats opbuf_stats;
+    prep_op_bufs(ctx, bufs, n_bufs, &opbuf_stats);
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
+
+    htp_mmap_stats_on_batch(&ctx->mmap_stats);
+    if (ctx->mmap_stats.n_batches % HTP_MMAP_LOG_INTERVAL == 0) {
+        htp_mmap_stats_log(ctx, "periodic");
+    }
 
     prep_tensors(ctx, bufs, tens, n_tens);
 
     struct htp_ops_context *octx = &ctx->octx;
-    memset(octx, 0, sizeof(*octx));
-    octx->n_threads     = ctx->n_threads;
-    octx->n_threads_div = ctx->n_threads_div;
-    octx->ctx           = ctx;
+    htp_ops_context_reset(octx, ctx);
 
     mdev_group_init(ctx, req);
 
-    work_queue_wakeup(ctx->work_queue);
-    if (ctx->hmx_queue) {
-        hmx_queue_wakeup(ctx->hmx_queue);
+    // P1-I.1: Reset per-batch DMA64 hardware slack telemetry and apply pacing config.
+    ctx->dma_pace_ap_cyc_per_kb = req->dma_pace_ap;
+    ctx->dma_pace_flags         = req->dma_pace_flags;
+    for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+        dma_ring_reset_stats(ctx->dma[t]->ring0);
+        dma_ring_configure_pace(ctx->dma[t]->ring0, ctx->dma_pace_ap_cyc_per_kb, ctx->dma_pace_flags);
     }
 
-    int op_status = HTP_STATUS_OK;
-    octx->status  = HTP_STATUS_OK;
+    if (!*workers_hot) {
+        work_queue_wakeup(ctx->hvx_queue);
+        if (ctx->hmx_queue) {
+            hmx_queue_wakeup(ctx->hmx_queue);
+        }
+        *workers_hot = true;
+    }
+
+    int      op_status     = HTP_STATUS_OK;
+    uint32_t executed_ops  = 0;
+    uint32_t miss_node_idx = 0;
+    octx->status           = HTP_STATUS_OK;
+
+    // Single-HTP inter-op VTCM transient pinning state (always restored before exit).
+    const size_t orig_vtcm_size = ctx->vtcm_size;
+    struct htp_vtcm_pin_bank pin_in;
+    struct htp_vtcm_pin_bank pin_out;
+    memset(&pin_in, 0, sizeof(pin_in));
+    pin_in.low_offset  = orig_vtcm_size;
+    pin_in.high_offset = orig_vtcm_size;
+
     for (uint32_t i = 0; i < n_ops; i++) {
         struct profile_data prof;
 
+        if (ctx->mdev.count <= 1 && ctx->vtcm_base != NULL) {
+            htp_vtcm_pin_plan_pair(ops, n_ops, i, tens, n_tens,
+                                   (uintptr_t) ctx->vtcm_base, orig_vtcm_size, &pin_in, &pin_out);
+            size_t eff_vtcm = orig_vtcm_size;
+            if (pin_in.count > 0 && pin_in.low_offset < eff_vtcm) {
+                eff_vtcm = pin_in.low_offset;
+            }
+            if (pin_out.count > 0 && pin_out.low_offset < eff_vtcm) {
+                eff_vtcm = pin_out.low_offset;
+            }
+            ctx->vtcm_size = eff_vtcm;
+        } else {
+            pin_out.count       = 0;
+            pin_out.total_bytes = 0;
+            pin_out.low_offset  = orig_vtcm_size;
+            pin_out.high_offset = orig_vtcm_size;
+            ctx->vtcm_size      = orig_vtcm_size;
+        }
+
         profile_start(ctx->profiler, &prof);
 
-        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i]);
+        uint32_t diagnostics = 0;
+        op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i], &diagnostics,
+                                pin_in.count > 0 ? &pin_in : NULL,
+                                pin_out.count > 0 ? &pin_out : NULL);
 
         profile_stop(ctx->profiler, &prof);
 
         htp_ops_context_set_status(octx, op_status);
+        executed_ops = i + 1;
+
+        if (op_status == HTP_STATUS_OK && ctx->mdev.count <= 1) {
+            pin_in = pin_out;
+        } else {
+            pin_in.count       = 0;
+            pin_in.total_bytes = 0;
+            pin_in.low_offset  = orig_vtcm_size;
+            pin_in.high_offset = orig_vtcm_size;
+            ctx->vtcm_size     = orig_vtcm_size;
+        }
 
         if (ctx->profiler) {
-            pds[i].opcode = ops[i].opcode;
+            pds[i].opcode = ops[i].opcode | diagnostics;
             pds[i].usecs  = prof.usecs;
             pds[i].cycles_start = prof.cycles_start;
             pds[i].cycles_stop = prof.cycles_stop;
@@ -1333,17 +2202,73 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
                 pds[i].pmu[j] = prof.pmu_counters[j];
             }
         }
+
+        if (op_status == HTP_STATUS_MOE_MISS) {
+            if (i > 0xFFFFu || (uint32_t) ops[i].params[1] > 0xFFFFu) {
+                octx->status = HTP_STATUS_INVAL_PARAMS;
+                break;
+            }
+            // Pack batch-local op index (hi 16) + host node index (lo 16) so host
+            // can zero-repack resume directly from ops[i + 1 .. n_ops - 1].
+            miss_node_idx = ((i & 0xFFFFu) << 16) | ((uint32_t) ops[i].params[1] & 0xFFFFu);
+            break;
+        }
+    }
+    ctx->vtcm_size = orig_vtcm_size;
+    if (ctx->profiler && executed_ops < n_ops) {
+        memset(&pds[executed_ops], 0, (size_t) (n_ops - executed_ops) * sizeof(struct htp_prof_desc));
     }
 
-    if (ctx->hmx_queue) {
-        hmx_queue_suspend(ctx->hmx_queue);
+    if (ctx->mdev.count > 1 || atomic_load(&ctx->vtcm_needs_release)) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+        work_queue_suspend(ctx->hvx_queue);
+        *workers_hot = false;
+    } else if (ctx->hmx_queue && !hmx_queue_empty(ctx->hmx_queue)) {
         hmx_queue_flush(ctx->hmx_queue);
     }
-    work_queue_suspend(ctx->work_queue);
 
-    // Flush remaining dirty tensors at the end of the batch
+    // P1-I.1: Aggregate per-thread DMA64 slack telemetry into opbatch response.
+    struct htp_dma_stats dma_stats;
+    htp_dma_stats_zero(&dma_stats);
+    {
+        uint64_t sum_bytes       = 0;
+        uint64_t sum_wait_cyc    = 0;
+        uint32_t sum_pops        = 0;
+        uint32_t sum_stalled     = 0;
+        uint32_t max_pace_active = 0;
+        for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+            const dma_ring * r = ctx->dma[t]->ring0;
+            sum_bytes    += r->stat_bytes;
+            sum_wait_cyc += r->stat_wait_cyc;
+            sum_pops     += r->stat_pops;
+            sum_stalled  += r->stat_stalled_pops;
+            if (r->pace_active_cyc_per_kb > max_pace_active) {
+                max_pace_active = r->pace_active_cyc_per_kb;
+            }
+        }
+        const uint64_t batch_cyc = hex_get_cycles() - batch_prof.cycles_start;
+        dma_stats.bytes_kb     = (uint32_t) (sum_bytes >> 10);
+        dma_stats.wait_kcyc    = (uint32_t) (sum_wait_cyc >> 10);
+        dma_stats.pops         = sum_pops;
+        dma_stats.stalled_pops = sum_stalled;
+        dma_stats.batch_kcyc   = (uint32_t) (batch_cyc >> 10);
+        dma_stats.pace_applied = max_pace_active;
+    }
+
+    // Flush remaining dirty tensors at the end of the batch.
+    // On early-break (HTP_STATUS_MOE_MISS) or any error status, explicitly clear
+    // dcache_clean_at_idle so the resumed batch always invalidates DCACHE before
+    // reading CPU-updated expert weights, slot_ids, and table_i16.
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    if (ctx->mdev.count <= 1 && octx->status == HTP_STATUS_OK) {
+        atomic_store_explicit(&ctx->dcache_clean_at_idle, true, memory_order_release);
+    } else {
+        atomic_store_explicit(&ctx->dcache_clean_at_idle, false, memory_order_release);
+    }
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_mdev_group_barrier(octx);
@@ -1352,17 +2277,21 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     struct htp_opbatch_rsp rsp;
     memset(&rsp, 0, sizeof(rsp));
-    rsp.seq          = req->seq;
-    rsp.status       = octx->status;
-    rsp.n_bufs       = n_bufs;
-    rsp.n_tensors    = n_tens;
-    rsp.n_ops        = n_ops;
-    rsp.usecs        = batch_prof.usecs;
-    rsp.cycles_start = batch_prof.cycles_start;
-    rsp.cycles_stop  = batch_prof.cycles_stop;
+    rsp.seq           = req->seq;
+    rsp.status        = octx->status;
+    rsp.n_bufs        = n_bufs;
+    rsp.n_tensors     = n_tens;
+    rsp.n_ops         = n_ops;
+    rsp.usecs         = batch_prof.usecs;
+    rsp.cycles_start  = batch_prof.cycles_start;
+    rsp.cycles_stop   = batch_prof.cycles_stop;
+    rsp.abi_magic     = HTP_OPBATCH_ABI_MAGIC;
+    rsp.miss_node_idx = (octx->status == HTP_STATUS_MOE_MISS) ? miss_node_idx : 0u;
+    rsp.opbuf         = opbuf_stats;
+    rsp.dma_stats     = dma_stats;
 
     if (ctx->profiler == HTP_PROF_TRACE) {
-        for (int t = 0; t <= HTP_MAX_NTHREADS; t++) {
+        for (uint32_t t = 0; t < ctx->n_threads; t++) {
             rsp.n_traces[t] = ctx->trace[t].count;
         }
     }
@@ -1379,12 +2308,31 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
+#if __HVX_ARCH__ >= 85
+#define DSPQUEUE_HOT_SPIN_USEC     2500
+#else
+#define DSPQUEUE_HOT_SPIN_USEC     500
+#endif
+#define DSPQUEUE_PEEK_TIMEOUT_USEC 1000
+
+static inline void process_ops_suspend_workers(struct htp_context * ctx, bool * workers_hot) {
+    if (*workers_hot) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+        work_queue_suspend(ctx->hvx_queue);
+        *workers_hot = false;
+    }
+}
 
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
-    uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+    uint32_t poll_count  = DSPQUEUE_POLL_COUNT;
+    bool     workers_hot = false;
+    uint64_t idle_qt     = 0;
 
     vtcm_acquire(ctx);
 
@@ -1398,11 +2346,37 @@ static void process_ops(struct htp_context * ctx) {
 
         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
         if (err == AEE_EWOULDBLOCK) {
-            if (--poll_count) {
-                qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
-                continue;
+            if (workers_hot) {
+                const uint64_t now_qt = HAP_perf_get_qtimer_count();
+                if (idle_qt == 0) {
+                    idle_qt = now_qt;
+                }
+                if (HAP_perf_qtimer_count_to_us(now_qt - idle_qt) < DSPQUEUE_HOT_SPIN_USEC) {
+                    hex_pause();
+                    continue;
+                }
+                process_ops_suspend_workers(ctx, &workers_hot);
             }
-            break;
+            if (poll_count == 0) {
+                break;
+            }
+            if (ctx->main_thread != 0) {
+                uint32_t pflags = 0, pnbufs = 0, pmsglen = 0;
+                const int perr = dspqueue_peek(queue, &pflags, &pnbufs, &pmsglen, DSPQUEUE_PEEK_TIMEOUT_USEC);
+                if (perr == 0) {
+                    continue;
+                }
+                if (perr != AEE_EWOULDBLOCK && perr != AEE_EEXPIRED) {
+                    FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) perr);
+                    break;
+                }
+                const uint32_t step = DSPQUEUE_PEEK_TIMEOUT_USEC / DSPQUEUE_POLL_TIMEOUT_USEC;
+                poll_count = (poll_count > step) ? (poll_count - step) : 0;
+            } else {
+                --poll_count;
+                qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
+            }
+            continue;
         }
 
         if (err != 0) {
@@ -1417,10 +2391,12 @@ static void process_ops(struct htp_context * ctx) {
 
         // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
+        idle_qt    = 0;
 
-        process_opbatch(ctx, &req, &dbuf);
+        process_opbatch(ctx, &req, &dbuf, &workers_hot);
     }
 
+    process_ops_suspend_workers(ctx, &workers_hot);
     vtcm_release(ctx);
 }
 

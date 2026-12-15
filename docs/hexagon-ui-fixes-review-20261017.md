@@ -1,6 +1,6 @@
 # hexagon-ui-fixes 合并前审查
 
-审查对象：`/home/yydh/llama.cpp-omni-fixes` 相对 `081f6f3` 的未提交改动。目标分支为 `hexagon-minicpm-dspark`，当前已保存提交 `483e503`。源 worktree 未修改、未提交。
+审查对象：`<worktree-fixes>` 相对 `081f6f3` 的未提交改动。目标分支为 `hexagon-minicpm-dspark`，当前已保存提交 `483e503`。源 worktree 未修改、未提交。
 
 ## 需要先修复的问题
 
@@ -27,4 +27,4 @@
 
 App 单轮冒烟测试使用中文 Python 斐波那契问题，41 输入/128 输出，prefill **22.64 tok/s**、decode **17.59 tok/s**，草稿接受 91/105，峰值 RSS **952.04 MiB**。日志确认 `mmproj: loading`；输出为 Python 代码块，受128-token测试上限截断，不代表完整函数正确性验证。未测试图片输入和下载网络流程；未据此声称整体性能提升。
 
-原始结果前缀：`app-ui-safe-mmproj-r1`，位于 `/home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/`。UI XML 和截图位于 `/home/yydh/moe-speculative/hexagon-results/app-ui-safe-20261017/`，构建日志 `/tmp/app-ui-safe-build.log`。本次整合随后按用户要求提交，versionCode 设为 1，versionName 保持 0.1。
+原始结果前缀：`app-ui-safe-mmproj-r1`，位于 `<results-dir>/oneplus-app-20261017/`。UI XML 和截图位于 `<results-dir>/app-ui-safe-20261017/`，构建日志 `/tmp/app-ui-safe-build.log`。本次整合随后按用户要求提交，versionCode 设为 1，versionName 保持 0.1。

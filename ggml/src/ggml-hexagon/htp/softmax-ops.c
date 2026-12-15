@@ -13,7 +13,7 @@
 #include "hvx-utils.h"
 #include "hex-fastdiv.h"
 #include "hex-common.h"
-#include "hex-profile.h"
+#include "htp-trace.h"
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -38,9 +38,9 @@ struct htp_softmax_context {
     uint8_t * vtcm_src1;
     uint8_t * vtcm_dst;
 
-    uint32_t  vtcm_src0_size_per_thread;
-    uint32_t  vtcm_src1_size_per_thread;
-    uint32_t  vtcm_dst_size_per_thread;
+    uint32_t  vtcm_src0_size_per_hvx;
+    uint32_t  vtcm_src1_size_per_hvx;
+    uint32_t  vtcm_dst_size_per_hvx;
 
     uint32_t  src0_spad_half_size;
     uint32_t  src1_spad_half_size;
@@ -65,7 +65,7 @@ struct htp_softmax_context {
     struct fastdiv_values div_ne12;
     struct fastdiv_values div_ne13;
 
-    uint32_t src0_nrows_per_thread;
+    uint32_t src0_nrows_per_hvx;
     uint32_t row_start;
     uint32_t nrows;
 
@@ -174,9 +174,14 @@ static void hvx_fast_softmax_prep_f32(const uint8_t * restrict src,
     }
 }
 
-static void hvx_fast_softmax_f32(const uint8_t * restrict src, uint8_t * restrict dst, const int num_elems) {
-    const HVX_Vector * restrict v_src = (const HVX_Vector *) src;
-    HVX_Vector * restrict v_dst       = (HVX_Vector *) dst;
+// Shared noinline HVX FP32 softmax row kernel (used by both op_softmax and fused MOE_ROUTER).
+// src and dst may alias (in-place mode is used by masked softmax and MOE_ROUTER), so do not mark
+// them restrict; #pragma unroll(2) avoids Hexagon LLVM 21 software-pipeliner miscompilation on
+// single-vector loops under Full-LTO (-mv85 -O2 -flto) while keeping 0-ULP bit-identity across
+// fused and unfused paths.
+__attribute__((noinline)) void htp_hvx_fast_softmax_f32(const uint8_t * src, uint8_t * dst, const int num_elems) {
+    const HVX_Vector * v_src = (const HVX_Vector *) src;
+    HVX_Vector * v_dst       = (HVX_Vector *) dst;
 
     const int nvec = num_elems / VLEN_FP32;
     const int nloe = num_elems % VLEN_FP32;
@@ -224,6 +229,8 @@ static void hvx_fast_softmax_f32(const uint8_t * restrict src, uint8_t * restric
     }
 
     sum_vec = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum_vec));
+    // Broadcast element 0 so equal inputs across different mod-32 vector slots get bit-identical probabilities.
+    sum_vec = Q6_V_vsplat_R(Q6_R_vextract_VR(sum_vec, 0));
 
     HVX_VectorPred pos_sum   = Q6_Q_vcmp_gt_VwVw(sum_vec, Q6_V_vzero());
     HVX_Vector     v4        = hvx_vec_inverse_f32(sum_vec);
@@ -253,8 +260,12 @@ static void compute_fast_softmax_f32_nomask(
 ) {
     (void) mask;
     (void) slope;
-    hvx_scale_f32((uint8_t *) dst, (const uint8_t *) src0, ne00, scale);
-    hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    if (scale == 1.0f) {
+        htp_hvx_fast_softmax_f32((const uint8_t *) src0, (uint8_t *) dst, ne00);
+    } else {
+        hvx_scale_f32((uint8_t *) dst, (const uint8_t *) src0, ne00, scale);
+        htp_hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    }
 }
 
 static void compute_fast_softmax_f32_mask_f32(
@@ -266,7 +277,7 @@ static void compute_fast_softmax_f32_mask_f32(
     float slope
 ) {
     hvx_fast_softmax_prep_f32((const uint8_t *) src0, (uint8_t *) dst, ne00, scale, (const uint8_t *) mask, slope);
-    hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    htp_hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
 }
 
 static void compute_fast_softmax_f32_mask_f16(
@@ -278,7 +289,7 @@ static void compute_fast_softmax_f32_mask_f16(
     float slope
 ) {
     hvx_fast_softmax_prep_f16((const uint8_t *) src0, (uint8_t *) dst, ne00, scale, (const uint8_t *) mask, slope);
-    hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
+    htp_hvx_fast_softmax_f32((const uint8_t *) dst, (uint8_t *) dst, ne00);
 }
 
 static const softmax_compute_fn_t softmax_kernels[HTP_SOFTMAX_KERNEL_COUNT] = {
@@ -287,19 +298,19 @@ static const softmax_compute_fn_t softmax_kernels[HTP_SOFTMAX_KERNEL_COUNT] = {
     [HTP_SOFTMAX_KERNEL_MASK_F16] = compute_fast_softmax_f32_mask_f16,
 };
 
-static void softmax_thread_dma(unsigned int nth, unsigned int ith, void * data) {
+static void softmax_thread_dma(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
     const struct htp_softmax_context * smctx = (const struct htp_softmax_context *) data;
     struct htp_ops_context * octx = smctx->octx;
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
-    struct htp_thread_trace * tr = &octx->ctx->trace[ith];
+    struct htp_thread_trace * tr = th->trace;
 
     const uint32_t src0_nrows            = smctx->nrows;
-    const uint32_t src0_nrows_per_thread = smctx->src0_nrows_per_thread;
+    const uint32_t src0_nrows_per_hvx    = smctx->src0_nrows_per_hvx;
 
-    const uint32_t src0_start_row = smctx->row_start + src0_nrows_per_thread * ith;
-    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_thread, smctx->row_start + src0_nrows);
+    const uint32_t src0_start_row = smctx->row_start + src0_nrows_per_hvx * ith;
+    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, smctx->row_start + src0_nrows);
 
     if (src0_start_row >= src0_end_row) {
         return;
@@ -311,13 +322,13 @@ static void softmax_thread_dma(unsigned int nth, unsigned int ith, void * data) 
     const size_t src0_row_size = src0->ne[0] * sizeof(float);
     const size_t dst_row_size  = src0->ne[0] * sizeof(float);
 
-    uint8_t * src0_vtcm_base = smctx->vtcm_src0 + (ith * smctx->vtcm_src0_size_per_thread);
-    uint8_t * dst_vtcm_base  = smctx->vtcm_dst  + (ith * smctx->vtcm_dst_size_per_thread);
+    uint8_t * src0_vtcm_base = smctx->vtcm_src0 + (ith * smctx->vtcm_src0_size_per_hvx);
+    uint8_t * dst_vtcm_base  = smctx->vtcm_dst  + (ith * smctx->vtcm_dst_size_per_hvx);
 
     const size_t src0_vtcm_half = smctx->src0_spad_half_size;
     const size_t dst_vtcm_half  = smctx->dst_spad_half_size;
 
-    dma_queue * dma_q = octx->ctx->dma[ith];
+    dma_queue * dma_q = th->dma_q;
 
     for (uint32_t r = src0_start_row, idx = 0; r < src0_end_row && idx < 2; r++, idx++) {
         dma_addr_t cur_dst  = data_dst  + r * dst_row_size;
@@ -357,20 +368,20 @@ static void softmax_thread_dma(unsigned int nth, unsigned int ith, void * data) 
     dma_queue_flush(dma_q);
 }
 
-static void softmax_thread_mask_dma(unsigned int nth, unsigned int ith, void * data) {
+static void softmax_thread_mask_dma(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
     const struct htp_softmax_context * smctx = (const struct htp_softmax_context *) data;
     struct htp_ops_context * octx = smctx->octx;
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
     const struct htp_tensor * dst  = octx->dst;
-    struct htp_thread_trace * tr = &octx->ctx->trace[ith];
+    struct htp_thread_trace * tr = th->trace;
 
     const uint32_t src0_nrows            = smctx->nrows;
-    const uint32_t src0_nrows_per_thread = smctx->src0_nrows_per_thread;
+    const uint32_t src0_nrows_per_hvx    = smctx->src0_nrows_per_hvx;
 
-    const uint32_t src0_start_row = smctx->row_start + src0_nrows_per_thread * ith;
-    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_thread, smctx->row_start + src0_nrows);
+    const uint32_t src0_start_row = smctx->row_start + src0_nrows_per_hvx * ith;
+    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, smctx->row_start + src0_nrows);
 
     if (src0_start_row >= src0_end_row) {
         return;
@@ -384,9 +395,9 @@ static void softmax_thread_mask_dma(unsigned int nth, unsigned int ith, void * d
     const size_t dst_row_size  = src0->ne[0] * sizeof(float);
     const size_t mask_row_size = smctx->use_f16 ? (src1->ne[0] * sizeof(__fp16)) : (src1->ne[0] * sizeof(float));
 
-    uint8_t * src0_vtcm_base = smctx->vtcm_src0 + (ith * smctx->vtcm_src0_size_per_thread);
-    uint8_t * src1_vtcm_base = smctx->vtcm_src1 + (ith * smctx->vtcm_src1_size_per_thread);
-    uint8_t * dst_vtcm_base  = smctx->vtcm_dst  + (ith * smctx->vtcm_dst_size_per_thread);
+    uint8_t * src0_vtcm_base = smctx->vtcm_src0 + (ith * smctx->vtcm_src0_size_per_hvx);
+    uint8_t * src1_vtcm_base = smctx->vtcm_src1 + (ith * smctx->vtcm_src1_size_per_hvx);
+    uint8_t * dst_vtcm_base  = smctx->vtcm_dst  + (ith * smctx->vtcm_dst_size_per_hvx);
 
     const size_t src0_vtcm_half = smctx->src0_spad_half_size;
     const size_t src1_vtcm_half = smctx->src1_spad_half_size;
@@ -408,7 +419,7 @@ static void softmax_thread_mask_dma(unsigned int nth, unsigned int ith, void * d
     const struct fastdiv_values * div_ne12 = &smctx->div_ne12;
     const struct fastdiv_values * div_ne13 = &smctx->div_ne13;
 
-    dma_queue * dma_q = octx->ctx->dma[ith];
+    dma_queue * dma_q = th->dma_q;
 
     for (uint32_t r = src0_start_row, idx = 0; r < src0_end_row && idx < 2; r++, idx++) {
         dma_addr_t cur_dst  = data_dst  + r * dst_row_size;
@@ -492,11 +503,11 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
     const struct htp_softmax_kernel_params * kparams =
         (const struct htp_softmax_kernel_params *) octx->kernel_params;
 
-    if (!htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
+    if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    if (kparams->kernel_id >= HTP_SOFTMAX_KERNEL_COUNT) {
+    if (kparams->kernel_type >= HTP_SOFTMAX_KERNEL_COUNT) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
@@ -520,8 +531,8 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
             src0_nrows, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_start = range.start;
         nrows     = range.count;
-        if (nrows < octx->n_threads) {
-            htp_ops_context_set_n_threads(octx, nrows ? nrows : 1);
+        if (nrows < octx->n_hvx) {
+            htp_ops_context_set_n_hvx(octx, nrows ? nrows : 1);
         }
     }
 
@@ -529,37 +540,73 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
-    const uint32_t n_threads = octx->n_threads;
+    const uint32_t n_hvx = octx->n_hvx;
     uint8_t * const vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
 
-    const uint32_t off_src0 = 0;
-    const uint32_t off_dst  = off_src0 + kparams->vtcm_src0_size_per_thread * kparams->n_threads;
-    const uint32_t off_src1 = off_dst  + kparams->vtcm_dst_size_per_thread  * kparams->n_threads;
+    // Single-thread flat-DMA fast path for small contiguous unmasked F32 SOFT_MAX (e.g. MoE router 256x6 = 6 KiB):
+    // eliminates 6-thread work_queue_run wakeup/barrier overhead and collapses 18 DMAs -> 2 DMAs (0-ULP bit-exact).
+    const size_t src0_row_bytes = (size_t) src0->ne[0] * sizeof(float);
+    const size_t total_bytes    = (size_t) nrows * src0_row_bytes;
+    if (!kparams->use_src1 &&
+        kparams->max_bias == 0.0f &&
+        octx->ctx->mdev.count <= 1 &&
+        !htp_tensor_is_extended(src0) &&
+        !htp_tensor_is_extended(dst) &&
+        htp_tensor_is_contiguous(src0, sizeof(float)) &&
+        htp_tensor_is_contiguous(dst, sizeof(float)) &&
+        (src0_row_bytes & 127u) == 0 &&
+        total_bytes <= 16384u &&
+        2u * total_bytes <= octx->ctx->vtcm_size) {
+        uint8_t * const v_src = vtcm_base;
+        uint8_t * const v_dst = vtcm_base + total_bytes;
+        dma_queue * dma0 = octx->ctx->dma[0];
+        dma_queue_push(dma0, dma_make_data(v_src, src0->data + (size_t) row_start * src0_row_bytes),
+                       total_bytes, total_bytes, total_bytes, 1);
+        dma_queue_pop(dma0);
+        softmax_compute_fn_t compute = softmax_kernels[kparams->kernel_type];
+        for (uint32_t r = 0; r < nrows; ++r) {
+            compute(v_dst + (size_t) r * src0_row_bytes,
+                    v_src + (size_t) r * src0_row_bytes,
+                    NULL, src0->ne[0], kparams->scale, 1.0f);
+        }
+        dma_queue_push(dma0, dma_make_data(dst->data + (size_t) row_start * src0_row_bytes, v_dst),
+                       total_bytes, total_bytes, total_bytes, 1);
+        dma_queue_flush(dma0);
+        return HTP_STATUS_OK;
+    }
+
+    struct htp_softmax_vtcm_layout layout;
+    htp_softmax_vtcm_layout_build(&layout,
+                                  src0->ne[0],
+                                  kparams->use_src1 ? octx->src[1]->ne[0] : 0,
+                                  kparams->use_src1 != 0,
+                                  kparams->use_f16 != 0,
+                                  kparams->n_hvx);
 
     struct htp_softmax_context smctx = {
         .octx                  = octx,
         .kparams               = kparams,
-        .compute               = (void *) softmax_kernels[kparams->kernel_id],
+        .compute               = (void *) softmax_kernels[kparams->kernel_type],
 
         .data_src0             = src0->data,
         .data_src1             = kparams->use_src1 ? octx->src[1]->data : 0,
         .data_dst              = dst->data,
 
-        .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, off_src0),
-        .vtcm_dst              = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, off_dst),
-        .vtcm_src1             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, vtcm_base, off_src1, kparams->use_src1),
+        .vtcm_src0             = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, layout.off_src0),
+        .vtcm_dst              = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, layout.off_dst),
+        .vtcm_src1             = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, vtcm_base, layout.off_src1, kparams->use_src1),
 
-        .vtcm_src0_size_per_thread = kparams->vtcm_src0_size_per_thread,
-        .vtcm_src1_size_per_thread = kparams->vtcm_src1_size_per_thread,
-        .vtcm_dst_size_per_thread  = kparams->vtcm_dst_size_per_thread,
+        .vtcm_src0_size_per_hvx = (uint32_t) layout.src0_bytes_per_hvx,
+        .vtcm_src1_size_per_hvx = (uint32_t) layout.src1_bytes_per_hvx,
+        .vtcm_dst_size_per_hvx  = (uint32_t) layout.dst_bytes_per_hvx,
 
-        .src0_spad_half_size   = kparams->src0_spad_half_size,
-        .src1_spad_half_size   = kparams->src1_spad_half_size,
-        .dst_spad_half_size    = kparams->dst_spad_half_size,
+        .src0_spad_half_size   = (uint32_t) layout.src0_spad_half_size,
+        .src1_spad_half_size   = (uint32_t) layout.src1_spad_half_size,
+        .dst_spad_half_size    = (uint32_t) layout.dst_spad_half_size,
 
-        .src0_row_size_aligned = kparams->src0_row_size_aligned,
-        .src1_row_size_aligned = kparams->src1_row_size_aligned,
-        .dst_row_size_aligned  = kparams->dst_row_size_aligned,
+        .src0_row_size_aligned = (uint32_t) layout.src0_spad_half_size,
+        .src1_row_size_aligned = (uint32_t) layout.src1_spad_half_size,
+        .dst_row_size_aligned  = (uint32_t) layout.dst_spad_half_size,
 
         .use_f16               = kparams->use_f16 != 0,
 
@@ -576,7 +623,7 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
         .div_ne12              = kparams->div_ne12,
         .div_ne13              = kparams->div_ne13,
 
-        .src0_nrows_per_thread = fastdiv(nrows + n_threads - 1, &octx->n_threads_div),
+        .src0_nrows_per_hvx    = fastdiv(nrows + n_hvx - 1, &octx->n_hvx_div),
         .row_start             = row_start,
         .nrows                 = nrows,
     };
@@ -592,7 +639,7 @@ static int execute_op_softmax_f32(struct htp_ops_context * octx) {
     }
 
     work_queue_func_t task_func = kparams->use_src1 ? softmax_thread_mask_dma : softmax_thread_dma;
-    work_queue_run(octx->ctx->work_queue, task_func, &smctx, n_threads);
+    work_queue_run(octx->ctx->hvx_queue, task_func, &smctx, n_hvx);
 
     return HTP_STATUS_OK;
 }

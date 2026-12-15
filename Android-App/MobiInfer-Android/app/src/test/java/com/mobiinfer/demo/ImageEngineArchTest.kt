@@ -1,0 +1,47 @@
+package com.mobiinfer.demo
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ImageEngineArchTest {
+
+    private val defaultSkels = setOf("v79", "v81", "v85")
+
+    @Test
+    fun knownSocsResolveToMatchingShippedSkel() {
+        assertEquals("v85", ImageEngine.resolveHexagonArch("SM8975", defaultSkels).first)
+        assertEquals("v81", ImageEngine.resolveHexagonArch("SM8850", defaultSkels).first)
+        assertEquals("v79", ImageEngine.resolveHexagonArch("SM8750", defaultSkels).first)
+    }
+
+    @Test
+    fun sm8975FallsBackDownwardWhenV85NotShipped() {
+        val (arch, reason) = ImageEngine.resolveHexagonArch("SM8975", setOf("v79", "v81"))
+        assertEquals("v81", arch)
+        assertTrue(reason.contains("v85") && reason.contains("v81"))
+    }
+
+    @Test
+    fun unrecognisedSocDefersToDspAutoDetect() {
+        val (arch, reason) = ImageEngine.resolveHexagonArch("SM9999", defaultSkels)
+        assertNull(arch)
+        assertTrue(reason.contains("SM9999"))
+        assertTrue(reason.contains("auto-detect"))
+    }
+
+    @Test
+    fun olderSocWithoutCompatibleSkelDoesNotForceNewerIsa() {
+        val (arch, _) = ImageEngine.resolveHexagonArch("SM8650", defaultSkels)
+        assertNull(arch)
+        // If v75 skel IS present, it is selected directly.
+        assertEquals("v75", ImageEngine.resolveHexagonArch("SM8650", defaultSkels + "v75").first)
+    }
+
+    @Test
+    fun defaultShippedSkelsIncludeLegacyV73AndV75() {
+        assertEquals("v73", ImageEngine.resolveHexagonArch("SM8550").first)
+        assertEquals("v75", ImageEngine.resolveHexagonArch("SM8650").first)
+    }
+}

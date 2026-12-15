@@ -44,6 +44,8 @@ set(HEXAGON_ISS_DIR ${HEXAGON_TOOLCHAIN}/Tools/lib/iss)
 set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
     HEXAGON_SDK_ROOT
     HEXAGON_TOOLS_ROOT
+    HTP_LTO
+    HTP_LINK_THREADS
 )
 
 # QURT Related includes and linker flags
@@ -97,14 +99,67 @@ endif()
 
 set(ARCH_FLAGS "-mcpu=${V_ARCH} -m${V_ARCH} -mhvx=${V_ARCH} -mhmx")
 
+# Optional HTP LTO / linker threading toggle:
+#   -DHTP_LTO=full (default): Release Full-LTO + -Wl,--no-threads (bit-exact legacy behavior)
+#   -DHTP_LTO=thin          : ThinLTO + multi-threaded eld linking (~4-5x faster link)
+#   -DHTP_LTO=off           : Disable LTO for rapid dev iteration (~0.1s link)
+if (NOT DEFINED HTP_LTO)
+    set(HTP_LTO_MODE "full")
+else()
+    string(STRIP "${HTP_LTO}" _htp_lto_stripped)
+    if ("${_htp_lto_stripped}" STREQUAL "")
+        set(HTP_LTO_MODE "full")
+    else()
+        string(TOLOWER "${_htp_lto_stripped}" HTP_LTO_MODE)
+    endif()
+endif()
+
+if (NOT DEFINED HTP_LINK_THREADS)
+    set(HTP_LINK_THREADS_EFFECTIVE "4")
+else()
+    string(STRIP "${HTP_LINK_THREADS}" _htp_threads_stripped)
+    if ("${_htp_threads_stripped}" STREQUAL "")
+        set(HTP_LINK_THREADS_EFFECTIVE "4")
+    else()
+        set(HTP_LINK_THREADS_EFFECTIVE "${_htp_threads_stripped}")
+    endif()
+endif()
+
+if (NOT HTP_LINK_THREADS_EFFECTIVE MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "Invalid HTP_LINK_THREADS='${HTP_LINK_THREADS}': expected a positive integer")
+endif()
+
+if (HTP_LTO_MODE STREQUAL "full")
+    set(_HTP_LTO_CFLAG "-flto")
+    set(_HTP_LD_THREAD_FLAGS -Wl,--no-threads)
+elseif (HTP_LTO_MODE STREQUAL "thin")
+    set(_HTP_LTO_CFLAG "-flto=thin")
+    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
+elseif (HTP_LTO_MODE STREQUAL "off")
+    set(_HTP_LTO_CFLAG "")
+    set(_HTP_LD_THREAD_FLAGS -Wl,--enable-threads=all -Wl,--thread-count=${HTP_LINK_THREADS_EFFECTIVE})
+else()
+    message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
+endif()
+
+# Forward LTO and XQF codegen flags to the linker driver so eld runs LTO codegen
+# with the same target attributes and XQF compliance (-mllvm -enable-xqf-gen=true
+# on v79+) as the compile step. Backend -mllvm options are not encoded in LLVM
+# bitcode; omitting them at link time silently disables XQF compliance during LTO.
+set(_HTP_LD_LTO_FLAGS)
+if (_HTP_LTO_CFLAG)
+    set(_HTP_LD_LTO_FLAGS "${_HTP_LTO_CFLAG} ${XQF_ARGS}")
+endif()
+
 set(PIC_SHARED_LD_FLAGS
     ${ARCH_FLAGS}
+    ${_HTP_LD_LTO_FLAGS}
     -G0
     -fpic
     -Wl,-Bsymbolic
     -Wl,-L${TARGET_DIR_NOOS}/G0/pic
     -Wl,-L${HEXAGON_TOOLCHAIN}/Tools/target/hexagon/lib/
-    -Wl,--no-threads ${WRAP_MALLOC} ${WRAP_CALLOC} ${WRAP_FREE} ${WRAP_REALLOC} ${WRAP_MEMALIGN}
+    ${_HTP_LD_THREAD_FLAGS} ${WRAP_MALLOC} ${WRAP_CALLOC} ${WRAP_FREE} ${WRAP_REALLOC} ${WRAP_MEMALIGN}
     -shared
     "-o <TARGET> <SONAME_FLAG><TARGET_SONAME>"
     "<LINK_FLAGS>"
@@ -136,7 +191,11 @@ set(CMAKE_SHARED_LIBRARY_SONAME_C_FLAG   "-Wl,-soname,")
 set(CMAKE_SHARED_LIBRARY_SONAME_CXX_FLAG "-Wl,-soname,")
 
 # Compiler Options
-set(COMMON_FLAGS "${ARCH_FLAGS} -fvectorize -flto -Wall -Werror -fno-zero-initialized-in-bss -G0 -fdata-sections -fpic ${XQF_ARGS}")
+if (_HTP_LTO_CFLAG)
+    set(COMMON_FLAGS "${ARCH_FLAGS} -fvectorize ${_HTP_LTO_CFLAG} -Wall -Werror -fno-zero-initialized-in-bss -G0 -fdata-sections -fpic ${XQF_ARGS}")
+else()
+    set(COMMON_FLAGS "${ARCH_FLAGS} -fvectorize -Wall -Werror -fno-zero-initialized-in-bss -G0 -fdata-sections -fpic ${XQF_ARGS}")
+endif()
 
 set(CMAKE_CXX_FLAGS_DEBUG          "${COMMON_FLAGS} -O0 -D_DEBUG -g")
 set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${COMMON_FLAGS} -O2 -g")

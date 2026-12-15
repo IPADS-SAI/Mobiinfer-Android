@@ -1,4 +1,22 @@
 <resources>
+    <string name="local_api_title">Local API service</string>
+    <string name="local_api_port_hint">Port (1024–65535, default 8080)</string>
+    <string name="local_api_key_optional">API key (optional)</string>
+    <string name="local_api_stopped">Stopped</string>
+    <string name="local_api_starting">Starting…</string>
+    <string name="local_api_running">Running</string>
+    <string name="local_api_scope">This device only (127.0.0.1)</string>
+    <string name="local_api_start">Start</string>
+    <string name="local_api_stop">Stop</string>
+    <string name="local_api_copy_address">Copy address</string>
+    <string name="local_api_address_copied">API address copied</string>
+    <string name="local_api_connect_computer">Connect a computer</string>
+    <string name="local_api_connect_details">Connect the phone via USB and enable USB debugging. On the computer, run: adb forward tcp:%1$d tcp:%1$d</string>
+    <string name="local_api_model_missing">Download the selected model first.</string>
+    <string name="local_api_unsupported">Select an NPU chat model that supports the local API.</string>
+    <string name="local_api_invalid_port">Port must be between 1024 and 65535.</string>
+    <string name="local_api_load_failed">Model load failed. Check the model files.</string>
+    <string name="local_api_start_failed">Could not start the local API. Make sure port %1$d is available.</string>
     <string name="model_desc_v47_npu">On-device Hexagon multimodal model; one-tap download of the main model, vision weights, DSpark draft and all 40 expert layers (35B-A3B)</string>
     <!-- Keys not listed here fall back to values/strings.xml (Chinese default).
          Preset English disclaimer and other strings that are already English,
@@ -50,6 +68,15 @@
     <string name="clear_chat_confirm">Clear current chat?</string>
     <string name="clear_chat_toast">Chat cleared</string>
 
+    <!-- Conversation drawer -->
+    <string name="conversations">Conversations</string>
+    <string name="new_conversation">New chat</string>
+    <string name="rename_conversation">Rename</string>
+    <string name="rename_conversation_hint">Chat name</string>
+    <string name="delete_conversation_title">Delete chat</string>
+    <string name="delete_conversation_confirm">Delete this chat and its messages?</string>
+    <string name="default_conversation_title">New chat</string>
+
     <!-- Image slicing settings -->
     <string name="image_slice_settings">Image Slices</string>
     <string name="image_slice_dialog_title">Image Slices</string>
@@ -77,6 +104,13 @@
     <string name="toast_wait_video">Please wait for video processing to finish</string>
     <string name="toast_empty_input">Please enter a message</string>
     <string name="toast_clear_chat_failed">Failed to clear chat: %1$s</string>
+    <string name="htp_load_rejected_title">NPU loading compatibility</string>
+    <string name="htp_load_rejected_message">FastRPC refused to load the HTP inference library (0x80000406). Check NPU compatibility between the device firmware and this app version.\n\n%1$s</string>
+    <string name="home_chipset_summary">Current chip %1$s · %2$s</string>
+    <string name="home_chipset_standard">GPU / CPU (may be slower)</string>
+    <string name="home_chipset_htp_rejected">NPU unavailable · CPU / GPU available (may be slower)</string>
+    <string name="home_chipset_checking">Checking NPU</string>
+    <string name="home_chipset_htp">✓ NPU supported</string>
     <string name="toast_model_load_failed">Failed to load model: %1$s</string>
     <string name="toast_image_failed">Failed to process image: %1$s</string>
     <string name="toast_video_failed">Failed to process video: %1$s</string>
@@ -125,6 +159,7 @@
 
     <!-- ChatAdapter -->
     <string name="thinking_in_progress">Thinking…</string>
+    <string name="model_loading_in_progress">Loading model…</string>
     <string name="thinking_process">Thinking</string>
 
     <!-- ModelInfo descriptions -->
@@ -166,6 +201,7 @@
     <string name="download_bundle_progress">[%1$d/%2$d] %3$s</string>
     <string name="download_file_complete">%1$s downloaded (%2$d MB)</string>
     <string name="download_416_mismatch">%1$s returned 416 but local cache size mismatch, please retry</string>
+    <string name="download_overall_progress">Downloading model %1$d%% · %2$.1f MB/s · %3$s remaining</string>
 
     <!-- Language picker -->
     <string name="settings_language">Language</string>
@@ -182,12 +218,8 @@
     <string name="tts_preset_ref_label">Preset Voices</string>
     <string name="tts_preset_female">Female</string>
     <string name="tts_preset_male">Male</string>
-    <string name="tts_record">Record</string>
-    <string name="tts_stop_record">Stop</string>
     <string name="tts_play_ref">Play</string>
     <string name="tts_clear_ref">Clear</string>
-    <string name="tts_recording">Recording…</string>
-    <string name="tts_ref_recorded">Recorded %.1fs, %d KB</string>
     <string name="tts_params_label">Inference Parameters</string>
     <string name="tts_cfg_label">CFG Scale</string>
     <string name="tts_timesteps_label">Timesteps</string>
@@ -203,7 +235,6 @@
     <string name="tts_playback_label">Playback</string>
     <string name="tts_text_empty">Please enter text to synthesize</string>
     <string name="tts_play_failed">Playback failed: %1$s</string>
-    <string name="tts_record_permission_denied">Microphone permission needed for reference audio</string>
     <string name="tts_download_prompt_title">Missing Model Files</string>
     <string name="tts_download_prompt_message">Please download the VoxCPM2 model first</string>
     <string name="tts_model_load_failed">Model loading failed</string>
@@ -211,18 +242,40 @@
     <string name="tts_baselm_missing">BaseLM GGUF file missing, please download</string>
     <string name="tts_acoustic_missing">Acoustic GGUF file missing, please download</string>
     <string name="memory_budget_title">Runtime memory budget</string>
-    <string name="memory_budget_description">For MiniCPM-V 4.7; applies on the next model load. Defaults to 8.0 GB; a lower budget reduces the expert cache. Low-VMEM Hexagon devices use a fixed compact cache. 1 GB = 1 billion bytes; actual usage varies with input. The upper limit depends on device RAM, with room reserved for the system, and cannot exceed 13.0 GB; this is not an OS-enforced process memory limit.</string>
+    <string name="memory_budget_description">Shared by Hexagon MoE models (Qwen4, MiniCPM-V 4.7, Qwen3.5, Sage, etc.); applies on the next model load. Defaults to 10.2 GB; a lower budget reduces the expert cache. Low-VMEM devices use a fixed compact cache. 1 GB = 1 billion bytes; the ceiling is based on device RAM after reserving space for Android. This is not an OS-enforced process memory limit.</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">Use device maximum</string>
+    <string name="elastic_resize_title">Elastic expert cache resize</string>
+    <string name="elastic_resize_toggle">Enable elastic expert cache resize</string>
+    <string name="elastic_resize_description">For MoE models; applies on the next model load. Manages expert caches as per-layer elastic slabs that automatically release gigabytes in ~10 ms under memory pressure and regrow once RAM recovers. Off by default.</string>
+    <string name="elastic_resize_enabled_toast">Elastic resize enabled; applies on next model load</string>
+    <string name="elastic_resize_disabled_toast">Elastic resize disabled; applies on next model load</string>
+    <string name="dma_pacing_title">Anti-jank mode (adaptive DMA pacing)</string>
+    <string name="dma_pacing_toggle">Enable anti-jank adaptive DMA pacing</string>
+    <string name="dma_pacing_description">Dynamically paces Hexagon NPU DMA bursts to reduce UI frame drops while generating. Takes effect immediately in the foreground with minimal speed impact; when off, pacing only engages in background or split-screen for maximum foreground speed. Off by default.</string>
+    <string name="dma_pacing_enabled_toast">Anti-jank mode enabled (active immediately)</string>
+    <string name="dma_pacing_disabled_toast">Switched to maximum foreground speed</string>
     <string name="context_size_title">Context length</string>
-    <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; larger values use more memory. Generation stops when the limit is reached.</string>
+    <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; hybrid GDN models support 16K–32K, and Qwen4 / Qwen3.5 unlock up to 64K–128K with automatic on-demand paged + Q8_0 KV above 8K.</string>
     <string name="context_size_value">%1$d tokens</string>
+    <string name="context_size_preset_4k">4K</string>
+    <string name="context_size_preset_8k">8K</string>
+    <string name="context_size_preset_16k">16K</string>
+    <string name="context_size_preset_32k">32K</string>
+    <string name="context_size_preset_64k">64K</string>
+    <string name="context_size_preset_128k">128K</string>
+    <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (&gt;8K) · ~4 MiB cold start</string>
+    <string name="context_size_ultra_long_hint">Ultra-long context: on-demand paged + Q8_0 KV enforced (~4 MiB startup, up to ~%1$.2f GiB KV at full capacity); very long prompts take longer to prefill.</string>
+    <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$d tok/s)</string>
+    <string name="prefill_progress_no_rate">Reading prompt… %1$d / %2$d</string>
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>
     <string name="model_pause">Pause</string>
     <string name="model_resume">Resume</string>
     <string name="model_delete">Delete</string>
     <string name="model_paused_progress">Paused · %1$d%%</string>
     <string name="model_ready_state">Downloaded</string>
+    <string name="model_update_available_state">Legacy weights ready (update or delete)</string>
+    <string name="model_update_confirm">Update</string>
     <string name="model_not_downloaded_hint">This model is not downloaded yet; you will be prompted when sending</string>
     <string name="advanced_settings">Advanced settings</string>
     <string name="model_switched_lazy">Selected %1$s; it will load when you send a message</string>
@@ -230,8 +283,16 @@
     <string name="toast_please_wait_model">Model is downloading/loading, please wait</string>
     <string name="model_running">Running</string>
     <string name="eta_unknown">calculating…</string>
-    <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DFlash draft and 40 expert layers</string>
-    <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B on-device MoE (qwen35moe); downloads main model, vision projector and 41 expert layers</string>
+    <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DSpark draft, vision projector and 40 expert layers</string>
+    <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 m2v15 Q4_0 draft</string>
+    <string name="model_desc_qwen4_q4k">Qwen4-35B-A3B Q4_K high-precision on-device MoE (imatrix Q4_K near-F16 accuracy 40-layer Hexagon experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+ RAM devices)</string>
+    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 SL80K_v22 draft, ~25.0 GB)</string>
+    <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
+    <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B low-memory on-device MoE (Q2_K imatrix); downloads main model, vision projector, DSpark draft and 41 expert layers</string>
+    <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5-35B-A3B Q2_K standard single-file GGUF (~13.2 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
+    <string name="model_desc_qwen35_35b_q3km">Qwen3.5 35B-A3B on-device MoE, mid-tier precision; main model and experts at Q3_K_M (imatrix-weighted), ~33% larger than Q2_K; downloads main model, vision projector, DSpark draft and 41 expert layers</string>
+    <string name="model_desc_qwen3_30b">Qwen3-30B-A3B on-device MoE model (qwen3moe); downloads main model and 48 expert layers</string>
+    <string name="model_desc_sage_a1_5">Sage-A1.5 35B-A3B on-device MoE (qwen35moe); downloads main model, DSpark draft, vision projector and 41 expert layers</string>
     <string name="eta_hours_minutes">%1$dh %2$dm</string>
     <string name="eta_minutes_seconds">%1$dm %2$ds</string>
     <string name="eta_seconds">%1$ds</string>
@@ -281,6 +342,8 @@
 
     <!-- Image viewer and gallery export -->
     <string name="image_result_hint">Tap to view</string>
+    <string name="image_reseed_action">Generate again with a new seed</string>
+    <string name="image_reseed_running">Regenerating with a new seed…</string>
     <string name="image_loading">Loading…</string>
     <string name="image_missing">This image file no longer exists</string>
     <string name="image_save">Save to gallery</string>
@@ -343,4 +406,30 @@
     <string name="image_param_seed_box">0–9999, leave empty for a new seed each time</string>
     <string name="tool_generating_image_short">Generating the image…</string>
     <string name="tool_loading_image_model">Loading the image model…</string>
+    <!-- Self-update -->
+    <string name="check_updates">Check for updates</string>
+    <string name="version_label">v%1$s</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_up_to_date">You are up to date</string>
+    <string name="update_check_failed">Update check failed. Check your connection.</string>
+    <string name="update_available_title">Version %1$s is available</string>
+    <string name="update_action">Update</string>
+    <string name="update_later">Later</string>
+    <string name="update_size">Download size: %.1f MB</string>
+    <string name="update_downloading">Downloading the update…</string>
+    <string name="update_download_failed">Download failed. Please try again.</string>
+    <string name="update_mobile_title">Mobile network</string>
+    <string name="update_mobile_message">The update will use mobile data. Wi-Fi is recommended. Continue?</string>
+    <string name="update_allow_install">Allow "install unknown apps" and come back; the install will continue.</string>
+    <string name="update_install_failed">Could not open the system installer. Install the APK manually.</string>
+    <string name="update_busy">Busy generating. Try again when it finishes.</string>
+    <string name="imagegen_unsupported_chipset">NPU image generation is unavailable on this device (%1$s).</string>
+    <string name="tts_import_ref">Import reference audio</string>
+    <string name="tts_import_ref_failed">Could not import reference audio. Select an 8-bit or 16-bit PCM WAV file.</string>
+    <string name="tts_ref_audio_info">Reference audio: %1$.1f s, %2$d KB</string>
+    <string name="download_notification_title">Show background download progress</string>
+    <string name="download_notification_message">Allow notifications to see model download progress and completion while the app is in the background.</string>
+    <string name="download_notification_enable">Allow notifications</string>
+    <string name="download_notification_skip">Continue download</string>
+    <string name="model_paused_size">Paused · %1$s downloaded</string>
 </resources>

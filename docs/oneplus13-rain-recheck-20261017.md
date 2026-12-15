@@ -10,10 +10,10 @@
 
 用户提示温度高后立即执行停止命令；第三轮原始日志已完成128输出，故保留完整计时，并未再启动测试。停止时电池41.3°C、PhoneTemp40°C，不能作为降温后与历史17–18的公平对比，也不能证明差异全部由温度造成。本轮未采集进程峰值RSS，属于记录缺项，不能引用此前其他进程内存代替。
 
-原始目录：/home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017/，r1/r2/r3.log、device-before.txt。
+原始目录：`<results-dir>/oneplus-rain-recheck-20261017/`，r1/r2/r3.log、device-before.txt。
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse 'bash ~/csm/moe/experiments/cli-app-equivalence-20261016/app-libs-text-fast.sh'
+ssh <device> 'bash ~/csm/moe/experiments/cli-app-equivalence-20261016/app-libs-text-fast.sh'
 ```
 
 vivo当前默认App同一句英文两轮22/128：prefill10.18/12.14，decode12.07/13.13，草稿84/127。原始文件vivo-app-20261017/vivo-rain-poll-r1/r2，测试临时runtime.json已移除。其batch512/bank256、单HTP与本组不同，不能只据速度差归因芯片。
@@ -27,7 +27,7 @@ vivo当前默认App同一句英文两轮22/128：prefill10.18/12.14，decode12.0
 完整脚本保存在原始目录long512-smallbank.sh，日志long512-smallbank.log，结束温度long512-battery-after.txt。复现（先关闭App，避免HTP争用）：
 
 ```bash
-/home/yydh/executorch/.tmp/locks/lockrun device -- ssh oneplus13-reverse '/system/bin/time -v bash ~/csm/moe/experiments/cli-app-equivalence-20261016/long512-smallbank-20261017.sh'
+ssh <device> '/system/bin/time -v bash ~/csm/moe/experiments/cli-app-equivalence-20261016/long512-smallbank-20261017.sh'
 ```
 
 ## 长输入之后回测短英文
@@ -75,7 +75,7 @@ Decode中位数16.32 tok/s，平均16.77，范围16.12–17.71。五轮均退出
 原始short-bub512-bank256-r1..r5.log、前后电池、summary.json和循环脚本均保存在原始目录。复现：
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017/repeat-short-bub512-bank256.py
+python3 <results-dir>/oneplus-rain-recheck-20261017/repeat-short-bub512-bank256.py
 ```
 
 未改变App默认配置，未提交或推送。
@@ -96,7 +96,7 @@ python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017
 Decode平均16.93、中位17.13 tok/s，全部退出0、输入22输出128。上一ub512组平均16.13，本组约高4.9%；顺序测试未随机交错，频率/页缓存等仍可能变化，不能认定全部差异由ub造成。RSS不等于包含DMA的总内存。未改App默认配置。原始short-b512-ub128-bank256-r1..r5.log、summary和前后温度均保留。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017/repeat-short-b512-ub128-bank256.py
+python3 <results-dir>/oneplus-rain-recheck-20261017/repeat-short-b512-ub128-bank256.py
 ```
 
 
@@ -127,7 +127,7 @@ python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017
 交错后ub128平均decode仅比ub512高0.57%，范围重叠，未复现先前顺序组约5%差距，不支持“ub512会明显拖慢decode”的结论。温度31.4–32.2°C，未记录连续CPU频率与阶段IO，不能确定小差异机制。全部退出0。RSS为内核峰值，不含全部DMA总内存。短输入prefill指标不能外推长上下文。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017/interleave-ub.py
+python3 <results-dir>/oneplus-rain-recheck-20261017/interleave-ub.py
 ```
 
 原始interleave-r01..r12-ub*.log、前后温度、interleave-summary.json和循环脚本均保留。未改App默认配置、未提交或推送。
@@ -147,7 +147,7 @@ python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017
 仅各两轮：ub512提高本组长输入prefill，但其后decode较低；未采集连续频率、阶段IO/完整DMA，无法确定decode差异机制或外推更长输入。内核Max RSS不是包含全部DMA的总内存。首个试跑prefill60.01/decode13.40后因日志UTF-8解析报错，修正为errors=replace后重新执行完整ABBA；试跑同名日志被覆盖，因此不纳入正式汇总，正式4轮原始字节日志保留。全部正式轮退出0。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-rain-recheck-20261017/interleave-long512.py
+python3 <results-dir>/oneplus-rain-recheck-20261017/interleave-long512.py
 ```
 
 原始long512-interleave-r01..r04日志、温度与long512-interleave-summary.json保存于同目录。未改App默认、未提交推送。

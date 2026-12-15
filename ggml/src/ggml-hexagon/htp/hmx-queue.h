@@ -11,19 +11,20 @@
 #include <HAP_farf.h>
 
 #include "hex-utils.h"
-#include "hex-profile.h"
+#include "htp-trace.h"
+#include "htp-thread.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #if __HVX_ARCH__ > 79
-#define HMX_QUEUE_POLL_COUNT 2000
+#define HMX_QUEUE_POLL_COUNT 8000
 #else
 #define HMX_QUEUE_POLL_COUNT 1
 #endif
 
-typedef void (*hmx_queue_func)(void *);
+typedef void (*hmx_queue_func)(const htp_thread_t * th, void *);
 
 // Dummy funcs used as signals
 enum hmx_queue_signal {
@@ -48,11 +49,12 @@ struct hmx_queue_s {
     uint32_t         capacity;
 
     atomic_uint      seqn;      // incremented for all pushes, used with futex
+    atomic_uint      sleeping;  // 1 when worker thread is about to sleep / sleeping in futex_wait
     qurt_thread_t    thread;
+    htp_thread_t     th;
     void *           stack;
     uint32_t         hap_rctx;
     bool             hmx_locked;
-    struct htp_thread_trace * trace;
     bool             external_mem; // memory owned externally
 };
 
@@ -60,7 +62,7 @@ typedef struct hmx_queue_s * hmx_queue_t;
 
 size_t      hmx_queue_sizeof(size_t capacity, uint32_t stack_size);
 size_t      hmx_queue_alignof(void);
-hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, struct htp_thread_trace * trace);
+hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, dma_queue_t * dma, struct htp_thread_trace * trace);
 void        hmx_queue_free(hmx_queue_t q);
 
 static inline struct hmx_queue_desc hmx_queue_make_desc(hmx_queue_func func, void * data) {
@@ -82,10 +84,12 @@ static inline bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
     FARF(HIGH, "hmx-queue-push: iw %u func %p data %p\n", iw, d.func, d.data);
 
     q->desc[iw] = d;
-    atomic_store(&q->idx_write, (iw + 1) & q->idx_mask);
-    // wake up our thread
-    atomic_fetch_add(&q->seqn, 1);
-    qurt_futex_wake(&q->seqn, 1);
+    atomic_store_explicit(&q->idx_write, (iw + 1) & q->idx_mask, memory_order_release);
+    // publish seqn and wake worker only if it entered futex sleep
+    atomic_fetch_add_explicit(&q->seqn, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&q->sleeping, memory_order_seq_cst)) {
+        qurt_futex_wake(&q->seqn, 1);
+    }
 
     return true;
 }

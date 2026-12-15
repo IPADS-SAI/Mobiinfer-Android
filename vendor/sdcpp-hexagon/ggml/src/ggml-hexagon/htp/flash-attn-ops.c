@@ -1154,7 +1154,14 @@ static inline void fa_softmax_impl(
             const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
             __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
 
-            // Decode 2 rows from S tiles into per-thread row buffers
+            // Decode 2 rows from S tiles into per-thread row buffers.
+            // When there is neither a mask nor a softcap, S is used verbatim by the
+            // rowmax, so fold the max reduction into this decode pass and skip the
+            // separate rowmax sweep (saves one VTCM re-read of every chunk). The
+            // accumulation order is identical to that sweep, so this is bit-exact.
+            const bool fuse_rowmax = !has_mask && !has_softcap;
+            HVX_Vector v_s_rowmax0_fused = v_neg_inf;
+            HVX_Vector v_s_rowmax1_fused = v_neg_inf;
             if (has_softcap) {
                 const HVX_Vector v_cap = hvx_vec_splat_f16(factx->logit_softcap);
                 for (size_t c = 0; c < kv_rows; c += 64) {
@@ -1186,22 +1193,48 @@ static inline void fa_softmax_impl(
                     const HVX_Vector * pv_s_in1_1 = pv_s_in0_1 + 16;
 
                     HVX_VectorPair vp_s_drow0 = Q6_W_vdeal_VVR(*pv_s_in1_0, *pv_s_in0_0, -2);
-                    my_row_buf0[ci0]          = Q6_V_lo_W(vp_s_drow0);
-                    my_row_buf1[ci0]          = Q6_V_hi_W(vp_s_drow0);
+                    HVX_Vector     v_row0_0   = Q6_V_lo_W(vp_s_drow0);
+                    HVX_Vector     v_row1_0   = Q6_V_hi_W(vp_s_drow0);
+                    my_row_buf0[ci0]          = v_row0_0;
+                    my_row_buf1[ci0]          = v_row1_0;
 
                     HVX_VectorPair vp_s_drow1 = Q6_W_vdeal_VVR(*pv_s_in1_1, *pv_s_in0_1, -2);
-                    my_row_buf0[ci1]          = Q6_V_lo_W(vp_s_drow1);
-                    my_row_buf1[ci1]          = Q6_V_hi_W(vp_s_drow1);
+                    HVX_Vector     v_row0_1   = Q6_V_lo_W(vp_s_drow1);
+                    HVX_Vector     v_row1_1   = Q6_V_hi_W(vp_s_drow1);
+                    my_row_buf0[ci1]          = v_row0_1;
+                    my_row_buf1[ci1]          = v_row1_1;
+
+                    if (fuse_rowmax) {
+                        v_s_rowmax0_fused = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0_fused, v_row0_0);
+                        v_s_rowmax1_fused = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1_fused, v_row1_0);
+                        v_s_rowmax0_fused = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0_fused, v_row0_1);
+                        v_s_rowmax1_fused = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1_fused, v_row1_1);
+                    }
                 }
                 for (; c < kv_rows; c += 64) {
                     size_t             ci       = c / 64;
+                    const size_t       ne       = hex_smin(kv_rows - c, 64);
+                    HVX_VectorPred     q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
                     const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
                     const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
                     const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
 
                     HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
-                    my_row_buf0[ci]          = Q6_V_lo_W(vp_s_drow);
-                    my_row_buf1[ci]          = Q6_V_hi_W(vp_s_drow);
+                    HVX_Vector     v_row0    = Q6_V_lo_W(vp_s_drow);
+                    HVX_Vector     v_row1    = Q6_V_hi_W(vp_s_drow);
+                    if (fuse_rowmax && ne < 64) {
+                        // Out-of-range lanes must read as -inf so they never win the max.
+                        // (The masked path applies q_tail_keep in the mask sweep instead.)
+                        v_row0 = Q6_V_vmux_QVV(q_tail_keep, v_row0, v_neg_inf);
+                        v_row1 = Q6_V_vmux_QVV(q_tail_keep, v_row1, v_neg_inf);
+                    }
+                    my_row_buf0[ci] = v_row0;
+                    my_row_buf1[ci] = v_row1;
+
+                    if (fuse_rowmax) {
+                        v_s_rowmax0_fused = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0_fused, v_row0);
+                        v_s_rowmax1_fused = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1_fused, v_row1);
+                    }
                 }
             }
 
@@ -1280,6 +1313,10 @@ static inline void fa_softmax_impl(
                     v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci]);
                     v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci]);
                 }
+            } else if (fuse_rowmax) {
+                // Rowmax already accumulated during the decode pass above.
+                v_s_rowmax0 = v_s_rowmax0_fused;
+                v_s_rowmax1 = v_s_rowmax1_fused;
             } else {
                 size_t c = 0;
                 for (; c + 64 < kv_rows; c += 128) {

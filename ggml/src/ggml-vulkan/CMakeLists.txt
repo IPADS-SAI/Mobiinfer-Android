@@ -73,17 +73,21 @@ if (Vulkan_FOUND)
         "GGML_VULKAN_COOPMAT_GLSLC_SUPPORT"
     )
 
-    test_shader_extension_support(
-        "GL_NV_cooperative_matrix2"
-        "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2.comp"
-        "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT"
-    )
+    if (NOT ANDROID)
+        test_shader_extension_support(
+            "GL_NV_cooperative_matrix2"
+            "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2.comp"
+            "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT"
+        )
 
-    test_shader_extension_support(
-        "GL_NV_cooperative_matrix_decode_vector"
-        "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2_decode_vector.comp"
-        "GGML_VULKAN_COOPMAT2_DECODE_VECTOR_GLSLC_SUPPORT"
-    )
+        test_shader_extension_support(
+            "GL_NV_cooperative_matrix_decode_vector"
+            "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2_decode_vector.comp"
+            "GGML_VULKAN_COOPMAT2_DECODE_VECTOR_GLSLC_SUPPORT"
+        )
+    else()
+        message(STATUS "Skipping NVIDIA-only coopmat2 shaders on Android")
+    endif()
 
     test_shader_extension_support(
         "GL_EXT_integer_dot_product"

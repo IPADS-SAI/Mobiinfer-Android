@@ -101,6 +101,7 @@
 
                 <TextView
                     android:id="@+id/tv_thinking_text"
+                    android:textIsSelectable="true"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="4dp"
@@ -136,6 +137,7 @@
 
             <TextView
                 android:id="@+id/tv_ai_text"
+                android:textIsSelectable="true"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="?attr/colorOnSurfaceVariant"

@@ -1,0 +1,117 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <array>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+// One restored conversation turn: role is "system" / "user" / "assistant";
+// images are raw encoded bytes (png/jpeg) attached to a user turn, in the
+// order their media markers appear in text.
+struct RestoreTurn {
+    std::string role;
+    std::string text;
+    std::vector<std::vector<uint8_t>> images;
+};
+
+// Observable MoE window state (dynamic-window width/backing) and the result
+// of one pressure step. Kept POD so the JNI layer can log it directly.
+struct MoeWindowStats {
+    bool     has_context = false;
+    bool     dynamic_window_env = false;
+    int32_t  width = 0;
+    size_t   window_bytes = 0;
+    size_t   full_bytes = 0;
+    size_t   pool_bytes = 0;
+    uint64_t generation = 0;
+    int64_t  unique_experts = 0;
+    int64_t  miss_experts = 0;
+    // Three-tier KV-First pressure ladder & Flash KV streamer observability
+    int32_t  pressure_tier = 0;
+    int32_t  kv_offload_mode = 0;
+    uint64_t kv_trimmed_bytes = 0;
+    uint64_t kv_offloaded_bytes = 0;
+    uint64_t last_kv_trimmed_bytes = 0;
+    uint64_t last_kv_offloaded_bytes = 0;
+    uint64_t last_moe_freed_bytes = 0;
+    uint64_t last_step_us = 0;
+    int32_t  moe_slots_cur = 0;
+    int32_t  moe_slots_max = 0;
+    uint64_t streamer_prefetch_io_us = 0;
+    uint64_t streamer_acquire_stall_us = 0;
+    uint64_t streamer_qsa_gather_us = 0;
+    uint64_t streamer_bytes_read = 0;
+    uint64_t streamer_prefetch_reqs = 0;
+    uint64_t streamer_qsa_gather_calls = 0;
+};
+
+struct MoePressureOutcome {
+    bool           executed = false;   // llama_moe_pressure_step actually ran on worker owner
+    bool           busy = false;       // worker did not complete within timeout or completion active
+    int64_t        delta_bytes = 0;    // >0 released, <0 allocated, 0 no action
+    MoeWindowStats stats{};            // post-step stats captured on sole owner thread
+};
+
+// Real-time prompt prefill progress emitted between prompt batches.
+struct PrefillProgress {
+    int32_t processed = 0;  // total prompt tokens evaluated so far (incl. cached prefix)
+    int32_t total     = 0;  // total prompt tokens in this request
+    int32_t cache     = 0;  // prompt tokens reused from KV cache
+    int64_t time_ms   = 0;  // elapsed prompt processing time in ms
+};
+
+using PrefillProgressCallback = std::function<void(const PrefillProgress &)>;
+
+// In-process CLI core: owns target/draft contexts, media history, streaming
+// requests, the worker loop, and an optional loopback-only OpenAI HTTP API.
+class MoeRuntime {
+public:
+    static constexpr int kLocalApiMinPort = 1024;
+    static constexpr int kLocalApiMaxPort = 65535;
+    static constexpr int kLocalApiDefaultPort = 8080;
+
+    MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
+               int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
+               bool elastic_resize = false);
+    ~MoeRuntime();
+    void setVisionPath(const std::string & path);
+    bool start();
+    // Starts the loopback-only (127.0.0.1) OpenAI-compatible HTTP server sharing
+    // the loaded server_context. Returns bound port (>0) on success, -2 if port
+    // is outside [kLocalApiMinPort, kLocalApiMaxPort], or 0 on bind/start failure.
+    int startLocalApi(int port, const std::string & api_key);
+    int localApiPort() const;
+    void stopLocalApi();
+    std::string lastError() const;
+    void setThinking(bool enabled);
+    void setSystemPrompt(const std::string & text);
+    void addImage(const uint8_t * data, size_t size);
+    void submit(const std::string & text, int n_predict);
+    std::string next(bool & done, const PrefillProgressCallback & on_progress = {});
+    void cancel();
+    void reset();
+    // Replace the in-memory chat history (used when the user switches back to
+    // a saved conversation). Does not prefill immediately: the KV prefix is
+    // rebuilt by the next submit(), which the flag below forces to start from
+    // scratch so the restored turns are actually evaluated.
+    void restore(const std::vector<RestoreTurn> & turns);
+    void resetPerformanceStats();
+    std::array<double, 5> performanceStats() const;
+    bool contextTruncated() const;
+    // Submit a pressure step to the sole context owner (impl->worker) via
+    // server_context::wakeup() and wait boundedly for completion. Never touches
+    // ctx_tgt directly from the caller thread. Returns immediately (no-op) when
+    // no elastic mode (dynamic_window / baseless_pool / chunk_paging) is active.
+    MoePressureOutcome pressureStep(int32_t low_mb, int32_t high_mb, int32_t need_mb,
+                                    int32_t cooldown_ms, int64_t requested_at_ms = 0);
+    MoeWindowStats moeWindowStats() const;
+    std::string moeWindowStatsJson() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+using MiniCPM47Runtime = MoeRuntime;

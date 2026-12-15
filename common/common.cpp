@@ -6,6 +6,8 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "q4-diag.h"
+#include "q4-trace.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "unicode.h"
@@ -1453,6 +1455,25 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
+    const auto * model = llama_get_model(ctx);
+    if (model != nullptr && !llama_model_has_decoder(model)) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
+
+    if (llama_n_ctx_seq(ctx) >= 2) {
+        if (llama_n_rs_seq(ctx) > 0) {
+            LOG_INF("%s: the context supports bounded partial sequence removal\n", __func__);
+            return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+        }
+
+        if (llama_memory_can_seq_rm_part(mem)) {
+            return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        }
+
+        LOG_TRC("%s: the context does not support partial sequence removal\n", __func__);
+        return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    }
+
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
@@ -1529,6 +1550,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.tensor_split    = params.tensor_split;
+    mparams.load_mode       = params.load_mode;
     mparams.use_mmap        = params.use_mmap;
     mparams.use_direct_io   = params.use_direct_io;
     mparams.use_mlock       = params.use_mlock;
@@ -1589,6 +1611,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.kv_paged          = params.kv_paged;
+    cparams.kv_paged_explicit = params.kv_paged_explicit;
+    cparams.kv_page_size      = params.kv_page_size;
+    cparams.kv_paged_init_pages = params.kv_paged_init_pages;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
@@ -2071,6 +2097,8 @@ void common_prompt_checkpoint::update_tgt(
         return;
     }
 
+    const bool trace = q4trace::ckpt_enabled();
+    const int64_t t0 = trace ? ggml_time_us() : 0;
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     data_tgt.resize(ckpt_size);
@@ -2078,6 +2106,9 @@ void common_prompt_checkpoint::update_tgt(
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+    }
+    if (trace) {
+        q4trace::ckpt_update(ckpt_size, ggml_time_us() - t0, (int) llama_n_rs_seq(ctx));
     }
 }
 
@@ -2111,9 +2142,21 @@ void common_prompt_checkpoint::load_tgt(
         return;
     }
 
+    const bool trace = q4trace::ckpt_enabled();
+    const int64_t t0 = trace ? ggml_time_us() : 0;
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
     if (n != data_tgt.size()) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt.size(), n);
+    }
+    // Optional RS-sync diagnostic: make the restore observable-complete before
+    // the caller truncates the sequence.  The state API already synchronizes on
+    // entry; this second barrier only runs when the switch is on and the
+    // context is an RS ring, so the default path is untouched.
+    if (q4diag::should_sync_rs(llama_n_rs_seq(ctx), q4diag::env_rs_sync())) {
+        llama_synchronize(ctx);
+    }
+    if (trace) {
+        q4trace::ckpt_load(data_tgt.size(), ggml_time_us() - t0, (int) llama_n_rs_seq(ctx));
     }
 }
 

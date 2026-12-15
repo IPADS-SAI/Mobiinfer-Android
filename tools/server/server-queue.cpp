@@ -122,6 +122,15 @@ void server_queue::terminate() {
     condition_tasks.notify_all();
 }
 
+void server_queue::wakeup() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!running) {
+        return;
+    }
+    req_wakeup = true;
+    condition_tasks.notify_one();
+}
+
 void server_queue::start_loop(int64_t idle_sleep_ms) {
     running = true;
     time_last_task = ggml_time_ms();
@@ -170,7 +179,8 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
+            if (!running || !queue_tasks.empty() || req_wakeup) {
+                req_wakeup = false;
                 break; // go back to process new tasks or terminate
             }
 
@@ -197,10 +207,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || req_wakeup);
                 });
                 if (res) {
-                    break; // new task arrived or terminate
+                    req_wakeup = false;
+                    break; // new task arrived, wakeup requested, or terminate
                 }
                 // otherwise, loop again to check sleeping condition
             }

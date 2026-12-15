@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -49,7 +50,7 @@ struct server_http_req {
     std::string query_string; // query parameters string (e.g. "action=save")
     std::string body;
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
-    const std::function<bool()> & should_stop;
+    std::function<bool()> should_stop;
 
     std::string get_param(const std::string & key, const std::string & def = "") const {
         auto it = params.find(key);
@@ -66,6 +67,7 @@ struct server_http_context {
 
     std::thread thread; // server thread
     std::atomic<bool> is_ready = false;
+    mutable std::atomic<bool> is_stopping = false;
 
     // note: the handler should never throw exceptions
     using handler_t = std::function<server_http_res_ptr(const server_http_req & req)>;
@@ -79,7 +81,7 @@ struct server_http_context {
     server_http_context();
     ~server_http_context();
 
-    bool init(const common_params & params);
+    bool init(const common_params & params, bool loopback_only = false);
     bool start();
     void stop() const;
 

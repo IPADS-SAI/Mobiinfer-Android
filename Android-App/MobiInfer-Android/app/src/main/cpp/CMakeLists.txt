@@ -47,22 +47,29 @@ if(NOT EXISTS ${LLAMA_SRC}/CMakeLists.txt)
 endif()
 message(STATUS "Using llama.cpp-omni source at: ${LLAMA_SRC}")
 
+if(DEFINED MOBIINFER_VULKAN_SDK AND NOT "${MOBIINFER_VULKAN_SDK}" STREQUAL "")
+    list(APPEND CMAKE_FIND_ROOT_PATH "${MOBIINFER_VULKAN_SDK}")
+endif()
+
 add_subdirectory(${LLAMA_SRC} ${CMAKE_BINARY_DIR}/build-llama)
 
 # Reuse the exact CLI inference core for MiniCPM 4.7 speculative decoding.
-# Compile its queue/context library only; no HTTP server or web UI is built.
+# Reuse the HTTP routes for the app's optional loopback API, without web UI assets.
 set(SERVER_CORE ${LLAMA_SRC}/tools/server)
 add_library(minicpm47_core STATIC
         ${SERVER_CORE}/server-chat.cpp
         ${SERVER_CORE}/server-task.cpp
         ${SERVER_CORE}/server-queue.cpp
         ${SERVER_CORE}/server-common.cpp
-        ${SERVER_CORE}/server-context.cpp)
+        ${SERVER_CORE}/server-context.cpp
+        ${SERVER_CORE}/server-http.cpp
+        ${SERVER_CORE}/q4-rs-probe.cpp)
+target_compile_definitions(minicpm47_core PRIVATE LLAMA_HTTP_NO_UI)
 set_target_properties(minicpm47_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(minicpm47_core PUBLIC ${SERVER_CORE}
         PRIVATE ${LLAMA_SRC} ${LLAMA_SRC}/vendor ${LLAMA_SRC}/common
         ${LLAMA_SRC}/tools/omni ${LLAMA_SRC}/tools/omni/voxcpm2)
-target_link_libraries(minicpm47_core PRIVATE llama-common omni mtmd voxcpm2_runtime)
+target_link_libraries(minicpm47_core PRIVATE llama-common omni mtmd voxcpm2_runtime cpp-httplib)
 
 if(NOT DEFINED LLAMA_INSTALL_VERSION)
     set(LLAMA_INSTALL_VERSION "0.0.0")
@@ -70,7 +77,8 @@ endif()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
         llama_jni.cpp
-        minicpm47_runtime.cpp
+        moe_kvsnap.cpp
+        moe_runtime.cpp
         omni_jni.cpp)
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE

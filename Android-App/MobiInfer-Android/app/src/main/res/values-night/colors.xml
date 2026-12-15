@@ -14,4 +14,6 @@
     <color name="on_surface_variant">#FFC3BDD0</color>
     <color name="outline">#FF87839A</color>
     <color name="window_background">#FF121212</color>
+    <color name="welcome_chipset_standard">#F3C575</color>
+    <color name="welcome_chipset_supported">#79D79A</color>
 </resources>

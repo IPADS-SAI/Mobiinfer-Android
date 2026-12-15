@@ -1,10 +1,8 @@
 #include "core/probe/flash_attn.h"
 
-#include <array>
 #include <cstring>
 #include <exception>
 #include <sstream>
-#include <utility>
 #include <vector>
 
 #include "core/ggml_extend.h"
@@ -78,14 +76,28 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
             return true;
         }
-        std::vector<BackendProbeCase> cases;
-        for (const auto& shape : {std::array<int, 2>{512, 64}, std::array<int, 2>{1024, 128}}) {
+        auto make_case = [backend](int length, int head_size) {
             BackendProbeCase test;
-            test.build = [backend, shape](BackendProbeGraph& graph, bool candidate) {
-                build_flash_attention_probe(graph, backend, shape[0], shape[1], candidate);
+            test.build = [backend, length, head_size](BackendProbeGraph& graph, bool candidate) {
+                build_flash_attention_probe(graph, backend, length, head_size, candidate);
             };
-            cases.push_back(std::move(test));
+            return test;
+        };
+
+        // Probe the small shape first. When flash attention wins by a wide margin
+        // there (the usual case on accelerated backends), the outcome is already
+        // decided and the much slower large-shape case cannot flip it. Only fall
+        // back to the two-shape probe when the small result is too close to call,
+        // which keeps the selected path identical on any hardware.
+        std::vector<BackendProbeCase> small_cases = {make_case(512, 64)};
+        const auto small = sd_run_backend_probe(backend, n_threads, small_cases);
+        if (small.completed && small.candidate_ms < small.reference_ms * 0.5) {
+            LOG_INFO("flash attention auto: %s -> on (probe: normal %.3f ms, flash %.3f ms)",
+                     name, small.reference_ms, small.candidate_ms);
+            return true;
         }
+
+        std::vector<BackendProbeCase> cases = {make_case(512, 64), make_case(1024, 128)};
         const auto result = sd_run_backend_probe(backend, n_threads, cases);
         if (!result.completed) {
             LOG_WARN("flash attention auto: %s -> off (%s)", name, result.error.c_str());

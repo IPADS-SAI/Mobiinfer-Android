@@ -162,6 +162,15 @@ static inline HVX_Vector hvx_vec_hybrid_div_f16(HVX_Vector vec1, HVX_Vector vec2
 #endif
 }
 
+#if __HVX_ARCH__ < 81
+// On HVX < v81 (specifically v79 where hvx_vec_div_f16_using_f32 uses dual f32
+// Newton-Raphson qf32/sf pairs), 4x unrolling overflows the 32 HVX registers and
+// spills raw qf32 values reloaded via .cur into vmpy.qf32 (silicon NaN hazard).
+#define HVX_DIV_F16_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define HVX_DIV_F16_UNROLL _Pragma("unroll(4)")
+#endif
+
 #define hvx_div_f16_loop_body(dst_type, src0_type, src1_type, vec_store)                  \
     do {                                                                                  \
         dst_type * restrict vdst = (dst_type *) dst;                                      \
@@ -177,7 +186,7 @@ static inline HVX_Vector hvx_vec_hybrid_div_f16(HVX_Vector vec1, HVX_Vector vec2
                                                                                           \
         uint32_t i = 0;                                                                   \
                                                                                           \
-        _Pragma("unroll(4)")                                                              \
+        HVX_DIV_F16_UNROLL                                                                \
         for (; i < nvec; i++) {                                                           \
             HVX_Vector res = hvx_vec_hybrid_div_f16(vsrc0[i], vsrc1[i],                   \
                                                     f32_nan_inf_mask, f16_nan_inf_mask,   \
@@ -285,6 +294,7 @@ DEFINE_HVX_DIV_OP_VARIANTS(hvx_div_f16, hvx_div_f16_loop_body)
 HVX_DIV_DISPATCHER(hvx_div_f32)
 HVX_DIV_DISPATCHER(hvx_div_f16)
 
+#undef HVX_DIV_F16_UNROLL
 #undef HVX_OP_MUL_F32
 #undef HVX_OP_MUL_F16
 

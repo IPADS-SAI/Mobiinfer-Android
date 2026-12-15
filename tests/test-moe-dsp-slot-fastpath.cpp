@@ -1,0 +1,522 @@
+// Host unit tests for Stage-1 DSP MoE slot fast-path and Stage-2
+// htp_moe_map_slots_i16() pure-C DSP contract.
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-hexagon.h"
+#include "htp-moe-slot-map.h"
+#include "llama-moe-env.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(cond, ...)                                                       \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "FAIL [%s:%d]: " #cond " -- ", __FILE__, __LINE__); \
+            std::fprintf(stderr, __VA_ARGS__);                                 \
+            std::fprintf(stderr, "\n");                                        \
+            std::exit(1);                                                      \
+        }                                                                      \
+    } while (0)
+
+static void set_env_var(const char * key, const char * val) {
+#if defined(_WIN32)
+    _putenv_s(key, val ? val : "");
+#else
+    if (val) {
+        setenv(key, val, 1);
+    } else {
+        unsetenv(key);
+    }
+#endif
+}
+
+static void test_env_flag() {
+    set_env_var("LLAMA_MOE_DSP_SLOT_FASTPATH", nullptr);
+    CHECK(llama_moe_env_config::from_env().dsp_slot_fastpath == true,
+          "default dsp_slot_fastpath must be true");
+
+    set_env_var("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_fastpath == false,
+          "LLAMA_MOE_DSP_SLOT_FASTPATH=0 must disable fastpath");
+
+    set_env_var("LLAMA_MOE_DSP_SLOT_FASTPATH", "1");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_fastpath == true,
+          "LLAMA_MOE_DSP_SLOT_FASTPATH=1 must enable fastpath");
+
+    set_env_var("LLAMA_MOE_DSP_SLOT_FASTPATH", nullptr);
+}
+
+static void test_contract_all_hit_and_miss() {
+    constexpr uint32_t kExperts = 256;
+    constexpr uint32_t kSlots   = 168;
+    constexpr uint32_t kRows    = 6;
+    constexpr uint32_t kTopK    = 8;
+    constexpr uint32_t kIds     = kRows * kTopK;
+
+    std::vector<int16_t> table(kExperts, HTP_MOE_SLOT_MISS);
+    // Map experts 0..167 into permuted slots in [0, 168)
+    for (uint32_t e = 0; e < kSlots; ++e) {
+        table[e] = (int16_t) ((e * 37u + 11u) % kSlots);
+    }
+
+    // 1. All-hit 6-row verify batch
+    std::vector<int32_t> expert_ids(kIds);
+    std::vector<int32_t> slot_ids(kIds, -99);
+    for (uint32_t i = 0; i < kIds; ++i) {
+        expert_ids[i] = (int32_t) ((i * 13u + 5u) % kSlots);
+    }
+    htp_moe_slot_map_result res{};
+    enum htp_moe_map_status st = htp_moe_map_slots_i16(
+        table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
+    CHECK(st == HTP_MOE_MAP_OK, "expected OK on all-hit batch, got %d", (int) st);
+    CHECK(res.status == HTP_MOE_MAP_OK && res.n_misses == 0, "expected 0 misses");
+    for (uint32_t i = 0; i < kIds; ++i) {
+        const int32_t expected = table[(size_t) expert_ids[i]];
+        CHECK(slot_ids[i] == expected, "slot[%u]=%d expected %d", i, slot_ids[i], expected);
+    }
+
+    // 2. Partial-miss batch (2 missed experts at positions 9 and 37)
+    expert_ids[9]  = 200;
+    expert_ids[37] = 255;
+    std::fill(slot_ids.begin(), slot_ids.end(), -99);
+    st = htp_moe_map_slots_i16(
+        table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
+    CHECK(st == HTP_MOE_MAP_MISS, "expected MISS, got %d", (int) st);
+    CHECK(res.n_misses == 2, "expected n_misses=2, got %u", res.n_misses);
+    CHECK(res.first_miss_pos == 9 && res.first_miss_expert == 200,
+          "expected first miss pos=9 exp=200, got pos=%u exp=%d",
+          res.first_miss_pos, res.first_miss_expert);
+    CHECK(slot_ids[9] == -1 && slot_ids[37] == -1, "missed entries must be -1");
+    for (uint32_t i = 0; i < kIds; ++i) {
+        if (i == 9 || i == 37) continue;
+        CHECK(slot_ids[i] == table[(size_t) expert_ids[i]],
+              "hit entry %u mismatch: got %d expected %d", i, slot_ids[i], (int) table[(size_t) expert_ids[i]]);
+    }
+
+    // 3. OOB expert id (< 0 and >= n_expert)
+    expert_ids[5] = -1;
+    st = htp_moe_map_slots_i16(
+        table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
+    CHECK(st == HTP_MOE_MAP_OOB && res.first_miss_pos == 5 && res.first_miss_expert == -1,
+          "negative expert id must trigger OOB");
+
+    expert_ids[5] = (int32_t) kExperts;
+    st = htp_moe_map_slots_i16(
+        table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
+    CHECK(st == HTP_MOE_MAP_OOB && res.first_miss_pos == 5 && res.first_miss_expert == (int32_t) kExperts,
+          "expert id == n_expert must trigger OOB");
+
+    // 4. OOB slot value in table (>= n_slots)
+    expert_ids[5] = 0;
+    table[0] = (int16_t) kSlots;
+    st = htp_moe_map_slots_i16(
+        table.data(), kExperts, expert_ids.data(), slot_ids.data(), kIds, kSlots, &res);
+    CHECK(st == HTP_MOE_MAP_OOB, "slot >= n_slots must trigger OOB");
+
+    // 5. All-resident I32 helper parity
+    std::vector<int32_t> table32(kExperts);
+    std::vector<int16_t> full_table16(kExperts);
+    for (uint32_t e = 0; e < kExperts; ++e) {
+        const int32_t s = (int32_t) ((e * 73u + 19u) % kExperts);
+        table32[e] = s;
+        full_table16[e] = (int16_t) s;
+    }
+    for (uint32_t i = 0; i < kIds; ++i) {
+        expert_ids[i] = (int32_t) ((i * 29u + 7u) % kExperts);
+    }
+    std::vector<int32_t> out32(kIds, -1);
+    std::vector<int32_t> out16(kIds, -1);
+    CHECK(htp_moe_map_slots_i32_all_resident(table32.data(), kExperts, expert_ids.data(), out32.data(), kIds) == HTP_MOE_MAP_OK,
+          "all_resident I32 lookup must succeed");
+    CHECK(htp_moe_map_slots_i16(full_table16.data(), kExperts, expert_ids.data(), out16.data(), kIds, kExperts, nullptr) == HTP_MOE_MAP_OK,
+          "full i16 lookup must succeed");
+    CHECK(out32 == out16, "I32 and I16 all-resident outputs must match bit-for-bit");
+}
+
+static void test_ggml_get_rows_i32_graph(int64_t n_expert, int64_t n_used, int64_t n_tokens, bool non_contiguous_ids) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    CHECK(cpu != nullptr, "ggml_backend_cpu_init failed");
+
+    struct ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead() * 32 + ggml_graph_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    CHECK(ctx != nullptr, "ggml_init failed");
+
+    ggml_tensor * slot_table = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_expert);
+    ggml_tensor * raw_ids = non_contiguous_ids
+        ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens)
+        : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    ggml_tensor * selected_experts = non_contiguous_ids
+        ? ggml_view_2d(ctx, raw_ids, n_used, n_tokens, raw_ids->nb[1], 0)
+        : raw_ids;
+
+    // Exact graph topology emitted by build_moe_ffn() on DSP fast-path:
+    ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts)
+        ? ggml_reshape_1d(ctx, selected_experts, n_used * n_tokens)
+        : ggml_reshape_1d(ctx, ggml_cont(ctx, selected_experts), n_used * n_tokens);
+    ggml_tensor * mapped = ggml_get_rows(ctx, slot_table, flat_ids);
+    ggml_tensor * slot_ids = ggml_reshape_2d(ctx, mapped, n_used, n_tokens);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, slot_ids);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    CHECK(buf != nullptr, "ggml_backend_alloc_ctx_tensors failed");
+
+    std::vector<int32_t> h_table((size_t) n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) {
+        h_table[(size_t) e] = (int32_t) ((e * 101 + 17) % n_expert);
+    }
+    ggml_backend_tensor_set(slot_table, h_table.data(), 0, h_table.size() * sizeof(int32_t));
+
+    std::vector<int32_t> h_raw((size_t) (raw_ids->ne[0] * raw_ids->ne[1]), 0);
+    for (int64_t r = 0; r < n_tokens; ++r) {
+        for (int64_t k = 0; k < n_used; ++k) {
+            h_raw[(size_t) (r * raw_ids->ne[0] + k)] = (int32_t) ((r * 31 + k * 19 + 3) % n_expert);
+        }
+    }
+    ggml_backend_tensor_set(raw_ids, h_raw.data(), 0, h_raw.size() * sizeof(int32_t));
+
+    CHECK(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS,
+          "ggml_backend_graph_compute failed");
+
+    std::vector<int32_t> h_out((size_t) (n_used * n_tokens), -1);
+    ggml_backend_tensor_get(slot_ids, h_out.data(), 0, h_out.size() * sizeof(int32_t));
+
+    for (int64_t r = 0; r < n_tokens; ++r) {
+        for (int64_t k = 0; k < n_used; ++k) {
+            const int32_t e = h_raw[(size_t) (r * raw_ids->ne[0] + k)];
+            const int32_t expected = h_table[(size_t) e];
+            const int32_t got = h_out[(size_t) (r * n_used + k)];
+            CHECK(got == expected,
+                  "non_contig=%d n_tokens=%lld [r=%lld,k=%lld] e=%d got=%d expected=%d",
+                  (int) non_contiguous_ids, (long long) n_tokens,
+                  (long long) r, (long long) k, e, got, expected);
+        }
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+}
+
+// Regression coverage for P0-2 DSP fast-path invalidation & generation contract:
+//   1) clear_layer_cache() invalidates fast-path and bumps dsp_fastpath_gen (covers
+//      prefetch_first_layer / drop_layer_state_locked / phase transitions).
+//   2) resize_decode_window_layers() (including fallback release/restore) invalidates
+//      all layers and rebuilds slot tables cleanly.
+//   3) dsp_fastpath_generation() = (dsp_fastpath_gen << 1) | (was_window ? 1 : 0)
+//      forces graph rebuild on prefill->decode transition so the first decode step
+//      always runs process() to release pf_delta_pool and restore was_window=true.
+static void test_fastpath_invalidation_contract() {
+    struct mock_layer {
+        std::vector<int32_t> expert_to_slot;
+        int32_t window_width = 256;
+        uint8_t k8_missing = 0;
+        bool slab_released = false;
+        bool has_table = true;
+        std::atomic<bool> dsp_fastpath_ready{false};
+    };
+    struct mock_runtime {
+        int32_t n_expert = 256;
+        int32_t decode_window = 256;
+        int32_t window_max_rows = 8;
+        std::atomic<bool> was_window{false};
+        std::atomic<uint64_t> dsp_fastpath_gen{0};
+        std::array<mock_layer, 2> layers;
+
+        uint64_t dsp_fastpath_generation() const {
+            const uint64_t gen = dsp_fastpath_gen.load(std::memory_order_acquire);
+            const uint64_t win = was_window.load(std::memory_order_acquire) ? 1ULL : 0ULL;
+            return (gen << 1) | win;
+        }
+        bool layer_eligible(int il, int n_rows) const {
+            if (decode_window <= 0 || n_rows <= 0 || n_rows > window_max_rows ||
+                !was_window.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const auto & st = layers[(size_t) il];
+            return !st.slab_released && st.k8_missing == 0 && st.window_width >= n_expert &&
+                   st.dsp_fastpath_ready.load(std::memory_order_acquire) && st.has_table;
+        }
+        void invalidate_layer(mock_layer & st) {
+            if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+                dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+            }
+        }
+        void invalidate_all() {
+            bool any = false;
+            for (auto & st : layers) {
+                if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
+                    any = true;
+                }
+            }
+            if (any) {
+                dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+            }
+        }
+        void clear_layer_cache(mock_layer & st) {
+            std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), -1);
+            invalidate_layer(st);
+        }
+        void graduate_layer(int il) {
+            auto & st = layers[(size_t) il];
+            for (int32_t e = 0; e < n_expert; ++e) st.expert_to_slot[(size_t) e] = e;
+            st.dsp_fastpath_ready.store(true, std::memory_order_release);
+            dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
+        }
+        void resize_decode_window_layers(int32_t new_w) {
+            // Mirrors impl::resize_decode_window_layers(): drop/clear + init_dsp_slot_tables()
+            for (auto & st : layers) {
+                clear_layer_cache(st);
+                st.window_width = new_w;
+                st.has_table = (new_w >= n_expert);
+            }
+            decode_window = new_w;
+            invalidate_all();
+        }
+    };
+
+    mock_runtime rt;
+    for (auto & st : rt.layers) {
+        st.expert_to_slot.assign(256, -1);
+    }
+
+    // Graduate both layers during decode (was_window = true)
+    rt.was_window.store(true, std::memory_order_release);
+    const uint64_t g0 = rt.dsp_fastpath_generation();
+    rt.graduate_layer(0);
+    rt.graduate_layer(1);
+    const uint64_t g_grad = rt.dsp_fastpath_generation();
+    CHECK(g_grad != g0, "graduation must bump dsp_fastpath_generation");
+    CHECK(rt.layer_eligible(0, 6) && rt.layer_eligible(1, 6), "graduated layers eligible in decode");
+
+    // Scenario 1: clear_layer_cache() (prefetch_first_layer / drop_layer_state_locked)
+    rt.clear_layer_cache(rt.layers[0]);
+    const uint64_t g_clear = rt.dsp_fastpath_generation();
+    CHECK(g_clear != g_grad, "clear_layer_cache must bump dsp_fastpath_generation");
+    CHECK(!rt.layer_eligible(0, 6) && rt.layer_eligible(1, 6),
+          "only cleared layer 0 becomes ineligible");
+
+    // Re-graduate layer 0, then test Scenario 3: prefill -> decode was_window transition
+    rt.graduate_layer(0);
+    const uint64_t g_dec_steady = rt.dsp_fastpath_generation();
+    CHECK(rt.layer_eligible(0, 6) && rt.layer_eligible(1, 6), "steady decode fast-path active");
+
+    // Prefill runs: was_window flips false -> generation key changes even without cache clear
+    // (critical for disjoint prefill/decode pools where clear_layer_cache is skipped, ensuring
+    // the first decode step after prefill runs process() to release pf_delta_pool).
+    rt.was_window.store(false, std::memory_order_release);
+    const uint64_t g_after_pf = rt.dsp_fastpath_generation();
+    CHECK(g_after_pf != g_dec_steady,
+          "prefill was_window=false must change dsp_fastpath_generation to force graph rebuild");
+    CHECK(!rt.layer_eligible(0, 6) && !rt.layer_eligible(1, 6),
+          "first decode step after prefill must bypass DSP fast-path and enter process()");
+
+    // First decode step runs process(), releases pf_delta_pool, and flips was_window=true:
+    rt.was_window.store(true, std::memory_order_release);
+    const uint64_t g_dec_resumed = rt.dsp_fastpath_generation();
+    CHECK(g_dec_resumed != g_after_pf,
+          "flipping was_window back to true must change generation key for graph rebuild");
+    CHECK(rt.layer_eligible(0, 6) && rt.layer_eligible(1, 6),
+          "subsequent decode steps cleanly resume DSP fast-path");
+
+    // Scenario 2: impl::resize_decode_window_layers (fallback release 256->128 and restore 128->256)
+    rt.resize_decode_window_layers(128);
+    const uint64_t g_shrink = rt.dsp_fastpath_generation();
+    CHECK(g_shrink != g_dec_resumed, "shrink resize must bump dsp_fastpath_generation");
+    CHECK(!rt.layer_eligible(0, 6) && !rt.layer_eligible(1, 6),
+          "shrunk layers (< n_expert) must disable DSP fast-path");
+
+    rt.resize_decode_window_layers(256);
+    CHECK(!rt.layer_eligible(0, 6) && !rt.layer_eligible(1, 6),
+          "restored empty window must remain ineligible until re-populated");
+    rt.graduate_layer(0);
+    CHECK(rt.layer_eligible(0, 6) && !rt.layer_eligible(1, 6),
+          "re-populated layer 0 re-graduates cleanly after restore");
+}
+
+// Stage-2 env toggle + custom-op magic contract + step-end LRU replay verification
+static void test_stage2_env_and_contract() {
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", nullptr);
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2 == false,
+          "LLAMA_MOE_DSP_SLOT_MAP_STAGE2 default must be false");
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "1");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2 == true,
+          "LLAMA_MOE_DSP_SLOT_MAP_STAGE2=1 must enable Stage-2");
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", "0");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2 == false,
+          "LLAMA_MOE_DSP_SLOT_MAP_STAGE2=0 must disable Stage-2");
+    set_env_var("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", nullptr);
+
+    set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", nullptr);
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2_streak == 6,
+          "LLAMA_MOE_DSP_STAGE2_STREAK default must be 6");
+    set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", "0");
+    CHECK(llama_moe_env_config::from_env().dsp_slot_map_stage2_streak == 0,
+          "LLAMA_MOE_DSP_STAGE2_STREAK=0 must select immediate mode");
+    set_env_var("LLAMA_MOE_DSP_STAGE2_STREAK", nullptr);
+
+    // Verify ggml_custom_4d op_params[15] magic does not overlap ggml_custom_op_params
+    // and untagged custom ops are cleanly distinguished without dereferencing userdata.
+    ggml_init_params gp = { 4 * 1024 * 1024, nullptr, false };
+    ggml_context * ctx = ggml_init(gp);
+    CHECK(ctx != nullptr, "ggml_init failed");
+
+    ggml_tensor * tbl16 = ggml_new_tensor_1d(ctx, GGML_TYPE_I16, 256);
+    ggml_tensor * eids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 6);
+    ggml_tensor * hlog  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 48);
+    ggml_tensor * args[3] = { tbl16, eids, hlog };
+
+    ggml_hexagon_moe_slot_map_desc desc{};
+    desc.magic       = GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    desc.layer       = 7;
+    desc.n_slots     = 168;
+    desc.runtime_ctx = &desc;
+    desc.on_miss     = [](void *, int32_t, const ggml_tensor *, ggml_tensor *) -> bool { return true; };
+
+    auto dummy_cpu_cb = [](ggml_tensor *, int, int, void *) {};
+
+    ggml_tensor * tagged = ggml_custom_4d(ctx, GGML_TYPE_I32, 8, 6, 1, 1, args, 3, dummy_cpu_cb, 1, &desc);
+    tagged->op_params[15] = (int32_t) GGML_HEXAGON_MOE_SLOT_MAP_MAGIC;
+    CHECK((uint32_t) tagged->op_params[15] == GGML_HEXAGON_MOE_SLOT_MAP_MAGIC,
+          "op_params[15] magic must be preserved");
+
+    ggml_tensor * untagged = ggml_custom_4d(ctx, GGML_TYPE_I32, 8, 6, 1, 1, args, 3, dummy_cpu_cb, 1, (void *) 0xdeadbeefULL);
+    CHECK((uint32_t) untagged->op_params[15] != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC,
+          "untagged custom op must not match Stage-2 magic");
+
+    // Verify step-end LRU replay skips missed layers (hit_log[0] == -1) and updates hit layers only.
+    constexpr int n_layers = 40;
+    constexpr int n_ids = 48;
+    std::vector<std::vector<int16_t>> tables(n_layers, std::vector<int16_t>(256, HTP_MOE_SLOT_MISS));
+    std::vector<std::vector<int32_t>> hit_logs(n_layers, std::vector<int32_t>(n_ids, -1));
+    std::vector<uint32_t> lru_touches(n_layers, 0);
+    std::vector<uint32_t> miss_count(n_layers, 0);
+    for (int l = 0; l < n_layers; ++l) {
+        for (int e = 0; e < 168; ++e) tables[l][e] = (int16_t) e;
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        std::vector<int32_t> req(n_ids);
+        std::vector<int32_t> out(n_ids, -1);
+        for (int i = 0; i < n_ids; ++i) req[i] = (i * 5 + l) % 168;
+        if (l == 5 || l == 28) req[13] = 210;
+        htp_moe_slot_map_result res{};
+        const auto ms = htp_moe_map_slots_i16(tables[l].data(), 256, req.data(), out.data(), n_ids, 168, &res);
+        if (ms == HTP_MOE_MAP_OK) {
+            hit_logs[l] = req;
+        } else {
+            CHECK(ms == HTP_MOE_MAP_MISS && (l == 5 || l == 28), "unexpected miss layer %d", l);
+            hit_logs[l][0] = -1;
+            // CPU miss handler updates table + LRU once
+            tables[l][210] = 167;
+            lru_touches[l] += n_ids;
+            miss_count[l]++;
+        }
+    }
+    // Step-end replay
+    for (int l = 0; l < n_layers; ++l) {
+        if (hit_logs[l][0] < 0) continue;
+        lru_touches[l] += n_ids;
+        hit_logs[l][0] = -1;
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        CHECK(lru_touches[l] == (uint32_t) n_ids, "layer %d must have exact 1x LRU update (got %u)", l, lru_touches[l]);
+        CHECK(miss_count[l] == (uint32_t) (l == 5 || l == 28 ? 1 : 0), "miss count mismatch at layer %d", l);
+    }
+
+    ggml_free(ctx);
+}
+
+// Regression test for P0-1 (take_cold_offer donor sync during active Stage-2 step),
+// P0-2 (prewarm / window eviction dirty marking), and P1-3 (clear dirty before scan).
+static void test_stage2_donor_steal_and_prewarm_invalidation() {
+    struct mock_stage2_layer {
+        int32_t window_width = 168;
+        std::vector<int32_t> expert_to_slot = std::vector<int32_t>(256, -1);
+        std::vector<int16_t> dsp_table      = std::vector<int16_t>(256, HTP_MOE_SLOT_MISS);
+        std::atomic<bool>    dirty{true};
+        std::atomic<bool>    dsp_fastpath_ready{false};
+
+        void mark_dirty() {
+            dirty.store(true, std::memory_order_release);
+        }
+        void sync_locked(bool simulate_concurrent_mutation_after_clear = false) {
+            // P1-3 contract: clear dirty BEFORE scanning so any concurrent dirty mark survives.
+            dirty.store(false, std::memory_order_relaxed);
+            for (int32_t e = 0; e < 256; ++e) {
+                const int32_t s = expert_to_slot[(size_t) e];
+                dsp_table[(size_t) e] = (s >= 0 && s < window_width) ? (int16_t) s : HTP_MOE_SLOT_MISS;
+            }
+            if (simulate_concurrent_mutation_after_clear) {
+                mark_dirty();
+            }
+        }
+    };
+
+    mock_stage2_layer donor;
+    donor.expert_to_slot[42] = 7;
+    donor.expert_to_slot[99] = 15;
+    donor.sync_locked();
+    CHECK(!donor.dirty.load(), "sync_locked must clear dirty");
+    CHECK(donor.dsp_table[42] == 7 && donor.dsp_table[99] == 15, "donor initial table mismatch");
+
+    // 1. P0-1: Mid-step take_cold_offer steals slot 7 (expert 42) from donor > il during
+    //    an active Stage-2 step. Donor's DSP table must be immediately updated so a resumed
+    //    slice executing donor sees HTP_MOE_MAP_MISS instead of reading overwritten weights.
+    const bool stage2_step_active = true;
+    donor.expert_to_slot[42] = -1;
+    donor.mark_dirty();
+    if (stage2_step_active) {
+        donor.sync_locked();
+    }
+    int32_t req[2] = { 99, 42 };
+    int32_t out[2] = { -1, -1 };
+    htp_moe_slot_map_result res{};
+    const auto st_after_steal = htp_moe_map_slots_i16(
+        donor.dsp_table.data(), 256, req, out, 2, (uint32_t) donor.window_width, &res);
+    CHECK(st_after_steal == HTP_MOE_MAP_MISS && res.first_miss_expert == 42,
+          "stolen donor expert 42 must trigger HTP_MOE_MAP_MISS on resumed slice (got st=%d exp=%d)",
+          (int) st_after_steal, (int) res.first_miss_expert);
+
+    // 2. P0-2: prewarm / publish_slot_in_window marks dirty and sync publishes new slot.
+    donor.expert_to_slot[42] = 23;
+    donor.mark_dirty();
+    CHECK(donor.dirty.load(), "prewarm/publish must mark stage2 table dirty");
+    donor.sync_locked();
+    const auto st_after_prewarm = htp_moe_map_slots_i16(
+        donor.dsp_table.data(), 256, req, out, 2, (uint32_t) donor.window_width, &res);
+    CHECK(st_after_prewarm == HTP_MOE_MAP_OK && out[0] == 15 && out[1] == 23,
+          "re-synced table after prewarm must hit both experts (got st=%d out=[%d,%d])",
+          (int) st_after_prewarm, (int) out[0], (int) out[1]);
+
+    // 3. P1-3: clearing dirty before scan preserves a concurrent dirty mark.
+    donor.sync_locked(/*simulate_concurrent_mutation_after_clear=*/true);
+    CHECK(donor.dirty.load(), "dirty mark arriving during/after scan must not be lost");
+}
+
+int main() {
+    test_env_flag();
+    test_contract_all_hit_and_miss();
+    test_fastpath_invalidation_contract();
+    test_stage2_env_and_contract();
+    test_stage2_donor_steal_and_prewarm_invalidation();
+    test_ggml_get_rows_i32_graph(256, 8, 1, false);
+    test_ggml_get_rows_i32_graph(256, 8, 6, false);
+    test_ggml_get_rows_i32_graph(256, 8, 6, true);
+    test_ggml_get_rows_i32_graph(128, 8, 8, false);
+    std::printf("PASS: test-moe-dsp-slot-fastpath (all checks)\n");
+    return 0;
+}

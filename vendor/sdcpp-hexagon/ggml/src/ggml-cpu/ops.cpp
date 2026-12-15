@@ -10625,6 +10625,29 @@ void ggml_compute_forward_unary(
     }
 }
 
+static void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    const int64_t nc = dst->ne[0];
+    const int64_t nr = ggml_nrows(dst);
+    const int64_t rows_per_thread = (nr + params->nth - 1) / params->nth;
+    const int64_t begin = params->ith * rows_per_thread;
+    const int64_t end = MIN(begin + rows_per_thread, nr);
+
+    const auto * input = static_cast<const float *>(src->data);
+    auto * output = static_cast<float *>(dst->data);
+    for (int64_t row = begin; row < end; ++row) {
+        const float * hidden = input + row * src->ne[0];
+        const float * gate   = hidden + nc;
+        float * out          = output + row * nc;
+        for (int64_t i = 0; i < nc; ++i) {
+            const float gate_tanh = 4.f * tanhf(gate[i] * 0.25f);
+            const float gate_sigmoid = 1.f / (1.f + expf(-gate[i]));
+            const float hidden_tanh = 25.f * tanhf(hidden[i] * (1.f / 25.f));
+            out[i] = (gate_tanh * gate_sigmoid) * hidden_tanh;
+        }
+    }
+}
+
 //ggml_compute_forward_glu
 
 void ggml_compute_forward_glu(
@@ -10661,6 +10684,10 @@ void ggml_compute_forward_glu(
         case GGML_GLU_OP_SWIGLU_CLAMP:
             {
                 ggml_compute_forward_swiglu_clamp(params, dst);
+            } break;
+        case GGML_GLU_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, dst);
             } break;
         default:
             {

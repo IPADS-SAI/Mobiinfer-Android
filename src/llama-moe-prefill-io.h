@@ -1,0 +1,222 @@
+// Backend-agnostic sorted coalescing + LPT load-balanced run planner for
+// Shared Prefill/Decode MoE SSD reads (`install_pending_shared_pf`).
+//
+// Design goals:
+//   1. Unify Bucket 2 (cold direct-to-Decode fills) and Bucket 3 (delta-pool
+//      misses) into a single physical-position-sorted work queue so early-finishing
+//      I/O threads transition smoothly with zero inter-bucket barrier bubble.
+//   2. Coalesce physically contiguous experts (`pos[j] == pos[j-1] + 1`) into
+//      multi-expert `readv_span()` calls, strictly respecting `O_DIRECT` 4096 B
+//      alignment, `IOV_MAX` (1024), per-thread scratch byte caps, and
+//      `sum(fam_bytes) == tiled.stride` layout invariants.
+//   3. Eliminate straggler tails via adaptive concurrency capping (`<= ceil(N/T)`),
+//      tail-splitting down to `tail_cap_experts`, and LPT (Longest Processing Time
+//      first) dispatch with ascending physical-offset tie-breaking for UFS sequentiality.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace llama_moe {
+namespace prefill_io {
+
+struct read_item {
+    uint32_t job_index = 0;   // index into cold_jobs (if is_cold) or dm_jobs (if !is_cold)
+    int32_t  expert    = -1;  // logical expert id
+    int32_t  pos       = -1;  // physical file position (state.expert_to_pos[expert])
+    bool     is_cold   = false;
+};
+
+struct read_run {
+    uint32_t first = 0;       // start index into coalesce_plan::sorted_items
+    uint32_t count = 0;       // number of experts in this run (>= 1)
+    int32_t  pos0  = -1;      // physical position of sorted_items[first]
+};
+
+struct coalesce_config {
+    int32_t max_run_experts  = 8;                 // max experts per coalesced readv_span
+    size_t  max_run_bytes    = 8u * 1024u * 1024u;// keeps thread_local O_DIRECT scratch <= 8 MiB
+    int32_t tail_cap_experts = 2;                 // tail run cap for LPT straggler elimination
+    int32_t n_threads        = 4;                 // active I/O thread count
+    size_t  stride           = 0;                 // state.tiled.stride (bytes per expert)
+    size_t  fam_bytes_sum    = 0;                 // sum of family tiled_bytes (must == stride)
+    size_t  n_fam            = 0;                 // families per expert (count * n_fam <= 1024)
+    bool    o_direct         = false;             // require 4096 B offset & length alignment when coalescing
+    bool    allow_coalesce   = true;              // false -> sorted single-expert runs
+};
+
+struct coalesce_plan {
+    std::vector<read_item> sorted_items;
+    std::vector<read_run>  runs;
+    size_t coalesced_experts = 0; // total experts covered by runs with count > 1
+    size_t max_run_len       = 0;
+};
+
+inline bool is_run_aligned_4k(bool o_direct, int32_t pos0, uint32_t count, size_t stride) {
+    if (!o_direct) {
+        return true;
+    }
+    if (pos0 < 0 || count == 0 || stride == 0) {
+        return false;
+    }
+    const uint64_t off   = (uint64_t) pos0 * (uint64_t) stride;
+    const uint64_t bytes = (uint64_t) count * (uint64_t) stride;
+    return (off & 4095ull) == 0 && (bytes & 4095ull) == 0;
+}
+
+inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coalesce_config & cfg) {
+    coalesce_plan plan;
+    plan.sorted_items = std::move(items);
+    const size_t n = plan.sorted_items.size();
+    if (n == 0) {
+        return plan;
+    }
+
+    // 1. Sort strictly by ascending physical file position (deterministic tie-break).
+    std::sort(plan.sorted_items.begin(), plan.sorted_items.end(),
+        [](const read_item & a, const read_item & b) {
+            if (a.pos != b.pos) return a.pos < b.pos;
+            if (a.expert != b.expert) return a.expert < b.expert;
+            if (a.is_cold != b.is_cold) return a.is_cold > b.is_cold;
+            return a.job_index < b.job_index;
+        });
+
+    const int32_t n_threads = std::max<int32_t>(1, cfg.n_threads);
+    int32_t max_k = std::max<int32_t>(1, cfg.max_run_experts);
+    if (cfg.stride > 0 && cfg.max_run_bytes > 0) {
+        const size_t byte_cap = std::max<size_t>(1u, cfg.max_run_bytes / cfg.stride);
+        max_k = (int32_t) std::min<size_t>((size_t) max_k, byte_cap);
+    }
+    if (cfg.n_fam > 0) {
+        const size_t iov_cap = std::max<size_t>(1u, 1024u / cfg.n_fam);
+        max_k = (int32_t) std::min<size_t>((size_t) max_k, iov_cap);
+    }
+    if (n_threads > 1 && n > 1) {
+        // Never emit a single run larger than ceil(N / T), so all threads stay utilized on small batches.
+        const size_t fair_cap = std::max<size_t>(
+            1u, (n + (size_t) n_threads - 1u) / (size_t) n_threads);
+        max_k = (int32_t) std::min<size_t>((size_t) max_k, fair_cap);
+    }
+
+    const bool can_coalesce = cfg.allow_coalesce &&
+                              cfg.stride > 0 &&
+                              cfg.fam_bytes_sum == cfg.stride &&
+                              cfg.n_fam > 0 &&
+                              max_k > 1;
+
+    // 2. Partition into contiguous physical runs capped at max_k and 4096 B O_DIRECT alignment.
+    plan.runs.reserve(can_coalesce ? (n / 2u + 1u) : n);
+    size_t i = 0;
+    while (i < n) {
+        if (!can_coalesce || plan.sorted_items[i].pos < 0) {
+            plan.runs.push_back({ (uint32_t) i, 1u, plan.sorted_items[i].pos });
+            ++i;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n &&
+               plan.sorted_items[j - 1].pos < std::numeric_limits<int32_t>::max() &&
+               plan.sorted_items[j].pos == plan.sorted_items[j - 1].pos + 1) {
+            ++j;
+        }
+        size_t cur = i;
+        while (cur < j) {
+            uint32_t len = (uint32_t) std::min<size_t>((size_t) max_k, j - cur);
+            if (len > 1u && cfg.o_direct) {
+                while (len > 1u &&
+                       !is_run_aligned_4k(true, plan.sorted_items[cur].pos, len, cfg.stride)) {
+                    --len;
+                }
+            }
+            plan.runs.push_back({ (uint32_t) cur, len, plan.sorted_items[cur].pos });
+            cur += len;
+        }
+        i = j;
+    }
+
+    // 3. LPT (Longest Processing Time first) + tail-capping to eliminate straggler imbalance.
+    //    Equal-sized runs stay ordered by ascending pos0 so UFS sees forward sequential LBAs.
+    auto lpt_cmp = [](const read_run & a, const read_run & b) {
+        if (a.count != b.count) return a.count > b.count;
+        if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+        return a.first < b.first;
+    };
+
+    if (can_coalesce && n_threads > 1 && plan.runs.size() > (size_t) n_threads) {
+        std::sort(plan.runs.begin(), plan.runs.end(), lpt_cmp);
+
+        const uint32_t tail_cap = (uint32_t) std::max<int32_t>(1, cfg.tail_cap_experts);
+        const size_t target_small_experts = (size_t) n_threads * (size_t) tail_cap * 2u;
+        size_t small_experts = 0;
+        for (const auto & r : plan.runs) {
+            if (r.count <= tail_cap) {
+                small_experts += r.count;
+            }
+        }
+
+        // Split tail runs down toward tail_cap until we have enough fine-grained tail work
+        // to absorb thread-to-thread UFS latency variance without hurting syscall count.
+        size_t max_splits = (size_t) n_threads * 4u;
+        while (small_experts < target_small_experts && max_splits > 0) {
+            size_t victim = plan.runs.size();
+            for (size_t k = plan.runs.size(); k > 0; --k) {
+                if (plan.runs[k - 1].count > tail_cap) {
+                    victim = k - 1;
+                    break;
+                }
+            }
+            if (victim == plan.runs.size()) {
+                break;
+            }
+            const read_run orig = plan.runs[victim];
+            uint32_t left_len = orig.count / 2u;
+            uint32_t right_len = orig.count - left_len;
+            if (cfg.o_direct) {
+                const bool left_ok = (left_len == 1u) ||
+                    is_run_aligned_4k(true, orig.pos0, left_len, cfg.stride);
+                const bool right_ok = (right_len == 1u) ||
+                    is_run_aligned_4k(true, orig.pos0 + (int32_t) left_len, right_len, cfg.stride);
+                if (!left_ok || !right_ok) {
+                    break;
+                }
+            }
+            const read_run left  = { orig.first, left_len, orig.pos0 };
+            const read_run right = { orig.first + left_len, right_len, orig.pos0 + (int32_t) left_len };
+            plan.runs[victim] = left;
+            plan.runs.push_back(right);
+            if (left_len <= tail_cap)  small_experts += left_len;
+            if (right_len <= tail_cap) small_experts += right_len;
+            --max_splits;
+        }
+        std::sort(plan.runs.begin(), plan.runs.end(), lpt_cmp);
+    } else if (plan.runs.size() > 1) {
+        std::sort(plan.runs.begin(), plan.runs.end(), lpt_cmp);
+    }
+
+    for (const auto & r : plan.runs) {
+        if (r.count > 1u) {
+            plan.coalesced_experts += r.count;
+        }
+        if (r.count > plan.max_run_len) {
+            plan.max_run_len = r.count;
+        }
+    }
+    return plan;
+}
+
+struct chunk_io_telemetry {
+    uint64_t batches    = 0;
+    uint64_t runs       = 0;
+    uint64_t experts    = 0;
+    uint64_t steals     = 0;
+    int64_t  min_ns_sum = 0;
+    int64_t  max_ns_sum = 0;
+};
+
+chunk_io_telemetry take_chunk_io_telemetry();
+
+} // namespace prefill_io
+} // namespace llama_moe

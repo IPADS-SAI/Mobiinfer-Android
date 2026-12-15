@@ -155,6 +155,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_MXFP4_MOE     = 38, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -409,6 +410,14 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // On-demand paged KV cache allocation:
+        // When enabled (or LLAMA_KV_PAGED=1), KV backing buffers start at `kv_paged_init_pages`
+        // pages of `kv_page_size` tokens and grow/reclaim physical memory on demand up to `n_ctx`.
+        uint32_t kv_page_size;        // tokens per KV page (0 = default 256, aligned to n_pad/256)
+        uint32_t kv_paged_init_pages; // initial resident KV pages (0 = default 1)
+        bool     kv_paged;            // enable on-demand paged KV cache allocation
+        bool     kv_paged_explicit;   // true when caller explicitly configured kv_paged (overrides LLAMA_KV_PAGED* env)
     };
 
     struct llama_model_tensor_override {
@@ -573,6 +582,10 @@ extern "C" {
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
+    // Release heavy tokenizer lookup tables (BPE merges, token_to_id map, piece cache) on a
+    // model that only operates on token IDs (e.g. a speculative draft model after vocab check).
+    // Preserves n_tokens, id_to_token text/attrs, and all special token IDs.
+    LLAMA_API void                       llama_model_compact_draft_vocab(struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
     LLAMA_API int32_t llama_model_n_ctx_train(const struct llama_model * model);
@@ -661,6 +674,11 @@ extern "C" {
     // Returns true if the model is diffusion-based (like LLaDA, Dream, etc.)
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 
+    // Returns true if the model architecture supports single-sequence tree verification
+    // (non-recurrent/non-hybrid attention models, and hybrid GDN architectures with
+    // tree-aware Conv1D + GDN recurrence: Qwen4Exp, Qwen3.5, Qwen3.5-MoE).
+    LLAMA_API bool llama_model_supports_tree_verify(const struct llama_model * model);
+
     // Returns 0 on success
     LLAMA_API uint32_t llama_model_quantize(
             const char * fname_inp,
@@ -736,6 +754,11 @@ extern "C" {
             llama_memory_t mem,
                       bool data);
 
+    // Compact and reclaim unused physical KV pages (memory-pressure trim).
+    // Returns the number of bytes freed from backing buffers, or 0 if no pages were reclaimed.
+    LLAMA_API size_t llama_memory_trim(
+            llama_memory_t mem);
+
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
     // Returns false if a partial sequence cannot be removed. Removing a whole sequence never fails
     // seq_id < 0 : match any sequence
@@ -746,6 +769,25 @@ extern "C" {
               llama_seq_id seq_id,
                  llama_pos p0,
                  llama_pos p1);
+
+    // Arm the next llama_decode() call with single-sequence tree-verify parent indices
+    // (1 <= n_nodes <= 8, parent_idx[0] == -1, 0 <= parent_idx[i] < i).
+    // Passing parent_idx == NULL or n_nodes == 0 clears any armed topology.
+    LLAMA_API bool llama_set_tree_verify(
+            struct llama_context * ctx,
+                   const int8_t * parent_idx,
+                          int32_t n_nodes);
+
+    // Commit the winning root->win_node path of a single-sequence tree verify decode:
+    //   - KV / QSA indexer caches: retain winning path cells and free rejected branches.
+    //   - Recurrent caches (GDN + Conv1D + PLE): select snapshot plane path_nodes[path_len - 1]
+    //     and update sequence pos to anchor_pos + path_len - 1.
+    LLAMA_API bool llama_memory_seq_commit_tree(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos anchor_pos,
+             const int32_t * path_nodes,
+                   int32_t path_len);
 
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
@@ -799,6 +841,21 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    // Check if the memory supports partial sequence removal (without snapshots/checkpoints)
+    LLAMA_API bool llama_memory_can_seq_rm_part(llama_memory_t mem);
+
+    // Release backing backend buffers (e.g., after offloading session state to disk or under memory pressure)
+    // while keeping tensor descriptors so buffers can be reallocated on demand via llama_memory_ensure_buffers().
+    // Returns the number of backend buffer bytes freed.
+    LLAMA_API size_t llama_memory_release_buffers(llama_memory_t mem);
+
+    // Ensure backing backend buffers are resident (re-allocating after llama_memory_release_buffers()).
+    // Returns true on success.
+    LLAMA_API bool llama_memory_ensure_buffers(llama_memory_t mem);
+
+    // Check whether backing backend buffers are currently released.
+    LLAMA_API bool llama_memory_is_evicted(llama_memory_t mem);
 
     //
     // State / sessions
@@ -910,7 +967,32 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// Serialize FP32 recurrent state matrices (e.g., Qwen4/Qwen3.5 GDN S states) in clamped FP16 to halve
+// fixed recurrent state footprint and disk I/O; auto-detected and upcast to FP32 on load.
+#define LLAMA_STATE_SEQ_FLAGS_COMPACT_RECURRENT 4
+
+// After saving sequence state to a file, release live memory backend buffers to reclaim KV + Indexer + GDN RAM.
+// Buffers are automatically reallocated on the next llama_state_seq_load_file[_ext] or llama_decode.
+#define LLAMA_STATE_SEQ_FLAGS_RELEASE_BUFFERS 8
+
     typedef uint32_t llama_state_seq_flags;
+
+    LLAMA_API size_t llama_state_seq_save_file_ext(
+            struct llama_context * ctx,
+                      const char * filepath,
+                    llama_seq_id   seq_id,
+               const llama_token * tokens,
+                          size_t   n_token_count,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_load_file_ext(
+            struct llama_context * ctx,
+                      const char * filepath,
+                    llama_seq_id   dest_seq_id,
+                     llama_token * tokens_out,
+                          size_t   n_token_capacity,
+                          size_t * n_token_count_out,
+           llama_state_seq_flags   flags);
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,
@@ -1015,9 +1097,79 @@ extern "C" {
     // Must be called while no decode is in flight (e.g. after the vision encoder is unloaded).
     LLAMA_API void llama_moe_prewarm_experts(struct llama_context * ctx);
 
+    // Effective prompt-tail size requested by the expert window runtime.
+    LLAMA_API int32_t llama_moe_prefill_warm_rows(const struct llama_context * ctx);
+
     // Bracket the final prompt batch with true/false. Only its last microbatch
     // may copy trailing prompt experts into the decode window. Synchronizes on reset.
     LLAMA_API void llama_set_moe_prefill_final(struct llama_context * ctx, bool value);
+
+    // Dynamic decode-window arena (LLAMA_MOE_DYNAMIC_WINDOW=1).
+    // Width is in slots per layer; 0 means bank-only (the arena's DMA-BUF is freed).
+    LLAMA_API int32_t llama_moe_resize_window(struct llama_context * ctx, int32_t width);
+    LLAMA_API int32_t llama_moe_window_width(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_resize_window_layers(
+            struct llama_context * ctx, const int32_t * widths, int32_t n_widths);
+    LLAMA_API size_t llama_moe_window_bytes(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_chunk_paging_mapped_bytes(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_chunk_mapped_bytes(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_chunk_resident_chunks(const struct llama_context * ctx);
+    LLAMA_API int64_t llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
+                                              int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    LLAMA_API bool    llama_moe_progressive_boot_pending(const struct llama_context * ctx);
+    LLAMA_API int64_t llama_moe_progressive_boot_step(struct llama_context * ctx,
+                                                      int32_t max_chunks, int32_t max_ms);
+    LLAMA_API int64_t llama_moe_total_unique(const struct llama_context * ctx);
+    LLAMA_API int64_t llama_moe_total_miss(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_pool_bytes(const struct llama_context * ctx);
+    LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
+    LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
+    LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
+
+    // Three-tier KV-First memory pressure ladder (Tier 1: lossless KV trim / elastic compute shrink;
+    // Tier 2: Qwen4 Flash KV offload [active 3:1/QSA streaming or idle full-evict];
+    // Tier 3: MoE expert slot shrink). Restore runs strictly in reverse: MoE slots first, Flash KV second.
+    enum llama_pressure_tier {
+        LLAMA_PRESSURE_TIER_NONE              = 0,
+        LLAMA_PRESSURE_TIER_KV_TRIM           = 1,
+        LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD  = 2,
+        LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK = 3,
+    };
+
+    enum llama_kv_offload_mode {
+        LLAMA_KV_OFFLOAD_MODE_NONE       = 0,
+        LLAMA_KV_OFFLOAD_MODE_STREAMING  = 1,
+        LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT = 2,
+    };
+
+    struct llama_pressure_stats {
+        int32_t  pressure_tier;
+        int32_t  kv_offload_mode;
+        uint64_t kv_trimmed_bytes;
+        uint64_t kv_offloaded_bytes;
+        uint64_t last_kv_trimmed_bytes;
+        uint64_t last_kv_offloaded_bytes;
+        uint64_t last_moe_freed_bytes;
+        uint64_t last_step_us;
+        int32_t  moe_window_slots_cur;
+        int32_t  moe_window_slots_max;
+        uint64_t streamer_prefetch_io_us;
+        uint64_t streamer_acquire_stall_us;
+        uint64_t streamer_qsa_gather_us;
+        uint64_t streamer_bytes_read;
+        uint64_t streamer_prefetch_reqs;
+        uint64_t streamer_qsa_gather_calls;
+    };
+
+    LLAMA_API void   llama_context_set_kv_offload_dir(struct llama_context * ctx, const char * dir);
+    LLAMA_API void   llama_context_set_pressure_idle(struct llama_context * ctx, bool idle);
+    LLAMA_API struct llama_pressure_stats llama_context_get_pressure_stats(const struct llama_context * ctx);
+    LLAMA_API size_t llama_context_kv_flash_offload(struct llama_context * ctx, bool idle_full_evict);
+    LLAMA_API bool   llama_context_kv_flash_restore(struct llama_context * ctx);
+    // Ensure KV/recurrent memory is resident if currently in LLAMA_KV_OFFLOAD_MODE_IDLE_EVICT.
+    // Preserves LLAMA_KV_OFFLOAD_MODE_STREAMING; returns true if already resident or restored,
+    // false if reloading the idle Flash snapshot failed.
+    LLAMA_API bool   llama_context_kv_ensure_resident(struct llama_context * ctx);
 
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()

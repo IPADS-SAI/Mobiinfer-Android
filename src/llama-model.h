@@ -126,6 +126,7 @@ enum llm_type {
     LLM_TYPE_35B_A3B, // Qwen3.5
     LLM_TYPE_48B_A3B, // Kimi Linear
     LLM_TYPE_80B_A3B, // Qwen3 Next
+    LLM_TYPE_A3B,     // Qwen3.8 Flash Next
     LLM_TYPE_100B_A6B,
     LLM_TYPE_102B_A12B, // Solar-Open
     LLM_TYPE_106B_A12B, // GLM-4.5-Air
@@ -216,6 +217,9 @@ struct llama_layer_nextn {
     struct ggml_tensor * shared_head_head_s    = nullptr;
     struct ggml_tensor * shared_head_head_in_s = nullptr;
     struct ggml_tensor * shared_head_norm      = nullptr;
+    struct ggml_tensor * hc_head_norm          = nullptr;
+    struct ggml_tensor * hc_head_down          = nullptr;
+    struct ggml_tensor * hc_head_up            = nullptr;
 };
 
 struct llama_layer {
@@ -309,10 +313,10 @@ struct llama_layer {
     // 每层 ne[2] = c（小），c 的上限就只剩 RAM。
     //
     // 为空表示没启用（未开 experts，或窗口宽度为 0）。
-    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
-    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
-    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
-    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+    mutable struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    mutable struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    mutable struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    mutable struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -345,6 +349,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_b   = nullptr; // b3
     struct ggml_tensor * ffn_act    = nullptr;
     struct ggml_tensor * ffn_exp_probs_b = nullptr;
+
+    struct ggml_tensor * dflash_attn_conv_base = nullptr;
+    struct ggml_tensor * dflash_attn_conv_proj = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
 
     // mamba proj
     struct ggml_tensor * ssm_in  = nullptr;
@@ -507,6 +516,33 @@ struct llama_layer {
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
 
+    ggml_tensor * hc_attn_down_inject = nullptr;
+    ggml_tensor * hc_ffn_down_inject = nullptr;
+    ggml_tensor * wqkv_z = nullptr;
+    ggml_tensor * ssm_beta_alpha_cat = nullptr;
+
+    // MSA
+    struct ggml_tensor * index_q_proj = nullptr;
+    struct ggml_tensor * index_k_proj = nullptr;
+    struct ggml_tensor * index_q_norm = nullptr;
+    struct ggml_tensor * index_k_norm = nullptr;
+
+    struct ggml_tensor * hc_attn_norm   = nullptr;
+    struct ggml_tensor * hc_attn_down   = nullptr;
+    struct ggml_tensor * hc_attn_up     = nullptr;
+    struct ggml_tensor * hc_attn_inject = nullptr;
+    struct ggml_tensor * hc_ffn_norm    = nullptr;
+    struct ggml_tensor * hc_ffn_down    = nullptr;
+    struct ggml_tensor * hc_ffn_up      = nullptr;
+    struct ggml_tensor * hc_ffn_inject  = nullptr;
+
+    struct ggml_tensor * ple_key        = nullptr;
+    struct ggml_tensor * ple_value      = nullptr;
+    struct ggml_tensor * ple_norm_key   = nullptr;
+    struct ggml_tensor * ple_norm_query = nullptr;
+    struct ggml_tensor * ple_norm_conv  = nullptr;
+    struct ggml_tensor * ple_conv1d     = nullptr;
+
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
@@ -575,6 +611,10 @@ struct llama_model {
     struct ggml_tensor * altup_proj           = nullptr;
     struct ggml_tensor * altup_unembd_proj    = nullptr;
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
+
+    struct ggml_tensor * hc_head_norm = nullptr;
+    struct ggml_tensor * hc_head_down = nullptr;
+    struct ggml_tensor * hc_head_up   = nullptr;
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
@@ -587,6 +627,11 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
+
+    struct ggml_tensor * dflash_selector_prev   = nullptr;
+    struct ggml_tensor * dflash_selector_next   = nullptr;
+    struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_shortlist_ids   = nullptr;
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
@@ -652,11 +697,23 @@ struct llama_model {
 
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
+    void moe_set_prefill_bank_slots(int32_t slots) const;
+    int32_t moe_prefill_bank_slots() const;
+    void moe_set_prefill_bank_bytes(size_t bytes) const;
+    size_t moe_prefill_bank_bytes() const;
     /// 每层 decode 窗口宽度（slot 数），0 = 未启用。
     /// 由 `LLAMA_MOE_DECODE_WINDOW` 决定（`auto` = bank / MoE 层数）。
     int32_t moe_decode_window() const;
-    // Experimental Qwen3.5 MoE layout: overlap prefill and decode expert storage.
+    // Experimental Qwen3.5/Qwen4 MoE layout: overlap prefill and decode expert storage.
     bool moe_phase_reuse() const;
+    bool moe_shared_pf_dec_pool() const;
+    int32_t moe_prefill_banks() const;
+    bool moe_dynamic_window() const;
+    bool moe_claim_dynamic_context() const;
+    void moe_release_dynamic_context() const;
+    bool moe_shared_decode() const;
+    bool acquire_moe_shared_bank() const;
+    void release_moe_shared_bank() const;
 
     /// 每层的 decode 窗口宽度（**按 MoE 层序号**，不含预读暂存区）。
     ///
@@ -679,6 +736,9 @@ struct llama_model {
     int32_t moe_experts_layer_count() const;
 
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
+
+    /// 逻辑 expert id -> 打包文件位置；未提供 order / 被环境变量关掉时返回 nullptr。
+    const std::vector<int32_t> * moe_experts_order(int32_t layer) const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
@@ -743,6 +803,8 @@ struct llama_model_base : public llama_model {
     /// experts manifest 里的形状/类型建出来。仍然放在「自己分配」的 buft 上，
     /// 理由与 create_tensor_own_alloc 相同。
     ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, enum ggml_type type);
+
+    void load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

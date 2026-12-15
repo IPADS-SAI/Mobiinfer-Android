@@ -90,6 +90,17 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 //
+// MoE decode-window residency (elastic window, P1b/P2/P3)
+//
+LLAMA_API int32_t  llama_moe_layer_cached_experts(const struct llama_context * ctx, int32_t layer);
+LLAMA_API uint64_t llama_moe_layer_generation(const struct llama_context * ctx, int32_t layer);
+LLAMA_API uint64_t llama_moe_layer_cache_digest(const struct llama_context * ctx, int32_t layer);
+LLAMA_API size_t   llama_moe_release_window_slabs(struct llama_context * ctx, size_t target_bytes);
+LLAMA_API size_t   llama_moe_restore_window_slabs(struct llama_context * ctx, size_t target_bytes);
+LLAMA_API int64_t  llama_moe_pressure_step(struct llama_context * ctx, int32_t low_mb,
+                                           int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+
+//
 // pre-norm embeddings (hidden state before the final output norm)
 //
 
@@ -104,9 +115,13 @@ LLAMA_API float * llama_get_embeddings_pre_norm    (struct llama_context * ctx);
 
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
 LLAMA_API float * llama_get_embeddings_pre_norm_ith(struct llama_context * ctx, int32_t i);
+LLAMA_API bool    llama_pre_norm_valid             (const struct llama_context * ctx);
 
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+// Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
@@ -115,8 +130,149 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //
+// target aux LM-head rows (draft-pool A4)
+//
+// The target LM head can project a few extra hidden rows in a channel separate from the verify
+// rows, e.g. the draft-pool A4 scheme where the draft publishes the post-norm hidden of its
+// block rows 4,5,6. The verify rows always keep the exact baseline LM-head path; the aux rows are
+// projected independently while the phone pool-arm divergence is investigated.
+//
+// These rows are NOT batch tokens: they never enter the batch/ubatch, the KV cache, the
+// positions or output_ids, and they do not change n_tokens, llama_get_logits() or
+// llama_get_logits_ith(). The aux logits come back in a separate host channel.
+//
+// Layouts (row-major, "ggml order", i.e. ne0 is contiguous):
+//   aux hidden  F32 [n_rows][n_embd]   per sequence, rows r0..r_(n_rows-1) = draft block rows 4,5,6
+//                                      (already post-norm on the draft side - the target does NOT
+//                                      apply its output norm to them, only the aux head MUL_MAT)
+//   aux logits  F32 [n_rows][n_vocab]  per sequence, same row order as the uploaded hidden
+//
+// The caller is expected to:
+//   1) llama_set_aux_head(ctx_tgt, 3) once when the draft/aux channel is set up
+//   2) after the draft decode, llama_set_aux_hidden(ctx_tgt, seq_id, rows) for every sequence
+//   3) run the normal target verify decode (batch unchanged)
+//   4) after the decode, llama_get_aux_logits(ctx_tgt, seq_id) to read the aux rows
+//
+
+// the maximum number of aux rows per sequence supported by this channel
+#define LLAMA_MAX_AUX_ROWS 32
+
+// Enable/disable the aux head rows. n_rows is per sequence, 0 disables the channel and restores
+// the exact baseline graph. Changing n_rows rebuilds/reserves the compute graphs.
+LLAMA_API void llama_set_aux_head(struct llama_context * ctx, uint32_t n_rows);
+
+// Upload the aux hidden rows of one sequence: data is F32 [n_rows][n_embd], row-major.
+// data == nullptr clears the sequence's rows. Returns false if the channel is disabled or the
+// sequence id is invalid. Must be called after the draft decode and before the target decode.
+LLAMA_API bool llama_set_aux_hidden(struct llama_context * ctx, llama_seq_id seq_id, const float * data);
+
+// Number of aux rows per sequence currently configured (0 = disabled).
+LLAMA_API uint32_t llama_n_aux_rows(const struct llama_context * ctx);
+
+// Invalidate all aux channel state (pending upload, F32 logits, device top-k) for one sequence.
+// Used at request boundaries so a new request cannot consume a previous request's hidden/logits.
+LLAMA_API void llama_aux_clear_seq(struct llama_context * ctx, llama_seq_id seq_id);
+
+// Aux head logits of the last decode for one sequence: F32 [n_rows][n_vocab], row-major.
+// Returns nullptr if the channel is disabled or if this sequence did not get aux logits from the
+// last decode. Like llama_get_logits(), the pointer is only valid for the most recent decode
+// (this call synchronizes the context).
+LLAMA_API float * llama_get_aux_logits(struct llama_context * ctx, llama_seq_id seq_id);
+
+//
+// aux head device top-k (G2-A4 draft-pool, T20)
+//
+// Goal: keep the [n_rows][n_vocab] F32 aux logits on the device. With k > 0 the target graph runs
+// one top_k per aux row on the backend (per row on purpose: the HTP top_k layout solver takes the
+// fast chunked path only for rows == 1) and also gathers the F32 values of the shared-pool
+// candidate union (aux rows 1,2), so only ids + values are copied back:
+//   ids  I32 [3*k]  : row0 top-k, then row1 top-k, then row2 top-k      (~6 KB for k=512)
+//   vals F32 [4*k]  : values of (ids_row1 || ids_row2) on row1, then on row2 (~8 KB for k=512)
+// The caller can then rebuild the exact `top_k(max(row1,row2))` shared pool on the host (the union
+// of the two per-row top-k lists always contains it).
+// With k > 0 the F32 `llama_get_aux_logits` channel is not filled any more (returns nullptr).
+LLAMA_API void           llama_set_aux_top_k (struct llama_context * ctx, uint32_t k);
+LLAMA_API uint32_t       llama_n_aux_top_k   (const struct llama_context * ctx);
+LLAMA_API const int32_t * llama_aux_top_k_ids (struct llama_context * ctx, llama_seq_id seq_id);
+LLAMA_API const float   * llama_aux_top_k_vals(struct llama_context * ctx, llama_seq_id seq_id);
+
+//
+// DFlash draft-pool A4 arm (G2-A4)
+//
+// These functions are called from common/speculative.cpp and defined by the dflash model graph.
+// They live in this shared header (C++ linkage) so that both the CLI/server side and the model
+// side use one LLAMA_API declaration; hidden-visibility shared builds need the export attribute.
+//
+// llama_dflash_a4_supported() reports whether the draft model actually loaded the DSpark Markov
+// weights. Selecting the `draft-dspark` enum alone is not enough: a plain DFlash GGUF would pass
+// the enum check and only fail later in the pool graph.
+LLAMA_API bool llama_model_dflash_a4_supported(const struct llama_model * model);
+LLAMA_API bool llama_dflash_a4_supported(const struct llama_context * ctx_dft);
+
+// Arm/disarm the A4 draft graph topology on a draft context. Sizes are per decode block.
+LLAMA_API void llama_dflash_a4_arm(struct llama_context * ctx_dft, int32_t n_pool, int32_t head_k,
+                                   int32_t aux_rows, int32_t block_rows);
+LLAMA_API void llama_dflash_a4_disarm(struct llama_context * ctx_dft);
+
+// Per-decode pool contents (pool ids, anchor token, pool/full mode) for one drafting sequence.
+// set_pool also marks the next decode as the A4 draft block; clear_decode must be called after
+// that decode (success or failure) so ordinary decodes fall back to the legacy head.
+LLAMA_API void llama_dflash_a4_set_pool(struct llama_context * ctx_dft, llama_seq_id seq_id,
+                                        const int32_t * ids_first, const int32_t * ids_shared,
+                                        int32_t n_pool, int32_t anchor, bool pool_mode);
+LLAMA_API void llama_dflash_a4_clear_decode(struct llama_context * ctx_dft);
+
+//
 // model/context data extraction
 //
+
+LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+// Direct host chain decode for DFlash2 selector when LLAMA_Q4_DFLASH_SEL_CPU=1 avoids the
+// 35-node CPU graph split. Returns number of drafted tokens written to out_tokens (>= 0),
+// or -1 if this decode produced a full lattice on t_h_pre_norm instead.
+LLAMA_API int32_t llama_dflash_selector_decode_chain(
+        struct llama_context * ctx,
+        int32_t                block_idx,
+        llama_token            anchor_token,
+        float                  p_min,
+        llama_token          * out_tokens,
+        int32_t                max_tokens);
+
+// Extended host chain decode with stricter cumulative threshold p_min_ext for extension
+// positions strictly beyond n_base (0 = disable extension threshold).
+LLAMA_API int32_t llama_dflash_selector_decode_chain_ex(
+        struct llama_context * ctx,
+        int32_t                block_idx,
+        llama_token            anchor_token,
+        float                  p_min,
+        int32_t                n_base,
+        float                  p_min_ext,
+        llama_token          * out_tokens,
+        int32_t                max_tokens);
+
+// Score one conditional step of the DFlash2 host selector (when LLAMA_Q4_DFLASH_SEL_CPU=1).
+// Given 1-based `step_pos` within the draft block (1 = direct child of anchor) and `pred_token`,
+// writes up to `max_k` candidate (token_id, raw conditional logit) pairs into out_tokens/out_scores.
+// Returns number of candidates written (> 0), 0 if step_pos is out of block range, or -1 if the
+// host selector buffer is unavailable (caller falls back to device lattice on t_h_pre_norm).
+LLAMA_API int32_t llama_dflash_selector_score_step(
+        struct llama_context * ctx,
+        int32_t                block_idx,
+        int32_t                step_pos,
+        llama_token            pred_token,
+        llama_token          * out_tokens,
+        float                * out_scores,
+        int32_t                max_k);
+
+// Enable/disable fused target-feature encode + KV cache injection inside llama_decode()
+// for LLM_ARCH_DFLASH embd batches (eliminates the separate llama_encode RPC & D2H/H2D roundtrip).
+LLAMA_API void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable);
+
+// Post-verify feedback to MoE expert slot cache: demotes newly-missed experts that were
+// only requested by rejected speculative rows (> n_accepted) so they are evicted before
+// genuinely hot experts. Safe no-op on non-MoE contexts.
+LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
 
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

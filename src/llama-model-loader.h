@@ -216,11 +216,12 @@ struct llama_model_loader {
         int64_t n_expert,
         int64_t n_slots,
         enum ggml_type experts_type,
-        size_t bytes_per_expert);
+        size_t bytes_per_expert,
+        bool compact_q3k);
 
     // Make dst a view of src so later backend alloc only pays for src.
     // dst may be a smaller / different quant of the same expert geometry.
-    void alias_expert_slot_tensor(struct ggml_tensor * dst, struct ggml_tensor * src);
+    void alias_expert_slot_tensor(struct ggml_tensor * dst, struct ggml_tensor * src, size_t byte_offs = 0);
 
     /// 把 `dst` 变成 `base` 上一个**窗口**的 view：起始 slot 为 `slot_offset`、
     /// 长度 `n_slots` 个 expert。

@@ -24,11 +24,11 @@ RSS 峰值为内核 VmHWM，同进程第二轮为累计峰值；DMA 为请求结
 
 ## 复现与文件
 
-原始目录：`/home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/`。
+原始目录：`<results-dir>/oneplus-app-20261017/`。
 
 ```bash
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/run-cache-slots-small-sweep.py
-python3 /home/yydh/moe-speculative/hexagon-results/oneplus-app-20261017/summarize-cache-slots.py
+python3 <results-dir>/oneplus-app-20261017/run-cache-slots-small-sweep.py
+python3 <results-dir>/oneplus-app-20261017/summarize-cache-slots.py
 ```
 
 脚本调用 `run-app-ab.py`，设置 BENCH_CACHE=32/40/48，BENCH_PREFETCH=4、BENCH_IO=4、BENCH_POLL=1；同进程第二轮使用 BENCH_REUSE_PROCESS=1。每轮 `app-chunk512-cache*-small*-rN` 文件保存配置、结果、runtime/logcat、频率采样、进程 IO 和内存。汇总为 `cache-slots-sweep-summary.json`。

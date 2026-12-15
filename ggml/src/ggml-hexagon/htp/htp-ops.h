@@ -3,6 +3,8 @@
 
 #include <assert.h>
 
+#include "htp-opbuf-stats.h"
+
 // ggml-common.h must be included prio to this header
 
 enum htp_status {
@@ -11,6 +13,7 @@ enum htp_status {
     HTP_STATUS_NO_SUPPORT     = 3,
     HTP_STATUS_INVAL_PARAMS   = 4,
     HTP_STATUS_VTCM_TOO_SMALL = 5,
+    HTP_STATUS_MOE_MISS       = 6, // Recoverable MoE DSP slot-map miss; host loads & resumes
 };
 
 // First set of values must match the ggml_type.
@@ -28,25 +31,16 @@ enum htp_data_type {
     HTP_TYPE_Q5_K   = 13,
     HTP_TYPE_Q6_K   = 14,
     HTP_TYPE_IQ4_NL = 20,
+    HTP_TYPE_I16    = 25,
     HTP_TYPE_I32    = 26,
     HTP_TYPE_I64    = 27,
+    HTP_TYPE_BF16   = 30,
     HTP_TYPE_MXFP4  = 39,
-
-    // types used internally for repack, dyn.quant, etc
-    HTP_TYPE_Q4_0_TILED = 200,
-    HTP_TYPE_Q4_1_TILED,
-    HTP_TYPE_Q8_0_TILED,
-    HTP_TYPE_MXFP4_TILED,
+    HTP_TYPE_Q1_0   = 41,
+    HTP_TYPE_Q2_0   = 42,
 
     HTP_TYPE_INVALID
 };
-
-// Constats for internal types
-#define QK_Q4_0_TILED  256  // 32x32 Q4_0 tiled layout
-#define QK_Q8_0_TILED  128  // 32x32 Q8_0 tiled layout
-#define QK_MXFP4_TILED 256  // 32x32 MXFP4 tiled layout
-
-
 
 // Do not reorder first 4 (used as an index)
 enum htp_op_code {
@@ -61,6 +55,7 @@ enum htp_op_code {
     HTP_OP_MUL_MAT_ADD,
     HTP_OP_RMS_NORM,
     HTP_OP_RMS_NORM_MUL,
+    HTP_OP_RMS_NORM_MUL_ADD,
     HTP_OP_UNARY_SILU,
     HTP_OP_UNARY_GELU,
     HTP_OP_UNARY_SIGMOID,
@@ -106,6 +101,8 @@ enum htp_op_code {
     HTP_OP_CLAMP,
     HTP_OP_LEAKY_RELU,
     HTP_OP_IM2COL,
+    HTP_OP_CONV_2D,
+    HTP_OP_CONV_2D_DW,
     HTP_OP_FENCE,
     HTP_OP_ALLREDUCE,
     HTP_OP_ALLREDUCE_ADD,
@@ -119,34 +116,72 @@ enum htp_op_code {
     HTP_OP_POOL_1D,
     HTP_OP_UNARY_GELU_QUICK,
     HTP_OP_IM2COL_3D,
+    HTP_OP_HADAMARD,
+    HTP_OP_GLU_REGLU,
+    HTP_OP_GLU_SIGMOID,
+    HTP_OP_UNARY_CEIL,
+    HTP_OP_UNARY_SGN,
+    HTP_OP_UPSCALE,
+    HTP_OP_CONV_3D,
+    HTP_OP_DSV4_HC_PRE,
+    HTP_OP_DSV4_HC_POST,
+    HTP_OP_TOP_K_MASK,
+    HTP_OP_LIGHTNING_INDEXER,
+
+    // M1: indirect slab addressing MUL_MAT_ID (appended after existing opcodes)
+    HTP_OP_MUL_MAT_ID_SLAB,
+    HTP_OP_MUL_MAT_ID_SLAB_NX,
+    HTP_OP_MUL_MAT_ID_SLAB_N,
+    HTP_OP_MUL_MAT_ID_REGISTRY,
+    HTP_OP_MUL_MAT_ID_CHUNKS,
+    HTP_OP_MUL_MAT_ID_CHUNKS_NX,
+
+    // Stage-2: DSP-side MoE int16 resident slot-table lookup with miss bailout
+    HTP_OP_MOE_MAP_SLOTS,
 
     HTP_OP_INVALID
 };
 
-#define HTP_OP_MAX_DIMS    4    // aka GGML_MAX_DIMS
-#define HTP_OP_MAX_INPUTS  10   // aka GGML_MAX_SRCS
-#define HTP_OP_MAX_OUTPUTS 4
-#define HTP_OP_MAX_PARAMS  16   // aka GGML_MAX_OP_PARAMS
+#define HTP_OP_MAX_DIMS        4     // aka GGML_MAX_DIMS
+#define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS
+#define HTP_OP_MAX_OUTPUTS     4
+#define HTP_OP_MAX_PARAMS      16    // aka GGML_MAX_OP_PARAMS
 #define HTP_OP_MAX_KERN_PARAMS 32
 
-#define HTP_OP_MAX_BUFS    16
-#define HTP_OP_MAX_TENSORS 8192 // must stay under 64K (uint16)
+#define HTP_OP_MAX_BUFS        256   // fits 40-layer chunk_paging (~120-200 bufs) in 1 opbatch
+#define HTP_OP_MAX_TENSORS     65534 // must stay under 64K (uint16)
+
+#define HTP_OP_MAX_NTHREADS    10
+#define HTP_OP_MAX_NHVX        8
 
 #define HTP_FENCE_TIMEOUT  (1000000000ULL)
 #define HTP_FENCE_SLOT_SIZE 128
+
+// Capability bits returned by htp_iface_capabilities(). They live in their own
+// bit namespace, separate from the htp_tensor_flags values below: capabilities
+// describe DSP features, tensor flags describe a tensor's memory layout. A value
+// from one namespace must never be masked against, or compared to, a value from
+// the other, they only happen to both be "a set of bits" in a uint32_t.
+#define HTP_CAP_BIT_Q3K_COMPACT (1U << 0)
 
 #define HTP_OP_MAX_VMEM_DEFAULT (3355443200u)
 
 #define HTP_MMAP_MAX_VMEM  (2147483648u)
 
+#define HTP_DDR_SPAD_SIZE  (512 * 1024)
+
 enum htp_tensor_flags {
-    HTP_TENSOR_WEIGHT  = (1U << 0), // Tensor buffer model weight data (not compute)
-    HTP_TENSOR_REPACK  = (1U << 1), // Tensor is in repacked tiled format
-    HTP_TENSOR_FENCE   = (1U << 2)  // Tensor is synchronization fence (explicitly managed)
+    HTP_TENSOR_WEIGHT   = (1U << 0), // Tensor buffer model weight data (not compute)
+    HTP_TENSOR_TILED    = (1U << 1), // Tensor is in tiled format
+    HTP_TENSOR_FENCE    = (1U << 2), // Tensor is synchronization fence (explicitly managed)
+    HTP_TENSOR_FUSEABLE = (1U << 3), // Tensor can be fused (host-only)
+    HTP_TENSOR_Q3K_COMPACT = (1U << 4),
 };
 
 enum htp_buf_flags {
     HTP_BUF_EXTENDED = (1U << 0),
+    HTP_BUF_RESERVED = (1U << 1),   // registry tracking-slot reservation (fd=-2, size=1, not mapped)
+    HTP_BUF_LEAKED   = (1U << 2),   // cleanup-only entry: unmap retry failed at map time; never reuse
 };
 
 // Tensor descriptor
@@ -167,11 +202,33 @@ struct htp_buf_desc {
     uint64_t size;     // total size
     uint32_t flags;    // HTP_BUF_*
     uint32_t fd;       // file descriptor
+    uint64_t fixed_va; // test-only (B fixed-VA): nonzero = must map to this DSP VA (extended)
 };
+
+// Probe acknowledgement in the otherwise unused high bit of profiler opcode.
+// The low bits still identify the op. Set only after the DSP boundary executes.
+#define HTP_PROF_Q4_BOUNDARY_APPLIED (1U << 31)
+#define HTP_PROF_Q4_BOUNDARY_HMX (1U << 30)
+#define HTP_PROF_Q4_BOUNDARY_CACHE (1U << 29)
+#define HTP_PROF_Q4_BOUNDARY_RANGE (1U << 28)
 
 enum htp_op_flags {
     HTP_OPFLAGS_STUB  = (1U << 0),
+    HTP_OPFLAGS_Q4_DSP_BOUNDARY = (1U << 1), // default-off DFlash dependency probe
+    HTP_OPFLAGS_Q4_SKIP_HMX = (1U << 2),
+    HTP_OPFLAGS_Q4_SKIP_CACHE = (1U << 3),
+    HTP_OPFLAGS_Q4_RANGE_CACHE = (1U << 4),
 };
+
+// Wire ABI version for host/skel pairing. Bump whenever *anything* about the
+// host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
+// Version 7: Stage-2 HTP_OP_MOE_MAP_SLOTS + HTP_STATUS_MOE_MISS + HTP_TYPE_I16
+// + miss_node_idx in htp_opbatch_rsp (OPS3).
+#define HTP_IFACE_ABI_VERSION 7
+
+// stop() returns this when compute/queue teardown succeeded but one or more DSP
+// mappings could not be unmapped; the context is kept for a close() retry.
+#define HTP_ERR_UNMAP_UNCONFIRMED 0x8000DEAD /* project-private, not an AEE transport code */
 
 // Op descriptor
 struct htp_op_desc {
@@ -184,8 +241,20 @@ struct htp_op_desc {
     uint16_t pad[2];                    // padding to align to 64 bits
 };
 
-#ifndef HTP_MAX_NTHREADS
+#ifdef __HVX_ARCH__
+#if __HVX_ARCH__ <= 73
+#define HTP_MAX_NTHREADS 6
+#define HTP_MAX_NHVX     4
+#elif __HVX_ARCH__ <= 75
+#define HTP_MAX_NTHREADS 8
+#define HTP_MAX_NHVX     6
+#else
 #define HTP_MAX_NTHREADS 10
+#define HTP_MAX_NHVX     8
+#endif
+
+_Static_assert(HTP_MAX_NTHREADS <= HTP_OP_MAX_NTHREADS, "HTP_MAX_NTHREADS exceeds HTP_OP_MAX_NTHREADS");
+_Static_assert(HTP_MAX_NHVX     <= HTP_OP_MAX_NHVX,     "HTP_MAX_NHVX exceeds HTP_OP_MAX_NHVX");
 #endif
 
 #define HTP_TRACE_MAX_EVENTS 256
@@ -217,6 +286,7 @@ enum htp_trace_event_id {
     HTP_TRACE_EVT_INIT                = 2,
     HTP_TRACE_EVT_BUFF                = 3,
     HTP_TRACE_EVT_FENCE               = 4,
+    HTP_TRACE_EVT_DMA_WAIT            = 5,
 
     HTP_TRACE_EVT_HVX_COMP            = 20,
     HTP_TRACE_EVT_HVX_A_QUANT         = 21,
@@ -239,6 +309,7 @@ enum htp_trace_event_id {
     HTP_TRACE_EVT_HVX_GDN_REM         = 37,
 
     HTP_TRACE_EVT_HMX_COMP            = 40,
+    HTP_TRACE_EVT_HMX_WAIT            = 41,
 };
 
 struct htp_trace_desc {
@@ -259,11 +330,13 @@ struct htp_prof_desc {
 };
 
 struct htp_opbatch_req {
-    uint64_t seq;         // Sequence number
-    uint32_t n_bufs;      // Number of buffers
-    uint32_t n_tensors;   // Number of tensors
-    uint32_t n_ops;       // Number of ops
-    uint32_t n_traces;    // Number of trace descriptors per thread
+    uint64_t seq;            // Sequence number
+    uint32_t n_bufs;         // Number of buffers
+    uint32_t n_tensors;      // Number of tensors
+    uint32_t n_ops;          // Number of ops
+    uint32_t n_traces;       // Number of trace descriptors per thread
+    uint32_t dma_pace_ap;    // AP-guided DMA pacing (cycles/KiB per HVX thread)
+    uint32_t dma_pace_flags; // [1:0]=mode, [2]=single_flight, [23:8]=auto_thresh, [31:24]=auto_max/16
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
@@ -278,8 +351,33 @@ struct htp_opbatch_rsp {
     uint32_t n_tensors;      // Number of tensors
     uint32_t n_ops;          // Number of op profile descriptors
     uint32_t usecs;          // Number of usec
-    uint32_t n_traces[HTP_MAX_NTHREADS + 1];
+    uint32_t n_traces[HTP_OP_MAX_NTHREADS];
+    // T-0304: P0 op-buffer counters (GGML_HEXAGON_OPBUFSTAT).  abi_magic lets
+    // the host reject a skel built from different headers instead of silently
+    // reading a shorter legacy response.  Host and skels must be rebuilt
+    // together whenever this layout changes.
+    uint32_t abi_magic;      // HTP_OPBATCH_ABI_MAGIC
+    uint32_t miss_node_idx;  // HTP_STATUS_MOE_MISS: host node index of missed HTP_OP_MOE_MAP_SLOTS (0 otherwise)
+    struct htp_opbuf_stats opbuf;
+    struct htp_dma_stats   dma_stats;
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };
+
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbuf_stats) == 72,  "htp_opbuf_stats ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_dma_stats)   == 24,  "htp_dma_stats ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_req) == 32,  "htp_opbatch_req ABI changed");
+HTP_OPBUF_STATIC_ASSERT(sizeof(struct htp_opbatch_rsp) == 192, "htp_opbatch_rsp ABI changed");
+
+// Host-side ABI checks (T-0304).  A skel built before the counters were
+// appended writes a shorter response; a skel built from a different header
+// revision writes the right size but a different magic.  Both must be
+// rejected loudly instead of being read as the current layout.
+static inline int htp_opbatch_rsp_size_ok(uint32_t rsp_size, uint32_t n_dbufs) {
+    return rsp_size == sizeof(struct htp_opbatch_rsp) && n_dbufs == 1;
+}
+
+static inline int htp_opbatch_rsp_magic_ok(uint32_t abi_magic) {
+    return abi_magic == HTP_OPBATCH_ABI_MAGIC;
+}
 
 #endif /* HTP_OPS_H */

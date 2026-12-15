@@ -1,0 +1,181 @@
+// Host-only unit test for non-32-aligned K (ne[0] % 32 != 0) unquantized float
+// tiled weight repacking/unpacking (e.g., Qwen3-VL / Qwen3.5 / Qwen4 ViT ffn_down
+// [4304, 1152] F16) and single-threaded / multi-threaded column-tile splitting.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "ggml.h"
+#include "htp-repack.h"
+
+extern "C" {
+void ggml_critical_section_start(void) {}
+void ggml_critical_section_end(void) {}
+void ggml_backend_tensor_memset(struct ggml_tensor *, uint8_t, size_t, size_t) {}
+void ggml_backend_tensor_set(struct ggml_tensor *, const void *, size_t, size_t) {}
+}
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void check(bool cond, const char * msg) {
+    if (cond) {
+        g_pass++;
+    } else {
+        g_fail++;
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+    }
+}
+
+static size_t tiled_alloc_bytes(const ggml_tensor * t) {
+    const int64_t ne0 = (t->ne[0] + 31) & ~int64_t(31);
+    const int64_t ne1 = (t->ne[1] + 31) & ~int64_t(31);
+    const size_t tiled_size = htp_tiled_row_size(t->type, ne0) * (size_t) ne1 * (size_t) t->ne[2] * (size_t) t->ne[3];
+    return std::max(tiled_size, ggml_nbytes(t));
+}
+
+static void verify_f16_tile_padding_zeros(const uint8_t * tiled_buf, int64_t ne0, int64_t ne1, const char * label) {
+    const int n_col_tiles = (int) (((ne1 + 31) & ~int64_t(31)) / 32);
+    const int n_k_tiles   = (int) (((ne0 + 31) & ~int64_t(31)) / 32);
+    bool all_zero = true;
+    for (int ct = 0; ct < n_col_tiles; ++ct) {
+        for (int kt = 0; kt < n_k_tiles; ++kt) {
+            const uint16_t * tile = (const uint16_t *) (tiled_buf + ((size_t) ct * n_k_tiles + kt) * HTP_TENSOR_TILE_SIZE_F16);
+            for (int cp = 0; cp < 16; ++cp) {
+                const int64_t c0 = (int64_t) kt * 32 + cp * 2;
+                const int64_t c1 = c0 + 1;
+                for (int row = 0; row < 32; ++row) {
+                    const int64_t r = (int64_t) ct * 32 + row;
+                    if (r >= ne1 || c0 >= ne0) {
+                        if (tile[cp * 64 + row * 2 + 0] != 0) {
+                            all_zero = false;
+                        }
+                    }
+                    if (r >= ne1 || c1 >= ne0) {
+                        if (tile[cp * 64 + row * 2 + 1] != 0) {
+                            all_zero = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check(all_zero, label);
+}
+
+static void test_f16_roundtrip(ggml_context * ctx, int64_t ne0, int64_t ne1, bool single_thread, const char * label) {
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ne0, ne1);
+    ggml_set_name(t, "v.blk.0.ffn_down.weight");
+    check(htp_is_tiled_weight_tensor(t), label);
+
+    const size_t raw_bytes   = ggml_nbytes(t);
+    const size_t alloc_bytes = tiled_alloc_bytes(t);
+    std::vector<uint16_t> src((size_t) ne0 * (size_t) ne1);
+    for (int64_t r = 0; r < ne1; ++r) {
+        for (int64_t c = 0; c < ne0; ++c) {
+            const float val = std::sin((float) (r * 131 + c * 17) * 0.01f) * 2.5f;
+            src[(size_t) r * (size_t) ne0 + (size_t) c] = ggml_fp32_to_fp16(val);
+        }
+    }
+
+    // Fill destination with non-zero poison to prove padding slots are explicitly zeroed.
+    std::vector<uint8_t> dst(alloc_bytes, 0xA5);
+    t->data = dst.data();
+
+    if (single_thread) {
+        htp_repack_tensor_tiled_st(t, src.data(), raw_bytes);
+    } else {
+        htp_repack_tensor_tiled(t, src.data(), raw_bytes);
+    }
+
+    verify_f16_tile_padding_zeros(dst.data(), ne0, ne1, "F16 tiled padding slots are zeroed");
+
+    std::vector<uint16_t> unpacked((size_t) ne0 * (size_t) ne1, 0xDEAD);
+    htp_unpack_tensor_tiled(unpacked.data(), t, 0, raw_bytes);
+    check(unpacked == src, "F16 repack/unpack bit-exact roundtrip");
+}
+
+static void test_f32_roundtrip(ggml_context * ctx, int64_t ne0, int64_t ne1) {
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    ggml_set_name(t, "v.blk.0.proj.weight");
+    check(htp_is_tiled_weight_tensor(t), "F32 non-32-aligned ne0 is tileable");
+
+    const size_t raw_bytes   = ggml_nbytes(t);
+    const size_t alloc_bytes = tiled_alloc_bytes(t);
+    std::vector<float> src((size_t) ne0 * (size_t) ne1);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = std::cos((float) i * 0.037f) * 3.0f;
+    }
+
+    std::vector<uint8_t> dst(alloc_bytes, 0x5A);
+    t->data = dst.data();
+    htp_repack_tensor_tiled(t, src.data(), raw_bytes);
+    verify_f16_tile_padding_zeros(dst.data(), ne0, ne1, "F32 tiled padding slots are zeroed");
+
+    std::vector<float> unpacked(src.size(), 0.0f);
+    htp_unpack_tensor_tiled(unpacked.data(), t, 0, raw_bytes);
+    bool exact_fp16 = true;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const float expected = ggml_fp16_to_fp32(ggml_fp32_to_fp16(src[i]));
+        if (unpacked[i] != expected) {
+            exact_fp16 = false;
+            break;
+        }
+    }
+    check(exact_fp16, "F32 repack/unpack matches exact FP16 conversion");
+}
+
+int main() {
+    ggml_init_params params { 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        std::fprintf(stderr, "FATAL: ggml_init failed\n");
+        return 1;
+    }
+
+    // Eligibility checks
+    {
+        ggml_tensor * f16_4304 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4304, 1152);
+        ggml_set_name(f16_4304, "v.blk.0.ffn_down.weight");
+        check(htp_is_tiled_weight_tensor(f16_4304), "F16 [4304, 1152] accepted");
+
+        ggml_tensor * bf16_48 = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 48, 33);
+        ggml_set_name(bf16_48, "v.blk.0.bf16.weight");
+        check(htp_is_tiled_weight_tensor(bf16_48), "BF16 [48, 33] accepted");
+
+        ggml_tensor * f16_small = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 16, 64);
+        ggml_set_name(f16_small, "v.small.weight");
+        check(!htp_is_tiled_weight_tensor(f16_small), "F16 ne0 < 32 rejected");
+
+        ggml_tensor * f16_1d = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4304, 1);
+        ggml_set_name(f16_1d, "v.vec.weight");
+        check(!htp_is_tiled_weight_tensor(f16_1d), "F16 ne1 == 1 rejected");
+
+        ggml_tensor * cache_f16 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4304, 64);
+        ggml_set_name(cache_f16, "cache_v_l0");
+        check(!htp_is_tiled_weight_tensor(cache_f16), "cache_* F16 [4304, 64] still rejected");
+
+        // Quantized non-32-aligned ne0 must stay rejected (note ggml_new_tensor_2d enforces
+        // blck_size, so test Q4_0 with ne0=32 accepted and verify Q4_K ne0=256 accepted).
+        ggml_tensor * q4_32 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, 32);
+        ggml_set_name(q4_32, "blk.0.q4.weight");
+        check(htp_is_tiled_weight_tensor(q4_32), "Q4_0 [32, 32] accepted");
+    }
+
+    // Roundtrip + zero-padding tests across shapes (including prime/odd n_col_tiles & Qwen4 ViT shape)
+    test_f16_roundtrip(ctx, 4304, 1152, false, "F16 [4304, 1152] MT");
+    test_f16_roundtrip(ctx, 4304, 1152, true,  "F16 [4304, 1152] ST");
+    test_f16_roundtrip(ctx, 47,   35,   false, "F16 [47, 35] MT (odd ne0 & ne1)");
+    test_f16_roundtrip(ctx, 1152, 4304, false, "F16 [1152, 4304] MT (n_col_tiles=135, non-mult-of-4)");
+    test_f32_roundtrip(ctx, 48,   65);
+
+    ggml_free(ctx);
+
+    std::printf("test-repack-unaligned-k: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

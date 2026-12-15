@@ -2,8 +2,28 @@
 
 #include "llama.h"
 #include "common.h"
+#include "speculative-adaptive.h"
+#include "speculative-ddtree.h"
+#include "speculative-ngram.h"
 
 struct common_speculative;
+
+// Resolve effective Conditional Dynamic DDTree config from draft params + LLAMA_SPEC_DDTREE* env vars.
+common_speculative_ddtree_config common_speculative_resolve_ddtree_config(
+        const common_params_speculative_draft & params);
+
+// Resolve effective intra-step Entropy-Adaptive Verification Length config from LLAMA_SPEC_ADAPTIVE_LEN* env vars.
+common_speculative_adaptive_len_config common_speculative_resolve_adaptive_len_config();
+
+// Resolve effective Zero-Cost Prompt N-gram Pre-Matcher config from LLAMA_SPEC_NGRAM_PREMATCH* env vars.
+common_speculative_ngram_config common_speculative_resolve_ngram_prematch_config();
+
+// True iff the target model + context can safely execute Stage-1 unified-KV DDTree verification
+// (full-attention / non-recurrent, non-hybrid architecture with sufficient n_seq_max).
+bool common_speculative_ddtree_supported(
+        const struct llama_model * model_tgt,
+        const struct llama_context * ctx_tgt,
+        int32_t max_rows);
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -19,6 +39,12 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
 
 // convert type to string
 std::string common_speculative_type_to_str(enum common_speculative_type type);
+
+// Validate an A4 (DSpark) target/draft model pair before creating the draft context. The draft
+// context reserve graph already links target token embeddings into the draft Q/K/V weights, so a
+// hidden-width/arch mismatch must be rejected here rather than as a ggml dimension assert.
+void common_speculative_validate_a4_models(const common_params_speculative & params,
+        const struct llama_model * model_tgt, const struct llama_model * model_dft);
 
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
@@ -43,6 +69,21 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // optional per-step confidence cutoff override (< 0.0f uses static params.p_min)
+    float p_min = -1.0f;
+
+    // optional effective resident MoE window width in slots (<= 0 = unknown / non-MoE)
+    int32_t eff_window_slots = -1;
+
+    // true when elastic chunk paging has shrunk the window below its full budget under pressure
+    bool window_pressure_shrunk = false;
+
+    // optional DDTree output: when non-null and DDTree is enabled + supported on ctx_tgt,
+    // populated by draft() when the expanded tree has n_leaves() > 1 (genuine branching tree).
+    // When n_leaves() == 1 (pure chain), draft() leaves ddtree_result empty and writes the chain
+    // directly into *result so callers take the zero-overhead linear verify fast path.
+    common_speculative_ddtree * ddtree_result = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -52,6 +93,20 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch);
+
+// process a gathered subset of rows from the most recent target llama_decode() batch
+// (e.g., winning DDTree path rows mapped via src_rows[0 .. batch.n_tokens - 1]).
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        const llama_batch  & batch,
+        const int32_t      * src_rows);
+
+// record a non-primary DDTree branch win for statistics reporting
+void common_speculative_ddtree_record_branch_win(common_speculative * spec);
+
+// true if every active speculative implementation supports deferring process() until
+// after target verify sampling so only the accepted prefix rows are encoded/injected.
+bool common_speculative_can_defer_process(const common_speculative * spec);
 
 // true if any implementation requires target post-norm embeddings to be extracted
 bool common_speculative_need_embd(common_speculative * spec);
@@ -64,6 +119,9 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// Record the number of proposals actually sent to the verifier after all caller-side truncation.
+// Must be called before common_speculative_accept(); A4 uses it for stats and pool admission.
+void common_speculative_set_verified(common_speculative * spec, llama_seq_id, uint16_t n_verified);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

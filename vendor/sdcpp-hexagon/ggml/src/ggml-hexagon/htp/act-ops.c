@@ -149,6 +149,48 @@ static inline void htp_act_vtcm_layout_build(struct htp_act_vtcm_layout * L,
     const size_t dst_row_size_aligned  = actx->dst_row_size_aligned;   \
     const int    nc                    = actx->nc;
 
+static inline HVX_Vector hvx_vec_situ_f32(HVX_Vector hidden, HVX_Vector gate) {
+    const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector one  = hvx_vec_splat_f32(1.f);
+
+    HVX_Vector a = hvx_vec_scale_offset_f32(gate, hvx_vec_splat_f32(0.25f), zero);
+    a = hvx_vec_scale_offset_f32(hvx_vec_tanh_f32(a), hvx_vec_splat_f32(4.f), zero);
+    a = hvx_vec_mul_f32_f32(a, hvx_vec_fast_sigmoid_f32_guard(
+            gate, one, hvx_vec_splat_f32(87.f), hvx_vec_splat_f32(-87.f)));
+
+    HVX_Vector b = hvx_vec_scale_offset_f32(hidden, hvx_vec_splat_f32(1.f / 25.f), zero);
+    b = hvx_vec_scale_offset_f32(hvx_vec_tanh_f32(b), hvx_vec_splat_f32(25.f), zero);
+    return hvx_vec_mul_f32_f32(a, b);
+}
+
+static void situ_f32(const float * restrict src0,
+                     const float * restrict src1,
+                     float * restrict dst,
+                     const uint32_t num_rows,
+                     const struct htp_act_context * actx) {
+    htp_glu_op_preamble;
+
+    const uint32_t epv  = VLEN / sizeof(float);
+    const uint32_t nvec = nc / epv;
+    const uint32_t tail = nc % epv;
+
+    for (uint32_t row = 0; row < num_rows; ++row) {
+        const HVX_Vector * hidden = (const HVX_Vector *) ((const uint8_t *) src0 + row * src0_row_size_aligned);
+        const HVX_Vector * gate   = (const HVX_Vector *) ((const uint8_t *) src1 + row * src1_row_size_aligned);
+        HVX_Vector * out          = (HVX_Vector *) ((uint8_t *) dst + row * dst_row_size_aligned);
+
+        // The three per-lane sigmoid/Newton-inverse chains are latency bound; interleaving
+        // several independent vectors hides the vmpy dependency depth (math unchanged).
+        _Pragma("unroll(2)")
+        for (uint32_t i = 0; i < nvec; ++i) {
+            out[i] = hvx_vec_situ_f32(hidden[i], gate[i]);
+        }
+        if (tail) {
+            hvx_vec_store_a(out + nvec, tail * sizeof(float), hvx_vec_situ_f32(hidden[nvec], gate[nvec]));
+        }
+    }
+}
+
 // swiglu(x) = x1 * sigmoid(x0)
 static void swiglu_f32(const float * restrict src0,
                                                  const float * restrict src1,
@@ -728,6 +770,10 @@ static int execute_op_activations_f32(struct htp_ops_context * octx) {
             compute_fn = geglu_erf_f32;
             op_type    = "geglu-erf-f32";
             break;
+        case HTP_OP_GLU_SITU:
+            compute_fn = situ_f32;
+            op_type    = "situ-f32";
+            break;
 
         default:
             FARF(ERROR, "Unsupported activations Op %u\n", octx->op);
@@ -770,10 +816,10 @@ static int execute_op_activations_f32(struct htp_ops_context * octx) {
     htp_act_vtcm_layout_build(&L, src0_row_size_aligned, src1_row_size_aligned, dst_row_size_aligned, n_threads,
                               octx->ctx->vtcm_size);
 
-    // Make sure the reserved vtcm size is sufficient
-    if (L.vtcm_row_per_thread == 0) {
-        FARF(ERROR, "act-%s : current VTCM reservation %zu is too small for even 1 row per thread, needed at least %zu\n", op_type, octx->ctx->vtcm_size,
-             (src0_row_size_aligned + src1_row_size_aligned + dst_row_size_aligned) * n_threads);
+    const uint32_t rows_per_block = L.vtcm_row_per_thread / 2;
+    if (rows_per_block == 0) {
+        FARF(ERROR, "act-%s : current VTCM reservation %zu is too small for double buffering, needed at least %zu\n",
+             op_type, octx->ctx->vtcm_size, 2 * (src0_row_size_aligned + src1_row_size_aligned + dst_row_size_aligned) * n_threads);
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
@@ -816,11 +862,12 @@ static int execute_op_activations_f32(struct htp_ops_context * octx) {
     actx.vtcm_src1_size_per_thread = L.src1_bytes_per_thread;
     actx.vtcm_dst_size_per_thread  = L.dst_bytes_per_thread;
 
-    actx.src0_spad_half_size = L.src0_bytes_per_thread / 2;
-    actx.src1_spad_half_size = L.src1_bytes_per_thread / 2;
-    actx.dst_spad_half_size  = L.dst_bytes_per_thread / 2;
+    // Both DMA buffers must start on a whole, HVX-aligned row.
+    actx.src0_spad_half_size = rows_per_block * src0_row_size_aligned;
+    actx.src1_spad_half_size = rows_per_block * src1_row_size_aligned;
+    actx.dst_spad_half_size  = rows_per_block * dst_row_size_aligned;
 
-    actx.block = actx.src0_spad_half_size / actx.src0_row_size_aligned;
+    actx.block = rows_per_block;
     actx.src0_nrows = nrows;
     actx.row_start  = row_start;
 
@@ -835,7 +882,8 @@ static int execute_op_activations_f32(struct htp_ops_context * octx) {
                   octx->op == HTP_OP_GLU_SWIGLU_CLAMP ||
                   octx->op == HTP_OP_GLU_GEGLU ||
                   octx->op == HTP_OP_GLU_GEGLU_QUICK ||
-                  octx->op == HTP_OP_GLU_GEGLU_ERF)) {
+                  octx->op == HTP_OP_GLU_GEGLU_ERF ||
+                  octx->op == HTP_OP_GLU_SITU)) {
          const int32_t swapped = octx->op_params[1];
          data_src1 = data_src0;
          actx.src1_row_size = actx.src0_row_size;

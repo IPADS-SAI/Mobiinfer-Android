@@ -1,21 +1,21 @@
 package com.mobiinfer.demo
 
-import android.Manifest
-import android.content.pm.PackageManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.View
+import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
-import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -24,10 +24,13 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -43,8 +46,8 @@ import kotlin.math.roundToInt
  *    (size, steps, CFG, negative prompt) that used to live on a dedicated
  *    screen.
  *
- * Selection is shared with the home page (same persisted `selectedModelId`);
- * nothing is loaded here - the home page loads lazily on the first request.
+ * Selection is shared with the home page. Models load on the first chat request
+ * or when the user starts the local API.
  */
 class ModelManagerActivity : AppCompatActivity() {
 
@@ -57,24 +60,27 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var refreshStatesJob: Job? = null
+    private var localApiPort = 0
+    private var localApiBusy = false
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
     private var imageMode = false
+    private var restoredStoredImageMode = false
+    private var userToggledMode = false
     private var sliderImageWidth: Slider? = null
     private var sliderImageHeight: Slider? = null
 
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (!granted) {
-                Toast.makeText(this, getString(R.string.toast_notification_denied), Toast.LENGTH_LONG).show()
-            }
-            pendingDownloadModelId?.let { ModelDownloadService.start(this, it) }
-            pendingDownloadModelId = null
-        }
+    private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
+        val modelId = pendingDownloadModelId
+        pendingDownloadModelId = null
+        if (proceed) modelId?.let { startDownloadForModel(it) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingDownloadModelId = savedInstanceState?.getString(KEY_PENDING_DOWNLOAD_MODEL_ID)
         setContentView(R.layout.activity_model_manager)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val rootContent = findViewById<View>(android.R.id.content)
@@ -91,14 +97,26 @@ class ModelManagerActivity : AppCompatActivity() {
 
         val toolbar = findViewById<Toolbar>(R.id.toolbar)
         toolbar.setNavigationOnClickListener { finish() }
+        updateBackendSubtitle(toolbar)
 
         val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
+        // Stored preference + backend probe are authoritative; prevent View state
+        // restoration from replaying a stale pre-probe LLM check on recreation.
+        toggle.isSaveEnabled = false
+        findViewById<View>(R.id.btn_mode_llm).isSaveEnabled = false
+        findViewById<View>(R.id.btn_mode_image).isSaveEnabled = false
         toggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val target = checkedId == R.id.btn_mode_image
+            val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
+            if (target && !npuSupported) {
+                toggle.check(R.id.btn_mode_llm)
+                return@addOnButtonCheckedListener
+            }
             if (target != imageMode) {
+                userToggledMode = true
                 imageMode = target
-                applyMode()
+                applyMode(persist = true)
             }
         }
 
@@ -108,18 +126,252 @@ class ModelManagerActivity : AppCompatActivity() {
 
         engine = LlamaEngine.getInstance(applicationContext)
 
+        setupLocalApiSettings()
         setupModelList()
         setupImageScale()
         setupMemoryBudget()
+        setupElasticResize()
+        setupDmaPacing()
         setupContextSize()
         setupImageParameters()
         setupDebugLogs()
 
-        imageMode = readStoredMode()
+        val probed = LlamaEngine.isBackendProbed()
+        val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
+        imageMode = npuSupported && readStoredMode()
+        restoredStoredImageMode = probed
+        toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
         toggle.check(if (imageMode) R.id.btn_mode_image else R.id.btn_mode_llm)
-        applyMode()
-        refreshStates()
+        applyMode(persist = false)
+        refreshImageToolSwitch()
         observeDownloads()
+        observeBackendChanges(toolbar)
+    }
+
+    private fun setupLocalApiSettings() {
+        val panel = findViewById<View>(R.id.settings_local_api_panel)
+        val details = findViewById<View>(R.id.local_api_connect_details)
+        val portField = findViewById<EditText>(R.id.local_api_port)
+        portField.setText(LlamaEngine.getLocalApiPort(this).toString())
+
+        findViewById<View>(R.id.settings_local_api).setOnClickListener {
+            panel.isVisible = !panel.isVisible
+            findViewById<View>(R.id.settings_local_api_arrow).rotation = if (panel.isVisible) 180f else 0f
+            if (panel.isVisible) refreshLocalApi()
+        }
+        findViewById<View>(R.id.local_api_connect_computer).setOnClickListener {
+            details.isVisible = !details.isVisible
+        }
+        findViewById<View>(R.id.local_api_copy_address).setOnClickListener {
+            val address = findViewById<TextView>(R.id.local_api_address).text
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("Base URL", address))
+            Toast.makeText(this, R.string.local_api_address_copied, Toast.LENGTH_SHORT).show()
+        }
+        findViewById<View>(R.id.local_api_action).setOnClickListener { toggleLocalApi() }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                engine.state.collect { refreshLocalApi() }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                engine.localApiPortFlow.collect { port ->
+                    if (!localApiBusy) renderLocalApi(port)
+                }
+            }
+        }
+    }
+
+    private fun refreshLocalApi() {
+        if (localApiBusy) return
+        lifecycleScope.launch {
+            val port = engine.localApiPort()
+            if (!localApiBusy) renderLocalApi(port)
+        }
+    }
+
+    private fun renderLocalApi(port: Int, message: String? = null, starting: Boolean = false) {
+        localApiPort = port
+        val running = port > 0
+        val model = LlamaEngine.getSelectedModel(this)
+        findViewById<TextView>(R.id.local_api_model).text = model.displayName
+        findViewById<TextView>(R.id.settings_local_api_state).apply {
+            setText(
+                when {
+                    starting -> R.string.local_api_starting
+                    running -> R.string.local_api_running
+                    else -> R.string.local_api_stopped
+                }
+            )
+            val color = if (running) {
+                getColor(R.color.welcome_chipset_supported)
+            } else {
+                MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            }
+            setTextColor(color)
+        }
+        findViewById<TextView>(R.id.local_api_status).apply {
+            val error = if (starting) null else message
+            isVisible = error != null || running
+            if (isVisible) {
+                text = error ?: getString(R.string.local_api_scope)
+            }
+            val colorAttr = if (error == null) {
+                com.google.android.material.R.attr.colorOnSurfaceVariant
+            } else {
+                com.google.android.material.R.attr.colorError
+            }
+            setTextColor(MaterialColors.getColor(this, colorAttr))
+        }
+        findViewById<TextView>(R.id.local_api_address).apply {
+            text = if (running) "http://127.0.0.1:$port/v1" else ""
+            isVisible = running
+        }
+        findViewById<TextView>(R.id.local_api_connect_details).apply {
+            if (running) {
+                text = getString(R.string.local_api_connect_details, port)
+            } else {
+                isVisible = false
+            }
+        }
+        findViewById<View>(R.id.local_api_port_container).isVisible = !running
+        findViewById<View>(R.id.local_api_key_container).isVisible = !running
+        findViewById<View>(R.id.local_api_connect_computer).isVisible = running
+        findViewById<View>(R.id.local_api_copy_address).isVisible = running
+        findViewById<MaterialButton>(R.id.local_api_action).apply {
+            setText(if (running) R.string.local_api_stop else R.string.local_api_start)
+            isEnabled = !localApiBusy
+        }
+    }
+
+    private fun toggleLocalApi() {
+        if (localApiBusy) return
+        localApiBusy = true
+        val portField = findViewById<EditText>(R.id.local_api_port)
+        val keyField = findViewById<EditText>(R.id.local_api_key)
+        val portInput = portField.text.toString()
+        val key = keyField.text.toString()
+        ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
+        findViewById<View>(R.id.local_api_action).isEnabled = false
+        lifecycleScope.launch {
+            var port = localApiPort
+            var message: String? = null
+            var requestedPort = LlamaEngine.getLocalApiPort(this@ModelManagerActivity)
+            try {
+                port = engine.localApiPort()
+                if (port > 0) {
+                    engine.stopLocalApi()
+                    port = 0
+                    return@launch
+                }
+                val parsedPort = LlamaEngine.parseValidLocalApiPort(portInput)
+                if (parsedPort == null) {
+                    message = getString(R.string.local_api_invalid_port)
+                    return@launch
+                }
+                requestedPort = parsedPort
+                LlamaEngine.setLocalApiPort(this@ModelManagerActivity, requestedPort)
+                portField.setText(requestedPort.toString())
+
+                LlamaEngine.awaitBackendProbed()
+                val model = LlamaEngine.getSelectedModel(this@ModelManagerActivity)
+                if (model.expertsDirectory == null || !LlamaEngine.getActiveBackend().isHexagonNpu) {
+                    message = getString(R.string.local_api_unsupported)
+                    return@launch
+                }
+                if (!withContext(Dispatchers.IO) { LlamaEngine.modelsExist(applicationContext, model) }) {
+                    message = getString(R.string.local_api_model_missing)
+                    return@launch
+                }
+                renderLocalApi(0, starting = true)
+                message = getString(R.string.local_api_load_failed)
+                engine.prepareLocalApiModel(model)
+                message = getString(R.string.local_api_start_failed, requestedPort)
+                port = engine.startLocalApi(requestedPort, key)
+                message = when {
+                    port > 0 -> null
+                    port == LlamaEngine.LOCAL_API_ERR_INVALID_PORT -> getString(R.string.local_api_invalid_port)
+                    port == LlamaEngine.LOCAL_API_ERR_UNSUPPORTED -> getString(R.string.local_api_unsupported)
+                    else -> getString(R.string.local_api_start_failed, requestedPort)
+                }
+                if (port < 0) port = 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Local API settings operation failed", e)
+                if (message == null) message = getString(R.string.local_api_start_failed, requestedPort)
+                if (port < 0) port = 0
+            } finally {
+                localApiBusy = false
+                renderLocalApi(port, message)
+            }
+        }
+    }
+
+    private fun updateBackendSubtitle(toolbar: Toolbar) {
+        val desc = if (LlamaEngine.loadedModelId != null) {
+            LlamaEngine.getLoadedBackendDescription()
+        } else {
+            LlamaEngine.getActiveBackendDescription()
+        }
+        if (desc.isNotBlank()) {
+            toolbar.subtitle = desc
+        }
+    }
+
+    private fun refreshImageToolSwitch() {
+        val toolSwitch = findViewById<MaterialSwitch?>(R.id.switch_image_tool) ?: return
+        val npuSupported = LlamaEngine.isBackendProbed() && LlamaEngine.getActiveBackend().isHexagonNpu
+        toolSwitch.isEnabled = npuSupported
+        toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
+    }
+
+    private fun updateImageModeAvailability() {
+        val probed = LlamaEngine.isBackendProbed()
+        val npuSupported = probed && LlamaEngine.getActiveBackend().isHexagonNpu
+        val toggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_config_mode)
+        toggle.visibility = if (npuSupported) View.VISIBLE else View.GONE
+        if (probed && !restoredStoredImageMode) {
+            restoredStoredImageMode = true
+            if (npuSupported && !userToggledMode && readStoredMode() && !imageMode) {
+                imageMode = true
+                toggle.check(R.id.btn_mode_image)
+                applyMode(persist = false)
+            }
+        }
+        if (!npuSupported && imageMode) {
+            imageMode = false
+            toggle.check(R.id.btn_mode_llm)
+            applyMode(persist = probed)
+        }
+        refreshImageToolSwitch()
+    }
+
+    private fun observeBackendChanges(toolbar: Toolbar) {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LlamaEngine.activeBackendFlow.collect {
+                    updateBackendSubtitle(toolbar)
+                    updateImageModeAvailability()
+                    setupModelList()
+                    updateMemoryBudgetVisibility()
+                    refreshStates()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LlamaEngine.backendProbedFlow.collect {
+                    updateBackendSubtitle(toolbar)
+                    updateImageModeAvailability()
+                    setupModelList()
+                    updateMemoryBudgetVisibility()
+                    refreshStates()
+                }
+            }
+        }
     }
 
     private fun setupDebugLogs() {
@@ -184,39 +436,159 @@ class ModelManagerActivity : AppCompatActivity() {
         updateMemoryBudgetVisibility()
     }
 
+    private fun contextPresetButtons(): List<Pair<Int, MaterialButton>> = listOf(
+        4096 to findViewById(R.id.btn_ctx_4k),
+        8192 to findViewById(R.id.btn_ctx_8k),
+        16384 to findViewById(R.id.btn_ctx_16k),
+        32768 to findViewById(R.id.btn_ctx_32k),
+        65536 to findViewById(R.id.btn_ctx_64k),
+        131072 to findViewById(R.id.btn_ctx_128k)
+    )
+
+    private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
+        when {
+            PrefillProgress.isUltraLongContext(tokens) -> {
+                val modelId = LlamaEngine.getSelectedModel(this).id
+                val peakGb = PrefillProgress.estimatedUltraLongPeakKvMb(tokens, modelId) / 1024.0
+                kvHintView.text = getString(R.string.context_size_ultra_long_hint, peakGb)
+                kvHintView.visibility = View.VISIBLE
+            }
+            PrefillProgress.usesQ8KvCache(tokens) -> {
+                kvHintView.setText(R.string.context_size_kv_q8_hint)
+                kvHintView.visibility = View.VISIBLE
+            }
+            else -> {
+                kvHintView.visibility = View.GONE
+            }
+        }
+    }
+
     private fun setupContextSize() {
         val slider = findViewById<Slider>(R.id.slider_context_size)
         val valueView = findViewById<TextView>(R.id.tv_context_size_value)
+        val kvHintView = findViewById<TextView>(R.id.tv_context_size_kv_hint)
+        val presetButtons = contextPresetButtons()
         fun showValue(tokens: Int) {
             valueView.text = getString(R.string.context_size_value, tokens)
+            updateContextHintView(kvHintView, tokens)
+            for ((preset, button) in presetButtons) {
+                val active = tokens == preset
+                button.isSelected = active
+                button.alpha = if (active) 1f else 0.72f
+            }
         }
-        slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
-        slider.valueTo = LlamaEngine.getMaxContextSize(this).toFloat()
-        slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
+        val maxSize = LlamaEngine.getMaxContextSize(this)
         val size = LlamaEngine.getContextSize(this)
-        slider.value = size.toFloat()
+        syncContextSlider(slider, maxSize, size)
         showValue(size)
         slider.addOnChangeListener { _, value, fromUser ->
-            val tokens = (value / LlamaEngine.CONTEXT_SIZE_STEP).roundToInt() * LlamaEngine.CONTEXT_SIZE_STEP
+            val tokens = PrefillProgress.alignContextSize(
+                value.roundToInt(),
+                LlamaEngine.MIN_CONTEXT_SIZE,
+                LlamaEngine.getMaxContextSize(this),
+                LlamaEngine.CONTEXT_SIZE_STEP
+            )
             showValue(tokens)
             if (fromUser) LlamaEngine.setContextSize(this, tokens)
+        }
+        for ((preset, button) in presetButtons) {
+            button.setOnClickListener {
+                val allowedMax = LlamaEngine.getMaxContextSize(this)
+                if (preset <= allowedMax) {
+                    LlamaEngine.setContextSize(this, preset)
+                    syncContextSlider(slider, allowedMax, preset)
+                    showValue(preset)
+                }
+            }
+        }
+        refreshContextPresets()
+    }
+
+    private fun syncContextSlider(slider: Slider, maxSize: Int, currentSize: Int) {
+        val alignedMax = PrefillProgress.alignContextSize(
+            maxSize, LlamaEngine.MIN_CONTEXT_SIZE, maxSize, LlamaEngine.CONTEXT_SIZE_STEP
+        )
+        val alignedValue = PrefillProgress.alignContextSize(
+            currentSize, LlamaEngine.MIN_CONTEXT_SIZE, alignedMax, LlamaEngine.CONTEXT_SIZE_STEP
+        )
+        slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
+        slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
+        if (slider.value > alignedMax.toFloat()) {
+            slider.value = alignedMax.toFloat()
+        }
+        slider.valueTo = alignedMax.toFloat()
+        slider.value = alignedValue.toFloat()
+    }
+
+    private fun refreshContextPresets() {
+        val maxSize = LlamaEngine.getMaxContextSize(this)
+        val currentSize = LlamaEngine.getContextSize(this)
+        syncContextSlider(findViewById(R.id.slider_context_size), maxSize, currentSize)
+        val presetButtons = contextPresetButtons()
+        for ((preset, button) in presetButtons) {
+            val supported = preset <= maxSize
+            button.visibility = if (supported) View.VISIBLE else View.GONE
+            val active = currentSize == preset
+            button.isSelected = active
+            button.alpha = if (active) 1f else 0.72f
+        }
+        findViewById<TextView>(R.id.tv_context_size_value).text =
+            getString(R.string.context_size_value, currentSize)
+        updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
+    }
+
+    private fun setupElasticResize() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_elastic_resize)
+        toggle.isChecked = LlamaEngine.isElasticResizeEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setElasticResizeEnabled(this, enabled)
+            updateMemoryBudgetVisibility()
+            Toast.makeText(
+                this,
+                if (enabled) R.string.elastic_resize_enabled_toast else R.string.elastic_resize_disabled_toast,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateMemoryBudgetVisibility()
+    }
+
+    private fun setupDmaPacing() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_dma_pacing)
+        toggle.isChecked = LlamaEngine.isForegroundDmaPacingEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setForegroundDmaPacingEnabled(this, enabled)
+            val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+            engine.setDmaPaceMode(
+                if (enabled || multiWindow) LlamaEngine.DMA_PACE_MODE_HYBRID else LlamaEngine.DMA_PACE_MODE_OFF
+            )
+            Toast.makeText(
+                this,
+                if (enabled) R.string.dma_pacing_enabled_toast else R.string.dma_pacing_disabled_toast,
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
     private fun updateMemoryBudgetVisibility() {
+        val isHexagonNpu = LlamaEngine.isBackendProbed() &&
+            LlamaEngine.getActiveBackend().isHexagonNpu
+        val isMoe = isHexagonNpu &&
+            LlamaEngine.getSelectedModel(this).expertsDirectory != null
+        val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
+        findViewById<View>(R.id.card_elastic_resize).visibility =
+            if (isMoe) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_memory_budget).visibility =
-            if (LlamaEngine.getSelectedModel(this).expertsDirectory != null) View.VISIBLE else View.GONE
-        findViewById<Slider>(R.id.slider_context_size).let { slider ->
-            val maxSize = LlamaEngine.getMaxContextSize(this).toFloat()
-            if (slider.value > maxSize) slider.value = maxSize
-            slider.valueTo = maxSize
-            slider.value = LlamaEngine.getContextSize(this).toFloat()
-        }
+            if (isMoe && !elasticOn) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_dma_pacing).visibility =
+            if (isHexagonNpu) View.VISIBLE else View.GONE
+        refreshContextPresets()
     }
 
-    /** Models belonging to the family currently shown. */
-    private fun modelsForMode(): List<ModelInfo> =
-        ModelInfo.AVAILABLE_MODELS.filter { it.isImage == imageMode }
+    /** Models belonging to the family currently shown for the active backend. */
+    private fun modelsForMode(): List<ModelInfo> {
+        if (!LlamaEngine.isBackendProbed()) return emptyList()
+        return ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend()).filter { it.isImage == imageMode }
+    }
 
     /** Selected model of the currently shown family, if any. */
     private fun selectedModelForMode(): ModelInfo? {
@@ -224,27 +596,35 @@ class ModelManagerActivity : AppCompatActivity() {
         return if (selected.isImage == imageMode) selected else null
     }
 
+    private fun selectModel(model: ModelInfo) {
+        val previous = LlamaEngine.getSelectedModel(this)
+        if (localApiBusy) {
+            modelAdapter.updateSelection(previous.id)
+            Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (model.id != previous.id) {
+            LlamaEngine.setSelectedModel(this, model.id)
+            lifecycleScope.launch {
+                engine.stopLocalApi()
+                refreshLocalApi()
+            }
+        }
+        updateMemoryBudgetVisibility()
+        refreshImageParameters()
+        val notice = if (LlamaEngine.modelsExist(this, model)) {
+            getString(R.string.model_switched_lazy, model.displayName)
+        } else {
+            getString(R.string.model_not_downloaded_hint)
+        }
+        Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
+    }
+
     private fun setupModelList() {
         modelAdapter = ModelAdapter(
             models = modelsForMode(),
             selectedModelId = selectedModelForMode()?.id ?: "",
-            onModelSelected = { model ->
-                LlamaEngine.setSelectedModel(this, model.id)
-                updateMemoryBudgetVisibility()
-                // Steps are per checkpoint build, so re-read them for the new pick.
-                refreshImageParameters()
-                // Selection is lazy: never unload/load here. Loading happens on
-                // the home page when the user sends a request.
-                if (!LlamaEngine.modelsExist(this, model)) {
-                    Toast.makeText(this, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.model_switched_lazy, model.displayName),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
+            onModelSelected = ::selectModel,
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
@@ -259,6 +639,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // place, so the explicit height freeze is enough.
         recyclerModels.isNestedScrollingEnabled = false
         recyclerModels.setHasFixedSize(false)
+        modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
     }
 
     /** Swap the list content when the language/image switch changes. */
@@ -267,21 +648,7 @@ class ModelManagerActivity : AppCompatActivity() {
         modelAdapter = ModelAdapter(
             models = modelsForMode(),
             selectedModelId = selectedModelForMode()?.id ?: "",
-            onModelSelected = { model ->
-                LlamaEngine.setSelectedModel(this, model.id)
-                updateMemoryBudgetVisibility()
-                // Steps are per checkpoint build, so re-read them for the new pick.
-                refreshImageParameters()
-                if (!LlamaEngine.modelsExist(this, model)) {
-                    Toast.makeText(this, R.string.model_not_downloaded_hint, Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.model_switched_lazy, model.displayName),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            },
+            onModelSelected = ::selectModel,
             onDownload = { model -> requestDownload(model) },
             onPause = { ModelDownloadService.pause(this) },
             onResume = { model -> requestDownload(model) },
@@ -302,8 +669,10 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun readStoredMode(): Boolean = modePrefs().getBoolean(KEY_CONFIG_MODE_IMAGE, false)
 
     /** Shows the groups and list rows that belong to the selected family. */
-    private fun applyMode() {
-        modePrefs().edit().putBoolean(KEY_CONFIG_MODE_IMAGE, imageMode).apply()
+    private fun applyMode(persist: Boolean = true) {
+        if (persist && LlamaEngine.isBackendProbed()) {
+            modePrefs().edit().putBoolean(KEY_CONFIG_MODE_IMAGE, imageMode).apply()
+        }
         findViewById<View>(R.id.group_llm_settings).visibility =
             if (imageMode) View.GONE else View.VISIBLE
         findViewById<View>(R.id.group_image_settings).visibility =
@@ -425,8 +794,11 @@ class ModelManagerActivity : AppCompatActivity() {
         }
 
         // generate_image tool toggle: takes effect when the chat model reloads
-        // (see MainActivity.onResume).
+        // (see MainActivity.onResume). Disabled on non-Hexagon backends where
+        // MOSS-Image checkpoints are unavailable.
         val toolSwitch = findViewById<MaterialSwitch>(R.id.switch_image_tool)
+        val npuSupported = LlamaEngine.getActiveBackend().isHexagonNpu
+        toolSwitch.isEnabled = npuSupported
         toolSwitch.isChecked = LlamaEngine.isImageToolEnabled(this)
         toolSwitch.setOnCheckedChangeListener { _, enabled ->
             LlamaEngine.setImageToolEnabled(this, enabled)
@@ -506,35 +878,39 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun formatCfg(value: Float): String =
         String.format(java.util.Locale.getDefault(), "%.1f", value)
 
-    private fun fractionOf(model: ModelInfo): Float {
-        // Model-owned bytes only, on both sides of the ratio: the shared text
-        // encoder / VAE / tokenizer are excluded from the denominator by
-        // ownNeededBytes() and from the numerator by ownDownloadedBytes().
-        // Mixing in downloadedBytes() (which walks the shared dir too) made the
-        // row read 131% -> clamped to 100% as soon as the 6 GB TE was present.
-        val needed = LlamaEngine.ownNeededBytes(this, model)
-        if (needed <= 0L) return 0f
-        val own = LlamaEngine.ownDownloadedBytes(this, model)
-        return (own.toDouble() / needed.toDouble()).toFloat().coerceIn(0f, 1f)
-    }
-
     private fun refreshStates() {
         val runningId = ModelDownloadController.runningModelId()
-        val running = ModelDownloadController.status.value as? ModelDownloadController.Status.Running
-        val states = modelsForMode().associate { model ->
-            val ui = when {
-                runningId == model.id ->
-                    ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                LlamaEngine.modelsExist(this, model) ->
-                    ModelRowUi(ModelRowState.READY)
-                LlamaEngine.isPartial(this, model) ->
-                    ModelRowUi(ModelRowState.PAUSED, fractionOf(model))
-                else ->
-                    ModelRowUi(ModelRowState.NOT_DOWNLOADED)
-            }.copy(running = LlamaEngine.loadedModelId == model.id)
-            model.id to ui
+        val status = ModelDownloadController.status.value
+        val running = status as? ModelDownloadController.Status.Running
+        val paused = status as? ModelDownloadController.Status.Paused
+        val models = modelsForMode()
+        val loadedId = LlamaEngine.loadedModelId
+        refreshStatesJob?.cancel()
+        refreshStatesJob = lifecycleScope.launch {
+            val states = withContext(Dispatchers.IO) {
+                models.associate { model ->
+                    val ui = when {
+                        runningId == model.id ->
+                            ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
+                        LlamaEngine.modelsExist(this@ModelManagerActivity, model) ->
+                            ModelRowUi(ModelRowState.READY)
+                        else -> {
+                            val progress = LlamaEngine.partialDownloadProgress(this@ModelManagerActivity, model)
+                                ?: paused?.takeIf { it.modelId == model.id }?.progress
+                            if (progress != null) {
+                                ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
+                            } else {
+                                ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                            }
+                        }
+                    }.copy(running = loadedId == model.id)
+                    model.id to ui
+                }
+            }
+            modelAdapter.setStates(states)
         }
-        modelAdapter.setStates(states)
     }
 
     private fun observeDownloads() {
@@ -595,7 +971,8 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ModelDownloadController.busyEvents.collect { busy ->
-                    val running = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == busy.runningModelId }
+                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend())
+                        ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == busy.runningModelId }
                     Toast.makeText(
                         this@ModelManagerActivity,
                         getString(
@@ -614,21 +991,47 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
-        if (LlamaEngine.modelsExist(this, model)) {
-            Toast.makeText(this, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
-            return
-        }
+        lifecycleScope.launch {
+            // Wait until native backend probing finishes so a non-Snapdragon phone
+            // never starts downloading an HTP-tiled bundle before switching to the
+            // standard GGUF repository.
+            LlamaEngine.awaitBackendProbed()
+            val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
+                ?: return@launch
+            val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+                LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
+                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
+            }
+            if (exists && !hasUpdate) {
+                Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingDownloadModelId = model.id
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
+            if (pendingDownloadModelId == null) {
+                pendingDownloadModelId = resolved.id
+                downloadNotificationPrompt.request()
+            }
         }
+    }
 
-        ModelDownloadService.start(this, model.id)
+    private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
+        lifecycleScope.launch {
+            LlamaEngine.awaitBackendProbed()
+            val model = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
+                ?: return@launch
+            val hasUpdate = knownHasUpdate ?: withContext(Dispatchers.IO) {
+                LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model)
+            }
+            val shouldUnload = hasUpdate &&
+                LlamaEngine.loadedModelId == model.id &&
+                engine.state.value is LlamaState.ModelReady
+            if (shouldUnload) {
+                withContext(Dispatchers.IO) {
+                    runCatching { engine.unloadModel() }
+                }
+            }
+            ModelDownloadService.start(this@ModelManagerActivity, modelId)
+        }
     }
 
     private fun confirmDelete(model: ModelInfo) {
@@ -648,9 +1051,10 @@ class ModelManagerActivity : AppCompatActivity() {
                 ModelDownloadService.pause(applicationContext)
                 kotlinx.coroutines.delay(300)
             }
-            // Unload if this is the model currently held by the engine.
-            val selected = LlamaEngine.getSelectedModel(applicationContext)
-            if (selected.id == model.id && engine.state.value is LlamaState.ModelReady) {
+            // Unload if this is the model currently held by the engine
+            // (check loadedModelId, not selectedModelId, because the user may
+            // have lazily switched selection before deleting the loaded model).
+            if (LlamaEngine.loadedModelId == model.id && engine.state.value is LlamaState.ModelReady) {
                 runCatching { engine.unloadModel() }
             }
             val dir = File(LlamaEngine.modelDirFor(applicationContext, model))
@@ -663,6 +1067,8 @@ class ModelManagerActivity : AppCompatActivity() {
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
             withContext(Dispatchers.Main) {
+                val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
+                if (paused?.modelId == model.id) ModelDownloadController.acknowledge()
                 refreshStates()
                 val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
                 Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
@@ -681,14 +1087,36 @@ class ModelManagerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Keep the loaded model on standalone thresholds while Model Manager is
+        // foregrounded in full-screen, or co-resident when in split/multi-window.
+        val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        engine.updateElasticCoResidency(multiWindow)
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
         refreshStates()
     }
 
+    override fun onStop() {
+        super.onStop()
+        // If the user leaves the app directly from Model Manager (Home / recent
+        // apps / another app), MainActivity is already paused and will not get
+        // another pause callback; arm co-resident mode here so elastic shrink runs.
+        if (!isChangingConfigurations && !isFinishing) {
+            engine.updateElasticCoResidency(true)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (downloadNotificationPrompt.awaitingSystemResult) {
+            pendingDownloadModelId?.let { outState.putString(KEY_PENDING_DOWNLOAD_MODEL_ID, it) }
+        }
+    }
+
     companion object {
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
+        private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"
     }
 }

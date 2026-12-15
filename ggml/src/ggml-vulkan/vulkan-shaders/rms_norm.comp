@@ -33,6 +33,9 @@ layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for 
 #define BLOCK_SIZE 512
 
 layout (constant_id = 1) const bool do_multiply = false;
+// false: loop with a runtime count instead of instantiating rms_norm() for fixed counts
+// (avoids Qualcomm Adreno driver miscompilation, upstream llama.cpp #30824).
+layout (constant_id = 2) const bool UNROLL = true;
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
@@ -126,7 +129,7 @@ void main() {
     // instantiate the rms_norm function for several different
     // dimensions, to allow loop unrolling
     uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    if (num_blocks > 32) {
+    if (!UNROLL || num_blocks > 32) {
         rms_norm(num_blocks);
     } else if (num_blocks > 16) {
         rms_norm(32);

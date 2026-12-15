@@ -22,6 +22,19 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd) : n_pos_per_embd
     seq_idx.resize(LLAMA_MAX_SEQ, -1);
 }
 
+void llama_batch_allocr::set_tree_parent(const int8_t * parent_idx, uint8_t n_nodes) {
+    pending_tree_n_nodes = 0;
+    for (int i = 0; i < 8; ++i) {
+        pending_tree_parent[i] = -1;
+    }
+    if (parent_idx != nullptr && n_nodes > 0 && n_nodes <= 8) {
+        pending_tree_n_nodes = n_nodes;
+        for (uint8_t i = 0; i < n_nodes; ++i) {
+            pending_tree_parent[i] = parent_idx[i];
+        }
+    }
+}
+
 bool llama_batch_allocr::init(
         const llama_batch & batch_inp,
         const llama_vocab & vocab,
@@ -30,6 +43,11 @@ bool llama_batch_allocr::init(
         uint32_t n_seq_max,
         bool output_all) {
     clear();
+    if (pending_tree_n_nodes > 0) {
+        tree_n_nodes = pending_tree_n_nodes;
+        std::memcpy(tree_parent, pending_tree_parent, sizeof(tree_parent));
+        pending_tree_n_nodes = 0;
+    }
 
     batch = batch_inp;
 
@@ -676,6 +694,11 @@ void llama_batch_allocr::clear() {
     seq_set_map.clear();
 
     std::fill(seq_idx.begin(), seq_idx.end(), -1);
+
+    tree_n_nodes = 0;
+    for (int i = 0; i < 8; ++i) {
+        tree_parent[i] = -1;
+    }
 }
 
 llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs) {
@@ -765,6 +788,20 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.output       =*/ udata->output.data(),
         /*.data         =*/ std::move(udata),
     };
+
+    if (tree_n_nodes > 0 && n_tokens == tree_n_nodes && res.n_seqs_unq == 1) {
+        bool identity_order = true;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (idxs[i] != (int32_t) i) {
+                identity_order = false;
+                break;
+            }
+        }
+        if (identity_order) {
+            res.n_tree_nodes = tree_n_nodes;
+            std::memcpy(res.tree_parent, tree_parent, sizeof(res.tree_parent));
+        }
+    }
 
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);

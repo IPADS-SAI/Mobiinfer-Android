@@ -62,25 +62,6 @@ static bool can_reuse_kq_mask(
 
 // impl
 
-static ggml_tensor * ggml_mul_mat_aux(
-        ggml_context * ctx,
-        ggml_tensor * cur,
-        ggml_tensor * rot) {
-    const auto n = rot->ne[0];
-
-    ggml_tensor * res;
-
-    if (!ggml_is_contiguous(cur)) {
-        res = ggml_cont_2d   (ctx, cur, n, ggml_nelements(cur)/n);
-    } else {
-        res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n);
-    }
-    res = ggml_mul_mat   (ctx, rot, res);
-    ggml_mul_mat_set_hint(res, GGML_HINT_SRC0_IS_HADAMARD);
-    res = ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
-
-    return res;
-}
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token) {
@@ -124,9 +105,9 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     //       for now, we assume that the hidden state is always provided as an embedding
     //       ref: https://github.com/ggml-org/llama.cpp/pull/23643
     if (ubatch->embd) {
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(n_embd_h == h->ne[0]);
 
-        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+        ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd_h*ggml_element_size(h));
     }
 }
 
@@ -136,6 +117,52 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);
+
+    return res;
+}
+
+void llm_graph_input_aux::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(aux);
+    GGML_ASSERT(host);
+    GGML_ASSERT(n_seqs == ubatch->n_seqs_unq);
+    GGML_ASSERT(aux->ne[0] == n_embd);
+    GGML_ASSERT(aux->ne[1] == (int64_t) n_rows*n_seqs);
+
+    const size_t seq_bytes = (size_t) n_rows*n_embd*sizeof(float);
+
+    // copy each sequence's block from its seq-major slot in the host buffer into the graph rows,
+    // ordered by ubatch.seq_id_unq (same order the extraction side uses).
+    //
+    // With a unified KV cache the ubatch can legally contain seq_id values above cparams.n_seq_max
+    // (the host buffer capacity), and a sequence may have no uploaded rows at all. Validate the
+    // index against both bounds BEFORE forming the address; write zeros for anything not valid so
+    // the graph rows are deterministic and no host memory outside aux_hidden is read.
+    std::vector<float> zeros(seq_bytes/sizeof(float), 0.0f);
+    for (uint32_t s = 0; s < ubatch->n_seqs_unq; ++s) {
+        const llama_seq_id seq_id = ubatch->seq_id_unq[s];
+        const bool in_range = seq_id >= 0 && (uint32_t) seq_id < n_seq_max;
+        const bool uploaded = in_range && valid != nullptr && valid[seq_id] != 0;
+
+        if (uploaded) {
+            ggml_backend_tensor_set(aux, host + (int64_t) seq_id*(n_rows*n_embd),
+                    (size_t) s*seq_bytes, seq_bytes);
+        } else {
+            ggml_backend_tensor_set(aux, zeros.data(), (size_t) s*seq_bytes, seq_bytes);
+        }
+    }
+}
+
+bool llm_graph_input_aux::can_reuse(const llm_graph_params & params) {
+    bool res = true;
+
+    // a different number of rows, capacity, validity bitmap or host buffer needs a rebuild
+    res &= params.aux_rows      == n_rows;
+    res &= params.aux_hidden    == host;
+    res &= params.aux_n_seq_max == n_seq_max;
+    res &= params.aux_valid     == valid;
+
+    // one n_rows block per unique sequence in the ubatch
+    res &= aux != nullptr && aux->ne[1] == (int64_t) n_rows*params.ubatch.n_seqs_unq;
 
     return res;
 }
@@ -532,7 +559,9 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams);
+    if (self_kq_mask && self_kq_mask->buffer) {
+        res &= can_reuse_kq_mask(self_kq_mask, mctx, params.ubatch, params.cparams);
+    }
 
     return res;
 }
@@ -591,7 +620,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
         mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
 
-        mctx->get_base()->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        // KV-only injection allocates the indices without an attention mask.
+        if (self_kq_mask && self_kq_mask->buffer) {
+            mctx->get_base()->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -599,7 +631,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
         mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
 
-        mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
+        // KV-only injection allocates the indices without an attention mask.
+        if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
+            mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
+        }
     }
 
     if (self_k_rot) {
@@ -631,7 +666,9 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-        res &= can_reuse_kq_mask(self_kq_mask, mctx->get_base(), params.ubatch, params.cparams);
+        if (self_kq_mask && self_kq_mask->buffer) {
+            res &= can_reuse_kq_mask(self_kq_mask, mctx->get_base(), params.ubatch, params.cparams);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -639,7 +676,9 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
         res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-        res &= can_reuse_kq_mask(self_kq_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+        if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
+            res &= can_reuse_kq_mask(self_kq_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+        }
     }
 
     return res;
@@ -914,6 +953,17 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_aux_logits  = nullptr;
+    t_aux_top_k_ids  = nullptr;
+    t_aux_top_k_vals = nullptr;
+    t_dflash_sel_cand  = nullptr;
+    t_dflash_sel_unary = nullptr;
+    t_dflash_sel_gate  = nullptr;
+    dflash_sel_pos_offset  = 0;
+    dflash_sel_block_size  = 0;
+    dflash_sel_logit_scale = 0.0f;
+    t_dspark_sl_tokens = nullptr;
+    t_dspark_sl_logits = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_pre_norm  = nullptr;
@@ -927,6 +977,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
 
     params = {};
+    mem_storage_gen = 0;
 
     inputs.clear();
 
@@ -952,6 +1003,30 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    if (t_aux_logits != nullptr) {
+        ggml_set_output(t_aux_logits);
+    }
+    if (t_aux_top_k_ids != nullptr) {
+        ggml_set_output(t_aux_top_k_ids);
+    }
+    if (t_aux_top_k_vals != nullptr) {
+        ggml_set_output(t_aux_top_k_vals);
+    }
+    if (t_dflash_sel_cand != nullptr) {
+        ggml_set_output(t_dflash_sel_cand);
+    }
+    if (t_dflash_sel_unary != nullptr) {
+        ggml_set_output(t_dflash_sel_unary);
+    }
+    if (t_dflash_sel_gate != nullptr) {
+        ggml_set_output(t_dflash_sel_gate);
+    }
+    if (t_dspark_sl_tokens != nullptr) {
+        ggml_set_output(t_dspark_sl_tokens);
+    }
+    if (t_dspark_sl_logits != nullptr) {
+        ggml_set_output(t_dspark_sl_logits);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -1002,6 +1077,16 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
         return false;
     }
 
+    const uint64_t cur_gen = params.mctx ? params.mctx->get_storage_gen() : 0;
+    if (mem_storage_gen != cur_gen) {
+        if (debug > 1) {
+            LLAMA_LOG_DEBUG("%s: cannot reuse graph due to memory storage generation change (%llu != %llu)\n",
+                    __func__, (unsigned long long) mem_storage_gen, (unsigned long long) cur_gen);
+        }
+
+        return false;
+    }
+
     if (debug > 1) {
         LLAMA_LOG_DEBUG("%s: checking compatibility of %d inputs:\n", __func__, (int) inputs.size());
     }
@@ -1032,6 +1117,7 @@ llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
 
 void llm_graph_result::set_params(const llm_graph_params & params) {
     this->params = params;
+    this->mem_storage_gen = params.mctx ? params.mctx->get_storage_gen() : 0;
 }
 
 //
@@ -1069,6 +1155,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     n_tokens         (ubatch.n_tokens),
     n_outputs        (params.n_outputs),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
+    n_aux_rows       (params.aux_rows),
+    n_aux_total      ((int64_t) params.aux_rows*ubatch.n_seqs_unq),
+    aux_hidden       (params.aux_hidden),
+    aux_n_seq_max    (params.aux_n_seq_max),
+    aux_valid        (params.aux_valid),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
     sched            (params.sched),
@@ -1091,6 +1182,14 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
     }
+}
+
+bool llm_graph_context::use_moe_decode_window(const ggml_tensor * cur) const {
+    if (!moe_slots || moe_slots->decode_window() <= 0) {
+        return false;
+    }
+    const int64_t n_rows = cur ? cur->ne[1] : n_tokens;
+    return n_rows <= moe_slots->window_max_rows();
 }
 
 ggml_tensor * llm_graph_context::build_cvec(
@@ -1435,6 +1534,110 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+// Predict future layers from the current router input. The slot manager uses
+// these predictions only for I/O; actual routing still uses each layer's gate.
+// When cur_gate_inp is provided and at least one lookahead router runs on the
+// same router_input, we emit cur_gate_inp and the lookahead router matmuls
+// back-to-back before TOP_K so HTP fuse_mul_mat_nx merges all router projections
+// into a single MUL_MAT_NX op, returning the precomputed current-layer logits.
+ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp) {
+    ggml_tensor * lookahead_next = nullptr;
+    ggml_tensor * cur_logits     = nullptr;
+    const bool cur_layer_dsp_fastpath =
+        moe_slots && (moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
+                      moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
+    if (!cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
+        ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
+        const int horizon = moe_slots->lookahead_horizon();
+        bool all_targets_fastpath = true;
+        std::vector<ggml_tensor *> pf_weights;
+        pf_weights.reserve((size_t) horizon);
+        for (int k = 1; k <= horizon && il + k < end_layer; ++k) {
+            if (model.layers[il + k].ffn_gate_inp == nullptr) {
+                break;
+            }
+            if (moe_slots->layer_dsp_slot_table(il + k, (int) ubatch.n_tokens) == nullptr &&
+                !moe_slots->layer_dsp_stage2_eligible(il + k, (int) ubatch.n_tokens)) {
+                all_targets_fastpath = false;
+            }
+            pf_weights.push_back(model.layers[il + k].ffn_gate_inp);
+        }
+        if (all_targets_fastpath) {
+            pf_weights.clear();
+        }
+        if (!pf_weights.empty()) {
+            if (cur_gate_inp != nullptr) {
+                cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                cb(cur_logits, "ffn_moe_logits", il);
+                ggml_build_forward_expand(gf, cur_logits);
+            }
+            std::vector<ggml_tensor *> pf_logits;
+            pf_logits.reserve(pf_weights.size());
+            for (ggml_tensor * w : pf_weights) {
+                ggml_tensor * prefetch_router_logits = build_lora_mm(w, router_input);
+                cb(prefetch_router_logits, "prefetch_router_logits", il);
+                ggml_build_forward_expand(gf, prefetch_router_logits);
+                pf_logits.push_back(prefetch_router_logits);
+            }
+            const int pf_depth = moe_slots->lookahead_prefetch_depth();
+            std::vector<ggml_tensor *> preds;
+            preds.reserve(pf_logits.size());
+            for (ggml_tensor * prefetch_router_logits : pf_logits) {
+                ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
+                    ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
+                    : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
+                cb(top, "prefetch_topk", il);
+                ggml_build_forward_expand(gf, top);
+                preds.push_back(top);
+            }
+            lookahead_next = preds[0];
+            for (size_t i = 1; i < preds.size(); ++i) {
+                lookahead_next = ggml_cont(ctx0, ggml_concat(ctx0, lookahead_next, preds[i], 0));
+                cb(lookahead_next, "prefetch_topk_cat", il);
+                ggml_build_forward_expand(gf, lookahead_next);
+            }
+        }
+    } else if (moe_slots && moe_slots->prefill_prefetch_enabled() &&
+               ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
+               il + 1 < end_layer - 1 && model.layers[il + 1].ffn_gate_inp != nullptr) {
+        const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+        const bool use_all =
+            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows) &&
+            (moe_slots->prefill_cache_warmed() || ubatch.n_tokens >= 768);
+        if (!use_all) {
+            if (cur_gate_inp != nullptr) {
+                cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                cb(cur_logits, "ffn_moe_logits", il);
+                ggml_build_forward_expand(gf, cur_logits);
+            }
+            ggml_tensor * prefetch_router_logits =
+                build_lora_mm(model.layers[il + 1].ffn_gate_inp, router_input);
+            cb(prefetch_router_logits, "prefill_pf_logits", il);
+            ggml_build_forward_expand(gf, prefetch_router_logits);
+            const char * env_pf_topk = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
+            const int pf_k_raw = (env_pf_topk && *env_pf_topk && std::atoi(env_pf_topk) > 0)
+                ? std::atoi(env_pf_topk)
+                : (int) model.hparams.n_expert_used + 4;
+            // For short prompts (<128 tokens), avoid rank 9..12 false-positive inflation
+            // by keeping exact top-(n_expert_used) per token. Long prompts (>=128) unchanged.
+            const int pf_k_eff = (ubatch.n_tokens < 128 && pf_k_raw > (int) model.hparams.n_expert_used)
+                ? (int) model.hparams.n_expert_used
+                : pf_k_raw;
+            const int pf_k = std::min<int>((int) model.hparams.n_expert, pf_k_eff);
+            ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k > 0 && pf_k <= 32)
+                ? ggml_top_k(ctx0, prefetch_router_logits, pf_k)
+                : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));
+            cb(top, "prefill_pf_topk", il);
+            ggml_build_forward_expand(gf, top);
+            lookahead_next = top;
+        }
+    }
+    if (moe_slots) {
+        moe_slots->set_lookahead_pred(lookahead_next);
+    }
+    return cur_logits;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -1583,9 +1786,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // select experts
-    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-    cb(selected_experts->src[0], "ffn_moe_argsort", il);
-    cb(selected_experts, "ffn_moe_topk", il);
+    ggml_tensor * selected_experts = nullptr;
+    if (n_expert == 256 && n_expert_used > 0 && n_expert_used <= 16) {
+        selected_experts = ggml_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        cb(selected_experts, "ffn_moe_topk", il);
+    } else {
+        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        cb(selected_experts, "ffn_moe_topk", il);
+    }
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
@@ -1630,39 +1839,66 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    const bool use_slots = moe_slots && moe_slots->uses_layer(il);
+    const bool layer_decode_window = use_moe_decode_window(cur);
+    const bool split_experts = use_slots && layer_decode_window && moe_slots->matmul_split() > 0 &&
+        type_op == LLM_FFN_SILU &&
+        !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
+        !up_exps_b && !gate_exps_b && !down_exps_b &&
+        !up_exps_s && !gate_exps_s && !down_exps_s &&
+        n_expert_used > moe_slots->matmul_split();
+    const bool prefill_split_overlap = use_slots && !layer_decode_window &&
+        moe_slots->prefill_split_overlap_enabled() &&
+        n_tokens > moe_slots->lookahead_prefetch_max_rows() &&
+        type_op == LLM_FFN_SILU && !weight_before_ffn && !gate_up_exps &&
+        up_exps && gate_exps && down_exps &&
+        !up_exps_b && !gate_exps_b && !down_exps_b &&
+        !up_exps_s && !gate_exps_s && !down_exps_s;
     ggml_tensor * selected_experts_mm = selected_experts;
-    if (moe_slots && moe_slots->uses_layer(il)) {
-        selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il);
-        cb(selected_experts_mm, "ffn_moe_slots", il);
+    ggml_tensor * prefill_ids_a = nullptr;
+    if (prefill_split_overlap) {
+        prefill_ids_a = moe_slots->build_prefill_phase_a(ctx0, selected_experts, il);
+        cb(prefill_ids_a, "ffn_moe_slots_a", il);
+        // Identity slot mapping in prefill 2-bank mode: down_exps uses full selected_experts directly
+        // after Phase B has ensured every requested expert of layer `il` is resident.
+        selected_experts_mm = selected_experts;
+    } else if (use_slots) {
+        ggml_tensor * dsp_slot_table = (layer_decode_window && !split_experts)
+            ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
+            : nullptr;
+        if (dsp_slot_table != nullptr) {
+            // Zero-CPU-split DSP fast-path for all-resident layers: translate top-k
+            // expert IDs directly on HTP0 via I32->I32 GGML_OP_GET_ROWS.
+            moe_slots->set_lookahead_pred(nullptr);
+            ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts)
+                ? ggml_reshape_1d(ctx0, selected_experts, n_expert_used * n_tokens)
+                : ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected_experts), n_expert_used * n_tokens);
+            ggml_tensor * mapped = ggml_get_rows(ctx0, dsp_slot_table, flat_ids);
+            selected_experts_mm = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens);
+            cb(selected_experts_mm, "ffn_moe_slots_dsp", il);
+        } else if (layer_decode_window && !split_experts &&
+                   moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens)) {
+            // Stage-2 DSP slot-map for partial-resident layers (W < n_expert):
+            // translate top-k expert IDs via HTP_OP_MOE_MAP_SLOTS on HTP0,
+            // bailing out to CPU only on an actual expert miss and resuming
+            // directly at MUL_MAT_ID with zero recomputation.
+            moe_slots->set_lookahead_pred(nullptr);
+            ggml_tensor * ids_in = ggml_is_contiguous(selected_experts)
+                ? selected_experts
+                : ggml_cont(ctx0, selected_experts);
+            selected_experts_mm = moe_slots->build_stage2_slot_ids_tensor(ctx0, ids_in, il);
+            cb(selected_experts_mm, "ffn_moe_slots_dsp2", il);
+        } else {
+            selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
+            cb(selected_experts_mm, "ffn_moe_slots", il);
+        }
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
-    // ── A2：把 MoE 拆成两段，让「已驻留专家」的计算盖住「缺失专家」的读取 ──
-    //
-    // 结构（Metal 按 split 提交，所以这个顺序天然产生重叠）：
-    //   MTL0: [位置 0..split_at) 的 gate/up → swiglu → down    ← 提交后立刻开算
-    //   CPU : phase B 节点 —— 读那些被延后的缺失专家              ← 与上面的 GPU 重叠
-    //   MTL0: [位置 split_at..8) 同样的链
-    //   MTL0: concat 回原顺序 → 加权 → 求和
-    //
-    // 只拆 ids、不拆 weights：weights 是 [1, n_expert_used, n_tokens]，expert 维
-    // 与 token 维的步长交错，切出来是非连续视图（ggml 会断言）。concat 回原顺序后
-    // 再整体加权，求和顺序与不拆完全一致 —— 输出可逐字节校验。
-    //
-    // 只在「没有 bias / 没有 per-expert scale / 没有合并 gate_up」时启用，
-    // 其它情况回退到原路径。
-    // 只在 **decode 阶段**启用，用引擎既有的 `moe_decode_phase`（图缓存 key 的一部分）
-    // 而不是自己判断 n_tokens —— prefill 与 decode 本来就不必走同一套逻辑：
-    //   - prefill 是带宽受限（93% 时间在读），重叠延迟没有意义，反而多一次 matmul
-    //   - prefill 走 mul_mm_id，它的 map0 kernel 只对特定 ne20 预编译
-    //     （实测 ne20=7/5 编译失败），decode 走 mul_mv_id 没这个限制
-    if (moe_decode_phase &&
-        moe_slots && moe_slots->uses_layer(il) && moe_slots->matmul_split() > 0 &&
-        !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
-        !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s &&
-        (int) n_expert_used > moe_slots->matmul_split()) {
+    // Phase B can load its remaining experts once phase A has submitted its matmuls.
+    // Concatenate in router rank order before applying weights and reducing.
+    if (split_experts) {
         const int split_at = (int) n_expert_used - moe_slots->matmul_split();
         auto slice_ids = [&](ggml_tensor * t, int lo, int hi) {
             return ggml_view_2d(ctx0, t, hi - lo, n_tokens, t->nb[1], (size_t) lo * t->nb[0]);
@@ -1737,6 +1973,31 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_gate", il);
         up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
         cb(up, "ffn_moe_up", il);
+    } else if (prefill_split_overlap) {
+        // Intra-layer prefill overlap: Phase A launches up+gate (MUL_MAT_ID_NX) immediately on
+        // experts already resident in Bank[il % 2] while the I/O worker finishes loading remaining
+        // experts + misses in parallel. Phase B scatters remaining rows in-place into up_a/gate_a.
+        ggml_tensor * gate_a = build_lora_mm_id(gate_exps, cur, prefill_ids_a);
+        gate_a->op_params[0] = 1;
+        cb(gate_a, "ffn_moe_gate_a", il);
+
+        ggml_tensor * up_a = build_lora_mm_id(up_exps, cur, prefill_ids_a);
+        up_a->op_params[0] = 1;
+        cb(up_a, "ffn_moe_up_a", il);
+
+        ggml_build_forward_expand(gf, gate_a);
+        ggml_build_forward_expand(gf, up_a);
+
+        // 4-byte dependency view avoids copying the 16 MB gate_a tensor across HTP0->CPU split boundary.
+        ggml_tensor * gate_a_dep = ggml_view_1d(ctx0, gate_a, 1, 0);
+        ggml_tensor * ids_b = moe_slots->build_prefill_phase_b(ctx0, prefill_ids_a, gate_a_dep, il);
+        cb(ids_b, "ffn_moe_slots_b", il);
+
+        up = ggml_mul_mat_id_inplace(ctx0, up_exps, cur, ids_b, up_a);
+        cb(up, "ffn_moe_up", il);
+
+        cur = ggml_mul_mat_id_inplace(ctx0, gate_exps, cur, ids_b, gate_a);
+        cb(cur, "ffn_moe_gate", il);
     } else {
         // separate gate and up path
         up = build_lora_mm_id(up_exps, cur, selected_experts_mm); // [n_ff, n_expert_used, n_tokens]
@@ -1999,6 +2260,25 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
     // make sure the produced embeddings are immediately materialized in the ggml graph
     // ref: https://github.com/ggml-org/llama.cpp/pull/18599
     ggml_build_forward_expand(gf, cur);
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_aux() const {
+    GGML_ASSERT(n_aux_rows > 0 && n_aux_total > 0);
+    GGML_ASSERT(aux_hidden != nullptr);
+    GGML_ASSERT(ubatch.n_seqs_unq > 0);
+
+    auto inp = std::make_unique<llm_graph_input_aux>(n_embd, (uint32_t) n_aux_rows, ubatch.n_seqs_unq,
+            aux_hidden, aux_n_seq_max, aux_valid);
+
+    auto & cur = inp->aux;
+
+    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_aux_total);
+    ggml_set_input(cur);
+    ggml_format_name(cur, "inp_aux_%d", (int) n_aux_rows);
+
+    res->add_input(std::move(inp));
 
     return cur;
 }
@@ -2408,12 +2688,12 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot) {
-        q_cur = ggml_mul_mat_aux(ctx0, q_cur, inp->self_k_rot);
-        k_cur = ggml_mul_mat_aux(ctx0, k_cur, inp->self_k_rot);
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot);
     }
 
     if (inp->self_v_rot) {
-        v_cur = ggml_mul_mat_aux(ctx0, v_cur, inp->self_v_rot);
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot);
     }
 
     // these nodes are added to the graph together so that they are not reordered
@@ -2444,7 +2724,7 @@ ggml_tensor * llm_graph_context::build_attn(
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {
-        cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot);
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot);
     }
 
     if (wo) {
@@ -2649,14 +2929,14 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * v_rot = is_swa ? inp->self_v_rot_swa : inp->self_v_rot;
 
     if (k_rot) {
-        q_cur = ggml_mul_mat_aux(ctx0, q_cur, k_rot);
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
         if (k_cur) {
-            k_cur = ggml_mul_mat_aux(ctx0, k_cur, k_rot);
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
         }
     }
     if (v_rot) {
         if (v_cur) {
-            v_cur = ggml_mul_mat_aux(ctx0, v_cur, v_rot);
+            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
         }
     }
 
@@ -2699,7 +2979,7 @@ ggml_tensor * llm_graph_context::build_attn(
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
-        cur = ggml_mul_mat_aux(ctx0, cur, v_rot);
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     }
 
     if (wo) {
@@ -2859,7 +3139,10 @@ ggml_tensor * llm_graph_context::build_rs(
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
     // {state_size, rs_size} -> {state_size, n_seqs}
     ggml_tensor * output_states = get_state_rows(ctx0, states, state_copy_main);
-    ggml_build_forward_expand(gf, output_states);
+    const bool direct_fp16_snap = cparams.n_rs_seq > 0 && rs_size == 1 && n_seqs == 1 && s->ne[1] == (int64_t) rs_size;
+    if (!direct_fp16_snap) {
+        ggml_build_forward_expand(gf, output_states);
+    }
 
     // copy extra states which won't be changed further (between n_seqs and n_rs)
     ggml_tensor * states_extra = ggml_get_rows(ctx0, states, state_copy_extra);

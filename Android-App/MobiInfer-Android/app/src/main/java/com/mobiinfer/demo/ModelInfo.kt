@@ -1,6 +1,51 @@
 package com.mobiinfer.demo
 
 import android.content.Context
+import java.io.File
+
+/** Active inference accelerator selected at native backend init time. */
+enum class RuntimeBackend {
+    NPU_HEXAGON,
+    GPU_VULKAN,
+    CPU;
+
+    val isHexagonNpu: Boolean
+        get() = this == NPU_HEXAGON
+
+    companion object {
+        fun fromNativeCode(code: String?): RuntimeBackend = when (code?.uppercase()) {
+            "NPU_HEXAGON" -> NPU_HEXAGON
+            "GPU_VULKAN" -> GPU_VULKAN
+            else -> CPU
+        }
+    }
+}
+
+/**
+ * Un-tiled standard GGUF repository paired with a Hexagon-tiled NPU bundle.
+ *
+ * On devices without a Qualcomm Snapdragon Hexagon NPU (`HTP0`), [ModelInfo]
+ * resolves to this variant so the downloader pulls standard un-tiled weights
+ * usable by the mobile Vulkan GPU or ARM CPU backend instead of HTP-tiled
+ * expert packs.
+ */
+data class StandardWeightVariant(
+    val msRepo: String,
+    val hfRepo: String? = null,
+    val msBranch: String = "master",
+    val hfBranch: String = "main",
+    val ggufFileName: String,
+    val ggufBytes: Long? = null,
+    val ggufMd5: String? = null,
+    val mmprojFileName: String? = null,
+    val mmprojBytes: Long? = null,
+    val mmprojMd5: String? = null,
+    val totalBytes: Long = 0L,
+    val bundleManifestFile: String? = null,
+    val displayNameGpu: String? = null,
+    val displayNameCpu: String? = null,
+    val descriptionResName: String? = null,
+)
 
 /**
  * Metadata for a downloadable MiniCPM-V variant.
@@ -70,13 +115,39 @@ data class ModelInfo(
     /** Number of tiled expert layer files (`layer_NNN.bin`) in [expertsDirectory]. */
     val expertsLayerCount: Int = 40,
     /**
+     * Optional SHA-256 of `<expertsDirectory>/manifest.json` for bundles whose
+     * on-disk expert format changed in place under the same [id] (e.g. Qwen4
+     * Q3_K non-compact -> Q3_K Compact). When local files are complete and still
+     * runnable, a mismatch flags the row as update-available so existing users
+     * can keep running, delete cleanly, or tap Update to overwrite only the
+     * changed expert files while reusing matching dense/draft files.
+     */
+    val expertsManifestSha256: String? = null,
+    /**
      * On-disk name of the DSpark draft GGUF inside a bundle, relative to the
      * per-model directory. Bundle payloads are enumerated by [bundleManifestFile],
      * so this is only used to include the draft in the "is the model complete"
      * check ([LlamaEngine.modelsExist]) - without it a missing draft would be
      * silently treated as a complete download.
+     *
+     * It must also stay in sync with the bundle's checksum manifest: a bundle
+     * whose manifest lists a draft the app does not name here would still
+     * report "complete" while the engine silently falls back to autoregressive
+     * decoding.
      */
     val draftFileName: String? = null,
+    /**
+     * Optional SHA-256 of [draftFileName] inside a bundle. When an already-
+     * downloaded bundle's draft is updated upstream without changing
+     * [expertsManifestSha256], a mismatch flags the row as update-available so
+     * existing users can tap Update to overwrite only the ~234 MB draft while
+     * reusing matching dense weights and expert layers.
+     */
+    val draftSha256: String? = null,
+    /** Lets existing bundles continue running while a replacement draft is downloaded. */
+    val draftOptionalForInference: Boolean = false,
+    /** Checksum for a draft uploaded separately from the bundle manifest. */
+    val supplementalDraftSha256: String? = null,
     /**
      * Size in bytes of the payload the downloader cannot count from
      * [ggufBytes] / [mmprojBytes] / [extraFileBytes] (bundle models, whose
@@ -123,8 +194,96 @@ data class ModelInfo(
      * Default CFG scale for a text-to-image checkpoint. Null keeps the
      * app-wide default.
      */
-    val defaultCfg: Float? = null
+    val defaultCfg: Float? = null,
+    /**
+     * Optional standard un-tiled GGUF variant for non-Snapdragon devices
+     * (mobile Vulkan GPU / ARM CPU fallback).
+     */
+    val standardVariant: StandardWeightVariant? = null,
+    /**
+     * Optional on-disk subdirectory override under `files/models/`. Null uses
+     * [id]. Standard un-tiled variants use `${id}-std` so toggling backends on
+     * a developer device never collides with an existing HTP-tiled bundle.
+     */
+    val storageDirName: String? = null,
 ) {
+    /** Effective subdirectory name under `files/models/`. */
+    val effectiveDirName: String
+        get() = storageDirName ?: id
+
+    /** True when this model can run on [backend] (either natively or via [standardVariant]). */
+    fun isSupportedOn(backend: RuntimeBackend): Boolean {
+        if (backend.isHexagonNpu) return true
+        if (isImage) return false
+        return expertsDirectory == null || standardVariant != null
+    }
+
+    /**
+     * Returns the variant of this model appropriate for [backend].
+     *
+     * On Snapdragon Hexagon NPU devices (`NPU_HEXAGON`) this returns `this`
+     * unchanged. On non-Snapdragon devices (`GPU_VULKAN` / `CPU`), models with
+     * a [standardVariant] automatically switch to their un-tiled GGUF repo and
+     * drop HTP-only `expertsDirectory` / `draftFileName` requirements.
+     */
+    fun resolvedForBackend(backend: RuntimeBackend): ModelInfo {
+        if (backend.isHexagonNpu) return this
+        val std = standardVariant
+        if (std != null) {
+            val resolvedName = when (backend) {
+                RuntimeBackend.GPU_VULKAN -> std.displayNameGpu
+                    ?: displayName.replace(", NPU)", ", GPU)")
+                RuntimeBackend.CPU -> std.displayNameCpu
+                    ?: displayName.replace(", NPU)", ", CPU)")
+                RuntimeBackend.NPU_HEXAGON -> displayName
+            }
+            return copy(
+                displayName = resolvedName,
+                descriptionResName = std.descriptionResName ?: descriptionResName,
+                ggufFileName = std.ggufFileName,
+                mmprojFileName = std.mmprojFileName,
+                hfRepo = std.hfRepo,
+                msRepo = std.msRepo,
+                hfBranch = std.hfBranch,
+                msBranch = std.msBranch,
+                ggufRemoteName = null,
+                mmprojRemoteName = null,
+                directGgufUrl = null,
+                directMmprojUrl = null,
+                ggufMd5 = std.ggufMd5,
+                mmprojMd5 = std.mmprojMd5,
+                ggufBytes = std.ggufBytes,
+                mmprojBytes = std.mmprojBytes,
+                expertsDirectory = null,
+                expertsLayerCount = 0,
+                expertsManifestSha256 = null,
+                draftFileName = null,
+                draftSha256 = null,
+                draftOptionalForInference = false,
+                supplementalDraftSha256 = null,
+                totalBytes = if (std.totalBytes > 0L) std.totalBytes else (std.ggufBytes ?: 0L) + (std.mmprojBytes ?: 0L),
+                bundleManifestFile = std.bundleManifestFile,
+                storageDirName = "${id}-std",
+            )
+        }
+        if (expertsDirectory == null && !isImage) {
+            val tag = if (backend == RuntimeBackend.GPU_VULKAN) "GPU" else "CPU"
+            val labeledName = if (displayName.endsWith(")")) {
+                displayName.dropLast(1) + ", $tag)"
+            } else {
+                "$displayName ($tag)"
+            }
+            return copy(displayName = labeledName)
+        }
+        return this
+    }
+    internal fun missingRequiredDraftFile(bundle: File): File? {
+        val name = draftFileName ?: return null
+        if (draftOptionalForInference) return null
+        val draft = File(bundle, name)
+        return draft.takeUnless { it.isFile && it.canRead() && it.length() > 0 }
+    }
+
     /** True for text-only models that have no vision projector. */
     val isTextOnly: Boolean
         get() = mmprojFileName == null && acousticFileName == null
@@ -146,11 +305,54 @@ data class ModelInfo(
         get() = id == "minicpm-v-4_7"
 
     /**
+     * True for 75% GDN linear-attention + 25% full-attention hybrid architectures
+     * (Qwen4 / Qwen3.5 / Sage / MiniCPM-4.7 Q2_K), which keep recurrent state
+     * fixed regardless of context length and only grow KV across 10 layers
+     * (~20 KiB/tok F16, ~10.6 KiB/tok Q8_0), making 16K–32K viable on mobile RAM.
+     */
+    val isHybridGdn: Boolean
+        get() = id == "qwen4-35b-a3b-q2k" ||
+            id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q4k" ||
+            id == "qwen35-35b-a3b" ||
+            id == "qwen35-35b-a3b-q2k" ||
+            id == "qwen35-35b-a3b-q3km" ||
+            id == "sage-a1.5" ||
+            id == "q2k-full"
+
+    /**
+     * True for Qwen4-35B-A3B and Qwen3.5-35B-A3B variants (256K–1M native context,
+     * 10 full-attention layers), which safely unlock 64K–128K with mandatory
+     * on-demand paged KV (~4–5 MiB startup) + Q8_0 KV compression.
+     */
+    val supportsUltraLongContext: Boolean
+        get() = id == "qwen4-35b-a3b-q2k" ||
+            id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q4k" ||
+            id == "qwen35-35b-a3b" ||
+            id == "qwen35-35b-a3b-q2k" ||
+            id == "qwen35-35b-a3b-q3km"
+
+    /** Maximum context length supported by this model in the Android app. */
+    val maxContextSize: Int
+        get() = when {
+            id == "minicpm-v-4_7" -> LlamaEngine.DEFAULT_CONTEXT_SIZE
+            supportsUltraLongContext -> LlamaEngine.MAX_ULTRA_LONG_CONTEXT_SIZE
+            isHybridGdn -> LlamaEngine.MAX_LONG_CONTEXT_SIZE
+            else -> LlamaEngine.MAX_CONTEXT_SIZE
+        }
+
+    /**
      * Models whose bundled chat template actually consumes `enable_thinking`.
      * Qwen3-VL-4B-Instruct's template does not expose this switch.
      */
     val supportsThinking: Boolean
-        get() = id == "qwen35-35b-a3b" ||
+        get() = id == "qwen4-35b-a3b-q2k" ||
+            id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q4k" ||
+            id == "qwen35-35b-a3b" ||
+            id == "qwen35-35b-a3b-q2k" ||
+            id == "qwen35-35b-a3b-q3km" ||
             id == "sage-a1.5" ||
             id == "qwen3-30b-a3b" ||
             id == "minicpm-v-4_7"
@@ -220,11 +422,98 @@ data class ModelInfo(
         const val DEFAULT_IMAGE_MODEL_ID = "sd-moss-image-q4"
 
         // This NPU branch ships the Qwen3-VL-4B demo model plus the Hexagon
-        // MoE bundles (MiniCPM-V 4.7, Qwen3.5-35B-A3B, Sage-A1.5, Qwen3-30B-A3B).
-        // The upstream demo's other variants (V-4, V-4.6, MiniCPM5-1B/2B,
-        // VoxCPM2) are intentionally not offered here.
+        // MoE bundles (Qwen4-35B-A3B, MiniCPM-V 4.7, Qwen3.5-35B-A3B,
+        // Sage-A1.5, Qwen3-30B-A3B). The upstream demo's other variants
+        // (V-4, V-4.6, MiniCPM5-1B/2B, VoxCPM2) are intentionally omitted.
         val AVAILABLE_MODELS = listOf(
-            // MiniCPM-V 4.7 is the default and appears first in every selector.
+            // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-Q4_0 dense, DFlash2
+            // SL80K_v22 Q4_0 draft; rescues Fast-LES-v6 HumanEval +12.81 pp,
+            // WT2 PPL 12.74 -> 9.09, zh_qa +30.7%). Default selection for new
+            // Snapdragon installs (~25.0 GB).
+            ModelInfo(
+                id = "qwen4-35b-a3b-q2k",
+                displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
+                descriptionResName = "model_desc_qwen4_q2k",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "fb4847281fa61af03bfb8003c1b3900e20f6d5375eaca2f7996d557a1049dc3e",
+                totalBytes = 25_015_114_132L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
+                standardVariant = StandardWeightVariant(
+                    msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-q2k",
+                    ggufFileName = "Qwen4-35B-A3B-Q2_K.gguf",
+                    ggufBytes = 23_787_228_384L,
+                    ggufMd5 = "fbdb0e4170eaae36177d1a0267c01c13",
+                    totalBytes = 23_787_228_384L,
+                    displayNameGpu = "Qwen4-35B-A3B (Q2_K, GPU)",
+                    displayNameCpu = "Qwen4-35B-A3B (Q2_K, CPU)",
+                    descriptionResName = "model_desc_qwen4_q2k_std",
+                )
+            ),
+            // Qwen4-35B-A3B Q3_K Compact v2 tier (Q4_K_M dense + Q4_0 PLE + imatrix Q3_K
+            // compact experts: WT2 PPL 11.23 → 7.90, HumanEval +1.22 pp). Keeps the legacy
+            // `qwen4-35b-a3b` id so users with an earlier non-compact Q3_K or Q8_0 DFlash2
+            // download stay runnable, can delete it cleanly, or tap Update to fetch the
+            // upgraded dense backbone and on-policy m2v15-q3k-selQ8-Q4_0 draft (-127.5 MiB
+            // RAM, +16..46% decode speed on SM8975).
+            ModelInfo(
+                id = "qwen4-35b-a3b",
+                displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
+                descriptionResName = "model_desc_qwen4",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
+                draftOptionalForInference = true,
+                totalBytes = 28_446_475_490L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
+            ),
+            // Qwen4-35B-A3B Q4_K high-precision tier (imatrix Q4_K 40-layer Hexagon
+            // experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+
+            // RAM Snapdragon devices).
+            ModelInfo(
+                id = "qwen4-35b-a3b-q4k",
+                displayName = "Qwen4-35B-A3B (Q4_K, NPU)",
+                descriptionResName = "model_desc_qwen4_q4k",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4k",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
+                draftOptionalForInference = true,
+                totalBytes = 34_737_929_722L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92"
+            ),
+            // Full Q2_K expert pack uploaded by this project. Text-only bundle:
+            // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
+            ModelInfo(
+                id = "q2k-full",
+                displayName = "MiniCPM-V-4.7 35B-A3B (Q2_K, NPU)",
+                descriptionResName = "model_desc_v47_npu",
+                ggufFileName = "dense/minicpm47-q2kdense-q1exp-30tps.gguf",
+                expertsDirectory = "experts",
+                expertsLayerCount = 40,
+                // Q4_K_M DSpark draft paired with this Q2_K dense, enumerated by
+                // the bundle's SHA256SUMS so the downloader fetches it too.
+                // Without it the runtime finds no draft next to the main GGUF
+                // and silently decodes autoregressively.
+                draftFileName = "dense/dspark-MiniCPM-V-4_7-q2k-q4km.gguf",
+                msRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k",
+                bundleManifestFile = "SHA256SUMS",
+                // Same convention as the other bundles: the payload total in
+                // decimal GB, excluding the checksum manifest itself.
+                totalBytes = 12_085_731_803L
+            ),
+            // MiniCPM-V 4.7 Q3 multimodal bundle (vision + video + DSpark Q8_0).
             ModelInfo(
                 id = "minicpm-v-4_7",
                 displayName = "MiniCPM-V-4.7 35B-A3B (Q3, NPU)",
@@ -238,8 +527,9 @@ data class ModelInfo(
                 totalBytes = 19_315_173_512L
             ),
             // Sage-A1.5 35B-A3B (qwen35moe) Hexagon bundle: vision + text
-            // agentic MoE with a 41st MTP expert layer, no speculative draft.
-            // Same hexagon-tiled-v1 expert layout as the Qwen3.5 bundle.
+            // agentic MoE with a 41st MTP expert layer and fine-tuned Q4_0
+            // DSpark draft (soupEA, ~219 MiB). Same hexagon-tiled-v1 expert
+            // layout as the Qwen3.5 bundle.
             ModelInfo(
                 id = "sage-a1.5",
                 displayName = "Sage-A1.5 35B-A3B (Q4_K_M, NPU)",
@@ -248,17 +538,21 @@ data class ModelInfo(
                 mmprojFileName = "models/Sage-A1.5-mmproj.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 41,
+                draftFileName = "models/dspark-Sage-A1.5-Q4_0.gguf",
+                draftSha256 = "18a975aa78b09d7775910d1592519ce466f714f5e0572395d70efdc867b83373",
+                draftOptionalForInference = true,
                 msRepo = "fengerhu1/Sage-A1.5-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 24_632_376_251L
+                totalBytes = 24_862_408_763L
             ),
-            // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: text-only, same
-            // tiled-expert layout as the MiniCPM 4.7 bundle.  Main GGUF and the
-            // DFlash draft live under `models/`, experts under
-            // `experts-htp-tiled/`; all enumerated by the SHA256SUMS manifest.
+            // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: vision + text, same
+            // tiled-expert layout as the MiniCPM 4.7 bundle. Main GGUF and the
+            // fine-tuned Q4_0 DSpark draft (soup1234, ~219 MiB) live under
+            // `models/`, experts under `experts-htp-tiled/`; all enumerated by
+            // the SHA256SUMS manifest.
             ModelInfo(
                 id = "qwen35-35b-a3b",
                 displayName = "Qwen3.5-35B-A3B (Q4_K_M, NPU)",
@@ -266,13 +560,67 @@ data class ModelInfo(
                 ggufFileName = "models/qwen35-les-hexagon.gguf",
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
-                draftFileName = "models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
+                draftOptionalForInference = true,
                 msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
                 imageMinTokens = 1024,
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
-                totalBytes = 25_064_701_899L
+                totalBytes = 24_873_673_131L
+            ),
+            // Same Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
+            // dense weights and Q2_K/Q3_K experts, imatrix-weighted, paired with
+            // the fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
+            ModelInfo(
+                id = "qwen35-35b-a3b-q2k",
+                displayName = "Qwen3.5-35B-A3B (Q2_K, NPU)",
+                descriptionResName = "model_desc_qwen35_35b_q2k",
+                ggufFileName = "models/qwen35-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 41,
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
+                draftOptionalForInference = true,
+                msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q2k",
+                bundleManifestFile = "SHA256SUMS",
+                imageMinTokens = 1024,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                totalBytes = 14_865_566_116L,
+                standardVariant = StandardWeightVariant(
+                    msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-q2k",
+                    ggufFileName = "Qwen3.5-35B-A3B-Q2_K.gguf",
+                    ggufBytes = 13_247_182_592L,
+                    ggufMd5 = "8b1a05e45e893cd88d66dc43b85fe298",
+                    totalBytes = 13_247_182_592L,
+                    displayNameGpu = "Qwen3.5-35B-A3B (Q2_K, GPU)",
+                    displayNameCpu = "Qwen3.5-35B-A3B (Q2_K, CPU)",
+                    descriptionResName = "model_desc_qwen35_35b_q2k_std",
+                )
+            ),
+            // Same Qwen3.5-35B-A3B Hexagon bundle at the mid quality tier: Q3_K_M
+            // dense weights and experts, imatrix-weighted, paired with the
+            // fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
+            ModelInfo(
+                id = "qwen35-35b-a3b-q3km",
+                displayName = "Qwen3.5-35B-A3B (Q3_K_M, NPU)",
+                descriptionResName = "model_desc_qwen35_35b_q3km",
+                ggufFileName = "models/qwen35-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 41,
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
+                draftOptionalForInference = true,
+                msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon-q3km",
+                bundleManifestFile = "SHA256SUMS",
+                imageMinTokens = 1024,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                totalBytes = 20_246_758_210L
             ),
             // Qwen3-30B-A3B (qwen3moe) Hexagon bundle: text-only MoE, no draft and
             // no mmproj. Same hexagon-tiled-v1 expert layout (48 layers).
@@ -352,9 +700,33 @@ data class ModelInfo(
             )
         )
 
-        // The default selection is the MiniCPM-V 4.7 NPU bundle. Falls back to
-        // the first entry only if that model is ever removed from the lineup.
-        val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "minicpm-v-4_7" }
+        // The default selection is Qwen4-35B-A3B Q2_K (first in AVAILABLE_MODELS).
+        val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-q2k" }
             ?: AVAILABLE_MODELS.first()
+
+        /** Models runnable on [backend], resolved to their backend-appropriate weight repos. */
+        fun availableModelsFor(backend: RuntimeBackend): List<ModelInfo> =
+            AVAILABLE_MODELS
+                .filter { it.isSupportedOn(backend) }
+                .map { it.resolvedForBackend(backend) }
+
+        /** Default model for [backend]. Non-Snapdragon devices start on compact Qwen3-VL-4B. */
+        fun defaultModelFor(backend: RuntimeBackend): ModelInfo {
+            val models = availableModelsFor(backend)
+            if (backend.isHexagonNpu) {
+                return models.firstOrNull { it.id == DEFAULT_MODEL.id } ?: models.first()
+            }
+            return models.firstOrNull { it.id == "qwen3-vl-4b-instruct" }
+                ?: models.firstOrNull { it.id == DEFAULT_MODEL.id }
+                ?: DEFAULT_MODEL.resolvedForBackend(backend)
+        }
+
+        /** Looks up [modelId] resolved for [backend], or null when unsupported on [backend]. */
+        fun findModelFor(modelId: String?, backend: RuntimeBackend): ModelInfo? {
+            if (modelId.isNullOrBlank()) return null
+            val raw = AVAILABLE_MODELS.firstOrNull { it.id == modelId } ?: return null
+            if (!raw.isSupportedOn(backend)) return null
+            return raw.resolvedForBackend(backend)
+        }
     }
 }

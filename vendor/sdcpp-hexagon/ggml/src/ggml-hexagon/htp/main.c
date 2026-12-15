@@ -83,12 +83,12 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 
     void * va = (void *)-1;
     for (int retry = 0; retry < 2; retry++) {
-#if __HVX_ARCH__ > 73
+#if __HVX_ARCH__ > 75
         va = HAP_mmap2(NULL, (size_t) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
             FARF(ERROR, "mmap failed : size %llu exceeds 2GB limit for HAP_mmap", (unsigned long long) size);
-            abort();
+            return 0;
         }
         va = HAP_mmap(NULL, (int) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #endif
@@ -115,7 +115,7 @@ static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
     }
 #endif
 
-#if __HVX_ARCH__ > 73
+#if __HVX_ARCH__ > 75
     HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
     HAP_munmap((void *) (uintptr_t) va, (int) size);
@@ -426,6 +426,20 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
         .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_MAX,
         .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX,
         .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
+        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+    },
+    [HTP_POWER_MODE_SVS_FIXED] = {
+        .dcvs_enable        = FALSE,
+        .bus_min_corner     = HAP_DCVS_VCORNER_SVS,
+        .bus_max_corner     = HAP_DCVS_VCORNER_SVS,
+        .bus_target_corner  = HAP_DCVS_VCORNER_SVS,
+        .core_min_corner    = HAP_DCVS_VCORNER_SVS,
+        .core_max_corner    = HAP_DCVS_VCORNER_SVS,
+        .core_target_corner = HAP_DCVS_VCORNER_SVS,
+        .sleep_disable      = TRUE,
+        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_SVS,
+        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_SVS,
         .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
     },
 };
@@ -918,11 +932,14 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_SUB:
         case HTP_OP_DIV:
         case HTP_OP_ADD_ID:
+        case HTP_OP_MOSS_MODULATE:
+        case HTP_OP_MOSS_GATE_RESIDUAL:
             return op_binary(octx);
 
         case HTP_OP_NORM:
         case HTP_OP_RMS_NORM:
         case HTP_OP_RMS_NORM_MUL:
+        case HTP_OP_RMS_NORM_MUL_MODULATE:
         case HTP_OP_SCALE:
         case HTP_OP_CLAMP:
         case HTP_OP_LEAKY_RELU:
@@ -950,6 +967,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_GLU_GEGLU:
         case HTP_OP_GLU_GEGLU_QUICK:
         case HTP_OP_GLU_GEGLU_ERF:
+        case HTP_OP_GLU_SITU:
             return op_activations(octx);
 
         case HTP_OP_SOFTMAX:
@@ -1021,6 +1039,9 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_GROUP_NORM:
             return op_group_norm(octx);
+
+        case HTP_OP_GROUP_NORM_AFFINE:
+            return op_group_norm_affine(octx);
 
         case HTP_OP_ROPE_APPLY:
             return op_rope_apply(octx);

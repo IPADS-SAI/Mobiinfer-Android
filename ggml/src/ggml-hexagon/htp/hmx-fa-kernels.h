@@ -702,4 +702,190 @@ static inline void hmx_fa_q_prep_fallback(
     }
 }
 
+#ifdef HVX_QUANT_H
+
+// Fused single-pass Q8_0 dequant + transpose scatter into HMX K tiles [n_col_tiles][n_k_tiles][1024].
+// Eliminates the intermediate FP16 VTCM write+read round-trip when DK == DK_pad (DK % 64 == 0).
+static inline void hmx_fa_interleave_k_q8_0_to_tiles(
+        __fp16 * restrict vtcm_dst,
+        const uint8_t * restrict vtcm_src,
+        uint32_t n_cols,
+        uint32_t k,
+        size_t src_stride_bytes,
+        uint32_t start_row,
+        uint32_t end_row) {
+    assert(k > 0 && (k % 64u) == 0);
+    assert((start_row & 1u) == 0);
+
+    const uint32_t       n_k_tiles   = k / HMX_FP16_TILE_N_COLS;
+    const HVX_Vector     v_scat_base = hvx_vmem(hmx_transpose_scatter_offsets);
+    const HVX_Vector     v_scat_step = Q6_V_vsplat_R(4);
+    const size_t         pair_region = (size_t) (2 * HMX_FP16_TILE_SIZE - 1);
+    const size_t         dst_step    = 2 * (size_t) HMX_FP16_TILE_N_ELMS;
+    const HVX_Vector     ctrl_qs     = hvx_vmem(hvx_q8_0_ctrl_qs012);
+    const HVX_Vector     ctrl_s01    = hvx_vmem(hvx_q8_0_ctrl_s01);
+    const HVX_Vector     ctrl_s23    = hvx_vmem(hvx_q8_0_ctrl_s23);
+    const HVX_VectorPred q96         = Q6_Q_vsetq_R(96);
+
+    for (uint32_t r = start_row; r < end_row; r += 2) {
+        const uint32_t   ct             = r / HMX_FP16_TILE_N_ROWS;
+        const uint32_t   local_r        = r % HMX_FP16_TILE_N_ROWS;
+        const bool       row0_valid     = r < n_cols;
+        const bool       next_row_valid = (r + 1) < end_row && (r + 1) < n_cols;
+        const HVX_Vector v_off0         = Q6_Vw_vadd_VwVw(v_scat_base, Q6_V_vsplat_R((int32_t) (local_r * 4)));
+        const HVX_Vector v_off1         = Q6_Vw_vadd_VwVw(v_off0, v_scat_step);
+
+        __fp16 * tile_base = vtcm_dst + (size_t) ct * n_k_tiles * HMX_FP16_TILE_N_ELMS;
+
+        if (row0_valid && next_row_valid) {
+            const uint8_t * p0 = vtcm_src + r * src_stride_bytes;
+            const uint8_t * p1 = p0 + src_stride_bytes;
+            uint32_t d = 0;
+            for (; d + 128 <= k; d += 128) {
+                HVX_Vector a0, a1, b0, b1;
+                hvx_dequantize_q8_0_4blk_f16(p0, ctrl_qs, ctrl_s01, ctrl_s23, q96, &a0, &a1);
+                hvx_dequantize_q8_0_4blk_f16(p1, ctrl_qs, ctrl_s01, ctrl_s23, q96, &b0, &b1);
+                p0 += 4 * sizeof(block_q8_0);
+                p1 += 4 * sizeof(block_q8_0);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off0, a0);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off1, b0);
+                tile_base += dst_step;
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off0, a1);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off1, b1);
+                tile_base += dst_step;
+            }
+            if (d < k) {
+                HVX_Vector a0 = hvx_dequantize_q8_0_2blk_f16(p0, ctrl_qs, ctrl_s01);
+                HVX_Vector b0 = hvx_dequantize_q8_0_2blk_f16(p1, ctrl_qs, ctrl_s01);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off0, a0);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off1, b0);
+            }
+        } else {
+            const HVX_Vector vzero = Q6_V_vzero();
+            const uint8_t * p0 = row0_valid ? (vtcm_src + r * src_stride_bytes) : NULL;
+            const uint8_t * p1 = next_row_valid ? (vtcm_src + (r + 1) * src_stride_bytes) : NULL;
+            uint32_t d = 0;
+            for (; d + 128 <= k; d += 128) {
+                HVX_Vector a0 = vzero, a1 = vzero, b0 = vzero, b1 = vzero;
+                if (p0) {
+                    hvx_dequantize_q8_0_4blk_f16(p0, ctrl_qs, ctrl_s01, ctrl_s23, q96, &a0, &a1);
+                    p0 += 4 * sizeof(block_q8_0);
+                }
+                if (p1) {
+                    hvx_dequantize_q8_0_4blk_f16(p1, ctrl_qs, ctrl_s01, ctrl_s23, q96, &b0, &b1);
+                    p1 += 4 * sizeof(block_q8_0);
+                }
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off0, a0);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off1, b0);
+                tile_base += dst_step;
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off0, a1);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off1, b1);
+                tile_base += dst_step;
+            }
+            if (d < k) {
+                HVX_Vector a0 = p0 ? hvx_dequantize_q8_0_2blk_f16(p0, ctrl_qs, ctrl_s01) : vzero;
+                HVX_Vector b0 = p1 ? hvx_dequantize_q8_0_2blk_f16(p1, ctrl_qs, ctrl_s01) : vzero;
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off0, a0);
+                Q6_vscatter_RMVwV((size_t) tile_base, pair_region, v_off1, b0);
+            }
+        }
+    }
+
+    if (start_row < end_row) {
+        hvx_gather_sync(vtcm_dst);
+    }
+}
+
+// Fused single-pass Q8_0 dequant + row-pair interleave into HMX column-major V tiles.
+// Eliminates the intermediate FP16 VTCM write+read round-trip when DV == DV_pad (DV % 64 == 0).
+static inline void hmx_fa_interleave_v_q8_0_to_tiles(
+        __fp16 * restrict tiles_out,
+        const uint8_t * restrict src,
+        uint32_t n_rows,
+        uint32_t head_dim,
+        size_t src_stride_bytes,
+        uint32_t n_row_tiles,
+        uint32_t start_row,
+        uint32_t end_row) {
+    assert(head_dim > 0 && (head_dim % 64u) == 0);
+    assert((start_row & 1u) == 0);
+    assert(end_row <= n_rows);
+
+    const size_t         tile_stride_elms = (size_t) n_row_tiles * HMX_FP16_TILE_N_ELMS;
+    const HVX_Vector     ctrl_qs          = hvx_vmem(hvx_q8_0_ctrl_qs012);
+    const HVX_Vector     ctrl_s01         = hvx_vmem(hvx_q8_0_ctrl_s01);
+    const HVX_Vector     ctrl_s23         = hvx_vmem(hvx_q8_0_ctrl_s23);
+    const HVX_VectorPred q96              = Q6_Q_vsetq_R(96);
+
+    for (uint32_t r = start_row; r < end_row; r += 2) {
+        const bool      next_row_valid = (r + 1) < end_row && (r + 1) < n_rows;
+        const uint8_t * p0             = src + r * src_stride_bytes;
+        const uint32_t  r0             = r / HMX_FP16_TILE_N_ROWS;
+        const uint32_t  r1_half        = (r % HMX_FP16_TILE_N_ROWS) / 2;
+
+        __fp16 *     tb0     = tiles_out + (size_t) r0 * HMX_FP16_TILE_N_ELMS;
+        __fp16 *     tb1     = tb0 + tile_stride_elms;
+        const size_t tb_step = 2 * tile_stride_elms;
+
+        if (next_row_valid) {
+            const uint8_t * p1 = p0 + src_stride_bytes;
+            uint32_t c = 0;
+            for (; c + 128 <= head_dim; c += 128) {
+                HVX_Vector a0, a1, b0, b1;
+                hvx_dequantize_q8_0_4blk_f16(p0, ctrl_qs, ctrl_s01, ctrl_s23, q96, &a0, &a1);
+                hvx_dequantize_q8_0_4blk_f16(p1, ctrl_qs, ctrl_s01, ctrl_s23, q96, &b0, &b1);
+                p0 += 4 * sizeof(block_q8_0);
+                p1 += 4 * sizeof(block_q8_0);
+
+                HVX_VectorPair vp0            = Q6_W_vshuff_VVR(b0, a0, -2);
+                ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp0);
+                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp0);
+                tb0 += tb_step;
+                tb1 += tb_step;
+
+                HVX_VectorPair vp1            = Q6_W_vshuff_VVR(b1, a1, -2);
+                ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp1);
+                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp1);
+                tb0 += tb_step;
+                tb1 += tb_step;
+            }
+            if (c < head_dim) {
+                HVX_Vector     a0             = hvx_dequantize_q8_0_2blk_f16(p0, ctrl_qs, ctrl_s01);
+                HVX_Vector     b0             = hvx_dequantize_q8_0_2blk_f16(p1, ctrl_qs, ctrl_s01);
+                HVX_VectorPair vp0            = Q6_W_vshuff_VVR(b0, a0, -2);
+                ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp0);
+                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp0);
+            }
+        } else {
+            const HVX_Vector vzero = Q6_V_vzero();
+            uint32_t c = 0;
+            for (; c + 128 <= head_dim; c += 128) {
+                HVX_Vector a0, a1;
+                hvx_dequantize_q8_0_4blk_f16(p0, ctrl_qs, ctrl_s01, ctrl_s23, q96, &a0, &a1);
+                p0 += 4 * sizeof(block_q8_0);
+
+                HVX_VectorPair vp0            = Q6_W_vshuff_VVR(vzero, a0, -2);
+                ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp0);
+                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp0);
+                tb0 += tb_step;
+                tb1 += tb_step;
+
+                HVX_VectorPair vp1            = Q6_W_vshuff_VVR(vzero, a1, -2);
+                ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp1);
+                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp1);
+                tb0 += tb_step;
+                tb1 += tb_step;
+            }
+            if (c < head_dim) {
+                HVX_Vector     a0             = hvx_dequantize_q8_0_2blk_f16(p0, ctrl_qs, ctrl_s01);
+                HVX_VectorPair vp0            = Q6_W_vshuff_VVR(vzero, a0, -2);
+                ((HVX_Vector *) tb0)[r1_half] = Q6_V_lo_W(vp0);
+                ((HVX_Vector *) tb1)[r1_half] = Q6_V_hi_W(vp0);
+            }
+        }
+    }
+}
+
+#endif /* HVX_QUANT_H */
+
 #endif /* HMX_FA_KERNELS_H */

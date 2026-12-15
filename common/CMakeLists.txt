@@ -67,6 +67,8 @@ add_library(${TARGET}
     chat.h
     common.cpp
     common.h
+    q4-trace.cpp
+    q4-trace.h
     console.cpp
     console.h
     debug.cpp
@@ -136,6 +138,11 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC  llama-common-base)
 target_link_libraries(${TARGET} PRIVATE cpp-httplib)
+
+if (ANDROID)
+    # q4-trace writes to logcat from the shared llama-common library.
+    target_link_libraries(${TARGET} PRIVATE log)
+endif()
 
 if (LLAMA_LLGUIDANCE)
     include(ExternalProject)

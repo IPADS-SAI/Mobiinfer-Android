@@ -24,7 +24,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                  uint32_t   n_ubatch,
                  uint32_t   n_pad,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) : hparams(model.hparams), unified(unified) {
+    const  layer_reuse_cb & reuse,
+    llama_kv_paged_params   paged) : hparams(model.hparams), unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -62,14 +63,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, filter_base, reuse);
+            0, LLAMA_SWA_TYPE_NONE, filter_base, reuse, "", paged);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
             model, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
-            hparams.n_swa, hparams.swa_type, filter_swa, reuse);
+            hparams.n_swa, hparams.swa_type, filter_swa, reuse, "", paged);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
@@ -77,11 +78,54 @@ void llama_kv_cache_iswa::clear(bool data) {
     kv_swa ->clear(data);
 }
 
+size_t llama_kv_cache_iswa::trim() {
+    return kv_base->trim() + kv_swa->trim();
+}
+
+uint32_t llama_kv_cache_iswa::get_used_cells_max_p1() const {
+    return std::max(kv_base->get_used_cells_max_p1(), kv_swa->get_used_cells_max_p1());
+}
+
+uint32_t llama_kv_cache_iswa::get_n_kv_alloc() const {
+    return std::max(kv_base->get_n_kv_alloc(), kv_swa->get_n_kv_alloc());
+}
+
+void llama_kv_cache_iswa::set_sync_cb(sync_cb_t cb) {
+    kv_base->set_sync_cb(cb);
+    kv_swa ->set_sync_cb(std::move(cb));
+}
+
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     bool res = true;
 
     res = res & kv_base->seq_rm(seq_id, p0, p1);
     res = res & kv_swa ->seq_rm(seq_id, p0, p1);
+
+    return res;
+}
+
+bool llama_kv_cache_iswa::can_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) const {
+    return kv_base->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len) &&
+           kv_swa ->can_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+}
+
+bool llama_kv_cache_iswa::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    if (!can_commit_tree(seq_id, anchor_pos, path_nodes, path_len)) {
+        return false;
+    }
+
+    bool res = true;
+
+    res = res & kv_base->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
+    res = res & kv_swa ->seq_commit_tree(seq_id, anchor_pos, path_nodes, path_len);
 
     return res;
 }
@@ -121,6 +165,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
+}
+
+uint64_t llama_kv_cache_iswa::clear_generation() const {
+    return kv_base->clear_generation() + kv_swa->clear_generation();
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -301,8 +349,8 @@ bool llama_kv_cache_iswa_context::apply() {
 
     bool res = true;
 
-    res = res & ctx_base->apply();
-    res = res & ctx_swa ->apply();
+    res = res && ctx_base->apply();
+    res = res && ctx_swa ->apply();
 
     return res;
 }
@@ -315,6 +363,12 @@ const llama_ubatch & llama_kv_cache_iswa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+uint64_t llama_kv_cache_iswa_context::get_storage_gen() const {
+    const uint64_t g0 = ctx_base ? ctx_base->get_storage_gen() : 0;
+    const uint64_t g1 = ctx_swa  ? ctx_swa ->get_storage_gen() : 0;
+    return g0 ^ (g1 * 0x9e3779b97f4a7c15ULL + (g0 << 6) + (g0 >> 2));
 }
 
 const llama_kv_cache_context * llama_kv_cache_iswa_context::get_base() const {

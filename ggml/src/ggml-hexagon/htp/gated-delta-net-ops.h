@@ -22,6 +22,19 @@ enum htp_gdn_kernel_type {
     HTP_GDN_KERNEL_HMX_CHUNKED   = 1,
 };
 
+enum htp_gdn_l2_norm_mode {
+    HTP_GDN_L2_NORM_NONE      = 0,
+    HTP_GDN_L2_NORM_CLAMP     = 1, // ggml_l2_norm: x / max(sqrt(sum(x^2)), l2_eps)
+    HTP_GDN_L2_NORM_RMS_SCALE = 2, // build_gdn_l2_norm: RMS_NORM(eps/D)*1/sqrt(D) = x / sqrt(sum(x^2) + l2_eps)
+};
+
+enum htp_gdn_flags {
+    HTP_GDN_FLAG_DIRECT_SLOT   = (1U << 0), // src[5] is 2D cache [D, n_rows], src[6] is I32 [1] runtime slot index
+    HTP_GDN_FLAG_FP16_SNAP_IN  = (1U << 1), // src[7] is F16 [D, n_rs_seq] rollback snapshot planes (slots >= src[5]->ne[1])
+    HTP_GDN_FLAG_FP16_SNAP_OUT = (1U << 2), // dsts[2] is F16 [D, n_seqs, n_written-1] rollback snapshot output
+    HTP_GDN_FLAG_TREE_VERIFY   = (1U << 3), // single-seq tree verify: parent[t] in tree_parent[0..7], snapshot slot = t
+};
+
 struct htp_gdn_kernel_params {
     uint8_t  kernel_type;
     uint8_t  pipeline;
@@ -29,7 +42,7 @@ struct htp_gdn_kernel_params {
     uint16_t n_chunks;
     uint16_t n_heads_batch;
 
-    uint32_t n_threads;
+    uint32_t n_hvx;
     uint32_t S_v;
     uint32_t H;
     uint32_t n_tokens;
@@ -37,25 +50,24 @@ struct htp_gdn_kernel_params {
     uint32_t K;
 
     uint32_t total_rows;
-    uint32_t row_start;
-    uint32_t nrows;
-    uint32_t rows_per_thread;
-
     uint32_t kda;
-    uint32_t state_aligned;
-    uint32_t vtcm_per_thread;
     uint32_t vtcm_size;
     uint32_t state_seq_stride;
     uint32_t state_size_per_snap;
 
     float    scale;
 
+    uint32_t l2_norm_qk;
+    float    l2_eps;
+    uint32_t flags;
+
     struct fastdiv_values div_H;
     struct fastdiv_values div_q1;
     struct fastdiv_values div_k1;
     struct fastdiv_values div_rq3;
     struct fastdiv_values div_rk3;
-    struct fastdiv_values div_n_threads;
+
+    int8_t   tree_parent[8];
 };
 
 #if defined(__cplusplus)
@@ -66,26 +78,28 @@ _Static_assert(sizeof(struct htp_gdn_kernel_params) <= 128, "htp_gdn_kernel_para
 
 struct htp_gdn_vtcm_layout {
     size_t state_aligned;
-    size_t bytes_per_thread;
+    size_t bytes_per_hvx;
+    size_t off_state;
     size_t total_bytes;
 };
 
 static inline void htp_gdn_vtcm_layout_build(
-    struct htp_gdn_vtcm_layout * layout,
+    struct htp_gdn_vtcm_layout * L,
     uint32_t S_v,
-    uint32_t n_threads
+    uint32_t n_hvx
 ) {
     size_t state_bytes = (size_t) S_v * S_v * sizeof(float);
-    layout->state_aligned = hex_round_up(state_bytes, 128);
-    layout->bytes_per_thread = 2 * layout->state_aligned;
-    layout->total_bytes = layout->bytes_per_thread * n_threads;
+    L->state_aligned = hex_round_up(state_bytes, 128);
+    L->bytes_per_hvx = 2 * L->state_aligned;
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_state, L->bytes_per_hvx * n_hvx);
+    L->total_bytes = off;
 }
 
 struct htp_gdn_hmx_vtcm_layout {
     size_t off_s_state;
     size_t off_s_f16;
     size_t off_s_col_tiles;
-    size_t off_s_update_f32;
     size_t off_s_update_tiles;
 
     size_t off_q_f32[2];
@@ -97,20 +111,11 @@ struct htp_gdn_hmx_vtcm_layout {
     size_t off_b_raw[2];
     size_t off_o_f32[2];
 
-    size_t off_v_inter_f32;
-    size_t off_o_inter_f32;
-    size_t off_o_intra_f32;
-    size_t off_k_f16;
-    size_t off_v_prime_f16;
-    size_t off_delta_f16;
-    size_t off_d_f16;
-
     size_t off_q_row_tiles;
     size_t off_q_prime_row_tiles;
-    size_t off_k_row_tiles;
+    size_t off_k_row_tiles[2];
     size_t off_k_col_tiles;
     size_t off_k_prime_row_tiles;
-    size_t off_k_col_tiles_64x128;
     size_t off_kk_tiles;
     size_t off_qk_tiles;
     size_t off_v_inter_tiles;
@@ -119,32 +124,26 @@ struct htp_gdn_hmx_vtcm_layout {
     size_t off_a_row_tiles;
     size_t off_v_prime_col_tiles;
     size_t off_delta_tiles;
-    size_t off_delta_col_tiles;
     size_t off_o_intra_tiles;
     size_t off_d_row_tiles;
 
-    size_t off_gamma;
-    size_t off_lambda_init;
+    size_t off_gamma[2];
+    size_t off_lambda_init[2];
     size_t off_decay_m;
     size_t off_decay_a;
-    size_t off_rows_kk;
-    size_t off_rows_qk;
-    size_t off_rows_inv;
-    size_t off_rows_a;
 
-    size_t off_thread_scratch;
+    size_t off_hvx_scratch;
     size_t off_scales_1;
 
     size_t state_f32_bytes;
     size_t state_f16_bytes;
     size_t state_tiles_bytes;
     size_t dma_chunk_bytes;
-    size_t act_f16_bytes;
     size_t tile_64xSv_bytes;
     size_t tile_64x64_bytes;
 
     uint32_t n_heads_batch;
-    uint32_t n_threads;
+    uint32_t n_hvx;
     bool     pipeline;
     size_t   total_bytes;
 };
@@ -154,16 +153,16 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     uint32_t S_v,
     uint32_t chunk_size,
     uint32_t n_heads_batch,
-    uint32_t n_threads,
+    uint32_t n_hvx,
     bool     pipeline
 ) {
     memset(L, 0, sizeof(*L));
     L->n_heads_batch = n_heads_batch;
-    L->n_threads     = n_threads;
+    L->n_hvx         = n_hvx;
     L->pipeline      = pipeline;
 
     const size_t bh = (size_t) n_heads_batch;
-    const size_t nth = (size_t) (n_threads > 0 ? n_threads : 1);
+    const size_t nth = (size_t) (n_hvx > 0 ? n_hvx : 1);
 
     const size_t state_f32_sz   = hex_round_up(S_v * S_v * sizeof(float), 2048);
     const size_t state_f16_sz   = hex_round_up(S_v * S_v * sizeof(__fp16), 2048);
@@ -173,18 +172,15 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     const size_t dma_chunk_sz   = hex_round_up(chunk_size * S_v * sizeof(float), 2048);
     const size_t dma_scalar_sz  = hex_round_up(chunk_size * sizeof(float), 128);
 
-    const size_t act_f16_sz     = hex_round_up(chunk_size * S_v * sizeof(__fp16), 2048);
     const size_t tile_64xSv_sz  = 2 * n_sv_tiles * 2048;
     const size_t tile_64x64_sz  = 4 * 2048;
 
     const size_t decay_sz       = 64 * 64 * sizeof(__fp16);
-    const size_t row_vecs_sz    = 64 * 128;
 
     L->state_f32_bytes   = state_f32_sz;
     L->state_f16_bytes   = state_f16_sz;
     L->state_tiles_bytes = state_tiles_sz;
     L->dma_chunk_bytes   = dma_chunk_sz;
-    L->act_f16_bytes     = act_f16_sz;
     L->tile_64xSv_bytes  = tile_64xSv_sz;
     L->tile_64x64_bytes  = tile_64x64_sz;
 
@@ -194,8 +190,6 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_s_f16,          bh * state_f16_sz);
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_s_col_tiles,    bh * state_tiles_sz);
-    VTCM_LAYOUT_ALLOC(off, off_s_update_f32,   bh * state_f32_sz);
-    off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_s_update_tiles, bh * state_tiles_sz);
 
     VTCM_LAYOUT_ALLOC(off, off_q_f32[0], bh * dma_chunk_sz);
@@ -208,7 +202,7 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_g_f32[1], bh * dma_scalar_sz, pipeline);
     VTCM_LAYOUT_ALLOC(off, off_b_f32[0], bh * dma_scalar_sz);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_b_f32[1], bh * dma_scalar_sz, pipeline);
-    const size_t raw_gb_sz = hex_round_up(bh * chunk_size * sizeof(float), 128);
+    const size_t raw_gb_sz = hex_round_up((bh + 1) * chunk_size * sizeof(float), 128);
     VTCM_LAYOUT_ALLOC(off, off_g_raw[0], raw_gb_sz);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_g_raw[1], raw_gb_sz, pipeline);
     VTCM_LAYOUT_ALLOC(off, off_b_raw[0], raw_gb_sz);
@@ -216,21 +210,13 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_o_f32[0], bh * dma_chunk_sz);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_f32[1], bh * dma_chunk_sz, pipeline);
 
-    VTCM_LAYOUT_ALLOC(off, off_v_inter_f32, bh * dma_chunk_sz);
-    VTCM_LAYOUT_ALLOC(off, off_o_inter_f32, bh * dma_chunk_sz);
-    VTCM_LAYOUT_ALLOC(off, off_o_intra_f32, bh * dma_chunk_sz);
-    VTCM_LAYOUT_ALLOC(off, off_k_f16,       bh * act_f16_sz);
-    VTCM_LAYOUT_ALLOC(off, off_v_prime_f16, bh * act_f16_sz);
-    VTCM_LAYOUT_ALLOC(off, off_delta_f16,   bh * act_f16_sz);
-    VTCM_LAYOUT_ALLOC(off, off_d_f16,       bh * act_f16_sz);
-
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_q_row_tiles,        bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_q_prime_row_tiles,  bh * tile_64xSv_sz);
-    VTCM_LAYOUT_ALLOC(off, off_k_row_tiles,        bh * tile_64xSv_sz);
+    VTCM_LAYOUT_ALLOC(off, off_k_row_tiles[0],     bh * tile_64xSv_sz);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_k_row_tiles[1], bh * tile_64xSv_sz, pipeline);
     VTCM_LAYOUT_ALLOC(off, off_k_col_tiles,        bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_k_prime_row_tiles,  bh * tile_64xSv_sz);
-    VTCM_LAYOUT_ALLOC(off, off_k_col_tiles_64x128, bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_kk_tiles,           bh * tile_64x64_sz);
     VTCM_LAYOUT_ALLOC(off, off_qk_tiles,           bh * tile_64x64_sz);
     VTCM_LAYOUT_ALLOC(off, off_v_inter_tiles,      bh * tile_64xSv_sz);
@@ -239,22 +225,19 @@ static inline void htp_gdn_hmx_vtcm_layout_build(
     VTCM_LAYOUT_ALLOC(off, off_a_row_tiles,        bh * tile_64x64_sz);
     VTCM_LAYOUT_ALLOC(off, off_v_prime_col_tiles,  bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_delta_tiles,        bh * tile_64xSv_sz);
-    VTCM_LAYOUT_ALLOC(off, off_delta_col_tiles,    bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_o_intra_tiles,      bh * tile_64xSv_sz);
     VTCM_LAYOUT_ALLOC(off, off_d_row_tiles,        bh * tile_64xSv_sz);
 
-    VTCM_LAYOUT_ALLOC(off, off_gamma,       bh * hex_round_up(chunk_size * sizeof(float), 128));
-    VTCM_LAYOUT_ALLOC(off, off_lambda_init, bh * hex_round_up(chunk_size * sizeof(float), 128));
-    VTCM_LAYOUT_ALLOC(off, off_decay_m,     bh * decay_sz);
-    VTCM_LAYOUT_ALLOC(off, off_decay_a,     bh * decay_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_kk,     bh * row_vecs_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_qk,     bh * row_vecs_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_inv,    bh * row_vecs_sz);
-    VTCM_LAYOUT_ALLOC(off, off_rows_a,      bh * row_vecs_sz);
+    VTCM_LAYOUT_ALLOC(off, off_gamma[0],           bh * dma_scalar_sz);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_gamma[1],  bh * dma_scalar_sz, pipeline);
+    VTCM_LAYOUT_ALLOC(off, off_lambda_init[0],     bh * dma_scalar_sz);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_lambda_init[1], bh * dma_scalar_sz, pipeline);
+    VTCM_LAYOUT_ALLOC(off, off_decay_m,            bh * decay_sz);
+    VTCM_LAYOUT_ALLOC(off, off_decay_a,            bh * decay_sz);
 
-    const size_t thread_scratch_sz = 64 * 128;
+    const size_t hvx_scratch_sz = 64 * 128;
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);
-    VTCM_LAYOUT_ALLOC(off, off_thread_scratch, nth * thread_scratch_sz);
+    VTCM_LAYOUT_ALLOC(off, off_hvx_scratch, nth * hvx_scratch_sz);
     off = hex_align_up(off, HMX_FP16_TILE_SIZE);
     VTCM_LAYOUT_ALLOC(off, off_scales_1,       HMX_FP16_TILE_SIZE);
 
@@ -267,7 +250,7 @@ static inline bool htp_gdn_hmx_solve_layout(
     uint32_t chunk_size,
     uint32_t total_rows,
     size_t   vtcm_budget,
-    uint32_t n_threads,
+    uint32_t n_hvx,
     bool     pipeline,
     uint32_t * n_heads_batch_out
 ) {
@@ -275,8 +258,8 @@ static inline bool htp_gdn_hmx_solve_layout(
     if (max_batch > total_rows) {
         max_batch = total_rows;
     }
-    if (max_batch > n_threads) {
-        max_batch = n_threads;
+    if (max_batch > n_hvx) {
+        max_batch = n_hvx;
     }
     static const uint32_t candidates[] = { 8, 6, 4, 2, 1 };
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
@@ -285,7 +268,7 @@ static inline bool htp_gdn_hmx_solve_layout(
             continue;
         }
         struct htp_gdn_hmx_vtcm_layout L;
-        htp_gdn_hmx_vtcm_layout_build(&L, S_v, chunk_size, bh, n_threads, pipeline);
+        htp_gdn_hmx_vtcm_layout_build(&L, S_v, chunk_size, bh, n_hvx, pipeline);
         if (L.total_bytes <= vtcm_budget) {
             *layout_out = L;
             *n_heads_batch_out = bh;
@@ -293,7 +276,7 @@ static inline bool htp_gdn_hmx_solve_layout(
         }
     }
     if (pipeline) {
-        return htp_gdn_hmx_solve_layout(layout_out, S_v, chunk_size, total_rows, vtcm_budget, n_threads, false, n_heads_batch_out);
+        return htp_gdn_hmx_solve_layout(layout_out, S_v, chunk_size, total_rows, vtcm_budget, n_hvx, false, n_heads_batch_out);
     }
     return false;
 }

@@ -1,0 +1,315 @@
+// Host-only contract & fusion test for Qwen4 QSA / MLA sparse attention mask fusion:
+//   FILL(0.0f) + FILL(-INFINITY) + SET_ROWS + ADD -> HTP_OP_TOP_K_MASK (HTP_FUSE_TOP_K_MASK)
+// Links real htp-fusion.cpp, htp-kparams.cpp, htp-opnode.cpp, ggml.c, ggml-quants.c.
+// No Hexagon SDK, DSP, or device is touched.
+// Run via: ggml/src/ggml-hexagon/tests/run-top-k-mask-fusion-test.sh
+
+#include "ggml.h"
+#include "ggml-impl.h"
+#include "htp-common.h"
+#include "htp-fusion.h"
+#include "htp-kparams.h"
+#include "htp/top-k-mask-ops.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Minimal global options + session stubs required by htp-fusion / htp-kparams
+// ---------------------------------------------------------------------------
+int    opt_arch                       = 81;
+size_t opt_ndev                       = 1;
+size_t opt_nhvx                       = 8;
+int    opt_nhmx                       = 1;
+size_t opt_vmem                       = 0;
+int    opt_etm                        = 0;
+int    opt_verbose                    = 0;
+int    opt_profile                    = 0;
+bool   opt_hostbuf                    = false;
+bool   opt_dma64                      = false;
+int    opt_power_mode                 = 0;
+size_t opt_mbuf_dyn                   = 0;
+size_t opt_mbuf_static                = 0;
+size_t opt_mbuf_total                 = 0;
+int    opt_mm_select                  = 3;
+bool   opt_moe_hmx_pipeline           = false;
+bool   opt_moe_hmx_serial             = false;
+int    opt_mm_moe_hvx_first_max_nrows = 0;
+int    opt_mm_dense_hvx_max_rows      = -1;
+int    opt_fa_select                  = 0;
+int    opt_fa_split                   = 0;
+int    opt_li_select                  = 0;
+int    opt_gdn_select                 = 0;
+int    opt_ar_select                  = 0;
+int    opt_ar_scatter                 = 0;
+int    opt_opbatch                    = 1024;
+int    opt_opqueue                    = 16;
+int    opt_optrace                    = 0;
+int    opt_oppoll                     = 0;
+uint64_t opt_opfusion                   = 1;
+int    opt_rt_repack                  = 0;
+int    opt_fuse_wnorm                 = 1;
+
+struct ggml_hexagon_session {
+    const char * name       = "HTP0-mock";
+    size_t       vtcm_size  = 8u * 1024u * 1024u;
+    uint32_t     n_hvx      = 8;
+    uint32_t     n_hmx      = 1;
+    uint32_t     mdev_count = 1;
+    uint32_t     caps       = 0xffffffffu;
+};
+
+const char * htp_session_name(const ggml_hexagon_session * s) { return s->name; }
+size_t       htp_session_vtcm_size(const ggml_hexagon_session * s) { return s->vtcm_size; }
+uint32_t     htp_session_n_hvx(const ggml_hexagon_session * s) { return s->n_hvx; }
+uint32_t     htp_session_n_hmx(const ggml_hexagon_session * s) { return s->n_hmx; }
+uint32_t     htp_session_mdev_count(const ggml_hexagon_session * s) { return s->mdev_count; }
+bool         htp_session_has_capability(const ggml_hexagon_session * s, uint32_t cap) { return (s->caps & cap) != 0; }
+bool         htp_session_tensor_is_extended(const ggml_hexagon_session *, const ggml_tensor *) { return false; }
+
+bool ggml_hexagon_tensor_extra_is_owned(const ggml_tensor *) { return false; }
+bool ggml_hexagon_tensor_is_pending_compact(const ggml_tensor *) { return false; }
+void ggml_hexagon_tensor_mark_pending_compact(ggml_tensor *) {}
+void ggml_hexagon_tensor_forget_pending_compact(ggml_tensor *) {}
+bool ggml_hexagon_slab_meta_get(const ggml_tensor *, struct ggml_hexagon_slab_meta *) { return false; }
+bool ggml_hexagon_slab_nx_fuse_enabled() { return true; }
+void ggml_hexagon_slab_note_nx_fusion(bool) {}
+
+extern "C" {
+void ggml_critical_section_start(void) {}
+void ggml_critical_section_end(void) {}
+bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t) { return false; }
+enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t) { return GGML_BACKEND_BUFFER_USAGE_ANY; }
+const char * ggml_backend_buffer_name(ggml_backend_buffer_t) { return "mock"; }
+void ggml_backend_tensor_memset(ggml_tensor * t, uint8_t value, size_t offset, size_t size) {
+    std::memset((uint8_t *) t->data + offset, value, size);
+}
+void ggml_backend_tensor_set(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    std::memcpy((uint8_t *) t->data + offset, data, size);
+}
+}
+
+static int g_failures = 0;
+
+static void check(bool cond, const char * msg) {
+    if (!cond) {
+        std::printf("FAIL: %s\n", msg);
+        ++g_failures;
+    } else {
+        std::printf("ok    %s\n", msg);
+    }
+}
+
+struct qsa_mask_case {
+    const char * name;
+    ggml_type    mask_type;
+    int64_t      n_kv;
+    int64_t      n_top;
+    int64_t      n_batch;
+    int64_t      n_stream;
+    size_t       vtcm_size;
+    bool         ninf_first;
+    bool         swap_add;
+    float        fill_zero_val;
+    float        fill_ninf_val;
+    bool         mark_view1_output;
+    bool         mark_view3_output;
+    bool         mark_sr_output;
+    bool         extra_use_view3;
+    bool         tag_q4_nf;
+    uint32_t     force_flag;
+    uint64_t     opfusion_mask;
+    bool         expect_fuse;
+    uint8_t      expect_kernel;
+};
+
+static void run_case(const qsa_mask_case & c) {
+    ggml_hexagon_session sess;
+    sess.vtcm_size = c.vtcm_size;
+    sess.n_hvx     = 4;
+    opt_opfusion   = c.opfusion_mask;
+
+    // Allocate a ggml context with backing storage for non-overlapping tensor data pointers
+    const size_t ctx_mem = 64u * 1024u * 1024u;
+    std::vector<uint8_t> ctx_buf(ctx_mem);
+    ggml_init_params params = { ctx_mem, ctx_buf.data(), false };
+    ggml_context * ctx = ggml_init(params);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 128, false);
+
+    // Match qwen4exp.cpp::build_attn_qsa() lines 972-999 exactly
+    ggml_tensor * kq_mask = ggml_new_tensor_4d(ctx, c.mask_type, c.n_kv, c.n_batch, 1, c.n_stream);
+    ggml_tensor * top_k   = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, c.n_top, c.n_batch, 1, c.n_stream);
+    ggml_set_input(kq_mask);
+    ggml_set_input(top_k);
+
+    ggml_tensor * kq_mask_all = ggml_fill(ctx, kq_mask, c.fill_ninf_val);
+    ggml_tensor * view1 = ggml_view_4d(ctx, kq_mask_all,
+            1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
+            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+    if (c.mark_view1_output) ggml_set_output(view1);
+
+    ggml_tensor * top_k_3d = ggml_view_4d(ctx, top_k,
+            top_k->ne[0], top_k->ne[1], top_k->ne[3], 1,
+            top_k->nb[1], top_k->nb[2], top_k->ne[3] * top_k->nb[3], 0);
+
+    ggml_tensor * zeros_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+    ggml_tensor * zeros    = ggml_fill(ctx, zeros_in, c.fill_zero_val);
+
+    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx, view1, zeros, top_k_3d);
+    if (c.mark_sr_output) ggml_set_output(kq_mask_top_k);
+    if (c.tag_q4_nf) ggml_set_name(kq_mask_top_k, "set_rows/q4_nf");
+
+    ggml_tensor * view3 = ggml_view_4d(ctx, kq_mask_top_k,
+            kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3],
+            kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+    if (c.mark_view3_output) ggml_set_output(view3);
+
+    ggml_tensor * out = c.swap_add
+            ? ggml_add(ctx, kq_mask, view3)
+            : ggml_add(ctx, view3, kq_mask);
+
+    if (c.ninf_first) {
+        ggml_build_forward_expand(gf, kq_mask_all);
+    }
+    ggml_build_forward_expand(gf, out);
+    if (c.extra_use_view3) {
+        ggml_tensor * leak = ggml_scale(ctx, view3, 1.0f);
+        ggml_build_forward_expand(gf, leak);
+    }
+
+    htp_fusion_tag_graph(gf);
+
+    // Enqueue compute ops into a simulated opbatch just like ggml-hexagon.cpp
+    std::vector<htp_opnode> batch;
+    std::vector<uint32_t>   flags;
+    bool fused_fired = false;
+
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * node = gf->nodes[i];
+        if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) {
+            continue;
+        }
+        htp_op_code opc = htp_op_remap(node);
+        if (opc == HTP_OP_INVALID) {
+            continue;
+        }
+        htp_opnode op(opc, node);
+        if (!htp_kparams_solve(&sess, op)) {
+            // Note: on a tiny VTCM we still want kparams solve of unfused ops to succeed
+            continue;
+        }
+        batch.push_back(op);
+        flags.push_back(c.force_flag);
+        if (opt_opfusion && op.opcode == HTP_OP_ADD && batch.size() >= 4) {
+            unsigned int sub_n = 4;
+            const unsigned int start = (unsigned int) batch.size() - 4u;
+            if (htp_fusion_try_fuse_top_k_mask(&sess, &batch[start], sub_n, &flags[start])) {
+                batch.resize(start + sub_n);
+                flags.resize(start + sub_n);
+                fused_fired = true;
+            }
+        }
+    }
+
+    check(fused_fired == c.expect_fuse, c.name);
+    if (c.expect_fuse && fused_fired) {
+        check(batch.size() == 1, "fused batch collapses 4 ops -> 1 op");
+        const auto & fop = batch[0];
+        check(fop.opcode == HTP_OP_TOP_K_MASK, "fused opcode is HTP_OP_TOP_K_MASK");
+        check(fop.name() == "TOP_K_MASK", "fused opnode name is TOP_K_MASK");
+        check(fop.inputs.size() == 2 && fop.inputs[0] == kq_mask, "fused src0 is kq_mask");
+        check(fop.inputs[1] && fop.inputs[1]->data == top_k->data, "fused src1 points to top_k data");
+        check(fop.outputs.size() == 1 && fop.outputs[0] == out, "fused dst is add output");
+        const auto * kp = fop.kparams<htp_top_k_mask_kernel_params>();
+        check(kp->kernel_type == c.expect_kernel, "kernel_type matches expected ROWS/PICKS");
+        check(kp->n_kv == (uint32_t) c.n_kv && kp->n_top == (uint32_t) c.n_top, "kparams n_kv & n_top match");
+        check(kp->vtcm_size <= sess.vtcm_size, "kparams vtcm_size fits session VTCM");
+        const bool want_f16 = (c.mask_type == GGML_TYPE_F16);
+        check(((kp->flags & HTP_TOP_K_MASK_F16) != 0) == want_f16, "kparams F16 flag matches mask_type");
+        check((kp->flags & (HTP_TOP_K_MASK_HAS_SCORE | HTP_TOP_K_MASK_HAS_BLOCKS | HTP_TOP_K_MASK_HAS_EXTRA)) == 0,
+              "kparams optional flags are clear");
+    }
+
+    ggml_free(ctx);
+}
+
+int main() {
+    std::printf("=== HTP_OP_TOP_K_MASK Fusion Contract Tests ===\n");
+
+    // 1. Qwen4 pp3072 Chunk 2 prefill (F16, n_kv=3072, n_top=2051, u256)
+    run_case({ "qwen4_prefill_f16_3k_u256", GGML_TYPE_F16, 3072, 2051, 256, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_ROWS });
+
+    // 2. Qwen4 prefill F32 (non-FA path)
+    run_case({ "qwen4_prefill_f32_3k_u64", GGML_TYPE_F32, 3072, 2051, 64, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_ROWS });
+
+    // 3. Qwen4 32K long-context prefill on 2 MiB VTCM (auto-tiling)
+    run_case({ "qwen4_prefill_f16_32k_2m_vtcm", GGML_TYPE_F16, 32768, 2051, 64, 1, 2u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_ROWS });
+
+    // 4. Qwen4 decode (n_batch=1 -> PICKS kernel) F16 & F32
+    run_case({ "qwen4_decode_f16_4k_picks", GGML_TYPE_F16, 4096, 2051, 1, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_PICKS });
+    run_case({ "qwen4_decode_f32_4k_picks", GGML_TYPE_F32, 4096, 2051, 1, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_PICKS });
+
+    // 5. Multi-stream (n_stream=2, n_batch=4) -> row-flat 4D top_k_view
+    run_case({ "qwen4_multistream_f16_s2", GGML_TYPE_F16, 3072, 2051, 4, 2, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_ROWS });
+
+    // 6. Alternate FILL order ([FILL(-inf), FILL(0)]) & commutative ADD(kq_mask, view3)
+    run_case({ "qwen4_alt_fill_order_and_swap_add", GGML_TYPE_F16, 3072, 2051, 16, 1, 8u << 20,
+               true, true, 0.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               true, HTP_TOP_K_MASK_KERNEL_ROWS });
+
+    // 7. Explicit bitmask opt_opfusion = HTP_FUSE_TOP_K_MASK enables fusion
+    run_case({ "flag_bitmask_enabled", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, HTP_FUSE_TOP_K_MASK,
+               true, HTP_TOP_K_MASK_KERNEL_ROWS });
+
+    // 8. Negative cases: must NOT fuse
+    run_case({ "neg_fusion_disabled", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, 0,
+               false, 0 });
+    run_case({ "neg_wrong_bitmask", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 0, HTP_FUSE_DFLASH2_CONV,
+               false, 0 });
+    run_case({ "neg_nonzero_fill", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 1.0f, -INFINITY, false, false, false, false, false, 0, 1,
+               false, 0 });
+    run_case({ "neg_pos_inf_fill", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, INFINITY, false, false, false, false, false, 0, 1,
+               false, 0 });
+    run_case({ "neg_view1_output", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, true, false, false, false, false, 0, 1,
+               false, 0 });
+    run_case({ "neg_view3_output", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, true, false, false, false, 0, 1,
+               false, 0 });
+    run_case({ "neg_set_rows_output", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, true, false, false, 0, 1,
+               false, 0 });
+    run_case({ "neg_view3_multi_use", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, true, false, 0, 1,
+               false, 0 });
+    run_case({ "neg_q4_nf_tag", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, true, 0, 1,
+               false, 0 });
+    run_case({ "neg_op_flags_nonzero", GGML_TYPE_F16, 3072, 2051, 8, 1, 8u << 20,
+               false, false, 0.0f, -INFINITY, false, false, false, false, false, 1u, 1,
+               false, 0 });
+
+    std::printf("\ntest-top-k-mask-fusion: %s (%d failure(s))\n", g_failures ? "FAIL" : "PASS", g_failures);
+    return g_failures ? 1 : 0;
+}

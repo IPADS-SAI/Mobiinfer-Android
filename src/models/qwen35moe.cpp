@@ -3,6 +3,8 @@
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
 
+#include <tuple>
+
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -43,154 +45,6 @@ void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
 void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
-    // ── decode 窗口的物理布局：按 (family, 量化档位) 分组，每组一个 base ──────
-    //
-    // 为什么必须按档位分组：**每个张量的 slot 步长必须等于该层自己的
-    // bytes_per_expert**。Q4_K_M 是混合量化 —— 实测 V47 的 down 有 20 层 Q6_K
-    // (860160 B/专家)、20 层 Q4_K (589824 B/专家)。若把档位不同的层都 alias 到
-    // 同一个 base，非组长的视图会按**自己的**步长寻址：层内读写自洽，但**跨层
-    // 会互相覆盖** —— 那是静默错误（不报错、结果错）。
-    //
-    // 组内所有层同档位，于是可以安全共用一个 base：
-    //   base: ne[2] = prefill 容量 + Σ(组内各层宽度)
-    //     ├─ prefill view（组内共享）: offset 0,                    ne[2] = prefill 容量
-    //     └─ decode view（每层一份） : offset prefill 容量 + Σ前几层, ne[2] = c_il + K
-    //
-    // prefill 段与各层 decode 窗口**物理分离**（这是「加载/空闲期预热」的前提）：
-    // 若两者重叠，prefill 会直接覆盖预热读进去的专家，预热只能在 prefill 之后重做
-    // ——那笔读就会串行阻塞首 token。分离后 prefill 只写 [0, prefill 容量)，
-    // 各层 decode 窗口 [prefill 容量, …) 不受影响，预热可提前到 prefill 之前。
-    //
-    // 代价：每组多 `prefill 容量` 个槽位（本模型 256 槽 ≈ 330 MiB/组）。
-    // 进图的每个张量 ne[2] 都很小（prefill 容量或 c_il+K），于是 Metal 的
-    // mul_mat_id 上限（ne[2] <= 1024）不再把 c 卡在 1024/层数。
-    const int64_t dec_c = moe_decode_window();
-    // 每层解码视图 = 缓存区 c + 预读暂存区 K。分区见 llama-moe-slot.cpp 的
-    // install_prefetch_into_window：预读只在暂存区分配，不会淘汰缓存区条目。
-    //
-    // **按层宽度**：各层的「容量→miss」曲线差别大（layer 0 要 c≈200 才饱和，多数层
-    // c≈96 就饱和），均匀分配会让冷层浪费 slot。逐层宽度由 LLAMA_MOE_LAYER_WINDOWS
-    // 指定，见 llama_model::moe_layer_windows()。
-    const int64_t k_pf = moe_prefetch_slots();
-    const std::vector<int32_t> layer_c = moe_layer_windows();   // 下标 = MoE 层序号
-    const bool dec_enabled = dec_c > 0 && !layer_c.empty();
-    // 某个 MoE 层序号对应的总宽度（c_il + K）
-    auto width_of = [&](int moe_idx) -> int64_t {
-        if (!dec_enabled || moe_idx < 0 || moe_idx >= (int) layer_c.size()) {
-            return 0;
-        }
-        return (int64_t) layer_c[(size_t) moe_idx] + k_pf;
-    };
-    const int64_t prefill_cap = moe_slot_bank_size();
-    const bool phase_reuse = moe_phase_reuse();
-
-    const llm_tensor fam_ids[4] = {
-        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
-        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
-    };
-    // family -> (bytes_per_expert -> 层号升序)
-    // A bank belongs to one device; cross-device views cannot share allocation contexts.
-    using bank_key = std::pair<size_t, ggml_backend_dev_t>;
-    std::map<bank_key, std::vector<int>> groups[4];
-    for (int il = 0; il < (int) n_layer; ++il) {
-        for (int fi = 0; fi < 4; ++fi) {
-            const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
-            if (e) {
-                groups[fi][{e->bytes_per_expert, dev_layer(il)}].push_back(il);
-            }
-        }
-    }
-    // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
-    // 稍后统一改写成 base 上的 view。
-    std::map<std::string, int64_t> group_slots;
-    for (int fi = 0; fi < 4; ++fi) {
-        for (const auto & kv : groups[fi]) {
-            // 组内各层的宽度可能不同（按层分配），所以要**逐个累加**，不能用
-            // n_members * 单层宽度。
-            int64_t group_total = 0;
-            for (int il : kv.second) {
-                group_total += width_of(il);
-            }
-            group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (phase_reuse ? std::max(prefill_cap, group_total)
-                                          : prefill_cap + group_total) : prefill_cap;
-        }
-    }
-    auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
-        const auto it = group_slots.find(name.str());
-        return it == group_slots.end() ? prefill_cap : it->second;
-    };
-
-    auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
-                                    const std::initializer_list<int64_t> & dims,
-                                    int flags) {
-        // 专家张量的内容来自 experts（运行时 preadv 写入），跟模型文件无关：
-        //  - 必须避开 mmap 的文件映射包装（否则启用 mmap 时落进只读映射，写不进去）
-        //  - gguf 里也可能根本没有它（用 strip_experts.py 剥离过），此时按 manifest 合成
-        //
-        // 这里一律先按「非必需」创建，避免 create_tensor 在 gguf 缺项时直接抛；
-        // 找不到来源时再按调用方传的 flags 决定是否报错。
-        const bool required = !(flags & TENSOR_NOT_REQUIRED);
-        ggml_tensor * tensor = create_tensor_own_alloc(
-            ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED);
-
-        const auto * entry = moe_experts_entry(tensor_name.str().c_str());
-
-        if (!tensor && entry) {
-            tensor = create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
-        }
-        if (!tensor) {
-            if (required && moe_slot_bank_enabled()) {
-                throw std::runtime_error(format(
-                    "routed tensor '%s' is in neither the GGUF nor the MoE experts",
-                    tensor_name.str().c_str()));
-            }
-            return tensor;
-        }
-        if (!moe_slot_bank_enabled()) {
-            return tensor;
-        }
-        if (!entry) {
-            throw std::runtime_error(format(
-                "MoE experts is missing routed tensor '%s'",
-                tensor_name.str().c_str()));
-        }
-        // 核对「dims x 类型」的字节数 == experts 记录的 每专家字节 x 专家数。
-        // 模型的 expert_count 或量化档位与 experts 不一致时，这里立刻暴露，
-        // 而不是等到运行时读到错位字节（那种错是静默的）。
-        if (ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) n_expert) {
-            throw std::runtime_error(format(
-                "expert tensor '%s' byte size mismatch: tensor=%zu experts=%zu",
-                tensor_name.str().c_str(), ggml_nbytes(tensor),
-                entry->bytes_per_expert * (size_t) n_expert));
-        }
-
-        ml.virtualize_expert_tensor(
-            tensor,
-            n_expert,
-            slots_for(tensor_name),
-            entry->type,
-            entry->bytes_per_expert);
-        return tensor;
-    };
-
-    auto create_routed_gate_up = [&](llama_layer & layer, int il, int64_t n_ff_exp, int flags) {
-        layer.ffn_gate_up_exps = create_routed_tensor(
-            tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
-            { n_embd, n_ff_exp * 2, n_expert },
-            TENSOR_NOT_REQUIRED | flags);
-        if (!layer.ffn_gate_up_exps) {
-            layer.ffn_gate_exps = create_routed_tensor(
-                tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il),
-                { n_embd, n_ff_exp, n_expert },
-                flags);
-            layer.ffn_up_exps = create_routed_tensor(
-                tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il),
-                { n_embd, n_ff_exp, n_expert },
-                flags);
-        }
-    };
-
     const uint32_t n_main = n_layer - hparams.nextn_predict_layers;
     const bool mtp_only   = (hparams.nextn_predict_layers > 0) &&
                             (ml.get_weight("blk.0.attn_norm.weight") == nullptr);
@@ -210,7 +64,6 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     auto load_block_trunk = [&](int il, int flags) {
         auto & layer = layers[il];
 
-        const int64_t n_ff_exp   = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
 
         // Calculate dimensions from hyperparameters
@@ -249,8 +102,6 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
         // Routed experts
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_routed_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_routed_gate_up(layer, il, n_ff_exp, flags);
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
@@ -262,7 +113,6 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     auto load_block_mtp = [&](int il) {
         auto & layer = layers[il];
 
-        const int64_t n_ff_exp   = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
 
         // MTP block looks like a full-attention Qwen3.5 decoder block with MoE FFN.
@@ -276,8 +126,6 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
         // Routed experts
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, 0);
-        layer.ffn_down_exps = create_routed_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, 0);
-        create_routed_gate_up(layer, il, n_ff_exp, 0);
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, 0);
@@ -301,97 +149,8 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
         load_block_mtp(i);
     }
 
-    // 每组一个物理 base，组内后层是它的 view（RAM = base，而不是每组一个 base × 组内层数）。
-    //
-    // 名字很关键：运行时 `bind()` 按张量名查 experts，所以 prefill 视图必须沿用
-    // 原始 GGUF 名；decode 视图加 `.dec` 后缀，由 `moe_experts_entry()` 剥掉再查。
-    if (moe_slot_bank_enabled()) {
-        struct fam_t {
-            ggml_tensor * llama_layer::* pf;
-            ggml_tensor * llama_layer::* pf_dec;
-        };
-        const fam_t fams[4] = {
-            { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-            { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-            { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-            { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-        };
+    load_routed_expert_tensors(ml, n_layer, n_main, trunk_flags);
 
-        size_t resident = 0;
-        int n_win = 0;
-        int n_grp = 0;
-
-        for (int fi = 0; fi < 4; ++fi) {
-            for (const auto & kv : groups[fi]) {
-                const std::vector<int> & members = kv.second;
-                if (members.empty()) {
-                    continue;
-                }
-                const int first = members.front();
-                ggml_tensor * base = layers[first].*fams[fi].pf;
-                if (!base) {
-                    continue;
-                }
-                const auto * e = moe_experts_entry(ggml_get_name(base));
-                if (!e || e->bytes_per_expert == 0) {
-                    throw std::runtime_error(format(
-                        "MoE base '%s' has no usable experts entry", ggml_get_name(base)));
-                }
-                if (e->bytes_per_expert != kv.first.first) {
-                    throw std::runtime_error(format(
-                        "MoE group for '%s' has inconsistent expert bytes", ggml_get_name(base)));
-                }
-                resident += ggml_nbytes(base);
-                n_grp++;
-
-                // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
-                // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
-                for (size_t j = 1; j < members.size(); ++j) {
-                    ggml_tensor * t = layers[members[j]].*fams[fi].pf;
-                    if (t) {
-                        ml.alias_expert_slot_tensor(t, base);
-                    }
-                }
-
-                // 组长的张量就是 base 本身（ne[2] = 组的容量），必须换成 view 才能进图：
-                // 否则 base 的 ne[2] 可能 > 1024，Metal 的 mul_mat_id 会断言崩溃。
-                for (size_t j = 0; j < members.size(); ++j) {
-                    auto & L = layers[members[j]];
-                    if (j == 0) {
-                        const std::string orig = ggml_get_name(base);
-                        ggml_set_name(base, (orig + ".base").c_str());
-                        L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
-                    }
-                    n_win++;
-                    if (dec_enabled) {
-                        const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                        // 偏移 = prefill 段之后 + 组内**前面各层**宽度之和
-                        // （各层宽度可能不同）。prefill 段固定占 [0, prefill_cap)，
-                        // 与 decode 段物理隔离，见上面布局说明。
-                        int64_t off = phase_reuse ? 0 : prefill_cap;
-                        for (size_t k2 = 0; k2 < j; ++k2) {
-                            off += width_of(members[k2]);
-                        }
-                        const int64_t wj = width_of(members[j]);
-                        L.*fams[fi].pf_dec = ml.window_expert_slot_tensor(
-                            n2.c_str(), base, off, wj, e->bytes_per_expert);
-                    }
-                }
-            }
-        }
-
-        if (phase_reuse && dec_enabled) {
-            LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill/decode storage overlaps; prefill warming disabled\n", __func__);
-        }
-        LLAMA_LOG_INFO(
-            "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows%s\n",
-            __func__, n_grp, resident / 1024.0 / 1024.0, n_win,
-            dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
-                                 n_win, (int) dec_c,
-                                 getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
-                        : " (no decode windows)");
-    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35moe::build_arch_graph(const llm_graph_params & params) const {
@@ -459,21 +218,9 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
 
-        ggml_tensor * lookahead_next = nullptr;
-        if (moe_slots && moe_slots->lookahead_prefetch_enabled() &&
-            ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
-            il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr) {
-            ggml_tensor * prefetch_router_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
-            cb(prefetch_router_logits, "prefetch_router_logits", il);
-            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));
-            cb(lookahead_next, "prefetch_topk", il);
-            ggml_build_forward_expand(gf, lookahead_next);
-        }
-        if (moe_slots) {
-            moe_slots->set_lookahead_pred(lookahead_next);
-        }
+        ggml_tensor * router_logits = build_expert_lookahead(model, attn_post_norm, il, n_layer, model.layers[il].ffn_gate_inp);
         // MOE FFN layer
-        cur = build_layer_ffn(attn_post_norm, il);
+        cur = build_layer_ffn(attn_post_norm, il, router_logits);
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
@@ -502,12 +249,75 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     res->t_embd = cur;
 
     // LM head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    if (n_aux_total > 0) {
+        // draft-pool A4: the draft publishes the post-norm hidden of its lookahead rows and we
+        // project them in a *separate* aux channel.
+        //
+        // The verify rows deliberately keep the exact baseline path (norm -> LM head -> logits).
+        // The phone pool-arm divergence is not root-caused yet, so the fused verify+aux MUL_MAT is
+        // not used: this removes it as a variable instead of attributing the divergence to it.
+        // The aux rows are NOT batch tokens: they bypass inp_out_ids, have no KV position and do
+        // not affect n_tokens/output_ids.
+        GGML_ASSERT(n_aux_total == n_aux_rows*(int64_t) ubatch.n_seqs_unq);
 
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
+        // baseline verify path - byte-for-byte the same ops as the non-A4 branch below
+        cur = build_lora_mm(model.output, cur, model.output_s);
 
-    ggml_build_forward_expand(gf, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+
+        ggml_build_forward_expand(gf, cur);
+
+        // independent aux projection, own graph output
+        ggml_tensor * inp_aux = build_inp_aux();
+        ggml_tensor * t_aux_logits = build_lora_mm(model.output, inp_aux, model.output_s);
+        cb(t_aux_logits, "result_aux_logits", -1);
+        res->t_aux_logits = t_aux_logits;
+
+        ggml_build_forward_expand(gf, t_aux_logits);
+
+        // T20: device top-k over the aux rows. Per row on purpose - the HTP top_k layout solver only
+        // takes its fast chunked/merge path for a single row, and 3 rows at once serialize on 1 HVX.
+        //   ids  = [row0 top-k | row1 top-k | row2 top-k]                          I32 [3*k]
+        //   vals = [ values of (ids1||ids2) on row1 | on row2 ]                    F32 [4*k]
+        // The host rebuilds the exact top_k(max(row1,row2)) shared pool from the union.
+        if (params.aux_top_k > 0 && ubatch.n_seqs_unq == 1 && n_aux_rows == 3) {
+            const int64_t k      = (int64_t) params.aux_top_k;
+            const int64_t n_voc  = t_aux_logits->ne[0];
+            GGML_ASSERT(k <= n_voc);
+
+            ggml_tensor * row[3];
+            ggml_tensor * ids[3];
+            for (int r = 0; r < 3; ++r) {
+                row[r] = ggml_view_1d(ctx0, t_aux_logits, n_voc, (size_t) r*t_aux_logits->nb[1]);
+                ids[r] = ggml_top_k(ctx0, row[r], (int) k);
+                ggml_format_name(ids[r], "aux_topk_%d", r);
+            }
+
+            ggml_tensor * ids_all = ggml_concat(ctx0, ggml_concat(ctx0, ids[0], ids[1], 0), ids[2], 0); // [3k]
+            ggml_tensor * ids_uni = ggml_concat(ctx0, ids[1], ids[2], 0);                              // [2k]
+
+            // scalar gather: reshape the rows to [1, n_vocab] so get_rows yields the values
+            ggml_tensor * r1_2d = ggml_reshape_2d(ctx0, row[1], 1, n_voc);
+            ggml_tensor * r2_2d = ggml_reshape_2d(ctx0, row[2], 1, n_voc);
+            ggml_tensor * v1 = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, r1_2d, ids_uni), 2*k); // [2k]
+            ggml_tensor * v2 = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, r2_2d, ids_uni), 2*k); // [2k]
+            ggml_tensor * vals = ggml_concat(ctx0, v1, v2, 0);                                   // [4k]
+
+            res->t_aux_top_k_ids  = ids_all;
+            res->t_aux_top_k_vals = vals;
+
+            ggml_build_forward_expand(gf, ids_all);
+            ggml_build_forward_expand(gf, vals);
+        }
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+
+        ggml_build_forward_expand(gf, cur);
+    }
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz(
@@ -641,16 +451,18 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
-    beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+    ggml_tensor * beta_mm = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * beta    = ggml_reshape_4d(ctx0, beta_mm, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
-    beta = ggml_sigmoid(ctx0, beta);
-    cb(beta, "beta_sigmoid", il);
-
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
-    alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+    ggml_tensor * alpha_mm = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    ggml_tensor * alpha    = ggml_reshape_3d(ctx0, alpha_mm, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
+
+    // Emit beta_mm and alpha_mm before gate/beta elementwise prep so HTP can fuse
+    // (beta_mm, alpha_mm) -> MUL_MAT_NX and (ADD+SOFTPLUS+MUL, SIGMOID) -> GDN_GATE_BETA.
+    ggml_build_forward_expand(gf, beta_mm);
+    ggml_build_forward_expand(gf, alpha_mm);
 
     ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
     ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
@@ -661,6 +473,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
+    beta = ggml_sigmoid(ctx0, beta);
+    cb(beta, "beta_sigmoid", il);
+
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
@@ -668,17 +483,31 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
 
-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+    std::vector<ggml_tensor *> deferred_conv_cpys;
+    ggml_tensor * conv_output_proper = nullptr;
+    if (ubatch.n_tree_nodes > 0 && n_seqs == 1 && n_seq_tokens == (int64_t) ubatch.n_tree_nodes) {
+        conv_output_proper = build_conv_tree_and_snaps(inp, conv_states_all, qkv_mixed, conv_kernel,
+                conv_kernel_size - 1, /*dilation=*/ 1, conv_channels, il, &deferred_conv_cpys);
+    } else {
+        ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size, conv_channels, il, &deferred_conv_cpys);
+        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    }
+    cb(conv_output_proper, "conv_output_raw", il);
+
+    ggml_tensor * conv_output_silu = ggml_silu_inplace(ctx0, conv_output_proper);
+    cb(conv_output_silu, "conv_output_silu", il);
+
+    if (!deferred_conv_cpys.empty()) {
+        ggml_build_forward_expand(gf, conv_output_silu);
+        for (ggml_tensor * cpy : deferred_conv_cpys) {
+            ggml_build_forward_expand(gf, cpy);
+        }
+    }
 
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
-
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-    cb(conv_output_proper, "conv_output_raw", il);
-
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-    cb(conv_output_silu, "conv_output_silu", il);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
@@ -752,17 +581,43 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * router_logits) {
     // Check if this is an MoE layer
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
     // MoE-SSD 阶段选张量：decode 用每层独立的窗口张量（base 上的 view），
     // prefill 用共享窗口。两者 ne[2] 不同，所以必须由阶段决定，不能共用。
     const auto & L = model.layers[il];
-    ggml_tensor * p_up   = moe_decode_phase && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
-    ggml_tensor * p_gate = moe_decode_phase && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
-    ggml_tensor * p_down = moe_decode_phase && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
-    ggml_tensor * p_gu   = moe_decode_phase && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
+    const bool use_dec_window = use_moe_decode_window(cur);
+    ggml_tensor * p_up   = use_dec_window && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
+    ggml_tensor * p_gate = use_dec_window && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
+    ggml_tensor * p_down = use_dec_window && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
+    ggml_tensor * p_gu   = use_dec_window && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
+
+    // Schedule shared expert before build_moe_ffn (matching qwen4exp) so its compute
+    // overlaps with Layer L MoE prefill prefetch AND its gate+add sits right after
+    // ffn_moe_out for HTP WSUM_SHEXP fusion (eliminates MUL_SCALAR+ADD and ffn_moe_out DDR round-trip).
+    ggml_tensor * ffn_shexp   = nullptr;
+    ggml_tensor * shared_gate = nullptr;
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        ffn_shexp =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
+        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        cb(shared_gate, "shared_expert_gate", il);
+
+        shared_gate = ggml_sigmoid(ctx0, shared_gate);
+        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+        ggml_build_forward_expand(gf, ffn_shexp);
+        ggml_build_forward_expand(gf, shared_gate);
+    }
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
@@ -775,35 +630,14 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, p_gu,
+            router_logits, p_gu,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
     cb(moe_out, "ffn_moe_out", il);
 
     // Add shared experts if present - following Qwen3Next reference implementation
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        // Apply shared expert gating as in the reference implementation
-        // The shared expert has its own gate that is sigmoided
-        // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        // Apply sigmoid to the gate
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-
-        // Apply the gate to the shared expert output
+    if (ffn_shexp != nullptr) {
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 

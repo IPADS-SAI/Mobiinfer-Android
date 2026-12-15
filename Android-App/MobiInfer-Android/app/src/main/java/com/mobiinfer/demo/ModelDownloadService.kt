@@ -44,11 +44,12 @@ import kotlin.math.roundToInt
  */
 class ModelDownloadService : Service() {
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var downloadJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentModelId: String? = null
-    private var lastFraction: Float = 0f
+    private var activeStartId: Int? = null
+    private var lastProgress = LlamaEngine.Companion.DownloadProgress("", 0L, 0L)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,12 +70,16 @@ class ModelDownloadService : Service() {
             if (modelId != null) {
                 LlamaEngine.flagDownloadStop(modelId)
             }
+            activeStartId = null
+            currentModelId = null
             downloadJob?.cancel()
             if (modelId != null) {
                 if (action == ACTION_CANCEL) {
                     ModelDownloadController.markCancelled(modelId)
                 } else {
-                    ModelDownloadController.markPaused(modelId, lastFraction)
+                    ModelDownloadController.markPaused(modelId, LlamaEngine.pausedDownloadProgress(
+                        this, lastProgress.downloadedBytes, lastProgress.totalBytes
+                    ))
                 }
             }
             releaseWakeLock()
@@ -113,7 +118,8 @@ class ModelDownloadService : Service() {
         LlamaEngine.resumeRequested(modelId)
 
         currentModelId = modelId
-        lastFraction = 0f
+        activeStartId = startId
+        lastProgress = LlamaEngine.Companion.DownloadProgress("", 0L, 0L)
         startForegroundWithNotification(buildNotification(getString(R.string.download_preparing)))
         acquireWakeLock()
         ModelDownloadController.markStarted(modelId)
@@ -121,15 +127,14 @@ class ModelDownloadService : Service() {
         downloadJob = scope.launch {
             try {
                 LlamaEngine.downloadModels(applicationContext, modelId) { progress ->
-                    lastFraction = progress.fraction
-                    ModelDownloadController.publishProgress(modelId, progress.message, progress.fraction)
-                    updateNotification(progress.message, progress.fraction)
+                    scope.launch {
+                        if (activeStartId != startId) return@launch
+                        lastProgress = progress
+                        ModelDownloadController.publishProgress(modelId, progress.message, progress.fraction)
+                        updateNotification(progress.message, progress.fraction)
+                    }
                 }
-                // Publish "completed" only if nothing replaced this session
-                // meanwhile. The stop marker is checked rather than the
-                // controller status, because a resume clears the status to
-                // Running while the paused loop is still draining.
-                if (ModelDownloadController.runningModelId() == modelId) {
+                if (activeStartId == startId) {
                     ModelDownloadController.markCompleted(modelId)
                     updateNotification(getString(R.string.download_complete_short))
                 }
@@ -139,23 +144,27 @@ class ModelDownloadService : Service() {
                 Log.i(TAG, "Download paused/cancelled: $modelId")
             } catch (e: Exception) {
                 Log.e(TAG, "Download failed", e)
-                ModelDownloadController.markFailed(modelId, e.message ?: e::class.java.simpleName)
-                updateNotification(getString(R.string.download_failed, e.message))
+                if (activeStartId == startId) {
+                    ModelDownloadController.markFailed(modelId, e.message ?: e::class.java.simpleName)
+                    updateNotification(getString(R.string.download_failed, e.message))
+                }
             } finally {
-                // Only clean up what this session still owns: a paused session
-                // can finish unwinding after its successor already started, and
-                // an unconditional reset would wipe the new session's state.
-                if (currentModelId == modelId) currentModelId = null
-                LlamaEngine.clearDownloadJob(modelId)
-                releaseWakeLock()
-                stopForegroundCompat()
-                stopSelf()
+                // A paused job can finish after a new start for the same ID.
+                // Only the owner may release the new session's resources.
+                if (activeStartId == startId) {
+                    activeStartId = null
+                    currentModelId = null
+                    releaseWakeLock()
+                    stopForegroundCompat()
+                    stopSelf()
+                }
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        activeStartId = null
         downloadJob?.cancel()
         releaseWakeLock()
         scope.coroutineContext[Job]?.cancel()
@@ -326,7 +335,7 @@ object ModelDownloadController {
     sealed class Status {
         object Idle : Status()
         data class Running(val modelId: String, val message: String, val fraction: Float) : Status()
-        data class Paused(val modelId: String, val fraction: Float) : Status()
+        data class Paused(val modelId: String, val progress: LlamaEngine.Companion.DownloadProgress) : Status()
         data class Completed(val modelId: String) : Status()
         data class Cancelled(val modelId: String) : Status()
         data class Failed(val modelId: String, val message: String) : Status()
@@ -372,8 +381,8 @@ object ModelDownloadController {
         _status.value = Status.Failed(modelId, reason)
     }
 
-    internal fun markPaused(modelId: String, fraction: Float) {
-        _status.value = Status.Paused(modelId, fraction)
+    internal fun markPaused(modelId: String, progress: LlamaEngine.Companion.DownloadProgress) {
+        _status.value = Status.Paused(modelId, progress)
     }
 
     internal fun markCancelled(modelId: String) {

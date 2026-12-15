@@ -123,10 +123,12 @@ bool common_arg::get_value_from_env(std::string & output) const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -142,7 +144,7 @@ bool common_arg::has_value_from_env() const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
@@ -234,7 +236,9 @@ std::vector<std::string> common_arg::get_env() const {
         // for compatibility, we need to add LLAMA_ARG_NO_ variant
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        if (neg_env != env) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }
@@ -943,6 +947,8 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             common_params_print_completion(ctx_arg);
             exit(0);
         }
+        // Reject impossible A4 shapes during argument parsing, before model/context allocation.
+        ctx_arg.params.speculative.validate_a4_params();
         params.lr.init();
     } catch (const std::invalid_argument & ex) {
         fprintf(stderr, "%s\n", ex.what());
@@ -1347,6 +1353,35 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_unified = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
+    add_opt(common_arg(
+        {"--kv-paged"},
+        {"--no-kv-paged"},
+        string_format("enable on-demand paged KV cache allocation and reclamation (default: %s)", params.kv_paged ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_paged = value;
+            params.kv_paged_explicit = true;
+        }
+    ).set_env("LLAMA_KV_PAGED"));
+    add_opt(common_arg(
+        {"--kv-page-size"}, "N",
+        string_format("tokens per paged KV cache page (default: %u, 0 = auto 256 aligned to n_pad)", params.kv_page_size),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-page-size must be non-negative");
+            }
+            params.kv_page_size = (uint32_t) value;
+        }
+    ).set_env("LLAMA_KV_PAGED_BLOCK_SIZE"));
+    add_opt(common_arg(
+        {"--kv-paged-init-pages"}, "N",
+        string_format("initial resident pages for paged KV cache (default: %u, 0 = auto 1)", params.kv_paged_init_pages),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-paged-init-pages must be non-negative");
+            }
+            params.kv_paged_init_pages = (uint32_t) value;
+        }
+    ).set_env("LLAMA_KV_PAGED_INIT_PAGES"));
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
@@ -3699,6 +3734,93 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
 
+    // G2-A4 (draft-pool): the draft block / proposal / head sizes used to be all derived from n_max
+    add_opt(common_arg(
+        {"--spec-block-rows"}, "N",
+        string_format("G2-A4: draft block rows [anchor, MASK x (N-1)] decoded in one ubatch (default: %d = derived from n_max)", params.speculative.draft.block_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.block_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_BLOCK_ROWS"));
+    add_opt(common_arg(
+        {"--spec-proposal-k"}, "N",
+        string_format("G2-A4: draft tokens proposed to the target per cycle (default: %d = derived from n_max)", params.speculative.draft.proposal_k),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.proposal_k = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_PROPOSAL_K"));
+    add_opt(common_arg(
+        {"--spec-head-k"}, "N",
+        string_format("G2-A4: draft block rows that go through the draft LM head + Markov chain (default: %d = derived)", params.speculative.draft.head_k),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.head_k = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_HEAD_K"));
+    add_opt(common_arg(
+        {"--spec-aux-rows"}, "N",
+        string_format("G2-A4: lookahead draft rows sent to the target aux head (default: %d)", params.speculative.draft.aux_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.aux_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_AUX_ROWS"));
+    add_opt(common_arg(
+        {"--spec-pool-size"}, "N",
+        string_format("G2-A4: vocab rows kept per candidate pool (only used with --spec-block-rows > 0); "
+                      "0 disables the pool arm (default: %d)", params.speculative.draft.pool_size),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.pool_size = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_POOL_SIZE"));
+    add_opt(common_arg(
+        {"--spec-pool-mode"}, "auto|pool|full",
+        string_format("G2-A4: draft head mode - auto = pool iff the previous verify was fully accepted (default: %s)",
+                      params.speculative.draft.pool_mode == COMMON_SPECULATIVE_POOL_MODE_POOL ? "pool" :
+                      params.speculative.draft.pool_mode == COMMON_SPECULATIVE_POOL_MODE_FULL ? "full" : "auto"),
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.speculative.draft.pool_mode = COMMON_SPECULATIVE_POOL_MODE_AUTO;
+            } else if (value == "pool") {
+                params.speculative.draft.pool_mode = COMMON_SPECULATIVE_POOL_MODE_POOL;
+            } else if (value == "full") {
+                params.speculative.draft.pool_mode = COMMON_SPECULATIVE_POOL_MODE_FULL;
+            } else {
+                throw std::invalid_argument("expected 'auto', 'pool' or 'full'");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_POOL_MODE"));
+    add_opt(common_arg(
+        {"--spec-pool-src"}, "auto|target|draft",
+        string_format("G2-A4: pool logits source - 'target' = target aux head (real arm), 'draft' = DEV ONLY fallback (default: %s)",
+                      params.speculative.draft.pool_src == COMMON_SPECULATIVE_POOL_SRC_TARGET ? "target" :
+                      params.speculative.draft.pool_src == COMMON_SPECULATIVE_POOL_SRC_DRAFT  ? "draft" : "auto"),
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.speculative.draft.pool_src = COMMON_SPECULATIVE_POOL_SRC_AUTO;
+            } else if (value == "target") {
+                params.speculative.draft.pool_src = COMMON_SPECULATIVE_POOL_SRC_TARGET;
+            } else if (value == "draft") {
+                params.speculative.draft.pool_src = COMMON_SPECULATIVE_POOL_SRC_DRAFT;
+            } else {
+                throw std::invalid_argument("expected 'auto', 'target' or 'draft'");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_POOL_SRC"));
+
     add_opt(common_arg(
         {"--spec-draft-p-split", "--draft-p-split"}, "P",
         string_format("speculative decoding split probability (default: %.2f)", (double)params.speculative.draft.p_split),
@@ -3713,6 +3835,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-ddtree"},
+        {"--no-spec-ddtree"},
+        string_format("enable Conditional Dynamic DDTree speculative draft expansion (default: %s)",
+                      params.speculative.draft.ddtree_enabled ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.ddtree_enabled = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE"));
+    add_opt(common_arg(
+        {"--spec-ddtree-rows"}, "N",
+        string_format("Conditional Dynamic DDTree total verify rows m (1 root + m-1 draft slots, default: %d)",
+                      params.speculative.draft.ddtree_max_rows),
+        [](common_params & params, int value) {
+            if (value < 2 || value > 16) {
+                throw std::invalid_argument("expected value in [2, 16]");
+            }
+            params.speculative.draft.ddtree_max_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE_ROWS"));
+    add_opt(common_arg(
+        {"--spec-ddtree-temp"}, "T",
+        string_format("Conditional Dynamic DDTree Best-First softmax temperature (default: %.2f)",
+                      (double)params.speculative.draft.ddtree_temp),
+        [](common_params & params, const std::string & value) {
+            const float t = std::stof(value);
+            if (!(t > 0.0f)) {
+                throw std::invalid_argument("expected positive temperature");
+            }
+            params.speculative.draft.ddtree_temp = t;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE_TEMP"));
+    add_opt(common_arg(
+        {"--spec-ddtree-top-k"}, "K",
+        string_format("Conditional Dynamic DDTree max branching factor per node (default: %d)",
+                      params.speculative.draft.ddtree_top_k),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 16) {
+                throw std::invalid_argument("expected value in [1, 16]");
+            }
+            params.speculative.draft.ddtree_top_k = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_DDTREE_TOPK"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},

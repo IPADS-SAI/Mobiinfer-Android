@@ -15,6 +15,9 @@ add_library(${TARGET} STATIC
     server-common.h
     server-context.cpp
     server-context.h
+    q4-rs-probe.cpp
+    q4-rs-probe.h
+    q4-sha256.h
     server-tools.cpp
     server-tools.h
 )
@@ -74,3 +77,12 @@ target_compile_features(${TARGET_VOXCPM2} PRIVATE cxx_std_17)
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR})
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor/cpp-httplib)
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor)
+
+option(LLAMA_BUILD_ANDROID_SERVER "Build the Android loopback OpenAI-compatible llama-server" OFF)
+if(ANDROID AND LLAMA_BUILD_ANDROID_SERVER)
+    add_executable(llama-server server-android.cpp server-http.cpp)
+    target_compile_definitions(llama-server PRIVATE LLAMA_HTTP_NO_UI)
+    target_include_directories(llama-server PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(llama-server PRIVATE server-context llama-common cpp-httplib Threads::Threads)
+    target_compile_features(llama-server PRIVATE cxx_std_17)
+endif()

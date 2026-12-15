@@ -28,17 +28,32 @@ add_library(llama
             llama-memory.cpp
             llama-memory-hybrid.cpp
             llama-memory-hybrid-iswa.cpp
+            llama-memory-hybrid-idx.cpp
             llama-memory-recurrent.cpp
             llama-mmap.cpp
+            llama-moe-env.cpp
+            llama-moe-env.h
             llama-moe-experts.cpp
             llama-moe-experts.h
+            llama-moe-evict.h
+            llama-moe-chunk-pager.cpp
+            llama-moe-chunk-pager.h
             llama-moe-slot.cpp
             llama-moe-slot.h
+            llama-moe-slot-impl.h
+            llama-moe-slot-io.cpp
+            llama-moe-slot-arena.cpp
+            llama-moe-slot-pool.cpp
+            llama-moe-slot-pressure.cpp
+            llama-moe-slot-prefill.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
             llama-quant.cpp
+            llama-qwen4-kv-streamer.cpp
+            llama-qwen4-kv-streamer.h
             llama-sampler.cpp
+            llama-thread-affinity.h
             llama-vocab.cpp
             unicode-data.cpp
             unicode.cpp

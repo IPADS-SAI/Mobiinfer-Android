@@ -6,15 +6,104 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
+}
+
+static bool kv_env_flag(const char * name, bool default_val) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) {
+        return default_val;
+    }
+    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0 ||
+        strcmp(v, "yes") == 0 || strcmp(v, "on") == 0) {
+        return true;
+    }
+    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0 ||
+        strcmp(v, "no") == 0 || strcmp(v, "off") == 0) {
+        return false;
+    }
+    return atoi(v) != 0;
+}
+
+static uint32_t kv_env_u32(const char * name, uint32_t default_val) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) {
+        return default_val;
+    }
+    const long val = std::strtol(v, nullptr, 10);
+    return val > 0 ? (uint32_t) val : default_val;
+}
+
+static void kv_copy_tensor_bytes(
+              ggml_tensor * dst,
+                   size_t   dst_off,
+        const ggml_tensor * src,
+                   size_t   src_off,
+                   size_t   nbytes,
+                   size_t   unit_bytes,
+     std::vector<uint8_t> & staging) {
+    if (nbytes == 0) {
+        return;
+    }
+    if (dst->buffer && src->buffer &&
+        ggml_backend_buffer_is_host(dst->buffer) &&
+        ggml_backend_buffer_is_host(src->buffer)) {
+        std::memmove((uint8_t *) dst->data + dst_off, (const uint8_t *) src->data + src_off, nbytes);
+        return;
+    }
+    constexpr size_t k_max_chunk = 4u * 1024u * 1024u;
+    const size_t align      = unit_bytes > 0 ? unit_bytes : 1u;
+    const size_t chunk_step = std::max(align, (k_max_chunk / align) * align);
+    size_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = std::min(nbytes - done, chunk_step);
+        if (staging.size() < chunk) {
+            staging.resize(chunk);
+        }
+        ggml_backend_tensor_get(src, staging.data(), src_off + done, chunk);
+        ggml_backend_tensor_set(dst, staging.data(), dst_off + done, chunk);
+        done += chunk;
+    }
+}
+
+static void kv_zero_tensor_bytes(
+              ggml_tensor * dst,
+                   size_t   dst_off,
+                   size_t   nbytes,
+                   size_t   unit_bytes,
+     std::vector<uint8_t> & staging) {
+    if (nbytes == 0) {
+        return;
+    }
+    if (dst->buffer && ggml_backend_buffer_is_host(dst->buffer)) {
+        std::memset((uint8_t *) dst->data + dst_off, 0, nbytes);
+        return;
+    }
+    constexpr size_t k_max_chunk = 4u * 1024u * 1024u;
+    const size_t align      = unit_bytes > 0 ? unit_bytes : 1u;
+    const size_t chunk_step = std::max(align, (k_max_chunk / align) * align);
+    const size_t chunk_cap  = std::min(nbytes, chunk_step);
+    if (staging.size() < chunk_cap) {
+        staging.resize(chunk_cap);
+    }
+    std::memset(staging.data(), 0, chunk_cap);
+    size_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = std::min(nbytes - done, chunk_cap);
+        ggml_backend_tensor_set(dst, staging.data(), dst_off + done, chunk);
+        done += chunk;
+    }
 }
 
 // orthonormal Walsh-Hadamard rotation matrix
@@ -91,11 +180,50 @@ llama_kv_cache::llama_kv_cache(
                  uint32_t   n_swa,
            llama_swa_type   swa_type,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) :
-    model(model), hparams(hparams), v_trans(v_trans),
+    const  layer_reuse_cb & reuse,
+             const char *   name_tag,
+    llama_kv_paged_params   paged,
+                     bool   allow_attn_rot) :
+    model(model), hparams(hparams), type_k_cfg(type_k), type_v_cfg(type_v),
+    name_tag_str(name_tag ? name_tag : ""), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type) {
 
     GGML_ASSERT(kv_size % n_pad == 0);
+
+    kv_size_max   = kv_size;
+    kv_size_alloc = kv_size;
+
+    // Resolve on-demand paged KV configuration.
+    // When paged.explicit_cfg is true (e.g. CLI --kv-paged / --no-kv-paged or resolved
+    // runtime policy), caller-provided values take precedence over LLAMA_KV_PAGED* env vars.
+    paged_enabled = paged.explicit_cfg ? paged.enabled : kv_env_flag("LLAMA_KV_PAGED", paged.enabled);
+    if (paged_enabled && kv_size_max > 0) {
+        const uint32_t align_min = std::lcm(n_pad, 256u);
+        uint32_t req_page = paged.page_size > 0
+            ? paged.page_size
+            : (paged.explicit_cfg ? 256u : kv_env_u32("LLAMA_KV_PAGED_BLOCK_SIZE", 256u));
+        req_page = std::min(req_page, kv_size_max);
+        if (req_page >= kv_size_max || align_min >= kv_size_max) {
+            page_size = kv_size_max;
+        } else {
+            req_page = std::max(req_page, align_min);
+            // Round up to a multiple of lcm(n_pad, 256) without overflow.
+            const uint32_t rem = req_page % align_min;
+            const uint32_t pad = rem == 0 ? 0u : (align_min - rem);
+            page_size = (pad > kv_size_max - req_page) ? kv_size_max : (req_page + pad);
+        }
+        n_pages_max = (kv_size_max + page_size - 1) / page_size;
+        uint32_t req_init = paged.init_pages > 0
+            ? paged.init_pages
+            : (paged.explicit_cfg ? 1u : kv_env_u32("LLAMA_KV_PAGED_INIT_PAGES", 1u));
+        n_pages_min = std::max(1u, std::min(req_init, n_pages_max));
+    } else {
+        paged_enabled = false;
+        page_size     = kv_size_max;
+        n_pages_max   = 1;
+        n_pages_min   = 1;
+        n_pages_alloc = 1;
+    }
 
     const uint32_t n_layer_kv = hparams.n_layer_kv();
 
@@ -107,7 +235,7 @@ llama_kv_cache::llama_kv_cache(
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
-    // create a context for each buffer type
+    // create a context for each buffer type (legacy non-paged path)
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
@@ -139,7 +267,7 @@ llama_kv_cache::llama_kv_cache(
 
     v_cells.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
-        v_cells[s].resize(kv_size);
+        v_cells[s].resize(kv_size_max);
     }
 
     // by default, all sequence ids are mapped to the 0th stream
@@ -159,6 +287,8 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    std::map<ggml_backend_buffer_type_t, std::vector<uint32_t>, ggml_backend_buft_comparator> paged_buft_layers;
 
     for (uint32_t il = 0; il < hparams.n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -200,31 +330,37 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
-        if (!ctx) {
-            throw std::runtime_error("failed to create ggml context for kv cache");
-        }
-
         const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_v = !is_mla && n_embd_v_gqa > 0;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const uint32_t ikv = (uint32_t) layers.size();
+        map_layer_ids[il] = (int32_t) ikv;
 
-        has_k && ggml_format_name(k, "cache_k_l%d", il);
-        has_v && ggml_format_name(v, "cache_v_l%d", il);
+        if (paged_enabled) {
+            layers.push_back({ il, n_embd_k_gqa, n_embd_v_gqa, has_k, has_v, buft, nullptr, nullptr, {}, {} });
+            paged_buft_layers[buft].push_back(ikv);
+        } else {
+            ggml_context * ctx = ctx_for_buft(buft);
+            if (!ctx) {
+                throw std::runtime_error("failed to create ggml context for kv cache");
+            }
 
-        std::vector<ggml_tensor *> k_stream;
-        std::vector<ggml_tensor *> v_stream;
+            ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+            ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag_str.c_str(), il);
+            has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag_str.c_str(), il);
+
+            std::vector<ggml_tensor *> k_stream;
+            std::vector<ggml_tensor *> v_stream;
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+                v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            }
+
+            layers.push_back({ il, n_embd_k_gqa, n_embd_v_gqa, has_k, has_v, buft, k, v, std::move(k_stream), std::move(v_stream) });
         }
-
-        map_layer_ids[il] = layers.size();
-
-        layers.push_back({ il, k, v, k_stream, v_stream, });
     }
 
     if (reuse) {
@@ -251,35 +387,99 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    // allocate tensors and initialize the buffers to avoid NaNs in the padding
-    for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf;
-        if (hparams.no_alloc) {
-            buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
-            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
-                t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
+    if (paged_enabled) {
+        // Partition each buffer type's layers into groups:
+        // - Baseline 8 groups keeps Hexagon rpcmem FD count small (well below HTP_OP_MAX_BUFS=256)
+        //   and bounds temporary resize peak RAM overhead to ~12.5%.
+        // - For ultra-long contexts (64K-128K) where 8 groups would exceed ~160 MiB per group,
+        //   scale group count up (capped at 32 per buft) so each single rpcmem/ION allocation
+        //   and resize spike stays well below opt_mbuf_static and Android ION fragmentation cliffs.
+        constexpr size_t k_min_groups_per_buft     = 8;
+        constexpr size_t k_abs_max_groups_per_buft = 32;
+        constexpr size_t k_target_max_group_bytes  = 160u * 1024u * 1024u;
+        for (auto & [buft, idx_list] : paged_buft_layers) {
+            size_t total_full_bytes = 0;
+            for (uint32_t ikv : idx_list) {
+                const auto & layer = layers[ikv];
+                if (layer.has_k) {
+                    total_full_bytes += ggml_row_size(type_k_cfg, layer.n_embd_k_gqa) * (size_t) kv_size_max * (size_t) n_stream;
+                }
+                if (layer.has_v) {
+                    total_full_bytes += ggml_row_size(type_v_cfg, layer.n_embd_v_gqa) * (size_t) kv_size_max * (size_t) n_stream;
+                }
             }
-        } else {
-            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
+            size_t target_group_bytes = k_target_max_group_bytes;
+            const size_t buft_max = ggml_backend_buft_get_max_size(buft);
+            if (buft_max >= 64u * 1024u * 1024u) {
+                target_group_bytes = std::min(target_group_bytes, buft_max / 2);
+            }
+            size_t desired_groups = k_min_groups_per_buft;
+            if (total_full_bytes > target_group_bytes) {
+                const size_t size_groups = (total_full_bytes + target_group_bytes - 1) / target_group_bytes;
+                desired_groups = std::max(desired_groups, size_groups);
+            }
+            const size_t n_groups = std::min(idx_list.size(), std::min(desired_groups, k_abs_max_groups_per_buft));
+            for (size_t g = 0; g < n_groups; ++g) {
+                const size_t b = (g * idx_list.size()) / n_groups;
+                const size_t e = ((g + 1) * idx_list.size()) / n_groups;
+                kv_storage_group grp;
+                grp.buft = buft;
+                grp.layer_indices.assign(idx_list.begin() + b, idx_list.begin() + e);
+                storage_groups.push_back(std::move(grp));
+            }
         }
-        if (!buf) {
-            throw std::runtime_error("failed to allocate buffer for kv cache");
+
+        n_pages_alloc = 0;
+        kv_size_alloc = 0;
+        if (!resize_storage(n_pages_min)) {
+            throw std::runtime_error("failed to allocate initial paged kv cache buffer");
         }
+        // Constructor allocation is baseline, not a runtime grow event.
+        stat_grow_count = 0;
+        stat_peak_pages = n_pages_alloc;
 
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
-
-        ggml_backend_buffer_clear(buf, 0);
-        ctxs_bufs.emplace_back(std::move(ctx), buf);
-    }
-
-    {
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
+        const double scale_full    = kv_size_alloc > 0 ? (double) kv_size_max / (double) kv_size_alloc : 1.0;
 
-        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
-                (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
+        LLAMA_LOG_INFO("%s: paged KV enabled: page_size = %u, pages = %u/%u (%u/%u cells, %zu groups), "
+                "initial = %7.2f MiB (full %7.2f MiB), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n",
+                __func__, page_size, n_pages_alloc, n_pages_max, kv_size_alloc, kv_size_max, storage_groups.size(),
+                (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f),
+                (float)((memory_size_k + memory_size_v) * scale_full) / (1024.0f * 1024.0f),
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+    } else {
+        // allocate tensors and initialize the buffers to avoid NaNs in the padding
+        for (auto & [buft, ctx] : ctx_map) {
+            ggml_backend_buffer_t buf;
+            if (hparams.no_alloc) {
+                buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
+                }
+            } else {
+                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
+            }
+            if (!buf) {
+                throw std::runtime_error("failed to allocate buffer for kv cache");
+            }
+
+            LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+
+            ggml_backend_buffer_clear(buf, 0);
+            ctxs_bufs.push_back({ buft, std::move(ctx), ggml_backend_buffer_ptr(buf) });
+        }
+
+        {
+            const size_t memory_size_k = size_k_bytes();
+            const size_t memory_size_v = size_v_bytes();
+
+            LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
+                    (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
+                    ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
+                    ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+        }
     }
 
     const char * LLAMA_ATTN_ROT_DISABLE = getenv("LLAMA_ATTN_ROT_DISABLE");
@@ -289,17 +489,19 @@ llama_kv_cache::llama_kv_cache(
     }
 
     attn_rot_k =
+        allow_attn_rot &&
         !attn_rot_disable &&
         n_embd_head_k_all > 0 &&
         ggml_is_quantized(type_k) &&
         hparams.n_embd_head_k() % 64 == 0;
 
     // always create Hadamard rotation tensors for DeepSeek V3.2 DSA lightning indexer
-    if (model.arch == LLM_ARCH_DEEPSEEK32 && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
+    if (allow_attn_rot && model.arch == LLM_ARCH_DEEPSEEK32 && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
         attn_rot_k = true;
     }
 
     attn_rot_v =
+        allow_attn_rot &&
         !attn_rot_disable &&
         n_embd_head_v_all > 0 &&
         ggml_is_quantized(type_v) &&
@@ -333,21 +535,336 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    teardown_flash_streamer_files();
+}
+
+void llama_kv_cache::teardown_flash_streamer_files() {
+    std::unique_ptr<llama_qwen4_kv_streamer> old_streamer;
+    std::string old_path;
+    {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        if (flash_streamer) {
+            const auto st = flash_streamer->get_stats();
+            accum_stream_stats.prefetch_reqs      += st.prefetch_reqs;
+            accum_stream_stats.prefetch_bytes     += st.prefetch_bytes;
+            accum_stream_stats.prefetch_io_us     += st.prefetch_io_us;
+            accum_stream_stats.acquire_stall_us   += st.acquire_stall_us;
+            accum_stream_stats.append_bytes       += st.append_bytes;
+            accum_stream_stats.qsa_gather_calls    += st.qsa_gather_calls;
+            accum_stream_stats.qsa_gather_bytes    += st.qsa_gather_bytes;
+            accum_stream_stats.qsa_gather_us       += st.qsa_gather_us;
+            accum_stream_stats.qsa_pread_syscalls  += st.qsa_pread_syscalls;
+            accum_stream_stats.qsa_cache_hits      += st.qsa_cache_hits;
+            accum_stream_stats.qsa_cache_misses    += st.qsa_cache_misses;
+            accum_stream_stats.qsa_cache_evictions += st.qsa_cache_evictions;
+            accum_stream_stats.qsa_cache_bytes      = 0;
+            old_streamer = std::move(flash_streamer);
+        }
+        old_path = std::move(flash_backing_path);
+        flash_backing_path.clear();
+    }
+    // Join worker thread and unlink backing file outside flash_streamer_mu.
+    old_streamer.reset();
+    if (!old_path.empty()) {
+        std::remove(old_path.c_str());
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
+    ++clear_gen;
+
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
 
+    sc_info.ssrc.clear();
+    sc_info.sdst.clear();
+
+    if (flash_streaming) {
+        if (sync_cb) {
+            sync_cb();
+        }
+        if (flash_streamer) {
+            flash_streamer->invalidate_slots();
+        }
+        if (paged_enabled && n_pages_alloc > n_pages_min) {
+            resize_storage(n_pages_min);
+        }
+        if (data && stream_buf) {
+            ggml_backend_buffer_clear(stream_buf.get(), 0);
+        }
+        return;
+    }
+
+    if (paged_enabled) {
+        if (evicted) {
+            return;
+        }
+        bool shrunk = false;
+        if (n_pages_alloc > n_pages_min) {
+            shrunk = resize_storage(n_pages_min);
+        }
+        if (!shrunk && data && !hparams.no_alloc) {
+            if (sync_cb) {
+                sync_cb();
+            }
+            for (auto & g : storage_groups) {
+                if (g.buf) {
+                    ggml_backend_buffer_clear(g.buf.get(), 0);
+                }
+            }
+        }
+        return;
+    }
+
     if (data) {
-        for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+        if (sync_cb) {
+            sync_cb();
+        }
+        for (auto & entry : ctxs_bufs) {
+            if (entry.buf) {
+                ggml_backend_buffer_clear(entry.buf.get(), 0);
+            }
         }
     }
 }
 
+void llama_kv_cache::set_sync_cb(sync_cb_t cb) {
+    sync_cb = std::move(cb);
+}
+
+size_t llama_kv_cache::trim() {
+    if (!paged_enabled || evicted || !sc_info.empty() || get_has_shift()) {
+        return 0;
+    }
+    compact_pages();
+    return reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 1);
+}
+
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return seq_rm_cells(seq_id, p0, p1, /*allow_reclaim=*/ true);
+}
+
+bool llama_kv_cache::can_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || path_nodes == nullptr || path_len <= 0) {
+        return false;
+    }
+    if (evicted || last_tree_cells.empty() || last_tree_seq_id != seq_id || last_tree_anchor != anchor_pos) {
+        return false;
+    }
+    const int32_t m = (int32_t) last_tree_cells.size();
+    if (m > 8 || path_len > m) {
+        return false;
+    }
+    for (int32_t k = 0; k < path_len; ++k) {
+        const int32_t nid = path_nodes[k];
+        if (nid < 0 || nid >= m) {
+            return false;
+        }
+        if (k > 0 && nid <= path_nodes[k - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::can_compact_tree() const {
+    const bool do_flash_inval = flash_streaming.load(std::memory_order_acquire) && flash_streamer != nullptr;
+    return !do_flash_inval && !get_has_shift() && get_alloc_size() > 0;
+}
+
+bool llama_kv_cache::can_compact_tree(
+        llama_seq_id seq_id,
+        const int32_t * path_nodes,
+        int32_t      path_len) const {
+    if (!can_compact_tree() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || path_nodes == nullptr || path_len <= 0) {
+        return false;
+    }
+    const int32_t m = (int32_t) last_tree_cells.size();
+    if (m <= 0 || path_len > m) {
+        return false;
+    }
+    const uint32_t strm        = seq_to_stream[seq_id];
+    const auto &   cells       = v_cells[strm];
+    const uint32_t alloc_cells = get_alloc_size();
+    for (int32_t k = 0; k < path_len; ++k) {
+        const int32_t src_node = path_nodes[k];
+        if (src_node < 0 || src_node >= m) {
+            return false;
+        }
+        if (src_node == k) {
+            continue;
+        }
+        const uint32_t src_c = last_tree_cells[src_node];
+        const uint32_t dst_c = last_tree_cells[k];
+        if (src_c >= cells.size() || dst_c >= cells.size() ||
+            src_c >= alloc_cells  || dst_c >= alloc_cells  ||
+            !cells.seq_has(src_c, seq_id) || cells.seq_count(src_c) != 1 ||
+            (!cells.is_empty(dst_c) && (!cells.seq_has(dst_c, seq_id) || cells.seq_count(dst_c) != 1))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::seq_commit_tree(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len) {
+    return seq_commit_tree_ex(seq_id, anchor_pos, path_nodes, path_len, /*allow_compact=*/ true);
+}
+
+bool llama_kv_cache::seq_commit_tree_ex(
+        llama_seq_id seq_id,
+        llama_pos    anchor_pos,
+        const int32_t * path_nodes,
+        int32_t      path_len,
+        bool         allow_compact) {
+    if (!can_commit_tree(seq_id, anchor_pos, path_nodes, path_len)) {
+        return false;
+    }
+
+    const int32_t m = (int32_t) last_tree_cells.size();
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
+
+    const bool do_flash_inval = flash_streaming.load(std::memory_order_acquire) && flash_streamer != nullptr;
+    const uint32_t alloc_cells = get_alloc_size();
+    uint32_t new_head = cells.size();
+
+    // When KV rows are resident (not flash-streamed and no pending RoPE shift) and callers
+    // allow compaction (e.g. hybrid-idx keeps mem_attn and mem_idx in lockstep), compact
+    // non-contiguous winning-path cells in-place into last_tree_cells[0..path_len-1] via
+    // ascending-order kv_moves. Because path_nodes is strictly increasing (path_nodes[k] >= k),
+    // every move satisfies src_idx > dst_idx and never clobbers an unread winning cell.
+    // This eliminates interior holes and preserves exact linear-order VKQ16 softmax accumulation.
+    const bool can_compact = allow_compact && can_compact_tree(seq_id, path_nodes, path_len);
+    std::vector<std::pair<uint32_t, uint32_t>> kv_moves; // (src_cell, dst_cell)
+    if (can_compact) {
+        kv_moves.reserve((size_t) path_len);
+        for (int32_t k = 0; k < path_len; ++k) {
+            const int32_t src_node = path_nodes[k];
+            if (src_node == k) {
+                continue;
+            }
+            kv_moves.emplace_back(last_tree_cells[src_node], last_tree_cells[k]);
+        }
+    }
+
+    if (can_compact) {
+        if (!kv_moves.empty()) {
+            // Synchronize any async backend work (e.g. Hexagon DSP) before mutating physical KV buffers.
+            if (sync_cb) {
+                sync_cb();
+            }
+
+            std::vector<uint8_t> staging;
+            for (const auto & [src_c, dst_c] : kv_moves) {
+                if (!hparams.no_alloc) {
+                    for (const auto & layer : layers) {
+                        if (layer.k) {
+                            const size_t row_bytes = ggml_row_size(layer.k->type, layer.n_embd_k_gqa);
+                            const size_t base_off  = (size_t) strm * alloc_cells * row_bytes;
+                            kv_copy_tensor_bytes(layer.k, base_off + (size_t) dst_c * row_bytes,
+                                                 layer.k, base_off + (size_t) src_c * row_bytes,
+                                                 row_bytes, row_bytes, staging);
+                        }
+                        if (layer.v) {
+                            if (!v_trans) {
+                                const size_t row_bytes = ggml_row_size(layer.v->type, layer.n_embd_v_gqa);
+                                const size_t base_off  = (size_t) strm * alloc_cells * row_bytes;
+                                kv_copy_tensor_bytes(layer.v, base_off + (size_t) dst_c * row_bytes,
+                                                     layer.v, base_off + (size_t) src_c * row_bytes,
+                                                     row_bytes, row_bytes, staging);
+                            } else {
+                                const size_t el_size = ggml_type_size(layer.v->type);
+                                for (uint32_t j = 0; j < layer.n_embd_v_gqa; ++j) {
+                                    const size_t row_base = ((size_t) strm * layer.n_embd_v_gqa + j) * alloc_cells * el_size;
+                                    kv_copy_tensor_bytes(layer.v, row_base + (size_t) dst_c * el_size,
+                                                         layer.v, row_base + (size_t) src_c * el_size,
+                                                         el_size, el_size, staging);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Move cell metadata src_c -> dst_c and free src_c.
+                auto tmp = cells.cp(src_c, 1);
+                cells.set(dst_c, tmp);
+                cells.rm(src_c);
+            }
+        }
+
+        // Winning nodes now occupy last_tree_cells[0..path_len-1]; free all trailing tree slots [path_len..m-1].
+        for (int32_t u = path_len; u < m; ++u) {
+            const uint32_t c = last_tree_cells[u];
+            if (c < cells.size()) {
+                if (cells.seq_has(c, seq_id)) {
+                    cells.seq_rm(c, seq_id);
+                }
+                if (cells.is_empty(c) && (new_head == cells.size() || c < new_head)) {
+                    new_head = c;
+                }
+            }
+        }
+    } else {
+        bool keep_node[8] = {};
+        for (int32_t k = 0; k < path_len; ++k) {
+            keep_node[path_nodes[k]] = true;
+        }
+
+        for (int32_t u = 0; u < m; ++u) {
+            if (keep_node[u]) {
+                continue;
+            }
+            const uint32_t c = last_tree_cells[u];
+            if (c < cells.size() && cells.seq_has(c, seq_id) && cells.seq_rm(c, seq_id)) {
+                if (new_head == cells.size() || c < new_head) {
+                    new_head = c;
+                }
+                if (do_flash_inval) {
+                    flash_streamer->invalidate_tokens_all_layers(c, 1u);
+                }
+            }
+        }
+    }
+
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
+    if (paged_enabled && !in_prepare) {
+        reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim) {
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+
+    if (seq_id < 0 || seq_id == last_tree_seq_id) {
+        last_tree_cells.clear();
+        last_tree_seq_id = -1;
+        last_tree_anchor = -1;
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -356,6 +873,20 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
+
+    const bool rm_all = (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max());
+    if (evicted) {
+        if (!rm_all) {
+            // Cannot partially truncate evicted KV buffers; force caller to
+            // restore first or perform a full clear so stale tail cannot resurrect.
+            return false;
+        }
+        ++clear_gen;
+    }
+
+    uint32_t rm_min_cell = std::numeric_limits<uint32_t>::max();
+    uint32_t rm_max_cell = 0;
+    bool     rm_any_cell = false;
 
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -372,6 +903,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
+                rm_min_cell = std::min(rm_min_cell, i);
+                rm_max_cell = std::max(rm_max_cell, i);
+                rm_any_cell = true;
             }
         }
 
@@ -381,6 +915,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     } else {
         // match any sequence
+        if (rm_all && !evicted) {
+            ++clear_gen;
+        }
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto & cells = v_cells[s];
             auto & head  = v_heads[s];
@@ -397,6 +934,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
+                rm_min_cell = std::min(rm_min_cell, i);
+                rm_max_cell = std::max(rm_max_cell, i);
+                rm_any_cell = true;
             }
 
             // If we freed up a slot, set head to it so searching can start there.
@@ -404,6 +944,18 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+    }
+
+    if (flash_streaming.load(std::memory_order_acquire) && flash_streamer) {
+        if (rm_all) {
+            flash_streamer->clear_qsa_cache();
+        } else if (rm_any_cell) {
+            flash_streamer->invalidate_tokens_all_layers(rm_min_cell, rm_max_cell - rm_min_cell + 1u);
+        }
+    }
+
+    if (paged_enabled && allow_reclaim && !in_prepare) {
+        reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
     }
 
     return true;
@@ -499,22 +1051,40 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
     uint32_t new_head = cells.size();
+    uint32_t rm_min_cell = std::numeric_limits<uint32_t>::max();
+    uint32_t rm_max_cell = 0;
+    bool     rm_any_cell = false;
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.seq_keep(i, seq_id)) {
             if (new_head == cells.size()) {
                 new_head = i;
             }
+            rm_min_cell = std::min(rm_min_cell, i);
+            rm_max_cell = std::max(rm_max_cell, i);
+            rm_any_cell = true;
         }
+    }
+
+    if (flash_streaming.load(std::memory_order_acquire) && flash_streamer && rm_any_cell) {
+        flash_streamer->invalidate_tokens_all_layers(rm_min_cell, rm_max_cell - rm_min_cell + 1u);
     }
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
+    }
+
+    if (paged_enabled) {
+        reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
     }
 }
 
@@ -615,19 +1185,230 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
-    for (const auto & [ctx, buf] : ctxs_bufs) {
-        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+    if (flash_streaming) {
+        if (stream_buf) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(stream_buf.get());
+            ret[buft] += ggml_backend_buffer_get_size(stream_buf.get());
+        }
+        return ret;
+    }
+    if (paged_enabled) {
+        for (const auto & g : storage_groups) {
+            if (!g.buf) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(g.buf.get());
+            if (hparams.no_alloc) {
+                GGML_ASSERT(ggml_backend_buffer_get_base(g.buf.get()) == nullptr);
+                ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(g.ctx.get(), buft);
+            } else {
+                ret[buft] += ggml_backend_buffer_get_size(g.buf.get());
+            }
+        }
+        return ret;
+    }
+
+    for (const auto & entry : ctxs_bufs) {
+        if (!entry.buf) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(entry.buf.get());
 
         if (hparams.no_alloc) {
-            GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
-            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+            GGML_ASSERT(ggml_backend_buffer_get_base(entry.buf.get()) == nullptr);
+            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(entry.ctx.get(), buft);
         } else {
             // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
-            ret[buft] += ggml_backend_buffer_get_size(buf.get());
+            ret[buft] += ggml_backend_buffer_get_size(entry.buf.get());
         }
     }
 
     return ret;
+}
+
+size_t llama_kv_cache::release_buffers() {
+    last_tree_cells.clear();
+    last_tree_seq_id = -1;
+    last_tree_anchor = -1;
+
+    if (hparams.no_alloc || evicted) {
+        return 0;
+    }
+
+    if (sync_cb) {
+        sync_cb();
+    }
+
+    size_t freed = 0;
+    if (flash_streaming.load(std::memory_order_acquire)) {
+        if (stream_buf) {
+            freed += ggml_backend_buffer_get_size(stream_buf.get());
+        }
+        freed += flash_streaming_host_bytes();
+        flash_streaming.store(false, std::memory_order_release);
+        stream_saved_bytes.store(0, std::memory_order_release);
+        teardown_flash_streamer_files();
+        stream_buf.reset();
+        stream_ctx.reset();
+        stream_k = nullptr;
+        stream_v = nullptr;
+        stream_k_view = nullptr;
+        stream_v_view = nullptr;
+
+        if (paged_enabled) {
+            for (auto & g : storage_groups) {
+                g.buf.reset();
+                g.ctx.reset();
+            }
+            for (auto & layer : layers) {
+                layer.k = nullptr;
+                layer.v = nullptr;
+                layer.k_stream.clear();
+                layer.v_stream.clear();
+            }
+            n_pages_alloc = 0;
+            kv_size_alloc = 0;
+        } else {
+            for (size_t i = 0; i < layers.size() && i < stream_orig_layers.size(); ++i) {
+                layers[i].k        = stream_orig_layers[i].k;
+                layers[i].v        = stream_orig_layers[i].v;
+                layers[i].k_stream = stream_orig_layers[i].k_stream;
+                layers[i].v_stream = stream_orig_layers[i].v_stream;
+            }
+            stream_orig_layers.clear();
+            for (auto & entry : ctxs_bufs) {
+                if (entry.ctx) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                        t->data   = nullptr;
+                        t->buffer = nullptr;
+                    }
+                }
+                entry.buf.reset();
+            }
+        }
+
+        evicted = true;
+        clear(false);
+        ++buf_gen;
+        ++storage_gen;
+
+        LLAMA_LOG_INFO("%s: released flash-streaming KV buffers (%.2f MiB freed)\n", __func__, freed / 1024.0 / 1024.0);
+        return freed;
+    }
+
+    if (paged_enabled) {
+        for (auto & g : storage_groups) {
+            if (g.buf) {
+                freed += ggml_backend_buffer_get_size(g.buf.get());
+                if (g.ctx) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(g.ctx.get()); t != nullptr; t = ggml_get_next_tensor(g.ctx.get(), t)) {
+                        t->data   = nullptr;
+                        t->buffer = nullptr;
+                    }
+                }
+                g.buf.reset();
+            }
+            g.ctx.reset();
+        }
+        for (auto & layer : layers) {
+            layer.k = nullptr;
+            layer.v = nullptr;
+            layer.k_stream.clear();
+            layer.v_stream.clear();
+        }
+        n_pages_alloc = 0;
+        kv_size_alloc = 0;
+        evicted = true;
+        clear(false);
+        ++buf_gen;
+        ++storage_gen;
+
+        LLAMA_LOG_INFO("%s: released paged KV buffers (%.2f MiB freed)\n", __func__, freed / 1024.0 / 1024.0);
+        return freed;
+    }
+
+    for (auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            freed += ggml_backend_buffer_get_size(entry.buf.get());
+            for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                t->data   = nullptr;
+                t->buffer = nullptr;
+            }
+            entry.buf.reset();
+        }
+    }
+
+    clear(false);
+    evicted = true;
+    ++buf_gen;
+    ++storage_gen;
+
+    LLAMA_LOG_INFO("%s: released KV buffers (%.2f MiB freed)\n", __func__, freed / 1024.0 / 1024.0);
+    return freed;
+}
+
+bool llama_kv_cache::ensure_buffers() {
+    if (!evicted || hparams.no_alloc) {
+        return true;
+    }
+
+    if (paged_enabled) {
+        if (!resize_storage(n_pages_min)) {
+            LLAMA_LOG_ERROR("%s: failed to reallocate paged KV buffers\n", __func__);
+            return false;
+        }
+        evicted = false;
+        ++buf_gen;
+        LLAMA_LOG_INFO("%s: reallocated paged KV buffers (%.2f MiB, %u pages)\n",
+                __func__, total_size() / 1024.0 / 1024.0, n_pages_alloc);
+        return true;
+    }
+
+    for (auto & entry : ctxs_bufs) {
+        if (!entry.buf) {
+            ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), entry.buft);
+            if (!new_buf) {
+                LLAMA_LOG_ERROR("%s: failed to reallocate KV buffer for %s\n", __func__, ggml_backend_buft_name(entry.buft));
+                for (auto & prev : ctxs_bufs) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(prev.ctx.get()); t != nullptr; t = ggml_get_next_tensor(prev.ctx.get(), t)) {
+                        t->data   = nullptr;
+                        t->buffer = nullptr;
+                    }
+                    prev.buf.reset();
+                }
+                return false;
+            }
+            ggml_backend_buffer_clear(new_buf, 0);
+            entry.buf.reset(new_buf);
+        }
+    }
+
+    evicted = false;
+    ++buf_gen;
+    ++storage_gen;
+
+    LLAMA_LOG_INFO("%s: reallocated KV buffers (%.2f MiB)\n", __func__, total_size() / 1024.0 / 1024.0);
+    return true;
+}
+
+bool llama_kv_cache::is_evicted() const {
+    return evicted;
+}
+
+uint64_t llama_kv_cache::buffer_generation() const {
+    return buf_gen + storage_gen;
+}
+
+uint64_t llama_kv_cache::clear_generation() const {
+    return clear_gen;
+}
+
+uint32_t llama_kv_cache::get_used_cells_max_p1() const {
+    uint32_t max_p1 = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        max_p1 = std::max(max_p1, v_cells[s].used_max_p1());
+    }
+    return max_p1;
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
@@ -680,6 +1461,12 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    struct prepare_guard {
+        bool & flag;
+        explicit prepare_guard(bool & f) : flag(f) { flag = true; }
+        ~prepare_guard() { flag = false; }
+    } guard(in_prepare);
+
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {
@@ -781,6 +1568,13 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (do_shift) {
+        if (flash_streaming.load(std::memory_order_acquire)) {
+            LLAMA_LOG_WARN("%s: K-shift requested during active Flash KV streaming; migrating KV back to RAM first\n", __func__);
+            if (!disable_flash_streaming()) {
+                LLAMA_LOG_ERROR("%s: failed to restore Flash KV before K-shift; aborting shift without clearing shift flags\n", __func__);
+                return false;
+            }
+        }
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
         }
@@ -816,6 +1610,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             cells.reset_shift();
         }
+    }
+
+    if (paged_enabled) {
+        reclaim_trailing_pages(/*min_free_pages_to_shrink=*/ 2);
     }
 
     return updated;
@@ -929,6 +1727,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
         if (head_cur > cells.get_used() + 2*n_tokens) {
+            head_cur = 0;
+        }
+
+        // in paged mode, prefer filling free cells inside already-allocated physical pages
+        // before advancing past kv_size_alloc and triggering a new page allocation
+        if (paged_enabled && head_cur + n_tokens > kv_size_alloc && cells.get_used() + n_tokens <= kv_size_alloc) {
             head_cur = 0;
         }
 
@@ -1051,11 +1855,24 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
-            if (ubatch.is_pos_2d()) {
-                llama_kv_cell_ext ext {
-                    /*.x =*/ ubatch.pos[i + ubatch.n_tokens*2],
-                    /*.y =*/ ubatch.pos[i + ubatch.n_tokens],
-                };
+            if (ubatch.is_pos_2d() || hparams.ple_n_heads > 0) {
+                llama_kv_cell_ext ext;
+
+                if (ubatch.is_pos_2d()) {
+                    ext.x = ubatch.pos[i + ubatch.n_tokens*2];
+                    ext.y = ubatch.pos[i + ubatch.n_tokens];
+                }
+
+                if (ubatch.token) {
+                    ext.tok = ubatch.token[i];
+                } else if (hparams.ple_n_heads > 0) {
+                    // embd batch (multimodal input) has no token ids, need to pad it with the correct ID for PLE layers
+                    // TODO @ngxson : check if we can do the same as gemma 3n / gemma 4
+                    ext.tok = hparams.ple_image_token_id != 0
+                        ? (llama_token) hparams.ple_image_token_id
+                        : (llama_token) hparams.ple_eos_token_id;
+                }
+
                 cells.ext_set(idx, ext);
             }
 
@@ -1081,7 +1898,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
                     __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
 
-            seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            // Never shrink physical KV buffers from apply_ubatch (called during both prepare() dry-run
+            // and multi-ubatch execution after ensure_capacity_for_sinfos lookahead).
+            seq_rm_cells(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1, /*allow_reclaim=*/ false);
         }
     }
 
@@ -1091,9 +1910,25 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    if (!in_prepare) {
+        if (ubatch.n_tree_nodes > 0 && sinfo.n_stream() == 1 &&
+            sinfo.size() == (uint32_t) ubatch.n_tree_nodes && ubatch.n_tokens == (uint32_t) ubatch.n_tree_nodes) {
+            last_tree_cells  = sinfo.idxs[0];
+            last_tree_seq_id = ubatch.seq_id[0][0];
+            last_tree_anchor = ubatch.pos[0];
+        } else {
+            last_tree_cells.clear();
+            last_tree_seq_id = -1;
+            last_tree_anchor = -1;
+        }
+    }
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (flash_streaming.load(std::memory_order_acquire)) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1108,6 +1943,154 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+uint32_t llama_kv_cache::get_alloc_size() const {
+    return paged_enabled ? kv_size_alloc : get_size();
+}
+
+bool llama_kv_cache::is_paged() const {
+    return paged_enabled;
+}
+
+uint32_t llama_kv_cache::get_page_size() const {
+    return page_size;
+}
+
+uint32_t llama_kv_cache::get_n_pages_alloc() const {
+    return n_pages_alloc;
+}
+
+uint32_t llama_kv_cache::get_n_pages_max() const {
+    return n_pages_max;
+}
+
+uint64_t llama_kv_cache::get_storage_gen() const {
+    return storage_gen + buf_gen;
+}
+
+bool llama_kv_cache::ensure_capacity_for_cells(uint32_t required_cells) {
+    if (evicted && !ensure_buffers()) {
+        return false;
+    }
+    if (!paged_enabled) {
+        return required_cells <= get_size();
+    }
+    if (required_cells > kv_size_max) {
+        LLAMA_LOG_ERROR("%s: required_cells = %u exceeds kv_size_max = %u\n", __func__, required_cells, kv_size_max);
+        return false;
+    }
+    const uint32_t needed_pages = std::max(n_pages_min, (required_cells + page_size - 1) / page_size);
+    if (needed_pages <= n_pages_alloc) {
+        return true;
+    }
+    // Keep exact page-level allocation up to 16K cells (zero RAM overshoot on short/medium prompts),
+    // and quantize growth to 4096-cell quanta above 16K cells so 64K-128K prefill avoids O(N^2)
+    // rpcmem alloc/copy/free churn (<= 28 resizes for 128K instead of up to 512).
+    uint32_t target_pages = needed_pages;
+    constexpr uint32_t k_quantum_threshold_cells = 16384u;
+    constexpr uint32_t k_growth_quantum_cells    = 4096u;
+    if (required_cells > k_quantum_threshold_cells && page_size < k_growth_quantum_cells) {
+        const uint32_t quantum_pages = std::max(1u, k_growth_quantum_cells / page_size);
+        target_pages = std::min(n_pages_max, ((needed_pages + quantum_pages - 1) / quantum_pages) * quantum_pages);
+    }
+    if (resize_storage(target_pages)) {
+        return true;
+    }
+    if (target_pages > needed_pages) {
+        LLAMA_LOG_WARN("%s: quantized paged KV resize to %u pages failed; retrying exact %u pages\n",
+                __func__, target_pages, needed_pages);
+        return resize_storage(needed_pages);
+    }
+    return false;
+}
+
+bool llama_kv_cache::ensure_capacity_for_sinfo(const slot_info & sinfo) {
+    if (!paged_enabled) {
+        return true;
+    }
+    uint32_t max_cell_p1 = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        max_cell_p1 = std::max(max_cell_p1, v_cells[s].used_max_p1());
+    }
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        for (uint32_t idx : sinfo.idxs[s]) {
+            max_cell_p1 = std::max(max_cell_p1, idx + 1);
+        }
+    }
+    return ensure_capacity_for_cells(max_cell_p1);
+}
+
+bool llama_kv_cache::ensure_capacity_for_sinfos(const slot_info_vec_t & sinfos) {
+    if (!paged_enabled) {
+        return true;
+    }
+    uint32_t max_cell_p1 = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        max_cell_p1 = std::max(max_cell_p1, v_cells[s].used_max_p1());
+    }
+    for (const auto & sinfo : sinfos) {
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            for (uint32_t idx : sinfo.idxs[s]) {
+                max_cell_p1 = std::max(max_cell_p1, idx + 1);
+            }
+        }
+    }
+    return ensure_capacity_for_cells(max_cell_p1);
+}
+
+bool llama_kv_cache::can_compact_preserving_pos() const {
+    if (!paged_enabled) {
+        return true;
+    }
+
+    const uint32_t n_pad_cur = std::max(n_pad, 256u);
+    std::vector<uint32_t> stream_compacted_used(n_stream, 0);
+    std::vector<llama_pos> stream_max_pos(n_stream, -1);
+    uint32_t max_compacted_used_p1 = 0;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells[s];
+        uint32_t dst_p = 0;
+        for (uint32_t p = 0; p < n_pages_alloc; ++p) {
+            const uint32_t c0 = p * page_size;
+            const uint32_t c1 = std::min(kv_size_alloc, c0 + page_size);
+            uint32_t last_in_page = 0;
+            bool occupied = false;
+            for (uint32_t c = c0; c < c1; ++c) {
+                if (!cells.is_empty(c)) {
+                    occupied = true;
+                    last_in_page = (c - c0) + 1;
+                    stream_max_pos[s] = std::max(stream_max_pos[s], cells.pos_get(c));
+                }
+            }
+            if (occupied) {
+                stream_compacted_used[s] = dst_p * page_size + last_in_page;
+                ++dst_p;
+            }
+        }
+        max_compacted_used_p1 = std::max(max_compacted_used_p1, stream_compacted_used[s]);
+    }
+
+    const uint32_t new_pages = std::max(n_pages_min, (max_compacted_used_p1 + page_size - 1) / page_size);
+    const uint32_t new_cap   = std::min(kv_size_max, new_pages * page_size);
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (stream_max_pos[s] < 0) {
+            continue;
+        }
+        const uint32_t stream_n_kv = std::min(new_cap, std::max(n_pad_cur, GGML_PAD(stream_compacted_used[s], n_pad_cur)));
+        if (stream_n_kv <= (uint32_t) stream_max_pos[s]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    return v_cells[seq_to_stream[seq_id]];
 }
 
 uint32_t llama_kv_cache::get_n_stream() const {
@@ -1129,7 +2112,7 @@ ggml_type llama_kv_cache::type_k() const {
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers.empty() || !layers[0].v ? GGML_TYPE_COUNT : layers[0].v->type;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -1139,12 +2122,22 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     const uint32_t n_pad_cur = std::max(n_pad, 256u);
 
+    const char * pin = model.arch == LLM_ARCH_QWEN4EXP ? std::getenv("LLAMA_Q4_PIN_KV_WIDTH") : nullptr;
+    const uint32_t n_min = pin && *pin == '1' ? 768u : n_pad_cur;
+    const uint32_t cap = get_alloc_size();
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
+        result = std::max(std::min(cap, std::max(n_min, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
     }
 
+    const char * probe = model.arch == LLM_ARCH_QWEN4EXP ? std::getenv("LLAMA_Q4_RS_ROWS") : nullptr;
+    if (probe && *probe == '1' && sinfo.n_stream() == 1) {
+        const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
+        if (used >= 506 && used <= 520) {
+            LLAMA_LOG_INFO("Q4KVWIDTH used=%u width=%u floor=%u\n", used, result, n_min);
+        }
+    }
     return result;
 }
 
@@ -1153,10 +2146,11 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = get_alloc_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    assert(n_kv <= kv_size);
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1173,11 +2167,12 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * v = layers[ikv].v;
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = get_alloc_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
+    assert(n_kv <= kv_size);
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1222,7 +2217,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_stream = k->ne[2];
 
     if (n_stream > 1) {
-        const int64_t kv_size = get_size();
+        const int64_t kv_size = get_alloc_size();
 
         assert(n_embd_gqa == k->ne[0]);
         assert(kv_size    == k->ne[1]);
@@ -1258,7 +2253,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
 
         if (n_stream > 1) {
-            const int64_t kv_size = get_size();
+            const int64_t kv_size = get_alloc_size();
 
             assert(n_embd_gqa == v->ne[0]);
             assert(kv_size    == v->ne[1]);
@@ -1366,7 +2361,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        const int64_t offs = sinfo.strm[s]*get_alloc_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
             data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1383,7 +2378,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+            const int64_t offs = sinfo.strm[s]*get_alloc_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1391,7 +2386,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
     } else {
         // note: the V cache is transposed when not using flash attention
-        const int64_t kv_size = get_size();
+        const int64_t kv_size = get_alloc_size();
 
         const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
 
@@ -1412,11 +2407,13 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
 
     int32_t * data = (int32_t *) dst->data;
 
+    const uint32_t alloc_size = get_alloc_size();
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
+        for (uint32_t i = 0; i < alloc_size; ++i) {
+            data[s*alloc_size + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
         }
     }
 }
@@ -1434,6 +2431,9 @@ struct args_set_input_kq_mask {
     int64_t n_kv;
     int64_t n_stream;
     int64_t n_tps;
+
+    const uint32_t * tree_cells;
+    uint8_t          n_tree_nodes;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1450,6 +2450,20 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     const int64_t n_kv     = args.n_kv;
     const int64_t n_stream = args.n_stream;
     const int64_t n_tps    = args.n_tps;
+
+    const uint8_t n_tree_nodes = args.n_tree_nodes;
+    const uint32_t * tree_cells = args.tree_cells;
+    const bool tree_verify = (n_tree_nodes > 0 && tree_cells != nullptr && n_stream == 1 && n_tps == (int64_t) n_tree_nodes);
+    uint8_t tree_anc[8][8] = {};
+    if (tree_verify) {
+        for (uint8_t qi = 0; qi < n_tree_nodes; ++qi) {
+            int8_t cur = (int8_t) qi;
+            while (cur >= 0) {
+                tree_anc[qi][cur] = 1;
+                cur = ubatch->tree_parent[cur];
+            }
+        }
+    }
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
@@ -1514,6 +2528,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
             for (uint32_t jj = 0; jj < n_kv; ++jj) {
                 uint32_t j = jj;
+                bool is_tree_cell = false;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
                 if (!alibi) {
@@ -1546,7 +2561,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                     }
                 }
 
-                if (causal) {
+                if (tree_verify) {
+                    for (uint8_t tk = 0; tk < n_tree_nodes; ++tk) {
+                        if (tree_cells[tk] == j) {
+                            is_tree_cell = true;
+                            if (!tree_anc[ii][tk]) {
+                                goto skip;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (causal && !is_tree_cell) {
                     // mask future tokens
                     if (p0 > p1) {
                         goto skip;
@@ -1639,6 +2666,11 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
     //const int64_t t_start = ggml_time_us();
 
+    const bool use_tree_mask =
+        ubatch->n_tree_nodes > 0 &&
+        last_tree_cells.size() == (size_t) ubatch->n_tree_nodes &&
+        n_stream == 1 && n_tps == (int64_t) ubatch->n_tree_nodes;
+
     const args_set_input_kq_mask args = {
         /*.hparams          =*/ hparams,
         /*.ubatch           =*/ ubatch,
@@ -1649,6 +2681,8 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         /*.n_kv             =*/ n_kv,
         /*.n_stream         =*/ n_stream,
         /*.n_tps            =*/ n_tps,
+        /*.tree_cells       =*/ use_tree_mask ? last_tree_cells.data() : nullptr,
+        /*.n_tree_nodes     =*/ use_tree_mask ? ubatch->n_tree_nodes : (uint8_t) 0,
     };
 
     if (dst->type == GGML_TYPE_F16) {
@@ -1705,11 +2739,134 @@ void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
     memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
 }
 
+bool llama_kv_cache::has_cell_ext() const {
+    // M-RoPE needs the 2D position, the PLE n-gram hash needs the token id
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+}
+
+void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+    const uint32_t n_tokens = ubatch.n_tokens;
+
+    res.clear();
+    res.resize(n_tokens*n, LLAMA_TOKEN_NULL);
+
+    if (n == 0) {
+        return;
+    }
+
+    // note: apply_ubatch() has already stored the current ubatch
+    //       the window below thus covers tokens of this very ubatch as well, which is what we want
+    llama_pos p_min = std::numeric_limits<llama_pos>::max();
+    llama_pos p_max = std::numeric_limits<llama_pos>::min();
+
+    std::bitset<LLAMA_MAX_SEQ> seqs;
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        p_min = std::min(p_min, ubatch.pos[i]);
+        p_max = std::max(p_max, ubatch.pos[i]);
+    }
+
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        seqs.set(ubatch.seq_id_unq[s]);
+    }
+
+    const llama_pos w0 = p_min - (llama_pos) n;
+
+    // (seq_id, pos) -> token, for every cell that could be a predecessor of a ubatch token
+    std::unordered_map<uint64_t, llama_token> hist;
+
+    const auto key = [](llama_seq_id seq_id, llama_pos pos) {
+        return ((uint64_t) seq_id << 32) | (uint32_t) pos;
+    };
+
+    // handle M-RoPE gaps: multiple tokens share the same temporal pos
+    // TODO @ngxson : improve this in the future
+    std::array<std::pair<llama_pos, llama_token>, LLAMA_MAX_SEQ> below;
+    below.fill({ -1, LLAMA_TOKEN_NULL });
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        // p_max inclusive: an embd token looks up cells at its own (shared) position
+        v_cells[s].for_each_token_in(seqs, 0, p_max + 1,
+            [&](llama_seq_id seq_id, llama_pos pos, llama_token tok) {
+                if (pos >= w0) {
+                    hist[key(seq_id, pos)] = tok;
+                } else if (pos > below[seq_id].first) {
+                    below[seq_id] = { pos, tok };
+                }
+            });
+    }
+
+    // the token at pos p, or the nearest earlier one when p falls in an M-RoPE gap
+    const auto lookup = [&](llama_seq_id seq_id, llama_pos p) -> llama_token {
+        for (llama_pos q = p; q >= w0; --q) {
+            const auto it = hist.find(key(seq_id, q));
+            if (it != hist.end()) {
+                return it->second;
+            }
+        }
+        return below[seq_id].second;
+    };
+
+    // an embd (multimodal) ubatch can repeat one position for a whole image, so positions
+    // do not encode the token order; resolve its predecessors by ubatch order instead
+    std::vector<uint32_t> ord; // index among the ubatch tokens of the same seq
+    std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idx;
+
+    if (!ubatch.token) {
+        ord.resize(n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            auto & v = seq_idx[ubatch.seq_id[i][0]];
+            ord[i] = v.size();
+            v.push_back(i);
+        }
+    }
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        // TODO: a token that belongs to more than one sequence has an ambiguous history.
+        //       the n-gram architectures have to reject such batches
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+
+        for (uint32_t j = 0; j < n; ++j) {
+            const llama_pos d = (llama_pos) (n - j);
+
+            llama_pos p;
+            if (!ubatch.token) {
+                const auto & v = seq_idx[seq_id];
+                const int64_t k = (int64_t) ord[i] - d;
+                // k >= 0: an earlier token of this very ubatch; k < 0: before the chunk
+                p = k >= 0 ? ubatch.pos[v[k]] : ubatch.pos[v[0]] + (llama_pos) k;
+            } else {
+                p = ubatch.pos[i] - d;
+            }
+
+            if (p < 0) {
+                continue;
+            }
+
+            res[i*n + j] = lookup(seq_id, p);
+        }
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
+    if (flash_streaming) {
+        return stream_buf ? ggml_backend_buffer_get_size(stream_buf.get()) : 0;
+    }
     size_t size = 0;
 
-    for (const auto & [_, buf] : ctxs_bufs) {
-        size += ggml_backend_buffer_get_size(buf.get());
+    if (paged_enabled) {
+        for (const auto & g : storage_groups) {
+            if (g.buf) {
+                size += ggml_backend_buffer_get_size(g.buf.get());
+            }
+        }
+        return size;
+    }
+
+    for (const auto & entry : ctxs_bufs) {
+        if (entry.buf) {
+            size += ggml_backend_buffer_get_size(entry.buf.get());
+        }
     }
 
     return size;
@@ -1719,7 +2876,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k ? ggml_nbytes(layer.k) : 0;
     }
 
     return size_k_bytes;
@@ -1733,6 +2890,524 @@ size_t llama_kv_cache::size_v_bytes() const {
     }
 
     return size_v_bytes;
+}
+
+bool llama_kv_cache::resize_storage_group(
+        kv_storage_group     & group,
+        uint32_t               old_alloc_cells,
+        uint32_t               new_alloc_cells,
+        uint32_t               copy_cells,
+        std::vector<uint8_t> & staging) {
+    const size_t n_group_layers = group.layer_indices.size();
+    if (n_group_layers == 0) {
+        return true;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ size_t(2u * (1 + n_stream) * n_group_layers * ggml_tensor_overhead()),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr new_ctx(ggml_init(params));
+    if (!new_ctx) {
+        LLAMA_LOG_ERROR("%s: failed to create ggml context for paged kv group\n", __func__);
+        return false;
+    }
+
+    struct new_layer_tensors {
+        uint32_t ikv;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
+    };
+
+    std::vector<new_layer_tensors> created;
+    created.reserve(n_group_layers);
+
+    for (uint32_t ikv : group.layer_indices) {
+        const auto & layer = layers[ikv];
+
+        ggml_tensor * k = layer.has_k ? ggml_new_tensor_3d(new_ctx.get(), type_k_cfg, layer.n_embd_k_gqa, new_alloc_cells, n_stream) : nullptr;
+        ggml_tensor * v = layer.has_v ? ggml_new_tensor_3d(new_ctx.get(), type_v_cfg, layer.n_embd_v_gqa, new_alloc_cells, n_stream) : nullptr;
+
+        if (k) {
+            ggml_format_name(k, "cache_%sk_l%d", name_tag_str.c_str(), layer.il);
+        }
+        if (v) {
+            ggml_format_name(v, "cache_%sv_l%d", name_tag_str.c_str(), layer.il);
+        }
+
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
+        k_stream.reserve(n_stream);
+        v_stream.reserve(n_stream);
+
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            k_stream.push_back(k ? ggml_view_2d(new_ctx.get(), k, layer.n_embd_k_gqa, new_alloc_cells, k->nb[1], s * k->nb[2]) : nullptr);
+            v_stream.push_back(v ? ggml_view_2d(new_ctx.get(), v, layer.n_embd_v_gqa, new_alloc_cells, v->nb[1], s * v->nb[2]) : nullptr);
+        }
+
+        created.push_back({ ikv, k, v, std::move(k_stream), std::move(v_stream) });
+    }
+
+    ggml_backend_buffer_t raw_buf = nullptr;
+    if (hparams.no_alloc) {
+        raw_buf = ggml_backend_buft_alloc_buffer(group.buft, /*size =*/ 0);
+        if (raw_buf) {
+            for (ggml_tensor * t = ggml_get_first_tensor(new_ctx.get()); t != nullptr; t = ggml_get_next_tensor(new_ctx.get(), t)) {
+                t->buffer = raw_buf;
+            }
+        }
+    } else {
+        raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(new_ctx.get(), group.buft);
+    }
+
+    if (!raw_buf) {
+        LLAMA_LOG_ERROR("%s: failed to allocate paged KV buffer (%u cells, %zu layers, buft=%s)\n",
+                __func__, new_alloc_cells, n_group_layers, ggml_backend_buft_name(group.buft));
+        return false;
+    }
+
+    ggml_backend_buffer_ptr new_buf(raw_buf);
+
+    if (!hparams.no_alloc) {
+        if (!group.buf || old_alloc_cells == 0 || copy_cells == 0) {
+            ggml_backend_buffer_clear(new_buf.get(), 0);
+        } else {
+            for (const auto & item : created) {
+                const auto & old_layer = layers[item.ikv];
+
+                if (item.k && old_layer.k) {
+                    const size_t row_bytes  = ggml_row_size(item.k->type, old_layer.n_embd_k_gqa);
+                    const size_t copy_bytes = (size_t) copy_cells * row_bytes;
+                    const size_t zero_bytes = (size_t) (new_alloc_cells - copy_cells) * row_bytes;
+
+                    for (uint32_t s = 0; s < n_stream; ++s) {
+                        const size_t old_off = (size_t) s * old_alloc_cells * row_bytes;
+                        const size_t new_off = (size_t) s * new_alloc_cells * row_bytes;
+                        kv_copy_tensor_bytes(item.k, new_off, old_layer.k, old_off, copy_bytes, row_bytes, staging);
+                        kv_zero_tensor_bytes(item.k, new_off + copy_bytes, zero_bytes, row_bytes, staging);
+                    }
+                }
+
+                if (item.v && old_layer.v) {
+                    if (!v_trans) {
+                        const size_t row_bytes  = ggml_row_size(item.v->type, old_layer.n_embd_v_gqa);
+                        const size_t copy_bytes = (size_t) copy_cells * row_bytes;
+                        const size_t zero_bytes = (size_t) (new_alloc_cells - copy_cells) * row_bytes;
+
+                        for (uint32_t s = 0; s < n_stream; ++s) {
+                            const size_t old_off = (size_t) s * old_alloc_cells * row_bytes;
+                            const size_t new_off = (size_t) s * new_alloc_cells * row_bytes;
+                            kv_copy_tensor_bytes(item.v, new_off, old_layer.v, old_off, copy_bytes, row_bytes, staging);
+                            kv_zero_tensor_bytes(item.v, new_off + copy_bytes, zero_bytes, row_bytes, staging);
+                        }
+                    } else {
+                        const size_t el_size    = ggml_type_size(item.v->type);
+                        const size_t copy_bytes = (size_t) copy_cells * el_size;
+                        const size_t zero_bytes = (size_t) (new_alloc_cells - copy_cells) * el_size;
+
+                        for (uint32_t s = 0; s < n_stream; ++s) {
+                            for (uint32_t j = 0; j < old_layer.n_embd_v_gqa; ++j) {
+                                const size_t old_off = ((size_t) s * old_layer.n_embd_v_gqa + j) * old_alloc_cells * el_size;
+                                const size_t new_off = ((size_t) s * old_layer.n_embd_v_gqa + j) * new_alloc_cells * el_size;
+                                kv_copy_tensor_bytes(item.v, new_off, old_layer.v, old_off, copy_bytes, el_size, staging);
+                                kv_zero_tensor_bytes(item.v, new_off + copy_bytes, zero_bytes, el_size, staging);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Commit new tensors for this group and IMMEDIATELY release the old buffer
+    // before the next group allocates, keeping peak resize RAM spike at ~1/G.
+    for (auto & item : created) {
+        auto & layer   = layers[item.ikv];
+        layer.k        = item.k;
+        layer.v        = item.v;
+        layer.k_stream = std::move(item.k_stream);
+        layer.v_stream = std::move(item.v_stream);
+    }
+
+    group.buf = std::move(new_buf);
+    group.ctx = std::move(new_ctx);
+
+    return true;
+}
+
+bool llama_kv_cache::rollback_storage_group(
+        kv_storage_group     & group,
+        uint32_t               cur_alloc_cells,
+        uint32_t               target_alloc_cells,
+        uint32_t               copy_cells,
+        std::vector<uint8_t> & staging) {
+    // Fast path: try shrinking directly while old buffer is live.
+    if (resize_storage_group(group, cur_alloc_cells, target_alloc_cells, copy_cells, staging)) {
+        return true;
+    }
+
+    // Under tight device/ION OOM, spill live [0, copy_cells) to temporary host memory,
+    // FREE the larger grown group buffer first, then re-allocate the smaller original buffer.
+    struct saved_layer_data {
+        uint32_t             ikv;
+        std::vector<uint8_t> k_data;
+        std::vector<uint8_t> v_data;
+    };
+
+    std::vector<saved_layer_data> saved;
+    if (!hparams.no_alloc && group.buf && copy_cells > 0) {
+        saved.reserve(group.layer_indices.size());
+        for (uint32_t ikv : group.layer_indices) {
+            const auto & layer = layers[ikv];
+            saved_layer_data sdata;
+            sdata.ikv = ikv;
+
+            if (layer.k) {
+                const size_t row_bytes  = ggml_row_size(layer.k->type, layer.n_embd_k_gqa);
+                const size_t copy_bytes = (size_t) copy_cells * row_bytes;
+                sdata.k_data.resize(copy_bytes * n_stream);
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const size_t off = (size_t) s * cur_alloc_cells * row_bytes;
+                    ggml_backend_tensor_get(layer.k, sdata.k_data.data() + (size_t) s * copy_bytes, off, copy_bytes);
+                }
+            }
+            if (layer.v) {
+                if (!v_trans) {
+                    const size_t row_bytes  = ggml_row_size(layer.v->type, layer.n_embd_v_gqa);
+                    const size_t copy_bytes = (size_t) copy_cells * row_bytes;
+                    sdata.v_data.resize(copy_bytes * n_stream);
+                    for (uint32_t s = 0; s < n_stream; ++s) {
+                        const size_t off = (size_t) s * cur_alloc_cells * row_bytes;
+                        ggml_backend_tensor_get(layer.v, sdata.v_data.data() + (size_t) s * copy_bytes, off, copy_bytes);
+                    }
+                } else {
+                    const size_t el_size    = ggml_type_size(layer.v->type);
+                    const size_t copy_bytes = (size_t) copy_cells * el_size;
+                    sdata.v_data.resize(copy_bytes * layer.n_embd_v_gqa * n_stream);
+                    for (uint32_t s = 0; s < n_stream; ++s) {
+                        for (uint32_t j = 0; j < layer.n_embd_v_gqa; ++j) {
+                            const size_t src_off = ((size_t) s * layer.n_embd_v_gqa + j) * cur_alloc_cells * el_size;
+                            const size_t dst_off = ((size_t) s * layer.n_embd_v_gqa + j) * copy_bytes;
+                            ggml_backend_tensor_get(layer.v, sdata.v_data.data() + dst_off, src_off, copy_bytes);
+                        }
+                    }
+                }
+            }
+            saved.push_back(std::move(sdata));
+        }
+    }
+
+    // Release the grown buffer BEFORE allocating the smaller target buffer.
+    for (uint32_t ikv : group.layer_indices) {
+        layers[ikv].k = nullptr;
+        layers[ikv].v = nullptr;
+        layers[ikv].k_stream.clear();
+        layers[ikv].v_stream.clear();
+    }
+    group.buf.reset();
+    group.ctx.reset();
+
+    if (!resize_storage_group(group, /*old_alloc_cells=*/ 0, target_alloc_cells, /*copy_cells=*/ 0, staging)) {
+        return false;
+    }
+
+    if (!hparams.no_alloc && !saved.empty()) {
+        for (const auto & sdata : saved) {
+            const auto & layer = layers[sdata.ikv];
+            if (layer.k && !sdata.k_data.empty()) {
+                const size_t row_bytes  = ggml_row_size(layer.k->type, layer.n_embd_k_gqa);
+                const size_t copy_bytes = (size_t) copy_cells * row_bytes;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const size_t dst_off = (size_t) s * target_alloc_cells * row_bytes;
+                    ggml_backend_tensor_set(layer.k, sdata.k_data.data() + (size_t) s * copy_bytes, dst_off, copy_bytes);
+                }
+            }
+            if (layer.v && !sdata.v_data.empty()) {
+                if (!v_trans) {
+                    const size_t row_bytes  = ggml_row_size(layer.v->type, layer.n_embd_v_gqa);
+                    const size_t copy_bytes = (size_t) copy_cells * row_bytes;
+                    for (uint32_t s = 0; s < n_stream; ++s) {
+                        const size_t dst_off = (size_t) s * target_alloc_cells * row_bytes;
+                        ggml_backend_tensor_set(layer.v, sdata.v_data.data() + (size_t) s * copy_bytes, dst_off, copy_bytes);
+                    }
+                } else {
+                    const size_t el_size    = ggml_type_size(layer.v->type);
+                    const size_t copy_bytes = (size_t) copy_cells * el_size;
+                    for (uint32_t s = 0; s < n_stream; ++s) {
+                        for (uint32_t j = 0; j < layer.n_embd_v_gqa; ++j) {
+                            const size_t src_off = ((size_t) s * layer.n_embd_v_gqa + j) * copy_bytes;
+                            const size_t dst_off = ((size_t) s * layer.n_embd_v_gqa + j) * target_alloc_cells * el_size;
+                            ggml_backend_tensor_set(layer.v, sdata.v_data.data() + src_off, dst_off, copy_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
+    GGML_ASSERT(paged_enabled);
+    GGML_ASSERT(!in_prepare);
+    GGML_ASSERT(new_n_pages >= n_pages_min && new_n_pages <= n_pages_max);
+
+    const uint32_t old_n_pages     = n_pages_alloc;
+    const uint32_t old_alloc_cells = kv_size_alloc;
+    const uint32_t new_alloc_cells = std::min(kv_size_max, new_n_pages * page_size);
+    GGML_ASSERT(new_alloc_cells % n_pad == 0);
+
+    if (old_n_pages == new_n_pages && old_alloc_cells == new_alloc_cells) {
+        return true;
+    }
+
+    if (flash_streaming) {
+        if (old_n_pages > 0 && sync_cb) {
+            sync_cb();
+        }
+        try {
+            if (flash_streamer) {
+                if (new_alloc_cells > old_alloc_cells) {
+                    flash_streamer->ensure_staging_capacity(new_alloc_cells);
+                } else if (new_alloc_cells < old_alloc_cells) {
+                    flash_streamer->invalidate_tokens_all_layers(new_alloc_cells, old_alloc_cells - new_alloc_cells);
+                }
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: failed to grow flash KV streamer staging to %u cells: %s\n",
+                    __func__, new_alloc_cells, e.what());
+            return false;
+        }
+        ggml_context_ptr        new_ctx;
+        ggml_backend_buffer_ptr new_buf;
+        ggml_tensor * new_k      = nullptr;
+        ggml_tensor * new_v      = nullptr;
+        ggml_tensor * new_k_view = nullptr;
+        ggml_tensor * new_v_view = nullptr;
+        if (!allocate_stream_staging(new_alloc_cells, stream_buft,
+                new_ctx, new_buf, new_k, new_v, new_k_view, new_v_view)) {
+            LLAMA_LOG_ERROR("%s: failed to resize flash KV staging buffer (%u cells)\n", __func__, new_alloc_cells);
+            return false;
+        }
+        stream_ctx    = std::move(new_ctx);
+        stream_buf    = std::move(new_buf);
+        stream_k      = new_k;
+        stream_v      = new_v;
+        stream_k_view = new_k_view;
+        stream_v_view = new_v_view;
+        for (auto & layer : layers) {
+            layer.k = stream_k;
+            layer.v = stream_v;
+            layer.k_stream.assign(1, stream_k_view);
+            layer.v_stream.assign(1, stream_v_view);
+        }
+        n_pages_alloc = new_n_pages;
+        kv_size_alloc = new_alloc_cells;
+        ++storage_gen;
+        ++buf_gen;
+        const size_t full_equiv = (size_t) layers.size() * (size_t) new_alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
+        const size_t cur_ram    = (stream_buf ? ggml_backend_buffer_get_size(stream_buf.get()) : 0) +
+                                  flash_streaming_host_bytes();
+        stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
+        return true;
+    }
+
+    // Drain any in-flight async GPU / Hexagon DSP work before reading, copying, or freeing KV buffers.
+    if (old_n_pages > 0 && sync_cb) {
+        sync_cb();
+    }
+
+    uint32_t max_used_p1 = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        max_used_p1 = std::max(max_used_p1, v_cells[s].used_max_p1());
+    }
+    const uint32_t copy_cells = old_alloc_cells == 0 ? 0 : std::min({ old_alloc_cells, new_alloc_cells, max_used_p1 });
+
+    std::vector<uint8_t> staging;
+
+    for (size_t g = 0; g < storage_groups.size(); ++g) {
+        if (!resize_storage_group(storage_groups[g], old_alloc_cells, new_alloc_cells, copy_cells, staging)) {
+            // Roll back already-resized groups back to old_alloc_cells if we were growing an existing cache.
+            if (old_n_pages > 0 && old_alloc_cells > 0) {
+                for (size_t rb = 0; rb < g; ++rb) {
+                    if (!rollback_storage_group(storage_groups[rb], new_alloc_cells, old_alloc_cells, copy_cells, staging)) {
+                        GGML_ABORT("failed to roll back paged KV cache group after OOM; cannot leave mixed layer shapes");
+                    }
+                }
+                ++storage_gen;
+            } else {
+                // Clean up partially allocated groups [0..g-1] when allocating from empty/evicted state.
+                for (size_t rb = 0; rb < g; ++rb) {
+                    for (uint32_t ikv : storage_groups[rb].layer_indices) {
+                        layers[ikv].k = nullptr;
+                        layers[ikv].v = nullptr;
+                        layers[ikv].k_stream.clear();
+                        layers[ikv].v_stream.clear();
+                    }
+                    storage_groups[rb].buf.reset();
+                    storage_groups[rb].ctx.reset();
+                }
+            }
+            return false;
+        }
+    }
+
+    n_pages_alloc = new_n_pages;
+    kv_size_alloc = new_alloc_cells;
+    ++storage_gen;
+
+    if (old_n_pages > 0) {
+        if (new_n_pages > old_n_pages) {
+            ++stat_grow_count;
+            stat_peak_pages = std::max(stat_peak_pages, n_pages_alloc);
+        } else if (new_n_pages < old_n_pages) {
+            ++stat_shrink_count;
+        }
+        LLAMA_LOG_DEBUG("%s: paged KV resized %u -> %u pages (%u -> %u cells, %.2f MiB, gen=%llu)\n",
+                __func__, old_n_pages, n_pages_alloc, old_alloc_cells, kv_size_alloc,
+                (double) total_size() / (1024.0 * 1024.0), (unsigned long long) storage_gen);
+    }
+
+    return true;
+}
+
+size_t llama_kv_cache::compact_pages() {
+    if (!paged_enabled || evicted || flash_streaming || in_prepare || !sc_info.empty() || get_has_shift() || n_pages_alloc <= n_pages_min) {
+        return 0;
+    }
+
+    size_t total_moved = 0;
+    bool synced = false;
+    std::vector<uint8_t> staging;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        auto & cells = v_cells[s];
+
+        // Build order-preserving left-slide plan: move non-empty pages into lower completely-empty pages.
+        std::vector<std::pair<uint32_t, uint32_t>> moves; // (src_page, dst_page)
+        uint32_t dst_p = 0;
+        for (uint32_t p = 0; p < n_pages_alloc; ++p) {
+            const uint32_t c0 = p * page_size;
+            const uint32_t c1 = std::min(kv_size_alloc, c0 + page_size);
+            bool occupied = false;
+            for (uint32_t c = c0; c < c1; ++c) {
+                if (!cells.is_empty(c)) {
+                    occupied = true;
+                    break;
+                }
+            }
+            if (occupied) {
+                if (p != dst_p) {
+                    moves.emplace_back(p, dst_p);
+                }
+                ++dst_p;
+            }
+        }
+
+        if (moves.empty()) {
+            continue;
+        }
+
+        if (!synced && sync_cb) {
+            sync_cb();
+            synced = true;
+        }
+
+        for (const auto & [src_p, dst_p_cur] : moves) {
+            const uint32_t src_c0 = src_p * page_size;
+            const uint32_t dst_c0 = dst_p_cur * page_size;
+            const uint32_t n_c    = std::min(page_size, kv_size_alloc - src_c0);
+
+            if (!hparams.no_alloc) {
+                for (const auto & layer : layers) {
+                    if (layer.k) {
+                        const size_t row_bytes = ggml_row_size(layer.k->type, layer.n_embd_k_gqa);
+                        const size_t base_off  = (size_t) s * kv_size_alloc * row_bytes;
+                        kv_copy_tensor_bytes(layer.k, base_off + (size_t) dst_c0 * row_bytes,
+                                             layer.k, base_off + (size_t) src_c0 * row_bytes,
+                                             (size_t) n_c * row_bytes, row_bytes, staging);
+                    }
+                    if (layer.v) {
+                        if (!v_trans) {
+                            const size_t row_bytes = ggml_row_size(layer.v->type, layer.n_embd_v_gqa);
+                            const size_t base_off  = (size_t) s * kv_size_alloc * row_bytes;
+                            kv_copy_tensor_bytes(layer.v, base_off + (size_t) dst_c0 * row_bytes,
+                                                 layer.v, base_off + (size_t) src_c0 * row_bytes,
+                                                 (size_t) n_c * row_bytes, row_bytes, staging);
+                        } else {
+                            const size_t el_size = ggml_type_size(layer.v->type);
+                            for (uint32_t j = 0; j < layer.n_embd_v_gqa; ++j) {
+                                const size_t row_base = ((size_t) s * layer.n_embd_v_gqa + j) * kv_size_alloc * el_size;
+                                kv_copy_tensor_bytes(layer.v, row_base + (size_t) dst_c0 * el_size,
+                                                     layer.v, row_base + (size_t) src_c0 * el_size,
+                                                     (size_t) n_c * el_size, el_size, staging);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Move cell metadata from [src_c0, src_c0 + n_c) -> [dst_c0, dst_c0 + n_c)
+            auto tmp = cells.cp(src_c0, n_c);
+            cells.set(dst_c0, tmp);
+            for (uint32_t c = src_c0; c < src_c0 + n_c; ++c) {
+                if (!cells.is_empty(c)) {
+                    cells.rm(c);
+                }
+            }
+
+            ++total_moved;
+            ++stat_compact_pages;
+        }
+
+        v_heads[s] = 0;
+    }
+
+    return total_moved;
+}
+
+size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink) {
+    if (!paged_enabled || evicted || in_prepare || !sc_info.empty() || get_has_shift()) {
+        return 0;
+    }
+
+    uint32_t max_used_p1 = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        max_used_p1 = std::max(max_used_p1, v_cells[s].used_max_p1());
+    }
+
+    const uint32_t needed_pages = std::max(n_pages_min, (max_used_p1 + page_size - 1) / page_size);
+    if (needed_pages >= n_pages_alloc) {
+        return 0;
+    }
+
+    const uint32_t free_pages = n_pages_alloc - needed_pages;
+    uint32_t effective_min_free = min_free_pages_to_shrink;
+    // Match the >16K 4096-cell quantized growth hysteresis on automatic reclaim paths
+    // (min_free_pages_to_shrink >= 2) so speculative decode rollbacks or small seq_rm()
+    // above 16K never trigger repeated shrink/grow thrashing. Explicit trim() passes 1
+    // and still reclaims down to exact needed_pages.
+    constexpr uint32_t k_quantum_threshold_cells = 16384u;
+    constexpr uint32_t k_growth_quantum_cells    = 4096u;
+    if (min_free_pages_to_shrink >= 2u && max_used_p1 > k_quantum_threshold_cells && page_size < k_growth_quantum_cells) {
+        const uint32_t quantum_pages = std::max(1u, k_growth_quantum_cells / page_size);
+        effective_min_free = std::max(effective_min_free, quantum_pages + 2u);
+    }
+    if (max_used_p1 > 0 && free_pages < effective_min_free) {
+        return 0;
+    }
+
+    const size_t bytes_before = total_size();
+    if (!resize_storage(needed_pages)) {
+        return 0;
+    }
+    const size_t bytes_after = total_size();
+    return bytes_before > bytes_after ? (bytes_before - bytes_after) : 0;
 }
 
 ggml_tensor * llama_kv_cache::build_rope_shift(
@@ -1820,7 +3495,9 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     auto inp = std::make_unique<llm_graph_input_k_shift>(this);
 
-    inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) get_size()*n_stream);
+    const uint32_t alloc_size = get_alloc_size();
+
+    inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) alloc_size*n_stream);
     ggml_set_input(inp->k_shift);
 
     inp->k_rot = build_input_k_rot(ctx);
@@ -1844,7 +3521,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
         ggml_tensor * k =
             ggml_view_3d(ctx, layer.k,
-                n_rot, n_head_kv, get_size()*n_stream,
+                n_rot, n_head_kv, alloc_size*n_stream,
                 ggml_row_size(layer.k->type, n_embd_head_k),
                 ggml_row_size(layer.k->type, n_embd_k_gqa),
                 ggml_row_size(layer.k->type, n_embd_nope));
@@ -1913,9 +3590,26 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
+}
+
+void llama_kv_cache::state_read_sinfo(
+        llama_io_read_i & io,
+           llama_seq_id   seq_id,
+  llama_state_seq_flags   flags,
+      slot_info_vec_t *   sinfos_out,
+const slot_info_vec_t *   sinfos_in) {
     GGML_UNUSED(flags);
 
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream, slot_info{});
+    }
+
+    if (sinfos_in && sinfos_in->size() != n_stream) {
+        throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
+    }
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
@@ -1923,11 +3617,21 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
         throw std::runtime_error("n_stream mismatch");
     }
 
+    // a whole-context restore replaces every stream, so the cache is emptied once here
+    // clear() resets all streams at once, so doing it per stream below would keep only the last one
+    if (seq_id == -1) {
+        clear(true);
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 
         if (cell_count == 0) {
+            // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
+            if (sinfos_in && !(*sinfos_in)[s].empty()) {
+                throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
+            }
             continue;
         }
 
@@ -1936,8 +3640,13 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
         slot_info sinfo;
 
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id);
-        res = res && state_read_data(io, strm, cell_count, sinfo);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+
+        try {
+            res = res && state_read_data(io, strm, cell_count, sinfo);
+        } catch (...) {
+            res = false;
+        }
 
         if (!res) {
             if (seq_id == -1) {
@@ -1946,6 +3655,10 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
                 seq_rm(seq_id, -1, -1);
             }
             throw std::runtime_error("failed to restore kv cache");
+        }
+
+        if (sinfos_out) {
+            (*sinfos_out)[s] = sinfo;
         }
     }
 }
@@ -1971,9 +3684,13 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
             io.write(&pos,      sizeof(pos));
             io.write(&n_seq_id, sizeof(n_seq_id));
 
+            const auto & ext = cells.ext_get(i);
             if (hparams.n_pos_per_embd() > 1) {
-                const llama_kv_cell_ext ext = cells.ext_get(i);
-                io.write(&ext, sizeof(ext));
+                io.write(&ext.x, sizeof(ext.x));
+                io.write(&ext.y, sizeof(ext.y));
+            }
+            if (hparams.ple_n_heads > 0) {
+                io.write(&ext.tok, sizeof(ext.tok));
             }
 
             for (const auto & seq_id : seq_ids) {
@@ -1984,13 +3701,54 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
-    const auto & cells = v_cells[cr.strm];
-
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
+
+    if (flash_streaming && flash_streamer && !this->v_trans) {
+        uint32_t max_cell_end = 0;
+        for (const auto & range : cr.data) {
+            max_cell_end = std::max(max_cell_end, range.second);
+        }
+        for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+            auto * k = layers[ikv].k_stream[cr.strm];
+            const int32_t k_type_i = (int32_t) k->type;
+            io.write(&k_type_i, sizeof(k_type_i));
+            const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+            io.write(&k_size_row, sizeof(k_size_row));
+            if (max_cell_end > 0) {
+                const auto view = flash_streamer->acquire_layer(ikv, max_cell_end);
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
+                    io.write(view.k_data + (size_t) range.first * k_size_row, range_size * k_size_row);
+                }
+            }
+        }
+        for (uint32_t ikv = 0; ikv < n_layer; ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+            auto * v = layers[ikv].v_stream[cr.strm];
+            if (!v) {
+                continue;
+            }
+            const int32_t v_type_i = (int32_t) v->type;
+            io.write(&v_type_i, sizeof(v_type_i));
+            const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            io.write(&v_size_row, sizeof(v_size_row));
+            if (max_cell_end > 0) {
+                const auto view = flash_streamer->acquire_layer(ikv, max_cell_end);
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
+                    io.write(view.v_data + (size_t) range.first * v_size_row, range_size * v_size_row);
+                }
+            }
+        }
+        return;
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -2045,7 +3803,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         }
     } else {
         // When v is transposed, we also need the element size and get the element ranges from each row
-        const uint32_t kv_size = cells.size();
+        const uint32_t kv_size = get_alloc_size();
 
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
@@ -2082,7 +3840,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -2109,11 +3867,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             if (hparams.n_pos_per_embd() > 1) {
-                llama_kv_cell_ext ext;
-                io.read(&ext, sizeof(ext));
-
-                ubatch.pos[i + ubatch.n_tokens]   = ext.y;
-                ubatch.pos[i + ubatch.n_tokens*2] = ext.x;
+                io.read(&ubatch.pos[i + ubatch.n_tokens*2], sizeof(llama_pos));
+                io.read(&ubatch.pos[i + ubatch.n_tokens], sizeof(llama_pos));
+            }
+            if (hparams.ple_n_heads > 0) {
+                io.read(&ubatch.token[i], sizeof(llama_token));
             }
 
             // read the sequence id, but directly discard it - we will use dest_seq_id instead
@@ -2127,14 +3885,39 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.seq_id[i]   = &dest_seq_id;
         }
 
-        sinfo = find_slot(ubatch, false);
-        if (sinfo.empty()) {
-            LLAMA_LOG_ERROR("%s: failed to find available cells in kv cache\n", __func__);
-            return false;
+        if (sinfo_in) {
+            // this cache mirrors another one, so it takes that cache's layout instead of searching for its own cells
+            if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count) {
+                LLAMA_LOG_ERROR("%s: mirrored slot layout holds %d cells, this cache restores %d\n", __func__,
+                        sinfo_in->empty() ? 0 : (int) sinfo_in->idxs[0].size(), cell_count);
+                return false;
+            }
+
+            sinfo = *sinfo_in;
+
+            // the layout is cell indices, so it means the same in both caches only while their streams line up
+            sinfo.s0 = strm;
+            sinfo.s1 = strm;
+            sinfo.strm[0] = strm;
+
+            // seq_rm above freed exactly the cells this sequence held
+            // anything else in the way is a cache that had already drifted, which this restore must not hide
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                const uint32_t idx = sinfo.idxs[0][i];
+
+                if (idx >= cells.size() || !cells.is_empty(idx)) {
+                    LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
+                    return false;
+                }
+            }
+        } else {
+            sinfo = find_slot(ubatch, false);
+            if (sinfo.empty()) {
+                LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
+                return false;
+            }
         }
 
-        // TODO: we cannot yet restore llama_kv_cell_ext as the apply_ubatch() does not support it yet
-        //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
         apply_ubatch(sinfo, ubatch);
 
         LLAMA_LOG_DEBUG("%s: cell_count = %d, dest_seq_id = %d\n", __func__, cell_count, dest_seq_id);
@@ -2155,7 +3938,12 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        clear(true);
+        // the cells go in from 0, so a mirrored cache lands on the same ones as long as it restores the same count. the layout itself carries no more information here
+        if (sinfo_in && (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count)) {
+            LLAMA_LOG_ERROR("%s: mirrored slot layout holds %d cells, this cache restores %d\n", __func__,
+                    sinfo_in->empty() ? 0 : (int) sinfo_in->idxs[0].size(), cell_count);
+            return false;
+        }
 
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
@@ -2166,9 +3954,15 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             cells.pos_set(i, pos);
 
-            if (hparams.n_pos_per_embd() > 1) {
+            if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
-                io.read(&ext, sizeof(ext));
+                if (hparams.n_pos_per_embd() > 1) {
+                    io.read(&ext.x, sizeof(ext.x));
+                    io.read(&ext.y, sizeof(ext.y));
+                }
+                if (hparams.ple_n_heads > 0) {
+                    io.read(&ext.tok, sizeof(ext.tok));
+                }
                 cells.ext_set(i, ext);
             }
 
@@ -2223,6 +4017,85 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     if (this->v_trans != (bool) v_trans) {
         LLAMA_LOG_ERROR("%s: incompatible V transposition\n", __func__);
         return false;
+    }
+
+    if (cell_count > 0) {
+        if (sync_cb) {
+            sync_cb();
+        }
+        if (paged_enabled) {
+            if (!ensure_capacity_for_sinfo(sinfo)) {
+                LLAMA_LOG_ERROR("%s: failed to grow paged kv cache to restore %u cells\n", __func__, cell_count);
+                return false;
+            }
+        }
+    }
+
+    if (flash_streaming && flash_streamer && !this->v_trans) {
+        std::vector<std::vector<uint8_t>> k_bufs(layers.size());
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+            auto * k = layers[ikv].k_stream[strm];
+            int32_t k_type_i_ref;
+            io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+            if ((int32_t) k->type != k_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, (int32_t) k->type, k_type_i_ref, il);
+                return false;
+            }
+            uint64_t k_size_row_ref;
+            io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+            const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+            if (k_size_row != k_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+                return false;
+            }
+            if (cell_count > 0) {
+                k_bufs[ikv].resize((size_t) cell_count * k_size_row);
+                io.read(k_bufs[ikv].data(), k_bufs[ikv].size());
+            }
+        }
+        std::vector<uint8_t> v_tmp;
+        for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const uint32_t il = layers[ikv].il;
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+            auto * v = layers[ikv].v_stream[strm];
+            if (!v) {
+                continue;
+            }
+            int32_t v_type_i_ref;
+            io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+            if ((int32_t) v->type != v_type_i_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, (int32_t) v->type, v_type_i_ref, il);
+                return false;
+            }
+            uint64_t v_size_row_ref;
+            io.read(&v_size_row_ref, sizeof(v_size_row_ref));
+            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            if (v_size_row != v_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
+                return false;
+            }
+            if (cell_count > 0) {
+                v_tmp.resize((size_t) cell_count * v_size_row);
+                io.read(v_tmp.data(), v_tmp.size());
+                try {
+                    if (sinfo.is_contiguous()) {
+                        flash_streamer->write_tokens(ikv, sinfo.head(), cell_count, k_bufs[ikv].data(), v_tmp.data());
+                    } else {
+                        for (uint32_t i = 0; i < cell_count; ++i) {
+                            flash_streamer->write_tokens(ikv, sinfo.idxs[0][i], 1,
+                                    k_bufs[ikv].data() + (size_t) i * stream_k_row_bytes,
+                                    v_tmp.data() + (size_t) i * v_size_row);
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    LLAMA_LOG_ERROR("%s: flash streamer write failed during state_read: %s\n", __func__, e.what());
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
@@ -2346,18 +4219,19 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             if (cell_count) {
+                const uint32_t alloc_size = get_alloc_size();
                 if (sinfo.is_contiguous()) {
                     // Fast path: contiguous cells
                     const uint32_t h = sinfo.head();
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                        const size_t dst_offset = (h + j * cells.size()) * v_size_el;
+                        const size_t dst_offset = (h + j * alloc_size) * v_size_el;
                         io.read_tensor(v, dst_offset, cell_count * v_size_el);
                     }
                 } else {
                     // Slow path: scatter to non-contiguous positions
                     for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                         for (uint32_t i = 0; i < cell_count; ++i) {
-                            const size_t dst_offset = (sinfo.idxs[0][i] + j * cells.size()) * v_size_el;
+                            const size_t dst_offset = (sinfo.idxs[0][i] + j * alloc_size) * v_size_el;
                             io.read_tensor(v, dst_offset, v_size_el);
                         }
                     }
@@ -2377,7 +4251,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+    n_kv = kv->get_alloc_size();
 
     const uint32_t n_stream = kv->get_n_stream();
 
@@ -2430,6 +4304,18 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
+    if (kv->is_paged()) {
+        if (i_cur == 0) {
+            if (!kv->ensure_capacity_for_sinfos(sinfos)) {
+                return false;
+            }
+        } else {
+            if (!kv->ensure_capacity_for_sinfo(sinfos[i_cur])) {
+                return false;
+            }
+        }
+    }
+
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
@@ -2444,6 +4330,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_cur];
+}
+
+uint64_t llama_kv_cache_context::get_storage_gen() const {
+    return kv ? kv->get_storage_gen() : 0;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
@@ -2516,4 +4406,785 @@ void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {
 
 void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
     kv->set_input_v_rot(dst);
+}
+
+//
+// Active Flash KV Streaming (Tier 2 — 1-layer backend staging + 2-slot async 3:1 / QSA streamer)
+//
+
+bool llama_kv_cache::allocate_stream_staging(
+        uint32_t                   alloc_cells,
+        ggml_backend_buffer_type_t buft,
+        ggml_context_ptr         & out_ctx,
+        ggml_backend_buffer_ptr  & out_buf,
+        ggml_tensor             *& out_k,
+        ggml_tensor             *& out_v,
+        ggml_tensor             *& out_k_view,
+        ggml_tensor             *& out_v_view) const {
+    if (!buft || layers.empty() || alloc_cells == 0) {
+        return false;
+    }
+    const auto & l0 = layers[0];
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ (size_t) (4u * ggml_tensor_overhead() + 1024u),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(init_params));
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), type_k_cfg, l0.n_embd_k_gqa, alloc_cells, 1);
+    ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), type_v_cfg, l0.n_embd_v_gqa, alloc_cells, 1);
+    ggml_format_name(k, "cache_%sstream_k", name_tag_str.c_str());
+    ggml_format_name(v, "cache_%sstream_v", name_tag_str.c_str());
+    ggml_tensor * kv_view = ggml_view_2d(ctx.get(), k, l0.n_embd_k_gqa, alloc_cells, k->nb[1], 0);
+    ggml_tensor * vv_view = ggml_view_2d(ctx.get(), v, l0.n_embd_v_gqa, alloc_cells, v->nb[1], 0);
+
+    ggml_backend_buffer_t raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+    if (!raw_buf) {
+        return false;
+    }
+    ggml_backend_buffer_clear(raw_buf, 0);
+
+    out_ctx    = std::move(ctx);
+    out_buf.reset(raw_buf);
+    out_k      = k;
+    out_v      = v;
+    out_k_view = kv_view;
+    out_v_view = vv_view;
+    return true;
+}
+
+bool llama_kv_cache::can_enable_flash_streaming() const {
+    if (hparams.no_alloc || evicted || flash_streaming.load(std::memory_order_acquire) || v_trans || n_stream != 1) {
+        return false;
+    }
+    if (layers.size() < 4) {
+        // 1 backend staging layer + 2 host staging slots = 3 layers; need >= 4 layers to save net RAM
+        return false;
+    }
+    if (!sc_info.empty() || get_has_shift()) {
+        return false;
+    }
+    const auto & l0 = layers[0];
+    if (!l0.k || !l0.v || !l0.k->buffer || !l0.v->buffer) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft0 = ggml_backend_buffer_get_type(l0.k->buffer);
+    ggml_backend_dev_t dev0 = model.dev_layer(l0.il);
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.v || !layer.k->buffer || !layer.v->buffer) {
+            return false;
+        }
+        if (layer.k->type != l0.k->type || layer.v->type != l0.v->type ||
+            layer.n_embd_k_gqa != l0.n_embd_k_gqa || layer.n_embd_v_gqa != l0.n_embd_v_gqa) {
+            return false;
+        }
+        if (ggml_backend_buffer_get_type(layer.k->buffer) != buft0 ||
+            ggml_backend_buffer_get_type(layer.v->buffer) != buft0) {
+            return false;
+        }
+        // Guard against cross-backend split->inputs static copies: every Full-Attn
+        // layer must execute on the same device and that device must directly support buft0.
+        ggml_backend_dev_t dev = model.dev_layer(layer.il);
+        if (dev != dev0) {
+            return false;
+        }
+        if (dev && !ggml_backend_dev_supports_buft(dev, buft0)) {
+            return false;
+        }
+    }
+    return estimate_flash_streaming_savings() > 0;
+}
+
+size_t llama_kv_cache::estimate_flash_streaming_savings() const {
+    if (hparams.no_alloc || evicted || flash_streaming || layers.size() < 4 || !layers[0].k || !layers[0].v) {
+        return 0;
+    }
+    const uint32_t alloc_cells = get_alloc_size();
+    const size_t k_row = ggml_row_size(layers[0].k->type, layers[0].n_embd_k_gqa);
+    const size_t v_row = ggml_row_size(layers[0].v->type, layers[0].n_embd_v_gqa);
+    const size_t cur_backend = total_size();
+    const size_t k_slab = ((size_t) alloc_cells * k_row + 4095u) & ~size_t(4095u);
+    const size_t v_slab = ((size_t) alloc_cells * v_row + 4095u) & ~size_t(4095u);
+    const size_t one_backend = (size_t) alloc_cells * (k_row + v_row);
+    const size_t two_host    = 2u * (k_slab + v_slab);
+    const size_t stream_ram  = one_backend + two_host;
+    return cur_backend > stream_ram ? cur_backend - stream_ram : 0;
+}
+
+size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) {
+    if (!can_enable_flash_streaming() || backing_path.empty()) {
+        return 0;
+    }
+
+    if (sync_cb) {
+        sync_cb();
+    }
+
+    const uint32_t alloc_cells = get_alloc_size();
+    const uint32_t n_live      = get_used_cells_max_p1();
+    const size_t   old_backend = total_size();
+
+    const auto & l0 = layers[0];
+    ggml_backend_buffer_type_t buft0 = ggml_backend_buffer_get_type(l0.k->buffer);
+    const uint32_t k_row = (uint32_t) ggml_row_size(l0.k->type, l0.n_embd_k_gqa);
+    const uint32_t v_row = (uint32_t) ggml_row_size(l0.v->type, l0.n_embd_v_gqa);
+
+    llama_qwen4_kv_streamer::config cfg{};
+    cfg.n_fa_layers        = (uint32_t) layers.size();
+    cfg.n_ctx_max          = kv_size_max;
+    cfg.k_row_bytes        = k_row;
+    cfg.v_row_bytes        = v_row;
+    cfg.idx_row_bytes      = 0; // Indexer K stays resident in backend RAM for QSA top-k scoring
+    cfg.n_slots            = 2;
+    cfg.staging_cap_tokens = alloc_cells;
+    cfg.backing_path       = backing_path;
+
+    std::unique_ptr<llama_qwen4_kv_streamer> new_streamer;
+    try {
+        new_streamer = std::make_unique<llama_qwen4_kv_streamer>(cfg);
+        if (n_live > 0) {
+            // Transfer in fixed 2048-token chunks (aligned to 64-token interleaved blocks) so
+            // activating Tier 2 under memory pressure avoids a full-layer heap spike
+            // (128K Q8_0: ~133 MiB -> <= 2.13 MiB, -98.4%; F16: ~256 MiB -> <= 4.0 MiB).
+            constexpr uint32_t kFlashTransferChunkTokens = 2048;
+            const uint32_t chunk_cap = std::min<uint32_t>(n_live, kFlashTransferChunkTokens);
+            std::vector<uint8_t> k_tmp((size_t) chunk_cap * k_row);
+            std::vector<uint8_t> v_tmp((size_t) chunk_cap * v_row);
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                for (uint32_t pos = 0; pos < n_live; ) {
+                    const uint32_t chunk = std::min<uint32_t>(chunk_cap, n_live - pos);
+                    const size_t k_off = (size_t) pos * k_row;
+                    const size_t v_off = (size_t) pos * v_row;
+                    const size_t k_len = (size_t) chunk * k_row;
+                    const size_t v_len = (size_t) chunk * v_row;
+                    ggml_backend_tensor_get(layers[ikv].k, k_tmp.data(), k_off, k_len);
+                    ggml_backend_tensor_get(layers[ikv].v, v_tmp.data(), v_off, v_len);
+                    new_streamer->write_tokens(ikv, pos, chunk, k_tmp.data(), v_tmp.data());
+                    pos += chunk;
+                }
+            }
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: failed to initialize flash KV streamer at '%s': %s (keeping RAM KV intact)\n",
+                __func__, backing_path.c_str(), e.what());
+        new_streamer.reset();
+        std::remove(backing_path.c_str());
+        return 0;
+    }
+
+    ggml_context_ptr        new_ctx;
+    ggml_backend_buffer_ptr new_buf;
+    ggml_tensor * new_k      = nullptr;
+    ggml_tensor * new_v      = nullptr;
+    ggml_tensor * new_k_view = nullptr;
+    ggml_tensor * new_v_view = nullptr;
+    if (!allocate_stream_staging(alloc_cells, buft0,
+            new_ctx, new_buf, new_k, new_v, new_k_view, new_v_view)) {
+        LLAMA_LOG_WARN("%s: failed to allocate 1-layer flash KV staging buffer (keeping RAM KV intact)\n", __func__);
+        new_streamer.reset();
+        std::remove(backing_path.c_str());
+        return 0;
+    }
+
+    const size_t new_backend = ggml_backend_buffer_get_size(new_buf.get());
+    const size_t host_ram    = new_streamer->staging_ram_bytes();
+    if (old_backend <= new_backend + host_ram) {
+        LLAMA_LOG_INFO("%s: flash KV streaming would not save net RAM (old=%zu <= new_backend=%zu + host=%zu)\n",
+                __func__, old_backend, new_backend, host_ram);
+        new_buf.reset();
+        new_ctx.reset();
+        new_streamer.reset();
+        std::remove(backing_path.c_str());
+        return 0;
+    }
+
+    // Commit: release full N-layer backend buffers and point all layers to the 1-layer staging tensor
+    if (paged_enabled) {
+        for (auto & g : storage_groups) {
+            if (g.ctx) {
+                for (ggml_tensor * t = ggml_get_first_tensor(g.ctx.get()); t != nullptr; t = ggml_get_next_tensor(g.ctx.get(), t)) {
+                    t->data   = nullptr;
+                    t->buffer = nullptr;
+                }
+            }
+            g.buf.reset();
+            g.ctx.reset();
+        }
+    } else {
+        stream_orig_layers.resize(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            stream_orig_layers[i].k        = layers[i].k;
+            stream_orig_layers[i].v        = layers[i].v;
+            stream_orig_layers[i].k_stream = layers[i].k_stream;
+            stream_orig_layers[i].v_stream = layers[i].v_stream;
+        }
+        for (auto & entry : ctxs_bufs) {
+            if (entry.ctx) {
+                for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                    t->data   = nullptr;
+                    t->buffer = nullptr;
+                }
+            }
+            entry.buf.reset();
+        }
+    }
+
+    stream_buft        = buft0;
+    stream_ctx         = std::move(new_ctx);
+    stream_buf         = std::move(new_buf);
+    stream_k           = new_k;
+    stream_v           = new_v;
+    stream_k_view      = new_k_view;
+    stream_v_view      = new_v_view;
+    stream_k_row_bytes = k_row;
+    stream_v_row_bytes = v_row;
+    const size_t net_saved = old_backend - (new_backend + host_ram);
+    {
+        std::lock_guard<std::mutex> lk(flash_streamer_mu);
+        flash_streamer     = std::move(new_streamer);
+        flash_backing_path = backing_path;
+        flash_streaming.store(true, std::memory_order_release);
+        stream_saved_bytes.store(net_saved, std::memory_order_release);
+    }
+
+    for (auto & layer : layers) {
+        layer.k = stream_k;
+        layer.v = stream_v;
+        layer.k_stream.assign(1, stream_k_view);
+        layer.v_stream.assign(1, stream_v_view);
+    }
+
+    ++buf_gen;
+    ++storage_gen;
+
+    LLAMA_LOG_INFO("%s: activated active Flash KV streaming (%zu layers -> 1 backend + 2 host slots, "
+                   "n_live=%u/%u, old=%.2f MiB, staging=%.2f+%.2f MiB, net_saved=%.2f MiB, path=%s)\n",
+                   __func__, layers.size(), n_live, alloc_cells,
+                   old_backend / (1024.0 * 1024.0),
+                   new_backend / (1024.0 * 1024.0),
+                   host_ram / (1024.0 * 1024.0),
+                   net_saved / (1024.0 * 1024.0),
+                   backing_path.c_str());
+    return net_saved;
+}
+
+bool llama_kv_cache::disable_flash_streaming() {
+    if (!flash_streaming) {
+        return true;
+    }
+
+    if (sync_cb) {
+        sync_cb();
+    }
+
+    const uint32_t alloc_cells = get_alloc_size();
+    const uint32_t n_live      = get_used_cells_max_p1();
+
+    if (paged_enabled) {
+        std::vector<uint8_t> staging;
+        for (size_t g = 0; g < storage_groups.size(); ++g) {
+            if (!resize_storage_group(storage_groups[g], /*old_alloc_cells=*/ 0, alloc_cells, /*copy_cells=*/ 0, staging)) {
+                for (size_t rb = 0; rb < g; ++rb) {
+                    storage_groups[rb].buf.reset();
+                    storage_groups[rb].ctx.reset();
+                }
+                for (auto & layer : layers) {
+                    layer.k = stream_k;
+                    layer.v = stream_v;
+                    layer.k_stream.assign(1, stream_k_view);
+                    layer.v_stream.assign(1, stream_v_view);
+                }
+                LLAMA_LOG_WARN("%s: OOM reallocating full paged KV buffers; retaining Flash KV streaming\n", __func__);
+                return false;
+            }
+        }
+    } else {
+        for (size_t e = 0; e < ctxs_bufs.size(); ++e) {
+            auto & entry = ctxs_bufs[e];
+            ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), entry.buft);
+            if (!new_buf) {
+                for (size_t rb = 0; rb < e; ++rb) {
+                    if (ctxs_bufs[rb].ctx) {
+                        for (ggml_tensor * t = ggml_get_first_tensor(ctxs_bufs[rb].ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctxs_bufs[rb].ctx.get(), t)) {
+                            t->data   = nullptr;
+                            t->buffer = nullptr;
+                        }
+                    }
+                    ctxs_bufs[rb].buf.reset();
+                }
+                LLAMA_LOG_WARN("%s: OOM reallocating full KV buffers; retaining Flash KV streaming\n", __func__);
+                return false;
+            }
+            ggml_backend_buffer_clear(new_buf, 0);
+            entry.buf.reset(new_buf);
+        }
+        for (size_t i = 0; i < layers.size() && i < stream_orig_layers.size(); ++i) {
+            layers[i].k        = stream_orig_layers[i].k;
+            layers[i].v        = stream_orig_layers[i].v;
+            layers[i].k_stream = stream_orig_layers[i].k_stream;
+            layers[i].v_stream = stream_orig_layers[i].v_stream;
+        }
+    }
+
+    if (n_live > 0 && flash_streamer) {
+        try {
+            for (uint32_t ikv = 0; ikv < layers.size(); ++ikv) {
+                const auto view = flash_streamer->acquire_layer(ikv, n_live);
+                ggml_backend_tensor_set(layers[ikv].k, view.k_data, 0, (size_t) n_live * stream_k_row_bytes);
+                ggml_backend_tensor_set(layers[ikv].v, view.v_data, 0, (size_t) n_live * stream_v_row_bytes);
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: failed to read back Flash KV layers during restore: %s\n", __func__, e.what());
+            // Roll back to active streaming cleanly so data is not lost
+            if (paged_enabled) {
+                for (auto & g : storage_groups) {
+                    g.buf.reset();
+                    g.ctx.reset();
+                }
+            } else {
+                for (auto & entry : ctxs_bufs) {
+                    if (entry.ctx) {
+                        for (ggml_tensor * t = ggml_get_first_tensor(entry.ctx.get()); t != nullptr; t = ggml_get_next_tensor(entry.ctx.get(), t)) {
+                            t->data   = nullptr;
+                            t->buffer = nullptr;
+                        }
+                    }
+                    entry.buf.reset();
+                }
+            }
+            for (auto & layer : layers) {
+                layer.k = stream_k;
+                layer.v = stream_v;
+                layer.k_stream.assign(1, stream_k_view);
+                layer.v_stream.assign(1, stream_v_view);
+            }
+            return false;
+        }
+    }
+
+    flash_streaming.store(false, std::memory_order_release);
+    stream_saved_bytes.store(0, std::memory_order_release);
+    teardown_flash_streamer_files();
+    stream_orig_layers.clear();
+    stream_buf.reset();
+    stream_ctx.reset();
+    stream_k           = nullptr;
+    stream_v           = nullptr;
+    stream_k_view      = nullptr;
+    stream_v_view      = nullptr;
+    ++buf_gen;
+    ++storage_gen;
+
+    LLAMA_LOG_INFO("%s: restored full %zu-layer RAM KV buffers (n_live=%u/%u, %.2f MiB)\n",
+                   __func__, layers.size(), n_live, alloc_cells, total_size() / (1024.0 * 1024.0));
+    return true;
+}
+
+size_t llama_kv_cache::flash_streaming_host_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
+        ? (flash_streamer->staging_ram_bytes() + flash_streamer->qsa_cache_bytes()) : 0;
+}
+
+size_t llama_kv_cache::flash_streaming_qsa_cache_bytes() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    return (flash_streaming.load(std::memory_order_acquire) && flash_streamer)
+        ? flash_streamer->qsa_cache_bytes() : 0;
+}
+
+size_t llama_kv_cache::release_flash_qsa_cache() {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    if (!flash_streaming.load(std::memory_order_acquire) || !flash_streamer) {
+        return 0;
+    }
+    const size_t freed = flash_streamer->qsa_cache_bytes();
+    flash_streamer->set_qsa_cache_bytes(0);
+    const uint32_t alloc_cells = get_alloc_size();
+    const size_t full_equiv = (size_t) layers.size() * (size_t) alloc_cells * (stream_k_row_bytes + stream_v_row_bytes);
+    const size_t cur_ram    = (stream_buf ? ggml_backend_buffer_get_size(stream_buf.get()) : 0) +
+                              flash_streamer->staging_ram_bytes();
+    stream_saved_bytes.store(full_equiv > cur_ram ? full_equiv - cur_ram : 0, std::memory_order_release);
+    return freed;
+}
+
+llama_qwen4_kv_streamer::stats llama_kv_cache::flash_streaming_stats() const {
+    std::lock_guard<std::mutex> lk(flash_streamer_mu);
+    llama_qwen4_kv_streamer::stats out = accum_stream_stats;
+    if (flash_streamer) {
+        const auto cur = flash_streamer->get_stats();
+        out.prefetch_reqs       += cur.prefetch_reqs;
+        out.prefetch_bytes      += cur.prefetch_bytes;
+        out.prefetch_io_us      += cur.prefetch_io_us;
+        out.acquire_stall_us    += cur.acquire_stall_us;
+        out.append_bytes        += cur.append_bytes;
+        out.qsa_gather_calls    += cur.qsa_gather_calls;
+        out.qsa_gather_bytes    += cur.qsa_gather_bytes;
+        out.qsa_gather_us       += cur.qsa_gather_us;
+        out.qsa_pread_syscalls  += cur.qsa_pread_syscalls;
+        out.qsa_cache_hits      += cur.qsa_cache_hits;
+        out.qsa_cache_misses    += cur.qsa_cache_misses;
+        out.qsa_cache_evictions += cur.qsa_cache_evictions;
+        out.qsa_cache_bytes      = cur.qsa_cache_bytes;
+    } else {
+        out.qsa_cache_bytes      = 0;
+    }
+    return out;
+}
+
+bool llama_kv_cache::stream_is_b2_layer(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    const size_t fa = (size_t) it->second;
+    return fa < stream_active_b2_layers.size() && stream_active_b2_layers[fa];
+}
+
+bool llama_kv_cache::stream_is_pre_done(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const size_t fa = (size_t) it->second;
+    return fa < stream_active_pre_done.size() && stream_active_pre_done[fa];
+}
+
+bool llama_kv_cache::stream_is_post_done(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const size_t fa = (size_t) it->second;
+    return fa < stream_active_post_done.size() && stream_active_post_done[fa];
+}
+
+void llama_kv_cache::stream_begin_ubatch(
+        const slot_info & sinfo,
+        uint32_t          n_live_before,
+        const ggml_cgraph * gf,
+        uint32_t          ubatch_n_tokens,
+        uint32_t          qsa_min_tokens,
+        const llama_hparams & hp) {
+    stream_io_error = false;
+    stream_active_n_live_before = n_live_before;
+    stream_active_written_runs.clear();
+    stream_active_written_set.clear();
+    stream_active_b2_layers.assign(layers.size(), false);
+    stream_active_pre_done.assign(layers.size(), false);
+    stream_active_post_done.assign(layers.size(), false);
+    stream_active_b1_next.assign(layers.size(), -1);
+
+    if (!flash_streaming || !flash_streamer) {
+        return;
+    }
+
+    if (sinfo.n_stream() > 0 && !sinfo.idxs[0].empty()) {
+        stream_active_written_set = sinfo.idxs[0];
+        std::sort(stream_active_written_set.begin(), stream_active_written_set.end());
+        stream_active_written_set.erase(
+            std::unique(stream_active_written_set.begin(), stream_active_written_set.end()),
+            stream_active_written_set.end());
+        for (uint32_t idx : stream_active_written_set) {
+            if (!stream_active_written_runs.empty() &&
+                stream_active_written_runs.back().pos + stream_active_written_runs.back().len == idx) {
+                stream_active_written_runs.back().len += 1;
+            } else {
+                stream_active_written_runs.push_back({ idx, 1 });
+            }
+        }
+    }
+
+    // Mode B2 (QSA Block-Sparse Top-K Gather): active when decode (n_tokens == 1), context exceeds
+    // qsa_min_tokens, and the built graph actually contains "indexer_top_k-<il>" for layer il.
+    if (ubatch_n_tokens == 1 && n_live_before > qsa_min_tokens && gf != nullptr) {
+        constexpr const char * kPrefix = "indexer_top_k-";
+        constexpr size_t kPrefixLen = 14;
+        auto * gf_mut = const_cast<ggml_cgraph *>(gf);
+        const int n_nodes = ggml_graph_n_nodes(gf_mut);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf_mut, i);
+            if (!node || std::strncmp(node->name, kPrefix, kPrefixLen) != 0) {
+                continue;
+            }
+            const char * num_str = node->name + kPrefixLen;
+            char * end = nullptr;
+            const long il_l = std::strtol(num_str, &end, 10);
+            if (end == num_str || *end != '\0' || il_l < 0 || il_l > std::numeric_limits<int32_t>::max()) {
+                continue;
+            }
+            const int32_t il = (int32_t) il_l;
+            const auto it = map_layer_ids.find(il);
+            if (it != map_layer_ids.end() && il >= 0 && (size_t) il < hp.dsv4_compress_ratios.size() &&
+                hp.dsv4_compress_ratios[il] > 0) {
+                stream_active_b2_layers[(size_t) it->second] = true;
+            }
+        }
+    }
+
+    int32_t first_b1 = -1;
+    int32_t prev_b1  = -1;
+    for (size_t fa = 0; fa < layers.size(); ++fa) {
+        if (!stream_active_b2_layers[fa]) {
+            if (first_b1 < 0) {
+                first_b1 = (int32_t) fa;
+            }
+            if (prev_b1 >= 0) {
+                stream_active_b1_next[(size_t) prev_b1] = (int32_t) fa;
+            }
+            prev_b1 = (int32_t) fa;
+        }
+    }
+
+    // Kick async prefetch of the first B1 Full-Attn layer while the preceding 3 GDN+MoE layers run!
+    if (first_b1 >= 0 && n_live_before > 0) {
+        try {
+            flash_streamer->prefetch_layer_async((uint32_t) first_b1, n_live_before);
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: initial prefetch_layer_async(%d) failed: %s\n", __func__, first_b1, e.what());
+            stream_io_error = true;
+        }
+    }
+}
+
+bool llama_kv_cache::stream_on_pre_attn(int32_t il) {
+    if (!flash_streaming || !flash_streamer || stream_io_error) {
+        return !stream_io_error;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const uint32_t fa = (uint32_t) it->second;
+    if (fa < stream_active_pre_done.size()) {
+        if (stream_active_pre_done[fa]) {
+            return true;
+        }
+        stream_active_pre_done[fa] = true;
+    }
+    if (fa < stream_active_b2_layers.size() && stream_active_b2_layers[fa]) {
+        // B2 QSA sparse mode: skip dense upload here; gather only top-k blocks at indexer_top_k-<il>.
+        return true;
+    }
+    if (stream_active_n_live_before == 0) {
+        return true;
+    }
+    if (sync_cb && stream_buft != ggml_backend_cpu_buffer_type()) {
+        sync_cb();
+    }
+    try {
+        const auto view = flash_streamer->acquire_layer(fa, stream_active_n_live_before);
+        ggml_backend_tensor_set(stream_k, view.k_data, 0, (size_t) stream_active_n_live_before * stream_k_row_bytes);
+        ggml_backend_tensor_set(stream_v, view.v_data, 0, (size_t) stream_active_n_live_before * stream_v_row_bytes);
+        const int32_t next_b1 = fa < stream_active_b1_next.size() ? stream_active_b1_next[fa] : -1;
+        if (next_b1 >= 0) {
+            flash_streamer->prefetch_layer_async((uint32_t) next_b1, stream_active_n_live_before);
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: acquire/upload layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
+        stream_io_error = true;
+        return false;
+    }
+    return true;
+}
+
+bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
+    if (!flash_streaming || !flash_streamer || stream_io_error || !top_k) {
+        return !stream_io_error;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const uint32_t fa = (uint32_t) it->second;
+    if (fa >= stream_active_b2_layers.size() || !stream_active_b2_layers[fa]) {
+        return true;
+    }
+    if (stream_active_n_live_before == 0) {
+        return true;
+    }
+    if (top_k->type != GGML_TYPE_I32) {
+        LLAMA_LOG_ERROR("%s: unexpected top_k tensor type %d (expected I32) at layer il=%d\n",
+                __func__, (int) top_k->type, il);
+        stream_io_error = true;
+        return false;
+    }
+    const size_t n_elems = (size_t) ggml_nelements(top_k);
+    if (n_elems == 0) {
+        return true;
+    }
+    if (sync_cb && (stream_buft != ggml_backend_cpu_buffer_type() ||
+                    (top_k->buffer && !ggml_backend_buffer_is_host(top_k->buffer)))) {
+        sync_cb();
+    }
+    stream_topk_buf.resize(n_elems);
+    ggml_backend_tensor_get(top_k, stream_topk_buf.data(), 0, n_elems * sizeof(int32_t));
+
+    std::vector<uint32_t> hist_cells;
+    hist_cells.reserve(n_elems);
+    for (int32_t c : stream_topk_buf) {
+        if (c < 0 || (uint32_t) c >= stream_active_n_live_before) {
+            continue;
+        }
+        if (std::binary_search(stream_active_written_set.begin(), stream_active_written_set.end(), (uint32_t) c)) {
+            continue;
+        }
+        hist_cells.push_back((uint32_t) c);
+    }
+    if (hist_cells.empty()) {
+        return true;
+    }
+    std::sort(hist_cells.begin(), hist_cells.end());
+    hist_cells.erase(std::unique(hist_cells.begin(), hist_cells.end()), hist_cells.end());
+
+    const uint32_t r = (il >= 0 && (size_t) il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0)
+        ? (uint32_t) hparams.dsv4_compress_ratios[il]
+        : 1u;
+
+    std::vector<uint32_t> full_blocks;
+    std::vector<uint32_t> rem_cells;
+    size_t i = 0;
+    while (i < hist_cells.size()) {
+        const uint32_t c = hist_cells[i];
+        if (r > 1 && (c % r) == 0 && i + r <= hist_cells.size() && hist_cells[i + r - 1] == c + r - 1) {
+            full_blocks.push_back(c / r);
+            i += r;
+        } else {
+            rem_cells.push_back(c);
+            ++i;
+        }
+    }
+
+    auto scatter_runs = [&](const llama_qwen4_kv_streamer::layer_view & view,
+                            const std::vector<stream_cell_run> & runs) {
+        uint64_t dst_tok = 0;
+        for (const auto & run : runs) {
+            const size_t k_len = (size_t) run.len * stream_k_row_bytes;
+            const size_t v_len = (size_t) run.len * stream_v_row_bytes;
+            ggml_backend_tensor_set(stream_k, view.k_data + (size_t) dst_tok * stream_k_row_bytes,
+                                    (size_t) run.pos * stream_k_row_bytes, k_len);
+            ggml_backend_tensor_set(stream_v, view.v_data + (size_t) dst_tok * stream_v_row_bytes,
+                                    (size_t) run.pos * stream_v_row_bytes, v_len);
+            dst_tok += run.len;
+        }
+    };
+
+    try {
+        bool rem_is_tail = !rem_cells.empty();
+        if (rem_is_tail) {
+            for (size_t j = 1; j < rem_cells.size(); ++j) {
+                if (rem_cells[j] != rem_cells[j - 1] + 1) {
+                    rem_is_tail = false;
+                    break;
+                }
+            }
+            if (rem_is_tail && !full_blocks.empty() && rem_cells[0] < (full_blocks.back() + 1) * r) {
+                rem_is_tail = false;
+            }
+        }
+
+        const uint32_t slot_id = fa % 2u;
+        if (!full_blocks.empty() || rem_is_tail) {
+            const uint32_t tail_start = rem_is_tail ? rem_cells[0] : 0;
+            const uint32_t tail_len   = rem_is_tail ? (uint32_t) rem_cells.size() : 0;
+            const auto view = flash_streamer->gather_qsa_blocks(
+                fa, full_blocks.empty() ? nullptr : full_blocks.data(), (uint32_t) full_blocks.size(),
+                r, tail_start, tail_len, slot_id);
+            std::vector<stream_cell_run> runs;
+            runs.reserve(full_blocks.size() + 1);
+            for (uint32_t b : full_blocks) {
+                const uint32_t p = b * r;
+                if (!runs.empty() && runs.back().pos + runs.back().len == p) {
+                    runs.back().len += r;
+                } else {
+                    runs.push_back({ p, r });
+                }
+            }
+            if (tail_len > 0) {
+                if (!runs.empty() && runs.back().pos + runs.back().len == tail_start) {
+                    runs.back().len += tail_len;
+                } else {
+                    runs.push_back({ tail_start, tail_len });
+                }
+            }
+            scatter_runs(view, runs);
+        }
+
+        if (!rem_is_tail && !rem_cells.empty()) {
+            const auto view = flash_streamer->gather_qsa_blocks(
+                fa, rem_cells.data(), (uint32_t) rem_cells.size(), 1, 0, 0, slot_id);
+            std::vector<stream_cell_run> runs;
+            for (uint32_t c : rem_cells) {
+                if (!runs.empty() && runs.back().pos + runs.back().len == c) {
+                    runs.back().len += 1;
+                } else {
+                    runs.push_back({ c, 1 });
+                }
+            }
+            scatter_runs(view, runs);
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: gather_qsa_blocks layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
+        stream_io_error = true;
+        return false;
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::stream_on_post_attn(int32_t il) {
+    if (!flash_streaming || !flash_streamer || stream_io_error) {
+        return !stream_io_error;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return true;
+    }
+    const uint32_t fa = (uint32_t) it->second;
+    if (fa < stream_active_post_done.size()) {
+        if (stream_active_post_done[fa]) {
+            return true;
+        }
+        stream_active_post_done[fa] = true;
+    }
+    if (stream_active_written_runs.empty()) {
+        return true;
+    }
+    if (sync_cb && stream_buft != ggml_backend_cpu_buffer_type()) {
+        sync_cb();
+    }
+    try {
+        constexpr uint32_t kFlashWritebackChunkTokens = 2048;
+        for (const auto & run : stream_active_written_runs) {
+            for (uint32_t off = 0; off < run.len; ) {
+                const uint32_t chunk = std::min<uint32_t>(kFlashWritebackChunkTokens, run.len - off);
+                const uint32_t pos   = run.pos + off;
+                const size_t   k_len = (size_t) chunk * stream_k_row_bytes;
+                const size_t   v_len = (size_t) chunk * stream_v_row_bytes;
+                stream_wb_k.resize(k_len);
+                stream_wb_v.resize(v_len);
+                ggml_backend_tensor_get(stream_k, stream_wb_k.data(), (size_t) pos * stream_k_row_bytes, k_len);
+                ggml_backend_tensor_get(stream_v, stream_wb_v.data(), (size_t) pos * stream_v_row_bytes, v_len);
+                flash_streamer->write_tokens(fa, pos, chunk, stream_wb_k.data(), stream_wb_v.data());
+                off += chunk;
+            }
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: write_tokens layer il=%d (fa=%u) failed: %s\n", __func__, il, fa, e.what());
+        stream_io_error = true;
+        return false;
+    }
+    return true;
+}
+
+void llama_kv_cache::stream_end_ubatch() {
+    stream_active_written_runs.clear();
+    stream_active_written_set.clear();
+    stream_active_b2_layers.clear();
+    stream_active_pre_done.clear();
+    stream_active_post_done.clear();
+    stream_active_b1_next.clear();
+    stream_active_n_live_before = 0;
 }

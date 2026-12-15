@@ -1,0 +1,610 @@
+package com.mobiinfer.demo
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.SharedPreferences
+import java.io.File
+import kotlin.math.roundToInt
+
+/**
+ * Centralised SharedPreferences store for runtime, model selection, and image
+ * generation preferences.
+ *
+ * All preference file and key names are preserved verbatim for backwards
+ * compatibility with existing installations. Pure [SharedPreferences] overloads
+ * allow direct JVM unit testing without an Android Context.
+ */
+object ModelPrefsStore {
+    const val PREFS_NAME = "model_prefs"
+
+    const val KEY_SELECTED_MODEL = "selected_model_id"
+    // Tracks the built-in default that has already been force-applied so a
+    // changed DEFAULT_MODEL rolls the stored selection forward exactly once,
+    // instead of on every launch (which would clobber a user's manual choice).
+    const val KEY_DEFAULT_MODEL_APPLIED = "default_model_applied_id"
+    const val KEY_IMAGE_MAX_SLICE = "image_max_slice_nums"
+    const val KEY_IMAGE_SCALE_FACTOR = "image_scale_factor"
+    const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
+    const val KEY_MEMORY_BUDGET_V2_MB = "minicpm47_memory_budget_v2_mb"
+    const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"
+    const val KEY_CONTEXT_SIZE = "context_size_tokens"
+    const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
+    const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
+    const val KEY_MODEL_SWITCHED = "model_switched"
+    const val KEY_ENABLE_THINKING = "enable_thinking"
+    const val KEY_LOCAL_API_PORT = "local_api_port"
+
+    // Text-to-image generation defaults. Kept in prefs (not per-model) so a
+    // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
+    // preference is tracked per checkpoint build (see getImageGenSteps)
+    // because the 8-step turbo DiT and the 4-step distill DiT differ.
+    const val KEY_IMAGE_WIDTH = "image_gen_width"
+    const val KEY_IMAGE_HEIGHT = "image_gen_height"
+    const val KEY_IMAGE_STEPS = "image_gen_steps"
+    const val KEY_IMAGE_ENCODE_MS = "image_timing_encode_ms"
+    const val KEY_IMAGE_PER_STEP_MS = "image_timing_per_step_ms"
+    const val KEY_IMAGE_DECODE_MS = "image_timing_decode_ms"
+    const val KEY_IMAGE_TIMING_STEPS = "image_timing_steps"
+    const val KEY_IMAGE_TIMING_WIDTH = "image_timing_width"
+    const val KEY_IMAGE_TIMING_HEIGHT = "image_timing_height"
+    const val KEY_IMAGE_TIMING_CFG = "image_timing_cfg"
+    const val KEY_IMAGE_TIMING_PROMPT_CHARS = "image_timing_prompt_chars"
+    const val KEY_IMAGE_TIMING_MODEL = "image_timing_model"
+    const val KEY_IMAGE_CFG = "image_gen_cfg"
+    const val KEY_IMAGE_NEGATIVE = "image_gen_negative_prompt"
+    const val KEY_IMAGE_SEED = "image_gen_seed"
+    const val KEY_IMAGE_LAST_SEED = "image_gen_last_seed"
+    const val KEY_IMAGE_CHAT_TOOL = "image_gen_chat_tool"
+    // Per (model id, file name) ownership of a shared accessory file.
+    const val KEY_SHARED_EXTRA = "image_extra_owner"
+
+    const val MIN_MEMORY_BUDGET_MB = 5200
+    const val DEFAULT_MEMORY_BUDGET_MB = 10200
+    private const val MEMORY_RESERVE_MB = 3072
+
+    const val MIN_CONTEXT_SIZE = 1024
+    const val DEFAULT_CONTEXT_SIZE = 4096
+    const val MAX_CONTEXT_SIZE = 16384
+    const val MAX_LONG_CONTEXT_SIZE = 32768
+    const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
+    const val CONTEXT_SIZE_STEP = 1024
+
+    const val MIN_IMAGE_GEN_SIDE = 256
+    const val MAX_IMAGE_GEN_SIDE = 1024
+    const val IMAGE_GEN_SIDE_STEP = 64
+    // Below 4 denoising steps the MOSS flow path cannot form an image, so
+    // the slider and every stored value are clamped to this floor.
+    const val MIN_IMAGE_GEN_STEPS = 4
+    const val MAX_IMAGE_GEN_STEPS = 50
+    const val DEFAULT_IMAGE_GEN_SIDE = 256
+    const val DEFAULT_IMAGE_GEN_STEPS = 8
+    const val DEFAULT_IMAGE_GEN_CFG = 1.0f
+    const val RANDOM_IMAGE_SEED = -1L
+    const val IMAGE_SEED_MAX = 9999L
+
+    const val MIN_IMAGE_SLICE = 1
+    const val MAX_IMAGE_SLICE = 9
+    const val DEFAULT_IMAGE_SLICE = MAX_IMAGE_SLICE
+    const val MIN_IMAGE_SCALE_FACTOR = 0.1f
+    const val MAX_IMAGE_SCALE_FACTOR = 1.0f
+    const val DEFAULT_IMAGE_SCALE_FACTOR = 0.5f
+
+    const val MIN_LOCAL_API_PORT = 1024
+    const val MAX_LOCAL_API_PORT = 65535
+    const val DEFAULT_LOCAL_API_PORT = 8080
+
+    internal fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun computeMaxMemoryBudgetMb(totalMemBytes: Long): Int {
+        val totalMb = (totalMemBytes / 1_000_000L).toInt()
+        val reserveMb = maxOf(MEMORY_RESERVE_MB, totalMb / 5)
+        val usableMb = ((totalMb - reserveMb) / 100) * 100
+        return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
+    }
+
+    fun getMaxMemoryBudgetMb(context: Context): Int {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        return computeMaxMemoryBudgetMb(info.totalMem)
+    }
+
+    fun getMemoryBudgetMb(context: Context): Int =
+        getMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
+
+    internal fun getMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int {
+        val stored = when {
+            // v3 changed the default (8000 -> 10200, which is what unlocks
+            // W80/P8). Keep an explicit v2 choice (users may have lowered it
+            // to avoid OOM / HTP mapping limits) instead of silently
+            // resetting it; only fresh installs get the new default.
+            preferences.contains(KEY_MEMORY_BUDGET_MB) ->
+                preferences.getInt(KEY_MEMORY_BUDGET_MB, DEFAULT_MEMORY_BUDGET_MB)
+            preferences.contains(KEY_MEMORY_BUDGET_V2_MB) ->
+                preferences.getInt(KEY_MEMORY_BUDGET_V2_MB, DEFAULT_MEMORY_BUDGET_MB)
+            else -> DEFAULT_MEMORY_BUDGET_MB
+        }
+        val bounded = stored.coerceIn(MIN_MEMORY_BUDGET_MB, maxMb)
+        if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
+            preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
+                .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
+        }
+        return bounded
+    }
+
+    fun setMemoryBudgetMb(context: Context, value: Int) =
+        setMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context), value)
+
+    internal fun setMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int, value: Int) {
+        require(value in MIN_MEMORY_BUDGET_MB..maxMb && value % 100 == 0)
+        val current = preferences.getInt(KEY_MEMORY_BUDGET_MB, DEFAULT_MEMORY_BUDGET_MB)
+        val editor = preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, value)
+        // The budget is consumed by the native load path, so the model has
+        // to be loaded again before the new value can take effect.
+        if (value != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
+        editor.apply()
+    }
+
+    fun getMaxContextSize(context: Context, activeBackend: RuntimeBackend): Int {
+        val modelMax = getSelectedModel(context, activeBackend).maxContextSize
+        if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        val totalRamMb = info.totalMem / 1_000_000L
+        return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+    }
+
+    fun getContextSize(context: Context, activeBackend: RuntimeBackend): Int =
+        getContextSize(prefs(context), getMaxContextSize(context, activeBackend))
+
+    internal fun getContextSize(preferences: SharedPreferences, maxContextSize: Int): Int =
+        PrefillProgress.alignContextSize(
+            rawSize = preferences.getInt(KEY_CONTEXT_SIZE, DEFAULT_CONTEXT_SIZE),
+            minSize = MIN_CONTEXT_SIZE,
+            maxSize = maxContextSize,
+            step = CONTEXT_SIZE_STEP
+        )
+
+    fun setContextSize(context: Context, activeBackend: RuntimeBackend, value: Int) =
+        setContextSize(prefs(context), getMaxContextSize(context, activeBackend), value)
+
+    internal fun setContextSize(preferences: SharedPreferences, maxContextSize: Int, value: Int) {
+        require(value in MIN_CONTEXT_SIZE..maxContextSize && value % CONTEXT_SIZE_STEP == 0)
+        val current = getContextSize(preferences, maxContextSize)
+        val editor = preferences.edit().putInt(KEY_CONTEXT_SIZE, value)
+        if (value != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
+        editor.apply()
+    }
+
+    fun isElasticResizeEnabled(context: Context): Boolean =
+        isElasticResizeEnabled(prefs(context))
+
+    internal fun isElasticResizeEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_ELASTIC_RESIZE, false)
+
+    fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
+        setElasticResizeEnabled(prefs(context), enabled)
+
+    internal fun setElasticResizeEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        val current = isElasticResizeEnabled(preferences)
+        val editor = preferences.edit().putBoolean(KEY_ELASTIC_RESIZE, enabled)
+        if (enabled != current) editor.putBoolean(KEY_RUNTIME_RELOAD, true)
+        editor.apply()
+    }
+
+    fun isForegroundDmaPacingEnabled(context: Context): Boolean =
+        isForegroundDmaPacingEnabled(prefs(context))
+
+    internal fun isForegroundDmaPacingEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_DMA_PACING, false)
+
+    fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) =
+        setForegroundDmaPacingEnabled(prefs(context), enabled)
+
+    internal fun setForegroundDmaPacingEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_DMA_PACING, enabled).apply()
+    }
+
+    /** Returns true once after a load-time setting changed. */
+    fun consumeRuntimeReloadPending(context: Context): Boolean =
+        consumeRuntimeReloadPending(prefs(context))
+
+    internal fun consumeRuntimeReloadPending(preferences: SharedPreferences): Boolean {
+        val pending = preferences.getBoolean(KEY_RUNTIME_RELOAD, false)
+        if (pending) preferences.edit().putBoolean(KEY_RUNTIME_RELOAD, false).apply()
+        return pending
+    }
+
+    fun getSelectedModel(context: Context, activeBackend: RuntimeBackend): ModelInfo =
+        getSelectedModel(prefs(context), activeBackend)
+
+    internal fun getSelectedModel(preferences: SharedPreferences, activeBackend: RuntimeBackend): ModelInfo {
+        val defaultModel = ModelInfo.defaultModelFor(activeBackend)
+        val modelId = preferences.getString(KEY_SELECTED_MODEL, defaultModel.id) ?: defaultModel.id
+        return ModelInfo.findModelFor(modelId, activeBackend) ?: defaultModel
+    }
+
+    fun setSelectedModel(context: Context, modelId: String) =
+        setSelectedModel(prefs(context), modelId)
+
+    internal fun setSelectedModel(preferences: SharedPreferences, modelId: String) {
+        // A manual choice must survive the next default-model rollover.
+        preferences.edit()
+            .putString(KEY_SELECTED_MODEL, modelId)
+            .putString(KEY_DEFAULT_MODEL_APPLIED, modelId)
+            .apply()
+    }
+
+    fun applyDefaultModelIfNeeded(
+        context: Context,
+        backendProbed: Boolean,
+        activeBackend: RuntimeBackend,
+        modelsExistCheck: (ModelInfo) -> Boolean,
+    ) {
+        if (!backendProbed) return
+        applyDefaultModelIfNeeded(prefs(context), activeBackend, modelsExistCheck)
+    }
+
+    internal fun applyDefaultModelIfNeeded(
+        preferences: SharedPreferences,
+        activeBackend: RuntimeBackend,
+        modelsExistCheck: (ModelInfo) -> Boolean,
+    ) {
+        val targetDefault = ModelInfo.defaultModelFor(activeBackend)
+        val current = preferences.getString(KEY_SELECTED_MODEL, null)
+        val currentSupported = ModelInfo.findModelFor(current, activeBackend)
+        if (current != null && currentSupported == null) {
+            // Stored selection is NPU-only and unsupported on this device;
+            // fall back cleanly to the GPU/CPU default.
+            preferences.edit()
+                .putString(KEY_SELECTED_MODEL, targetDefault.id)
+                .putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
+                .apply()
+            return
+        }
+        val prevApplied = preferences.getString(KEY_DEFAULT_MODEL_APPLIED, null)
+        if (prevApplied == targetDefault.id) return
+        val editor = preferences.edit().putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
+        val untouchedDefault = current != null &&
+            prevApplied != null &&
+            current == prevApplied &&
+            (currentSupported == null || !modelsExistCheck(currentSupported))
+        if (current == null || untouchedDefault) {
+            editor.putString(KEY_SELECTED_MODEL, targetDefault.id)
+        }
+        editor.apply()
+    }
+
+    fun markModelSwitched(context: Context) =
+        markModelSwitched(prefs(context))
+
+    internal fun markModelSwitched(preferences: SharedPreferences) {
+        preferences.edit().putBoolean(KEY_MODEL_SWITCHED, true).apply()
+    }
+
+    fun consumeModelSwitched(context: Context): Boolean =
+        consumeModelSwitched(prefs(context))
+
+    internal fun consumeModelSwitched(preferences: SharedPreferences): Boolean {
+        val switched = preferences.getBoolean(KEY_MODEL_SWITCHED, false)
+        if (switched) {
+            preferences.edit().putBoolean(KEY_MODEL_SWITCHED, false).apply()
+        }
+        return switched
+    }
+
+    fun getImageMaxSliceNums(context: Context): Int =
+        getImageMaxSliceNums(prefs(context))
+
+    internal fun getImageMaxSliceNums(preferences: SharedPreferences): Int =
+        preferences.getInt(KEY_IMAGE_MAX_SLICE, DEFAULT_IMAGE_SLICE)
+            .coerceIn(MIN_IMAGE_SLICE, MAX_IMAGE_SLICE)
+
+    fun setImageMaxSliceNumsPref(context: Context, n: Int) =
+        setImageMaxSliceNumsPref(prefs(context), n)
+
+    internal fun setImageMaxSliceNumsPref(preferences: SharedPreferences, n: Int) {
+        val clamped = n.coerceIn(MIN_IMAGE_SLICE, MAX_IMAGE_SLICE)
+        preferences.edit().putInt(KEY_IMAGE_MAX_SLICE, clamped).apply()
+    }
+
+    fun getImageScaleFactor(context: Context, activeBackend: RuntimeBackend): Float =
+        getImageScaleFactor(prefs(context), getSelectedModel(context, activeBackend))
+
+    internal fun getImageScaleFactor(preferences: SharedPreferences, model: ModelInfo): Float =
+        preferences.getFloat(KEY_IMAGE_SCALE_FACTOR, model.defaultImageScaleFactor)
+            .coerceIn(MIN_IMAGE_SCALE_FACTOR, MAX_IMAGE_SCALE_FACTOR)
+
+    fun setImageScaleFactorPref(context: Context, factor: Float) =
+        setImageScaleFactorPref(prefs(context), factor)
+
+    internal fun setImageScaleFactorPref(preferences: SharedPreferences, factor: Float) {
+        val clamped = factor.coerceIn(MIN_IMAGE_SCALE_FACTOR, MAX_IMAGE_SCALE_FACTOR)
+        val stepped = (clamped * 10).roundToInt() / 10f
+        preferences.edit().putFloat(KEY_IMAGE_SCALE_FACTOR, stepped).apply()
+    }
+
+    fun getEnableThinking(context: Context): Boolean =
+        getEnableThinking(prefs(context))
+
+    internal fun getEnableThinking(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_ENABLE_THINKING, false)
+
+    fun setEnableThinkingPref(context: Context, enable: Boolean) =
+        setEnableThinkingPref(prefs(context), enable)
+
+    internal fun setEnableThinkingPref(preferences: SharedPreferences, enable: Boolean) {
+        preferences.edit().putBoolean(KEY_ENABLE_THINKING, enable).apply()
+    }
+
+    fun getImageGenWidth(context: Context): Int =
+        getImageGenWidth(prefs(context))
+
+    internal fun getImageGenWidth(preferences: SharedPreferences): Int =
+        preferences.getInt(KEY_IMAGE_WIDTH, DEFAULT_IMAGE_GEN_SIDE)
+            .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+
+    fun setImageGenWidth(context: Context, width: Int) =
+        setImageGenWidth(prefs(context), width)
+
+    internal fun setImageGenWidth(preferences: SharedPreferences, width: Int) {
+        val clamped = width.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+        preferences.edit().putInt(KEY_IMAGE_WIDTH, clamped).apply()
+    }
+
+    fun getImageGenHeight(context: Context): Int =
+        getImageGenHeight(prefs(context))
+
+    internal fun getImageGenHeight(preferences: SharedPreferences): Int =
+        preferences.getInt(KEY_IMAGE_HEIGHT, DEFAULT_IMAGE_GEN_SIDE)
+            .coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+
+    fun setImageGenHeight(context: Context, height: Int) =
+        setImageGenHeight(prefs(context), height)
+
+    internal fun setImageGenHeight(preferences: SharedPreferences, height: Int) {
+        val clamped = height.coerceIn(MIN_IMAGE_GEN_SIDE, MAX_IMAGE_GEN_SIDE)
+        preferences.edit().putInt(KEY_IMAGE_HEIGHT, clamped).apply()
+    }
+
+    fun getImageGenSteps(context: Context, model: ModelInfo): Int =
+        getImageGenSteps(prefs(context), model)
+
+    internal fun getImageGenSteps(preferences: SharedPreferences, model: ModelInfo): Int {
+        val modelDefault = model.defaultSteps
+        val stored = if (modelDefault != null) {
+            if (preferences.getBoolean(stepsOverriddenKeyFor(model.id), false)) {
+                preferences.getInt(stepsKeyFor(model.id), modelDefault)
+            } else {
+                modelDefault
+            }
+        } else {
+            preferences.getInt(KEY_IMAGE_STEPS, DEFAULT_IMAGE_GEN_STEPS)
+        }
+        return stored.coerceIn(MIN_IMAGE_GEN_STEPS, MAX_IMAGE_GEN_STEPS)
+    }
+
+    fun setImageGenSteps(context: Context, model: ModelInfo, steps: Int) =
+        setImageGenSteps(prefs(context), model, steps)
+
+    internal fun setImageGenSteps(preferences: SharedPreferences, model: ModelInfo, steps: Int) {
+        val clamped = steps.coerceIn(MIN_IMAGE_GEN_STEPS, MAX_IMAGE_GEN_STEPS)
+        val modelDefault = model.defaultSteps
+        if (modelDefault == null) {
+            preferences.edit().putInt(KEY_IMAGE_STEPS, clamped).apply()
+            return
+        }
+        preferences.edit()
+            .putInt(stepsKeyFor(model.id), clamped)
+            .putBoolean(stepsOverriddenKeyFor(model.id), true)
+            .apply()
+    }
+
+    fun resetImageGenSteps(context: Context, model: ModelInfo) =
+        resetImageGenSteps(prefs(context), model)
+
+    internal fun resetImageGenSteps(preferences: SharedPreferences, model: ModelInfo) {
+        val editor = preferences.edit()
+        if (model.defaultSteps == null) {
+            editor.remove(KEY_IMAGE_STEPS)
+        } else {
+            editor.remove(stepsKeyFor(model.id))
+            editor.remove(stepsOverriddenKeyFor(model.id))
+        }
+        if (model.defaultCfg == null) {
+            editor.remove(KEY_IMAGE_CFG)
+        } else {
+            editor.remove(cfgKeyFor(model.id))
+            editor.remove(cfgOverriddenKeyFor(model.id))
+        }
+        editor.apply()
+    }
+
+    private fun stepsKeyFor(modelId: String): String = "$KEY_IMAGE_STEPS.$modelId"
+
+    private fun stepsOverriddenKeyFor(modelId: String): String =
+        "$KEY_IMAGE_STEPS.$modelId.custom"
+
+    private fun cfgKeyFor(modelId: String): String = "$KEY_IMAGE_CFG.$modelId"
+
+    private fun cfgOverriddenKeyFor(modelId: String): String =
+        "$KEY_IMAGE_CFG.$modelId.custom"
+
+    fun getImageGenCfg(context: Context, model: ModelInfo): Float =
+        getImageGenCfg(prefs(context), model)
+
+    internal fun getImageGenCfg(preferences: SharedPreferences, model: ModelInfo): Float {
+        val modelDefault = model.defaultCfg
+        val stored = if (modelDefault != null) {
+            if (preferences.getBoolean(cfgOverriddenKeyFor(model.id), false)) {
+                preferences.getFloat(cfgKeyFor(model.id), modelDefault)
+            } else {
+                modelDefault
+            }
+        } else {
+            preferences.getFloat(KEY_IMAGE_CFG, DEFAULT_IMAGE_GEN_CFG)
+        }
+        return stored.coerceIn(1f, 15f)
+    }
+
+    fun setImageGenCfg(context: Context, model: ModelInfo, cfg: Float) =
+        setImageGenCfg(prefs(context), model, cfg)
+
+    internal fun setImageGenCfg(preferences: SharedPreferences, model: ModelInfo, cfg: Float) {
+        // Keep one decimal place so the UI never shows 3.0000001.
+        val stepped = (cfg.coerceIn(1f, 15f) * 10).roundToInt() / 10f
+        if (model.defaultCfg == null) {
+            preferences.edit().putFloat(KEY_IMAGE_CFG, stepped).apply()
+            return
+        }
+        preferences.edit()
+            .putFloat(cfgKeyFor(model.id), stepped)
+            .putBoolean(cfgOverriddenKeyFor(model.id), true)
+            .apply()
+    }
+
+    fun getLastImageSeed(context: Context): Long =
+        getLastImageSeed(prefs(context))
+
+    internal fun getLastImageSeed(preferences: SharedPreferences): Long =
+        preferences.getLong(KEY_IMAGE_LAST_SEED, RANDOM_IMAGE_SEED)
+
+    fun setLastImageSeed(context: Context, seed: Long) =
+        setLastImageSeed(prefs(context), seed)
+
+    internal fun setLastImageSeed(preferences: SharedPreferences, seed: Long) {
+        preferences.edit().putLong(KEY_IMAGE_LAST_SEED, seed).apply()
+    }
+
+    fun getImageTiming(context: Context): LlamaEngine.Companion.ImageTiming =
+        getImageTiming(prefs(context))
+
+    internal fun getImageTiming(preferences: SharedPreferences): LlamaEngine.Companion.ImageTiming =
+        LlamaEngine.Companion.ImageTiming(
+            encodeMs = preferences.getLong(KEY_IMAGE_ENCODE_MS, 0L),
+            perStepMs = preferences.getLong(KEY_IMAGE_PER_STEP_MS, 0L),
+            decodeMs = preferences.getLong(KEY_IMAGE_DECODE_MS, 0L),
+            steps = preferences.getInt(KEY_IMAGE_TIMING_STEPS, 0),
+            width = preferences.getInt(KEY_IMAGE_TIMING_WIDTH, 0),
+            height = preferences.getInt(KEY_IMAGE_TIMING_HEIGHT, 0),
+            cfg = preferences.getFloat(KEY_IMAGE_TIMING_CFG, 0f),
+            promptChars = preferences.getInt(KEY_IMAGE_TIMING_PROMPT_CHARS, 0),
+            modelId = preferences.getString(KEY_IMAGE_TIMING_MODEL, "").orEmpty()
+        )
+
+    fun setImageTiming(context: Context, timing: LlamaEngine.Companion.ImageTiming) =
+        setImageTiming(prefs(context), timing)
+
+    internal fun setImageTiming(preferences: SharedPreferences, timing: LlamaEngine.Companion.ImageTiming) {
+        if (timing.encodeMs <= 0 || timing.perStepMs <= 0 || timing.decodeMs <= 0) return
+        preferences.edit()
+            .putLong(KEY_IMAGE_ENCODE_MS, timing.encodeMs)
+            .putLong(KEY_IMAGE_PER_STEP_MS, timing.perStepMs)
+            .putLong(KEY_IMAGE_DECODE_MS, timing.decodeMs)
+            .putInt(KEY_IMAGE_TIMING_STEPS, timing.steps)
+            .putInt(KEY_IMAGE_TIMING_WIDTH, timing.width)
+            .putInt(KEY_IMAGE_TIMING_HEIGHT, timing.height)
+            .putFloat(KEY_IMAGE_TIMING_CFG, timing.cfg)
+            .putInt(KEY_IMAGE_TIMING_PROMPT_CHARS, timing.promptChars)
+            .putString(KEY_IMAGE_TIMING_MODEL, timing.modelId)
+            .apply()
+    }
+
+    fun getImageGenSeed(context: Context): Long =
+        getImageGenSeed(prefs(context))
+
+    internal fun getImageGenSeed(preferences: SharedPreferences): Long =
+        preferences.getLong(KEY_IMAGE_SEED, RANDOM_IMAGE_SEED)
+
+    /** Clamps to sdcpp's 32-bit seed range; negative keeps it random. */
+    fun setImageGenSeed(context: Context, seed: Long) =
+        setImageGenSeed(prefs(context), seed)
+
+    internal fun setImageGenSeed(preferences: SharedPreferences, seed: Long) {
+        val stored = if (seed < 0) RANDOM_IMAGE_SEED else seed and 0xffffffffL
+        preferences.edit().putLong(KEY_IMAGE_SEED, stored).apply()
+    }
+
+    fun isImageToolEnabled(context: Context, activeBackend: RuntimeBackend): Boolean =
+        isImageToolEnabled(prefs(context), activeBackend)
+
+    internal fun isImageToolEnabled(preferences: SharedPreferences, activeBackend: RuntimeBackend): Boolean =
+        activeBackend.isHexagonNpu && preferences.getBoolean(KEY_IMAGE_CHAT_TOOL, false)
+
+    fun setImageToolEnabled(context: Context, enabled: Boolean) =
+        setImageToolEnabled(prefs(context), enabled)
+
+    internal fun setImageToolEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_IMAGE_CHAT_TOOL, enabled).apply()
+    }
+
+    fun getImageNegativePrompt(context: Context): String =
+        getImageNegativePrompt(prefs(context))
+
+    internal fun getImageNegativePrompt(preferences: SharedPreferences): String =
+        preferences.getString(KEY_IMAGE_NEGATIVE, "") ?: ""
+
+    fun setImageNegativePrompt(context: Context, prompt: String) =
+        setImageNegativePrompt(prefs(context), prompt)
+
+    internal fun setImageNegativePrompt(preferences: SharedPreferences, prompt: String) {
+        preferences.edit().putString(KEY_IMAGE_NEGATIVE, prompt.trim()).apply()
+    }
+
+    /** Directory holding generated PNGs (outside cacheDir so history survives). */
+    fun imageOutputDir(context: Context): File =
+        File(context.filesDir, "generated_images").apply { mkdirs() }
+
+    internal fun extraOwnerKey(modelId: String, name: String): String =
+        "$KEY_SHARED_EXTRA.$modelId.$name"
+
+    internal fun isExtraFileOwned(context: Context, modelId: String, name: String): Boolean =
+        prefs(context).getBoolean(extraOwnerKey(modelId, name), false)
+
+    internal fun claimExtraFile(context: Context, model: ModelInfo, name: String) {
+        prefs(context).edit().putBoolean(extraOwnerKey(model.id, name), true).apply()
+    }
+
+    internal fun dropExtraOwnership(context: Context, model: ModelInfo, name: String) {
+        prefs(context).edit().remove(extraOwnerKey(model.id, name)).apply()
+    }
+
+    internal fun extraOwners(context: Context, name: String): List<String> {
+        val p = prefs(context)
+        return ModelInfo.AVAILABLE_MODELS
+            .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
+            .map { it.id }
+    }
+
+    fun isValidLocalApiPort(port: Int): Boolean =
+        port in MIN_LOCAL_API_PORT..MAX_LOCAL_API_PORT
+
+    /**
+     * Parses a user-entered port string. An empty/blank string falls back to
+     * [DEFAULT_LOCAL_API_PORT]; any non-numeric or out-of-range value returns null.
+     */
+    fun parseValidLocalApiPort(raw: String): Int? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return DEFAULT_LOCAL_API_PORT
+        val parsed = trimmed.toIntOrNull() ?: return null
+        return parsed.takeIf { isValidLocalApiPort(it) }
+    }
+
+    fun getLocalApiPort(context: Context): Int = getLocalApiPort(prefs(context))
+
+    internal fun getLocalApiPort(preferences: SharedPreferences): Int {
+        val stored = preferences.getInt(KEY_LOCAL_API_PORT, DEFAULT_LOCAL_API_PORT)
+        return if (isValidLocalApiPort(stored)) stored else DEFAULT_LOCAL_API_PORT
+    }
+
+    fun setLocalApiPort(context: Context, port: Int): Boolean =
+        setLocalApiPort(prefs(context), port)
+
+    internal fun setLocalApiPort(preferences: SharedPreferences, port: Int): Boolean {
+        if (!isValidLocalApiPort(port)) return false
+        preferences.edit().putInt(KEY_LOCAL_API_PORT, port).apply()
+        return true
+    }
+}

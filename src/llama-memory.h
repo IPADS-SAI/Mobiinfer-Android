@@ -14,6 +14,13 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+struct llama_kv_paged_params {
+    bool     enabled      = false;
+    bool     explicit_cfg = false; // true when caller explicitly set paged KV config (overrides LLAMA_KV_PAGED* env)
+    uint32_t page_size    = 0;     // 0 = auto/env (default 256)
+    uint32_t init_pages   = 0;     // 0 = auto/env (default 1)
+};
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
@@ -23,6 +30,8 @@ struct llama_memory_params {
     bool swa_full;
 
     llama_context_type ctx_type;
+
+    llama_kv_paged_params kv_paged;
 };
 
 enum llama_memory_status {
@@ -62,6 +71,10 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // generation counter for underlying physical memory buffers; increments on reallocation
+    // so cached compute graphs are invalidated whenever KV tensor pointers change
+    virtual uint64_t get_storage_gen() const { return 0; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
@@ -95,6 +108,9 @@ struct llama_memory_i {
 
     // getters
     virtual bool get_can_shift() const = 0;
+    virtual bool get_can_seq_rm_part() const { return true; }
+    virtual uint32_t get_used_cells_max_p1() const { return 0; }
+    virtual uint32_t get_n_kv_alloc() const { return 0; }
 
     //
     // ops
@@ -103,7 +119,22 @@ struct llama_memory_i {
     // if data == true, the data buffers will also be cleared together with the metadata
     virtual void clear(bool data) = 0;
 
+    // compact and reclaim unused physical KV pages; returns bytes freed
+    virtual size_t trim() { return 0; }
+
+    // register a backend synchronization callback invoked before physical KV buffers are
+    // moved, cleared, or freed (prevents async GPU/Hexagon DSP use-after-free)
+    using sync_cb_t = std::function<void()>;
+    virtual void set_sync_cb(sync_cb_t cb) { (void) cb; }
+
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
+    virtual bool seq_commit_tree(llama_seq_id seq_id, llama_pos anchor_pos, const int32_t * path_nodes, int32_t path_len) {
+        (void) seq_id;
+        (void) anchor_pos;
+        (void) path_nodes;
+        (void) path_len;
+        return false;
+    }
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
@@ -113,6 +144,18 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
+
+    // buffer lifecycle (offload/evict & restore)
+
+    // release backing backend buffers while keeping tensor descriptors; returns bytes freed
+    virtual size_t   release_buffers()          { return 0; }
+    // reallocate released backend buffers (zero-initialized); returns true if resident
+    virtual bool     ensure_buffers()           { return true; }
+    virtual bool     is_evicted()         const { return false; }
+    // monotonically incremented whenever backing buffers are released or reallocated
+    virtual uint64_t buffer_generation()  const { return 0; }
+    // monotonically incremented whenever clear() or full seq_rm(-1, -1, -1) invalidates state
+    virtual uint64_t clear_generation()   const { return 0; }
 
     //
     // state write/read

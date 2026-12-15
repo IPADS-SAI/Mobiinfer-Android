@@ -24,7 +24,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
                  uint32_t   n_swa,
            llama_swa_type   swa_type,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+    llama_kv_paged_params   paged) :
     hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max) {
 
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
@@ -32,7 +33,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     kv_mla = std::make_unique<llama_kv_cache>(
             model, model.hparams, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max, n_pad,
-            n_swa, swa_type, filter, reuse);
+            n_swa, swa_type, filter, reuse, "", paged);
 
     // we use llama_kv_cache for caching indexer keys
     // by hand-tweaking some hparams we fool it to create
@@ -49,12 +50,29 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     kv_lid = std::make_unique<llama_kv_cache>(
             model, hparams_lid, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max, n_pad,
-            n_swa, swa_type, filter, reuse);
+            n_swa, swa_type, filter, reuse, "", paged);
 }
 
 void llama_kv_cache_dsa::clear(bool data) {
     kv_mla->clear(data);
     kv_lid->clear(data);
+}
+
+size_t llama_kv_cache_dsa::trim() {
+    return kv_mla->trim() + kv_lid->trim();
+}
+
+uint32_t llama_kv_cache_dsa::get_used_cells_max_p1() const {
+    return std::max(kv_mla->get_used_cells_max_p1(), kv_lid->get_used_cells_max_p1());
+}
+
+uint32_t llama_kv_cache_dsa::get_n_kv_alloc() const {
+    return std::max(kv_mla->get_n_kv_alloc(), kv_lid->get_n_kv_alloc());
+}
+
+void llama_kv_cache_dsa::set_sync_cb(sync_cb_t cb) {
+    kv_mla->set_sync_cb(cb);
+    kv_lid->set_sync_cb(std::move(cb));
 }
 
 bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -100,6 +118,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
+}
+
+uint64_t llama_kv_cache_dsa::clear_generation() const {
+    return kv_mla->clear_generation() + kv_lid->clear_generation();
 }
 
 llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
@@ -232,8 +254,8 @@ bool llama_kv_cache_dsa_context::apply() {
 
     bool res = true;
 
-    res = res & ctx_mla->apply();
-    res = res & ctx_lid->apply();
+    res = res && ctx_mla->apply();
+    res = res && ctx_lid->apply();
 
     return res;
 }
@@ -246,6 +268,12 @@ const llama_ubatch & llama_kv_cache_dsa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+uint64_t llama_kv_cache_dsa_context::get_storage_gen() const {
+    const uint64_t g0 = ctx_mla ? ctx_mla->get_storage_gen() : 0;
+    const uint64_t g1 = ctx_lid ? ctx_lid->get_storage_gen() : 0;
+    return g0 ^ (g1 * 0x9e3779b97f4a7c15ULL + (g0 << 6) + (g0 >> 2));
 }
 
 const llama_kv_cache_context * llama_kv_cache_dsa_context::get_mla() const {

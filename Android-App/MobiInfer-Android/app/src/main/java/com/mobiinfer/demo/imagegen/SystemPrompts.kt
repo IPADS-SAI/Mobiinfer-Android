@@ -14,7 +14,7 @@ import android.content.Context
  */
 object SystemPrompts {
 
-    private const val BASE_ZH = "你是 MobiInfer，一个运行在手机本地的 AI 助手。请用中文回答，简洁准确。"
+    private const val BASE_ZH = "你是 MobiInfer，一个运行在手机本地的 AI 助手。请使用与用户相同的语言回答，简洁准确。"
     private const val BASE_EN = "You are MobiInfer, a helpful assistant running locally on a phone. Answer in the user's language, concisely and accurately."
 
     /**

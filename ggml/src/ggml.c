@@ -674,6 +674,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q1_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q1_0_ref,
     },
+    [GGML_TYPE_Q2_0] = {
+        .type_name                = "q2_0",
+        .blck_size                = QK2_0,
+        .type_size                = sizeof(block_q2_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q2_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q2_0_ref,
+    },
     [GGML_TYPE_Q4_0] = {
         .type_name                = "q4_0",
         .blck_size                = QK4_0,
@@ -1078,9 +1086,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "DSV4_HC_PRE",
+    "DSV4_HC_POST",
 };
 
-static_assert(GGML_OP_COUNT == 96, "GGML_OP_COUNT != 96");
+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1188,9 +1199,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "dsv4_hc_pre(x, w)",
+    "dsv4_hc_post(x, r, p, c)",
 };
 
-static_assert(GGML_OP_COUNT == 96, "GGML_OP_COUNT != 96");
+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1408,6 +1422,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q4_0:          wtype = GGML_TYPE_Q4_0;  break;
         case GGML_FTYPE_MOSTLY_Q4_1:          wtype = GGML_TYPE_Q4_1;  break;
         case GGML_FTYPE_MOSTLY_Q1_0:          wtype = GGML_TYPE_Q1_0;  break;
+        case GGML_FTYPE_MOSTLY_Q2_0:          wtype = GGML_TYPE_Q2_0;  break;
         case GGML_FTYPE_MOSTLY_Q5_0:          wtype = GGML_TYPE_Q5_0;  break;
         case GGML_FTYPE_MOSTLY_Q5_1:          wtype = GGML_TYPE_Q5_1;  break;
         case GGML_FTYPE_MOSTLY_Q8_0:          wtype = GGML_TYPE_Q8_0;  break;
@@ -3321,6 +3336,27 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_inplace(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * dst) {
+    GGML_ASSERT(!ggml_is_transposed(as));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->ne[0] == as->ne[1] && dst->ne[1] == ids->ne[0] && dst->ne[2] == b->ne[2] && dst->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, dst);
+    result->op           = GGML_OP_MUL_MAT_ID;
+    result->src[0]       = as;
+    result->src[1]       = b;
+    result->src[2]       = ids;
+    result->op_params[0] = 1; // skip zeroing skipped (<0) dst rows
 
     return result;
 }
@@ -5531,6 +5567,34 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+void ggml_ssm_conv_set_tree_parent(
+        struct ggml_tensor * op,
+        const int8_t       * parent_idx,
+        int32_t              n_nodes) {
+    GGML_ASSERT(op != NULL && op->op == GGML_OP_SSM_CONV);
+    if (parent_idx == NULL || n_nodes <= 0) {
+        ggml_set_op_params_i32(op, 0, 0);
+        ggml_set_op_params_i32(op, 1, 0);
+        ggml_set_op_params_i32(op, 2, 0);
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 8);
+    GGML_ASSERT(op->ne[1] == n_nodes && op->ne[2] == 1);
+    GGML_ASSERT(parent_idx[0] == -1);
+    int8_t packed[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        GGML_ASSERT(i == 0 || (parent_idx[i] >= 0 && parent_idx[i] < i));
+        packed[i] = parent_idx[i];
+    }
+    int32_t w0 = 0;
+    int32_t w1 = 0;
+    memcpy(&w0, &packed[0], sizeof(w0));
+    memcpy(&w1, &packed[4], sizeof(w1));
+    ggml_set_op_params_i32(op, 0, n_nodes);
+    ggml_set_op_params_i32(op, 1, w0);
+    ggml_set_op_params_i32(op, 2, w1);
+}
+
 // ggml_ssm_scan
 
 struct ggml_tensor * ggml_ssm_scan(
@@ -6258,6 +6322,75 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[4] = beta;
     result->src[5] = state;
 
+    return result;
+}
+
+void ggml_gated_delta_net_set_tree_parent(
+        struct ggml_tensor * op,
+        const int8_t       * parent_idx,
+        int32_t              n_nodes) {
+    GGML_ASSERT(op != NULL && op->op == GGML_OP_GATED_DELTA_NET);
+    if (parent_idx == NULL || n_nodes <= 0) {
+        ggml_set_op_params_i32(op, 3, 0);
+        ggml_set_op_params_i32(op, 4, 0);
+        ggml_set_op_params_i32(op, 5, 0);
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 8);
+    GGML_ASSERT(op->src[2] != NULL && op->src[2]->ne[2] == n_nodes && op->src[2]->ne[3] == 1);
+    GGML_ASSERT(ggml_get_op_params_i32(op, 0) >= n_nodes);
+    GGML_ASSERT(parent_idx[0] == -1);
+    int8_t packed[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        GGML_ASSERT(i == 0 || (parent_idx[i] >= 0 && parent_idx[i] < i));
+        packed[i] = parent_idx[i];
+    }
+    int32_t w0 = 0;
+    int32_t w1 = 0;
+    memcpy(&w0, &packed[0], sizeof(w0));
+    memcpy(&w1, &packed[4], sizeof(w1));
+    ggml_set_op_params_i32(op, 3, n_nodes);
+    ggml_set_op_params_i32(op, 4, w0);
+    ggml_set_op_params_i32(op, 5, w1);
+}
+
+struct ggml_tensor * ggml_dsv4_hc_pre(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * weights,
+        float                 scale,
+        bool                  gated) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[1] == 4 && x->ne[3] == 1);
+    if (gated) {
+        GGML_ASSERT(weights->ne[0] == x->ne[0] && weights->ne[1] == 4 && weights->ne[2] == x->ne[2] && weights->ne[3] == 1);
+    } else {
+        GGML_ASSERT(weights->ne[0] == 4 && weights->ne[1] == x->ne[2] && weights->ne[2] == 1 && weights->ne[3] == 1);
+    }
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[2]);
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, gated ? 1 : 0);
+    result->op     = GGML_OP_DSV4_HC_PRE;
+    result->src[0] = x;
+    result->src[1] = weights;
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post,
+        struct ggml_tensor  * comb) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && residual->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32);
+    GGML_ASSERT(residual->ne[0] == x->ne[0] && residual->ne[1] == 4 && residual->ne[2] == x->ne[1] && residual->ne[3] == 1);
+    GGML_ASSERT(post->ne[0] == 4 && post->ne[1] == x->ne[1] && post->ne[2] == 1 && post->ne[3] == 1);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], 4, x->ne[1]);
+    result->op     = GGML_OP_DSV4_HC_POST;
+    result->src[0] = x;
+    result->src[1] = residual;
+    result->src[2] = post;
+    result->src[3] = comb;
     return result;
 }
 
@@ -7724,6 +7857,7 @@ size_t ggml_quantize_chunk(
 
     switch (type) {
         case GGML_TYPE_Q1_0:    result = quantize_q1_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q2_0:    result = quantize_q2_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_0:    result = quantize_q4_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_1:    result = quantize_q4_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_0:    result = quantize_q5_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

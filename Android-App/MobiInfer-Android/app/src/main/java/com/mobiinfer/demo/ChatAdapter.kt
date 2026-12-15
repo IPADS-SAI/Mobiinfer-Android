@@ -4,16 +4,23 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.noties.markwon.Markwon
 
@@ -30,6 +37,9 @@ class ChatAdapter(
         // Minimum gap between forced rebinds of an unbound image row. Matches
         // the Activity's preview throttle: frames do not arrive faster anyway.
         private const val REBIND_INTERVAL_MS = 500L
+        // Throttle streaming Markdown re-parses to ~15 FPS so high-rate token
+        // emission doesn't burn main-thread CPU during co-resident workloads.
+        private const val STREAM_RENDER_INTERVAL_MS = 66L
         // Decoded results are cached by path: ListAdapter rebinds every time the
         // list is submitted, and re-decoding a 1-2 MB PNG on the main thread on
         // each pass would stutter while the next image streams in.
@@ -62,6 +72,19 @@ class ChatAdapter(
 
     private var activeAiHolder: AiMessageViewHolder? = null
     private var activeAiId: Long = -1L
+    private val streamRenderHandler = Handler(Looper.getMainLooper())
+    private var lastStreamRenderAt = 0L
+    private var pendingStreamId = -1L
+    private var pendingStreamText: String? = null
+    private val flushStreamRender = Runnable {
+        val text = pendingStreamText
+        val id = pendingStreamId
+        pendingStreamText = null
+        if (text != null && id == activeAiId) {
+            lastStreamRenderAt = SystemClock.elapsedRealtime()
+            activeAiHolder?.updateText(text)
+        }
+    }
     private var activeDownloadHolder: DownloadPromptViewHolder? = null
     private var activeDownloadId: Long = -1L
     // Row currently showing an in-flight image; progress and preview frames
@@ -122,10 +145,18 @@ class ChatAdapter(
     }
 
     fun setActiveAiMessage(id: Long) {
+        streamRenderHandler.removeCallbacks(flushStreamRender)
+        pendingStreamText = null
+        pendingStreamId = -1L
+        lastStreamRenderAt = 0L
         activeAiId = id
     }
 
     fun clearActiveAiMessage() {
+        streamRenderHandler.removeCallbacks(flushStreamRender)
+        pendingStreamText = null
+        pendingStreamId = -1L
+        lastStreamRenderAt = 0L
         activeAiId = -1L
         activeAiHolder = null
     }
@@ -255,8 +286,22 @@ class ChatAdapter(
     }
 
     fun updateStreamingText(id: Long, text: String) {
-        if (id == activeAiId) {
+        if (id != activeAiId) return
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastStreamRenderAt
+        if (lastStreamRenderAt == 0L || elapsed >= STREAM_RENDER_INTERVAL_MS) {
+            streamRenderHandler.removeCallbacks(flushStreamRender)
+            pendingStreamText = null
+            pendingStreamId = -1L
+            lastStreamRenderAt = now
             activeAiHolder?.updateText(text)
+        } else {
+            val wasPending = pendingStreamText != null
+            pendingStreamId = id
+            pendingStreamText = text
+            if (!wasPending) {
+                streamRenderHandler.postDelayed(flushStreamRender, STREAM_RENDER_INTERVAL_MS - elapsed)
+            }
         }
     }
 
@@ -283,6 +328,11 @@ class ChatAdapter(
             if (items[i].id == id) return i
         }
         return -1
+    }
+
+    fun updatePrefillStatus(id: Long, status: String?) {
+        if (id != activeAiId) return
+        activeAiHolder?.updatePrefillStatus(status)
     }
 
     fun setGeneratingDone(id: Long) {
@@ -398,12 +448,57 @@ class ChatAdapter(
     inner class WelcomeViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val tvWelcomeTitle: TextView = itemView.findViewById(R.id.tv_welcome_title)
         private val tvWelcomeDesc: TextView = itemView.findViewById(R.id.tv_welcome_desc)
+        private val tvChipset: TextView = itemView.findViewById(R.id.tv_welcome_chipset)
         private val btnSuggestion1: MaterialButton = itemView.findViewById(R.id.btn_suggestion_1)
         private val btnSuggestion2: MaterialButton = itemView.findViewById(R.id.btn_suggestion_2)
 
         private val ivWelcomeIcon: ImageView = itemView.findViewById(R.id.iv_welcome_icon)
 
+        private fun bindChipset(isImageMode: Boolean) {
+            val soc = LlamaEngine.deviceSocModel
+            val chip = when (soc.take(6).uppercase()) {
+                "SM8550" -> "Snapdragon 8 Gen 2"
+                "SM8650" -> "Snapdragon 8 Gen 3"
+                "SM8750" -> "Snapdragon 8 Elite"
+                "SM8850" -> "Snapdragon 8 Elite Gen 5"
+                "SM8975" -> soc
+                else -> if (LlamaEngine.isMediaTekDevice()) soc.ifBlank { "MediaTek" } else null
+            }
+            if (isImageMode || chip == null) {
+                tvChipset.visibility = View.GONE
+                return
+            }
+
+            val context = itemView.context
+            val probing = !LlamaEngine.backendProbedFlow.value && !LlamaEngine.isMediaTekDevice()
+            val htpRejected = LlamaEngine.htpLoadRejectedFlow.value
+            val standard = htpRejected || !LlamaEngine.getActiveBackend().isHexagonNpu
+            val status = context.getString(when {
+                probing -> R.string.home_chipset_checking
+                htpRejected -> R.string.home_chipset_htp_rejected
+                standard -> R.string.home_chipset_standard
+                else -> R.string.home_chipset_htp
+            })
+            val text = SpannableString(context.getString(R.string.home_chipset_summary, chip, status))
+            val chipStart = text.indexOf(chip)
+            val statusStart = text.lastIndexOf(status)
+            text.setSpan(
+                ForegroundColorSpan(MaterialColors.getColor(tvChipset, com.google.android.material.R.attr.colorPrimary)),
+                chipStart, chipStart + chip.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            if (!probing) {
+                val statusColor = if (standard) R.color.welcome_chipset_standard else R.color.welcome_chipset_supported
+                text.setSpan(
+                    ForegroundColorSpan(ContextCompat.getColor(context, statusColor)),
+                    statusStart, statusStart + status.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            tvChipset.text = text
+            tvChipset.visibility = View.VISIBLE
+        }
+
         fun bind(item: ChatMessage.WelcomeCard) {
+            bindChipset(item.isImageMode)
             val ctx = itemView.context
             ivWelcomeIcon.visibility = if (item.isImageMode) View.VISIBLE else View.GONE
             if (item.isImageMode) {
@@ -478,7 +573,6 @@ class ChatAdapter(
 
         /** In-place progress update; avoids rebinding / animation restart. */
         fun updateProgress(fraction: Float, status: String?) {
-            layoutButtons.visibility = View.GONE
             progress.visibility = View.VISIBLE
             progress.isIndeterminate = false
             progress.setProgressCompat((fraction * 100f).toInt().coerceIn(0, 100), false)
@@ -705,7 +799,12 @@ class ChatAdapter(
             itemView.visibility = if (hideWholeBubble) View.GONE else View.VISIBLE
             if (hideWholeBubble) return
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
-            if (!item.status.isNullOrBlank()) {
+            val showStatusInPrefillSpinner = item.isGenerating &&
+                item.text.isEmpty() &&
+                !item.isLoadingPlaceholder &&
+                !item.waitingForImage &&
+                !item.status.isNullOrBlank()
+            if (!item.status.isNullOrBlank() && !showStatusInPrefillSpinner) {
                 tvStatus.text = item.status
                 tvStatus.visibility = View.VISIBLE
             } else {
@@ -715,16 +814,19 @@ class ChatAdapter(
                 streamingMinWidth = 0
                 (tvText.parent as? ViewGroup)?.minimumWidth = 0
             }
-            // The same spinner block is used for two different waits: model
-            // loading (placeholder bubble) and prefill/thinking. Keep the copy
-            // distinct so they are not confused.
-            tvPrefillStatus.text = itemView.context.getString(
-                when {
-                    item.waitingForImage -> R.string.tool_generating_image_short
-                    item.isLoadingPlaceholder -> R.string.model_loading_in_progress
-                    else -> R.string.thinking_in_progress
-                }
-            )
+            // The same spinner block is used for model loading, prefill progress
+            // (e.g. "Reading prompt… 2048 / 3072 (480 tok/s)"), and thinking.
+            tvPrefillStatus.text = if (showStatusInPrefillSpinner) {
+                item.status
+            } else {
+                itemView.context.getString(
+                    when {
+                        item.waitingForImage -> R.string.tool_generating_image_short
+                        item.isLoadingPlaceholder -> R.string.model_loading_in_progress
+                        else -> R.string.thinking_in_progress
+                    }
+                )
+            }
             renderWithThinking(item.text, item.isGenerating)
             val metrics = item.metrics
             if (!item.isGenerating && metrics != null) {
@@ -772,6 +874,18 @@ class ChatAdapter(
 
         private fun formatDuration(milliseconds: Long): String =
             String.format(java.util.Locale.getDefault(), "%.1fs", milliseconds / 1000.0)
+
+        fun updatePrefillStatus(status: String?) {
+            if (tvText.visibility == View.VISIBLE ||
+                tvStatus.visibility == View.VISIBLE ||
+                layoutThinking.visibility == View.VISIBLE
+            ) {
+                return
+            }
+            prefillStatus.visibility = View.VISIBLE
+            tvPrefillStatus.text = status?.takeIf { it.isNotBlank() }
+                ?: itemView.context.getString(R.string.thinking_in_progress)
+        }
 
         fun updateText(text: String) {
             val contentLayout = tvText.parent as? ViewGroup
@@ -839,6 +953,9 @@ class ChatAdapter(
             val thinkEnd = contentAfterTag.indexOf("</think>")
 
             return if (thinkEnd < 0) {
+                if (!isGenerating) {
+                    return ParsedThinking(null, contentAfterTag.trimStart(), false)
+                }
                 ParsedThinking(
                     thinkingText = contentAfterTag.trim(),
                     responseText = "",

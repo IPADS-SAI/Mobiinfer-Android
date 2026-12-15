@@ -429,13 +429,15 @@ extern "C" {
         GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
-        GGML_TYPE_COUNT   = 42,
+        GGML_TYPE_Q2_0    = 42,
+        GGML_TYPE_COUNT   = 43,
     };
 
     // precision
     enum ggml_prec {
         GGML_PREC_DEFAULT =  0, // stored as ggml_tensor.op_params, 0 by default
         GGML_PREC_F32     = 10,
+        GGML_PREC_BF16    = 15,
     };
 
     // op hint
@@ -473,6 +475,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
     };
 
     // available tensor operations:
@@ -582,6 +585,9 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+
+        GGML_OP_DSV4_HC_PRE,
+        GGML_OP_DSV4_HC_POST,
 
         GGML_OP_COUNT,
     };
@@ -1443,6 +1449,15 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // In-place partial scatter variant: writes only non-negative ids rows into dst,
+    // skipping zeroing of negative ids rows (op_params[0] = 1).
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * dst);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2445,6 +2460,15 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // Attach tree-verify parent indices to a GGML_OP_SSM_CONV op (n_nodes in [1, 8],
+    // parent_idx[0] == -1, 0 <= parent_idx[t] < t, n_seqs == 1).
+    // When set, token t gathers its d_conv causal taps along the ancestor chain in sx
+    // (columns 0..d_conv-2 are pre-anchor history, columns d_conv-1..d_conv-2+n_nodes are tree nodes).
+    GGML_API void ggml_ssm_conv_set_tree_parent(
+            struct ggml_tensor * op,
+            const int8_t       * parent_idx,
+            int32_t              n_nodes);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2576,6 +2600,32 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             int64_t               K);
+
+    // Attach tree-verify parent indices to a GGML_OP_GATED_DELTA_NET op (n_nodes in [1, 8],
+    // parent_idx[0] == -1, 0 <= parent_idx[t] < t, K >= n_nodes, n_seqs == 1).
+    // When set, token t evolves from node parent_idx[t]'s state (or s0 for t == 0) and
+    // snapshot slot t stores the post-node state of node t (slot 0 = root).
+    GGML_API void ggml_gated_delta_net_set_tree_parent(
+            struct ggml_tensor * op,
+            const int8_t       * parent_idx,
+            int32_t              n_nodes);
+
+    // Hyper-Connections pre-mix (collapse hc=4 streams with scalar or gated-sigmoid weights and scale)
+    // x: [D, 4, T], weights: [D, 4, T] (gated) or [4, T] (plain) -> dst: [D, T]
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weights,
+            float                 scale,
+            bool                  gated);
+
+    // Hyper-Connections post-combine (scatter x [D, T] with post [4, T] onto residual [D, 4, T], optional comb [4, 4, T])
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * comb);
 
     // custom operators
 

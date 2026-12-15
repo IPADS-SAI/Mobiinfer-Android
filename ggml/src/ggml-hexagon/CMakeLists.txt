@@ -21,9 +21,32 @@ message(STATUS "hexagon: using ${HEXAGON_SDK_ROOT} and ${HEXAGON_TOOLS_ROOT} for
 
 include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 include(ExternalProject)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 option(GGML_HEXAGON_HTP_DEBUG  "ggml-hexagon: enable HTP debug output" OFF)
+set(GGML_HEXAGON_PREBUILT_LIB_DIR "" CACHE STRING
+    "ggml-hexagon: Hexagon SDK fastrpc prebuilt lib subdir (empty = toolv19_<dsp>, e.g. android_aarch64 for SDK 6.7)")
 set(GGML_HEXAGON_HTP_BUILD_TYPE "Release" CACHE STRING "ggml-hexagon: HTP skel build type (Release, RelWithDebInfo, Debug)")
+set(HTP_LTO "full" CACHE STRING "ggml-hexagon: HTP skel LTO mode (full, thin, off)")
+set(HTP_LINK_THREADS "4" CACHE STRING "ggml-hexagon: HTP linker thread count when HTP_LTO is thin or off")
+string(STRIP "${HTP_LTO}" _htp_lto_stripped)
+if ("${_htp_lto_stripped}" STREQUAL "")
+    set(_htp_lto_mode "full")
+else()
+    string(TOLOWER "${_htp_lto_stripped}" _htp_lto_mode)
+endif()
+if (NOT _htp_lto_mode MATCHES "^(full|thin|off)$")
+    message(FATAL_ERROR "Invalid HTP_LTO='${HTP_LTO}': expected one of full, thin, off")
+endif()
+string(STRIP "${HTP_LINK_THREADS}" _htp_link_threads_stripped)
+if ("${_htp_link_threads_stripped}" STREQUAL "")
+    set(_htp_link_threads "4")
+else()
+    set(_htp_link_threads "${_htp_link_threads_stripped}")
+endif()
+if (NOT _htp_link_threads MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "Invalid HTP_LINK_THREADS='${HTP_LINK_THREADS}': expected a positive integer")
+endif()
 set(GGML_HEXAGON_HTP_CERT  "$ENV{HEXAGON_HTP_CERT}" CACHE PATH "ggml-hexagon: enable HTP library signing using certificate")
 
 add_library(htp_iface OBJECT
@@ -50,6 +73,18 @@ endif()
 set(TARGET_NAME ggml-hexagon)
 ggml_add_backend_library(${TARGET_NAME}
     ggml-hexagon.cpp
+    ggml-hexagon-graph-cache.h
+    htp-bw-controller.h
+    ggml-hexagon-elastic.h
+    htp-common.h
+    htp-kparams.cpp
+    htp-kparams.h
+    htp-opnode.cpp
+    htp-opnode.h
+    htp-fusion.cpp
+    htp-fusion.h
+    htp-repack.cpp
+    htp-repack.h
     htp-drv.cpp
     htp-drv.h
     libdl.h
@@ -62,8 +97,34 @@ target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ht
 set(HTP_SKELS)
 set(HTP_PROJECTS)
 function(build_htp_skel V)
+    if (GGML_HEXAGON_PREBUILT_LIB_DIR)
+        set(_prebuilt_lib_dir "${GGML_HEXAGON_PREBUILT_LIB_DIR}")
+    else()
+        set(_prebuilt_lib_dir "toolv19_${V}")
+    endif()
+    set(_htp_ccache_args)
+    if ("$ENV{MOBI_NO_CCACHE}" MATCHES "^[ \t]*(1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])[ \t]*$"
+            OR (DEFINED GGML_CCACHE AND NOT GGML_CCACHE))
+        list(APPEND _htp_ccache_args
+            "-DCMAKE_C_COMPILER_LAUNCHER:STRING="
+            "-DCMAKE_CXX_COMPILER_LAUNCHER:STRING=")
+    else()
+        if (DEFINED CMAKE_C_COMPILER_LAUNCHER)
+            string(REPLACE ";" "|" _htp_c_launcher "${CMAKE_C_COMPILER_LAUNCHER}")
+            list(APPEND _htp_ccache_args "-DCMAKE_C_COMPILER_LAUNCHER:STRING=${_htp_c_launcher}")
+        else()
+            list(APPEND _htp_ccache_args "-UCMAKE_C_COMPILER_LAUNCHER")
+        endif()
+        if (DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+            string(REPLACE ";" "|" _htp_cxx_launcher "${CMAKE_CXX_COMPILER_LAUNCHER}")
+            list(APPEND _htp_ccache_args "-DCMAKE_CXX_COMPILER_LAUNCHER:STRING=${_htp_cxx_launcher}")
+        else()
+            list(APPEND _htp_ccache_args "-UCMAKE_CXX_COMPILER_LAUNCHER")
+        endif()
+    endif()
     ExternalProject_Add(htp-${V}
         SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/htp BUILD_ALWAYS ON
+        LIST_SEPARATOR "|"
         CMAKE_ARGS
             -DCMAKE_BUILD_TYPE=${GGML_HEXAGON_HTP_BUILD_TYPE}
             -DCMAKE_TOOLCHAIN_FILE=${CMAKE_CURRENT_SOURCE_DIR}/htp/cmake-toolchain.cmake
@@ -71,8 +132,12 @@ function(build_htp_skel V)
             -DHEXAGON_SDK_ROOT=${HEXAGON_SDK_ROOT}
             -DHEXAGON_TOOLS_ROOT=${HEXAGON_TOOLS_ROOT}
             -DHEXAGON_HTP_DEBUG=${GGML_HEXAGON_HTP_DEBUG}
+            "-DHTP_LTO=${_htp_lto_mode}"
+            "-DHTP_LINK_THREADS=${_htp_link_threads}"
             -DDSP_VERSION=${V}
-            -DPREBUILT_LIB_DIR="toolv19_${V}")
+            -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
+            -DPREBUILT_LIB_DIR=${_prebuilt_lib_dir}
+            ${_htp_ccache_args})
     list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so)
     list(APPEND HTP_PROJECTS htp-${V})
     set(HTP_SKELS ${HTP_SKELS} PARENT_SCOPE)
@@ -83,6 +148,7 @@ build_htp_skel(v73)
 build_htp_skel(v75)
 build_htp_skel(v79)
 build_htp_skel(v81)
+build_htp_skel(v85)
 
 # Install Hexagon skels required at runtime
 install(FILES ${HTP_SKELS} TYPE LIB)

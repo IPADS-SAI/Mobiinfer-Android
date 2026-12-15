@@ -1,9 +1,14 @@
 #include "common.h"
 #include "server-http.h"
 #include "server-common.h"
+#ifndef LLAMA_HTTP_NO_UI
 #include "ui.h"
+#endif
 
 #include <cpp-httplib/httplib.h>
+
+#include <algorithm>
+#include <cctype>
 
 #include <functional>
 #include <future>
@@ -24,7 +29,12 @@ server_http_context::server_http_context()
     : pimpl(std::make_unique<Impl>())
 {}
 
-server_http_context::~server_http_context() = default;
+server_http_context::~server_http_context() {
+    stop();
+    if (thread.joinable()) {
+        thread.join();
+    }
+}
 
 static void log_server_request(const httplib::Request & req, const httplib::Response & res) {
     // skip logging requests that are regularly sent, to avoid log spam
@@ -74,14 +84,14 @@ struct gcp_params {
     }
 };
 
-bool server_http_context::init(const common_params & params) {
+bool server_http_context::init(const common_params & params, bool loopback_only) {
     const gcp_params gcp;
 
     path_prefix = params.api_prefix;
     port = params.port;
-    hostname = params.hostname;
+    hostname = loopback_only ? "127.0.0.1" : params.hostname;
 
-    if (gcp.enabled) {
+    if (gcp.enabled && !loopback_only) {
         SRV_INF("Google Cloud Platform compat: health route = %s, predict route = %s, port = %d\n", gcp.path_health.c_str(), gcp.path_predict.c_str(), gcp.port);
 
         if (port != gcp.port) {
@@ -150,6 +160,10 @@ bool server_http_context::init(const common_params & params) {
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
+    if (loopback_only) {
+        // Avoid idle HTTP/1.1 keep-alive sockets delaying stop() + join() on mobile.
+        srv->set_keep_alive_max_count(1);
+    }
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
         if (reuse_port) {
@@ -161,11 +175,11 @@ bool server_http_context::init(const common_params & params) {
         }
     });
 
-    if (params.api_keys.size() == 1) {
+    if (!loopback_only && params.api_keys.size() == 1) {
         const auto key = params.api_keys[0];
         const std::string substr = key.substr(std::max(static_cast<int>(key.length() - 4), 0));
         SRV_INF("api_keys: ****%s\n", substr.c_str());
-    } else if (params.api_keys.size() > 1) {
+    } else if (!loopback_only && params.api_keys.size() > 1) {
         SRV_INF("api_keys: %zu keys loaded\n", params.api_keys.size());
     }
 
@@ -173,7 +187,7 @@ bool server_http_context::init(const common_params & params) {
     // Middlewares
     //
 
-    auto middleware_validate_api_key = [api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [api_keys = params.api_keys, loopback_only](const httplib::Request & req, httplib::Response & res) {
         static const std::unordered_set<std::string> public_endpoints = {
             "/health",
             "/v1/health",
@@ -191,7 +205,7 @@ bool server_http_context::init(const common_params & params) {
         }
 
         // If path is public or static file, skip validation
-        if (public_endpoints.find(req.path) != public_endpoints.end()) {
+        if (loopback_only ? req.path == "/health" : public_endpoints.find(req.path) != public_endpoints.end()) {
             return true;
         }
 
@@ -264,7 +278,29 @@ bool server_http_context::init(const common_params & params) {
     };
 
     // register server middlewares
-    srv->set_pre_routing_handler([middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+    srv->set_pre_routing_handler([middleware_validate_api_key, middleware_server_state, loopback_only](const httplib::Request & req, httplib::Response & res) {
+        if (loopback_only) {
+            const std::string host = req.get_header_value("Host");
+            std::string name = host.substr(0, host.find(':'));
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            const std::string origin = req.get_header_value("Origin");
+            std::string lower_origin = origin;
+            std::transform(lower_origin.begin(), lower_origin.end(), lower_origin.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            std::string lower_host = host;
+            std::transform(lower_host.begin(), lower_host.end(), lower_host.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if ((name != "127.0.0.1" && name != "localhost") ||
+                (!origin.empty() && lower_origin != "http://" + lower_host)) {
+                res.status = 403;
+                res.set_content("Local API requires a loopback origin", "text/plain");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
         res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
@@ -289,11 +325,11 @@ bool server_http_context::init(const common_params & params) {
         n_threads_http = std::max(params.n_parallel + 4, static_cast<int32_t>(std::thread::hardware_concurrency() - 1));
     }
     SRV_INF("using %d threads for HTTP server\n", n_threads_http);
-    srv->new_task_queue = [n_threads_http] {
+    srv->new_task_queue = [n_threads_http, loopback_only] {
         // spawn n_threads_http fixed thread (always alive), while allow up to 1024 max possible additional threads
         // when n_threads_http is used, server will create new "dynamic" threads that will be destroyed after processing each request
         // ref: https://github.com/yhirose/cpp-httplib/pull/2368
-        const auto max_threads = static_cast<size_t>(n_threads_http + 1024);
+        const auto max_threads = static_cast<size_t>(n_threads_http + (loopback_only ? 0 : 1024));
         return new httplib::ThreadPool(n_threads_http, max_threads);
     };
 
@@ -349,6 +385,7 @@ bool server_http_context::init(const common_params & params) {
 }
 
 bool server_http_context::start() {
+    is_stopping.store(false);
     // Bind and listen
 
     const auto & srv = pimpl->srv;
@@ -390,6 +427,7 @@ bool server_http_context::start() {
 }
 
 void server_http_context::stop() const {
+    is_stopping.store(true);
     if (pimpl->srv) {
         pimpl->srv->stop();
     }
@@ -471,7 +509,7 @@ static void process_handler_response(server_http_req_ptr && request, server_http
 
 void server_http_context::get(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
-    pimpl->srv->Get(path_prefix + path, [handler](const httplib::Request & req, httplib::Response & res) {
+    pimpl->srv->Get(path_prefix + path, [this, handler](const httplib::Request & req, httplib::Response & res) {
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
             get_params(req),
             get_headers(req),
@@ -479,7 +517,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            [this, closed = req.is_connection_closed] { return is_stopping.load() || closed(); }
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -488,7 +526,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
 
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
-    pimpl->srv->Post(path_prefix + path, [handler](const httplib::Request & req, httplib::Response & res) {
+    pimpl->srv->Post(path_prefix + path, [this, handler](const httplib::Request & req, httplib::Response & res) {
         std::string body = req.body;
         std::map<std::string, uploaded_file> files;
 
@@ -526,7 +564,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             build_query_string(req),
             body,
             std::move(files),
-            req.is_connection_closed
+            [this, closed = req.is_connection_closed] { return is_stopping.load() || closed(); }
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);

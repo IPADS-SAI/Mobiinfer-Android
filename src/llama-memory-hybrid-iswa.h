@@ -39,7 +39,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    llama_kv_paged_params   paged       = {});
 
     ~llama_memory_hybrid_iswa() = default;
 
@@ -57,10 +58,16 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_can_seq_rm_part() const override;
 
     void clear(bool data) override;
+    size_t trim() override;
+    void set_sync_cb(sync_cb_t cb) override;
+    uint32_t get_used_cells_max_p1() const override;
+    uint32_t get_n_kv_alloc() const override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool seq_commit_tree(llama_seq_id seq_id, llama_pos anchor_pos, const int32_t * path_nodes, int32_t path_len) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -70,6 +77,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint64_t clear_generation() const override;
 
     // state write/load
 
@@ -120,6 +129,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    uint64_t             get_storage_gen() const override;
 
     //
     // llama_memory_hybrid_iswa_context

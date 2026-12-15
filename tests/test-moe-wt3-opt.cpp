@@ -1,0 +1,1269 @@
+// WT-3 host regression tests for layer geometry, scratch reuse and MoE configuration.
+// Keep the checks (including slot-manager operations) active in Release builds.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include "minicpm47_moe_config.h"
+#include "../common/speculative-adaptive.h"
+#include "../src/llama-moe-config.h"
+#include "../src/llama-moe-slot-manager.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+// Pin the exact profile in addition to the total and bank-boundary invariants.
+static const char * kExpectedQwen4LayerWindows =
+    "0:204,1:204,2:204,3:204,"
+    "4:196,5:196,6:196,7:196,8:196,9:196,10:196,11:196,"
+    "12:192,13:192,14:192,15:192,16:192,17:192,18:192,19:192,"
+    "20:184,21:184,22:164,23:164,"
+    "24:148,25:148,26:148,27:148,"
+    "28:136,29:136,30:136,31:136,32:136,"
+    "33:132,34:132,35:132,36:132,"
+    "37:156,38:156,39:152";
+
+static void test_nonuniform_windows_and_phase_reuse_geometry() {
+    constexpr int32_t kLayers = 40;
+    constexpr int32_t kUniformBase = 172;
+    constexpr int32_t kPrefetch = 16;
+    constexpr int32_t kExperts = 256;
+    constexpr int32_t kTopK = 8;
+    constexpr int32_t kWindowMaxRows = 8;
+
+    const auto parsed = llama_moe::config::parse_layer_windows(
+            minicpm47::kQwen4Q2k16gDefaultLayerWindows, kLayers, kUniformBase, kTopK, 1024);
+    assert(parsed.ignored.empty());
+    assert((int32_t) parsed.widths.size() == kLayers);
+
+    int64_t cache_sum = 0;
+    int32_t min_c = 1024;
+    int32_t max_c = 0;
+    for (int32_t il = 0; il < kLayers; ++il) {
+        const int32_t c = parsed.widths[(size_t) il];
+        assert(c >= 112 && c <= kExperts);
+        assert(c + kPrefetch <= 1024);
+        cache_sum += c;
+        min_c = std::min(min_c, c);
+        max_c = std::max(max_c, c);
+    }
+    // Exact zero extra RAM invariant
+    assert(cache_sum == (int64_t) kLayers * kUniformBase);
+    assert(cache_sum == 6880);
+    // Dispersed early/mid layers boosted, late layers trimmed, worst-case 8-row union fits easily
+    assert(min_c == 132);
+    assert(max_c == 204);
+    assert(min_c >= kWindowMaxRows * kTopK); // 132 >= 64
+    for (int32_t il = 0; il <= 21; ++il) {
+        assert(parsed.widths[(size_t) il] >= 184);
+    }
+    for (int32_t il = 24; il <= 39; ++il) {
+        assert(parsed.widths[(size_t) il] <= 156);
+    }
+
+    // Exact tail phase_reuse geometry check (mirrors src/llama-model.cpp:3371-3420
+    // and src/llama-moe-slot.cpp:2241-2273) for 2 prefill banks (512 slots).
+    {
+        constexpr int64_t prefill_cap = kExperts;
+        constexpr int64_t n_pf_banks = 2;
+        constexpr int64_t prefill_total = prefill_cap * n_pf_banks; // 512
+
+        int64_t group_total = 0;
+        for (int32_t il = 0; il < kLayers; ++il) {
+            group_total += (int64_t) parsed.widths[(size_t) il] + kPrefetch;
+        }
+        assert(group_total == (int64_t) kLayers * (kUniformBase + kPrefetch)); // 7520
+        const int64_t pf_base_slot = group_total - prefill_total;
+        assert(pf_base_slot == 7008);
+
+        const std::pair<int64_t, int64_t> bank0 = { pf_base_slot, pf_base_slot + prefill_cap };
+        const std::pair<int64_t, int64_t> bank1 = { pf_base_slot + prefill_cap, pf_base_slot + 2 * prefill_cap };
+        assert(bank0.first == 7008 && bank0.second == 7264);
+        assert(bank1.first == 7264 && bank1.second == 7520);
+
+        int64_t off = 0;
+        int n_overlap = 0;
+        for (int32_t il = 0; il < kLayers; ++il) {
+            const int64_t w = (int64_t) parsed.widths[(size_t) il] + kPrefetch;
+            const int64_t lo = off;
+            const int64_t hi = off + w;
+            assert(lo >= 0 && hi <= group_total);
+            const bool ov0 = (lo < bank0.second && hi > bank0.first);
+            const bool ov1 = (lo < bank1.second && hi > bank1.first);
+            const bool overlaps = ov0 || ov1;
+            if (il <= 36) {
+                assert(!overlaps && "layers 0..36 must stay 100% disjoint from tail phase_reuse banks");
+            } else {
+                assert(overlaps && "tail layers 37..39 must cleanly cover the 512-slot prefill banks");
+                n_overlap++;
+            }
+            if (il == 36) {
+                // Exact boundary alignment: zero wasted partial overlap on layer 36!
+                assert(hi == pf_base_slot);
+            }
+            off = hi;
+        }
+        assert(off == group_total);
+        assert(n_overlap == 3); // Exact same 37/40 disjoint layers as uniform W172/P16!
+    }
+
+    // Single prefill bank (256 slots) compatibility check
+    {
+        constexpr int64_t prefill_total = kExperts; // 256
+        constexpr int64_t group_total = 7520;
+        const int64_t pf_base_slot = group_total - prefill_total; // 7264
+        int64_t off = 0;
+        int n_overlap = 0;
+        for (int32_t il = 0; il < kLayers; ++il) {
+            const int64_t w = (int64_t) parsed.widths[(size_t) il] + kPrefetch;
+            if (off < group_total && (off + w) > pf_base_slot) {
+                n_overlap++;
+            }
+            off += w;
+        }
+        assert(n_overlap == 2); // Only layers 38..39 overlap under 1-bank mode
+    }
+
+    std::printf("[PASS] test_nonuniform_windows_and_phase_reuse_geometry (sum=%lld, min=%d, max=%d, disjoint=37/40)\n",
+                (long long) cache_sum, min_c, max_c);
+}
+
+// Reference vs scratch-reusing decode path equivalence + zero-realloc check
+struct sim_layer_state {
+    int32_t n_expert = 256;
+    int32_t alloc_hi = 188;
+    std::vector<int32_t> slot_to_expert;
+    std::vector<int32_t> expert_to_slot;
+    std::vector<uint64_t> slot_age;
+    uint64_t age = 0;
+
+    // Hoisted scratch buffers (mirrors llama_moe_slot_runtime::impl::layer_state)
+    std::vector<int32_t> scratch_experts;
+    std::vector<int32_t> scratch_slots;
+    std::vector<uint8_t> scratch_requested;
+    std::vector<uint8_t> scratch_keep;
+    std::vector<int32_t> scratch_pred_in;
+    std::vector<std::pair<int32_t, int32_t>> scratch_pending;
+    std::vector<int32_t> scratch_pred_out;
+    std::vector<uint8_t> scratch_pred_seen;
+
+    void init(int32_t ne, int32_t width) {
+        n_expert = ne;
+        alloc_hi = width;
+        slot_to_expert.assign((size_t) width, -1);
+        expert_to_slot.assign((size_t) ne, -1);
+        slot_age.assign((size_t) width, 0);
+        age = 0;
+    }
+};
+
+static void run_step_fresh(
+        sim_layer_state & st,
+        const std::vector<int32_t> & in_experts,
+        const std::vector<int32_t> & armed_pred,
+        const std::vector<int32_t> & hint_pred,
+        std::vector<int32_t> & out_slots,
+        std::vector<std::pair<int32_t, int32_t>> & out_pending) {
+    std::vector<int32_t> experts = in_experts;
+    const size_t count = experts.size();
+    std::vector<int32_t> slots(count, -1);
+    std::vector<uint8_t> requested((size_t) st.n_expert, 0);
+    for (int32_t e : experts) requested[(size_t) e] = 1;
+
+    std::vector<int32_t> pred = armed_pred;
+    for (int32_t e : hint_pred) pred.push_back(e);
+    std::vector<uint8_t> keep;
+    if (!pred.empty()) {
+        keep.assign((size_t) st.n_expert, 0);
+        for (int32_t e : pred) keep[(size_t) e] = 1;
+    }
+    std::vector<std::pair<int32_t, int32_t>> pending;
+    pending.reserve((size_t) std::min(st.alloc_hi, st.n_expert));
+
+    for (size_t pos = 0; pos < count; ++pos) {
+        const int32_t e = experts[pos];
+        if (st.expert_to_slot[(size_t) e] >= 0) {
+            slots[pos] = st.expert_to_slot[(size_t) e];
+            continue;
+        }
+        int32_t slot = -1;
+        for (int32_t c = 0; c < st.alloc_hi; ++c) {
+            if (st.slot_to_expert[(size_t) c] == -1) { slot = c; break; }
+        }
+        if (slot < 0) {
+            for (int pass = 0; pass < 2 && slot < 0; ++pass) {
+                uint64_t oldest = UINT64_MAX;
+                for (int32_t c = 0; c < st.alloc_hi; ++c) {
+                    const int32_t res = st.slot_to_expert[(size_t) c];
+                    if (pass == 0 && !keep.empty() && keep[(size_t) res]) continue;
+                    if (!requested[(size_t) res] && st.slot_age[(size_t) c] < oldest) {
+                        oldest = st.slot_age[(size_t) c];
+                        slot = c;
+                    }
+                }
+            }
+        }
+        assert(slot >= 0);
+        const int32_t evicted = st.slot_to_expert[(size_t) slot];
+        if (evicted >= 0) st.expert_to_slot[(size_t) evicted] = -1;
+        st.slot_age[(size_t) slot] = ++st.age;
+        st.slot_to_expert[(size_t) slot] = e;
+        st.expert_to_slot[(size_t) e] = slot;
+        slots[pos] = slot;
+        pending.emplace_back(e, slot);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        st.slot_age[(size_t) slots[i]] = ++st.age;
+    }
+    out_slots = slots;
+    out_pending = pending;
+}
+
+static void run_step_scratch(
+        sim_layer_state & st,
+        const std::vector<int32_t> & in_experts,
+        std::vector<int32_t> & armed_pred,
+        std::vector<int32_t> & hint_pred,
+        std::vector<int32_t> & out_slots,
+        std::vector<std::pair<int32_t, int32_t>> & out_pending) {
+    auto & experts = st.scratch_experts;
+    experts.assign(in_experts.begin(), in_experts.end());
+    const size_t count = experts.size();
+    auto & slots = st.scratch_slots;
+    slots.resize(count);
+    auto & requested = st.scratch_requested;
+    if (requested.size() != (size_t) st.n_expert) requested.resize((size_t) st.n_expert);
+    std::memset(requested.data(), 0, requested.size());
+    for (int32_t e : experts) requested[(size_t) e] = 1;
+
+    auto & pred = st.scratch_pred_in;
+    pred.clear();
+    if (!armed_pred.empty()) {
+        pred.insert(pred.end(), armed_pred.begin(), armed_pred.end());
+        armed_pred.clear();
+    }
+    if (!hint_pred.empty()) {
+        pred.insert(pred.end(), hint_pred.begin(), hint_pred.end());
+        hint_pred.clear();
+    }
+    auto & keep = st.scratch_keep;
+    bool has_keep = false;
+    if (!pred.empty()) {
+        if (keep.size() != (size_t) st.n_expert) keep.resize((size_t) st.n_expert);
+        std::memset(keep.data(), 0, keep.size());
+        for (int32_t e : pred) keep[(size_t) e] = 1;
+        has_keep = true;
+    }
+
+    auto & pending = st.scratch_pending;
+    pending.clear();
+    const size_t cap = (size_t) std::min(st.alloc_hi, st.n_expert);
+    if (pending.capacity() < cap) pending.reserve(cap);
+
+    for (size_t pos = 0; pos < count; ++pos) {
+        const int32_t e = experts[pos];
+        if (st.expert_to_slot[(size_t) e] >= 0) {
+            slots[pos] = st.expert_to_slot[(size_t) e];
+            continue;
+        }
+        int32_t slot = -1;
+        for (int32_t c = 0; c < st.alloc_hi; ++c) {
+            if (st.slot_to_expert[(size_t) c] == -1) { slot = c; break; }
+        }
+        if (slot < 0) {
+            for (int pass = 0; pass < 2 && slot < 0; ++pass) {
+                uint64_t oldest = UINT64_MAX;
+                for (int32_t c = 0; c < st.alloc_hi; ++c) {
+                    const int32_t res = st.slot_to_expert[(size_t) c];
+                    if (pass == 0 && has_keep && keep[(size_t) res]) continue;
+                    if (!requested[(size_t) res] && st.slot_age[(size_t) c] < oldest) {
+                        oldest = st.slot_age[(size_t) c];
+                        slot = c;
+                    }
+                }
+            }
+        }
+        assert(slot >= 0);
+        const int32_t evicted = st.slot_to_expert[(size_t) slot];
+        if (evicted >= 0) st.expert_to_slot[(size_t) evicted] = -1;
+        st.slot_age[(size_t) slot] = ++st.age;
+        st.slot_to_expert[(size_t) slot] = e;
+        st.expert_to_slot[(size_t) e] = slot;
+        slots[pos] = slot;
+        pending.emplace_back(e, slot);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        st.slot_age[(size_t) slots[i]] = ++st.age;
+    }
+    out_slots = slots;
+    out_pending = pending;
+}
+
+static void test_scratch_reuse_and_slot_manager() {
+    const auto parsed = llama_moe::config::parse_layer_windows(
+            minicpm47::kQwen4Q2k16gDefaultLayerWindows, 40, 172, 8, 1024);
+    constexpr int kLayers = 40;
+    constexpr int kExperts = 256;
+    constexpr int kPrefetch = 16;
+
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int32_t> dist_exp(0, kExperts - 1);
+
+    std::vector<sim_layer_state> ref(kLayers), opt(kLayers);
+    for (int il = 0; il < kLayers; ++il) {
+        const int32_t w = parsed.widths[(size_t) il] + kPrefetch;
+        ref[(size_t) il].init(kExperts, w);
+        opt[(size_t) il].init(kExperts, w);
+    }
+
+    // Track pointer stability after step 1 warmup (step 0 uses 7 rows = max verify size)
+    std::vector<const int32_t *> ptr_experts(kLayers, nullptr);
+    std::vector<const int32_t *> ptr_slots(kLayers, nullptr);
+    std::vector<const uint8_t *> ptr_req(kLayers, nullptr);
+    std::vector<const void *>    ptr_pending(kLayers, nullptr);
+
+    // Also verify pred_hist / pred_hist_len capacity reuse
+    std::vector<std::vector<std::pair<int32_t, std::vector<int32_t>>>> hist_opt(kLayers);
+    std::vector<size_t> hist_len(kLayers, 0);
+    std::vector<std::vector<int32_t>> armed_buf(kLayers), hint_buf(kLayers);
+
+    for (int step = 0; step < 100; ++step) {
+        // Alternate 7-row DFlash2 verify (step 0 first so max capacity is established) and 1-row decode
+        const int n_rows = (step % 3 == 0) ? 7 : 1;
+        const size_t count = (size_t) n_rows * 8;
+
+        for (int il = 0; il < kLayers; ++il) {
+            std::vector<int32_t> exps(count);
+            for (size_t i = 0; i < count; ++i) exps[i] = dist_exp(rng);
+
+            std::vector<int32_t> armed_copy(16), hint_copy(16);
+            for (size_t i = 0; i < 16; ++i) {
+                armed_copy[i] = dist_exp(rng);
+                hint_copy[i] = dist_exp(rng);
+            }
+            armed_buf[(size_t) il].assign(armed_copy.begin(), armed_copy.end());
+            hint_buf[(size_t) il].assign(hint_copy.begin(), hint_copy.end());
+
+            // Test pred_hist reuse (horizon = 2)
+            for (int kb = 0; kb < 2; ++kb) {
+                const int tgt = il + kb + 1;
+                if (tgt >= kLayers) break;
+                auto & h = hist_opt[(size_t) tgt];
+                size_t & hl = hist_len[(size_t) tgt];
+                if (hl < h.size()) {
+                    h[hl].first = il;
+                    h[hl].second.assign(armed_copy.begin(), armed_copy.end());
+                } else {
+                    h.emplace_back(il, armed_copy);
+                }
+                ++hl;
+            }
+            // Consume pred_hist at layer il
+            assert(hist_len[(size_t) il] <= 2);
+            hist_len[(size_t) il] = 0;
+
+            std::vector<int32_t> ref_slots, opt_slots;
+            std::vector<std::pair<int32_t, int32_t>> ref_pending, opt_pending;
+            run_step_fresh(ref[(size_t) il], exps, armed_copy, hint_copy, ref_slots, ref_pending);
+            run_step_scratch(opt[(size_t) il], exps, armed_buf[(size_t) il], hint_buf[(size_t) il], opt_slots, opt_pending);
+
+            // Bit-exact equivalence on every layer & step!
+            assert(ref_slots == opt_slots);
+            assert(ref_pending == opt_pending);
+            assert(ref[(size_t) il].slot_to_expert == opt[(size_t) il].slot_to_expert);
+            assert(ref[(size_t) il].expert_to_slot == opt[(size_t) il].expert_to_slot);
+            assert(ref[(size_t) il].slot_age == opt[(size_t) il].slot_age);
+
+            if (step == 0) {
+                ptr_experts[(size_t) il] = opt[(size_t) il].scratch_experts.data();
+                ptr_slots[(size_t) il]   = opt[(size_t) il].scratch_slots.data();
+                ptr_req[(size_t) il]     = opt[(size_t) il].scratch_requested.data();
+                ptr_pending[(size_t) il] = opt[(size_t) il].scratch_pending.data();
+            } else {
+                // Zero reallocations after step 0 across all 99 subsequent steps!
+                assert(opt[(size_t) il].scratch_experts.data()   == ptr_experts[(size_t) il]);
+                assert(opt[(size_t) il].scratch_slots.data()     == ptr_slots[(size_t) il]);
+                assert(opt[(size_t) il].scratch_requested.data() == ptr_req[(size_t) il]);
+                assert(opt[(size_t) il].scratch_pending.data()   == ptr_pending[(size_t) il]);
+            }
+        }
+    }
+
+    // Verify real llama_moe::slot_manager with non-uniform widths (min=132, max=204, tail=152)
+    // and batched enqueue under a single layer mutex lock.
+    for (int32_t test_c : { 204, 132, 152 }) {
+        std::mutex mtx;
+        llama_moe::slot_manager mgr(mtx, kExperts, test_c + kPrefetch, test_c,
+                                    /*unified=*/true, kPrefetch, /*probation=*/false);
+        // Batched prefetch enqueue under one lock (mirrors arm_refreshed optimization)
+        std::vector<llama_moe::slot_manager::ticket> queued;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (int32_t e = 0; e < 16; ++e) {
+                const auto r = mgr.enqueue(e, {1, 1});
+                assert(r.action == llama_moe::slot_manager::outcome::created);
+                queued.push_back(r.request);
+            }
+            // Re-enqueuing same experts coalesces cleanly
+            for (int32_t e = 0; e < 8; ++e) {
+                const auto r = mgr.enqueue(e, {1, 2});
+                assert(r.action == llama_moe::slot_manager::outcome::coalesced);
+            }
+        }
+        // Claim, load, publish queued prefetch slots
+        for (const auto & q : queued) {
+            std::lock_guard<std::mutex> lk(mtx);
+            const auto claim = mgr.start_queued(q);
+            assert(claim.owner);
+            assert(claim.request.slot >= 0 && claim.request.slot < test_c + kPrefetch);
+            const bool completed = mgr.complete(claim.request);
+            assert(completed);
+        }
+        // Demand step with 7 rows x 8 experts (56 experts) overlapping prefetched set
+        std::vector<int32_t> demand(56);
+        for (int i = 0; i < 56; ++i) demand[(size_t) i] = i;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            mgr.pin_selected(demand.data(), demand.size());
+            std::vector<llama_moe::slot_manager::ticket> to_load;
+            for (int32_t e : demand) {
+                const auto r = mgr.acquire(e, {2, 0});
+                assert(r.request);
+                if (e < 16) {
+                    assert(!r.owner && r.action == llama_moe::slot_manager::outcome::reused);
+                } else if (r.owner) {
+                    to_load.push_back(r.request);
+                }
+            }
+            for (const auto & req : to_load) {
+                const bool completed = mgr.complete(req);
+                assert(completed);
+            }
+            for (int32_t e : demand) {
+                const auto obs = mgr.lookup(e);
+                assert(obs.state == llama_moe::slot_manager::phase::resident);
+                assert(obs.request.slot >= 0 && obs.request.slot < test_c + kPrefetch);
+                mgr.touch(e);
+            }
+            mgr.release_selected();
+        }
+    }
+
+    std::printf("[PASS] test_scratch_reuse_and_slot_manager (40 layers x 100 steps bit-exact, 0 reallocs)\n");
+}
+
+static void test_warm_threads_policy() {
+    using llama_moe::config::resolve_prefill_warm_threads;
+
+    // Automatic selection is bounded by the IO pool, four workers and available jobs.
+    assert(resolve_prefill_warm_threads( 0, 8, 172) == 4);
+    assert(resolve_prefill_warm_threads(-1, 8, 172) == 4);
+    assert(resolve_prefill_warm_threads( 0, 2, 172) == 2);
+    assert(resolve_prefill_warm_threads( 0, 1, 120) == 1);
+    assert(resolve_prefill_warm_threads( 0, 0, 120) == 1);
+    assert(resolve_prefill_warm_threads( 0, 8,   1) == 1);
+    assert(resolve_prefill_warm_threads( 0, 8,   0) == 0);
+    assert(resolve_prefill_warm_threads( 2, 8, 172) == 2);
+    assert(resolve_prefill_warm_threads( 8, 8, 172) == 4);
+    assert(resolve_prefill_warm_threads( 3, 2, 172) == 2);
+    assert(resolve_prefill_warm_threads( 4, 8,   2) == 2);
+    assert(resolve_prefill_warm_threads( 4, 8,   0) == 0);
+}
+
+static void test_model_config_isolation() {
+    using minicpm47::LayerWindows;
+    using minicpm47::prefill_prefetch_all_rows;
+    using nlohmann::json;
+
+    const json defaults = json::object();
+    const json custom = {{"prefill_prefetch_all_rows", 256}, {"layer_windows", "0:180,39:140"}};
+    const json uniform = {{"prefill_prefetch_all_rows", 0}, {"layer_windows", ""}};
+    assert(prefill_prefetch_all_rows(defaults) == 512);
+    assert(prefill_prefetch_all_rows(custom) == 256);
+    assert(prefill_prefetch_all_rows(uniform) == 0);
+
+    // Only the opt-in Qwen4 Q2_K 16 GB single-HTP text profile gets built-in windows.
+    const auto automatic = LayerWindows::from_config(defaults);
+    assert(automatic.resolve(true, -1, false, 172, 16, 1, true) == kExpectedQwen4LayerWindows);
+    assert(automatic.resolve(true, -1, false, 172, 16, 2, true).empty());
+    assert(automatic.resolve(true, -1, false, 156, 12, 1, true).empty());
+    assert(automatic.resolve(true, 160, false, 160, 16, 1, true).empty());
+    assert(automatic.resolve(true, -1, true, 172, 16, 1, true).empty());
+    assert(automatic.resolve(true, -1, false, 172, 16, 1, false).empty());
+    assert(automatic.resolve(false, -1, false, 112, 8, 1, true).empty());
+    assert(automatic.resolve(false, -1, false, 80, 8, 1, true).empty());
+    assert(automatic.resolve(false, -1, false, 172, 16, 1, true).empty());
+    assert(LayerWindows::from_config(uniform).resolve(true, -1, false, 172, 16, 1, true).empty());
+    assert(LayerWindows::from_config(custom).resolve(true, -1, false, 172, 16, 1, true) == "0:180,39:140");
+
+    // Sequential model loads in this process must replace both environment values.
+    auto load = [](const json & config, bool qwen4, bool paging = false) {
+        const auto windows = LayerWindows::from_config(config);
+        const auto widths = windows.resolve(qwen4, -1, false, 172, 16, 1, true);
+        minicpm47::apply_layer_windows(widths, paging);
+        minicpm47::apply_prefetch_all_rows(prefill_prefetch_all_rows(config));
+        return windows.custom();
+    };
+    auto expect = [](const char * rows, const char * widths) {
+        const char * actual_rows = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+        const char * actual_widths = std::getenv("LLAMA_MOE_LAYER_WINDOWS");
+        assert(actual_rows && std::strcmp(actual_rows, rows) == 0);
+        assert(widths ? actual_widths && std::strcmp(actual_widths, widths) == 0 : !actual_widths);
+    };
+
+    const bool builtin_is_custom = load(defaults, true);
+    assert(!builtin_is_custom);
+    expect("512", kExpectedQwen4LayerWindows);
+    minicpm47::reset_vision_layer_windows(builtin_is_custom);
+    expect("512", nullptr);
+    const bool overridden = load(custom, true);
+    assert(overridden);
+    expect("256", "0:180,39:140");
+    minicpm47::reset_vision_layer_windows(overridden);
+    expect("256", "0:180,39:140");
+    const bool explicit_uniform = load(uniform, true);
+    assert(!explicit_uniform);
+    expect("0", nullptr);
+    load(custom, true);
+    load(defaults, false);
+    expect("512", nullptr);
+    load(custom, true);
+    expect("256", "0:180,39:140");
+    load(custom, true, true);
+    expect("256", nullptr);
+    load(defaults, true);
+    expect("512", kExpectedQwen4LayerWindows);
+}
+
+static void test_prefill_prefetch_all_rows_policy() {
+    using llama_moe::config::default_prefill_prefetch_all_rows;
+    using llama_moe::config::parse_prefill_prefetch_all_rows;
+    using llama_moe::config::prefill_prefetch_all_rows_threshold;
+    using llama_moe::config::should_prefill_prefetch_all;
+
+    static_assert(minicpm47::default_prefill_prefetch_all_rows == default_prefill_prefetch_all_rows,
+                  "app and runtime prefill_prefetch_all_rows defaults must stay in sync");
+
+    assert(parse_prefill_prefetch_all_rows(nullptr) == 512);
+    assert(parse_prefill_prefetch_all_rows("") == 512);
+    assert(parse_prefill_prefetch_all_rows("512") == 512);
+    assert(parse_prefill_prefetch_all_rows("256") == 256);
+    assert(parse_prefill_prefetch_all_rows("0") == 0);
+    assert(parse_prefill_prefetch_all_rows("-1") == -1);
+    assert(parse_prefill_prefetch_all_rows("abc") == 0);
+
+    // Default 512 boundary: 511 stays router-guided, 512 and 513 prefetch all experts.
+    assert(!should_prefill_prefetch_all(511, 512));
+    assert(should_prefill_prefetch_all(512, 512));
+    assert(should_prefill_prefetch_all(513, 512));
+    // Non-positive thresholds or row counts disable prefetch-all.
+    assert(!should_prefill_prefetch_all(512, 0));
+    assert(!should_prefill_prefetch_all(1024, 0));
+    assert(!should_prefill_prefetch_all(1024, -1));
+    assert(!should_prefill_prefetch_all(0, 512));
+    assert(!should_prefill_prefetch_all(-1, 512));
+
+    // Round-trip through the Android runtime env setter.
+    unsetenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+    assert(prefill_prefetch_all_rows_threshold() == 512);
+    minicpm47::apply_prefetch_all_rows(256);
+    assert(prefill_prefetch_all_rows_threshold() == 256);
+    assert(!should_prefill_prefetch_all(255, prefill_prefetch_all_rows_threshold()));
+    assert(should_prefill_prefetch_all(256, prefill_prefetch_all_rows_threshold()));
+    minicpm47::apply_prefetch_all_rows(0);
+    assert(prefill_prefetch_all_rows_threshold() == 0);
+    assert(!should_prefill_prefetch_all(512, prefill_prefetch_all_rows_threshold()));
+    minicpm47::apply_prefetch_all_rows(512);
+    assert(prefill_prefetch_all_rows_threshold() == 512);
+
+    std::printf("[PASS] test_prefill_prefetch_all_rows_policy (511/512/513 & disable boundaries)\n");
+}
+
+static void test_expand_predicted_experts_b08() {
+    using llama_moe::config::expand_predicted_experts;
+
+    std::vector<int32_t> pred;
+    std::vector<uint8_t> seen;
+
+    // Single-row input MUST retain duplicates in rank order and drop out-of-range ids,
+    // without touching/allocating `seen`.
+    const std::vector<int32_t> single_row = { 99, 5, 3, 5, -1, 16, 3, 7 };
+    expand_predicted_experts(single_row.data(), /*rows=*/1, /*ranks_total=*/8,
+                             /*kb=*/0, /*width=*/8, /*n_expert=*/16, pred, seen);
+    assert((pred == std::vector<int32_t>{ 5, 3, 5, 3, 7 }));
+    assert(seen.empty());
+
+    // Multi-row input interleaves by rank across rows, deduplicates, preserves order,
+    // and respects `kb` slice offset.
+    // Layout: [ranks_total=6, rows=3], horizon=2 -> width=3.
+    // kb=1 uses columns 3, 4, 5 for each row:
+    //   row 0: [10, 2, 7]
+    //   row 1: [2, 10, -1]
+    //   row 2: [5, 16, 7]
+    // Expected rank-major deduplicated order:
+    //   rank 0: 10 (r0), 2 (r1), 5 (r2)
+    //   rank 1: 2 (dup), 10 (dup), 16 (oob)
+    //   rank 2: 7 (r0), -1 (oob), 7 (dup)
+    // -> { 10, 2, 5, 7 }
+    const std::vector<int32_t> multi_row = {
+        0, 0, 0,  10,  2,  7,
+        0, 0, 0,   2, 10, -1,
+        0, 0, 0,   5, 16,  7,
+    };
+    expand_predicted_experts(multi_row.data(), /*rows=*/3, /*ranks_total=*/6,
+                             /*kb=*/1, /*width=*/3, /*n_expert=*/16, pred, seen);
+    assert((pred == std::vector<int32_t>{ 10, 2, 5, 7 }));
+
+    // Steady-state zero-reallocation invariant across repeated calls.
+    const size_t pred_cap_0 = pred.capacity();
+    const size_t seen_cap_0 = seen.capacity();
+    for (int step = 0; step < 100; ++step) {
+        expand_predicted_experts(multi_row.data(), 3, 6, 1, 3, 16, pred, seen);
+        assert((pred == std::vector<int32_t>{ 10, 2, 5, 7 }));
+        assert(pred.capacity() == pred_cap_0);
+        assert(seen.capacity() == seen_cap_0);
+    }
+
+    // Empty / invalid / out-of-slice inputs clear pred cleanly without OOB reads.
+    expand_predicted_experts(nullptr, 1, 4, 0, 4, 16, pred, seen);
+    assert(pred.empty());
+    expand_predicted_experts(multi_row.data(), 3, 6, /*kb=*/2, /*width=*/3, 16, pred, seen);
+    assert(pred.empty());
+    expand_predicted_experts(multi_row.data(), 1, 6, /*kb=*/0, /*width=*/7, 16, pred, seen);
+    assert(pred.empty());
+
+    std::printf("[PASS] test_expand_predicted_experts_b08 (single-row dupes, multi-row dedup, 0 steady-state allocs)\n");
+}
+
+static void test_layer_resize_validation_b09() {
+    using llama_moe::config::classify_resize_failure_recovery;
+    using llama_moe::config::layer_resize_status;
+    using llama_moe::config::resize_failure_recovery;
+    using llama_moe::config::validate_layer_resize_widths;
+
+    const std::vector<uint8_t> enabled = { 1, 0, 1, 1 };
+
+    // Size mismatch rejected.
+    {
+        const auto p = validate_layer_resize_widths({ 16, 16 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::err_size_mismatch);
+    }
+    // Negative width on enabled layer rejected; negative/zero on disabled layer ignored.
+    {
+        const auto p = validate_layer_resize_widths({ 16, -99, -4, 32 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::err_negative);
+        assert(p.bad_layer == 2 && p.bad_width == -4);
+    }
+    // Mixed zero and non-zero on enabled layers rejected.
+    {
+        const auto p = validate_layer_resize_widths({ 16, 0, 0, 32 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::err_mixed_zero);
+    }
+    // All-zero enabled layers -> ok_bank_only (disabled layer value ignored).
+    {
+        const auto p = validate_layer_resize_widths({ 0, 999, 0, 0 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::ok_bank_only);
+    }
+    // Positive widths clamped to [min_width, max_width] with exact max_w; disabled stays 0.
+    {
+        const auto p = validate_layer_resize_widths({ 3, -5, 160, 2048 }, enabled, 8, 1024);
+        assert(p.status == layer_resize_status::ok_positive);
+        assert((p.clamped == std::vector<int32_t>{ 8, 0, 160, 1024 }));
+        assert(p.max_w == 1024);
+    }
+    // Failure recovery policy: atomic local replacement keeps old window; full rebuild falls back to bank.
+    assert(classify_resize_failure_recovery(/*allow_atomic=*/true) == resize_failure_recovery::keep_old_window);
+    assert(classify_resize_failure_recovery(/*allow_atomic=*/false) == resize_failure_recovery::fallback_shared_bank);
+
+    std::printf("[PASS] test_layer_resize_validation_b09 (validation, clamping, atomic/bank recovery)\n");
+}
+
+static void test_speculative_defaults_policy() {
+    using minicpm47::DraftDefaultsInput;
+    using minicpm47::default_draft_n_max;
+    using minicpm47::default_draft_p_min;
+    using minicpm47::resolve_draft_p_min;
+
+    // Qwen4 DFlash2: Q2_K -> n_max=5 (narrow window 1..64 enables cum_p_sel 0.20);
+    // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
+    {
+        DraftDefaultsInput in{};
+        in.is_dflash = true;
+        in.qwen4 = true;
+        in.is_q2k_layer = true;
+        assert(default_draft_n_max(in) == 5);
+        in.cache_slots = 172;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 65;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 64;
+        assert(default_draft_p_min(in) == 0.20f);
+        in.cache_slots = 40;
+        assert(default_draft_p_min(in) == 0.20f);
+        in.cache_slots = 0;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = -1;
+        assert(default_draft_p_min(in) == 0.0f);
+
+        in.is_q2k_layer = false;
+        assert(default_draft_n_max(in) == 3);
+        in.cache_slots = 141;
+        assert(default_draft_p_min(in) == 0.0f);
+        in.cache_slots = 140;
+        assert(default_draft_p_min(in) == 0.30f);
+        in.cache_slots = 120;
+        assert(default_draft_p_min(in) == 0.30f);
+        in.cache_slots = 40;
+        assert(default_draft_p_min(in) == 0.30f);
+        in.cache_slots = 0;
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Qwen3.5 DSpark (qwen35-les-hexagon.gguf): n_max=5 + p_min=0.35 on both full and narrow windows.
+    {
+        DraftDefaultsInput in{};
+        in.is_dspark = true;
+        in.qwen35 = true;
+        in.cache_slots = 160;
+        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_p_min(in) == 0.35f);
+        in.cache_slots = 40;
+        assert(default_draft_p_min(in) == 0.35f);
+    }
+
+    // Qwen3.5 legacy DFlash: n_max=5, p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.is_dflash = true;
+        in.qwen35 = true;
+        in.cache_slots = 40;
+        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Sage-A1.5 DSpark: n_max=5, p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.is_dspark = true;
+        in.sage = true;
+        in.cache_slots = 160;
+        assert(default_draft_n_max(in) == 5);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // MiniCPM-V-4.7 DSpark (even though its expert arch is qwen35moe, filename is neither
+    // qwen35-les-hexagon.gguf nor sage-a1.5-les-hexagon.gguf): retains fallback n_max=3 and p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.is_dspark = true;
+        in.cache_slots = 40;
+        assert(default_draft_n_max(in) == 3);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Non-DFlash / non-DSpark spec types (EAGLE3 / MTP): fallback n_max and p_min=0.0.
+    {
+        DraftDefaultsInput in{};
+        in.qwen35 = true;
+        in.cache_slots = 40;
+        assert(default_draft_n_max(in) == 3);
+        assert(default_draft_p_min(in) == 0.0f);
+    }
+
+    // Explicit cfg_draft_p_min (including 0.0f) overrides auto_p_min; negative falls back to auto.
+    assert(resolve_draft_p_min(-1.0f, 0.35f) == 0.35f);
+    assert(resolve_draft_p_min(0.0f, 0.35f) == 0.0f);
+    assert(resolve_draft_p_min(0.45f, 0.35f) == 0.45f);
+    assert(resolve_draft_p_min(1.5f, 0.20f) == 0.20f);
+
+    std::printf("[PASS] test_speculative_defaults_policy (Qwen4/Qwen3.5/Sage/MiniCPM n_max & p_min)\n");
+}
+
+static void test_chunk_paging_htp_policy() {
+    using minicpm47::supports_chunk_paging;
+
+    assert(supports_chunk_paging(true, 1));
+    assert(supports_chunk_paging(true, 0));
+    assert(!supports_chunk_paging(true, 2));
+    assert(!supports_chunk_paging(false, 1));
+    assert(!supports_chunk_paging(false, 2));
+
+    std::printf("[PASS] test_chunk_paging_htp_policy (single vs dual HTP chunk_paging guard)\n");
+}
+
+static void test_select_preferred_draft_policy() {
+    using minicpm47::select_preferred_draft;
+
+    // Empty / non-draft files return empty
+    assert(select_preferred_draft({}).empty());
+    assert(select_preferred_draft({"qwen4-les-hexagon.gguf", "mmproj-Qwen4-f16.gguf", "dflash.txt"}).empty());
+
+    // DFlash2 Q8_0 vs Q4_0 (including selQ8-Q4_0 containing both Q8 and Q4_0): Q4_0 wins regardless of order
+    const std::string q8 = "Qwen4-35B-A3B-Dflash2-Q8_0.gguf";
+    const std::string q4 = "Qwen4-35B-A3B-Dflash2-Q4_0.gguf";
+    const std::string q4_selq8 = "Qwen4-35B-A3B-Dflash2-m2v14-q2k-selQ8-Q4_0.gguf";
+    assert(select_preferred_draft({q8, q4}) == q4);
+    assert(select_preferred_draft({q4, q8}) == q4);
+    assert(select_preferred_draft({q8, q4_selq8}) == q4_selq8);
+    assert(select_preferred_draft({q4_selq8, q8}) == q4_selq8);
+    assert(select_preferred_draft({q8}) == q8);
+
+    // DSpark beats DFlash regardless of quant or order; q4km beats q8_0 within DSpark
+    const std::string ds_q8 = "dspark-Qwen3.5-35B-A3B-Q8_0.gguf";
+    const std::string ds_q4 = "dspark-Qwen3.5-35B-A3B-Q4_0.gguf";
+    const std::string ds_q4km = "dspark-MiniCPM-V-4_7-q2k-q4km.gguf";
+    const std::string ds_mc_q8 = "dspark-MiniCPM-V-4_7-q8_0.gguf";
+    const std::string df_q4 = "Qwen3.5-35B-A3B-DFlash-Q4_0.gguf";
+    assert(select_preferred_draft({df_q4, ds_q8}) == ds_q8);
+    assert(select_preferred_draft({ds_q8, df_q4}) == ds_q8);
+    assert(select_preferred_draft({ds_q8, ds_q4, df_q4}) == ds_q4);
+    assert(select_preferred_draft({df_q4, ds_q4, ds_q8}) == ds_q4);
+    assert(select_preferred_draft({ds_mc_q8, ds_q4km}) == ds_q4km);
+    assert(select_preferred_draft({ds_q4km, ds_mc_q8}) == ds_q4km);
+
+    // Lexicographical tie-breaker within equal rank
+    assert(select_preferred_draft({"b-Dflash2-Q4_0.gguf", "a-Dflash2-Q4_0.gguf"}) == "a-Dflash2-Q4_0.gguf");
+    assert(select_preferred_draft({"a-Dflash2-Q4_0.gguf", "b-Dflash2-Q4_0.gguf"}) == "a-Dflash2-Q4_0.gguf");
+
+    std::printf("[PASS] test_select_preferred_draft_policy (deterministic DSpark/DFlash Q4_0 > Q8_0)\n");
+}
+
+static void test_adaptive_speculative_controller() {
+    // 1. Disabled mode passes through static cap and p_min without extension gating.
+    {
+        common_speculative_adaptive_config cfg{};
+        cfg.enabled = false;
+        cfg.n_base = 5;
+        cfg.n_max_cap = 5;
+        cfg.p_min_base = 0.20f;
+        common_speculative_adaptive_state st{};
+        st.reset(cfg);
+        auto p = st.plan_step(cfg, -1, -1.0f, 160);
+        assert(p.n_max == 5);
+        assert(p.p_min == 0.20f);
+        assert(p.p_min_ext == 0.0f);
+        auto p2 = st.plan_step(cfg, 2, 0.35f, 48);
+        assert(p2.n_max == 2);
+        assert(p2.p_min == 0.35f);
+    }
+
+    // 2. Qwen4 Q3_K adaptive expansion on high-confidence streaks (3 -> 4 -> 5 -> 6)
+    //    and contraction on prose (6 -> ... -> 2) with low-conf p_min activation.
+    {
+        common_speculative_adaptive_config cfg{};
+        cfg.enabled = true;
+        cfg.n_base = 3;
+        cfg.n_min_adapt = 2;
+        cfg.n_max_cap = 6;
+        cfg.p_min_base = 0.30f;
+        cfg.p_min_low = 0.35f;
+        cfg.p_min_ext = 0.30f;
+        common_speculative_adaptive_state st{};
+        st.reset(cfg);
+        assert(st.n_cur == 3);
+
+        // High-confidence full-accept streak expands smoothly up to cap=6
+        for (int step = 0; step < 8; ++step) {
+            auto p = st.plan_step(cfg, -1, -1.0f, 160);
+            st.on_verified(p.n_max);
+            st.on_accept(cfg, p.n_max, p.n_max);
+        }
+        assert(st.n_cur == 6);
+        auto expanded = st.plan_step(cfg, -1, -1.0f, 160);
+        assert(expanded.n_max == 6);
+        assert(expanded.n_base_pos == 3);
+        assert(expanded.p_min_ext == 0.30f);
+
+        // Full-budget Q3_K window W=92 (not pressure-shrunk) stays uncapped at n_max=6
+        auto full92 = st.plan_step(cfg, -1, -1.0f, 92, /*window_pressure_shrunk=*/false);
+        assert(full92.n_max == 6);
+
+        // Shrunk elastic window W <= 96 under pressure caps step to <= 3 (and tight W <= 64 always caps to <= 2)
+        auto shrunk96 = st.plan_step(cfg, -1, -1.0f, 96, /*window_pressure_shrunk=*/true);
+        assert(shrunk96.n_max == 3);
+        assert(shrunk96.p_min >= 0.30f);
+        auto shrunk64 = st.plan_step(cfg, -1, -1.0f, 64, /*window_pressure_shrunk=*/false);
+        assert(shrunk64.n_max == 2);
+        assert(shrunk64.p_min >= 0.35f);
+
+        // Caller truncation near context/EOS limit is always respected
+        auto eof_cap = st.plan_step(cfg, 1, -1.0f, 160);
+        assert(eof_cap.n_max == 1);
+
+        // Single isolated miss during a high-acceptance code streak must NOT contract n_cur
+        st.on_accept(cfg, 6, 1);
+        assert(st.n_cur == 6);
+
+        // Low-acceptance prose streak contracts to floor and activates p_min_low
+        for (int step = 0; step < 12; ++step) {
+            auto p = st.plan_step(cfg, -1, -1.0f, 160);
+            st.on_verified(p.n_max);
+            st.on_accept(cfg, p.n_max, 0);
+        }
+        assert(st.n_cur == cfg.n_min_adapt);
+        auto contracted = st.plan_step(cfg, -1, -1.0f, 160);
+        assert(contracted.n_max == cfg.n_min_adapt);
+        assert(contracted.p_min == 0.35f);
+        assert(contracted.p_min_ext == 0.0f);
+
+        // Reset restores initial state cleanly across requests
+        st.reset(cfg);
+        assert(st.n_cur == 3);
+        assert(st.hi_streak == 0 && st.lo_streak == 0);
+    }
+
+    // 3. Qwen4 Q2_K extension threshold p_min_ext only activates above n_base=5
+    {
+        common_speculative_adaptive_config cfg{};
+        cfg.enabled = true;
+        cfg.n_base = 5;
+        cfg.n_min_adapt = 2;
+        cfg.n_max_cap = 6;
+        cfg.p_min_base = 0.0f;
+        cfg.p_min_low = 0.25f;
+        cfg.p_min_ext = 0.40f;
+        common_speculative_adaptive_state st{};
+        st.reset(cfg);
+        auto base_p = st.plan_step(cfg, -1, -1.0f, 172);
+        assert(base_p.n_max == 5);
+        assert(base_p.p_min == 0.0f);
+        assert(base_p.p_min_ext == 0.0f);
+
+        // 2 consecutive high-acceptance steps expand 5 -> 6 with p_min_ext = 0.40
+        st.on_accept(cfg, 5, 5);
+        st.on_accept(cfg, 5, 5);
+        assert(st.n_cur == 6);
+        auto ext_p = st.plan_step(cfg, -1, -1.0f, 172);
+        assert(ext_p.n_max == 6);
+        assert(ext_p.n_base_pos == 5);
+        assert(ext_p.p_min == 0.0f);
+        assert(ext_p.p_min_ext == 0.40f);
+    }
+
+    // 4. Adaptive defaults policy helper in minicpm47_moe_config.h
+    {
+        using namespace minicpm47;
+        DraftDefaultsInput q4q2{};
+        q4q2.is_dflash = true; q4q2.qwen4 = true; q4q2.is_q2k_layer = true;
+        assert(!default_adaptive_draft_enabled(q4q2));
+        assert(default_adaptive_draft_n_max_cap(q4q2, 10200) == 6);
+        assert(default_adaptive_draft_n_max_cap(q4q2, 7200) == 5);
+        assert(default_adaptive_draft_p_min_ext(q4q2) == 0.55f);
+
+        DraftDefaultsInput q4q3{};
+        q4q3.is_dflash = true; q4q3.qwen4 = true; q4q3.is_q2k_layer = false;
+        assert(default_adaptive_draft_enabled(q4q3));
+        assert(default_adaptive_draft_n_base(q4q3, 10200) == 5);
+        assert(default_adaptive_draft_n_base(q4q3, 7200) == 3);
+        assert(default_adaptive_draft_n_max_cap(q4q3, 10200) == 6);
+        assert(default_adaptive_draft_n_max_cap(q4q3, 7200) == 3);
+        assert(default_adaptive_draft_p_min_ext(q4q3) == 0.25f);
+
+        DraftDefaultsInput q35{};
+        q35.is_dspark = true; q35.qwen35 = true;
+        assert(default_adaptive_draft_enabled(q35));
+        assert(default_adaptive_draft_n_max_cap(q35, 10200) == 7);
+        assert(default_adaptive_draft_n_max_cap(q35, 7200) == 5);
+        assert(default_adaptive_draft_p_min_ext(q35) == 0.45f);
+
+        DraftDefaultsInput mc{};
+        mc.is_dspark = true;
+        assert(!default_adaptive_draft_enabled(mc));
+        assert(default_adaptive_draft_n_max_cap(mc, 10200) == 3);
+
+        // Shared Prefill/Decode pool eligibility gate (Design A+)
+        assert(supports_shared_pf_dec_pool(/*chunk_paging=*/true, /*low_vmem=*/false,
+                                           /*baseless_pool=*/false, /*arch_elastic=*/true, /*n_htp=*/1));
+        assert(!supports_shared_pf_dec_pool(/*chunk_paging=*/false, false, false, true, 1));
+        assert(!supports_shared_pf_dec_pool(true, /*low_vmem=*/true, false, true, 1));
+        assert(!supports_shared_pf_dec_pool(true, false, /*baseless_pool=*/true, true, 1));
+        assert(!supports_shared_pf_dec_pool(true, false, false, /*arch_elastic=*/false, 1));
+        assert(!supports_shared_pf_dec_pool(true, false, false, true, /*n_htp=*/2));
+    }
+
+    std::printf("[PASS] test_adaptive_speculative_controller (expansion, contraction, shrunk W<=96, p_min_ext)\n");
+}
+
+static void test_slot_manager_spec_demote() {
+    for (bool pf_probation : {false, true}) {
+        std::mutex mtx;
+        llama_moe::slot_manager mgr(mtx, /*experts=*/16, /*count=*/3, /*cache=*/3,
+                                    /*unified=*/true, /*pf_limit=*/3, pf_probation);
+        std::unique_lock<std::mutex> lk(mtx);
+
+        // Load hot experts 1 and 2, then speculative-rejected expert 9 (newest by age!)
+        for (int32_t e : {1, 2, 9}) {
+            auto r = mgr.acquire(e, {1, 0});
+            assert(r.owner);
+            assert(mgr.complete(r.request));
+        }
+        // Expert 9 is newest (age=3), expert 1 is oldest (age=1).
+        // Demote rejected expert 9: next demand miss MUST evict 9, NOT hot expert 1!
+        assert(mgr.demote(9));
+        auto r4 = mgr.acquire(4, {2, 0});
+        assert(r4.owner);
+        assert(r4.victim.expert == 9);
+        assert(mgr.complete(r4.request));
+        assert(mgr.resident_slot(1) >= 0);
+        assert(mgr.resident_slot(2) >= 0);
+        assert(mgr.resident_slot(9) < 0);
+
+        // Pinned and persistent experts must NOT be demoted.
+        mgr.pin(1);
+        assert(!mgr.demote(1));
+        mgr.unpin(1);
+        mgr.set_persistent(2, true);
+        assert(!mgr.demote(2));
+        mgr.set_persistent(2, false);
+
+        // Re-touching a demoted expert promotes it back ahead of older entries.
+        assert(mgr.demote(4));
+        mgr.touch(4);
+        auto r5 = mgr.acquire(5, {3, 0});
+        assert(r5.owner);
+        assert(r5.victim.expert == 1); // oldest hot expert, NOT re-touched 4
+        assert(mgr.complete(r5.request));
+    }
+    std::printf("[PASS] test_slot_manager_spec_demote (probation & LRU demotion, pin/persistent guards)\n");
+}
+
+static void test_prefill_dec_ram_hit_unmanaged_p0() {
+    constexpr int32_t kExperts    = 32;
+    constexpr int32_t kChunks     = 4;
+    constexpr int32_t kChunkSlots = 4;
+    constexpr int32_t kWindow     = kChunks * kChunkSlots; // 16
+    constexpr size_t  kBytesPerEx = 64;
+
+    // Ground-truth SSD weights: distinct non-poison byte pattern per expert.
+    std::vector<uint8_t> ssd_weights((size_t) kExperts * kBytesPerEx);
+    for (int32_t e = 0; e < kExperts; ++e) {
+        std::memset(ssd_weights.data() + (size_t) e * kBytesPerEx,
+                    (int) (0x10 + (e & 0x7F)), kBytesPerEx);
+    }
+
+    auto make_base_ctx = [](const llama_moe::slot_manager * mgr) {
+        llama_moe::prefill_dec_ram_hit_context ctx;
+        ctx.enabled              = true;
+        ctx.window_mode          = false;
+        ctx.dec_overlaps_prefill = false;
+        ctx.slab_released        = false;
+        ctx.has_dec_bindings     = true;
+        ctx.bindings_match       = true;
+        ctx.shared_binding_base  = false;
+        ctx.has_k8_split         = false;
+        ctx.feature_enabled      = true;
+        ctx.manager              = mgr;
+        return ctx;
+    };
+
+    // 1. Unmanaged cold-start sync prefill + chunk_paging=1 (`manager == nullptr`,
+    //    e.g. LLAMA_MOE_EXPERT_READY=0 or LLAMA_MOE_GLOBAL_POOL=1).
+    //    Sync prefill populates `expert_to_slot[e] = bank_slot` BEFORE calling
+    //    `install_pending()`. With `manager == nullptr`, the old fallback read
+    //    `expert_to_slot` as a decode slot and copied uninitialized poison bytes.
+    {
+        std::vector<uint8_t> dec_window((size_t) kWindow * kBytesPerEx, 0xDE); // uninitialized poison
+        std::vector<uint8_t> prefill_bank((size_t) kExperts * kBytesPerEx, 0x00);
+        std::vector<int32_t> expert_to_slot((size_t) kExperts, -1);
+
+        const std::vector<int32_t> batch_experts = { 3, 7, 12, 19, 25, 30 };
+        struct pending_item { int32_t expert; int32_t bank_slot; };
+        std::vector<pending_item> pending;
+        for (size_t i = 0; i < batch_experts.size(); ++i) {
+            const int32_t e = batch_experts[i];
+            const int32_t bank_slot = (int32_t) i; // 0..5, all < kWindow!
+            // Exact sync-prefill ordering in llama-moe-slot.cpp: expert_to_slot is
+            // written with the prefill bank slot BEFORE install_pending() runs.
+            expert_to_slot[(size_t) e] = bank_slot;
+            pending.push_back({ e, bank_slot });
+        }
+
+        // Confirm the legacy bug condition: every pending expert has a non-negative
+        // `expert_to_slot[e]` that falls inside [0, kWindow) despite cold decode RAM.
+        for (const auto & item : pending) {
+            assert(expert_to_slot[(size_t) item.expert] >= 0);
+            assert(expert_to_slot[(size_t) item.expert] < kWindow);
+        }
+
+        const auto unmanaged_ctx = make_base_ctx(nullptr);
+        assert(!llama_moe::prefill_dec_ram_hit_eligible(unmanaged_ctx));
+
+        int dec_ram_hits = 0;
+        int ssd_reads = 0;
+        for (const auto & item : pending) {
+            const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                unmanaged_ctx, item.expert, [](int32_t) { return true; });
+            if (src_slot >= 0) {
+                ++dec_ram_hits;
+                std::memcpy(prefill_bank.data() + (size_t) item.bank_slot * kBytesPerEx,
+                            dec_window.data() + (size_t) src_slot * kBytesPerEx,
+                            kBytesPerEx);
+            } else {
+                ++ssd_reads;
+                std::memcpy(prefill_bank.data() + (size_t) item.bank_slot * kBytesPerEx,
+                            ssd_weights.data() + (size_t) item.expert * kBytesPerEx,
+                            kBytesPerEx);
+            }
+        }
+        assert(dec_ram_hits == 0);
+        assert(ssd_reads == (int) pending.size());
+        for (const auto & item : pending) {
+            assert(std::memcmp(prefill_bank.data() + (size_t) item.bank_slot * kBytesPerEx,
+                               ssd_weights.data() + (size_t) item.expert * kBytesPerEx,
+                               kBytesPerEx) == 0);
+        }
+    }
+
+    // 2. Managed decode window (`manager != nullptr`, LLAMA_MOE_EXPERT_READY=1):
+    //    Resident decode experts MUST still hit `dec_ram_hit` at 100% speed even
+    //    when `expert_to_slot` holds unrelated prefill bank indices, while loading,
+    //    queued, absent, out-of-range, unbacked, and reset slots MUST miss cleanly.
+    {
+        std::mutex mtx;
+        llama_moe::slot_manager mgr(mtx, kExperts, kWindow, kWindow, /*unified=*/true);
+        std::unique_lock<std::mutex> lk(mtx);
+
+        // Simulate chunk_paging: chunks 0..2 backed (slots 0..11), chunk 3 unbacked (12..15).
+        uint8_t k8_missing = (uint8_t) (1u << 3);
+        mgr.set_slot_backed_range(3 * kChunkSlots, 4 * kChunkSlots, false);
+        auto window_slot_backed = [&](int32_t slot) {
+            const int32_t g = slot / kChunkSlots;
+            return slot >= 0 && g >= 0 && g < kChunks && !(k8_missing & (1u << g));
+        };
+
+        std::vector<uint8_t> dec_window((size_t) kWindow * kBytesPerEx, 0xDE);
+        std::vector<uint8_t> prefill_bank((size_t) kExperts * kBytesPerEx, 0x00);
+
+        // Install 3 resident experts into the managed decode window (and copy their true weights).
+        const std::vector<int32_t> resident_experts = { 5, 11, 23 };
+        std::vector<int32_t> expected_dec_slot((size_t) kExperts, -1);
+        for (int32_t e : resident_experts) {
+            auto r = mgr.acquire(e, {1, 0}, llama_moe::slot_manager::origin::prewarm, true);
+            assert(r.owner && r.request.slot >= 0);
+            std::memcpy(dec_window.data() + (size_t) r.request.slot * kBytesPerEx,
+                        ssd_weights.data() + (size_t) e * kBytesPerEx,
+                        kBytesPerEx);
+            assert(mgr.complete(r.request));
+            expected_dec_slot[(size_t) e] = r.request.slot;
+        }
+        // Expert 7 is still loading (not ready!), expert 9 is only queued.
+        auto r_loading = mgr.acquire(7, {2, 0});
+        assert(r_loading.owner);
+        auto r_queued = mgr.enqueue(9, {2, 0});
+        assert(r_queued.action == llama_moe::slot_manager::outcome::created);
+
+        const auto managed_ctx = make_base_ctx(&mgr);
+        assert(llama_moe::prefill_dec_ram_hit_eligible(managed_ctx));
+
+        // Guard flags must each disable eligibility independently.
+        {
+            auto c = managed_ctx; c.enabled = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.window_mode = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.dec_overlaps_prefill = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.slab_released = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.has_dec_bindings = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.shared_binding_base = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.has_k8_split = true;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.feature_enabled = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+            c = managed_ctx; c.bindings_match = false;
+            assert(!llama_moe::prefill_dec_ram_hit_eligible(c));
+        }
+
+        // Out-of-range expert IDs must return -1 without throwing.
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, -1, window_slot_backed) == -1);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, kExperts, window_slot_backed) == -1);
+        // Non-resident states (loading, queued, absent) must miss.
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 7, window_slot_backed) == -1);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 9, window_slot_backed) == -1);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 2, window_slot_backed) == -1);
+
+        // Run a prefill batch containing resident (5, 11, 23) + non-resident (7, 9, 2)
+        // with prefill bank slots deliberately differing from decode slots.
+        const std::vector<int32_t> batch = { 2, 5, 7, 9, 11, 23 };
+        int dec_ram_hits = 0;
+        int ssd_reads = 0;
+        for (size_t bi = 0; bi < batch.size(); ++bi) {
+            const int32_t e = batch[bi];
+            const int32_t bank_slot = (int32_t) (kExperts - 1 - bi);
+            const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                managed_ctx, e, window_slot_backed);
+            if (src_slot >= 0) {
+                assert(src_slot == expected_dec_slot[(size_t) e]);
+                ++dec_ram_hits;
+                std::memcpy(prefill_bank.data() + (size_t) bank_slot * kBytesPerEx,
+                            dec_window.data() + (size_t) src_slot * kBytesPerEx,
+                            kBytesPerEx);
+            } else {
+                ++ssd_reads;
+                std::memcpy(prefill_bank.data() + (size_t) bank_slot * kBytesPerEx,
+                            ssd_weights.data() + (size_t) e * kBytesPerEx,
+                            kBytesPerEx);
+            }
+            assert(std::memcmp(prefill_bank.data() + (size_t) bank_slot * kBytesPerEx,
+                               ssd_weights.data() + (size_t) e * kBytesPerEx,
+                               kBytesPerEx) == 0);
+        }
+        assert(dec_ram_hits == 3);
+        assert(ssd_reads == 3);
+
+        // Layer-level unbacked mask (`window_slot_backed` == false) must block RAM hits
+        // even before manager unback runs (belt-and-suspenders guard).
+        const int32_t chunk_of_5 = expected_dec_slot[5] / kChunkSlots;
+        k8_missing |= (uint8_t) (1u << chunk_of_5);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 5, window_slot_backed) == -1);
+        k8_missing &= (uint8_t) ~(1u << chunk_of_5);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 5, window_slot_backed) == expected_dec_slot[5]);
+
+        // Unbacking the chunk in `slot_manager` evicts residents -> must miss.
+        assert(mgr.fail(r_loading.request, {})); // clear loading writer before unback/reset
+        mgr.set_slot_backed_range(chunk_of_5 * kChunkSlots, (chunk_of_5 + 1) * kChunkSlots, false);
+        assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, 5, [](int32_t) { return true; }) == -1);
+
+        // After reset_binding() (e.g. park/unpark), all remaining experts must miss.
+        mgr.reset_binding();
+        for (int32_t e : resident_experts) {
+            assert(llama_moe::resolve_prefill_dec_ram_hit_slot(managed_ctx, e, [](int32_t) { return true; }) == -1);
+        }
+    }
+
+    std::printf("[PASS] test_prefill_dec_ram_hit_unmanaged_p0 (unmanaged=0 hits, managed=100%% hits, chunk-unback/reset safe)\n");
+}
+
+} // namespace
+
+int main() {
+    test_nonuniform_windows_and_phase_reuse_geometry();
+    test_scratch_reuse_and_slot_manager();
+    test_warm_threads_policy();
+    test_model_config_isolation();
+    test_prefill_prefetch_all_rows_policy();
+    test_expand_predicted_experts_b08();
+    test_layer_resize_validation_b09();
+    test_speculative_defaults_policy();
+    test_chunk_paging_htp_policy();
+    test_select_preferred_draft_policy();
+    test_adaptive_speculative_controller();
+    test_slot_manager_spec_demote();
+    test_prefill_dec_ram_hit_unmanaged_p0();
+    std::printf("ALL WT-3 HOST TESTS PASSED!\n");
+    return 0;
+}

@@ -16,6 +16,7 @@ private:
     bool running  = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool req_wakeup = false;
     int64_t time_last_task = 0;
 
     // queues
@@ -58,6 +59,9 @@ public:
 
     // end the start_loop routine
     void terminate();
+
+    // wake an idle start_loop iteration so update_slots() runs on the worker thread
+    void wakeup();
 
     /**
      * Main loop consists of these steps:

@@ -443,6 +443,7 @@ static void clip_log_callback_default(enum ggml_log_level level, const char * te
 struct clip_logger_state {
     ggml_log_callback log_callback;
     void * log_callback_user_data;
+    bool is_custom;
 };
 
 extern struct clip_logger_state g_logger_state;

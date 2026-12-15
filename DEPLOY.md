@@ -274,4 +274,13 @@ adb push <local>/minicpm-v-4_7/ \
 
 ## 许可 / License
 
-遵循 MIT 许可，详见 [LICENSE](LICENSE)。
+**中文** — 遵循 Apache License 2.0，并附商用附加条款：商用须与版权方另行签订商业合作协议，
+联系方式 fengerhu1@sjtu.edu.cn。详见 [LICENSE](LICENSE)；第三方组件归属见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+**English** — Licensed under the Apache License 2.0 with additional terms for
+commercial use: commercial use requires a separate commercial cooperation
+agreement with the copyright holder — contact fengerhu1@sjtu.edu.cn. See
+[LICENSE](LICENSE). Third-party components (the llama.cpp-derived engine and
+others) remain under their own licenses; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -753,6 +753,41 @@ namespace sd::ggml_graph_cut {
         for (int node_idx : segment.internal_node_indices) {
             ggml_graph_add_node(segment_graph, ggml_graph_node(gf, node_idx));
         }
+
+        // ggml_graph_add_node only appends to nodes[]; unlike
+        // ggml_build_forward_expand it does not populate visited_hash_set or
+        // use_counts. The backend fusion passes (ggml_can_fuse /
+        // ggml_node_has_n_uses) read use_counts through that hash set, so a
+        // segment graph left unpopulated reports zero uses for every node and
+        // silently disables fusion (RMS_NORM+MUL, MUL_MAT+ADD, ...). Rebuild the
+        // use-count table exactly as a normal forward build would: register
+        // every unique leaf and internal node, then tally each internal node's
+        // sources. Without this, segmented (high-res) graphs fall back to
+        // unfused kernels while monolithic graphs stay fused.
+        ggml_hash_set_reset(&segment_graph->visited_hash_set);
+        memset(segment_graph->use_counts, 0,
+               segment_graph->visited_hash_set.size * sizeof(int32_t));
+        for (ggml_tensor* leaf : leaves) {
+            ggml_hash_find_or_insert(&segment_graph->visited_hash_set, leaf);
+        }
+        for (int node_idx : segment.internal_node_indices) {
+            ggml_hash_find_or_insert(&segment_graph->visited_hash_set, ggml_graph_node(gf, node_idx));
+        }
+        for (int node_idx : segment.internal_node_indices) {
+            ggml_tensor* node = ggml_graph_node(gf, node_idx);
+            for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
+                ggml_tensor* src = node->src[src_idx];
+                if (src == nullptr) {
+                    continue;
+                }
+                const size_t pos = ggml_hash_find(&segment_graph->visited_hash_set, src);
+                if (pos != GGML_HASHSET_FULL &&
+                    ggml_bitset_get(segment_graph->visited_hash_set.used, pos)) {
+                    segment_graph->use_counts[pos]++;
+                }
+            }
+        }
+
         *graph_ctx_out = graph_ctx;
         return segment_graph;
     }

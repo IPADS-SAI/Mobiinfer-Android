@@ -1,6 +1,8 @@
+#undef NDEBUG
 #include <stdio.h>
 #include <assert.h>
 
+#include "llama.h"
 #include "mtmd.h"
 
 int main(void) {

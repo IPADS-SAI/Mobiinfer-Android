@@ -1,28 +1,40 @@
 #pragma once
 
 #include "ggml.h"
+#include "llama-moe-config.h"
 
 #include <memory>
+#include <vector>
 
 struct llama_model;
 
 class llama_moe_slot_runtime {
 public:
-    static constexpr int max_prefetch_depth = 16;
+    static constexpr int max_prefetch_depth = llama_moe::config::max_prefetch_depth;
     // Model allocation and runtime must reserve the same number of slots.
+    // 纯函数实现见 llama-moe-config.h（host 单测覆盖负 depth / bank 太小）。
     static int normalize_prefetch_depth(int bank, int requested) {
-        const int depth = requested < 0 ? 0 : (requested > max_prefetch_depth ? max_prefetch_depth : requested);
-        return bank >= 2 * depth + 8 ? depth : 0;
+        return llama_moe::config::normalize_prefetch_depth(bank, requested);
     }
     explicit llama_moe_slot_runtime(const llama_model & model);
     ~llama_moe_slot_runtime();
 
     bool uses_layer(int layer) const;
     bool lookahead_prefetch_enabled() const;
+    bool prefill_prefetch_enabled() const;
+    bool prefill_split_overlap_enabled() const;
+    bool prefill_cache_warmed() const;
+    void prefetch_first_layer(int n_rows);
     int  lookahead_prefetch_depth() const;
+    /// 提前**几层**提交 gate 预测（跨层流水的 horizon）。1 = 只预测下一层（旧行为）。
+    /// 建图时按它插 horizon 个 gate，process() 时按它逐个 arm 目标层。
+    int  lookahead_horizon() const;
     int  lookahead_prefetch_max_rows() const;
     /// 每层 decode 窗口宽度（slot 数）。0 = 未启用按层窗口。
     int  decode_window() const;
+    uint64_t window_generation() const;
+    bool resize_decode_window(int width);
+    bool resize_decode_window_layers(const std::vector<int32_t> & widths);
     /// 窗口覆盖的最大批宽（行数）。1 = 只服务单 token decode；>1 时投机验证
     /// （DSpark，批宽 = n_max+1）这类小批次也走窗口。
     ///
@@ -30,6 +42,49 @@ public:
     /// 张量（每层 `.dec` 视图 vs prefill 共享视图），见 llama-context 的
     /// `moe_decode_phase`。两处判据不一致 → 张量所指的槽段与实际写入的槽段错位。
     int  window_max_rows() const;
+    size_t decode_window_bytes() const;
+    bool chunk_paging_enabled() const;
+    bool chunk_paging_needs_tick() const;
+    int64_t chunk_paging_tick(int64_t sync_us = -1);
+    size_t chunk_paging_mapped_bytes() const;
+    int32_t chunk_paging_resident_chunks() const;
+    int32_t layer_cached_experts(int32_t layer) const;
+    uint64_t layer_generation(int32_t layer) const;
+    uint64_t layer_cache_digest(int32_t layer) const;
+    /// Returns a device-resident [1, n_expert] I32 slot lookup table tensor when
+    /// `layer` is eligible for zero-CPU-split DSP slot translation (all experts
+    /// resident in the decode window for `n_rows`). Returns nullptr otherwise.
+    ggml_tensor * layer_dsp_slot_table(int layer, int n_rows) const;
+    /// Stage-2: true when `layer` can run HTP_OP_MOE_MAP_SLOTS on DSP with
+    /// early-break/resume on miss (partial-resident decode window, e.g. W < n_expert).
+    bool layer_dsp_stage2_eligible(int layer, int n_rows) const;
+    ggml_tensor * build_stage2_slot_ids_tensor(
+        ggml_context * ctx,
+        ggml_tensor * expert_ids,
+        int layer);
+    /// Stage-2 decode-step lifecycle hooks around graph compute.
+    bool begin_stage2_step(int n_rows);
+    void end_stage2_step(bool ok);
+    void commit_stage2_transitions();
+    /// Single-point Stage-2 DSP int16 slot-table invalidation & publish helpers
+    /// (for external prefetchers such as Draft-window async expert prefetch).
+    /// Pass `layer < 0` to mark all Stage-2 layers dirty.
+    /// `sync_stage2_slot_tables()` MUST only be called on the main compute thread
+    /// at quiescent graph boundaries (when no HTP graph is in flight).
+    void mark_stage2_slot_table_dirty(int layer = -1);
+    void sync_stage2_slot_tables();
+    uint64_t dsp_fastpath_generation() const;
+    int32_t  dsp_fastpath_layer_count() const;
+    size_t release_window_slabs(size_t target_bytes);
+    size_t restore_window_slabs(size_t target_bytes);
+    int64_t pressure_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
+    bool    progressive_boot_pending() const;
+    int64_t progressive_boot_step(int32_t max_chunks, int32_t max_ms);
+    bool decode_in_flight() const;
+    size_t pool_bytes() const;
+    int64_t total_unique() const;
+    int64_t total_miss() const;
+    size_t pressure_full_bytes() const;
     static void map_custom_deferred(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b,
                                     int ith, int nth, void * userdata);
     // 0 = off (no next-layer predict / prefetch). 1..16 = predicted experts per layer.
@@ -39,9 +94,20 @@ public:
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
+        int layer, bool deferred);
+    // Backward-compatible overloads used by the pre-A2 call sites. The merged
+    // tree keeps the branch's deferred list implementation; `deferred` is
+    // accepted for API compatibility and ignored here.
+    ggml_tensor * build_slot_ids_tensor(
+        ggml_context * ctx,
+        ggml_tensor * expert_ids,
         int layer);
     void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
+                 bool deferred, const ggml_tensor * lookahead_pred = nullptr);
+    void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
                  const ggml_tensor * lookahead_pred = nullptr);
+
+    void discard_deferred();
 
     /// 累加「图执行期间的专家管理耗时」（`map_custom` 回调内）。
     ///
@@ -73,6 +139,10 @@ public:
     /// （前段专家的 matmul 输出）—— 保证它排在前段算完之后执行。
     ggml_tensor * build_deferred_trigger(ggml_context * ctx, ggml_tensor * slot_ids,
                                          ggml_tensor * dep, int layer);
+    ggml_tensor * build_prefill_phase_a(ggml_context * ctx, ggml_tensor * expert_ids, int layer);
+    ggml_tensor * build_prefill_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
+                                        ggml_tensor * dep, int layer);
+    void process_prefill_phase_b(int layer, ggml_tensor * ids_b);
     /// 末尾保留多少个位置用于「延后读取」。0 = 关闭 A2。
     int  matmul_split() const;
 
@@ -85,9 +155,31 @@ public:
     /// decode 段与 prefill 段物理分离，所以这笔读能活过 prefill，阶段切换只重挂映射。
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
+    int32_t prefill_warm_rows() const;
     void set_prefill_warm_enabled(bool enabled);
+    // Post-verify feedback: demote newly-missed experts loaded solely for rejected speculative rows (> n_accepted).
+    void spec_feedback(int32_t n_accepted);
+
+    static constexpr int default_prefill_prefetch_all_rows =
+            llama_moe::config::default_prefill_prefetch_all_rows;
+    static int parse_prefill_prefetch_all_rows(const char * env_value) {
+        return llama_moe::config::parse_prefill_prefetch_all_rows(env_value);
+    }
+    static int prefill_prefetch_all_rows_threshold() {
+        return llama_moe::config::prefill_prefetch_all_rows_threshold();
+    }
+    static bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
+        return llama_moe::config::should_prefill_prefetch_all(n_rows, threshold);
+    }
 
 private:
+    static void map_custom_slab(
+            ggml_tensor * dst,
+            const ggml_tensor * ids_unused,
+            const ggml_tensor * expert_ids,
+            int ith,
+            int nth,
+            void * userdata);
     static void map_custom(
         ggml_tensor * dst,
         const ggml_tensor * src,
@@ -95,6 +187,26 @@ private:
         int nth,
         void * userdata);
     static void map_custom_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_prefill_a(
+        ggml_tensor * dst,
+        const ggml_tensor * src,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_prefill_a_lookahead(
+        ggml_tensor * dst,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        int ith,
+        int nth,
+        void * userdata);
+    static void map_custom_prefill_b(
         ggml_tensor * dst,
         const ggml_tensor * a,
         const ggml_tensor * b,

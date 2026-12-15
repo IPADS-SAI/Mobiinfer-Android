@@ -5,11 +5,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.progressindicator.LinearProgressIndicator
 
-enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY }
+enum class ModelRowState { NOT_DOWNLOADED, DOWNLOADING, PAUSED, READY, UPDATE_AVAILABLE }
 
 data class ModelRowUi(
     val state: ModelRowState = ModelRowState.NOT_DOWNLOADED,
@@ -34,7 +36,7 @@ class ModelAdapter(
     private var progressHolder: ViewHolder? = null
     private var progressModelId: String? = null
 
-    class ViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+    class ViewHolder(val card: MaterialCardView) : RecyclerView.ViewHolder(card) {
         val tvName: TextView = itemView.findViewById(R.id.tv_model_name)
         val tvDesc: TextView = itemView.findViewById(R.id.tv_model_desc)
         val tvState: TextView = itemView.findViewById(R.id.tv_model_state)
@@ -49,7 +51,7 @@ class ModelAdapter(
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
         val view = LayoutInflater.from(parent.context)
-            .inflate(R.layout.item_model_card, parent, false)
+            .inflate(R.layout.item_model_card, parent, false) as MaterialCardView
         return ViewHolder(view)
     }
 
@@ -62,6 +64,9 @@ class ModelAdapter(
         holder.tvDesc.text = model.getDescription(ctx)
 
         val isSelected = model.id == currentSelectedId
+        holder.card.isSelected = isSelected
+        val background = if (isSelected) R.color.primary_container else R.color.surface
+        holder.card.setCardBackgroundColor(ContextCompat.getColor(ctx, background))
         holder.ivSelected.setImageResource(
             if (isSelected) R.drawable.ic_radio_on else R.drawable.ic_radio_off
         )
@@ -77,6 +82,7 @@ class ModelAdapter(
         when (ui.state) {
             ModelRowState.NOT_DOWNLOADED -> {
                 holder.tvState.visibility = View.GONE
+                holder.btnDownload.setText(R.string.model_download_confirm)
                 holder.btnDownload.visibility = View.VISIBLE
                 holder.btnPause.visibility = View.GONE
                 holder.btnResume.visibility = View.GONE
@@ -92,7 +98,7 @@ class ModelAdapter(
             }
             ModelRowState.PAUSED -> {
                 holder.tvState.visibility = View.VISIBLE
-                holder.tvState.text = ctx.getString(
+                holder.tvState.text = ui.message ?: ctx.getString(
                     R.string.model_paused_progress,
                     (ui.fraction * 100f).toInt().coerceIn(0, 100)
                 )
@@ -105,6 +111,15 @@ class ModelAdapter(
                 holder.tvState.visibility = View.VISIBLE
                 holder.tvState.text = ctx.getString(R.string.model_ready_state)
                 holder.btnDownload.visibility = View.GONE
+                holder.btnPause.visibility = View.GONE
+                holder.btnResume.visibility = View.GONE
+                holder.btnDelete.visibility = View.VISIBLE
+            }
+            ModelRowState.UPDATE_AVAILABLE -> {
+                holder.tvState.visibility = View.VISIBLE
+                holder.tvState.text = ctx.getString(R.string.model_update_available_state)
+                holder.btnDownload.setText(R.string.model_update_confirm)
+                holder.btnDownload.visibility = View.VISIBLE
                 holder.btnPause.visibility = View.GONE
                 holder.btnResume.visibility = View.GONE
                 holder.btnDelete.visibility = View.VISIBLE
