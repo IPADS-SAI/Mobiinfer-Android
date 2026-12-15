@@ -1537,8 +1537,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     impl->memory_probe = probe;
     impl->cache_slots = plan.cache_slots;
-    int prefetch = config_had_prefetch ? cfg_prefetch : plan.prefetch;
-    if (config_had_prefetch) {
+    // Keep this default local to the tested elastic Q2_K profile. Explicit
+    // runtime overrides, including zero, always take precedence.
+    const bool sm8850_profile = qwen4_q2k_16g && is_16g_device && chunk_paging_on &&
+        memory_budget_mb == 11200 && probe.context_size == 4096 &&
+        mobiinfer::android_prop_get("ro.soc.model").rfind("SM8850", 0) == 0;
+    const int default_prefetch = sm8850_profile ? 8 : plan.prefetch;
+    int prefetch = config_had_prefetch ? cfg_prefetch : default_prefetch;
+    if (prefetch != plan.prefetch) {
         // Keep the total decode window within the budget when comparing prefetch depths.
         impl->cache_slots += plan.prefetch - prefetch;
     }

@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -95,6 +96,27 @@ object ModelPrefsStore {
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    internal fun seedDeviceDefaults(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val prefs = prefs(context)
+        if (prefs.all.isNotEmpty()) return
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        seedDeviceDefaults(prefs, Build.SOC_MODEL, info.totalMem)
+    }
+
+    // Match the native 16 GB tier. Android reports usable RAM after hardware reservations.
+    internal fun seedDeviceDefaults(prefs: SharedPreferences, soc: String, totalBytes: Long) {
+        if (prefs.all.isNotEmpty() || !soc.startsWith("SM8850", ignoreCase = true) ||
+            totalBytes < 14L * 1024 * 1024 * 1024
+        ) return
+        prefs.edit()
+            .putInt(KEY_MEMORY_BUDGET_MB, minOf(11200, computeMaxMemoryBudgetMb(totalBytes)))
+            .putBoolean(KEY_ELASTIC_RESIZE, true)
+            .apply()
+    }
 
     fun computeMaxMemoryBudgetMb(totalMemBytes: Long): Int {
         val totalMb = (totalMemBytes / 1_000_000L).toInt()
