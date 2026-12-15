@@ -22,6 +22,10 @@
 #include <thread>
 #include <unordered_map>
 
+#if defined(__ANDROID__)
+#include <malloc.h>
+#endif
+
 //
 // helpers
 //
@@ -3485,7 +3489,10 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 }
 
 const std::string & llama_vocab::impl::token_to_piece(llama_token token) const {
-    return cache_token_to_piece.at(token);
+    if (!cache_token_to_piece.empty()) {
+        return cache_token_to_piece.at(token);
+    }
+    return id_to_token.at(token).text;
 }
 
 int32_t llama_vocab::impl::detokenize(
@@ -3964,6 +3971,36 @@ std::string llama_vocab::detokenize(const std::vector<llama_token> & tokens, boo
 
 void llama_vocab::print_info() const {
     pimpl->print_info();
+}
+
+void llama_vocab::release_tokenizer_tables() {
+    const size_t n_tok_map = pimpl->token_to_id.size();
+    const size_t n_merges  = pimpl->bpe_ranks.size();
+    const size_t n_cache   = pimpl->cache_token_to_piece.size();
+    {
+        decltype(pimpl->token_to_id) empty;
+        pimpl->token_to_id.swap(empty);
+    }
+    {
+        decltype(pimpl->bpe_ranks) empty;
+        pimpl->bpe_ranks.swap(empty);
+    }
+    {
+        decltype(pimpl->cache_token_to_piece) empty;
+        pimpl->cache_token_to_piece.swap(empty);
+    }
+    {
+        decltype(pimpl->cache_special_tokens) empty;
+        pimpl->cache_special_tokens.swap(empty);
+    }
+    pimpl->tokenizer.reset();
+#if defined(__ANDROID__) && defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
+    if (n_tok_map > 0 || n_merges > 0 || n_cache > 0) {
+        LLAMA_LOG_INFO("%s: released draft tokenizer tables (token_to_id=%zu, bpe_ranks=%zu, piece_cache=%zu)\n",
+                __func__, n_tok_map, n_merges, n_cache);
+    }
 }
 
 //

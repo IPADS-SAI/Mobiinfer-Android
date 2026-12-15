@@ -183,6 +183,7 @@ struct llama_vocab {
                                       bool   special) const;
 
     void print_info() const;
+    void release_tokenizer_tables();
 
 private:
     struct impl;

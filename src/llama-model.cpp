@@ -2766,6 +2766,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
     return &model->vocab;
 }
 
+void llama_model_compact_draft_vocab(llama_model * model) {
+    if (model != nullptr) {
+        model->vocab.release_tokenizer_tables();
+    }
+}
+
 void llama_free_model(llama_model * model) {
     llama_model_free(model);
 }

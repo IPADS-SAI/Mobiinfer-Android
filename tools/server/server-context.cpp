@@ -1283,11 +1283,17 @@ private:
             // note: for small models maybe we can set this to the maximum possible draft from all speculative types
             //       the extra memory for small models is likely negligible?
             cparams.n_rs_seq = 0;
-            if (cparams.n_ubatch > 128) {
-                cparams.n_ubatch = 128;
+            const bool is_dflash_non_a4 =
+                !params_base.speculative.a4_selected() &&
+                std::find(params_base.speculative.types.begin(),
+                          params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+            const uint32_t dft_ubatch_cap = is_dflash_non_a4 ? 32u : 128u;
+            if (cparams.n_ubatch > dft_ubatch_cap) {
+                cparams.n_ubatch = dft_ubatch_cap;
             }
-            if (cparams.n_batch > 128) {
-                cparams.n_batch = 128;
+            if (cparams.n_batch > dft_ubatch_cap) {
+                cparams.n_batch = dft_ubatch_cap;
             }
             // Protect draft context at ultra-long target contexts (64K-128K):
             // - Never exceed the draft model's native n_ctx_train.
@@ -1488,6 +1494,9 @@ private:
 
         if (spec) {
             SRV_INF("%s", "speculative decoding context initialized\n");
+            if (model_dft) {
+                llama_model_compact_draft_vocab(model_dft.get());
+            }
         } else {
             ctx_dft.reset();
         }
