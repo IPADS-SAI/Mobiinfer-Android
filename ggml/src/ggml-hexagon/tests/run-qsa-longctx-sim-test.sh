@@ -122,14 +122,25 @@ typedef struct dma_queue_s {
     uint32_t   tail;
 } dma_queue;
 #define dma_make_data(dst, src) ((dma_desc_t){ (dma_addr_t)(uintptr_t)(dst), (dma_addr_t)(uintptr_t)(src) })
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+static inline void sim_dma_copy(uint8_t * dst, const uint8_t * src, size_t n) {
+    size_t i = 0;
+    for (; i + 128u <= n; i += 128u) {
+        *(HVX_UVector *) (dst + i) = *(const HVX_UVector *) (src + i);
+    }
+    if (i < n) {
+        memcpy(dst + i, src + i, n - i);
+    }
+}
 static inline bool dma_queue_push(dma_queue * q, dma_desc_t d, size_t dst_stride, size_t src_stride, size_t width, size_t height) {
     if (q && (q->tail - q->head) >= 64u) {
         return false;
     }
     for (size_t h = 0; h < height; ++h) {
         if (width > 0) {
-            memcpy((uint8_t *)(uintptr_t)d.dst + h * dst_stride,
-                   (const uint8_t *)(uintptr_t)d.src + h * src_stride, width);
+            sim_dma_copy((uint8_t *)(uintptr_t)d.dst + h * dst_stride,
+                         (const uint8_t *)(uintptr_t)d.src + h * src_stride, width);
         }
     }
     if (q) {
