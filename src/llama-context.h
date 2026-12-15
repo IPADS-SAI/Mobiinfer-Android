@@ -345,6 +345,41 @@ private:
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
+    // stack-only decode stage state (no per-context members)
+    struct decode_tree_verify {
+        uint8_t n_nodes = 0;
+        int8_t  parent[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    };
+
+    struct decode_batch_info {
+        int64_t  n_vocab       = 0;
+        uint32_t n_tokens_all  = 0;
+        uint32_t n_outputs_all = 0;
+        bool     has_samplers  = false;
+    };
+
+    void decode_consume_tree_verify(decode_tree_verify & armed);
+    int  decode_apply_tree_verify(const decode_tree_verify & armed, const llama_batch & batch_inp);
+    int  decode_prepare_input(const llama_batch & batch_inp, const decode_tree_verify & armed, decode_batch_info & info);
+    int  decode_prepare_memory(const llama_batch & batch_inp, uint32_t n_tokens_all, std::unique_ptr<llama_memory_context_i> & mctx);
+    int  decode_run(const llama_batch & batch_inp, const decode_tree_verify & armed);
+    int  decode_run_ubatches(llama_memory_context_i * mctx, const decode_batch_info & info);
+    int  decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_status status);
+    int  decode_extract_outputs(const llm_graph_result * res, const llama_ubatch & ubatch,
+                                int64_t n_outputs_prev, int64_t n_tokens_prev,
+                                int64_t n_outputs, int64_t n_outputs_all, bool has_samplers);
+    int  decode_extract_logits(const llm_graph_result * res, const llama_ubatch & ubatch,
+                               int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
+    void decode_extract_aux(const llm_graph_result * res, const llama_ubatch & ubatch, int64_t n_outputs);
+    void decode_extract_embeddings(ggml_tensor * t_embd, const llama_ubatch & ubatch,
+                                   int64_t n_outputs_prev, int64_t n_outputs, int64_t n_outputs_all);
+    void decode_extract_pre_norm(ggml_tensor * t_h_pre_norm, const llama_ubatch & ubatch,
+                                 int64_t n_outputs_prev, int64_t n_tokens_prev, int64_t n_outputs);
+    void decode_copy_sampling(const llm_graph_result * res, const llama_ubatch & ubatch,
+                              int64_t n_outputs_prev, bool has_samplers);
+    void decode_publish_outputs(uint32_t n_outputs_all);
+    void decode_tick_paging();
+
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
     void extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
