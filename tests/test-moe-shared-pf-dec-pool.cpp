@@ -1,13 +1,22 @@
 #include "llama-moe-pool-ledger.h"
+#include "llama-moe-prefill-io.h"
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-slot-manager.h"
 #include "minicpm47_memory.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <vector>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -639,6 +648,308 @@ static void test_shared_pf_unmanaged_guard() {
     }
 }
 
+static void test_prefill_io_coalesce_lpt_and_order() {
+    using namespace llama_moe::prefill_io;
+
+    // 1. Out-of-order expert_to_pos + fused Bucket 2 (cold) & Bucket 3 (delta):
+    //    Logical IDs are scrambled, physical positions 0..79 are contiguous.
+    constexpr int32_t N = 80;
+    constexpr size_t kQ2Stride = 264241152u / 256u; // 1,032,192 B = 252 * 4096 B
+    std::vector<int32_t> expert_to_pos(N);
+    for (int32_t e = 0; e < N; ++e) {
+        expert_to_pos[(size_t) e] = (e * 29 + 13) % N; // bijective permutation (gcd(29,80)=1)
+    }
+
+    std::vector<read_item> items;
+    items.reserve(N);
+    for (int32_t e = N - 1; e >= 0; --e) {
+        const bool is_cold = (e % 3 == 0);
+        items.push_back({ (uint32_t) e, e, expert_to_pos[(size_t) e], is_cold });
+    }
+
+    coalesce_config cfg;
+    cfg.max_run_experts  = 8;
+    cfg.max_run_bytes    = 8u * 1024u * 1024u;
+    cfg.tail_cap_experts = 2;
+    cfg.n_threads        = 4;
+    cfg.stride           = kQ2Stride;
+    cfg.fam_bytes_sum    = kQ2Stride;
+    cfg.n_fam            = 3;
+    cfg.o_direct         = true;
+    cfg.allow_coalesce   = true;
+
+    const auto plan = plan_coalesced_runs(items, cfg);
+    CHECK(plan.sorted_items.size() == (size_t) N, "all 80 items preserved");
+    CHECK(plan.runs.size() < (size_t) N / 4, "80 items coalesced into %zu runs (<20)", plan.runs.size());
+    CHECK(plan.max_run_len <= 8u, "max_run_len=%zu <= 8", plan.max_run_len);
+    CHECK(plan.coalesced_experts == (size_t) N, "all 80 experts coalesced (%zu)", plan.coalesced_experts);
+
+    // Every item must appear exactly once, every run must be physically contiguous,
+    // and LPT order must hold (count descending, pos0 ascending on ties).
+    std::vector<int> seen_expert(N, 0);
+    size_t covered = 0;
+    for (size_t r = 0; r < plan.runs.size(); ++r) {
+        const auto & run = plan.runs[r];
+        CHECK(run.count >= 1u && run.count <= 8u, "run %zu count=%u", r, run.count);
+        CHECK(is_run_aligned_4k(true, run.pos0, run.count, kQ2Stride), "run %zu 4K aligned", r);
+        for (uint32_t j = 0; j < run.count; ++j) {
+            const auto & it = plan.sorted_items[run.first + j];
+            CHECK(it.pos == run.pos0 + (int32_t) j, "run %zu[%u] contiguous pos=%d", r, j, it.pos);
+            CHECK(it.pos == expert_to_pos[(size_t) it.expert], "expert_to_pos preserved");
+            seen_expert[(size_t) it.expert]++;
+        }
+        covered += run.count;
+        if (r > 0) {
+            const auto & prev = plan.runs[r - 1];
+            CHECK(prev.count > run.count || (prev.count == run.count && prev.pos0 < run.pos0),
+                  "LPT + ascending pos0 tie-break at run %zu", r);
+        }
+    }
+    CHECK(covered == (size_t) N, "covered=%zu == %d", covered, N);
+    for (int32_t e = 0; e < N; ++e) {
+        CHECK(seen_expert[(size_t) e] == 1, "expert %d covered exactly once", e);
+    }
+
+    // 2. Verify LPT + tail-capping eliminates straggler imbalance on N=72, T=4:
+    //    Naive [8x9] gives makespan=24 (33% straggler); LPT+tail gives makespan=18 (0% imbalance!).
+    {
+        std::vector<read_item> items72;
+        for (int32_t i = 0; i < 72; ++i) {
+            items72.push_back({ (uint32_t) i, i, i, false });
+        }
+        const auto p72 = plan_coalesced_runs(items72, cfg);
+        int load[4] = { 0, 0, 0, 0 };
+        for (const auto & r : p72.runs) {
+            int best = 0;
+            for (int t = 1; t < 4; ++t) {
+                if (load[t] < load[best]) best = t;
+            }
+            load[best] += (int) r.count;
+        }
+        int mn = load[0], mx = load[0];
+        for (int t = 1; t < 4; ++t) {
+            mn = std::min(mn, load[t]);
+            mx = std::max(mx, load[t]);
+        }
+        CHECK(mx - mn <= 2 && mx <= 19,
+              "N=72 T=4 LPT balance: min=%d max=%d (naive was 16..24)", mn, mx);
+    }
+
+    // 3. Verify byte cap shrinks max_k for larger Q4_K stride (1.75 MiB -> <= 4 experts in 8 MiB).
+    {
+        auto q4_cfg = cfg;
+        q4_cfg.stride = 1835008u; // 448 * 4096 B
+        q4_cfg.fam_bytes_sum = q4_cfg.stride;
+        std::vector<read_item> items32;
+        for (int32_t i = 0; i < 32; ++i) items32.push_back({ (uint32_t) i, i, i, false });
+        const auto pq4 = plan_coalesced_runs(items32, q4_cfg);
+        CHECK(pq4.max_run_len == 4u, "Q4_K 8MiB cap gives max_run_len=%zu (expected 4)", pq4.max_run_len);
+    }
+
+    // 4. Verify O_DIRECT 4096 B alignment guard with 2048 B stride:
+    //    Odd pos0 (offset = 2048 % 4096 != 0) cannot coalesce; even pos0 can coalesce even counts (2, 4, ...).
+    {
+        auto odd_cfg = cfg;
+        odd_cfg.stride = 2048u;
+        odd_cfg.fam_bytes_sum = 2048u;
+        odd_cfg.n_threads = 1;
+        std::vector<read_item> items6;
+        for (int32_t i = 0; i < 6; ++i) items6.push_back({ (uint32_t) i, i, i + 1, false }); // pos 1..6
+        const auto podd = plan_coalesced_runs(items6, odd_cfg);
+        for (const auto & r : podd.runs) {
+            if (r.count > 1u) {
+                CHECK(is_run_aligned_4k(true, r.pos0, r.count, 2048u),
+                      "coalesced 2048B-stride run pos0=%d count=%u must be 4K aligned", r.pos0, r.count);
+            }
+        }
+        // pos=1 must be a single-expert run because 1*2048 is not 4096-aligned.
+        bool pos1_single = false;
+        for (const auto & r : podd.runs) {
+            if (r.pos0 == 1 && r.count == 1u) pos1_single = true;
+        }
+        CHECK(pos1_single, "unaligned pos0=1 kept as single-expert run under O_DIRECT");
+    }
+
+    // 5. Verify fam_bytes_sum != stride safely disables coalescing (sorted single-expert runs).
+    {
+        auto pad_cfg = cfg;
+        pad_cfg.fam_bytes_sum = pad_cfg.stride - 64u;
+        const auto ppad = plan_coalesced_runs(items, pad_cfg);
+        CHECK(ppad.runs.size() == (size_t) N && ppad.max_run_len == 1u,
+              "stride mismatch falls back to sorted single-expert runs");
+    }
+
+    // 6. Production tail_cap_experts = 1 with T = 8 threads (N = 144 contiguous experts):
+    //    verifies tail runs split down to single-expert units for tight LPT load balance.
+    {
+        auto prod_cfg = cfg;
+        prod_cfg.tail_cap_experts = 1;
+        prod_cfg.n_threads = 8;
+        std::vector<read_item> items144;
+        items144.reserve(144);
+        for (int32_t i = 0; i < 144; ++i) {
+            items144.push_back({ (uint32_t) i, i, i, (i & 1) == 0 });
+        }
+        const auto p144 = plan_coalesced_runs(items144, prod_cfg);
+        size_t single_runs = 0;
+        int load[8] = {};
+        for (const auto & r : p144.runs) {
+            if (r.count == 1u) ++single_runs;
+            int best = 0;
+            for (int t = 1; t < 8; ++t) {
+                if (load[t] < load[best]) best = t;
+            }
+            load[best] += (int) r.count;
+        }
+        int mn = load[0], mx = load[0];
+        for (int t = 1; t < 8; ++t) {
+            mn = std::min(mn, load[t]);
+            mx = std::max(mx, load[t]);
+        }
+        CHECK(single_runs >= 8u, "tail_cap_experts=1 emits >=8 single-expert tail runs (got %zu)", single_runs);
+        CHECK(mx - mn <= 1 && mx <= 19,
+              "N=144 T=8 tail_cap=1 LPT balance: min=%d max=%d", mn, mx);
+    }
+
+    // 7. Overflow guards: huge max_run_bytes and INT32_MAX physical position.
+    {
+        auto ovf_cfg = cfg;
+        ovf_cfg.max_run_bytes = std::numeric_limits<size_t>::max();
+        ovf_cfg.n_threads = 1;
+        const int32_t kMaxPos = std::numeric_limits<int32_t>::max();
+        std::vector<read_item> edge = {
+            { 0u, 0, kMaxPos - 1, false },
+            { 1u, 1, kMaxPos,     false },
+        };
+        const auto pedge = plan_coalesced_runs(edge, ovf_cfg);
+        CHECK(pedge.sorted_items.size() == 2u && !pedge.runs.empty(),
+              "INT32_MAX pos and SIZE_MAX max_run_bytes handled without overflow");
+    }
+}
+
+static uint32_t test_crc32_ieee(uint32_t crc, const void * data, size_t size) {
+    const auto * p = (const uint8_t *) data;
+    uint32_t c = ~crc;
+    for (size_t i = 0; i < size; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) {
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t) (-(int32_t) (c & 1u)));
+        }
+    }
+    return ~c;
+}
+
+static void test_prefill_io_coalesced_preadv_and_crc() {
+#if !defined(_WIN32)
+    using namespace llama_moe::prefill_io;
+    // Create a temporary packed layer file with 16 experts x 3 families (1024 + 1024 + 2048 = 4096 B/expert),
+    // scrambled expert_to_pos permutation, and verify coalesced preadv + per-expert CRC32!
+    constexpr int32_t N = 16;
+    constexpr size_t kFamBytes[3] = { 1024u, 1024u, 2048u };
+    constexpr size_t kStride = 4096u;
+    std::vector<int32_t> expert_to_pos(N);
+    for (int32_t e = 0; e < N; ++e) {
+        expert_to_pos[(size_t) e] = (e * 7 + 3) % N; // gcd(7, 16) = 1
+    }
+
+    std::vector<uint8_t> disk((size_t) N * kStride);
+    std::vector<uint32_t> expected_crc((size_t) N, 0);
+    for (int32_t pos = 0; pos < N; ++pos) {
+        uint8_t * base = disk.data() + (size_t) pos * kStride;
+        for (size_t i = 0; i < kStride; ++i) {
+            base[i] = (uint8_t) ((pos * 37u + i * 13u + 5u) & 0xFFu);
+        }
+        expected_crc[(size_t) pos] = test_crc32_ieee(0, base, kStride);
+    }
+
+    char tmpl[] = "/tmp/test_moe_pf_io_XXXXXX";
+    const int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp created temp packed file");
+    if (fd < 0) return;
+    unlink(tmpl);
+
+    size_t written = 0;
+    while (written < disk.size()) {
+        const ssize_t w = write(fd, disk.data() + written, disk.size() - written);
+        if (w <= 0) break;
+        written += (size_t) w;
+    }
+    CHECK(written == disk.size(), "wrote full packed test file");
+
+    // Request a mix of cold (even logical ids) and delta (odd logical ids) in reverse order.
+    std::vector<read_item> items;
+    for (int32_t e = N - 1; e >= 0; --e) {
+        items.push_back({ (uint32_t) e, e, expert_to_pos[(size_t) e], (e & 1) == 0 });
+    }
+    coalesce_config cfg;
+    cfg.max_run_experts  = 8;
+    cfg.max_run_bytes    = 32768u;
+    cfg.tail_cap_experts = 2;
+    cfg.n_threads        = 2;
+    cfg.stride           = kStride;
+    cfg.fam_bytes_sum    = kStride;
+    cfg.n_fam            = 3;
+    cfg.o_direct         = true;
+    cfg.allow_coalesce   = true;
+
+    const auto plan = plan_coalesced_runs(items, cfg);
+    CHECK(plan.runs.size() < (size_t) N, "coalesced 16 experts into %zu runs", plan.runs.size());
+
+    // Disjoint destination buffers per logical expert & family.
+    std::vector<uint8_t> dst_fam[3];
+    for (int f = 0; f < 3; ++f) {
+        dst_fam[f].assign((size_t) N * kFamBytes[f], 0);
+    }
+
+    for (const auto & run : plan.runs) {
+        std::vector<struct iovec> iov;
+        iov.reserve((size_t) run.count * 3u);
+        for (uint32_t j = 0; j < run.count; ++j) {
+            const auto & it = plan.sorted_items[run.first + j];
+            for (int f = 0; f < 3; ++f) {
+                iov.push_back({ dst_fam[f].data() + (size_t) it.expert * kFamBytes[f], kFamBytes[f] });
+            }
+        }
+        const ssize_t r = preadv(fd, iov.data(), (int) iov.size(), (off_t) ((size_t) run.pos0 * kStride));
+        CHECK(r == (ssize_t) ((size_t) run.count * kStride),
+              "coalesced preadv read %zd bytes (expected %zu)", r, (size_t) run.count * kStride);
+
+        // Verify per-expert CRC across all 3 scattered family iovecs.
+        for (uint32_t j = 0; j < run.count; ++j) {
+            const auto & it = plan.sorted_items[run.first + j];
+            uint32_t c = 0;
+            for (int f = 0; f < 3; ++f) {
+                const auto & v = iov[(size_t) j * 3u + (size_t) f];
+                c = test_crc32_ieee(c, v.iov_base, v.iov_len);
+            }
+            CHECK(c == expected_crc[(size_t) it.pos],
+                  "expert %d (pos %d) CRC32 matches", it.expert, it.pos);
+        }
+    }
+
+    // Verify exact byte-for-byte parity for every expert and every family.
+    for (int32_t e = 0; e < N; ++e) {
+        const uint8_t * src = disk.data() + (size_t) expert_to_pos[(size_t) e] * kStride;
+        CHECK(std::memcmp(dst_fam[0].data() + (size_t) e * kFamBytes[0], src, kFamBytes[0]) == 0,
+              "expert %d fam0 exact bytes", e);
+        CHECK(std::memcmp(dst_fam[1].data() + (size_t) e * kFamBytes[1], src + kFamBytes[0], kFamBytes[1]) == 0,
+              "expert %d fam1 exact bytes", e);
+        CHECK(std::memcmp(dst_fam[2].data() + (size_t) e * kFamBytes[2], src + kFamBytes[0] + kFamBytes[1], kFamBytes[2]) == 0,
+              "expert %d fam2 exact bytes", e);
+    }
+
+    // Corrupt 1 byte in dst_fam[1] for expert 5 and confirm CRC detects it.
+    dst_fam[1][5u * kFamBytes[1] + 42u] ^= 0x01u;
+    uint32_t bad_crc = 0;
+    for (int f = 0; f < 3; ++f) {
+        bad_crc = test_crc32_ieee(bad_crc, dst_fam[f].data() + 5u * kFamBytes[f], kFamBytes[f]);
+    }
+    CHECK(bad_crc != expected_crc[(size_t) expert_to_pos[5]], "CRC32 detects 1-bit corruption");
+
+    close(fd);
+#endif
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -652,6 +963,8 @@ int main() {
     test_p1_7_fail_closed_route_table();
     test_p2_1_acquire_free_no_evict_prefetch_balance();
     test_shared_pf_unmanaged_guard();
+    test_prefill_io_coalesce_lpt_and_order();
+    test_prefill_io_coalesced_preadv_and_crc();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
