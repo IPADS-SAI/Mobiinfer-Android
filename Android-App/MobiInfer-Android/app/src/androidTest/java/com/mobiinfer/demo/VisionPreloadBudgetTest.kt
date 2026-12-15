@@ -709,6 +709,7 @@ class VisionPreloadBudgetTest {
             staged = stageModel(fixture, config, "oversized_chunk_fallback")
             setOsEnv("LLAMA_MOE_CHUNK_SLOTS", "64")
             setOsEnv("LLAMA_MOE_K8_BACKINGS", "8")
+            val loadBaseline = captureEnv()
 
             var loaded = false
             try {
@@ -757,8 +758,7 @@ class VisionPreloadBudgetTest {
             } finally {
                 if (loaded) nativeUnload()
             }
-            restoreEnv(baseline)
-            assertEnvRestored(baseline, "chunk fallback unload must restore environment")
+            assertEnvRestored(loadBaseline, "chunk fallback unload must restore its input environment")
         } finally {
             runCatching { nativeUnload() }
             if (::context.isInitialized) {

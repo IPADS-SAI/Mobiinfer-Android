@@ -101,8 +101,8 @@ class VisionReloadCancelTest {
         val initialState = withTimeout(ENGINE_INIT_TIMEOUT_MS) {
             e.state.first { it is LlamaState.Initialized || it is LlamaState.Error }
         }
-        assumeTrue(
-            "Native engine did not initialize; skipping device-only vision reload test: " +
+        assertTrue(
+            "Native engine failed to initialize: " +
                 (initialState as? LlamaState.Error)?.exception?.message,
             initialState is LlamaState.Initialized,
         )

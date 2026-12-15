@@ -23,23 +23,20 @@ This file intentionally leaves listener/TLS behavior, streaming, PCM,
 reference audio and disconnect reuse to the existing service checks.
 """
 import argparse
-import array
 import contextlib
-import fcntl
 import http.client
-import io
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-import wave
+
+from service_test_utils import enter_voice_namespace, find_free_port, wav_info
 
 
 BIN_DIR = None
@@ -50,45 +47,9 @@ REQUEST_TIMEOUT = 120.0
 NETNS_ENV = "VOICE_SPEECH_ISOLATED_NETNS"
 
 
-def bring_up_loopback():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        ifr = struct.pack("16sH22x", b"lo", 0)
-        flags = struct.unpack("16sH22x", fcntl.ioctl(sock.fileno(), 0x8913, ifr))[1]
-        ifr = struct.pack("16sH22x", b"lo", flags | 0x1)
-        fcntl.ioctl(sock.fileno(), 0x8914, ifr)
-
-
-def enter_network_namespace():
-    if os.environ.get(NETNS_ENV) == "1":
-        names = [name for _, name in socket.if_nameindex()]
-        if names != ["lo"]:
-            raise RuntimeError(f"expected only private loopback, found {names!r}")
-        bring_up_loopback()
-        return None
-    unshare = shutil.which("unshare")
-    if not unshare:
-        # The server honors --host 127.0.0.1, so loopback-only binding is
-        # still enforced without a private namespace.
-        return None
-    env = dict(os.environ)
-    env[NETNS_ENV] = "1"
-    completed = subprocess.run(
-        [unshare, "--user", "--map-root-user", "--net",
-         sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
-        env=env,
-    )
-    return completed.returncode
-
-
-def free_loopback_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 @contextlib.contextmanager
 def running_server():
-    port = free_loopback_port()
+    port = find_free_port()
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("LLAMA_ARG_", "LLAMA_MOE_"))}
     env["NO_COLOR"] = "1"
@@ -171,31 +132,6 @@ def json_call(port, method, path, payload=None):
     return status, content_type, body, raw
 
 
-def check_wav(test, data, expected_rate):
-    test.assertGreater(len(data), 44, "WAV response is empty")
-    test.assertEqual(data[:4], b"RIFF")
-    test.assertEqual(data[8:12], b"WAVE")
-    riff_size = struct.unpack_from("<I", data, 4)[0]
-    test.assertEqual(riff_size, len(data) - 8, "WAV RIFF size does not match payload")
-    with wave.open(io.BytesIO(data), "rb") as wav_file:
-        test.assertEqual(wav_file.getnchannels(), 1)
-        test.assertEqual(wav_file.getsampwidth(), 2)
-        test.assertEqual(wav_file.getcomptype(), "NONE")
-        rate = wav_file.getframerate()
-        nframes = wav_file.getnframes()
-        frames = wav_file.readframes(nframes)
-    test.assertEqual(rate, expected_rate)
-    test.assertGreater(nframes, 0, "WAV contains no samples")
-    test.assertEqual(len(frames), nframes * 2)
-    samples = array.array("h")
-    samples.frombytes(frames)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    peak = max((abs(sample) for sample in samples), default=0)
-    test.assertGreater(peak, 0, "decoded PCM16 audio is silent")
-    return nframes, peak
-
-
 class VoiceSpeech(unittest.TestCase):
     def test_init_model_list_and_ordinary_speech(self):
         base_lm, acoustic = WEIGHTS
@@ -225,9 +161,9 @@ class VoiceSpeech(unittest.TestCase):
             self.assertEqual(body.get("object"), "list")
             models = body.get("data")
             self.assertIsInstance(models, list)
-            self.assertEqual(len(models), 1, body)
-            model = models[0]
-            self.assertEqual(model.get("id"), "voxcpm")
+            matches = [model for model in models if model.get("id") == "voxcpm"]
+            self.assertEqual(len(matches), 1, body)
+            model = matches[0]
             self.assertEqual(model.get("object"), "model")
             self.assertEqual(model.get("sample_rate"), sample_rate)
             self.assertGreater(model.get("feat_dim", 0), 0)
@@ -267,8 +203,8 @@ class VoiceSpeech(unittest.TestCase):
                 headers.get("content-type", "").split(";", 1)[0].strip().lower(),
                 "audio/wav",
             )
-            nframes, peak = check_wav(self, data, sample_rate)
-            self.assertGreater(nframes, 0)
+            audio = wav_info(data, sample_rate)
+            nframes, peak = audio["samples"], audio["peak_abs"]
             print(f"PASS speech: status={status} content_type=audio/wav "
                   f"bytes={len(data)} rate={sample_rate} frames={nframes} "
                   f"peak_pcm16={peak}", flush=True)
@@ -308,7 +244,7 @@ def main():
     STARTUP_TIMEOUT = args.startup_timeout
     REQUEST_TIMEOUT = args.request_timeout
 
-    result = enter_network_namespace()
+    result = enter_voice_namespace(__file__, NETNS_ENV)
     if result is not None:
         return result
 

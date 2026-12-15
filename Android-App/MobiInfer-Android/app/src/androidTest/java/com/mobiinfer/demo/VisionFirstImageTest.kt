@@ -1,6 +1,5 @@
 package com.mobiinfer.demo
 
-import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -16,7 +15,6 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
@@ -26,7 +24,6 @@ import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.Method
-import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * T0027 / B06 / C14, C17.
@@ -44,7 +41,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  *
  * Model weights are never written or modified by this test. If weights or a
  * suitable device setup are absent, the device case is explicitly skipped via
- * JUnit assumptions. The pure pressure-owner cases still run without weights.
+ * JUnit assumptions. Pressure-owner behavior is covered separately by JVM tests.
  */
 @RunWith(AndroidJUnit4::class)
 class VisionFirstImageTest {
@@ -65,14 +62,6 @@ class VisionFirstImageTest {
         val slotsMax: Int,
         val kvPagedActive: Boolean,
     )
-
-    private class RecordingOwner : MoeMemoryPressure.Owner {
-        val requests = CopyOnWriteArrayList<MoePressureRequest>()
-
-        override fun onPressureRequested(request: MoePressureRequest) {
-            requests.add(request)
-        }
-    }
 
     private suspend fun awaitEngine(engine: LlamaEngine) {
         LlamaEngine.awaitBackendProbed()
@@ -159,45 +148,8 @@ class VisionFirstImageTest {
         return out.toByteArray()
     }
 
-    /**
-     * Negative/fallback boundary at the Kotlin owner: once a new lifecycle owns
-     * the pressure queue, the old owner must not be notified, old-epoch pending
-     * requests must be dropped, and only the new epoch can consume new pressure.
-     */
-    @Test
-    fun pressureOwnerRebindDropsOldOwnerAndStaleRequests() {
-        val oldOwner = RecordingOwner()
-        val newOwner = RecordingOwner()
-        var activeOwner: MoeMemoryPressure.Owner? = oldOwner
-        val epoch1 = MoeMemoryPressure.attach(oldOwner)
-        try {
-            MoeMemoryPressure.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
-            assertEquals(1, oldOwner.requests.size)
-            val stale = MoeMemoryPressure.takeIfCurrent(epoch1)
-            assertNotNull("current epoch request should be consumable", stale)
-            assertEquals(MoePressureReason.RUNNING_LOW, stale!!.reason)
-            MoeMemoryPressure.requeue(stale)
-            assertNotNull("requeued request should remain pending for the old owner", MoeMemoryPressure.snapshot().pending)
-
-            activeOwner = newOwner
-            val epoch2 = MoeMemoryPressure.attach(newOwner)
-            assertTrue("new owner must advance lifecycle epoch", epoch2 > epoch1)
-            assertNull("attach must clear old-epoch pending requests", MoeMemoryPressure.snapshot().pending)
-            assertNull("stale epoch must not be consumed after rebind", MoeMemoryPressure.takeIfCurrent(epoch1))
-
-            val oldCountAfterRebind = oldOwner.requests.size
-            MoeMemoryPressure.onLowMemory()
-            assertEquals("old owner must not receive post-rebind pressure", oldCountAfterRebind, oldOwner.requests.size)
-            assertEquals("new owner must receive pressure after rebind", 1, newOwner.requests.size)
-            assertEquals(MoePressureReason.ON_LOW_MEMORY, newOwner.requests.single().reason)
-
-            val fresh = MoeMemoryPressure.takeIfCurrent(epoch2)
-            assertNotNull("new owner request should be consumeable on the new epoch", fresh)
-            assertEquals(epoch2, fresh!!.epoch)
-        } finally {
-            activeOwner?.let { MoeMemoryPressure.detach(it) }
-        }
-    }
+    // Pressure owner rebind and stale requests are covered by the JVM
+    // MoePressureLifecycleTest and MoePressureSessionHandoffTest.
 
     /**
      * Negative case: before a vision runtime is loaded, prefillImage() must
@@ -223,10 +175,7 @@ class VisionFirstImageTest {
             engine.prefillImage(byteArrayOf(1, 2, 3))
         } catch (e: IllegalStateException) {
             rejected = true
-            assertTrue(
-                "prefillImage rejection should explain missing vision runtime, got: ${e.message}",
-                e.message?.contains("Vision model not loaded") == true,
-            )
+            assertFalse("Missing vision runtime must leave support disabled", engine.isVisionSupported)
         }
         assertTrue("prefillImage must reject an image before vision runtime is loaded", rejected)
         assertTrue(

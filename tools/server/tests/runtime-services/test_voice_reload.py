@@ -28,26 +28,21 @@ of reporting a pass; all HTTP failures make it exit non-zero.
 from __future__ import annotations
 
 import argparse
-import fcntl
-import hashlib
 import http.client
 import json
-import math
 import os
 from pathlib import Path
 import shutil
 import socket
 import ssl
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 
-SIOCGIFFLAGS = 0x8913
-SIOCSIFFLAGS = 0x8914
-IFF_UP = 0x1
+from service_test_utils import bring_up_loopback, find_free_port, health_ok, wav_info
+
 
 BIN_DIR = None
 LIB_DIR = None
@@ -62,21 +57,6 @@ WORK_DIR = None
 def require(cond: bool, message: str) -> None:
     if not cond:
         raise RuntimeError(message)
-
-
-def bring_up_loopback() -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        ifr = struct.pack("16sH22x", b"lo", 0)
-        result = fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifr)
-        flags = struct.unpack("16sH22x", result)[1]
-        ifr = struct.pack("16sH22x", b"lo", flags | IFF_UP)
-        fcntl.ioctl(sock.fileno(), SIOCSIFFLAGS, ifr)
-
-
-def free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
 
 
 def http_request(port: int, method: str, path: str,
@@ -111,7 +91,7 @@ def wait_healthy(proc: subprocess.Popen[bytes], port: int, timeout: float = 120.
             raise RuntimeError(f"llama-tts-server exited early with code {proc.returncode}")
         try:
             status, _, raw = http_request(port, "GET", "/health", timeout=2.0)
-            if status == 200 and json.loads(raw) == {"status": "ok", "engine": "voxcpm2"}:
+            if status == 200 and health_ok(json.loads(raw), "voxcpm2"):
                 return
             last = (status, raw[:120])
         except Exception as exc:  # noqa: BLE001
@@ -133,42 +113,6 @@ def process_snapshot(pid: int) -> dict:
         snapshot["alive"] = False
         snapshot["error"] = str(exc)
     return snapshot
-
-
-def parse_wav(data: bytes, expected_rate: int) -> dict:
-    require(len(data) > 44, f"WAV response too short: {len(data)} bytes")
-    fields = struct.unpack_from("<4sI4s4sIHHIIHH4sI", data, 0)
-    (riff, riff_size, wave, fmt, fmt_size, audio_format, channels,
-     sample_rate, byte_rate, block_align, bits, data_id, data_size) = fields
-    require(riff == b"RIFF" and wave == b"WAVE" and fmt == b"fmt ",
-            f"bad RIFF/WAVE header: {fields!r}")
-    require(fmt_size == 16 and audio_format == 1 and channels == 1 and bits == 16,
-            f"unexpected PCM format: {fields!r}")
-    require(data_id == b"data" and data_size == len(data) - 44 and data_size > 0,
-            f"inconsistent data chunk: len={len(data)} fields={fields!r}")
-    require(sample_rate == expected_rate and byte_rate == sample_rate * 2 and block_align == 2,
-            f"unexpected rate/layout: fields={fields!r} expected_rate={expected_rate}")
-    require(riff_size == len(data) - 8, f"bad RIFF size: {riff_size} vs {len(data) - 8}")
-    payload = data[44:]
-    require(len(payload) % 2 == 0, f"odd PCM16 payload size {len(payload)}")
-    samples = struct.unpack(f"<{len(payload) // 2}h", payload)
-    require(bool(samples), "WAV contains no samples")
-    nonzero = sum(1 for sample in samples if sample != 0)
-    peak = max(abs(sample) for sample in samples)
-    require(nonzero > 0 and peak > 0, "WAV is silent")
-    rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
-    return {
-        "bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "sample_rate": sample_rate,
-        "channels": channels,
-        "bits": bits,
-        "samples": len(samples),
-        "nonzero_samples": nonzero,
-        "peak_abs": peak,
-        "rms": round(rms, 3),
-        "valid": True,
-    }
 
 
 def start_server(port: int, log_path: Path):
@@ -214,7 +158,7 @@ def stop_server(proc: subprocess.Popen[bytes] | None, log_fp) -> None:
 
 class VoiceReload(unittest.TestCase):
     def test_reload_failure_then_regenerate_in_same_process(self):
-        port = free_port()
+        port = find_free_port()
         log_path = Path(os.environ["T0023_VOICE_RELOAD_LOG"])
         proc, log_fp = start_server(port, log_path)
         try:
@@ -244,7 +188,7 @@ class VoiceReload(unittest.TestCase):
                 port, "POST", "/v1/audio/speech", speech_args)
             self.assertEqual(status, 200, raw[:200])
             self.assertEqual(headers.get("content-type", "").split(";")[0], "audio/wav")
-            initial_audio = parse_wav(raw, rate)
+            initial_audio = wav_info(raw, rate)
             snapshots["after_initial_speech"] = process_snapshot(pid)
             print(f"RESPONSE[1] POST /v1/audio/speech status={status} "
                   f"content_type={headers.get('content-type')} wav={json.dumps(initial_audio)}")
@@ -329,7 +273,7 @@ class VoiceReload(unittest.TestCase):
                 port, "POST", "/v1/audio/speech", speech_args)
             self.assertEqual(status, 200, raw[:200])
             self.assertEqual(headers.get("content-type", "").split(";")[0], "audio/wav")
-            final_audio = parse_wav(raw, rate)
+            final_audio = wav_info(raw, rate)
             snapshots["after_final_speech"] = process_snapshot(pid)
             print(f"RESPONSE[6] POST /v1/audio/speech status={status} "
                   f"content_type={headers.get('content-type')} wav={json.dumps(final_audio)}")
@@ -429,8 +373,6 @@ def main() -> int:
         os.environ["T0023_VOICE_RELOAD_LOG"] = str(log_path)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(VoiceReload)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
-        if result.wasSuccessful() and not args.log_file:
-            pass
     return 0 if result.wasSuccessful() else 1
 
 

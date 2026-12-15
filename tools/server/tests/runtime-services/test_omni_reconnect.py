@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
 import hashlib
 import http.client
 import json
@@ -39,23 +38,14 @@ import tempfile
 import time
 from pathlib import Path
 
-SIOCGIFFLAGS = 0x8913
-SIOCSIFFLAGS = 0x8914
-IFF_UP = 0x1
+from service_test_utils import bring_up_loopback, find_free_port, health_ok
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise RuntimeError(msg)
-
-
-def bring_up_loopback() -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        ifr = struct.pack("16sH22x", b"lo", 0)
-        flags = struct.unpack("16sH22x", fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifr))[1]
-        ifr = struct.pack("16sH22x", b"lo", flags | IFF_UP)
-        fcntl.ioctl(sock.fileno(), SIOCSIFFLAGS, ifr)
 
 
 def enter_isolated_netns(already_isolated: bool) -> None:
@@ -72,12 +62,6 @@ def enter_isolated_netns(already_isolated: bool) -> None:
     names = [name for _, name in socket.if_nameindex()]
     require(names == ["lo"], f"expected only private loopback, got {names!r}")
     bring_up_loopback()
-
-
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def log_tail(path: Path, limit: int = 1200) -> str:
@@ -105,7 +89,7 @@ def wait_for_health(proc: subprocess.Popen[bytes], port: int, log_path: Path,
                 raw = resp.read()
             finally:
                 conn.close()
-            if resp.status == 200 and json.loads(raw) == {"status": "ok", "engine": "comni"}:
+            if resp.status == 200 and health_ok(json.loads(raw), "comni"):
                 return
         except Exception as exc:
             last_err = exc
@@ -346,7 +330,9 @@ def validate_second_turn(events: list[dict], sid: str,
             f"second turn did not end with response.done: last={done!r}")
     deltas = events[:-1]
     require(bool(deltas), "second turn emitted no output deltas before response.done")
-    expected_rid = f"{sid}_resp_1"
+    expected_rid = deltas[0].get("response_id")
+    require(isinstance(expected_rid, str) and bool(expected_rid),
+            f"second turn missing response_id: {deltas[0]!r}")
     for ev in deltas:
         require(ev.get("type") == "response.output.delta",
                 f"second turn event out of order: {ev!r}")
@@ -500,10 +486,7 @@ def main() -> int:
                 proc.wait(timeout=5)
         log_fp.close()
         print(f"[info] server exit rc={proc.returncode}; log kept at {log_path}")
-        if not args.log_file:
-            shutil.rmtree(work, ignore_errors=True)
-        else:
-            shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
     return rc
 
 

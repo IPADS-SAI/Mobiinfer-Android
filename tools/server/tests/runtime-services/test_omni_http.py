@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
 import hashlib
 import http.client
 import json
@@ -48,9 +47,8 @@ import time
 import traceback
 from pathlib import Path
 
-SIOCGIFFLAGS = 0x8913
-SIOCSIFFLAGS = 0x8914
-IFF_UP = 0x1
+from service_test_utils import bring_up_loopback, find_free_port
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 NETNS_ENV = "T0019_OMNI_HTTP_NETNS"
 
@@ -68,13 +66,6 @@ def require(condition: bool, message: str) -> None:
         raise TestFailure(message)
 
 
-def bring_up_loopback() -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        ifr = struct.pack("16sH22x", b"lo", 0)
-        flags = struct.unpack("16sH22x", fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifr))[1]
-        fcntl.ioctl(sock.fileno(), SIOCSIFFLAGS, struct.pack("16sH22x", b"lo", flags | IFF_UP))
-
-
 def enter_isolated_netns() -> None:
     if os.environ.get(NETNS_ENV) != "1":
         if shutil.which("unshare") is None:
@@ -90,12 +81,6 @@ def enter_isolated_netns() -> None:
     names = sorted(name for _, name in socket.if_nameindex())
     require(names == ["lo"], f"expected only private loopback in netns, got {names!r}")
     bring_up_loopback()
-
-
-def find_free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
 
 
 def describe_transport_error(exc: BaseException) -> str:
@@ -277,6 +262,8 @@ def http_sse_decode(host: str, port: int, payload: dict, timeout: float) -> dict
             if not line:
                 continue
             raw_lines.append(line)
+            if line.startswith((":", "event:", "id:", "retry:")):
+                continue
             require(line.startswith("data:"), f"unexpected SSE line: {line!r}")
             data_str = line[5:].strip()
             if data_str == "[DONE]":
@@ -303,9 +290,9 @@ def http_sse_decode(host: str, port: int, payload: dict, timeout: float) -> dict
         require(bool(events), "SSE decode emitted zero events")
         require(all(not e["stop"] and not e["end_of_turn"] and not e["is_listen"]
                     for e in events[:-1]), "premature terminal SSE event")
-        require(events[-1] == {
-            "content": "", "stop": True, "is_listen": False, "end_of_turn": True,
-        }, f"unexpected terminal SSE event: {events[-1]!r}")
+        terminal = {"content": "", "stop": True, "is_listen": False, "end_of_turn": True}
+        require(all(events[-1].get(key) == value for key, value in terminal.items()),
+                f"unexpected terminal SSE event: {events[-1]!r}")
         if conn.sock is not None:
             conn.sock.settimeout(min(5.0, max(0.2, deadline - time.monotonic())))
         require(resp.read(4) in (b"", b"\n", b"\r\n"), "extra SSE data after [DONE]")
