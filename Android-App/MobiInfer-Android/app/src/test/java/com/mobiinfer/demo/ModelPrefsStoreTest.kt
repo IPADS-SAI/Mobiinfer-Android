@@ -4,8 +4,13 @@ import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.lang.reflect.Modifier
+import java.math.BigDecimal
+import java.math.MathContext
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 class ModelPrefsStoreTest {
 
@@ -118,6 +123,162 @@ class ModelPrefsStoreTest {
         ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb = 12800, value = 9000)
         assertEquals(9000, ModelPrefsStore.getMemoryBudgetMb(prefs, maxMb = 12800))
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+    }
+
+    private fun assertMaterialSliderInvariants(spec: ModelPrefsStore.MemoryBudgetSliderSpec) {
+        assertTrue(
+            "valueFrom(${spec.valueFromGb}) must be strictly smaller than valueTo(${spec.valueToGb})",
+            spec.valueFromGb < spec.valueToGb
+        )
+        assertTrue("stepSize(${spec.stepSizeGb}) must be positive", spec.stepSizeGb > 0f)
+        assertTrue(
+            "value(${spec.valueGb}) must be in [${spec.valueFromGb}, ${spec.valueToGb}]",
+            spec.valueGb >= spec.valueFromGb && spec.valueGb <= spec.valueToGb
+        )
+        // Mirror Material BaseSlider.valueLandsOnTick() BigDecimal arithmetic verbatim.
+        val fromBd = BigDecimal(java.lang.Float.toString(spec.valueFromGb))
+        val toBd = BigDecimal(java.lang.Float.toString(spec.valueToGb))
+        val stepBd = BigDecimal(java.lang.Float.toString(spec.stepSizeGb))
+        val valBd = BigDecimal(java.lang.Float.toString(spec.valueGb))
+
+        val rangeSteps = toBd.subtract(fromBd, MathContext.DECIMAL64)
+            .divide(stepBd, MathContext.DECIMAL64)
+            .toDouble()
+        assertTrue(
+            "range (${spec.valueToGb} - ${spec.valueFromGb}) must be a multiple of stepSize(${spec.stepSizeGb}), got $rangeSteps",
+            abs(rangeSteps.roundToLong() - rangeSteps) < 0.0001
+        )
+
+        val valueSteps = valBd.subtract(fromBd, MathContext.DECIMAL64)
+            .divide(stepBd, MathContext.DECIMAL64)
+            .toDouble()
+        assertTrue(
+            "value(${spec.valueGb}) must land on stepSize(${spec.stepSizeGb}) tick from ${spec.valueFromGb}, got $valueSteps",
+            abs(valueSteps.roundToLong() - valueSteps) < 0.0001
+        )
+    }
+
+    @Test
+    fun memoryBudgetFloorMatchesLowRamSlimmingAndCovers4To16GbDevices() {
+        assertEquals(3800, ModelPrefsStore.MIN_MEMORY_BUDGET_MB)
+        assertEquals(3800, LlamaEngine.MIN_MEMORY_BUDGET_MB)
+        assertEquals(10200, ModelPrefsStore.DEFAULT_MEMORY_BUDGET_MB)
+
+        val gib = 1024L * 1024L * 1024L
+        // 0 / 4 GB / 6 GB devices clamp to the 3800 MB floor.
+        assertEquals(3800, ModelPrefsStore.computeMaxMemoryBudgetMb(0L))
+        assertEquals(3800, ModelPrefsStore.computeMaxMemoryBudgetMb(-1L))
+        assertEquals(3800, ModelPrefsStore.computeMaxMemoryBudgetMb(4_000_000_000L))
+        assertEquals(3800, ModelPrefsStore.computeMaxMemoryBudgetMb(4L * gib))
+        assertEquals(3800, ModelPrefsStore.computeMaxMemoryBudgetMb(6_000_000_000L))
+        assertEquals(3800, ModelPrefsStore.computeMaxMemoryBudgetMb(6L * gib))
+
+        // 8 GB phones (real-world ~7.5 GiB kernel totalMem and full 8 GiB) unlock 3.8..4.9/5.5 GB.
+        assertEquals(4900, ModelPrefsStore.computeMaxMemoryBudgetMb(8_000_000_000L))
+        assertEquals(4900, ModelPrefsStore.computeMaxMemoryBudgetMb(8_053_063_680L))
+        assertEquals(5500, ModelPrefsStore.computeMaxMemoryBudgetMb(8L * gib))
+
+        // 12 GB & 16 GB phones keep high ceilings and preserve the 10.2 GB default on 16 GB.
+        assertEquals(8900, ModelPrefsStore.computeMaxMemoryBudgetMb(12_000_000_000L))
+        assertEquals(9800, ModelPrefsStore.computeMaxMemoryBudgetMb(12L * gib))
+        assertEquals(12800, ModelPrefsStore.computeMaxMemoryBudgetMb(16_000_000_000L))
+        assertEquals(13700, ModelPrefsStore.computeMaxMemoryBudgetMb(16L * gib))
+
+        // Fresh-install defaults across RAM tiers.
+        val prefs6g = FakeSharedPreferences()
+        assertEquals(3800, ModelPrefsStore.getMemoryBudgetMb(prefs6g, maxMb = 3800))
+
+        val prefs8g = FakeSharedPreferences()
+        assertEquals(4900, ModelPrefsStore.getMemoryBudgetMb(prefs8g, maxMb = 4900))
+        ModelPrefsStore.setMemoryBudgetMb(prefs8g, maxMb = 4900, value = 4000)
+        assertEquals(4000, ModelPrefsStore.getMemoryBudgetMb(prefs8g, maxMb = 4900))
+        ModelPrefsStore.setMemoryBudgetMb(prefs8g, maxMb = 4900, value = 3800)
+        assertEquals(3800, ModelPrefsStore.getMemoryBudgetMb(prefs8g, maxMb = 4900))
+
+        val prefs12g = FakeSharedPreferences()
+        assertEquals(8900, ModelPrefsStore.getMemoryBudgetMb(prefs12g, maxMb = 8900))
+
+        val prefs16g = FakeSharedPreferences()
+        assertEquals(10200, ModelPrefsStore.getMemoryBudgetMb(prefs16g, maxMb = 12800))
+        ModelPrefsStore.setMemoryBudgetMb(prefs16g, maxMb = 12800, value = 4000)
+        assertEquals(4000, ModelPrefsStore.getMemoryBudgetMb(prefs16g, maxMb = 12800))
+    }
+
+    @Test
+    fun memoryBudgetRejectsInvalidValuesAndSelfHealsLegacyOrUnalignedPrefs() {
+        val prefs = FakeSharedPreferences()
+        for (bad in listOf(3700, 3850, 5000)) {
+            try {
+                ModelPrefsStore.setMemoryBudgetMb(prefs, maxMb = 4900, value = bad)
+                fail("Expected IllegalArgumentException for budget=$bad")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+
+        // Legacy 5200 MB value stored on a 6 GB or 8 GB phone clamps down cleanly.
+        val legacy8g = FakeSharedPreferences()
+        legacy8g.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = 5200
+        assertEquals(4900, ModelPrefsStore.getMemoryBudgetMb(legacy8g, maxMb = 4900))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(legacy8g))
+
+        val legacy6g = FakeSharedPreferences()
+        legacy6g.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = 5200
+        assertEquals(3800, ModelPrefsStore.getMemoryBudgetMb(legacy6g, maxMb = 3800))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(legacy6g))
+
+        // Unaligned stored value or sub-floor maxMb never throws and aligns to step.
+        val unaligned = FakeSharedPreferences()
+        unaligned.data[ModelPrefsStore.KEY_MEMORY_BUDGET_MB] = 4050
+        assertEquals(4100, ModelPrefsStore.getMemoryBudgetMb(unaligned, maxMb = 12800))
+        assertEquals(3800, ModelPrefsStore.getMemoryBudgetMb(FakeSharedPreferences(), maxMb = 3000))
+    }
+
+    @Test
+    fun memoryBudgetSliderSpecSatisfiesMaterialSliderInvariantsAcrossAllRamTiers() {
+        // 4 GB / 6 GB phones (maxMb <= MIN): slider is disabled with safe valueFrom < valueTo.
+        for (lowMax in listOf(0, 3000, 3800, 3850)) {
+            val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(lowMax, currentBudgetMb = 5200)
+            assertMaterialSliderInvariants(spec)
+            assertFalse("Expected disabled slider for maxMb=$lowMax", spec.enabled)
+            assertEquals(3.8f, spec.valueFromGb, 0.0001f)
+            assertEquals(3.9f, spec.valueToGb, 0.0001f)
+            assertEquals(3.8f, spec.valueGb, 0.0001f)
+            assertEquals(3800, spec.displayBudgetMb)
+            assertEquals(3800, spec.maxBudgetMb)
+        }
+
+        // 8 GB / 12 GB / 16 GB / 24 GB phones: slider is enabled and passes all tick checks.
+        val gib = 1024L * 1024L * 1024L
+        val ramSamples = listOf(
+            4L * gib,
+            6L * gib,
+            8_000_000_000L,
+            8_053_063_680L,
+            8L * gib,
+            12_000_000_000L,
+            12L * gib,
+            16_000_000_000L,
+            16L * gib,
+            24L * gib,
+        )
+        for (ram in ramSamples) {
+            val maxMb = ModelPrefsStore.computeMaxMemoryBudgetMb(ram)
+            for (budget in listOf(3500, 3800, 4000, 4050, 4900, 5200, 6000, 10200, maxMb, maxMb + 500)) {
+                val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(maxMb, budget)
+                assertMaterialSliderInvariants(spec)
+                assertEquals(maxMb > ModelPrefsStore.MIN_MEMORY_BUDGET_MB, spec.enabled)
+                assertEquals(maxMb, spec.maxBudgetMb)
+            }
+        }
+
+        // Exhaustive sweep of 100 MB ceilings from 3.8 GB to 24.0 GB.
+        for (ceiling in 3800..24000 step 100) {
+            val specMin = ModelPrefsStore.computeMemoryBudgetSliderSpec(ceiling, 3800)
+            val specMax = ModelPrefsStore.computeMemoryBudgetSliderSpec(ceiling, ceiling)
+            assertMaterialSliderInvariants(specMin)
+            assertMaterialSliderInvariants(specMax)
+        }
     }
 
     @Test

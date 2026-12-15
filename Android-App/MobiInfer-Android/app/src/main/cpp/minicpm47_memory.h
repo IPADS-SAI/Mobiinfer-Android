@@ -360,11 +360,12 @@ inline int moe_prefetch_for_window(int total_w) {
 }
 
 inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
-    const int min_budget_mb = probe.low_ram_slimming
+    const bool allow_low_floor = probe.low_ram_slimming || probe.low_vmem;
+    const int min_budget_mb = allow_low_floor
         ? kLowRamSlimmingMinMb
         : MiniCPM47MemoryConfig::min_mb;
     if (probe.budget_mb < min_budget_mb) {
-        throw std::invalid_argument(probe.low_ram_slimming
+        throw std::invalid_argument(allow_low_floor
             ? "MoE memory budget must be at least 3800 MB"
             : "MoE memory budget must be at least 5200 MB");
     }
