@@ -733,31 +733,63 @@ struct llama_mlock::impl {
     static void raw_unlock(const void * addr, size_t len) {}
 #endif
 
-    impl() : addr(NULL), size(0), failed_already(false) {}
+    impl() : addr(NULL), size(0), page_offset(0), failed_already(false) {}
 
     void init(void * ptr) {
         GGML_ASSERT(addr == NULL && size == 0);
-        addr = ptr;
+        const size_t granularity = lock_granularity();
+        const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+        page_offset = granularity > 0 ? start % granularity : 0;
+        addr = reinterpret_cast<void *>(start - page_offset);
+    }
+
+    void fail() {
+        if (size > 0) {
+            raw_unlock(addr, size);
+            size = 0;
+        }
+        failed_already = true;
     }
 
     void grow_to(size_t target_size) {
         GGML_ASSERT(addr);
-        if (failed_already) {
+        if (failed_already || target_size == 0) {
             return;
         }
-        size_t granularity = lock_granularity();
-        target_size = (target_size + granularity - 1) & ~(granularity - 1);
-        if (target_size > size) {
-            if (raw_lock((uint8_t *) addr + size, target_size - size)) {
-                size = target_size;
-            } else {
-                failed_already = true;
-            }
+
+        const size_t granularity = lock_granularity();
+        if (granularity == 0 || target_size > SIZE_MAX - page_offset) {
+            fail();
+            return;
+        }
+
+        const size_t end = page_offset + target_size;
+        if (end > SIZE_MAX - (granularity - 1)) {
+            fail();
+            return;
+        }
+
+        const size_t rounded = (end + granularity - 1) & ~(granularity - 1);
+        if (rounded <= size) {
+            return;
+        }
+
+        const uintptr_t base = reinterpret_cast<uintptr_t>(addr);
+        if (rounded > SIZE_MAX - base) {
+            fail();
+            return;
+        }
+
+        if (raw_lock((uint8_t *) addr + size, rounded - size)) {
+            size = rounded;
+        } else {
+            fail();
         }
     }
 
     void * addr;
     size_t size;
+    size_t page_offset;
 
     bool failed_already;
 };

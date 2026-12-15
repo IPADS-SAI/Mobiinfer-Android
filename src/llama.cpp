@@ -299,21 +299,45 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
     return true;
 }
 
+static void llama_model_params_normalize_load_mode(llama_model_params & params) {
+    switch (params.load_mode) {
+        case LLAMA_LOAD_MODE_AUTO:
+            // keep the legacy boolean options unchanged
+            break;
+        case LLAMA_LOAD_MODE_NONE:
+            params.use_mmap      = false;
+            params.use_direct_io = false;
+            params.use_mlock     = false;
+            break;
+        case LLAMA_LOAD_MODE_MMAP:
+            params.use_mmap      = true;
+            params.use_direct_io = false;
+            params.use_mlock     = false;
+            break;
+        case LLAMA_LOAD_MODE_MLOCK:
+            params.use_mmap      = false;
+            params.use_direct_io = false;
+            params.use_mlock     = true;
+            break;
+        case LLAMA_LOAD_MODE_MMAP_MLOCK:
+            params.use_mmap      = true;
+            params.use_direct_io = false;
+            params.use_mlock     = true;
+            break;
+        case LLAMA_LOAD_MODE_DIRECT_IO:
+            params.use_mmap      = false;
+            params.use_direct_io = true;
+            params.use_mlock     = false;
+            break;
+    }
+}
+
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
-        bool use_mmap      = params.use_mmap;
-        bool use_direct_io = params.use_direct_io;
-        switch (params.load_mode) {
-            case LLAMA_LOAD_MODE_AUTO:       break;
-            case LLAMA_LOAD_MODE_NONE:       use_mmap = false; use_direct_io = false; break;
-            case LLAMA_LOAD_MODE_MMAP:       use_mmap = true;  use_direct_io = false; break;
-            case LLAMA_LOAD_MODE_MLOCK:      use_mmap = false; use_direct_io = false; break;
-            case LLAMA_LOAD_MODE_MMAP_MLOCK: use_mmap = true;  use_direct_io = false; break;
-            case LLAMA_LOAD_MODE_DIRECT_IO:  use_mmap = false; use_direct_io = true;  break;
-        }
-        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, use_mmap, use_direct_io,
+        llama_model_params_normalize_load_mode(params);
+        llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
             params.check_tensors, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides, params.partial_load);
 
         ml.print_info();
