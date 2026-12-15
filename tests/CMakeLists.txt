@@ -470,6 +470,7 @@ set_tests_properties(test-moe-dsp-slot-fastpath PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-adaptive-prefetch test-moe-adaptive-prefetch.cpp)
 target_include_directories(test-moe-adaptive-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-moe-adaptive-prefetch PRIVATE Threads::Threads)
 llama_test(test-moe-adaptive-prefetch)
 set_tests_properties(test-moe-adaptive-prefetch PROPERTIES TIMEOUT 30)
 
