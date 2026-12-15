@@ -1604,6 +1604,108 @@ int llama_moe_slot_runtime::impl::readv_span(const std::string & path, size_t of
 
 
 
+namespace {
+
+// One read view for prefill bank vs decode window layout selection. Keeps
+// references/pointers only: no path copy or allocation on the hot path.
+template <typename Bindings, typename Order, typename Path, typename Tiled, typename Fd>
+struct io_layout_view {
+    const Bindings * bindings;
+    const Order * order;
+    const Path * path;
+    size_t base;
+    size_t stride;
+    const Tiled * tiled;
+    Fd * tiled_fd;
+};
+
+template <typename State>
+auto select_io_layout(const State & state, bool window_mode) {
+    using Bindings = typename std::remove_cv<typename std::remove_reference<decltype(state.bindings)>::type>::type;
+    using Order = typename std::remove_cv<typename std::remove_reference<decltype(state.pack_order)>::type>::type;
+    using Path = typename std::remove_cv<typename std::remove_reference<decltype(state.pack_path)>::type>::type;
+    using Tiled = typename std::remove_cv<typename std::remove_reference<decltype(state.tiled)>::type>::type;
+    using Fd = typename std::remove_cv<typename std::remove_pointer<decltype(&state.dec_tiled_fd)>::type>::type;
+    return io_layout_view<Bindings, Order, Path, Tiled, Fd>{
+        window_mode ? &state.dec_bindings : &state.bindings,
+        window_mode ? &state.dec_pack_order : &state.pack_order,
+        window_mode ? &state.dec_pack_path : &state.pack_path,
+        window_mode ? state.dec_pack_base : state.pack_base,
+        window_mode ? state.dec_pack_stride : state.pack_stride,
+        window_mode ? &state.dec_tiled : &state.tiled,
+        window_mode ? &state.dec_tiled_fd : &state.tiled_fd,
+    };
+}
+
+template <typename Layout>
+int merge_layout_families(const Layout & layout) {
+    const int n_fam = (int) layout.order->size();
+    if (n_fam <= 0 || n_fam > 8 || layout.stride == 0 || layout.path->empty()) {
+        return -1;
+    }
+    return n_fam;
+}
+
+template <typename PosAt>
+bool check_run_positions(int count, PosAt pos_at, int32_t & pos0) {
+    pos0 = -1;
+    for (int i = 0; i < count; ++i) {
+        const int32_t p = pos_at(i);
+        if (p < 0) {
+            return false;
+        }
+        if (i == 0) {
+            pos0 = p;
+        } else if (p != pos0 + i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool merge_iov_within_limit(int count, int n_fam) {
+    return (size_t) count * (size_t) n_fam <= 1024;   // IOV_MAX
+}
+
+template <typename Layout, typename SlotAt>
+void plan_raw_zerocopy_iov(const Layout & layout, int count, SlotAt slot_at,
+                           std::vector<struct iovec> & iov, size_t & total) {
+    const auto & bindings = *layout.bindings;
+    const auto & order = *layout.order;
+    const int n_fam = (int) order.size();
+    for (int e = 0; e < count; ++e) {
+        const int32_t slot = slot_at(e);
+        for (int f = 0; f < n_fam; ++f) {
+            const auto & b = bindings[order[(size_t) f]];
+            const size_t bytes = b.entry->bytes_per_expert;
+            iov.push_back({ (uint8_t *) b.tensor->data + (size_t) slot * bytes, bytes });
+            total += bytes;
+        }
+    }
+}
+
+template <typename Owner, typename Layout>
+int tiled_fd_for(Owner & owner, const Layout & layout) {
+    auto & cached_fd = *layout.tiled_fd;
+    int fd = cached_fd.load(std::memory_order_acquire);
+    if (fd < 0) {
+        fd = owner.fd_for(layout.tiled->path);
+        cached_fd.store(fd, std::memory_order_release);
+    }
+    return fd;
+}
+
+using moe_upload_fn = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
+
+inline moe_upload_fn backend_upload_moe_expert(ggml_tensor * tensor) {
+    auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? (moe_upload_fn) ggml_backend_reg_get_proc_address(reg,
+        "ggml_backend_upload_moe_expert") : nullptr;
+}
+
+} // namespace
+
 int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & state, int32_t expert, int32_t slot,
                             bool window_mode,
                             llama_moe_io_span_timing * io_out) {
@@ -1622,12 +1724,13 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
 
     // decode 阶段读进**本层自己的窗口张量**（base 上的 view），prefill 读进共享那段。
     // 两套的张量、文件偏移、步长都不同，所以整组一起切。
-    const std::vector<binding> & bindings = window_mode ? state.dec_bindings   : state.bindings;
-    const std::vector<size_t>  & order    = window_mode ? state.dec_pack_order : state.pack_order;
-    const std::string          & path     = window_mode ? state.dec_pack_path : state.pack_path;
-    const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
-    const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
-    const tiled_span & tiled = window_mode ? state.dec_tiled  : state.tiled;
+    const auto layout = select_io_layout(state, window_mode);
+    const std::vector<binding> & bindings = *layout.bindings;
+    const std::vector<size_t>  & order    = *layout.order;
+    const std::string          & path     = *layout.path;
+    const size_t base   = layout.base;
+    const size_t stride = layout.stride;
+    const tiled_span & tiled = *layout.tiled;
     if (expert < 0 || (size_t) expert >= state.expert_to_pos.size()) {
         throw std::runtime_error(format("MoE expert id %d is outside the order map", expert));
     }
@@ -1739,12 +1842,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
                 reserve_direct_read(incoming, packed_iov, order.size());
         int packed_fd = -1;
         if (!cached) {
-            auto & cached_fd = window_mode ? state.dec_tiled_fd : state.tiled_fd;
-            packed_fd = cached_fd.load(std::memory_order_acquire);
-            if (packed_fd < 0) {
-                packed_fd = fd_for(tiled.path);
-                cached_fd.store(packed_fd, std::memory_order_release);
-            }
+            packed_fd = tiled_fd_for(*this, layout);
             readv_span(packed_fd, packed_offset, packed_iov, (int) order.size(), &io);
         }
         const int64_t read_ns = now_ns() - read_start;
@@ -1792,18 +1890,13 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
     if (n <= 0 || n > 8) {
         throw std::runtime_error("invalid MoE packed family count for preadv");
     }
-    using upload_fn = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
-    std::vector<upload_fn> uploads((size_t) n, nullptr);
+    std::vector<moe_upload_fn> uploads((size_t) n, nullptr);
     bool staging = (window_mode && k8_view_live((size_t) state_idx));
     for (int i = 0; i < n; ++i) {
         ggml_tensor * tf = tensor_for((size_t) i);
         if (!tf || !tf->buffer) throw std::runtime_error("K8 target tensor/buffer null");
-        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tf->buffer));
-        if (dev) {
-            auto reg = ggml_backend_dev_backend_reg(dev);
-            uploads[(size_t) i] = (upload_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_expert");
-            staging = staging || uploads[(size_t) i] != nullptr;
-        }
+        uploads[(size_t) i] = backend_upload_moe_expert(tf);
+        staging = staging || uploads[(size_t) i] != nullptr;
         const int fami = (order[(size_t) i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[(size_t) i]] : (int) order[(size_t) i];
         if (window_mode && k8_view_live((size_t) state_idx)) {
             staging = true;
@@ -1926,29 +2019,23 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
     if (k <= 1 || !allow_merge) {
         return false;
     }
-    const std::vector<binding> & bindings = window_mode ? state.dec_bindings   : state.bindings;
-    const std::vector<size_t>  & order    = window_mode ? state.dec_pack_order : state.pack_order;
-    const std::string          & path     = window_mode ? state.dec_pack_path : state.pack_path;
-    const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
-    const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
-    const int n_fam = (int) order.size();
-    if (n_fam <= 0 || n_fam > 8 || stride == 0 || path.empty()) {
+    const auto layout = select_io_layout(state, window_mode);
+    const std::vector<binding> & bindings = *layout.bindings;
+    const std::vector<size_t>  & order    = *layout.order;
+    const std::string          & path     = *layout.path;
+    const size_t base   = layout.base;
+    const size_t stride = layout.stride;
+    const tiled_span & tiled = *layout.tiled;
+    const int n_fam = merge_layout_families(layout);
+    if (n_fam < 0) {
         return false;
     }
     int32_t pos0 = -1;
-    for (int i = 0; i < k; ++i) {
+    if (!check_run_positions(k, [&](int i) -> int32_t {
         const int32_t e = items[i].expert;
-        if (e < 0 || (size_t) e >= state.expert_to_pos.size() || items[i].slot < 0) {
-            return false;
-        }
-        const int32_t p = state.expert_to_pos[(size_t) e];
-        if (i == 0) {
-            pos0 = p;
-        } else if (p != pos0 + i) {
-            return false;   // 不是物理连续段
-        }
-    }
-    if (pos0 < 0 || (size_t) k * (size_t) n_fam > 1024) {   // IOV_MAX
+        return (e < 0 || (size_t) e >= state.expert_to_pos.size() || items[i].slot < 0)
+            ? -1 : state.expert_to_pos[(size_t) e];
+    }, pos0) || !merge_iov_within_limit(k, n_fam)) {
         return false;
     }
 
@@ -1971,8 +2058,6 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
     size_t total = 0;
     const int64_t t0 = now_ns();
     llama_moe_io_span_timing io;
-
-    const tiled_span & tiled = window_mode ? state.dec_tiled : state.tiled;
 
     // a) Offline tiled bundle: match read_expert_directv() by keying off
     //    tiled.stride (covers both manifest-discovered App bundles and
@@ -2036,12 +2121,7 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
                 moe_o_direct(), offset, total)) {
             return false;   // O_DIRECT 非对齐 -> 调用方逐专家回退（RK-3）
         }
-        auto & cached_fd = window_mode ? state.dec_tiled_fd : state.tiled_fd;
-        int packed_fd = cached_fd.load(std::memory_order_acquire);
-        if (packed_fd < 0) {
-            packed_fd = fd_for(tiled.path);
-            cached_fd.store(packed_fd, std::memory_order_release);
-        }
+        const int packed_fd = tiled_fd_for(*this, layout);
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
 #if defined(__linux__)
         if (window_mode && env.drop_cached_expert_pages) {
@@ -2057,19 +2137,13 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
         }
         out.scatter = false;
     } else {
-        using upload_fn = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
-        std::vector<upload_fn> uploads((size_t) n_fam, nullptr);
+        std::vector<moe_upload_fn> uploads((size_t) n_fam, nullptr);
         bool staging = false;
         size_t sum_bytes = 0;
         for (int f = 0; f < n_fam; ++f) {
             const binding & b = bindings[order[(size_t) f]];
-            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b.tensor->buffer));
-            if (dev) {
-                auto reg = ggml_backend_dev_backend_reg(dev);
-                uploads[(size_t) f] = (upload_fn) ggml_backend_reg_get_proc_address(reg,
-                    "ggml_backend_upload_moe_expert");
-                staging = staging || uploads[(size_t) f] != nullptr;
-            }
+            uploads[(size_t) f] = backend_upload_moe_expert(b.tensor);
+            staging = staging || uploads[(size_t) f] != nullptr;
             sum_bytes += b.entry->bytes_per_expert;
         }
         // 文件里每专家 stride 必须等于各 family 字节之和，才能把连续段拼成一组 iovec。
@@ -2125,14 +2199,7 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
             out.scatter = true;
         } else {
             // a) zero-copy：每 (专家, family) 直接指向目标 slot。
-            for (int e = 0; e < k; ++e) {
-                for (int f = 0; f < n_fam; ++f) {
-                    const binding & b = bindings[order[(size_t) f]];
-                    const size_t bytes = b.entry->bytes_per_expert;
-                    iov.push_back({ (uint8_t *) b.tensor->data + (size_t) items[e].slot * bytes, bytes });
-                    total += bytes;
-                }
-            }
+            plan_raw_zerocopy_iov(layout, k, [&](int e) { return items[e].slot; }, iov, total);
             const size_t run_offset = base + (size_t) pos0 * stride;
             if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(
                     moe_o_direct(), run_offset, total)) {
@@ -2181,29 +2248,22 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
     if (u.count <= 1) {
         return false;
     }
-    const std::vector<binding> & bindings = window_mode ? state.dec_bindings   : state.bindings;
-    const std::vector<size_t>  & fam_order = window_mode ? state.dec_pack_order : state.pack_order;
-    const std::string          & path     = window_mode ? state.dec_pack_path : state.pack_path;
-    const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
-    const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
-    const int n_fam = (int) fam_order.size();
-    if (n_fam <= 0 || n_fam > 8 || stride == 0 || path.empty()) {
-        return false;
-    }
-    if ((size_t) u.count * (size_t) n_fam > 1024) {   // IOV_MAX
+    const auto layout = select_io_layout(state, window_mode);
+    const std::vector<binding> & bindings = *layout.bindings;
+    const std::vector<size_t>  & fam_order = *layout.order;
+    const std::string          & path     = *layout.path;
+    const size_t base   = layout.base;
+    const size_t stride = layout.stride;
+    const int n_fam = merge_layout_families(layout);
+    if (n_fam < 0 || !merge_iov_within_limit(u.count, n_fam)) {
         return false;
     }
     int32_t pos0 = -1;
-    for (int j = 0; j < u.count; ++j) {
+    if (!check_run_positions(u.count, [&](int j) -> int32_t {
         const auto & it = items[(size_t) order[(size_t) (u.first + j)]];
-        if (it.slot < 0 || it.pos < 0) {
-            return false;
-        }
-        if (j == 0) {
-            pos0 = it.pos;
-        } else if (it.pos != pos0 + j) {
-            return false;   // 调用方传进来的不是连续段
-        }
+        return (it.slot < 0 || it.pos < 0) ? -1 : it.pos;
+    }, pos0)) {
+        return false;
     }
 
     std::vector<struct iovec> iov;
@@ -2284,15 +2344,10 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
         }
         out.scatter = false;
     } else {
-        using upload_fn = bool (*)(ggml_tensor *, int32_t, const void *, size_t);
         size_t sum_bytes = 0;
         for (int f = 0; f < n_fam; ++f) {
             const binding & b = bindings[fam_order[(size_t) f]];
-            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b.tensor->buffer));
-            auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            auto upload = reg ? (upload_fn) ggml_backend_reg_get_proc_address(reg,
-                "ggml_backend_upload_moe_expert") : nullptr;
-            if (upload) {
+            if (backend_upload_moe_expert(b.tensor)) {
                 return false;   // raw staging/upload-hook：逐专家回退
             }
             sum_bytes += b.entry->bytes_per_expert;
@@ -2301,15 +2356,9 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
             return false;
         }
         const size_t offset = base + (size_t) pos0 * stride;
-        for (int j = 0; j < u.count; ++j) {
-            const auto & it = items[(size_t) order[(size_t) (u.first + j)]];
-            for (int f = 0; f < n_fam; ++f) {
-                const binding & b = bindings[fam_order[(size_t) f]];
-                const size_t bytes = b.entry->bytes_per_expert;
-                iov.push_back({ (uint8_t *) b.tensor->data + (size_t) it.slot * bytes, bytes });
-                total += bytes;
-            }
-        }
+        plan_raw_zerocopy_iov(layout, u.count,
+            [&](int j) { return items[(size_t) order[(size_t) (u.first + j)]].slot; },
+            iov, total);
         if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(
                 moe_o_direct(), offset, total)) {
             return false;
