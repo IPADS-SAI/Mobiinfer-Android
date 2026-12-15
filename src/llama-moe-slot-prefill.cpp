@@ -1703,6 +1703,9 @@ struct shared_pf_installer {
                         "shared-pf-pool: failed to allocate fallback delta chunks for layer %zu", il));
                 }
                 const size_t fb_n_fam = state.pack_order.size();
+                if (fb_n_fam == 0 || fb_n_fam > 4) {
+                    throw std::runtime_error("shared-pf-pool: invalid fallback pack_order family count");
+                }
                 std::vector<delta_job> fb_jobs;
                 fb_jobs.reserve(cf_publish_fallback.size());
                 {
@@ -1730,6 +1733,24 @@ struct shared_pf_installer {
                 for (auto & dj : fb_jobs) {
                     const size_t off = (size_t) dj.pos * state.tiled.stride;
                     rt.readv_span(fd, off, dj.iov, (int) dj.n_fam);
+                    if (state.tiled.index && rt.verify_crc_enabled()) {
+                        const int64_t crc0 = now_ns();
+                        uint32_t checksum = 0;
+                        for (size_t f = 0; f < dj.n_fam; ++f) {
+                            checksum = llama_moe_expert_crc32(checksum, dj.iov[f].iov_base, dj.iov[f].iov_len);
+                        }
+                        if (checksum != state.tiled.index->checksums.at((size_t) dj.pos)) {
+                            throw std::runtime_error(format(
+                                "MoE expert CRC mismatch: %s, expert %d",
+                                state.tiled.path.c_str(), dj.expert));
+                        }
+                        rt.stats.crc_ns.fetch_add(now_ns() - crc0, std::memory_order_relaxed);
+                        rt.stats.crc_reads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (rt.verify_slot_enabled() &&
+                        !rt.verify_slot_bytes(state.tiled.path, off, dj.iov, (int) dj.n_fam)) {
+                        throw std::runtime_error("shared-pf-pool: fallback expert slot verification failed");
+                    }
                     for (size_t f = 0; f < dj.n_fam; ++f) {
                         auto * pair = (int32_t *) dj.routes[f]->data + 2 * dj.logical_slot;
                         pair[0] = dj.fds[f];
@@ -1816,15 +1837,20 @@ void run_shared_pf_with_steal(
                         had_err = (bool) cur.err;
                     }
                     if (!had_err) {
-                        cur.commit_cold_jobs_once();
-                        if (cur.cf_publish_fallback.empty()) {
-                            std::lock_guard<std::mutex> lk(rt.prefill_pf_mtx);
-                            if (!rt.prefill_pf_stop_flag &&
-                                (rt.prefill_pf_extra_layer != target || rt.prefill_pf_extra.empty())) {
-                                mark_layer_complete_locked(rt, target, cur_bp);
-                                cur_completed_early.store(true, std::memory_order_release);
-                                rt.prefill_pf_cv.notify_all();
+                        try {
+                            cur.commit_cold_jobs_once();
+                            if (cur.cf_publish_fallback.empty()) {
+                                std::lock_guard<std::mutex> lk(rt.prefill_pf_mtx);
+                                if (!rt.prefill_pf_stop_flag &&
+                                    (rt.prefill_pf_extra_layer != target || rt.prefill_pf_extra.empty())) {
+                                    mark_layer_complete_locked(rt, target, cur_bp);
+                                    cur_completed_early.store(true, std::memory_order_release);
+                                    rt.prefill_pf_cv.notify_all();
+                                }
                             }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> elk(cur.err_mtx);
+                            if (!cur.err) cur.err = std::current_exception();
                         }
                     }
                 }
@@ -1844,76 +1870,88 @@ void run_shared_pf_with_steal(
             int expected = 0;
             if (steal_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
                 bool ready_to_steal = false;
-                bool had_err = false;
-                {
-                    std::lock_guard<std::mutex> elk(cur.err_mtx);
-                    had_err = (bool) cur.err;
-                }
-                int next_t = -1;
-                std::vector<int32_t> next_req;
-                if (!had_err) {
-                    std::lock_guard<std::mutex> lk(rt.prefill_pf_mtx);
-                    const bool no_extra_for_cur =
-                        (rt.prefill_pf_extra_layer != target || rt.prefill_pf_extra.empty());
-                    if (!rt.prefill_pf_stop_flag && no_extra_for_cur &&
-                        rt.prefill_pf_next_target >= 0 &&
-                        rt.prefill_pf_next_target < (int) rt.layers.size() &&
-                        (rt.prefill_pf_next_target & 1) != (target & 1) &&
-                        rt.layers[(size_t) rt.prefill_pf_next_target].enabled &&
-                        !rt.prefill_pf_next_req.empty()) {
-                        next_t = rt.prefill_pf_next_target;
-                        next_req = std::move(rt.prefill_pf_next_req);
-                        rt.prefill_pf_next_req.clear();
-                        rt.prefill_pf_next_target = -1;
+                struct steal_state_guard {
+                    std::atomic<int> & state;
+                    bool & ready;
+                    ~steal_state_guard() {
+                        state.store(ready ? 2 : 3, std::memory_order_release);
+                    }
+                } guard{ steal_state, ready_to_steal };
+                try {
+                    bool had_err = false;
+                    {
+                        std::lock_guard<std::mutex> elk(cur.err_mtx);
+                        had_err = (bool) cur.err;
+                    }
+                    int next_t = -1;
+                    std::vector<int32_t> next_req;
+                    if (!had_err) {
+                        std::lock_guard<std::mutex> lk(rt.prefill_pf_mtx);
+                        const bool no_extra_for_cur =
+                            (rt.prefill_pf_extra_layer != target || rt.prefill_pf_extra.empty());
+                        if (!rt.prefill_pf_stop_flag && no_extra_for_cur &&
+                            rt.prefill_pf_next_target >= 0 &&
+                            rt.prefill_pf_next_target < (int) rt.layers.size() &&
+                            (rt.prefill_pf_next_target & 1) != (target & 1) &&
+                            rt.layers[(size_t) rt.prefill_pf_next_target].enabled &&
+                            !rt.prefill_pf_next_req.empty()) {
+                            next_t = rt.prefill_pf_next_target;
+                            next_req = std::move(rt.prefill_pf_next_req);
+                            rt.prefill_pf_next_req.clear();
+                            rt.prefill_pf_next_target = -1;
+                            auto & bp_next = rt.bank_pf[next_t & 1];
+                            bp_next.reset_for_layer(next_t, rt.n_expert);
+                            for (int32_t e : next_req) {
+                                if (e >= 0 && e < rt.n_expert) {
+                                    bp_next.planned[(size_t) e] = 1;
+                                }
+                            }
+                            rt.prefill_pf_cv.notify_all();
+                        }
+                    }
+                    if (next_t >= 0) {
+                        stolen_target_out = next_t;
+                        const size_t next_il = (size_t) next_t;
+                        const int n_banks = std::max<int>(1, rt.model.moe_prefill_banks());
+                        const int next_bank = (n_banks > 1) ? (next_t % n_banks) : 0;
+                        const int32_t next_dgid = (next_il < rt.pf_delta_layer_group.size())
+                            ? rt.pf_delta_layer_group[next_il] : -1;
                         auto & bp_next = rt.bank_pf[next_t & 1];
-                        bp_next.reset_for_layer(next_t, rt.n_expert);
-                        for (int32_t e : next_req) {
-                            if (e >= 0 && e < rt.n_expert) {
-                                bp_next.planned[(size_t) e] = 1;
+                        auto nb = std::make_unique<shared_pf_installer<Runtime, State, BankPfState>>(
+                            rt, rt.layers[next_il], next_il, next_bank, next_dgid, &bp_next);
+                        try {
+                            std::vector<typename Runtime::pending_install> next_pending;
+                            next_pending.reserve(next_req.size());
+                            for (int32_t e : next_req) {
+                                if (e >= 0 && e < rt.n_expert &&
+                                    !bp_next.ready[(size_t) e].load(std::memory_order_relaxed)) {
+                                    next_pending.push_back({ e, e, {}, 0 });
+                                }
                             }
+                            if (!next_pending.empty()) {
+                                const uint64_t gen = rt.pf_chunk_gen.load(std::memory_order_acquire);
+                                const int32_t cur_slot = nb->begin_layer(gen);
+                                nb->snapshot_decode_state();
+                                nb->plan_layer(next_pending, cur_slot);
+                                nb->execute_in_place_hits();
+                                nb->prepare_fused_io();
+                                if (!nb->io_plan.runs.empty() && !nb->legacy_bank_fallback) {
+                                    nb->io_start_ns.store(now_ns(), std::memory_order_release);
+                                    ready_to_steal = true;
+                                    g_pf_io_telemetry.steals.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> elk(nb->err_mtx);
+                            nb->err = std::current_exception();
                         }
-                        rt.prefill_pf_cv.notify_all();
+                        stolen_out = std::move(nb);
                     }
+                } catch (...) {
+                    ready_to_steal = false;
+                    std::lock_guard<std::mutex> elk(cur.err_mtx);
+                    if (!cur.err) cur.err = std::current_exception();
                 }
-                if (next_t >= 0) {
-                    stolen_target_out = next_t;
-                    const size_t next_il = (size_t) next_t;
-                    const int n_banks = std::max<int>(1, rt.model.moe_prefill_banks());
-                    const int next_bank = (n_banks > 1) ? (next_t % n_banks) : 0;
-                    const int32_t next_dgid = (next_il < rt.pf_delta_layer_group.size())
-                        ? rt.pf_delta_layer_group[next_il] : -1;
-                    auto & bp_next = rt.bank_pf[next_t & 1];
-                    auto nb = std::make_unique<shared_pf_installer<Runtime, State, BankPfState>>(
-                        rt, rt.layers[next_il], next_il, next_bank, next_dgid, &bp_next);
-                    try {
-                        std::vector<typename Runtime::pending_install> next_pending;
-                        next_pending.reserve(next_req.size());
-                        for (int32_t e : next_req) {
-                            if (e >= 0 && e < rt.n_expert &&
-                                !bp_next.ready[(size_t) e].load(std::memory_order_relaxed)) {
-                                next_pending.push_back({ e, e, {}, 0 });
-                            }
-                        }
-                        if (!next_pending.empty()) {
-                            const uint64_t gen = rt.pf_chunk_gen.load(std::memory_order_acquire);
-                            const int32_t cur_slot = nb->begin_layer(gen);
-                            nb->snapshot_decode_state();
-                            nb->plan_layer(next_pending, cur_slot);
-                            nb->execute_in_place_hits();
-                            nb->prepare_fused_io();
-                            if (!nb->io_plan.runs.empty() && !nb->legacy_bank_fallback) {
-                                nb->io_start_ns.store(now_ns(), std::memory_order_release);
-                                ready_to_steal = true;
-                                g_pf_io_telemetry.steals.fetch_add(1, std::memory_order_relaxed);
-                            }
-                        }
-                    } catch (...) {
-                        std::lock_guard<std::mutex> elk(nb->err_mtx);
-                        nb->err = std::current_exception();
-                    }
-                    stolen_out = std::move(nb);
-                }
-                steal_state.store(ready_to_steal ? 2 : 3, std::memory_order_release);
             }
         }
         while (steal_state.load(std::memory_order_acquire) == 1) {
@@ -1943,14 +1981,19 @@ void run_shared_pf_with_steal(
                         nb_err = (bool) nb.err;
                     }
                     if (!nb_err && stolen_target_out >= 0) {
-                        nb.commit_cold_jobs_once();
-                        if (nb.cf_publish_fallback.empty()) {
-                            std::lock_guard<std::mutex> lk(rt.prefill_pf_mtx);
-                            if (!rt.prefill_pf_stop_flag &&
-                                (rt.prefill_pf_extra_layer != stolen_target_out || rt.prefill_pf_extra.empty())) {
-                                mark_layer_complete_locked(rt, stolen_target_out, rt.bank_pf[stolen_target_out & 1]);
-                                rt.prefill_pf_cv.notify_all();
+                        try {
+                            nb.commit_cold_jobs_once();
+                            if (nb.cf_publish_fallback.empty()) {
+                                std::lock_guard<std::mutex> lk(rt.prefill_pf_mtx);
+                                if (!rt.prefill_pf_stop_flag &&
+                                    (rt.prefill_pf_extra_layer != stolen_target_out || rt.prefill_pf_extra.empty())) {
+                                    mark_layer_complete_locked(rt, stolen_target_out, rt.bank_pf[stolen_target_out & 1]);
+                                    rt.prefill_pf_cv.notify_all();
+                                }
                             }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> elk(nb.err_mtx);
+                            if (!nb.err) nb.err = std::current_exception();
                         }
                     }
                 }

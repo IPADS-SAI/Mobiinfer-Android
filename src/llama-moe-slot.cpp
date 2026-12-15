@@ -3337,7 +3337,7 @@ void llama_moe_slot_runtime::impl::process_prefill_chained(
         // Chain Layer L+1 BEFORE waiting on Layer L so early-finishing moe-io threads
         // immediately work-steal Layer L+1 on the opposite bank ((L+1)%2 != L%2) and
         // the worker transitions L -> L+1 with zero sleep/wake bubble.
-        if (next_target >= 0 && !next_req.empty()) {
+        if (!prefill_pf_stop_flag && next_target >= 0 && !next_req.empty()) {
             prefill_pf_submitted.fetch_add((uint64_t) next_req.size(), std::memory_order_relaxed);
             prefill_pf_next_target = next_target;
             prefill_pf_next_req = std::move(next_req);

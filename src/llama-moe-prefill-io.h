@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace llama_moe {
@@ -61,9 +62,9 @@ inline bool is_run_aligned_4k(bool o_direct, int32_t pos0, uint32_t count, size_
     if (pos0 < 0 || count == 0 || stride == 0) {
         return false;
     }
-    const size_t off   = (size_t) pos0 * stride;
-    const size_t bytes = (size_t) count * stride;
-    return (off & 4095u) == 0 && (bytes & 4095u) == 0;
+    const uint64_t off   = (uint64_t) pos0 * (uint64_t) stride;
+    const uint64_t bytes = (uint64_t) count * (uint64_t) stride;
+    return (off & 4095ull) == 0 && (bytes & 4095ull) == 0;
 }
 
 inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coalesce_config & cfg) {
@@ -86,18 +87,18 @@ inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coa
     const int32_t n_threads = std::max<int32_t>(1, cfg.n_threads);
     int32_t max_k = std::max<int32_t>(1, cfg.max_run_experts);
     if (cfg.stride > 0 && cfg.max_run_bytes > 0) {
-        const int32_t byte_cap = std::max<int32_t>(1, (int32_t) (cfg.max_run_bytes / cfg.stride));
-        max_k = std::min<int32_t>(max_k, byte_cap);
+        const size_t byte_cap = std::max<size_t>(1u, cfg.max_run_bytes / cfg.stride);
+        max_k = (int32_t) std::min<size_t>((size_t) max_k, byte_cap);
     }
     if (cfg.n_fam > 0) {
-        const int32_t iov_cap = std::max<int32_t>(1, (int32_t) (1024u / cfg.n_fam));
-        max_k = std::min<int32_t>(max_k, iov_cap);
+        const size_t iov_cap = std::max<size_t>(1u, 1024u / cfg.n_fam);
+        max_k = (int32_t) std::min<size_t>((size_t) max_k, iov_cap);
     }
     if (n_threads > 1 && n > 1) {
         // Never emit a single run larger than ceil(N / T), so all threads stay utilized on small batches.
-        const int32_t fair_cap = std::max<int32_t>(
-            1, (int32_t) ((n + (size_t) n_threads - 1u) / (size_t) n_threads));
-        max_k = std::min<int32_t>(max_k, fair_cap);
+        const size_t fair_cap = std::max<size_t>(
+            1u, (n + (size_t) n_threads - 1u) / (size_t) n_threads);
+        max_k = (int32_t) std::min<size_t>((size_t) max_k, fair_cap);
     }
 
     const bool can_coalesce = cfg.allow_coalesce &&
@@ -116,7 +117,9 @@ inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coa
             continue;
         }
         size_t j = i + 1;
-        while (j < n && plan.sorted_items[j].pos == plan.sorted_items[j - 1].pos + 1) {
+        while (j < n &&
+               plan.sorted_items[j - 1].pos < std::numeric_limits<int32_t>::max() &&
+               plan.sorted_items[j].pos == plan.sorted_items[j - 1].pos + 1) {
             ++j;
         }
         size_t cur = i;

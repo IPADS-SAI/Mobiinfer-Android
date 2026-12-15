@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -776,6 +777,53 @@ static void test_prefill_io_coalesce_lpt_and_order() {
         const auto ppad = plan_coalesced_runs(items, pad_cfg);
         CHECK(ppad.runs.size() == (size_t) N && ppad.max_run_len == 1u,
               "stride mismatch falls back to sorted single-expert runs");
+    }
+
+    // 6. Production tail_cap_experts = 1 with T = 8 threads (N = 144 contiguous experts):
+    //    verifies tail runs split down to single-expert units for tight LPT load balance.
+    {
+        auto prod_cfg = cfg;
+        prod_cfg.tail_cap_experts = 1;
+        prod_cfg.n_threads = 8;
+        std::vector<read_item> items144;
+        items144.reserve(144);
+        for (int32_t i = 0; i < 144; ++i) {
+            items144.push_back({ (uint32_t) i, i, i, (i & 1) == 0 });
+        }
+        const auto p144 = plan_coalesced_runs(items144, prod_cfg);
+        size_t single_runs = 0;
+        int load[8] = {};
+        for (const auto & r : p144.runs) {
+            if (r.count == 1u) ++single_runs;
+            int best = 0;
+            for (int t = 1; t < 8; ++t) {
+                if (load[t] < load[best]) best = t;
+            }
+            load[best] += (int) r.count;
+        }
+        int mn = load[0], mx = load[0];
+        for (int t = 1; t < 8; ++t) {
+            mn = std::min(mn, load[t]);
+            mx = std::max(mx, load[t]);
+        }
+        CHECK(single_runs >= 8u, "tail_cap_experts=1 emits >=8 single-expert tail runs (got %zu)", single_runs);
+        CHECK(mx - mn <= 1 && mx <= 19,
+              "N=144 T=8 tail_cap=1 LPT balance: min=%d max=%d", mn, mx);
+    }
+
+    // 7. Overflow guards: huge max_run_bytes and INT32_MAX physical position.
+    {
+        auto ovf_cfg = cfg;
+        ovf_cfg.max_run_bytes = std::numeric_limits<size_t>::max();
+        ovf_cfg.n_threads = 1;
+        const int32_t kMaxPos = std::numeric_limits<int32_t>::max();
+        std::vector<read_item> edge = {
+            { 0u, 0, kMaxPos - 1, false },
+            { 1u, 1, kMaxPos,     false },
+        };
+        const auto pedge = plan_coalesced_runs(edge, ovf_cfg);
+        CHECK(pedge.sorted_items.size() == 2u && !pedge.runs.empty(),
+              "INT32_MAX pos and SIZE_MAX max_run_bytes handled without overflow");
     }
 }
 
