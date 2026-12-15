@@ -8,6 +8,10 @@
 
 struct llama_model;
 
+namespace llama_moe {
+struct lookahead_momentum_state;
+}
+
 class llama_moe_slot_runtime {
 public:
     static constexpr int max_prefetch_depth = llama_moe::config::max_prefetch_depth;
@@ -21,11 +25,14 @@ public:
 
     bool uses_layer(int layer) const;
     bool lookahead_prefetch_enabled() const;
+    bool lookahead_momentum_enabled() const;
     bool prefill_prefetch_enabled() const;
     bool prefill_split_overlap_enabled() const;
     bool decode_split_overlap_enabled(int layer, int n_rows) const;
     bool prefill_cache_warmed() const;
     void prefetch_first_layer(int n_rows);
+    void begin_ubatch(const int32_t * tokens, const int32_t * pos, int32_t n_tokens,
+                      bool single_seq = true, int32_t seq_id = 0);
     int  lookahead_prefetch_depth() const;
     /// 提前**几层**提交 gate 预测（跨层流水的 horizon）。1 = 只预测下一层（旧行为）。
     /// 建图时按它插 horizon 个 gate，process() 时按它逐个 arm 目标层。
@@ -244,6 +251,11 @@ private:
         int nth,
         void * userdata);
 
+    void observe_l0_experts(const int32_t * expert_ids, int32_t n_rows, int32_t stride);
+    bool arm_l0_lookahead(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int32_t rows);
+
     struct impl;
+    // Destroy pimpl (and its worker threads) before momentum_state.
+    std::unique_ptr<llama_moe::lookahead_momentum_state> momentum_state;
     std::unique_ptr<impl> pimpl;
 };

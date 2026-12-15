@@ -1548,6 +1548,12 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                       moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
     if (!cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
+        const bool use_momentum =
+            moe_slots->lookahead_momentum_enabled() &&
+            cur_gate_inp != nullptr &&
+            model.hparams.n_expert > 0 &&
+            router_input != nullptr &&
+            router_input->ne[1] == (int64_t) ubatch.n_tokens;
         const int horizon = moe_slots->lookahead_horizon();
         bool all_targets_fastpath = true;
         std::vector<ggml_tensor *> pf_weights;
@@ -1579,23 +1585,43 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                 ggml_build_forward_expand(gf, prefetch_router_logits);
                 pf_logits.push_back(prefetch_router_logits);
             }
-            const int pf_depth = moe_slots->lookahead_prefetch_depth();
-            std::vector<ggml_tensor *> preds;
-            preds.reserve(pf_logits.size());
-            for (ggml_tensor * prefetch_router_logits : pf_logits) {
-                ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
-                    ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
-                    : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
-                cb(top, "prefetch_topk", il);
-                ggml_build_forward_expand(gf, top);
-                preds.push_back(top);
+            if (use_momentum) {
+                // Skip HTP TOP_K ops: pass raw F32 [cur_logits, pf_logits...] concatenated
+                // along dim 1 ([n_expert, M * (1 + H)]) to CPU residual-momentum top-K
+                // while keeping the fused MUL_MAT_NX router projection intact.
+                lookahead_next = cur_logits;
+                for (ggml_tensor * pf : pf_logits) {
+                    lookahead_next = ggml_concat(ctx0, lookahead_next, pf, 1);
+                    cb(lookahead_next, "prefetch_logits_cat", il);
+                    ggml_build_forward_expand(gf, lookahead_next);
+                }
+            } else {
+                const int pf_depth = moe_slots->lookahead_prefetch_depth();
+                std::vector<ggml_tensor *> preds;
+                preds.reserve(pf_logits.size());
+                for (ggml_tensor * prefetch_router_logits : pf_logits) {
+                    ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
+                        ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
+                        : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
+                    cb(top, "prefetch_topk", il);
+                    ggml_build_forward_expand(gf, top);
+                    preds.push_back(top);
+                }
+                lookahead_next = preds[0];
+                for (size_t i = 1; i < preds.size(); ++i) {
+                    lookahead_next = ggml_cont(ctx0, ggml_concat(ctx0, lookahead_next, preds[i], 0));
+                    cb(lookahead_next, "prefetch_topk_cat", il);
+                    ggml_build_forward_expand(gf, lookahead_next);
+                }
             }
-            lookahead_next = preds[0];
-            for (size_t i = 1; i < preds.size(); ++i) {
-                lookahead_next = ggml_cont(ctx0, ggml_concat(ctx0, lookahead_next, preds[i], 0));
-                cb(lookahead_next, "prefetch_topk_cat", il);
-                ggml_build_forward_expand(gf, lookahead_next);
-            }
+        } else if (use_momentum && il > 0) {
+            // Final MoE layer (or layer whose future targets are on DSP fast-path):
+            // pass cur_logits directly (0 extra matmuls, 0 concat, 0 TOP_K) so
+            // delta_z_ring[il] is updated for step t+1's lookahead into layer `il`.
+            cur_logits = build_lora_mm(cur_gate_inp, router_input);
+            cb(cur_logits, "ffn_moe_logits", il);
+            ggml_build_forward_expand(gf, cur_logits);
+            lookahead_next = cur_logits;
         }
     } else if (moe_slots && moe_slots->prefill_prefetch_enabled() &&
                ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
