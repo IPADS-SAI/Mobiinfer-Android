@@ -982,11 +982,15 @@ class ChatAdapter(
             return oldItem.id == newItem.id
         }
 
+        // Message snapshots retain the same decoded bitmap until an image is replaced.
+        // Pixel comparison would scan the entire image on every text update.
+        private fun sameImage(a: Bitmap?, b: Bitmap?): Boolean = a === b
+
         override fun areContentsTheSame(oldItem: ChatMessage, newItem: ChatMessage): Boolean {
             return when {
                 oldItem is ChatMessage.UserMessage && newItem is ChatMessage.UserMessage ->
                     oldItem.text == newItem.text &&
-                            oldItem.imageBitmap == newItem.imageBitmap &&
+                            sameImage(oldItem.imageBitmap, newItem.imageBitmap) &&
                             oldItem.imageInfo == newItem.imageInfo &&
                             oldItem.isPrefilling == newItem.isPrefilling &&
                             oldItem.isVideo == newItem.isVideo

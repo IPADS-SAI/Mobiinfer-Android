@@ -262,7 +262,13 @@ object DebugLogStore {
 
     @Synchronized
     private fun startCollector(context: Context) {
-        if (collectorProcess?.isAlive == true) return
+        collectorProcess?.let { process ->
+            try {
+                process.exitValue()
+            } catch (_: IllegalThreadStateException) {
+                return // The previous logcat is still running.
+            }
+        }
         val process = try {
             ProcessBuilder(
                 "logcat",
