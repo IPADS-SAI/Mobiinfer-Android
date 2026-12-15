@@ -238,7 +238,7 @@
     <string name="tts_baselm_missing">BaseLM GGUF 文件不存在，请下载模型</string>
     <string name="tts_acoustic_missing">Acoustic GGUF 文件不存在，请下载模型</string>
     <string name="memory_budget_title">运行内存预算</string>
-    <string name="memory_budget_description">Hexagon MoE 模型（Qwen4 / MiniCPM-V 4.7 / Qwen3.5 / Sage 等）通用，修改后会在下次发送消息时自动重新加载模型。默认预算为 10.2 GB，调低预算会减少专家缓存；低 VMEM 设备使用固定紧凑缓存。1 GB = 10 亿字节，上限随设备物理内存预留系统空间后自动确定；并非系统强制内存上限。</string>
+    <string name="memory_budget_description">Hexagon MoE 模型（Qwen4 / MiniCPM-V 4.7 / Qwen3.5 / Sage 等）通用，修改后会在下次发送消息时自动重新加载模型。支持最低 3.8 GB（7.5 GB 及以下自动启用无损低内存瘦身），默认 10.2 GB（不超过设备上限），调低预算会减少专家缓存；低 VMEM 设备使用固定紧凑缓存。1 GB = 10 亿字节，上限随设备物理内存预留系统空间后自动确定；并非系统强制内存上限。</string>
     <string name="memory_budget_value">%1$.1f GB</string>
     <string name="memory_budget_use_max">使用设备最大</string>
     <string name="elastic_resize_title">弹性专家缓存扩缩容</string>

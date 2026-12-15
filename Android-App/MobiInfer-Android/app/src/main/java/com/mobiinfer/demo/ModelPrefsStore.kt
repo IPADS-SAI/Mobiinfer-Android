@@ -58,8 +58,9 @@ object ModelPrefsStore {
     // Per (model id, file name) ownership of a shared accessory file.
     const val KEY_SHARED_EXTRA = "image_extra_owner"
 
-    const val MIN_MEMORY_BUDGET_MB = 5200
+    const val MIN_MEMORY_BUDGET_MB = 3800
     const val DEFAULT_MEMORY_BUDGET_MB = 10200
+    const val MEMORY_BUDGET_STEP_MB = 100
     private const val MEMORY_RESERVE_MB = 3072
 
     const val MIN_CONTEXT_SIZE = 1024
@@ -96,10 +97,73 @@ object ModelPrefsStore {
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /**
+     * Pre-validated bounds for [com.google.android.material.slider.Slider].
+     *
+     * Material Slider throws [IllegalStateException] unless `valueFrom < valueTo`,
+     * `(valueTo - valueFrom)` is a multiple of `stepSize`, and `value` lands on a
+     * step within `[valueFrom, valueTo]`. When a low-RAM device's ceiling equals
+     * [MIN_MEMORY_BUDGET_MB], [enabled] is false and [valueToGb] uses a safe
+     * one-step synthetic ceiling while [displayBudgetMb] and [maxBudgetMb] stay
+     * pinned at [MIN_MEMORY_BUDGET_MB].
+     */
+    data class MemoryBudgetSliderSpec(
+        val valueFromGb: Float,
+        val valueToGb: Float,
+        val stepSizeGb: Float,
+        val valueGb: Float,
+        val displayBudgetMb: Int,
+        val maxBudgetMb: Int,
+        val enabled: Boolean,
+    )
+
+    internal fun alignMaxMemoryBudgetMb(maxMb: Int): Int {
+        if (maxMb <= MIN_MEMORY_BUDGET_MB) return MIN_MEMORY_BUDGET_MB
+        val steps = (maxMb - MIN_MEMORY_BUDGET_MB) / MEMORY_BUDGET_STEP_MB
+        return MIN_MEMORY_BUDGET_MB + steps * MEMORY_BUDGET_STEP_MB
+    }
+
+    internal fun alignMemoryBudgetMb(rawMb: Int, maxMb: Int): Int {
+        val effectiveMax = alignMaxMemoryBudgetMb(maxMb)
+        val clamped = rawMb.coerceIn(MIN_MEMORY_BUDGET_MB, effectiveMax)
+        val offset = clamped - MIN_MEMORY_BUDGET_MB
+        val roundedOffset = ((offset + MEMORY_BUDGET_STEP_MB / 2) / MEMORY_BUDGET_STEP_MB) * MEMORY_BUDGET_STEP_MB
+        return (MIN_MEMORY_BUDGET_MB + roundedOffset).coerceIn(MIN_MEMORY_BUDGET_MB, effectiveMax)
+    }
+
+    fun computeMemoryBudgetSliderSpec(maxMb: Int, currentBudgetMb: Int): MemoryBudgetSliderSpec {
+        val effectiveMaxMb = alignMaxMemoryBudgetMb(maxMb)
+        val alignedBudgetMb = alignMemoryBudgetMb(currentBudgetMb, effectiveMaxMb)
+        val stepGb = MEMORY_BUDGET_STEP_MB / 1000f
+        val valueFromGb = MIN_MEMORY_BUDGET_MB / 1000f
+        return if (effectiveMaxMb > MIN_MEMORY_BUDGET_MB) {
+            MemoryBudgetSliderSpec(
+                valueFromGb = valueFromGb,
+                valueToGb = effectiveMaxMb / 1000f,
+                stepSizeGb = stepGb,
+                valueGb = alignedBudgetMb / 1000f,
+                displayBudgetMb = alignedBudgetMb,
+                maxBudgetMb = effectiveMaxMb,
+                enabled = true,
+            )
+        } else {
+            MemoryBudgetSliderSpec(
+                valueFromGb = valueFromGb,
+                valueToGb = (MIN_MEMORY_BUDGET_MB + MEMORY_BUDGET_STEP_MB) / 1000f,
+                stepSizeGb = stepGb,
+                valueGb = valueFromGb,
+                displayBudgetMb = MIN_MEMORY_BUDGET_MB,
+                maxBudgetMb = MIN_MEMORY_BUDGET_MB,
+                enabled = false,
+            )
+        }
+    }
+
     fun computeMaxMemoryBudgetMb(totalMemBytes: Long): Int {
-        val totalMb = (totalMemBytes / 1_000_000L).toInt()
+        if (totalMemBytes <= 0L) return MIN_MEMORY_BUDGET_MB
+        val totalMb = (totalMemBytes / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val reserveMb = maxOf(MEMORY_RESERVE_MB, totalMb / 5)
-        val usableMb = ((totalMb - reserveMb) / 100) * 100
+        val usableMb = ((totalMb - reserveMb) / MEMORY_BUDGET_STEP_MB) * MEMORY_BUDGET_STEP_MB
         return usableMb.coerceAtLeast(MIN_MEMORY_BUDGET_MB)
     }
 
@@ -114,6 +178,7 @@ object ModelPrefsStore {
         getMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context))
 
     internal fun getMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int): Int {
+        val effectiveMax = alignMaxMemoryBudgetMb(maxMb)
         val stored = when {
             // v3 changed the default (8000 -> 10200, which is what unlocks
             // W80/P8). Keep an explicit v2 choice (users may have lowered it
@@ -125,7 +190,7 @@ object ModelPrefsStore {
                 preferences.getInt(KEY_MEMORY_BUDGET_V2_MB, DEFAULT_MEMORY_BUDGET_MB)
             else -> DEFAULT_MEMORY_BUDGET_MB
         }
-        val bounded = stored.coerceIn(MIN_MEMORY_BUDGET_MB, maxMb)
+        val bounded = alignMemoryBudgetMb(stored, effectiveMax)
         if (!preferences.contains(KEY_MEMORY_BUDGET_MB) || stored != bounded) {
             preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, bounded)
                 .putBoolean(KEY_RUNTIME_RELOAD, true).apply()
@@ -137,7 +202,8 @@ object ModelPrefsStore {
         setMemoryBudgetMb(prefs(context), getMaxMemoryBudgetMb(context), value)
 
     internal fun setMemoryBudgetMb(preferences: SharedPreferences, maxMb: Int, value: Int) {
-        require(value in MIN_MEMORY_BUDGET_MB..maxMb && value % 100 == 0)
+        val effectiveMax = alignMaxMemoryBudgetMb(maxMb)
+        require(value in MIN_MEMORY_BUDGET_MB..effectiveMax && value % MEMORY_BUDGET_STEP_MB == 0)
         val current = preferences.getInt(KEY_MEMORY_BUDGET_MB, DEFAULT_MEMORY_BUDGET_MB)
         val editor = preferences.edit().putInt(KEY_MEMORY_BUDGET_MB, value)
         // The budget is consumed by the native load path, so the model has

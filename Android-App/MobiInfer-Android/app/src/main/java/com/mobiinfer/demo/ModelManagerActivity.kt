@@ -414,24 +414,36 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun setupMemoryBudget() {
         val slider = findViewById<Slider>(R.id.slider_memory_budget)
         val valueView = findViewById<TextView>(R.id.tv_memory_budget_value)
+        val maxButton = findViewById<MaterialButton>(R.id.btn_memory_budget_max)
         fun showValue(mb: Int) {
             valueView.text = getString(R.string.memory_budget_value, mb / 1000f)
         }
         val maxMb = LlamaEngine.getMaxMemoryBudgetMb(this)
-        slider.valueFrom = LlamaEngine.MIN_MEMORY_BUDGET_MB / 1000f
-        slider.valueTo = maxMb / 1000f
-        val budget = LlamaEngine.getMemoryBudgetMb(this).coerceIn(LlamaEngine.MIN_MEMORY_BUDGET_MB, maxMb)
-        slider.value = budget / 1000f
-        showValue(budget)
+        val budget = LlamaEngine.getMemoryBudgetMb(this)
+        val spec = ModelPrefsStore.computeMemoryBudgetSliderSpec(maxMb, budget)
+        slider.stepSize = spec.stepSizeGb
+        slider.valueFrom = spec.valueFromGb
+        slider.valueTo = spec.valueToGb
+        slider.value = spec.valueGb
+        slider.isEnabled = spec.enabled
+        showValue(spec.displayBudgetMb)
         slider.addOnChangeListener { _, value, fromUser ->
-            val mb = (value * 10).roundToInt() * 100
+            if (!spec.enabled) return@addOnChangeListener
+            val mb = ModelPrefsStore.alignMemoryBudgetMb(
+                (value * 10).roundToInt() * 100,
+                spec.maxBudgetMb
+            )
             showValue(mb)
             if (fromUser) LlamaEngine.setMemoryBudgetMb(this, mb)
         }
-        findViewById<MaterialButton>(R.id.btn_memory_budget_max).setOnClickListener {
+        maxButton.isEnabled = spec.enabled
+        maxButton.visibility = if (spec.enabled) View.VISIBLE else View.GONE
+        maxButton.setOnClickListener {
+            if (!spec.enabled) return@setOnClickListener
             // Programmatic slider changes have fromUser=false.
-            LlamaEngine.setMemoryBudgetMb(this, maxMb)
-            slider.value = slider.valueTo
+            LlamaEngine.setMemoryBudgetMb(this, spec.maxBudgetMb)
+            slider.value = spec.maxBudgetMb / 1000f
+            showValue(spec.maxBudgetMb)
         }
         updateMemoryBudgetVisibility()
     }
