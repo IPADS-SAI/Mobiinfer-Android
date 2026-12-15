@@ -18,7 +18,7 @@ class ModelInfoDualRepoTest {
         val legacyDraft = root.resolve("models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf")
         legacyDraft.parentFile?.mkdirs()
         legacyDraft.writeText("legacy draft")
-        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b")) {
+        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b", "qwen4-35b-a3b-q4k")) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
             assertNull(model.missingRequiredDraftFile(root))
@@ -46,6 +46,29 @@ class ModelInfoDualRepoTest {
         assertEquals("01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d", q3k.draftSha256)
         assertTrue(q3k.draftOptionalForInference)
         assertEquals(28_185_060_621L, q3k.totalBytes)
+
+        val q4k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (Q4_K, NPU)", q4k.displayName)
+        assertEquals("model_desc_qwen4_q4k", q4k.descriptionResName)
+        assertEquals("models/qwen4-les-hexagon.gguf", q4k.ggufFileName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4k", q4k.msRepo)
+        assertEquals("SHA256SUMS", q4k.bundleManifestFile)
+        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q4k.draftFileName)
+        assertEquals("01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d", q4k.draftSha256)
+        assertTrue(q4k.draftOptionalForInference)
+        assertEquals(34_737_929_722L, q4k.totalBytes)
+        assertEquals("experts-htp-tiled", q4k.expertsDirectory)
+        assertEquals(40, q4k.expertsLayerCount)
+        assertEquals("89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92", q4k.expertsManifestSha256)
+        assertEquals("qwen4-35b-a3b-q4k", q4k.effectiveDirName)
+        assertNull(q4k.mmprojFileName)
+        assertTrue(q4k.isTextOnly)
+        assertTrue(q4k.isHybridGdn)
+        assertTrue(q4k.supportsUltraLongContext)
+        assertTrue(q4k.supportsThinking)
+
+        val npuIds = ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).map { it.id }
+        assertEquals(listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q4k"), npuIds.take(3))
     }
 
     @Test
@@ -90,7 +113,9 @@ class ModelInfoDualRepoTest {
         assertTrue(models.any { it.id == "qwen3-vl-4b-instruct" })
         assertFalse(models.any { it.expertsDirectory != null })
         assertFalse(models.any { it.isImage })
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("sage-a1.5", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU))
     }
 
     @Test
