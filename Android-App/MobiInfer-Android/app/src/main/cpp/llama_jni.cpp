@@ -771,6 +771,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         android_bridge_prop_to_env("debug.mobiinfer.gallocr_fusion_layout", "GGML_GALLOCR_FUSION_LAYOUT");
         android_bridge_prop_to_env("debug.mobiinfer.gallocr_ssm_conv", "GGML_GALLOCR_FUSION_SSM_CONV");
         android_bridge_prop_to_env("debug.mobiinfer.hex_opfusion", "GGML_HEXAGON_OPFUSION");
+        android_bridge_prop_to_env("debug.mobiinfer.hex_fuse_qsa_expand_add", "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD");
         android_bridge_prop_to_env("debug.mobiinfer.hex_4row", "GGML_HEXAGON_4ROW");
         android_bridge_prop_to_env("debug.mobiinfer.hmx_smallm_pipe", "GGML_HEXAGON_HMX_SMALLM_PIPELINE");
         android_bridge_prop_to_env("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");

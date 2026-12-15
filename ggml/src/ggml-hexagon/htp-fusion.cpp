@@ -18,7 +18,7 @@ int opt_fuse_router = 1;
 #include <unordered_set>
 
 int opt_fuse_attn_rope = 1;
-int opt_fuse_qsa_expand_add = 0;
+int opt_fuse_qsa_expand_add = 1;
 
 static inline bool htp_fuse_attn_rope_enabled() {
     return opt_opfusion == 1 && opt_fuse_attn_rope != 0;

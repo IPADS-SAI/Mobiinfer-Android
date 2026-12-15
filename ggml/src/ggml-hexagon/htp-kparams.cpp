@@ -5652,39 +5652,50 @@ bool htp_kparams_solve_get_rows_expand_add(
     const size_t   vtcm_budget  = htp_session_vtcm_size(sess);
     const uint32_t max_hvx      = htp_session_n_hvx(sess);
     const uint32_t n_rows       = (uint32_t) (n_tps * n_stream);
-    const uint32_t chunk_elems  = HTP_QSA_EXPAND_CHUNK;
-    const uint32_t chunks_total = (uint32_t) ((n_kv + chunk_elems - 1) / chunk_elems);
 
     struct htp_get_rows_expand_add_vtcm_layout layout;
     uint32_t parallel_rows = 0;
     uint32_t n_hvx         = 0;
+    uint32_t chunk_elems   = HTP_QSA_EXPAND_CHUNK;
 
-    if (n_rows > 1) {
-        uint32_t nh = (std::min)(max_hvx, n_rows);
+    // Mode 1 (row-parallel with shared VTCM cblk tile): use when n_tps >= max_hvx (prefill / large batch)
+    // so every HVX core gets full rows while cblk is DMA'd from DDR only once per stream/tile.
+    if ((uint32_t) n_tps >= max_hvx) {
+        chunk_elems = HTP_QSA_EXPAND_CHUNK;
+        uint32_t nh = (std::min)(max_hvx, (uint32_t) n_tps);
         while (nh > 1) {
-            htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 1u, nh);
+            htp_get_rows_expand_add_vtcm_layout_build(
+                &layout, (uint32_t) n_blk, (uint32_t) n_tps, (uint32_t) n_kv, (int) mask->type, chunk_elems, 1u, nh);
             if (layout.total_bytes <= vtcm_budget) {
                 break;
             }
             nh--;
         }
-        htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 1u, nh);
+        htp_get_rows_expand_add_vtcm_layout_build(
+            &layout, (uint32_t) n_blk, (uint32_t) n_tps, (uint32_t) n_kv, (int) mask->type, chunk_elems, 1u, nh);
         if (nh >= 2 && layout.total_bytes <= vtcm_budget) {
             parallel_rows = 1u;
             n_hvx         = nh;
         }
     }
 
+    // Mode 0 (chunk-parallel across all HVX cores with batched score rows sharing one cblk DMA per chunk):
+    // optimal for decode (n_tps == 1) and speculative verify (n_tps = 2..6). Use smaller chunk_elems
+    // at <=16K so each HVX thread gets >= 2..4 chunks for full 3-way DMA double-buffering overlap.
     if (n_hvx == 0) {
+        chunk_elems = (n_kv <= 16384) ? HTP_QSA_EXPAND_CHUNK_SMALL : HTP_QSA_EXPAND_CHUNK_MED;
+        const uint32_t chunks_total = (uint32_t) ((n_kv + chunk_elems - 1) / chunk_elems);
         uint32_t nh = (std::min)(max_hvx, chunks_total);
         while (nh > 1) {
-            htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 0u, nh);
+            htp_get_rows_expand_add_vtcm_layout_build(
+                &layout, (uint32_t) n_blk, (uint32_t) n_tps, (uint32_t) n_kv, (int) mask->type, chunk_elems, 0u, nh);
             if (layout.total_bytes <= vtcm_budget) {
                 break;
             }
             nh--;
         }
-        htp_get_rows_expand_add_vtcm_layout_build(&layout, (uint32_t) n_blk, (int) mask->type, chunk_elems, 0u, nh);
+        htp_get_rows_expand_add_vtcm_layout_build(
+            &layout, (uint32_t) n_blk, (uint32_t) n_tps, (uint32_t) n_kv, (int) mask->type, chunk_elems, 0u, nh);
         if (nh == 0 || layout.total_bytes == 0 || layout.total_bytes > vtcm_budget) {
             return false;
         }

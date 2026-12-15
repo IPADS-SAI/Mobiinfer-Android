@@ -612,9 +612,10 @@ static void run_expand_add_case(const char * label, uint32_t mask_type, uint32_t
     struct htp_tensor td  = make_tensor(out, HTP_TYPE_F32, n_kv, n_tps, n_stream, 1,
                                         4, n_kv * 4, n_kv * n_tps * 4, n_kv * n_tps * n_stream * 4);
 
-    const uint32_t n_rows = n_tps * n_stream;
-    const uint32_t chunks = (n_kv + HTP_QSA_EXPAND_CHUNK - 1u) / HTP_QSA_EXPAND_CHUNK;
-    const uint32_t n_hvx  = parallel_rows ? (n_rows < 4 ? n_rows : 4) : (chunks < 4 ? chunks : 4);
+    const uint32_t n_rows   = n_tps * n_stream;
+    const uint32_t chunk_el = parallel_rows ? HTP_QSA_EXPAND_CHUNK : HTP_QSA_EXPAND_CHUNK_SMALL;
+    const uint32_t chunks   = (n_kv + chunk_el - 1u) / chunk_el;
+    const uint32_t n_hvx    = parallel_rows ? (n_tps < 4 ? n_tps : 4) : (chunks < 4 ? chunks : 4);
 
     struct htp_get_rows_kernel_params kp;
     memset(&kp, 0, sizeof(kp));
@@ -623,10 +624,10 @@ static void run_expand_add_case(const char * label, uint32_t mask_type, uint32_t
     kp.n_hvx       = n_hvx;
     kp.total_tasks = n_rows;
     kp.div_ne10    = init_fastdiv_values(n_tps);
-    kp.pool_ratio  = HTP_QSA_EXPAND_CHUNK;
+    kp.pool_ratio  = chunk_el;
 
     struct htp_get_rows_expand_add_vtcm_layout exL;
-    htp_get_rows_expand_add_vtcm_layout_build(&exL, n_blk, mask_type, HTP_QSA_EXPAND_CHUNK, parallel_rows, n_hvx);
+    htp_get_rows_expand_add_vtcm_layout_build(&exL, n_blk, n_tps, n_kv, mask_type, chunk_el, parallel_rows, n_hvx);
     kp.vtcm_size = (uint32_t) exL.total_bytes;
 
     struct htp_ops_context octx;
@@ -698,10 +699,15 @@ static void run_expand_add_case(const char * label, uint32_t mask_type, uint32_t
     CHECK(max_rel <= 1e-5f && max_ulp <= 4u, "%s: v73 qf32 max_rel=%.6g max_ulp=%u", label, max_rel, (unsigned) max_ulp);
 #endif
 
-    // Negative OOB guard test
+    // Negative OOB guard tests (upper bound AND negative index)
+    const int32_t saved_idx = cblk[cblk_n / 2];
     cblk[cblk_n / 2] = (int32_t) n_blk;
     int rc_oob = op_get_rows(&octx);
-    CHECK(rc_oob == HTP_STATUS_INVAL_PARAMS, "%s: OOB guard expected INVAL_PARAMS, got %d", label, rc_oob);
+    CHECK(rc_oob == HTP_STATUS_INVAL_PARAMS, "%s: OOB(>=n_blk) expected INVAL_PARAMS, got %d", label, rc_oob);
+    cblk[cblk_n / 2] = -1;
+    int rc_neg = op_get_rows(&octx);
+    CHECK(rc_neg == HTP_STATUS_INVAL_PARAMS, "%s: OOB(<0) expected INVAL_PARAMS, got %d", label, rc_neg);
+    cblk[cblk_n / 2] = saved_idx;
 
     free(score); free(cblk); free(m32); free(m16); free(out); free(ref);
 }
@@ -743,14 +749,16 @@ int main(int argc, char ** argv) {
 
         // Part C: HTP_GET_ROWS_KERNEL_EXPAND_ADD + OOB guards
         run_expand_add_case("ExpandAdd_F16mask_shared_4096_t1",    HTP_TYPE_F16, 1024, 4096, 1, 1, 0);
+        run_expand_add_case("ExpandAdd_F16mask_shared_4096_t6",    HTP_TYPE_F16, 1024, 4096, 6, 1, 0);
         run_expand_add_case("ExpandAdd_F16mask_parRows_1300_t6",   HTP_TYPE_F16,  325, 1300, 6, 1, 1);
         run_expand_add_case("ExpandAdd_F32mask_shared_73_t1",      HTP_TYPE_F32,   19,   73, 1, 1, 0);
         run_expand_add_case("ExpandAdd_F32mask_parRows_2048_t2s2", HTP_TYPE_F32,  512, 2048, 2, 2, 1);
+        run_expand_add_case("ExpandAdd_F16mask_largeMu_20000_t1",  HTP_TYPE_F16, 20000, 1024, 1, 1, 0);
     }
 
     if (do_bench) {
-        // Timing benchmarks run in cached scratchpad to avoid scalar DMA-stub uncached VTCM penalties
-        init_ctx(4, /*use_hw_vtcm=*/false);
+        // Timing benchmarks MUST use HW VTCM to reflect real uncached scalar VTCM vs HVX vgather cost
+        init_ctx(4, /*use_hw_vtcm=*/true);
         printf("=== QSA Long-Context DSP Timing Suite (HVX_ARCH=v%d, --timing) ===\n", __HVX_ARCH__);
         run_lid_case("BENCH_HVX_QSA_maskF32_nkv256_t1",        128, 8, 256, 1, 1, HTP_LID_FLAG_UNIT_WEIGHTS | HTP_LID_FLAG_MASK_F32, HTP_LID_KERNEL_HVX);
         run_mean_pool_case("BENCH_MeanPool_F32_D128_r8_b64",   HTP_TYPE_F32,  128, 512,  8, 64, 1);

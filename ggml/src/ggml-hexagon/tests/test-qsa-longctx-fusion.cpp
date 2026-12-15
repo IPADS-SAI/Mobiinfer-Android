@@ -391,14 +391,13 @@ static size_t count_op(const std::vector<htp_opnode> & ops, htp_op_code code) {
 }
 
 // ---------------------------------------------------------------------------
-// T0: Default behavior (opt_fuse_qsa_expand_add == 0):
-//     Part A (LIGHTNING_INDEXER), Part B (MEAN_POOL), RMS_NORM_MUL+ROPE, and
-//     TOP_K+CONT all fire by default, while Part C (EXPAND_ADD) stays gated off
-//     and its intermediate tensors are NOT tagged HTP_TENSOR_FUSEABLE.
+// T0: Default behavior (opt_fuse_qsa_expand_add == 1) fires Part C EXPAND_ADD
+//     cleanly, and explicit opt-out (opt_fuse_qsa_expand_add == 0) keeps Parts
+//     A+B+TOP_K active while bypassing Part C without tagging Part C intermediates.
 // ---------------------------------------------------------------------------
-static void test_t0_default_expand_add_gated_off() {
-    CHECK(opt_fuse_qsa_expand_add == 0,
-          "T0: opt_fuse_qsa_expand_add must default to 0 (got %d)", opt_fuse_qsa_expand_add);
+static void test_t0_default_expand_add_and_opt_out() {
+    CHECK(opt_fuse_qsa_expand_add == 1,
+          "T0: opt_fuse_qsa_expand_add must default to 1 (got %d)", opt_fuse_qsa_expand_add);
 
     ggml_hexagon_session sess{};
     sess.vtcm_size = 4u * 1024u * 1024u;
@@ -418,6 +417,26 @@ static void test_t0_default_expand_add_gated_off() {
         return n;
     };
 
+    // Default ON: Normal 8K (blk_bias=true, kq_mask_f16=true): Parts A+B+C+TOP_K = 6 ops
+    {
+        test_arena arena;
+        auto h = build_qsa_graph(arena, 128, 8, 4, 8192, 1, 1,
+                                 GGML_TYPE_F16, /*blk_bias=*/true, /*kq_mask_f16=*/true,
+                                 /*tree_dirty=*/false, 2048);
+        auto fused = run_fusion_pipeline(&sess, h.gf);
+        CHECK(fused.size() == 6u,
+              "T0 normal default ON: expected 6 ops (Parts A+B+C+TOP_K fused), got %zu", fused.size());
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 1u,
+              "T0 normal default ON: Part B MEAN_POOL must fire by default");
+        CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 1u,
+              "T0 normal default ON: Part C EXPAND_ADD must fire by default");
+        CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 1u,
+              "T0 normal default ON: Part A LIGHTNING_INDEXER must fire by default");
+    }
+
+    // Explicit opt-out: opt_fuse_qsa_expand_add = 0 bypasses Part C cleanly
+    opt_fuse_qsa_expand_add = 0;
+
     // Normal 8K (blk_bias=true, kq_mask_f16=true): 6 + 4 unfused Part C = 10 ops
     {
         test_arena arena;
@@ -426,22 +445,22 @@ static void test_t0_default_expand_add_gated_off() {
                                  /*tree_dirty=*/false, 2048);
         auto fused = run_fusion_pipeline(&sess, h.gf);
         CHECK(fused.size() == 10u,
-              "T0 normal default: expected 10 ops (Parts A+B+TOP_K fused, Part C bypassed), got %zu", fused.size());
+              "T0 normal opt-out: expected 10 ops (Parts A+B+TOP_K fused, Part C bypassed), got %zu", fused.size());
         CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 1u,
-              "T0 normal default: Part B MEAN_POOL must fire by default");
+              "T0 normal opt-out: Part B MEAN_POOL must fire");
         CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 0u,
-              "T0 normal default: Part C EXPAND_ADD must be bypassed by default");
+              "T0 normal opt-out: Part C EXPAND_ADD must be bypassed");
         CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 1u,
-              "T0 normal default: Part A LIGHTNING_INDEXER must fire by default");
+              "T0 normal opt-out: Part A LIGHTNING_INDEXER must fire");
         CHECK(count_op(fused, HTP_OP_ROPE) == 2u,
-              "T0 normal default: RMS_NORM_MUL+ROPE must fire by default");
+              "T0 normal opt-out: RMS_NORM_MUL+ROPE must fire");
         CHECK(!fused.empty() && fused.back().opcode == HTP_OP_TOP_K && fused.back().outputs[0] == h.top_k,
-              "T0 normal default: TOP_K+CONT must fire by default");
+              "T0 normal opt-out: TOP_K+CONT must fire");
         CHECK(!ggml_hexagon_tensor_is_fuseable(h.score_t) &&
               !ggml_hexagon_tensor_is_fuseable(h.gr_exp)  &&
               !ggml_hexagon_tensor_is_fuseable(h.exp0)    &&
               !ggml_hexagon_tensor_is_fuseable(h.mcast),
-              "T0 normal default: Part C intermediates must not be tagged HTP_TENSOR_FUSEABLE when gated off");
+              "T0 normal opt-out: Part C intermediates must not be tagged HTP_TENSOR_FUSEABLE when gated off");
     }
 
     // tree_dirty 32K: 10 + 4 unfused Part C = 14 ops
@@ -452,15 +471,15 @@ static void test_t0_default_expand_add_gated_off() {
                                  /*tree_dirty=*/true, 2048);
         auto fused = run_fusion_pipeline(&sess, h.gf);
         CHECK(fused.size() == 14u,
-              "T0 tree_dirty default: expected 14 ops, got %zu", fused.size());
+              "T0 tree_dirty opt-out: expected 14 ops, got %zu", fused.size());
         CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 2u,
-              "T0 tree_dirty default: both MEAN_POOL ops must fire");
+              "T0 tree_dirty opt-out: both MEAN_POOL ops must fire");
         CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 0u,
-              "T0 tree_dirty default: EXPAND_ADD must be bypassed by default");
+              "T0 tree_dirty opt-out: EXPAND_ADD must be bypassed");
         CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 2u,
-              "T0 tree_dirty default: both LIGHTNING_INDEXER ops must fire");
+              "T0 tree_dirty opt-out: both LIGHTNING_INDEXER ops must fire");
         CHECK(!fused.empty() && fused.back().opcode == HTP_OP_TOP_K && fused.back().outputs[0] == h.top_k,
-              "T0 tree_dirty default: TOP_K+CONT must fire by default");
+              "T0 tree_dirty opt-out: TOP_K+CONT must fire");
     }
 
     // !blk_bias 8K: 6 + 3 unfused Part C (4-op F32 path) = 9 ops
@@ -471,16 +490,17 @@ static void test_t0_default_expand_add_gated_off() {
                                  /*tree_dirty=*/false, 2048);
         auto fused = run_fusion_pipeline(&sess, h.gf);
         CHECK(fused.size() == 9u,
-              "T0 !blk_bias default: expected 9 ops, got %zu", fused.size());
+              "T0 !blk_bias opt-out: expected 9 ops, got %zu", fused.size());
         CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_MEAN_POOL) == 1u,
-              "T0 !blk_bias default: MEAN_POOL must fire");
+              "T0 !blk_bias opt-out: MEAN_POOL must fire");
         CHECK(count_get_rows_kind(fused, HTP_GET_ROWS_KERNEL_EXPAND_ADD) == 0u,
-              "T0 !blk_bias default: EXPAND_ADD must be bypassed");
+              "T0 !blk_bias opt-out: EXPAND_ADD must be bypassed");
         CHECK(count_op(fused, HTP_OP_LIGHTNING_INDEXER) == 1u,
-              "T0 !blk_bias default: LIGHTNING_INDEXER must fire");
+              "T0 !blk_bias opt-out: LIGHTNING_INDEXER must fire");
     }
 
-    std::printf("PASS: T0 default opt_fuse_qsa_expand_add=0 keeps Parts A+B+TOP_K active and bypasses Part C cleanly\n");
+    opt_fuse_qsa_expand_add = 1;
+    std::printf("PASS: T0 default opt_fuse_qsa_expand_add=1 fires Part C and opt-out=0 bypasses cleanly\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -870,7 +890,7 @@ static void test_t5_negative_guards() {
 }
 
 int main() {
-    test_t0_default_expand_add_gated_off();
+    test_t0_default_expand_add_and_opt_out();
     test_t1_longctx_positive();
     test_t2_tree_dirty();
     test_t3_no_blk_bias();

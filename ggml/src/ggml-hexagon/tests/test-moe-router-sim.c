@@ -874,6 +874,110 @@ int main(void) {
         free(ref_idx); free(ref_w); free(f_idx);
     }
 
+    // Parity + timing for top_k_hvx_threshold_desc (QSA long-context TOP_K 3-bit search + bitmask emission)
+    {
+        struct {
+            const char * name;
+            uint32_t     n;
+            uint32_t     k;
+            uint32_t     tie_run; // repeat value every tie_run elems (4 = QSA r=4 block scores, 200 = heavy ties >64)
+            int          special; // 1 = inject NaN/-inf/+inf, 2 = all equal
+        } cases[] = {
+            { "topk_qsa_9472_k2051_r4",     9472, 2051,   4, 0 },
+            { "topk_exact_4096_k2048_r1",   4096, 2048,   1, 0 },
+            { "topk_tail_1057_k133_r3",     1057,  133,   3, 1 },
+            { "topk_heavy_ties_2048_k512",  2048,  512, 200, 0 },
+            { "topk_all_equal_2048_k512",   2048,  512,   1, 2 },
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const uint32_t n = cases[ci].n;
+            const uint32_t k = cases[ci].k;
+            const uint32_t n_pad = (n + 31u) & ~31u;
+            float   * v_hvx = (float *)   aligned_alloc(128, (size_t) n_pad * sizeof(float));
+            int32_t * i_hvx = (int32_t *) aligned_alloc(128, (size_t) n_pad * sizeof(int32_t));
+            uint32_t * k_ref = (uint32_t *) malloc((size_t) n * sizeof(uint32_t));
+            int32_t  * i_ref = (int32_t *)  malloc((size_t) k * sizeof(int32_t));
+
+            uint32_t rng = 0x13579bdfu ^ (uint32_t) (ci * 0x9e3779b9u);
+            float cur_val = 0.0f;
+            for (uint32_t j = 0; j < n; ++j) {
+                if (cases[ci].special == 2) {
+                    cur_val = -3.25f;
+                } else if (j % cases[ci].tie_run == 0u) {
+                    rng = rng * 1664525u + 1013904223u;
+                    cur_val = ((int32_t) (rng >> 8) - 8388608) * 1e-4f;
+                }
+                v_hvx[j] = cur_val;
+            }
+            if (cases[ci].special == 1) {
+                v_hvx[0]     = NAN;
+                v_hvx[7]     = -INFINITY;
+                v_hvx[31]    = INFINITY;
+                v_hvx[n - 1] = -INFINITY;
+                v_hvx[n - 2] = NAN;
+            }
+            for (uint32_t j = 0; j < n; ++j) {
+                uint32_t u;
+                memcpy(&u, &v_hvx[j], 4);
+                if ((u & 0x7fffffffu) > 0x7f800000u) u = 0xff800000u;
+                uint32_t mask = (uint32_t) ((int32_t) u >> 31) | 0x80000000u;
+                k_ref[j] = u ^ mask;
+            }
+            // Scalar exact reference matching threshold semantics (> thr in index order, then == thr in index order)
+            uint32_t lo = 0u, hi = 0xffffffffu;
+            uint32_t ref_thr = 0u;
+            for (int bit = 31; bit >= 0; --bit) {
+                uint32_t cand = ref_thr | (1u << bit);
+                uint32_t cnt = 0;
+                for (uint32_t j = 0; j < n; ++j) if (k_ref[j] >= cand) cnt++;
+                if (cnt >= k) ref_thr = cand;
+            }
+            (void) lo; (void) hi;
+            uint32_t out = 0;
+            uint32_t cnt_ge = 0;
+            for (uint32_t j = 0; j < n; ++j) if (k_ref[j] >= ref_thr) cnt_ge++;
+            if (cnt_ge == k) {
+                for (uint32_t j = 0; j < n; ++j) if (k_ref[j] >= ref_thr) i_ref[out++] = (int32_t) j;
+            } else {
+                for (uint32_t j = 0; j < n; ++j) if (k_ref[j] > ref_thr) i_ref[out++] = (int32_t) j;
+                for (uint32_t j = 0; j < n && out < k; ++j) if (k_ref[j] == ref_thr) i_ref[out++] = (int32_t) j;
+            }
+
+            uint64_t t0 = read_pcycles();
+            top_k_hvx_threshold_desc(v_hvx, i_hvx, n, k);
+            uint64_t cyc = read_pcycles() - t0;
+
+            int bad = 0;
+            // O(n) exact set + tie-break verification (GGML_OP_TOP_K produces an unordered set of k indices).
+            uint8_t * seen_ref = (uint8_t *) calloc((size_t) n, 1);
+            uint8_t * seen_hvx = (uint8_t *) calloc((size_t) n, 1);
+            for (uint32_t j = 0; j < k; ++j) {
+                seen_ref[i_ref[j]] = 1;
+            }
+            for (uint32_t j = 0; j < k; ++j) {
+                const int32_t idx = i_hvx[j];
+                if (idx < 0 || (uint32_t) idx >= n || seen_hvx[idx] || !seen_ref[idx]) {
+                    if (bad < 5) {
+                        printf("  MISMATCH %s[%u]: got=%d (oob/dup/not-in-ref)\n", cases[ci].name, (unsigned) j, (int) idx);
+                    }
+                    bad++;
+                } else {
+                    seen_hvx[idx] = 1;
+                }
+            }
+            free(seen_ref);
+            free(seen_hvx);
+            if (bad != 0) {
+                printf("FAIL: %s bad=%d\n", cases[ci].name, bad);
+                failures++;
+            } else {
+                printf("PASS: %s (bit-exact %u/%u, pcycles=%llu)\n",
+                       cases[ci].name, (unsigned) k, (unsigned) n, (unsigned long long) cyc);
+            }
+            free(v_hvx); free(i_hvx); free(k_ref); free(i_ref);
+        }
+    }
+
     // Timing benchmarks (--timing pcycles)
     bench_router(&ctx, 256,  1,  8, 3);
     bench_router(&ctx, 256,  6,  8, 2);

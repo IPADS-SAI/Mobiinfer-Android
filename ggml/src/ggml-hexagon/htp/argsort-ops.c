@@ -617,7 +617,33 @@ static inline HVX_Vector hvx_vmin_uw(HVX_Vector a, HVX_Vector b) {
 // Pure HVX O(N) 32-bit monotonic radix-threshold select (descending) in VTCM for large TOP_K
 // (e.g. 3072 -> 2051). GGML_OP_TOP_K does not require output indices to be sorted.
 // Zero data-dependent branches in the search loop; immune to causal-mask (-INF) / tied-score worst cases.
-static void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
+static const uint32_t argsort_bit_lut[32] __attribute__((aligned(VLEN))) = {
+    1u <<  0, 1u <<  1, 1u <<  2, 1u <<  3, 1u <<  4, 1u <<  5, 1u <<  6, 1u <<  7,
+    1u <<  8, 1u <<  9, 1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 14, 1u << 15,
+    1u << 16, 1u << 17, 1u << 18, 1u << 19, 1u << 20, 1u << 21, 1u << 22, 1u << 23,
+    1u << 24, 1u << 25, 1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, 1u << 31,
+};
+
+static inline uint32_t hvx_hsum_u32(HVX_Vector v) {
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v, 64));
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v, 32));
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v, 16));
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v,  8));
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v,  4));
+    return (uint32_t) Q6_R_vextract_VR(v, 0);
+}
+
+static inline uint32_t hvx_pred_to_mask32(HVX_VectorPred q, HVX_Vector v_bit) {
+    HVX_Vector vb = Q6_V_vand_QV(q, v_bit);
+    vb = Q6_V_vor_VV(vb, Q6_V_vror_VR(vb, 64));
+    vb = Q6_V_vor_VV(vb, Q6_V_vror_VR(vb, 32));
+    vb = Q6_V_vor_VV(vb, Q6_V_vror_VR(vb, 16));
+    vb = Q6_V_vor_VV(vb, Q6_V_vror_VR(vb,  8));
+    vb = Q6_V_vor_VV(vb, Q6_V_vror_VR(vb,  4));
+    return (uint32_t) Q6_R_vextract_VR(vb, 0);
+}
+
+static __attribute__((noinline)) void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
     if (k == 0) {
         return;
     }
@@ -691,64 +717,195 @@ static void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict
         return;
     }
 
+    // 2x-unrolled HVX 1-bit binary search using Q6_V_vand_QV with exact bracket early-exit:
+    // tracks [thr, hi] counts (cnt_ge_lo >= k > cnt_gt_hi) for free each pass; once the
+    // active bracket (cnt_ge_lo - cnt_gt_hi) shrinks to <= 128 elements (typically after
+    // ~10-13 passes instead of 31), break out and finish the remaining bits on the tiny
+    // L1D-cached bracket in a single emission pass (exact same index set & tie-breaking).
+    enum { TOP_K_BRACKET_MAX = 128 };
     const int top_bit = 31 - __builtin_clz(diff);
     uint32_t thr = (top_bit == 31) ? 0u : (min_key & ~((1u << (top_bit + 1)) - 1u));
+    uint32_t hi  = (top_bit == 31) ? 0xffffffffu : (thr | ((1u << (top_bit + 1)) - 1u));
+    uint32_t cnt_ge_lo = n;
+    uint32_t cnt_gt_hi = 0u;
+    int      stop_bit  = -1;
     const HVX_Vector v_one  = Q6_V_vsplat_R(1);
     const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector v_bit  = *(const HVX_Vector *) argsort_bit_lut;
+    const uint32_t   tail_mask = (n_rem > 0u) ? ((1u << n_rem) - 1u) : 0xffffffffu;
     bool exact_match = false;
 
     for (int bit = top_bit; bit >= 0; --bit) {
-        const uint32_t cand = thr | (1u << bit);
+        const uint32_t   cand  = thr | (1u << bit);
         const HVX_Vector v_cm1 = Q6_V_vsplat_R((int32_t) (cand - 1u));
         HVX_Vector v_cnt0 = v_zero;
         HVX_Vector v_cnt1 = v_zero;
         uint32_t j = 0;
-        for (; j + 1 < n_vecs; j += 2) {
-            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(kvecs[j],     v_cm1);
-            HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(kvecs[j + 1], v_cm1);
-            v_cnt0 = Q6_Vw_vadd_VwVw(v_cnt0, Q6_V_vmux_QVV(q0, v_one, v_zero));
-            v_cnt1 = Q6_Vw_vadd_VwVw(v_cnt1, Q6_V_vmux_QVV(q1, v_one, v_zero));
+        for (; j + 1u < n_vecs; j += 2u) {
+            v_cnt0 = Q6_Vw_vadd_VwVw(v_cnt0, Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(kvecs[j],      v_cm1), v_one));
+            v_cnt1 = Q6_Vw_vadd_VwVw(v_cnt1, Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(kvecs[j + 1u], v_cm1), v_one));
         }
         if (j < n_vecs) {
-            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(kvecs[j], v_cm1);
-            v_cnt0 = Q6_Vw_vadd_VwVw(v_cnt0, Q6_V_vmux_QVV(q0, v_one, v_zero));
+            v_cnt0 = Q6_Vw_vadd_VwVw(v_cnt0, Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(kvecs[j], v_cm1), v_one));
         }
-        HVX_Vector v_cnt = Q6_Vw_vadd_VwVw(v_cnt0, v_cnt1);
-        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 64));
-        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 32));
-        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 16));
-        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 8));
-        v_cnt = Q6_Vw_vadd_VwVw(v_cnt, Q6_V_vror_VR(v_cnt, 4));
-        const uint32_t cnt = (uint32_t) Q6_R_vextract_VR(v_cnt, 0);
+        const uint32_t cnt = hvx_hsum_u32(Q6_Vw_vadd_VwVw(v_cnt0, v_cnt1));
         if (cnt >= k) {
-            thr = cand;
+            thr       = cand;
+            cnt_ge_lo = cnt;
             if (cnt == k) {
                 exact_match = true;
                 break;
             }
+        } else {
+            hi        = cand - 1u;
+            cnt_gt_hi = cnt;
+        }
+        if (bit > 0 && thr > 0u && cnt_gt_hi > 0u && (cnt_ge_lo - cnt_gt_hi) <= TOP_K_BRACKET_MAX) {
+            stop_bit = bit;
+            break;
         }
     }
 
-    // L1-buffered HVX emission: avoids slow uncached scalar VTCM loads/stores.
-    uint32_t __attribute__((aligned(VLEN))) kbuf[32];
-    int32_t  __attribute__((aligned(VLEN))) ibuf[32];
+    // Pure-HVX predicate-to-bitmask (__builtin_ctz) emission: skips non-matching 32-elem vectors
+    // in O(1), fast-paths all-1 masks with a single HVX vector store, and buffers 2 vectors in
+    // L1D (ibuf[64]) so the inner ctz loop is completely branch-free (flush once per 32-elem vec).
+    int32_t __attribute__((aligned(VLEN))) ibuf[64];
+    const HVX_Vector v_ramp = *(const HVX_Vector *) argsort_ramp_lut;
     HVX_Vector * restrict ivecs = (HVX_Vector *) indices;
     uint32_t iv  = 0;
     uint32_t ib  = 0;
     uint32_t out = 0;
 
-    if (exact_match) {
+    #define TOPK_EMIT_MASK(mask_val, base_val)                                              \
+        do {                                                                                \
+            uint32_t _m = (mask_val);                                                       \
+            if (_m == 0xffffffffu) {                                                        \
+                *(HVX_UVector *) (ibuf + ib) =                                              \
+                    Q6_Vw_vadd_VwVw(v_ramp, Q6_V_vsplat_R((int32_t) (base_val)));           \
+                ib  += 32u;                                                                 \
+                out += 32u;                                                                 \
+            } else if (_m != 0u) {                                                          \
+                out += (uint32_t) __builtin_popcount(_m);                                   \
+                int32_t * _dp = ibuf + ib;                                                  \
+                while (_m != 0u) {                                                          \
+                    const uint32_t _l = (uint32_t) __builtin_ctz(_m);                       \
+                    _m &= _m - 1u;                                                          \
+                    *_dp++ = (int32_t) ((base_val) + _l);                                   \
+                }                                                                           \
+                ib = (uint32_t) (_dp - ibuf);                                               \
+            }                                                                               \
+            if (ib >= 32u) {                                                                \
+                ivecs[iv++] = *(const HVX_Vector *) ibuf;                                   \
+                ib -= 32u;                                                                  \
+                *(HVX_Vector *) ibuf = *(const HVX_Vector *) (ibuf + 32);                   \
+            }                                                                               \
+        } while (0)
+
+    if (stop_bit >= 0) {
+        const HVX_Vector v_lo_m1 = Q6_V_vsplat_R((int32_t) (thr - 1u));
+        const HVX_Vector v_hi    = Q6_V_vsplat_R((int32_t) hi);
+        uint32_t br_keys[TOP_K_BRACKET_MAX];
+        int32_t  br_idxs[TOP_K_BRACKET_MAX];
+        uint32_t __attribute__((aligned(VLEN))) ktmp[32];
+        uint32_t n_br = 0u;
+
         for (uint32_t j = 0; j < n_vecs; ++j) {
-            *(HVX_Vector *) kbuf = kvecs[j];
+            const HVX_Vector kv = kvecs[j];
+            uint32_t m_ge = hvx_pred_to_mask32(Q6_Q_vcmp_gt_VuwVuw(kv, v_lo_m1), v_bit);
+            if (j + 1u == n_vecs) {
+                m_ge &= tail_mask;
+            }
+            if (m_ge == 0u) {
+                continue;
+            }
             const uint32_t base = j << 5;
-            const uint32_t lim  = MIN(32u, n - base);
-            for (uint32_t l = 0; l < lim; ++l) {
-                if (kbuf[l] >= thr) {
-                    ibuf[ib++] = (int32_t) (base + l);
-                    if (ib == 32u) {
-                        ivecs[iv++] = *(const HVX_Vector *) ibuf;
-                        ib = 0;
+            uint32_t m_ab = hvx_pred_to_mask32(Q6_Q_vcmp_gt_VuwVuw(kv, v_hi), v_bit) & m_ge;
+            uint32_t m_br = m_ge ^ m_ab;
+            if (m_ab != 0u) {
+                TOPK_EMIT_MASK(m_ab, base);
+            }
+            if (m_br != 0u) {
+                *(HVX_Vector *) ktmp = kv;
+                while (m_br != 0u) {
+                    const uint32_t l = (uint32_t) __builtin_ctz(m_br);
+                    m_br &= m_br - 1u;
+                    br_keys[n_br] = ktmp[l];
+                    br_idxs[n_br] = (int32_t) (base + l);
+                    n_br++;
+                }
+            }
+        }
+
+        const uint32_t rem_k = k - out;
+        for (int b2 = stop_bit - 1; b2 >= 0; --b2) {
+            const uint32_t cand = thr | (1u << b2);
+            uint32_t c = 0u;
+            for (uint32_t i = 0; i < n_br; ++i) {
+                c += (br_keys[i] >= cand) ? 1u : 0u;
+            }
+            if (c >= rem_k) {
+                thr = cand;
+                if (c == rem_k) {
+                    break;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n_br; ++i) {
+            if (br_keys[i] > thr) {
+                ibuf[ib++] = br_idxs[i];
+                out++;
+                if (ib == 32u) {
+                    ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                    ib = 0;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < n_br && out < k; ++i) {
+            if (br_keys[i] == thr) {
+                ibuf[ib++] = br_idxs[i];
+                out++;
+                if (ib == 32u) {
+                    ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                    ib = 0;
+                }
+            }
+        }
+        if (ib > 0u) {
+            hvx_vec_store_a((void *) &ivecs[iv], ib * sizeof(int32_t), *(const HVX_Vector *) ibuf);
+        }
+        #undef TOPK_EMIT_MASK
+        return;
+    }
+
+    if (exact_match) {
+        if (thr == 0u) {
+            init_indices_ramp(indices, k, 0);
+            return;
+        }
+        const HVX_Vector v_tm1 = Q6_V_vsplat_R((int32_t) (thr - 1u));
+        for (uint32_t j = 0; j < n_vecs; ++j) {
+            uint32_t m = hvx_pred_to_mask32(Q6_Q_vcmp_gt_VuwVuw(kvecs[j], v_tm1), v_bit);
+            if (j + 1u == n_vecs) {
+                m &= tail_mask;
+            }
+            if (m != 0u) {
+                const uint32_t base = j << 5;
+                if (m == 0xffffffffu) {
+                    *(HVX_UVector *) (ibuf + ib) = Q6_Vw_vadd_VwVw(v_ramp, Q6_V_vsplat_R((int32_t) base));
+                    ib += 32u;
+                } else {
+                    int32_t * dp = ibuf + ib;
+                    while (m != 0u) {
+                        const uint32_t l = (uint32_t) __builtin_ctz(m);
+                        m &= m - 1u;
+                        *dp++ = (int32_t) (base + l);
                     }
+                    ib = (uint32_t) (dp - ibuf);
+                }
+                if (ib >= 32u) {
+                    ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                    ib -= 32u;
+                    *(HVX_Vector *) ibuf = *(const HVX_Vector *) (ibuf + 32);
                 }
             }
         }
@@ -758,12 +915,79 @@ static void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict
         return;
     }
 
+    const HVX_Vector v_thr = Q6_V_vsplat_R((int32_t) thr);
+    int32_t  eq_buf[64];
+    uint32_t eq_cnt = 0u;
+
     for (uint32_t j = 0; j < n_vecs; ++j) {
-        *(HVX_Vector *) kbuf = kvecs[j];
-        const uint32_t base = j << 5;
-        const uint32_t lim  = MIN(32u, n - base);
-        for (uint32_t l = 0; l < lim; ++l) {
-            if (kbuf[l] > thr) {
+        const HVX_Vector v = kvecs[j];
+        const uint32_t   base = j << 5;
+        uint32_t m_gt = hvx_pred_to_mask32(Q6_Q_vcmp_gt_VuwVuw(v, v_thr), v_bit);
+        if (j + 1u == n_vecs) {
+            m_gt &= tail_mask;
+        }
+        if (m_gt != 0u) {
+            if (m_gt == 0xffffffffu) {
+                *(HVX_UVector *) (ibuf + ib) = Q6_Vw_vadd_VwVw(v_ramp, Q6_V_vsplat_R((int32_t) base));
+                ib  += 32u;
+                out += 32u;
+            } else {
+                out += (uint32_t) __builtin_popcount(m_gt);
+                int32_t * dp = ibuf + ib;
+                while (m_gt != 0u) {
+                    const uint32_t l = (uint32_t) __builtin_ctz(m_gt);
+                    m_gt &= m_gt - 1u;
+                    *dp++ = (int32_t) (base + l);
+                }
+                ib = (uint32_t) (dp - ibuf);
+            }
+            if (ib >= 32u) {
+                ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                ib -= 32u;
+                *(HVX_Vector *) ibuf = *(const HVX_Vector *) (ibuf + 32);
+            }
+        }
+        if (eq_cnt < 64u) {
+            uint32_t m_eq = hvx_pred_to_mask32(Q6_Q_vcmp_eq_VwVw(v, v_thr), v_bit);
+            if (j + 1u == n_vecs) {
+                m_eq &= tail_mask;
+            }
+            while (m_eq != 0u && eq_cnt < 64u) {
+                const uint32_t l = (uint32_t) __builtin_ctz(m_eq);
+                m_eq &= m_eq - 1u;
+                eq_buf[eq_cnt++] = (int32_t) (base + l);
+            }
+        }
+    }
+
+    if (out < k) {
+        const uint32_t take = MIN(k - out, eq_cnt);
+        for (uint32_t i = 0; i < take; ++i) {
+            ibuf[ib++] = eq_buf[i];
+            out++;
+            if (ib == 32u) {
+                ivecs[iv++] = *(const HVX_Vector *) ibuf;
+                ib = 0;
+            }
+        }
+    }
+
+    if (out < k && eq_cnt == 64u) {
+        const uint32_t resume_idx  = (uint32_t) eq_buf[63] + 1u;
+        const uint32_t j_start     = resume_idx >> 5;
+        const uint32_t lane_start  = resume_idx & 31u;
+        for (uint32_t j = j_start; j < n_vecs && out < k; ++j) {
+            uint32_t m_eq = hvx_pred_to_mask32(Q6_Q_vcmp_eq_VwVw(kvecs[j], v_thr), v_bit);
+            if (j == j_start && lane_start > 0u) {
+                m_eq &= (~0u << lane_start);
+            }
+            if (j + 1u == n_vecs) {
+                m_eq &= tail_mask;
+            }
+            const uint32_t base = j << 5;
+            while (m_eq != 0u && out < k) {
+                const uint32_t l = (uint32_t) __builtin_ctz(m_eq);
+                m_eq &= m_eq - 1u;
                 ibuf[ib++] = (int32_t) (base + l);
                 out++;
                 if (ib == 32u) {
@@ -773,23 +997,7 @@ static void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict
             }
         }
     }
-    if (out < k) {
-        for (uint32_t j = 0; j < n_vecs && out < k; ++j) {
-            *(HVX_Vector *) kbuf = kvecs[j];
-            const uint32_t base = j << 5;
-            const uint32_t lim  = MIN(32u, n - base);
-            for (uint32_t l = 0; l < lim && out < k; ++l) {
-                if (kbuf[l] == thr) {
-                    ibuf[ib++] = (int32_t) (base + l);
-                    out++;
-                    if (ib == 32u) {
-                        ivecs[iv++] = *(const HVX_Vector *) ibuf;
-                        ib = 0;
-                    }
-                }
-            }
-        }
-    }
+
     if (ib > 0u) {
         hvx_vec_store_a((void *) &ivecs[iv], ib * sizeof(int32_t), *(const HVX_Vector *) ibuf);
     }

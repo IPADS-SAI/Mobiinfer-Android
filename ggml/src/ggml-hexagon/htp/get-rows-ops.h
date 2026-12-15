@@ -16,9 +16,14 @@ enum htp_get_rows_kernel_type {
     HTP_GET_ROWS_KERNEL_EXPAND_ADD,
 };
 
-#define HTP_QSA_POOL_MAX_R        16u
-#define HTP_QSA_POOL_IDX_CHUNK    64u
-#define HTP_QSA_EXPAND_CHUNK      1024u
+#define HTP_QSA_POOL_MAX_R          16u
+#define HTP_QSA_POOL_IDX_CHUNK      64u
+#define HTP_QSA_EXPAND_CHUNK        1024u
+#define HTP_QSA_EXPAND_CHUNK_SMALL  256u
+#define HTP_QSA_EXPAND_CHUNK_MED    512u
+#define HTP_QSA_EXPAND_TBATCH_MAX   8u
+#define HTP_QSA_EXPAND_CBLK_TILE    32768u
+#define HTP_QSA_EXPAND_GATH_VECS    4u
 
 struct htp_get_rows_kernel_params {
     uint8_t  kernel_type;
@@ -145,12 +150,14 @@ static inline void htp_get_rows_mean_pool_vtcm_layout_build(
 struct htp_get_rows_expand_add_vtcm_layout {
     size_t total_bytes;
     size_t off_score;
+    size_t off_cblk;
     size_t off_idx;
     size_t off_mask;
     size_t off_gath;
     size_t off_dst;
 
     size_t score_row_padded;
+    size_t cblk_tile_bytes;
     size_t idx_slot_bytes;
     size_t mask_slot_bytes;
     size_t gath_bytes_per_hvx;
@@ -159,12 +166,16 @@ struct htp_get_rows_expand_add_vtcm_layout {
     size_t mask_bytes_per_hvx;
     size_t dst_bytes_per_hvx;
     uint32_t chunk_elems;
+    uint32_t cblk_tile_elems;
+    uint32_t score_batch;
     uint32_t parallel_rows;
 };
 
 static inline void htp_get_rows_expand_add_vtcm_layout_build(
     struct htp_get_rows_expand_add_vtcm_layout * L,
     uint32_t n_blk,
+    uint32_t n_tps,
+    uint32_t n_kv,
     int mask_type,
     uint32_t chunk_elems,
     uint32_t parallel_rows,
@@ -175,17 +186,37 @@ static inline void htp_get_rows_expand_add_vtcm_layout_build(
     L->chunk_elems        = chunk_elems;
     L->parallel_rows      = parallel_rows;
     L->score_row_padded   = ((size_t) n_blk * sizeof(float) + 255u) & ~255u;
-    L->idx_slot_bytes     = ((size_t) chunk_elems * sizeof(int32_t) + 255u) & ~255u;
     L->mask_slot_bytes    = ((size_t) chunk_elems * mask_elem       + 255u) & ~255u;
-    L->gath_bytes_per_hvx = ((size_t) chunk_elems * sizeof(float)   + 255u) & ~255u;
+    L->gath_bytes_per_hvx = (size_t) HTP_QSA_EXPAND_GATH_VECS * 128u;
     L->dst_slot_bytes     = ((size_t) chunk_elems * sizeof(float)   + 255u) & ~255u;
-    L->idx_bytes_per_hvx  = 2u * L->idx_slot_bytes;
     L->mask_bytes_per_hvx = 2u * L->mask_slot_bytes;
     L->dst_bytes_per_hvx  = 2u * L->dst_slot_bytes;
 
+    size_t score_slots = 1u;
+    if (parallel_rows) {
+        const uint32_t n_kv_pad64 = (n_kv + 63u) & ~63u;
+        const uint32_t tile_el    = n_kv_pad64 < HTP_QSA_EXPAND_CBLK_TILE ? n_kv_pad64 : HTP_QSA_EXPAND_CBLK_TILE;
+        L->cblk_tile_elems    = tile_el ? tile_el : 64u;
+        L->cblk_tile_bytes    = ((size_t) L->cblk_tile_elems * sizeof(int32_t) + 255u) & ~255u;
+        L->score_batch        = 1u;
+        score_slots           = (size_t) n_hvx;
+    } else {
+        uint32_t sb = n_tps < HTP_QSA_EXPAND_TBATCH_MAX ? n_tps : HTP_QSA_EXPAND_TBATCH_MAX;
+        if (sb == 0u) {
+            sb = 1u;
+        }
+        while (sb > 1u && (size_t) sb * L->score_row_padded > 512u * 1024u) {
+            sb--;
+        }
+        L->score_batch        = sb;
+        score_slots           = (size_t) sb;
+        L->idx_slot_bytes     = ((size_t) chunk_elems * sizeof(int32_t) + 255u) & ~255u;
+        L->idx_bytes_per_hvx  = 2u * L->idx_slot_bytes;
+    }
+
     size_t off = 0;
-    const size_t score_slots = parallel_rows ? (size_t) n_hvx : 1u;
     VTCM_LAYOUT_ALLOC(off, off_score, score_slots * L->score_row_padded);
+    VTCM_LAYOUT_ALLOC(off, off_cblk,  L->cblk_tile_bytes);
     VTCM_LAYOUT_ALLOC(off, off_idx,   L->idx_bytes_per_hvx  * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_mask,  L->mask_bytes_per_hvx * n_hvx);
     VTCM_LAYOUT_ALLOC(off, off_gath,  L->gath_bytes_per_hvx * n_hvx);
