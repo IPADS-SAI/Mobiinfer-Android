@@ -386,6 +386,11 @@ target_include_directories(test-moe-prefetch-merge PRIVATE ${PROJECT_SOURCE_DIR}
 llama_test(test-moe-prefetch-merge)
 set_tests_properties(test-moe-prefetch-merge PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-prefill-scatter test-moe-prefill-scatter.cpp)
+target_link_libraries(test-moe-prefill-scatter PRIVATE ggml)
+llama_test(test-moe-prefill-scatter)
+set_tests_properties(test-moe-prefill-scatter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 # R4a 随机差分 + 系统化失败注入 + 8 线程并发 batch + 调用方边界约定。
 # 纯 host（固定 seed；TIMEOUT 60s 兜住并发死锁）。
 add_executable(test-moe-prefetch-merge-fuzz test-moe-prefetch-merge-fuzz.cpp)
