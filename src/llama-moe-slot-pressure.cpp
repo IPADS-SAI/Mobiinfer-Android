@@ -1063,8 +1063,13 @@ lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::prefetch_di
     using result = lookahead_expert_prefetch::read_result;
     auto & state = layers.at(layer);
     const auto & tiled = state.tiled;
-    if (expert < 0 || expert >= n_expert || !tiled.stride ||
-            (tiled.index && !tiled.index->materialized.empty() && !tiled.index->materialized.at(expert))) {
+    if (expert < 0 || expert >= n_expert || (size_t) expert >= state.expert_to_pos.size() || !tiled.stride) {
+        return result::skipped;
+    }
+    const int32_t expert_pos = state.expert_to_pos[(size_t) expert];
+    if (expert_pos < 0 || expert_pos >= n_expert ||
+            (tiled.index && !tiled.index->materialized.empty() &&
+             !tiled.index->materialized.at((size_t) expert_pos))) {
         return result::skipped;
     }
     {
@@ -1077,12 +1082,12 @@ lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::prefetch_di
     for (size_t i = 0; i < count; ++i) spans[i] = {nullptr, state.bindings[state.pack_order[i]].tiled_bytes};
     direct_read incoming{*this};
     if (!reserve_direct_read(incoming, spans, count, false)) return result::skipped;
-    const size_t offset = size_t(expert) * tiled.stride;
+    const size_t offset = (size_t) expert_pos * tiled.stride;
     readv_span(tiled.path, offset, spans, (int) count);
     if (tiled.index && verify_crc_enabled()) {
         uint32_t crc = 0;
         for (size_t i = 0; i < count; ++i) crc = llama_moe_expert_crc32(crc, spans[i].iov_base, spans[i].iov_len);
-        if (crc != tiled.index->checksums.at(expert)) return result::discarded;
+        if (crc != tiled.index->checksums.at((size_t) expert_pos)) return result::discarded;
     }
     if (verify_slot_enabled() && !verify_slot_bytes(tiled.path, offset, spans, (int) count)) return result::discarded;
     std::lock_guard<std::mutex> lock(packed_mutex);
