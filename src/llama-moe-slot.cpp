@@ -4691,6 +4691,10 @@ void llama_moe_slot_runtime::process(
         process_lock, trace_context, needed_trace, io_needed_count);
     if (pimpl->chunk_paging && window_mode) {
         pimpl->process_post_install_paging(layer, state, n_rows, alloc_lo, alloc_hi, managed, paging_evicted);
+        if (pimpl->pager) {
+            const int32_t pl = pimpl->chunk_paging_pl(layer);
+            if (pl >= 0) pimpl->pager->note_layer_access(pl, n_unique, managed ? (n_unique - resident_at_lookup) : (int32_t) pending.size());
+        }
     }
     pimpl->process_finish_window_layer(layer, state, window_mode, managed, exp_min_row, n_unique,
         shared_decode != nullptr, eff_pf_depth, io_needed_count, trace_context, process_lock);
