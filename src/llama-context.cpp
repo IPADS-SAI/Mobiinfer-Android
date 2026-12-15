@@ -20,6 +20,7 @@
 #include "q4-hc-norm-probe.h"
 #include "q4-fa-numerics.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <unistd.h>
@@ -3012,8 +3014,7 @@ int llama_context::decode_prepare_input(const llama_batch & batch_inp, const dec
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
-    const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
+    const int64_t n_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
         ? hparams.n_embd_out()
         : (model.arch == LLM_ARCH_DFLASH && batch_inp.embd && dflash_fused_inject
             ? hparams.n_embd_inp_enc()
@@ -3083,7 +3084,6 @@ int llama_context::decode_prepare_input(const llama_batch & batch_inp, const dec
     embd_seq.clear();
     output_swaps.clear();
 
-    info.n_vocab       = n_vocab;
     info.n_tokens_all  = n_tokens_all;
     info.n_outputs_all = n_outputs_all;
     info.has_samplers  = has_samplers;
@@ -3272,9 +3272,10 @@ int llama_context::decode_rollback_ubatch(const llama_ubatch & ubatch, ggml_stat
     }
 
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        const auto & seq_id = ubatch.seq_id[i][0];
-
-        pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][s];
+            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+        }
     }
 
     for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3780,8 +3781,8 @@ void llama_context::extract_aux_logits(const llm_graph_result * res, const llama
         return;
     }
 
-    const int64_t n_vocab = model.vocab.n_tokens();
-    const size_t  n_rows  = aux_head.n_rows;
+    const int64_t  n_vocab = model.vocab.n_tokens();
+    const uint32_t n_rows  = aux_head.n_rows;
 
     GGML_ASSERT(ubatch.n_seqs_unq > 0);
     GGML_ASSERT(t_aux_logits->ne[1] == (int64_t) ubatch.n_seqs_unq*n_rows);
@@ -4634,7 +4635,7 @@ llm_graph_params llama_context::graph_params(
         // n_tokens 本身不足以判断（单 token 的 prefill 与 decode 都是 1），
         // 所以用运行期解析出来的同一个 window_max_rows。
         /*.moe_decode_phase =*/ moe_slots != nullptr && moe_slots->decode_window() > 0 &&
-                                ubatch.n_tokens <= moe_slots->window_max_rows(),
+                                (int64_t) ubatch.n_tokens <= moe_slots->window_max_rows(),
         /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
                                    ? moe_slots->window_max_rows() : 0,
         /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
@@ -7369,13 +7370,11 @@ size_t llama_memory_trim(llama_memory_t mem) {
 
 bool llama_context::set_tree_verify(const int8_t * parent_idx, int32_t n_nodes) {
     tree_verify_n_nodes = 0;
-    for (int i = 0; i < 8; ++i) {
-        tree_verify_parent[i] = -1;
-    }
+    std::fill(std::begin(tree_verify_parent), std::end(tree_verify_parent), -1);
     if (parent_idx == nullptr || n_nodes == 0) {
         return true;
     }
-    if (n_nodes < 1 || n_nodes > 8 || parent_idx[0] != -1) {
+    if (n_nodes < 1 || (size_t) n_nodes > std::size(tree_verify_parent) || parent_idx[0] != -1) {
         LLAMA_LOG_ERROR("%s: invalid tree verify topology (n_nodes=%d)\n", __func__, n_nodes);
         return false;
     }
@@ -7386,9 +7385,7 @@ bool llama_context::set_tree_verify(const int8_t * parent_idx, int32_t n_nodes) 
         }
     }
     tree_verify_n_nodes = (uint8_t) n_nodes;
-    for (int32_t i = 0; i < n_nodes; ++i) {
-        tree_verify_parent[i] = parent_idx[i];
-    }
+    std::copy_n(parent_idx, n_nodes, tree_verify_parent);
     return true;
 }
 

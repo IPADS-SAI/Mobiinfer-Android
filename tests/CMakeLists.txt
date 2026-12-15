@@ -263,6 +263,9 @@ llama_build_and_test(test-backend-ops.cpp)
 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model" ARGS "${MODEL_DEST}")
 set_tests_properties(test-model-load-cancel PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+llama_build_and_test(test-decode-shared-abort.cpp LABEL "model" ARGS "${MODEL_DEST}")
+set_tests_properties(test-decode-shared-abort PROPERTIES FIXTURES_REQUIRED test-download-model)
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model")
 

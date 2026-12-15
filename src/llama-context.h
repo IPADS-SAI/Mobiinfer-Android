@@ -352,7 +352,6 @@ private:
     };
 
     struct decode_batch_info {
-        int64_t  n_vocab       = 0;
         uint32_t n_tokens_all  = 0;
         uint32_t n_outputs_all = 0;
         bool     has_samplers  = false;
