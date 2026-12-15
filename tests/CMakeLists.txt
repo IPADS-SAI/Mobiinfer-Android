@@ -531,6 +531,11 @@ target_include_directories(test-moe-chunk-pager PRIVATE ${CMAKE_CURRENT_SOURCE_D
 llama_test(test-moe-chunk-pager)
 set_tests_properties(test-moe-chunk-pager PROPERTIES TIMEOUT 30)
 
+add_executable(test-chunk-pager-rebalance test-chunk-pager-rebalance.cpp ../src/llama-moe-chunk-pager.cpp)
+target_include_directories(test-chunk-pager-rebalance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+llama_test(test-chunk-pager-rebalance)
+set_tests_properties(test-chunk-pager-rebalance PROPERTIES TIMEOUT 30)
+
 # WT-3 exercises Android's POSIX environment settings without a model or HTP device.
 if (UNIX)
     add_executable(test-moe-wt3-opt test-moe-wt3-opt.cpp)

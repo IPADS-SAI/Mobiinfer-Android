@@ -1098,6 +1098,16 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
         chunk_pool_groups[(size_t) matched_gid].n_layers++;
         chunk_pool_layer_group[(size_t) il] = matched_gid;
     }
+    if (pager) {
+        std::vector<int32_t> pager_groups((size_t) pager->n_layers(), 0);
+        for (int32_t pl = 0; pl < pager->n_layers(); ++pl) {
+            const size_t il = (size_t) chunk_paging_layers[(size_t) pl];
+            if (il < chunk_pool_layer_group.size() && chunk_pool_layer_group[il] >= 0) {
+                pager_groups[(size_t) pl] = chunk_pool_layer_group[il];
+            }
+        }
+        pager->set_layer_groups(std::move(pager_groups));
+    }
     const int32_t n = chunk_paging_pool_chunks_eff;
     const int32_t extra_per_layer = std::max<int32_t>(0, pager->chunks_per_layer() - pager->base_chunks());
     std::vector<int32_t> group_layers(chunk_pool_groups.size(), 0);
@@ -1540,6 +1550,48 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
         }
     }
 
+    // Partition paging layers into layout-compatible quant groups (matching init_chunk_pool)
+    // so online rebalancing only migrates chunks between layers with identical chunk layout/bytes.
+    std::vector<int32_t> pager_layer_groups((size_t) n_pl, 0);
+    std::vector<int32_t> pager_group_reps;
+    for (int32_t pl = 0; pl < n_pl; ++pl) {
+        const auto & arena = *window_arenas[(size_t) chunk_paging_layers[(size_t) pl]];
+        int32_t matched_gid = -1;
+        for (size_t g = 0; g < pager_group_reps.size(); ++g) {
+            const auto & rep = *window_arenas[(size_t) chunk_paging_layers[(size_t) pager_group_reps[g]]];
+            if (rep.k8_entries.size() != arena.k8_entries.size()) continue;
+            bool same = true;
+            for (size_t i = 0; i < rep.k8_entries.size(); ++i) {
+                const auto & a = rep.k8_entries[i];
+                const auto & b = arena.k8_entries[i];
+                if (a.fam != b.fam || a.compact_q3k != b.compact_q3k ||
+                    a.view->type != b.view->type ||
+                    !ggml_are_same_shape(a.view, b.view) || !ggml_are_same_stride(a.view, b.view) ||
+                    ggml_backend_buffer_get_type(a.view->buffer) != ggml_backend_buffer_get_type(b.view->buffer)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                matched_gid = (int32_t) g;
+                break;
+            }
+        }
+        if (matched_gid < 0) {
+            matched_gid = (int32_t) pager_group_reps.size();
+            pager_group_reps.push_back(pl);
+        }
+        pager_layer_groups[(size_t) pl] = matched_gid;
+    }
+    pager->set_layer_groups(std::move(pager_layer_groups));
+
+    {
+        llama_moe::chunk_pager::rebalance_config rb_cfg;
+        rb_cfg.enabled = !chunk_pool_share_slots &&
+                         llama_moe::env::flag("LLAMA_MOE_CHUNK_ONLINE_REBALANCE", true);
+        pager->set_rebalance_config(rb_cfg);
+    }
+
     // 只映射 base chunk（显式 host+DSP map），绝不在 init 映射其余 chunk。
     premap_chunk_paging_base(restoring_at_boundary);
 
@@ -1637,7 +1689,7 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     moe_log("chunk-paging: on layers=%d width=%d slots/chunk=%d chunks/layer=%d "
             "base_chunks/layer=%d (total %.2f MiB = %.2f MiB/layer) full=%.2f MiB budget_chunks=%d max_maps=%d "
             "hot_age=%lld grow_burst=%d no_tick_grow=%d grow_floor_kb=%lld headroom=%d "
-            "rows=%d trace=%s",
+            "online_rebalance=%d rebalance_groups=%zu rows=%d trace=%s",
             n_pl, (int) width, (int) chunk_slots, (int) chunks,
             (int) pager->base_chunks(), base_bytes / 1024.0 / 1024.0,
             base_bytes / 1024.0 / 1024.0 / (double) std::max(1, n_pl),
@@ -1647,6 +1699,8 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
             chunk_paging_test_no_tick_grow ? 1 : 0,
             (long long) chunk_paging_grow_floor_kb,
             chunk_paging_grow_headroom ? 1 : 0,
+            pager->online_rebalance_enabled() ? 1 : 0,
+            pager_group_reps.size(),
             (int) cfg.rows,
             chunk_paging_trace ? "on" : "off");
     if (chunk_paging_trace) {
@@ -2771,14 +2825,22 @@ bool llama_moe_slot_runtime::impl::chunk_paging_needs_tick() const {
         return true;
     }
     if (!chunk_paging_alloc_blocked && !chunk_paging_test_no_tick_grow) {
-        const bool budget_full_locked = pager->budget() != 0 &&
-            pager->resident_chunks() >= pager->budget() &&
-            pager->has_evict_priority();
-        if (!budget_full_locked && pager->has_alloc_target()) {
-            return true;
+        const bool budget_full = pager->budget() != 0 &&
+            pager->resident_chunks() >= pager->budget();
+        if (pager->online_rebalance_enabled()) {
+            if (pager->has_rebalance_candidate(chunk_paging_age + 1)) {
+                return true;
+            }
+            if (!budget_full && pager->has_alloc_target()) {
+                return true;
+            }
+        } else {
+            const bool budget_full_locked = budget_full && pager->has_evict_priority();
+            if (!budget_full_locked && pager->has_alloc_target()) {
+                return true;
+            }
         }
-        if (chunk_paging_grow_headroom && pager->has_absent_any() &&
-            (pager->budget() == 0 || pager->resident_chunks() < pager->budget())) {
+        if (chunk_paging_grow_headroom && pager->has_absent_any() && !budget_full) {
             return true;
         }
     }
@@ -2893,9 +2955,13 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
             // 内存门限的**精确**复核：pager 用的是 tick 开始时的快照，这里扣掉
             // 本 tick 已经分配掉的字节和这一个 chunk 的字节。快照之后别的进程
             // 也可能吃掉内存 —— 那个延迟由"下个 tick 重新读"兜住。
-            if (chunk_paging_grow_floor_kb > 0 && chunk_paging_memavail_kb >= 0) {
+            const bool is_rebalance = a.why == llama_moe::chunk_pager::reason::rebalance_alloc;
+            if (chunk_paging_grow_floor_kb > 0 && chunk_paging_memavail_kb >= 0 &&
+                !(is_rebalance && free_bytes >= chunk_paging_chunk_bytes)) {
                 const int64_t need_kb = (int64_t) (chunk_paging_chunk_bytes / 1024);
-                if (!pager->memavail_allows(need_kb + (int64_t) (alloc_bytes / 1024))) {
+                const int64_t net_alloc_kb = alloc_bytes > free_bytes
+                        ? (int64_t) ((alloc_bytes - free_bytes) / 1024) : 0;
+                if (!pager->memavail_allows(need_kb + net_alloc_kb)) {
                     if (chunk_paging_trace) {
                         moe_profile_log("{\"ev\":\"chunk-paging-gate\",\"tick\":%lld,"
                                 "\"reason\":\"memavail\",\"memavail_kb\":%lld,\"need_kb\":%lld,"
@@ -2908,13 +2974,27 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
                 }
             }
             const bool headroom = a.why == llama_moe::chunk_pager::reason::headroom;
+            const char * alloc_reason = is_rebalance ? "rebalance" : (headroom ? "headroom" : "shortage");
             const size_t previous_pool_bytes = chunk_pool_bytes;
             const size_t bytes = k8_alloc_chunk(
-                    (size_t) chunk_paging_layers[(size_t) a.layer], a.chunk, headroom ? "headroom" : "shortage");
+                    (size_t) chunk_paging_layers[(size_t) a.layer], a.chunk, alloc_reason);
             if (bytes == 0) {
                 break;   // 事务失败：不 apply，下个边界重试同一动作
             }
-            if (headroom) {
+            if (is_rebalance) {
+                const uint64_t moves = pager->counters().rebalance_moves;
+                if (chunk_paging_trace || moves <= 24 || (moves % 8) == 0) {
+                    moe_log("chunk-paging: rebalance move#%llu recv=L%d chunk=%d res=%d/%d "
+                            "miss_ema=%.2f hit_rate=%.1f%% resident=%d/%d",
+                            (unsigned long long) moves,
+                            (int) chunk_paging_layers[(size_t) a.layer], (int) a.chunk,
+                            (int) pager->resident_chunks_in_layer(a.layer),
+                            (int) pager->chunks_per_layer(),
+                            pager->layer_miss_ema(a.layer),
+                            pager->layer_hit_rate(a.layer) * 100.0,
+                            (int) pager->resident_chunks(), (int) pager->budget());
+                }
+            } else if (headroom) {
                 ++alloc_headroom;
             } else {
                 ++alloc_shortage;
@@ -2924,24 +3004,30 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
             total += (int64_t) allocated;
         } else {
             // free：超预算时无条件执行；"腾位置"分支只在确实有层需要增长
-            // （shortage + absent）时执行，避免陈旧 shortage 造成 free/alloc 抖动。
+            // （shortage + absent，或在线重平衡 rebalance_free）时执行，避免陈旧 shortage 造成 free/alloc 抖动。
             // 内存紧张时也不腾位置：腾出来紧接着要 alloc，而 alloc 已被内存门限
             // 挡住 → 白丢一个 chunk 的专家（pager 侧同样不会再给这种动作）。
             const bool over = pager->budget() != 0 &&
                     pager->resident_chunks() > pager->budget();
-            if (!over && (!chunk_paging_shortage_allocatable() || !pager->memavail_allows(0))) {
+            const bool is_rebalance = a.why == llama_moe::chunk_pager::reason::rebalance_free;
+            if (!over && ((!is_rebalance && !chunk_paging_shortage_allocatable()) ||
+                          (is_rebalance && (chunk_paging_alloc_blocked || chunk_paging_test_no_tick_grow)) ||
+                          !pager->memavail_allows(0))) {
                 break;
             }
             const size_t bytes = k8_release_chunk(
                     (size_t) chunk_paging_layers[(size_t) a.layer], a.chunk);
             if (bytes == 0) {
-                // 池 churn：该层 mutex 被占时换一个可回收层再试（有界次数）。
-                if (chunk_paging_pool_chunks_eff > 0 && skip_attempts < 8) {
+                // 池 churn 或在线重平衡：该层无法释放时换一个可回收层再试（有界次数）。
+                if ((chunk_paging_pool_chunks_eff > 0 || is_rebalance) && skip_attempts < 8) {
                     skip_free_layers.push_back(a.layer);
                     ++skip_attempts;
                     continue;
                 }
                 break;
+            }
+            if (is_rebalance) {
+                pager->note_rebalance_free(a.layer, chunk_paging_age);
             }
             // Detaching a layer keeps a pool backing mapped for reuse.
             if (!chunk_pool_share_slots) {
@@ -3058,13 +3144,14 @@ int64_t llama_moe_slot_runtime::impl::chunk_paging_tick(int64_t sync_us) {
         // 冻结算账行：P0-RUN checker / 设备 runner 用它做账本闭合（累计值）。
         const auto & cs = pager->counters();
         moe_profile_log("{\"ev\":\"chunk-paging-done\",\"tick\":%lld,\"allocs\":%llu,"
-                "\"frees\":%llu,\"resident\":%d,\"resident_chunks\":%d,"
+                "\"frees\":%llu,\"rebalance_moves\":%llu,\"resident\":%d,\"resident_chunks\":%d,"
                 "\"mapped_bytes\":%zu,\"full_bytes\":%zu,\"window_bytes\":%zu,"
                 "\"pool_free\":%d,\"pool_bytes\":%zu,\"pool_maps\":%d,"
                 "\"pool_payload_bytes\":%zu,\"pool_host_retained_bytes\":%zu,"
                 "\"generation\":%llu}",
                 (long long) chunk_paging_tick_seq,
                 (unsigned long long) cs.allocs, (unsigned long long) cs.frees,
+                (unsigned long long) cs.rebalance_moves,
                 (int) pager->resident_chunks(), (int) pager->resident_chunks(),
                 chunk_paging_mapped_bytes, chunk_paging_full_bytes, window_bytes,
                 (int) chunk_pool_ledger.free.size(), chunk_pool_bytes,

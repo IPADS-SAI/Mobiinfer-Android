@@ -168,6 +168,23 @@ public:
         grow_headroom   = 4, // decide(): 内存富余（无 shortage 要求时）→ 增长
         shrink_lowmem   = 5, // decide(): 内存低于释放阈值 → 回收
         hold_hysteresis = 6, // decide(): 处于滞回带 → 保持不动
+        rebalance_free  = 7, // online rebalance: free donor chunk for higher-miss receiver
+        rebalance_alloc = 8, // online rebalance: allocate freed chunk to receiver in same group
+    };
+
+    // Online miss-rate-driven asymmetric W_l chunk rebalancing parameters.
+    // Migrates chunks from saturated/low-miss layers to high-miss layers within the
+    // same quant group at fixed RAM budget, bounded by hysteresis and cooldowns.
+    struct rebalance_config {
+        bool    enabled               = false; // opt-in on pager; runtime toggles via env
+        double  ema_alpha             = 0.05;  // EMA smoothing factor in (0, 1] (low variance)
+        double  hysteresis_ratio      = 2.0;   // receiver_miss >= donor_miss * ratio + eff_min_delta
+        double  min_delta             = 0.25;  // absolute floor on miss_ema gap (misses/step)
+        double  min_miss_rate_delta   = 0.04;  // scale-invariant miss-rate gap floor (4% of access_ema)
+        int32_t warmup_steps          = 16;    // minimum observations per layer before migrating
+        int32_t cooldown_steps        = 24;    // per-layer obs-step cooldown after donate/receive
+        int32_t global_cooldown_steps = 2;     // minimum global obs steps between rebalance moves
+        int32_t min_floor_chunks      = 0;     // donor chunk floor (0 = auto: max(base, min(2, chunks-1)))
     };
 
     struct action {
@@ -370,6 +387,43 @@ public:
     const std::vector<int32_t> & evict_priority() const { return evict_priority_; }
     bool has_evict_priority() const { return evict_priority_.size() == (size_t) n_layers_; }
 
+    // ── Online miss-rate-driven asymmetric W_l rebalancing ────────────────────
+    // Configure online rebalancing thresholds/cooldowns (throws on invalid values).
+    void set_rebalance_config(const rebalance_config & rcfg);
+    const rebalance_config & get_rebalance_config() const { return rebalance_cfg_; }
+    bool online_rebalance_enabled() const { return rebalance_cfg_.enabled; }
+
+    // Optional quant-group assignment per paging layer (empty = all layers share group 0).
+    // Online rebalancing only migrates chunks between donor and receiver in the SAME group
+    // (guaranteeing identical per-chunk byte size and pool backing compatibility).
+    void set_layer_groups(std::vector<int32_t> groups);
+    const std::vector<int32_t> & layer_groups() const { return layer_groups_; }
+    int32_t layer_group(int32_t layer) const;
+
+    // Record exact per-layer decode access & miss counts for EMA tracking.
+    // Must be called on every decode step (including miss_count == 0) so saturated layers
+    // decay their miss_ema cleanly.
+    void note_layer_access(int32_t layer, int32_t accessed, int32_t missed);
+
+    // Notify pager that a free returned with reason::rebalance_free succeeded on donor_layer.
+    // Arms the paired rebalance_alloc on the same quant group and starts donor cooldown.
+    void note_rebalance_free(int32_t donor_layer, int64_t age);
+
+    // Convenience overload: applies strict free and arms rebalance_alloc if why == rebalance_free.
+    void apply_free(int32_t layer, int32_t chunk, int64_t age, reason why);
+
+    // True if a rebalance_alloc is pending completion OR a valid donor->receiver pair passes
+    // warmup, hysteresis, cooldown, floor, and quant-group gates at `age`.
+    bool has_rebalance_candidate(int64_t age, const std::vector<int32_t> & skip_free_layers = {}) const;
+    bool rebalance_pending() const { return rebalance_pending_active_; }
+    int32_t effective_rebalance_floor() const;
+
+    // Per-layer online telemetry queries (for diagnostics & unit tests).
+    double  layer_miss_ema(int32_t layer) const;
+    double  layer_access_ema(int32_t layer) const;
+    double  layer_hit_rate(int32_t layer) const;
+    int64_t layer_obs_steps(int32_t layer) const;
+
     // ── 诊断 ────────────────────────────────────────────────────────────────
     struct stats {
         uint64_t allocs = 0;               // apply_alloc 次数
@@ -380,6 +434,9 @@ public:
         uint64_t alloc_rejected_budget = 0;
         // 高于预算时执行的回收次数（压力路径：set_budget 收紧后逐个 free）。
         uint64_t frees_while_over_budget = 0;
+        // Online miss-rate-driven rebalance statistics.
+        uint64_t rebalance_frees = 0;
+        uint64_t rebalance_moves = 0;
     };
     const stats & counters() const { return stats_; }
 
@@ -404,6 +461,12 @@ private:
     bool pick_alloc(int32_t & layer, int32_t & chunk, bool by_shortage) const;
     // 该层是否还有 absent chunk。
     bool has_absent(int32_t layer) const;
+    bool layer_in_cooldown(int32_t layer) const;
+    int32_t pick_donor_chunk(int32_t donor_layer, int64_t age) const;
+    bool pick_rebalance_pair(int64_t age, const std::vector<int32_t> & skip_free_layers,
+                             int32_t & out_receiver, int32_t & out_donor,
+                             int32_t & out_donor_chunk) const;
+    bool pick_rebalance_alloc(int32_t & out_layer, int32_t & out_chunk) const;
     // 每层 base 的硬需求（slot）：min(rows*top_k, n_expert) + prefetch_slots，
     // rows 按 >= 1 计（单行也是 top_k 个 slot）。构造器用它校验 base 容量。
     static int64_t required_base_slots(const config & cfg);
@@ -430,6 +493,20 @@ private:
     std::vector<chunk_state> chunks_;   // [layer * chunks_per_layer_ + chunk]
     std::vector<int32_t>     shortage_; // 每层待处理的容量不足信号计数
     std::vector<int32_t>     evict_priority_; // 可选：每层回收优先级（越大越先回收）
+    std::vector<int32_t>     layer_groups_;   // optional quant-group id per layer (empty = all 0)
+    rebalance_config         rebalance_cfg_;
+    std::vector<double>      miss_ema_;            // per-layer EMA of misses per decode step
+    std::vector<double>      access_ema_;          // per-layer EMA of unique accesses per step
+    std::vector<double>      lower_miss_mem_;      // remembered miss_ema before last growth (anti-oscillation)
+    std::vector<int32_t>     lower_chunks_mem_;    // resident chunk count associated with lower_miss_mem_ (-1 = none)
+    std::vector<int64_t>     obs_steps_;           // per-layer decode observations recorded
+    std::vector<int64_t>     last_rebalance_step_; // per-layer obs_step of last donate/receive (-1 = never)
+    int64_t                  global_obs_step_ = 0;
+    int64_t                  last_global_rebalance_step_ = -1;
+    int64_t                  last_global_rebalance_age_  = -1;
+    bool                     rebalance_pending_active_   = false;
+    int32_t                  rebalance_pending_donor_    = -1;
+    int32_t                  rebalance_pending_group_    = -1;
     stats stats_;
 };
 

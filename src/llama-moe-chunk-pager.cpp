@@ -4,6 +4,7 @@
 #include "llama-moe-chunk-pager.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -101,6 +102,12 @@ chunk_pager::chunk_pager(const config & cfg) {
 
     chunks_.assign((size_t) n_layers_ * (size_t) chunks_per_layer_, {});
     shortage_.assign((size_t) n_layers_, 0);
+    miss_ema_.assign((size_t) n_layers_, 0.0);
+    access_ema_.assign((size_t) n_layers_, 0.0);
+    lower_miss_mem_.assign((size_t) n_layers_, 0.0);
+    lower_chunks_mem_.assign((size_t) n_layers_, -1);
+    obs_steps_.assign((size_t) n_layers_, 0);
+    last_rebalance_step_.assign((size_t) n_layers_, -1);
 
     // base chunk 常驻，标记为 warm（未被访问过）。
     for (int32_t layer = 0; layer < n_layers_; ++layer) {
@@ -254,6 +261,11 @@ void chunk_pager::set_budget(int32_t max_resident_chunks) {
         fail("budget below base chunk floor");
     }
     max_resident_ = max_resident_chunks;
+    if (max_resident_ != 0 && resident_total_ >= max_resident_) {
+        rebalance_pending_active_ = false;
+        rebalance_pending_donor_  = -1;
+        rebalance_pending_group_  = -1;
+    }
 }
 
 void chunk_pager::set_hot_age(int64_t hot_age) {
@@ -266,6 +278,317 @@ void chunk_pager::set_evict_priority(std::vector<int32_t> priority) {
         fail("evict_priority size must match n_layers");
     }
     evict_priority_ = std::move(priority);
+}
+
+void chunk_pager::set_rebalance_config(const rebalance_config & rcfg) {
+    if (!std::isfinite(rcfg.ema_alpha) || rcfg.ema_alpha <= 0.0 || rcfg.ema_alpha > 1.0) {
+        fail("rebalance ema_alpha must be in (0, 1]");
+    }
+    if (!std::isfinite(rcfg.hysteresis_ratio) || rcfg.hysteresis_ratio < 1.0) {
+        fail("rebalance hysteresis_ratio must be >= 1.0");
+    }
+    if (!std::isfinite(rcfg.min_delta) || rcfg.min_delta < 0.0) {
+        fail("rebalance min_delta must be >= 0.0");
+    }
+    if (!std::isfinite(rcfg.min_miss_rate_delta) || rcfg.min_miss_rate_delta < 0.0 || rcfg.min_miss_rate_delta > 1.0) {
+        fail("rebalance min_miss_rate_delta must be in [0.0, 1.0]");
+    }
+    if (rcfg.warmup_steps < 1) {
+        fail("rebalance warmup_steps must be >= 1");
+    }
+    if (rcfg.cooldown_steps < 0) {
+        fail("rebalance cooldown_steps must be >= 0");
+    }
+    if (rcfg.global_cooldown_steps < 0) {
+        fail("rebalance global_cooldown_steps must be >= 0");
+    }
+    if (rcfg.min_floor_chunks < 0 || rcfg.min_floor_chunks > chunks_per_layer_) {
+        fail("rebalance min_floor_chunks out of range");
+    }
+    rebalance_cfg_ = rcfg;
+    if (!rebalance_cfg_.enabled) {
+        rebalance_pending_active_ = false;
+        rebalance_pending_donor_  = -1;
+        rebalance_pending_group_  = -1;
+    }
+}
+
+void chunk_pager::set_layer_groups(std::vector<int32_t> groups) {
+    if (!groups.empty() && (int32_t) groups.size() != n_layers_) {
+        fail("layer_groups size must match n_layers");
+    }
+    layer_groups_ = std::move(groups);
+}
+
+int32_t chunk_pager::layer_group(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    return layer_groups_.empty() ? 0 : layer_groups_[(size_t) layer];
+}
+
+int32_t chunk_pager::effective_rebalance_floor() const {
+    if (rebalance_cfg_.min_floor_chunks > 0) {
+        return std::max(base_chunks_, rebalance_cfg_.min_floor_chunks);
+    }
+    return std::max(base_chunks_, std::min<int32_t>(2, std::max<int32_t>(1, chunks_per_layer_ - 1)));
+}
+
+void chunk_pager::note_layer_access(int32_t layer, int32_t accessed, int32_t missed) {
+    if (!valid_layer(layer)) fail("layer out of range");
+    const int32_t eff_acc  = std::max<int32_t>(0, accessed);
+    int32_t       eff_miss = std::max<int32_t>(0, missed);
+    if (eff_acc > 0 && eff_miss > eff_acc) {
+        eff_miss = eff_acc;
+    }
+    const int64_t step = ++obs_steps_[(size_t) layer];
+    if (step > global_obs_step_) {
+        global_obs_step_ = step;
+    }
+    if (step == 1) {
+        miss_ema_[(size_t) layer]   = (double) eff_miss;
+        access_ema_[(size_t) layer] = (double) eff_acc;
+    } else {
+        const double alpha = rebalance_cfg_.ema_alpha;
+        miss_ema_[(size_t) layer]   = (1.0 - alpha) * miss_ema_[(size_t) layer] + alpha * (double) eff_miss;
+        access_ema_[(size_t) layer] = (1.0 - alpha) * access_ema_[(size_t) layer] + alpha * (double) eff_acc;
+        // Gently decay remembered pre-growth miss so long-horizon domain shifts re-adapt smoothly.
+        if (lower_chunks_mem_[(size_t) layer] >= 0) {
+            lower_miss_mem_[(size_t) layer] *= 0.996;
+            if (lower_miss_mem_[(size_t) layer] < 1e-4) {
+                lower_miss_mem_[(size_t) layer]   = 0.0;
+                lower_chunks_mem_[(size_t) layer] = -1;
+            }
+        }
+    }
+}
+
+void chunk_pager::note_rebalance_free(int32_t donor_layer, int64_t age) {
+    if (!valid_layer(donor_layer)) fail("layer out of range");
+    if (age < 0) fail("age must be >= 0");
+    if (!rebalance_cfg_.enabled) return;
+    last_rebalance_step_[(size_t) donor_layer] = obs_steps_[(size_t) donor_layer];
+    rebalance_pending_active_ = true;
+    rebalance_pending_donor_  = donor_layer;
+    rebalance_pending_group_  = layer_group(donor_layer);
+    ++stats_.rebalance_frees;
+}
+
+double chunk_pager::layer_miss_ema(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    return miss_ema_[(size_t) layer];
+}
+
+double chunk_pager::layer_access_ema(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    return access_ema_[(size_t) layer];
+}
+
+double chunk_pager::layer_hit_rate(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    const double acc = access_ema_[(size_t) layer];
+    if (acc <= 1e-9) return 1.0;
+    const double hr = 1.0 - (miss_ema_[(size_t) layer] / acc);
+    return std::clamp(hr, 0.0, 1.0);
+}
+
+int64_t chunk_pager::layer_obs_steps(int32_t layer) const {
+    if (!valid_layer(layer)) fail("layer out of range");
+    return obs_steps_[(size_t) layer];
+}
+
+bool chunk_pager::layer_in_cooldown(int32_t layer) const {
+    const int64_t last = last_rebalance_step_[(size_t) layer];
+    return last >= 0 && (obs_steps_[(size_t) layer] - last) < (int64_t) rebalance_cfg_.cooldown_steps;
+}
+
+int32_t chunk_pager::pick_donor_chunk(int32_t donor_layer, int64_t age) const {
+    int32_t best_chunk = -1;
+    for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
+        if (!can_free(donor_layer, chunk, age)) continue;
+        if (best_chunk < 0) {
+            best_chunk = chunk;
+            continue;
+        }
+        const auto & c = chunks_[index(donor_layer, chunk)];
+        const auto & b = chunks_[index(donor_layer, best_chunk)];
+        const bool c_empty = c.live_slots == 0;
+        const bool b_empty = b.live_slots == 0;
+        if (c_empty != b_empty) {
+            if (c_empty) best_chunk = chunk;
+            continue;
+        }
+        if (c.last_age != b.last_age) {
+            if (c.last_age < b.last_age) best_chunk = chunk;
+            continue;
+        }
+        // Tie-break: prefer highest chunk index to keep lower chunks compact.
+        if (chunk > best_chunk) {
+            best_chunk = chunk;
+        }
+    }
+    return best_chunk;
+}
+
+bool chunk_pager::pick_rebalance_pair(int64_t age, const std::vector<int32_t> & skip_free_layers,
+                                      int32_t & out_receiver, int32_t & out_donor,
+                                      int32_t & out_donor_chunk) const {
+    if (!rebalance_cfg_.enabled || rebalance_pending_active_) return false;
+    if (!memavail_allows(0)) return false;
+    if (last_global_rebalance_age_ == age) return false;
+    if (last_global_rebalance_step_ >= 0 &&
+        (global_obs_step_ - last_global_rebalance_step_) < (int64_t) rebalance_cfg_.global_cooldown_steps) {
+        return false;
+    }
+
+    const int32_t eff_floor = effective_rebalance_floor();
+    if (eff_floor >= chunks_per_layer_) return false;
+
+    std::vector<int32_t> res_cnt((size_t) n_layers_, 0);
+    for (int32_t l = 0; l < n_layers_; ++l) {
+        res_cnt[(size_t) l] = resident_chunks_in_layer(l);
+    }
+
+    bool    found          = false;
+    int32_t best_r         = -1;
+    int32_t best_d         = -1;
+    int32_t best_dc        = -1;
+    double  best_score     = -1.0;
+    double  best_r_miss    = -1.0;
+    double  best_d_miss    = 0.0;
+    int32_t best_d_res     = 0;
+
+    for (int32_t r = 0; r < n_layers_; ++r) {
+        if (res_cnt[(size_t) r] >= chunks_per_layer_) continue;
+        if (obs_steps_[(size_t) r] < (int64_t) rebalance_cfg_.warmup_steps) continue;
+        if (layer_in_cooldown(r)) continue;
+        const double r_miss = miss_ema_[(size_t) r];
+        const double eff_min_delta = std::max(
+            rebalance_cfg_.min_delta,
+            rebalance_cfg_.min_miss_rate_delta * access_ema_[(size_t) r]);
+        if (r_miss < eff_min_delta) continue;
+        const int32_t r_grp = layer_group(r);
+
+        for (int32_t d = 0; d < n_layers_; ++d) {
+            if (d == r) continue;
+            if (layer_group(d) != r_grp) continue;
+            if (res_cnt[(size_t) d] <= eff_floor) continue;
+            if (obs_steps_[(size_t) d] < (int64_t) rebalance_cfg_.warmup_steps) continue;
+            if (layer_in_cooldown(d)) continue;
+            if (!skip_free_layers.empty() &&
+                std::find(skip_free_layers.begin(), skip_free_layers.end(), d) != skip_free_layers.end()) {
+                continue;
+            }
+            const double d_miss = miss_ema_[(size_t) d];
+            if (r_miss < d_miss * rebalance_cfg_.hysteresis_ratio + eff_min_delta) {
+                continue;
+            }
+            // Anti-cliff-swap memory: if shrinking donor `d` returns it to a chunk count where
+            // we recently observed its pre-growth miss_ema, require the receiver to beat
+            // 1.5x that remembered post-shrink cost + eff_min_delta (eliminating equal-layer
+            // boundary oscillation while allowing genuine higher-miss shifts to re-adapt).
+            if (lower_chunks_mem_[(size_t) d] == res_cnt[(size_t) d] - 1 &&
+                r_miss < lower_miss_mem_[(size_t) d] * 1.5 + eff_min_delta) {
+                continue;
+            }
+            const int32_t dc = pick_donor_chunk(d, age);
+            if (dc < 0) continue;
+
+            const double score = r_miss - d_miss;
+            bool better = false;
+            if (!found) {
+                better = true;
+            } else if (score != best_score) {
+                better = score > best_score;
+            } else if (r_miss != best_r_miss) {
+                better = r_miss > best_r_miss;
+            } else if (d_miss != best_d_miss) {
+                better = d_miss < best_d_miss;
+            } else if (res_cnt[(size_t) d] != best_d_res) {
+                better = res_cnt[(size_t) d] > best_d_res;
+            } else if (r != best_r) {
+                better = r < best_r;
+            } else if (d != best_d) {
+                better = d < best_d;
+            } else {
+                better = dc > best_dc;
+            }
+            if (better) {
+                found       = true;
+                best_r      = r;
+                best_d      = d;
+                best_dc     = dc;
+                best_score  = score;
+                best_r_miss = r_miss;
+                best_d_miss = d_miss;
+                best_d_res  = res_cnt[(size_t) d];
+            }
+        }
+    }
+    if (!found) return false;
+    out_receiver    = best_r;
+    out_donor       = best_d;
+    out_donor_chunk = best_dc;
+    return true;
+}
+
+bool chunk_pager::pick_rebalance_alloc(int32_t & out_layer, int32_t & out_chunk) const {
+    if (!rebalance_pending_active_) return false;
+    bool    found          = false;
+    int32_t best_r         = -1;
+    bool    best_ready     = false;
+    double  best_miss      = -1.0;
+    int32_t best_resident  = INT32_MAX;
+
+    for (int32_t r = 0; r < n_layers_; ++r) {
+        if (r == rebalance_pending_donor_) continue;
+        if (layer_group(r) != rebalance_pending_group_) continue;
+        if (!has_absent(r)) continue;
+        const bool    ready = !layer_in_cooldown(r);
+        const double  m     = miss_ema_[(size_t) r];
+        const int32_t res   = resident_chunks_in_layer(r);
+        bool better = false;
+        if (!found) {
+            better = true;
+        } else if (ready != best_ready) {
+            better = ready;
+        } else if (m != best_miss) {
+            better = m > best_miss;
+        } else if (res != best_resident) {
+            better = res < best_resident;
+        } else {
+            better = r < best_r;
+        }
+        if (better) {
+            found         = true;
+            best_r        = r;
+            best_ready    = ready;
+            best_miss     = m;
+            best_resident = res;
+        }
+    }
+    if (!found) return false;
+    for (int32_t chunk = base_chunks_; chunk < chunks_per_layer_; ++chunk) {
+        if (!chunks_[index(best_r, chunk)].resident) {
+            out_layer = best_r;
+            out_chunk = chunk;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool chunk_pager::has_rebalance_candidate(int64_t age, const std::vector<int32_t> & skip_free_layers) const {
+    if (!rebalance_cfg_.enabled || age < 0) return false;
+    if (over_budget()) return false;
+    const bool budget_full = max_resident_ != 0 && resident_total_ >= max_resident_;
+    if (!budget_full && rebalance_pending_active_) {
+        int32_t rl = -1, rc = -1;
+        return memavail_allows(0) && pick_rebalance_alloc(rl, rc);
+    }
+    if (budget_full) {
+        int32_t rl = -1, dl = -1, dc = -1;
+        return pick_rebalance_pair(age, skip_free_layers, rl, dl, dc);
+    }
+    return false;
 }
 
 bool chunk_pager::over_budget() const {
@@ -484,6 +807,13 @@ chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & 
     bool short_any = false;
     for (int32_t s : shortage_) short_any = short_any || s > 0;
     const bool budget_full = max_resident_ != 0 && resident_total_ >= max_resident_;
+    if (!budget_full && rebalance_pending_active_) {
+        if (memavail_allows(0) && pick_rebalance_alloc(a.layer, a.chunk)) {
+            a.k = kind::alloc;
+            a.why = reason::rebalance_alloc;
+            return a;
+        }
+    }
     if (!budget_full) {
         // 2a) 有短缺：优先喂最缺的层（by_shortage=true）。
         if (short_any && memavail_allows(0) &&
@@ -512,15 +842,30 @@ chunk_pager::action chunk_pager::next(int64_t age, const std::vector<int32_t> & 
         }
     }
 
-    // 3) 没有可分配目标（shortage 只落在已满层，或全窗已满）时，腾位置没有去处：不回收。
+    // 3) Online miss-rate-driven asymmetric W_l rebalancing at full budget:
+    //    replaces both the static evict_priority freeze and unthrottled budget-full churn
+    //    with hysteresis-, cooldown-, floor-, and quant-group-guarded donor->receiver moves.
+    if (budget_full && rebalance_cfg_.enabled) {
+        int32_t recv_layer  = -1;
+        int32_t donor_layer = -1;
+        int32_t donor_chunk = -1;
+        if (pick_rebalance_pair(age, skip_free_layers, recv_layer, donor_layer, donor_chunk)) {
+            a.k     = kind::free;
+            a.layer = donor_layer;
+            a.chunk = donor_chunk;
+            a.why   = reason::rebalance_free;
+        }
+        return a;
+    }
+
+    // 4) 没有可分配目标（shortage 只落在已满层，或全窗已满）时，腾位置没有去处：不回收。
     // 否则会白丢一个 chunk 的 slots_per_chunk 个专家，且下一次 next() 仍无法 alloc
     // （review V12 的全窗已满情形 + V12b 的"有 absent 但无 shortage"情形）。
     if (!has_alloc_target()) return a;
 
-    // 4) 预算已满 / 内存紧张时才走"free 腾位置"。**内存紧张时不要腾位置**：腾位是为了
+    // 5) 预算已满 / 内存紧张时才走"free 腾位置"。**内存紧张时不要腾位置**：腾位是为了
     // 紧接着 alloc，而 alloc 已被内存门限挡住 → 只会白丢一个 chunk 的专家。
-    // 当启用了熵感知驱逐优先级（evict_priority_）时，prealloc 已按标定权重分配好满预算布局，
-    // 满预算时不做跨层抢占（既避免把冷层剥到 base=1，也避免 decode 期间无意义 unmap/map 抖动）；
+    // 当启用了熵感知驱逐优先级（evict_priority_）且未开启在线重平衡时，保留原有满预算冻结语义；
     // 压力超预算（步骤 1）仍按 evict_priority 从最冷层开始回收，压力缓解后（步骤 2）仍可按需恢复。
     if (budget_full && evict_priority_.size() == (size_t) n_layers_) {
         return a;
@@ -546,6 +891,19 @@ void chunk_pager::apply_alloc(int32_t layer, int32_t chunk, int64_t age) {
     c.protected_  = false;
     ++resident_total_;
     if (shortage_[(size_t) layer] > 0) --shortage_[(size_t) layer];
+    if (rebalance_pending_active_) {
+        // Remember this layer's pre-growth miss_ema at (new_res - 1) chunks to prevent cliff-swap ping-pong.
+        const int32_t prev_res = resident_chunks_in_layer(layer) - 1;
+        lower_chunks_mem_[(size_t) layer] = prev_res;
+        lower_miss_mem_[(size_t) layer]   = miss_ema_[(size_t) layer];
+        rebalance_pending_active_   = false;
+        rebalance_pending_donor_    = -1;
+        rebalance_pending_group_    = -1;
+        last_rebalance_step_[(size_t) layer] = obs_steps_[(size_t) layer];
+        last_global_rebalance_step_ = global_obs_step_;
+        last_global_rebalance_age_  = age;
+        ++stats_.rebalance_moves;
+    }
     ++stats_.allocs;
 }
 
@@ -575,6 +933,13 @@ void chunk_pager::apply_free(int32_t layer, int32_t chunk, int64_t age) {
     if (c.alloc_age == age) fail("free on a chunk allocated at the same age");
     if (class_of(layer, chunk, age) == cls::hot) fail("free on a hot chunk");
     apply_free(layer, chunk); // 上述检查已全部通过；复用 2 参版本的提交路径
+}
+
+void chunk_pager::apply_free(int32_t layer, int32_t chunk, int64_t age, reason why) {
+    apply_free(layer, chunk, age);
+    if (why == reason::rebalance_free) {
+        note_rebalance_free(layer, age);
+    }
 }
 
 } // namespace llama_moe
