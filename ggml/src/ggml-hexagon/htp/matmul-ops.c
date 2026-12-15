@@ -4741,6 +4741,32 @@ static int hmx_mm_nx_swiglu_2d_f32(struct htp_ops_context * octx, const struct h
 //   optional src4=gate_inp_w [K,1] (F32) -> dst0=ffn_out [D_out,M], optional dst1=shared_gate [1,M].
 // Single-pass M <= 32: keeps gate/up HMX FP16 tiles + SwiGLU FP16 activation 100% resident in VTCM,
 // eliminating 3-4 DSP ops and all intermediate DDR/dcache round-trips per layer.
+typedef struct {
+    __fp16 *      vtcm_f16_act;
+    const float * vtcm_sgate_a;
+    uint32_t      sgate_a_elms;
+    uint32_t      k_up;
+    int           m;
+} hmx_ffn_sgate_pack_state_t;
+
+static __attribute__((noinline)) void hmx_ffn_sgate_pack_worker_fn(
+        const htp_thread_t * thread, unsigned int nth, unsigned int ith, void * data) {
+    (void) thread;
+    const hmx_ffn_sgate_pack_state_t * st = (const hmx_ffn_sgate_pack_state_t *) data;
+    const uint32_t total_pairs = HTP_MM_HMX_TILE_N_ROWS / 2u;
+    const uint32_t p_begin     = (ith * total_pairs) / nth;
+    const uint32_t p_end       = ((ith + 1u) * total_pairs) / nth;
+    for (uint32_t p = p_begin; p < p_end; ++p) {
+        const int r = (int) (p * 2u);
+        const bool r0_ok = (r < st->m);
+        const bool r1_ok = (r + 1 < st->m);
+        const float * row0 = r0_ok ? (st->vtcm_sgate_a + (size_t) r * st->sgate_a_elms) : NULL;
+        const float * row1 = r1_ok ? (st->vtcm_sgate_a + (size_t) (r + 1) * st->sgate_a_elms) : NULL;
+        transfer_activation_row_pair_fp32_to_fp16(
+            st->vtcm_f16_act, row0, row1, (uint32_t) r, st->k_up, st->k_up, r0_ok, r1_ok);
+    }
+}
+
 static int hmx_mm_ffn_swiglu_2d_f32(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
     struct htp_context * ctx = octx->ctx;
     struct htp_thread_trace * tr = &ctx->trace[0];
@@ -4880,6 +4906,16 @@ static int hmx_mm_ffn_swiglu_2d_f32(struct htp_ops_context * octx, const struct 
     const size_t k_row_stride  = hex_round_up(k_row_bytes, 128);
     const uint32_t sgate_a_elms = (uint32_t) (k_row_stride / sizeof(float));
 
+    const uint32_t up_dma_dst_s = (uint32_t) aligned_tile_size_up;
+    const uint32_t up_dma_src_s = (uint32_t) tile_size_up;
+    const uint32_t up_dma_w     = (uint32_t) tile_size_up;
+    const uint32_t dn_dma_dst_s = (uint32_t) aligned_tile_size_dn;
+    const uint32_t dn_dma_src_s = (uint32_t) tile_size_dn;
+    const uint32_t dn_dma_w     = (uint32_t) tile_size_dn;
+
+    const int n_up_chunks = hmx_ceil_div(n_ff, n_chunk_up);
+    bool prefetched_up0 = false;
+
     if (has_sgate) {
         if (act->nb[1] == k_row_bytes && k_row_stride == k_row_bytes) {
             dma_queue_push(weight_dma, dma_make_data(vtcm_sgate_a, act->data),
@@ -4890,15 +4926,33 @@ static int hmx_mm_ffn_swiglu_2d_f32(struct htp_ops_context * octx, const struct 
         }
         dma_queue_push(weight_dma, dma_make_data(vtcm_sgate_w, sgate_w->data),
                        k_row_stride, sgate_w->nb[1], k_row_bytes, 1u);
+
+        // Overlap Phase 1 chunk-0 gate_w & up_w DMA with Phase 0 HVX activation packing:
+        // up_raw[0..1] (Group B of F.L_up) are disjoint from vtcm_sgate_a, vtcm_sgate_w, and vtcm_f16_act.
+        if (dequant_up != NULL && n_up_chunks > 0) {
+            const size_t n_cols0  = hex_smin((size_t) n_ff, (size_t) n_chunk_up);
+            const uint32_t h_dma0 = (uint32_t) (n_cols0 / HTP_MM_HMX_TILE_N_COLS) * (uint32_t) n_w_tiles_up;
+            dma_queue_push(weight_dma, dma_make_data(up_raw[0], gate_w->data),
+                           up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma0);
+            dma_queue_push(weight_dma, dma_make_data(up_raw[1], up_w->data),
+                           up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma0);
+            prefetched_up0 = true;
+        }
+
         dma_queue_pop(weight_dma); // cur ready in vtcm_sgate_a
 
-        for (int r = 0; r < HTP_MM_HMX_TILE_N_ROWS; r += 2) {
-            const bool r0_ok = (r < m);
-            const bool r1_ok = (r + 1 < m);
-            const float * row0 = r0_ok ? (vtcm_sgate_a + (size_t) r * sgate_a_elms) : NULL;
-            const float * row1 = r1_ok ? (vtcm_sgate_a + (size_t) (r + 1) * sgate_a_elms) : NULL;
-            transfer_activation_row_pair_fp32_to_fp16(
-                vtcm_f16_act, row0, row1, (uint32_t) r, (uint32_t) k_up, (uint32_t) k_up, r0_ok, r1_ok);
+        const uint32_t pack_tasks = MIN((uint32_t) n_hvx, (uint32_t) (HTP_MM_HMX_TILE_N_ROWS / 2u));
+        hmx_ffn_sgate_pack_state_t pk = {
+            .vtcm_f16_act = vtcm_f16_act,
+            .vtcm_sgate_a = vtcm_sgate_a,
+            .sgate_a_elms = sgate_a_elms,
+            .k_up         = (uint32_t) k_up,
+            .m            = m,
+        };
+        if (pack_tasks <= 1u) {
+            hmx_ffn_sgate_pack_worker_fn(NULL, 1u, 0u, &pk);
+        } else {
+            work_queue_run(ctx->hvx_queue, hmx_ffn_sgate_pack_worker_fn, &pk, pack_tasks);
         }
         dma_queue_pop(weight_dma); // sgate_w ready in vtcm_sgate_w
     } else {
@@ -4916,24 +4970,18 @@ static int hmx_mm_ffn_swiglu_2d_f32(struct htp_ops_context * octx, const struct 
 
     // ---- Phase 1: gate_w + up_w -> HMX -> zero-copy VTCM SwiGLU -> vtcm_act_down ----
     hmx_matmul_job_t jobs[2];
-    const uint32_t up_dma_dst_s = (uint32_t) aligned_tile_size_up;
-    const uint32_t up_dma_src_s = (uint32_t) tile_size_up;
-    const uint32_t up_dma_w     = (uint32_t) tile_size_up;
-    const uint32_t dn_dma_dst_s = (uint32_t) aligned_tile_size_dn;
-    const uint32_t dn_dma_src_s = (uint32_t) tile_size_dn;
-    const uint32_t dn_dma_w     = (uint32_t) tile_size_dn;
-
-    const int n_up_chunks = hmx_ceil_div(n_ff, n_chunk_up);
     if (dequant_up != NULL && n_up_chunks > 0) {
         // Pipelined quantized Phase 1: prefetch next chunk's gate/up (or Phase 2's
         // first 2 down_w chunks on the final iteration) immediately after dequant
         // finishes reading up_raw[0..1], overlapping DMA with HMX + SwiGLU.
-        const size_t n_cols0     = hex_smin((size_t) n_ff, (size_t) n_chunk_up);
-        const uint32_t h_dma0    = (uint32_t) (n_cols0 / HTP_MM_HMX_TILE_N_COLS) * (uint32_t) n_w_tiles_up;
-        dma_queue_push(weight_dma, dma_make_data(up_raw[0], gate_w->data),
-                       up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma0);
-        dma_queue_push(weight_dma, dma_make_data(up_raw[1], up_w->data),
-                       up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma0);
+        if (!prefetched_up0) {
+            const size_t n_cols0  = hex_smin((size_t) n_ff, (size_t) n_chunk_up);
+            const uint32_t h_dma0 = (uint32_t) (n_cols0 / HTP_MM_HMX_TILE_N_COLS) * (uint32_t) n_w_tiles_up;
+            dma_queue_push(weight_dma, dma_make_data(up_raw[0], gate_w->data),
+                           up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma0);
+            dma_queue_push(weight_dma, dma_make_data(up_raw[1], up_w->data),
+                           up_dma_dst_s, up_dma_src_s, up_dma_w, h_dma0);
+        }
 
         for (int ci = 0; ci < n_up_chunks; ++ci) {
             const size_t nc         = (size_t) ci * (size_t) n_chunk_up;

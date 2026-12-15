@@ -105,17 +105,25 @@ typedef int dma_cache_dm;
 typedef int dma_cache_fa;
 
 void sim_dma_record(size_t bytes);
+void sim_dma_record_src(dma_addr_t src);
 
-#define dma_make_data(dst, src) ((dma_data){ (dma_addr_t)(uintptr_t)(dst), (dma_addr_t)(uintptr_t)(src) })
+static inline dma_data dma_make_data_impl(dma_addr_t dst, dma_addr_t src) {
+    dma_data d = { dst, src };
+    return d;
+}
+#define dma_make_data(dst, src) dma_make_data_impl((dma_addr_t)(dst), (dma_addr_t)(src))
 
 static inline bool dma_queue_empty(dma_queue * q) {
     return !q || q->head == q->tail;
 }
 static inline bool dma_queue_push(dma_queue * q, dma_data d, size_t dst_stride, size_t src_stride, size_t width, size_t height) {
+    sim_dma_record_src(d.src);
+    const uintptr_t src_ptr = (uintptr_t) (d.src & 0xFFFFFFFFULL);
+    const uintptr_t dst_ptr = (uintptr_t) (d.dst & 0xFFFFFFFFULL);
     for (size_t h = 0; h < height; ++h) {
         if (width > 0) {
-            memcpy((uint8_t *) (uintptr_t) d.dst + h * dst_stride,
-                   (const uint8_t *) (uintptr_t) d.src + h * src_stride,
+            memcpy((uint8_t *) dst_ptr + h * dst_stride,
+                   (const uint8_t *) src_ptr + h * src_stride,
                    width);
         }
     }

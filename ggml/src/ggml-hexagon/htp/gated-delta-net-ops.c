@@ -2423,7 +2423,6 @@ struct htp_gdn_head_ptrs {
     float *  s_state;
     __fp16 * s_f16;
     __fp16 * s_col_tiles;
-    float *  s_update_f32;
     __fp16 * s_update_tiles;
 
     float * q_f32[2];
@@ -2433,21 +2432,11 @@ struct htp_gdn_head_ptrs {
     float * b_f32[2];
     float * o_f32[2];
 
-    float * v_inter_f32;
-    float * o_inter_f32;
-    float * o_intra_f32;
-
-    __fp16 * k_f16;
-    __fp16 * v_prime_f16;
-    __fp16 * delta_f16;
-    __fp16 * d_f16;
-
     __fp16 * q_row_tiles;
     __fp16 * q_prime_row_tiles;
-    __fp16 * k_row_tiles;
+    __fp16 * k_row_tiles[2];
     __fp16 * k_col_tiles;
     __fp16 * k_prime_row_tiles;
-    __fp16 * k_col_tiles_64x128;
     __fp16 * kk_tiles;
     __fp16 * qk_tiles;
     __fp16 * v_inter_tiles;
@@ -2456,20 +2445,14 @@ struct htp_gdn_head_ptrs {
     __fp16 * a_row_tiles;
     __fp16 * v_prime_col_tiles;
     __fp16 * delta_tiles;
-    __fp16 * delta_col_tiles;
     __fp16 * o_intra_tiles;
     __fp16 * d_row_tiles;
 
-    __fp16 * gamma;
-    float *  lambda_init;
-    __fp16 * lambda_init_f16;
+    __fp16 * gamma[2];
+    float *  lambda_init[2];
+    __fp16 * lambda_init_f16[2];
     __fp16 * decay_m;
     __fp16 * decay_a;
-
-    HVX_Vector * rows_kk;
-    HVX_Vector * rows_qk;
-    HVX_Vector * rows_inv;
-    HVX_Vector * rows_a;
 
     HVX_Vector * vtcm_m;
     HVX_Vector * vtcm_tmp;
@@ -2506,12 +2489,10 @@ static inline void gdn_init_head_ptrs(
 ) {
     const size_t dma_scalar_sz = hex_round_up(chunk_size * sizeof(float), 128);
     const size_t decay_sz      = 64 * 64 * sizeof(__fp16);
-    const size_t row_vecs_sz   = 64 * 128;
 
     head->s_state        = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_s_state + h * L->state_f32_bytes);
     head->s_f16          = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_s_f16 + h * L->state_f16_bytes);
     head->s_col_tiles    = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_s_col_tiles + h * L->state_tiles_bytes);
-    head->s_update_f32   = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_s_update_f32 + h * L->state_f32_bytes);
     head->s_update_tiles = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_s_update_tiles + h * L->state_tiles_bytes);
 
     head->q_f32[0] = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_q_f32[0] + h * L->dma_chunk_bytes);
@@ -2527,21 +2508,12 @@ static inline void gdn_init_head_ptrs(
     head->o_f32[0] = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_o_f32[0] + h * L->dma_chunk_bytes);
     head->o_f32[1] = L->pipeline ? VTCM_LAYOUT_PTR(float, vtcm_base, L->off_o_f32[1] + h * L->dma_chunk_bytes) : head->o_f32[0];
 
-    head->v_inter_f32 = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_v_inter_f32 + h * L->dma_chunk_bytes);
-    head->o_inter_f32 = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_o_inter_f32 + h * L->dma_chunk_bytes);
-    head->o_intra_f32 = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_o_intra_f32 + h * L->dma_chunk_bytes);
-
-    head->k_f16       = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_f16 + h * L->act_f16_bytes);
-    head->v_prime_f16 = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_v_prime_f16 + h * L->act_f16_bytes);
-    head->delta_f16   = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_delta_f16 + h * L->act_f16_bytes);
-    head->d_f16       = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_d_f16 + h * L->act_f16_bytes);
-
     head->q_row_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_q_row_tiles + h * L->tile_64xSv_bytes);
     head->q_prime_row_tiles  = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_q_prime_row_tiles + h * L->tile_64xSv_bytes);
-    head->k_row_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_row_tiles + h * L->tile_64xSv_bytes);
+    head->k_row_tiles[0]     = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_row_tiles[0] + h * L->tile_64xSv_bytes);
+    head->k_row_tiles[1]     = L->pipeline ? VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_row_tiles[1] + h * L->tile_64xSv_bytes) : head->k_row_tiles[0];
     head->k_col_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_col_tiles + h * L->tile_64xSv_bytes);
     head->k_prime_row_tiles  = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_prime_row_tiles + h * L->tile_64xSv_bytes);
-    head->k_col_tiles_64x128 = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_k_col_tiles_64x128 + h * L->tile_64xSv_bytes);
     head->kk_tiles           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_kk_tiles + h * L->tile_64x64_bytes);
     head->qk_tiles           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_qk_tiles + h * L->tile_64x64_bytes);
     head->v_inter_tiles      = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_v_inter_tiles + h * L->tile_64xSv_bytes);
@@ -2550,20 +2522,17 @@ static inline void gdn_init_head_ptrs(
     head->a_row_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_a_row_tiles + h * L->tile_64x64_bytes);
     head->v_prime_col_tiles  = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_v_prime_col_tiles + h * L->tile_64xSv_bytes);
     head->delta_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_delta_tiles + h * L->tile_64xSv_bytes);
-    head->delta_col_tiles    = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_delta_col_tiles + h * L->tile_64xSv_bytes);
     head->o_intra_tiles      = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_o_intra_tiles + h * L->tile_64xSv_bytes);
     head->d_row_tiles        = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_d_row_tiles + h * L->tile_64xSv_bytes);
 
-    head->gamma           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * dma_scalar_sz);
-    head->lambda_init_f16 = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma + h * dma_scalar_sz + 128);
-    head->lambda_init     = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_lambda_init + h * dma_scalar_sz);
-    head->decay_m     = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_decay_m + h * decay_sz);
-    head->decay_a     = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_decay_a + h * decay_sz);
-
-    head->rows_kk  = VTCM_LAYOUT_PTR(HVX_Vector, vtcm_base, L->off_rows_kk + h * row_vecs_sz);
-    head->rows_qk  = VTCM_LAYOUT_PTR(HVX_Vector, vtcm_base, L->off_rows_qk + h * row_vecs_sz);
-    head->rows_inv = VTCM_LAYOUT_PTR(HVX_Vector, vtcm_base, L->off_rows_inv + h * row_vecs_sz);
-    head->rows_a   = VTCM_LAYOUT_PTR(HVX_Vector, vtcm_base, L->off_rows_a + h * row_vecs_sz);
+    head->gamma[0]           = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma[0] + h * dma_scalar_sz);
+    head->gamma[1]           = L->pipeline ? VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma[1] + h * dma_scalar_sz) : head->gamma[0];
+    head->lambda_init_f16[0] = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma[0] + h * dma_scalar_sz + 128);
+    head->lambda_init_f16[1] = L->pipeline ? VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_gamma[1] + h * dma_scalar_sz + 128) : head->lambda_init_f16[0];
+    head->lambda_init[0]     = VTCM_LAYOUT_PTR(float, vtcm_base, L->off_lambda_init[0] + h * dma_scalar_sz);
+    head->lambda_init[1]     = L->pipeline ? VTCM_LAYOUT_PTR(float, vtcm_base, L->off_lambda_init[1] + h * dma_scalar_sz) : head->lambda_init[0];
+    head->decay_m            = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_decay_m + h * decay_sz);
+    head->decay_a            = VTCM_LAYOUT_PTR(__fp16, vtcm_base, L->off_decay_a + h * decay_sz);
 
     head->vtcm_m   = VTCM_LAYOUT_PTR(HVX_Vector, vtcm_base, L->off_hvx_scratch + h * (64 * 128));
     head->vtcm_tmp = head->vtcm_m + 32;
@@ -2588,12 +2557,15 @@ struct htp_gdn_batch_context {
     struct htp_gdn_head_ptrs * heads;
     const float *              vtcm_g_raw;
     const float *              vtcm_b_raw;
+    const float *              vtcm_g_raw_next;
+    const float *              vtcm_b_raw_next;
     uint32_t                   curr_buf;
     uint32_t                   c;
     uint32_t                   n_batch;
     uint32_t                   S_v;
     float                      scale;
     bool                       state_in_is_f16;
+    bool                       run_next_phase1a;
     struct htp_ops_context *   octx;
     const struct htp_gdn_kernel_params * kparams;
 };
@@ -2639,55 +2611,55 @@ static inline HVX_Vector hvx_splat_last_f32(HVX_Vector v) {
     return hvx_vec_repl4(Q6_V_vror_VR(v, 124));
 }
 
-static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
-    (void) n;
-    struct htp_gdn_batch_context * bctx = (struct htp_gdn_batch_context *) data;
-    struct htp_thread_trace * tr = th->trace;
-    const uint16_t info = (uint16_t) bctx->c;
-    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_GDN_PREP, info);
-
+static __attribute__((noinline)) void gdn_hvx_phase1a_head(
+    struct htp_gdn_batch_context * bctx,
+    unsigned int i,
+    uint32_t chunk_idx,
+    uint32_t buf_idx,
+    const float * vtcm_g_raw,
+    const float * vtcm_b_raw
+) {
     struct htp_gdn_head_ptrs * head = &bctx->heads[i];
-    const uint32_t curr_buf = bctx->curr_buf;
     const uint32_t S_v = bctx->S_v;
     const uint32_t n_batch = bctx->n_batch;
 
     if (n_batch == 1) {
-        hvx_vmem(head->g_f32[curr_buf] + 0)  = hvx_vmem(bctx->vtcm_g_raw + 0);
-        hvx_vmem(head->g_f32[curr_buf] + 32) = hvx_vmem(bctx->vtcm_g_raw + 32);
-        hvx_vmem(head->b_f32[curr_buf] + 0)  = hvx_vmem(bctx->vtcm_b_raw + 0);
-        hvx_vmem(head->b_f32[curr_buf] + 32) = hvx_vmem(bctx->vtcm_b_raw + 32);
+        hvx_vmem(head->g_f32[buf_idx] + 0)  = hvx_vmem(vtcm_g_raw + 0);
+        hvx_vmem(head->g_f32[buf_idx] + 32) = hvx_vmem(vtcm_g_raw + 32);
+        hvx_vmem(head->b_f32[buf_idx] + 0)  = hvx_vmem(vtcm_b_raw + 0);
+        hvx_vmem(head->b_f32[buf_idx] + 32) = hvx_vmem(vtcm_b_raw + 32);
     } else {
         const uint32_t vtcm_stride = (n_batch + 1) * sizeof(float);
         const HVX_Vector vv = hvx_vec_gather_offsets_w(vtcm_stride);
-        const size_t rt_g = (size_t) ((const uint8_t *) bctx->vtcm_g_raw + i * sizeof(float));
-        const size_t rt_b = (size_t) ((const uint8_t *) bctx->vtcm_b_raw + i * sizeof(float));
+        const size_t rt_g = (size_t) ((const uint8_t *) vtcm_g_raw + i * sizeof(float));
+        const size_t rt_b = (size_t) ((const uint8_t *) vtcm_b_raw + i * sizeof(float));
         const size_t mu   = 64 * vtcm_stride;
 
-        Q6_vgather_ARMVw((HVX_Vector *) (head->g_f32[curr_buf] + 0),  rt_g, mu, vv);
-        Q6_vgather_ARMVw((HVX_Vector *) (head->g_f32[curr_buf] + 32), rt_g + 32 * vtcm_stride, mu, vv);
-        Q6_vgather_ARMVw((HVX_Vector *) (head->b_f32[curr_buf] + 0),  rt_b, mu, vv);
-        Q6_vgather_ARMVw((HVX_Vector *) (head->b_f32[curr_buf] + 32), rt_b + 32 * vtcm_stride, mu, vv);
+        Q6_vgather_ARMVw((HVX_Vector *) (head->g_f32[buf_idx] + 0),  rt_g, mu, vv);
+        Q6_vgather_ARMVw((HVX_Vector *) (head->g_f32[buf_idx] + 32), rt_g + 32 * vtcm_stride, mu, vv);
+        Q6_vgather_ARMVw((HVX_Vector *) (head->b_f32[buf_idx] + 0),  rt_b, mu, vv);
+        Q6_vgather_ARMVw((HVX_Vector *) (head->b_f32[buf_idx] + 32), rt_b + 32 * vtcm_stride, mu, vv);
     }
 
-    const uint32_t t_chunk = bctx->c * 64;
+    const uint32_t t_chunk = chunk_idx * 64;
     const uint32_t valid_tokens = hex_smin(64, bctx->kparams->n_tokens - t_chunk);
     if (valid_tokens < 64) {
         for (uint32_t t = valid_tokens; t < 64; ++t) {
-            head->g_f32[curr_buf][t] = 0.0f;
-            head->b_f32[curr_buf][t] = 0.0f;
+            head->g_f32[buf_idx][t] = 0.0f;
+            head->b_f32[buf_idx][t] = 0.0f;
         }
         const HVX_Vector vzero = Q6_V_vzero();
         for (uint32_t t = valid_tokens; t < 64; ++t) {
             for (uint32_t j = 0; j < S_v; j += 32) {
-                hvx_vmem(head->q_f32[curr_buf] + t * S_v + j) = vzero;
-                hvx_vmem(head->k_f32[curr_buf] + t * S_v + j) = vzero;
-                hvx_vmem(head->v_f32[curr_buf] + t * S_v + j) = vzero;
+                hvx_vmem(head->q_f32[buf_idx] + t * S_v + j) = vzero;
+                hvx_vmem(head->k_f32[buf_idx] + t * S_v + j) = vzero;
+                hvx_vmem(head->v_f32[buf_idx] + t * S_v + j) = vzero;
             }
         }
     }
 
-    const HVX_Vector v_g0 = hvx_vmem(head->g_f32[curr_buf] + 0);
-    const HVX_Vector v_g1 = hvx_vmem(head->g_f32[curr_buf] + 32);
+    const HVX_Vector v_g0 = hvx_vmem(head->g_f32[buf_idx] + 0);
+    const HVX_Vector v_g1 = hvx_vmem(head->g_f32[buf_idx] + 32);
 
     HVX_Vector v_gamma0 = hvx_prefix_scan_f32(v_g0, Q6_V_vzero());
     HVX_Vector v_carry  = hvx_splat_last_f32(v_gamma0);
@@ -2696,27 +2668,37 @@ static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsi
     const HVX_Vector v_zero  = Q6_V_vzero();
     const HVX_Vector v_neg20 = hvx_vec_splat_f32(-20.0f);
 
-    hvx_vmem(head->gamma) = hvx_vec_f32_to_f16(v_gamma0, v_gamma1);
+    hvx_vmem(head->gamma[buf_idx]) = hvx_vec_f32_to_f16(v_gamma0, v_gamma1);
 
     HVX_Vector v_l0 = hvx_vec_exp_f32(hvx_clamp_neg20_0(v_gamma0, v_zero, v_neg20));
     HVX_Vector v_l1 = hvx_vec_exp_f32(hvx_clamp_neg20_0(v_gamma1, v_zero, v_neg20));
 
-    hvx_vmem(head->lambda_init + 0)  = v_l0;
-    hvx_vmem(head->lambda_init + 32) = v_l1;
-    hvx_vmem(head->lambda_init_f16)  = hvx_vec_f32_to_f16(v_l0, v_l1);
+    hvx_vmem(head->lambda_init[buf_idx] + 0)  = v_l0;
+    hvx_vmem(head->lambda_init[buf_idx] + 32) = v_l1;
+    hvx_vmem(head->lambda_init_f16[buf_idx])  = hvx_vec_f32_to_f16(v_l0, v_l1);
 
     const uint32_t fused_l2 = (S_v == 128) ? bctx->kparams->l2_norm_qk : HTP_GDN_L2_NORM_NONE;
     if (bctx->kparams->l2_norm_qk == HTP_GDN_L2_NORM_CLAMP && fused_l2 == HTP_GDN_L2_NORM_NONE) {
         const float eps = bctx->kparams->l2_eps;
         for (uint32_t t = 0; t < valid_tokens; ++t) {
-            uint8_t * kp = (uint8_t *) (head->k_f32[curr_buf] + t * S_v);
+            uint8_t * kp = (uint8_t *) (head->k_f32[buf_idx] + t * S_v);
             hvx_fast_l2_norm_f32(kp, kp, (int) S_v, eps);
         }
     }
 
-    gdn_f32_to_hmx_tiles(head->k_row_tiles, head->k_prime_row_tiles, head->k_col_tiles,
-                         head->k_f32[curr_buf], head->lambda_init_f16, 64, S_v,
+    gdn_f32_to_hmx_tiles(head->k_row_tiles[buf_idx], head->k_prime_row_tiles, head->k_col_tiles,
+                         head->k_f32[buf_idx], head->lambda_init_f16[buf_idx], 64, S_v,
                          fused_l2, bctx->kparams->l2_eps);
+}
+
+static void gdn_hvx_phase1a_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    struct htp_gdn_batch_context * bctx = (struct htp_gdn_batch_context *) data;
+    struct htp_thread_trace * tr = th->trace;
+    const uint16_t info = (uint16_t) bctx->c;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_GDN_PREP, info);
+
+    gdn_hvx_phase1a_head(bctx, i, bctx->c, bctx->curr_buf, bctx->vtcm_g_raw, bctx->vtcm_b_raw);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_PREP, info);
 }
@@ -2744,11 +2726,11 @@ static void gdn_hvx_phase1b_worker(const htp_thread_t * th, unsigned int n, unsi
     }
 
     gdn_f32_to_hmx_tiles(head->q_row_tiles, head->q_prime_row_tiles, NULL,
-                         head->q_f32[curr_buf], head->lambda_init_f16, 64, S_v,
+                         head->q_f32[curr_buf], head->lambda_init_f16[curr_buf], 64, S_v,
                          fused_l2, bctx->kparams->l2_eps);
 
     HVX_VectorAlias local_gamma;
-    local_gamma.v = hvx_vmem(head->gamma);
+    local_gamma.v = hvx_vmem(head->gamma[curr_buf]);
     const uint16_t * gamma_u16 = local_gamma.h;
     const HVX_Vector v_gamma   = local_gamma.v;
 
@@ -2964,13 +2946,10 @@ static void gdn_hvx_phase4_worker(const htp_thread_t * th, unsigned int n, unsig
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_D_PREP, info);
 }
 
-static void gdn_hvx_phase5_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
-    (void) n;
-    struct htp_gdn_batch_context * bctx = (struct htp_gdn_batch_context *) data;
-    struct htp_thread_trace * tr = th->trace;
-    const uint16_t info = (uint16_t) bctx->c;
-    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_GDN_OUT, info);
-
+static __attribute__((noinline)) void gdn_hvx_phase5_head(
+    struct htp_gdn_batch_context * bctx,
+    unsigned int i
+) {
     struct htp_gdn_head_ptrs * head = &bctx->heads[i];
     const uint32_t   curr_buf   = bctx->curr_buf;
     const uint32_t   S_v        = bctx->S_v;
@@ -2995,8 +2974,26 @@ static void gdn_hvx_phase5_worker(const htp_thread_t * th, unsigned int n, unsig
             }
         }
     }
+}
+
+static void gdn_hvx_phase5_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    (void) n;
+    struct htp_gdn_batch_context * bctx = (struct htp_gdn_batch_context *) data;
+    struct htp_thread_trace * tr = th->trace;
+    const uint16_t info = (uint16_t) bctx->c;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_GDN_OUT, info);
+
+    gdn_hvx_phase5_head(bctx, i);
 
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_OUT, info);
+
+    if (bctx->run_next_phase1a) {
+        const uint32_t next_c   = bctx->c + 1u;
+        const uint32_t next_buf = bctx->curr_buf ^ 1u;
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_GDN_PREP, (uint16_t) next_c);
+        gdn_hvx_phase1a_head(bctx, i, next_c, next_buf, bctx->vtcm_g_raw_next, bctx->vtcm_b_raw_next);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_GDN_PREP, (uint16_t) next_c);
+    }
 }
 
 static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
@@ -3014,7 +3011,7 @@ static void gdn_hvx_phase6_worker(const htp_thread_t * th, unsigned int n, unsig
     const bool     need_pack = (c + 1 < n_chunks);
 
     HVX_VectorAlias last_lambda;
-    last_lambda.v = hvx_vmem(head->lambda_init + 32);
+    last_lambda.v = hvx_vmem(head->lambda_init[bctx->curr_buf] + 32);
     const HVX_Vector v_l_final   = hvx_vec_splat_f32(last_lambda.fp32[31]);
     const HVX_Vector v_scat_base = hvx_vmem(hmx_transpose_scatter_offsets);
     const HVX_Vector v_scat_step = Q6_V_vsplat_R(4);
@@ -3141,17 +3138,20 @@ static int gated_delta_net_f32_hmx_chunked(
         }
 
         struct htp_gdn_batch_context bctx;
-        bctx.heads           = heads;
-        bctx.vtcm_g_raw      = NULL;
-        bctx.vtcm_b_raw      = NULL;
-        bctx.curr_buf        = 0;
-        bctx.c               = 0;
-        bctx.n_batch         = n_batch;
-        bctx.S_v             = S_v;
-        bctx.scale           = scale;
-        bctx.state_in_is_f16 = state_in_is_f16;
-        bctx.octx            = octx;
-        bctx.kparams         = kparams;
+        bctx.heads            = heads;
+        bctx.vtcm_g_raw       = NULL;
+        bctx.vtcm_b_raw       = NULL;
+        bctx.vtcm_g_raw_next  = NULL;
+        bctx.vtcm_b_raw_next  = NULL;
+        bctx.curr_buf         = 0;
+        bctx.c                = 0;
+        bctx.n_batch          = n_batch;
+        bctx.S_v              = S_v;
+        bctx.scale            = scale;
+        bctx.state_in_is_f16  = state_in_is_f16;
+        bctx.run_next_phase1a = false;
+        bctx.octx             = octx;
+        bctx.kparams          = kparams;
 
         for (uint32_t h = 0; h < n_batch; ++h) {
             if (state_in_is_f16) {
@@ -3176,49 +3176,67 @@ static int gated_delta_net_f32_hmx_chunked(
                                           heads[h].iv3, heads[h].iv1, 0, chunk0_tokens, S_v);
             }
             gdn_dma_push_chunk_gb(dma_q, vtcm_g_raw[0], vtcm_b_raw[0], g, beta, iv3, head_in_seq, 0, chunk0_tokens, n_batch);
+
+            if (L.pipeline) {
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    dma_queue_pop(dma_q);
+                    dma_queue_pop(dma_q);
+                    dma_queue_pop(dma_q);
+                }
+                dma_queue_pop(dma_q);
+                dma_queue_pop(dma_q);
+
+                if (n_chunks > 1) {
+                    const uint32_t chunk1_tokens = hex_smin(chunk_size, n_tokens - chunk_size);
+                    for (uint32_t h = 0; h < n_batch; ++h) {
+                        gdn_dma_push_chunk_inputs(dma_q, heads[h].q_f32[1], heads[h].k_f32[1], heads[h].v_f32[1],
+                                                  q, k, v, heads[h].iq3, heads[h].iq1, heads[h].ik3, heads[h].ik1,
+                                                  heads[h].iv3, heads[h].iv1, chunk_size, chunk1_tokens, S_v);
+                    }
+                    gdn_dma_push_chunk_gb(dma_q, vtcm_g_raw[1], vtcm_b_raw[1],
+                                          g, beta, iv3, head_in_seq, chunk_size, chunk1_tokens, n_batch);
+                }
+
+                bctx.curr_buf   = 0;
+                bctx.c          = 0;
+                bctx.vtcm_g_raw = vtcm_g_raw[0];
+                bctx.vtcm_b_raw = vtcm_b_raw[0];
+                work_queue_run(wp, gdn_hvx_phase1a_worker, &bctx, n_batch);
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    htp_gdn_push_hmx_gemm_task(hmx_q, &gemm_tasks[h][0], heads[h].k_row_tiles[0], heads[h].k_col_tiles, heads[h].kk_tiles, 2, 2, n_sv_tiles, vtcm_scales_1);
+                }
+            }
         }
 
         for (uint32_t c = 0; c < n_chunks; ++c) {
-            const uint32_t curr_buf = c & 1;
-            const uint32_t next_buf = (c + 1) & 1;
+            const uint32_t curr_buf = L.pipeline ? (c & 1u) : 0u;
+            const uint32_t next_buf = L.pipeline ? ((c + 1u) & 1u) : 0u;
             const uint32_t t_chunk  = c * chunk_size;
+            const bool     has_next = (c + 1u < n_chunks);
 
-            bctx.curr_buf   = curr_buf;
-            bctx.c          = c;
-            bctx.vtcm_g_raw = vtcm_g_raw[curr_buf];
-            bctx.vtcm_b_raw = vtcm_b_raw[curr_buf];
+            bctx.curr_buf         = curr_buf;
+            bctx.c                = c;
+            bctx.vtcm_g_raw       = vtcm_g_raw[curr_buf];
+            bctx.vtcm_b_raw       = vtcm_b_raw[curr_buf];
+            bctx.vtcm_g_raw_next  = vtcm_g_raw[next_buf];
+            bctx.vtcm_b_raw_next  = vtcm_b_raw[next_buf];
+            bctx.run_next_phase1a = false;
 
-            for (uint32_t h = 0; h < n_batch; ++h) {
-                dma_queue_pop(dma_q);
-                dma_queue_pop(dma_q);
-                dma_queue_pop(dma_q);
-            }
-            dma_queue_pop(dma_q);
-            dma_queue_pop(dma_q);
-
-            if (c + 1 < n_chunks) {
-                const uint32_t next_t_chunk = (c + 1) * chunk_size;
-                const uint32_t next_tokens  = hex_smin(chunk_size, n_tokens - next_t_chunk);
-                for (uint32_t h = 0; h < n_batch; ++h) {
-                    gdn_dma_push_chunk_inputs(dma_q, heads[h].q_f32[next_buf], heads[h].k_f32[next_buf], heads[h].v_f32[next_buf],
-                                              q, k, v, heads[h].iq3, heads[h].iq1, heads[h].ik3, heads[h].ik1,
-                                              heads[h].iv3, heads[h].iv1, next_t_chunk, next_tokens, S_v);
-                }
-                gdn_dma_push_chunk_gb(dma_q, vtcm_g_raw[next_buf], vtcm_b_raw[next_buf],
-                                      g, beta, iv3, head_in_seq, next_t_chunk, next_tokens, n_batch);
-            }
-
-            if (c > 0) {
+            if (!L.pipeline) {
                 for (uint32_t h = 0; h < n_batch; ++h) {
                     dma_queue_pop(dma_q);
+                    dma_queue_pop(dma_q);
+                    dma_queue_pop(dma_q);
+                }
+                dma_queue_pop(dma_q);
+                dma_queue_pop(dma_q);
+
+                work_queue_run(wp, gdn_hvx_phase1a_worker, &bctx, n_batch);
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    htp_gdn_push_hmx_gemm_task(hmx_q, &gemm_tasks[h][0], heads[h].k_row_tiles[0], heads[h].k_col_tiles, heads[h].kk_tiles, 2, 2, n_sv_tiles, vtcm_scales_1);
                 }
             }
 
-            work_queue_run(wp, gdn_hvx_phase1a_worker, &bctx, n_batch);
-
-            for (uint32_t h = 0; h < n_batch; ++h) {
-                htp_gdn_push_hmx_gemm_task(hmx_q, &gemm_tasks[h][0], heads[h].k_row_tiles, heads[h].k_col_tiles, heads[h].kk_tiles, 2, 2, n_sv_tiles, vtcm_scales_1);
-            }
             for (uint32_t h = 0; h < n_batch; ++h) {
                 htp_gdn_push_hmx_gemm_task(hmx_q, &gemm_tasks[h][2], heads[h].k_prime_row_tiles, heads[h].s_col_tiles, heads[h].v_inter_tiles, 2, n_sv_tiles, n_sv_tiles, vtcm_scales_1);
             }
@@ -3299,10 +3317,28 @@ static int gated_delta_net_f32_hmx_chunked(
                 hmx_queue_pop(hmx_q);
             }
 
-            // Push s_update = d^T * k (reading k_row_tiles directly in row-major tile order),
-            // overlapping with phase5 (o_f32 = (o_inter + o_intra) * scale).
+            // Push s_update = d^T * k (reading k_row_tiles[curr_buf] directly in row-major tile order),
+            // overlapping with phase5(c) + next chunk's phase1a(c+1) when pipelined!
             for (uint32_t h = 0; h < n_batch; ++h) {
-                htp_gdn_push_hmx_gemm_task_rowmajor_b(hmx_q, &gemm_tasks[h][6], heads[h].d_row_tiles, heads[h].k_row_tiles, heads[h].s_update_tiles, n_sv_tiles, n_sv_tiles, 2, vtcm_scales_1);
+                htp_gdn_push_hmx_gemm_task_rowmajor_b(hmx_q, &gemm_tasks[h][6], heads[h].d_row_tiles, heads[h].k_row_tiles[curr_buf], heads[h].s_update_tiles, n_sv_tiles, n_sv_tiles, 2, vtcm_scales_1);
+            }
+
+            if (L.pipeline) {
+                if (c > 0) {
+                    for (uint32_t h = 0; h < n_batch; ++h) {
+                        dma_queue_pop(dma_q); // drain OUT(c-1)
+                    }
+                }
+                if (has_next) {
+                    for (uint32_t h = 0; h < n_batch; ++h) {
+                        dma_queue_pop(dma_q); // drain IN(c+1)
+                        dma_queue_pop(dma_q);
+                        dma_queue_pop(dma_q);
+                    }
+                    dma_queue_pop(dma_q);
+                    dma_queue_pop(dma_q);
+                    bctx.run_next_phase1a = true;
+                }
             }
 
             work_queue_run(wp, gdn_hvx_phase5_worker, &bctx, n_batch);
@@ -3315,11 +3351,45 @@ static int gated_delta_net_f32_hmx_chunked(
                                dst->nb[1], S_v * sizeof(float), S_v * sizeof(float), valid_tokens);
             }
 
+            if (L.pipeline && c + 2u < n_chunks) {
+                const uint32_t pref_t_chunk = (c + 2u) * chunk_size;
+                const uint32_t pref_tokens  = hex_smin(chunk_size, n_tokens - pref_t_chunk);
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    gdn_dma_push_chunk_inputs(dma_q, heads[h].q_f32[curr_buf], heads[h].k_f32[curr_buf], heads[h].v_f32[curr_buf],
+                                              q, k, v, heads[h].iq3, heads[h].iq1, heads[h].ik3, heads[h].ik1,
+                                              heads[h].iv3, heads[h].iv1, pref_t_chunk, pref_tokens, S_v);
+                }
+                gdn_dma_push_chunk_gb(dma_q, vtcm_g_raw[curr_buf], vtcm_b_raw[curr_buf],
+                                      g, beta, iv3, head_in_seq, pref_t_chunk, pref_tokens, n_batch);
+            }
+
             for (uint32_t h = 0; h < n_batch; ++h) {
-                hmx_queue_pop(hmx_q);
+                hmx_queue_pop(hmx_q); // s_update(c) done
+            }
+
+            if (L.pipeline && has_next) {
+                // Launch kk(c+1) on HMX immediately so it overlaps completely with phase6(c)!
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    htp_gdn_push_hmx_gemm_task(hmx_q, &gemm_tasks[h][0], heads[h].k_row_tiles[next_buf], heads[h].k_col_tiles, heads[h].kk_tiles, 2, 2, n_sv_tiles, vtcm_scales_1);
+                }
             }
 
             work_queue_run(wp, gdn_hvx_phase6_worker, &bctx, n_batch);
+
+            if (!L.pipeline && has_next) {
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    dma_queue_pop(dma_q); // drain OUT(c) before reusing single buffer
+                }
+                const uint32_t next_t_chunk = (c + 1u) * chunk_size;
+                const uint32_t next_tokens  = hex_smin(chunk_size, n_tokens - next_t_chunk);
+                for (uint32_t h = 0; h < n_batch; ++h) {
+                    gdn_dma_push_chunk_inputs(dma_q, heads[h].q_f32[0], heads[h].k_f32[0], heads[h].v_f32[0],
+                                              q, k, v, heads[h].iq3, heads[h].iq1, heads[h].ik3, heads[h].ik1,
+                                              heads[h].iv3, heads[h].iv1, next_t_chunk, next_tokens, S_v);
+                }
+                gdn_dma_push_chunk_gb(dma_q, vtcm_g_raw[0], vtcm_b_raw[0],
+                                      g, beta, iv3, head_in_seq, next_t_chunk, next_tokens, n_batch);
+            }
         }
 
         if (n_chunks > 0) {
