@@ -64,13 +64,15 @@ chunk_io_telemetry take_chunk_io_telemetry() {
 } // namespace llama_moe
 
 
-static constexpr int32_t kAutoLrfuMaxWindow = 128;
-
-static evict_override effective_global_evict(const llama_moe_env_config & cfg, int32_t window_width) {
+static evict_override effective_global_evict(
+        const llama_moe_env_config & cfg,
+        int32_t window_width,
+        int32_t prefetch_slots,
+        int32_t n_expert) {
     if (!cfg.evict_raw.empty()) {
         return evict_policy_from_cfg(cfg);
     }
-    if (window_width > 0 && window_width <= kAutoLrfuMaxWindow) {
+    if (llama_moe::config::should_auto_enable_lrfu(window_width, prefetch_slots, n_expert)) {
         return {llama_moe::slot_manager::evict_policy::lrfu, llama_moe::slot_manager::kDefaultLrfuHalfLife};
     }
     return {llama_moe::slot_manager::evict_policy::lru, 0};
@@ -106,7 +108,7 @@ std::unique_ptr<llama_moe::slot_manager> llama_moe_slot_runtime::impl::make_slot
                      live_union_active && prefetch_unified ? "live-union capacity" : "cache", cap);
         return nullptr;
     }
-    const auto evict = effective_global_evict(env, window_width);
+    const auto evict = effective_global_evict(env, window_width, prefetch, n_expert);
     const auto evict_layers = evict_layers_from_cfg(env);
     const auto override_it = evict_layers.find((int32_t) il);
     const auto evict_here = override_it != evict_layers.end() ? override_it->second : evict;
@@ -130,7 +132,7 @@ void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * 
         }
     } else if (slot_manager_enabled() && decode_window > 0 && matmul_split == 0 && first_moe_layer >= 0) {
         const int32_t ref_w = decode_window + prefetch_slots;
-        const auto evict = effective_global_evict(env, ref_w);
+        const auto evict = effective_global_evict(env, ref_w, prefetch_slots, n_expert);
         pf_probation = effective_pf_probation_for_policy(env, evict.first);
     } else {
         pf_probation = false;
@@ -138,7 +140,7 @@ void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * 
     if (!slot_manager_enabled()) {
         if (decode_window > 0) {
             const int32_t ref_w = decode_window + prefetch_slots;
-            const auto evict = effective_global_evict(env, ref_w);
+            const auto evict = effective_global_evict(env, ref_w, prefetch_slots, n_expert);
             const auto evict_layers = evict_layers_from_cfg(env);
             if (evict.first != llama_moe::slot_manager::evict_policy::lru || !evict_layers.empty()) {
                 if (!evict_logged) {
@@ -192,7 +194,7 @@ void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * 
             throw std::runtime_error(format("slot-manager: permanent pin budget %d plus worst selected %d exceeds %s %d; reduce prewarm pins",
                 persistent, worst_selected, live_union_active && prefetch_unified ? "live-union capacity" : "cache", cap));
         }
-        const auto evict = effective_global_evict(env, st.window_width);
+        const auto evict = effective_global_evict(env, st.window_width, prefetch_slots, n_expert);
         const auto evict_layers = evict_layers_from_cfg(env);
         if (!evict_logged) {
             evict_logged = true;

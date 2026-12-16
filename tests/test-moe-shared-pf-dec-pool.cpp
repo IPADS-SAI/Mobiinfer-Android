@@ -1127,16 +1127,23 @@ static void test_tail_prefill_ufs_cap() {
         CHECK(cap == 96, "budget_mult=0 keeps all 96 tail candidates (got %d)", cap);
     }
 
-    // 7. Widened-topK high-confidence min_score floor for >=128-row chunks:
-    //    prevents single-token padding ranks (w=1) from bypassing HTP-shadow raw_cap.
-    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/12, /*n_used=*/8) == 6u,
-          "ub=512 widened pf_k=12 requires score>=6 to overflow HTP shadow");
-    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/16, /*n_used=*/8) == 6u,
-          "ub=512 widened pf_k=16 requires score>=6 to overflow HTP shadow");
-    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/8, /*n_used=*/8) == 2u,
-          "ub=512 tight pf_k=8 uses score>=2 floor");
-    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/128, /*pf_k=*/12, /*n_used=*/8) == 2u,
-          "medium chunk n_rows=128 uses score>=2 floor");
+    // 7. Multi-token consensus high-confidence min_score floor for >=128-row chunks:
+    //    prevents single-token predictions (max weight = n_used_row) and widened padding
+    //    ranks (w=1) from bypassing HTP-shadow raw_cap onto the exposed critical path.
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/12, /*n_used=*/8) == 16u,
+          "ub=512 widened pf_k=12 requires multi-token consensus score>=16");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/16, /*n_used=*/8) == 16u,
+          "ub=512 widened pf_k=16 requires multi-token consensus score>=16");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/8, /*n_used=*/8) == 16u,
+          "ub=512 tight pf_k=8 requires multi-token consensus score>=16");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/269, /*pf_k=*/8, /*n_used=*/8) == 16u,
+          "medium chunk n_rows=269 tight pf_k=8 requires multi-token consensus score>=16");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/128, /*pf_k=*/8, /*n_used=*/8) == 16u,
+          "medium chunk n_rows=128 requires multi-token consensus score>=16");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/256, /*pf_k=*/4, /*n_used=*/4) == 8u,
+          "scales cleanly with n_used_row=4 -> score>=8");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/64, /*pf_k=*/8, /*n_used=*/8) == 2u,
+          "sub-128 fallback keeps score>=2");
 }
 
 int main() {

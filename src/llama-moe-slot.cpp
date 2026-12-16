@@ -1968,7 +1968,8 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     if (!phase_window) {
         return false;
     }
-    int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window;
+    const bool includes_pf = (st.window_width > 0);
+    int32_t eff_w = includes_pf ? st.window_width : decode_window;
     if (chunk_paging) {
         int32_t backed = 0;
         if (st.manager) {
@@ -1987,6 +1988,7 @@ bool llama_moe_slot_runtime::impl::decode_split_layer_enabled(int layer, int n_r
     in.cfg_mode         = env.decode_split_overlap;
     in.n_expert         = n_expert;
     in.effective_window = eff_w;
+    in.prefetch_slots   = includes_pf ? prefetch_slots : 0;
     in.n_rows           = n_rows;
     in.expert_bytes     = layer_expert_bytes(st);
     in.window_mode      = true;
