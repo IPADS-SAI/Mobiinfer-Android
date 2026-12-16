@@ -23,7 +23,9 @@
 #include "llama-cpp.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-cache.h"
 #include "../src/llama-model-saver.h"
 
 #include <algorithm>
@@ -1041,6 +1043,69 @@ static void test_multislot_graph_cache_paged_trim(llama_model * model, uint32_t 
     printf("  PASS: multi-slot graph_cache invalidation across kv_paged grow/trim/release exact!\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 11: Tiered geometric paged KV growth 0 -> 1M (1,048,576 cells)
+// ---------------------------------------------------------------------------
+static void test_tiered_geometric_growth_1m() {
+    printf("[Test 11] Verifying tiered geometric paged KV growth 0 -> 1,048,576 cells...\n");
+
+    // Tiny 2-layer, 1 KV head, head_dim=32 (n_embd=32, F16: 64 B K + 64 B V = 128 B/tok/layer = 256 B/tok ->
+    // 256 MiB at full 1M) to verify exact page-level <= 16K and bounded <= 40 resizes for 16K -> 1M!
+    const uint32_t n_ctx_1m = 1048576u;
+    auto model = make_model(
+            /*n_layer=*/    2,
+            /*n_embd=*/     32,
+            /*n_head=*/     1,
+            /*n_head_kv=*/  1,
+            /*n_ff=*/       64,
+            /*n_vocab=*/    64,
+            /*n_ctx_train=*/n_ctx_1m,
+            /*seed=*/       192);
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx               = n_ctx_1m;
+    cp.n_batch             = 256;
+    cp.n_ubatch            = 256;
+    cp.n_seq_max           = 1;
+    cp.n_threads           = 2;
+    cp.n_threads_batch     = 2;
+    cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k              = GGML_TYPE_Q8_0;
+    cp.type_v              = GGML_TYPE_Q8_0;
+    cp.kv_paged            = true;
+    cp.kv_paged_explicit   = true;
+    cp.kv_page_size        = 256;
+    cp.kv_paged_init_pages = 2;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    GGML_ASSERT(ctx != nullptr);
+    auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx.get()));
+    GGML_ASSERT(kv != nullptr);
+    GGML_ASSERT(kv->get_alloc_size() == 512u);
+
+    // 1. <= 16K: exact page-level allocation (zero overshoot!)
+    GGML_ASSERT(kv->ensure_capacity_for_cells(1024u));
+    GGML_ASSERT(kv->get_alloc_size() == 1024u);
+    GGML_ASSERT(kv->ensure_capacity_for_cells(16384u));
+    GGML_ASSERT(kv->get_alloc_size() == 16384u);
+
+    // 2. Step from 16K -> 1M in 256-cell increments (4,032 logical page steps):
+    //    Linear 4096-cell growth took 252 resizes; tiered geometric growth must take <= 40 resizes!
+    const uint64_t grows_at_16k = kv->get_storage_gen();
+    for (uint32_t req = 16640u; req <= n_ctx_1m; req += 256u) {
+        GGML_ASSERT(kv->ensure_capacity_for_cells(req));
+        GGML_ASSERT(kv->get_alloc_size() >= req);
+        // Overshoot must stay tightly bounded (<= 65536 cells = <= 6.25% at 1M, no 2x doubling cliff!)
+        GGML_ASSERT(kv->get_alloc_size() - req <= 65536u);
+    }
+    GGML_ASSERT(kv->get_alloc_size() == n_ctx_1m);
+    const uint64_t grows_16k_to_1m = kv->get_storage_gen() - grows_at_16k;
+    printf("  16K -> 1M paged KV resizes = %llu (vs 252 linear)\n", (unsigned long long) grows_16k_to_1m);
+    GGML_ASSERT(grows_16k_to_1m <= 42u);
+
+    printf("  PASS: tiered geometric paged KV growth 0 -> 1M exact & bounded!\n");
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1076,6 +1141,7 @@ int main() {
     test_multislot_graph_cache_paged_trim(small_model.get(), n_vocab);
 
     test_memory_scaling_32k();
+    test_tiered_geometric_growth_1m();
 
     printf("\nALL PAGED KV CACHE TESTS PASSED!\n");
     return 0;

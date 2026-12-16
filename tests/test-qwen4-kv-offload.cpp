@@ -44,6 +44,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1700,6 +1701,122 @@ static void test_qsa_hot_block_lru_cache() {
     }
 }
 
+static void test_1m_sparse_streaming_and_zero_leak() {
+    std::printf("\n=== Test 6: 1M Sparse KV Streaming, Bounded Host Staging & Zero-Leak Lifecycle ===\n");
+
+    const std::string backing = "/tmp/test_qwen4_1m_sparse_" + std::to_string(getpid()) + ".bin";
+    const uint32_t k_row = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0, 512); // 544 B
+    const uint32_t v_row = (uint32_t) ggml_row_size(GGML_TYPE_Q8_0, 512); // 544 B
+
+    llama_qwen4_kv_streamer::config cfg{};
+    cfg.n_fa_layers        = 10;
+    cfg.n_ctx_max          = 1048576; // full 1M context (10.625 GiB sparse backing file!)
+    cfg.k_row_bytes        = k_row;
+    cfg.v_row_bytes        = v_row;
+    cfg.idx_row_bytes      = 0;
+    cfg.n_slots            = 2;
+    cfg.staging_cap_tokens = 512;
+    cfg.backing_path       = backing;
+    cfg.unlink_on_open     = true;
+    cfg.unlink_on_close    = true;
+
+    {
+        llama_qwen4_kv_streamer streamer(cfg);
+
+        // Immediately unlinked on open -> immune to SIGKILL / LMKD flash leaks
+        struct stat st{};
+        check(::stat(backing.c_str(), &st) != 0 && errno == ENOENT,
+              "1M streamer unlink_on_open immediately removes path from directory");
+        check(streamer.staging_capacity_tokens() == 512,
+              "1M streamer starts with bounded 512-token host staging cap");
+
+        // Write 64-token blocks spanning 0 -> 1,048,575 (> 4 GiB offsets across all 10 layers -> ~10.6 GiB!)
+        const uint32_t test_blocks[] = { 0u, 1024u, 4096u, 8192u, 16383u };
+        const uint32_t B = 64u;
+        std::vector<uint8_t> k_blk((size_t) B * k_row);
+        std::vector<uint8_t> v_blk((size_t) B * v_row);
+
+        for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+            for (uint32_t blk : test_blocks) {
+                const uint32_t pos = blk * B;
+                for (uint32_t t = 0; t < B; ++t) {
+                    const uint32_t gpos = pos + t;
+                    uint8_t * kr = k_blk.data() + (size_t) t * k_row;
+                    uint8_t * vr = v_blk.data() + (size_t) t * v_row;
+                    std::memset(kr, (uint8_t) ((fa * 17 + blk * 3 + t) & 0xFF), k_row);
+                    std::memset(vr, (uint8_t) ((fa * 29 + blk * 5 + t) & 0xFF), v_row);
+                    std::memcpy(kr, &fa, sizeof(fa));
+                    std::memcpy(kr + 4, &gpos, sizeof(gpos));
+                    std::memcpy(vr, &gpos, sizeof(gpos));
+                    std::memcpy(vr + 4, &fa, sizeof(fa));
+                }
+                streamer.write_tokens(fa, pos, B, k_blk.data(), v_blk.data());
+            }
+        }
+
+        // Critical 1M invariant: writing up to pos=1,048,575 MUST NOT bloat host staging slots!
+        check(streamer.staging_capacity_tokens() == 512,
+              "1M write_tokens up to pos=1,048,575 keeps host staging cap at 512 (no 2.13 GiB bloat)");
+        check(streamer.staging_ram_bytes() < 2u * 1024u * 1024u,
+              "1M host staging RAM stays < 2 MiB while full_resident_ram_bytes == 10.625 GiB");
+        check(streamer.full_resident_ram_bytes() == 10ull * 1048576ull * (k_row + v_row),
+              "1M full_resident_ram_bytes matches exact 10.625 GiB");
+
+        // Verify bit-exact QSA block-sparse gather across all 10 layers including layer 9 @ ~10.6 GiB offset!
+        bool all_1m_exact = true;
+        for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+            auto view = streamer.gather_qsa_blocks(fa, test_blocks, 5u, B, 0u, 0u, fa % 2u);
+            if (view.n_tokens != 5u * B) {
+                all_1m_exact = false;
+                break;
+            }
+            for (uint32_t bi = 0; bi < 5u; ++bi) {
+                const uint32_t blk = test_blocks[bi];
+                for (uint32_t t : { 0u, 31u, 63u }) {
+                    const uint32_t gpos = blk * B + t;
+                    const uint32_t dst_t = bi * B + t;
+                    const uint8_t * kr = view.k_data + (size_t) dst_t * k_row;
+                    const uint8_t * vr = view.v_data + (size_t) dst_t * v_row;
+                    uint32_t got_fa = 0, got_pos = 0, got_vpos = 0, got_vfa = 0;
+                    std::memcpy(&got_fa, kr, 4);
+                    std::memcpy(&got_pos, kr + 4, 4);
+                    std::memcpy(&got_vpos, vr, 4);
+                    std::memcpy(&got_vfa, vr + 4, 4);
+                    if (got_fa != fa || got_pos != gpos || got_vpos != gpos || got_vfa != fa) {
+                        all_1m_exact = false;
+                    }
+                }
+            }
+        }
+        check(all_1m_exact, "1M sparse QSA gather across 10 layers (up to 10.625 GiB file offset) is 100% bit-exact");
+        check(streamer.staging_capacity_tokens() == 512,
+              "1M QSA gather of 320 tokens keeps host staging cap at 512");
+
+        // Grow staging explicitly, then verify reset_backing_storage() shrinks staging AND punches blocks to 0
+        streamer.ensure_staging_capacity(4096);
+        check(streamer.staging_capacity_tokens() == 4096, "staging cap grew to 4096 on demand");
+        streamer.reset_backing_storage();
+        check(streamer.staging_capacity_tokens() == 512,
+              "reset_backing_storage() shrinks host staging back to initial 512 tokens");
+
+        // Reading back a previously written 1M block after reset_backing_storage() must yield all zeros
+        auto view_zero = streamer.gather_qsa_blocks(9u, &test_blocks[4], 1u, B, 0u, 0u, 1u);
+        bool all_zero = true;
+        for (size_t i = 0; i < (size_t) B * k_row; ++i) {
+            if (view_zero.k_data[i] != 0 || view_zero.v_data[i] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        check(all_zero, "reset_backing_storage() punches sparse 1M file blocks back to zero");
+    }
+
+    struct stat st_after{};
+    check(::stat(backing.c_str(), &st_after) != 0 && errno == ENOENT,
+          "zero backing file left after 1M streamer destruction");
+    std::printf("  [1M Sparse Streamer] all 1M offset, bounded staging, and zero-leak checks PASSED!\n");
+}
+
 struct llama_context_test_access {
     static void force_shrink_elastic_compute(llama_context * ctx) {
         ctx->elastic_compute_grown = true;
@@ -1845,6 +1962,7 @@ int main() {
     test_path_b_3to1_kv_streamer();
     test_path_b_parallel_odirect_and_coherence();
     test_qsa_hot_block_lru_cache();
+    test_1m_sparse_streaming_and_zero_leak();
 
     // 7. Unified non-prime thread affinity & worker naming primitives (llama-thread-affinity.h)
     {
