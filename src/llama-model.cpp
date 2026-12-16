@@ -3505,11 +3505,16 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         return tensor;
     };
 
+    const bool allow_fused_gate_up =
+        (llama_moe::moe_model_spec_for(arch).expert_layouts & llama_moe::MOE_MODEL_LAYOUT_BIT_FUSED) != 0;
+
     auto create_routed_gate_up = [&](llama_layer & layer, int il, int64_t n_ff_exp, int flags) {
-        layer.ffn_gate_up_exps = create_routed_tensor(
-            tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
-            { n_embd, n_ff_exp * 2, n_expert },
-            TENSOR_NOT_REQUIRED | flags);
+        if (allow_fused_gate_up) {
+            layer.ffn_gate_up_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
+                { n_embd, n_ff_exp * 2, n_expert },
+                TENSOR_NOT_REQUIRED | flags);
+        }
         if (!layer.ffn_gate_up_exps) {
             layer.ffn_gate_exps = create_routed_tensor(
                 tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il),

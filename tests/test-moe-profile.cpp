@@ -351,7 +351,72 @@ static void test_manifest_inspection_and_disk_verification() {
 #endif
 }
 
-int main() {
+static std::string read_file_bounded(const std::filesystem::path & p, size_t max_bytes, bool & ok) {
+    ok = false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) {
+        return {};
+    }
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec || sz == 0 || sz > max_bytes) {
+        return {};
+    }
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.good()) {
+        return {};
+    }
+    std::string buf((size_t) sz, '\0');
+    if (!ifs.read(buf.data(), (std::streamsize) sz)) {
+        return {};
+    }
+    ok = true;
+    return buf;
+}
+
+static int run_verify_file_cli(const char * profile_path, const char * actual_path) {
+    bool ok = false;
+    const std::string text = read_file_bounded(profile_path, llama_moe::kMoeProfileMaxBytes, ok);
+    if (!ok) {
+        std::fprintf(stderr, "verify-file: failed to read profile file '%s'\n", profile_path);
+        return 2;
+    }
+    nlohmann::json actual;
+    if (actual_path != nullptr) {
+        bool aok = false;
+        const std::string atext = read_file_bounded(actual_path, llama_moe::kMoeProfileMaxBytes, aok);
+        if (!aok) {
+            std::fprintf(stderr, "verify-file: failed to read actual target '%s'\n", actual_path);
+            return 2;
+        }
+        actual = nlohmann::json::parse(atext, nullptr, /*allow_exceptions=*/false);
+        if (actual.is_discarded()) {
+            std::fprintf(stderr, "verify-file: malformed actual target JSON\n");
+            return 2;
+        }
+    } else {
+        const nlohmann::json doc = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+        if (doc.is_discarded() || !doc.is_object() ||
+            !doc.contains("moe_profile") || !doc["moe_profile"].is_object() ||
+            !doc["moe_profile"].contains("match")) {
+            std::fprintf(stderr, "verify-file: malformed moe_profile document\n");
+            return 1;
+        }
+        actual = doc["moe_profile"]["match"];
+    }
+
+    const auto res = llama_moe::parse_moe_profile_text(text, actual);
+    if (!res.matched) {
+        std::fprintf(stderr, "verify-file: rejected (%s)\n", res.reason.c_str());
+        return 1;
+    }
+    std::printf("verify-file: OK profile_id=%s\n", res.profile_id.c_str());
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc >= 3 && std::string(argv[1]) == "--verify-file") {
+        return run_verify_file_cli(argv[2], argc >= 4 ? argv[3] : nullptr);
+    }
     test_profile_roundtrip_and_optional_zero_false();
     test_profile_schema_and_target_rejections();
     test_profile_text_bounds_and_dos_guards();
