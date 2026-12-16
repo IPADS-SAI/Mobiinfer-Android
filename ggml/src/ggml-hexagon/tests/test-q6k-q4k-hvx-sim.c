@@ -124,10 +124,32 @@ static void ref_q5k_32x1(const uint32_t n, float * restrict s, const void * rest
     hvx_vec_store_u(s, valid_rows * sizeof(float), v_sum_float);
 }
 
+typedef void (*vec_dot_32x1_fn)(uint32_t, float * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict);
+typedef void (*vec_dot_32x2_fn)(uint32_t, float * restrict, float * restrict, const void * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict, const float * restrict);
+typedef void (*vec_dot_32x4_fn)(uint32_t, float * restrict, float * restrict, float * restrict, float * restrict, const void * restrict, const void * restrict, const void * restrict, const void * restrict, const void * restrict, uint32_t, const float * restrict, const float * restrict, const float * restrict, const float * restrict);
+
+// Dispatch via volatile function pointers (matching production matmul-ops.c indirect dispatch)
+// so LLVM emits out-of-line kernels with runtime n/valid_rows and identical register allocation.
+static volatile vec_dot_32x1_fn g_fn_q6k_1 = tiled_vec_dot_q6_k_32x1;
+static volatile vec_dot_32x2_fn g_fn_q6k_2 = tiled_vec_dot_q6_k_32x2;
+static volatile vec_dot_32x4_fn g_fn_q6k_4 = tiled_vec_dot_q6_k_32x4;
+static volatile vec_dot_32x1_fn g_fn_q41_1 = tiled_vec_dot_q4_1_32x1;
+static volatile vec_dot_32x2_fn g_fn_q41_2 = tiled_vec_dot_q4_1_32x2;
+static volatile vec_dot_32x4_fn g_fn_q41_4 = tiled_vec_dot_q4_1_32x4;
+static volatile vec_dot_32x1_fn g_fn_q5k_1 = tiled_vec_dot_q5_k_32x1;
+static volatile vec_dot_32x2_fn g_fn_q5k_2 = tiled_vec_dot_q5_k_32x2;
+static volatile vec_dot_32x4_fn g_fn_q5k_4 = tiled_vec_dot_q5_k_32x4;
+
 static float check_diff(const char * label, float got[4][32], float ref[4][32], uint32_t valid_rows, int * fails) {
     float max_abs = 0.0f;
     for (int r = 0; r < 4; r++) {
         for (uint32_t i = 0; i < valid_rows; i++) {
+            if (isnan(got[r][i]) || isinf(got[r][i]) || isnan(ref[r][i])) {
+                printf("FAIL [%s]: non-finite at r=%d i=%u got=%g ref=%g\n",
+                       label, r, (unsigned)i, (double)got[r][i], (double)ref[r][i]);
+                (*fails)++;
+                return INFINITY;
+            }
             float d = fabsf(got[r][i] - ref[r][i]);
             if (d > max_abs) max_abs = d;
         }
@@ -179,6 +201,7 @@ int main(void) {
         for (int i = 640; i < 768; i++) w5[i] = (uint8_t)(rng_u32() & 0xFFu);
     }
 
+    volatile uint32_t k_arg = TEST_K;
     int fails = 0;
     const uint32_t valid_cases[2] = { 32u, 17u };
     for (int vc = 0; vc < 2; vc++) {
@@ -191,36 +214,36 @@ int main(void) {
 
             // --- Q6_K ---
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
-            for (int r = 0; r < 4; r++) ref_q6k_32x1(TEST_K, g_ref[r], g_w_q6k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-            for (int r = 0; r < 4; r++) tiled_vec_dot_q6_k_32x1(TEST_K, g_out1[r], g_w_q6k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-            tiled_vec_dot_q6_k_32x2(TEST_K, g_out2[0], g_out2[1], g_w_q6k, g_act_q80[0], g_act_q80[1], vr, sz0, sz1);
-            tiled_vec_dot_q6_k_32x2(TEST_K, g_out2[2], g_out2[3], g_w_q6k, g_act_q80[2], g_act_q80[3], vr, sz2, sz3);
-            tiled_vec_dot_q6_k_32x4(TEST_K, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k,
-                                    g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr, sz0, sz1, sz2, sz3);
+            for (int r = 0; r < 4; r++) ref_q6k_32x1(k_arg, g_ref[r], g_w_q6k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
+            for (int r = 0; r < 4; r++) g_fn_q6k_1(k_arg, g_out1[r], g_w_q6k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
+            g_fn_q6k_2(k_arg, g_out2[0], g_out2[1], g_w_q6k, g_act_q80[0], g_act_q80[1], vr, sz0, sz1);
+            g_fn_q6k_2(k_arg, g_out2[2], g_out2[3], g_w_q6k, g_act_q80[2], g_act_q80[3], vr, sz2, sz3);
+            g_fn_q6k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k,
+                       g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr, sz0, sz1, sz2, sz3);
             float d6_1 = check_diff("Q6_K 32x1", g_out1, g_ref, vr, &fails);
             float d6_2 = check_diff("Q6_K 32x2", g_out2, g_ref, vr, &fails);
             float d6_4 = check_diff("Q6_K 32x4", g_out4, g_ref, vr, &fails);
 
             // --- Q4_1 / Q4_K ---
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
-            for (int r = 0; r < 4; r++) ref_q41_32x1(TEST_K, g_ref[r], g_w_q41, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            for (int r = 0; r < 4; r++) tiled_vec_dot_q4_1_32x1(TEST_K, g_out1[r], g_w_q41, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            tiled_vec_dot_q4_1_32x2(TEST_K, g_out2[0], g_out2[1], g_w_q41, g_act_q81[0], g_act_q81[1], vr, sz0, sz1);
-            tiled_vec_dot_q4_1_32x2(TEST_K, g_out2[2], g_out2[3], g_w_q41, g_act_q81[2], g_act_q81[3], vr, sz2, sz3);
-            tiled_vec_dot_q4_1_32x4(TEST_K, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41,
-                                    g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], vr, sz0, sz1, sz2, sz3);
+            for (int r = 0; r < 4; r++) ref_q41_32x1(k_arg, g_ref[r], g_w_q41, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
+            for (int r = 0; r < 4; r++) g_fn_q41_1(k_arg, g_out1[r], g_w_q41, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
+            g_fn_q41_2(k_arg, g_out2[0], g_out2[1], g_w_q41, g_act_q81[0], g_act_q81[1], vr, sz0, sz1);
+            g_fn_q41_2(k_arg, g_out2[2], g_out2[3], g_w_q41, g_act_q81[2], g_act_q81[3], vr, sz2, sz3);
+            g_fn_q41_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41,
+                       g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], vr, sz0, sz1, sz2, sz3);
             float d4_1 = check_diff("Q4_1 32x1", g_out1, g_ref, vr, &fails);
             float d4_2 = check_diff("Q4_1 32x2", g_out2, g_ref, vr, &fails);
             float d4_4 = check_diff("Q4_1 32x4", g_out4, g_ref, vr, &fails);
 
             // --- Q5_K ---
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
-            for (int r = 0; r < 4; r++) ref_q5k_32x1(TEST_K, g_ref[r], g_w_q5k, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            for (int r = 0; r < 4; r++) tiled_vec_dot_q5_k_32x1(TEST_K, g_out1[r], g_w_q5k, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
-            tiled_vec_dot_q5_k_32x2(TEST_K, g_out2[0], g_out2[1], g_w_q5k, g_act_q81[0], g_act_q81[1], vr, sz0, sz1);
-            tiled_vec_dot_q5_k_32x2(TEST_K, g_out2[2], g_out2[3], g_w_q5k, g_act_q81[2], g_act_q81[3], vr, sz2, sz3);
-            tiled_vec_dot_q5_k_32x4(TEST_K, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k,
-                                    g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], vr, sz0, sz1, sz2, sz3);
+            for (int r = 0; r < 4; r++) ref_q5k_32x1(k_arg, g_ref[r], g_w_q5k, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
+            for (int r = 0; r < 4; r++) g_fn_q5k_1(k_arg, g_out1[r], g_w_q5k, g_act_q81[r], vr, use_sz ? g_bias[r] : NULL);
+            g_fn_q5k_2(k_arg, g_out2[0], g_out2[1], g_w_q5k, g_act_q81[0], g_act_q81[1], vr, sz0, sz1);
+            g_fn_q5k_2(k_arg, g_out2[2], g_out2[3], g_w_q5k, g_act_q81[2], g_act_q81[3], vr, sz2, sz3);
+            g_fn_q5k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k,
+                       g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], vr, sz0, sz1, sz2, sz3);
             float d5_1 = check_diff("Q5_K 32x1", g_out1, g_ref, vr, &fails);
             float d5_2 = check_diff("Q5_K 32x2", g_out2, g_ref, vr, &fails);
             float d5_4 = check_diff("Q5_K 32x4", g_out4, g_ref, vr, &fails);
@@ -232,25 +255,25 @@ int main(void) {
 
     // Cycle benchmarks (K=2048, warm cache)
     uint64_t t0, t1;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q6_k_32x1(TEST_K, g_out1[0], g_w_q6k, g_act_q80[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_1(k_arg, g_out1[0], g_w_q6k, g_act_q80[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q6_1 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q6_k_32x2(TEST_K, g_out2[0], g_out2[1], g_w_q6k, g_act_q80[0], g_act_q80[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_2(k_arg, g_out2[0], g_out2[1], g_w_q6k, g_act_q80[0], g_act_q80[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q6_2 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q6_k_32x4(TEST_K, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q6k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q6k, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q6_4 = t1 - t0;
 
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q4_1_32x1(TEST_K, g_out1[0], g_w_q41, g_act_q81[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q41_1(k_arg, g_out1[0], g_w_q41, g_act_q81[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q4_1 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q4_1_32x2(TEST_K, g_out2[0], g_out2[1], g_w_q41, g_act_q81[0], g_act_q81[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q41_2(k_arg, g_out2[0], g_out2[1], g_w_q41, g_act_q81[0], g_act_q81[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q4_2 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q4_1_32x4(TEST_K, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q41_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q41, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q4_4 = t1 - t0;
 
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q5_k_32x1(TEST_K, g_out1[0], g_w_q5k, g_act_q81[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_1(k_arg, g_out1[0], g_w_q5k, g_act_q81[0], 32, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q5_1 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q5_k_32x2(TEST_K, g_out2[0], g_out2[1], g_w_q5k, g_act_q81[0], g_act_q81[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_2(k_arg, g_out2[0], g_out2[1], g_w_q5k, g_act_q81[0], g_act_q81[1], 32, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q5_2 = t1 - t0;
-    t0 = hexagon_sim_read_pcycles(); tiled_vec_dot_q5_k_32x4(TEST_K, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
+    t0 = hexagon_sim_read_pcycles(); g_fn_q5k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q5k, g_act_q81[0], g_act_q81[1], g_act_q81[2], g_act_q81[3], 32, NULL, NULL, NULL, NULL); t1 = hexagon_sim_read_pcycles();
     uint64_t c_q5_4 = t1 - t0;
 
     printf("PCYCLES (K=%d): Q6_K=(%llu, %llu, %llu) Q4_1=(%llu, %llu, %llu) Q5_K=(%llu, %llu, %llu)\n",
