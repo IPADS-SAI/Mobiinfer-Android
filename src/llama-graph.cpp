@@ -2249,6 +2249,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // warmup we may route every expert, but still cap the reduction graph
     // at the trained Top-K (ggml-org/llama.cpp#14753).
     const uint32_t n_reduce = std::min<int64_t>(n_expert_used, hparams.n_expert_used);
+    GGML_ASSERT(n_reduce > 0);
 
     // order the views before the adds
     for (uint32_t i = 0; i < n_reduce; ++i) {

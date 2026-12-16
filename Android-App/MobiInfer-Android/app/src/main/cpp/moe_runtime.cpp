@@ -2517,16 +2517,12 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     }
     if (!api_key.empty()) http_params.api_keys.push_back(api_key);
 
-    auto meta = impl->server->get_meta();
+    const auto meta = impl->server->get_meta();
     const bool template_supports_thinking =
         meta.chat_params.use_jinja &&
         meta.chat_params.tmpls &&
         common_chat_templates_support_enable_thinking(meta.chat_params.tmpls.get());
-    const bool initial_thinking =
-        template_supports_thinking && impl->thinking.load(std::memory_order_acquire);
-    // Sync server_context's default thinking flag before starting HTTP threads
-    // (api_mutex serializes start/stop, and in-app submit() never reads enable_thinking).
-    meta.chat_params.enable_thinking = initial_thinking;
+    const bool server_default_thinking = meta.chat_params.enable_thinking;
 
     auto routes = std::make_unique<server_routes>(impl->params, *impl->server);
     routes->update_meta(*impl->server);
@@ -2578,7 +2574,7 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     };
 
     auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
-                              server_default_thinking = initial_thinking](
+                              server_default_thinking](
                                  const server_http_context::handler_t & handler) -> server_http_context::handler_t {
         auto wrapped = wrap_handler(handler);
         return [this, wrapped, template_supports_thinking, server_default_thinking](
@@ -2632,7 +2628,8 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     impl->api_http = std::move(http);
     impl->api_port.store(bound_port, std::memory_order_release);
     LOGi("MoE runtime: local OpenAI API listening on http://127.0.0.1:%d/v1 (thinking=%d)",
-         bound_port, initial_thinking ? 1 : 0);
+         bound_port,
+         (template_supports_thinking && impl->thinking.load(std::memory_order_acquire)) ? 1 : 0);
     return bound_port;
 }
 
