@@ -50,7 +50,20 @@ extern "C" {
 #define HTP_MM_ACT_BLOCK_K             128
 #define HTP_MM_ACT_TILE_SIZE_Q8_0      1152
 #define HTP_MM_ACT_TILE_SIZE_Q8_1      1280
+#define HTP_MM_ACT_SB256_SIZE_Q8_1_S16 384
 #define HTP_MM_ACT_TILE_SIZE_F16       2048
+
+// Compact scalar-broadcast Q8_1_S16 activation super-block (256 k-elements = 8 x 32-k tiles = 384 B).
+// Used by Q2_K HVX kernels (vrmpy(Vub, Rb) + vdmpy(Vh, Rh)), cutting K=2048 activations from 80 KiB
+// to 3 KiB/row so 7 speculative decode rows (21 KiB) stay 100% resident in the 32 KiB L1D cache.
+// Half 0 writes q[0..127], sums[0..3], d_f32 + zero pad[92]; half 1 writes q[128..255], sums[4..7]
+// (disjoint byte ranges for lock-free block-parallel quantization).
+struct htp_q8_1_s16_sb256 {
+    int8_t  q[256];    // [0..255]   8 x 32 contiguous int8 quants (both 128B halves HVX-aligned)
+    int32_t sums[8];   // [256..287] 8 packed (sum_hi16 << 16 | (sum_lo16 & 0xFFFF)) half-sums
+    float   d_f32;     // [288..291] exact float value of the FP16 super-block scale d_a
+    uint8_t pad[92];   // [292..383] zero-padded to 384 B (3 x 128B HVX vectors)
+};
 
 #define HTP_MM_MAX_PREFETCH 32
 
@@ -249,6 +262,11 @@ static inline size_t htp_mm_q8_1_tiled_row_size(uint32_t ne) {
     return nb_32 * HTP_MM_ACT_TILE_SIZE_Q8_1;
 }
 
+static inline size_t htp_mm_q8_1_s16_compact_row_size(uint32_t ne) {
+    const uint32_t ne_padded = hex_round_up(ne, 256u);
+    return (size_t) (ne_padded / 256u) * HTP_MM_ACT_SB256_SIZE_Q8_1_S16;
+}
+
 static inline size_t htp_mm_f16_tiled_row_size(uint32_t ne) {
     const uint32_t ne_padded = hex_round_up(ne, HTP_MM_ACT_BLOCK_K);
     const uint32_t nb_32 = ne_padded / 32;
@@ -258,6 +276,9 @@ static inline size_t htp_mm_f16_tiled_row_size(uint32_t ne) {
 static inline size_t htp_mm_tiled_act_row_size(int weight_type, uint32_t ne) {
     if (weight_type == HTP_TYPE_F16) {
         return htp_mm_f16_tiled_row_size(ne);
+    }
+    if (weight_type == HTP_TYPE_Q2_K) {
+        return htp_mm_q8_1_s16_compact_row_size(ne);
     }
     return htp_mm_weight_has_offset(weight_type) ? htp_mm_q8_1_tiled_row_size(ne) : htp_mm_q8_0_tiled_row_size(ne);
 }
