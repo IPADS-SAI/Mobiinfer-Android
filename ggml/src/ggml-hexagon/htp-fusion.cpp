@@ -310,9 +310,22 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
     auto * orig_kparams = prev.kparams<htp_mm_kernel_params>();
     const auto * cur_kparams = cur.kparams<htp_mm_kernel_params>();
 
-    if (x_in != x_orig || w_in->type != w0->type || w_in->ne[0] != w0->ne[0] ||
+    const bool tiled0  = ggml_hexagon_tensor_is_tiled(w0);
+    const bool tiled_i = ggml_hexagon_tensor_is_tiled(w_in);
+    auto is_hmx_mixed_quant = [](const ggml_tensor * t) -> bool {
+        if (!t || !ggml_hexagon_tensor_is_tiled(t) || ggml_hexagon_tensor_is_q3k_compact(t)) return false;
+        const int wt = (int) t->type;
+        if (wt == GGML_TYPE_F16 || wt == GGML_TYPE_F32 || wt == GGML_TYPE_BF16) return false;
+        const uint32_t tk = htp_tensor_get_tile_k(wt);
+        return tk > 0u && (t->ne[0] % tk) == 0 && htp_tensor_get_tile_padded_size(wt) > 0u;
+    };
+    const bool types_ok = (w_in->type == w0->type) ||
+                          (orig_kparams->n_hmx > 0 && cur_kparams->n_hmx > 0 &&
+                           is_hmx_mixed_quant(w0) && is_hmx_mixed_quant(w_in));
+
+    if (x_in != x_orig || !types_ok || w_in->ne[0] != w0->ne[0] ||
         w0->ne[2] != 1 || w0->ne[3] != 1 || w_in->ne[2] != 1 || w_in->ne[3] != 1 ||
-        ggml_hexagon_tensor_is_tiled(w_in) != ggml_hexagon_tensor_is_tiled(w0) ||
+        tiled_i != tiled0 ||
         orig_kparams->n_hmx != cur_kparams->n_hmx) {
         return false;
     }
@@ -320,22 +333,56 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
     const bool collapse = htp_matmul_can_collapse(w0, x_orig, prev.node) && htp_matmul_can_collapse(w_in, x_in, d_in);
     if ((x_orig->ne[2] > 1 || x_orig->ne[3] > 1) && !collapse) return false;
 
+    auto slab_bytes_for = [](const ggml_tensor * t) -> size_t {
+        const int wt = (int) t->type;
+        const uint32_t tk = htp_tensor_get_tile_k(wt);
+        const uint32_t ps = htp_tensor_get_tile_padded_size(wt);
+        return (tk > 0u && ps > 0u) ? (size_t) (t->ne[0] / tk) * (size_t) ps : 0u;
+    };
+
     const ggml_tensor * w_max = w0;
+    const ggml_tensor * w_heaviest = w0;
+    size_t max_slab = slab_bytes_for(w0);
+    bool mixed_types = (w_in->type != w0->type);
     for (uint32_t i = 1; i < curr_n; ++i) {
-        if (prev.inputs[i]->ne[1] > w_max->ne[1]) {
-            w_max = prev.inputs[i];
+        const ggml_tensor * wi = prev.inputs[i];
+        if (wi->ne[1] > w_max->ne[1]) {
+            w_max = wi;
+        }
+        const size_t sb = slab_bytes_for(wi);
+        if (sb > max_slab) {
+            max_slab = sb;
+            w_heaviest = wi;
+        }
+        if (wi->type != w0->type) {
+            mixed_types = true;
         }
     }
-    const bool need_resolve = (prev.opcode != HTP_OP_MUL_MAT_NX) || (w_in->ne[1] > w_max->ne[1]);
+    const size_t in_slab = slab_bytes_for(w_in);
+    const bool need_resolve = (prev.opcode != HTP_OP_MUL_MAT_NX) ||
+                              (w_in->ne[1] > w_max->ne[1]) ||
+                              (mixed_types && in_slab > max_slab);
     if (w_in->ne[1] > w_max->ne[1]) {
         w_max = w_in;
+    }
+    if (in_slab > max_slab) {
+        w_heaviest = w_in;
     }
 
     if (need_resolve) {
         struct htp_mm_kernel_params kparams;
         const ggml_tensor x_collapsed = collapse ? htp_tensor_collapse_rows(x_orig) : *x_orig;
-        if (!htp_kparams_solve_mmnx(sess, w_max, &x_collapsed, curr_n + 1, &kparams)) return false;
-        if (!is_supported_mul_mat_nx_kernel(w_max, &kparams)) return false;
+        ggml_tensor w_solve = *w_max;
+        if (mixed_types && w_heaviest->type != w_solve.type) {
+            w_solve.type  = w_heaviest->type;
+            w_solve.nb[0] = w_heaviest->nb[0];
+            w_solve.nb[1] = w_heaviest->nb[1];
+            w_solve.nb[2] = w_solve.nb[1] * (size_t) w_solve.ne[1];
+            w_solve.nb[3] = w_solve.nb[2] * (size_t) w_solve.ne[2];
+            w_solve.extra = w_heaviest->extra;
+        }
+        if (!htp_kparams_solve_mmnx(sess, &w_solve, &x_collapsed, curr_n + 1, &kparams)) return false;
+        if (!is_supported_mul_mat_nx_kernel(&w_solve, &kparams)) return false;
         if (kparams.n_hmx != orig_kparams->n_hmx) return false;
 
         prev.set_kparams(kparams);
@@ -2701,6 +2748,7 @@ bool htp_fusion_try_fuse_wsum_shexp(const struct ggml_hexagon_session * sess, st
     if (min_vtcm > htp_session_vtcm_size(sess) || min_vtcm > UINT32_MAX) return false;
 
     htp_binary_kernel_params kp {};
+    kp.n_hvx     = n_hvx;
     kp.vtcm_size = (uint32_t) min_vtcm;
 
     wsum_op.opcode  = HTP_OP_ADD;
@@ -2779,6 +2827,7 @@ static bool fuse_wsum_shexp_add(const ggml_hexagon_session * sess, htp_opnode & 
     if (min_vtcm > htp_session_vtcm_size(sess) || min_vtcm > UINT32_MAX) return false;
 
     htp_binary_kernel_params kp {};
+    kp.n_hvx     = n_hvx;
     kp.vtcm_size = (uint32_t) min_vtcm;
 
     prev.inputs.push_back(res_in);
@@ -4203,7 +4252,7 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
             const size_t vtcm_need =
                 2048u +                                                // scales
                 4u * 2048u * 256u * sizeof(uint16_t) +                 // 4 MB FP16 weights
-                (size_t) mc * 256u * sizeof(uint16_t) +                // act FP16
+                2u * (size_t) mc * 256u * sizeof(uint16_t) +           // double-buffered act[0..1] FP16
                 2u * out_bytes +                                       // out[0..1] FP16
                 (size_t) mc * 2048u * sizeof(float) +                  // acc FP32
                 2u * (size_t) n_hvx * 2u * 2u * 2048u * sizeof(float); // x_dma + d_dma
