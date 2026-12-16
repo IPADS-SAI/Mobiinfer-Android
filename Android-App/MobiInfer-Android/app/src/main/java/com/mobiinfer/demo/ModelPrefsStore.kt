@@ -69,6 +69,7 @@ object ModelPrefsStore {
     const val MAX_CONTEXT_SIZE = 16384
     const val MAX_LONG_CONTEXT_SIZE = 32768
     const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
+    const val MAX_STREAMING_CONTEXT_SIZE = 1048576
     const val CONTEXT_SIZE_STEP = 1024
 
     const val MIN_IMAGE_GEN_SIDE = 256
@@ -234,8 +235,27 @@ object ModelPrefsStore {
         editor.apply()
     }
 
+    /**
+     * True for Qwen4-35B-A3B variants that unlock the experimental 256K–1M
+     * streaming Flash KV context tier on high-RAM devices (Qwen3.5 stays at 128K).
+     */
+    fun supportsStreamingMillionContext(model: ModelInfo): Boolean =
+        model.supportsUltraLongContext && model.id.startsWith("qwen4-")
+
+    /** Uncapped model-level maximum context size (1M for Qwen4, 128K for Qwen3.5, etc.). */
+    fun modelMaxContextSize(model: ModelInfo): Int =
+        if (supportsStreamingMillionContext(model)) MAX_STREAMING_CONTEXT_SIZE else model.maxContextSize
+
+    /** Effective maximum context size for [model] on a device with [totalRamMb] decimal MB RAM. */
+    fun effectiveMaxContextSizeFor(model: ModelInfo, totalRamMb: Long): Int {
+        val modelMax = modelMaxContextSize(model)
+        if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
+        return PrefillProgress.effectiveMaxContextSize(modelMax, totalRamMb)
+    }
+
     fun getMaxContextSize(context: Context, activeBackend: RuntimeBackend): Int {
-        val modelMax = getSelectedModel(context, activeBackend).maxContextSize
+        val model = getSelectedModel(context, activeBackend)
+        val modelMax = modelMaxContextSize(model)
         if (modelMax <= MAX_LONG_CONTEXT_SIZE) return modelMax
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val info = ActivityManager.MemoryInfo()

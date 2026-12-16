@@ -253,7 +253,7 @@
     <string name="dma_pacing_enabled_toast">已开启流畅防掉帧模式（前台立即生效）</string>
     <string name="dma_pacing_disabled_toast">已切换为前台极速模式</string>
     <string name="context_size_title">上下文长度</string>
-    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen4 / Qwen3.5 支持最高 64K–128K 超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV）。</string>
+    <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen3.5 支持最高 128K，Qwen4 支持最高 1M 实验性超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV，超过 128K 自动启用流式 KV 卸载）。</string>
     <string name="context_size_value">%1$d tokens</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
@@ -261,8 +261,12 @@
     <string name="context_size_preset_32k">32K</string>
     <string name="context_size_preset_64k">64K</string>
     <string name="context_size_preset_128k">128K</string>
+    <string name="context_size_preset_256k">256K</string>
+    <string name="context_size_preset_512k">512K</string>
+    <string name="context_size_preset_1m">1M</string>
     <string name="context_size_kv_q8_hint">已自动启用按需分页 + 原生 Q8_0 KV（&gt;8K），冷启动仅占约 4 MiB</string>
     <string name="context_size_ultra_long_hint">超长上下文：已强制启用按需分页 + Q8_0 KV（启动仅约 4 MiB，满载 KV 峰值约 %1$.2f GiB）；超长输入预填充耗时较长，请保持电量与散热。</string>
+    <string name="context_size_streaming_experimental_hint">提示：256K–1M 超长上下文为实验性功能，当前可能不稳定，将自动启用流式 KV 卸载（建议 16 GB+ 设备）。</string>
     <string name="prefill_progress_with_rate">正在读取提示词… %1$d / %2$d (%3$d tok/s)</string>
     <string name="prefill_progress_no_rate">正在读取提示词… %1$d / %2$d</string>
     <string name="context_limit_reached">已达到上下文上限，回复被截断。可在“模型管理”里调大上下文长度。</string>

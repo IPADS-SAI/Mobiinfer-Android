@@ -179,6 +179,7 @@ extern "C" int mobiinfer_low_vmem_required();
 // hook registration (defined in tools/server/server-context.cpp).
 extern "C" void mobiinfer_pressure_set_elastic(int active);
 extern "C" void mobiinfer_pressure_set_kv_paged(int active);
+extern "C" void mobiinfer_pressure_set_kv_streaming_pinned(int pinned);
 extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
 extern "C" size_t mobiinfer_get_cache_dir(char * buf, size_t cap);
 extern "C" void mobiinfer_progressive_boot_kick();
@@ -274,6 +275,7 @@ struct MoeRuntime::Impl {
     bool vision_loaded = false;
     bool elastic_active = false;
     bool kv_paged_active = false;
+    bool kv_streaming_upfront = false;
     bool chunk_paging_active = false;
     bool custom_cache_override = false;
     bool custom_ubatch_override = false;
@@ -1360,18 +1362,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     // Build physical memory probe from actual on-disk bundle files.
     MoeMemoryProbe probe{};
     probe.budget_mb = memory_budget_mb;
-    probe.context_size = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
-    const bool ultra_long_ctx_model = qwen4 || qwen35;
-    if (low_vmem && probe.context_size > 4096) {
-        LOGw("MoE runtime: clamping context_size %d -> 4096 on low-VMEM Hexagon device", probe.context_size);
-        probe.context_size = 4096;
-    } else if (!ultra_long_ctx_model && probe.context_size > 32768) {
-        LOGw("MoE runtime: clamping context_size %d -> 32768 (64K-128K is only unlocked for Qwen4 / Qwen3.5)",
-             probe.context_size);
-        probe.context_size = 32768;
-    } else if (probe.context_size > 131072) {
-        LOGw("MoE runtime: clamping context_size %d -> 131072 (app ceiling)", probe.context_size);
-        probe.context_size = 131072;
+    const int requested_ctx = cfg_ctx_size > 0 ? cfg_ctx_size : (context_size > 0 ? context_size : 4096);
+    probe.context_size = moe_clamp_context_size(requested_ctx, qwen4, qwen35, low_vmem, phys_bytes);
+    if (probe.context_size != requested_ctx) {
+        LOGw("MoE runtime: clamping context_size %d -> %d (qwen4=%d qwen35=%d low_vmem=%d ram_gb=%.1f)",
+             requested_ctx, probe.context_size, qwen4 ? 1 : 0, qwen35 ? 1 : 0, low_vmem ? 1 : 0,
+             phys_bytes / (1024.0 * 1024.0 * 1024.0));
     }
     probe.phys_ram_bytes = phys_bytes;
     probe.is_qwen4 = qwen4;
@@ -1531,6 +1527,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
     }
     probe.kv_paged = kv_paged_policy.enabled;
+    probe.kv_streaming = moe_should_use_streaming_kv(probe.context_size, qwen4, low_vmem) && probe.kv_paged;
+    impl->kv_streaming_upfront = probe.kv_streaming;
     const bool is_q2k_layer = probe.layer0_bytes > 0 && probe.layer0_bytes < 300LL * 1024 * 1024;
     const bool is_16g_device = phys_bytes >= 14LL * 1024LL * 1024LL * 1024LL;
     const bool qwen4_q2k_16g = qwen4 && !low_vmem && is_q2k_layer &&
@@ -1669,10 +1667,11 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (!impl->ready && impl->refresh) {
         impl->refresh = 0;
     }
-    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
+    LOGi("MoE memory plan: budget=%dMB ctx=%d kv=%s/%s kv_paged=%d(%u/%u) kv_stream=%d extra_ctx=%.1fMiB layers=%d n_expert=%d slot=%.1fMiB fixed=%.2fGiB "
          "pool=%.2fGiB est=%.2fGiB dec_est=%.2fGiB shared_pf=%d -> W=%d (cache=%d + prefetch=%d) ubatch=%d batch=%d banks=%d",
          plan.budget_mb, probe.context_size, ggml_type_name(resolved_kv_k), ggml_type_name(resolved_kv_v),
          kv_paged_policy.enabled ? 1 : 0, kv_paged_policy.page_size, kv_paged_policy.init_pages,
+         plan.kv_streaming ? 1 : 0,
          plan.extra_ctx_bytes / (1024.0 * 1024.0),
          plan.n_active_layers, plan.n_expert,
          plan.slot_bytes / (1024.0 * 1024.0),
@@ -2195,6 +2194,7 @@ MoeRuntime::~MoeRuntime() {
     // before unregistering the callback or restoring runtime-managed env vars.
     mobiinfer_pressure_set_elastic(0);
     mobiinfer_pressure_set_kv_paged(0);
+    mobiinfer_pressure_set_kv_streaming_pinned(0);
     impl->reader.reset();
     if (impl->server) impl->server->terminate();
     if (impl->worker.joinable()) impl->worker.join();
@@ -2397,11 +2397,20 @@ bool MoeRuntime::start() {
         return false;
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
-    mobiinfer_apply_kv_offload_dir(impl->server->get_llama_context());
+    llama_context * loaded_ctx = impl->server->get_llama_context();
+    mobiinfer_apply_kv_offload_dir(loaded_ctx);
+    if (impl->kv_streaming_upfront && loaded_ctx) {
+        const size_t saved = llama_context_kv_flash_offload(loaded_ctx, /*idle_full_evict=*/false);
+        const llama_pressure_stats ps = llama_context_get_pressure_stats(loaded_ctx);
+        LOGi("MoE runtime: upfront streaming KV offload for ctx=%d: mode=%d saved=%.2f MiB (%zu bytes)",
+             impl->params.n_ctx, (int) ps.kv_offload_mode,
+             saved / (1024.0 * 1024.0), saved);
+    }
     // Register the worker-thread pressure hook when elastic resize or paged KV
     // is active; default-off (4K non-elastic) has strictly zero callback overhead.
     mobiinfer_pressure_set_elastic(impl->elastic_active ? 1 : 0);
     mobiinfer_pressure_set_kv_paged(impl->kv_paged_active ? 1 : 0);
+    mobiinfer_pressure_set_kv_streaming_pinned(impl->kv_streaming_upfront ? 1 : 0);
     llama_server_set_moe_pressure_owner_cb(
             (impl->elastic_active || impl->kv_paged_active) ? &mobiinfer_pressure_owner_cb : nullptr);
     {
@@ -2480,8 +2489,18 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     http_params.port = port;
     http_params.ui = false;
     http_params.n_threads_http = 2;
-    http_params.timeout_read = 5;
-    http_params.timeout_write = 5;
+    if (impl->params.n_ctx > kUltraLongStreamingCtxThreshold) {
+        // Long prompts up to 1M tokens (~4-6 MB JSON payload + multi-minute prefill)
+        // need generous read/write timeouts on loopback HTTP.
+        http_params.timeout_read = 120;
+        http_params.timeout_write = 600;
+    } else if (impl->params.n_ctx > kMaxHybridLongContextSize) {
+        http_params.timeout_read = 60;
+        http_params.timeout_write = 300;
+    } else {
+        http_params.timeout_read = 5;
+        http_params.timeout_write = 5;
+    }
     if (!api_key.empty()) http_params.api_keys.push_back(api_key);
 
     auto routes = std::make_unique<server_routes>(impl->params, *impl->server);

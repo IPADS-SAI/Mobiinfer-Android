@@ -53,6 +53,7 @@ static int g_htp_sessions = 2;
 
 extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx);
 extern "C" void mobiinfer_pressure_set_kv_paged(int active);
+extern "C" void mobiinfer_pressure_set_kv_streaming_pinned(int pinned);
 
 // Minimal copies of the Hexagon SDK fastrpc structs (remote.h) needed to issue
 // FASTRPC_GET_DOMAINS. Kept local so this file needs no SDK include path.
@@ -883,7 +884,25 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             llama_log_set(llama_jni_log_callback, &profiling_log);
             LOGi("HTP profiling enabled; detailed records use runtime.log");
         }
-        setenv("GGML_HEXAGON_MBUF", "256M,512M,4G", 1);
+        if (!getenv("GGML_HEXAGON_MBUF")) {
+            const std::string mbuf_prop = mobiinfer::android_prop_get("debug.mobiinfer.hexagon_mbuf");
+            if (!mbuf_prop.empty()) {
+                setenv("GGML_HEXAGON_MBUF", mbuf_prop.c_str(), 1);
+            } else {
+                const long pages = sysconf(_SC_PHYS_PAGES);
+                const long page_size = sysconf(_SC_PAGESIZE);
+                const int64_t phys_bytes = (pages > 0 && page_size > 0)
+                    ? (int64_t) pages * (int64_t) page_size
+                    : 0;
+                // On 12 GB+ devices, raise opt_mbuf_static to 1536M so a 1M Q8_0 streaming KV
+                // staging layer (~1,088 MiB) fits in a single Hexagon static buffer plan, and
+                // opt_mbuf_dyn=512M matches ggml-hexagon's native default for long-context compute.
+                const char * default_mbuf = (phys_bytes >= kRamTier12GbBytes)
+                    ? "512M,1536M,4G"
+                    : "256M,512M,4G";
+                setenv("GGML_HEXAGON_MBUF", default_mbuf, 1);
+            }
+        }
         LOGi("ADSP_LIBRARY_PATH=%s", getenv("ADSP_LIBRARY_PATH"));
         ggml_backend_load_all_from_path(path_to_backend);
 
@@ -1480,9 +1499,18 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
     if (context == nullptr) {
         LOGe("%s: llama_new_context_with_model() returned null)", __func__);
         mobiinfer_pressure_set_kv_paged(0);
+        mobiinfer_pressure_set_kv_streaming_pinned(0);
     } else {
         mobiinfer_apply_kv_offload_dir(context);
+        const bool streaming_upfront = kv_paged.enabled && !low_vmem &&
+            effective_n_ctx > kUltraLongStreamingCtxThreshold;
+        if (streaming_upfront) {
+            const size_t saved = llama_context_kv_flash_offload(context, /*idle_full_evict=*/false);
+            LOGi("%s: upfront streaming KV offload for n_ctx=%d: saved=%.2f MiB (%zu bytes)",
+                 __func__, effective_n_ctx, saved / (1024.0 * 1024.0), saved);
+        }
         mobiinfer_pressure_set_kv_paged(kv_paged.enabled ? 1 : 0);
+        mobiinfer_pressure_set_kv_streaming_pinned(streaming_upfront ? 1 : 0);
     }
     return context;
 }
@@ -3126,6 +3154,12 @@ extern "C" void mobiinfer_pressure_set_elastic(int active) {
     g_pressure_cv.notify_all();
 }
 
+static std::atomic<bool>    g_pressure_kv_streaming_pinned{false};
+
+extern "C" void mobiinfer_pressure_set_kv_streaming_pinned(int pinned) {
+    g_pressure_kv_streaming_pinned.store(pinned != 0, std::memory_order_release);
+}
+
 extern "C" void mobiinfer_pressure_set_kv_paged(int active) {
     const bool on = active != 0;
     {
@@ -3240,11 +3274,14 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         const size_t cur_bytes = mapped_bytes > 0 ? mapped_bytes : llama_moe_window_bytes(ctx);
         const size_t full_bytes = llama_moe_pressure_full_bytes(ctx);
         pstats_pre = llama_context_get_pressure_stats(ctx);
+        const bool streaming_pinned = g_pressure_kv_streaming_pinned.load(std::memory_order_acquire);
         const bool kv_offloaded = pstats_pre.kv_offloaded_bytes > 0 || pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_NONE;
+        const bool kv_restorable = kv_offloaded &&
+                !(streaming_pinned && pstats_pre.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING);
         const bool want_shrink = (avail_mb < low) &&
                 (cur_bytes > 0 || (!kv_offloaded && pstats_pre.pressure_tier < LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK));
         const bool want_grow = (avail_mb >= grow_thresh_mb) &&
-                (((full_bytes > 0) && (cur_bytes < full_bytes)) || kv_offloaded);
+                (((full_bytes > 0) && (cur_bytes < full_bytes)) || kv_restorable);
         if (!want_shrink && !want_grow) {
             return 0;
         }
@@ -3351,6 +3388,18 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
             llama_context_set_pressure_idle(ctx, is_sync);
             llama_synchronize(ctx);
             delta = llama_moe_pressure_step(ctx, low, high, need, cooldown);
+            if (g_pressure_kv_streaming_pinned.load(std::memory_order_acquire)) {
+                const llama_pressure_stats post_step = llama_context_get_pressure_stats(ctx);
+                if (post_step.kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_NONE) {
+                    if (llama_memory_t mem = llama_get_memory(ctx); mem && !llama_memory_is_evicted(mem)) {
+                        const size_t re_saved = llama_context_kv_flash_offload(ctx, /*idle_full_evict=*/false);
+                        if (re_saved > 0) {
+                            LOGi("moe-pressure-worker: re-engaged pinned streaming KV offload (%.2f MiB)",
+                                 re_saved / (1024.0 * 1024.0));
+                        }
+                    }
+                }
+            }
         }
 
         if (is_sync && (!elastic_on || avail_mb < 0 || avail_mb >= low)) {
