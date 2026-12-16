@@ -4877,6 +4877,11 @@ private:
                                 llama_synchronize(ctx_tgt);
                             }
                         });
+                if (pace.first_poll) {
+                    SRV_INF("[thermal-guard] active probe=%s status=%d min_tokens=%d\n",
+                            pace.probe_ok ? "AThermal" : "unavailable",
+                            pace.status, thermal_guard.config().min_prompt_tokens);
+                }
                 if (pace.paused) {
                     SRV_WRN("[thermal-guard] status=%d streak=%d prompt_tokens=%d paused=%" PRId64 "ms%s\n",
                             pace.status, pace.severe_streak, max_prefill_toks, pace.paused_ms,

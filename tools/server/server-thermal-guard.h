@@ -78,6 +78,17 @@ public:
     server_android_thermal_probe(const server_android_thermal_probe &) = delete;
     server_android_thermal_probe & operator=(const server_android_thermal_probe &) = delete;
 
+    bool is_available() {
+#ifdef __ANDROID__
+        if (!initialized_) {
+            init_once();
+        }
+        return mgr_ != nullptr && fn_get_status_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
     int read_status() {
 #ifdef __ANDROID__
         if (!initialized_) {
@@ -105,9 +116,9 @@ private:
         if (!lib_) {
             return;
         }
-        auto fn_acquire = reinterpret_cast<fn_acquire_t>(dlsym(lib_, "AThermalManager_acquireManager"));
-        fn_release_     = reinterpret_cast<fn_release_t>(dlsym(lib_, "AThermalManager_releaseManager"));
-        fn_get_status_  = reinterpret_cast<fn_get_status_t>(dlsym(lib_, "AThermalManager_getCurrentThermalStatus"));
+        auto fn_acquire = reinterpret_cast<fn_acquire_t>(dlsym(lib_, "AThermal_acquireManager"));
+        fn_release_     = reinterpret_cast<fn_release_t>(dlsym(lib_, "AThermal_releaseManager"));
+        fn_get_status_  = reinterpret_cast<fn_get_status_t>(dlsym(lib_, "AThermal_getCurrentThermalStatus"));
         if (!fn_acquire || !fn_release_ || !fn_get_status_) {
             release();
             return;
@@ -153,6 +164,8 @@ public:
 
     struct pace_result {
         bool    polled        = false;
+        bool    first_poll    = false;
+        bool    probe_ok      = false;
         bool    paused        = false;
         bool    interrupted   = false;
         int     status        = SERVER_THERMAL_STATUS_NONE;
@@ -205,11 +218,14 @@ public:
             return res;
         }
 
+        const bool first_poll = !has_polled_;
         has_polled_   = true;
         last_poll_ms_ = now_ms;
-        res.polled    = true;
+        res.polled     = true;
+        res.first_poll = first_poll;
 
         const int status = read_status();
+        res.probe_ok     = status_fn_ ? true : android_probe_.is_available();
         last_status_     = status;
         res.status       = status;
 
