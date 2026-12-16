@@ -156,7 +156,7 @@ void hmx_queue_flush(hmx_queue_t q);
 #endif
 EOF
 
-"$HBIN/hexagon-clang" "-m${ARCH}" "-mhvx=${ARCH}" -mhvx-length=128B -mhmx -O3 -DNDEBUG \
+"$HBIN/hexagon-clang" "-m${ARCH}" "-mhvx=${ARCH}" -mhvx-length=128B -mhmx -mllvm -enable-xqf-gen=true -O3 -DNDEBUG \
     -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers \
     -I "$TMP/stubs" \
     -I "$HEX_DIR/htp" \
@@ -165,6 +165,11 @@ EOF
     -I "$GGML_DIR/include" \
     "$HERE/test-gdn-hmx-chunked-sim.c" -lhexagon -lm \
     -o "$TMP/test-gdn-hmx-chunked-sim"
+
+if "$HBIN/hexagon-llvm-objdump" -d "$TMP/test-gdn-hmx-chunked-sim" | grep -q "#0x5082"; then
+    echo "ERROR: raw qf16 #0x5082 splat found in test-gdn-hmx-chunked-sim on ${ARCH}" >&2
+    exit 1
+fi
 
 "$HBIN/hexagon-sim" "-m${ARCH}" "$TMP/test-gdn-hmx-chunked-sim" 2>&1 | tee "$TMP/sim.out"
 if grep -q "^FAIL" "$TMP/sim.out" || ! grep -q "^PASS: test-gdn-hmx-chunked-sim" "$TMP/sim.out"; then
