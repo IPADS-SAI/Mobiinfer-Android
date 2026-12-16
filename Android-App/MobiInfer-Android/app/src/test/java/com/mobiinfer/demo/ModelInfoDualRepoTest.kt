@@ -154,4 +154,25 @@ class ModelInfoDualRepoTest {
             }
         }
     }
+
+    @Test
+    fun llmModelListOrderMatchesQwen4Qwen35MiniCpmSageQwen3() {
+        val llmIds = ModelInfo.AVAILABLE_MODELS.filter { !it.isImage }.map { it.id }
+        assertEquals(
+            listOf(
+                "qwen4-35b-a3b-q2k",
+                "qwen4-35b-a3b",
+                "qwen4-35b-a3b-q40",
+                "qwen35-35b-a3b-q2k",
+                "qwen35-35b-a3b-q3km",
+                "qwen35-35b-a3b",
+                "q2k-full",
+                "minicpm-v-4_7",
+                "sage-a1.5",
+                "qwen3-30b-a3b",
+                "qwen3-vl-4b-instruct",
+            ),
+            llmIds
+        )
+    }
 }
