@@ -362,6 +362,110 @@ void test_min_draft_zero_periodic_probe_recovery() {
     }
 }
 
+void test_cold_step0_no_poisoning_and_header_to_table_recovery() {
+    common_speculative_io_adaptive_config cfg{};
+
+    // Case 1: W=96 cold-start header -> warm high-acceptance table (cap=5 & cap=6).
+    for (int32_t k_cap : { 5, 6 }) {
+        common_speculative_io_adaptive_state st{};
+        st.reset();
+
+        const int32_t header_acc[] = { 1, 1, 2, 2 };
+        const int32_t body_acc[]   = { 6, 6, 5, 6, 6, 4, 6, 6 };
+        int32_t min_k = k_cap;
+        int32_t k_last = 0;
+
+        for (int step = 0; step < 36; ++step) {
+            const int32_t k = st.plan_k(cfg, /*caller=*/k_cap, /*W=*/96, /*max_rows=*/8);
+            min_k = std::min(min_k, k);
+            k_last = k;
+
+            const int32_t kv = (step == 0) ? std::min<int32_t>(k, 4)
+                             : (step < 3)  ? std::min<int32_t>(k, 3)
+                                           : k;
+            const int32_t na = std::min(kv, step < 4 ? header_acc[step] : body_acc[(step - 4) % 8]);
+            common_speculative_io_adaptive_observation obs{};
+            obs.k_verified      = kv;
+            obs.n_accepted      = na;
+            obs.window_width    = 96;
+            obs.window_max_rows = 8;
+            if (step == 0) {
+                // Severe cold-window burst right after prefill: 50% miss rate, 208ms I/O, 400ms total.
+                obs.d_unique = 933;
+                obs.d_miss   = 466;
+                obs.d_io_ms  = 208.0f;
+                obs.step_ms  = 400.2f;
+            } else {
+                const float m1 = (step == 1) ? 40.0f : ((step == 2) ? 25.0f : 16.0f);
+                const float tm = (step == 1) ? 0.39f : 0.31f;
+                const float m  = static_cast<float>(kv + 1);
+                const float misses = m1 * std::pow(m, 0.85f);
+                obs.d_miss   = static_cast<int64_t>(std::lround(misses));
+                obs.d_unique = std::max<int64_t>(obs.d_miss + 8, static_cast<int64_t>(std::lround(320.0f * std::pow(m, 0.65f))));
+                obs.d_io_ms  = misses * tm;
+                obs.step_ms  = 82.0f * (1.0f + 0.05f * static_cast<float>(kv) + 0.12f) + obs.d_io_ms;
+            }
+            st.observe(cfg, obs, k_cap);
+        }
+
+        CHECK_MSG(st.obs_comp_ms_ema[4] < 160.0f,
+                  "Step-0 cold I/O spike must not poison obs_comp_ms_ema[4], got " +
+                  std::to_string(st.obs_comp_ms_ema[4]));
+        CHECK_MSG(st.predict_step_ms(cfg, k_cap) < 175.0f,
+                  "Warm predict_step_ms(k_cap) must reflect warm cache, got " +
+                  std::to_string(st.predict_step_ms(cfg, k_cap)));
+        CHECK_MSG(min_k >= k_cap - 1,
+                  "Cold header must not collapse k by >1 step, got min_k=" + std::to_string(min_k));
+        CHECK_MSG(k_last == k_cap,
+                  "Warm high-acceptance body must recover full k_cap=" + std::to_string(k_cap) +
+                  ", got " + std::to_string(k_last));
+        CHECK_MSG(st.stats.avg_k_planned() >= static_cast<double>(k_cap) - 0.30,
+                  "Expected high avg_k near k_cap, got " + std::to_string(st.stats.avg_k_planned()));
+    }
+}
+
+void test_asymmetric_expansion_hysteresis_recovery() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Seed warm state at k_cur = 4 with k_cap = 5 on W = 56 and high acceptance (~85%),
+    // where k=5 beats k=4 by ~2.5-3.5% (between expand_hysteresis=0.02 and hysteresis=0.04).
+    st.k_cur = 4;
+    for (int step = 0; step < 20; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/5, /*W=*/56, /*max_rows=*/8);
+        const int32_t a = (step % 6 == 5) ? std::max<int32_t>(0, k - 1) : k;
+        const auto obs = make_step_obs(k, a, 31.0f, 0.25f, 90.0f, 0.87f, 56, 8);
+        st.observe(cfg, obs, 5);
+    }
+    CHECK_MSG(st.k_cur == 5,
+              "Asymmetric expansion hysteresis must allow 4->5 recovery at high acceptance, got k=" +
+              std::to_string(st.k_cur));
+    CHECK(st.stats.n_expansions >= 1);
+}
+
+void test_persistently_cold_low_ram_initializes_on_step1() {
+    common_speculative_io_adaptive_config cfg{};
+    common_speculative_io_adaptive_state  st{};
+    st.reset();
+
+    // Even when every single step has mr = 0.50 > 0.35 (persistently cold low-RAM window),
+    // step 1 must initialize has_io_sample=true and low-acceptance prose must still contract to k=1.
+    const int32_t acc_pattern[] = { 1, 0, 1, 0, 1, 0 };
+    int32_t k_last = 0;
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/4, /*W=*/24, /*max_rows=*/5);
+        const auto obs = make_step_obs(k, std::min(k, acc_pattern[step % 6]), 70.0f, 0.90f, 70.0f, 0.50f, 24, 5);
+        st.observe(cfg, obs, 4);
+        if (step == 1) {
+            CHECK(st.has_io_sample);
+        }
+        k_last = k;
+    }
+    CHECK_MSG(k_last == 1,
+              "Persistently cold low-RAM prose must still contract to k=1, got k=" + std::to_string(k_last));
+}
+
 void test_env_parsing_and_c_api_null_safety() {
     {
         ScopedEnvVar e1("LLAMA_SPEC_IO_ADAPTIVE", "0");
@@ -400,6 +504,9 @@ int main() {
     test_hysteresis_and_sanitization();
     test_non_monotonic_kernel_valley_escape();
     test_min_draft_zero_periodic_probe_recovery();
+    test_cold_step0_no_poisoning_and_header_to_table_recovery();
+    test_asymmetric_expansion_hysteresis_recovery();
+    test_persistently_cold_low_ram_initializes_on_step1();
     test_env_parsing_and_c_api_null_safety();
 
     std::printf("test-spec-io-adaptive: %d passed, %d failed\n", g_pass, g_fail);
