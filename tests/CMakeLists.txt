@@ -500,6 +500,15 @@ target_compile_features(test-moe-profile PRIVATE cxx_std_17)
 llama_test(test-moe-profile)
 set_tests_properties(test-moe-profile PROPERTIES TIMEOUT 30)
 
+find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+if (Python3_Interpreter_FOUND)
+    llama_test_cmd("${Python3_EXECUTABLE}" NAME test-moe-profile-generator
+        ARGS "${CMAKE_CURRENT_SOURCE_DIR}/test-moe-profile-generator.py")
+    set_tests_properties(test-moe-profile-generator PROPERTIES
+        TIMEOUT 30
+        ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_BIN=$<TARGET_FILE:test-moe-profile>")
+endif()
+
 # Pure graph-side MoE routing topology & execution-path priority tests.
 add_executable(test-moe-route test-moe-route.cpp)
 target_include_directories(test-moe-route PRIVATE ${PROJECT_SOURCE_DIR}/src)
