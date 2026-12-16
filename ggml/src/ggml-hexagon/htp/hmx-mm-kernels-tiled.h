@@ -784,27 +784,108 @@ static void dequantize_tiled_weight_to_fp16_task_q3_k(
 }
 
 static void dequantize_compact_q3_k_to_fp16_task(
-        const tiled_dequantize_state_t * state, uint32_t start_group, uint32_t end_group) {
-    const HVX_Vector mask_03 = Q6_Vb_vsplat_R(0x03);
-    const HVX_Vector vlut_cvt = hvx_vmem(q3_k_to_fp16_lut);
+        const tiled_dequantize_state_t * restrict state, uint32_t start_group, uint32_t end_group) {
+    if (start_group >= end_group) {
+        return;
+    }
+
+    const HVX_Vector     mask_03    = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector     vlut_cvt   = hvx_vmem(q3_k_to_fp16_lut);
     const HVX_VectorPred first_half = Q6_Q_vsetq_R(64);
-    const size_t slab_bytes = state->row_stride * HTP_MM_HMX_TILE_N_COLS;
+    const size_t         slab_bytes = state->row_stride * HTP_MM_HMX_TILE_N_COLS;
 
     for (uint32_t i = start_group; i < end_group; ++i) {
-        const uint32_t first_tile = i * 8;
-        const uint32_t slab = fastdiv(first_tile, &state->n_k_tiles_div);
-        const uint32_t group_in_slab = (first_tile - slab * state->n_k_tiles) / 8;
-        const uint8_t * group = state->src + slab * slab_bytes + group_in_slab * HTP_Q3K_COMPACT_GROUP_BYTES;
+        const uint32_t  first_tile    = i * 8;
+        const uint32_t  slab          = fastdiv(first_tile, &state->n_k_tiles_div);
+        const uint32_t  group_in_slab = (first_tile - slab * state->n_k_tiles) / 8;
+        const uint8_t * group         = state->src + slab * slab_bytes + group_in_slab * HTP_Q3K_COMPACT_GROUP_BYTES;
 
         HVX_Vector v_d, v_low0, v_low1, v_high;
         q3_k_compact_load_scales(group, first_half, &v_d, &v_low0, &v_low1, &v_high);
-        __fp16 * dst = state->dst + first_tile * HTP_MM_HMX_TILE_N_ELMS;
+        HVX_Vector * restrict dst = (HVX_Vector *) (state->dst + (size_t) first_tile * HTP_MM_HMX_TILE_N_ELMS);
 
-        for (int kt = 0; kt < 8; ++kt) {
-            const uint8_t * tile = group + kt * (HTP_Q3K_COMPACT_QUANTS_BYTES / 8);
-            const HVX_Vector v_D = q3_k_compact_scales((kt & 2) ? v_low1 : v_low0, v_high, v_d, kt);
-            dequantize_q3_k_tile_fp16(dst + kt * HTP_MM_HMX_TILE_N_ELMS,
-                                    hvx_vmemu(tile), hvx_vmemu(tile + 128), hvx_vmemu(tile + 256), v_D, mask_03, vlut_cvt);
+        if (((uintptr_t) group & 127u) == 0u) {
+            const HVX_Vector * vp = (const HVX_Vector *) group;
+            HVX_Vector         v_q1  = vp[1];
+            HVX_Vector         v_neg = vp[2];
+            HVX_Vector         v_D   = q3_k_compact_scales(v_low0, v_high, v_d, 0);
+            HVX_VectorPair     vp_sc = Q6_W_vshuff_VVR(v_D, v_D, -2);
+            HVX_Vector         sc0   = Q6_V_lo_W(vp_sc);
+            HVX_Vector         sc1   = Q6_V_hi_W(vp_sc);
+            HVX_VectorPair     p0, p1, p2, p3;
+            hmx_dq_q3_k_unpack_4g(vp[0], 0, v_neg, mask_03, vlut_cvt, &p0, &p1, &p2, &p3);
+
+            for (int kt = 0; kt < 7; ++kt) {
+                HVX_VectorPair q0, q1, q2, q3;
+                hmx_dq_q3_k_unpack_4g(v_q1, 4, v_neg, mask_03, vlut_cvt, &q0, &q1, &q2, &q3);
+                hmx_dq_staged_fp16_scale_store_8v(dst, sc0, p0, p1, p2, p3);
+
+                const int nkt = kt + 1;
+                vp += 3;
+                HVX_Vector     nv_D = q3_k_compact_scales((nkt & 2) ? v_low1 : v_low0, v_high, v_d, nkt);
+                HVX_VectorPair nvp  = Q6_W_vshuff_VVR(nv_D, nv_D, -2);
+                v_q1  = vp[1];
+                v_neg = vp[2];
+                hmx_dq_q3_k_unpack_4g(vp[0], 0, v_neg, mask_03, vlut_cvt, &p0, &p1, &p2, &p3);
+                hmx_dq_staged_fp16_scale_store_8v(dst + 8, sc1, q0, q1, q2, q3);
+
+                sc0 = Q6_V_lo_W(nvp);
+                sc1 = Q6_V_hi_W(nvp);
+                dst += 16;
+            }
+
+            HVX_VectorPair q0, q1, q2, q3;
+            hmx_dq_q3_k_unpack_4g(v_q1, 4, v_neg, mask_03, vlut_cvt, &q0, &q1, &q2, &q3);
+            hmx_dq_staged_fp16_scale_store_8v(dst, sc0, p0, p1, p2, p3);
+            hmx_dq_staged_fp16_scale_store_8v(dst + 8, sc1, q0, q1, q2, q3);
+        } else if (group_in_slab > 0u && ((uintptr_t) group & 127u) == 64u) {
+            const HVX_Vector * vp = (const HVX_Vector *) (group - 64);
+            HVX_Vector         w0 = vp[0], w1 = vp[1], w2 = vp[2], w3 = vp[3];
+            HVX_Vector         v_q0  = Q6_V_valign_VVR(w1, w0, 64);
+            HVX_Vector         v_q1  = Q6_V_valign_VVR(w2, w1, 64);
+            HVX_Vector         v_neg = Q6_V_valign_VVR(w3, w2, 64);
+            HVX_Vector         prev  = w3;
+            HVX_Vector         v_D   = q3_k_compact_scales(v_low0, v_high, v_d, 0);
+            HVX_VectorPair     vp_sc = Q6_W_vshuff_VVR(v_D, v_D, -2);
+            HVX_Vector         sc0   = Q6_V_lo_W(vp_sc);
+            HVX_Vector         sc1   = Q6_V_hi_W(vp_sc);
+            HVX_VectorPair     p0, p1, p2, p3;
+            hmx_dq_q3_k_unpack_4g(v_q0, 0, v_neg, mask_03, vlut_cvt, &p0, &p1, &p2, &p3);
+
+            for (int kt = 0; kt < 7; ++kt) {
+                HVX_VectorPair q0, q1, q2, q3;
+                hmx_dq_q3_k_unpack_4g(v_q1, 4, v_neg, mask_03, vlut_cvt, &q0, &q1, &q2, &q3);
+                hmx_dq_staged_fp16_scale_store_8v(dst, sc0, p0, p1, p2, p3);
+
+                const int nkt = kt + 1;
+                vp += 3;
+                w1 = vp[1]; w2 = vp[2]; w3 = vp[3];
+                v_q0  = Q6_V_valign_VVR(w1, prev, 64);
+                v_q1  = Q6_V_valign_VVR(w2, w1, 64);
+                v_neg = Q6_V_valign_VVR(w3, w2, 64);
+                prev  = w3;
+                HVX_Vector     nv_D = q3_k_compact_scales((nkt & 2) ? v_low1 : v_low0, v_high, v_d, nkt);
+                HVX_VectorPair nvp  = Q6_W_vshuff_VVR(nv_D, nv_D, -2);
+                hmx_dq_q3_k_unpack_4g(v_q0, 0, v_neg, mask_03, vlut_cvt, &p0, &p1, &p2, &p3);
+                hmx_dq_staged_fp16_scale_store_8v(dst + 8, sc1, q0, q1, q2, q3);
+
+                sc0 = Q6_V_lo_W(nvp);
+                sc1 = Q6_V_hi_W(nvp);
+                dst += 16;
+            }
+
+            HVX_VectorPair q0, q1, q2, q3;
+            hmx_dq_q3_k_unpack_4g(v_q1, 4, v_neg, mask_03, vlut_cvt, &q0, &q1, &q2, &q3);
+            hmx_dq_staged_fp16_scale_store_8v(dst, sc0, p0, p1, p2, p3);
+            hmx_dq_staged_fp16_scale_store_8v(dst + 8, sc1, q0, q1, q2, q3);
+        } else {
+            for (int kt = 0; kt < 8; ++kt) {
+                const uint8_t * tile = group + kt * (HTP_Q3K_COMPACT_QUANTS_BYTES / 8);
+                const HVX_Vector v_D = q3_k_compact_scales((kt & 2) ? v_low1 : v_low0, v_high, v_d, kt);
+                dequantize_q3_k_tile_fp16((__fp16 *) (dst + kt * 16),
+                                          hvx_vmemu(tile), hvx_vmemu(tile + 128), hvx_vmemu(tile + 256),
+                                          v_D, mask_03, vlut_cvt);
+            }
         }
     }
 }

@@ -2770,7 +2770,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x1   = tiled_vec_dot_q4_0_32x1;
             mmctx->vec_dot_32x2   = tiled_vec_dot_q4_0_32x2;
             mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q4_0_32x4 : NULL;
-            mmctx->use_32x4_for_3 = enable_32x4;
+            mmctx->use_32x4_for_3 = false;
             return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
