@@ -167,6 +167,7 @@ public:
         uint64_t qsa_cache_misses    = 0;
         uint64_t qsa_cache_bytes     = 0; // live RAM bytes currently occupied by QSA hot-block LRU cache
         uint64_t qsa_cache_evictions = 0;
+        uint64_t fdatasync_calls     = 0; // buffered->O_DIRECT flush barriers (0 on pure aligned O_DIRECT path)
     };
 
     explicit llama_qwen4_kv_streamer(const config & cfg);

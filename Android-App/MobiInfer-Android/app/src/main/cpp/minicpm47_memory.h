@@ -595,10 +595,12 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         const int64_t base_4k_f16_kv = 4096LL * moe_kv_bytes_per_token(probe, /*target_q8_0=*/false);
         // Under on-demand paged KV + elastic chunk_paging, cold start allocates only initial pages
         // and elastic expert chunks yield RAM dynamically as KV grows. Reserve a 32K working-set
-        // ceiling up to 128K, and a 256K streaming working-set ceiling (~1.13 GiB) at >128K so
-        // 16 GB devices keep a healthy decode window while retaining enough shrinkable chunks
-        // to absorb the full 4.52 GiB 1M streaming KV+idx footprint.
-        const int64_t elastic_ctx_cap = streaming_kv ? 262144LL : 32768LL;
+        // ceiling up to 128K, 256K (~1.13 GiB) at 256K, and 384K + 96 MiB QSA LRU (~1.82 GiB) at
+        // 512K-1M so 16 GB devices keep >= 2.0-2.5 GiB MemAvailable headroom above OEM low-memory
+        // watchers (e.g. ColorOS LOWMEM_WATCHER_EVENT) while preserving healthy K=4 decode windows.
+        const int64_t elastic_ctx_cap = streaming_kv
+            ? (probe.context_size >= 524288 ? 393216LL : 262144LL)
+            : 32768LL;
         const int64_t budgeted_ctx = (probe.kv_paged && probe.chunk_paging)
             ? std::min<int64_t>(probe.context_size, elastic_ctx_cap)
             : (int64_t) probe.context_size;
@@ -609,7 +611,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
                 : std::min<int64_t>(budgeted_ctx, 32768LL);
             target_kv += draft_ctx * (5LL * 2048LL);
         }
-        const int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
+        int64_t extra_kv_bytes = std::max<int64_t>(0, target_kv - base_4k_f16_kv);
+        if (streaming_kv && probe.kv_paged && probe.chunk_paging) {
+            // Account for auto-enabled 96 MiB QSA Hot-Block RAM LRU cache in streaming mode.
+            extra_kv_bytes += 96LL * kMiB;
+        }
         // Attention KQ mask ([n_kv, ubatch] F16) plus Qwen4 QSA F32 mask/score working tensors
         // live inside the sched compute buffer. With adaptive ubatch capping (n_kv * u <= 16M
         // for QSA; u <= 256 above 64K for non-QSA) and token-sliced QSA top-k at >128K

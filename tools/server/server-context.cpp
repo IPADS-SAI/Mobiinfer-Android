@@ -3207,7 +3207,11 @@ private:
             const int64_t checkpoint_tokens = slot.prompt.n_tokens();
             const bool checkpoint_spacing = slot.prompt.checkpoints.empty() ||
                 checkpoint_tokens >= slot.prompt.checkpoints.back().n_tokens + decode_checkpoint_step;
-            if (decode_checkpoint_step > 0 && params_base.n_ctx_checkpoints > 0 &&
+            const bool streaming_ultra_long =
+                llama_n_ctx(ctx_tgt) > 131072u ||
+                llama_context_get_pressure_stats(ctx_tgt).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING;
+            if (!streaming_ultra_long &&
+                decode_checkpoint_step > 0 && params_base.n_ctx_checkpoints > 0 &&
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                 slot.task->params.cache_prompt && !slot.prompt.tokens.has_mtmd &&
                 slot.spec_draft.empty() && slot.n_decoded >= decode_checkpoint_step && checkpoint_spacing) {
@@ -3983,8 +3987,12 @@ private:
                         do_checkpoint = false;
                     }
 
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
+                    // do not checkpoint after mtmd chunks or during ultra-long / streaming KV offload
+                    // (serializing multi-hundred-MiB KV/indexer checkpoints risks LMK/OOM at 256K-1M)
+                    const bool streaming_ultra_long =
+                        llama_n_ctx(ctx_tgt) > 131072u ||
+                        llama_context_get_pressure_stats(ctx_tgt).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING;
+                    do_checkpoint = do_checkpoint && !has_mtmd && !streaming_ultra_long;
 
                     // no need to create checkpoints that are too close together
                     do_checkpoint = do_checkpoint && (slot.prompt.checkpoints.empty() || n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);

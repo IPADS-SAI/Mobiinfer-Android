@@ -1703,9 +1703,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         p.prefill_short_batch = benchmark_ubatch / 2;
     }
     p.n_ctx_checkpoints = cfg_ctx_checkpoints;
-    if (probe.low_ram_slimming) {
-        // Avoid retaining 63-140 MiB of serialized GDN recurrent state in the server
-        // prompt cache or per-slot context checkpoints under tight 4-7.5 GB budgets.
+    if (probe.low_ram_slimming || probe.kv_streaming) {
+        // Avoid retaining 63-400+ MiB of serialized GDN/KV state in the server
+        // prompt cache or per-slot context checkpoints under tight budgets or
+        // ultra-long (>128K) streaming KV contexts.
         p.cache_ram_mib = 0;
         if (!config_had_ctx_checkpoints) {
             p.n_ctx_checkpoints = 0;
@@ -1905,6 +1906,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
         if (impl->ready && !std::getenv("LLAMA_MOE_PF_PROBATION")) {
             env.set("LLAMA_MOE_PF_PROBATION", "1");
+        }
+        if (probe.kv_streaming) {
+            // Keep MemAvailable comfortably above OEM low-memory watchers (e.g. ColorOS
+            // LOWMEM_WATCHER_EVENT ~1.3 GiB) by shrinking elastic MoE chunks proactively
+            // as 256K-1M KV+indexer pages grow.
+            if (!std::getenv("LLAMA_MOE_CHUNK_SHRINK_LOW_MB")) {
+                env.set_int("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", 1600);
+            }
+            if (!std::getenv("LLAMA_MOE_CHUNK_GROW_HIGH_MB")) {
+                env.set_int("LLAMA_MOE_CHUNK_GROW_HIGH_MB", 2400);
+            }
         }
         if (!std::getenv("LLAMA_MOE_CHUNK_EVICT_WEIGHTS")) {
             if (qwen4) {

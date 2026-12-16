@@ -866,9 +866,12 @@ static void test_qwen4_1m_streaming_kv() {
         CHECK(plan_q2.ubatch == 1024 && plan_q2.elastic_compute_cap == 256 && plan_q2.chunk.k == 4,
               "Qwen4 Q2_K 16G elastic %dK keeps u1024/ec256/K=4 (got u=%d ec=%d K=%d)",
               ctx / 1024, plan_q2.ubatch, plan_q2.elastic_compute_cap, plan_q2.chunk.k);
-        CHECK(plan_q2.total_slots >= 140 && plan_q2.estimated_bytes <= 10200LL * kDecMB,
-              "Qwen4 Q2_K 16G elastic %dK healthy W=%d est=%.2f GB",
-              ctx / 1024, plan_q2.total_slots, plan_q2.estimated_bytes / 1e9);
+        // 512K-1M reserves 384K + 96 MiB QSA LRU headroom so 16 GB devices stay above OEM low-memory
+        // watchers (e.g. ColorOS LOWMEM_WATCHER_EVENT) while keeping healthy K=4 decode windows.
+        const int min_q2_w = (ctx >= 524288) ? 116 : 132;
+        CHECK(plan_q2.total_slots >= min_q2_w && plan_q2.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen4 Q2_K 16G elastic %dK healthy W=%d (min=%d) est=%.2f GB",
+              ctx / 1024, plan_q2.total_slots, min_q2_w, plan_q2.estimated_bytes / 1e9);
 
         auto p_q3 = make_qwen4_q3k(10200, 16, /*elastic=*/true);
         p_q3.context_size = ctx;
@@ -877,10 +880,23 @@ static void test_qwen4_1m_streaming_kv() {
         p_q3.kv_streaming = true;
         p_q3.draft_swa = true;
         const auto plan_q3 = moe_plan_memory(p_q3);
-        CHECK(plan_q3.kv_streaming && plan_q3.chunk.k == 4 && plan_q3.total_slots >= 72 &&
+        const int min_q3_w = (ctx >= 524288) ? 56 : 68;
+        CHECK(plan_q3.kv_streaming && plan_q3.chunk.k == 4 && plan_q3.total_slots >= min_q3_w &&
               plan_q3.estimated_bytes <= 10200LL * kDecMB,
-              "Qwen4 Q3_K 16G elastic %dK healthy K=%d W=%d est=%.2f GB",
-              ctx / 1024, plan_q3.chunk.k, plan_q3.total_slots, plan_q3.estimated_bytes / 1e9);
+              "Qwen4 Q3_K 16G elastic %dK healthy K=%d W=%d (min=%d) est=%.2f GB",
+              ctx / 1024, plan_q3.chunk.k, plan_q3.total_slots, min_q3_w, plan_q3.estimated_bytes / 1e9);
+    }
+
+    // 3b. 512K/1M elastic streaming reserves strictly more extra_ctx headroom than 256K
+    {
+        auto p256 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+        p256.context_size = 262144; p256.kv_q8_0 = true; p256.kv_paged = true; p256.kv_streaming = true; p256.draft_swa = true;
+        auto p1m = p256; p1m.context_size = 1048576;
+        const auto pl256 = moe_plan_memory(p256);
+        const auto pl1m  = moe_plan_memory(p1m);
+        CHECK(pl1m.extra_ctx_bytes >= pl256.extra_ctx_bytes + 500LL * kMiB,
+              "1M elastic streaming reserves >= 500 MiB extra headroom over 256K (256K=%.1f MiB, 1M=%.1f MiB)",
+              pl256.extra_ctx_bytes / (double) kMiB, pl1m.extra_ctx_bytes / (double) kMiB);
     }
 
     // 4. Elastic 12 GB Qwen4 Q2_K @ 256K fits cleanly within 8.5 GB with K=4 chunks
