@@ -6,6 +6,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "q4-diag.h"
 #include "q4-trace.h"
 #include "sampling.h"
@@ -1199,7 +1200,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = mparams.moe_experts_path && params.moe_catalog
+        ? llama_model_load_with_experts(params.model.path.c_str(), mparams, params.moe_catalog)
+        : llama_model_load_from_file(params.model.path.c_str(), mparams);
     if (model == NULL) {
         return;
     }

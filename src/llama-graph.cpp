@@ -5,6 +5,8 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-moe-slot.h"
+#include "llama-moe-route.h"
+#include "llama-moe-env.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -14,6 +16,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -736,7 +739,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // A hybrid model with no recurrent layers has no consumer for this input.
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1185,11 +1189,21 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 }
 
 bool llm_graph_context::use_moe_decode_window(const ggml_tensor * cur) const {
-    if (!moe_slots || moe_slots->decode_window() <= 0) {
+    if (!moe_slots) {
         return false;
     }
     const int64_t n_rows = cur ? cur->ne[1] : n_tokens;
-    return n_rows <= moe_slots->window_max_rows();
+    return llama_moe::route::is_decode_window(
+        n_rows, moe_slots->decode_window(), moe_slots->window_max_rows());
+}
+
+llama_moe_routed_views llm_graph_context::moe_routed_views(
+        const llama_model & model, int il, const ggml_tensor * cur) const {
+    const bool decode = use_moe_decode_window(cur);
+    if (moe_slots && moe_slots->uses_layer(il)) {
+        return moe_slots->routed_views(il, decode);
+    }
+    return model.moe_routed_views(model.layers[il], decode);
 }
 
 ggml_tensor * llm_graph_context::build_cvec(
@@ -1232,10 +1246,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
-          ggml_tensor * ids) const {
+          ggml_tensor * ids,
+          ggml_tensor * lora_ids,
+          const char * lora_name) const {
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
+    ggml_tensor * ab_ids = lora_ids ? lora_ids : ids;
     for (const auto & lora : *loras) {
-        llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+        llama_adapter_lora_weight * lw = lora_name
+            ? lora.first->get_weight(lora_name)
+            : lora.first->get_weight(w);
         if (lw == nullptr) {
             continue;
         }
@@ -1246,8 +1265,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
         ggml_tensor * ab_cur = ggml_mul_mat_id(
                 ctx0, lw->b,
-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
-                ids
+                ggml_mul_mat_id(ctx0, lw->a, cur, ab_ids),
+                ab_ids
                 );
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
@@ -1541,111 +1560,91 @@ ggml_tensor * llm_graph_context::build_ffn(
 // back-to-back before TOP_K so HTP fuse_mul_mat_nx merges all router projections
 // into a single MUL_MAT_NX op, returning the precomputed current-layer logits.
 ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp) {
-    ggml_tensor * lookahead_next = nullptr;
-    ggml_tensor * cur_logits     = nullptr;
+    if (!moe_slots || !moe_slots->uses_layer(il)) return nullptr;
+    struct {
+        ggml_tensor * current = nullptr;
+        ggml_tensor * predictions = nullptr;
+        llama_moe::route::prediction_blocks blocks;
+    } projections;
+    auto project_current = [&]() {
+        projections.current = build_lora_mm(cur_gate_inp, router_input);
+        cb(projections.current, "ffn_moe_logits", il);
+        ggml_build_forward_expand(gf, projections.current);
+    };
+
+    const int64_t look_rows = router_input ? router_input->ne[1] : (int64_t) ubatch.n_tokens;
     const bool cur_layer_dsp_fastpath =
-        moe_slots && (moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
-                      moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
-    if (!cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
-        ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
+        look_rows > 0 &&
+        (moe_slots->layer_dsp_slot_table(il, (int) look_rows) != nullptr ||
+         moe_slots->layer_dsp_stage2_eligible(il, (int) look_rows));
+    const int64_t max_look_rows = (int64_t) moe_slots->lookahead_prefetch_max_rows();
+    if (!cur_layer_dsp_fastpath && moe_slots->lookahead_prefetch_enabled() &&
+        look_rows > 0 && look_rows <= max_look_rows) {
         const bool use_momentum =
             moe_slots->lookahead_momentum_enabled() &&
             cur_gate_inp != nullptr &&
             model.hparams.n_expert > 0 &&
             router_input != nullptr &&
             router_input->ne[1] == (int64_t) ubatch.n_tokens;
-        const int horizon = moe_slots->lookahead_horizon();
-        bool all_targets_fastpath = true;
-        std::vector<ggml_tensor *> pf_weights;
-        pf_weights.reserve((size_t) horizon);
-        for (int k = 1; k <= horizon && il + k < end_layer; ++k) {
-            if (model.layers[il + k].ffn_gate_inp == nullptr) {
-                break;
+        const auto & route_targets = moe_slots->lookahead_targets(il);
+        projections.blocks = route_targets.select([&](int target) {
+            const auto * gate = model.layers[target].ffn_gate_inp;
+            return target < end_layer && router_input && gate && gate->ne[0] == router_input->ne[0] &&
+                   gate->ne[1] == model.hparams.n_expert &&
+                   !moe_slots->layer_dsp_slot_table(target, (int) look_rows) &&
+                   !moe_slots->layer_dsp_stage2_eligible(target, (int) look_rows);
+        });
+        if (projections.blocks.count) {
+            if (cur_gate_inp) project_current();
+            ggml_tensor * pf_logits[llama_moe::route::max_lookahead_horizon];
+            for (int i = 0; i < projections.blocks.count; ++i) {
+                const int target = route_targets.layers[projections.blocks.ordinal[i]];
+                pf_logits[i] = build_lora_mm(model.layers[target].ffn_gate_inp, router_input);
+                cb(pf_logits[i], "prefetch_router_logits", il);
+                ggml_build_forward_expand(gf, pf_logits[i]);
             }
-            if (moe_slots->layer_dsp_slot_table(il + k, (int) ubatch.n_tokens) == nullptr &&
-                !moe_slots->layer_dsp_stage2_eligible(il + k, (int) ubatch.n_tokens)) {
-                all_targets_fastpath = false;
-            }
-            pf_weights.push_back(model.layers[il + k].ffn_gate_inp);
-        }
-        if (all_targets_fastpath) {
-            pf_weights.clear();
-        }
-        if (!pf_weights.empty()) {
-            if (cur_gate_inp != nullptr) {
-                cur_logits = build_lora_mm(cur_gate_inp, router_input);
-                cb(cur_logits, "ffn_moe_logits", il);
-                ggml_build_forward_expand(gf, cur_logits);
-            }
-            std::vector<ggml_tensor *> pf_logits;
-            pf_logits.reserve(pf_weights.size());
-            for (ggml_tensor * w : pf_weights) {
-                ggml_tensor * prefetch_router_logits = build_lora_mm(w, router_input);
-                cb(prefetch_router_logits, "prefetch_router_logits", il);
-                ggml_build_forward_expand(gf, prefetch_router_logits);
-                pf_logits.push_back(prefetch_router_logits);
-            }
-            if (use_momentum) {
-                // Skip HTP TOP_K ops: pass raw F32 [cur_logits, pf_logits...] concatenated
-                // along dim 1 ([n_expert, M * (1 + H)]) to CPU residual-momentum top-K
-                // while keeping the fused MUL_MAT_NX router projection intact.
-                lookahead_next = cur_logits;
-                for (ggml_tensor * pf : pf_logits) {
-                    lookahead_next = ggml_concat(ctx0, lookahead_next, pf, 1);
-                    cb(lookahead_next, "prefetch_logits_cat", il);
-                    ggml_build_forward_expand(gf, lookahead_next);
+            // Keep all projections consecutive for HTP. Momentum consumes
+            // current logits first. Plain top-k has no current block.
+            const int depth = moe_slots->lookahead_prefetch_depth();
+            if (use_momentum) projections.predictions = projections.current;
+            for (int i = 0; i < projections.blocks.count; ++i) {
+                ggml_tensor * block = pf_logits[i];
+                if (!use_momentum) {
+                    block = cur_gate_inp && model.hparams.n_expert == 256 && depth <= 32
+                        ? ggml_top_k(ctx0, block, depth)
+                        : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, block, depth));
+                    cb(block, "prefetch_topk", il);
+                    ggml_build_forward_expand(gf, block);
                 }
-            } else {
-                const int pf_depth = moe_slots->lookahead_prefetch_depth();
-                std::vector<ggml_tensor *> preds;
-                preds.reserve(pf_logits.size());
-                for (ggml_tensor * prefetch_router_logits : pf_logits) {
-                    ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
-                        ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
-                        : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
-                    cb(top, "prefetch_topk", il);
-                    ggml_build_forward_expand(gf, top);
-                    preds.push_back(top);
+                if (projections.predictions) {
+                    block = ggml_concat(ctx0, projections.predictions, block, use_momentum ? 1 : 0);
+                    if (!use_momentum) block = ggml_cont(ctx0, block);
+                    cb(block, use_momentum ? "prefetch_logits_cat" : "prefetch_topk_cat", il);
+                    ggml_build_forward_expand(gf, block);
                 }
-                lookahead_next = preds[0];
-                for (size_t i = 1; i < preds.size(); ++i) {
-                    lookahead_next = ggml_cont(ctx0, ggml_concat(ctx0, lookahead_next, preds[i], 0));
-                    cb(lookahead_next, "prefetch_topk_cat", il);
-                    ggml_build_forward_expand(gf, lookahead_next);
-                }
+                projections.predictions = block;
             }
         } else if (use_momentum && il > 0) {
-            // Final MoE layer (or layer whose future targets are on DSP fast-path):
-            // pass cur_logits directly (0 extra matmuls, 0 concat, 0 TOP_K) so
-            // delta_z_ring[il] is updated for step t+1's lookahead into layer `il`.
-            cur_logits = build_lora_mm(cur_gate_inp, router_input);
-            cb(cur_logits, "ffn_moe_logits", il);
-            ggml_build_forward_expand(gf, cur_logits);
-            lookahead_next = cur_logits;
+            project_current();
+            projections.predictions = projections.current;
         }
-    } else if (moe_slots && moe_slots->prefill_prefetch_enabled() &&
-               ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
-               il + 1 < end_layer - 1 && model.layers[il + 1].ffn_gate_inp != nullptr) {
-        const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+    } else if (moe_slots->prefill_prefetch_enabled() && look_rows > max_look_rows) {
+        const int target = moe_slots->prefill_target(il);
+        const int pf_all_rows = model.moe_config().prefill_prefetch_all_rows;
         const bool use_all =
-            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows);
-        if (!use_all) {
-            if (cur_gate_inp != nullptr) {
-                cur_logits = build_lora_mm(cur_gate_inp, router_input);
-                cb(cur_logits, "ffn_moe_logits", il);
-                ggml_build_forward_expand(gf, cur_logits);
-            }
+            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) look_rows, pf_all_rows);
+        if (!use_all && target >= 0 && target < end_layer && router_input &&
+                model.layers[target].ffn_gate_inp->ne[0] == router_input->ne[0]) {
+            if (cur_gate_inp) project_current();
             ggml_tensor * prefetch_router_logits =
-                build_lora_mm(model.layers[il + 1].ffn_gate_inp, router_input);
+                build_lora_mm(model.layers[target].ffn_gate_inp, router_input);
             cb(prefetch_router_logits, "prefill_pf_logits", il);
             ggml_build_forward_expand(gf, prefetch_router_logits);
-            const char * env_pf_topk = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
-            const int pf_k_raw = (env_pf_topk && *env_pf_topk && std::atoi(env_pf_topk) > 0)
-                ? std::atoi(env_pf_topk)
-                : (int) model.hparams.n_expert_used + 4;
+            const int configured_topk = model.moe_config().prefill_prefetch_topk;
+            const int pf_k_raw = configured_topk > 0 ? configured_topk : (int) model.hparams.n_expert_used + 4;
             // For short prompts (<128 tokens), avoid rank 9..12 false-positive inflation
             // by keeping exact top-(n_expert_used) per token. Long prompts (>=128) unchanged.
-            const int pf_k_eff = (ubatch.n_tokens < 128 && pf_k_raw > (int) model.hparams.n_expert_used)
+            const int pf_k_eff = (look_rows < 128 && pf_k_raw > (int) model.hparams.n_expert_used)
                 ? (int) model.hparams.n_expert_used
                 : pf_k_raw;
             const int pf_k = std::min<int>((int) model.hparams.n_expert, pf_k_eff);
@@ -1654,13 +1653,687 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                 : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));
             cb(top, "prefill_pf_topk", il);
             ggml_build_forward_expand(gf, top);
-            lookahead_next = top;
+            projections.predictions = top;
         }
     }
-    if (moe_slots) {
-        moe_slots->set_lookahead_pred(lookahead_next);
+    moe_slots->set_lookahead_pred(il, projections.predictions, projections.blocks);
+    return projections.current;
+}
+
+llama_moe::moe_route_result llm_graph_context::build_moe_route(const moe_route_inputs & in) const {
+    const int64_t n_tokens = in.router_input ? in.router_input->ne[1]
+                                            : (in.logits_in ? in.logits_in->ne[1] : 0);
+    const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // llama4 applies sigmoid-ed weights before FFN
+
+    ggml_tensor * logits = nullptr;
+
+    if (in.logits_in == nullptr) {
+        logits = build_lora_mm(in.gate_inp, in.router_input); // [n_expert, n_tokens]
+        cb(logits, "ffn_moe_logits", in.il);
+    } else {
+        logits = in.logits_in;
     }
-    return cur_logits;
+
+    if (in.gate_inp_b) {
+        logits = ggml_add(ctx0, logits, in.gate_inp_b);
+        cb(logits, "ffn_moe_logits_biased", in.il);
+    }
+
+    ggml_tensor * probs = nullptr;
+    switch (in.gating_op) {
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+            {
+                probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
+            } break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+            {
+                probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
+            } break;
+        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+            {
+                probs = logits; // [n_expert, n_tokens]
+            } break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+    cb(probs, "ffn_moe_probs", in.il);
+
+    // add experts selection bias - introduced in DeepSeek V3
+    // leave probs unbiased as it's later used to get expert weights
+    ggml_tensor * selection_probs = probs;
+    if (in.exp_probs_b != nullptr) {
+        selection_probs = ggml_add(ctx0, probs, in.exp_probs_b);
+        cb(selection_probs, "ffn_moe_probs_biased", in.il);
+    }
+
+    // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
+    if (arch == LLM_ARCH_LLAMA4) {
+        selection_probs = logits;
+    }
+
+    if (arch == LLM_ARCH_GROVEMOE) {
+        selection_probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
+        cb(selection_probs, "ffn_moe_probs_biased", in.il);
+    }
+
+    // select top n_group_used expert groups
+    if (hparams.n_expert_groups > 1 && n_tokens > 0) {
+        const int64_t n_exp_per_group = in.n_expert / hparams.n_expert_groups;
+
+        // organize experts into n_expert_groups
+        ggml_tensor * selection_groups = ggml_reshape_3d(ctx0, selection_probs, n_exp_per_group, hparams.n_expert_groups, n_tokens); // [n_exp_per_group, n_expert_groups, n_tokens]
+
+        ggml_tensor * group_scores = ggml_argsort_top_k(ctx0, selection_groups, 2); // [2, n_expert_groups, n_tokens]
+        group_scores = ggml_get_rows(ctx0, ggml_reshape_4d(ctx0, selection_groups, 1, selection_groups->ne[0], selection_groups->ne[1], selection_groups->ne[2]), group_scores); // [1, 2, n_expert_groups, n_tokens]
+
+        // get top n_group_used expert groups
+        group_scores = ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2], group_scores->ne[3])); // [1, n_expert_groups, n_tokens]
+        group_scores = ggml_reshape_2d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2]); // [n_expert_groups, n_tokens]
+
+        ggml_tensor * expert_groups = ggml_argsort_top_k(ctx0, group_scores, hparams.n_group_used); // [n_group_used, n_tokens]
+        cb(expert_groups, "ffn_moe_group_topk", in.il);
+
+        // mask out the other groups
+        selection_probs = ggml_get_rows(ctx0, selection_groups, expert_groups); // [n_exp_per_group, n_group_used, n_tokens]
+        selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups); // [n_exp_per_group, n_expert_groups, n_tokens]
+        selection_probs = ggml_reshape_2d(ctx0, selection_probs, in.n_expert, n_tokens); // [n_expert, n_tokens]
+        cb(selection_probs, "ffn_moe_probs_masked", in.il);
+    }
+
+    // select experts
+    ggml_tensor * selected_experts = nullptr;
+    if (in.n_expert == 256 && in.n_expert_used > 0 && in.n_expert_used <= 16) {
+        selected_experts = ggml_top_k(ctx0, selection_probs, in.n_expert_used); // [n_expert_used, n_tokens]
+        cb(selected_experts, "ffn_moe_topk", in.il);
+    } else {
+        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, in.n_expert_used); // [n_expert_used, n_tokens]
+        cb(selected_experts->src[0], "ffn_moe_argsort", in.il);
+        cb(selected_experts, "ffn_moe_topk", in.il);
+    }
+
+    if (arch == LLM_ARCH_GROVEMOE && in.n_expert != hparams.n_expert) {
+        // TODO: Use scalar div instead when/if implemented
+        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+        probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
+    } else {
+        probs = ggml_reshape_3d(ctx0, probs, 1, in.n_expert, n_tokens);
+    }
+
+    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    cb(weights, "ffn_moe_weights", in.il);
+
+    if (in.gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+        weights = ggml_reshape_2d(ctx0, weights, in.n_expert_used, n_tokens);
+        weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
+        weights = ggml_reshape_3d(ctx0, weights, 1, in.n_expert_used, n_tokens);
+        cb(weights, "ffn_moe_weights_softmax", in.il);
+    }
+
+    if (in.norm_w) {
+        weights = ggml_reshape_2d(ctx0, weights, in.n_expert_used, n_tokens);
+
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        cb(weights_sum, "ffn_moe_weights_sum", in.il);
+
+        // Avoid division by zero, clamp to smallest number representable by F16
+        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+        cb(weights_sum, "ffn_moe_weights_sum_clamped", in.il);
+
+        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+        cb(weights, "ffn_moe_weights_norm", in.il);
+
+        weights = ggml_reshape_3d(ctx0, weights, 1, in.n_expert_used, n_tokens);
+    }
+    if (in.w_scale != 0.0f && in.w_scale != 1.0f) {
+        weights = ggml_scale(ctx0, weights, in.w_scale);
+        cb(weights, "ffn_moe_weights_scaled", in.il);
+    }
+
+    // call early so that topk-moe can be used
+    ggml_build_forward_expand(gf, weights);
+
+    llama_moe::moe_route_result route;
+    route.layer = in.il;
+    route.expert_ids = selected_experts;
+    route.weights = weights;
+    route.n_expert = in.n_expert;
+    route.n_expert_used = in.n_expert_used;
+    route.n_rows = n_tokens;
+    route.n_reduce = std::min<int64_t>(in.n_expert_used, hparams.n_expert_used);
+    route.weight_before_ffn = weight_before_ffn;
+    return route;
+}
+
+llama_moe::moe_weight_bindings llm_graph_context::build_moe_weight_bindings(const llama_moe::moe_weight_tensors & t, int il) const {
+    llama_moe::moe_weight_bindings b;
+    b.up          = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_UP,           t.up);
+    b.gate        = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_GATE,         t.gate);
+    b.down        = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_DOWN,         t.down);
+    b.gate_up     = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_GATE_UP,      t.gate_up);
+    b.up_bias     = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_UP_BIAS,      t.up_bias);
+    b.gate_bias   = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_GATE_BIAS,    t.gate_bias);
+    b.down_bias   = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_DOWN_BIAS,    t.down_bias);
+    b.gate_up_bias= llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_GATE_UP_BIAS, t.gate_up_bias);
+    b.up_scale    = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_UP_SCALE,     t.up_scale);
+    b.gate_scale  = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_GATE_SCALE,   t.gate_scale);
+    b.down_scale  = llama_moe::moe_bind_role(llama_moe::moe_expert_role::MOE_EXPERT_ROLE_DOWN_SCALE,   t.down_scale);
+
+    // Direct weights (including secondary expert banks) retain their own
+    // identity. Only bound views need a lookup in the immutable manifest.
+    if (moe_slots && moe_slots->uses_layer(il) && !loras->empty()) {
+        for (auto * binding : {&b.up, &b.gate, &b.down, &b.gate_up}) {
+            if (binding->tensor) {
+                binding->weight_name = moe_slots->original_weight_name(binding->tensor);
+            }
+        }
+    }
+    return b;
+}
+
+llm_graph_context::moe_projection llm_graph_context::build_moe_up_gate(
+        ggml_tensor * cur,
+        const llama_moe::moe_route_result & route,
+        const llama_moe::moe_weight_bindings & weights,
+        const moe_phase & phase) const {
+    const int il = route.layer;
+    const int64_t n_expert = route.n_expert;
+    const int64_t n_tokens = route.n_rows > 0 ? route.n_rows : cur->ne[1];
+    ggml_tensor * main_ids = phase.ids ? phase.ids : route.expert_ids;
+    ggml_tensor * logical_ids = phase.logical_ids ? phase.logical_ids : route.expert_ids;
+
+    auto emit = [&](ggml_tensor * t, const char * override_name, const char * default_name) {
+        if (!phase.quiet) {
+            cb(t, override_name ? override_name : default_name, il);
+        }
+    };
+
+    if (phase.patch_up || phase.patch_gate) {
+        GGML_ASSERT(phase.patch_up && phase.patch_gate &&
+                    weights.up.tensor && weights.gate.tensor && !weights.gate_up.tensor);
+        // Full prefill bank: phase B patches rows missed by phase A in place.
+        ggml_tensor * up = ggml_mul_mat_id_inplace(ctx0, weights.up.tensor, cur,
+                llama_moe::moe_binding_ids(weights.up, logical_ids, main_ids), phase.patch_up);
+        emit(up, phase.up_cb, "ffn_moe_up");
+        ggml_tensor * gate = ggml_mul_mat_id_inplace(ctx0, weights.gate.tensor, cur,
+                llama_moe::moe_binding_ids(weights.gate, logical_ids, main_ids), phase.patch_gate);
+        emit(gate, phase.gate_cb, "ffn_moe_gate");
+        return { gate, up, nullptr };
+    }
+
+    if (weights.gate_up.tensor) {
+        // merged gate_up path: one mul_mat_id, then split into gate and up views
+        ggml_tensor * gate_up = build_lora_mm_id(
+                weights.gate_up.tensor, cur,
+                llama_moe::moe_binding_ids(weights.gate_up, logical_ids, main_ids),
+                logical_ids,
+                weights.gate_up.weight_name);
+        if (phase.skip_zero) {
+            gate_up->op_params[0] = 1;
+        }
+        emit(gate_up, nullptr, "ffn_moe_gate_up");
+
+        if (weights.gate_up_bias.tensor) {
+            gate_up = ggml_add_id(ctx0, gate_up, weights.gate_up_bias.tensor,
+                    llama_moe::moe_binding_ids(weights.gate_up_bias, logical_ids, main_ids));
+            emit(gate_up, nullptr, "ffn_moe_gate_up_biased");
+        }
+
+        // apply per-expert scale2 to merged gate_up (use up scale since gate and up are fused)
+        if (weights.up_scale.tensor) {
+            ggml_tensor * s = ggml_reshape_3d(ctx0, weights.up_scale.tensor, 1, n_expert, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            s = ggml_get_rows(ctx0, s, llama_moe::moe_binding_ids(weights.up_scale, logical_ids, main_ids));
+            gate_up = ggml_mul(ctx0, gate_up, s);
+            emit(gate_up, nullptr, "ffn_moe_gate_up_scaled");
+        }
+
+        const int64_t n_ff = gate_up->ne[0] / 2;
+        ggml_tensor * gate = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
+                gate_up->nb[1], gate_up->nb[2], 0);
+        emit(gate, phase.gate_cb, "ffn_moe_gate");
+        ggml_tensor * up = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2],
+                gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+        emit(up, phase.up_cb, "ffn_moe_up");
+        return { gate, up, gate_up };
+    }
+
+    auto build_base = [&](const llama_moe::moe_role_binding & w, const char * override_name,
+                          const char * default_name) -> ggml_tensor * {
+        if (!w.tensor) {
+            return nullptr;
+        }
+        ggml_tensor * out = build_lora_mm_id(
+                w.tensor, cur,
+                llama_moe::moe_binding_ids(w, logical_ids, main_ids),
+                logical_ids,
+                w.weight_name);
+        if (phase.skip_zero) {
+            out->op_params[0] = 1;
+        }
+        emit(out, override_name, default_name);
+        return out;
+    };
+
+    auto apply_aux = [&](ggml_tensor * out,
+                         const llama_moe::moe_role_binding & wb,
+                         const llama_moe::moe_role_binding & ws,
+                         const char * bias_cb,
+                         const char * scale_cb) -> ggml_tensor * {
+        if (wb.tensor) {
+            out = ggml_add_id(ctx0, out, wb.tensor,
+                    llama_moe::moe_binding_ids(wb, logical_ids, main_ids));
+            emit(out, nullptr, bias_cb);
+        }
+        if (ws.tensor) {
+            ggml_tensor * s = ggml_reshape_3d(ctx0, ws.tensor, 1, n_expert, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            s = ggml_get_rows(ctx0, s, llama_moe::moe_binding_ids(ws, logical_ids, main_ids));
+            out = ggml_mul(ctx0, out, s);
+            emit(out, nullptr, scale_cb);
+        }
+        return out;
+    };
+
+    if (phase.gate_first) {
+        // Existing prefill phase A orders gate then up.
+        ggml_tensor * gate = build_base(weights.gate, phase.gate_cb, "ffn_moe_gate");
+        ggml_tensor * up   = build_base(weights.up,   phase.up_cb,   "ffn_moe_up");
+        GGML_ASSERT(gate && up);
+        return { gate, up, nullptr };
+    }
+
+    ggml_tensor * up = build_base(weights.up, phase.up_cb, "ffn_moe_up");
+    GGML_ASSERT(up != nullptr);
+    up = apply_aux(up, weights.up_bias, weights.up_scale, "ffn_moe_up_biased", "ffn_moe_up_scaled");
+
+    ggml_tensor * gate = up;
+    if (weights.gate.tensor) {
+        gate = build_base(weights.gate, phase.gate_cb, "ffn_moe_gate");
+    }
+    gate = apply_aux(gate, weights.gate_bias, weights.gate_scale, "ffn_moe_gate_biased", "ffn_moe_gate_scaled");
+
+    return { gate, up, nullptr };
+}
+
+ggml_tensor * llm_graph_context::build_moe_activate_down(
+        const moe_projection & projections,
+        const llama_moe::moe_route_result & route,
+        const llama_moe::moe_weight_bindings & weights,
+        llm_ffn_op_type type_op,
+        const moe_phase & phase) const {
+    const int il = route.layer;
+    const int64_t n_expert = route.n_expert;
+    ggml_tensor * main_ids = phase.ids ? phase.ids : route.expert_ids;
+    ggml_tensor * logical_ids = phase.logical_ids ? phase.logical_ids : route.expert_ids;
+
+    auto emit = [&](ggml_tensor * t, const char * name) {
+        if (!phase.quiet) {
+            cb(t, name, il);
+        }
+    };
+    auto emit_act = [&](ggml_tensor * t, const char * name) {
+        if (!phase.quiet) {
+            cb(t, phase.act_cb ? phase.act_cb : name, il);
+        }
+    };
+
+    const bool has_gate = weights.gate.tensor != nullptr || weights.gate_up.tensor != nullptr;
+    ggml_tensor * cur = projections.gate ? projections.gate : projections.up;
+    ggml_tensor * up  = projections.up;
+    GGML_ASSERT(cur != nullptr && up != nullptr);
+    const int64_t n_tokens = route.n_rows > 0 ? route.n_rows : cur->ne[2];
+
+    switch (type_op) {
+        case LLM_FFN_SILU:
+            if (weights.gate.tensor) {
+                // Step35: per-layer clamp for routed experts
+                if (arch == LLM_ARCH_STEP35 && il >= 0) {
+                    const float limit = hparams.swiglu_clamp_exp[il];
+                    constexpr float eps = 1e-6f;
+                    if (limit > eps) {
+                        ggml_tensor * gate_act = ggml_silu(ctx0, cur);
+                        emit_act(gate_act, "ffn_moe_silu");
+                        gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                        emit_act(gate_act, "ffn_moe_silu_clamped");
+
+                        up = ggml_clamp(ctx0, up, -limit, limit);
+                        emit_act(up, "ffn_moe_up_clamped");
+
+                        cur = ggml_mul(ctx0, gate_act, up);
+                        emit_act(cur, "ffn_moe_swiglu_limited");
+                        break;
+                    }
+                }
+            }
+
+            if (has_gate) {
+                cur = ggml_swiglu_split(ctx0, cur, up);
+                emit_act(cur, "ffn_moe_swiglu");
+            } else {
+                cur = ggml_silu(ctx0, cur);
+                emit_act(cur, "ffn_moe_silu");
+            } break;
+        case LLM_FFN_GELU:
+            if (has_gate) {
+                cur = ggml_geglu_split(ctx0, cur, up);
+                emit_act(cur, "ffn_moe_geglu");
+            } else {
+                cur = ggml_gelu(ctx0, cur);
+                emit_act(cur, "ffn_moe_gelu");
+            } break;
+        case LLM_FFN_SWIGLU_OAI_MOE:
+            {
+                // TODO: move to hparams?
+                constexpr float alpha = 1.702f;
+                constexpr float limit = 7.0f;
+                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
+                emit_act(cur, "ffn_moe_swiglu_oai");
+            } break;
+        case LLM_FFN_RELU:
+            if (has_gate) {
+                cur = ggml_reglu_split(ctx0, cur, up);
+                emit_act(cur, "ffn_moe_reglu");
+            } else {
+                cur = ggml_relu(ctx0, cur);
+                emit_act(cur, "ffn_moe_relu");
+            } break;
+        case LLM_FFN_RELU_SQR:
+            if (has_gate) {
+                // TODO: add support for gated squared relu
+                GGML_ABORT("fatal error: gated squared relu not implemented");
+            } else {
+                cur = ggml_relu(ctx0, cur);
+                cur = ggml_sqr(ctx0, cur);
+                emit_act(cur, "ffn_moe_relu_sqr");
+            } break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+
+    if (phase.patch_down) {
+        // Decode overlap: patch only rows missed by phase A into its down output.
+        GGML_ASSERT(!weights.down_bias.tensor && !weights.down_scale.tensor);
+        ggml_tensor * down = ggml_mul_mat_id_inplace(ctx0, weights.down.tensor, cur,
+                llama_moe::moe_binding_ids(weights.down, logical_ids, main_ids), phase.patch_down);
+        emit(down, phase.down_cb ? phase.down_cb : "ffn_moe_down");
+        return down;
+    }
+
+    ggml_tensor * down = build_lora_mm_id(
+            weights.down.tensor, cur,
+            llama_moe::moe_binding_ids(weights.down, logical_ids, main_ids),
+            logical_ids,
+            weights.down.weight_name);
+    if (phase.skip_zero) {
+        down->op_params[0] = 1;
+    }
+    emit(down, phase.down_cb ? phase.down_cb : "ffn_moe_down");
+
+    if (weights.down_bias.tensor) {
+        down = ggml_add_id(ctx0, down, weights.down_bias.tensor,
+                llama_moe::moe_binding_ids(weights.down_bias, logical_ids, main_ids));
+        emit(down, "ffn_moe_down_biased");
+    }
+    if (weights.down_scale.tensor) {
+        ggml_tensor * s = ggml_reshape_3d(ctx0, weights.down_scale.tensor, 1, n_expert, 1);
+        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+        s = ggml_get_rows(ctx0, s, llama_moe::moe_binding_ids(weights.down_scale, logical_ids, main_ids));
+        down = ggml_mul(ctx0, down, s);
+        emit(down, "ffn_moe_down_scaled");
+    }
+    return down;
+}
+
+ggml_tensor * llm_graph_context::build_moe_forward(
+        ggml_tensor * cur,
+        const llama_moe::moe_route_result & route,
+        const llama_moe::moe_weight_bindings & weights,
+        llm_ffn_op_type type_op,
+        const moe_phase & phase) const {
+    const moe_projection projections = build_moe_up_gate(cur, route, weights, phase);
+    return build_moe_activate_down(projections, route, weights, type_op, phase);
+}
+
+ggml_tensor * llm_graph_context::build_moe_ffn_from_route(
+        ggml_tensor * cur,
+        const llama_moe::moe_route_result & route,
+        const llama_moe::moe_weight_bindings & weights,
+        llm_ffn_op_type type_op) const {
+    GGML_ASSERT(cur != nullptr);
+    GGML_ASSERT(route.expert_ids != nullptr && route.weights != nullptr);
+    GGML_ASSERT(route.expert_ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(route.weights->type == GGML_TYPE_F32);
+
+    const int il = route.layer;
+    const int64_t n_embd   = cur->ne[0];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t n_expert = route.n_expert;
+    const int64_t n_expert_used = route.n_expert_used;
+    GGML_ASSERT(n_expert > 0 && n_expert_used > 0 && n_expert_used <= n_expert);
+    if (moe_slots && moe_slots->uses_layer(il)) {
+        GGML_ASSERT(n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used);
+    }
+    GGML_ASSERT(route.n_rows == n_tokens);
+    GGML_ASSERT(route.expert_ids->ne[0] == n_expert_used && route.expert_ids->ne[1] == n_tokens);
+    GGML_ASSERT(route.weights->ne[0] == 1 && route.weights->ne[1] == n_expert_used &&
+                route.weights->ne[2] == n_tokens);
+
+    const int64_t n_reduce = std::min<int64_t>(
+            n_expert_used, route.n_reduce > 0 ? route.n_reduce : (int64_t) hparams.n_expert_used);
+    GGML_ASSERT(n_reduce > 0 && n_reduce <= hparams.n_expert_used && n_reduce <= LLAMA_MAX_EXPERTS);
+
+    auto finish_route = [&](ggml_tensor * experts) -> ggml_tensor * {
+        if (!route.weight_before_ffn) {
+            experts = ggml_mul(ctx0, experts, route.weights);
+            cb(experts, "ffn_moe_weighted", il);
+        }
+
+        ggml_build_forward_expand(gf, experts);
+
+        ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+
+        // Order the views before the adds.
+        for (int64_t i = 0; i < n_reduce; ++i) {
+            cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+            ggml_build_forward_expand(gf, cur_experts[i]);
+        }
+
+        ggml_tensor * moe_out = cur_experts[0];
+        for (int64_t i = 1; i < n_reduce; ++i) {
+            moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+            ggml_build_forward_expand(gf, moe_out);
+        }
+
+        if (n_reduce == 1) {
+            moe_out = ggml_cont(ctx0, moe_out);
+        }
+
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    };
+
+    const bool use_slots = moe_slots && moe_slots->uses_layer(il);
+    using namespace llama_moe::route;
+    const bool decode_window = use_slots && use_moe_decode_window(cur);
+    const bool has_lora = loras && !loras->empty();
+    const auto * layer_plan = use_slots ? moe_slots->layer_execution(il) : nullptr;
+    const bool split_layout = use_slots && layer_plan && layer_plan->standard_split && type_op == LLM_FFN_SILU && !route.weight_before_ffn &&
+        !weights.gate_up.tensor && weights.up.tensor && weights.gate.tensor && weights.down.tensor &&
+        !weights.up_bias.tensor && !weights.gate_bias.tensor && !weights.down_bias.tensor &&
+        !weights.gate_up_bias.tensor &&
+        !weights.up_scale.tensor && !weights.gate_scale.tensor && !weights.down_scale.tensor &&
+        !has_lora;
+    const bool split_experts = use_slots && can_split_experts(
+        decode_window, split_layout, moe_slots->matmul_split(), n_expert_used);
+    const bool prefill_split_overlap = use_slots && prefill_split_allowed(
+        decode_window, split_layout, moe_slots->prefill_split_overlap_enabled(),
+        n_tokens, moe_slots->lookahead_prefetch_max_rows());
+    const bool try_dsp = decode_window && !split_experts;
+    auto * dsp_slot_table = try_dsp ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens) : nullptr;
+    const bool stage2 = try_dsp && !dsp_slot_table && moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens);
+    const bool decode_split = !dsp_slot_table && !stage2 &&
+        decode_split_allowed(decode_window, split_experts, split_layout, arch == LLM_ARCH_STEP35,
+                             has_lora) && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens);
+    const auto path = decide_layer_exec(use_slots, prefill_split_overlap, split_experts,
+                                        dsp_slot_table != nullptr, stage2, decode_split);
+
+    ggml_tensor * main_ids = route.expert_ids;
+    ggml_tensor * prefill_ids_a = nullptr;
+    ggml_tensor * decode_ids_a = nullptr;
+    bool decode_split_overlap = false;
+
+    if (path == exec_path::EXEC_PATH_PREFILL_SPLIT) {
+        prefill_ids_a = moe_slots->build_prefill_phase_a(ctx0, route.expert_ids, il);
+        cb(prefill_ids_a, "ffn_moe_slots_a", il);
+        // Identity slot mapping in prefill bank mode: down uses the full logical route directly.
+        main_ids = route.expert_ids;
+    } else if (use_slots) {
+        if (path == exec_path::EXEC_PATH_DSP_ALL_RESIDENT) {
+            GGML_ASSERT(dsp_slot_table != nullptr && !split_experts);
+            moe_slots->set_lookahead_pred(il, nullptr, {});
+            ggml_tensor * flat_ids = ggml_is_contiguous(route.expert_ids)
+                ? ggml_reshape_1d(ctx0, route.expert_ids, n_expert_used * n_tokens)
+                : ggml_reshape_1d(ctx0, ggml_cont(ctx0, route.expert_ids), n_expert_used * n_tokens);
+            ggml_tensor * mapped = ggml_get_rows(ctx0, dsp_slot_table, flat_ids);
+            main_ids = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens);
+            cb(main_ids, "ffn_moe_slots_dsp", il);
+        } else if (path == exec_path::EXEC_PATH_DSP_STAGE2) {
+            moe_slots->set_lookahead_pred(il, nullptr, {});
+            ggml_tensor * ids_in = ggml_is_contiguous(route.expert_ids)
+                ? route.expert_ids
+                : ggml_cont(ctx0, route.expert_ids);
+            main_ids = moe_slots->build_stage2_slot_ids_tensor(ctx0, ids_in, il);
+            cb(main_ids, "ffn_moe_slots_dsp2", il);
+        } else if (path == exec_path::EXEC_PATH_DECODE_SPLIT) {
+            decode_split_overlap = true;
+            decode_ids_a = moe_slots->build_decode_phase_a(ctx0, route.expert_ids, il);
+            cb(decode_ids_a, "ffn_moe_slots_dec_a", il);
+        } else {
+            GGML_ASSERT(path == exec_path::EXEC_PATH_SLOT_MAP);
+            main_ids = moe_slots->build_slot_ids_tensor(ctx0, route.expert_ids, il, split_experts);
+            cb(main_ids, "ffn_moe_slots", il);
+        }
+    }
+
+    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+
+    if (split_experts) {
+        const int64_t split_at = n_expert_used - moe_slots->matmul_split();
+        GGML_ASSERT(split_at > 0 && split_at < n_expert_used);
+        llama_moe::moe_rank_range ra, rb;
+        llama_moe::moe_matmul_split_ranges(n_expert_used, moe_slots->matmul_split(), ra, rb);
+        auto slice_ids = [&](ggml_tensor * t, const llama_moe::moe_rank_range & r) {
+            return ggml_view_2d(ctx0, t, r.width(), n_tokens, t->nb[1], (size_t) r.begin * t->nb[0]);
+        };
+
+        ggml_tensor * ids_a = slice_ids(main_ids, ra);
+        moe_phase pa;
+        pa.ids = ids_a;
+        pa.logical_ids = route.expert_ids;
+        pa.quiet = true;
+        ggml_tensor * d_a = build_moe_forward(cur, route, weights, type_op, pa);
+        cb(d_a, "ffn_moe_split_a", il);
+        ggml_build_forward_expand(gf, d_a);
+
+        ggml_tensor * ids_full_b = moe_slots->build_deferred_trigger(ctx0, main_ids, d_a, il);
+        cb(ids_full_b, "ffn_moe_deferred_read", il);
+
+        ggml_tensor * ids_b = slice_ids(ids_full_b, rb);
+        moe_phase pb;
+        pb.ids = ids_b;
+        pb.logical_ids = route.expert_ids;
+        pb.quiet = true;
+        ggml_tensor * d_b = build_moe_forward(cur, route, weights, type_op, pb);
+        cb(d_b, "ffn_moe_split_b", il);
+
+        ggml_tensor * experts = ggml_concat(ctx0, d_a, d_b, 1); // restore router rank order
+        return finish_route(experts);
+    }
+
+    if (route.weight_before_ffn) {
+        // repeat cur to [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
+        cur = ggml_mul(ctx0, repeated, route.weights);
+        cb(cur, "ffn_moe_weighted", il);
+    }
+
+    if (decode_split_overlap) {
+        // Phase A runs full FFN on resident hits while misses load asynchronously.
+        moe_phase pa;
+        pa.ids = decode_ids_a;
+        pa.logical_ids = route.expert_ids;
+        pa.skip_zero = true;
+        pa.up_cb = "ffn_moe_up_a";
+        pa.gate_cb = "ffn_moe_gate_a";
+        pa.act_cb = "ffn_moe_swiglu_a";
+        pa.down_cb = "ffn_moe_down_a";
+        ggml_tensor * down_a = build_moe_forward(cur, route, weights, type_op, pa);
+        GGML_ASSERT(down_a != nullptr);
+        ggml_build_forward_expand(gf, down_a);
+
+        // 4-byte dependency view enforces phase A DSP completion before phase B publish/wait.
+        ggml_tensor * dep_a = ggml_view_1d(ctx0, down_a, 1, 0);
+        ggml_tensor * ids_b = moe_slots->build_decode_phase_b(ctx0, decode_ids_a, dep_a, il);
+        cb(ids_b, "ffn_moe_slots_dec_b", il);
+
+        moe_phase pb;
+        pb.ids = ids_b;
+        pb.logical_ids = route.expert_ids;
+        pb.skip_zero = true;
+        pb.up_cb = "ffn_moe_up_b";
+        pb.gate_cb = "ffn_moe_gate_b";
+        pb.act_cb = "ffn_moe_swiglu_b";
+        pb.patch_down = down_a;
+        pb.down_cb = "ffn_moe_down";
+        const moe_projection proj_b = build_moe_up_gate(cur, route, weights, pb);
+        ggml_tensor * experts = build_moe_activate_down(proj_b, route, weights, type_op, pb);
+        return finish_route(experts);
+    }
+
+    if (prefill_split_overlap) {
+        // Phase A launches up+gate on ready rows while missing experts load in parallel.
+        moe_phase pa;
+        pa.ids = prefill_ids_a;
+        pa.logical_ids = route.expert_ids;
+        pa.gate_first = true;
+        pa.skip_zero = true;
+        pa.gate_cb = "ffn_moe_gate_a";
+        pa.up_cb = "ffn_moe_up_a";
+        const moe_projection proj_a = build_moe_up_gate(cur, route, weights, pa);
+        GGML_ASSERT(proj_a.gate != nullptr && proj_a.up != nullptr);
+        ggml_build_forward_expand(gf, proj_a.gate);
+        ggml_build_forward_expand(gf, proj_a.up);
+
+        // Phase B must wait for both Gate A and Up A. Keep it a 4-byte graph
+        // event instead of copying either projection.
+        ggml_tensor * gate_a_dep = ggml_view_1d(ctx0, proj_a.gate, 1, 0);
+        ggml_tensor * up_a_dep   = ggml_view_1d(ctx0, proj_a.up,   1, 0);
+        ggml_tensor * deps_a = ggml_add(ctx0, gate_a_dep, up_a_dep);
+        ggml_tensor * ids_b = moe_slots->build_prefill_phase_b(ctx0, prefill_ids_a, deps_a, il);
+        cb(ids_b, "ffn_moe_slots_b", il);
+
+        moe_phase pb;
+        pb.ids = ids_b;
+        pb.logical_ids = route.expert_ids;
+        pb.patch_gate = proj_a.gate;
+        pb.patch_up = proj_a.up;
+        pb.up_cb = "ffn_moe_up";
+        pb.gate_cb = "ffn_moe_gate";
+        const moe_projection merged = build_moe_up_gate(cur, route, weights, pb);
+
+        moe_phase pd;
+        pd.ids = main_ids;
+        pd.logical_ids = route.expert_ids;
+        ggml_tensor * experts = build_moe_activate_down(merged, route, weights, type_op, pd);
+        return finish_route(experts);
+    }
+
+    moe_phase phase;
+    phase.ids = main_ids;
+    phase.logical_ids = route.expert_ids;
+    ggml_tensor * experts = build_moe_forward(cur, route, weights, type_op, phase);
+    return finish_route(experts);
 }
 
 ggml_tensor * llm_graph_context::build_moe_ffn(
@@ -1675,7 +2348,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      llm_ffn_op_type   type_op,
                 bool   norm_w,
                float   w_scale,
-         llama_expert_gating_func_type gating_op,
+        llama_expert_gating_func_type gating_op,
                  int   il,
          ggml_tensor * probs_in,
          ggml_tensor * gate_up_exps,
@@ -1729,522 +2402,96 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * up_exps_s,
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s) const {
-    const int64_t n_embd   = cur->ne[0];
-    const int64_t n_tokens = cur->ne[1];
-    const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+    moe_route_inputs route_in;
+    route_in.router_input = cur;
+    route_in.logits_in = probs_in;
+    route_in.gate_inp = gate_inp;
+    route_in.gate_inp_b = gate_inp_b;
+    route_in.exp_probs_b = exp_probs_b;
+    route_in.n_expert = n_expert;
+    route_in.n_expert_used = n_expert_used;
+    route_in.gating_op = gating_op;
+    route_in.norm_w = norm_w;
+    route_in.w_scale = w_scale;
+    route_in.il = il;
+    const llama_moe::moe_route_result route = build_moe_route(route_in);
 
-    ggml_tensor * logits = nullptr;
+    llama_moe::moe_weight_tensors tensors;
+    tensors.up = up_exps;
+    tensors.up_bias = up_exps_b;
+    tensors.up_scale = up_exps_s;
+    tensors.gate = gate_exps;
+    tensors.gate_bias = gate_exps_b;
+    tensors.gate_scale = gate_exps_s;
+    tensors.down = down_exps;
+    tensors.down_bias = down_exps_b;
+    tensors.down_scale = down_exps_s;
+    tensors.gate_up = gate_up_exps;
+    tensors.gate_up_bias = gate_up_exps_b;
+    const llama_moe::moe_weight_bindings bindings = build_moe_weight_bindings(tensors, il);
+    return build_moe_ffn_from_route(cur, route, bindings, type_op);
+}
 
-    if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        cb(logits, "ffn_moe_logits", il);
-    } else {
-        logits = probs_in;
+ggml_tensor * llm_graph_context::build_moe_ffn_with_shared(
+         const llama_model & model,
+         ggml_tensor * cur,
+                 int   il,
+         ggml_tensor * router_logits) const {
+    const auto & layer = model.layers[il];
+    GGML_ASSERT(layer.ffn_gate_inp != nullptr);
+    const auto views = moe_routed_views(model, il, cur);
+
+    // Schedule the shared expert before build_moe_ffn so its compute overlaps
+    // prefill prefetch and its gate+add sits right after ffn_moe_out for HTP fusion.
+    ggml_tensor * ffn_shexp   = nullptr;
+    ggml_tensor * shared_gate = nullptr;
+    if (layer.ffn_up_shexp != nullptr) {
+        ffn_shexp =
+            build_ffn(cur,
+                layer.ffn_up_shexp, NULL, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp, NULL, layer.ffn_gate_shexp_s,
+                layer.ffn_down_shexp, NULL, layer.ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
+        shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
+        cb(shared_gate, "shared_expert_gate", il);
+
+        shared_gate = ggml_sigmoid(ctx0, shared_gate);
+        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+        ggml_build_forward_expand(gf, ffn_shexp);
+        ggml_build_forward_expand(gf, shared_gate);
     }
 
-    if (gate_inp_b) {
-        logits = ggml_add(ctx0, logits, gate_inp_b);
-        cb(logits, "ffn_moe_logits_biased", il);
-    }
-
-    ggml_tensor * probs = nullptr;
-    switch (gating_op) {
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
-            {
-                probs = ggml_soft_max(ctx0, logits); // [n_expert, n_tokens]
-            } break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
-            {
-                probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
-            } break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
-            {
-                probs = logits; // [n_expert, n_tokens]
-            } break;
-        default:
-            GGML_ABORT("fatal error");
-    }
-    cb(probs, "ffn_moe_probs", il);
-
-    // add experts selection bias - introduced in DeepSeek V3
-    // leave probs unbiased as it's later used to get expert weights
-    ggml_tensor * selection_probs = probs;
-    if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
-        cb(selection_probs, "ffn_moe_probs_biased", il);
-    }
-
-    // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
-    // see: https://github.com/meta-llama/llama-models/blob/699a02993512fb36936b1b0741e13c06790bcf98/models/llama4/moe.py#L183-L198
-    if (arch == LLM_ARCH_LLAMA4) {
-        selection_probs = logits;
-    }
-
-    if (arch == LLM_ARCH_GROVEMOE) {
-        selection_probs = ggml_sigmoid(ctx0, logits); // [n_expert, n_tokens]
-        cb(selection_probs, "ffn_moe_probs_biased", il);
-    }
-
-    // select top n_group_used expert groups
-    // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
-    if (hparams.n_expert_groups > 1 && n_tokens > 0) {
-        const int64_t n_exp_per_group = n_expert / hparams.n_expert_groups;
-
-        // organize experts into n_expert_groups
-        ggml_tensor * selection_groups = ggml_reshape_3d(ctx0, selection_probs, n_exp_per_group, hparams.n_expert_groups, n_tokens); // [n_exp_per_group, n_expert_groups, n_tokens]
-
-        ggml_tensor * group_scores = ggml_argsort_top_k(ctx0, selection_groups, 2); // [2, n_expert_groups, n_tokens]
-        group_scores = ggml_get_rows(ctx0, ggml_reshape_4d(ctx0, selection_groups, 1, selection_groups->ne[0], selection_groups->ne[1], selection_groups->ne[2]), group_scores); // [1, 2, n_expert_groups, n_tokens]
-
-        // get top n_group_used expert groups
-        group_scores = ggml_sum_rows(ctx0, ggml_reshape_3d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2], group_scores->ne[3])); // [1, n_expert_groups, n_tokens]
-        group_scores = ggml_reshape_2d(ctx0, group_scores, group_scores->ne[1], group_scores->ne[2]); // [n_expert_groups, n_tokens]
-
-        ggml_tensor * expert_groups = ggml_argsort_top_k(ctx0, group_scores, hparams.n_group_used); // [n_group_used, n_tokens]
-        cb(expert_groups, "ffn_moe_group_topk", il);
-
-        // mask out the other groups
-        selection_probs = ggml_get_rows(ctx0, selection_groups, expert_groups); // [n_exp_per_group, n_group_used, n_tokens]
-        selection_probs = ggml_set_rows(ctx0, ggml_fill(ctx0, selection_groups, -INFINITY), selection_probs, expert_groups); // [n_exp_per_group, n_expert_groups, n_tokens]
-        selection_probs = ggml_reshape_2d(ctx0, selection_probs, n_expert, n_tokens); // [n_expert, n_tokens]
-        cb(selection_probs, "ffn_moe_probs_masked", il);
-    }
-
-    // select experts
-    ggml_tensor * selected_experts = nullptr;
-    if (n_expert == 256 && n_expert_used > 0 && n_expert_used <= 16) {
-        selected_experts = ggml_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts, "ffn_moe_topk", il);
-    } else {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
-        cb(selected_experts, "ffn_moe_topk", il);
-    }
-
-    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-        // TODO: Use scalar div instead when/if implemented
-        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
-        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
-        probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
-    } else {
-        probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
-    }
-
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
-    cb(weights, "ffn_moe_weights", il);
-
-
-    if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
-        cb(weights, "ffn_moe_weights_softmax", il);
-    }
-
-    if (norm_w) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
-        cb(weights_sum, "ffn_moe_weights_sum", il);
-
-        // Avoid division by zero, clamp to smallest number representable by F16
-        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
-        cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
-
-        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
-        cb(weights, "ffn_moe_weights_norm", il);
-
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
-    }
-    if (w_scale != 0.0f && w_scale != 1.0f) {
-        weights = ggml_scale(ctx0, weights, w_scale);
-        cb(weights, "ffn_moe_weights_scaled", il);
-    }
-
-    //call early so that topk-moe can be used
-    ggml_build_forward_expand(gf, weights);
-
-    const bool use_slots = moe_slots && moe_slots->uses_layer(il);
-    const bool layer_decode_window = use_moe_decode_window(cur);
-    const bool split_experts = use_slots && layer_decode_window && moe_slots->matmul_split() > 0 &&
-        type_op == LLM_FFN_SILU &&
-        !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
-        !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s &&
-        n_expert_used > moe_slots->matmul_split();
-    const bool prefill_split_overlap = use_slots && !layer_decode_window &&
-        moe_slots->prefill_split_overlap_enabled() &&
-        n_tokens > moe_slots->lookahead_prefetch_max_rows() &&
-        type_op == LLM_FFN_SILU && !weight_before_ffn && !gate_up_exps &&
-        up_exps && gate_exps && down_exps &&
-        !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s;
-    ggml_tensor * selected_experts_mm = selected_experts;
-    ggml_tensor * prefill_ids_a = nullptr;
-    ggml_tensor * decode_ids_a = nullptr;
-    bool decode_split_overlap = false;
-    if (prefill_split_overlap) {
-        prefill_ids_a = moe_slots->build_prefill_phase_a(ctx0, selected_experts, il);
-        cb(prefill_ids_a, "ffn_moe_slots_a", il);
-        // Identity slot mapping in prefill 2-bank mode: down_exps uses full selected_experts directly
-        // after Phase B has ensured every requested expert of layer `il` is resident.
-        selected_experts_mm = selected_experts;
-    } else if (use_slots) {
-        ggml_tensor * dsp_slot_table = (layer_decode_window && !split_experts)
-            ? moe_slots->layer_dsp_slot_table(il, (int) n_tokens)
-            : nullptr;
-        const bool can_decode_split = layer_decode_window && !split_experts &&
-            type_op == LLM_FFN_SILU && arch != LLM_ARCH_STEP35 &&
-            !weight_before_ffn && !gate_up_exps &&
-            up_exps && gate_exps && down_exps &&
-            !up_exps_b && !gate_exps_b && !down_exps_b &&
-            !up_exps_s && !gate_exps_s && !down_exps_s &&
-            (!loras || loras->empty());
-        if (dsp_slot_table != nullptr) {
-            // Zero-CPU-split DSP fast-path for all-resident layers: translate top-k
-            // expert IDs directly on HTP0 via I32->I32 GGML_OP_GET_ROWS.
-            moe_slots->set_lookahead_pred(nullptr);
-            ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts)
-                ? ggml_reshape_1d(ctx0, selected_experts, n_expert_used * n_tokens)
-                : ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected_experts), n_expert_used * n_tokens);
-            ggml_tensor * mapped = ggml_get_rows(ctx0, dsp_slot_table, flat_ids);
-            selected_experts_mm = ggml_reshape_2d(ctx0, mapped, n_expert_used, n_tokens);
-            cb(selected_experts_mm, "ffn_moe_slots_dsp", il);
-        } else if (layer_decode_window && !split_experts &&
-                   moe_slots->layer_dsp_stage2_eligible(il, (int) n_tokens)) {
-            // Stage-2 DSP slot-map for partial-resident layers (W < n_expert):
-            // translate top-k expert IDs via HTP_OP_MOE_MAP_SLOTS on HTP0,
-            // bailing out to CPU only on an actual expert miss and resuming
-            // directly at MUL_MAT_ID with zero recomputation.
-            moe_slots->set_lookahead_pred(nullptr);
-            ggml_tensor * ids_in = ggml_is_contiguous(selected_experts)
-                ? selected_experts
-                : ggml_cont(ctx0, selected_experts);
-            selected_experts_mm = moe_slots->build_stage2_slot_ids_tensor(ctx0, ids_in, il);
-            cb(selected_experts_mm, "ffn_moe_slots_dsp2", il);
-        } else if (can_decode_split && moe_slots->decode_split_overlap_enabled(il, (int) n_tokens)) {
-            decode_split_overlap = true;
-            decode_ids_a = moe_slots->build_decode_phase_a(ctx0, selected_experts, il);
-            cb(decode_ids_a, "ffn_moe_slots_dec_a", il);
-        } else {
-            selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il, split_experts);
-            cb(selected_experts_mm, "ffn_moe_slots", il);
-        }
-    }
-
-    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-
-    // Phase B can load its remaining experts once phase A has submitted its matmuls.
-    // Concatenate in router rank order before applying weights and reducing.
-    if (split_experts) {
-        const int split_at = (int) n_expert_used - moe_slots->matmul_split();
-        auto slice_ids = [&](ggml_tensor * t, int lo, int hi) {
-            return ggml_view_2d(ctx0, t, hi - lo, n_tokens, t->nb[1], (size_t) lo * t->nb[0]);
-        };
-
-        ggml_tensor * ids_a = slice_ids(selected_experts_mm, 0, split_at);
-        ggml_tensor * u_a = build_lora_mm_id(up_exps,   cur, ids_a);
-        ggml_tensor * g_a = build_lora_mm_id(gate_exps, cur, ids_a);
-        ggml_tensor * d_a = build_lora_mm_id(down_exps, ggml_swiglu_split(ctx0, g_a, u_a), ids_a);
-        cb(d_a, "ffn_moe_split_a", il);
-        ggml_build_forward_expand(gf, d_a);
-
-        ggml_tensor * ids_full_b = moe_slots->build_deferred_trigger(ctx0, selected_experts_mm, d_a, il);
-        cb(ids_full_b, "ffn_moe_deferred_read", il);
-
-        ggml_tensor * ids_b = slice_ids(ids_full_b, split_at, (int) n_expert_used);
-        ggml_tensor * u_b = build_lora_mm_id(up_exps,   cur, ids_b);
-        ggml_tensor * g_b = build_lora_mm_id(gate_exps, cur, ids_b);
-        ggml_tensor * d_b = build_lora_mm_id(down_exps, ggml_swiglu_split(ctx0, g_b, u_b), ids_b);
-        cb(d_b, "ffn_moe_split_b", il);
-
-        ggml_tensor * cat = ggml_concat(ctx0, d_a, d_b, 1);   // [n_embd, n_expert_used, n_tokens]
-        ggml_tensor * wsum = ggml_mul(ctx0, cat, weights);
-        cb(wsum, "ffn_moe_weighted", il);
-        ggml_build_forward_expand(gf, wsum);
-
-        ggml_tensor * out = nullptr;
-        for (uint32_t i = 0; i < (uint32_t) n_expert_used; ++i) {
-            ggml_tensor * ei = ggml_view_2d(ctx0, wsum, n_embd, n_tokens, wsum->nb[2], (size_t) i * wsum->nb[1]);
-            ggml_build_forward_expand(gf, ei);
-            out = out ? ggml_add(ctx0, out, ei) : ei;
-        }
-        if (n_expert_used == 1) {
-            out = ggml_cont(ctx0, out);
-        }
-        cb(out, "ffn_moe_out", il);
-        return out;
-    }
-
-    if (weight_before_ffn) {
-        // repeat cur to [n_embd, n_expert_used, n_tokens]
-        ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
-        cur = ggml_mul(ctx0, repeated, weights);
-        cb(cur, "ffn_moe_weighted", il);
-    }
-
-    ggml_tensor * up = nullptr;
-    ggml_tensor * experts = nullptr;
-
-    if (decode_split_overlap) {
-        // Intra-layer decode Hit-DSP || Miss-UFS overlap:
-        // Phase A runs full FFN (gate + up fused SLAB_NX, swiglu + down fused SWIGLU_MMID)
-        // on already-resident experts (`decode_ids_a`, misses masked to -1) while the background
-        // I/O driver reads missed experts from UFS in parallel.
-        // Note: fresh gate_b/up_b tensors (with op_params[0]=1) keep gate_a/up_a and gate_b/up_b
-        // single-use and view-free so HTP VTCM transient pinning fires in both phases; only down_b
-        // uses ggml_mul_mat_id_inplace to scatter missed rows straight into down_a with bit-exact parity.
-        ggml_tensor * up_a = ggml_mul_mat_id(ctx0, up_exps, cur, decode_ids_a);
-        up_a->op_params[0] = 1;
-        cb(up_a, "ffn_moe_up_a", il);
-
-        ggml_tensor * gate_a = ggml_mul_mat_id(ctx0, gate_exps, cur, decode_ids_a);
-        gate_a->op_params[0] = 1;
-        cb(gate_a, "ffn_moe_gate_a", il);
-
-        ggml_tensor * act_a = ggml_swiglu_split(ctx0, gate_a, up_a);
-        cb(act_a, "ffn_moe_swiglu_a", il);
-
-        ggml_tensor * down_a = ggml_mul_mat_id(ctx0, down_exps, act_a, decode_ids_a);
-        down_a->op_params[0] = 1;
-        cb(down_a, "ffn_moe_down_a", il);
-
-        ggml_build_forward_expand(gf, down_a);
-
-        // 4-byte dependency view enforces Phase A DSP completion before Phase B publish/wait.
-        ggml_tensor * dep_a = ggml_view_1d(ctx0, down_a, 1, 0);
-        ggml_tensor * ids_b = moe_slots->build_decode_phase_b(ctx0, decode_ids_a, dep_a, il);
-        cb(ids_b, "ffn_moe_slots_dec_b", il);
-
-        ggml_tensor * up_b = ggml_mul_mat_id(ctx0, up_exps, cur, ids_b);
-        up_b->op_params[0] = 1;
-        cb(up_b, "ffn_moe_up_b", il);
-
-        ggml_tensor * gate_b = ggml_mul_mat_id(ctx0, gate_exps, cur, ids_b);
-        gate_b->op_params[0] = 1;
-        cb(gate_b, "ffn_moe_gate_b", il);
-
-        ggml_tensor * act_b = ggml_swiglu_split(ctx0, gate_b, up_b);
-        cb(act_b, "ffn_moe_swiglu_b", il);
-
-        experts = ggml_mul_mat_id_inplace(ctx0, down_exps, act_b, ids_b, down_a);
-        cb(experts, "ffn_moe_down", il);
-    } else {
-    if (gate_up_exps) {
-        // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts_mm); // [n_ff*2, n_expert_used, n_tokens]
-        cb(gate_up, "ffn_moe_gate_up", il);
-
-        if (gate_up_exps_b) {
-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts_mm);
-            cb(gate_up, "ffn_moe_gate_up_biased", il);
-        }
-
-        // apply per-expert scale2 to merged gate_up (use up_exps_s since gate and up are fused)
-        if (up_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-            s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
-            gate_up = ggml_mul(ctx0, gate_up, s);
-            cb(gate_up, "ffn_moe_gate_up_scaled", il);
-        }
-
-        const int64_t n_ff = gate_up->ne[0] / 2;
-        cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
-        cb(cur, "ffn_moe_gate", il);
-        up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
-        cb(up, "ffn_moe_up", il);
-    } else if (prefill_split_overlap) {
-        // Intra-layer prefill overlap: Phase A launches up+gate (MUL_MAT_ID_NX) immediately on
-        // experts already resident in Bank[il % 2] while the I/O worker finishes loading remaining
-        // experts + misses in parallel. Phase B scatters remaining rows in-place into up_a/gate_a.
-        ggml_tensor * gate_a = build_lora_mm_id(gate_exps, cur, prefill_ids_a);
-        gate_a->op_params[0] = 1;
-        cb(gate_a, "ffn_moe_gate_a", il);
-
-        ggml_tensor * up_a = build_lora_mm_id(up_exps, cur, prefill_ids_a);
-        up_a->op_params[0] = 1;
-        cb(up_a, "ffn_moe_up_a", il);
-
-        ggml_build_forward_expand(gf, gate_a);
-        ggml_build_forward_expand(gf, up_a);
-
-        // 4-byte dependency view avoids copying the 16 MB gate_a tensor across HTP0->CPU split boundary.
-        ggml_tensor * gate_a_dep = ggml_view_1d(ctx0, gate_a, 1, 0);
-        ggml_tensor * ids_b = moe_slots->build_prefill_phase_b(ctx0, prefill_ids_a, gate_a_dep, il);
-        cb(ids_b, "ffn_moe_slots_b", il);
-
-        up = ggml_mul_mat_id_inplace(ctx0, up_exps, cur, ids_b, up_a);
-        cb(up, "ffn_moe_up", il);
-
-        cur = ggml_mul_mat_id_inplace(ctx0, gate_exps, cur, ids_b, gate_a);
-        cb(cur, "ffn_moe_gate", il);
-    } else {
-        // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts_mm); // [n_ff, n_expert_used, n_tokens]
-        cb(up, "ffn_moe_up", il);
-
-        if (up_exps_b) {
-            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts_mm);
-            cb(up, "ffn_moe_up_biased", il);
-        }
-
-        // apply per-expert scale2 to up
-        if (up_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-            s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
-            up = ggml_mul(ctx0, up, s);
-            cb(up, "ffn_moe_up_scaled", il);
-        }
-
-        if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts_mm); // [n_ff, n_expert_used, n_tokens]
-            cb(cur, "ffn_moe_gate", il);
-        } else {
-            cur = up;
-        }
-
-        if (gate_exps_b) {
-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts_mm);
-            cb(cur, "ffn_moe_gate_biased", il);
-        }
-
-        // apply per-expert scale2 to gate
-        if (gate_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, gate_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-            s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
-            cur = ggml_mul(ctx0, cur, s);
-            cb(cur, "ffn_moe_gate_scaled", il);
-        }
-    }
-
-    const bool has_gate = gate_exps || gate_up_exps;
-
-    switch (type_op) {
-        case LLM_FFN_SILU:
-            if (gate_exps) {
-                // Step35: per-layer clamp for routed experts
-                if (arch == LLM_ARCH_STEP35 && il >= 0) {
-                    const float limit = hparams.swiglu_clamp_exp[il];
-                    constexpr float eps = 1e-6f;
-                    if (limit > eps) {
-                        ggml_tensor * gate_act = ggml_silu(ctx0, cur);
-                        cb(gate_act, "ffn_moe_silu", il);
-                        gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
-                        cb(gate_act, "ffn_moe_silu_clamped", il);
-
-                        up = ggml_clamp(ctx0, up, -limit, limit);
-                        cb(up, "ffn_moe_up_clamped", il);
-
-                        cur = ggml_mul(ctx0, gate_act, up);
-                        cb(cur, "ffn_moe_swiglu_limited", il);
-                        break;
-                    }
-                }
-            }
-
-            if (has_gate) {
-                cur = ggml_swiglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_swiglu", il);
-            } else {
-                cur = ggml_silu(ctx0, cur);
-                cb(cur, "ffn_moe_silu", il);
-            } break;
-        case LLM_FFN_GELU:
-            if (has_gate) {
-                cur = ggml_geglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_geglu", il);
-            } else {
-                cur = ggml_gelu(ctx0, cur);
-                cb(cur, "ffn_moe_gelu", il);
-            } break;
-        case LLM_FFN_SWIGLU_OAI_MOE:
-            {
-                // TODO: move to hparams?
-                constexpr float alpha = 1.702f;
-                constexpr float limit = 7.0f;
-                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
-                cb(cur, "ffn_moe_swiglu_oai", il);
-            } break;
-        case LLM_FFN_RELU:
-            if (has_gate) {
-                cur = ggml_reglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_reglu", il);
-            } else {
-                cur = ggml_relu(ctx0, cur);
-                cb(cur, "ffn_moe_relu", il);
-            } break;
-        case LLM_FFN_RELU_SQR:
-            if (has_gate) {
-                // TODO: add support for gated squared relu
-                GGML_ABORT("fatal error: gated squared relu not implemented");
-            } else {
-                cur = ggml_relu(ctx0, cur);
-                cur = ggml_sqr(ctx0, cur);
-                cb(cur, "ffn_moe_relu_sqr", il);
-            } break;
-        default:
-            GGML_ABORT("fatal error");
-    }
-
-    experts = build_lora_mm_id(down_exps, cur, selected_experts_mm); // [n_embd, n_expert_used, n_tokens]
-    cb(experts, "ffn_moe_down", il);
-
-    if (down_exps_b) {
-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts_mm);
-        cb(experts, "ffn_moe_down_biased", il);
-    }
-
-    // apply per-expert scale2 to down
-    if (down_exps_s) {
-        ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, n_expert, 1);
-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-        s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
-        experts = ggml_mul(ctx0, experts, s);
-        cb(experts, "ffn_moe_down_scaled", il);
-    }
-    } // !decode_split_overlap
-
-    if (!weight_before_ffn) {
-        experts = ggml_mul(ctx0, experts, weights);
-        cb(experts, "ffn_moe_weighted", il);
-    }
-
-    ggml_build_forward_expand(gf, experts);
-
-    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
-
-    assert(n_expert_used > 0);
-
-    // order the views before the adds
-    for (uint32_t i = 0; i < hparams.n_expert_used; ++i) {
-        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
-
-        ggml_build_forward_expand(gf, cur_experts[i]);
-    }
-
-    // aggregate experts
-    // note: here we explicitly use hparams.n_expert_used instead of n_expert_used
-    //       to avoid potentially a large number of add nodes during warmup
-    //       ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    ggml_tensor * moe_out = cur_experts[0];
-
-    for (uint32_t i = 1; i < hparams.n_expert_used; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
-
-        ggml_build_forward_expand(gf, moe_out);
-    }
-
-    if (hparams.n_expert_used == 1) {
-        // avoid returning a non-contiguous tensor
-        moe_out = ggml_cont(ctx0, moe_out);
-    }
-
+    ggml_tensor * moe_out =
+        build_moe_ffn(cur,
+            layer.ffn_gate_inp,
+            views.up,
+            views.gate,
+            views.down,
+            nullptr,
+            n_expert, n_expert_used,
+            LLM_FFN_SILU, true,
+            hparams.expert_weights_scale,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            router_logits, views.gate_up,
+            layer.ffn_up_exps_s,
+            layer.ffn_gate_exps_s,
+            layer.ffn_down_exps_s);
     cb(moe_out, "ffn_moe_out", il);
 
-    return moe_out;
+    if (ffn_shexp == nullptr) {
+        return moe_out;
+    }
+
+    ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+    cb(ffn_shexp, "ffn_shexp_gated", il);
+
+    cur = ggml_add(ctx0, moe_out, ffn_shexp);
+    cb(cur, "ffn_out", il);
+    return cur;
 }
 
 // input embeddings with optional lora

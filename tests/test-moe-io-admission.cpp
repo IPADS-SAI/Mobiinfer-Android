@@ -237,12 +237,69 @@ static void demand_priority_gate_pauses_and_resumes() {
     const auto st = gate.snapshot();
     CHECK(st.demand_scopes >= 503 && st.prefetch_waits >= 1 && st.prefetch_passed >= 65);
 }
+static void mixed_prefetch_bytes_and_unwind() {
+    llama_moe::demand_priority_gate gate;
+    constexpr size_t cap = 1024;
+    auto large = gate.try_acquire_prefetch(768, cap);
+    auto small = gate.try_acquire_prefetch(256, cap);
+    CHECK(large && small && gate.snapshot().prefetch_bytes == cap);
+    CHECK(!gate.try_acquire_prefetch(1, cap));
+    large.reset();
+    CHECK(!gate.try_acquire_prefetch(769, cap));
+    auto replacement = gate.try_acquire_prefetch(768, cap);
+    CHECK(replacement && gate.snapshot().peak_prefetch_bytes == cap);
+    small.reset(); replacement.reset();
+    try {
+        auto owned = gate.try_acquire_prefetch(704, cap);
+        CHECK(owned);
+        auto moved = std::move(owned);
+        CHECK(!owned && moved);
+        throw std::runtime_error("prefetch read EIO");
+    } catch (const std::runtime_error &) {}
+    CHECK(gate.snapshot().prefetch_bytes == 0);
+    CHECK(!gate.try_acquire_prefetch(SIZE_MAX, cap));
+    CHECK(!gate.try_acquire_prefetch(0, cap));
+    CHECK(!gate.try_acquire_prefetch(1, 0));
+    // A smaller policy limit does not revoke active writers or underflow.
+    auto active = gate.try_acquire_prefetch(768, cap);
+    CHECK(!gate.try_acquire_prefetch(1, 512));
+    active.reset();
+    auto smaller = gate.try_acquire_prefetch(512, 512);
+    CHECK(smaller);
+    gate.close();
+    CHECK(!gate.try_acquire_prefetch(1, cap));
+    smaller.reset();
+    CHECK(gate.snapshot().prefetch_bytes == 0);
+}
+static void concurrent_prefetch_byte_limit_without_allocations() {
+    llama_moe::demand_priority_gate gate;
+    constexpr size_t cap = 768;
+    std::atomic<bool> go{false};
+    std::array<std::thread, 4> workers;
+    for (int i = 0; i < 4; ++i) workers[i] = std::thread([&, i] {
+        while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+        for (int n = 0; n < 10000; ++n) {
+            auto read = gate.try_acquire_prefetch(i % 2 ? 512 : 256, cap);
+            CHECK(gate.snapshot().prefetch_bytes <= cap);
+            if (read) std::this_thread::yield();
+        }
+    });
+    go.store(true, std::memory_order_release);
+    for (auto & worker : workers) worker.join();
+    CHECK(gate.snapshot().prefetch_bytes == 0 && gate.snapshot().peak_prefetch_bytes <= cap);
+    new_count = 0; count_new = true;
+    for (int n = 0; n < 1000; ++n) { auto read = gate.try_acquire_prefetch(256, cap); CHECK(read); }
+    count_new = false;
+    CHECK(new_count == 0);
+}
 int main(){
     struct test{const char*name;void(*run)();};const test tests[]={
         {"cap",cap_and_no_new_threads},{"inherited FIFO",inherited_priority_and_fifo},{"late needed ABA",late_needed_and_exact_aba},
         {"8:1 fairness",fairness_eight_to_one},{"exception demotion",scope_exception_demotes},{"lease exception",lease_move_and_exception},
         {"exceptional close",close_cancels_not_active_io},{"manager join and retry",combined_manager_join_and_failure},
         {"normal stop",normal_stop_drains_without_cancellation},{"scope validation",invalid_scope_is_transactional},{"hot no allocations",no_hot_allocations_and_off_branch},
-        {"demand priority gate",demand_priority_gate_pauses_and_resumes}};
+        {"demand priority gate",demand_priority_gate_pauses_and_resumes},
+        {"mixed prefetch bytes",mixed_prefetch_bytes_and_unwind},
+        {"concurrent prefetch bytes",concurrent_prefetch_byte_limit_without_allocations}};
     for(const auto&t:tests){t.run();std::printf("PASS %s\n",t.name);}std::printf("%zu tests passed\n",sizeof(tests)/sizeof(tests[0]));
 }

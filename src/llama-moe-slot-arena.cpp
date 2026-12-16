@@ -2,6 +2,7 @@
 // fixed-VA reservations, per-layer window resize, and legacy K8 reclaim/premap.
 
 #include "llama-moe-slot-impl.h"
+#include <cinttypes>
 
 namespace llama_moe_detail {
 
@@ -47,27 +48,6 @@ void moe_unmark_compact_all(ggml_backend_buffer_type_t buft, const std::vector<g
     }
 }
 
-size_t moe_packed_slot_bytes(ggml_backend_buffer_type_t buft, const ggml_tensor * src, bool compact_q3k) {
-    if (!buft || !src) {
-        return 0;
-    }
-    auto dev = ggml_backend_buft_get_device(buft);
-    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    if (!reg) {
-        return 0;
-    }
-    if (src->buffer) {
-        using slot_size_fn = size_t (*)(const ggml_tensor *);
-        if (auto slot_size = (slot_size_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_expert_slot_size")) {
-            return slot_size(src);
-        }
-    }
-    using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
-    auto pack = (pack_fn) ggml_backend_reg_get_proc_address(reg, compact_q3k ?
-        "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert");
-    return pack ? pack(nullptr, nullptr, src->type, src->ne[0], src->ne[1]) : 0;
-}
-
 metal_buf_fn lookup_metal_buf_fn(ggml_backend_buffer_t buf, const char * name) {
     if (!buf) {
         return nullptr;
@@ -99,7 +79,6 @@ fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf) {
     p.set       = (fixedva_set_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_set_buffer");
     p.premap    = (fixedva_premap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_premap_buffer");
     p.hapmap    = (fixedva_hapmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_hap_map_buffer");
-    p.map_size  = (fixedva_mapsize_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_map_size");
     p.unmap     = (fixedva_unmap_fn)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_fixedva_unmap_buffer");
     p.ext_unmap = (extended_unmap_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_unmap_buffer");
     p.ext_prepare = (fixedva_premap_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_extended_prepare_buffer");
@@ -110,21 +89,6 @@ fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf) {
 
 namespace llama_moe_detail {
 
-void moe_window_arena::publish_dec_pointers(const llama_model & model) const {
-    struct fam_t {
-        ggml_tensor * llama_layer::* dec;
-    };
-    static const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps_dec    },
-    };
-    for (const auto & e : entries) {
-        auto & L = const_cast<llama_layer &>(model.layers[e.il]);
-        L.*fams[e.fam].dec = e.t;
-    }
-}
 
 
 void moe_window_arena::destroy() {
@@ -146,7 +110,7 @@ void moe_window_arena::destroy() {
 std::unique_ptr<moe_window_arena> moe_window_arena::create(
         const llama_model & model, const llama_moe_env_config & env,
         const std::vector<int32_t> & widths, int prefetch,
-        size_t il_begin, size_t il_end, bool publish,
+        size_t il_begin, size_t il_end,
         bool is_resize, const std::vector<char> * split_layers,
         bool chunk_paging, int32_t chunk_slots,
         int32_t paging_base_chunks) {
@@ -192,20 +156,10 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         return p;
     };
 
-    struct fam_t {
-        ggml_tensor * llama_layer::* pf;
-        ggml_tensor * llama_layer::* dec;
-    };
     // P1：paging 模式下每层常驻的 base chunk 数（rows==1 → 1，rows=4 → 4）。
     // 由调用方传入（create() 是静态成员函数，拿不到 runtime impl 的成员）；
     // 调用方用 chunk_paging_base_chunks，与 pager 的 base_chunks 同一个值。
     const int n_base = chunk_paging && chunk_slots > 0 ? std::max(1, paging_base_chunks) : 1;
-    const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-    };
 
     const bool k8_view = env.k8_view;
     std::vector<char> k8_view_layers(model.layers.size(), 0);
@@ -243,7 +197,7 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         if (w_il <= 0) {
             continue;
         }
-        auto & L = const_cast<llama_layer &>(model.layers[il]);
+        const auto & L = model.layers[il];
         // task-47 split：目标层每 group 一个独立 part（1 backing = 3 family 张量），
         // 8 group -> 8 mappings/layer。其它层仍是共享 part。
         const bool k8_view_this = k8_view && k8_view_layers[(size_t) il] && (w_il % k8_k) == 0;
@@ -255,9 +209,10 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         std::vector<size_t> k8_pidx;
         if (!k8_view_this && !paging_this && split_layers && (*split_layers)[il] && (w_il % k8_k) == 0) {
             ggml_backend_buffer_type_t kbuft = nullptr;
-            for (int fk = 0; fk < 4 && !kbuft; ++fk) {
-                ggml_tensor * pf = (fk==0?L.ffn_gate_up_exps:(fk==1?L.ffn_gate_exps:(fk==2?L.ffn_up_exps:L.ffn_down_exps)));
+            for (const auto & members : expert_members) {
+                const auto * pf = L.*members.prefill;
                 if (pf && pf->buffer) kbuft = ggml_backend_buffer_get_type(pf->buffer);
+                if (kbuft) break;
             }
             if (kbuft) {
                 const int extended_groups = k8_k == 8 && !reclaim_enabled ?
@@ -274,9 +229,8 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
                 }
             }
         }
-        for (int fi = 0; fi < 4; ++fi) {
-            const auto & fam = fams[fi];
-            ggml_tensor * prefill = L.*fam.pf;
+        for (int fi = 0; fi < (int) expert_members.size(); ++fi) {
+            ggml_tensor * prefill = L.*expert_members[fi].prefill;
             if (!prefill || !prefill->buffer) {
                 continue;
             }
@@ -378,9 +332,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
                 dec_t = t;
             }
             arena->entries.push_back({ il, fi, dec_t });
-            if (publish) {
-                L.*fam.dec = dec_t;
-            }
         }
         if (paging_this) {
             // 预建 chunk 槽位：只有 chunk 0 有 buffer，1..n-1 是空 part 占位，
@@ -392,9 +343,8 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         }
     }
 
-    size_t part_idx = 0;
+    uint64_t backing_bytes = 0;
     for (auto & p : arena->parts) {
-        const size_t cur_idx = part_idx++;
         if (p.tensors.empty()) {
             continue;
         }
@@ -403,10 +353,13 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             arena->destroy();
             throw std::runtime_error("failed to allocate decode-window backend buffer");
         }
-        for (auto * tt : p.tensors) {
-            if (!tt->buffer) moe_log("K8-DEBUG tensor=%s buffer=null partbuf=%p", ggml_get_name(tt), (void*)p.buf);
+        // A multi-buffer can hold several allocations, each with its own
+        // alignment and guard. The public window counter stays in GGML bytes.
+        std::set<ggml_backend_buffer_t> leaves;
+        for (const auto * t : p.tensors) {
+            if (!t->buffer) throw std::runtime_error("unbound MoE window tensor");
+            if (leaves.insert(t->buffer).second) backing_bytes += moe_backing_bytes(t->buffer);
         }
-        moe_log("K8-DEBUG part#%zu tensors=%zu buf=%p pbytes=%zu get_size=%zu", cur_idx, p.tensors.size(), (void*)p.buf, p.bytes, ggml_backend_buffer_get_size(p.buf));
         ggml_backend_buffer_set_usage(p.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         if (p.evictable_mapping) {
             // Wide eight-way arenas can exhaust CDSP extended mappings.
@@ -421,18 +374,15 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             }
         }
 
-        // Count the real backend allocation (MBUF alignment/guard pages
-        // included), not just the sum of tensor nbytes.  This is the
-        // number that should track the DMA-BUF ledger.
         arena->bytes += ggml_backend_buffer_get_size(p.buf);
     }
     if (arena->parts.empty() || arena->bytes == 0) {
         arena->destroy();
         throw std::runtime_error("decode-window arena contains no tensors");
     }
-    moe_log("K8-DEBUG create done il=%zu..%zu parts=%zu k8=%zu entries=%zu bytes=%zu",
+    moe_log("window allocation il=%zu..%zu parts=%zu k8=%zu entries=%zu bytes=%zu backing=%" PRIu64,
             il_begin, il_end, arena->parts.size(), arena->k8_entries.size(),
-            arena->entries.size(), arena->bytes);
+            arena->entries.size(), arena->bytes, backing_bytes);
     if (env.debug_parts) {
         for (size_t pi = 0; pi < arena->parts.size(); ++pi) {
             const auto & p = arena->parts[pi];
@@ -461,10 +411,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         for (auto & ke : arena->k8_entries) {
             if (!ke.base || !ke.base->buffer) continue;
             if (!ke.peers.empty()) continue;
-            auto & L2 = const_cast<llama_layer &>(model.layers[ke.il]);
-            ggml_tensor ** fam_dec = ke.fam == 0 ? &L2.ffn_gate_up_exps_dec :
-                ke.fam == 1 ? &L2.ffn_gate_exps_dec :
-                ke.fam == 2 ? &L2.ffn_up_exps_dec : &L2.ffn_down_exps_dec;
             ggml_context * cctx = nullptr;
             for (auto & p : arena->parts) if (!p.tensors.empty() && p.buf == ke.base->buffer) cctx = p.ctx;
             if (!cctx) throw std::runtime_error("K8 view: base part ctx missing");
@@ -518,7 +464,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             }
             ke.view = ke.peers[0];
             for (auto & e : arena->entries) if (e.il == ke.il && e.fam == ke.fam) e.t = ke.view;
-            if (publish) *fam_dec = ke.view;
             moe_log("K8-VIEW il=%zu fam=%d type=%d ne0=%lld ne1=%lld base_ne2=%lld nb2=%zu per=%d view0=%p data=%p",
                     ke.il, ke.fam, (int) ke.base->type, (long long) ke.base->ne[0], (long long) ke.base->ne[1],
                     (long long) ke.base->ne[2], (size_t) ke.base->nb[2], per,
@@ -576,7 +521,7 @@ using namespace llama_moe_detail;
 /// Bind the runtime's decode tensors (model-owned in the old layout,
 /// arena-owned in dynamic mode).  Must run after resolve_decode_window()
 /// sets layer_width, and after a dynamic arena has published its pointers.
-/// P1b：对给定 4 个 family 张量做绑定（不读 model->.dec），用于两阶段发布
+/// P1b：对给定 4 个 family 张量做绑定（不读已发布的上下文视图），用于两阶段发布
 /// 在释放旧 arena 之前预校验。
 void llama_moe_slot_runtime::impl::map_k8_bases(moe_window_arena & arena) {
     for (auto & ke : arena.k8_entries) {
@@ -623,45 +568,96 @@ std::vector<ggml_tensor *> * llama_moe_slot_runtime::impl::k8_peers_live(size_t 
 
 
 
-bool llama_moe_slot_runtime::impl::bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
-                            std::string & fail) {
+void llama_moe_slot_runtime::impl::staged_layer::prepare(size_t capacity, size_t experts) {
+    slot_to_expert.assign(capacity, kSlotFree);
+    slot_age.assign(capacity, 0);
+    requests.resize(experts);
+}
+
+void llama_moe_slot_runtime::impl::staged_layer::publish(layer_state & state) noexcept {
+    state.dec_bindings = std::move(bindings);
+    state.slot_to_expert = std::move(slot_to_expert);
+    state.slot_age = std::move(slot_age);
+    state.requests = std::move(requests);
+    state.manager = std::move(manager);
+}
+
+// Allocation can fail independently for a family, a slot table or a manager.
+// Keep all live views untouched until every replacement is ready.
+llama_moe_slot_runtime::impl::staged_layers llama_moe_slot_runtime::impl::stage_window_layers(
+        const arena_set & arenas, const std::vector<int32_t> & widths,
+        int32_t prefetch, resize_phase_acc * profile) {
+    if (llama_moe::env::live_test_fail_bind()) {
+        throw std::runtime_error("LLAMA_MOE_TEST_FAIL_BIND injected failure");
+    }
+    const auto start = profile ? now_ns() : 0;
+    staged_layers staged;
+    for (const auto & [g, arena] : arenas) {
+        if (!arena) continue;
+        for (size_t il = group_begin(g); il < group_end(g); ++il) {
+            if (layers[il].enabled && widths[il] > 0) staged.try_emplace(il);
+        }
+        for (const auto & entry : arena->entries) {
+            auto & t = expert_view(staged.at(entry.il).views, entry.fam);
+            if (t) throw std::runtime_error("duplicate decode family");
+            t = entry.t;
+        }
+    }
+    std::string why;
+    for (auto & [il, sc] : staged) {
+        if (!bind_decode_layer_from(il, sc.views, widths[il], sc.bindings, why)) {
+            throw std::runtime_error(why);
+        }
+        sc.prepare((size_t) std::max(n_slots, widths[il]), (size_t) n_expert);
+    }
+    const auto bound = profile ? now_ns() : 0;
+    if (profile) profile->bind_ns = bound - start;
+    if (slot_manager_enabled() && matmul_split == 0) {
+        const int reserve = live_union_active && prefetch_unified ? 0 : prefetch;
+        const auto rows = compute_window_max_rows_for(widths, reserve, &why);
+        if (!rows) throw std::runtime_error(why);
+        for (auto & [il, sc] : staged) {
+            sc.manager = make_slot_manager(il, widths[il], prefetch, rows, why);
+            if (!sc.manager) throw std::runtime_error(why);
+        }
+    }
+    if (profile) profile->manager_ns = now_ns() - bound;
+    return staged;
+}
+
+bool llama_moe_slot_runtime::impl::bind_decode_layer_from(size_t il, const llama_moe_routed_views & views, int32_t expect_width,
+                            std::vector<binding> & out, std::string & fail) {
     auto & state = layers[il];
     k8_bind_active = false;
     for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
     struct k8_guard { bool & f; ~k8_guard() { f = false; } } k8g{k8_bind_active};
-    state.dec_bindings.clear();
-    state.dec_pack_order.clear();
-    state.dec_bind_fams.clear();
-    state.dec_pack_ok = false;
-    state.dec_pack_base = 0;
-    state.dec_pack_stride = 0;
-    state.dec_pack_path.clear();
-    static const char * fam_names[4] = { "gate_up", "gate", "up", "down" };
-    for (int k = 0; k < 4 && fail.empty(); ++k) {
-        if (!ts[k]) {
+    out.clear();
+    for (int k = 0; k < (int) expert_members.size() && fail.empty(); ++k) {
+        auto * tensor = views.*expert_members[k].view;
+        if (!tensor) {
             continue;
         }
         if (k8_bind_active) {
-            if (k == 0 && !k8_view_live(il)) continue;   // split 时 gate_up 无 8 backing；view 可绑定
+            // Split gate_up has no backing; the fused view can bind it.
+            if (llama_moe::expert_families[k].role == llama_moe::moe_expert_role::MOE_EXPERT_ROLE_GATE_UP &&
+                    !k8_view_live(il)) continue;
             auto * vp = k8_peers_live(il, k);
             if (!vp || vp->size() != (size_t) k8_backings) continue;
         }
         try {
-            bind(state, ts[k], expect_width, &state.dec_bindings);
-            state.dec_bind_fams.push_back(k);
+            if (out.size() >= state.bind_fams.size() || state.bind_fams[out.size()] != k) {
+                throw std::runtime_error("unexpected decode family");
+            }
+            bind(state, tensor, expect_width, &out);
         } catch (const std::exception & e) {
             fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
-                          il, fam_names[k], ggml_get_name(ts[k]),
-                          (long long) ts[k]->ne[2], ggml_nbytes(ts[k]),
+                          il, llama_moe::expert_families[k].name, ggml_get_name(tensor),
+                          (long long) tensor->ne[2], ggml_nbytes(tensor),
                           (int) expect_width, e.what());
         }
     }
-    if (fail.empty() && state.dec_bindings.empty()) {
-        fail = format("layer %zu has no decode tensors", il);
-    }
-    if (fail.empty()) {
-        finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
-                      state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
+    if (fail.empty() && out.size() != state.bindings.size()) {
+        fail = format("layer %zu: decode family set differs from prefill", il);
     }
     return fail.empty();
 }
@@ -678,7 +674,6 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
         fail = "LLAMA_MOE_TEST_FAIL_BIND injected failure";
         return false;
     }
-    int n_dec = 0;
     for (size_t il = 0; il < model.layers.size() && fail.empty(); ++il) {
         auto & state = layers[il];
         if (!state.enabled) {
@@ -687,75 +682,16 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
         if (only && !(*only)[il]) {
             continue;
         }
-        state.dec_bindings.clear();
-        state.dec_pack_order.clear();
-        state.dec_bind_fams.clear();
-        state.dec_pack_ok = false;
-        state.dec_tiled_fd.store(-1, std::memory_order_release);
         crc_verified.clear_layer((int32_t) il);
-        k8_bind_active = false;
-        for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
-        const auto & layer = model.layers[il];
-        const std::pair<ggml_tensor *, const char *> fam[4] = {
-            { layer.ffn_gate_up_exps_dec, "gate_up" },
-            { layer.ffn_gate_exps_dec,    "gate"    },
-            { layer.ffn_up_exps_dec,      "up"      },
-            { layer.ffn_down_exps_dec,    "down"    },
-        };
-        for (int k = 0; k < 4 && fail.empty(); ++k) {
-            if (!fam[k].first) {
-                continue;
-            }
-            if (k8_bind_active) {
-                if (k == 0 && !k8_view_live(il)) continue;   // split 时跳过；view 可绑定
-                auto * vp = k8_peers_live(il, k);
-                if (!vp || vp->size() != (size_t) k8_backings) continue;
-            }
-            try {
-                const int32_t expect = layer_width[il] > 0 ? layer_width[il]
-                                                           : decode_window + prefetch_slots;
-                bind(state, fam[k].first, expect, &state.dec_bindings);
-                state.dec_bind_fams.push_back(k);
-            } catch (const std::exception & e) {
-                ggml_tensor * t = fam[k].first;
-                fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu "
-                              "win=%d :: %s",
-                              il, fam[k].second, ggml_get_name(t),
-                              (long long) t->ne[2], ggml_nbytes(t),
-                              (int) decode_window, e.what());
-            }
+        llama_moe_routed_views views;
+        if (dynamic_window) {
+            if (const auto * live = dec_bindings.get(il)) views = *live;
+        } else {
+            const auto & layer = model.layers[il];
+            views = expert_views(layer, true);
         }
-        if (k8_bind_active) {
-            std::string fs;
-            for (int f : state.dec_bind_fams) fs += std::to_string(f) + ",";
-            moe_log("K8-BINDFAMS il=%zu fams=[%s] nbind=%zu", il, fs.c_str(), state.dec_bindings.size());
-        }
-        if (fail.empty() && state.dec_bindings.empty()) {
-            fail = format("layer %zu has no decode tensors", il);
-        }
-        if (fail.empty()) {
-            finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
-                          state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
-            // main 的合并 readv 快路径需要 decode 阶段的 tiled 句柄。
-            state.dec_tiled = get_tiled_span(state.dec_bindings, state.dec_pack_order, state.dec_pack_path);
-            n_dec++;
-        }
-        if (k8_bind_active && fail.empty()) {
-            std::string fs, ns, os;
-            for (size_t fi = 0; fi < state.dec_bind_fams.size(); ++fi) {
-                if (!fs.empty()) fs += ",";
-                fs += std::to_string(state.dec_bind_fams[fi]);
-            }
-            for (const auto & b : state.dec_bindings) {
-                if (!ns.empty()) ns += ",";
-                ns += ggml_get_name(b.tensor);
-            }
-            for (size_t oi : state.dec_pack_order) {
-                if (!os.empty()) os += ",";
-                os += std::to_string(oi);
-            }
-            moe_log("K8-BIND il=%zu fams=[%s] names=[%s] order=[%s]", il, fs.c_str(), ns.c_str(), os.c_str());
-        }
+        const int32_t expect = layer_width[il] > 0 ? layer_width[il] : decode_window + prefetch_slots;
+        if (!bind_decode_layer_from(il, views, expect, state.dec_bindings, fail)) break;
     }
     if (fail.empty()) {
         recompute_dec_overlaps_prefill();
@@ -813,64 +749,65 @@ void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
 
 
 
-void llama_moe_slot_runtime::impl::clear_model_dec_pointers() {
-    for (size_t il = 0; il < model.layers.size(); ++il) {
-        auto & L = const_cast<llama_layer &>(model.layers[il]);
-        L.ffn_gate_up_exps_dec = nullptr;
-        L.ffn_gate_exps_dec    = nullptr;
-        L.ffn_up_exps_dec      = nullptr;
-        L.ffn_down_exps_dec    = nullptr;
+void llama_moe_slot_runtime::impl::publish_dec_pointers(const moe_window_arena & arena) noexcept {
+    // Entries are emitted layer by layer by create(); publish each layer's
+    // complete four-family set so removed families cannot leave stale pointers.
+    size_t cur_il = (size_t) -1;
+    llama_moe_routed_views views;
+    for (const auto & e : arena.entries) {
+        if (e.il != cur_il) {
+            if (cur_il != (size_t) -1) {
+                dec_bindings.publish(cur_il, views);
+            }
+            cur_il = e.il;
+            views = {};
+        }
+        if (e.fam >= 0 && size_t(e.fam) < expert_members.size()) {
+            expert_view(views, e.fam) = e.t;
+        }
+    }
+    if (cur_il != (size_t) -1) {
+        dec_bindings.publish(cur_il, views);
     }
 }
 
 
 
-int32_t llama_moe_slot_runtime::impl::compute_window_max_rows_for(const std::vector<int32_t> & widths, int32_t prefetch) const {
-    int32_t cache_min = 0;
-    bool have_capacity = false;
+int32_t llama_moe_slot_runtime::impl::backed_capacity(int32_t width, int32_t reserve) const {
+    if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
+        width = std::min(width, chunk_paging_base_chunks * chunk_slots);
+    }
+    return std::max(0, width - reserve);
+}
+
+// The row limit applies to every active layer, including unchanged layers.
+// Only live-union may drop the prefetch reserve. Permanent pins always take
+// space. A released layer uses the bank and does not constrain the window.
+int32_t llama_moe_slot_runtime::impl::compute_window_max_rows_for(
+        const std::vector<int32_t> & widths, int32_t reserve, std::string * why) const {
+    const int32_t used = (int32_t) model.hparams.n_expert_used;
+    int32_t rows = std::clamp(env.window_max_rows, 1, llama_moe::kWindowMaxRowsGraphLimit);
+    bool any = false;
     for (size_t il = 0; il < widths.size() && il < layers.size(); ++il) {
-        if (!layers[il].enabled || widths[il] <= 0) {
-            continue;
+        const auto & st = layers[il];
+        if (!st.enabled || widths[il] <= 0) continue;
+        any = true;
+        const int32_t pins = (int32_t) std::count(st.pinned_experts.begin(), st.pinned_experts.end(), uint8_t(1));
+        const int32_t capacity = backed_capacity(widths[il], reserve);
+        const int32_t available = capacity - pins;
+        const int32_t unpinned = n_expert - pins;
+        if (available < std::min(used, unpinned)) {
+            if (why) *why = format("layer %zu: %d permanent pins and one row exceed capacity %d",
+                                   il, pins, capacity);
+            return 0;
         }
-        // Unified live-union budgets rows on the whole window minus permanent
-        // pins; split/legacy budgets on the cache region only. Preflight,
-        // staging and the resolver must use the same rule. A usable==0 layer
-        // (e.g. all experts pinned) still limits the batch to one row.
-        const int32_t pins = (live_union_active && prefetch_unified)
-                ? (int32_t) std::count(layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1)
-                : 0;
-        int32_t usable = (live_union_active && prefetch_unified)
-                ? std::max<int32_t>(0, widths[il] - pins)
-                : std::max<int32_t>(0, widths[il] - prefetch);
-        if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
-            const int32_t backed = chunk_paging_base_chunks * chunk_slots;
-            const int32_t backed_usable = (live_union_active && prefetch_unified)
-                    ? std::max<int32_t>(0, backed - pins)
-                    : std::max<int32_t>(0, backed - prefetch);
-            usable = std::min(usable, backed_usable);
-        }
-        if (!have_capacity || usable < cache_min) {
-            cache_min = usable;
-            have_capacity = true;
-        }
+        rows = llama_moe::live_union_max_rows(rows, used, unpinned, available);
     }
-    if (!have_capacity) {
-        cache_min = decode_window;
-    }
-    const int32_t rows_want = std::min(std::max(1, env.window_max_rows),
-                                       llama_moe::kWindowMaxRowsGraphLimit);
-    const int32_t n_used = (int32_t) model.hparams.n_expert_used;
-    int32_t rows = rows_want;
-    while (rows > 1 && cache_min < std::min(rows * n_used, n_expert)) {
-        rows--;
-    }
-    return rows;
+    return any ? rows : 1;
 }
-
-
 
 void llama_moe_slot_runtime::impl::compute_window_max_rows() {
-    window_max_rows = compute_window_max_rows_for(layer_width, prefetch_slots);
+    window_max_rows = std::max(1, compute_window_max_rows_for(layer_width, prefetch_slots));
 }
 
 
@@ -1013,8 +950,7 @@ bool llama_moe_slot_runtime::impl::fixedva_apply_group(moe_window_arena & arena,
     // 必须按 backend 实际 rpcmem 映射大小 reserve：buffer 逻辑大小 132 MiB 会
     // 被对齐成 134 MiB（guard/对齐），reserve 132 而 DSP map 134 会
     // 0x80000583（task-31 根因），随后 op batch map 失败并 reset 0x2e。
-    const uint64_t bytes = procs.map_size ? procs.map_size(p.buf)
-                                          : (uint64_t) ggml_backend_buffer_get_size(p.buf);
+    const uint64_t bytes = moe_backing_bytes(p.buf);
     auto it = fixedva_res.find(g);
     if (it == fixedva_res.end() || it->second.bytes != bytes) {
         if (it != fixedva_res.end()) {
@@ -1237,8 +1173,8 @@ void llama_moe_slot_runtime::impl::build_arenas() {
                 continue;
             }
             window_arenas[(size_t) g] = moe_window_arena::create(
-                    model, env, layer_width, prefetch_slots, group_begin(g), group_end(g), true, false,
-                    &k8_split_layers, chunk_paging, chunk_slots,
+                    model, env, layer_width, prefetch_slots, group_begin(g), group_end(g),
+                    false, &k8_split_layers, chunk_paging, chunk_slots,
                     chunk_paging_base_chunks);
             if (!window_arenas[(size_t) g]) {
                 continue;
@@ -1272,6 +1208,11 @@ void llama_moe_slot_runtime::impl::build_arenas() {
             if (fixedva_res.find(g) == fixedva_res.end()) {
                 throw std::runtime_error(format("fixedva-strict: group %d has no reservation", (int) g));
             }
+        }
+    }
+    for (const auto & a : window_arenas) {
+        if (a) {
+            publish_dec_pointers(*a);
         }
     }
 }
@@ -1370,103 +1311,23 @@ const char * llama_moe_slot_runtime::impl::first_arena_buft_name() const {
 
 
 
-/// 每层每 slot 的窗口字节（用 prefill tensor 的 nbytes/ne[2] 估算），
-/// 只用于「先分配还是先释放」的内存决策，不参与精确账本。
+// Resize can overlap old and new arenas. Use the same backing stride as
+// the model plan, including compact/tiled expansion and backend alignment.
 size_t llama_moe_slot_runtime::impl::layer_window_bytes_per_slot(size_t il) const {
     size_t total = 0;
-    const auto & L = model.layers[il];
-    const ggml_tensor * ts[4] = { L.ffn_gate_up_exps, L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps };
-    for (const ggml_tensor * t : ts) {
-        if (!t || t->ne[2] <= 0) {
-            continue;
-        }
-        total += ggml_nbytes(t) / (size_t) t->ne[2];
+    for (const auto & b : layers[il].bindings) {
+        const auto buft = ggml_backend_buffer_get_type(b.tensor->buffer);
+        const auto alignment = ggml_backend_buft_get_alignment(buft);
+        total += llama_moe::expert_bank_key::storage_bytes(
+                b.entry->bytes_per_expert, b.tiled_bytes, alignment, 1);
     }
     return total;
 }
 
-
-
-/// P1b：resize 前预检 slot-manager 预算（persistent pins + 最坏选中 ≤ 新 cache）。
-/// 避免「发布新窗口后才在 init_slot_managers 抛异常 → 整窗退 bank-only」的事务漏洞。
-bool llama_moe_slot_runtime::impl::manager_budget_ok(const std::vector<char> & affected,
-                       const std::vector<int32_t> & target, int32_t staged_prefetch,
-                       std::string & why) const {
-    why.clear();
-    if (!slot_manager_enabled() || matmul_split > 0) {
-        return true;
-    }
-    // W0 -> positive grow: OLD decode_window can be 0 while target widths are
-    // valid, so the preflight must validate the target, not the old window.
-    // Same capacity rule as the staging/init gates: unified live-union may use
-    // the whole staged window (c+K), split/legacy only the cache region.
-    auto usable_of = [&](int32_t w) {
-        int32_t u = (live_union_active && prefetch_unified) ? w : std::max<int32_t>(0, w - staged_prefetch);
-        if (chunk_paging && chunk_paging_base_chunks > 0 && chunk_slots > 0) {
-            const int32_t backed = chunk_paging_base_chunks * chunk_slots;
-            u = std::min(u, (live_union_active && prefetch_unified)
-                    ? backed
-                    : std::max<int32_t>(0, backed - staged_prefetch));
-        }
-        return u;
-    };
-    int32_t cache_min = 0;
-    bool have_capacity = false;
-    for (size_t il = 0; il < layers.size(); ++il) {
-        if (!layers[il].enabled) {
-            continue;
-        }
-        const int32_t w = affected[il] ? target[il] : (il < layer_width.size() ? layer_width[il] : 0);
-        // Pins are permanent only in the unified live-union capacity model;
-        // in the legacy split model the per-layer check below rejects the
-        // pin+worst budget against the cache region instead.
-        const int32_t pins = (live_union_active && prefetch_unified)
-                ? (int32_t) std::count(layers[il].pinned_experts.begin(),
-                                       layers[il].pinned_experts.end(), (uint8_t) 1)
-                : 0;
-        const int32_t usable = std::max<int32_t>(0, usable_of(w) - pins);
-        if (!have_capacity || usable < cache_min) {
-            cache_min = usable;
-            have_capacity = true;
-        }
-    }
-    if (!have_capacity) {
-        cache_min = decode_window;
-    }
-    const int32_t rows_want = std::min(std::max(1, env.window_max_rows),
-                                       llama_moe::kWindowMaxRowsGraphLimit);
-    const int32_t n_used = (int32_t) model.hparams.n_expert_used;
-    int32_t rows = rows_want;
-    while (rows > 1 && cache_min < std::min(rows * n_used, n_expert)) {
-        rows--;
-    }
-    for (size_t il = 0; il < layers.size(); ++il) {
-        if (!layers[il].enabled) {
-            continue;
-        }
-        // The new row limit is global: validate unchanged layers too, using
-        // their current width (an unchanged pinned layer can become illegal
-        // when another layer's grow lifts the global row limit).
-        const int32_t w = affected[il] ? target[il] : (il < layer_width.size() ? layer_width[il] : 0);
-        const int32_t persistent = (int32_t) std::count(
-                layers[il].pinned_experts.begin(), layers[il].pinned_experts.end(), (uint8_t) 1);
-        const int32_t worst_selected = std::min(n_expert - persistent, rows * n_used);
-        const int32_t cache = usable_of(w);
-        if (persistent + worst_selected > cache) {
-            why = format("layer %zu: persistent %d + worst selected %d > cache %d",
-                         il, persistent, worst_selected, cache);
-            return false;
-        }
-    }
-    return true;
-}
-
-
-
 /// Free the current decode arena and all runtime state that points into it.
 /// The caller must guarantee that no decode is in flight.  This publishes a
 /// valid bank-only configuration before returning; it never leaves dangling
-/// model->.dec pointers.
+/// context-owned decode views.
 /// Drop one layer's runtime state (manager/cache/bindings/dec pointers) without
 /// touching other layers or other groups' arenas.  Caller must hold the safety
 /// guarantee (drained lookahead, no decode in flight).
@@ -1483,13 +1344,7 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
     }
     clear_layer_cache(st);
     st.dec_bindings.clear();
-    st.dec_pack_order.clear();
-    st.dec_pack_ok = false;
-    st.dec_tiled_fd.store(-1, std::memory_order_release);
     crc_verified.clear_layer((int32_t) (&st - layers.data()));
-    st.dec_pack_base = 0;
-    st.dec_pack_stride = 0;
-    st.dec_pack_path.clear();
     st.window_start = 0;
     st.window_width = 0;
     st.slot_to_expert.assign(n_slots, kSlotFree);
@@ -1512,24 +1367,16 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
 
 
 
-void llama_moe_slot_runtime::impl::clear_layer_dec_pointers(size_t il) {
-    auto & L = const_cast<llama_layer &>(model.layers[il]);
-    L.ffn_gate_up_exps_dec = nullptr;
-    L.ffn_gate_exps_dec    = nullptr;
-    L.ffn_up_exps_dec      = nullptr;
-    L.ffn_down_exps_dec    = nullptr;
-}
-
-
-
 void llama_moe_slot_runtime::impl::drop_decode_window_locked(resize_phase_acc * prof) {
     int64_t t_phase = prof ? now_ns() : 0;
     // Always drain: lookahead and prefill workers may be touching dec_bindings
     // or the arena even when the managed slot-manager path is disabled.
     // Releasing the backing buffer before they stop is a use-after-free.
+    abort_all_decode_split();
     lookahead.drain();
     drain_prefill_workers(true);
     release_pf_delta_pool();
+    invalidate_all_dsp_fastpath();
     if (prof) {
         prof->drain_ns = now_ns() - t_phase;
         t_phase = now_ns();
@@ -1552,12 +1399,13 @@ void llama_moe_slot_runtime::impl::drop_decode_window_locked(resize_phase_acc * 
             ++layer_generation[il];
         }
     }
-    clear_model_dec_pointers();
+    dec_bindings.clear_all();
     if (prof) {
         prof->drop_state_ns = now_ns() - t_phase;
         t_phase = now_ns();
     }
     const size_t freed_bytes = window_bytes;
+    slab_widths.clear();
     for (auto & a : fallback_active) a.reset();
     fallback_pool.clear();
     free_arenas();
@@ -1598,6 +1446,7 @@ void llama_moe_slot_runtime::impl::drop_decode_window_locked(resize_phase_acc * 
         for (auto & v : pred_hist) v.clear();
     }
     for (auto & v : deferred) v.clear();
+    init_dsp_slot_tables();
     ++window_generation;
 }
 
@@ -1617,7 +1466,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         return false;
     }
     std::lock_guard<std::mutex> lk(resize_mutex);
-    if (cur.n_layers > 0) {
+    if (cur.n_layers > 0 || decode_active.load(std::memory_order_relaxed) != 0) {
         moe_log("decode-cache: resize rejected (decode state is active)");
         return false;
     }
@@ -1651,7 +1500,6 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
             }
             moe_log("decode-cache: resize %d -> 0 (bank-only)", (int) decode_window);
             drop_decode_window_locked(prof_on ? &prof : nullptr);
-            init_dsp_slot_tables();
             const int64_t t_pub = prof_on ? now_ns() : 0;
             moe_log("decode-cache: bank-only published (generation %llu)",
                     (unsigned long long) window_generation);
@@ -1688,6 +1536,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     // 预读 worker 还在写 arena；P1b 不再整窗 drop，必须在改动任何 arena 前
     // 自己 drain，否则可能在释放/重绑定时与在飞 I/O 竞争（UAF）。
     const int64_t t_drain = now_ns();
+    abort_all_decode_split();
     lookahead.drain();
     drain_prefill_workers(true);
     release_pf_delta_pool();
@@ -1763,23 +1612,16 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     for (size_t il = 0; il < layers.size(); ++il) {
         new_widths[il] = affected[il] ? target[il] : layer_width[il];
     }
-    if (prof_on) {
-        std::string mgr_why;
-        if (!manager_budget_ok(affected, target, K, mgr_why)) {
-            moe_log("decode-cache: resize rejected before allocation: %s; keeping old window",
-                    mgr_why.c_str());
+    std::string mgr_why;
+    const int reserve = live_union_active && prefetch_unified ? 0 : K;
+    if (slot_manager_enabled() && !matmul_split && !compute_window_max_rows_for(new_widths, reserve, &mgr_why)) {
+        moe_log("decode-cache: resize rejected before allocation: %s; keeping old window", mgr_why.c_str());
+        if (prof_on) {
             prof.to_w = decode_window;
             prof.total_ns = now_ns() - prof.begin_ns;
             log_resize_profile("resize", "manager-rejected-keep-old", prof);
-            return false;
         }
-    } else {
-        std::string mgr_why;
-        if (!manager_budget_ok(affected, target, K, mgr_why)) {
-            moe_log("decode-cache: resize rejected before allocation: %s; keeping old window",
-                    mgr_why.c_str());
-            return false;
-        }
+        return false;
     }
 
     // 1) 决定「先分配后释放（局部、原子）」还是「先释放后分配（全窗/内存不足）」：
@@ -1788,12 +1630,6 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     //    - 局部重建时，若估计新增字节 + 2 GiB 余量超过 MemAvailable，也先释放，
     //      并在 JSONL 里记 atomic=0，避免把非原子路径当原子证据。
     const bool full_rebuild = rebuild_groups.size() == (size_t) n_arena_groups;
-    size_t old_rebuild_bytes = 0;
-    for (int32_t g : rebuild_groups) {
-        if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
-            old_rebuild_bytes += window_arenas[(size_t) g]->bytes;
-        }
-    }
     size_t new_est_bytes = 0;
     for (int32_t g : rebuild_groups) {
         for (size_t il = group_begin(g); il < group_end(g); ++il) {
@@ -1810,7 +1646,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
             (avail_kb < 0 || new_est_mb + 2048.0 <= (double) (avail_kb / 1024));
     prof.atomic = allow_atomic ? 1 : 0;
 
-    std::map<int32_t, std::unique_ptr<moe_window_arena>> new_arenas;
+    arena_set new_arenas;
     size_t freed_bytes = 0;
     int64_t t_phase = prof_on ? now_ns() : 0;
 
@@ -1822,7 +1658,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
                     continue;
                 }
                 drop_layer_state_locked(il);
-                clear_layer_dec_pointers(il);
+                dec_bindings.clear_layer(il);
             }
             if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
                 freed_bytes += window_arenas[(size_t) g]->bytes;
@@ -1858,11 +1694,21 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
             }
             new_arenas[g] = moe_window_arena::create(
                     model, env, new_widths, K, group_begin(g), group_end(g),
-                    allow_atomic ? false : true, /*is_resize=*/true);
+                    /*is_resize=*/true);
             if (!new_arenas[g]) {
                 throw std::runtime_error("empty group arena");
             }
             fixedva_apply_group(*new_arenas[g], g, "resize");
+        }
+        if (!allow_atomic) {
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (!layers[il].enabled || !affected[il]) {
+                    continue;
+                }
+                const size_t capacity = (size_t) std::max(n_slots, target[il]);
+                layers[il].slot_to_expert.assign(capacity, kSlotFree);
+                layers[il].slot_age.assign(capacity, 0);
+            }
         }
     } catch (const std::exception & e) {
         const auto recovery = llama_moe::config::classify_resize_failure_recovery(allow_atomic);
@@ -1873,7 +1719,7 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
             prof.alloc_ns = now_ns() - t_alloc;
         }
         if (recovery == llama_moe::config::resize_failure_recovery::keep_old_window) {
-            // 两阶段发布：create(publish=false) 没有改 model->.dec / runtime 状态，
+            // 两阶段发布：create() 尚未改 context views / runtime 状态，
             // 旧窗口的指针、映射、缓存全部原样保留。
             if (prof_on) {
                 prof.to_w = decode_window;
@@ -1901,180 +1747,56 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         }
     }
 
-    // 1.5) 局部事务：在释放旧组之前完成「新张量绑定」和「slot_manager 构造」，
-    //      任何一步失败都恢复旧绑定字段/指针并保留旧窗口（bind/manager 也不
-    //      再是发布后的不可回滚点）。
-    struct staged_layer {
-        std::vector<binding> bindings;
-        std::vector<size_t> pack_order;
-        bool pack_ok = false;
-        size_t pack_base = 0, pack_stride = 0;
-        std::string pack_path;
-        std::unique_ptr<llama_moe::slot_manager> manager;
-        int32_t width = 0;
-        std::vector<int32_t> slot_to_expert;
-        std::vector<uint64_t> slot_age;
-        std::vector<llama_moe::slot_manager::result> requests;
-    };
-    struct saved_layer {
-        std::vector<binding> bindings;
-        std::vector<size_t> pack_order;
-        bool pack_ok = false;
-        size_t pack_base = 0, pack_stride = 0;
-        std::string pack_path;
-        std::vector<int> dec_bind_fams;
-    };
-    std::map<size_t, staged_layer> staged;
-    std::map<size_t, saved_layer> saved_old;
-    int64_t stage_bind_ns = -1, stage_mgr_ns = -1;
-    bool staged_ok = false;
-    if (allow_atomic) {
-        // 无分配回滚：catch 里必须先恢复旧 binding 字段，再做任何可能抛异常的诊断
-        // 字符串/日志（bad_alloc 时恢复本身不能再分配）。
-        bool restored = false;
-        auto restore_saved = [&]() noexcept {
-            if (restored) {
-                return;
-            }
-            restored = true;
-            for (auto & kv : saved_old) {
-                try {
-                    auto & st = layers[kv.first];
-                    st.dec_bindings = std::move(kv.second.bindings);
-                    st.dec_bind_fams = std::move(kv.second.dec_bind_fams);
-                    st.dec_pack_order = std::move(kv.second.pack_order);
-                    st.dec_pack_ok = kv.second.pack_ok;
-                    st.dec_pack_base = kv.second.pack_base;
-                    st.dec_pack_stride = kv.second.pack_stride;
-                    st.dec_pack_path = std::move(kv.second.pack_path);
-                } catch (...) {
-                    // move 到已有对象不应分配；真抛也只能放弃该层恢复。
-                }
-            }
-        };
-        std::string why;
-        bool ok = true;
-        const int64_t t_bind = prof_on ? now_ns() : 0;
+    // 发布前完成窗口表扩容；失败时原子路径保留旧窗口，非原子路径退回 bank。
+    if ((int32_t) window_arenas.size() < n_arena_groups) {
         try {
-        std::map<size_t, std::array<ggml_tensor *, 4>> new_ts;
-        for (const auto & kv : new_arenas) {
-            if (!kv.second) {
-                continue;
-            }
-            for (const auto & e : kv.second->entries) {
-                new_ts[e.il][(size_t) e.fam] = e.t;
-            }
-        }
-        const int32_t rows_new = compute_window_max_rows_for(new_widths, K);
-        for (size_t il = 0; il < layers.size() && ok; ++il) {
-            if (!layers[il].enabled || !affected[il]) {
-                continue;
-            }
-            auto & st = layers[il];
-            saved_old[il] = saved_layer{ st.dec_bindings, st.dec_pack_order, st.dec_pack_ok,
-                                         st.dec_pack_base, st.dec_pack_stride, st.dec_pack_path , st.dec_bind_fams};
-            if (!bind_decode_layer_from(il, new_ts[il].data(), target[il], why)) {
-                ok = false;
-                break;
-            }
-            auto & sc = staged[il];
-            sc.bindings = st.dec_bindings;
-            sc.pack_order = st.dec_pack_order;
-            sc.pack_ok = st.dec_pack_ok;
-            sc.pack_base = st.dec_pack_base;
-            sc.pack_stride = st.dec_pack_stride;
-            sc.pack_path = st.dec_pack_path;
-            sc.width = target[il];
-            const size_t capacity = (size_t) std::max(n_slots, target[il]);
-            sc.slot_to_expert.assign(capacity, kSlotFree);
-            sc.slot_age.assign(capacity, 0);
-            st.requests.resize((size_t) n_expert);
-            sc.requests = st.requests;
-        }
-        stage_bind_ns = prof_on ? now_ns() - t_bind : -1;
-        const int64_t t_mgr = prof_on ? now_ns() : 0;
-        if (ok && slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
-            for (size_t il = 0; il < layers.size() && ok; ++il) {
-                if (!layers[il].enabled || !affected[il]) {
-                    continue;
-                }
-                auto m = make_slot_manager(il, target[il], K, rows_new, why);
-                if (!m) {
-                    ok = false;
-                    break;
-                }
-                staged[il].manager = std::move(m);
-            }
-        }
-        stage_mgr_ns = prof_on ? now_ns() - t_mgr : -1;
-        } catch (const std::bad_alloc &) {
-            ok = false;
-            restore_saved();
-            why = "staging bad_alloc";
+            window_arenas.resize((size_t) n_arena_groups);
         } catch (const std::exception & e) {
-            ok = false;
-            restore_saved();
-            try { why = format("staging exception: %s", e.what()); } catch (...) { why = "staging exception"; }
-        } catch (...) {
-            ok = false;
-            restore_saved();
-            why = "staging exception (unknown)";
+            moe_log("decode-cache: resize arena table growth failed: %s", e.what());
+            if (!allow_atomic) {
+                drop_decode_window_locked();
+            }
+            return false;
         }
-        if (!ok) {
-            restore_saved();
-            moe_log("decode-cache: staged resize failed: %s; keeping old window", why.c_str());
+    }
+
+    staged_layers staged;
+    if (allow_atomic) {
+        try {
+            staged = stage_window_layers(new_arenas, new_widths, K, prof_on ? &prof : nullptr);
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: staged resize failed: %s; keeping old window", e.what());
             if (prof_on) {
-                prof.bind_ns = stage_bind_ns;
-                prof.manager_ns = stage_mgr_ns;
                 prof.to_w = decode_window;
                 prof.total_ns = now_ns() - prof.begin_ns;
                 log_resize_profile("resize", "staged-failed-keep-old", prof);
             }
             return false;
         }
-        staged_ok = true;
     }
 
-    // 2) 发布：局部路径先切换 model->.dec 到新张量（两阶段），再释放旧组；
-    //    未受影响的层/组完全不动。
-    if (allow_atomic) {
-        for (const auto & kv : new_arenas) {
-            if (kv.second) {
-                kv.second->publish_dec_pointers(model);
-            }
+    // 2) 发布：新 arena 全部建成（原子路径还需要 staged bind/manager 成功）
+    //    后才切换当前上下文的视图；局部原子路径随后才释放旧组，未受影响的层/组
+    //    完全不动。发布后只做 noexcept 提交。
+    for (const auto & kv : new_arenas) {
+        if (kv.second) {
+            publish_dec_pointers(*kv.second);
         }
     }
     decode_window = max_w;
     prefetch_slots = K;
     int64_t t_pub = prof_on ? now_ns() : 0;
-    if ((int32_t) window_arenas.size() < n_arena_groups) {
-        window_arenas.resize((size_t) n_arena_groups);
-    }
     for (int32_t g : rebuild_groups) {
         if (allow_atomic) {
             for (size_t il = group_begin(g); il < group_end(g); ++il) {
                 if (!affected[il]) {
                     continue;
                 }
-                // 只清 runtime 状态；model->.dec 已由新 arena 的 create() 指向新张量。
+                // 只清 runtime 状态；当前上下文的视图已由 publish_dec_pointers() 指向新张量。
                 drop_layer_state_locked(il);
                 auto it = staged.find(il);
                 if (it != staged.end()) {
-                    auto & sc = it->second;
-                    auto & st2 = layers[il];
-                    st2.dec_bindings = std::move(sc.bindings);
-                    st2.dec_pack_order = std::move(sc.pack_order);
-                    st2.dec_pack_ok = sc.pack_ok;
-                    st2.dec_pack_base = sc.pack_base;
-                    st2.dec_pack_stride = sc.pack_stride;
-                    st2.dec_pack_path = std::move(sc.pack_path);
-                    // commit 只做 noexcept move：requests/slot 数组已在 staging 预分配。
-                    st2.slot_to_expert = std::move(sc.slot_to_expert);
-                    st2.slot_age = std::move(sc.slot_age);
-                    st2.requests = std::move(sc.requests);
-                    if (sc.manager) {
-                        st2.manager = std::move(sc.manager);
-                    }
+                    it->second.publish(layers[il]);
                 }
             }
             if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
@@ -2099,11 +1821,6 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         layers[il].window_start = 0;
         layers[il].window_width = target[il];
         layers[il].slab_released = false;
-        if (!staged_ok) {
-            const size_t capacity = (size_t) std::max(n_slots, target[il]);
-            layers[il].slot_to_expert.assign(capacity, kSlotFree);
-            layers[il].slot_age.assign(capacity, 0);
-        }
     }
     for (int32_t g = 0; g < n_arena_groups; ++g) {
         const bool have = (size_t) g < window_arenas.size() && window_arenas[(size_t) g] != nullptr;
@@ -2114,19 +1831,24 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
             layer_arena[il] = (have && new_widths[il] > 0) ? g : -1;
         }
     }
-    window_bytes = 0;
-    for (const auto & a : window_arenas) {
-        if (a) {
-            window_bytes += a->bytes;
-        }
-    }
+    recompute_window_bytes();
     for (size_t il = 0; il < layers.size(); ++il) {
         if (layers[il].enabled && affected[il] && il < layer_generation.size()) {
             ++layer_generation[il];
         }
     }
-    compute_window_max_rows();
-    resolve_live_union_rows();   // resize/fallback 收缩+恢复后按当前物理容量重算
+    // The window layout changed. No graph may still consume pre-resize
+    // predicted histories or deferred slots; clear them under the same
+    // quiescent boundary used for lookahead/prefill workers.
+    for (auto & v : deferred) v.clear();
+    {
+        std::lock_guard<std::mutex> lk(pred_mtx);
+        for (auto & v : predicted) v.clear();
+        for (auto & v : pred_hint) v.clear();
+        for (auto & v : pred_hist) v.clear();
+        pred_hist_len.assign(pred_hist_len.size(), 0);
+    }
+    resolve_live_union_rows();
     ++window_generation;
     if (prof_on) {
         if (prof.free_ns < 0) {
@@ -2137,60 +1859,51 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         t_phase = now_ns();
     }
 
-    // 3) 只 bind/初始化受影响的层；未受影响的层保留原 binding/manager/cache。
-    //    原子路径已在发布前完成绑定/manager（staged_ok），这里只处理非原子路径。
-    if (staged_ok) {
+    if (allow_atomic) {
+        lookahead.window_mode = prefetch_slots > 0;
+    } else {
+        std::string fail;
+        if (!bind_decode_tensors(fail, &affected)) {
+            moe_log("decode-cache: partial resize bind failed: %s; dropping to bank-only", fail.c_str());
+            if (prof_on) {
+                prof.bind_ns = now_ns() - t_phase;
+            }
+            const int64_t t_rb = prof_on ? now_ns() : 0;
+            drop_decode_window_locked();
+            if (prof_on) {
+                prof.rollback_ns = now_ns() - t_rb;
+                prof.to_w = 0;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "bind-failed", prof);
+            }
+            return false;
+        }
         if (prof_on) {
-            prof.bind_ns = stage_bind_ns;
-            prof.manager_ns = stage_mgr_ns;
+            prof.bind_ns = now_ns() - t_phase;
             t_phase = now_ns();
         }
         lookahead.window_mode = prefetch_slots > 0;
-    } else {
-    std::string fail;
-    if (!bind_decode_tensors(fail, &affected)) {
-        moe_log("decode-cache: partial resize bind failed: %s; dropping to bank-only", fail.c_str());
-        if (prof_on) {
-            prof.bind_ns = now_ns() - t_phase;
+        try {
+            init_slot_managers(&affected);
+        } catch (const std::exception & e) {
+            moe_log("decode-cache: partial resize manager init failed: %s; dropping to bank-only", e.what());
+            if (prof_on) {
+                prof.manager_ns = now_ns() - t_phase;
+            }
+            const int64_t t_rb = prof_on ? now_ns() : 0;
+            drop_decode_window_locked();
+            if (prof_on) {
+                prof.rollback_ns = now_ns() - t_rb;
+                prof.to_w = 0;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "manager-failed", prof);
+            }
+            return false;
         }
-        const int64_t t_rb = prof_on ? now_ns() : 0;
-        drop_decode_window_locked();
-        init_dsp_slot_tables();
-        if (prof_on) {
-            prof.rollback_ns = now_ns() - t_rb;
-            prof.to_w = 0;
-            prof.total_ns = now_ns() - prof.begin_ns;
-            log_resize_profile("resize", "bind-failed", prof);
-        }
-        return false;
-    }
-    if (prof_on) {
-        prof.bind_ns = now_ns() - t_phase;
-        t_phase = now_ns();
-    }
-    lookahead.window_mode = prefetch_slots > 0;
-    try {
-        init_slot_managers(&affected);
-    } catch (const std::exception & e) {
-        moe_log("decode-cache: partial resize manager init failed: %s; dropping to bank-only", e.what());
         if (prof_on) {
             prof.manager_ns = now_ns() - t_phase;
+            t_phase = now_ns();
         }
-        const int64_t t_rb = prof_on ? now_ns() : 0;
-        drop_decode_window_locked();
-        init_dsp_slot_tables();
-        if (prof_on) {
-            prof.rollback_ns = now_ns() - t_rb;
-            prof.to_w = 0;
-            prof.total_ns = now_ns() - prof.begin_ns;
-            log_resize_profile("resize", "manager-failed", prof);
-        }
-        return false;
-    }
-    if (prof_on) {
-        prof.manager_ns = now_ns() - t_phase;
-        t_phase = now_ns();
-    }
     }
     init_dsp_slot_tables();
     moe_log("decode-cache: window %d (K=%d, rows<=%d) published, %.2f MiB in %d arenas, "

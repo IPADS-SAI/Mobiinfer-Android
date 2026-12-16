@@ -392,6 +392,12 @@ target_link_libraries(test-moe-io-admission PRIVATE Threads::Threads)
 llama_test(test-moe-io-admission)
 set_tests_properties(test-moe-io-admission PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-prefetch-runtime test-moe-prefetch-runtime.cpp)
+target_include_directories(test-moe-prefetch-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-prefetch-runtime PRIVATE llama Threads::Threads)
+llama_test(test-moe-prefetch-runtime)
+set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
+
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -448,6 +454,20 @@ set_tests_properties(test-moe-prefetch-merge-fuzz PROPERTIES TIMEOUT 60)
 
 # layer-window / evict / prefetch 配置解析（纯函数）：空串、非法项、越界层号、
 # 负 depth、BANK 太小、REFRESH 前置条件。不需要模型、后端或线程。
+add_executable(test-moe-model-spec test-moe-model-spec.cpp)
+target_include_directories(test-moe-model-spec PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
+llama_test(test-moe-model-spec)
+
+add_executable(test-moe-route test-moe-route.cpp)
+llama_test(test-moe-route)
+
+foreach(test IN ITEMS test-moe-step test-moe-compute test-moe-fixture-a test-moe-fixture-b)
+    add_executable(${test} ${test}.cpp)
+    target_include_directories(${test} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(${test} PRIVATE llama ggml)
+    llama_test(${test})
+endforeach()
+
 add_executable(test-moe-config test-moe-config.cpp)
 target_include_directories(test-moe-config PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_test(test-moe-config)
@@ -490,7 +510,7 @@ llama_test(test-moe-adaptive-prefetch)
 set_tests_properties(test-moe-adaptive-prefetch PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-lookahead-momentum test-moe-lookahead-momentum.cpp)
-target_include_directories(test-moe-lookahead-momentum PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(test-moe-lookahead-momentum PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/include)
 target_link_libraries(test-moe-lookahead-momentum PRIVATE Threads::Threads)
 target_compile_features(test-moe-lookahead-momentum PRIVATE cxx_std_17)
 llama_test(test-moe-lookahead-momentum)
@@ -587,6 +607,12 @@ if (UNIX)
     set_tests_properties(test-moe-wt3-opt PROPERTIES TIMEOUT 30)
 endif()
 
+add_executable(test-moe-profile test-moe-profile.cpp)
+target_include_directories(test-moe-profile PRIVATE
+    ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp ${PROJECT_SOURCE_DIR}/vendor)
+target_compile_features(test-moe-profile PRIVATE cxx_std_17)
+llama_test(test-moe-profile)
+
 add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
 target_include_directories(test-moe-memory-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
 llama_test(test-moe-memory-plan)
@@ -630,6 +656,10 @@ target_include_directories(test-moe-shared-pf-dec-pool PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
 llama_test(test-moe-shared-pf-dec-pool)
 set_tests_properties(test-moe-shared-pf-dec-pool PROPERTIES TIMEOUT 10)
+
+foreach(test IN ITEMS test-moe-profile test-moe-memory-plan test-moe-shared-pf-dec-pool)
+    target_include_directories(${test} PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/ggml/include)
+endforeach()
 
 add_executable(test-dspark-shortlist test-dspark-shortlist.cpp)
 target_include_directories(test-dspark-shortlist PRIVATE

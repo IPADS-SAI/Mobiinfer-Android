@@ -999,7 +999,8 @@ Java_com_mobiinfer_demo_LlamaEngine_lastErrorNative(JNIEnv *env, jobject /*unuse
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_path,
-                                                jstring jexperts_path, jint memory_budget_mb, jint context_size) {
+                                                jstring jexperts_path, jint memory_budget_mb, jint context_size,
+                                                jstring jprofile_request) {
     g_htp_load_rejected.store(false);
     clear_last_error();
     if (g_moe_runtime || g_model || g_context || g_ctx_vision) {
@@ -1166,10 +1167,15 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
 
     if (g_moe) {
         try {
+            std::string request;
+            if (jprofile_request && env->GetStringUTFLength(jprofile_request) > 0) {
+                request.resize(env->GetStringUTFLength(jprofile_request));
+                env->GetStringUTFRegion(jprofile_request, 0, env->GetStringLength(jprofile_request), request.data());
+            }
             g_moe_runtime = std::make_unique<MoeRuntime>(
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
-                g_elastic_resize_enabled.load(std::memory_order_acquire));
+                g_elastic_resize_enabled.load(std::memory_order_acquire), request);
         } catch (const std::exception & e) {
             LOGe("MoE runtime: configuration failed: %s", e.what());
             set_last_error(std::string("MoE configuration failed: ") + e.what());
@@ -1219,9 +1225,19 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     clear_last_error();
     if (g_moe_runtime) {
         const char *path = env->GetStringUTFChars(jmmproj_path, nullptr);
-        g_moe_runtime->setVisionPath(path);
+        if (!path) return 1;
+        int status = 0;
+        try {
+            g_moe_runtime->setVisionPath(path);
+        } catch (const std::exception & e) {
+            set_last_error(std::string("MoE vision configuration failed: ") + e.what());
+            status = 1;
+        } catch (...) {
+            set_last_error("MoE vision configuration failed: unknown native error");
+            status = 1;
+        }
         env->ReleaseStringUTFChars(jmmproj_path, path);
-        return 0;
+        return status;
     }
     if (!g_model) {
         LOGe("%s: Base model must be loaded first!", __func__);
@@ -3364,7 +3380,7 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     stats.pool_bytes = llama_moe_pool_bytes(ctx);
     stats.generation = llama_moe_window_generation(ctx);
     stats.unique_experts = llama_moe_total_unique(ctx);
-    stats.miss_experts = llama_moe_total_miss(ctx);
+    stats.expert_reads = llama_moe_total_miss(ctx);
     stats.pressure_tier             = pstats.pressure_tier;
     if (kv_offloaded_bg > 0 && stats.pressure_tier < LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD) {
         stats.pressure_tier = LLAMA_PRESSURE_TIER_KV_FLASH_OFFLOAD;

@@ -319,6 +319,22 @@ static void test_prop_int_and_flag_helpers() {
 }
 
 int main() {
+    {
+        const char * key = "MOBIINFER_TEST_PLAN";
+        mobiinfer::ScopedEnvGuard original;
+        original.set(key, "before");
+        mobiinfer::PendingEnv plan;
+        plan.unset(key);
+        CHECK(!plan.get(key) && env_equals(key, "before"), "unset visible only in plan");
+        plan.apply_override(key, "1");
+        CHECK(plan.enabled(key) && env_equals(key, "before"), "planning does not publish");
+        {
+            mobiinfer::ScopedEnvGuard load;
+            plan.commit(load);
+            CHECK(env_equals(key, "1"), "load publishes effective value");
+        }
+        CHECK(env_equals(key, "before"), "unload restores original value");
+    }
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
     test_unset_existing_env_restores_value();

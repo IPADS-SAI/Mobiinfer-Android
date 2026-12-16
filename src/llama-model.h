@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-moe-plan.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -18,6 +19,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_moe_experts_entry;
+struct llama_moe_env_config;
 
 // available models
 enum llm_type {
@@ -303,20 +305,12 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
 
-    // MoE-SSD decode 专用 slot 张量。指向**同一块 buffer 上本层自己的偏移**
-    // （`view_offs = il * c * bytes_per_expert`），ne[2] = 每层窗口宽度 c，
-    // 所以层间不共用 slot，decode 缓存能跨 token 保留。
-    //
-    // 为什么不复用上面那几个：上面那份是 40 层 alias 到偏移 0 的共享张量，
-    // 它的 ne[2] = bank（最大 1000）——而 Metal 的 `mul_mat_id` 要求 ne[2] <= 1024
-    // （threadgroup 维度），所以共享张量把每层窗口卡在 25。拆成每层张量后
-    // 每层 ne[2] = c（小），c 的上限就只剩 RAM。
-    //
-    // 为空表示没启用（未开 experts，或窗口宽度为 0）。
-    mutable struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
-    mutable struct ggml_tensor * ffn_down_exps_dec    = nullptr;
-    mutable struct ggml_tensor * ffn_up_exps_dec      = nullptr;
-    mutable struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+    // Load-time Decode views for static windows. Dynamic arenas belong to the
+    // owning context's slot runtime and never mutate these model views.
+    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -555,6 +549,13 @@ struct llama_layer {
     struct llama_layer_nextn nextn;
 };
 
+struct llama_moe_routed_views {
+    ggml_tensor * up = nullptr;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * down = nullptr;
+    ggml_tensor * gate_up = nullptr;
+};
+
 struct llama_device {
     bool is_meta;
 
@@ -695,6 +696,12 @@ struct llama_model {
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 
+    // Optional model-owned, ordered targets for a compatible router input.
+    // nullptr selects consecutive trunk routers. An empty list disables prediction.
+    virtual const std::vector<int32_t> * moe_prediction_edges(int) const { return nullptr; }
+
+    llama_moe_routed_views moe_routed_views(const llama_layer & layer, bool use_dec_window) const;
+
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;
     void moe_set_prefill_bank_slots(int32_t slots) const;
@@ -724,21 +731,23 @@ struct llama_model {
     ///
     /// 宽度由 `LLAMA_MOE_LAYER_WINDOWS` 指定，格式 `层:宽度` 逗号分隔，
     /// 例：`0:128,1:80`（未列出的层用 `moe_decode_window()` 的值）。
-    /// 返回的 vector 下标是**MoE 层序号**（与 experts 的 layer 字段一致）。
-    std::vector<int32_t> moe_layer_windows() const;
+    /// 配置使用路由层序号，返回向量使用 GGUF 绝对层号，非路由层的值为 0。
+    const std::vector<int32_t> & moe_layer_windows() const;
 
-    /// 所有层窗口宽度之和（用来算 base 张量的总 slots）。
-    int32_t moe_layer_windows_total() const;
     /// 每层**预读暂存区**的 slot 数（= 预读深度 K）。0 = 无。
     /// 与 moe_decode_window() 一起决定每层张量的总宽度（c + K）。
     int32_t moe_prefetch_slots() const;
-    /// experts 里的 MoE 层数（用于算 base 容量）。
-    int32_t moe_experts_layer_count() const;
 
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
 
     /// 逻辑 expert id -> 打包文件位置；未提供 order / 被环境变量关掉时返回 nullptr。
     const std::vector<int32_t> * moe_experts_order(int32_t layer) const;
+
+    /// 本次加载解析出的 MoE 模型声明/能力（由注册处逐层角色与 hparams 生成）。
+    const llama_moe::moe_model_spec & moe_model_spec() const;
+    const llama_moe_env_config & moe_config() const;
+    const llama_moe::moe_layer_execution * moe_layer_execution(int il) const;
+    bool moe_paging_supported() const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
@@ -804,6 +813,12 @@ struct llama_model_base : public llama_model {
     /// 理由与 create_tensor_own_alloc 相同。
     ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, enum ggml_type type);
 
+    ggml_tensor * create_moe_routed_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tensor_name,
+            const std::initializer_list<int64_t> & dims, int flags, int64_t n_slots);
+
+    /// 逐层逻辑角色（由模型声明与启动元数据生成）；未声明/越界返回 nullptr。
+    const llama_moe::moe_layer_decl * moe_layer_info(int il) const;
+
     void load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
@@ -817,6 +832,7 @@ struct llama_model_base : public llama_model {
 
     void load_stats  (llama_model_loader & ml) override;
     void load_hparams(llama_model_loader & ml) override;
+    void load_hparams(llama_model_loader & ml, const llama_moe::moe_model_registration * registration);
     void load_vocab  (llama_model_loader & ml) override;
     bool load_tensors(llama_model_loader & ml) override;
 

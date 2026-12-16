@@ -292,6 +292,8 @@ static void run_graph_parity_case(
 
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
         check(buf != nullptr, "alloc ctx tensors");
+        // Poison masked rows so an uninitialized intermediate propagates NaNs.
+        ggml_backend_buffer_clear(buf, 0xff);
         ggml_backend_tensor_set(gate_exps, gate_raw.data(), 0, gate_raw.size());
         ggml_backend_tensor_set(up_exps,   up_raw.data(),   0, up_raw.size());
         ggml_backend_tensor_set(down_exps, down_raw.data(), 0, down_raw.size());

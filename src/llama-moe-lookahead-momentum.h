@@ -18,86 +18,20 @@
 // Both features are strictly lossless asynchronous prefetch hints: actual routing and
 // matmul outputs remain 100% bit-exact.
 
+#include "llama-moe-lookahead-config.h"
+#include "llama-moe-step.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <string>
 #include <vector>
 
-#if defined(__ANDROID__)
-#include <sys/system_properties.h>
-#endif
-
 namespace llama_moe {
-
-namespace detail {
-
-inline bool parse_bool_str(const char * raw, bool default_val) {
-    if (!raw || !*raw) {
-        return default_val;
-    }
-    std::string s(raw);
-    for (char & c : s) {
-        c = (char) std::tolower((unsigned char) c);
-    }
-    if (s == "0" || s == "false" || s == "off" || s == "no") {
-        return false;
-    }
-    if (s == "1" || s == "true" || s == "on" || s == "yes") {
-        return true;
-    }
-    return default_val;
-}
-
-inline bool parse_env_bool_default(const char * name, const char * android_prop, bool default_val) {
-    const char * raw = std::getenv(name);
-    if (raw && *raw) {
-        return parse_bool_str(raw, default_val);
-    }
-#if defined(__ANDROID__)
-    if (android_prop && *android_prop) {
-        char buf[PROP_VALUE_MAX] = {};
-        if (__system_property_get(android_prop, buf) > 0 && buf[0] != '\0') {
-            return parse_bool_str(buf, default_val);
-        }
-    }
-#else
-    (void) android_prop;
-#endif
-    return default_val;
-}
-
-inline float parse_env_float_clamped(const char * name, float default_val, float lo, float hi) {
-    const char * raw = std::getenv(name);
-    if (!raw || !*raw) {
-        return default_val;
-    }
-    char * end = nullptr;
-    const float v = std::strtof(raw, &end);
-    if (end == raw || !std::isfinite(v)) {
-        return default_val;
-    }
-    return std::max(lo, std::min(hi, v));
-}
-
-} // namespace detail
-
-inline bool lookahead_momentum_env_enabled() {
-    return detail::parse_env_bool_default(
-        "LLAMA_MOE_LOOKAHEAD_MOMENTUM", "debug.mobiinfer.lookahead_momentum", true);
-}
-
-inline bool l0_lut_prefetch_env_enabled() {
-    return detail::parse_env_bool_default(
-        "LLAMA_MOE_L0_LUT_PREFETCH", "debug.mobiinfer.l0_lut_prefetch", true);
-}
 
 // Fast, exact, deterministic top-K extraction on F32 logits using a single-pass
 // threshold-skipping sorted top-K buffer (for small k <= 16, skips >95% of 256
@@ -200,26 +134,6 @@ inline void extract_topk_indices_f32(
 // -----------------------------------------------------------------------------
 // Feature A: Logit-Residual Momentum Lookahead
 // -----------------------------------------------------------------------------
-struct lookahead_momentum_config {
-    bool    enabled      = true;
-    float   gamma_gdn    = 0.50f; // recurrent / linear-attention layers
-    float   gamma_full   = 0.75f; // full-attention layers
-    float   row_decay    = 0.75f; // speculative draft row decay: gamma * 0.75^r
-    int32_t max_horizons = 2;     // number of horizon offsets tracked in ring [1..4]
-    int32_t max_rows     = 8;     // max decode/speculative rows tracked per step [1..16]
-
-    static lookahead_momentum_config from_env(int32_t horizon, int32_t window_max_rows) {
-        lookahead_momentum_config cfg;
-        cfg.enabled      = lookahead_momentum_env_enabled();
-        cfg.gamma_gdn    = detail::parse_env_float_clamped("LLAMA_MOE_LOOKAHEAD_MOMENTUM_GAMMA_GDN",  0.50f, 0.0f, 1.5f);
-        cfg.gamma_full   = detail::parse_env_float_clamped("LLAMA_MOE_LOOKAHEAD_MOMENTUM_GAMMA_FULL", 0.75f, 0.0f, 1.5f);
-        cfg.row_decay    = detail::parse_env_float_clamped("LLAMA_MOE_LOOKAHEAD_MOMENTUM_ROW_DECAY",  0.75f, 0.0f, 1.0f);
-        cfg.max_horizons = std::max<int32_t>(1, std::min<int32_t>(horizon, 4));
-        cfg.max_rows     = std::max<int32_t>(1, std::min<int32_t>(window_max_rows, 16));
-        return cfg;
-    }
-};
-
 class lookahead_residual_momentum {
 public:
     static constexpr int32_t kRingSize    = 16;
@@ -242,6 +156,9 @@ public:
               const std::vector<uint8_t> & is_full_attn,
               const lookahead_momentum_config & config) {
         cfg_ = config;
+        reset_ = false;
+        pending_resets_ = 0;
+        observed_.clear();
         cfg_.max_horizons = std::max<int32_t>(1, std::min<int32_t>(cfg_.max_horizons, kMaxHorizons));
         cfg_.max_rows     = std::max<int32_t>(1, std::min<int32_t>(cfg_.max_rows, kMaxRows));
         n_layers_   = std::max<int32_t>(0, n_layers);
@@ -264,8 +181,6 @@ public:
             ring_key_.clear();
             pending_pred_.clear();
             pending_epoch_.clear();
-            pending_rows_.clear();
-            scratch_adj_.clear();
             return;
         }
 
@@ -274,8 +189,7 @@ public:
         ring_key_.assign(n_lk * (size_t) kRingSize, kEmptyKey);
         pending_pred_.assign(n_lk * (size_t) max_rows_ * (size_t) n_expert_, 0.0f);
         pending_epoch_.assign(n_lk, 0);
-        pending_rows_.assign(n_lk, 0);
-        scratch_adj_.resize((size_t) n_expert_);
+        observed_.reserve(n_lk);
         cur_has_pos_  = false;
         cur_n_tokens_ = 0;
         cur_seq_id_   = 0;
@@ -289,22 +203,13 @@ public:
     int32_t n_horizons() const { return n_horizons_; }
     int32_t max_rows() const { return max_rows_; }
 
-    void reset_ring() {
-        if (!ring_key_.empty()) {
-            std::fill(ring_key_.begin(), ring_key_.end(), kEmptyKey);
-        }
-        if (!pending_epoch_.empty()) {
-            std::fill(pending_epoch_.begin(), pending_epoch_.end(), 0);
-        }
-        ++stats_.ring_resets;
-    }
-
-    // Record positions for the upcoming ubatch before graph compute.
-    // Non-decode batches (n_tokens > max_rows) or pos0 == 0 reset the ring so
-    // stale residuals from a prior conversation/turn never bleed into a new turn.
+    // A reset hides the previous turn immediately, but retires it only if
+    // this prefill or position-zero step eventually commits.
     void begin_ubatch(const int32_t * pos, int32_t n_tokens, bool single_seq, int32_t seq_id = 0) {
         cur_has_pos_  = false;
         cur_n_tokens_ = n_tokens;
+        reset_ = false;
+        observed_.clear();
         cur_seq_id_   = seq_id >= 0 ? seq_id : 0;
 
         if (!enabled()) {
@@ -312,7 +217,7 @@ public:
         }
         if (n_tokens <= 0 || n_tokens > max_rows_) {
             // Prefill chunk or invalid batch: clear stale decode ring.
-            reset_ring();
+            reset_ = true;
             return;
         }
         if (!pos || !single_seq) {
@@ -322,21 +227,27 @@ public:
             return;
         }
         if (pos[0] == 0) {
-            reset_ring();
+            reset_ = true;
         }
         // Require strictly contiguous speculative positions (pos[r] == pos[0] + r)
         // when n_tokens > 1 so multi-slot batches never mix unrelated sequences.
         for (int32_t r = 0; r < n_tokens; ++r) {
-            if (pos[r] < 0 || (r > 0 && pos[r] != pos[0] + r)) {
+            if (pos[r] < 0 || (r > 0 && pos[r] != int64_t(pos[0]) + r)) {
                 return;
             }
-            cur_pos_[(size_t) r] = pos[r];
         }
+        // No prediction from a previous batch may match a reused graph epoch.
+        std::fill(pending_epoch_.begin(), pending_epoch_.end(), 0);
+        first_pos_ = pos[0];
         cur_has_pos_ = true;
+        // An additional in-flight step only needs storage for its actual rows.
+        const size_t need = pending_epoch_.size() * n_tokens * n_expert_;
+        if (pending_pred_.size() < need) pending_pred_.resize(need);
+        observed_.reserve(pending_epoch_.size());
     }
 
     // Called at layer `layer` with true router logits `z_true` of shape [n_expert, n_rows].
-    // Updates delta_z_ring[layer][kb][pos[r] % 16] = z_true[r] - z_pred[r] for every
+    // Stage each residual z_true[r] - z_pred[r] for every
     // horizon offset kb that recorded a prediction for `layer` during this same `epoch`.
     void observe_cur_logits(int32_t layer, uint64_t epoch, const float * z_true, int32_t n_rows) {
         if (!enabled() || !z_true || !cur_has_pos_ ||
@@ -346,33 +257,66 @@ public:
         }
         for (int32_t kb = 0; kb < n_horizons_; ++kb) {
             const size_t lk = lk_index(layer, kb);
-            if (pending_epoch_[lk] != epoch || pending_rows_[lk] != n_rows) {
+            if (pending_epoch_[lk] != epoch) {
                 continue;
             }
-            for (int32_t r = 0; r < n_rows; ++r) {
-                const int32_t p = cur_pos_[(size_t) r];
-                if (p < 0) {
-                    continue;
-                }
-                const int32_t slot = p & kRingMask;
-                const float * z_t = z_true + (size_t) r * (size_t) n_expert_;
-                const float * z_p = pending_pred_ptr(lk, r);
-                float * dst = ring_ptr(lk, slot);
-                for (int32_t e = 0; e < n_expert_; ++e) {
-                    const float diff = z_t[e] - z_p[e];
-                    dst[e] = std::isfinite(diff) ? diff : 0.0f;
-                }
-                ring_key_[ring_meta_index(lk, slot)] = make_key(cur_seq_id_, p);
-                ++stats_.ring_updates;
+            // Reuse the consumed prediction as scratch. Publication waits
+            // for the step result, so cancelled steps cannot poison history.
+            pending_epoch_[lk] = 0;
+            float * residual = pending_pred_ptr(lk);
+            for (size_t i = 0; i < size_t(n_rows) * n_expert_; ++i) {
+                const float diff = z_true[i] - residual[i];
+                residual[i] = std::isfinite(diff) ? diff : 0.0f;
             }
+            observed_.push_back(lk);
         }
     }
 
-    // Called at source layer `il` for target layer `target = il + kb + 1` with raw
+    void capture_ubatch(step_history & out) {
+        out.reset = reset_;
+        if (reset_) ++pending_resets_;
+        reset_ = false;
+        if (observed_.empty()) return;
+        out.first_pos = first_pos_;
+        out.seq_id = cur_seq_id_;
+        out.rows = cur_n_tokens_;
+        out.observed.swap(observed_);
+        out.residuals.swap(pending_pred_);
+    }
+
+    void finish_ubatch(step_history & batch, bool success) {
+        if (batch.reset) {
+            --pending_resets_;
+            if (success) {
+                std::fill(ring_key_.begin(), ring_key_.end(), kEmptyKey);
+                ++stats_.ring_resets;
+            }
+            batch.reset = false;
+        }
+        if (success) {
+            for (size_t lk : batch.observed) {
+                for (int32_t r = 0; r < batch.rows; ++r) {
+                    const int32_t pos = batch.first_pos + r;
+                    const int32_t slot = pos & kRingMask;
+                    const float * residual = batch.residuals.data() + (lk * batch.rows + r) * n_expert_;
+                    std::memcpy(ring_ptr(lk, slot), residual, size_t(n_expert_) * sizeof(float));
+                    ring_key_[ring_meta_index(lk, slot)] = make_key(batch.seq_id, pos);
+                    ++stats_.ring_updates;
+                }
+            }
+        }
+        batch.observed.clear();
+        if (pending_pred_.empty()) {
+            pending_pred_.swap(batch.residuals);
+            observed_.swap(batch.observed);
+        }
+    }
+
+    // Called at source layer `il` for target layer `target` (possibly across a dense gap) with raw
     // lookahead logits `z_pred` of shape [n_expert, n_rows].
     // 1. Saves raw `z_pred` for `target` at this `epoch` so `observe_cur_logits(target)`
-    //    can compute exact `(z_true - z_pred)` with matching horizon offset `kb`.
-    // 2. Looks up `delta_z_ring[target][kb][(pos0 - 1) % 16]`, adds `gamma_r * delta_z`
+    //    can compute exact `(z_true - z_pred)` with the original horizon, even when blocks were filtered.
+    // 2. Looks up `delta_z_ring[target][history_index][(pos0 - 1) % 16]`, adds `gamma_r * delta_z`
     //    (with `gamma_r = gamma_base * row_decay^r`), and extracts top-`topk_k` expert IDs
     //    into `all_ids` at block `kb` (`all_ids[row * ranks_total + kb * block_stride + rank]`).
     bool predict_topk(
@@ -384,33 +328,34 @@ public:
             int32_t topk_k,
             int32_t * all_ids,
             int32_t ranks_total,
-            int32_t block_stride) {
+            int32_t block_stride,
+            int32_t history_index = -1) {
+        if (history_index < 0) history_index = kb;
         if (!z_pred || !all_ids || n_rows <= 0 || topk_k <= 0 ||
             ranks_total <= 0 || block_stride <= 0 || n_expert_ <= 0) {
             return false;
         }
         const int32_t eff_k = std::min(std::min(topk_k, block_stride), n_expert_);
         const bool trackable = enabled() && target >= 0 && target < n_layers_ &&
-                               kb >= 0 && kb < n_horizons_;
+                               history_index >= 0 && history_index < n_horizons_;
 
         // 1. Store raw z_pred for this step's residual calculation at layer `target`.
         if (trackable && cur_has_pos_ && n_rows == cur_n_tokens_ && n_rows <= max_rows_ && epoch != 0) {
-            const size_t lk = lk_index(target, kb);
-            std::memcpy(pending_pred_ptr(lk, 0),
+            const size_t lk = lk_index(target, history_index);
+            std::memcpy(pending_pred_ptr(lk),
                         z_pred,
                         (size_t) n_rows * (size_t) n_expert_ * sizeof(float));
             pending_epoch_[lk] = epoch;
-            pending_rows_[lk]  = n_rows;
         }
 
         // 2. Look up residual at (pos0 - 1) for exact speculative partial-accept & rollback.
         const float * dz = nullptr;
         float gamma_base = 0.0f;
         bool ring_hit = false;
-        if (trackable && cur_has_pos_ && n_rows == cur_n_tokens_ && cur_pos_[0] > 0) {
-            const int32_t prev_pos = cur_pos_[0] - 1;
+        if (trackable && cur_has_pos_ && n_rows == cur_n_tokens_ && first_pos_ > 0 && !reset_ && !pending_resets_) {
+            const int32_t prev_pos = first_pos_ - 1;
             const int32_t slot     = prev_pos & kRingMask;
-            const size_t  lk       = lk_index(target, kb);
+            const size_t  lk       = lk_index(target, history_index);
             if (ring_key_[ring_meta_index(lk, slot)] == make_key(cur_seq_id_, prev_pos)) {
                 dz = ring_ptr(lk, slot);
                 gamma_base = layer_is_full_attn_[(size_t) target] ? cfg_.gamma_full : cfg_.gamma_gdn;
@@ -452,8 +397,7 @@ public:
              + ring_key_.size() * sizeof(int64_t)
              + pending_pred_.size() * sizeof(float)
              + pending_epoch_.size() * sizeof(uint64_t)
-             + pending_rows_.size() * sizeof(int32_t)
-             + scratch_adj_.size() * sizeof(float);
+             + observed_.capacity() * sizeof(size_t);
     }
 
 private:
@@ -477,12 +421,8 @@ private:
         return delta_z_ring_.data() + (lk * (size_t) kRingSize + (size_t) slot) * (size_t) n_expert_;
     }
 
-    float * pending_pred_ptr(size_t lk, int32_t row) {
-        return pending_pred_.data() + (lk * (size_t) max_rows_ + (size_t) row) * (size_t) n_expert_;
-    }
-
-    const float * pending_pred_ptr(size_t lk, int32_t row) const {
-        return pending_pred_.data() + (lk * (size_t) max_rows_ + (size_t) row) * (size_t) n_expert_;
+    float * pending_pred_ptr(size_t lk) {
+        return pending_pred_.data() + lk * cur_n_tokens_ * n_expert_;
     }
 
     lookahead_momentum_config cfg_{};
@@ -493,7 +433,9 @@ private:
 
     std::vector<uint8_t>  layer_is_full_attn_;
     std::array<float, kMaxRows>   row_decay_pow_{};
-    std::array<int32_t, kMaxRows> cur_pos_{};
+    int32_t first_pos_ = 0;
+    bool    reset_ = false;
+    size_t  pending_resets_ = 0;
     bool    cur_has_pos_  = false;
     int32_t cur_n_tokens_ = 0;
     int32_t cur_seq_id_   = 0;
@@ -501,9 +443,8 @@ private:
     std::vector<float>    delta_z_ring_;
     std::vector<int64_t>  ring_key_;
     std::vector<float>    pending_pred_;
+    std::vector<size_t>   observed_;
     std::vector<uint64_t> pending_epoch_;
-    std::vector<int32_t>  pending_rows_;
-    std::vector<float>    scratch_adj_;
     stats                 stats_{};
 };
 
@@ -669,6 +610,31 @@ struct lookahead_momentum_state {
 
     // Reusable scratch buffers on the main compute thread (zero steady-state alloc).
     std::vector<int32_t> cur_tokens;
+    std::vector<int32_t> pending_l0;
+
+    void capture(step_history & out) {
+        momentum.capture_ubatch(out);
+        if (!pending_l0.empty()) {
+            out.tokens.swap(cur_tokens);
+            out.experts.swap(pending_l0);
+        }
+    }
+
+    void finish(step_history & batch, bool success) {
+        momentum.finish_ubatch(batch, success);
+        if (batch.experts.empty()) return;
+        if (success) {
+            l0_lut.update_batch(batch.tokens.data(), batch.experts.data(),
+                    (int32_t) batch.tokens.size(), (int32_t) (batch.experts.size() / batch.tokens.size()));
+        }
+        batch.tokens.clear();
+        batch.experts.clear();
+        if (cur_tokens.empty() && !pending_l0.capacity()) {
+            cur_tokens.swap(batch.tokens);
+            pending_l0.swap(batch.experts);
+        }
+    }
+
     std::vector<float>   scratch_logits;
     std::vector<int32_t> scratch_l0_hit_ids;
     std::vector<int32_t> scratch_l0_pred;

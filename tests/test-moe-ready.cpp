@@ -340,6 +340,24 @@ static void probation_serial_prefetch_and_prewarm_lru() {
     CHECK(f.table.probation_stats().demand_victims == 0);
 }
 
+static void prefill_borrows_only_unified_slots() {
+    for (bool unified : {false, true}) {
+        fixture f(4, 2, unified);
+        std::lock_guard<std::mutex> lock(f.mutex);
+        f.table.set_slot_backed_range(3, 4, false);
+        f.resident(1);
+        f.resident(2);
+        CHECK(f.table.prewarm_width() == (unified ? 4 : 2));
+        auto cold = f.table.acquire_free_no_evict(3, {1, 0}, manager::origin::prewarm, false);
+        CHECK(cold.owner == unified && !cold.victim);
+        if (cold.owner) CHECK(cold.request.slot == 2 && f.table.fail(cold.request, {}));
+        const auto warm = f.table.acquire(4, {2, 0}, manager::origin::prewarm);
+        CHECK(warm.owner && warm.request.slot == (unified ? 2 : 0));
+        CHECK(f.table.complete(warm.request));
+        CHECK(f.table.resident_slot(2) == 1 && f.table.writers() == 0);
+    }
+}
+
 static void probation_regions_and_cache_only() {
     for (bool unified : {false, true}) {
         fixture f(4, 2, unified, true); std::lock_guard<std::mutex> lock(f.mutex);
@@ -591,6 +609,7 @@ int main() {
         {"probation touch hints coalescing", probation_touch_hints_and_coalescing},
         {"probation selected loading persistent", probation_selected_loading_and_persistent},
         {"probation serial PF and prewarm LRU", probation_serial_prefetch_and_prewarm_lru},
+        {"prefill unified width", prefill_borrows_only_unified_slots},
         {"probation regions cache only", probation_regions_and_cache_only},
         {"probation failure ABA reset", probation_failure_aba_and_reset},
         {"probation heap allocation gate", probation_heap_allocation_gate},

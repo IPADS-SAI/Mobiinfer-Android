@@ -1,4 +1,4 @@
-#include "minicpm47_memory.h"
+#include "moe-memory-fixture.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,8 +27,7 @@ static MoeMemoryProbe make_qwen4_q2k(int budget_mb, int64_t ram_gb, bool elastic
     p.n_active_layers = 40;
     p.n_expert = 256;
     p.n_expert_used = 8;
-    p.layer0_bytes = 264241152LL;           // 252 MiB
-    p.total_expert_bytes = 40LL * p.layer0_bytes;
+    set_test_layout(p, {{40, 264241152LL}});
     p.dense_bytes = 13089000096LL;          // unstripped GGUF on disk (experts embedded)
     p.draft_bytes = 233599104LL;            // DFlash2 Q4_0
     p.mmproj_bytes = 899283168LL;           // f16 mmproj
@@ -42,8 +41,7 @@ static MoeMemoryProbe make_qwen4_q2k(int budget_mb, int64_t ram_gb, bool elastic
 
 static MoeMemoryProbe make_qwen4_q3k(int budget_mb, int64_t ram_gb, bool elastic) {
     MoeMemoryProbe p = make_qwen4_q2k(budget_mb, ram_gb, elastic);
-    p.layer0_bytes = 402653184LL;           // 384 MiB
-    p.total_expert_bytes = 40LL * p.layer0_bytes;
+    set_test_layout(p, {{40, 402653184LL}});
     p.draft_bytes = 431124608LL;            // DFlash2 Q8_0
     p.draft_n_max = 3;
     return p;
@@ -57,8 +55,7 @@ static MoeMemoryProbe make_qwen35(int budget_mb, int64_t ram_gb, int64_t l0_byte
     p.n_active_layers = 40;                 // 41 files on disk; 40 active MoE blocks + 1 MTP
     p.n_expert = 256;
     p.n_expert_used = 8;
-    p.layer0_bytes = l0_bytes;
-    p.total_expert_bytes = 40LL * l0_bytes;
+    set_test_layout(p, {{40, l0_bytes}});
     p.dense_bytes = dense_bytes;
     p.draft_bytes = 421060064LL;            // DFlash Q8_0
     p.mmproj_bytes = 614194656LL;           // Q8_0 mmproj
@@ -77,8 +74,7 @@ static MoeMemoryProbe make_minicpm_q2k(int budget_mb, int64_t ram_gb, bool elast
     p.n_active_layers = 40;
     p.n_expert = 256;
     p.n_expert_used = 8;
-    p.layer0_bytes = 264241152LL;
-    p.total_expert_bytes = 40LL * p.layer0_bytes;
+    set_test_layout(p, {{40, 264241152LL}});
     p.dense_bytes = 1279001312LL;
     p.draft_bytes = 237005120LL;
     p.mmproj_bytes = 0;
@@ -97,8 +93,7 @@ static MoeMemoryProbe make_minicpm_q3(int budget_mb, int64_t ram_gb, bool elasti
     p.n_active_layers = 40;
     p.n_expert = 256;
     p.n_expert_used = 8;
-    p.layer0_bytes = 402653184LL;
-    p.total_expert_bytes = 40LL * p.layer0_bytes;
+    set_test_layout(p, {{40, 402653184LL}});
     p.dense_bytes = 1662732800LL;
     p.draft_bytes = 424573248LL;
     p.mmproj_bytes = 1121568224LL;
@@ -404,8 +399,7 @@ static void test_vision_stepdown_and_context_scaling() {
         q3_30b.n_active_layers = 48;
         q3_30b.n_expert = 128;
         q3_30b.n_expert_used = 8;
-        q3_30b.layer0_bytes = 402653184LL;
-        q3_30b.total_expert_bytes = 48LL * q3_30b.layer0_bytes;
+        set_test_layout(q3_30b, {{48, 402653184LL}});
         q3_30b.dense_bytes = 1700000000LL;
         q3_30b.draft_n_max = 0;
         q3_30b.is_hybrid_gdn = false;
@@ -445,13 +439,13 @@ static void test_monotonicity_and_special_models() {
         p.n_active_layers = 48;
         p.n_expert = 128;
         p.n_expert_used = 8;
-        p.layer0_bytes = 402653184LL;
-        p.total_expert_bytes = 48LL * p.layer0_bytes;
+        set_test_layout(p, {{48, 402653184LL}});
         p.dense_bytes = 1700000000LL;
         p.draft_n_max = 0;
         p.phase_reuse = false;
         p.chunk_paging = false;
         const auto plan = moe_plan_memory(p);
+        CHECK(plan.bank == 128, "native full bank matches 128 experts");
         CHECK(plan.total_slots <= 128 && plan.total_slots >= 36,
               "Qwen3-30B (128e, 48L) total=%d", plan.total_slots);
         CHECK(plan.chunk.k == 0 && plan.verify_rows == 1 && plan.estimated_bytes <= 10200LL * kDecMB,
@@ -482,13 +476,12 @@ static void test_monotonicity_and_special_models() {
 static void test_mixed_quant_bundle() {
     // mix12_hybrid: 12 sensitive layers (including layer 0) at Q3_K compact (~384 MiB),
     // 28 layers at Q2_K (~252 MiB). Average layer size = (12*384 + 28*252)/40 = 291.6 MiB < 300 MiB,
-    // even though layer0_bytes = 384 MiB > 300 MiB.
+    // even though the first layer uses 384 MiB > 300 MiB.
     auto make_mix12 = [](int budget_mb, int64_t ram_gb, bool elastic) {
         MoeMemoryProbe p = make_qwen4_q2k(budget_mb, ram_gb, elastic);
         const int64_t q3k_layer = 402653184LL; // 384 MiB (layer 0 is Q3_K)
         const int64_t q2k_layer = 264241152LL; // 252 MiB
-        p.layer0_bytes = q3k_layer;
-        p.total_expert_bytes = 12LL * q3k_layer + 28LL * q2k_layer;
+        set_test_layout(p, {{12, q3k_layer}, {28, q2k_layer}});
         return p;
     };
 
@@ -507,6 +500,11 @@ static void test_mixed_quant_bundle() {
               q2.total_slots, mix12.total_slots, q3.total_slots);
         CHECK(mix12.estimated_bytes <= 10200LL * kDecMB,
               "mix12 16G elastic within decimal 10.2 GB (est=%.2f GB)", mix12.estimated_bytes / 1e9);
+
+        auto reordered = make_mix12(10200, 16, true);
+        set_test_layout(reordered, {{28, 264241152LL}, {12, 402653184LL}});
+        CHECK(moe_plan_memory(reordered).fixed_bytes == mix12.fixed_bytes,
+              "reordering identical groups must not change fixed bytes");
 
         const auto mix12_12g = moe_plan_memory(make_mix12(8500, 12, /*elastic=*/true));
         CHECK(mix12_12g.ubatch == 256 && mix12_12g.chunk.k == 4 && mix12_12g.estimated_bytes <= 8500LL * kDecMB,
@@ -529,8 +527,7 @@ static void test_mixed_quant_bundle() {
         MoeMemoryProbe p = make_qwen4_q2k(10200, 16, /*elastic=*/false);
         const int64_t q3k_layer = 402653184LL;
         const int64_t q2k_layer = 264241152LL;
-        p.layer0_bytes = q2k_layer; // even if layer 0 happens to be Q2_K!
-        p.total_expert_bytes = 28LL * q3k_layer + 12LL * q2k_layer;
+        set_test_layout(p, {{12, q2k_layer}, {28, q3k_layer}});
         const auto plan = moe_plan_memory(p);
         CHECK(plan.ubatch == 512 && plan.batch == 1024 && plan.prefill_banks == 2,
               "heavy-Q3 mix stays in Q3 u512 tier (u=%d b=%d banks=%d)",
@@ -542,8 +539,7 @@ static void test_mixed_quant_bundle() {
         MoeMemoryProbe p = make_minicpm_q2k(8500, 12, /*elastic=*/true);
         const int64_t q3k_layer = 402653184LL;
         const int64_t q2k_layer = 264241152LL;
-        p.layer0_bytes = q3k_layer;
-        p.total_expert_bytes = 12LL * q3k_layer + 28LL * q2k_layer;
+        set_test_layout(p, {{12, q3k_layer}, {28, q2k_layer}});
         const auto plan = moe_plan_memory(p);
         CHECK(plan.ubatch == 256 && plan.batch == 512 && plan.chunk.k == 4,
               "MiniCPM mix12 elastic u=%d b=%d K=%d", plan.ubatch, plan.batch, plan.chunk.k);
@@ -759,6 +755,7 @@ static void test_low_ram_base_slimming() {
               "low_vmem @ 3800MB compact plan budget=%d bank=%d ubatch=%d cache=%d pf=%d",
               plan_lv.budget_mb, plan_lv.bank, plan_lv.ubatch, plan_lv.cache_slots, plan_lv.prefetch);
 
+        CHECK(plan_lv.estimated_bytes <= 3800LL * kDecMB, "compact plan passes final byte admission");
         auto p_lv_low = p_lv;
         p_lv_low.budget_mb = 3700;
         bool threw_lv = false;
@@ -796,7 +793,78 @@ static void test_low_ram_base_slimming() {
     }
 }
 
+// Q3_K gate/up, Q5_K down on layers 0 and 1, Q4_K down elsewhere.
+// Separate HTP devices cannot share a bank even for identical tensors.
+static void test_physical_layout() {
+    for (int sessions : {1, 2}) {
+        auto p = make_qwen4_q3k(7500, 12, false);
+        p.phase_reuse = false;
+        p.low_ram_slimming = p.kv_paged = true;
+        p.layout = {};
+        auto & layout = p.layout;
+        for (int il = 0; il < 40; ++il) {
+            auto device = reinterpret_cast<ggml_backend_dev_t>(uintptr_t(sessions == 2 && il >= 21 ? 2 : 1));
+            for (int family : {1, 2}) {
+                layout.add(il, {family, device, GGML_TYPE_Q3_K, 2048, 512, false, 440*1024, 512*1024, 128});
+            }
+            if (il < 2) {
+                layout.add(il, {3, device, GGML_TYPE_Q5_K, 512, 2048, false, 704*1024, 768*1024, 128});
+            } else {
+                layout.add(il, {3, device, GGML_TYPE_Q4_K, 512, 2048, false, 576*1024, 640*1024, 128});
+            }
+        }
+        layout.finish();
+        const int64_t bytes = (sessions == 2 ? 1024 : 608) * kMiB;
+        CHECK(layout.groups.size() == (sessions == 2 ? 7 : 4), "per-device groups");
+        CHECK(layout.bank_bytes(256) == bytes, "physical bank, not first-layer size");
+        CHECK(layout.slot_bytes == 6525*kMiB/100, "mixed per-layer allocation strides");
+        CHECK(layout.bank_bytes(256, 64) == 96*kMiB, "only the two-layer Q5 group needs extra slots");
+        CHECK(layout.delta_stride == (sessions == 2 ? 5 : 3.375)*kMiB, "distinct staging groups");
+        int64_t logical = 0;
+        for (const auto & group : layout.groups) logical += group.first.raw * 256;
+        CHECK(logical == (sessions == 2 ? 904 : 540)*kMiB, "source and packed sizes stay distinct");
+        const auto full = moe_plan_memory(p);
+        CHECK(full.bank_bytes == bytes && full.pool_bytes == full.total_slots*layout.slot_bytes, "budget consumed layout");
+        CHECK(full.estimated_bytes <= p.budget_mb*kDecMB, "window must fit after real bank allocation");
+        p.requested_batch = p.requested_ubatch = 512;
+        const auto wide = moe_plan_memory(p);
+        CHECK(wide.fixed_bytes - full.fixed_bytes == (512 - full.ubatch) * 1237320LL &&
+              wide.total_slots < full.total_slots && wide.estimated_bytes <= p.budget_mb*kDecMB,
+              "explicit microbatch is priced before solving the window");
+        p.requested_batch = p.requested_ubatch = -1;
+        p.phase_reuse = true;
+        const auto reuse = moe_plan_memory(p);
+        CHECK(reuse.bank_bytes == layout.bank_bytes(256, reuse.total_slots), "per-group phase overlap");
+        CHECK(reuse.estimated_bytes <= p.budget_mb*kDecMB, "phase peak stays within budget");
+        p.phase_reuse = false;
+        p.chunk_paging = p.shared_pf_dec_pool = true;
+        const auto shared = moe_plan_memory(p);
+        CHECK(shared.shared_pf_dec_pool, "explicit shared pool remains available when its peak fits");
+        CHECK(shared.prefill_delta_slots == p.n_expert, "cold/occupied Decode may leave every expert missing");
+        const int cs = shared.chunk.chunk_slots;
+        CHECK(cs > 0 && shared.prefill_delta_bytes == int64_t((p.n_expert + cs - 1) / cs) * cs *
+              layout.delta_stride * shared.prefill_banks, "full grouped delta peak includes chunk rounding");
+        CHECK(shared.estimated_bytes <= p.budget_mb*kDecMB, "shared peak fits the actual byte budget");
+        p.chunk_paging = p.shared_pf_dec_pool = false;
+        p.phase_reuse = false;
+        p.requested_prefill_banks = 2;
+        CHECK(moe_plan_memory(p).bank_bytes == 2*bytes, "explicit bank count charged before solving");
+    }
+    auto overflow = make_qwen4_q3k(7500, 12, false);
+    overflow.draft_bytes = 16*kGiB;
+    const auto over_budget = moe_plan_memory(overflow);
+    CHECK(over_budget.estimated_bytes > int64_t(overflow.budget_mb)*kDecMB,
+          "unaffordable minimum window remains visible to final admission");
+    overflow.draft_bytes = 0;
+    overflow.layout.slot_bytes = INT64_MAX / 256 + 1;
+    bool threw = false;
+    try { (void) moe_plan_memory(overflow); } catch (const std::overflow_error &) { threw = true; }
+    CHECK(threw, "physical dimensions cannot overflow a signed byte budget");
+
+}
+
 int main() {
+    test_physical_layout();
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
     test_vision_stepdown_and_context_scaling();

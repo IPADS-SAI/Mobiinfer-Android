@@ -4,7 +4,7 @@
 //
 // Design goals:
 //   1. Single source of truth for all LLAMA_MOE_* (and diagnostic Q4 I/O) env vars.
-//   2. Per-instance snapshot via llama_moe_env_config::from_env() — NO process-level
+//   2. Per-model snapshot via llama_moe_env_config::from_env() — NO process-level
 //      static caching of mutable config, so unit tests and multi-model switches in a
 //      single process always observe the active environment cleanly.
 //   3. Zero std::getenv() calls on hot paths (expert read, layer process, prefill loops).
@@ -13,6 +13,8 @@
 //      that toggle env vars mid-runtime continue to work identically.
 
 #include "llama-moe-decode-split.h"
+#include "llama-moe-config.h"
+#include "llama-moe-lookahead-config.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -86,10 +88,26 @@ bool    live_test_unmap_fail_persist();
 // ── Categorized per-instance MoE runtime environment snapshot ────────────────
 
 struct llama_moe_env_config {
+    // Captured before model layout allocation and reused by each context.
+    std::string decode_window_raw;
+    std::string shared_decode_raw;
+    std::string layer_windows_raw;
+    bool        dynamic_window = false;
+    bool        phase_reuse = false;
+    bool        shared_pf_dec_pool = false;
+    bool        no_own_alloc = false;
+    int         prefill_banks = 0;  // automatic until shared-pool eligibility is known
+    int         prefill_prefetch_topk = 0;
+    int         prefill_prefetch_all_rows = llama_moe::config::default_prefill_prefetch_all_rows;
+    bool        chunk_online_rebalance = true;
+    llama_moe::lookahead_momentum_config momentum;
+    bool        l0_lut_prefetch = true;
+
     // ── 1. Core Production ───────────────────────────────────────────────────
     bool        decode_window_set        = false; // LLAMA_MOE_DECODE_WINDOW (non-empty)
     bool        layer_windows_present    = false; // LLAMA_MOE_LAYER_WINDOWS (present)
     int32_t     window_max_rows          = 1;     // LLAMA_MOE_WINDOW_MAX_ROWS (>= 1)
+    bool        expert_order             = true;  // LLAMA_MOE_EXPERT_ORDER != "0"
     std::string htp_packed_dir;                   // LLAMA_MOE_HTP_PACKED_DIR
     int         io_threads               = 4;     // LLAMA_MOE_IO_THREADS [1..64]
     bool        io_pool                  = true;  // LLAMA_MOE_IO_POOL
@@ -263,8 +281,12 @@ struct llama_moe_env_config {
     std::string test_reclaim_mode;
     std::string test_classes_path;                 // LLAMA_MOE_TEST_CLASSES
 
-    // Snapshot all MoE environment variables once for a runtime instance.
+    // Snapshot settings once per model load, shared by loader, graph and slot runtime.
     static llama_moe_env_config from_env();
+
+    int resolved_prefill_banks(bool shared_pool) const {
+        return prefill_banks ? prefill_banks : (shared_pool ? 2 : 1);
+    }
 
     // ── Conditional strict validating accessors ──────────────────────────────
     int         k8_backings() const;

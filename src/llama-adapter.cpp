@@ -136,13 +136,17 @@ bool llama_adapter_cvec::apply(
 // lora
 
 llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
-    const std::string name(w->name);
+    return w ? get_weight(w->name) : nullptr;
+}
 
-    const auto pos = ab_map.find(name);
+llama_adapter_lora_weight * llama_adapter_lora::get_weight(const char * weight_name) {
+    if (weight_name == nullptr || weight_name[0] == '\0') {
+        return nullptr;
+    }
+    const auto pos = ab_map.find(weight_name);
     if (pos != ab_map.end()) {
         return &pos->second;
     }
-
     return nullptr;
 }
 

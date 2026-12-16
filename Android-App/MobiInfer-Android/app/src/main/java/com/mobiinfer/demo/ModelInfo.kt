@@ -112,8 +112,6 @@ data class ModelInfo(
     /** Initial image scale before the user overrides it in Model Management. */
     val defaultImageScaleFactor: Float = 0.5f,
     val expertsDirectory: String? = null,
-    /** Number of tiled expert layer files (`layer_NNN.bin`) in [expertsDirectory]. */
-    val expertsLayerCount: Int = 40,
     /**
      * Optional SHA-256 of `<expertsDirectory>/manifest.json` for bundles whose
      * on-disk expert format changed in place under the same [id] (e.g. Qwen4
@@ -206,6 +204,8 @@ data class ModelInfo(
      * a developer device never collides with an existing HTP-tiled bundle.
      */
     val storageDirName: String? = null,
+    /** Registry quantization for the verified external-expert bundle. */
+    val quant: String = "",
 ) {
     /** Effective subdirectory name under `files/models/`. */
     val effectiveDirName: String
@@ -255,7 +255,6 @@ data class ModelInfo(
                 ggufBytes = std.ggufBytes,
                 mmprojBytes = std.mmprojBytes,
                 expertsDirectory = null,
-                expertsLayerCount = 0,
                 expertsManifestSha256 = null,
                 draftFileName = null,
                 draftSha256 = null,
@@ -435,13 +434,13 @@ data class ModelInfo(
                 displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
                 descriptionResName = "model_desc_qwen4_q2k",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
+                quant = "Q2_K",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
                 draftSha256 = "fb4847281fa61af03bfb8003c1b3900e20f6d5375eaca2f7996d557a1049dc3e",
                 totalBytes = 25_015_114_132L,
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 40,
                 expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
                 standardVariant = StandardWeightVariant(
                     msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-q2k",
@@ -465,6 +464,7 @@ data class ModelInfo(
                 displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
                 descriptionResName = "model_desc_qwen4",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
+                quant = "Q3_K",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
@@ -472,7 +472,6 @@ data class ModelInfo(
                 draftOptionalForInference = true,
                 totalBytes = 28_446_475_490L,
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 40,
                 expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
             ),
             // Qwen4-35B-A3B Q4_K high-precision tier (imatrix Q4_K 40-layer Hexagon
@@ -483,6 +482,7 @@ data class ModelInfo(
                 displayName = "Qwen4-35B-A3B (Q4_K, NPU)",
                 descriptionResName = "model_desc_qwen4_q4k",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
+                quant = "Q4_K",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
@@ -490,7 +490,6 @@ data class ModelInfo(
                 draftOptionalForInference = true,
                 totalBytes = 34_737_929_722L,
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 40,
                 expertsManifestSha256 = "89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92"
             ),
             // Full Q2_K expert pack uploaded by this project. Text-only bundle:
@@ -500,8 +499,8 @@ data class ModelInfo(
                 displayName = "MiniCPM-V-4.7 35B-A3B (Q2_K, NPU)",
                 descriptionResName = "model_desc_v47_npu",
                 ggufFileName = "dense/minicpm47-q2kdense-q1exp-30tps.gguf",
+                quant = "Q2_K",
                 expertsDirectory = "experts",
-                expertsLayerCount = 40,
                 // Q4_K_M DSpark draft paired with this Q2_K dense, enumerated by
                 // the bundle's SHA256SUMS so the downloader fetches it too.
                 // Without it the runtime finds no draft next to the main GGUF
@@ -519,6 +518,7 @@ data class ModelInfo(
                 displayName = "MiniCPM-V-4.7 35B-A3B (Q3, NPU)",
                 descriptionResName = "model_desc_v47_npu",
                 ggufFileName = "minicpm47-les-hexagon.gguf",
+                quant = "Q3_K",
                 mmprojFileName = "mmproj-MiniCPM-V-4_7-real-f16-pad4320.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 msRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon",
@@ -535,9 +535,9 @@ data class ModelInfo(
                 displayName = "Sage-A1.5 35B-A3B (Q4_K_M, NPU)",
                 descriptionResName = "model_desc_sage_a1_5",
                 ggufFileName = "models/sage-a1.5-les-hexagon.gguf",
+                quant = "Q4_K_M",
                 mmprojFileName = "models/Sage-A1.5-mmproj.gguf",
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 41,
                 draftFileName = "models/dspark-Sage-A1.5-Q4_0.gguf",
                 draftSha256 = "18a975aa78b09d7775910d1592519ce466f714f5e0572395d70efdc867b83373",
                 draftOptionalForInference = true,
@@ -558,6 +558,7 @@ data class ModelInfo(
                 displayName = "Qwen3.5-35B-A3B (Q4_K_M, NPU)",
                 descriptionResName = "model_desc_qwen35_35b",
                 ggufFileName = "models/qwen35-les-hexagon.gguf",
+                quant = "Q4_K_M",
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
                 draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
@@ -578,9 +579,9 @@ data class ModelInfo(
                 displayName = "Qwen3.5-35B-A3B (Q2_K, NPU)",
                 descriptionResName = "model_desc_qwen35_35b_q2k",
                 ggufFileName = "models/qwen35-les-hexagon.gguf",
+                quant = "Q2_K",
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 41,
                 draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
                 draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
                 draftOptionalForInference = true,
@@ -609,9 +610,9 @@ data class ModelInfo(
                 displayName = "Qwen3.5-35B-A3B (Q3_K_M, NPU)",
                 descriptionResName = "model_desc_qwen35_35b_q3km",
                 ggufFileName = "models/qwen35-les-hexagon.gguf",
+                quant = "Q3_K_M",
                 mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 41,
                 draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
                 draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
                 draftOptionalForInference = true,
@@ -629,8 +630,8 @@ data class ModelInfo(
                 displayName = "Qwen3-30B-A3B (Q4_K_M, NPU)",
                 descriptionResName = "model_desc_qwen3_30b",
                 ggufFileName = "models/qwen3-30b-a3b-les-hexagon.gguf",
+                quant = "Q4_K_M",
                 expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 48,
                 msRepo = "fengerhu1/Qwen3-30B-A3B-gguf-hexagon",
                 bundleManifestFile = "SHA256SUMS",
                 totalBytes = 20_331_058_440L

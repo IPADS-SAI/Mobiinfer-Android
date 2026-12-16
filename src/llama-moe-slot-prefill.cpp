@@ -608,7 +608,7 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
     if (rows <= 0 || !shared_bank || decode_window <= 0 || st.dec_bindings.empty()) return;
     // Warm up to all currently backed cache slots on this layer (full window
     // when pre-allocated, or all resident chunks after a shrink).
-    const int cache_capacity = st.window_width - prefetch_slots;
+    const int cache_capacity = st.manager ? st.manager->prewarm_width() : st.window_width - prefetch_slots;
     int capacity = cache_capacity;
     if (paging_layer) {
         int backed_cache = 0;
@@ -621,27 +621,20 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
     if (capacity <= 0 || ranks == 0 || experts.size() != slots.size()) return;
     if (st.manager && (st.manager->writers() || st.manager->pins())) return;
 
-    using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
     struct family_copy { const binding * src; const binding * dst; size_t bytes; const std::vector<ggml_tensor *> * groups; };
     std::vector<family_copy> families;
     for (const auto & src : st.bindings) {
         auto dst = std::find_if(st.dec_bindings.begin(), st.dec_bindings.end(),
             [&](const binding & b) { return b.entry == src.entry; });
         if (dst == st.dec_bindings.end()) throw std::runtime_error("prefill warm family missing");
-        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src.tensor->buffer));
-        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        auto pack = reg ? (pack_fn) ggml_backend_reg_get_proc_address(reg, src.entry->compact_q3k ?
-            "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert") : nullptr;
-        // This path is specific to the verified Hexagon tiled layout.
-        if (!pack) return;
-        if (src.tensor->type != dst->tensor->type || src.tensor->ne[0] != dst->tensor->ne[0] ||
+        const size_t bytes = src.tiled_bytes;
+        if (!bytes) return; // CPU backends have no verified tiled layout.
+        if (bytes != dst->tiled_bytes || src.tensor->type != dst->tensor->type || src.tensor->ne[0] != dst->tensor->ne[0] ||
             src.tensor->ne[1] != dst->tensor->ne[1] ||
             !ggml_backend_buffer_is_host_addressable(src.tensor->buffer) ||
             !ggml_backend_buffer_is_host_addressable(dst->tensor->buffer)) {
             throw std::runtime_error("prefill warm incompatible family");
         }
-        const size_t bytes = pack(nullptr, nullptr, src.tensor->type, src.tensor->ne[0], src.tensor->ne[1]);
-        if (!bytes) throw std::runtime_error("prefill warm unsupported type");
         const uintptr_t src_begin = (uintptr_t) src.tensor->data;
         const uintptr_t dst_begin = (uintptr_t) dst->tensor->data;
         if (src_begin < dst_begin + bytes * dst->tensor->ne[2] &&
@@ -649,8 +642,8 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
             throw std::runtime_error("prefill and decode warm buffers overlap");
         }
         const int fam = std::min<int>((int) std::distance(st.dec_bindings.begin(), dst),
-                                      (int) st.dec_bind_fams.size() - 1);
-        const int fam_id = fam >= 0 ? st.dec_bind_fams[(size_t) fam] : -1;
+                                      (int) st.bind_fams.size() - 1);
+        const int fam_id = fam >= 0 ? st.bind_fams[(size_t) fam] : -1;
         const std::vector<ggml_tensor *> * groups = nullptr;
         for (auto & a : window_arenas) {
             if (!a) continue;
@@ -722,13 +715,33 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
         int expert;
         int src_slot;
         int dst_slot;
-        llama_moe::slot_manager::result managed;
-        moe_handoff_context ctx;
+        llama_moe::slot_manager::ticket request;
     };
     std::vector<warm_job> jobs;
     jobs.reserve((size_t) capacity);
-    int32_t next_warm_slot = 0;
-    for (const auto & cand : cands) {
+    placed.reserve((size_t) capacity);
+    auto warm_context = handoff_thread.context;
+    warm_context.source = "prewarm";
+    warm_context.domain = "window";
+    auto finish = [&](bool success, std::exception_ptr error) {
+        if (!st.manager) return;
+        for (const auto & job : jobs) finish_managed(st, job.request, warm_context, success, error);
+        for (const auto & place : placed) st.manager->unpin(place.expert);
+    };
+
+    auto dst_ptr_for = [&](const family_copy & family, int slot_idx) -> uint8_t * {
+        if (family.groups && family.groups->size() == (size_t) k8_backings) {
+            const int per = (int) (*family.groups)[0]->ne[2];
+            return (uint8_t *) (*family.groups)[(size_t) (slot_idx / per)]->data +
+                   (size_t) (slot_idx % per) * family.bytes;
+        }
+        return (uint8_t *) family.dst->tensor->data + (size_t) slot_idx * family.bytes;
+    };
+
+    int n_th = 1;
+    try {
+        int32_t next_warm_slot = 0;
+        for (const auto & cand : cands) {
             if ((int) placed.size() >= capacity) break;
             const int expert = cand.expert;
             const int src_slot = cand.src_slot;
@@ -742,127 +755,104 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
                 if (next_warm_slot >= cache_capacity) break;
                 dst_slot = next_warm_slot++;
             }
-            llama_moe::slot_manager::result managed;
-            auto warm_context = handoff_thread.context; warm_context.source = "prewarm"; warm_context.domain = "window";
             if (st.manager) {
-                managed = st.manager->acquire(expert, {graph_epoch, 0}, llama_moe::slot_manager::origin::prewarm, true);
-                if (!managed.request) continue;
-                dst_slot = managed.request.slot;
-                if (!managed.owner) { placed.push_back({layer, expert, dst_slot}); continue; }
-                trace_managed_claim(st, managed, warm_context);
+                const auto r = st.manager->acquire(expert, {graph_epoch, 0}, llama_moe::slot_manager::origin::prewarm);
+                if (!r.request || r.action == llama_moe::slot_manager::outcome::joined) continue;
+                dst_slot = r.request.slot;
+                st.manager->pin(expert); // A later candidate must not evict a reused resident.
+                placed.push_back({layer, expert, dst_slot});
+                if (!r.owner) continue;
+                jobs.push_back({expert, src_slot, dst_slot, r.request});
+                trace_managed_claim(st, r, warm_context);
+            } else {
+                placed.push_back({layer, expert, dst_slot});
+                jobs.push_back({expert, src_slot, dst_slot, {}});
             }
             for (const auto & family : families) {
                 if (src_slot < 0 || src_slot >= family.src->tensor->ne[2]) {
-                    if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
                     throw std::runtime_error("prefill warm slot out of range");
                 }
                 if (family.groups && family.groups->size() == (size_t) k8_backings) {
                     const int per = (int) (*family.groups)[0]->ne[2];
                     if (per <= 0 || dst_slot < 0 || (size_t) (dst_slot / per) >= family.groups->size()) {
-                        if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
                         throw std::runtime_error("prefill warm slot out of range");
                     }
                 } else if (dst_slot < 0 || dst_slot >= family.dst->tensor->ne[2]) {
-                    if (st.manager && managed.owner) finish_managed(st, managed.request, warm_context, false);
                     throw std::runtime_error("prefill warm slot out of range");
                 }
             }
-            jobs.push_back({ expert, src_slot, dst_slot, managed, warm_context });
-            placed.push_back({ layer, expert, dst_slot });
-    }
+        }
 
-    auto dst_ptr_for = [&](const family_copy & family, int slot_idx) -> uint8_t * {
-        if (family.groups && family.groups->size() == (size_t) k8_backings) {
-            const int per = (int) (*family.groups)[0]->ne[2];
-            return (uint8_t *) (*family.groups)[(size_t) (slot_idx / per)]->data +
-                   (size_t) (slot_idx % per) * family.bytes;
-        }
-        return (uint8_t *) family.dst->tensor->data + (size_t) slot_idx * family.bytes;
-    };
-
-    const size_t n_jobs = jobs.size();
-    const int req_warm_th = env.prefill_warm_threads;
-    const int n_th = llama_moe::config::resolve_prefill_warm_threads(req_warm_th, env.io_threads, n_jobs);
-    const int warm_pace_us = env.prefill_warm_pace_us;
-    if (n_th > 1 && !verify) {
-        std::atomic<size_t> next_job{0};
-        auto work = [&]() {
-            for (;;) {
-                const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
-                if (ji >= n_jobs) break;
-                const auto & job = jobs[ji];
-                for (const auto & family : families) {
-                    std::memcpy(dst_ptr_for(family, job.dst_slot),
-                                (uint8_t *) family.src->tensor->data + (size_t) job.src_slot * family.bytes,
-                                family.bytes);
-                }
-                if (warm_pace_us > 0 && n_rows >= 256 && ((ji + 1) & 3u) == 0) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(warm_pace_us));
-                }
-            }
-        };
-        if (!warm_pool.run(n_th, work)) {
-            std::vector<std::thread> workers;
-            workers.reserve((size_t) n_th);
-            for (int ti = 0; ti < n_th; ++ti) {
-                workers.emplace_back(work);
-            }
-            for (auto & w : workers) w.join();
-        }
-        for (const auto & family : families) copied += n_jobs * family.bytes;
-        if (st.manager) {
-            for (auto & job : jobs) {
-                finish_managed(st, job.managed.request, job.ctx, true);
-            }
-        }
-    } else {
-        size_t job_idx = 0;
-        for (auto & job : jobs) {
-            try {
+        const size_t n_jobs = jobs.size();
+        n_th = llama_moe::config::resolve_prefill_warm_threads(env.prefill_warm_threads, env.io_threads, n_jobs);
+        const int warm_pace_us = env.prefill_warm_pace_us;
+        auto copy = [&](size_t index) {
+            const auto & job = jobs[index];
             for (const auto & family : families) {
                 std::memcpy(dst_ptr_for(family, job.dst_slot),
                             (uint8_t *) family.src->tensor->data + (size_t) job.src_slot * family.bytes,
                             family.bytes);
-                copied += family.bytes;
             }
-            if (verify) {
-                if (env.htp_packed_dir.empty() || !st.dec_pack_ok || st.dec_pack_path.empty() ||
-                    st.dec_pack_order.empty() || st.dec_pack_order.size() > 8 ||
-                    st.dec_pack_order.size() != families.size()) {
+            if (warm_pace_us > 0 && !verify && n_rows >= 256 && ((index + 1) & 3u) == 0 && index + 1 < n_jobs) {
+                std::this_thread::sleep_for(std::chrono::microseconds(warm_pace_us));
+            }
+        };
+        if (n_th > 1 && !verify) {
+            std::atomic<size_t> next_job{0};
+            auto work = [&]() {
+                for (;;) {
+                    const size_t index = next_job.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= n_jobs) return;
+                    copy(index);
+                }
+            };
+            if (!warm_pool.run(n_th, work)) {
+                std::vector<std::thread> workers;
+                workers.reserve((size_t) n_th - 1);
+                try {
+                    for (int ti = 1; ti < n_th; ++ti) workers.emplace_back(work);
+                } catch (const std::system_error &) {
+                    // Finish the same queue on the caller and any workers already started.
+                }
+                work();
+                for (auto & w : workers) w.join();
+            }
+        } else {
+            for (size_t i = 0; i < n_jobs; ++i) copy(i);
+        }
+        for (const auto & family : families) copied += n_jobs * family.bytes;
+        if (verify) {
+            for (const auto & job : jobs) {
+                if (env.htp_packed_dir.empty() || st.pack_path.empty() ||
+                    st.pack_order.empty() || st.pack_order.size() > 8 ||
+                    st.pack_order.size() != families.size()) {
                     throw std::runtime_error("prefill warm verification requires offline tiled experts");
                 }
                 struct iovec iov[8];
                 size_t stride = 0;
-                for (size_t i = 0; i < st.dec_pack_order.size(); ++i) {
-                    const auto & dst = st.dec_bindings.at(st.dec_pack_order[i]);
+                for (size_t i = 0; i < st.pack_order.size(); ++i) {
+                    const auto & dst = st.dec_bindings.at(st.pack_order[i]);
                     const auto family = std::find_if(families.begin(), families.end(),
                         [&](const family_copy & f) { return f.dst == &dst; });
                     if (family == families.end()) throw std::runtime_error("prefill warm verification family missing");
                     iov[i] = { dst_ptr_for(*family, job.dst_slot), family->bytes };
                     stride += family->bytes;
                 }
-                const size_t slash = st.dec_pack_path.find_last_of("/");
-                const std::string path = env.htp_packed_dir + "/" +
-                    st.dec_pack_path.substr(slash == std::string::npos ? 0 : slash + 1);
-                if (!verify_slot_bytes(path, (size_t) st.expert_to_pos.at((size_t) job.expert) * stride,
-                                       iov, (int) st.dec_pack_order.size())) {
+                if (!verify_slot_bytes(st.tiled.path, (size_t) st.expert_to_pos.at((size_t) job.expert) * stride,
+                                       iov, (int) st.pack_order.size())) {
                     throw std::runtime_error("prefill warm destination verification failed");
                 }
                 verified += stride;
             }
-            if (st.manager) finish_managed(st, job.managed.request, job.ctx, true);
-            ++job_idx;
-            if (warm_pace_us > 0 && !verify && n_rows >= 256 && (job_idx & 3u) == 0 && job_idx < n_jobs) {
-                std::this_thread::sleep_for(std::chrono::microseconds(warm_pace_us));
-            }
-            } catch (...) {
-                if (verify) moe_log("prefill-warm-verify: layer=%d copied=%zu verified=%zu bad=%zu",
-                        layer, copied, verified, copied - verified);
-                if (st.manager && job.managed.owner) finish_managed(st, job.managed.request, job.ctx, false, std::current_exception());
-                throw;
-            }
         }
+    } catch (...) {
+        finish(false, std::current_exception());
+        if (verify) moe_log("prefill-warm-verify: layer=%d copied=%zu verified=%zu bad=%zu",
+                layer, copied, verified, copied - verified);
+        throw;
     }
+    finish(true, {});
+
     if (!placed.empty()) {
         mark_stage2_table_dirty(st);
     }
@@ -925,8 +915,12 @@ void llama_moe_slot_runtime::impl::prewarm_managed(int cur_layer) {
             const auto context = handoff_request({0, epoch, item.layer, 0, "prewarm", 0, "window"}, item.request);
             moe_handoff_scope scope(handoff_trace.enabled() ? &handoff_trace : nullptr, context, item.request.expert, item.request.slot);
             handoff_trace.emit("IO_OWNER", context, item.request.expert, item.request.slot, (int32_t) llama_moe::slot_manager::origin::prewarm);
-            try { ++manager_reads; ++manager_prewarm_reads; read_expert_directv(st, item.request.expert, item.request.slot, true); }
-            catch (...) { item.error = std::current_exception(); }
+            try {
+                prewarm_reads.add(st);
+                read_expert_directv(st, item.request.expert, item.request.slot, true);
+            } catch (...) {
+                item.error = std::current_exception();
+            }
         }
     };
     const int threads = std::max(1, std::min(env.io_threads, (int) pending.size()));
@@ -1306,8 +1300,8 @@ struct shared_pf_installer {
         allow_cold_fill = dec_reuse_eligible &&
                           state.tiled.stride > 0 &&
                           !rt.verify_slot_enabled();
-        const int32_t cache_cap = std::max<int32_t>(0, state.window_width - rt.prefetch_slots);
         shared_pf_state_lock lock(state.mutex, async_locking);
+        const int32_t cache_cap = state.manager ? state.manager->prewarm_width() : 0;
         llama_moe::snapshot_shared_pf_decode_state(
             dec_reuse_ctx, rt.n_expert, cache_cap, allow_cold_fill,
             [&](int32_t slot) { return state.window_slot_backed(slot); },
@@ -1399,7 +1393,7 @@ struct shared_pf_installer {
         // ── Bucket 2: Claim & pre-resolve Direct-to-Decode cold fills ──
         size_t cold_fam_sum = 0;
         if (!plan.cold_dec_fills.empty()) {
-            cold_n_fam = state.dec_pack_order.size();
+            cold_n_fam = state.pack_order.size();
             const std::vector<ggml_tensor *> * fam_peers[4] = {};
             int32_t fam_per[4] = {};
             size_t fam_bytes[4] = {};
@@ -1408,13 +1402,13 @@ struct shared_pf_installer {
             if (peers_ok) {
                 auto & arena = *rt.window_arenas[il];
                 for (size_t i = 0; i < cold_n_fam; ++i) {
-                    const size_t bi = state.dec_pack_order[i];
-                    if (bi >= state.dec_bindings.size() || bi >= state.dec_bind_fams.size()) {
+                    const size_t bi = state.pack_order[i];
+                    if (bi >= state.dec_bindings.size() || bi >= state.bind_fams.size()) {
                         peers_ok = false;
                         break;
                     }
                     const auto & b = state.dec_bindings[bi];
-                    const int fam_id = state.dec_bind_fams[bi];
+                    const int fam_id = state.bind_fams[bi];
                     if (!b.tiled_bytes) {
                         peers_ok = false;
                         break;
@@ -1448,7 +1442,7 @@ struct shared_pf_installer {
                 ctx.source = "prewarm";
                 ctx.domain = "window";
                 auto res = state.manager->acquire_free_no_evict(
-                    cf.expert, { rt.graph_epoch, 0 }, llama_moe::slot_manager::origin::prewarm, true);
+                    cf.expert, { rt.graph_epoch, 0 }, llama_moe::slot_manager::origin::prewarm, false);
                 if (res.owner && res.request.slot >= 0) {
                     cold_job job;
                     job.expert       = cf.expert;
@@ -2279,7 +2273,7 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
             });
         }
     } else {
-        const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+        const int pf_all_rows = env.prefill_prefetch_all_rows;
         if (llama_moe_slot_runtime::should_prefill_prefetch_all(n_rows, pf_all_rows)) {
             req.resize((size_t) n_expert);
             for (int32_t e = 0; e < n_expert; ++e) {

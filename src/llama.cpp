@@ -1,6 +1,7 @@
 #include "llama.h"
 
 #include "llama-impl.h"
+#include "llama-ext.h"
 
 #include "llama-chat.h"
 #include "llama-context.h"
@@ -334,12 +335,14 @@ static void llama_model_params_normalize_load_mode(llama_model_params & params) 
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params,
+        std::shared_ptr<const llama_moe_experts> catalog) {
     try {
         llama_model_params_normalize_load_mode(params);
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
             params.check_tensors, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides, params.partial_load);
 
+        ml.moe_catalog = std::move(catalog);
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
 
@@ -403,7 +406,8 @@ static struct llama_model * llama_model_load_from_file_impl(
         const std::string & path_model,
         std::vector<std::string> & splits,
         FILE * file,
-        struct llama_model_params params) {
+        struct llama_model_params params,
+        std::shared_ptr<const llama_moe_experts> catalog = {}) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -444,7 +448,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         };
     }
 
-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params);
+    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params, std::move(catalog));
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -486,6 +490,12 @@ struct llama_model * llama_model_load_from_file(
         struct llama_model_params params) {
     std::vector<std::string> splits = {};
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*file*/ nullptr, params);
+}
+
+llama_model * llama_model_load_with_experts(
+        const char * path, llama_model_params params, std::shared_ptr<const llama_moe_experts> catalog) {
+    std::vector<std::string> splits;
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path, splits, nullptr, params, std::move(catalog));
 }
 
 struct llama_model * llama_model_load_from_splits(

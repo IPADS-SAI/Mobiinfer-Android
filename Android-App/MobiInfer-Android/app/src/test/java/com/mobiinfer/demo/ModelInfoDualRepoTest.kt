@@ -59,7 +59,6 @@ class ModelInfoDualRepoTest {
         assertTrue(q4k.draftOptionalForInference)
         assertEquals(34_737_929_722L, q4k.totalBytes)
         assertEquals("experts-htp-tiled", q4k.expertsDirectory)
-        assertEquals(40, q4k.expertsLayerCount)
         assertEquals("89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92", q4k.expertsManifestSha256)
         assertEquals("qwen4-35b-a3b-q4k", q4k.effectiveDirName)
         assertNull(q4k.mmprojFileName)

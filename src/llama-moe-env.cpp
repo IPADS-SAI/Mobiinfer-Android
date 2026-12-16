@@ -296,10 +296,24 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     using namespace llama_moe::env;
     llama_moe_env_config cfg;
 
+    cfg.decode_window_raw = str("LLAMA_MOE_DECODE_WINDOW");
+    cfg.shared_decode_raw = str("LLAMA_MOE_SHARED_DECODE");
+    cfg.layer_windows_raw = str("LLAMA_MOE_LAYER_WINDOWS");
+    cfg.dynamic_window = flag("LLAMA_MOE_DYNAMIC_WINDOW", false);
+    cfg.phase_reuse = flag("LLAMA_MOE_PHASE_REUSE", false);
+    cfg.shared_pf_dec_pool = flag("LLAMA_MOE_SHARED_PF_DEC_POOL", false);
+    cfg.no_own_alloc = flag("LLAMA_MOE_NO_OWN_ALLOC", false);
+    cfg.prefill_banks = int_clamped("LLAMA_MOE_PREFILL_BANKS", 0, 1, 2);
+    cfg.prefill_prefetch_topk = int_clamped("LLAMA_MOE_PREFILL_PREFETCH_TOPK", 0, 0, INT_MAX);
+    cfg.prefill_prefetch_all_rows = llama_moe::config::prefill_prefetch_all_rows_threshold();
+    cfg.chunk_online_rebalance = flag("LLAMA_MOE_CHUNK_ONLINE_REBALANCE", true);
+    cfg.l0_lut_prefetch = llama_moe::l0_lut_prefetch_env_enabled();
+
     // 1. Core Production
     cfg.decode_window_set     = nonempty("LLAMA_MOE_DECODE_WINDOW");
     cfg.layer_windows_present = present("LLAMA_MOE_LAYER_WINDOWS");
     cfg.window_max_rows       = int_clamped("LLAMA_MOE_WINDOW_MAX_ROWS", 1, 1, INT_MAX);
+    cfg.expert_order          = str("LLAMA_MOE_EXPERT_ORDER") != "0";
     cfg.htp_packed_dir        = str("LLAMA_MOE_HTP_PACKED_DIR");
     {
         const char * s = std::getenv("LLAMA_MOE_IO_THREADS");
@@ -648,6 +662,8 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     }
     cfg.test_classes_path = str("LLAMA_MOE_TEST_CLASSES");
 
+    cfg.momentum = llama_moe::lookahead_momentum_config::from_env(
+        cfg.lookahead_horizon, cfg.window_max_rows);
     return cfg;
 }
 

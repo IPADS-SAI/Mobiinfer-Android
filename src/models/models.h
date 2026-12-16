@@ -1926,11 +1926,6 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                             int   il);
 
-        ggml_tensor * build_layer_ffn(
-                    ggml_tensor * cur,
-                            int   il,
-                    ggml_tensor * router_logits = nullptr);
-
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
                     ggml_tensor * weights,
@@ -1996,11 +1991,6 @@ struct llama_model_qwen35moe : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
                             int   il);
-
-        ggml_tensor * build_layer_ffn(
-                    ggml_tensor * cur,
-                            int   il,
-                    ggml_tensor * router_logits = nullptr);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
