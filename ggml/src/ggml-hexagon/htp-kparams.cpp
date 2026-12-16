@@ -3829,7 +3829,8 @@ bool htp_kparams_solve_top_k_mask(
 
     // PICKS for one row with a resident mask when its single row tile fits, ROWS otherwise
     const uint32_t sess_threads = (std::max)(1u, htp_session_n_hvx(sess));
-    const size_t   vtcm_size    = htp_session_vtcm_size(sess);
+    const uint64_t u16_max      = (uint64_t) UINT16_MAX * HTP_TOP_K_MASK_UNIT;
+    const size_t   vtcm_size    = (std::min)(htp_session_vtcm_size(sess), (size_t) u16_max);
 
     uint32_t kernel_type = HTP_TOP_K_MASK_KERNEL_ROWS;
     uint32_t n_hvx       = sess_threads;
@@ -3856,7 +3857,6 @@ bool htp_kparams_solve_top_k_mask(
     // compact kernel_params fields: sizes and offsets in HTP_TOP_K_MASK_UNIT bytes as u16, all multiples of the unit
     const uint64_t off_extra = htp_top_k_mask_rowin_off_extra(S.n_top);
     const uint64_t off_score = htp_top_k_mask_rowin_off_score(S.n_top, S.n_extra);
-    const uint64_t u16_max   = (uint64_t) UINT16_MAX * HTP_TOP_K_MASK_UNIT;
     if (L.rowin_bytes > u16_max || L.tile_bytes > u16_max || off_extra > u16_max || off_score > u16_max || L.off_scratch > u16_max) {
         return false;
     }

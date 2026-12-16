@@ -957,7 +957,7 @@ bool llama_memory_hybrid_idx_context::apply() {
 
     if (res && mem && ctx_idx) {
         mem->sync_blk_cache_capacity();
-        if (mem->has_blk_cache()) {
+        if (!is_full_ctx && mem->has_blk_cache()) {
             mem->blk_invalidate_ubatch(get_ubatch());
             prepare_qsa_step_plans();
         }

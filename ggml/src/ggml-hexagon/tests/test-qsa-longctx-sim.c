@@ -712,6 +712,143 @@ static void run_expand_add_case(const char * label, uint32_t mask_type, uint32_t
     free(score); free(cblk); free(m32); free(m16); free(out); free(ref);
 }
 
+// ---------------------------------------------------------------------------
+// Part D: op_get_rows (HTP_GET_ROWS_KERNEL_SAMETYPE) multi-threaded VTCM-bulk
+//         4-byte gather fast path (shared table ne02==1 & per-row ne02==ne11)
+// ---------------------------------------------------------------------------
+static void run_bulk4_get_rows_case(
+        const char * label,
+        int data_type,
+        int idx_type,
+        uint32_t ne00,
+        uint32_t ne01,
+        uint32_t ne02,
+        uint32_t ne10,
+        uint32_t ne11) {
+    const uint32_t total_tasks = ne10 * ne11;
+    const size_t   s0_elems    = (size_t) ne00 * ne01 * ne02;
+    const size_t   dst_elems   = (size_t) ne00 * total_tasks;
+    const size_t   idx_es      = (idx_type == HTP_TYPE_I64) ? sizeof(int64_t) : sizeof(int32_t);
+
+    uint32_t * src0 = (uint32_t *) memalign(128, s0_elems * sizeof(uint32_t) + 256);
+    uint8_t  * src1 = (uint8_t  *) memalign(128, (size_t) total_tasks * idx_es + 256);
+    uint32_t * dst  = (uint32_t *) memalign(128, dst_elems * sizeof(uint32_t) + 256);
+    uint32_t * ref  = (uint32_t *) memalign(128, dst_elems * sizeof(uint32_t) + 256);
+    CHECK(src0 && src1 && dst && ref, "%s: alloc", label);
+    if (!src0 || !src1 || !dst || !ref) {
+        free(src0); free(src1); free(dst); free(ref);
+        return;
+    }
+
+    uint32_t rng = 0x51a7b001u ^ (ne00 * 131u) ^ (ne01 * 17u) ^ (ne10 * 7u);
+    for (size_t i = 0; i < s0_elems; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        src0[i] = (data_type == HTP_TYPE_F32) ? (rng & 0x3fffffffu) : rng;
+    }
+    for (uint32_t i11 = 0; i11 < ne11; ++i11) {
+        for (uint32_t i10 = 0; i10 < ne10; ++i10) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t idx = rng % ne01;
+            const size_t pos = (size_t) i11 * ne10 + i10;
+            if (idx_type == HTP_TYPE_I64) {
+                ((int64_t *) src1)[pos] = (int64_t) idx;
+            } else {
+                ((int32_t *) src1)[pos] = (int32_t) idx;
+            }
+            const uint32_t i02 = (ne02 == 1u) ? 0u : i11;
+            const uint32_t * sp = src0 + ((size_t) i02 * ne01 + idx) * ne00;
+            uint32_t       * dp = ref  + pos * ne00;
+            for (uint32_t e = 0; e < ne00; ++e) {
+                dp[e] = sp[e];
+            }
+        }
+    }
+    memset(dst, 0x5a, dst_elems * sizeof(uint32_t));
+
+    struct htp_tensor t_s0 = { 0 };
+    t_s0.data  = (dma_addr_t) (uintptr_t) src0;
+    t_s0.type  = (uint32_t) data_type;
+    t_s0.ne[0] = ne00; t_s0.ne[1] = ne01; t_s0.ne[2] = ne02; t_s0.ne[3] = 1;
+    t_s0.nb[0] = 4;
+    t_s0.nb[1] = ne00 * 4;
+    t_s0.nb[2] = ne01 * t_s0.nb[1];
+    t_s0.nb[3] = ne02 * t_s0.nb[2];
+
+    struct htp_tensor t_s1 = { 0 };
+    t_s1.data  = (dma_addr_t) (uintptr_t) src1;
+    t_s1.type  = (uint32_t) idx_type;
+    t_s1.ne[0] = ne10; t_s1.ne[1] = ne11; t_s1.ne[2] = 1; t_s1.ne[3] = 1;
+    t_s1.nb[0] = (uint32_t) idx_es;
+    t_s1.nb[1] = ne10 * t_s1.nb[0];
+    t_s1.nb[2] = ne11 * t_s1.nb[1];
+    t_s1.nb[3] = t_s1.nb[2];
+
+    struct htp_tensor t_dst = { 0 };
+    t_dst.data  = (dma_addr_t) (uintptr_t) dst;
+    t_dst.type  = (uint32_t) data_type;
+    t_dst.ne[0] = ne00; t_dst.ne[1] = ne10; t_dst.ne[2] = ne11; t_dst.ne[3] = 1;
+    t_dst.nb[0] = 4;
+    t_dst.nb[1] = ne00 * 4;
+    t_dst.nb[2] = ne10 * t_dst.nb[1];
+    t_dst.nb[3] = ne11 * t_dst.nb[2];
+
+    struct htp_get_rows_kernel_params kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.kernel_type   = HTP_GET_ROWS_KERNEL_SAMETYPE;
+    kp.n_hvx         = g_ctx.n_hvx;
+    kp.total_tasks   = total_tasks;
+    kp.div_ne10      = init_fastdiv_values(ne10);
+    kp.div_ne10_ne11 = init_fastdiv_values(total_tasks);
+    kp.div_ne02      = init_fastdiv_values(ne02);
+    kp.div_ne03      = init_fastdiv_values(1u);
+
+    struct htp_ops_context octx;
+    memset(&octx, 0, sizeof(octx));
+    octx.ctx           = &g_ctx;
+    octx.src[0]        = &t_s0;
+    octx.src[1]        = &t_s1;
+    octx.dst           = &t_dst;
+    memcpy(octx.kernel_params, &kp, sizeof(kp));
+    octx.n_hvx         = g_ctx.n_hvx;
+
+    dma_reset_all();
+    const uint64_t t0 = hexagon_sim_read_pcycles();
+    const int rc = op_get_rows(&octx);
+    const uint64_t cyc = hexagon_sim_read_pcycles() - t0;
+    dma_check_balanced(label);
+    CHECK(rc == HTP_STATUS_OK, "%s: op_get_rows rc=%d", label, rc);
+
+    uint32_t mism = 0;
+    for (size_t i = 0; i < dst_elems; ++i) {
+        if (dst[i] != ref[i]) {
+            mism++;
+        }
+    }
+    printf("PartD [%s]: pcycles=%llu mism=%u/%zu\n",
+           label, (unsigned long long) cyc, (unsigned) mism, dst_elems);
+    CHECK(mism == 0u, "%s: 0-ULP bit-exact mismatch=%u", label, (unsigned) mism);
+
+    // OOB negative & upper-bound checks
+    const size_t mid = total_tasks / 2;
+    if (idx_type == HTP_TYPE_I64) {
+        int64_t saved = ((int64_t *) src1)[mid];
+        ((int64_t *) src1)[mid] = (int64_t) ne01;
+        CHECK(op_get_rows(&octx) == HTP_STATUS_INVAL_PARAMS, "%s: OOB(>=ne01) I64", label);
+        ((int64_t *) src1)[mid] = -1;
+        CHECK(op_get_rows(&octx) == HTP_STATUS_INVAL_PARAMS, "%s: OOB(<0) I64", label);
+        ((int64_t *) src1)[mid] = saved;
+    } else {
+        int32_t saved = ((int32_t *) src1)[mid];
+        ((int32_t *) src1)[mid] = (int32_t) ne01;
+        CHECK(op_get_rows(&octx) == HTP_STATUS_INVAL_PARAMS, "%s: OOB(>=ne01) I32", label);
+        ((int32_t *) src1)[mid] = -1;
+        CHECK(op_get_rows(&octx) == HTP_STATUS_INVAL_PARAMS, "%s: OOB(<0) I32", label);
+        ((int32_t *) src1)[mid] = saved;
+    }
+
+    free(src0); free(src1); free(dst); free(ref);
+}
+
 int main(int argc, char ** argv) {
     bool do_parity = true;
     bool do_bench  = true;
@@ -754,6 +891,13 @@ int main(int argc, char ** argv) {
         run_expand_add_case("ExpandAdd_F32mask_shared_73_t1",      HTP_TYPE_F32,   19,   73, 1, 1, 0);
         run_expand_add_case("ExpandAdd_F32mask_parRows_2048_t2s2", HTP_TYPE_F32,  512, 2048, 2, 2, 1);
         run_expand_add_case("ExpandAdd_F16mask_largeMu_20000_t1",  HTP_TYPE_F16, 20000, 1024, 1, 1, 0);
+
+        // Part D: op_get_rows SAMETYPE VTCM-bulk 4B gather (block-level QSA top-k shapes)
+        run_bulk4_get_rows_case("Bulk4_Shared_I32_r4_b2048_k514_s16",  HTP_TYPE_I32, HTP_TYPE_I32, 4, 2048,  1,  514, 16);
+        run_bulk4_get_rows_case("Bulk4_PerRow_I32_e1_n2056_w2051_s16", HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056, 16, 2051, 16);
+        run_bulk4_get_rows_case("Bulk4_PerRow_F32_e1_b2048_k514_s16",  HTP_TYPE_F32, HTP_TYPE_I32, 1, 2048, 16,  514, 16);
+        run_bulk4_get_rows_case("Bulk4_Shared_I32_r3_I64idx_s8",       HTP_TYPE_I32, HTP_TYPE_I64, 3,  256,  1,   64,  8);
+        run_bulk4_get_rows_case("Bulk4_PerRow_I32_singleRow_decode",   HTP_TYPE_I32, HTP_TYPE_I32, 1, 2056,  1, 2051,  1);
     }
 
     if (do_bench) {
