@@ -3990,8 +3990,7 @@ private:
                     // 返回 >0 表示已接管，跳过下面的「逐 chunk 解码」与「逐 token 入批」两个循环。
                     if (prefill_media_embd_batch(slot, input_tokens, n_batch) > 0) {
                         has_mtmd = true;
-                    }
-                    if (!slot.is_processing()) {
+                    } else if (!slot.is_processing()) {
                         continue;
                     } else {
 
