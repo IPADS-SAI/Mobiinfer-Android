@@ -1088,7 +1088,11 @@ struct llama_qwen4_kv_streamer::impl {
                 }
 
                 const size_t n_misses = miss_groups.size();
-                const size_t cache_from = (snap_max_blocks == 0)
+                // Skip heap-allocating & thrashing the QSA LRU cache on massive bulk prefill sweeps
+                // (>1024 missed blocks in a single gather, i.e. >8K tokens for B=8), while still
+                // populating LRU on all decode / speculative verify / sparse prefill gathers.
+                constexpr size_t kBulkPrefillBypassMisses = 1024u;
+                const size_t cache_from = (snap_max_blocks == 0 || n_misses > kBulkPrefillBypassMisses)
                     ? n_misses
                     : (n_misses > snap_max_blocks ? (n_misses - snap_max_blocks) : 0);
                 std::vector<std::shared_ptr<uint8_t[]>> fetched_bufs(n_misses);
