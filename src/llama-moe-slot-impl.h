@@ -1361,10 +1361,27 @@ struct llama_moe_slot_runtime::impl {
         std::vector<uint8_t> pinned_experts;
         std::atomic<bool> dec_warmed_once{false};
         /// True when this layer's decode window physically overlaps the shared
-        /// prefill bank(s) in the same base buffer (only early layers under
-        /// phase_reuse=1). Non-overlapping layers retain prefill-warm and
-        /// prefill RAM-hit acceleration even when phase_reuse=1.
+        /// prefill bank(s) in the same base buffer (e.g. tail layers or small
+        /// mixed-quant groups under phase_reuse=1). Non-overlapping layers
+        /// retain prefill-warm and prefill RAM-hit acceleration even when
+        /// phase_reuse=1.
         bool dec_overlaps_prefill = false;
+        /// True when `dec_overlaps_prefill` is true ONLY because of one or more
+        /// exclusive prefill-bank families while all remaining families have
+        /// physically disjoint decode windows (e.g. L0/L1 Q5_K down + Q3_K
+        /// gate/up under phase_reuse=1 with 2 banks).
+        bool prefill_hybrid_reuse = false;
+        std::vector<uint8_t> binding_dec_disjoint;
+        std::vector<uint8_t> binding_pf_bank_exclusive;
+        /// Per-expert residency mask for exclusive prefill-bank families across
+        /// consecutive prefill chunks (identity slot == expert). Cleared on any
+        /// transition into/out of decode (`clear_layer_cache`), park, or rebind.
+        std::array<std::atomic<uint8_t>, 512> pf_exclusive_resident{};
+        void clear_pf_exclusive_resident() {
+            for (auto & f : pf_exclusive_resident) {
+                f.store(0, std::memory_order_relaxed);
+            }
+        }
         uint64_t age = 0;
         std::atomic<uint64_t> * global_clock = nullptr;
         uint64_t touch_age() {
@@ -2080,18 +2097,31 @@ struct llama_moe_slot_runtime::impl {
         std::array<std::atomic<uint8_t>, 512> ready{};
         std::atomic<int> ready_cnt{0};
         std::vector<uint8_t> planned;
+        std::atomic<bool> demand_known{false};
+        std::array<std::atomic<uint8_t>, 512> demand{};
 
         void reset_for_layer(int l, int n_exp) {
             layer = l;
             complete = false;
             ready_cnt.store(0, std::memory_order_relaxed);
+            demand_known.store(false, std::memory_order_relaxed);
             const int lim = std::min(n_exp, 512);
             for (int i = 0; i < lim; ++i) {
                 ready[(size_t) i].store(0, std::memory_order_relaxed);
+                demand[(size_t) i].store(0, std::memory_order_relaxed);
             }
             planned.assign((size_t) n_exp, 0);
         }
     };
+    /// Active expert mask observed on `first_moe_layer` during the previous wide
+    /// prefill chunk (>= 192 tokens), used to focus `prefetch_first_layer()` on
+    /// hot L0 experts instead of blindly reading all 256 experts on Chunk 2+.
+    std::vector<uint8_t> pf_l0_last_mask;
+    /// Token count of the currently executing ubatch (set by begin_ubatch()).
+    /// Used to distinguish a final-layer output slice (`L=last`, `n_rows=1..W`
+    /// inside a multi-token prefill ubatch) from a true Decode step so L39's
+    /// 1-row output slice does not falsely reset hybrid L0/L1 prefill caches.
+    int32_t cur_ubatch_tokens = 0;
 
     struct prefill_phase_b_state {
         bool active = false;
@@ -2171,9 +2201,10 @@ struct llama_moe_slot_runtime::impl {
     void process_prepare_prefill_pf(int layer, int64_t t_enter_ns, int32_t n_rows,
                                     bool window_mode, bool phase_window, bool prefill_pf_mode,
                                     bool prefill_split_mode, bool prefill_pf_chained);
-    bool process_prepare_layer_phase(layer_state & state, int32_t n_rows,
+    bool process_prepare_layer_phase(int layer, layer_state & state, int32_t n_rows,
                                      bool phase_window, bool phase_reuse, bool window_mode,
-                                     bool lookahead_step, const moe_handoff_context & trace_context);
+                                     bool lookahead_step, bool prefill_tail_output_layer,
+                                     const moe_handoff_context & trace_context);
     void process_enter_window_phase(int layer, layer_state & state);
     void process_clear_shared_decode(layer_state & state, int32_t n_rows);
     inline void process_record_window_miss(layer_state & state);

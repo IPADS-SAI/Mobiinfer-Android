@@ -3352,13 +3352,24 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     if (llama_moe::prefill_dec_ram_hit_eligible(ram_hit_ctx)) {
         hits.reserve((size_t) n);
         ssd_misses.reserve((size_t) n);
-        for (const auto & item : pending) {
-            const int32_t src_slot = llama_moe::resolve_prefill_dec_ram_hit_slot(
-                ram_hit_ctx, item.expert, [&](int32_t slot) { return state.window_slot_backed(slot); });
-            if (src_slot >= 0) {
-                hits.push_back({ src_slot, item.slot });
-            } else {
-                ssd_misses.push_back(item);
+        {
+            std::unique_lock<std::mutex> lk(state.mutex, std::defer_lock);
+            if (pf_ready_dst != nullptr) {
+                lk.lock();
+            }
+            for (const auto & item : pending) {
+                const bool excl_ok = !state.prefill_hybrid_reuse ||
+                    (item.slot == item.expert && item.expert >= 0 && item.expert < 512 &&
+                     state.pf_exclusive_resident[(size_t) item.expert].load(std::memory_order_acquire) != 0);
+                const int32_t src_slot = excl_ok
+                    ? llama_moe::resolve_prefill_dec_ram_hit_slot(
+                          ram_hit_ctx, item.expert, [&](int32_t slot) { return state.window_slot_backed(slot); })
+                    : -1;
+                if (src_slot >= 0) {
+                    hits.push_back({ src_slot, item.slot });
+                } else {
+                    ssd_misses.push_back(item);
+                }
             }
         }
         if (!hits.empty()) {
@@ -3366,7 +3377,14 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             bool ok = true;
             const size_t il_idx = (size_t) (&state - layers.data());
             const bool paging_layer = chunk_paging && pager && chunk_paging_pl(il_idx) >= 0;
-            for (const auto & dst : state.bindings) {
+            for (size_t bi = 0; bi < state.bindings.size(); ++bi) {
+                if (state.prefill_hybrid_reuse &&
+                    bi < state.binding_pf_bank_exclusive.size() &&
+                    state.binding_pf_bank_exclusive[bi]) {
+                    // Exclusive prefill-bank family is already resident in-place at dst_slot == expert.
+                    continue;
+                }
+                const auto & dst = state.bindings[bi];
                 auto src = std::find_if(state.dec_bindings.begin(), state.dec_bindings.end(),
                     [&](const binding & b) { return b.entry == dst.entry; });
                 if (src == state.dec_bindings.end() || !dst.entry || !src->tensor || !dst.tensor ||
@@ -3430,7 +3448,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                                  groups,
                                  per });
             }
-            if (ok) {
+            if (ok && !fams.empty()) {
                 ram_hit_t0 = now_ns();
                 const size_t nh = hits.size();
                 for (const auto & fp : fams) ram_hit_bytes_local += nh * fp.bytes;
@@ -3439,6 +3457,11 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                         const size_t idx = ram_hit_next.fetch_add(1, std::memory_order_relaxed);
                         if (idx >= nh) break;
                         const auto h = hits[idx];
+                        if (pf_ready_dst && pf_ready_dst->demand_known.load(std::memory_order_acquire) &&
+                            h.dst_slot >= 0 && h.dst_slot < 512 &&
+                            !pf_ready_dst->demand[(size_t) h.dst_slot].load(std::memory_order_relaxed)) {
+                            continue;
+                        }
                         for (const auto & fp : fams) {
                             const uint8_t * src_ptr = fp.groups && fp.per > 0
                                     ? (const uint8_t *) (*fp.groups)[(size_t) (h.src_slot / fp.per)]->data +
@@ -3489,6 +3512,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
 
     const int n_ssd = (int) ssd_list->size();
+    int n_ssd_actual = 0;
     int64_t ssd_wall_ns = 0;
     for (int offset = 0; offset < n_ssd; offset += kMoeSsdIoChunk) {
         const int n_wave = std::min(kMoeSsdIoChunk, n_ssd - offset);
@@ -3496,6 +3520,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             ssd_list->begin() + offset, ssd_list->begin() + offset + n_wave);
         const install_timing t = install_packed_wave(state, wave, window_mode, pf_ready_dst);
         ssd_wall_ns += t.wall_ns;
+        n_ssd_actual += t.n;
         total.n += t.n;
         total.n_th = std::max(total.n_th, t.n_th);
         total.pack = true;
@@ -3517,8 +3542,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         total.direct_fallback += t.direct_fallback;
         total.units += t.units;
     }
-    if (!window_mode && pf_ready_dst != nullptr && n_ssd >= 8 && ssd_wall_ns > 0) {
-        const int64_t cur_npe = ssd_wall_ns / n_ssd;
+    if (!window_mode && pf_ready_dst != nullptr && n_ssd_actual >= 8 && ssd_wall_ns > 0) {
+        const int64_t cur_npe = ssd_wall_ns / n_ssd_actual;
         const int64_t prev = pf_ema_ns_per_exp.load(std::memory_order_relaxed);
         const int64_t next = (prev <= 0) ? cur_npe : (int64_t) (0.65 * (double) prev + 0.35 * (double) cur_npe);
         pf_ema_ns_per_exp.store(next, std::memory_order_relaxed);
@@ -3567,8 +3592,13 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
     // 门控只在这里算一次：sort_demand 决定是否排序/切 run，merge_demand 决定
     // read_run_directv 是否真的发 preadv。两者都来自纯函数，日志与测试共用同一套语义。
+    // During prefill with LLAMA_MOE_PREFILL_SORT_READS=1 (and no explicit
+    // LLAMA_MOE_MERGE_READS override), coalesce contiguous LBA runs on the static
+    // prefill bank just like the shared-pool prefill installer does.
+    const int eff_merge_reads = (!window_mode && env.prefill_sort_reads && !env.merge_reads_present)
+        ? 2 : merge_reads_mode();
     const llama_moe::merge_gate::decision gate = llama_moe::merge_gate::decide({
-        merge_reads_mode(), merge_prefetch_mode(), io_budget ? 1 : 0, read_mode(),
+        eff_merge_reads, merge_prefetch_mode(), io_budget ? 1 : 0, read_mode(),
         n, any_managed, all_managed});
     record_merge_gate_demand(gate, n, any_managed, all_managed);
     // managed（slot_manager / READY=1）路径也合并：读完后逐个补 finish_managed。
@@ -3614,6 +3644,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     std::vector<uint8_t> merged(n_units, 0);
     std::vector<uint8_t> scattered(n_units, 0);
     std::vector<llama_moe_io_span_timing> unit_io(n_units);
+    std::atomic<int> skipped_experts{0};
     // Snapshot on the submitting thread, before the pool starts. Readers
     // must never load the caller's mutable graph_epoch themselves.
     const moe_handoff_context trace_context = {0, graph_epoch, (int32_t) (&state - layers.data()),
@@ -3625,18 +3656,41 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         auto request_context = handoff_request(trace_context, head.request);
         request_context.io_id = head.io_id;
         moe_handoff_scope trace_scope(handoff_trace.enabled() ? &handoff_trace : nullptr, request_context);
+        // 本 unit 是否含 managed（READY=1 / slot_manager）request。合并失败时
+        // managed 保持 fail-all（ownership 语义）；非 managed 才逐专家重读。
+        bool unit_managed = false;
+        for (int j = 0; j < count; ++j) {
+            unit_managed = unit_managed || (bool) pending[(size_t) (first + j)].request;
+        }
+
+        // Demand-aware early skip for background prefill prefetch: once the layer's
+        // router finishes and publishes `demand[]`, skip queued false-positive
+        // speculative experts immediately instead of wasting UFS I/O on them.
+        bool partial_demand_skip = false;
+        if (!window_mode && pf_ready_dst && !unit_managed &&
+            pf_ready_dst->demand_known.load(std::memory_order_acquire)) {
+            int n_needed = 0;
+            for (int j = 0; j < count; ++j) {
+                const int32_t s = pending[(size_t) (first + j)].slot;
+                if (s < 0 || s >= 512 || pf_ready_dst->demand[(size_t) s].load(std::memory_order_relaxed)) {
+                    ++n_needed;
+                }
+            }
+            if (n_needed == 0) {
+                skipped_experts.fetch_add(count, std::memory_order_relaxed);
+                return;
+            }
+            if (count > 1 && n_needed < count) {
+                partial_demand_skip = true;
+            }
+        }
+
         for (int j = 0; j < count; ++j) {
             const auto & item = pending[(size_t) (first + j)];
             auto c = handoff_request(trace_context, item.request);
             c.io_id = item.io_id;
             handoff_trace.emit("IO_OWNER", c, item.expert, item.slot,
                 (int32_t) llama_moe::slot_manager::origin::demand);
-        }
-        // 本 unit 是否含 managed（READY=1 / slot_manager）request。合并失败时
-        // managed 保持 fail-all（ownership 语义）；非 managed 才逐专家重读。
-        bool unit_managed = false;
-        for (int j = 0; j < count; ++j) {
-            unit_managed = unit_managed || (bool) pending[(size_t) (first + j)].request;
         }
 
         // 逐专家读 + 发布。read_demand_unit() 在合并失败时会对本 unit 的每个
@@ -3655,6 +3709,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 if (!finish_managed(state, item.request, c, true)) {
                     throw std::runtime_error("demand expert request lost its slot ownership");
                 }
+            }
+            if (!window_mode && state.prefill_hybrid_reuse &&
+                item.slot == item.expert && item.expert >= 0 && item.expert < 512) {
+                state.pf_exclusive_resident[(size_t) item.expert].store(1, std::memory_order_release);
             }
             handoff_trace.emit("DEMAND_READY", c, item.expert, item.slot);
             if (pf_ready_dst && item.slot >= 0 && item.slot < 512) {
@@ -3682,6 +3740,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                         throw std::runtime_error("demand expert request lost its slot ownership");
                     }
                 }
+                if (!window_mode && state.prefill_hybrid_reuse &&
+                    item.slot == item.expert && item.expert >= 0 && item.expert < 512) {
+                    state.pf_exclusive_resident[(size_t) item.expert].store(1, std::memory_order_release);
+                }
                 handoff_trace.emit("DEMAND_READY", c, item.expert, item.slot);
                 if (pf_ready_dst && item.slot >= 0 && item.slot < 512) {
                     pf_ready_dst->ready[(size_t) item.slot].store(1, std::memory_order_release);
@@ -3695,35 +3757,46 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         };
 
         try {
-            (void) llama_moe::merge_read_hardening::read_demand_unit(
-                count, unit_managed,
-                [&]() -> bool {
-                    if (count <= 1) {
-                        return false;
+            if (partial_demand_skip) {
+                for (int j = 0; j < count; ++j) {
+                    const int32_t s = pending[(size_t) (first + j)].slot;
+                    if (s < 0 || s >= 512 || pf_ready_dst->demand[(size_t) s].load(std::memory_order_relaxed)) {
+                        read_one(j);
+                    } else {
+                        skipped_experts.fetch_add(1, std::memory_order_relaxed);
                     }
-                    run_io_outcome out;
-                    if (!read_run_directv(state, pending.data() + first, count, window_mode,
-                                          gate.merge_demand, out)) {
-                        return false;
-                    }
-                    dts[u] = out.ns;
-                    unit_io[u].add(out.io);
-                    merged[u] = 1;
-                    scattered[u] = out.scatter ? 1 : 0;
-                    return true;
-                },
-                read_one,
-                on_merged,
-                [&](const char * reason) {
-                    // 非 managed：整 run 回退、逐专家重读（与 prefetch 的
-                    // pfmerge::execute_plan 同语义）。每个专家只在 read_one 里读一次。
-                    n_merge_fallback_runs.fetch_add(1, std::memory_order_relaxed);
-                    moe_log("merge-demand-fallback: unmanaged run read failed (%s); "
-                            "re-reading %d experts one by one", reason, count);
-                },
-                [&](const char *) {
-                    // 原因由下面的 catch 统一打印（此时 unit 范围已知）。
-                });
+                }
+            } else {
+                (void) llama_moe::merge_read_hardening::read_demand_unit(
+                    count, unit_managed,
+                    [&]() -> bool {
+                        if (count <= 1) {
+                            return false;
+                        }
+                        run_io_outcome out;
+                        if (!read_run_directv(state, pending.data() + first, count, window_mode,
+                                              gate.merge_demand, out)) {
+                            return false;
+                        }
+                        dts[u] = out.ns;
+                        unit_io[u].add(out.io);
+                        merged[u] = 1;
+                        scattered[u] = out.scatter ? 1 : 0;
+                        return true;
+                    },
+                    read_one,
+                    on_merged,
+                    [&](const char * reason) {
+                        // 非 managed：整 run 回退、逐专家重读（与 prefetch 的
+                        // pfmerge::execute_plan 同语义）。每个专家只在 read_one 里读一次。
+                        n_merge_fallback_runs.fetch_add(1, std::memory_order_relaxed);
+                        moe_log("merge-demand-fallback: unmanaged run read failed (%s); "
+                                "re-reading %d experts one by one", reason, count);
+                    },
+                    [&](const char *) {
+                        // 原因由下面的 catch 统一打印（此时 unit 范围已知）。
+                    });
+            }
         } catch (...) {
             errs[u] = std::current_exception();
             if (unit_managed) {
@@ -4272,6 +4345,11 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 n_merge_zerocopy.fetch_add(1, std::memory_order_relaxed);
             }
         }
+    }
+    const int n_skipped = skipped_experts.load(std::memory_order_relaxed);
+    if (n_skipped > 0) {
+        t.n = std::max(0, t.n - n_skipped);
+        t.bytes = (size_t) t.n * state.pack_bytes;
     }
 
     // 每层一行，字段固定且带 schema/apk_sha。只统计本层 demand 读；
