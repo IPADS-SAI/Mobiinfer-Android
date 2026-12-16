@@ -236,6 +236,28 @@ void test_family_publication_and_dynamic_bindings() {
     CHECK(bindings.get(99) == nullptr);
     bindings.clear_all();
     CHECK(bindings.get(1) == nullptr);
+
+    // Context isolation: two independent dynamic binding tables sharing an
+    // immutable const llama_layer never mutate the model or alias each other.
+    const llama_layer & immutable_layer = layer;
+    moe_dynamic_dec_bindings ctx_a(1);
+    moe_dynamic_dec_bindings ctx_b(1);
+    llama_moe_routed_views a_view;
+    a_view.gate = families[1];
+    a_view.up   = families[2];
+    a_view.down = families[3];
+    llama_moe_routed_views b_view;
+    b_view.gate_up = families[0];
+    b_view.down    = families[3];
+    ctx_a.publish(0, a_view);
+    ctx_b.publish(0, b_view);
+    CHECK(ctx_a.get(0) && ctx_a.get(0)->gate == families[1] && !ctx_a.get(0)->gate_up);
+    CHECK(ctx_b.get(0) && ctx_b.get(0)->gate_up == families[0] && !ctx_b.get(0)->gate);
+    // Clearing ctx_a leaves ctx_b and the immutable model layer untouched.
+    ctx_a.clear_all();
+    CHECK(ctx_a.get(0) == nullptr);
+    CHECK(ctx_b.get(0) && ctx_b.get(0)->gate_up == families[0]);
+    CHECK(immutable_layer.ffn_up_exps_dec == families[0]);
 }
 
 struct temp_dir_guard {

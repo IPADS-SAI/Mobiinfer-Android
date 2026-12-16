@@ -42,6 +42,8 @@ add_library(llama
             llama-moe-layout.h
             llama-moe-model-spec.h
             llama-moe-plan.h
+            llama-moe-route.h
+            llama-moe-step.h
             llama-moe-chunk-pager.cpp
             llama-moe-chunk-pager.h
             llama-moe-slot.cpp

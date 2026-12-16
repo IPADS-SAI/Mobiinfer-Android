@@ -2,11 +2,13 @@
 
 #include "ggml.h"
 #include "llama-moe-config.h"
+#include "llama-moe-step.h"
 
 #include <memory>
 #include <vector>
 
 struct llama_model;
+struct llama_moe_routed_views;
 
 namespace llama_moe {
 struct lookahead_momentum_state;
@@ -72,6 +74,14 @@ public:
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer);
+    /// Context-owned dynamic Decode views for `layer`, or nullptr when static/bank-only.
+    const llama_moe_routed_views * dec_views(int layer) const;
+
+    /// Per-submission graph step lifecycle for FIFO delayed settlement in llama_context.
+    bool begin_graph_step(uint64_t epoch, int n_rows);
+    void capture_step_state(llama_moe::step_runtime_state & out);
+    bool finish_graph_step(uint64_t epoch, bool committed, llama_moe::step_runtime_state & captured);
+
     /// Stage-2 decode-step lifecycle hooks around graph compute.
     bool begin_stage2_step(int n_rows);
     void end_stage2_step(bool ok);

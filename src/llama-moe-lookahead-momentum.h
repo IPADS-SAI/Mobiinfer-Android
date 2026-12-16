@@ -669,6 +669,8 @@ struct lookahead_momentum_state {
 
     // Reusable scratch buffers on the main compute thread (zero steady-state alloc).
     std::vector<int32_t> cur_tokens;
+    std::vector<int32_t> pending_l0;
+    int32_t              pending_l0_stride = 0;
     std::vector<float>   scratch_logits;
     std::vector<int32_t> scratch_l0_hit_ids;
     std::vector<int32_t> scratch_l0_pred;

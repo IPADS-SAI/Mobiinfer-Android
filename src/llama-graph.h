@@ -20,6 +20,8 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_model;
+struct llama_moe_routed_views;
 
 struct llama_memory_context_i;
 class llama_moe_slot_runtime;
@@ -1022,6 +1024,10 @@ struct llm_graph_context {
     // inside a large prefill ubatch, so graph tensor binding (.dec vs prefill bank)
     // must check cur->ne[1] rather than ubatch.n_tokens.
     bool use_moe_decode_window(const ggml_tensor * cur) const;
+
+    // Resolve routed expert views for `il`: prefers context-owned dynamic decode
+    // bindings when `use_dec_window` is true, falling back to model static/prefill views.
+    llama_moe_routed_views moe_routed_views(const llama_model & model, int il, bool use_dec_window) const;
 
     //
     // common

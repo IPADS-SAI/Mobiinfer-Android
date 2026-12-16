@@ -39,6 +39,7 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-moe-bindings.h"
 #include "llama-moe-experts.h"
 
 #include <algorithm>
@@ -833,8 +834,8 @@ struct moe_window_arena {
     int    width = 0;
     int    prefetch = 0;
 
-    /// P1b: 两阶段发布用。create(publish=false) 只建张量/分配 buffer，不改
-    /// model->.dec；全部成功后调用 publish_dec_pointers() 才切换，保证局部
+    /// P1b: 两阶段发布用。create() 只建张量/分配 buffer，不改 context 的
+    /// dec_bindings；全部成功后调用 publish_dec_bindings() 才切换，保证局部
     /// resize 分配失败时旧窗口的指针/缓存原样保留。
     struct dec_entry {
         size_t        il = 0;
@@ -854,7 +855,7 @@ struct moe_window_arena {
     std::vector<k8_entry> k8_entries;
     bool k8_view = false;
 
-    void publish_dec_pointers(const llama_model & model) const;
+    void publish_dec_bindings(llama_moe_detail::moe_dynamic_dec_bindings & bindings) const;
 
     moe_window_arena() = default;
     moe_window_arena(const moe_window_arena &) = delete;
@@ -1636,7 +1637,9 @@ struct llama_moe_slot_runtime::impl {
                                 std::string & fail);
     bool bind_decode_tensors(std::string & fail, const std::vector<char> * only = nullptr);
     void recompute_dec_overlaps_prefill();
-    void clear_model_dec_pointers();
+    void clear_dec_bindings();
+    void commit_step_transitions(const llama_moe::step_runtime_state & captured);
+    void compute_partial_residency(uint32_t & res_num, uint32_t & res_den) const;
     int32_t compute_window_max_rows_for(const std::vector<int32_t> & widths, int32_t prefetch) const;
     void compute_window_max_rows();
     void cache_snapshot(std::string & occupied, std::string & widths) const;
@@ -2545,5 +2548,8 @@ struct llama_moe_slot_runtime::impl {
     std::vector<ggml_backend_buffer_t> expert_buffers() const;
     void park_expert_memory();
     void ensure_unparked();
+
+    llama_moe_detail::moe_dynamic_dec_bindings dec_bindings;
+    uint64_t active_step_epoch = 0;
 };
 

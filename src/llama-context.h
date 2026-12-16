@@ -6,6 +6,7 @@
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-moe-step.h"
 #include "llama-qwen4-kv-streamer.h"
 
 #include "ggml-cpp.h"
@@ -434,6 +435,10 @@ private:
 
     llm_graph_cb graph_get_cb() const;
 
+    // MoE step transaction: records are created when a slot runtime is active;
+    // settlement runs in strict FIFO submission order at completion boundaries.
+    void settle_moe_steps(bool drained);
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
@@ -447,6 +452,7 @@ private:
 
     const llama_model & model;
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
+    llama_moe::step_ledger<16> moe_step_ledger;
 
     llama_cparams cparams;
 

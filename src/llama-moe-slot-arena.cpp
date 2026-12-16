@@ -110,19 +110,15 @@ fixedva_procs lookup_fixedva_procs(ggml_backend_buffer_t buf) {
 
 namespace llama_moe_detail {
 
-void moe_window_arena::publish_dec_pointers(const llama_model & model) const {
-    struct fam_t {
-        ggml_tensor * llama_layer::* dec;
-    };
-    static const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps_dec    },
-    };
+void moe_window_arena::publish_dec_bindings(llama_moe_detail::moe_dynamic_dec_bindings & bindings) const {
+    std::map<size_t, llama_moe_routed_views> by_layer;
     for (const auto & e : entries) {
-        auto & L = const_cast<llama_layer &>(model.layers[e.il]);
-        L.*fams[e.fam].dec = e.t;
+        if (e.fam >= 0 && (size_t) e.fam < llama_moe::expert_families.size()) {
+            llama_moe_detail::expert_view(by_layer[e.il], e.fam) = e.t;
+        }
+    }
+    for (const auto & kv : by_layer) {
+        bindings.publish(kv.first, kv.second);
     }
 }
 
@@ -192,20 +188,12 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         return p;
     };
 
-    struct fam_t {
-        ggml_tensor * llama_layer::* pf;
-        ggml_tensor * llama_layer::* dec;
-    };
     // P1：paging 模式下每层常驻的 base chunk 数（rows==1 → 1，rows=4 → 4）。
     // 由调用方传入（create() 是静态成员函数，拿不到 runtime impl 的成员）；
     // 调用方用 chunk_paging_base_chunks，与 pager 的 base_chunks 同一个值。
     const int n_base = chunk_paging && chunk_slots > 0 ? std::max(1, paging_base_chunks) : 1;
-    const fam_t fams[4] = {
-        { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-        { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-        { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-        { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-    };
+    (void) publish; // Publishing is always performed explicitly into context-owned dec_bindings.
+    const auto & fams = llama_moe_detail::expert_members;
 
     const bool k8_view = env.k8_view;
     std::vector<char> k8_view_layers(model.layers.size(), 0);
@@ -243,7 +231,7 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         if (w_il <= 0) {
             continue;
         }
-        auto & L = const_cast<llama_layer &>(model.layers[il]);
+        const auto & L = model.layers[il];
         // task-47 split：目标层每 group 一个独立 part（1 backing = 3 family 张量），
         // 8 group -> 8 mappings/layer。其它层仍是共享 part。
         const bool k8_view_this = k8_view && k8_view_layers[(size_t) il] && (w_il % k8_k) == 0;
@@ -275,8 +263,8 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             }
         }
         for (int fi = 0; fi < 4; ++fi) {
-            const auto & fam = fams[fi];
-            ggml_tensor * prefill = L.*fam.pf;
+            const auto & fam = fams[(size_t) fi];
+            ggml_tensor * prefill = L.*fam.prefill;
             if (!prefill || !prefill->buffer) {
                 continue;
             }
@@ -378,9 +366,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
                 dec_t = t;
             }
             arena->entries.push_back({ il, fi, dec_t });
-            if (publish) {
-                L.*fam.dec = dec_t;
-            }
         }
         if (paging_this) {
             // 预建 chunk 槽位：只有 chunk 0 有 buffer，1..n-1 是空 part 占位，
@@ -461,10 +446,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
         for (auto & ke : arena->k8_entries) {
             if (!ke.base || !ke.base->buffer) continue;
             if (!ke.peers.empty()) continue;
-            auto & L2 = const_cast<llama_layer &>(model.layers[ke.il]);
-            ggml_tensor ** fam_dec = ke.fam == 0 ? &L2.ffn_gate_up_exps_dec :
-                ke.fam == 1 ? &L2.ffn_gate_exps_dec :
-                ke.fam == 2 ? &L2.ffn_up_exps_dec : &L2.ffn_down_exps_dec;
             ggml_context * cctx = nullptr;
             for (auto & p : arena->parts) if (!p.tensors.empty() && p.buf == ke.base->buffer) cctx = p.ctx;
             if (!cctx) throw std::runtime_error("K8 view: base part ctx missing");
@@ -518,7 +499,6 @@ std::unique_ptr<moe_window_arena> moe_window_arena::create(
             }
             ke.view = ke.peers[0];
             for (auto & e : arena->entries) if (e.il == ke.il && e.fam == ke.fam) e.t = ke.view;
-            if (publish) *fam_dec = ke.view;
             moe_log("K8-VIEW il=%zu fam=%d type=%d ne0=%lld ne1=%lld base_ne2=%lld nb2=%zu per=%d view0=%p data=%p",
                     ke.il, ke.fam, (int) ke.base->type, (long long) ke.base->ne[0], (long long) ke.base->ne[1],
                     (long long) ke.base->ne[2], (size_t) ke.base->nb[2], per,
@@ -695,12 +675,14 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
         crc_verified.clear_layer((int32_t) il);
         k8_bind_active = false;
         for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
-        const auto & layer = model.layers[il];
+        const llama_moe_routed_views views = dec_bindings.get(il)
+            ? *dec_bindings.get(il)
+            : llama_moe_detail::expert_views(model.layers[il], /*decode=*/true);
         const std::pair<ggml_tensor *, const char *> fam[4] = {
-            { layer.ffn_gate_up_exps_dec, "gate_up" },
-            { layer.ffn_gate_exps_dec,    "gate"    },
-            { layer.ffn_up_exps_dec,      "up"      },
-            { layer.ffn_down_exps_dec,    "down"    },
+            { views.gate_up, "gate_up" },
+            { views.gate,    "gate"    },
+            { views.up,      "up"      },
+            { views.down,    "down"    },
         };
         for (int k = 0; k < 4 && fail.empty(); ++k) {
             if (!fam[k].first) {
@@ -813,14 +795,8 @@ void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
 
 
 
-void llama_moe_slot_runtime::impl::clear_model_dec_pointers() {
-    for (size_t il = 0; il < model.layers.size(); ++il) {
-        auto & L = const_cast<llama_layer &>(model.layers[il]);
-        L.ffn_gate_up_exps_dec = nullptr;
-        L.ffn_gate_exps_dec    = nullptr;
-        L.ffn_up_exps_dec      = nullptr;
-        L.ffn_down_exps_dec    = nullptr;
-    }
+void llama_moe_slot_runtime::impl::clear_dec_bindings() {
+    dec_bindings.clear_all();
 }
 
 
@@ -1244,6 +1220,7 @@ void llama_moe_slot_runtime::impl::build_arenas() {
                 continue;
             }
             fixedva_apply_group(*window_arenas[(size_t) g], g, "init");
+            window_arenas[(size_t) g]->publish_dec_bindings(dec_bindings);
             window_bytes += window_arenas[(size_t) g]->bytes;
             for (size_t il = group_begin(g); il < group_end(g); ++il) {
                 if (layers[il].enabled && layer_width[il] > 0) {
@@ -1513,11 +1490,7 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
 
 
 void llama_moe_slot_runtime::impl::clear_layer_dec_pointers(size_t il) {
-    auto & L = const_cast<llama_layer &>(model.layers[il]);
-    L.ffn_gate_up_exps_dec = nullptr;
-    L.ffn_gate_exps_dec    = nullptr;
-    L.ffn_up_exps_dec      = nullptr;
-    L.ffn_down_exps_dec    = nullptr;
+    dec_bindings.clear_layer(il);
 }
 
 
@@ -1552,7 +1525,7 @@ void llama_moe_slot_runtime::impl::drop_decode_window_locked(resize_phase_acc * 
             ++layer_generation[il];
         }
     }
-    clear_model_dec_pointers();
+    clear_dec_bindings();
     if (prof) {
         prof->drop_state_ns = now_ns() - t_phase;
         t_phase = now_ns();
@@ -2035,13 +2008,11 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
         staged_ok = true;
     }
 
-    // 2) 发布：局部路径先切换 model->.dec 到新张量（两阶段），再释放旧组；
+    // 2) 发布：统一把新 arena 视图发布到 context 持有的 dec_bindings，再释放旧组；
     //    未受影响的层/组完全不动。
-    if (allow_atomic) {
-        for (const auto & kv : new_arenas) {
-            if (kv.second) {
-                kv.second->publish_dec_pointers(model);
-            }
+    for (const auto & kv : new_arenas) {
+        if (kv.second) {
+            kv.second->publish_dec_bindings(dec_bindings);
         }
     }
     decode_window = max_w;

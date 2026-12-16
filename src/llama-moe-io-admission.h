@@ -282,9 +282,12 @@ public:
 class demand_priority_gate {
 public:
     struct statistics {
-        uint64_t demand_scopes   = 0;
-        uint64_t prefetch_waits  = 0;
-        uint64_t prefetch_passed = 0;
+        uint64_t demand_scopes       = 0;
+        uint64_t prefetch_waits      = 0;
+        uint64_t prefetch_passed     = 0;
+        uint64_t prefetch_limited    = 0;
+        size_t   prefetch_bytes      = 0;
+        size_t   peak_prefetch_bytes = 0;
     };
 
     class demand_scope {
@@ -313,6 +316,94 @@ public:
             }
         }
     };
+
+    class prefetch_scope {
+        friend class demand_priority_gate;
+        demand_priority_gate * gate_ = nullptr;
+        size_t bytes_ = 0;
+        prefetch_scope(demand_priority_gate & gate, size_t bytes) noexcept
+            : gate_(&gate), bytes_(bytes) {}
+    public:
+        prefetch_scope() = default;
+        prefetch_scope(const prefetch_scope &) = delete;
+        prefetch_scope & operator=(const prefetch_scope &) = delete;
+        prefetch_scope(prefetch_scope && other) noexcept
+            : gate_(std::exchange(other.gate_, nullptr)),
+              bytes_(std::exchange(other.bytes_, 0)) {}
+        prefetch_scope & operator=(prefetch_scope && other) noexcept {
+            if (this != &other) {
+                reset();
+                gate_  = std::exchange(other.gate_, nullptr);
+                bytes_ = std::exchange(other.bytes_, 0);
+            }
+            return *this;
+        }
+        ~prefetch_scope() { reset(); }
+        explicit operator bool() const noexcept { return gate_ != nullptr; }
+        size_t bytes() const noexcept { return bytes_; }
+        void reset() noexcept {
+            if (gate_) {
+                const size_t b = std::exchange(bytes_, 0);
+                std::exchange(gate_, nullptr)->prefetch_bytes_.fetch_sub(b, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    prefetch_scope try_acquire_prefetch(size_t bytes, size_t limit) noexcept {
+        if (bytes == 0 || limit == 0 || closed_.load(std::memory_order_acquire)) {
+            return {};
+        }
+        size_t active = prefetch_bytes_.load(std::memory_order_relaxed);
+        do {
+            if (bytes > limit || active > limit - bytes) {
+                prefetch_limited_.fetch_add(1, std::memory_order_relaxed);
+                return {};
+            }
+        } while (!prefetch_bytes_.compare_exchange_weak(active, active + bytes, std::memory_order_relaxed));
+        size_t peak = peak_prefetch_bytes_.load(std::memory_order_relaxed);
+        while (peak < active + bytes && !peak_prefetch_bytes_.compare_exchange_weak(
+                peak, active + bytes, std::memory_order_relaxed)) {}
+        return prefetch_scope(*this, bytes);
+    }
+
+    // Reserve the largest prefix subset (1..count) of `item_bytes`-sized items
+    // that fits within `limit - active`, rather than rejecting a partially
+    // fitting batch or collapsing it to a single expert.
+    prefetch_scope try_acquire_prefetch_subset(
+            size_t item_bytes,
+            size_t count,
+            size_t limit,
+            size_t & out_admitted) noexcept {
+        out_admitted = 0;
+        if (item_bytes == 0 || count == 0 || limit == 0 || closed_.load(std::memory_order_acquire)) {
+            return {};
+        }
+        size_t active = prefetch_bytes_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (active >= limit) {
+                prefetch_limited_.fetch_add(1, std::memory_order_relaxed);
+                return {};
+            }
+            const size_t avail = limit - active;
+            const size_t fit = std::min(count, avail / item_bytes);
+            if (fit == 0) {
+                prefetch_limited_.fetch_add(1, std::memory_order_relaxed);
+                return {};
+            }
+            const size_t reserve = fit * item_bytes;
+            if (prefetch_bytes_.compare_exchange_weak(
+                    active, active + reserve, std::memory_order_relaxed)) {
+                size_t peak = peak_prefetch_bytes_.load(std::memory_order_relaxed);
+                while (peak < active + reserve && !peak_prefetch_bytes_.compare_exchange_weak(
+                        peak, active + reserve, std::memory_order_relaxed)) {}
+                if (fit < count) {
+                    prefetch_limited_.fetch_add(1, std::memory_order_relaxed);
+                }
+                out_admitted = fit;
+                return prefetch_scope(*this, reserve);
+            }
+        }
+    }
 
     demand_priority_gate() = default;
     demand_priority_gate(const demand_priority_gate &) = delete;
@@ -361,9 +452,12 @@ public:
 
     statistics snapshot() const noexcept {
         statistics s;
-        s.demand_scopes   = demand_scopes_.load(std::memory_order_relaxed);
-        s.prefetch_waits  = prefetch_waits_.load(std::memory_order_relaxed);
-        s.prefetch_passed = prefetch_passed_.load(std::memory_order_relaxed);
+        s.demand_scopes       = demand_scopes_.load(std::memory_order_relaxed);
+        s.prefetch_waits      = prefetch_waits_.load(std::memory_order_relaxed);
+        s.prefetch_passed     = prefetch_passed_.load(std::memory_order_relaxed);
+        s.prefetch_limited    = prefetch_limited_.load(std::memory_order_relaxed);
+        s.prefetch_bytes      = prefetch_bytes_.load(std::memory_order_relaxed);
+        s.peak_prefetch_bytes = peak_prefetch_bytes_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -387,6 +481,9 @@ private:
     std::atomic<uint64_t> demand_scopes_{0};
     std::atomic<uint64_t> prefetch_waits_{0};
     std::atomic<uint64_t> prefetch_passed_{0};
+    std::atomic<uint64_t> prefetch_limited_{0};
+    std::atomic<size_t>   prefetch_bytes_{0};
+    std::atomic<size_t>   peak_prefetch_bytes_{0};
     std::mutex              mtx_;
     std::condition_variable cv_;
 };
