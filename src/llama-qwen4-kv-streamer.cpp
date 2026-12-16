@@ -52,6 +52,7 @@ uint32_t            llama_qwen4_kv_streamer::io_threads()              const { r
 uint32_t            llama_qwen4_kv_streamer::block_tokens()            const { return 0; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_bytes()         const { return 0; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_capacity_bytes() const { return 0; }
+uint32_t            llama_qwen4_kv_streamer::staging_capacity_tokens() const { return 0; }
 
 void llama_qwen4_kv_streamer::set_qsa_cache_bytes(size_t) {}
 void llama_qwen4_kv_streamer::clear_qsa_cache() {}
@@ -75,6 +76,7 @@ llama_qwen4_kv_streamer::layer_view llama_qwen4_kv_streamer::gather_qsa_blocks(
 llama_qwen4_kv_streamer::stats llama_qwen4_kv_streamer::get_stats() const { return stats{}; }
 void llama_qwen4_kv_streamer::reset_stats() {}
 void llama_qwen4_kv_streamer::invalidate_slots() {}
+void llama_qwen4_kv_streamer::reset_backing_storage() {}
 
 #else // POSIX (Linux / Android / macOS)
 
@@ -180,6 +182,35 @@ struct llama_qwen4_kv_streamer::impl {
             ptr = static_cast<uint8_t *>(p);
             cap = alloc_bytes;
             len = alloc_bytes;
+        }
+
+        void shrink_to(size_t new_len) {
+            if (new_len == 0) {
+                free_mem();
+                return;
+            }
+            const size_t alloc_bytes = (new_len + kDirectAlign - 1u) & ~(kDirectAlign - 1u);
+            if (alloc_bytes < new_len) {
+                throw std::bad_alloc();
+            }
+            if (alloc_bytes >= cap) {
+                resize_zero(new_len);
+                return;
+            }
+            void * p = nullptr;
+            if (::posix_memalign(&p, kDirectAlign, alloc_bytes) != 0 || p == nullptr) {
+                // Keep existing buffer on allocation failure rather than losing validity
+                if (ptr != nullptr) {
+                    std::memset(ptr, 0, new_len);
+                }
+                len = new_len;
+                return;
+            }
+            std::memset(p, 0, alloc_bytes);
+            std::free(ptr);
+            ptr = static_cast<uint8_t *>(p);
+            len = new_len;
+            cap = alloc_bytes;
         }
 
         uint8_t *       data()       { return ptr; }
@@ -324,6 +355,7 @@ struct llama_qwen4_kv_streamer::impl {
         const uint32_t init_cap = (cfg_.staging_cap_tokens > 0 && cfg_.staging_cap_tokens < cfg_.n_ctx_max)
             ? cfg_.staging_cap_tokens
             : cfg_.n_ctx_max;
+        init_staging_cap_tokens_ = init_cap;
         staging_cap_tokens_.store(init_cap, std::memory_order_release);
         compute_staging_slabs(init_cap, staging_k_slab_bytes_, staging_v_slab_bytes_, staging_idx_slab_bytes_);
 
@@ -331,34 +363,52 @@ struct llama_qwen4_kv_streamer::impl {
         if (!fd_.valid()) {
             throw std::runtime_error(std::string("llama_qwen4_kv_streamer: open failed: ") + std::strerror(errno));
         }
-        if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
-            throw std::runtime_error(std::string("llama_qwen4_kv_streamer: ftruncate failed: ") + std::strerror(errno));
-        }
 
-        // Probe O_DIRECT safely; silently fall back to buffered I/O on tmpfs / unsupported FS
-        if (want_direct) {
-            probe_o_direct();
-        }
-
-        // Per-layer dirty generation tracking for buffered-write -> O_DIRECT-read coherence
-        layer_dirty_gen_.reset(new std::atomic<uint64_t>[cfg_.n_fa_layers]);
-        for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
-            layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
-        }
-
-        // Allocate only `n_slots` (default 2) 4 KiB-aligned staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
-        slots_.resize(cfg_.n_slots);
-        for (auto & s : slots_) {
-            s.k_buf.resize_zero(staging_k_slab_bytes_);
-            s.v_buf.resize_zero(staging_v_slab_bytes_);
-            if (staging_idx_slab_bytes_ > 0) {
-                s.idx_buf.resize_zero(staging_idx_slab_bytes_);
+        auto cleanup_path_on_throw = [this]() noexcept {
+            direct_fd_.reset();
+            fd_.reset();
+            if (!unlinked_ && (cfg_.unlink_on_open || cfg_.unlink_on_close) && !cfg_.backing_path.empty()) {
+                ::unlink(cfg_.backing_path.c_str());
+                unlinked_ = true;
             }
-        }
+        };
 
-        // Start helper I/O pool threads (io_threads_ - 1 helpers + participating caller = io_threads_ concurrency)
-        // and the async prefetch worker thread. Exception-safe teardown if thread creation fails.
         try {
+            if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
+                throw std::runtime_error(std::string("llama_qwen4_kv_streamer: ftruncate failed: ") + std::strerror(errno));
+            }
+
+            // Probe O_DIRECT safely; silently fall back to buffered I/O on tmpfs / unsupported FS
+            if (want_direct) {
+                probe_o_direct();
+            }
+
+            // On POSIX, unlinking right after fd_ + direct_fd_ are opened guarantees the kernel
+            // automatically reclaims all flash blocks on close or even SIGKILL/LMKD termination.
+            if (cfg_.unlink_on_open && !cfg_.backing_path.empty()) {
+                if (::unlink(cfg_.backing_path.c_str()) == 0 || errno == ENOENT) {
+                    unlinked_ = true;
+                }
+            }
+
+            // Per-layer dirty generation tracking for buffered-write -> O_DIRECT-read coherence
+            layer_dirty_gen_.reset(new std::atomic<uint64_t>[cfg_.n_fa_layers]);
+            for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
+                layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
+            }
+
+            // Allocate only `n_slots` (default 2) 4 KiB-aligned staging buffers instead of `n_fa_layers` (10) -> -80% RAM!
+            slots_.resize(cfg_.n_slots);
+            for (auto & s : slots_) {
+                s.k_buf.resize_zero(staging_k_slab_bytes_);
+                s.v_buf.resize_zero(staging_v_slab_bytes_);
+                if (staging_idx_slab_bytes_ > 0) {
+                    s.idx_buf.resize_zero(staging_idx_slab_bytes_);
+                }
+            }
+
+            // Start helper I/O pool threads (io_threads_ - 1 helpers + participating caller = io_threads_ concurrency)
+            // and the async prefetch worker thread. Exception-safe teardown if thread creation fails.
             const uint32_t n_helpers = io_threads_ > 1 ? io_threads_ - 1 : 0;
             pool_threads_.reserve(n_helpers);
             for (uint32_t i = 0; i < n_helpers; ++i) {
@@ -367,13 +417,19 @@ struct llama_qwen4_kv_streamer::impl {
             worker_ = std::thread([this] { worker_loop(); });
         } catch (...) {
             shutdown_threads();
+            cleanup_path_on_throw();
             throw;
         }
     }
 
     ~impl() {
         shutdown_threads();
-        // direct_fd_ and fd_ closed automatically by scoped_fd destructors
+        direct_fd_.reset();
+        fd_.reset();
+        if (!unlinked_ && (cfg_.unlink_on_close || cfg_.unlink_on_open) && !cfg_.backing_path.empty()) {
+            ::unlink(cfg_.backing_path.c_str());
+            unlinked_ = true;
+        }
     }
 
     size_t staging_ram_bytes() const {
@@ -530,10 +586,9 @@ struct llama_qwen4_kv_streamer::impl {
             throw std::invalid_argument("llama_qwen4_kv_streamer::write_tokens null idx_src when idx enabled");
         }
 
-        if (pos_start + n_new > staging_cap_tokens_.load(std::memory_order_acquire)) {
-            ensure_staging_capacity(pos_start + n_new);
-        }
-
+        // write_tokens writes straight to the backing file via slot.bounce (<= 1 MiB) and does NOT
+        // require host staging slots to grow to pos_start + n_new (critical for 1M QSA Mode B2 so
+        // 2 host staging slots stay <= 34 MiB instead of bloating to 2.13 GiB).
         const uint32_t slot_id = fa_idx % cfg_.n_slots;
 
         // Serialize against any in-flight prefetch/gather on this layer's staging slot so a background
@@ -588,7 +643,8 @@ struct llama_qwen4_kv_streamer::impl {
                         st.append_bytes += written;
                         if (s.fa_idx == fa) {
                             if (s.dense_ready) {
-                                if (pos_start <= s.n_tokens) {
+                                const uint32_t cur_cap = self->staging_cap_tokens_.load(std::memory_order_acquire);
+                                if (pos_start <= s.n_tokens && (uint64_t) pos_start + n_new <= cur_cap) {
                                     // Contiguous extension or in-range overwrite: mirror into staging buffer.
                                     std::memcpy(s.k_buf.data() + (size_t) pos_start * cfg.k_row_bytes,
                                                 k_src, (size_t) n_new * cfg.k_row_bytes);
@@ -600,7 +656,7 @@ struct llama_qwen4_kv_streamer::impl {
                                     }
                                     s.n_tokens = std::max(s.n_tokens, pos_start + n_new);
                                 } else {
-                                    // Non-contiguous write leaves an unloaded gap [s.n_tokens, pos_start):
+                                    // Non-contiguous write or exceeds current host staging cap:
                                     // invalidate dense cache so the next acquire_layer reloads cleanly from disk.
                                     s.dense_ready = false;
                                     s.n_tokens    = 0;
@@ -1267,6 +1323,64 @@ struct llama_qwen4_kv_streamer::impl {
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
             clear_qsa_cache_locked();
+        }
+    }
+
+    void reset_backing_storage() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] {
+            for (const auto & s : slots_) {
+                if (s.in_flight) return false;
+            }
+            return true;
+        });
+        for (auto & s : slots_) {
+            s.dense_ready  = false;
+            s.sparse_ready = false;
+            s.last_error   = nullptr;
+            s.n_tokens     = 0;
+        }
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            clear_qsa_cache_locked();
+        }
+        // Shrink host staging slots back to initial capacity if they grew during dense streaming.
+        const uint32_t cur_cap = staging_cap_tokens_.load(std::memory_order_acquire);
+        if (init_staging_cap_tokens_ > 0 && cur_cap > init_staging_cap_tokens_) {
+            size_t new_k = 0, new_v = 0, new_idx = 0;
+            compute_staging_slabs(init_staging_cap_tokens_, new_k, new_v, new_idx);
+            for (auto & s : slots_) {
+                s.k_buf.shrink_to(new_k);
+                s.v_buf.shrink_to(new_v);
+                if (new_idx > 0) {
+                    s.idx_buf.shrink_to(new_idx);
+                } else {
+                    s.idx_buf.free_mem();
+                }
+            }
+            staging_k_slab_bytes_   = new_k;
+            staging_v_slab_bytes_   = new_v;
+            staging_idx_slab_bytes_ = new_idx;
+            staging_cap_tokens_.store(init_staging_cap_tokens_, std::memory_order_release);
+        }
+        // Punch all physical flash blocks of the sparse backing file back to 0 while keeping
+        // open fds valid for subsequent conversations (O(1) extent release on ext4/f2fs).
+        {
+            std::lock_guard<std::mutex> flk(flush_mu_);
+            if (fd_.valid()) {
+                if (::ftruncate(fd_.get(), 0) == 0) {
+                    if (::ftruncate(fd_.get(), (off_t) total_file_bytes_) != 0) {
+                        throw std::runtime_error(std::string("llama_qwen4_kv_streamer: reset ftruncate failed: ") + std::strerror(errno));
+                    }
+                }
+            }
+            buffered_write_gen_.store(0, std::memory_order_release);
+            flushed_gen_.store(0, std::memory_order_release);
+            if (layer_dirty_gen_) {
+                for (uint32_t i = 0; i < cfg_.n_fa_layers; ++i) {
+                    layer_dirty_gen_[i].store(0, std::memory_order_relaxed);
+                }
+            }
         }
     }
 
@@ -2249,6 +2363,7 @@ struct llama_qwen4_kv_streamer::impl {
     config    cfg_;
     scoped_fd fd_;
     scoped_fd direct_fd_;
+    bool      unlinked_               = false;
     bool      o_direct_active_        = false;
     bool      interleaved_            = true;
     uint32_t  io_threads_             = 6;
@@ -2279,6 +2394,7 @@ struct llama_qwen4_kv_streamer::impl {
     std::list<qsa_cache_entry>                                                     lru_list_;
     std::unordered_map<uint64_t, std::list<qsa_cache_entry>::iterator>             lru_map_;
 
+    uint32_t              init_staging_cap_tokens_{ 0 };
     std::atomic<uint32_t> staging_cap_tokens_{ 0 };
     size_t    staging_k_slab_bytes_   = 0;
     size_t    staging_v_slab_bytes_   = 0;
@@ -2324,6 +2440,7 @@ uint32_t            llama_qwen4_kv_streamer::io_threads()              const { r
 uint32_t            llama_qwen4_kv_streamer::block_tokens()            const { return impl_->block_tokens_; }
 size_t              llama_qwen4_kv_streamer::qsa_cache_bytes()         const { return impl_->qsa_cache_bytes(); }
 size_t              llama_qwen4_kv_streamer::qsa_cache_capacity_bytes() const { return impl_->qsa_cache_capacity_bytes(); }
+uint32_t            llama_qwen4_kv_streamer::staging_capacity_tokens() const { return impl_->staging_cap_tokens_.load(std::memory_order_acquire); }
 
 void llama_qwen4_kv_streamer::set_qsa_cache_bytes(size_t max_bytes) {
     impl_->set_qsa_cache_bytes(max_bytes);
@@ -2388,6 +2505,10 @@ void llama_qwen4_kv_streamer::reset_stats() {
 
 void llama_qwen4_kv_streamer::invalidate_slots() {
     impl_->invalidate_slots();
+}
+
+void llama_qwen4_kv_streamer::reset_backing_storage() {
+    impl_->reset_backing_storage();
 }
 
 #endif // defined(_WIN32)

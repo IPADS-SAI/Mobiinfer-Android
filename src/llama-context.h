@@ -530,6 +530,8 @@ private:
 
     class llama_kv_cache * get_attn_kv_cache() const;
     std::string            resolve_kv_offload_dir() const;
+    bool                   should_auto_enable_kv_streaming() const;
+    bool                   maybe_auto_enable_kv_streaming();
     size_t                 sync_live_kv_offload_state();
     int64_t                run_tier3_moe_step(int32_t low_mb, int32_t high_mb, int32_t need_mb, int32_t cooldown_ms);
     bool                   is_tier3_moe_shrunk() const;

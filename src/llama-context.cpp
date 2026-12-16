@@ -469,6 +469,7 @@ llama_context::llama_context(
                     ggml_backend_sched_synchronize(sched.get());
                 }
             });
+            maybe_auto_enable_kv_streaming();
         }
     }
 
@@ -3354,6 +3355,8 @@ int llama_context::decode_prepare_memory(const llama_batch & batch_inp, uint32_t
         graph_cache_invalidate();
         mem_buf_gen_prev = memory->buffer_generation();
     }
+
+    maybe_auto_enable_kv_streaming();
 
     sched_reserve();
 
@@ -6499,8 +6502,66 @@ std::string llama_context::resolve_kv_offload_dir() const {
 }
 
 void llama_context::set_kv_offload_dir(const char * dir) {
-    std::lock_guard<std::mutex> lk(pressure_stats_mu);
-    kv_pressure.offload_dir = (dir && *dir) ? std::string(dir) : std::string();
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.offload_dir = (dir && *dir) ? std::string(dir) : std::string();
+    }
+    maybe_auto_enable_kv_streaming();
+}
+
+bool llama_context::should_auto_enable_kv_streaming() const {
+    if (const char * env = std::getenv("LLAMA_KV_STREAMING"); env && *env) {
+        std::string s(env);
+        for (char & c : s) {
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c - 'A' + 'a');
+            }
+        }
+        if (s == "0" || s == "false" || s == "off" || s == "no") {
+            return false;
+        }
+        if (s == "1" || s == "true" || s == "on" || s == "yes") {
+            return true;
+        }
+    }
+    const bool arch_eligible = (model.arch == LLM_ARCH_QWEN4EXP) ||
+            (model.arch == LLM_ARCH_QWEN35MOE) ||
+            (model.arch == LLM_ARCH_QWEN35) ||
+            kv_pressure_env_flag("LLAMA_KV_OFFLOAD_ALL_ARCH", false);
+    return arch_eligible && cparams.n_ctx > 131072u;
+}
+
+bool llama_context::maybe_auto_enable_kv_streaming() {
+    if (!memory || memory->is_evicted() || !should_auto_enable_kv_streaming()) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        if (kv_pressure.mode != LLAMA_KV_OFFLOAD_MODE_NONE) {
+            return false;
+        }
+    }
+    llama_kv_cache * attn_kv = get_attn_kv_cache();
+    if (!attn_kv || !attn_kv->can_enable_flash_streaming()) {
+        return false;
+    }
+    const std::string dir = resolve_kv_offload_dir();
+    if (dir.empty()) {
+        return false;
+    }
+#if !defined(_WIN32)
+    if (::access(dir.c_str(), W_OK) != 0) {
+        // Defer quietly (e.g. Android before set_kv_offload_dir provides app cache dir).
+        return false;
+    }
+#endif
+    const size_t saved = kv_flash_offload(/*idle_full_evict=*/false);
+    if (saved > 0) {
+        LLAMA_LOG_INFO("%s: auto-activated Flash KV streaming for n_ctx=%u (saved=%.2f MiB, dir=%s)\n",
+                __func__, cparams.n_ctx, saved / (1024.0 * 1024.0), dir.c_str());
+        return true;
+    }
+    return false;
 }
 
 void llama_context::set_pressure_idle(bool idle) {
@@ -7152,13 +7213,17 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             }
         }
 
-        // Step R2: MoE slots are at 100% full capacity — now restore Flash KV back into RAM if headroom allows
+        // Step R2: MoE slots are at 100% full capacity — now restore Flash KV back into RAM if headroom allows.
+        // Keep streaming pinned when auto-enabled for ultra-long contexts (>128K) or LLAMA_KV_STREAMING=1
+        // so background pressure polls never pull a multi-GB 1M KV cache back into RAM.
         llama_kv_offload_mode mode_cur = LLAMA_KV_OFFLOAD_MODE_NONE;
         {
             std::lock_guard<std::mutex> lk(pressure_stats_mu);
             mode_cur = kv_pressure.mode;
         }
-        if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE) {
+        const bool streaming_pinned =
+            (mode_cur == LLAMA_KV_OFFLOAD_MODE_STREAMING) && should_auto_enable_kv_streaming();
+        if (mode_cur != LLAMA_KV_OFFLOAD_MODE_NONE && !streaming_pinned) {
             const size_t restore_bytes = live_offloaded;
             const int64_t reserve_kb = restore_high_mb * 1024;
             const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);

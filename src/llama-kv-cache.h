@@ -193,6 +193,7 @@ public:
     size_t flash_streaming_saved_bytes() const { return stream_saved_bytes.load(std::memory_order_acquire); }
     size_t flash_streaming_host_bytes() const;
     size_t flash_streaming_qsa_cache_bytes() const;
+    uint32_t flash_streaming_staging_cap_tokens() const;
     size_t release_flash_qsa_cache();
     llama_qwen4_kv_streamer::stats flash_streaming_stats() const;
 
@@ -415,14 +416,18 @@ private:
     uint64_t buf_gen   = 0;
     uint64_t clear_gen = 0;
 
-    // Active Flash KV Streaming state (1 shared backend staging layer + 2-slot async disk streamer)
+    // Active Flash KV Streaming state (1 shared backend staging layer split into K + V buffers
+    // so each stays <= 544 MiB at 1M Q8_0 below Hexagon's 1 GiB static mbuf ceiling,
+    // plus 2-slot async disk streamer)
     mutable std::mutex                       flash_streamer_mu;
     std::atomic<bool>                        flash_streaming{ false };
     std::unique_ptr<llama_qwen4_kv_streamer> flash_streamer;
     std::string                              flash_backing_path;
     ggml_backend_buffer_type_t               stream_buft        = nullptr;
-    ggml_context_ptr                         stream_ctx;
-    ggml_backend_buffer_ptr                  stream_buf;
+    ggml_context_ptr                         stream_ctx_k;
+    ggml_backend_buffer_ptr                  stream_buf_k;
+    ggml_context_ptr                         stream_ctx_v;
+    ggml_backend_buffer_ptr                  stream_buf_v;
     ggml_tensor *                            stream_k           = nullptr;
     ggml_tensor *                            stream_v           = nullptr;
     ggml_tensor *                            stream_k_view      = nullptr;
@@ -458,11 +463,14 @@ private:
     std::vector<int32_t>         stream_topk_buf;
     bool                         stream_io_error = false;
 
+    size_t stream_backend_bytes() const;
     bool allocate_stream_staging(
             uint32_t                   alloc_cells,
             ggml_backend_buffer_type_t buft,
-            ggml_context_ptr         & out_ctx,
-            ggml_backend_buffer_ptr  & out_buf,
+            ggml_context_ptr         & out_ctx_k,
+            ggml_backend_buffer_ptr  & out_buf_k,
+            ggml_context_ptr         & out_ctx_v,
+            ggml_backend_buffer_ptr  & out_buf_v,
             ggml_tensor             *& out_k,
             ggml_tensor             *& out_v,
             ggml_tensor             *& out_k_view,
