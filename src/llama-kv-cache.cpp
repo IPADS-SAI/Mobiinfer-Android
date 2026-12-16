@@ -2522,18 +2522,26 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
-    // the min position in the batch for each sequence
+    const bool reuse_seq_mask  = !alibi && n_tps > 1;
+    const bool single_seq_mask = reuse_seq_mask && ubatch->n_seqs_unq == 1;
+
+    // the min position in the batch for each sequence (only read when reuse_seq_mask is active)
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
-    std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+    if (reuse_seq_mask) {
+        std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
 
-    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
-        seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+            seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        }
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
+        bool                                                    single_has_srct = false;
+        uint32_t                                                single_srct     = 0;
+        std::vector<uint32_t>                                   single_idxs;
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
 
@@ -2561,22 +2569,38 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
             // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
             bool prev = false;
 
-            auto & idxs = seq_idxs[seq_id];
+            std::vector<uint32_t> * idxs_ptr = nullptr;
 
-            if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
-
-                    const uint64_t idst_prev = n_kv*srct;
-
-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
-
-                    prev = true;
+            if (reuse_seq_mask) {
+                if (single_seq_mask) {
+                    idxs_ptr = &single_idxs;
+                    if (single_has_srct) {
+                        const uint64_t idst_prev = n_kv*single_srct;
+                        std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
+                        prev = true;
+                    } else {
+                        single_idxs.clear();
+                        single_idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                        single_srct     = i;
+                        single_has_srct = true;
+                    }
                 } else {
-                    idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    auto & idxs = seq_idxs[seq_id];
+                    idxs_ptr = &idxs;
+                    if (seq_srct.find(seq_id) != seq_srct.end()) {
+                        const uint32_t srct = seq_srct[seq_id];
 
-                    seq_srct[seq_id] = i;
+                        const uint64_t idst_prev = n_kv*srct;
+
+                        std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
+
+                        prev = true;
+                    } else {
+                        idxs.clear();
+                        idxs.reserve(ubatch->n_tokens + n_swa + 32);
+
+                        seq_srct[seq_id] = i;
+                    }
                 }
             }
 
@@ -2585,13 +2609,13 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                 bool is_tree_cell = false;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
+                if (reuse_seq_mask) {
                     if (prev) {
-                        if (jj >= idxs.size()) {
+                        if (jj >= idxs_ptr->size()) {
                             break;
                         }
 
-                        j = idxs[jj];
+                        j = (*idxs_ptr)[jj];
                     }
                 }
 
@@ -2606,11 +2630,11 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                if (reuse_seq_mask) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
                         if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
-                            idxs.push_back(j);
+                            idxs_ptr->push_back(j);
                         }
                     }
                 }

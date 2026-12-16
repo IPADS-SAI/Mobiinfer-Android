@@ -551,6 +551,113 @@ static void test_normalization() {
     expect_u64(def.hits() - hits_before, 127, "100% cache hit rate across 127 split UIDs");
 }
 
+// 12. Sequential O(1) cursor hint + put_mut() compiled-entry mutation + eviction safety.
+static void test_sequential_o1_cursor_and_put_mut() {
+    std::printf("\n[12] sequential O(1) cursor hint + put_mut + eviction safety\n");
+
+    struct compiled_entry {
+        std::vector<int> nodes;
+        bool             compiled_valid = false;
+        int              compiled_tag   = 0;
+        size_t           size() const { return nodes.size(); }
+    };
+
+    ggml_hexagon_graph_cache<compiled_entry> cache(4, 100);
+    for (uint64_t uid = 100; uid < 104; ++uid) {
+        compiled_entry e;
+        e.nodes = { (int) uid, (int) uid + 1 };
+        compiled_entry * p = cache.put_mut(uid, std::move(e));
+        expect(p != nullptr, true, "put_mut returns non-null mutable pointer");
+        if (p) {
+            p->compiled_valid = true;
+            p->compiled_tag   = (int) uid * 10;
+        }
+    }
+
+    // Sequential cyclic traversal across 4 splits (exercises (last_hit_idx_ + 1) % n).
+    bool seq_ok = true;
+    for (int round = 0; round < 5; ++round) {
+        for (uint64_t uid = 100; uid < 104; ++uid) {
+            compiled_entry * p = cache.get_mut(uid);
+            if (!p || !p->compiled_valid || p->compiled_tag != (int) uid * 10) {
+                seq_ok = false;
+            }
+        }
+    }
+    expect(seq_ok, true, "sequential cyclic get_mut preserves compiled state");
+
+    // Repeated same-uid lookup (exercises last_hit_idx_ self-check).
+    compiled_entry * same = cache.get_mut(103);
+    expect(same != nullptr && same->compiled_tag == 1030, true, "repeat get_mut(103) hits");
+
+    // Evict LRU entry (uid=100) while cursor sits at 103; verify remaining entries still resolve.
+    compiled_entry ev;
+    ev.nodes = { 200 };
+    compiled_entry * p200 = cache.put_mut(200, std::move(ev));
+    expect(p200 != nullptr, true, "put_mut(200) inserts and evicts LRU");
+    expect(cache.get_mut(100) == nullptr, true, "evicted uid=100 misses");
+    expect(cache.get_mut(101) != nullptr, true, "uid=101 still hits after eviction");
+    expect(cache.get_mut(102) != nullptr, true, "uid=102 still hits after eviction");
+    expect(cache.get_mut(103) != nullptr, true, "uid=103 still hits after eviction");
+    expect(cache.get_mut(200) != nullptr, true, "uid=200 hits");
+
+    cache.clear();
+    expect(cache.empty(), true, "clear resets sequential cursor and entries");
+    expect(cache.get_mut(200) == nullptr, true, "get_mut misses after clear");
+}
+
+// 13. Zero-allocation ggml_hexagon_seq_flag_ring<256> unit tests.
+static void test_seq_flag_ring() {
+    std::printf("\n[13] ggml_hexagon_seq_flag_ring<256>\n");
+    ggml_hexagon_seq_flag_ring<16> ring;
+    expect(ring.empty(), true, "ring starts empty");
+    expect_size(ring.size(), 0, "ring starts size 0");
+    expect(ring.get_nonzero(0), false, "seq=0 always returns false");
+    expect(ring.get_nonzero(1), false, "missing seq returns false");
+
+    // seq=0 set/erase are no-ops.
+    ring.set(0, 1);
+    expect(ring.empty(), true, "set(0, 1) is ignored");
+    ring.erase(0);
+    expect(ring.empty(), true, "erase(0) is ignored");
+
+    // Normal in-flight window (depth 8 across 1000 sequential batches).
+    bool window_ok = true;
+    for (uint64_t seq = 1; seq <= 1000; ++seq) {
+        const uint8_t flag = (uint8_t) (seq % 3 == 0 ? 1 : 0);
+        ring.set(seq, flag);
+        if (seq > 8) {
+            const uint64_t done = seq - 8;
+            const bool want = (done % 3 == 0);
+            if (ring.get_nonzero(done) != want) {
+                window_ok = false;
+            }
+            ring.erase(done);
+        }
+    }
+    expect(window_ok, true, "1000-seq sliding window matches exact flag values");
+    expect_size(ring.size(), 8, "8 in-flight entries remain");
+
+    for (uint64_t seq = 993; seq <= 1000; ++seq) {
+        ring.erase(seq);
+    }
+    expect(ring.empty(), true, "ring empty after draining remaining 8 entries");
+
+    // Overwrite collision safety: if seq+16 overwrites seq, querying old seq returns false.
+    ring.set(5, 1);
+    expect(ring.get_nonzero(5), true, "seq=5 reads true before overwrite");
+    ring.set(21, 1); // 21 & 15 == 5 & 15
+    expect(ring.get_nonzero(5), false, "overwritten seq=5 conservatively returns false");
+    expect(ring.get_nonzero(21), true, "newer seq=21 reads true");
+    expect_size(ring.size(), 1, "overwrite does not double-count live_count");
+
+    ring.erase(5); // stale erase must not wipe seq=21
+    expect(ring.get_nonzero(21), true, "stale erase(5) leaves seq=21 intact");
+    ring.clear();
+    expect(ring.empty(), true, "clear empties ring");
+    expect(ring.get_nonzero(21), false, "seq=21 returns false after clear");
+}
+
 int main() {
     test_capacity_one_legacy_parity();
     test_capacity_two_lru();
@@ -563,6 +670,8 @@ int main() {
     test_node_budget_and_oversized();
     test_pointer_and_lifetime_invariants();
     test_normalization();
+    test_sequential_o1_cursor_and_put_mut();
+    test_seq_flag_ring();
 
     if (g_failures != 0) {
         std::printf("\n%d FAILURE(S)\n", g_failures);
