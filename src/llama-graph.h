@@ -699,6 +699,9 @@ struct llm_graph_params {
     // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
     bool    dflash_fused_inject = false;
 
+    // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
+    bool    embeddings_layer_inp_skip = false;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -816,6 +819,7 @@ struct llm_graph_params {
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
+            embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
             cross == other.cross;
     }
 };

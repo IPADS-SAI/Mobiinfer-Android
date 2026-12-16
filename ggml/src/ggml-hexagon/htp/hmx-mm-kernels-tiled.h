@@ -2337,6 +2337,164 @@ static void transfer_activation_chunk_fp16_cached_gathered_flat(
     }
 }
 
+// Convert one F32 vector pair (64 floats) into one FP16 HVX vector (64 fp16), zero-padding past k_valid.
+static inline HVX_Vector hmx_load_f32_64_to_f16(const float * restrict src_row, uint32_t c_elem, uint32_t k_valid, HVX_Vector v_zero) {
+    const HVX_Vector * restrict p_f32 = (const HVX_Vector *) __builtin_assume_aligned(src_row, 128);
+    if (c_elem + 64u <= k_valid) {
+        return hvx_vec_f32_to_f16(p_f32[c_elem / 32u], p_f32[c_elem / 32u + 1u]);
+    }
+    HVX_Vector v0 = v_zero;
+    HVX_Vector v1 = v_zero;
+    if (c_elem < k_valid) {
+        const uint32_t rem0 = MIN(32u, k_valid - c_elem);
+        if (rem0 == 32u) {
+            v0 = p_f32[c_elem / 32u];
+        } else {
+            const HVX_VectorPred m0 = Q6_Q_vsetq2_R(rem0 * (uint32_t) sizeof(float));
+            v0 = Q6_V_vmux_QVV(m0, p_f32[c_elem / 32u], v_zero);
+        }
+    }
+    if (c_elem + 32u < k_valid) {
+        const uint32_t rem1 = MIN(32u, k_valid - (c_elem + 32u));
+        if (rem1 == 32u) {
+            v1 = p_f32[c_elem / 32u + 1u];
+        } else {
+            const HVX_VectorPred m1 = Q6_Q_vsetq2_R(rem1 * (uint32_t) sizeof(float));
+            v1 = Q6_V_vmux_QVV(m1, p_f32[c_elem / 32u + 1u], v_zero);
+        }
+    }
+    return hvx_vec_f32_to_f16(v0, v1);
+}
+
+// Mixed partial-VTCM-cache + DDR-F32 gather for ne11==1 routed matmuls on 8 MiB VTCM (v79/v81).
+// Tokens [0, cache_n_tokens) are read directly from VTCM FP16; remaining tokens convert from DDR F32
+// using identical hvx_vec_f32_to_f16 arithmetic (0 bitwise difference vs full cache).
+static __attribute__((noinline)) void transfer_activation_chunk_fp16_mixed_gathered_flat(
+            __fp16 * restrict vtcm_dst,
+            const __fp16 * restrict vtcm_src_f16,
+            uint32_t cache_n_tokens,
+            const float * restrict src,
+            uint32_t start_row,
+            uint32_t vtcm_start_row,
+            uint32_t n_rows,
+            uint32_t write_rows,
+            uint32_t k_block,
+            const struct mmid_row_mapping * matrix_rows,
+            uint32_t cur_a,
+            uint32_t mapping_stride,
+            size_t nb12,
+            uint32_t k_valid) {
+    const uint32_t n_rows_pairs = n_rows & ~1u;
+    const uint32_t n_k_tiles    = k_block / HTP_MM_HMX_TILE_N_COLS;
+    const uint32_t n_k_pairs    = k_block / 64u;
+    const uint32_t tile_vstride = HTP_MM_HMX_TILE_N_ELMS / 64;
+    const uint32_t tile_vstep2  = 2u * tile_vstride;
+    const HVX_Vector v_zero     = Q6_V_vzero();
+
+    uint32_t r = 0;
+    for (r = 0; r < n_rows_pairs; r += 2) {
+        const uint32_t lr = vtcm_start_row + r;
+        const uint32_t r0 = lr / HTP_MM_HMX_TILE_N_ROWS;
+        const uint32_t r1 = lr % HTP_MM_HMX_TILE_N_ROWS;
+
+        const struct mmid_row_mapping mapping0 = matrix_rows[cur_a * mapping_stride + (start_row + r + 0)];
+        const struct mmid_row_mapping mapping1 = matrix_rows[cur_a * mapping_stride + (start_row + r + 1)];
+        const bool c0 = (mapping0.i2 < cache_n_tokens);
+        const bool c1 = (mapping1.i2 < cache_n_tokens);
+
+        HVX_Vector * restrict tile_ptr = (HVX_Vector *) (vtcm_dst + (r0 * n_k_tiles) * HTP_MM_HMX_TILE_N_ELMS) + (r1 / 2);
+
+        if (c0 && c1) {
+            const HVX_Vector * restrict a0 = (const HVX_Vector *) (vtcm_src_f16 + (size_t) mapping0.i2 * k_block);
+            const HVX_Vector * restrict a1 = (const HVX_Vector *) (vtcm_src_f16 + (size_t) mapping1.i2 * k_block);
+            #pragma unroll(4)
+            for (uint32_t c = 0; c < n_k_pairs; ++c) {
+                const HVX_VectorPair vp = Q6_W_vshuff_VVR(a1[c], a0[c], -2);
+                tile_ptr[0]             = Q6_V_lo_W(vp);
+                tile_ptr[tile_vstride]  = Q6_V_hi_W(vp);
+                tile_ptr               += tile_vstep2;
+            }
+        } else if (c0) {
+            const HVX_Vector * restrict a0 = (const HVX_Vector *) (vtcm_src_f16 + (size_t) mapping0.i2 * k_block);
+            const float * restrict f1 = (const float *) ((const uint8_t *) src + (size_t) mapping1.i2 * nb12);
+            #pragma clang loop unroll(disable)
+            for (uint32_t c = 0; c < n_k_pairs; ++c) {
+                const HVX_Vector v1 = hmx_load_f32_64_to_f16(f1, c * 64u, k_valid, v_zero);
+                const HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, a0[c], -2);
+                tile_ptr[0]             = Q6_V_lo_W(vp);
+                tile_ptr[tile_vstride]  = Q6_V_hi_W(vp);
+                tile_ptr               += tile_vstep2;
+            }
+        } else if (c1) {
+            const float * restrict f0 = (const float *) ((const uint8_t *) src + (size_t) mapping0.i2 * nb12);
+            const HVX_Vector * restrict a1 = (const HVX_Vector *) (vtcm_src_f16 + (size_t) mapping1.i2 * k_block);
+            #pragma clang loop unroll(disable)
+            for (uint32_t c = 0; c < n_k_pairs; ++c) {
+                const HVX_Vector v0 = hmx_load_f32_64_to_f16(f0, c * 64u, k_valid, v_zero);
+                const HVX_VectorPair vp = Q6_W_vshuff_VVR(a1[c], v0, -2);
+                tile_ptr[0]             = Q6_V_lo_W(vp);
+                tile_ptr[tile_vstride]  = Q6_V_hi_W(vp);
+                tile_ptr               += tile_vstep2;
+            }
+        } else {
+            const float * restrict f0 = (const float *) ((const uint8_t *) src + (size_t) mapping0.i2 * nb12);
+            const float * restrict f1 = (const float *) ((const uint8_t *) src + (size_t) mapping1.i2 * nb12);
+            #pragma clang loop unroll(disable)
+            for (uint32_t c = 0; c < n_k_pairs; ++c) {
+                const HVX_Vector v0 = hmx_load_f32_64_to_f16(f0, c * 64u, k_valid, v_zero);
+                const HVX_Vector v1 = hmx_load_f32_64_to_f16(f1, c * 64u, k_valid, v_zero);
+                const HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
+                tile_ptr[0]             = Q6_V_lo_W(vp);
+                tile_ptr[tile_vstride]  = Q6_V_hi_W(vp);
+                tile_ptr               += tile_vstep2;
+            }
+        }
+    }
+
+    if (r < n_rows) {
+        const uint32_t lr = vtcm_start_row + r;
+        const uint32_t r0 = lr / HTP_MM_HMX_TILE_N_ROWS;
+        const uint32_t r1 = lr % HTP_MM_HMX_TILE_N_ROWS;
+
+        const struct mmid_row_mapping mapping0 = matrix_rows[cur_a * mapping_stride + (start_row + r)];
+        HVX_Vector * restrict tile_ptr = (HVX_Vector *) (vtcm_dst + (r0 * n_k_tiles) * HTP_MM_HMX_TILE_N_ELMS) + (r1 / 2);
+
+        if (mapping0.i2 < cache_n_tokens) {
+            const HVX_Vector * restrict a0 = (const HVX_Vector *) (vtcm_src_f16 + (size_t) mapping0.i2 * k_block);
+            #pragma unroll(4)
+            for (uint32_t c = 0; c < n_k_pairs; ++c) {
+                const HVX_VectorPair vp = Q6_W_vshuff_VVR(v_zero, a0[c], -2);
+                tile_ptr[0]             = Q6_V_lo_W(vp);
+                tile_ptr[tile_vstride]  = Q6_V_hi_W(vp);
+                tile_ptr               += tile_vstep2;
+            }
+        } else {
+            const float * restrict f0 = (const float *) ((const uint8_t *) src + (size_t) mapping0.i2 * nb12);
+            #pragma clang loop unroll(disable)
+            for (uint32_t c = 0; c < n_k_pairs; ++c) {
+                const HVX_Vector v0 = hmx_load_f32_64_to_f16(f0, c * 64u, k_valid, v_zero);
+                const HVX_VectorPair vp = Q6_W_vshuff_VVR(v_zero, v0, -2);
+                tile_ptr[0]             = Q6_V_lo_W(vp);
+                tile_ptr[tile_vstride]  = Q6_V_hi_W(vp);
+                tile_ptr               += tile_vstep2;
+            }
+        }
+        r += 2;
+    }
+
+    for (; r < write_rows; r += 2) {
+        const uint32_t lr = vtcm_start_row + r;
+        const uint32_t r0 = lr / HTP_MM_HMX_TILE_N_ROWS;
+        const uint32_t r1 = lr % HTP_MM_HMX_TILE_N_ROWS;
+        HVX_Vector * tile_ptr = (HVX_Vector *) (vtcm_dst + (r0 * n_k_tiles) * HTP_MM_HMX_TILE_N_ELMS) + (r1 / 2);
+        #pragma unroll(4)
+        for (uint32_t c0 = 0; c0 < n_k_tiles; ++c0) {
+            *tile_ptr = v_zero;
+            tile_ptr += tile_vstride;
+        }
+    }
+}
+
 // Per-thread double-buffered DMA activation gather for uncached routed matmuls (e.g. down_proj where ne11 == topk).
 // Pulls scattered F32 activation rows directly into VTCM via th->dma_q, avoiding L2 thrash and HVX DDR read stalls.
 static void transfer_activation_chunk_fp32_to_fp16_gathered_dma(

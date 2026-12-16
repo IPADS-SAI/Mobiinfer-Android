@@ -246,12 +246,12 @@ static void test_qwen4_64k_128k_paged_and_compute_cap() {
         CHECK(init_cmp > 0 && init_cmp < 256u * 1024u * 1024u,
               "n_ctx=%u cold-start compute buffer < 256 MiB (%.2f MiB)", n_ctx, init_cmp / (1024.0 * 1024.0));
 
-        // Verify adaptive ubatch curve directly on llama_context.
+        // Verify adaptive ubatch curve directly on llama_context (32M pair budget via sliced QSA).
         CHECK(ctx->effective_ubatch_for_n_kv(16384u)  == 1024u, "n_kv=16K keeps u1024");
-        CHECK(ctx->effective_ubatch_for_n_kv(32768u)  == 512u,  "n_kv=32K caps to u512");
-        CHECK(ctx->effective_ubatch_for_n_kv(65536u)  == 256u,  "n_kv=64K caps to u256");
-        CHECK(ctx->effective_ubatch_for_n_kv(131072u) == 128u,  "n_kv=128K caps to u128");
-        CHECK(ctx->effective_ubatch_for_n_kv(262144u) == 64u,   "n_kv=256K caps to u64");
+        CHECK(ctx->effective_ubatch_for_n_kv(32768u)  == 1024u, "n_kv=32K keeps u1024");
+        CHECK(ctx->effective_ubatch_for_n_kv(65536u)  == 512u,  "n_kv=64K caps to u512");
+        CHECK(ctx->effective_ubatch_for_n_kv(131072u) == 256u,  "n_kv=128K caps to u256");
+        CHECK(ctx->effective_ubatch_for_n_kv(262144u) == 128u,  "n_kv=256K caps to u128");
     }
 
     // Non-paged 128K reservation must STILL stay strictly below Hexagon's 512 MiB opt_mbuf_dyn

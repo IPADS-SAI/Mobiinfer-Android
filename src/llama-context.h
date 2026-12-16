@@ -146,6 +146,8 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_skip(bool skip) { embeddings_layer_inp_skip = skip; }
+    bool get_embeddings_layer_inp_skip() const { return embeddings_layer_inp_skip; }
 
     // target aux LM-head rows (draft-pool A4, see llama-ext.h):
     // enable n_rows extra head rows per sequence (0 = disable), upload one sequence's rows and
@@ -556,6 +558,7 @@ private:
 
     dflash_sel_info dflash_sel;
     bool            dflash_fused_inject = false;
+    bool            embeddings_layer_inp_skip = false;
 
     struct dspark_sl_info {
         std::vector<llama_token> tokens;

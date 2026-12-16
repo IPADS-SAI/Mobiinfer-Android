@@ -1037,7 +1037,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_h_pre_norm != nullptr) {
         ggml_set_output(t_h_pre_norm);
     }
-    {
+    if (!params.embeddings_layer_inp_skip) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
             if (embeddings_layer_inp[il]) {
@@ -1628,8 +1628,7 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                il + 1 < end_layer - 1 && model.layers[il + 1].ffn_gate_inp != nullptr) {
         const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
         const bool use_all =
-            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows) &&
-            (moe_slots->prefill_cache_warmed() || ubatch.n_tokens >= 768);
+            llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows);
         if (!use_all) {
             if (cur_gate_inp != nullptr) {
                 cur_logits = build_lora_mm(cur_gate_inp, router_input);
