@@ -31,6 +31,7 @@
 #include "q4-trace.h"
 #include "q4-diag.h"
 #include "moe_runtime.h"
+#include "src/llama-kv-snapshot-store.h"
 #include "moe_memory.h"
 #include "jni_utf8.h"
 
@@ -518,6 +519,15 @@ static int                                g_image_max_slice_nums = 9;
 static int                                g_image_min_tokens = -1;
 static int                                g_image_max_tokens = -1;
 static std::atomic<bool>                  g_elastic_resize_enabled{false};
+
+// Process-wide LRU disk session KV snapshot store shared cleanly with MoeRuntime / server_context.
+static std::mutex                               g_session_kv_snap_mtx;
+static std::string                              g_session_kv_snap_dir;
+static uint64_t                                 g_session_kv_snap_max_bytes   = 2560ULL * 1024ULL * 1024ULL;
+static constexpr size_t                         k_session_kv_snap_max_entries = 8;
+static constexpr uint32_t                       k_session_kv_snap_min_tokens  = 4096;
+static std::shared_ptr<std::atomic<bool>>       g_session_kv_snap_enabled     = std::make_shared<std::atomic<bool>>(true);
+static std::shared_ptr<llama_kv_snapshot_store> g_session_kv_snap_store;
 
 // Effective n_ctx used to create g_context.  Set by prepare(); reads by
 // the few stay-under-context guards scattered through this file.  Kept
@@ -1240,6 +1250,24 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
                 model_path, g_experts_path, memory_budget_mb, g_requested_context_size,
                 g_image_min_tokens, g_image_max_tokens,
                 g_elastic_resize_enabled.load(std::memory_order_acquire));
+            std::shared_ptr<llama_kv_snapshot_store> snap_store;
+            std::shared_ptr<std::atomic<bool>>       snap_flag;
+            {
+                std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+                if (!g_session_kv_snap_store && !g_session_kv_snap_dir.empty()) {
+                    llama_kv_snapshot_store_config cfg{};
+                    cfg.snapshot_dir = g_session_kv_snap_dir;
+                    cfg.max_bytes    = g_session_kv_snap_max_bytes;
+                    cfg.max_entries  = k_session_kv_snap_max_entries;
+                    g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+                }
+                snap_store = g_session_kv_snap_store;
+                snap_flag  = g_session_kv_snap_enabled;
+            }
+            if (snap_store && snap_store->is_open()) {
+                g_moe_runtime->setSessionKvSnapshotStore(
+                    std::move(snap_store), std::move(snap_flag), k_session_kv_snap_min_tokens);
+            }
         } catch (const std::exception & e) {
             LOGe("MoE runtime: configuration failed: %s", e.what());
             set_last_error(std::string("MoE configuration failed: ") + e.what());
@@ -3671,6 +3699,109 @@ Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
         }
         LOGi("kv-offload: app cache dir registered: %s", dir.c_str());
     }
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeConfigureKvSnapshots(
+        JNIEnv * env, jobject /*unused*/, jstring jsnapshot_dir, jboolean enabled, jlong max_bytes) {
+    const bool enable_bool = (enabled != JNI_FALSE);
+    g_session_kv_snap_enabled->store(enable_bool, std::memory_order_release);
+
+    std::string dir_str;
+    if (jsnapshot_dir != nullptr) {
+        ScopedJniUtfChars dir(env, jsnapshot_dir);
+        if (dir && dir.c_str()[0] != '\0') {
+            dir_str = dir.str();
+        }
+    }
+    const uint64_t clamped_max_bytes = (max_bytes > 0)
+        ? (uint64_t) max_bytes
+        : (2560ULL * 1024ULL * 1024ULL);
+
+    bool reopened = false;
+    {
+        std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+        const bool dir_changed = !dir_str.empty() && dir_str != g_session_kv_snap_dir;
+        const bool cap_changed = (clamped_max_bytes != g_session_kv_snap_max_bytes);
+        if (!dir_str.empty()) {
+            g_session_kv_snap_dir = dir_str;
+        }
+        g_session_kv_snap_max_bytes = clamped_max_bytes;
+        if (!g_session_kv_snap_dir.empty() && (!g_session_kv_snap_store || dir_changed || cap_changed)) {
+            llama_kv_snapshot_store_config cfg{};
+            cfg.snapshot_dir = g_session_kv_snap_dir;
+            cfg.max_bytes    = g_session_kv_snap_max_bytes;
+            cfg.max_entries  = k_session_kv_snap_max_entries;
+            g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+            reopened = true;
+        }
+    }
+    LOGi("[kv-snapshot] configured: enabled=%d max_mib=%llu reopened=%d",
+         enable_bool ? 1 : 0,
+         (unsigned long long) (clamped_max_bytes / (1024ULL * 1024ULL)),
+         reopened ? 1 : 0);
+}
+
+extern "C"
+JNIEXPORT jlongArray JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeGetKvSnapshotStats(
+        JNIEnv * env, jobject /*unused*/) {
+    jlong values[4] = {
+        0,
+        (jlong) (2560ULL * 1024ULL * 1024ULL),
+        0,
+        (jlong) k_session_kv_snap_max_entries
+    };
+    std::shared_ptr<llama_kv_snapshot_store> store;
+    {
+        std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+        values[1] = (jlong) g_session_kv_snap_max_bytes;
+        if (!g_session_kv_snap_store && !g_session_kv_snap_dir.empty()) {
+            llama_kv_snapshot_store_config cfg{};
+            cfg.snapshot_dir = g_session_kv_snap_dir;
+            cfg.max_bytes    = g_session_kv_snap_max_bytes;
+            cfg.max_entries  = k_session_kv_snap_max_entries;
+            g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+        }
+        store = g_session_kv_snap_store;
+    }
+    if (store && store->is_open()) {
+        const auto st = store->stats();
+        values[0] = (jlong) st.total_bytes;
+        values[1] = (jlong) st.max_bytes;
+        values[2] = (jlong) st.entry_count;
+        values[3] = (jlong) st.max_entries;
+    }
+    jlongArray arr = env->NewLongArray(4);
+    if (arr != nullptr) {
+        env->SetLongArrayRegion(arr, 0, 4, values);
+    }
+    return arr;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_nativeClearKvSnapshots(
+        JNIEnv * /*env*/, jobject /*unused*/) {
+    std::shared_ptr<llama_kv_snapshot_store> store;
+    {
+        std::lock_guard<std::mutex> lock(g_session_kv_snap_mtx);
+        if (!g_session_kv_snap_store && !g_session_kv_snap_dir.empty()) {
+            llama_kv_snapshot_store_config cfg{};
+            cfg.snapshot_dir = g_session_kv_snap_dir;
+            cfg.max_bytes    = g_session_kv_snap_max_bytes;
+            cfg.max_entries  = k_session_kv_snap_max_entries;
+            g_session_kv_snap_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+        }
+        store = g_session_kv_snap_store;
+    }
+    if (!store || !store->is_open()) {
+        return JNI_FALSE;
+    }
+    store->clear_all();
+    LOGi("[kv-snapshot] cleared all session snapshots");
+    return JNI_TRUE;
 }
 
 extern "C"

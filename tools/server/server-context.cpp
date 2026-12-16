@@ -2,6 +2,7 @@
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
+#include "src/llama-kv-snapshot-store.h"
 #include <optional>
 #include <cstdlib>
 #include "server-http.h"
@@ -765,6 +766,167 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+
+    // Optional disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
+    std::shared_ptr<llama_kv_snapshot_store> kv_snapshot_store;
+    std::shared_ptr<std::atomic<bool>>       kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(false);
+    uint32_t                                 kv_snapshot_min_tokens   = 4096;
+    static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;
+
+    bool is_kv_snapshot_active() const {
+        return kv_snapshot_enabled_flag &&
+               kv_snapshot_enabled_flag->load(std::memory_order_acquire) &&
+               kv_snapshot_store &&
+               kv_snapshot_store->is_open();
+    }
+
+    llama_kv_snapshot_context_spec build_kv_snapshot_spec() const {
+        const std::string model_id = params_base.model.path +
+            (params_base.kv_paged ? "|paged=1" : "|paged=0");
+        return llama_kv_snapshot_store::make_spec(
+            ctx_tgt, model_id, params_base.cache_type_k, params_base.cache_type_v);
+    }
+
+    bool try_restore_kv_snapshot(server_slot & slot, const server_tokens & input_tokens) {
+        if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task) {
+            return false;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            input_tokens.has_mtmd || slot.prompt.tokens.has_mtmd ||
+            n_swa != 0) {
+            return false;
+        }
+        const llama_tokens & raw_prompt = input_tokens.get_tokens();
+        if (raw_prompt.size() < kv_snapshot_min_tokens) {
+            return false;
+        }
+
+        const size_t in_ram_prefix = slot.task->params.cache_prompt
+            ? (size_t) slot.prompt.tokens.get_common_prefix(input_tokens)
+            : 0u;
+        if (in_ram_prefix + 1u >= raw_prompt.size()) {
+            return false;
+        }
+
+        const auto spec = build_kv_snapshot_spec();
+        const std::string want_spec_hash = llama_kv_snapshot_store::compute_spec_hash(spec);
+        auto entries = kv_snapshot_store->list_entries();
+        if (entries.empty()) {
+            return false;
+        }
+
+        // Longest matching prefix first (bounded to <= max_entries, default 8).
+        std::sort(entries.begin(), entries.end(),
+            [](const llama_kv_snapshot_entry_info & a, const llama_kv_snapshot_entry_info & b) {
+                if (a.n_tokens != b.n_tokens) {
+                    return a.n_tokens > b.n_tokens;
+                }
+                return a.last_used_epoch_ms > b.last_used_epoch_ms;
+            });
+
+        const bool require_strict_prefix = (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+
+        for (const auto & e : entries) {
+            if (e.spec_hash != want_spec_hash ||
+                e.n_ctx     != spec.n_ctx ||
+                e.type_k    != spec.type_k ||
+                e.type_v    != spec.type_v) {
+                continue;
+            }
+            if (e.n_tokens < kv_snapshot_min_tokens || e.n_tokens <= in_ram_prefix) {
+                continue;
+            }
+            if (require_strict_prefix ? (e.n_tokens >= raw_prompt.size()) : (e.n_tokens > raw_prompt.size())) {
+                continue;
+            }
+            const std::string cand_key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), e.n_tokens);
+            if (cand_key != e.key) {
+                continue;
+            }
+
+            if (!ensure_kv_resident_for_server("kv_snapshot_restore")) {
+                return false;
+            }
+            if (slots.size() == 1) {
+                llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                if (ctx_dft) {
+                    llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+                }
+            } else {
+                common_context_seq_rm(ctx_tgt, slot.id, -1, -1);
+                if (ctx_dft) {
+                    common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                }
+            }
+
+            const int64_t t0 = ggml_time_us();
+            std::vector<llama_token> loaded_tokens;
+            if (kv_snapshot_store->load_session_snapshot(
+                    ctx_tgt, slot.id, e.key, spec, &loaded_tokens, raw_prompt.data(), e.n_tokens)) {
+                slot.prompt.tokens.clear();
+                slot.prompt.checkpoints.clear();
+                slot.spec_ckpt.clear();
+                slot.prompt.tokens.insert(loaded_tokens);
+                const double load_ms = (ggml_time_us() - t0) / 1000.0;
+                LOG_INF("[kv-snapshot] HIT restored %zu tokens in %.1f ms (key=%.12s)\n",
+                        loaded_tokens.size(), load_ms, e.key.c_str());
+                return true;
+            }
+
+            // Failed restore: leave slot + context cleanly empty for normal prefill.
+            common_context_seq_rm(ctx_tgt, slot.id, -1, -1);
+            if (ctx_dft) {
+                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+            }
+            slot.prompt.tokens.clear();
+            slot.prompt.checkpoints.clear();
+            slot.spec_ckpt.clear();
+            return false;
+        }
+        return false;
+    }
+
+    void try_save_kv_snapshot_after_prefill(server_slot & slot) {
+        if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task) {
+            return;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            slot.prompt.tokens.has_mtmd ||
+            n_swa != 0) {
+            return;
+        }
+        const llama_tokens & raw_prompt = slot.prompt.tokens.get_tokens();
+        if (raw_prompt.size() < kv_snapshot_min_tokens) {
+            return;
+        }
+        if (slot.n_prompt_tokens_cache > 0 &&
+            slot.n_prompt_tokens_processed < k_kv_snapshot_min_new_tokens_resave) {
+            return;
+        }
+
+        const auto spec = build_kv_snapshot_spec();
+        const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), raw_prompt.size());
+        if (kv_snapshot_store->has_snapshot(key, spec)) {
+            return;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        std::string saved_key;
+        uint64_t saved_bytes = 0;
+        const bool ok = kv_snapshot_store->save_session_snapshot(
+            ctx_tgt, slot.id, raw_prompt.data(), raw_prompt.size(), spec, &saved_key, &saved_bytes);
+        const int64_t save_us = ggml_time_us() - t0;
+        if (slot.t_start_generation > 0 && save_us > 0) {
+            slot.t_start_generation += save_us;
+        }
+        if (ok) {
+            LOG_INF("[kv-snapshot] SAVED %zu tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
+                    raw_prompt.size(),
+                    (double) saved_bytes / (1024.0 * 1024.0),
+                    save_us / 1000.0,
+                    saved_key.c_str());
+        }
+    }
 
     bool add_bos_token = true;
 
@@ -3536,7 +3698,9 @@ private:
                                 continue;
                             }
 
-                            if (slot.task->params.cache_prompt) {
+                            const bool disk_snapshot_restored = try_restore_kv_snapshot(slot, input_tokens);
+
+                            if (slot.task->params.cache_prompt || disk_snapshot_restored) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -4525,6 +4689,11 @@ private:
                     populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
                 }
 
+                const bool should_save_kv_snapshot = (slot.n_decoded == 1);
+                if (should_save_kv_snapshot) {
+                    try_save_kv_snapshot_after_prefill(slot);
+                }
+
                 if (!process_token(result, slot)) {
                     // release slot because of stop condition
                     slot.print_timings();
@@ -5007,6 +5176,68 @@ struct server_res_generator : server_http_res {
 
 void server_context::on_sleeping_changed(std::function<void(bool)> callback) {
     impl->queue_tasks.on_sleeping_state(std::move(callback));
+}
+
+void server_context::configure_kv_snapshot_store(
+        const std::string & snapshot_dir,
+        bool                enabled,
+        uint64_t            max_bytes,
+        size_t              max_entries,
+        uint32_t            min_tokens) {
+    impl->kv_snapshot_min_tokens = min_tokens;
+    if (!impl->kv_snapshot_enabled_flag) {
+        impl->kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(enabled);
+    } else {
+        impl->kv_snapshot_enabled_flag->store(enabled, std::memory_order_release);
+    }
+    if (snapshot_dir.empty()) {
+        impl->kv_snapshot_store.reset();
+        return;
+    }
+    llama_kv_snapshot_store_config cfg{};
+    cfg.snapshot_dir = snapshot_dir;
+    cfg.max_bytes    = max_bytes;
+    cfg.max_entries  = max_entries;
+    impl->kv_snapshot_store = std::make_shared<llama_kv_snapshot_store>(cfg);
+}
+
+void server_context::set_kv_snapshot_store(
+        std::shared_ptr<llama_kv_snapshot_store> store,
+        std::shared_ptr<std::atomic<bool>>       enabled_flag,
+        uint32_t                                 min_tokens) {
+    impl->kv_snapshot_store = std::move(store);
+    impl->kv_snapshot_enabled_flag = enabled_flag
+        ? std::move(enabled_flag)
+        : std::make_shared<std::atomic<bool>>(false);
+    impl->kv_snapshot_min_tokens = min_tokens;
+}
+
+void server_context::set_kv_snapshot_enabled(bool enabled) {
+    if (impl->kv_snapshot_enabled_flag) {
+        impl->kv_snapshot_enabled_flag->store(enabled, std::memory_order_release);
+    }
+}
+
+server_kv_snapshot_stats server_context::get_kv_snapshot_stats() const {
+    server_kv_snapshot_stats out{};
+    if (impl->kv_snapshot_store && impl->kv_snapshot_store->is_open()) {
+        const auto st = impl->kv_snapshot_store->stats();
+        out.total_bytes = st.total_bytes;
+        out.max_bytes   = st.max_bytes;
+        out.entry_count = st.entry_count;
+        out.max_entries = st.max_entries;
+        out.hits        = st.hits;
+        out.misses      = st.misses;
+        out.saves       = st.saves;
+        out.evictions   = st.evictions;
+    }
+    return out;
+}
+
+void server_context::clear_kv_snapshots() {
+    if (impl->kv_snapshot_store && impl->kv_snapshot_store->is_open()) {
+        impl->kv_snapshot_store->clear_all();
+    }
 }
 
 // compute the number of tokens before the last user message in the prompt

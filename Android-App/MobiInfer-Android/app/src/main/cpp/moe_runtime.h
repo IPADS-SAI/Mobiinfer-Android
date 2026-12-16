@@ -3,10 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+class llama_kv_snapshot_store;
 
 // One restored conversation turn: role is "system" / "user" / "assistant";
 // images are raw encoded bytes (png/jpeg) attached to a user turn, in the
@@ -78,6 +81,10 @@ public:
                bool elastic_resize = false);
     ~MoeRuntime();
     void setVisionPath(const std::string & path);
+    void setSessionKvSnapshotStore(
+            std::shared_ptr<llama_kv_snapshot_store> store,
+            std::shared_ptr<std::atomic<bool>>       enabled_flag,
+            uint32_t                                 min_tokens = 4096);
     bool start();
     // Starts the loopback-only (127.0.0.1) OpenAI-compatible HTTP server sharing
     // the loaded server_context. Returns bound port (>0) on success, -2 if port

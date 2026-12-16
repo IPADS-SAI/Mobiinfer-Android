@@ -451,4 +451,17 @@
     <string name="doc_err_empty">未能从文档中提取到有效文字内容</string>
     <string name="doc_err_corrupted">文档解析失败，文件可能已损坏或格式异常</string>
     <string name="doc_wait_extracting">正在解析文档，请稍候</string>
+
+    <!-- Long-Document KV Snapshot Cache -->
+    <string name="kv_snapshot_title">长文档 KV 快照秒恢复</string>
+    <string name="kv_snapshot_toggle">启用长文档 KV 快照秒恢复</string>
+    <string name="kv_snapshot_description">自动将 4K+ 长文档与长对话的 KV 状态持久化至本地磁盘（LRU 上限 2.5 GB，最多 8 篇会话），切换会话或重开应用时可秒级恢复，跳过重复预填充。默认开启。</string>
+    <string name="kv_snapshot_usage">已占用 %1$s / %2$s（%3$d 篇会话）</string>
+    <string name="kv_snapshot_clear">清理 KV 快照</string>
+    <string name="kv_snapshot_clear_confirm_title">清理 KV 快照缓存</string>
+    <string name="kv_snapshot_clear_confirm_message">确定要清空全部 %1$d 篇已缓存的 KV 快照（共 %2$s）吗？清理后不影响聊天记录，下次打开长文档会重新预填充。</string>
+    <string name="kv_snapshot_cleared_toast">已清理全部 KV 快照缓存</string>
+    <string name="kv_snapshot_empty_toast">当前没有可清理的 KV 快照</string>
+    <string name="kv_snapshot_enabled_toast">已开启长文档 KV 快照秒恢复（立即生效）</string>
+    <string name="kv_snapshot_disabled_toast">已关闭长文档 KV 快照秒恢复（立即生效）</string>
 </resources>

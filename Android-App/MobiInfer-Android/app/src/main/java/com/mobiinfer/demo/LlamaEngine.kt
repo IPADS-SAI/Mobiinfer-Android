@@ -236,6 +236,10 @@ class LlamaEngine private constructor(
         fun isForegroundDmaPacingEnabled(context: Context): Boolean = ModelPrefsStore.isForegroundDmaPacingEnabled(context)
         fun setForegroundDmaPacingEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setForegroundDmaPacingEnabled(context, enabled)
 
+        fun isKvSnapshotEnabled(context: Context): Boolean = ModelPrefsStore.isKvSnapshotEnabled(context)
+        fun setKvSnapshotEnabled(context: Context, enabled: Boolean) = ModelPrefsStore.setKvSnapshotEnabled(context, enabled)
+        fun kvSnapshotDir(context: Context): File = File(context.filesDir, "kv_snapshots").apply { mkdirs() }
+
         fun consumeRuntimeReloadPending(context: Context): Boolean = ModelPrefsStore.consumeRuntimeReloadPending(context)
 
         fun getImageGenWidth(context: Context): Int = ModelPrefsStore.getImageGenWidth(context)
@@ -1645,6 +1649,57 @@ class LlamaEngine private constructor(
     private external fun nativePressureCancel()
     private external fun nativeMoeStats(): String
     private external fun nativeSetCacheDir(cacheDir: String)
+    private external fun nativeConfigureKvSnapshots(snapshotDir: String, enabled: Boolean, maxBytes: Long)
+    private external fun nativeGetKvSnapshotStats(): LongArray
+    private external fun nativeClearKvSnapshots(): Boolean
+
+    fun setKvSnapshotEnabledLive(enabled: Boolean) {
+        if (!nativeLoaded) return
+        runCatching {
+            nativeConfigureKvSnapshots(
+                kvSnapshotDir(context).absolutePath,
+                enabled,
+                ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
+            )
+        }.onFailure { Log.w(TAG, "Failed to update live KV snapshot toggle", it) }
+    }
+
+    fun readKvSnapshotStats(): ModelPrefsStore.KvSnapshotStats {
+        if (nativeLoaded) {
+            val raw = runCatching { nativeGetKvSnapshotStats() }.getOrNull()
+            if (raw != null && raw.size >= 4) {
+                return ModelPrefsStore.KvSnapshotStats(
+                    totalBytes = raw[0].coerceAtLeast(0L),
+                    maxBytes = raw[1].coerceAtLeast(1L),
+                    entryCount = raw[2].coerceAtLeast(0L).toInt(),
+                    maxEntries = raw[3].coerceAtLeast(1L).toInt()
+                )
+            }
+        }
+        return ModelPrefsStore.KvSnapshotStats(
+            totalBytes = 0L,
+            maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+            entryCount = 0,
+            maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
+        )
+    }
+
+    fun clearKvSnapshots(): Boolean {
+        if (nativeLoaded) {
+            val cleared = runCatching { nativeClearKvSnapshots() }.getOrDefault(false)
+            if (cleared) return true
+        }
+        val dir = File(context.filesDir, "kv_snapshots")
+        if (!dir.exists()) return true
+        return runCatching {
+            dir.listFiles()?.forEach { child ->
+                if (child.isFile && (child.name == "index.bin" || child.name.endsWith(".bin") || child.name.endsWith(".tmp"))) {
+                    child.delete()
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
 
     private fun nativeErrorSuffix(): String {
         if (!nativeLoaded) return ""
@@ -1676,6 +1731,17 @@ class LlamaEngine private constructor(
                 System.loadLibrary("mobiinfer")
                 init(nativeLibDir, allowHtp = !isMediaTekDevice())
                 runCatching { nativeSetCacheDir(context.cacheDir.absolutePath) }
+                try {
+                    nativeConfigureKvSnapshots(
+                        kvSnapshotDir(context).absolutePath,
+                        isKvSnapshotEnabled(context),
+                        ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Failed to initialize KV snapshot store", e)
+                }
                 val probedBackend = runCatching { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
                     .getOrDefault(RuntimeBackend.CPU)
                 val probedDesc = runCatching { nativeGetBackendDescription() }.getOrDefault("")
