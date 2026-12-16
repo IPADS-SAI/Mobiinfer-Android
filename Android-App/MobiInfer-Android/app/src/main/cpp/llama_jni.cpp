@@ -34,6 +34,47 @@
 #include "moe_memory.h"
 #include "jni_utf8.h"
 
+namespace {
+
+// RAII wrapper for JNI GetStringUTFChars / ReleaseStringUTFChars.
+// Safely handles null jstring inputs and OOM (GetStringUTFChars returning null)
+// without leaking UTF buffers on early returns or C++ exceptions, and without
+// ever calling ReleaseStringUTFChars with a null pointer.
+class ScopedJniUtfChars {
+public:
+    ScopedJniUtfChars(JNIEnv * env, jstring jstr) noexcept
+        : env_(env), jstr_(jstr), chars_(nullptr) {
+        if (env_ && jstr_) {
+            chars_ = env_->GetStringUTFChars(jstr_, nullptr);
+        }
+    }
+
+    ~ScopedJniUtfChars() {
+        release();
+    }
+
+    ScopedJniUtfChars(const ScopedJniUtfChars &) = delete;
+    ScopedJniUtfChars & operator=(const ScopedJniUtfChars &) = delete;
+
+    explicit operator bool() const noexcept { return chars_ != nullptr; }
+    const char * c_str() const noexcept { return chars_; }
+    std::string str() const { return chars_ ? std::string(chars_) : std::string(); }
+
+    void release() noexcept {
+        if (env_ && jstr_ && chars_) {
+            env_->ReleaseStringUTFChars(jstr_, chars_);
+            chars_ = nullptr;
+        }
+    }
+
+private:
+    JNIEnv * env_;
+    jstring jstr_;
+    const char * chars_;
+};
+
+} // namespace
+
 template<class T>
 static std::string join(const std::vector<T> &values, const std::string &delim) {
     std::ostringstream str;
@@ -658,10 +699,10 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
     mtmd_helper_log_set(llama_jni_log_callback, nullptr);
 
     try {
-        const auto *native_path = env->GetStringUTFChars(nativeLibDir, 0);
-        if (!native_path) return; // JVM already has a pending allocation exception.
-        const std::string backend_path(native_path);
-        env->ReleaseStringUTFChars(nativeLibDir, native_path);
+        ScopedJniUtfChars native_path(env, nativeLibDir);
+        if (!native_path) return; // Null input or pending JVM OutOfMemoryError.
+        const std::string backend_path = native_path.str();
+        native_path.release();
         const auto *path_to_backend = backend_path.c_str();
         LOGi("Loading backends from %s", path_to_backend);
         setenv("ADSP_LIBRARY_PATH", path_to_backend, 1);
@@ -974,15 +1015,13 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, j
     if (!g_moe_runtime) return -1;
     std::string api_key;
     if (key != nullptr) {
-        const char * chars = env->GetStringUTFChars(key, nullptr);
+        ScopedJniUtfChars chars(env, key);
         if (!chars) return 0;
         try {
-            api_key.assign(chars);
+            api_key = chars.str();
         } catch (...) {
-            env->ReleaseStringUTFChars(key, chars);
             return 0;
         }
-        env->ReleaseStringUTFChars(key, chars);
     }
     try {
         return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key);
@@ -1052,9 +1091,18 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
     }
 
     if (g_moe) {
-        const char *path = env->GetStringUTFChars(jexperts_path, nullptr);
-        g_experts_path = path;
-        env->ReleaseStringUTFChars(jexperts_path, path);
+        ScopedJniUtfChars path(env, jexperts_path);
+        if (!path) {
+            set_last_error("Invalid MoE experts path");
+            return 1;
+        }
+        try {
+            g_experts_path = path.str();
+        } catch (const std::exception & e) {
+            set_last_error(std::string("Cannot copy MoE experts path: ") + e.what());
+            return 1;
+        }
+        path.release();
         // MoeRuntime owns and RAII-guards all LLAMA_MOE_* env vars (including
         // LLAMA_MOE_HTP_PACKED_DIR and LLAMA_MOE_IO_POOL) so unload / model
         // switch leaves zero sticky MoE state in the process environment.
@@ -1063,14 +1111,18 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         unsetenv("LLAMA_MOE_HTP_PACKED_DIR");
     }
 
-    const auto *model_path = env->GetStringUTFChars(jmodel_path, 0);
+    ScopedJniUtfChars model_path_utf(env, jmodel_path);
+    if (!model_path_utf) {
+        set_last_error("Invalid model path");
+        return 1;
+    }
+    const char * model_path = model_path_utf.c_str();
     LOGi("%s: Loading model from: \n%s\n", __func__, model_path);
 
     FILE *f = fopen(model_path, "rb");
     if (!f) {
         LOGe("%s: Cannot open model file! Permission denied or file not found: %s", __func__, model_path);
         set_last_error(std::string("Cannot open model file: ") + model_path);
-        env->ReleaseStringUTFChars(jmodel_path, model_path);
         return 1;
     }
     fseeko(f, 0, SEEK_END);
@@ -1118,7 +1170,6 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         if (!devices[0]) {
             LOGe("Hexagon backend did not expose HTP0");
             set_last_error("Hexagon backend did not expose HTP0");
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 3;
         }
         if (dual_htp && !devices[1]) {
@@ -1192,15 +1243,12 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
         } catch (const std::exception & e) {
             LOGe("MoE runtime: configuration failed: %s", e.what());
             set_last_error(std::string("MoE configuration failed: ") + e.what());
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 4;
         } catch (...) {
             LOGe("MoE runtime: configuration failed: unknown native error");
             set_last_error("MoE configuration failed: unknown native error");
-            env->ReleaseStringUTFChars(jmodel_path, model_path);
             return 4;
         }
-        env->ReleaseStringUTFChars(jmodel_path, model_path);
         return 0; // The CLI core loads target, draft and vision together in prepare().
     }
 
@@ -1216,8 +1264,8 @@ Java_com_mobiinfer_demo_LlamaEngine_load(JNIEnv *env, jobject, jstring jmodel_pa
             g_backend_description = large_file_mmap ? "CPU (ARM KleidiAI, mmap)" : "CPU (ARM KleidiAI)";
         }
     }
-    std::string loaded_path(model_path);
-    env->ReleaseStringUTFChars(jmodel_path, model_path);
+    std::string loaded_path = model_path_utf.str();
+    model_path_utf.release();
     if (!model) {
         LOGe("%s: llama_model_load_from_file returned null! Check logcat for llama.cpp internal errors.", __func__);
         set_last_error("llama_model_load_from_file returned null");
@@ -1237,9 +1285,22 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
                                                         jint jimage_max_slice_nums) {
     clear_last_error();
     if (g_moe_runtime) {
-        const char *path = env->GetStringUTFChars(jmmproj_path, nullptr);
-        g_moe_runtime->setVisionPath(path);
-        env->ReleaseStringUTFChars(jmmproj_path, path);
+        ScopedJniUtfChars path(env, jmmproj_path);
+        if (!path) {
+            set_last_error("Invalid mmproj path");
+            return 1;
+        }
+        try {
+            g_moe_runtime->setVisionPath(path.c_str());
+        } catch (const std::exception & e) {
+            LOGe("MoE vision configuration failed: %s", e.what());
+            set_last_error(std::string("MoE vision configuration failed: ") + e.what());
+            return 1;
+        } catch (...) {
+            LOGe("MoE vision configuration failed: unknown native error");
+            set_last_error("MoE vision configuration failed: unknown native error");
+            return 1;
+        }
         return 0;
     }
     if (!g_model) {
@@ -1248,7 +1309,12 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
         return 1;
     }
 
-    const auto *mmproj_path = env->GetStringUTFChars(jmmproj_path, 0);
+    ScopedJniUtfChars mmproj_path_utf(env, jmmproj_path);
+    if (!mmproj_path_utf) {
+        set_last_error("Invalid mmproj path");
+        return 1;
+    }
+    const char * mmproj_path = mmproj_path_utf.c_str();
     LOGd("%s: Loading mmproj from: \n%s\n", __func__, mmproj_path);
 
     mtmd_context_params mparams = mtmd_context_params_default();
@@ -1304,8 +1370,8 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
         unsetenv("MTMD_BACKEND_DEVICE");
         g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
     }
-    std::string loaded_mmproj(mmproj_path);
-    env->ReleaseStringUTFChars(jmmproj_path, mmproj_path);
+    std::string loaded_mmproj = mmproj_path_utf.str();
+    mmproj_path_utf.release();
 
     if (!g_ctx_vision) {
         LOGe("%s: Failed to load mmproj model!", __func__);
@@ -1912,15 +1978,12 @@ static int decode_tokens_in_batches(
 
 static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_state) {
     if (g_moe_runtime) {
-        if (!jsystem_prompt) {
-            return 1;
-        }
-        const char *text = env->GetStringUTFChars(jsystem_prompt, nullptr);
+        ScopedJniUtfChars text(env, jsystem_prompt);
         if (!text) {
             return 1;
         }
-        std::string prompt_str(text);
-        env->ReleaseStringUTFChars(jsystem_prompt, text);
+        std::string prompt_str = text.str();
+        text.release();
         try {
             g_moe_runtime->setSystemPrompt(prompt_str);
             return 0;
@@ -1934,13 +1997,17 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
              __func__, (void *) g_context, (void *) g_chat_templates.get());
         return 3;
     }
+    ScopedJniUtfChars system_prompt_utf(env, jsystem_prompt);
+    if (!system_prompt_utf) {
+        return 1;
+    }
     if (!keep_state) {
         reset_short_term_states();
     }
 
-    const auto *system_prompt = env->GetStringUTFChars(jsystem_prompt, nullptr);
+    const char * system_prompt = system_prompt_utf.c_str();
     LOGd("%s: System prompt received: \n%s", __func__, system_prompt);
-    std::string formatted_system_prompt(system_prompt);
+    std::string formatted_system_prompt = system_prompt_utf.str();
 
     const bool has_chat_template = common_chat_templates_was_explicit(g_chat_templates.get());
     if (has_chat_template) {
@@ -1956,7 +2023,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
         // without the "call the tool for pictures" instruction (and duplicated
         // it when the text was prepended again), which is exactly why a model
         // answered with a picture description instead of calling anything.
-        const std::string text = system_prompt;
+        const std::string text = formatted_system_prompt;
         g_system_prompt_text = text;
         // Render FIRST, swap after: chat_add_and_format() decides whether the
         // template renders tools (and whether to splice g_tool_history into
@@ -1967,7 +2034,7 @@ static int apply_system_prompt(JNIEnv *env, jstring jsystem_prompt, bool keep_st
         formatted_system_prompt = chat_add_and_format(ROLE_SYSTEM, text);
         g_tool_schemas_json.swap(g_tool_schemas_pending_json);
     }
-    env->ReleaseStringUTFChars(jsystem_prompt, system_prompt);
+    system_prompt_utf.release();
 
     if (g_ctx_vision) {
         mtmd_input_text input_text;
@@ -2121,9 +2188,12 @@ Java_com_mobiinfer_demo_LlamaEngine_setToolSchemasNative(
     if (jtool_schemas == nullptr) {
         return;
     }
-    const char *json = env->GetStringUTFChars(jtool_schemas, nullptr);
-    const std::string text(json);
-    env->ReleaseStringUTFChars(jtool_schemas, json);
+    ScopedJniUtfChars json(env, jtool_schemas);
+    if (!json) {
+        return;
+    }
+    const std::string text = json.str();
+    json.release();
     if (text != "[]" && !text.empty()) {
         g_tool_schemas_pending_json = text;
     }
@@ -2330,9 +2400,12 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         jint n_predict
 ) {
     if (g_moe_runtime) {
-        const char *text = env->GetStringUTFChars(juser_prompt, nullptr);
-        const std::string prompt(text);
-        env->ReleaseStringUTFChars(juser_prompt, text);
+        ScopedJniUtfChars text(env, juser_prompt);
+        if (!text) {
+            return 1;
+        }
+        const std::string prompt = text.str();
+        text.release();
         try { g_moe_runtime->submit(prompt, n_predict); }
         catch (const std::exception & e) {
             env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
@@ -2344,12 +2417,17 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Model is not ready; reload before sending a prompt");
         return 1;
     }
+    ScopedJniUtfChars user_prompt_utf(env, juser_prompt);
+    if (!user_prompt_utf) {
+        return 1;
+    }
     reset_short_term_states();
 
-    const auto *const user_prompt = env->GetStringUTFChars(juser_prompt, nullptr);
+    const char * const user_prompt = user_prompt_utf.c_str();
     LOGd("%s: User prompt received: \n%s", __func__, user_prompt);
 
-    std::string content_for_format(user_prompt);
+    std::string content_for_format = user_prompt_utf.str();
+    user_prompt_utf.release();
     if (content_for_format.empty()) {
         content_for_format = " ";
     }
@@ -2399,7 +2477,6 @@ Java_com_mobiinfer_demo_LlamaEngine_processUserPrompt(
         }
         apply_minicpm5_thinking_suffix(formatted_user_prompt);
     }
-    env->ReleaseStringUTFChars(juser_prompt, user_prompt);
 
     if (formatted_user_prompt.size() >= 8 &&
         formatted_user_prompt.compare(formatted_user_prompt.size() - 8, 8, "<think>\n") == 0) {
@@ -2586,12 +2663,18 @@ Java_com_mobiinfer_demo_LlamaEngine_recordImageToolTurnNative(
     if (g_moe_runtime || !g_chat_templates) {
         return;
     }
-    const char *prompt = env->GetStringUTFChars(jprompt, nullptr);
-    const char *file   = env->GetStringUTFChars(jfile_name, nullptr);
-    const std::string prompt_text(prompt ? prompt : "");
-    const std::string file_text(file ? file : "");
-    env->ReleaseStringUTFChars(jprompt, prompt);
-    env->ReleaseStringUTFChars(jfile_name, file);
+    ScopedJniUtfChars prompt(env, jprompt);
+    if (jprompt && !prompt) {
+        return; // Pending JVM OutOfMemoryError.
+    }
+    ScopedJniUtfChars file(env, jfile_name);
+    if (jfile_name && !file) {
+        return; // Pending JVM OutOfMemoryError.
+    }
+    const std::string prompt_text = prompt.str();
+    const std::string file_text = file.str();
+    prompt.release();
+    file.release();
 
     tool_history_append_image_turn(prompt_text, file_text);
     LOGi("%s: recorded image turn, history now %zu messages", __func__, g_tool_history.size());
@@ -2800,6 +2883,9 @@ Java_com_mobiinfer_demo_LlamaEngine_restoreHistory(
         jintArray jimage_counts,
         jobjectArray jimages
 ) {
+    if (!jroles || !jtexts) {
+        return 1;
+    }
     const jsize turns_n  = env->GetArrayLength(jroles);
     const jsize images_n = jimages ? env->GetArrayLength(jimages) : 0;
     jint * counts = jimage_counts ? env->GetIntArrayElements(jimage_counts, nullptr) : nullptr;
@@ -2811,17 +2897,32 @@ Java_com_mobiinfer_demo_LlamaEngine_restoreHistory(
         RestoreTurn turn;
         auto jr = (jstring) env->GetObjectArrayElement(jroles, i);
         auto jt = (jstring) env->GetObjectArrayElement(jtexts, i);
+        bool utf_ok = true;
         if (jr) {
-            const char * s = env->GetStringUTFChars(jr, nullptr);
-            turn.role = s;
-            env->ReleaseStringUTFChars(jr, s);
+            ScopedJniUtfChars s(env, jr);
+            if (!s) {
+                utf_ok = false;
+            } else {
+                turn.role = s.str();
+            }
+            s.release();
             env->DeleteLocalRef(jr);
         }
         if (jt) {
-            const char * s = env->GetStringUTFChars(jt, nullptr);
-            turn.text = s;
-            env->ReleaseStringUTFChars(jt, s);
+            if (utf_ok) {
+                ScopedJniUtfChars s(env, jt);
+                if (!s) {
+                    utf_ok = false;
+                } else {
+                    turn.text = s.str();
+                }
+                s.release();
+            }
             env->DeleteLocalRef(jt);
+        }
+        if (!utf_ok) {
+            if (counts) env->ReleaseIntArrayElements(jimage_counts, counts, JNI_ABORT);
+            return 1;
         }
         const int n_for_turn = counts ? counts[i] : 0;
         for (int j = 0; j < n_for_turn && image_cursor < images_n; ++j, ++image_cursor) {
@@ -3562,16 +3663,13 @@ JNIEXPORT void JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_nativeSetCacheDir(
         JNIEnv * env, jobject /*unused*/, jstring cache_dir) {
     if (!cache_dir) return;
-    const char * dir = env->GetStringUTFChars(cache_dir, nullptr);
-    if (dir && *dir) {
+    ScopedJniUtfChars dir(env, cache_dir);
+    if (dir && dir.c_str()[0] != '\0') {
         {
             std::lock_guard<std::mutex> lock(g_kv_offload_cache_dir_mtx);
-            g_kv_offload_cache_dir = dir;
+            g_kv_offload_cache_dir = dir.str();
         }
-        LOGi("kv-offload: app cache dir registered: %s", dir);
-    }
-    if (dir) {
-        env->ReleaseStringUTFChars(cache_dir, dir);
+        LOGi("kv-offload: app cache dir registered: %s", dir.c_str());
     }
 }
 
