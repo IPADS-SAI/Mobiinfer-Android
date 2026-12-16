@@ -443,6 +443,9 @@ data class ModelInfo(
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
                 standardVariant = StandardWeightVariant(
                     msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-q2k",
                     ggufFileName = "Qwen4-35B-A3B-Q2_K.gguf",
@@ -473,7 +476,10 @@ data class ModelInfo(
                 totalBytes = 28_446_475_490L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
+                expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc",
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f
             ),
             // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0
             // draft, text-only in App, ~32.8 GB; saturates LPDDR5X bandwidth on
@@ -491,7 +497,10 @@ data class ModelInfo(
                 totalBytes = 32_755_528_959L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
-                expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937"
+                expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937",
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f
             ),
             // Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
             // dense weights and Q2_K/Q3_K experts, imatrix-weighted, paired with

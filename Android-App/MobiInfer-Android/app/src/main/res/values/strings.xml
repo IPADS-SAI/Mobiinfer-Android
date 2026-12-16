@@ -340,6 +340,8 @@
     <string name="benchmark_label_decode">Decode 速度</string>
     <string name="benchmark_label_tokens">Token 统计</string>
     <string name="benchmark_label_total_time">总耗时</string>
+    <string name="benchmark_label_peak_ram">峰值内存</string>
+    <string name="benchmark_label_thermal">温控状态</string>
     <string name="benchmark_unavailable">无数据</string>
 
     <string name="debug_logs_title">调试日志</string>

@@ -448,7 +448,7 @@ class MainActivity : AppCompatActivity() {
         if (loaded.isEmpty()) {
             messages.add(
                 ChatMessage.WelcomeCard(
-                    isTextOnly = selectedModel.isTextOnly,
+                    isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
                     isImageMode = selectedModel.isImage && isImageMode()
                 )
             )
@@ -809,7 +809,7 @@ class MainActivity : AppCompatActivity() {
         val selectedModel = LlamaEngine.getSelectedModel(applicationContext)
         messages.add(
             ChatMessage.WelcomeCard(
-                isTextOnly = selectedModel.isTextOnly,
+                isTextOnly = !isSelectedModelVisionAvailable(selectedModel),
                 isImageMode = selectedModel.isImage && isImageMode()
             )
         )
@@ -969,7 +969,9 @@ class MainActivity : AppCompatActivity() {
             btnDocument.isEnabled = false
             btnDocument.alpha = 0.38f
         } else {
-            btnImage.isEnabled = engine.isVisionSupported
+            val allowVision = isSelectedModelVisionAvailable()
+            btnImage.visibility = if (allowVision) View.VISIBLE else View.GONE
+            btnImage.isEnabled = allowVision
             val allowDoc = !isImageMode()
             btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
             btnDocument.isEnabled = allowDoc
@@ -1004,8 +1006,9 @@ class MainActivity : AppCompatActivity() {
         etInput.isEnabled = true
         btnSend.isEnabled = true
         btnSend.alpha = 1f
-        btnImage.isEnabled = false
-        btnImage.visibility = View.GONE
+        val allowVision = isSelectedModelVisionAvailable()
+        btnImage.visibility = if (allowVision) View.VISIBLE else View.GONE
+        btnImage.isEnabled = allowVision
         val allowDoc = !isImageMode()
         btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
         btnDocument.isEnabled = allowDoc
@@ -1021,9 +1024,19 @@ class MainActivity : AppCompatActivity() {
         return model.isTts
     }
 
+    private fun isSelectedModelVisionAvailable(
+        model: ModelInfo = LlamaEngine.getSelectedModel(applicationContext)
+    ): Boolean {
+        if (model.isImage || model.isTts) return false
+        if (isModelReady && loadedModelId == model.id && ::engine.isInitialized) {
+            return engine.isVisionSupported
+        }
+        return LlamaEngine.hasVisionSupport(applicationContext, model)
+    }
+
     private fun updateUIForModelType() {
         val model = LlamaEngine.getSelectedModel(applicationContext)
-        val isVision = engine.isVisionSupported
+        val isVision = isSelectedModelVisionAvailable(model)
 
         tvTitle.setText(if (isVision) R.string.app_title else R.string.app_title_text)
         syncSelectedModelUi()
@@ -1039,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
             releaseImageEngine()
         }
         refreshImageModeUi()
-        refreshWelcomeCard(model.isTextOnly)
+        refreshWelcomeCard(!isVision)
     }
 
     private fun syncSelectedModelUi() {
@@ -1131,7 +1144,7 @@ class MainActivity : AppCompatActivity() {
             etInput.setHint(R.string.hint_input)
             etInput.contentDescription = getString(R.string.hint_input)
         }
-        refreshWelcomeCard(model.isTextOnly)
+        refreshWelcomeCard(!isSelectedModelVisionAvailable(model))
     }
 
     /**
@@ -2675,7 +2688,7 @@ class MainActivity : AppCompatActivity() {
         val model = LlamaEngine.getSelectedModel(ctx)
         if (!LlamaEngine.modelsExist(ctx, model)) return false
         return try {
-            val mmproj = if (!model.isTextOnly) LlamaEngine.mmprojPath(ctx)?.takeIf { File(it).exists() } else null
+            val mmproj = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
             engine.loadModel(LlamaEngine.modelPath(ctx), mmproj)
             applyChatSystemPrompt()
             // The lazy reload starts from an empty context: replay the
@@ -2824,7 +2837,7 @@ class MainActivity : AppCompatActivity() {
         showLoading(true)
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val mmprojArg = if (mmprojFile != null && mmprojFile.exists()) mmprojFile.absolutePath else null
+                val mmprojArg = LlamaEngine.resolveEffectiveMmprojPath(ctx, model)
                 engine.loadModel(ggufFile.absolutePath, mmprojArg)
                 applyChatSystemPrompt()
                 loadedModelId = model.id
@@ -3630,7 +3643,8 @@ class MainActivity : AppCompatActivity() {
             .hideSoftInputFromWindow(etInput.windowToken, 0)
 
         val ggufFile = File(LlamaEngine.modelPath(applicationContext))
-        val mmprojFile = LlamaEngine.mmprojPath(applicationContext)?.let { File(it) }
+        val selectedForLoad = LlamaEngine.getSelectedModel(applicationContext)
+        val mmprojFile = LlamaEngine.resolveEffectiveMmprojPath(applicationContext, selectedForLoad)?.let { File(it) }
         val effectivePendingDoc = pendingDoc?.refitToContext(
             LlamaEngine.getContextSize(applicationContext),
             LlamaEngine.getMaxContextSize(applicationContext)

@@ -344,6 +344,8 @@
     <string name="benchmark_label_decode">Decode</string>
     <string name="benchmark_label_tokens">Tokens</string>
     <string name="benchmark_label_total_time">Wall Time</string>
+    <string name="benchmark_label_peak_ram">Peak RAM</string>
+    <string name="benchmark_label_thermal">Thermal</string>
     <string name="benchmark_unavailable">N/A</string>
 
     <string name="debug_logs_title">Debug logs</string>
