@@ -6,6 +6,7 @@
 #include "common.h"
 #include "log.h"
 #include "arg.h"
+#include "server-listener.h"
 #include "sampling.h"
 #include "session.h"
 #include "ws_handler.h"
@@ -103,6 +104,11 @@ int main(int argc, char ** argv) {
         params.n_parallel = 1;
     }
 
+    auto svr_ptr = create_http_server(params);
+    if (!svr_ptr) {
+        return 1;
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 
@@ -113,12 +119,7 @@ int main(int argc, char ** argv) {
         LOG_INF("Using explicit omni model paths from args\n");
     }
 
-    // HTTP server setup
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-    httplib::SSLServer svr(params.ssl_file_cert.c_str(), params.ssl_file_key.c_str());
-#else
-    httplib::Server svr;
-#endif
+    auto & svr = *svr_ptr;
 
     omni_server_state state;
 
@@ -411,7 +412,10 @@ int main(int argc, char ** argv) {
     });
 
     // start server
-    svr.listen("0.0.0.0", params.port);
+    const bool listen_ok = svr.listen(params.hostname, params.port);
+    if (!listen_ok) {
+        LOG_ERR("Failed to listen on %s:%d\n", params.hostname.c_str(), params.port);
+    }
 
     // cleanup
     {
@@ -423,5 +427,5 @@ int main(int argc, char ** argv) {
     }
     llama_backend_free();
 
-    return 0;
+    return listen_ok ? 0 : 1;
 }
