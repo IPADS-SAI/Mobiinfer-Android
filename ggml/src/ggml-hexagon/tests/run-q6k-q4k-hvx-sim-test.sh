@@ -42,7 +42,7 @@ for ARCH in $ARCHS; do
         EXTRA_FLAGS+=(-mhmx)
     fi
     "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B "${EXTRA_FLAGS[@]}" \
-        -mllvm -enable-xqf-gen=true -fvectorize -O2 -DNDEBUG \
+        -mllvm -enable-xqf-gen=true -fvectorize -O3 -DNDEBUG \
         -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
         -I "$TMP/stubs" -I "$HEX_DIR/htp" -I "$HEX_DIR" -I "$GGML_DIR/src" -I "$GGML_DIR/include" \
         "$HERE/test-q6k-q4k-hvx-sim.c" -lhexagon -lm -o "$ELF"
@@ -56,6 +56,10 @@ for ARCH in $ARCHS; do
         pkts=$(echo "$d" | grep -c "}" || true)
         alloc=$(echo "$d" | grep -m1 "allocframe" | sed 's/.*allocframe/allocframe/' || echo "none")
         printf "  %-28s: spills=%3d | pkts=%3d | %s\n" "$sym" "$spills" "$pkts" "$alloc"
+        if [ "$pkts" -eq 0 ]; then
+            echo "ERROR: $sym was unexpectedly inlined/missing in $ELF" >&2
+            exit 1
+        fi
     done
 
     "$HBIN/hexagon-sim" -m"$ARCH" --timing "$ELF"
