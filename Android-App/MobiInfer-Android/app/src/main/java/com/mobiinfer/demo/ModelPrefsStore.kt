@@ -110,7 +110,10 @@ object ModelPrefsStore {
         val maxBytes: Long,
         val entryCount: Int,
         val maxEntries: Int
-    )
+    ) {
+        val hasCachedSnapshots: Boolean
+            get() = entryCount > 0 || totalBytes > 0L
+    }
 
     fun formatKvSnapshotBytes(bytes: Long): String {
         val safe = bytes.coerceAtLeast(0L)

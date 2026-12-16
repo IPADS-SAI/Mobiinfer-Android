@@ -83,6 +83,16 @@ object ModelStorage {
         modelRootDir: File,
         ggufRelativePath: String? = null
     ): File? {
+        val rootCanonical = try {
+            modelRootDir.canonicalPath
+        } catch (_: Throwable) {
+            return null
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
         val searchDirs = linkedSetOf<File>()
         if (modelRootDir.isDirectory) searchDirs += modelRootDir
         val modelsSubdir = File(modelRootDir, "models")
@@ -98,17 +108,24 @@ object ModelStorage {
         val candidates = mutableListOf<File>()
         val seenPaths = hashSetOf<String>()
         for (dir in searchDirs) {
+            val dirCanonical = try {
+                dir.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            if (dirCanonical != rootCanonical && !dirCanonical.startsWith(rootPrefix)) continue
             val files = dir.listFiles() ?: continue
             for (file in files) {
                 val lower = file.name.lowercase(Locale.ROOT)
                 if (!lower.startsWith("mmproj") || !lower.endsWith(".gguf")) continue
                 if (!isCompleteGgufFile(file)) continue
-                val key = try {
+                val canonical = try {
                     file.canonicalPath
                 } catch (_: Throwable) {
-                    file.absolutePath
+                    continue
                 }
-                if (seenPaths.add(key)) {
+                if (!canonical.startsWith(rootPrefix)) continue
+                if (seenPaths.add(canonical)) {
                     candidates += file
                 }
             }
