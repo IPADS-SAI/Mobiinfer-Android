@@ -2401,7 +2401,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (moe_slots) {
         moe_slots->ensure_unparked();
         if (moe_step_ledger.size() == moe_step_ledger.capacity()) {
-            synchronize();
+            // Drain only the backend scheduler + FIFO step ledger here; calling
+            // this->synchronize() mid-decode would flush n_queued_tokens / t_p_eval_us.
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            settle_moe_steps(true);
         }
     }
     if (memory) {
@@ -2876,7 +2881,46 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_set_eval_callback(sched.get(), active_cb, active_cb_ud);
     }
 
+    // RAII unwind guard: if begin_graph_step() or graph_compute() throws,
+    // drain the scheduler, release Stage-2 decode_active, discard deferred
+    // split-worker state, and settle the step as failed so nothing leaks.
+    struct moe_step_unwind_guard {
+        llama_context *          ctx    = nullptr;
+        llama_moe::step_result * step   = nullptr;
+        kv_stream_hook_guard *   guard  = nullptr;
+        bool                     stage2 = false;
+        bool                     active = false;
+
+        ~moe_step_unwind_guard() noexcept {
+            if (!active || !ctx || !step) {
+                return;
+            }
+            try {
+                if (guard) {
+                    guard->release();
+                }
+                if (ctx->sched) {
+                    ggml_backend_sched_synchronize(ctx->sched.get());
+                }
+                if (ctx->moe_slots) {
+                    ctx->moe_slots->discard_deferred();
+                    if (stage2) {
+                        ctx->moe_slots->end_stage2_step(false);
+                    }
+                    ctx->moe_slots->capture_step_state(step->runtime);
+                }
+                step->fail(llama_moe::step_failure::STEP_FAILURE_REQUIRED_IO);
+                step->note_completed();
+                ctx->settle_moe_steps(true);
+            } catch (...) {
+                // Never throw from a destructor during stack unwinding.
+            }
+        }
+    };
+    moe_step_unwind_guard step_unwind{ this, step, &stream_guard, false, step != nullptr };
+
     const bool moe_stage2_step = step && moe_slots->begin_graph_step(step->epoch, (int) ubatch.n_tokens);
+    step_unwind.stage2 = moe_stage2_step;
     auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     bool drained = status != GGML_STATUS_SUCCESS;
     if (moe_stage2_step && !drained) {
@@ -2898,18 +2942,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 status = GGML_STATUS_ABORTED;
             }
         }
-        if (!drained && status != GGML_STATUS_SUCCESS) {
-            ggml_backend_sched_synchronize(sched.get());
-            drained = true;
+        if (status != GGML_STATUS_SUCCESS) {
+            if (!drained) {
+                ggml_backend_sched_synchronize(sched.get());
+                drained = true;
+            }
+            // Also discard deferred split-worker state when eval callback cancel
+            // or KV stream failure flipped status after graph_compute returned SUCCESS.
+            moe_slots->discard_deferred();
         }
         if (moe_stage2_step) {
             moe_slots->end_stage2_step(status == GGML_STATUS_SUCCESS);
+            step_unwind.stage2 = false;
         }
         moe_slots->capture_step_state(step->runtime);
         if (drained || callback_sync || (backends.size() == 1 && backends.front().get() == backend_cpu)) {
             step->note_completed();
             settle_moe_steps(drained);
         }
+        step_unwind.active = false;
     }
     if (status != GGML_STATUS_SUCCESS || stream_err) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d)\n",
