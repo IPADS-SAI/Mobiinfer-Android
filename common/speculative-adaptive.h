@@ -597,9 +597,12 @@ struct common_speculative_io_adaptive_config {
     bool    win_cap_enabled      = true;   // LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP (hard cap <= window_max_rows-1)
     int32_t win_cap_max_window   = 112;    // only engage window-cap throttling when W < 112 (4-6 GB low-RAM guard)
     int32_t min_draft            = 1;      // LLAMA_SPEC_IO_ADAPTIVE_MIN (floor when window_max_rows >= 2)
-    float   hysteresis           = 0.04f;  // LLAMA_SPEC_IO_ADAPTIVE_HYST (min relative TPS gain to change k)
+    float   hysteresis           = 0.04f;  // LLAMA_SPEC_IO_ADAPTIVE_HYST (min relative TPS gain to contract k)
+    float   expand_hysteresis    = 0.02f;  // min relative TPS gain to expand k (asymmetric recovery)
     float   jump_gain_thresh     = 0.15f;  // relative TPS gain above which k jumps directly (skips 1-step ramp)
     int32_t cooldown_steps       = 2;      // minimum steps between non-urgent k adjustments
+    int32_t min_warmup_steps     = 4;      // minimum observations before adjusting k (avoids cold step-0/1 churn)
+    int32_t min_urgent_contr_steps = 6;    // minimum observations before allowing multi-step urgent contraction
     float   high_hit_bypass      = 0.94f;  // LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT (keep full k when hit_rate >= this)
     float   high_hit_max_io_frac = 0.15f;  // and I/O wait fraction <= this
     float   miss_exp             = 0.85f;  // LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP (misses(m) ~ miss1 * m^gamma)
@@ -695,10 +698,12 @@ struct common_speculative_io_adaptive_state {
     float   t_base_ema       = 65.0f;  // 1-row non-I/O compute+RPC latency (ms)
     float   io_frac_ema      = 0.0f;   // d_io_ms / step_ms
 
-    // Direct per-k observed step wall-latency EWMA (captures non-monotonic hardware dispatch
-    // cliffs such as HVX vs HMX row thresholds without requiring SoC-specific tables).
-    float   obs_step_ms_ema[COMMON_SPEC_IO_ADAPTIVE_MAX_K + 1] = {};
-    uint32_t obs_step_cnt  [COMMON_SPEC_IO_ADAPTIVE_MAX_K + 1] = {};
+    // Direct per-k observed compute-only latency EWMA (step_ms - io_ms).
+    // Isolating structural compute dispatch cliffs (e.g. HVX vs HMX row thresholds)
+    // from transient cold-cache MoE I/O bursts prevents step-0 UFS spikes from
+    // permanently inflating higher-k latency predictions after the window warms up.
+    float    obs_comp_ms_ema[COMMON_SPEC_IO_ADAPTIVE_MAX_K + 1] = {};
+    uint32_t obs_comp_cnt   [COMMON_SPEC_IO_ADAPTIVE_MAX_K + 1] = {};
 
     common_speculative_io_adaptive_stats stats;
 
@@ -720,8 +725,8 @@ struct common_speculative_io_adaptive_state {
         t_base_ema      = 65.0f;
         io_frac_ema     = 0.0f;
         for (int32_t i = 0; i <= COMMON_SPEC_IO_ADAPTIVE_MAX_K; ++i) {
-            obs_step_ms_ema[i] = 0.0f;
-            obs_step_cnt[i]    = 0;
+            obs_comp_ms_ema[i] = 0.0f;
+            obs_comp_cnt[i]    = 0;
         }
         stats           = {};
     }
@@ -787,17 +792,16 @@ struct common_speculative_io_adaptive_state {
         const float comp_mult = 1.0f
                 + cfg.row_compute_frac * static_cast<float>(kk)
                 + (kk > 0 ? cfg.draft_overhead_frac : 0.0f);
-        const float t_comp = std::max(5.0f, t_base_ema) * comp_mult;
-        const float t_io   = std::max(0.0f, miss1_ema)
+        float t_comp = std::max(5.0f, t_base_ema) * comp_mult;
+        const uint32_t cnt = obs_comp_cnt[kk];
+        if (cnt > 0 && obs_comp_ms_ema[kk] >= 1.0f) {
+            const float w = std::min(0.75f, static_cast<float>(cnt) / static_cast<float>(cnt + 2u));
+            t_comp = std::max(1.0f, (1.0f - w) * t_comp + w * obs_comp_ms_ema[kk]);
+        }
+        const float t_io = std::max(0.0f, miss1_ema)
                 * std::pow(m, cfg.miss_exp)
                 * std::clamp(t_miss_ema, 0.05f, 8.0f);
-        const float t_model = std::max(1.0f, t_comp + t_io);
-        const uint32_t cnt = obs_step_cnt[kk];
-        if (cnt > 0 && obs_step_ms_ema[kk] >= 1.0f) {
-            const float w = std::min(0.85f, static_cast<float>(cnt) / static_cast<float>(cnt + 1u));
-            return std::max(1.0f, (1.0f - w) * t_model + w * obs_step_ms_ema[kk]);
-        }
-        return t_model;
+        return std::max(1.0f, t_comp + t_io);
     }
 
     float predict_tps(const common_speculative_io_adaptive_config & cfg, int32_t k) const {
@@ -904,41 +908,52 @@ struct common_speculative_io_adaptive_state {
             const float mr = std::clamp(
                     static_cast<float>(obs.d_miss) / static_cast<float>(obs.d_unique), 0.0f, 1.0f);
             const float m1 = static_cast<float>(obs.d_miss) / std::pow(m, cfg.miss_exp);
-            if (!has_io_sample) {
-                miss_rate_ema = mr;
-                miss1_ema     = m1;
-            } else {
-                miss_rate_ema = (1.0f - alpha) * miss_rate_ema + alpha * mr;
-                miss1_ema     = (1.0f - alpha) * miss1_ema     + alpha * m1;
-            }
-            if (obs.d_miss >= 4 && io_ms > 0.1f) {
-                const float tm = std::clamp(io_ms / static_cast<float>(obs.d_miss), 0.05f, 8.0f);
-                t_miss_ema = has_io_sample ? ((1.0f - alpha) * t_miss_ema + alpha * tm) : tm;
-            }
-            if (valid_ms) {
-                const float io_f = std::clamp(io_ms / obs.step_ms, 0.0f, 0.98f);
-                const float comp_mult = 1.0f
-                        + cfg.row_compute_frac * static_cast<float>(kv)
-                        + (kv > 0 ? cfg.draft_overhead_frac : 0.0f);
-                const float t_comp_obs = std::max(5.0f, obs.step_ms - io_ms);
-                const float tb = std::clamp(t_comp_obs / comp_mult, 5.0f, 2000.0f);
-                if (!has_io_sample) {
-                    io_frac_ema = io_f;
-                    t_base_ema  = tb;
+            // Step 0 immediately after prefill often incurs a 3-7x cold-window miss burst.
+            // Skip anchoring the I/O EWMAs on an extreme cold step-0 outlier (mr > 35%);
+            // step 1 always initializes normally even on persistently cold low-RAM windows.
+            const bool skip_cold_step0 = (stats.n_updates == 0 && mr > 0.35f);
+            if (!skip_cold_step0) {
+                // Fast re-anchor during early warm-up if misses drop by >2x as the decode
+                // window populates, preventing stale cold-start miss1 from lingering.
+                const bool reanchor = !has_io_sample
+                        || (stats.n_updates <= 2 && m1 < 0.5f * miss1_ema);
+                if (reanchor) {
+                    miss_rate_ema = mr;
+                    miss1_ema     = m1;
                 } else {
-                    io_frac_ema = (1.0f - alpha) * io_frac_ema + alpha * io_f;
-                    t_base_ema  = (1.0f - alpha) * t_base_ema  + alpha * tb;
+                    miss_rate_ema = (1.0f - alpha) * miss_rate_ema + alpha * mr;
+                    miss1_ema     = (1.0f - alpha) * miss1_ema     + alpha * m1;
                 }
+                if (obs.d_miss >= 4 && io_ms > 0.1f) {
+                    const float tm = std::clamp(io_ms / static_cast<float>(obs.d_miss), 0.05f, 8.0f);
+                    t_miss_ema = reanchor ? tm : ((1.0f - alpha) * t_miss_ema + alpha * tm);
+                }
+                if (valid_ms) {
+                    const float io_f = std::clamp(io_ms / obs.step_ms, 0.0f, 0.98f);
+                    const float comp_mult = 1.0f
+                            + cfg.row_compute_frac * static_cast<float>(kv)
+                            + (kv > 0 ? cfg.draft_overhead_frac : 0.0f);
+                    const float t_comp_raw = obs.step_ms - io_ms;
+                    const float t_comp_obs = std::max(5.0f, t_comp_raw);
+                    const float tb = std::clamp(t_comp_obs / comp_mult, 5.0f, 2000.0f);
+                    if (reanchor) {
+                        io_frac_ema = io_f;
+                        t_base_ema  = tb;
+                    } else {
+                        io_frac_ema = (1.0f - alpha) * io_frac_ema + alpha * io_f;
+                        t_base_ema  = (1.0f - alpha) * t_base_ema  + alpha * tb;
+                    }
+                    if (t_comp_raw >= 5.0f && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
+                        if (obs_comp_cnt[kv] == 0) {
+                            obs_comp_ms_ema[kv] = t_comp_obs;
+                        } else {
+                            obs_comp_ms_ema[kv] = (1.0f - alpha) * obs_comp_ms_ema[kv] + alpha * t_comp_obs;
+                        }
+                        ++obs_comp_cnt[kv];
+                    }
+                }
+                has_io_sample = true;
             }
-            has_io_sample = true;
-        }
-        if (valid_ms && kv >= 0 && kv <= COMMON_SPEC_IO_ADAPTIVE_MAX_K) {
-            if (obs_step_cnt[kv] == 0) {
-                obs_step_ms_ema[kv] = obs.step_ms;
-            } else {
-                obs_step_ms_ema[kv] = (1.0f - alpha) * obs_step_ms_ema[kv] + alpha * obs.step_ms;
-            }
-            ++obs_step_cnt[kv];
         }
 
         ++stats.n_updates;
@@ -951,7 +966,8 @@ struct common_speculative_io_adaptive_state {
             ++stats.n_contractions;
             return;
         }
-        if (k_eff_max == 0 || !has_io_sample || stats.n_updates < 2) {
+        const uint64_t min_warmup = static_cast<uint64_t>(std::max<int32_t>(2, cfg.min_warmup_steps));
+        if (k_eff_max == 0 || !has_io_sample || stats.n_updates < min_warmup) {
             return;
         }
 
@@ -987,11 +1003,18 @@ struct common_speculative_io_adaptive_state {
         const float tps_best = predict_tps(cfg, k_best);
         const float rel_gain = (tps_cur > 1e-7f) ? ((tps_best - tps_cur) / tps_cur) : 0.0f;
 
-        if (!high_hit_bypass && rel_gain < cfg.hysteresis) {
+        const float req_hyst = (k_best > k_cur)
+                ? std::min(cfg.hysteresis, std::max(0.0f, cfg.expand_hysteresis))
+                : cfg.hysteresis;
+        if (!high_hit_bypass && rel_gain < req_hyst) {
             return;
         }
 
-        const bool urgent_jump = high_hit_bypass || (rel_gain >= cfg.jump_gain_thresh);
+        const uint64_t min_urgent_contr = static_cast<uint64_t>(std::max<int32_t>(0, cfg.min_urgent_contr_steps));
+        bool urgent_jump = high_hit_bypass || (rel_gain >= cfg.jump_gain_thresh);
+        if (k_best < k_cur && stats.n_updates < min_urgent_contr) {
+            urgent_jump = false;
+        }
         if (!urgent_jump && steps_since_chg < cfg.cooldown_steps) {
             return;
         }
