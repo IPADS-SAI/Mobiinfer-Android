@@ -177,7 +177,11 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<View>(R.id.settings_local_api).setOnClickListener {
             panel.isVisible = !panel.isVisible
             findViewById<View>(R.id.settings_local_api_arrow).rotation = if (panel.isVisible) 180f else 0f
-            if (panel.isVisible) refreshLocalApi()
+            if (panel.isVisible) {
+                refreshLocalApi()
+            } else {
+                refreshKvSnapshotStats()
+            }
         }
         findViewById<View>(R.id.local_api_connect_computer).setOnClickListener {
             details.isVisible = !details.isVisible
@@ -277,6 +281,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 localApiBusy = false
                 if (!isDestroyed && !isFinishing) {
                     renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                    if (port == 0) {
+                        refreshKvSnapshotStats()
+                    }
                 }
             }
         }
@@ -442,6 +449,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 localApiBusy = false
                 if (!isDestroyed && !isFinishing) {
                     renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                    if (port == 0) {
+                        refreshKvSnapshotStats()
+                    }
                 }
             }
         }
@@ -1011,28 +1021,50 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         val btnClear = findViewById<MaterialButton>(R.id.btn_clear_kv_snapshots)
         btnClear.setOnClickListener {
-            val stats = latestKvSnapshotStats
-            if (stats.entryCount == 0 && stats.totalBytes == 0L) {
-                Toast.makeText(this, R.string.kv_snapshot_empty_toast, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            AlertDialog.Builder(this)
-                .setTitle(R.string.kv_snapshot_clear_confirm_title)
-                .setMessage(
-                    getString(
-                        R.string.kv_snapshot_clear_confirm_message,
-                        stats.entryCount,
-                        ModelPrefsStore.formatKvSnapshotBytes(stats.totalBytes)
+            btnClear.isEnabled = false
+            lifecycleScope.launch {
+                val (stats, shouldPrompt) = try {
+                    withContext(Dispatchers.IO) {
+                        resolveFreshKvSnapshotClearDecision { engine.readKvSnapshotStats() }
+                    }
+                } finally {
+                    if (!isDestroyed && !isFinishing) {
+                        btnClear.isEnabled = true
+                    }
+                }
+                if (isDestroyed || isFinishing) return@launch
+                renderKvSnapshotStats(stats)
+                if (!shouldPrompt) {
+                    Toast.makeText(
+                        this@ModelManagerActivity,
+                        R.string.kv_snapshot_empty_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+                AlertDialog.Builder(this@ModelManagerActivity)
+                    .setTitle(R.string.kv_snapshot_clear_confirm_title)
+                    .setMessage(
+                        getString(
+                            R.string.kv_snapshot_clear_confirm_message,
+                            stats.entryCount,
+                            ModelPrefsStore.formatKvSnapshotBytes(stats.totalBytes)
+                        )
                     )
-                )
-                .setPositiveButton(R.string.confirm) { _, _ ->
-                    btnClear.isEnabled = false
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        engine.clearKvSnapshots()
-                        val updated = engine.readKvSnapshotStats()
-                        withContext(Dispatchers.Main) {
-                            if (isDestroyed || isFinishing) return@withContext
-                            btnClear.isEnabled = true
+                    .setPositiveButton(R.string.confirm) { _, _ ->
+                        btnClear.isEnabled = false
+                        lifecycleScope.launch {
+                            val updated = try {
+                                withContext(Dispatchers.IO) {
+                                    engine.clearKvSnapshots()
+                                    engine.readKvSnapshotStats()
+                                }
+                            } finally {
+                                if (!isDestroyed && !isFinishing) {
+                                    btnClear.isEnabled = true
+                                }
+                            }
+                            if (isDestroyed || isFinishing) return@launch
                             renderKvSnapshotStats(updated)
                             Toast.makeText(
                                 this@ModelManagerActivity,
@@ -1041,9 +1073,9 @@ class ModelManagerActivity : AppCompatActivity() {
                             ).show()
                         }
                     }
-                }
-                .setNegativeButton(R.string.cancel, null)
-                .show()
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            }
         }
         renderKvSnapshotStats(latestKvSnapshotStats)
         refreshKvSnapshotStats()
@@ -1189,6 +1221,9 @@ class ModelManagerActivity : AppCompatActivity() {
             if (imageMode) View.VISIBLE else View.GONE
         rebuildModelList()
         refreshImageParameters()
+        if (!imageMode) {
+            refreshKvSnapshotStats()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1645,6 +1680,12 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     companion object {
+        internal fun resolveFreshKvSnapshotClearDecision(
+            readFresh: () -> ModelPrefsStore.KvSnapshotStats,
+        ): Pair<ModelPrefsStore.KvSnapshotStats, Boolean> {
+            val fresh = readFresh()
+            return fresh to fresh.hasCachedSnapshots
+        }
         private val TAG = ModelManagerActivity::class.java.simpleName
         private const val KEY_CONFIG_MODE_IMAGE = "config_mode_image"
         private const val KEY_PENDING_DOWNLOAD_MODEL_ID = "pending_download_model_id"

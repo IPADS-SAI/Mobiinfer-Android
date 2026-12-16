@@ -520,4 +520,39 @@ class ModelPrefsStoreTest {
         assertEquals("128 MB", ModelPrefsStore.formatKvSnapshotBytes(128L * 1024L * 1024L))
         assertEquals("2.5 GB", ModelPrefsStore.formatKvSnapshotBytes(ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES))
     }
+
+    @Test
+    fun kvSnapshotClearDecisionReadsFreshStatsInsteadOfStaleZero() {
+        val empty = ModelPrefsStore.KvSnapshotStats(
+            totalBytes = 0L,
+            maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+            entryCount = 0,
+            maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES,
+        )
+        assertFalse(empty.hasCachedSnapshots)
+        val negative = empty.copy(totalBytes = -1L, entryCount = -2)
+        assertFalse(negative.hasCachedSnapshots)
+
+        // Simulates Local API writing a 228 MiB snapshot while Settings stays open:
+        // tapping Clear must read fresh stats and prompt to clear instead of showing an empty toast.
+        val populated = ModelPrefsStore.KvSnapshotStats(
+            totalBytes = 238_610_800L,
+            maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+            entryCount = 1,
+            maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES,
+        )
+        assertTrue(populated.hasCachedSnapshots)
+        assertTrue(empty.copy(totalBytes = 1024L).hasCachedSnapshots)
+        assertTrue(empty.copy(entryCount = 1).hasCachedSnapshots)
+
+        val (freshPopulated, shouldPromptPopulated) =
+            ModelManagerActivity.resolveFreshKvSnapshotClearDecision { populated }
+        assertEquals(populated, freshPopulated)
+        assertTrue(shouldPromptPopulated)
+
+        val (freshEmpty, shouldPromptEmpty) =
+            ModelManagerActivity.resolveFreshKvSnapshotClearDecision { empty }
+        assertEquals(empty, freshEmpty)
+        assertFalse(shouldPromptEmpty)
+    }
 }
