@@ -281,6 +281,13 @@ LLAMA_API void llama_dflash_set_fused_inject(struct llama_context * ctx, bool en
 // genuinely hot experts. Safe no-op on non-MoE contexts.
 LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
 
+// Asynchronous early-layer MoE anchor-token prefetch (e.g. during speculative draft
+// execution while flash I/O is idle). Safe no-op on non-MoE contexts.
+LLAMA_API void llama_moe_prefetch_anchor(
+        struct llama_context * ctx,
+        const llama_token    * tokens,
+        int32_t                n_tokens);
+
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model

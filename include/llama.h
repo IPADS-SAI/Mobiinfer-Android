@@ -1138,6 +1138,10 @@ extern "C" {
     LLAMA_API size_t llama_moe_pressure_full_bytes(const struct llama_context * ctx);
     LLAMA_API uint64_t llama_moe_window_generation(const struct llama_context * ctx);
     LLAMA_API void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted);
+    LLAMA_API void llama_moe_prefetch_anchor(
+            struct llama_context * ctx,
+            const llama_token    * tokens,
+            int32_t                n_tokens);
 
     // Three-tier KV-First memory pressure ladder (Tier 1: lossless KV trim / elastic compute shrink;
     // Tier 2: Qwen4 Flash KV offload [active 3:1/QSA streaming or idle full-evict];

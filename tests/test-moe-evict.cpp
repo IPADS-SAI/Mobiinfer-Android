@@ -1,3 +1,4 @@
+#include "../src/llama-moe-config.h"
 #include "../src/llama-moe-evict.h"
 
 #include <atomic>
@@ -425,6 +426,15 @@ int main() {
     expect_layers_error("0:lfu:extra");
     expect_layers_error("0:lrfu0");
     expect_layers_error("0:lrfu24junk");
+
+    // 7. Auto-enable pf_probation policy: ON for LRFU/LFU when unset, OFF for LRU, explicit overrides win
+    {
+        using llama_moe::config::effective_pf_probation;
+        expect_true(effective_pf_probation(false, false, true),  "unset + LRFU/LFU -> auto pf_probation ON");
+        expect_true(!effective_pf_probation(false, false, false), "unset + LRU -> auto pf_probation OFF");
+        expect_true(!effective_pf_probation(true, false, true),  "explicit 0 + LRFU -> pf_probation OFF");
+        expect_true(effective_pf_probation(true, true, false),   "explicit 1 + LRU -> pf_probation ON");
+    }
 
     if (failures) {
         std::printf("%d FAILURE(S)\n", failures);

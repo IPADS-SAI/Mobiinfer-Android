@@ -7755,6 +7755,18 @@ void llama_moe_spec_feedback(struct llama_context * ctx, int32_t n_accepted) {
     }
 }
 
+void llama_context::moe_prefetch_anchor(const llama_token * tokens, int32_t n_tokens) {
+    if (moe_slots && tokens && n_tokens > 0) {
+        moe_slots->prefetch_anchor(tokens, n_tokens);
+    }
+}
+
+void llama_moe_prefetch_anchor(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+    if (ctx) {
+        ctx->moe_prefetch_anchor(tokens, n_tokens);
+    }
+}
+
 int32_t llama_dflash_selector_decode_chain(
         llama_context * ctx,
         int32_t         block_idx,

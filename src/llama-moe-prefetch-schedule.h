@@ -71,6 +71,23 @@ public:
     static bool due(uint64_t epoch, int32_t layer, uint64_t consumer_epoch, int32_t consumer_layer) {
         return !earlier(consumer_epoch, consumer_layer, epoch, layer);
     }
+    // Refresh-stage routing for lookahead block `kb` targeting `target = layer + kb + 1`.
+    // Includes `target == last_moe_layer` (whose plan is created at `last_moe_layer - env_horizon`
+    // and near-refined at `last_moe_layer - 1`, where the lookahead tensor only has `horizon == 1`
+    // trailing block left).
+    static bool should_refresh_far(
+            bool refresh_enabled, int32_t horizon, int32_t kb,
+            int32_t target, int32_t last_moe_layer) {
+        return refresh_enabled && horizon > 1 && kb + 1 == horizon && target <= last_moe_layer;
+    }
+    static bool should_refresh_near(
+            bool refresh_enabled, int32_t horizon, int32_t env_horizon, int32_t kb,
+            int32_t target, int32_t first_moe_layer, int32_t last_moe_layer, bool extra_h1_front) {
+        if (!refresh_enabled || kb != 0 || target > last_moe_layer || extra_h1_front) {
+            return false;
+        }
+        return horizon > 1 || (env_horizon > 1 && target - env_horizon >= first_moe_layer);
+    }
 };
 
 // Precision-gated multi-token lookahead candidate filter.
