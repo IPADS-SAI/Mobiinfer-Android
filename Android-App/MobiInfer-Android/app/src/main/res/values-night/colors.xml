@@ -16,4 +16,5 @@
     <color name="window_background">#FF121212</color>
     <color name="welcome_chipset_standard">#F3C575</color>
     <color name="welcome_chipset_supported">#79D79A</color>
+    <color name="local_api_lan_warning">#F3C575</color>
 </resources>

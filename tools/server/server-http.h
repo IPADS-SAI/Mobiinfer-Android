@@ -81,7 +81,7 @@ struct server_http_context {
     server_http_context();
     ~server_http_context();
 
-    bool init(const common_params & params, bool loopback_only = false);
+    bool init(const common_params & params, bool loopback_only = false, bool mobile_embedded = false);
     bool start();
     void stop() const;
 

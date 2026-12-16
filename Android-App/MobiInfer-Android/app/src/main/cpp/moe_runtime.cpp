@@ -228,6 +228,8 @@ struct MoeRuntime::Impl {
     std::unique_ptr<server_routes> api_routes;
     std::unique_ptr<server_http_context> api_http;
     std::atomic<int> api_port{0};
+    std::string api_bind_host;
+    std::string api_key_active;
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
     std::thread boot_pacer;
@@ -2514,6 +2516,10 @@ bool MoeRuntime::start() {
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 
 int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
+    return startLocalApi(port, api_key, kLocalApiLoopbackHost);
+}
+
+int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::string & bind_host) {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->check_worker();
     if (!impl->server || !impl->worker.joinable()) return 0;
@@ -2522,8 +2528,14 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
              port, kLocalApiMinPort, kLocalApiMaxPort);
         return -2;
     }
+    if (!isValidLocalApiBindHost(bind_host)) {
+        LOGw("MoE runtime: rejecting unsupported local API bind host '%s'", bind_host.c_str());
+        return -3;
+    }
     if (impl->api_http) {
-        if (impl->api_http->port == port) {
+        if (impl->api_http->port == port &&
+            impl->api_bind_host == bind_host &&
+            impl->api_key_active == api_key) {
             return impl->api_http->port;
         }
         impl->api_http->stop();
@@ -2531,12 +2543,16 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
         impl->api_http.reset();
         impl->api_routes.reset();
         impl->api_port.store(0, std::memory_order_release);
+        impl->api_bind_host.clear();
+        impl->api_key_active.clear();
     }
 
+    const bool loopback_only = (bind_host == kLocalApiLoopbackHost);
     common_params http_params;
+    http_params.hostname = bind_host;
     http_params.port = port;
     http_params.ui = false;
-    http_params.n_threads_http = 2;
+    http_params.n_threads_http = loopback_only ? 2 : 4;
     if (impl->params.n_ctx > kUltraLongStreamingCtxThreshold) {
         // Long prompts up to 1M tokens (~4-6 MB JSON payload + multi-minute prefill)
         // need generous read/write timeouts on loopback HTTP.
@@ -2561,7 +2577,7 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     auto routes = std::make_unique<server_routes>(impl->params, *impl->server);
     routes->update_meta(*impl->server);
     auto http = std::make_unique<server_http_context>();
-    if (!http->init(http_params, /*loopback_only=*/true)) return 0;
+    if (!http->init(http_params, /*loopback_only=*/loopback_only, /*mobile_embedded=*/true)) return 0;
 
     auto wrap_handler = [this](const server_http_context::handler_t & handler) -> server_http_context::handler_t {
         return [this, handler](const server_http_req & req) -> server_http_res_ptr {
@@ -2660,9 +2676,14 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     const int bound_port = http->port;
     impl->api_routes = std::move(routes);
     impl->api_http = std::move(http);
+    impl->api_bind_host = bind_host;
+    impl->api_key_active = api_key;
     impl->api_port.store(bound_port, std::memory_order_release);
-    LOGi("MoE runtime: local OpenAI API listening on http://127.0.0.1:%d/v1 (thinking=%d)",
+    LOGi("MoE runtime: local OpenAI API listening on http://%s:%d/v1 (lan=%d, auth=%d, thinking=%d)",
+         bind_host.c_str(),
          bound_port,
+         loopback_only ? 0 : 1,
+         api_key.empty() ? 0 : 1,
          (template_supports_thinking && impl->thinking.load(std::memory_order_acquire)) ? 1 : 0);
     return bound_port;
 }
@@ -2671,17 +2692,27 @@ int MoeRuntime::localApiPort() const {
     return impl->api_port.load(std::memory_order_acquire);
 }
 
+std::string MoeRuntime::localApiBindHost() const {
+    std::lock_guard<std::mutex> lock(impl->api_mutex);
+    return impl->api_http ? impl->api_bind_host : std::string();
+}
+
 void MoeRuntime::stopLocalApi() {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     if (!impl->api_http) {
         impl->api_port.store(0, std::memory_order_release);
+        impl->api_bind_host.clear();
+        impl->api_key_active.clear();
         return;
     }
-    LOGi("MoE runtime: stopping local OpenAI API on port %d", impl->api_http->port);
+    LOGi("MoE runtime: stopping local OpenAI API on %s:%d",
+         impl->api_bind_host.c_str(), impl->api_http->port);
     impl->api_http->stop();
     if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
     impl->api_http.reset();
     impl->api_routes.reset();
+    impl->api_bind_host.clear();
+    impl->api_key_active.clear();
     impl->api_port.store(0, std::memory_order_release);
 }
 

@@ -37,6 +37,7 @@ object ModelPrefsStore {
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_LOCAL_API_PORT = "local_api_port"
+    const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
 
     // Text-to-image generation defaults. Kept in prefs (not per-model) so a
     // MOSS fp16 <-> q4 switch keeps the user's size/step choices; the step
@@ -98,6 +99,8 @@ object ModelPrefsStore {
     const val MIN_LOCAL_API_PORT = 1024
     const val MAX_LOCAL_API_PORT = 65535
     const val DEFAULT_LOCAL_API_PORT = 8080
+    const val LOCAL_API_BIND_LOOPBACK = "127.0.0.1"
+    const val LOCAL_API_BIND_LAN = "0.0.0.0"
 
     const val DEFAULT_KV_SNAPSHOT_MAX_BYTES = 2560L * 1024L * 1024L // 2.5 GiB
     const val DEFAULT_KV_SNAPSHOT_MAX_ENTRIES = 8
@@ -753,4 +756,20 @@ object ModelPrefsStore {
         preferences.edit().putInt(KEY_LOCAL_API_PORT, port).apply()
         return true
     }
+
+    /** Opt-in LAN binding for the Local API server. Strictly defaults to false (127.0.0.1 only). */
+    fun isLocalApiLanEnabled(context: Context): Boolean = isLocalApiLanEnabled(prefs(context))
+
+    internal fun isLocalApiLanEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_LOCAL_API_LAN_ENABLED, false)
+
+    fun setLocalApiLanEnabled(context: Context, enabled: Boolean) =
+        setLocalApiLanEnabled(prefs(context), enabled)
+
+    internal fun setLocalApiLanEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_LOCAL_API_LAN_ENABLED, enabled).apply()
+    }
+
+    fun localApiBindHost(lanEnabled: Boolean): String =
+        if (lanEnabled) LOCAL_API_BIND_LAN else LOCAL_API_BIND_LOOPBACK
 }

@@ -84,14 +84,15 @@ struct gcp_params {
     }
 };
 
-bool server_http_context::init(const common_params & params, bool loopback_only) {
+bool server_http_context::init(const common_params & params, bool loopback_only, bool mobile_embedded) {
     const gcp_params gcp;
+    const bool embedded = loopback_only || mobile_embedded;
 
     path_prefix = params.api_prefix;
     port = params.port;
     hostname = loopback_only ? "127.0.0.1" : params.hostname;
 
-    if (gcp.enabled && !loopback_only) {
+    if (gcp.enabled && !embedded) {
         SRV_INF("Google Cloud Platform compat: health route = %s, predict route = %s, port = %d\n", gcp.path_health.c_str(), gcp.path_predict.c_str(), gcp.port);
 
         if (port != gcp.port) {
@@ -160,7 +161,7 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
-    if (loopback_only) {
+    if (embedded) {
         // Avoid idle HTTP/1.1 keep-alive sockets delaying stop() + join() on mobile.
         srv->set_keep_alive_max_count(1);
     }
@@ -175,11 +176,11 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         }
     });
 
-    if (!loopback_only && params.api_keys.size() == 1) {
+    if (!embedded && params.api_keys.size() == 1) {
         const auto key = params.api_keys[0];
         const std::string substr = key.substr(std::max(static_cast<int>(key.length() - 4), 0));
         SRV_INF("api_keys: ****%s\n", substr.c_str());
-    } else if (!loopback_only && params.api_keys.size() > 1) {
+    } else if (!embedded && params.api_keys.size() > 1) {
         SRV_INF("api_keys: %zu keys loaded\n", params.api_keys.size());
     }
 
@@ -187,7 +188,7 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
     // Middlewares
     //
 
-    auto middleware_validate_api_key = [api_keys = params.api_keys, loopback_only](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [api_keys = params.api_keys, embedded](const httplib::Request & req, httplib::Response & res) {
         static const std::unordered_set<std::string> public_endpoints = {
             "/health",
             "/v1/health",
@@ -205,7 +206,7 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         }
 
         // If path is public or static file, skip validation
-        if (loopback_only ? req.path == "/health" : public_endpoints.find(req.path) != public_endpoints.end()) {
+        if (embedded ? req.path == "/health" : public_endpoints.find(req.path) != public_endpoints.end()) {
             return true;
         }
 
@@ -325,11 +326,11 @@ bool server_http_context::init(const common_params & params, bool loopback_only)
         n_threads_http = std::max(params.n_parallel + 4, static_cast<int32_t>(std::thread::hardware_concurrency() - 1));
     }
     SRV_INF("using %d threads for HTTP server\n", n_threads_http);
-    srv->new_task_queue = [n_threads_http, loopback_only] {
+    srv->new_task_queue = [n_threads_http, embedded] {
         // spawn n_threads_http fixed thread (always alive), while allow up to 1024 max possible additional threads
         // when n_threads_http is used, server will create new "dynamic" threads that will be destroyed after processing each request
         // ref: https://github.com/yhirose/cpp-httplib/pull/2368
-        const auto max_threads = static_cast<size_t>(n_threads_http + (loopback_only ? 0 : 1024));
+        const auto max_threads = static_cast<size_t>(n_threads_http + (embedded ? 0 : 1024));
         return new httplib::ThreadPool(n_threads_http, max_threads);
     };
 
