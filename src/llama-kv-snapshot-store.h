@@ -165,8 +165,10 @@ private:
 
     static bool        is_valid_hex_key(const std::string & key);
     static std::string snapshot_filename_for_key(const std::string & key);
+    static std::string stage_filename_for_key(const std::string & key);
 
     bool resolve_safe_child_locked(const std::string & filename, std::string & out_path) const;
+    bool prepare_safe_tmp_path_locked(const std::string & full_path) const;
     bool verify_regular_contained_file_locked(const std::string & full_path, uint64_t * out_size) const;
 
     uint64_t next_timestamp_ms_locked();

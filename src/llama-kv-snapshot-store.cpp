@@ -120,6 +120,12 @@ struct sha256_ctx {
         update_u32((uint32_t) (v >> 32));
     }
 
+    void update_f32_bits(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(uint32_t));
+        update_u32(bits);
+    }
+
     void update_str(const std::string & s) {
         update_u64((uint64_t) s.size());
         if (!s.empty()) {
@@ -214,6 +220,30 @@ bool has_suffix(const std::string & s, const char * suffix) {
     return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
 }
 
+uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    const uint64_t hi = (std::numeric_limits<uint64_t>::max)();
+    return (a > hi - b) ? hi : (a + b);
+}
+
+std::string strip_trailing_slashes(const std::string & dir) {
+    std::string out = dir;
+    while (out.size() > 1u &&
+           (out.back() == '/'
+#if defined(_WIN32)
+            || out.back() == '\\'
+#endif
+           )) {
+#if defined(_WIN32)
+        // Preserve Windows drive roots such as "C:\" or "C:/"
+        if (out.size() == 3u && out[1] == ':') {
+            break;
+        }
+#endif
+        out.pop_back();
+    }
+    return out;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -235,6 +265,10 @@ bool llama_kv_snapshot_store::is_valid_hex_key(const std::string & key) {
 
 std::string llama_kv_snapshot_store::snapshot_filename_for_key(const std::string & key) {
     return "snap_" + key + ".bin";
+}
+
+std::string llama_kv_snapshot_store::stage_filename_for_key(const std::string & key) {
+    return "snap_" + key + ".stage.tmp";
 }
 
 llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
@@ -278,12 +312,16 @@ llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
         h.update_u32(hparams.ssm_d_inner);
         h.update_u32(hparams.ssm_d_conv);
         h.update_u32(cparams.n_ctx_seq);
-
-        uint32_t rfb_bits = 0, rfs_bits = 0;
-        std::memcpy(&rfb_bits, &cparams.rope_freq_base, sizeof(uint32_t));
-        std::memcpy(&rfs_bits, &cparams.rope_freq_scale, sizeof(uint32_t));
-        h.update_u32(rfb_bits);
-        h.update_u32(rfs_bits);
+        h.update_u32(cparams.flash_attn ? 1u : 0u);
+        h.update_u32(cparams.kv_unified ? 1u : 0u);
+        h.update_u32((uint32_t) hparams.rope_scaling_type_train);
+        h.update_u32(cparams.n_ctx_orig_yarn);
+        h.update_f32_bits(cparams.rope_freq_base);
+        h.update_f32_bits(cparams.rope_freq_scale);
+        h.update_f32_bits(cparams.yarn_ext_factor);
+        h.update_f32_bits(cparams.yarn_attn_factor);
+        h.update_f32_bits(cparams.yarn_beta_fast);
+        h.update_f32_bits(cparams.yarn_beta_slow);
     }
 
     spec.model_fingerprint = h.finish_hex();
@@ -342,7 +380,13 @@ bool llama_kv_snapshot_store::resolve_safe_child_locked(const std::string & file
         has_suffix(filename, ".bin")) {
         is_snap = is_valid_hex_key(filename.substr(5, 64));
     }
-    if (!is_index && !is_snap) {
+    bool is_stage = false;
+    if (filename.size() == 5u + 64u + 10u &&
+        filename.compare(0, 5, "snap_") == 0 &&
+        has_suffix(filename, ".stage.tmp")) {
+        is_stage = is_valid_hex_key(filename.substr(5, 64));
+    }
+    if (!is_index && !is_snap && !is_stage) {
         return false;
     }
 
@@ -365,6 +409,32 @@ bool llama_kv_snapshot_store::resolve_safe_child_locked(const std::string & file
     }
 
     out_path = candidate.string();
+    return true;
+}
+
+bool llama_kv_snapshot_store::prepare_safe_tmp_path_locked(const std::string & full_path) const {
+    if (!open_ || canonical_root_.empty() || full_path.empty()) {
+        return false;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(full_path);
+
+    const fs::path parent_canon = fs::canonical(p.parent_path(), ec);
+    if (ec || parent_canon != fs::path(canonical_root_)) {
+        return false;
+    }
+
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (!ec && fs::exists(st)) {
+        if (fs::is_symlink(st) || !fs::is_regular_file(st)) {
+            return false;
+        }
+        fs::remove(p, ec);
+        if (ec) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -412,7 +482,10 @@ llama_kv_snapshot_store::llama_kv_snapshot_store(const llama_kv_snapshot_store_c
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path raw_dir(cfg.snapshot_dir);
+    // Strip trailing slashes before symlink_status() so POSIX lstat inspects the
+    // link itself rather than following a symlinked directory path.
+    const std::string clean_dir = strip_trailing_slashes(cfg.snapshot_dir);
+    const fs::path raw_dir(clean_dir);
 
     // Reject if the target path already exists as a symlink or non-directory.
     const fs::file_status pre_st = fs::symlink_status(raw_dir, ec);
@@ -577,7 +650,7 @@ bool llama_kv_snapshot_store::load_index_locked() {
             last_ts_ms_ = rec.last_used_epoch_ms;
         }
         if (entries_.find(rec.key) == entries_.end()) {
-            total_bytes_ += rec.size_bytes;
+            total_bytes_ = sat_add_u64(total_bytes_, rec.size_bytes);
             entries_.emplace(rec.key, std::move(rec));
         }
     }
@@ -821,82 +894,121 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         return false;
     }
 
-    std::string snap_path;
-    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path)) {
+    std::string snap_path, stage_path;
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
+        !resolve_safe_child_locked(stage_filename_for_key(key), stage_path)) {
         return false;
     }
 
-    // Estimate exact serialized file size before evicting anything.
+    // Guard against symlinked or non-regular staging / .tmp paths before any write.
+    const std::string stage_inner_tmp = stage_path + ".tmp";
+    const std::string snap_inner_tmp  = snap_path + ".tmp";
+    if (!prepare_safe_tmp_path_locked(stage_path) ||
+        !prepare_safe_tmp_path_locked(stage_inner_tmp) ||
+        !prepare_safe_tmp_path_locked(snap_inner_tmp)) {
+        LLAMA_LOG_ERROR("%s: unsafe staging/tmp path (symlink or non-regular) for key %s\n", __func__, key.c_str());
+        return false;
+    }
+
+    // Estimate serialized file size before writing.
     const size_t state_bytes = llama_state_seq_get_size(ctx, seq_id);
     if (state_bytes == 0) {
         LLAMA_LOG_WARN("%s: llama_state_seq_get_size returned 0 for seq %d\n", __func__, seq_id);
         return false;
     }
-    const uint64_t est_bytes = (uint64_t) state_bytes + 12ULL + (uint64_t) n_tokens * sizeof(llama_token);
+    const uint64_t tok_bytes = (uint64_t) n_tokens * sizeof(llama_token);
+    const uint64_t est_bytes = sat_add_u64((uint64_t) state_bytes, sat_add_u64(12ULL, tok_bytes));
     if (est_bytes > max_bytes_) {
         LLAMA_LOG_WARN("%s: snapshot size %.2f MiB exceeds store budget %.2f MiB (refusing without evicting)\n",
                        __func__, (double) est_bytes / (1024.0 * 1024.0), (double) max_bytes_ / (1024.0 * 1024.0));
         return false;
     }
 
-    // Account for an existing entry under the same key that will be overwritten.
-    const auto existing_it = entries_.find(key);
-    const uint64_t existing_bytes = (existing_it != entries_.end()) ? existing_it->second.size_bytes : 0;
-    const uint64_t max_other_bytes = max_bytes_ - est_bytes;
-    const size_t   max_other_entries = (existing_it != entries_.end()) ? max_entries_ : (max_entries_ - 1u);
+    auto cleanup_stage = [&]() {
+        std::error_code ec;
+        for (const std::string & tp : { stage_path, stage_inner_tmp }) {
+            const auto st = std::filesystem::symlink_status(tp, ec);
+            if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+                std::filesystem::remove(tp, ec);
+            }
+        }
+    };
 
-    // Temporarily exclude existing_bytes from budget math if overwriting the same key.
-    if (existing_bytes > 0) {
-        const uint64_t target_with_existing = max_other_bytes + existing_bytes;
+    // Write-before-evict: serialize to staging file first so any save failure or oversize
+    // payload leaves all existing cached entries 100% intact.
+    const size_t written = llama_state_seq_save_file(ctx, stage_path.c_str(), seq_id, tokens, n_tokens);
+    if (written == 0) {
+        LLAMA_LOG_ERROR("%s: llama_state_seq_save_file failed for key %s\n", __func__, key.c_str());
+        cleanup_stage();
+        return false;
+    }
+
+    uint64_t disk_size = 0;
+    if (!verify_regular_contained_file_locked(stage_path, &disk_size) || disk_size == 0) {
+        LLAMA_LOG_ERROR("%s: post-save staging validation failed for key %s\n", __func__, key.c_str());
+        cleanup_stage();
+        return false;
+    }
+
+    if (disk_size > max_bytes_) {
+        LLAMA_LOG_WARN("%s: actual snapshot size (%llu B) exceeded max_bytes (%llu B), refusing without evicting\n",
+                       __func__, (unsigned long long) disk_size, (unsigned long long) max_bytes_);
+        cleanup_stage();
+        return false;
+    }
+
+    // Now evict oldest LRU entries to fit exact disk_size (saturating math prevents UINT64_MAX wrap).
+    const auto existing_it = entries_.find(key);
+    const bool has_existing = (existing_it != entries_.end());
+    const uint64_t existing_bytes = has_existing ? existing_it->second.size_bytes : 0;
+    const uint64_t max_other_bytes = max_bytes_ - disk_size;
+    const size_t   max_other_entries = has_existing ? max_entries_ : (max_entries_ - 1u);
+
+    if (has_existing) {
+        const uint64_t target_with_existing = sat_add_u64(max_other_bytes, existing_bytes);
         evict_to_budget_locked(target_with_existing, max_other_entries, key);
     } else {
         evict_to_budget_locked(max_other_bytes, max_other_entries, "");
     }
 
-    // llama_state_seq_save_file writes atomically via <snap_path>.tmp + rename().
-    const size_t written = llama_state_seq_save_file(ctx, snap_path.c_str(), seq_id, tokens, n_tokens);
-    if (written == 0) {
-        LLAMA_LOG_ERROR("%s: llama_state_seq_save_file failed for key %s\n", __func__, key.c_str());
+    // Re-check destination path safety right before atomic commit.
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path)) {
+        cleanup_stage();
         persist_index_locked();
         return false;
     }
 
-    uint64_t disk_size = 0;
-    if (!verify_regular_contained_file_locked(snap_path, &disk_size) || disk_size == 0) {
-        LLAMA_LOG_ERROR("%s: post-save validation failed for key %s\n", __func__, key.c_str());
-        std::error_code ec;
-        std::filesystem::remove(snap_path, ec);
+    if (std::rename(stage_path.c_str(), snap_path.c_str()) != 0) {
+        LLAMA_LOG_ERROR("%s: failed to atomically commit staging snapshot for key %s\n", __func__, key.c_str());
+        cleanup_stage();
         persist_index_locked();
         return false;
     }
 
-    if (disk_size > max_bytes_) {
-        LLAMA_LOG_WARN("%s: actual snapshot size (%llu B) exceeded max_bytes (%llu B), removing\n",
-                       __func__, (unsigned long long) disk_size, (unsigned long long) max_bytes_);
-        std::error_code ec;
-        std::filesystem::remove(snap_path, ec);
-        if (existing_it != entries_.end()) {
-            remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
-        }
+    uint64_t committed_size = 0;
+    if (!verify_regular_contained_file_locked(snap_path, &committed_size) || committed_size != disk_size) {
+        LLAMA_LOG_ERROR("%s: post-commit validation failed for key %s\n", __func__, key.c_str());
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
         persist_index_locked();
         return false;
     }
 
     const uint64_t now_ms = next_timestamp_ms_locked();
-    if (existing_it != entries_.end()) {
-        if (total_bytes_ >= existing_it->second.size_bytes) {
-            total_bytes_ -= existing_it->second.size_bytes;
+    auto cur_it = entries_.find(key);
+    if (cur_it != entries_.end()) {
+        if (total_bytes_ >= cur_it->second.size_bytes) {
+            total_bytes_ -= cur_it->second.size_bytes;
         } else {
             total_bytes_ = 0;
         }
-        existing_it->second.spec_hash          = spec_hash;
-        existing_it->second.n_ctx              = spec.n_ctx;
-        existing_it->second.type_k             = spec.type_k;
-        existing_it->second.type_v             = spec.type_v;
-        existing_it->second.n_tokens           = (uint32_t) n_tokens;
-        existing_it->second.size_bytes         = disk_size;
-        existing_it->second.last_used_epoch_ms = now_ms;
-        total_bytes_ += disk_size;
+        cur_it->second.spec_hash          = spec_hash;
+        cur_it->second.n_ctx              = spec.n_ctx;
+        cur_it->second.type_k             = spec.type_k;
+        cur_it->second.type_v             = spec.type_v;
+        cur_it->second.n_tokens           = (uint32_t) n_tokens;
+        cur_it->second.size_bytes         = committed_size;
+        cur_it->second.last_used_epoch_ms = now_ms;
+        total_bytes_ = sat_add_u64(total_bytes_, committed_size);
     } else {
         entry_record rec;
         rec.key                = key;
@@ -905,14 +1017,13 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         rec.type_k             = spec.type_k;
         rec.type_v             = spec.type_v;
         rec.n_tokens           = (uint32_t) n_tokens;
-        rec.size_bytes         = disk_size;
+        rec.size_bytes         = committed_size;
         rec.created_epoch_ms   = now_ms;
         rec.last_used_epoch_ms = now_ms;
-        total_bytes_ += disk_size;
+        total_bytes_ = sat_add_u64(total_bytes_, committed_size);
         entries_.emplace(key, std::move(rec));
     }
 
-    // Re-enforce budget in case actual disk_size slightly exceeded est_bytes.
     evict_to_budget_locked(max_bytes_, max_entries_, key);
     persist_index_locked();
     saves_++;
@@ -921,7 +1032,7 @@ bool llama_kv_snapshot_store::save_session_snapshot(
         *out_key = key;
     }
     if (out_bytes != nullptr) {
-        *out_bytes = disk_size;
+        *out_bytes = committed_size;
     }
     return true;
 }
@@ -990,6 +1101,44 @@ bool llama_kv_snapshot_store::load_session_snapshot(
         return false;
     }
 
+    // Pre-validate snapshot header (magic, version, token count, and token payload) before
+    // invoking llama_state_seq_load_file so on-disk corruption is removed while transient
+    // runtime load failures (e.g. OOM or context-full) do not destroy healthy snapshots.
+    {
+        const uint64_t hdr_bytes = 12ULL + (uint64_t) rec.n_tokens * sizeof(llama_token);
+        bool header_ok = (disk_size >= hdr_bytes);
+        if (header_ok) {
+            std::ifstream hf(snap_path, std::ios::binary);
+            uint8_t hdr[12] = { 0 };
+            if (!hf || !hf.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+                header_ok = false;
+            } else {
+                size_t hoff = 0;
+                uint32_t magic = 0, ver = 0, tok_cnt = 0;
+                read_u32(hdr, sizeof(hdr), hoff, magic);
+                read_u32(hdr, sizeof(hdr), hoff, ver);
+                read_u32(hdr, sizeof(hdr), hoff, tok_cnt);
+                if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
+                    header_ok = false;
+                } else if (expected_tokens != nullptr && tok_cnt > 0) {
+                    std::vector<llama_token> hdr_toks((size_t) tok_cnt);
+                    if (!hf.read(reinterpret_cast<char *>(hdr_toks.data()),
+                                 (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
+                        std::memcmp(hdr_toks.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
+                        header_ok = false;
+                    }
+                }
+            }
+        }
+        if (!header_ok) {
+            LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
+            remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+            persist_index_locked();
+            misses_++;
+            return false;
+        }
+    }
+
     std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
     size_t loaded_n_tokens = 0;
     const size_t nread = llama_state_seq_load_file(
@@ -998,14 +1147,17 @@ bool llama_kv_snapshot_store::load_session_snapshot(
             loaded_tokens.size(),
             &loaded_n_tokens);
 
-    bool ok = (nread > 0 && loaded_n_tokens == (size_t) rec.n_tokens);
-    if (ok && expected_tokens != nullptr && loaded_n_tokens > 0) {
-        ok = (std::memcmp(loaded_tokens.data(), expected_tokens, loaded_n_tokens * sizeof(llama_token)) == 0);
+    if (nread == 0 || loaded_n_tokens != (size_t) rec.n_tokens) {
+        LLAMA_LOG_WARN("%s: snapshot %s transient load failure (nread=%zu, loaded=%zu, expected=%u); keeping file intact\n",
+                       __func__, key.c_str(), nread, loaded_n_tokens, rec.n_tokens);
+        llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+        misses_++;
+        return false;
     }
 
-    if (!ok) {
-        LLAMA_LOG_WARN("%s: snapshot %s failed load or token validation (nread=%zu, loaded=%zu, expected=%u), removing\n",
-                       __func__, key.c_str(), nread, loaded_n_tokens, rec.n_tokens);
+    if (expected_tokens != nullptr && loaded_n_tokens > 0 &&
+        std::memcmp(loaded_tokens.data(), expected_tokens, loaded_n_tokens * sizeof(llama_token)) != 0) {
+        LLAMA_LOG_WARN("%s: snapshot %s token payload mismatch after load, removing\n", __func__, key.c_str());
         llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
         remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
         persist_index_locked();

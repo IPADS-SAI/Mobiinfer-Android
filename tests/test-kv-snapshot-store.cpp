@@ -540,6 +540,210 @@ static void test_safety_and_recovery(llama_model * model) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: Review regressions — trailing-slash symlink root, .tmp symlink
+//         rejection, UINT64_MAX budget overwrite, failed-save preserving
+//         existing entries, and flash_attn/kv_unified/YaRN fingerprint bits.
+// ---------------------------------------------------------------------------
+static void test_review_regressions(llama_model * model) {
+    std::printf("[Test 5] Review regressions (trailing-slash symlink, .tmp symlink, UINT64_MAX, write-before-evict, spec bits)...\n");
+    namespace fs = std::filesystem;
+
+    auto ctx = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+    CHECK(ctx != nullptr, "init regression ctx");
+    if (!ctx) return;
+
+    const auto p1 = make_prompt(32, 101);
+    const auto p2 = make_prompt(32, 202);
+    CHECK(decode_tokens(ctx.get(), p1, 0) == 0, "decode p1");
+    const auto spec = llama_kv_snapshot_store::make_spec(ctx.get(), "reg-model", GGML_TYPE_F16, GGML_TYPE_F16);
+
+    // 5a. flash_attn / kv_unified / YaRN differences produce distinct make_spec() fingerprints.
+    {
+        llama_context_params cp_no_fa = llama_context_default_params();
+        cp_no_fa.n_ctx           = 512;
+        cp_no_fa.n_batch         = 256;
+        cp_no_fa.n_ubatch        = 256;
+        cp_no_fa.n_seq_max       = 1;
+        cp_no_fa.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp_no_fa.type_k          = GGML_TYPE_F16;
+        cp_no_fa.type_v          = GGML_TYPE_F16;
+        cp_no_fa.kv_paged        = false;
+        llama_context_ptr ctx_no_fa(llama_init_from_model(model, cp_no_fa));
+        CHECK(ctx_no_fa != nullptr, "init no-FA ctx");
+        if (ctx_no_fa) {
+            const auto spec_no_fa = llama_kv_snapshot_store::make_spec(
+                    ctx_no_fa.get(), "reg-model", GGML_TYPE_F16, GGML_TYPE_F16);
+            CHECK(spec_no_fa.model_fingerprint != spec.model_fingerprint,
+                  "flash_attn toggle changes make_spec() fingerprint");
+        }
+
+        llama_context_params cp_yarn = llama_context_default_params();
+        cp_yarn.n_ctx           = 512;
+        cp_yarn.n_batch         = 256;
+        cp_yarn.n_ubatch        = 256;
+        cp_yarn.n_seq_max       = 1;
+        cp_yarn.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp_yarn.type_k          = GGML_TYPE_F16;
+        cp_yarn.type_v          = GGML_TYPE_F16;
+        cp_yarn.kv_paged        = false;
+        cp_yarn.yarn_ext_factor = 1.0f;
+        cp_yarn.yarn_orig_ctx   = 2048;
+        llama_context_ptr ctx_yarn(llama_init_from_model(model, cp_yarn));
+        CHECK(ctx_yarn != nullptr, "init YaRN ctx");
+        if (ctx_yarn) {
+            const auto spec_yarn = llama_kv_snapshot_store::make_spec(
+                    ctx_yarn.get(), "reg-model", GGML_TYPE_F16, GGML_TYPE_F16);
+            CHECK(spec_yarn.model_fingerprint != spec.model_fingerprint,
+                  "YaRN params change make_spec() fingerprint");
+        }
+    }
+
+    // 5b. UINT64_MAX budget overwrite must NOT wrap around and wipe other valid entries.
+    {
+        temp_dir_guard dir("u64max");
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = (std::numeric_limits<uint64_t>::max)();
+        cfg.max_entries  = 8;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.is_open(), "u64max store open");
+
+        std::string k1, k2;
+        CHECK(store.save_session_snapshot(ctx.get(), 0, p1.data(), p1.size(), spec, &k1), "u64max save k1");
+
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        CHECK(decode_tokens(ctx.get(), p2, 0) == 0, "u64max decode p2");
+        CHECK(store.save_session_snapshot(ctx.get(), 0, p2.data(), p2.size(), spec, &k2), "u64max save k2");
+
+        // Overwrite k1 under UINT64_MAX budget -> k2 MUST survive with 0 evictions!
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        CHECK(decode_tokens(ctx.get(), p1, 0) == 0, "u64max re-decode p1");
+        CHECK(store.save_session_snapshot(ctx.get(), 0, p1.data(), p1.size(), spec), "u64max overwrite k1");
+        CHECK(store.has_snapshot(k1, spec) && store.has_snapshot(k2, spec),
+              "u64max overwrite preserved both k1 and k2");
+        CHECK(store.stats().evictions == 0 && store.stats().entry_count == 2,
+              "u64max overwrite had 0 evictions (got %llu)", (unsigned long long) store.stats().evictions);
+    }
+
+    // 5c. Failed save (oversized or write error) preserves existing cached entries (write-before-evict).
+    {
+        temp_dir_guard dir("wbe");
+        // Measure size of a 32-token snapshot and set max_bytes to fit 32 tokens but reject 96 tokens.
+        uint64_t sz32 = 0;
+        {
+            llama_kv_snapshot_store_config cfg;
+            cfg.snapshot_dir = dir.path.string();
+            cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+            cfg.max_entries  = 1;
+            llama_kv_snapshot_store store(cfg);
+            CHECK(store.save_session_snapshot(ctx.get(), 0, p1.data(), p1.size(), spec, nullptr, &sz32), "wbe measure sz32");
+        }
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = sz32 + 1024u; // fits k1 (32 tok), rejects 96-tok snapshot
+        cfg.max_entries  = 1;            // tight 1-slot cap: evict-before-write would lose k1!
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.is_open(), "wbe store open");
+
+        std::string k1;
+        CHECK(store.save_session_snapshot(ctx.get(), 0, p1.data(), p1.size(), spec, &k1), "wbe save k1");
+
+        // 1) Oversized new snapshot must fail WITHOUT evicting k1.
+        const auto p_big = make_prompt(96, 303);
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        CHECK(decode_tokens(ctx.get(), p_big, 0) == 0, "wbe decode p_big");
+        CHECK(!store.save_session_snapshot(ctx.get(), 0, p_big.data(), p_big.size(), spec),
+              "wbe oversized p_big refused");
+        CHECK(store.has_snapshot(k1, spec) && store.stats().entry_count == 1 && store.stats().evictions == 0,
+              "wbe oversized save preserved k1 with 0 evictions");
+
+        // 2) Restore small 32-token state, make dir read-only so llama_state_seq_save_file fails mid-write,
+        //    and verify k1 is STILL preserved with 0 evictions.
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        CHECK(decode_tokens(ctx.get(), p2, 0) == 0, "wbe decode p2");
+#if !defined(_WIN32)
+        std::error_code ec;
+        fs::permissions(dir.path, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace, ec);
+        if (!ec) {
+            const bool write_ok = store.save_session_snapshot(ctx.get(), 0, p2.data(), p2.size(), spec);
+            fs::permissions(dir.path, fs::perms::owner_all, fs::perm_options::replace, ec);
+            if (!write_ok) {
+                CHECK(store.has_snapshot(k1, spec) && store.stats().entry_count == 1 && store.stats().evictions == 0,
+                      "wbe write-error failed save preserved k1 with 0 evictions");
+            }
+        }
+#endif
+    }
+
+#if !defined(_WIN32)
+    // 5d. Trailing-slash symlink root directory MUST be rejected.
+    {
+        temp_dir_guard dir("trail_sym");
+        temp_dir_guard target("trail_sym_target");
+        const fs::path sym_dir = dir.path / "link_root";
+        std::error_code ec;
+        fs::create_directory_symlink(target.path, sym_dir, ec);
+        if (!ec) {
+            llama_kv_snapshot_store_config cfg1;
+            cfg1.snapshot_dir = sym_dir.string() + "/";
+            llama_kv_snapshot_store store1(cfg1);
+            CHECK(!store1.is_open(), "trailing-slash symlink root rejected");
+
+            llama_kv_snapshot_store_config cfg2;
+            cfg2.snapshot_dir = sym_dir.string() + "///";
+            llama_kv_snapshot_store store2(cfg2);
+            CHECK(!store2.is_open(), "multi-trailing-slash symlink root rejected");
+        }
+    }
+
+    // 5e. Pre-planted .tmp symlinks (stage.tmp, stage.tmp.tmp, bin.tmp) MUST be rejected
+    //     without touching the external target or evicting existing entries.
+    {
+        temp_dir_guard dir("tmp_sym");
+        temp_dir_guard outside("tmp_sym_outside");
+        const fs::path target_file = outside.path / "sentinel.txt";
+        {
+            std::ofstream(target_file) << "DO_NOT_TOUCH";
+        }
+
+        llama_kv_snapshot_store_config cfg;
+        cfg.snapshot_dir = dir.path.string();
+        cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
+        cfg.max_entries  = 1;
+        llama_kv_snapshot_store store(cfg);
+        CHECK(store.is_open(), "tmp_sym store open");
+
+        std::string k1;
+        CHECK(store.save_session_snapshot(ctx.get(), 0, p1.data(), p1.size(), spec, &k1), "tmp_sym save k1");
+
+        const std::string k2_expected = llama_kv_snapshot_store::compute_key(spec, p2.data(), p2.size());
+        const std::vector<std::string> bad_names = {
+            "snap_" + k2_expected + ".stage.tmp",
+            "snap_" + k2_expected + ".stage.tmp.tmp",
+            "snap_" + k2_expected + ".bin.tmp",
+        };
+        for (const auto & bad : bad_names) {
+            const fs::path link_path = dir.path / bad;
+            std::error_code ec;
+            fs::create_symlink(target_file, link_path, ec);
+            if (!ec) {
+                CHECK(!store.save_session_snapshot(ctx.get(), 0, p2.data(), p2.size(), spec),
+                      "symlinked %s rejected on save", bad.c_str());
+                // Verify outside sentinel file untouched and k1 preserved!
+                std::ifstream rf(target_file);
+                std::string content;
+                std::getline(rf, content);
+                CHECK(content == "DO_NOT_TOUCH", "outside sentinel untouched for %s", bad.c_str());
+                CHECK(store.has_snapshot(k1, spec), "existing k1 preserved after %s symlink rejection", bad.c_str());
+                fs::remove(link_path, ec);
+            }
+        }
+    }
+#endif
+}
+
 int main() {
     llama_backend_init();
 
@@ -557,6 +761,7 @@ int main() {
         test_lru_eviction(model.get());
         test_fingerprint_mismatch(model.get());
         test_safety_and_recovery(model.get());
+        test_review_regressions(model.get());
     }
 
     llama_backend_free();
