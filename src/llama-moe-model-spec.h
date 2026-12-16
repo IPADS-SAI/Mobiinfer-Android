@@ -23,10 +23,39 @@ enum moe_expert_family_bit : uint8_t {
     MOE_EXPERT_FAMILY_BIT_GATE_UP = 1u << 3,
 };
 
-// Reject absolute paths, empty/dot filenames, and parent-directory traversal.
+// Reject empty paths, root/drive paths, backslashes, embedded NULs, trailing
+// or repeated slashes, and '.' / '..' segments.
 inline bool valid_shard_path(const std::filesystem::path & name) {
-    return !name.has_root_path() && name.has_filename() && name.filename() != "." &&
-           std::find(name.begin(), name.end(), std::filesystem::path("..")) == name.end();
+    const auto & raw = name.native();
+    if (raw.empty() || name.has_root_path() || name.has_root_name()) {
+        return false;
+    }
+    using char_t = std::filesystem::path::value_type;
+    size_t start = 0;
+    while (true) {
+        size_t sep = start;
+        while (sep < raw.size() && raw[sep] != (char_t) '/') {
+            if (raw[sep] == (char_t) '\0' || raw[sep] == (char_t) '\\') {
+                return false;
+            }
+            ++sep;
+        }
+        const size_t len = sep - start;
+        if (len == 0) {
+            return false; // leading, trailing, or repeated '/'
+        }
+        if (len == 1 && raw[start] == (char_t) '.') {
+            return false;
+        }
+        if (len == 2 && raw[start] == (char_t) '.' && raw[start + 1] == (char_t) '.') {
+            return false;
+        }
+        if (sep == raw.size()) {
+            break;
+        }
+        start = sep + 1;
+    }
+    return true;
 }
 
 struct moe_expert_family {
@@ -36,7 +65,7 @@ struct moe_expert_family {
     const char * name;
 };
 
-constexpr std::array<moe_expert_family, 4> expert_families = {{
+inline constexpr std::array<moe_expert_family, 4> expert_families = {{
 #define LLAMA_MOE_EXPERT_ROLE(role, key) \
     { moe_expert_role::MOE_EXPERT_ROLE_##key, MOE_EXPERT_FAMILY_BIT_##key, LLM_TENSOR_FFN_##key##_EXPS, "ffn_" #role "_exps" },
 #include "llama-moe-expert-roles.inc"
@@ -61,11 +90,11 @@ inline uint8_t routed_family_bit(const std::string & family) {
     return 0;
 }
 
-constexpr uint8_t moe_expert_family_split =
+inline constexpr uint8_t moe_expert_family_split =
     MOE_EXPERT_FAMILY_BIT_GATE | MOE_EXPERT_FAMILY_BIT_UP | MOE_EXPERT_FAMILY_BIT_DOWN;
-constexpr uint8_t moe_expert_family_fused =
+inline constexpr uint8_t moe_expert_family_fused =
     MOE_EXPERT_FAMILY_BIT_GATE_UP | MOE_EXPERT_FAMILY_BIT_DOWN;
-constexpr uint8_t moe_expert_family_no_gate =
+inline constexpr uint8_t moe_expert_family_no_gate =
     MOE_EXPERT_FAMILY_BIT_UP | MOE_EXPERT_FAMILY_BIT_DOWN;
 
 inline bool moe_expert_layout_valid(uint8_t families) {
@@ -224,7 +253,7 @@ inline std::pair<int64_t, int64_t> moe_expert_shape(uint8_t family_bit, const mo
 }
 
 inline size_t moe_expert_bytes_expected(ggml_type type, int64_t cols, int64_t rows) {
-    if (cols <= 0 || rows <= 0) {
+    if ((int) type < 0 || type >= GGML_TYPE_COUNT || cols <= 0 || rows <= 0) {
         return 0;
     }
     const int64_t block = ggml_blck_size(type);

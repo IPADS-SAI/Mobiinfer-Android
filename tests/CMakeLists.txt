@@ -457,6 +457,7 @@ target_include_directories(test-moe-model-spec PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 target_link_libraries(test-moe-model-spec PRIVATE ggml)
+target_compile_features(test-moe-model-spec PRIVATE cxx_std_17)
 llama_test(test-moe-model-spec)
 set_tests_properties(test-moe-model-spec PROPERTIES TIMEOUT 30)
 
@@ -467,6 +468,7 @@ target_include_directories(test-moe-compute PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include)
 target_link_libraries(test-moe-compute PRIVATE llama ggml)
+target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 

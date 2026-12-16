@@ -109,7 +109,7 @@ static void test_expert_family_layouts_and_packs() {
     EXPECT_TRUE(!moe_pack_is_compact_q3k(moe_pack_layout::MOE_PACK_LAYOUT_HEXAGON_TILED_Q3K_COMPACT_V1, GGML_TYPE_Q4_0));
     EXPECT_TRUE(!moe_pack_is_compact_q3k(moe_pack_layout::MOE_PACK_LAYOUT_HEXAGON_TILED_V1, GGML_TYPE_Q3_K));
 
-    // Shard path hygiene guards against traversal and rooted paths.
+    // Shard path hygiene guards against traversal, backslashes, NULs, and malformed segments.
     EXPECT_TRUE(valid_shard_path("layer_000.bin"));
     EXPECT_TRUE(valid_shard_path("shards/layer_000.bin"));
     EXPECT_TRUE(!valid_shard_path(""));
@@ -117,7 +117,18 @@ static void test_expert_family_layouts_and_packs() {
     EXPECT_TRUE(!valid_shard_path(".."));
     EXPECT_TRUE(!valid_shard_path("../layer_000.bin"));
     EXPECT_TRUE(!valid_shard_path("a/../layer_000.bin"));
+    EXPECT_TRUE(!valid_shard_path("./layer_000.bin"));
+    EXPECT_TRUE(!valid_shard_path("a/./b.bin"));
+    EXPECT_TRUE(!valid_shard_path("a//b.bin"));
+    EXPECT_TRUE(!valid_shard_path("shards/"));
     EXPECT_TRUE(!valid_shard_path("/etc/passwd"));
+    EXPECT_TRUE(!valid_shard_path("..\\..\\etc\\passwd"));
+    EXPECT_TRUE(!valid_shard_path("shards\\layer_000.bin"));
+    EXPECT_TRUE(!valid_shard_path(std::filesystem::path(std::string("a\0b.bin", 7))));
+
+    // Out-of-range ggml_type must return 0 safely without indexing ggml tables.
+    EXPECT_TRUE(moe_expert_bytes_expected(GGML_TYPE_COUNT, 2048, 512) == 0);
+    EXPECT_TRUE(moe_expert_bytes_expected((ggml_type) -1, 2048, 512) == 0);
 }
 
 static void test_execution_plan() {

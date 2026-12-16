@@ -319,6 +319,9 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
         entry.tensor_name = item.at("tensor_name").get<std::string>();
         entry.tensor_family = family;
         const auto filename = item.at("repacked_file").get<std::string>();
+        if (!llama_moe::valid_shard_path(filename)) {
+            throw std::runtime_error(format("invalid MoE experts shard path '%s'", filename.c_str()));
+        }
         entry.path = (manifest_dir / filename).string();
         entry.type = parse_type(item.at("quant_type").get<std::string>());
         entry.offset = item.at("repacked_offset").get<size_t>();

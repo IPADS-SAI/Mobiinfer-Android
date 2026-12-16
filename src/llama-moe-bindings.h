@@ -16,7 +16,7 @@ struct moe_expert_members {
     ggml_tensor * llama_moe_routed_views::* view;
 };
 
-constexpr std::array<moe_expert_members, llama_moe::expert_families.size()> expert_members = {{
+inline constexpr std::array<moe_expert_members, llama_moe::expert_families.size()> expert_members = {{
 #define LLAMA_MOE_EXPERT_ROLE(role, key) \
     { &llama_layer::ffn_##role##_exps, &llama_layer::ffn_##role##_exps_dec, &llama_moe_routed_views::role },
 #include "llama-moe-expert-roles.inc"
@@ -85,7 +85,9 @@ public:
     explicit moe_dynamic_dec_bindings(size_t n_layers) : views(n_layers) {}
 
     void publish(size_t il, const llama_moe_routed_views & view) noexcept {
-        views[il] = view;
+        if (il < views.size()) {
+            views[il] = view;
+        }
     }
 
     const llama_moe_routed_views * get(size_t il) const noexcept {

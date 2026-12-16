@@ -231,6 +231,9 @@ void test_family_publication_and_dynamic_bindings() {
     CHECK(bindings.get(0) == nullptr);
     bindings.publish(1, fused_view);
     CHECK(bindings.get(1) != nullptr);
+    // Out-of-bounds publish must be a safe no-op.
+    bindings.publish(99, fused_view);
+    CHECK(bindings.get(99) == nullptr);
     bindings.clear_all();
     CHECK(bindings.get(1) == nullptr);
 }
@@ -365,6 +368,34 @@ void test_manifest_compile_and_order() {
         shape_mismatch = true;
     }
     CHECK(shape_mismatch);
+
+    // Malicious repacked_file traversal paths must be rejected at manifest load time.
+    for (const char * bad_file : { "../escape.bin", "..\\\\escape.bin", "shards/", "a//b.bin" }) {
+        temp_dir_guard bad_tmp("test-moe-compute-badpath");
+        std::ofstream bad_out(bad_tmp.dir / "manifest.json");
+        bad_out << R"({
+            "schema_version": 1,
+            "experts_kind": "omni_moe_gguf",
+            "layout": "layer_major_expert",
+            "model": { "arch": "qwen4exp", "expert_count": 4, "expert_used_count": 2 },
+            "entries": [{
+                "layer": 0, "tensor_name": "blk.0.ffn_gate_exps.weight",
+                "tensor_family": "ffn_gate_exps", "repacked_file": ")" << bad_file << R"(",
+                "quant_type": "q4_0", "repacked_offset": 0,
+                "exact_byte_length": 2304, "bytes_per_expert": 576, "expert_stride": 1728
+            }]
+        })";
+        bad_out.close();
+
+        bool rejected = false;
+        try {
+            llama_moe_experts bad_experts(bad_tmp.dir.string().c_str());
+            (void) bad_experts;
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        CHECK(rejected);
+    }
 }
 
 } // namespace

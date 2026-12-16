@@ -72,8 +72,8 @@ inline moe_file_pos resolve_file_pos(
 }
 
 // Compute the byte offset of a tensor family record within a shard file from
-// its physical file position. Throws std::overflow_error on invalid inputs or
-// size_t overflow.
+// its physical file position. Throws std::invalid_argument on invalid inputs
+// or std::overflow_error on size_t overflow.
 inline size_t file_record_offset(
         moe_file_pos pos,
         size_t expert_stride,
