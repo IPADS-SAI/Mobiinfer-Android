@@ -1,0 +1,1262 @@
+#include "llama-kv-snapshot-store.h"
+
+#include "llama-context.h"
+#include "llama-impl.h"
+#include "llama-model.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <system_error>
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Self-contained FIPS 180-4 SHA-256 (zero external dependencies)
+// ---------------------------------------------------------------------------
+struct sha256_ctx {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  buf[64];
+    size_t   buflen;
+
+    sha256_ctx() {
+        reset();
+    }
+
+    void reset() {
+        state[0] = 0x6a09e667u;
+        state[1] = 0xbb67ae85u;
+        state[2] = 0x3c6ef372u;
+        state[3] = 0xa54ff53au;
+        state[4] = 0x510e527fu;
+        state[5] = 0x9b05688cu;
+        state[6] = 0x1f83d9abu;
+        state[7] = 0x5be0cd19u;
+        bitlen   = 0;
+        buflen   = 0;
+    }
+
+    static inline uint32_t rotr(uint32_t x, uint32_t n) {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void transform(const uint8_t block[64]) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t) block[i * 4 + 0] << 24) |
+                   ((uint32_t) block[i * 4 + 1] << 16) |
+                   ((uint32_t) block[i * 4 + 2] << 8)  |
+                   ((uint32_t) block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19)  ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t s1    = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch    = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + s1 + ch + K[i] + w[i];
+            const uint32_t s0    = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj   = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = s0 + maj;
+
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const void * data, size_t len) {
+        const uint8_t * p = static_cast<const uint8_t *>(data);
+        while (len > 0) {
+            const size_t take = std::min<size_t>(len, 64u - buflen);
+            std::memcpy(buf + buflen, p, take);
+            buflen += take;
+            p      += take;
+            len    -= take;
+            if (buflen == 64u) {
+                transform(buf);
+                bitlen += 512u;
+                buflen  = 0;
+            }
+        }
+    }
+
+    void update_u32(uint32_t v) {
+        uint8_t le[4] = {
+            (uint8_t) (v & 0xffu),
+            (uint8_t) ((v >> 8) & 0xffu),
+            (uint8_t) ((v >> 16) & 0xffu),
+            (uint8_t) ((v >> 24) & 0xffu),
+        };
+        update(le, sizeof(le));
+    }
+
+    void update_u64(uint64_t v) {
+        update_u32((uint32_t) (v & 0xffffffffu));
+        update_u32((uint32_t) (v >> 32));
+    }
+
+    void update_f32_bits(float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(uint32_t));
+        update_u32(bits);
+    }
+
+    void update_str(const std::string & s) {
+        update_u64((uint64_t) s.size());
+        if (!s.empty()) {
+            update(s.data(), s.size());
+        }
+    }
+
+    std::array<uint8_t, 32> finish() {
+        bitlen += (uint64_t) buflen * 8u;
+        buf[buflen++] = 0x80u;
+        if (buflen > 56u) {
+            std::memset(buf + buflen, 0, 64u - buflen);
+            transform(buf);
+            buflen = 0;
+        }
+        std::memset(buf + buflen, 0, 56u - buflen);
+        for (int i = 0; i < 8; ++i) {
+            buf[56 + i] = (uint8_t) ((bitlen >> (56 - i * 8)) & 0xffu);
+        }
+        transform(buf);
+
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4 + 0] = (uint8_t) ((state[i] >> 24) & 0xffu);
+            out[i * 4 + 1] = (uint8_t) ((state[i] >> 16) & 0xffu);
+            out[i * 4 + 2] = (uint8_t) ((state[i] >> 8)  & 0xffu);
+            out[i * 4 + 3] = (uint8_t) (state[i] & 0xffu);
+        }
+        return out;
+    }
+
+    std::string finish_hex() {
+        static constexpr char HEX[17] = "0123456789abcdef";
+        const auto digest = finish();
+        std::string hex(64u, '0');
+        for (size_t i = 0; i < 32u; ++i) {
+            hex[i * 2 + 0] = HEX[(digest[i] >> 4) & 0x0fu];
+            hex[i * 2 + 1] = HEX[digest[i] & 0x0fu];
+        }
+        return hex;
+    }
+};
+
+constexpr char     k_index_filename[]     = "index.bin";
+constexpr char     k_index_tmp_filename[] = "index.bin.tmp";
+constexpr char     k_index_magic[8]       = { 'M', 'K', 'V', 'S', 'I', 'D', 'X', '1' };
+constexpr uint32_t k_index_version        = 1u;
+constexpr uint32_t k_max_index_entries    = 4096u;
+constexpr uint32_t k_state_seq_magic      = 0x67677371u; // matches LLAMA_STATE_SEQ_MAGIC
+constexpr uint32_t k_state_seq_version    = 2u;          // matches LLAMA_STATE_SEQ_VERSION
+
+uint64_t wall_epoch_ms() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+void append_u32(std::vector<uint8_t> & buf, uint32_t v) {
+    buf.push_back((uint8_t) (v & 0xffu));
+    buf.push_back((uint8_t) ((v >> 8) & 0xffu));
+    buf.push_back((uint8_t) ((v >> 16) & 0xffu));
+    buf.push_back((uint8_t) ((v >> 24) & 0xffu));
+}
+
+void append_u64(std::vector<uint8_t> & buf, uint64_t v) {
+    append_u32(buf, (uint32_t) (v & 0xffffffffu));
+    append_u32(buf, (uint32_t) (v >> 32));
+}
+
+bool read_u32(const uint8_t * data, size_t len, size_t & off, uint32_t & out) {
+    if (off + 4u > len) {
+        return false;
+    }
+    out = ((uint32_t) data[off + 0])       |
+          ((uint32_t) data[off + 1] << 8)  |
+          ((uint32_t) data[off + 2] << 16) |
+          ((uint32_t) data[off + 3] << 24);
+    off += 4u;
+    return true;
+}
+
+bool read_u64(const uint8_t * data, size_t len, size_t & off, uint64_t & out) {
+    uint32_t lo = 0, hi = 0;
+    if (!read_u32(data, len, off, lo) || !read_u32(data, len, off, hi)) {
+        return false;
+    }
+    out = ((uint64_t) hi << 32) | (uint64_t) lo;
+    return true;
+}
+
+bool has_suffix(const std::string & s, const char * suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    const uint64_t hi = (std::numeric_limits<uint64_t>::max)();
+    return (a > hi - b) ? hi : (a + b);
+}
+
+std::string strip_trailing_slashes(const std::string & dir) {
+    std::string out = dir;
+    while (out.size() > 1u &&
+           (out.back() == '/'
+#if defined(_WIN32)
+            || out.back() == '\\'
+#endif
+           )) {
+#if defined(_WIN32)
+        // Preserve Windows drive roots such as "C:\" or "C:/"
+        if (out.size() == 3u && out[1] == ':') {
+            break;
+        }
+#endif
+        out.pop_back();
+    }
+    return out;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Static key / spec helpers
+// ---------------------------------------------------------------------------
+
+bool llama_kv_snapshot_store::is_valid_hex_key(const std::string & key) {
+    if (key.size() != 64u) {
+        return false;
+    }
+    for (char c : key) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string llama_kv_snapshot_store::snapshot_filename_for_key(const std::string & key) {
+    return "snap_" + key + ".bin";
+}
+
+std::string llama_kv_snapshot_store::stage_filename_for_key(const std::string & key) {
+    return "snap_" + key + ".stage.tmp";
+}
+
+llama_kv_snapshot_context_spec llama_kv_snapshot_store::make_spec(
+        const llama_context * ctx,
+        const std::string   & model_id,
+        ggml_type             type_k,
+        ggml_type             type_v) {
+    llama_kv_snapshot_context_spec spec;
+    spec.type_k     = type_k;
+    spec.type_v     = type_v;
+    spec.format_ver = 1u;
+
+    sha256_ctx h;
+    h.update("MOBI_KV_SNAP_MODEL_V1", 21);
+    h.update_str(model_id);
+
+    if (ctx != nullptr) {
+        const llama_model   & model   = ctx->get_model();
+        const llama_cparams & cparams = ctx->get_cparams();
+        const llama_hparams & hparams = model.hparams;
+
+        spec.n_ctx = ctx->n_ctx();
+
+        char desc[256] = { 0 };
+        llama_model_desc(&model, desc, sizeof(desc));
+
+        h.update_str(std::string(desc));
+        h.update_u32((uint32_t) model.arch);
+        h.update_u64(llama_model_n_params(&model));
+        h.update_u64(llama_model_size(&model));
+        h.update_u32(hparams.n_layer);
+        h.update_u32(hparams.n_embd);
+        h.update_u32(hparams.n_embd_head_k());
+        h.update_u32(hparams.n_embd_head_v());
+        h.update_u32(hparams.n_head());
+        h.update_u32(hparams.n_head_kv());
+        h.update_u32(hparams.indexer_top_k);
+        h.update_u32(hparams.indexer_n_head);
+        h.update_u32(hparams.indexer_head_size);
+        h.update_u32(hparams.ssm_d_state);
+        h.update_u32(hparams.ssm_d_inner);
+        h.update_u32(hparams.ssm_d_conv);
+        h.update_u32(cparams.n_ctx_seq);
+        h.update_u32(cparams.flash_attn ? 1u : 0u);
+        h.update_u32(cparams.kv_unified ? 1u : 0u);
+        h.update_u32((uint32_t) hparams.rope_scaling_type_train);
+        h.update_u32(cparams.n_ctx_orig_yarn);
+        h.update_f32_bits(cparams.rope_freq_base);
+        h.update_f32_bits(cparams.rope_freq_scale);
+        h.update_f32_bits(cparams.yarn_ext_factor);
+        h.update_f32_bits(cparams.yarn_attn_factor);
+        h.update_f32_bits(cparams.yarn_beta_fast);
+        h.update_f32_bits(cparams.yarn_beta_slow);
+    }
+
+    spec.model_fingerprint = h.finish_hex();
+    return spec;
+}
+
+std::string llama_kv_snapshot_store::compute_spec_hash(const llama_kv_snapshot_context_spec & spec) {
+    sha256_ctx h;
+    h.update("MOBI_KV_SNAP_SPEC_V1", 20);
+    h.update_u32(spec.format_ver);
+    h.update_u32(k_state_seq_magic);
+    h.update_u32(k_state_seq_version);
+    h.update_str(spec.model_fingerprint);
+    h.update_u32(spec.n_ctx);
+    h.update_u32((uint32_t) spec.type_k);
+    h.update_u32((uint32_t) spec.type_v);
+    return h.finish_hex();
+}
+
+std::string llama_kv_snapshot_store::compute_key(
+        const llama_kv_snapshot_context_spec & spec,
+        const llama_token                    * tokens,
+        size_t                                 n_tokens) {
+    sha256_ctx h;
+    h.update("MOBI_KV_SNAP_KEY_V1", 19);
+    h.update_str(compute_spec_hash(spec));
+    h.update_u64((uint64_t) n_tokens);
+    if (tokens != nullptr && n_tokens > 0) {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            h.update_u32((uint32_t) tokens[i]);
+        }
+    }
+    return h.finish_hex();
+}
+
+// ---------------------------------------------------------------------------
+// Path safety helpers (all std::filesystem calls pass std::error_code)
+// ---------------------------------------------------------------------------
+
+bool llama_kv_snapshot_store::resolve_safe_child_locked(const std::string & filename, std::string & out_path) const {
+    if (!open_ || canonical_root_.empty() || filename.empty()) {
+        return false;
+    }
+    if (filename.find('/') != std::string::npos ||
+        filename.find('\\') != std::string::npos ||
+        filename.find('\0') != std::string::npos ||
+        filename == "." || filename == ".." ||
+        filename.find("..") != std::string::npos) {
+        return false;
+    }
+
+    const bool is_index = (filename == k_index_filename || filename == k_index_tmp_filename);
+    bool is_snap = false;
+    if (filename.size() == 5u + 64u + 4u &&
+        filename.compare(0, 5, "snap_") == 0 &&
+        has_suffix(filename, ".bin")) {
+        is_snap = is_valid_hex_key(filename.substr(5, 64));
+    }
+    bool is_stage = false;
+    if (filename.size() == 5u + 64u + 10u &&
+        filename.compare(0, 5, "snap_") == 0 &&
+        has_suffix(filename, ".stage.tmp")) {
+        is_stage = is_valid_hex_key(filename.substr(5, 64));
+    }
+    if (!is_index && !is_snap && !is_stage) {
+        return false;
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path root(canonical_root_);
+    const fs::path candidate = root / filename;
+
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(candidate, ec);
+    if (!ec && fs::exists(st)) {
+        if (fs::is_symlink(st) || !fs::is_regular_file(st)) {
+            return false;
+        }
+    }
+
+    // Verify canonical parent matches canonical_root_ (no directory swap/escape).
+    const fs::path parent_canon = fs::canonical(candidate.parent_path(), ec);
+    if (ec || parent_canon != root) {
+        return false;
+    }
+
+    out_path = candidate.string();
+    return true;
+}
+
+bool llama_kv_snapshot_store::prepare_safe_tmp_path_locked(const std::string & full_path) const {
+    if (!open_ || canonical_root_.empty() || full_path.empty()) {
+        return false;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(full_path);
+
+    const fs::path parent_canon = fs::canonical(p.parent_path(), ec);
+    if (ec || parent_canon != fs::path(canonical_root_)) {
+        return false;
+    }
+
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (!ec && fs::exists(st)) {
+        if (fs::is_symlink(st) || !fs::is_regular_file(st)) {
+            return false;
+        }
+        fs::remove(p, ec);
+        if (ec) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_snapshot_store::verify_regular_contained_file_locked(const std::string & full_path, uint64_t * out_size) const {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(full_path);
+
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (ec || !fs::exists(st) || fs::is_symlink(st) || !fs::is_regular_file(st)) {
+        return false;
+    }
+
+    const fs::path canon = fs::canonical(p, ec);
+    if (ec || canon.parent_path() != fs::path(canonical_root_)) {
+        return false;
+    }
+
+    const uintmax_t sz = fs::file_size(canon, ec);
+    if (ec) {
+        return false;
+    }
+    if (out_size != nullptr) {
+        *out_size = (uint64_t) sz;
+    }
+    return true;
+}
+
+uint64_t llama_kv_snapshot_store::next_timestamp_ms_locked() {
+    const uint64_t now = wall_epoch_ms();
+    last_ts_ms_ = (now > last_ts_ms_) ? now : (last_ts_ms_ + 1u);
+    return last_ts_ms_;
+}
+
+// ---------------------------------------------------------------------------
+// Store lifecycle & index persistence
+// ---------------------------------------------------------------------------
+
+llama_kv_snapshot_store::llama_kv_snapshot_store(const llama_kv_snapshot_store_config & cfg)
+    : max_bytes_(cfg.max_bytes), max_entries_(cfg.max_entries) {
+    if (cfg.snapshot_dir.empty()) {
+        LLAMA_LOG_ERROR("%s: empty snapshot_dir\n", __func__);
+        return;
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    // Strip trailing slashes before symlink_status() so POSIX lstat inspects the
+    // link itself rather than following a symlinked directory path.
+    const std::string clean_dir = strip_trailing_slashes(cfg.snapshot_dir);
+    const fs::path raw_dir(clean_dir);
+
+    // Reject if the target path already exists as a symlink or non-directory.
+    const fs::file_status pre_st = fs::symlink_status(raw_dir, ec);
+    if (!ec && fs::exists(pre_st)) {
+        if (fs::is_symlink(pre_st) || !fs::is_directory(pre_st)) {
+            LLAMA_LOG_ERROR("%s: snapshot_dir '%s' is a symlink or non-directory\n", __func__, cfg.snapshot_dir.c_str());
+            return;
+        }
+    } else {
+        fs::create_directories(raw_dir, ec);
+        if (ec) {
+            LLAMA_LOG_ERROR("%s: failed to create snapshot_dir '%s': %s\n", __func__, cfg.snapshot_dir.c_str(), ec.message().c_str());
+            return;
+        }
+    }
+
+    // Re-check symlink status after creation and canonicalize.
+    const fs::file_status post_st = fs::symlink_status(raw_dir, ec);
+    if (ec || fs::is_symlink(post_st) || !fs::is_directory(post_st)) {
+        LLAMA_LOG_ERROR("%s: snapshot_dir '%s' failed post-create validation\n", __func__, cfg.snapshot_dir.c_str());
+        return;
+    }
+
+    const fs::path canon = fs::canonical(raw_dir, ec);
+    if (ec || canon.empty()) {
+        LLAMA_LOG_ERROR("%s: failed to canonicalize snapshot_dir '%s': %s\n", __func__, cfg.snapshot_dir.c_str(), ec.message().c_str());
+        return;
+    }
+
+    canonical_root_ = canon.string();
+    open_           = true;
+
+    load_index_locked();
+    sweep_orphans_locked();
+    evict_to_budget_locked(max_bytes_, max_entries_, "");
+    persist_index_locked();
+}
+
+bool llama_kv_snapshot_store::is_open() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return open_;
+}
+
+bool llama_kv_snapshot_store::load_index_locked() {
+    entries_.clear();
+    total_bytes_ = 0;
+
+    std::string idx_path;
+    if (!resolve_safe_child_locked(k_index_filename, idx_path)) {
+        return false;
+    }
+
+    uint64_t idx_size = 0;
+    if (!verify_regular_contained_file_locked(idx_path, &idx_size)) {
+        return false;
+    }
+
+    // Header: magic(8) + version(4) + count(4) + sha256(32) = 48 bytes minimum.
+    constexpr size_t k_hdr_size = 8u + 4u + 4u + 32u;
+    if (idx_size < k_hdr_size || idx_size > 16ULL * 1024ULL * 1024ULL) {
+        LLAMA_LOG_WARN("%s: corrupt index.bin size (%llu bytes), resetting index\n",
+                       __func__, (unsigned long long) idx_size);
+        std::error_code ec;
+        std::filesystem::remove(idx_path, ec);
+        return false;
+    }
+
+    std::vector<uint8_t> raw((size_t) idx_size);
+    {
+        std::ifstream f(idx_path, std::ios::binary);
+        if (!f || !f.read(reinterpret_cast<char *>(raw.data()), (std::streamsize) raw.size())) {
+            return false;
+        }
+    }
+
+    if (std::memcmp(raw.data(), k_index_magic, 8u) != 0) {
+        LLAMA_LOG_WARN("%s: invalid index.bin magic, resetting index\n", __func__);
+        std::error_code ec;
+        std::filesystem::remove(idx_path, ec);
+        return false;
+    }
+
+    size_t off = 8u;
+    uint32_t ver = 0, count = 0;
+    if (!read_u32(raw.data(), raw.size(), off, ver) ||
+        !read_u32(raw.data(), raw.size(), off, count) ||
+        ver != k_index_version || count > k_max_index_entries) {
+        LLAMA_LOG_WARN("%s: invalid index.bin header (ver=%u count=%u), resetting index\n", __func__, ver, count);
+        std::error_code ec;
+        std::filesystem::remove(idx_path, ec);
+        return false;
+    }
+
+    // Verify SHA-256 over [0..16) + [48..end).
+    sha256_ctx h;
+    h.update(raw.data(), 16u);
+    if (raw.size() > k_hdr_size) {
+        h.update(raw.data() + k_hdr_size, raw.size() - k_hdr_size);
+    }
+    const auto expected_digest = h.finish();
+    if (std::memcmp(expected_digest.data(), raw.data() + 16u, 32u) != 0) {
+        LLAMA_LOG_WARN("%s: index.bin SHA-256 mismatch, resetting index\n", __func__);
+        std::error_code ec;
+        std::filesystem::remove(idx_path, ec);
+        return false;
+    }
+
+    off = k_hdr_size;
+    // Each entry: key(64) + spec_hash(64) + n_ctx(4) + type_k(4) + type_v(4) + n_tokens(4)
+    //             + size_bytes(8) + created_ms(8) + last_used_ms(8) = 168 bytes.
+    constexpr size_t k_rec_size = 64u + 64u + 4u * 4u + 8u * 3u;
+    if (raw.size() != k_hdr_size + (size_t) count * k_rec_size) {
+        LLAMA_LOG_WARN("%s: index.bin truncated/trailing bytes, resetting index\n", __func__);
+        std::error_code ec;
+        std::filesystem::remove(idx_path, ec);
+        return false;
+    }
+
+    for (uint32_t i = 0; i < count; ++i) {
+        entry_record rec;
+        rec.key.assign(reinterpret_cast<const char *>(raw.data() + off), 64u);
+        off += 64u;
+        rec.spec_hash.assign(reinterpret_cast<const char *>(raw.data() + off), 64u);
+        off += 64u;
+
+        uint32_t tk = 0, tv = 0;
+        if (!read_u32(raw.data(), raw.size(), off, rec.n_ctx) ||
+            !read_u32(raw.data(), raw.size(), off, tk) ||
+            !read_u32(raw.data(), raw.size(), off, tv) ||
+            !read_u32(raw.data(), raw.size(), off, rec.n_tokens) ||
+            !read_u64(raw.data(), raw.size(), off, rec.size_bytes) ||
+            !read_u64(raw.data(), raw.size(), off, rec.created_epoch_ms) ||
+            !read_u64(raw.data(), raw.size(), off, rec.last_used_epoch_ms)) {
+            break;
+        }
+        rec.type_k = (ggml_type) tk;
+        rec.type_v = (ggml_type) tv;
+
+        if (!is_valid_hex_key(rec.key) || !is_valid_hex_key(rec.spec_hash) || rec.size_bytes == 0) {
+            corrupt_removed_++;
+            continue;
+        }
+
+        // Reconcile against disk: must be a regular contained non-symlink file matching exact byte size.
+        std::string snap_path;
+        uint64_t disk_size = 0;
+        if (!resolve_safe_child_locked(snapshot_filename_for_key(rec.key), snap_path) ||
+            !verify_regular_contained_file_locked(snap_path, &disk_size) ||
+            disk_size != rec.size_bytes) {
+            corrupt_removed_++;
+            if (!snap_path.empty()) {
+                std::error_code ec;
+                const auto st = std::filesystem::symlink_status(snap_path, ec);
+                if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+                    std::filesystem::remove(snap_path, ec);
+                }
+            }
+            continue;
+        }
+
+        if (rec.last_used_epoch_ms > last_ts_ms_) {
+            last_ts_ms_ = rec.last_used_epoch_ms;
+        }
+        if (entries_.find(rec.key) == entries_.end()) {
+            total_bytes_ = sat_add_u64(total_bytes_, rec.size_bytes);
+            entries_.emplace(rec.key, std::move(rec));
+        }
+    }
+
+    return true;
+}
+
+bool llama_kv_snapshot_store::persist_index_locked() const {
+    if (!open_) {
+        return false;
+    }
+    std::string tmp_path, final_path;
+    if (!resolve_safe_child_locked(k_index_tmp_filename, tmp_path) ||
+        !resolve_safe_child_locked(k_index_filename, final_path)) {
+        return false;
+    }
+
+    std::vector<const entry_record *> ordered;
+    ordered.reserve(entries_.size());
+    for (const auto & kv : entries_) {
+        ordered.push_back(&kv.second);
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const entry_record * a, const entry_record * b) {
+        if (a->last_used_epoch_ms != b->last_used_epoch_ms) {
+            return a->last_used_epoch_ms > b->last_used_epoch_ms;
+        }
+        return a->key < b->key;
+    });
+
+    std::vector<uint8_t> body;
+    body.reserve(ordered.size() * 168u);
+    for (const entry_record * rec : ordered) {
+        body.insert(body.end(), rec->key.begin(), rec->key.end());
+        body.insert(body.end(), rec->spec_hash.begin(), rec->spec_hash.end());
+        append_u32(body, rec->n_ctx);
+        append_u32(body, (uint32_t) rec->type_k);
+        append_u32(body, (uint32_t) rec->type_v);
+        append_u32(body, rec->n_tokens);
+        append_u64(body, rec->size_bytes);
+        append_u64(body, rec->created_epoch_ms);
+        append_u64(body, rec->last_used_epoch_ms);
+    }
+
+    std::vector<uint8_t> header;
+    header.reserve(48u);
+    header.insert(header.end(), k_index_magic, k_index_magic + 8u);
+    append_u32(header, k_index_version);
+    append_u32(header, (uint32_t) ordered.size());
+
+    sha256_ctx h;
+    h.update(header.data(), header.size());
+    if (!body.empty()) {
+        h.update(body.data(), body.size());
+    }
+    const auto digest = h.finish();
+    header.insert(header.end(), digest.begin(), digest.end());
+
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            return false;
+        }
+        f.write(reinterpret_cast<const char *>(header.data()), (std::streamsize) header.size());
+        if (!body.empty()) {
+            f.write(reinterpret_cast<const char *>(body.data()), (std::streamsize) body.size());
+        }
+        f.flush();
+        if (!f.good()) {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+
+    if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+
+    return true;
+}
+
+void llama_kv_snapshot_store::sweep_orphans_locked() {
+    if (!open_) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::directory_iterator it(canonical_root_, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        return;
+    }
+
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code entry_ec;
+        const fs::path p = it->path();
+        const fs::file_status st = fs::symlink_status(p, entry_ec);
+        if (entry_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) {
+            continue;
+        }
+        const std::string name = p.filename().string();
+        if (has_suffix(name, ".tmp")) {
+            fs::remove(p, entry_ec);
+            continue;
+        }
+        if (name.size() == 5u + 64u + 4u &&
+            name.compare(0, 5, "snap_") == 0 &&
+            has_suffix(name, ".bin")) {
+            const std::string key = name.substr(5, 64);
+            if (!is_valid_hex_key(key) || entries_.find(key) == entries_.end()) {
+                fs::remove(p, entry_ec);
+            }
+        }
+    }
+}
+
+void llama_kv_snapshot_store::remove_entry_and_file_locked(const std::string & key, bool count_as_corrupt) {
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        if (total_bytes_ >= it->second.size_bytes) {
+            total_bytes_ -= it->second.size_bytes;
+        } else {
+            total_bytes_ = 0;
+        }
+        entries_.erase(it);
+    }
+    if (count_as_corrupt) {
+        corrupt_removed_++;
+    }
+
+    std::string snap_path;
+    if (resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path)) {
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(snap_path, ec);
+        if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+            std::filesystem::remove(snap_path, ec);
+        }
+    }
+}
+
+size_t llama_kv_snapshot_store::evict_to_budget_locked(
+        uint64_t target_max_bytes,
+        size_t   target_max_entries,
+        const std::string & protected_key) {
+    if (total_bytes_ <= target_max_bytes && entries_.size() <= target_max_entries) {
+        return 0;
+    }
+
+    std::vector<const entry_record *> victims;
+    victims.reserve(entries_.size());
+    for (const auto & kv : entries_) {
+        if (!protected_key.empty() && kv.first == protected_key) {
+            continue;
+        }
+        victims.push_back(&kv.second);
+    }
+
+    // Oldest last_used_epoch_ms first (strict LRU), deterministic tie-break on created_epoch_ms & key.
+    std::sort(victims.begin(), victims.end(), [](const entry_record * a, const entry_record * b) {
+        if (a->last_used_epoch_ms != b->last_used_epoch_ms) {
+            return a->last_used_epoch_ms < b->last_used_epoch_ms;
+        }
+        if (a->created_epoch_ms != b->created_epoch_ms) {
+            return a->created_epoch_ms < b->created_epoch_ms;
+        }
+        return a->key < b->key;
+    });
+
+    size_t evicted = 0;
+    for (const entry_record * v : victims) {
+        if (total_bytes_ <= target_max_bytes && entries_.size() <= target_max_entries) {
+            break;
+        }
+        const std::string vkey = v->key;
+        remove_entry_and_file_locked(vkey, /*count_as_corrupt=*/false);
+        evictions_++;
+        evicted++;
+    }
+    return evicted;
+}
+
+// ---------------------------------------------------------------------------
+// Public operations
+// ---------------------------------------------------------------------------
+
+bool llama_kv_snapshot_store::has_snapshot(
+        const std::string                    & key,
+        const llama_kv_snapshot_context_spec & spec) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_ || !is_valid_hex_key(key)) {
+        return false;
+    }
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        return false;
+    }
+    const entry_record & rec = it->second;
+    if (rec.spec_hash != compute_spec_hash(spec) ||
+        rec.n_ctx     != spec.n_ctx ||
+        rec.type_k    != spec.type_k ||
+        rec.type_v    != spec.type_v) {
+        return false;
+    }
+    std::string snap_path;
+    uint64_t disk_size = 0;
+    return resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) &&
+           verify_regular_contained_file_locked(snap_path, &disk_size) &&
+           disk_size == rec.size_bytes;
+}
+
+bool llama_kv_snapshot_store::save_session_snapshot(
+        llama_context                        * ctx,
+        llama_seq_id                           seq_id,
+        const llama_token                    * tokens,
+        size_t                                 n_tokens,
+        const llama_kv_snapshot_context_spec & spec,
+        std::string                          * out_key,
+        uint64_t                             * out_bytes) {
+    if (ctx == nullptr || (n_tokens > 0 && tokens == nullptr) || spec.model_fingerprint.empty() || spec.n_ctx == 0) {
+        return false;
+    }
+    if (n_tokens > (size_t) (std::numeric_limits<uint32_t>::max)()) {
+        return false;
+    }
+    if (ctx->n_ctx() != spec.n_ctx) {
+        LLAMA_LOG_WARN("%s: spec n_ctx (%u) != context n_ctx (%u)\n", __func__, spec.n_ctx, ctx->n_ctx());
+        return false;
+    }
+    if (!llama_context_kv_ensure_resident(ctx)) {
+        LLAMA_LOG_WARN("%s: failed to ensure resident KV before snapshot save\n", __func__);
+        return false;
+    }
+
+    const std::string spec_hash = compute_spec_hash(spec);
+    const std::string key       = compute_key(spec, tokens, n_tokens);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_ || max_bytes_ == 0 || max_entries_ == 0) {
+        return false;
+    }
+
+    std::string snap_path, stage_path;
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
+        !resolve_safe_child_locked(stage_filename_for_key(key), stage_path)) {
+        return false;
+    }
+
+    // Guard against symlinked or non-regular staging / .tmp paths before any write.
+    const std::string stage_inner_tmp = stage_path + ".tmp";
+    const std::string snap_inner_tmp  = snap_path + ".tmp";
+    if (!prepare_safe_tmp_path_locked(stage_path) ||
+        !prepare_safe_tmp_path_locked(stage_inner_tmp) ||
+        !prepare_safe_tmp_path_locked(snap_inner_tmp)) {
+        LLAMA_LOG_ERROR("%s: unsafe staging/tmp path (symlink or non-regular) for key %s\n", __func__, key.c_str());
+        return false;
+    }
+
+    // Estimate serialized file size before writing.
+    const size_t state_bytes = llama_state_seq_get_size(ctx, seq_id);
+    if (state_bytes == 0) {
+        LLAMA_LOG_WARN("%s: llama_state_seq_get_size returned 0 for seq %d\n", __func__, seq_id);
+        return false;
+    }
+    const uint64_t tok_bytes = (uint64_t) n_tokens * sizeof(llama_token);
+    const uint64_t est_bytes = sat_add_u64((uint64_t) state_bytes, sat_add_u64(12ULL, tok_bytes));
+    if (est_bytes > max_bytes_) {
+        LLAMA_LOG_WARN("%s: snapshot size %.2f MiB exceeds store budget %.2f MiB (refusing without evicting)\n",
+                       __func__, (double) est_bytes / (1024.0 * 1024.0), (double) max_bytes_ / (1024.0 * 1024.0));
+        return false;
+    }
+
+    auto cleanup_stage = [&]() {
+        std::error_code ec;
+        for (const std::string & tp : { stage_path, stage_inner_tmp }) {
+            const auto st = std::filesystem::symlink_status(tp, ec);
+            if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+                std::filesystem::remove(tp, ec);
+            }
+        }
+    };
+
+    // Write-before-evict: serialize to staging file first so any save failure or oversize
+    // payload leaves all existing cached entries 100% intact.
+    const size_t written = llama_state_seq_save_file(ctx, stage_path.c_str(), seq_id, tokens, n_tokens);
+    if (written == 0) {
+        LLAMA_LOG_ERROR("%s: llama_state_seq_save_file failed for key %s\n", __func__, key.c_str());
+        cleanup_stage();
+        return false;
+    }
+
+    uint64_t disk_size = 0;
+    if (!verify_regular_contained_file_locked(stage_path, &disk_size) || disk_size == 0) {
+        LLAMA_LOG_ERROR("%s: post-save staging validation failed for key %s\n", __func__, key.c_str());
+        cleanup_stage();
+        return false;
+    }
+
+    if (disk_size > max_bytes_) {
+        LLAMA_LOG_WARN("%s: actual snapshot size (%llu B) exceeded max_bytes (%llu B), refusing without evicting\n",
+                       __func__, (unsigned long long) disk_size, (unsigned long long) max_bytes_);
+        cleanup_stage();
+        return false;
+    }
+
+    // Now evict oldest LRU entries to fit exact disk_size (saturating math prevents UINT64_MAX wrap).
+    const auto existing_it = entries_.find(key);
+    const bool has_existing = (existing_it != entries_.end());
+    const uint64_t existing_bytes = has_existing ? existing_it->second.size_bytes : 0;
+    const uint64_t max_other_bytes = max_bytes_ - disk_size;
+    const size_t   max_other_entries = has_existing ? max_entries_ : (max_entries_ - 1u);
+
+    if (has_existing) {
+        const uint64_t target_with_existing = sat_add_u64(max_other_bytes, existing_bytes);
+        evict_to_budget_locked(target_with_existing, max_other_entries, key);
+    } else {
+        evict_to_budget_locked(max_other_bytes, max_other_entries, "");
+    }
+
+    // Re-check destination path safety right before atomic commit.
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path)) {
+        cleanup_stage();
+        persist_index_locked();
+        return false;
+    }
+
+    if (std::rename(stage_path.c_str(), snap_path.c_str()) != 0) {
+        LLAMA_LOG_ERROR("%s: failed to atomically commit staging snapshot for key %s\n", __func__, key.c_str());
+        cleanup_stage();
+        persist_index_locked();
+        return false;
+    }
+
+    uint64_t committed_size = 0;
+    if (!verify_regular_contained_file_locked(snap_path, &committed_size) || committed_size != disk_size) {
+        LLAMA_LOG_ERROR("%s: post-commit validation failed for key %s\n", __func__, key.c_str());
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
+        persist_index_locked();
+        return false;
+    }
+
+    const uint64_t now_ms = next_timestamp_ms_locked();
+    auto cur_it = entries_.find(key);
+    if (cur_it != entries_.end()) {
+        if (total_bytes_ >= cur_it->second.size_bytes) {
+            total_bytes_ -= cur_it->second.size_bytes;
+        } else {
+            total_bytes_ = 0;
+        }
+        cur_it->second.spec_hash          = spec_hash;
+        cur_it->second.n_ctx              = spec.n_ctx;
+        cur_it->second.type_k             = spec.type_k;
+        cur_it->second.type_v             = spec.type_v;
+        cur_it->second.n_tokens           = (uint32_t) n_tokens;
+        cur_it->second.size_bytes         = committed_size;
+        cur_it->second.last_used_epoch_ms = now_ms;
+        total_bytes_ = sat_add_u64(total_bytes_, committed_size);
+    } else {
+        entry_record rec;
+        rec.key                = key;
+        rec.spec_hash          = spec_hash;
+        rec.n_ctx              = spec.n_ctx;
+        rec.type_k             = spec.type_k;
+        rec.type_v             = spec.type_v;
+        rec.n_tokens           = (uint32_t) n_tokens;
+        rec.size_bytes         = committed_size;
+        rec.created_epoch_ms   = now_ms;
+        rec.last_used_epoch_ms = now_ms;
+        total_bytes_ = sat_add_u64(total_bytes_, committed_size);
+        entries_.emplace(key, std::move(rec));
+    }
+
+    evict_to_budget_locked(max_bytes_, max_entries_, key);
+    persist_index_locked();
+    saves_++;
+
+    if (out_key != nullptr) {
+        *out_key = key;
+    }
+    if (out_bytes != nullptr) {
+        *out_bytes = committed_size;
+    }
+    return true;
+}
+
+bool llama_kv_snapshot_store::load_session_snapshot(
+        llama_context                        * ctx,
+        llama_seq_id                           seq_id,
+        const std::string                    & key,
+        const llama_kv_snapshot_context_spec & spec,
+        std::vector<llama_token>             * out_tokens,
+        const llama_token                    * expected_tokens,
+        size_t                                 expected_n_tokens) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_ || ctx == nullptr || !is_valid_hex_key(key) || spec.model_fingerprint.empty() || spec.n_ctx == 0) {
+        misses_++;
+        return false;
+    }
+    if (ctx->n_ctx() != spec.n_ctx) {
+        LLAMA_LOG_WARN("%s: spec n_ctx (%u) != context n_ctx (%u)\n", __func__, spec.n_ctx, ctx->n_ctx());
+        misses_++;
+        return false;
+    }
+
+    const auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        misses_++;
+        return false;
+    }
+
+    const entry_record rec = it->second;
+    const std::string want_spec_hash = compute_spec_hash(spec);
+    if (rec.spec_hash != want_spec_hash ||
+        rec.n_ctx     != spec.n_ctx ||
+        rec.type_k    != spec.type_k ||
+        rec.type_v    != spec.type_v) {
+        LLAMA_LOG_WARN("%s: snapshot %s spec mismatch (rejecting stale/incompatible snapshot)\n", __func__, key.c_str());
+        misses_++;
+        return false;
+    }
+
+    if (expected_tokens != nullptr) {
+        if (expected_n_tokens != (size_t) rec.n_tokens ||
+            compute_key(spec, expected_tokens, expected_n_tokens) != key) {
+            misses_++;
+            return false;
+        }
+    }
+
+    std::string snap_path;
+    uint64_t disk_size = 0;
+    if (!resolve_safe_child_locked(snapshot_filename_for_key(key), snap_path) ||
+        !verify_regular_contained_file_locked(snap_path, &disk_size)) {
+        LLAMA_LOG_WARN("%s: snapshot %s failed path/symlink containment check, removing entry\n", __func__, key.c_str());
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+        persist_index_locked();
+        misses_++;
+        return false;
+    }
+
+    if (disk_size != rec.size_bytes) {
+        LLAMA_LOG_WARN("%s: snapshot %s truncated/modified on disk (%llu != %llu), removing\n",
+                       __func__, key.c_str(), (unsigned long long) disk_size, (unsigned long long) rec.size_bytes);
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+        persist_index_locked();
+        misses_++;
+        return false;
+    }
+
+    // Pre-validate snapshot header (magic, version, token count, and token payload) before
+    // invoking llama_state_seq_load_file so on-disk corruption is removed while transient
+    // runtime load failures (e.g. OOM or context-full) do not destroy healthy snapshots.
+    {
+        const uint64_t hdr_bytes = 12ULL + (uint64_t) rec.n_tokens * sizeof(llama_token);
+        bool header_ok = (disk_size >= hdr_bytes);
+        if (header_ok) {
+            std::ifstream hf(snap_path, std::ios::binary);
+            uint8_t hdr[12] = { 0 };
+            if (!hf || !hf.read(reinterpret_cast<char *>(hdr), sizeof(hdr))) {
+                header_ok = false;
+            } else {
+                size_t hoff = 0;
+                uint32_t magic = 0, ver = 0, tok_cnt = 0;
+                read_u32(hdr, sizeof(hdr), hoff, magic);
+                read_u32(hdr, sizeof(hdr), hoff, ver);
+                read_u32(hdr, sizeof(hdr), hoff, tok_cnt);
+                if (magic != k_state_seq_magic || ver != k_state_seq_version || tok_cnt != rec.n_tokens) {
+                    header_ok = false;
+                } else if (expected_tokens != nullptr && tok_cnt > 0) {
+                    std::vector<llama_token> hdr_toks((size_t) tok_cnt);
+                    if (!hf.read(reinterpret_cast<char *>(hdr_toks.data()),
+                                 (std::streamsize) ((size_t) tok_cnt * sizeof(llama_token))) ||
+                        std::memcmp(hdr_toks.data(), expected_tokens, (size_t) tok_cnt * sizeof(llama_token)) != 0) {
+                        header_ok = false;
+                    }
+                }
+            }
+        }
+        if (!header_ok) {
+            LLAMA_LOG_WARN("%s: snapshot %s failed header integrity check, removing\n", __func__, key.c_str());
+            remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+            persist_index_locked();
+            misses_++;
+            return false;
+        }
+    }
+
+    std::vector<llama_token> loaded_tokens((size_t) rec.n_tokens);
+    size_t loaded_n_tokens = 0;
+    const size_t nread = llama_state_seq_load_file(
+            ctx, snap_path.c_str(), seq_id,
+            loaded_tokens.empty() ? nullptr : loaded_tokens.data(),
+            loaded_tokens.size(),
+            &loaded_n_tokens);
+
+    if (nread == 0 || loaded_n_tokens != (size_t) rec.n_tokens) {
+        LLAMA_LOG_WARN("%s: snapshot %s transient load failure (nread=%zu, loaded=%zu, expected=%u); keeping file intact\n",
+                       __func__, key.c_str(), nread, loaded_n_tokens, rec.n_tokens);
+        llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+        misses_++;
+        return false;
+    }
+
+    if (expected_tokens != nullptr && loaded_n_tokens > 0 &&
+        std::memcmp(loaded_tokens.data(), expected_tokens, loaded_n_tokens * sizeof(llama_token)) != 0) {
+        LLAMA_LOG_WARN("%s: snapshot %s token payload mismatch after load, removing\n", __func__, key.c_str());
+        llama_memory_seq_rm(llama_get_memory(ctx), seq_id, -1, -1);
+        remove_entry_and_file_locked(key, /*count_as_corrupt=*/true);
+        persist_index_locked();
+        misses_++;
+        return false;
+    }
+
+    it->second.last_used_epoch_ms = next_timestamp_ms_locked();
+    hits_++;
+    persist_index_locked();
+
+    if (out_tokens != nullptr) {
+        *out_tokens = std::move(loaded_tokens);
+    }
+    return true;
+}
+
+bool llama_kv_snapshot_store::remove_snapshot(const std::string & key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_ || !is_valid_hex_key(key)) {
+        return false;
+    }
+    if (entries_.find(key) == entries_.end()) {
+        return false;
+    }
+    remove_entry_and_file_locked(key, /*count_as_corrupt=*/false);
+    persist_index_locked();
+    return true;
+}
+
+size_t llama_kv_snapshot_store::evict_to_budget(uint64_t target_max_bytes, size_t target_max_entries) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_) {
+        return 0;
+    }
+    const uint64_t eff_bytes   = (target_max_bytes   == (std::numeric_limits<uint64_t>::max)()) ? max_bytes_   : target_max_bytes;
+    const size_t   eff_entries = (target_max_entries == (std::numeric_limits<size_t>::max)())   ? max_entries_ : target_max_entries;
+    const size_t evicted = evict_to_budget_locked(eff_bytes, eff_entries, "");
+    if (evicted > 0) {
+        persist_index_locked();
+    }
+    return evicted;
+}
+
+void llama_kv_snapshot_store::clear_all() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!open_) {
+        return;
+    }
+    std::vector<std::string> keys;
+    keys.reserve(entries_.size());
+    for (const auto & kv : entries_) {
+        keys.push_back(kv.first);
+    }
+    for (const auto & k : keys) {
+        remove_entry_and_file_locked(k, /*count_as_corrupt=*/false);
+    }
+    sweep_orphans_locked();
+    persist_index_locked();
+}
+
+llama_kv_snapshot_stats llama_kv_snapshot_store::stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    llama_kv_snapshot_stats st;
+    st.total_bytes     = total_bytes_;
+    st.max_bytes       = max_bytes_;
+    st.entry_count     = entries_.size();
+    st.max_entries     = max_entries_;
+    st.hits            = hits_;
+    st.misses          = misses_;
+    st.saves           = saves_;
+    st.evictions       = evictions_;
+    st.corrupt_removed = corrupt_removed_;
+    return st;
+}
+
+std::vector<llama_kv_snapshot_entry_info> llama_kv_snapshot_store::list_entries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<llama_kv_snapshot_entry_info> out;
+    out.reserve(entries_.size());
+    for (const auto & kv : entries_) {
+        const auto & r = kv.second;
+        llama_kv_snapshot_entry_info info;
+        info.key                = r.key;
+        info.spec_hash          = r.spec_hash;
+        info.n_ctx              = r.n_ctx;
+        info.type_k             = r.type_k;
+        info.type_v             = r.type_v;
+        info.n_tokens           = r.n_tokens;
+        info.size_bytes         = r.size_bytes;
+        info.created_epoch_ms   = r.created_epoch_ms;
+        info.last_used_epoch_ms = r.last_used_epoch_ms;
+        out.push_back(std::move(info));
+    }
+    std::sort(out.begin(), out.end(), [](const llama_kv_snapshot_entry_info & a, const llama_kv_snapshot_entry_info & b) {
+        if (a.last_used_epoch_ms != b.last_used_epoch_ms) {
+            return a.last_used_epoch_ms > b.last_used_epoch_ms;
+        }
+        return a.key < b.key;
+    });
+    return out;
+}
