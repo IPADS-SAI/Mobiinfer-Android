@@ -179,10 +179,13 @@ object ApkUpdater {
         } else {
             pm.getPackageArchiveInfo(apk.absolutePath, signerFlags()) ?: return null
         }
+        val currentSigner = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners?.singleOrNull()
+        } else {
+            null
+        }
         @Suppress("DEPRECATION")
-        val signer = info.signingInfo?.apkContentsSigners?.singleOrNull()
-            ?: info.signatures?.singleOrNull()
-            ?: return null
+        val signer = currentSigner ?: info.signatures?.singleOrNull() ?: return null
         return MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
     }
 
