@@ -121,6 +121,18 @@ void test_window_max_rows_hard_cap() {
     st.reset();
     CHECK(st.plan_k(cfg, /*caller=*/5, /*W=*/0, /*max_rows=*/1) == 5);
 
+    // W=96 (< 112 low-RAM guard) still engages hard window cap.
+    st.reset();
+    CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/96, /*max_rows=*/6) == 5);
+    CHECK(st.stats.n_win_clamps == 1);
+
+    // W >= 112 (mid/high window) bypasses window-cap throttling to keep full n_max=6.
+    for (int32_t w_hi : { 112, 120, 128, 160 }) {
+        st.reset();
+        CHECK(st.plan_k(cfg, /*caller=*/6, /*W=*/w_hi, /*max_rows=*/6) == 6);
+        CHECK(st.stats.n_win_clamps == 0);
+    }
+
     // win_cap_enabled=false disables hard window clamp.
     cfg.win_cap_enabled = false;
     st.reset();
@@ -242,6 +254,19 @@ void test_high_w_zero_regression() {
     }
     CHECK(st.stats.n_contractions == 0);
     CHECK(st.stats.n_high_hit_keeps >= 25);
+
+    // W=128 mid/high window with healthy 90% hit rate & moderate I/O wait (~18%):
+    // must keep full n_max=6 (tok=7) instead of contracting during cold R1 / split-screen.
+    st.reset();
+    for (int step = 0; step < 24; ++step) {
+        const int32_t k = st.plan_k(cfg, /*caller=*/6, /*W=*/128, /*max_rows=*/6);
+        CHECK_MSG(k == 6, "W=128 healthy hit must hold k=6, got " + std::to_string(k));
+        const auto obs = make_step_obs(k, std::min(k, prose_acc[step % 6]), 6.0f, 0.55f, 75.0f, 0.90f, 128, 6);
+        st.observe(cfg, obs, 6);
+    }
+    CHECK(st.stats.n_contractions == 0);
+    CHECK(st.stats.n_win_clamps == 0);
+    CHECK(st.stats.n_high_hit_keeps >= 20);
 }
 
 void test_hysteresis_and_sanitization() {

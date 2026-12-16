@@ -25,7 +25,8 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.noties.markwon.Markwon
 
 class ChatAdapter(
-    private val markwon: Markwon
+    private val markwon: Markwon,
+    private val streamingMarkwon: Markwon = markwon
 ) : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallback()) {
 
     companion object {
@@ -789,6 +790,10 @@ class ChatAdapter(
         private val tvPrefillStatus: TextView = itemView.findViewById(R.id.tv_prefill_status)
         private var thinkingExpanded = false
         private var streamingMinWidth = 0
+        private var lastRenderedDisplay: String? = null
+        private var lastRenderedWithTables = false
+        private var lastRenderedThinking: String? = null
+        private var lastRenderedThinkingWithTables = false
 
         fun bind(item: ChatMessage.AiMessage) {
             // A tool turn leaves the assistant bubble empty while the image is
@@ -863,6 +868,10 @@ class ChatAdapter(
          */
         fun showPending(waiting: Boolean) {
             itemView.visibility = View.VISIBLE
+            lastRenderedDisplay = null
+            lastRenderedWithTables = false
+            lastRenderedThinking = null
+            lastRenderedThinkingWithTables = false
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
@@ -907,6 +916,9 @@ class ChatAdapter(
                 if (isGenerating && raw.isEmpty() && tvStatus.visibility != View.VISIBLE) View.VISIBLE else View.GONE
             val parsed = parseThinkingBlock(raw, isGenerating)
 
+            val activeMarkwon = if (isGenerating) streamingMarkwon else markwon
+            val withTables = !isGenerating
+
             if (parsed.thinkingText != null) {
                 layoutThinking.visibility = View.VISIBLE
 
@@ -921,8 +933,12 @@ class ChatAdapter(
                 tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
                 dividerThinking.visibility = if (!parsed.isThinking) View.VISIBLE else View.GONE
 
-                markwon.setMarkdown(tvThinkingText,
-                    MarkdownEscape.normalizeResponseText(parsed.thinkingText))
+                val normalizedThinking = MarkdownEscape.normalizeResponseText(parsed.thinkingText)
+                if (normalizedThinking != lastRenderedThinking || withTables != lastRenderedThinkingWithTables) {
+                    lastRenderedThinking = normalizedThinking
+                    lastRenderedThinkingWithTables = withTables
+                    activeMarkwon.setMarkdown(tvThinkingText, normalizedThinking)
+                }
 
                 layoutThinkingHeader.setOnClickListener {
                     thinkingExpanded = !thinkingExpanded
@@ -930,14 +946,23 @@ class ChatAdapter(
                     tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
                 }
             } else {
+                lastRenderedThinking = null
+                lastRenderedThinkingWithTables = false
                 layoutThinking.visibility = View.GONE
             }
 
             val display = parsed.responseText
             if (display.isNotEmpty()) {
                 tvText.visibility = View.VISIBLE
-                markwon.setMarkdown(tvText, MarkdownEscape.normalizeResponseText(display))
+                val normalizedDisplay = MarkdownEscape.normalizeResponseText(display)
+                if (normalizedDisplay != lastRenderedDisplay || withTables != lastRenderedWithTables) {
+                    lastRenderedDisplay = normalizedDisplay
+                    lastRenderedWithTables = withTables
+                    activeMarkwon.setMarkdown(tvText, normalizedDisplay)
+                }
             } else {
+                lastRenderedDisplay = null
+                lastRenderedWithTables = false
                 tvText.visibility = View.GONE
             }
         }

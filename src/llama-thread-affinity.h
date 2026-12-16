@@ -91,8 +91,8 @@ inline bool llama_pin_non_prime_enabled() {
 }
 
 // Resolve background I/O worker nice priority from LLAMA_MOE_IO_NICE
-// (default +4 on Android, 0 on desktop Linux; clamped to [0, 19]).
-inline int llama_io_worker_nice_value(int default_android_nice = 4) {
+// (default 0; clamped to [0, 19]).
+inline int llama_io_worker_nice_value(int default_android_nice = 0) {
     const char * nice_env = std::getenv("LLAMA_MOE_IO_NICE");
     int nice_val = 0;
     if (nice_env && *nice_env) {
@@ -300,7 +300,7 @@ inline int llama_configure_worker_thread(
         const char *       thread_name,
         llama_worker_class wclass = llama_worker_class::background_io) {
     const int nice_val = (wclass == llama_worker_class::background_io)
-        ? llama_io_worker_nice_value(4)
+        ? llama_io_worker_nice_value(0)
         : 0;
     return llama_configure_worker_thread_explicit(
         thread_name, llama_pin_non_prime_enabled(), nice_val);

@@ -339,7 +339,7 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     cfg.prefetch_cancel_stale = flag("LLAMA_MOE_PREFETCH_CANCEL_STALE", true);
 #if defined(__ANDROID__)
     cfg.pin_non_prime = flag("LLAMA_MOE_PIN_NON_PRIME", true);
-    cfg.io_nice       = int_clamped("LLAMA_MOE_IO_NICE", 4, 0, 19);
+    cfg.io_nice       = int_clamped("LLAMA_MOE_IO_NICE", 0, 0, 19);
 #else
     cfg.pin_non_prime = flag("LLAMA_MOE_PIN_NON_PRIME", false);
     cfg.io_nice       = int_clamped("LLAMA_MOE_IO_NICE", 0, 0, 19);

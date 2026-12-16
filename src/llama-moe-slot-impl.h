@@ -936,6 +936,8 @@ struct llama_moe_slot_runtime::impl {
     int32_t chunk_paging_boot_step_chunks = 8;
     llama_moe::progressive_boot_state progressive_boot;
     bool chunk_paging_watermarks_explicit = false;
+    bool chunk_paging_shrink_low_explicit = false;
+    bool chunk_paging_grow_high_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
     int32_t chunk_paging_alloc_failures = 0;
     bool chunk_paging_alloc_blocked = false;

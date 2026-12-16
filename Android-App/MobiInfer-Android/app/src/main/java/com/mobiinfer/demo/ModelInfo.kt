@@ -313,6 +313,7 @@ data class ModelInfo(
     val isHybridGdn: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q40" ||
             id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
@@ -328,6 +329,7 @@ data class ModelInfo(
     val supportsUltraLongContext: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q40" ||
             id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
@@ -349,6 +351,7 @@ data class ModelInfo(
     val supportsThinking: Boolean
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
+            id == "qwen4-35b-a3b-q40" ||
             id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
@@ -427,7 +430,7 @@ data class ModelInfo(
         // (V-4, V-4.6, MiniCPM5-1B/2B, VoxCPM2) are intentionally omitted.
         val AVAILABLE_MODELS = listOf(
             // Qwen4-35B-A3B (Q2_K + imatrix experts, Fast-LES-Q4_0 dense, DFlash2
-            // SL80K_v22 Q4_0 draft; rescues Fast-LES-v6 HumanEval +12.81 pp,
+            // P2_CROWN_F1M2_70_30 Q4_0 draft; rescues Fast-LES-v6 HumanEval +12.81 pp,
             // WT2 PPL 12.74 -> 9.09, zh_qa +30.7%). Default selection for new
             // Snapdragon installs (~25.0 GB).
             ModelInfo(
@@ -438,7 +441,7 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "fb4847281fa61af03bfb8003c1b3900e20f6d5375eaca2f7996d557a1049dc3e",
+                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
                 totalBytes = 25_015_114_132L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
@@ -468,12 +471,30 @@ data class ModelInfo(
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
+                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
                 draftOptionalForInference = true,
                 totalBytes = 28_446_475_490L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
+            ),
+            // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + P2_CROWN
+            // DFlash2 Q4_0 draft + vision mmproj in bundle, ~32.8 GB; saturates
+            // LPDDR5X bandwidth on 16 GB+ Snapdragon devices).
+            ModelInfo(
+                id = "qwen4-35b-a3b-q40",
+                displayName = "Qwen4-35B-A3B (Q4_0, NPU)",
+                descriptionResName = "model_desc_qwen4_q40",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
+                draftOptionalForInference = true,
+                totalBytes = 32_755_528_959L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937"
             ),
             // Qwen4-35B-A3B Q4_K high-precision tier (imatrix Q4_K 40-layer Hexagon
             // experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+

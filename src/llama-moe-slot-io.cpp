@@ -194,7 +194,7 @@ void pin_demand_to_non_prime_perf_if_heterogeneous() {
 // foreground UI / render threads never get preempted by background flash reads.
 // Urgent DSP-blocking demand workers (`moe-io`) run at nice=0 and prefer homogeneous
 // non-Prime Performance cores (avoiding Little-core stragglers on 3-tier SoCs), while
-// speculative background prefetch workers (`moe-prefetch`) stay at nice=+4 on Android.
+// speculative background prefetch workers (`moe-prefetch`) follow LLAMA_MOE_IO_NICE (default 0).
 void moe_set_io_demand_priority(bool enabled) {
     g_io_demand_priority.store(enabled, std::memory_order_relaxed);
 }

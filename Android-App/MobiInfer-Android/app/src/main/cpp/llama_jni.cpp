@@ -3047,6 +3047,46 @@ static int32_t read_proc_memavailable_mb() {
     return avail_mb;
 }
 
+static int32_t pressure_env_int(const char * env_name, int32_t fallback, bool allow_zero = false) {
+    const char * raw = std::getenv(env_name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    char * end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || (end && *end != '\0') || v < (allow_zero ? 0 : 1) || v > 65536) {
+        return fallback;
+    }
+    return (int32_t) v;
+}
+
+static int32_t resolve_pressure_watermarks(
+        int32_t & low, int32_t & high, int32_t & need, int32_t & cooldown) {
+    const int32_t env_shrink_low = pressure_env_int("LLAMA_MOE_CHUNK_SHRINK_LOW_MB", -1);
+    const int32_t env_grow_high = pressure_env_int("LLAMA_MOE_CHUNK_GROW_HIGH_MB", -1);
+    if (env_shrink_low > 0) {
+        low = env_shrink_low;
+    }
+    if (env_grow_high > 0) {
+        high = env_grow_high;
+    }
+    low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
+    high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
+    if (high <= low) {
+        if (env_shrink_low > 0 && env_grow_high <= 0) {
+            high = low + 256;
+        } else if (env_grow_high > 0 && env_shrink_low <= 0) {
+            low = std::max<int32_t>(1, high - 256);
+        }
+    }
+    if (high <= low) {
+        high = low + 256;
+    }
+    need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
+    cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+    return (env_grow_high > 0) ? high : (high + need);
+}
+
 static int64_t pressure_steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -3146,10 +3186,11 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     bool is_bg_idle_kv_offload = false;
     uint64_t sync_seq = 0;
     const bool co_resident = g_pressure_co_resident.load(std::memory_order_acquire);
-    int32_t low = co_resident ? 1000 : 350;
-    int32_t high = co_resident ? 2200 : 480;
+    int32_t low = co_resident ? 750 : 350;
+    int32_t high = co_resident ? 1350 : 480;
     int32_t need = co_resident ? 400 : 70;
     int32_t cooldown = 500;
+    int32_t grow_thresh_mb = high + need;
     int64_t requested = 0;
 
     int32_t avail_mb = -1;
@@ -3185,16 +3226,13 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         if (avail_mb < 0) {
             return 0;
         }
-        low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
-        high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
-        need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
-        cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+        grow_thresh_mb = resolve_pressure_watermarks(low, high, need, cooldown);
 
         if (avail_mb >= low) {
             g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
             g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
         }
-        if (avail_mb < high + need) {
+        if (avail_mb < grow_thresh_mb) {
             g_pressure_grow_backoff_until_ms.store(0, std::memory_order_relaxed);
         }
 
@@ -3205,7 +3243,7 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         const bool kv_offloaded = pstats_pre.kv_offloaded_bytes > 0 || pstats_pre.kv_offload_mode != LLAMA_KV_OFFLOAD_MODE_NONE;
         const bool want_shrink = (avail_mb < low) &&
                 (cur_bytes > 0 || (!kv_offloaded && pstats_pre.pressure_tier < LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK));
-        const bool want_grow = (avail_mb >= high + need) &&
+        const bool want_grow = (avail_mb >= grow_thresh_mb) &&
                 (((full_bytes > 0) && (cur_bytes < full_bytes)) || kv_offloaded);
         if (!want_shrink && !want_grow) {
             return 0;
@@ -3235,9 +3273,10 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
         is_poll = true;
     } else {
         // Explicit event (onTrimMemory / onLowMemory / lifecycle sync) uses the
-        // co-resident watermark unless caller passed custom sync thresholds.
-        low = 1000;
-        high = 2200;
+        // split-screen watermark when co-resident or solo 1000/2200 otherwise,
+        // unless caller passed custom sync thresholds or explicit env overrides.
+        low = co_resident ? 750 : 1000;
+        high = co_resident ? 1350 : 2200;
         std::lock_guard<std::mutex> lock(g_pressure_mtx);
         if (!g_pressure_sync_pending && g_pressure_async_ms <= 0) {
             g_pressure_pending.store(false, std::memory_order_release);
@@ -3270,10 +3309,7 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
                 high == kPressureBgIdleKvOffloadSentinel;
 
         if (!is_bg_idle_kv_offload) {
-            low = pressure_prop_int("debug.mobiinfer.pressure_low_mb", low);
-            high = pressure_prop_int("debug.mobiinfer.pressure_high_mb", high);
-            need = pressure_prop_int("debug.mobiinfer.pressure_need_mb", need, true);
-            cooldown = pressure_prop_int("debug.mobiinfer.pressure_cooldown_ms", cooldown);
+            grow_thresh_mb = resolve_pressure_watermarks(low, high, need, cooldown);
             avail_mb = read_proc_memavailable_mb();
         }
         pstats_pre = llama_context_get_pressure_stats(ctx);
@@ -3344,7 +3380,7 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
                 g_pressure_shrink_backoff_ms.store(0, std::memory_order_relaxed);
                 g_pressure_shrink_backoff_until_ms.store(0, std::memory_order_relaxed);
             }
-        } else if (avail_mb >= high + need) {
+        } else if (avail_mb >= grow_thresh_mb) {
             if (delta == 0) {
                 const int32_t wait_ms = std::max<int32_t>(500, std::min<int32_t>(2000, cooldown > 0 ? cooldown : 500));
                 g_pressure_grow_backoff_until_ms.store(poll_now_ms + wait_ms, std::memory_order_relaxed);

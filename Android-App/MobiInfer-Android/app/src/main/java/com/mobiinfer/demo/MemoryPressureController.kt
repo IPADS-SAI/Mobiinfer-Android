@@ -275,10 +275,13 @@ internal class MemoryPressureController(
 
     private fun executePressureStep(request: MoePressureRequest) {
         val queuedMs = clockMs() - request.requestedAtMs
+        val coResident = elasticCoResident
+        val lowMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB else LlamaEngine.PRESSURE_LOW_MB
+        val highMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB else LlamaEngine.PRESSURE_HIGH_MB
         val result = try {
             nativePressureStep(
-                LlamaEngine.PRESSURE_LOW_MB,
-                LlamaEngine.PRESSURE_HIGH_MB,
+                lowMb,
+                highMb,
                 LlamaEngine.PRESSURE_NEED_MB,
                 stepCooldownMs,
                 request.requestedAtMs,
@@ -495,22 +498,22 @@ internal class MemoryPressureController(
             val availMb = readMemAvailableMb()
             if (availMb < 0) continue
             val nowMs = clockMs()
-            if (availMb >= LlamaEngine.PRESSURE_LOW_MB) {
+            if (availMb >= LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB) {
                 shrinkExhausted = false
                 shrinkBackoffMs = 0L
                 shrinkBackoffUntilMs = 0L
             }
-            if (availMb < LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB) {
+            if (availMb < LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB) {
                 growBackoffUntilMs = 0L
             }
-            val needShrink = availMb < LlamaEngine.PRESSURE_LOW_MB &&
+            val needShrink = availMb < LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB &&
                 !shrinkExhausted &&
                 nowMs >= shrinkBackoffUntilMs &&
                 (lastWindowBytes != 0L || lastPressureTier < 2L)
             val hasElasticWindowToGrow = elasticEnabled &&
                 (lastFullBytes <= 0L || lastWindowBytes in 0L until lastFullBytes)
             val needGrow = !(inBackgroundUiHidden && bgIdleKvOffloaded) &&
-                availMb >= LlamaEngine.PRESSURE_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
+                availMb >= LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB + LlamaEngine.PRESSURE_NEED_MB &&
                 nowMs >= growBackoffUntilMs &&
                 (lastKvOffloadedBytes != 0L || hasElasticWindowToGrow)
             if (!needShrink && !needGrow) continue
@@ -518,8 +521,8 @@ internal class MemoryPressureController(
                 if (!nativeModelReady || inferenceActive || !elasticCoResident) return@withContext null
                 runCatchingNonCancellation {
                     nativePressureStep(
-                        LlamaEngine.PRESSURE_LOW_MB,
-                        LlamaEngine.PRESSURE_HIGH_MB,
+                        LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB,
+                        LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB,
                         LlamaEngine.PRESSURE_NEED_MB,
                         stepCooldownMs,
                         nowMs,
@@ -640,8 +643,8 @@ internal class MemoryPressureController(
 
     private suspend fun runElasticCheckSteps(coResident: Boolean, tag: String, nowMs: Long) {
         if (!nativeModelReady || inferenceActive || !isPressureMonitoringEnabled()) return
-        val lowMb = if (coResident) LlamaEngine.PRESSURE_LOW_MB else LlamaEngine.PRESSURE_STANDALONE_LOW_MB
-        val highMb = if (coResident) LlamaEngine.PRESSURE_HIGH_MB else LlamaEngine.PRESSURE_STANDALONE_HIGH_MB
+        val lowMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB else LlamaEngine.PRESSURE_STANDALONE_LOW_MB
+        val highMb = if (coResident) LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB else LlamaEngine.PRESSURE_STANDALONE_HIGH_MB
         val needMb = if (coResident) LlamaEngine.PRESSURE_NEED_MB else LlamaEngine.PRESSURE_STANDALONE_NEED_MB
         var result = runCatchingNonCancellation {
             nativePressureStep(lowMb, highMb, needMb, stepCooldownMs, nowMs)

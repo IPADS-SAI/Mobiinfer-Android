@@ -614,7 +614,9 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
                "(headroom growth must know how much memory it may use)");
     }
     {
-        chunk_paging_watermarks_explicit = !env.chunk_grow_high_mb_raw.empty() || !env.chunk_shrink_low_mb_raw.empty();
+        chunk_paging_shrink_low_explicit = !env.chunk_shrink_low_mb_raw.empty();
+        chunk_paging_grow_high_explicit  = !env.chunk_grow_high_mb_raw.empty();
+        chunk_paging_watermarks_explicit = chunk_paging_shrink_low_explicit || chunk_paging_grow_high_explicit;
         chunk_paging_prealloc = env.chunk_prealloc;
         chunk_paging_progressive_boot = env.chunk_progressive_boot;
         chunk_paging_boot_window = env.chunk_boot_window();

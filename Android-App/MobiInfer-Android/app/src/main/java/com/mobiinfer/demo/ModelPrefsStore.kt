@@ -270,7 +270,7 @@ object ModelPrefsStore {
         isElasticResizeEnabled(prefs(context))
 
     internal fun isElasticResizeEnabled(preferences: SharedPreferences): Boolean =
-        preferences.getBoolean(KEY_ELASTIC_RESIZE, false)
+        preferences.getBoolean(KEY_ELASTIC_RESIZE, true)
 
     fun setElasticResizeEnabled(context: Context, enabled: Boolean) =
         setElasticResizeEnabled(prefs(context), enabled)

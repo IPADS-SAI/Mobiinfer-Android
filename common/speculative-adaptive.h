@@ -595,6 +595,7 @@ static constexpr int32_t COMMON_SPEC_IO_ADAPTIVE_MAX_K = 16;
 struct common_speculative_io_adaptive_config {
     bool    enabled              = true;   // LLAMA_SPEC_IO_ADAPTIVE (default ON for MoE decode)
     bool    win_cap_enabled      = true;   // LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP (hard cap <= window_max_rows-1)
+    int32_t win_cap_max_window   = 112;    // only engage window-cap throttling when W < 112 (4-6 GB low-RAM guard)
     int32_t min_draft            = 1;      // LLAMA_SPEC_IO_ADAPTIVE_MIN (floor when window_max_rows >= 2)
     float   hysteresis           = 0.04f;  // LLAMA_SPEC_IO_ADAPTIVE_HYST (min relative TPS gain to change k)
     float   jump_gain_thresh     = 0.15f;  // relative TPS gain above which k jumps directly (skips 1-step ramp)
@@ -732,6 +733,11 @@ struct common_speculative_io_adaptive_state {
             int32_t window_max_rows) {
         const int32_t cap = std::clamp<int32_t>(caller_n_max, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
         if (!cfg.win_cap_enabled || window_width <= 0 || window_max_rows <= 0) {
+            return cap;
+        }
+        // Only engage window-cap throttling for low-memory windows (W < 112);
+        // mid/high windows (W >= 112) keep full caller n_max (e.g. tok=7 / n_max=6).
+        if (cfg.win_cap_max_window > 0 && window_width >= cfg.win_cap_max_window) {
             return cap;
         }
         const int32_t k_win = std::max<int32_t>(0, window_max_rows - 1);
@@ -950,10 +956,15 @@ struct common_speculative_io_adaptive_state {
         }
 
         // 3. High-hit-rate bypass: when MoE cache is DRAM-resident, hold full k_eff_max (zero regression).
+        //    For mid/high windows (W >= 120) with healthy hit rate (>= 85%) and bounded I/O wait,
+        //    also preserve full k_eff_max so high-acceptance prompts keep full tok=7 / n_max=6
+        //    without premature contraction during cold warm-up or split-screen coexistence.
         const float hit_rate = 1.0f - miss_rate_ema;
         int32_t k_best = k_cur;
         bool high_hit_bypass = false;
-        if (hit_rate >= cfg.high_hit_bypass && io_frac_ema <= cfg.high_hit_max_io_frac) {
+        const bool mid_high_win_keep =
+            obs.window_width >= 120 && hit_rate >= 0.85f && io_frac_ema <= 0.35f;
+        if ((hit_rate >= cfg.high_hit_bypass && io_frac_ema <= cfg.high_hit_max_io_frac) || mid_high_win_keep) {
             k_best = k_eff_max;
             high_hit_bypass = true;
             ++stats.n_high_hit_keeps;

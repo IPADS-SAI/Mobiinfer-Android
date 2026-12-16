@@ -82,6 +82,8 @@ struct paging_pressure_input {
     bool can_grow = false;
     int8_t last_dir = 0;
     bool watermarks_explicit = false;
+    bool shrink_low_explicit = false;
+    bool grow_high_explicit = false;
     bool prealloc = false;
     size_t chunk_bytes = 0;
     llama_moe::chunk_pager::watermarks configured_watermarks;
@@ -115,22 +117,44 @@ paging_pressure_plan decide_paging_pressure(const paging_pressure_input & in) {
     di.override_low_kb = (int64_t) in.low_mb * 1024;   // 外部覆盖
     di.last_dir     = in.last_dir;
     out.wm = in.configured_watermarks;
-    if (!in.watermarks_explicit && !in.pool_mode) {
+    if (!in.pool_mode) {
         // 未显式配置 SHRINK_LOW_MB / GROW_HIGH_MB 时直接遵从调用方水位，
-        // 避免 16 GB 大模型默认 1536/3072 MiB 把正常低余量误判为持续受压。
-        out.wm.shrink_low_kb = (int64_t) in.low_mb * 1024;
-        out.wm.grow_high_kb  = (int64_t) in.high_mb * 1024;
+        // 避免 16 GB 大模型默认 1536/3072 MiB 把正常低余量误判为持续受压；
+        // 显式 env 覆盖时优先遵从显式水位。
+        if (!in.shrink_low_explicit) {
+            out.wm.shrink_low_kb = (int64_t) in.low_mb * 1024;
+        }
+        if (!in.grow_high_explicit) {
+            out.wm.grow_high_kb  = (int64_t) in.high_mb * 1024;
+        }
+        if (in.shrink_low_explicit && !in.grow_high_explicit &&
+                out.wm.grow_high_kb <= out.wm.shrink_low_kb) {
+            out.wm.grow_high_kb = std::max(in.configured_watermarks.grow_high_kb,
+                    out.wm.shrink_low_kb + 1024);
+        } else if (in.grow_high_explicit && !in.shrink_low_explicit &&
+                out.wm.shrink_low_kb >= out.wm.grow_high_kb) {
+            out.wm.shrink_low_kb = std::min(in.configured_watermarks.shrink_low_kb,
+                    std::max<int64_t>(0, out.wm.grow_high_kb - 1024));
+        }
+        di.override_low_kb = out.wm.shrink_low_kb;
         if (in.prealloc) {
             out.wm.grow_needs_shortage = false;
         }
+    }
+    if (in.shrink_low_explicit) {
+        di.override_low_kb = out.wm.shrink_low_kb;
     }
     if (!out.wm.valid()) {
         out.wm = llama_moe::chunk_pager::watermarks{};
     }
     out.decision = llama_moe::chunk_pager::decide(di, out.wm);
     out.low_eff_kb = std::max(out.wm.shrink_low_kb, di.override_low_kb);
+    const int32_t eff_high_mb = in.grow_high_explicit
+            ? (int32_t) (out.wm.grow_high_kb / 1024)
+            : in.high_mb;
+    const int32_t eff_need_mb = in.grow_high_explicit ? 0 : in.need_mb;
     out.restore_watermark_ok = llama_moe::pressure_restore_watermark_ok(
-            in.avail_kb, out.wm.grow_high_kb, in.high_mb, in.need_mb,
+            in.avail_kb, out.wm.grow_high_kb, eff_high_mb, eff_need_mb,
             (int64_t) ((in.chunk_bytes + 1023) / 1024));
     if (in.pool_mode) {
         out.pool_action = llama_moe::decide_pool_pressure(in.avail_kb < out.low_eff_kb,
@@ -1905,6 +1929,8 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         in.can_grow = pager->has_absent_any() && !chunk_paging_alloc_blocked;
         in.last_dir = chunk_paging_last_dir;
         in.watermarks_explicit = chunk_paging_watermarks_explicit;
+        in.shrink_low_explicit = chunk_paging_shrink_low_explicit;
+        in.grow_high_explicit  = chunk_paging_grow_high_explicit;
         in.prealloc = chunk_paging_prealloc;
         in.chunk_bytes = chunk_paging_chunk_bytes;
         in.configured_watermarks = chunk_paging_watermarks;

@@ -18,7 +18,7 @@ class ModelInfoDualRepoTest {
         val legacyDraft = root.resolve("models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf")
         legacyDraft.parentFile?.mkdirs()
         legacyDraft.writeText("legacy draft")
-        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b", "qwen4-35b-a3b-q4k")) {
+        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-q4k")) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
             assertNull(model.missingRequiredDraftFile(root))
@@ -37,16 +37,36 @@ class ModelInfoDualRepoTest {
         assertEquals("qwen4-35b-a3b-q2k", def.effectiveDirName)
         assertNotNull(def.bundleManifestFile)
         assertNotNull(def.draftFileName)
-        assertEquals("fb4847281fa61af03bfb8003c1b3900e20f6d5375eaca2f7996d557a1049dc3e", def.draftSha256)
+        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", def.draftSha256)
         assertEquals(25_015_114_132L, def.totalBytes)
 
         val q3k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b", RuntimeBackend.NPU_HEXAGON))
         assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact", q3k.msRepo)
         assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q3k.draftFileName)
-        assertEquals("01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d", q3k.draftSha256)
+        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", q3k.draftSha256)
         assertTrue(q3k.draftOptionalForInference)
         assertEquals(28_446_475_490L, q3k.totalBytes)
         assertEquals("2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc", q3k.expertsManifestSha256)
+
+        val q40 = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.NPU_HEXAGON))
+        assertEquals("Qwen4-35B-A3B (Q4_0, NPU)", q40.displayName)
+        assertEquals("model_desc_qwen4_q40", q40.descriptionResName)
+        assertEquals("models/qwen4-les-hexagon.gguf", q40.ggufFileName)
+        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0", q40.msRepo)
+        assertEquals("SHA256SUMS", q40.bundleManifestFile)
+        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q40.draftFileName)
+        assertEquals("ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3", q40.draftSha256)
+        assertTrue(q40.draftOptionalForInference)
+        assertEquals(32_755_528_959L, q40.totalBytes)
+        assertEquals("experts-htp-tiled", q40.expertsDirectory)
+        assertEquals(40, q40.expertsLayerCount)
+        assertEquals("47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937", q40.expertsManifestSha256)
+        assertEquals("qwen4-35b-a3b-q40", q40.effectiveDirName)
+        assertNull(q40.mmprojFileName)
+        assertTrue(q40.isTextOnly)
+        assertTrue(q40.isHybridGdn)
+        assertTrue(q40.supportsUltraLongContext)
+        assertTrue(q40.supportsThinking)
 
         val q4k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
         assertEquals("Qwen4-35B-A3B (Q4_K, NPU)", q4k.displayName)
@@ -69,7 +89,7 @@ class ModelInfoDualRepoTest {
         assertTrue(q4k.supportsThinking)
 
         val npuIds = ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).map { it.id }
-        assertEquals(listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q4k"), npuIds.take(3))
+        assertEquals(listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-q4k"), npuIds.take(4))
     }
 
     @Test
@@ -114,8 +134,10 @@ class ModelInfoDualRepoTest {
         assertTrue(models.any { it.id == "qwen3-vl-4b-instruct" })
         assertFalse(models.any { it.expertsDirectory != null })
         assertFalse(models.any { it.isImage })
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.GPU_VULKAN))
         assertNull(ModelInfo.findModelFor("sage-a1.5", RuntimeBackend.CPU))
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q40", RuntimeBackend.CPU))
         assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.CPU))
     }
 
