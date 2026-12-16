@@ -1407,9 +1407,14 @@ static void tiled_vec_dot_q1_0_32x2(const uint32_t n, float * restrict s0, float
 
 static inline HVX_Vector hvx_q4_0_scale_even_f32(HVX_Vector v_sw_even, HVX_Vector v_act_sc) {
     // v_sw_even = Q6_Vh_vshuff_Vh(v_scale_w) places weight scales s[0..31] in even halfwords,
-    // so Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_sw_even, v_act_sc)) holds all 32 products in linear order
-    // (0 hi-half converts, 0 vshuff(-4), 0 scalar->HVX crossing stalls, 0-ULP bit-exact).
+    // so lo_W of the widening fp16*fp16 product holds all 32 products in linear order
+    // (0 hi-half converts, 0 vshuff(-4), 0-ULP bit-exact). On v79+, Q6_Wsf_vmpy_VhfVhf
+    // produces IEEE fp32 directly without Q6_Vsf_equals_Vqf32.
+#if __HVX_ARCH__ >= 79
+    return Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(v_sw_even, v_act_sc));
+#else
     return Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_sw_even, v_act_sc)));
+#endif
 }
 
 static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const float * restrict sz) {
@@ -1428,7 +1433,11 @@ static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const 
         const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
 
         const HVX_Vector v_sum = accum_4bit_32x1(vptr, v_act, i8);
+#if __HVX_ARCH__ >= 79
         const HVX_Vector v_scale_comb = hvx_vec_mul_f16_f16_to_f32_lower32(vptr[4], v_act[8]);
+#else
+        const HVX_Vector v_scale_comb = hvx_q4_0_scale_even_f32(Q6_Vh_vshuff_Vh(vptr[4]), v_act[8]);
+#endif
         v_sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum), v_scale_comb));
     }
 
