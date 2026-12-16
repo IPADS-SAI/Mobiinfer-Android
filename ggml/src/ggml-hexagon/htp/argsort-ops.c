@@ -643,24 +643,17 @@ static inline uint32_t hvx_pred_to_mask32(HVX_VectorPred q, HVX_Vector v_bit) {
     return (uint32_t) Q6_R_vextract_VR(vb, 0);
 }
 
-static __attribute__((noinline)) void top_k_hvx_threshold_desc(float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
-    if (k == 0) {
-        return;
-    }
-    if (k >= n) {
-        init_indices_ramp(indices, n, 0);
-        return;
-    }
-
+static __attribute__((noinline)) void top_k_f32_to_key_u32_buf(
+        float * restrict values, uint32_t n, uint32_t * out_min_key, uint32_t * out_max_key) {
     uint32_t * restrict keys = (uint32_t *) values;
     const uint32_t n_full = n >> 5;
     const uint32_t n_rem  = n & 31u;
-    const uint32_t n_vecs = (n + 31u) >> 5;
 
     const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7fffffff);
     const HVX_Vector v_inf_bits = Q6_V_vsplat_R(0x7f800000);
-    const HVX_Vector v_ninf     = Q6_V_vsplat_R((int32_t) 0xff800000u);
     const HVX_Vector v_signbit  = Q6_V_vsplat_R((int32_t) 0x80000000u);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_one      = Q6_V_vsplat_R(1);
 
     HVX_Vector v_max = Q6_V_vzero();
     HVX_Vector v_min = Q6_V_vsplat_R((int32_t) 0xffffffffu);
@@ -668,11 +661,13 @@ static __attribute__((noinline)) void top_k_hvx_threshold_desc(float * restrict 
     HVX_Vector * restrict kvecs = (HVX_Vector *) keys;
     for (uint32_t j = 0; j < n_full; ++j) {
         HVX_Vector v = kvecs[j];
+        // Canonicalize -0.0f -> +0.0f so -0.0f and +0.0f tie strictly by smallest index.
+        v = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(v, v_signbit), v_zero, v);
+        // Map NaN -> key 1u (strictly below key(-INF) = 0x007fffff, strictly above pad sentinel 0u).
         HVX_Vector v_abs = Q6_V_vand_VV(v, v_abs_mask);
         HVX_VectorPred q_nan = Q6_Q_vcmp_gt_VuwVuw(v_abs, v_inf_bits);
-        v = Q6_V_vmux_QVV(q_nan, v_ninf, v);
         HVX_Vector v_mask = Q6_V_vor_VV(Q6_Vw_vasr_VwR(v, 31), v_signbit);
-        HVX_Vector kvec = Q6_V_vxor_VV(v, v_mask);
+        HVX_Vector kvec = Q6_V_vmux_QVV(q_nan, v_one, Q6_V_vxor_VV(v, v_mask));
         kvecs[j] = kvec;
         v_max = hvx_vmax_uw(v_max, kvec);
         v_min = hvx_vmin_uw(v_min, kvec);
@@ -696,20 +691,44 @@ static __attribute__((noinline)) void top_k_hvx_threshold_desc(float * restrict 
         const uint32_t base = n_full << 5;
         for (uint32_t i = 0; i < n_rem; ++i) {
             uint32_t u = keys[base + i];
+            uint32_t ku;
             if ((u & 0x7fffffffu) > 0x7f800000u) {
-                u = 0xff800000u;
+                ku = 1u;
+            } else {
+                if (u == 0x80000000u) {
+                    u = 0u;
+                }
+                uint32_t mask = (uint32_t) ((int32_t) u >> 31) | 0x80000000u;
+                ku = u ^ mask;
             }
-            uint32_t mask = (uint32_t) ((int32_t) u >> 31) | 0x80000000u;
-            uint32_t ku = u ^ mask;
             keys[base + i] = ku;
             if (ku > max_key) max_key = ku;
             if (ku < min_key) min_key = ku;
         }
-        // Zero-pad tail lanes up to 32-element boundary (0 < 0x007fffff = key(-INF))
+        // Zero-pad tail lanes up to 32-element boundary (0 < 1u = key(NaN) < 0x007fffff = key(-INF))
         for (uint32_t i = n_rem; i < 32u; ++i) {
             keys[base + i] = 0u;
         }
     }
+
+    *out_min_key = min_key;
+    *out_max_key = max_key;
+}
+
+static __attribute__((noinline)) void top_k_hvx_threshold_keys_desc(
+        uint32_t * restrict keys, int32_t * restrict indices, uint32_t n, uint32_t k,
+        uint32_t min_key, uint32_t max_key) {
+    if (k == 0) {
+        return;
+    }
+    if (k >= n) {
+        init_indices_ramp(indices, n, 0);
+        return;
+    }
+
+    const uint32_t n_rem  = n & 31u;
+    const uint32_t n_vecs = (n + 31u) >> 5;
+    HVX_Vector * restrict kvecs = (HVX_Vector *) keys;
 
     const uint32_t diff = max_key ^ min_key;
     if (diff == 0u) {
@@ -1000,6 +1019,53 @@ static __attribute__((noinline)) void top_k_hvx_threshold_desc(float * restrict 
 
     if (ib > 0u) {
         hvx_vec_store_a((void *) &ivecs[iv], ib * sizeof(int32_t), *(const HVX_Vector *) ibuf);
+    }
+}
+
+static __attribute__((noinline)) void top_k_hvx_threshold_desc(
+        float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t k) {
+    if (k == 0u) {
+        return;
+    }
+    if (k >= n) {
+        init_indices_ramp(indices, n, 0);
+        return;
+    }
+    uint32_t min_key = 0u;
+    uint32_t max_key = 0u;
+    top_k_f32_to_key_u32_buf(values, n, &min_key, &max_key);
+    top_k_hvx_threshold_keys_desc((uint32_t *) values, indices, n, k, min_key, max_key);
+}
+
+static __attribute__((noinline)) void top_k_tiled_stage2_merge(
+        uint32_t * restrict cand_keys,
+        const int32_t * restrict cand_idxs,
+        int32_t * restrict out_idxs,
+        uint32_t total_cands,
+        uint32_t k) {
+    if (total_cands <= k) {
+        for (uint32_t j = 0u; j < total_cands; ++j) {
+            out_idxs[j] = cand_idxs[j];
+        }
+        return;
+    }
+    const uint32_t n_rem = total_cands & 31u;
+    if (n_rem > 0u) {
+        const uint32_t pad_end = total_cands + (32u - n_rem);
+        for (uint32_t j = total_cands; j < pad_end; ++j) {
+            cand_keys[j] = 0u;
+        }
+    }
+    uint32_t min_key = cand_keys[0];
+    uint32_t max_key = cand_keys[0];
+    for (uint32_t j = 1u; j < total_cands; ++j) {
+        const uint32_t ku = cand_keys[j];
+        if (ku < min_key) min_key = ku;
+        if (ku > max_key) max_key = ku;
+    }
+    top_k_hvx_threshold_keys_desc(cand_keys, out_idxs, total_cands, k, min_key, max_key);
+    for (uint32_t j = 0u; j < k; ++j) {
+        out_idxs[j] = cand_idxs[(uint32_t) out_idxs[j]];
     }
 }
 
@@ -2169,6 +2235,225 @@ static void htp_sort_multi_row_job(const htp_thread_t * th, unsigned int n, unsi
     }
 }
 
+struct htp_sort_tiled_ctx {
+    struct htp_ops_context *              octx;
+    const struct htp_sort_kernel_params * kparams;
+    uint8_t *                             phase1_base;
+    size_t                                phase1_slot_size;
+    size_t                                tile_vals_bytes;
+    size_t                                tile_idxs_bytes;
+    size_t                                merge_bytes;
+    uint32_t *                            merge_keys;
+    int32_t *                             merge_idxs;
+    uint32_t                              row_start;
+    uint32_t                              row_end;
+    uint32_t                              nrows_per_hvx;
+};
+
+static void htp_sort_tiled_single_row_job(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
+    struct htp_sort_tiled_ctx * tctx = (struct htp_sort_tiled_ctx *) data;
+    const struct htp_ops_context * octx = tctx->octx;
+    const struct htp_sort_kernel_params * kparams = tctx->kparams;
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * dst  = octx->dst;
+
+    const uint32_t ne00       = src0->ne[0];
+    const uint32_t k          = dst->ne[0];
+    const uint32_t tile_elems = kparams->chunk_elems;
+    const uint32_t n_tiles    = kparams->n_chunks;
+    const uint32_t local_k    = MIN(k, tile_elems);
+
+    const uint32_t per = (n_tiles + n - 1u) / n;
+    const uint32_t t0  = ith * per;
+    const uint32_t t1  = MIN(t0 + per, n_tiles);
+    if (t0 >= t1) {
+        return;
+    }
+
+    uint8_t * spad      = tctx->phase1_base + (size_t) ith * tctx->phase1_slot_size;
+    float *   tile_vals = (float *) spad;
+    int32_t * tile_idxs = (int32_t *) (spad + tctx->tile_vals_bytes);
+    struct htp_thread_trace * tr = th->trace;
+
+    for (uint32_t t = t0; t < t1; ++t) {
+        const uint32_t tile_base = t * tile_elems;
+        const uint32_t tile_n    = (tile_base < ne00) ? MIN(tile_elems, ne00 - tile_base) : 0u;
+        const uint32_t cnt       = MIN(local_k, tile_n);
+        uint32_t * dst_k         = tctx->merge_keys + (size_t) t * local_k;
+        int32_t *  dst_i         = tctx->merge_idxs + (size_t) t * local_k;
+
+        if (tile_n > 0u) {
+            const dma_addr_t src_addr = src0->data + (dma_addr_t) tile_base * sizeof(float);
+            dma_sync_read(th->dma_q, tile_vals, src_addr, tile_n * sizeof(float));
+
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
+            uint32_t min_k = 0u, max_k = 0u;
+            top_k_f32_to_key_u32_buf(tile_vals, tile_n, &min_k, &max_k);
+            const uint32_t * keys = (const uint32_t *) tile_vals;
+            if (cnt < tile_n) {
+                top_k_hvx_threshold_keys_desc((uint32_t *) tile_vals, tile_idxs, tile_n, cnt, min_k, max_k);
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    const uint32_t loc = (uint32_t) tile_idxs[j];
+                    dst_k[j] = keys[loc];
+                    dst_i[j] = (int32_t) (tile_base + loc);
+                }
+            } else {
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    dst_k[j] = keys[j];
+                    dst_i[j] = (int32_t) (tile_base + j);
+                }
+            }
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
+        }
+        for (uint32_t j = cnt; j < local_k; ++j) {
+            dst_k[j] = 0u;
+            dst_i[j] = 0;
+        }
+    }
+}
+
+static void htp_sort_tiled_multi_row_job(const htp_thread_t * th, unsigned int n, unsigned int ith, void * data) {
+    (void) n;
+    struct htp_sort_tiled_ctx * tctx = (struct htp_sort_tiled_ctx *) data;
+    const struct htp_ops_context * octx = tctx->octx;
+    const struct htp_sort_kernel_params * kparams = tctx->kparams;
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * dst  = octx->dst;
+
+    const uint32_t r_start = tctx->row_start + ith * tctx->nrows_per_hvx;
+    const uint32_t r_end   = MIN(r_start + tctx->nrows_per_hvx, tctx->row_end);
+    if (r_start >= r_end) {
+        return;
+    }
+
+    const uint32_t ne00       = src0->ne[0];
+    const uint32_t ne01       = src0->ne[1];
+    const uint32_t ne02       = src0->ne[2];
+    const uint32_t k          = dst->ne[0];
+    const uint32_t tile_elems = kparams->chunk_elems;
+    const uint32_t n_tiles    = kparams->n_chunks;
+    const uint32_t local_k    = MIN(k, tile_elems);
+
+    uint8_t *  spad      = tctx->phase1_base + (size_t) ith * tctx->phase1_slot_size;
+    float *    tile_vals = (float *) spad;
+    int32_t *  tile_idxs = (int32_t *) (spad + tctx->tile_vals_bytes);
+    uint32_t * cand_keys = (uint32_t *) (spad + tctx->tile_vals_bytes + tctx->tile_idxs_bytes);
+    int32_t *  cand_idxs = (int32_t *) (spad + tctx->tile_vals_bytes + tctx->tile_idxs_bytes + tctx->merge_bytes);
+
+    dma_queue * dma_q = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
+
+    struct htp_tensor_row_coord coord = init_row_coord(
+        r_start, ne01, ne02, &kparams->div_ne01, &kparams->div_ne01_ne02);
+
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const dma_addr_t row_src = src0->data + coord_offset(coord, src0->nb[1], src0->nb[2], src0->nb[3]);
+        const dma_addr_t row_dst = dst->data  + coord_offset(coord, dst->nb[1],  dst->nb[2],  dst->nb[3]);
+
+        uint32_t cand_cnt = 0u;
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+        for (uint32_t t = 0u; t < n_tiles; ++t) {
+            const uint32_t tile_base = t * tile_elems;
+            if (tile_base >= ne00) {
+                break;
+            }
+            const uint32_t tile_n = MIN(tile_elems, ne00 - tile_base);
+            const uint32_t cnt    = MIN(local_k, tile_n);
+
+            dma_sync_read(dma_q, tile_vals, row_src + (dma_addr_t) tile_base * sizeof(float), tile_n * sizeof(float));
+
+            uint32_t min_k = 0u, max_k = 0u;
+            top_k_f32_to_key_u32_buf(tile_vals, tile_n, &min_k, &max_k);
+            const uint32_t * keys = (const uint32_t *) tile_vals;
+            if (cnt < tile_n) {
+                top_k_hvx_threshold_keys_desc((uint32_t *) tile_vals, tile_idxs, tile_n, cnt, min_k, max_k);
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    const uint32_t loc = (uint32_t) tile_idxs[j];
+                    cand_keys[cand_cnt] = keys[loc];
+                    cand_idxs[cand_cnt] = (int32_t) (tile_base + loc);
+                    cand_cnt++;
+                }
+            } else {
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    cand_keys[cand_cnt] = keys[j];
+                    cand_idxs[cand_cnt] = (int32_t) (tile_base + j);
+                    cand_cnt++;
+                }
+            }
+        }
+        top_k_tiled_stage2_merge(cand_keys, cand_idxs, tile_idxs, cand_cnt, k);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r);
+
+        dma_sync_write(dma_q, row_dst, tile_idxs, k * sizeof(int32_t));
+        step_row_coord(&coord, ne01, ne02);
+    }
+}
+
+static int op_sort_tiled_top_k(
+        struct htp_ops_context * octx,
+        const struct htp_sort_kernel_params * kparams,
+        uint32_t total_rows,
+        uint32_t row_start,
+        uint32_t row_end) {
+    const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * dst  = octx->dst;
+    const uint32_t k               = dst->ne[0];
+    const uint32_t tile_elems      = kparams->chunk_elems;
+    const uint32_t n_tiles         = kparams->n_chunks;
+    const uint32_t merge_elems     = kparams->merge_elems;
+    const uint32_t n_hvx           = kparams->n_hvx;
+
+    if (src0->nb[0] != sizeof(float) || dst->nb[0] != sizeof(int32_t) ||
+        tile_elems == 0u || n_tiles == 0u || k == 0u || k >= src0->ne[0]) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    struct htp_sort_vtcm_layout layout;
+    htp_sort_tiled_vtcm_layout_build(&layout, total_rows, tile_elems, n_tiles, k, merge_elems, n_hvx);
+    if (octx->ctx->vtcm_size < layout.total_bytes) {
+        FARF(ERROR, "sort_tiled: VTCM size too small. Needed %zu, have %zu", layout.total_bytes, octx->ctx->vtcm_size);
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
+    uint8_t * vtcm_base = (uint8_t *) octx->ctx->vtcm_base;
+    struct htp_sort_tiled_ctx tctx;
+    memset(&tctx, 0, sizeof(tctx));
+    tctx.octx             = octx;
+    tctx.kparams          = kparams;
+    tctx.phase1_base      = VTCM_LAYOUT_PTR(uint8_t,  vtcm_base, layout.off_phase1);
+    tctx.phase1_slot_size = layout.phase1_slot_size;
+    tctx.tile_vals_bytes  = (((size_t) tile_elems * sizeof(float)) + 127u) & ~(size_t) 127u;
+    tctx.tile_idxs_bytes  = (((size_t) k * sizeof(int32_t)) + 127u) & ~(size_t) 127u;
+    tctx.merge_bytes      = (((size_t) merge_elems * sizeof(uint32_t)) + 127u) & ~(size_t) 127u;
+
+    if (total_rows == 1u) {
+        tctx.merge_keys = VTCM_LAYOUT_PTR(uint32_t, vtcm_base, layout.off_merge_values);
+        tctx.merge_idxs = VTCM_LAYOUT_PTR(int32_t,  vtcm_base, layout.off_merge_indices);
+        const uint32_t n_workers = MIN(n_hvx, n_tiles);
+        work_queue_run(octx->ctx->hvx_queue, htp_sort_tiled_single_row_job, &tctx, n_workers);
+
+        const uint32_t local_k     = MIN(k, tile_elems);
+        const uint32_t total_cands = n_tiles * local_k;
+        int32_t * out_idxs         = (int32_t *) tctx.phase1_base;
+
+        struct htp_thread_trace * tr = &octx->ctx->trace[0];
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, 0);
+        top_k_tiled_stage2_merge(tctx.merge_keys, tctx.merge_idxs, out_idxs, total_cands, k);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, 0);
+
+        dma_sync_write(octx->ctx->dma[0], dst->data, out_idxs, k * sizeof(int32_t));
+        return HTP_STATUS_OK;
+    }
+
+    const uint32_t nrows     = row_end - row_start;
+    const uint32_t n_workers = MIN(n_hvx, nrows);
+    tctx.row_start           = row_start;
+    tctx.row_end             = row_end;
+    tctx.nrows_per_hvx       = (nrows + n_workers - 1u) / n_workers;
+    work_queue_run(octx->ctx->hvx_queue, htp_sort_tiled_multi_row_job, &tctx, n_workers);
+    return HTP_STATUS_OK;
+}
+
 static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
     if (is_top_k) {
         if (octx->op_params[15] == HTP_SORT_VARIANT_MOE_ROUTER) {
@@ -2216,6 +2501,10 @@ static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
+    }
+
+    if (is_top_k && kparams->tiled_mode) {
+        return op_sort_tiled_top_k(octx, kparams, total_rows, row_start, row_end);
     }
 
     struct htp_sort_vtcm_layout layout;

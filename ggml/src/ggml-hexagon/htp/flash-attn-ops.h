@@ -149,7 +149,9 @@ struct hmx_fa_vtcm_layout {
     size_t total_bytes;
 };
 
-#define FA_MAX_KV_BLOCKS 4096
+// Supports HVX (Bc=64) up to 1M (1,048,576) and HMX (Bc=128/256) up to 2M/4M tokens
+// while keeping hvx_fa_ddr_spad (~289 KiB at HTP_MAX_NHVX=8) strictly <= HTP_DDR_SPAD_SIZE (512 KiB).
+#define FA_MAX_KV_BLOCKS 16384
 
 // Build the VTCM layout.
 
@@ -346,6 +348,16 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     // Only relax when kv_len is too short to form enough blocks.
     size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                          (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
+    // Conservative VTCM upper bound: Group A double-buffered K+V FP16 alone needs >= 2 * Bc * (DK + DV) * 2 B.
+    // Clamping Bc_limit here avoids thousands of futile iterations at 512K-1M kv_len without changing the optimum.
+    const size_t min_bytes_per_bc = (DK + DV) * sizeof(__fp16) * 2;
+    if (min_bytes_per_bc > 0) {
+        const size_t bc_vtcm_upper = hex_align_down(vtcm_budget / min_bytes_per_bc, bc_unit);
+        const size_t bc_cap        = bc_vtcm_upper >= bc_unit ? bc_vtcm_upper : bc_unit;
+        if (Bc_limit > bc_cap) {
+            Bc_limit = bc_cap;
+        }
+    }
     // For small-Q SWA-sized KV caches (qo_len <= 16, kv_len <= 2048), cap Bc at 256 for block-skipping granularity
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;

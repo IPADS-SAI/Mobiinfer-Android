@@ -2571,6 +2571,9 @@ static bool htp_kparams_solve_sort(
     if (!htp_sort_solve_layout(&layout, ne00, total_rows, k, n_hvx_max, vtcm_budget, is_top_k)) {
         return false;
     }
+    if (layout.tiled_mode && (src0->nb[0] != sizeof(float) || dst->nb[0] != sizeof(int32_t))) {
+        return false;
+    }
 
     kparams->n_hvx         = layout.n_hvx;
     kparams->order         = (uint32_t) order;
@@ -2582,6 +2585,7 @@ static bool htp_kparams_solve_sort(
     kparams->n_slots       = layout.n_slots;
     kparams->div_ne01      = init_fastdiv_values((uint32_t) src0->ne[1]);
     kparams->div_ne01_ne02 = init_fastdiv_values((uint32_t) (src0->ne[1] * src0->ne[2]));
+    kparams->tiled_mode    = layout.tiled_mode;
 
     return true;
 }

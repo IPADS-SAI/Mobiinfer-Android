@@ -130,6 +130,7 @@ struct htp_sort_kernel_params {
     uint32_t n_slots;
     struct fastdiv_values div_ne01;
     struct fastdiv_values div_ne01_ne02;
+    uint32_t tiled_mode;        // 1 if 2-stage tiled exact TOP_K (for large ne00 > VTCM)
 };
 
 struct htp_sort_vtcm_layout {
@@ -143,6 +144,7 @@ struct htp_sort_vtcm_layout {
     uint32_t merge_elems;
     uint32_t n_hvx;
     uint32_t n_slots;
+    uint32_t tiled_mode;
 };
 
 static inline bool htp_sort_is_small_top_k_scan(bool is_top_k, uint32_t ne00, uint32_t k) {
@@ -183,6 +185,99 @@ static inline void htp_sort_vtcm_layout_build(
     L->total_bytes = off;
 }
 
+static inline void htp_sort_tiled_vtcm_layout_build(
+    struct htp_sort_vtcm_layout * L,
+    uint32_t total_rows,
+    uint32_t tile_elems,
+    uint32_t n_tiles,
+    uint32_t k,
+    uint32_t merge_elems,
+    uint32_t n_hvx) {
+
+    memset(L, 0, sizeof(*L));
+    L->chunk_elems = tile_elems;
+    L->n_chunks    = n_tiles;
+    L->merge_elems = merge_elems;
+    L->n_hvx       = n_hvx;
+    L->n_slots     = 1u;
+    L->tiled_mode  = 1u;
+
+    const size_t tile_vals_bytes = (((size_t) tile_elems * sizeof(float)) + 127u) & ~(size_t) 127u;
+    const size_t tile_idxs_bytes = (((size_t) k * sizeof(int32_t)) + 127u) & ~(size_t) 127u;
+    const size_t merge_bytes     = (((size_t) merge_elems * sizeof(uint32_t)) + 127u) & ~(size_t) 127u;
+
+    size_t off = 0;
+    if (total_rows > 1u) {
+        L->phase1_slot_size = (tile_vals_bytes + tile_idxs_bytes + 2u * merge_bytes + 255u) & ~(size_t) 255u;
+        VTCM_LAYOUT_ALLOC(off, off_phase1, L->phase1_slot_size * (size_t) n_hvx);
+    } else {
+        L->phase1_slot_size = (tile_vals_bytes + tile_idxs_bytes + 255u) & ~(size_t) 255u;
+        VTCM_LAYOUT_ALLOC(off, off_phase1, L->phase1_slot_size * (size_t) n_hvx);
+        VTCM_LAYOUT_ALLOC(off, off_merge_values,  merge_bytes);
+        VTCM_LAYOUT_ALLOC(off, off_merge_indices, merge_bytes);
+    }
+    L->total_bytes = off;
+}
+
+static inline bool htp_sort_solve_tiled_top_k(
+    struct htp_sort_vtcm_layout * layout,
+    uint32_t ne00,
+    uint32_t total_rows,
+    uint32_t k,
+    uint32_t n_hvx_max,
+    size_t vtcm_budget) {
+
+    if (k == 0u || k >= ne00 || n_hvx_max == 0u || vtcm_budget == 0u) {
+        return false;
+    }
+
+    static const uint32_t k_tile_sizes[5] = { 131072u, 65536u, 32768u, 16384u, 8192u };
+    const uint32_t max_workers = (total_rows > 1u && total_rows < n_hvx_max) ? total_rows : n_hvx_max;
+
+    struct htp_sort_vtcm_layout best;
+    memset(&best, 0, sizeof(best));
+    uint32_t best_workers = 0u;
+
+    for (uint32_t ti = 0u; ti < 5u; ++ti) {
+        uint32_t tile_elems = k_tile_sizes[ti];
+        if (tile_elems >= ne00) {
+            tile_elems = ((ne00 + 31u) / 32u) * 32u;
+        }
+        const uint32_t n_tiles = (ne00 + tile_elems - 1u) / tile_elems;
+        if (n_tiles == 0u) {
+            continue;
+        }
+        const uint32_t local_k = k < tile_elems ? k : tile_elems;
+        if ((uint64_t) n_tiles * (uint64_t) local_k > (uint64_t) (vtcm_budget / 8u)) {
+            continue;
+        }
+        const uint32_t total_cands = n_tiles * local_k;
+        const uint32_t merge_elems = ((total_cands + 31u) / 32u) * 32u;
+        const uint32_t w_cap       = (total_rows == 1u && n_tiles < max_workers) ? n_tiles : max_workers;
+
+        for (uint32_t nh = w_cap; nh >= 1u; --nh) {
+            struct htp_sort_vtcm_layout cand;
+            htp_sort_tiled_vtcm_layout_build(&cand, total_rows, tile_elems, n_tiles, k, merge_elems, nh);
+            if (cand.total_bytes <= vtcm_budget) {
+                if (nh > best_workers) {
+                    best = cand;
+                    best_workers = nh;
+                }
+                break;
+            }
+        }
+        if (best_workers == max_workers) {
+            break;
+        }
+    }
+
+    if (best_workers == 0u) {
+        return false;
+    }
+    *layout = best;
+    return true;
+}
+
 static inline bool htp_sort_solve_layout(
     struct htp_sort_vtcm_layout * layout,
     uint32_t ne00,
@@ -195,7 +290,8 @@ static inline bool htp_sort_solve_layout(
     memset(layout, 0, sizeof(*layout));
 
     if (total_rows > 1) {
-        uint32_t n_hvx = total_rows < n_hvx_max ? total_rows : n_hvx_max;
+        const uint32_t target_hvx = total_rows < n_hvx_max ? total_rows : n_hvx_max;
+        uint32_t n_hvx = target_hvx;
         const bool compact_indices = htp_sort_is_small_top_k_scan(is_top_k, ne00, k);
 
         uint32_t ne00_padded;
@@ -233,7 +329,17 @@ static inline bool htp_sort_solve_layout(
         }
 
         htp_sort_vtcm_layout_build(layout, total_rows, ne00_padded, 1, 0, n_hvx, n_slots, compact_indices);
-        return layout->total_bytes <= vtcm_budget;
+        const bool direct_fits = (layout->total_bytes <= vtcm_budget);
+        if (!direct_fits || (is_top_k && k > 64u && k < ne00 && ne00 >= 262144u && layout->n_hvx < target_hvx)) {
+            struct htp_sort_vtcm_layout tiled;
+            if (htp_sort_solve_tiled_top_k(&tiled, ne00, total_rows, k, n_hvx_max, vtcm_budget)) {
+                if (!direct_fits || tiled.n_hvx > layout->n_hvx) {
+                    *layout = tiled;
+                    return true;
+                }
+            }
+        }
+        return direct_fits;
     }
 
     uint32_t n_vec = (ne00 + 31) / 32;
@@ -273,8 +379,20 @@ static inline bool htp_sort_solve_layout(
         htp_sort_vtcm_layout_build(layout, 1, chunk_elems, n_chunks, merge_elems, 1, 1, false);
     }
 
-    if (layout->total_bytes > vtcm_budget) {
-        return false;
+    const bool direct_fits = (layout->total_bytes <= vtcm_budget);
+    if (!direct_fits || (is_top_k && n_chunks == 1u && n_hvx_max > 1u && ne00 >= 262144u && k > 0u && k < ne00)) {
+        if (is_top_k && k > 0u && k < ne00) {
+            struct htp_sort_vtcm_layout tiled;
+            if (htp_sort_solve_tiled_top_k(&tiled, ne00, 1u, k, n_hvx_max, vtcm_budget)) {
+                if (!direct_fits || tiled.n_hvx > layout->n_hvx) {
+                    *layout = tiled;
+                    return true;
+                }
+            }
+        }
+        if (!direct_fits) {
+            return false;
+        }
     }
 
     if (n_chunks == 1 && layout->phase1_slot_size * 2 <= vtcm_budget) {

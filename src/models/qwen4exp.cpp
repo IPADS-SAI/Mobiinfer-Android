@@ -729,19 +729,285 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+// Check whether single-sequence causal QSA can use compact delta-scattered masks
+// (O(n_kv + n_tps^2) inputs instead of monolithic O(n_kv * n_tps) F16 kq_mask and F32 bias)
+// so dynamic compute scratch stays <= 320 MiB through 1M context without shrinking MoE ubatch.
+static bool qsa_can_use_compact_mask(
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        const llama_ubatch &                    ubatch,
+        int64_t                                 n_kv,
+        int64_t                                 r,
+        int64_t                                 n_stream,
+        bool                                    blk_bias,
+        bool                                    tree_dirty,
+        bool                                    has_swa) {
+    if (!blk_bias || tree_dirty || has_swa || n_stream != 1 || r <= 0 || n_kv <= 0) {
+        return false;
+    }
+    const int64_t n_tps = (int64_t) ubatch.n_tokens / n_stream;
+    // Keep <= 32K @ u1024 and <= 1M @ u1..u16 on the zero-overhead standard path,
+    // while switching > 32M pairs (or >= 32M pairs above 256K, e.g. 1M @ u32) to
+    // compact delta-scattered masks so monolithic kq_mask + bias never blow scratch.
+    const int64_t compact_pair_threshold = 32LL * 1024LL * 1024LL;
+    if (n_tps <= 16 ||
+        (n_kv * n_tps < compact_pair_threshold) ||
+        (n_kv * n_tps == compact_pair_threshold && n_kv <= 262144)) {
+        return false;
+    }
+    if (ubatch.n_seqs_unq != 1 || ubatch.pos == nullptr || ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr) {
+        return false;
+    }
+    if (ubatch.n_seq_id[0] != 1 || ubatch.seq_id[0] == nullptr) {
+        return false;
+    }
+    const llama_seq_id seq0 = ubatch.seq_id[0][0];
+    if (ubatch.equal_seqs()) {
+        if (ubatch.n_seqs != 1) {
+            return false;
+        }
+    } else {
+        for (int64_t i = 0; i < n_tps; ++i) {
+            if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq0) {
+                return false;
+            }
+        }
+    }
+
+    llama_pos p_min = ubatch.pos[0];
+    llama_pos p_max = ubatch.pos[0];
+    for (int64_t i = 1; i < n_tps; ++i) {
+        if (ubatch.pos[i] < p_min) p_min = ubatch.pos[i];
+        if (ubatch.pos[i] > p_max) p_max = ubatch.pos[i];
+    }
+    if (p_min < 0 || (int64_t) p_max - (int64_t) p_min >= n_tps) {
+        return false;
+    }
+
+    const auto * attn_ctx = mctx_hyb ? mctx_hyb->get_attn() : nullptr;
+    const auto * idx_ctx  = mctx_hyb ? mctx_hyb->get_idx()  : nullptr;
+    if (!attn_ctx || !idx_ctx || !attn_ctx->get_kv() || !idx_ctx->get_kv()) {
+        return false;
+    }
+
+    const auto & attn_cells = attn_ctx->get_kv()->get_cells(seq0);
+    const int64_t n_check = std::min<int64_t>(n_kv, (int64_t) attn_cells.size());
+    int64_t u_cnt = 0;
+    for (int64_t j = 0; j < n_check; ++j) {
+        if (!attn_cells.is_empty(j) && attn_cells.seq_has(j, seq0)) {
+            const llama_pos p = attn_cells.pos_get(j);
+            if (p >= p_min && p <= p_max) {
+                ++u_cnt;
+                if (u_cnt > n_tps) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    const int64_t b_min = ((int64_t) p_min + 1) / r;
+    const int64_t b_max = ((int64_t) p_max + 1) / r;
+    const int64_t m_blk = (n_tps + r - 1) / r + 1;
+    if (b_max - b_min > m_blk) {
+        return false;
+    }
+
+    return true;
+}
+
 // QSA attends to a budget of whole blocks of compress_ratio tokens, plus the incomplete tail
 // one mean-pooled indexer key scores each block; set_input resolves the cache layout
 class llama_model_qwen4exp::llm_graph_input_qsa : public llm_graph_input_i {
 public:
-    llm_graph_input_qsa(const llama_memory_hybrid_idx_context * mctx, uint32_t ratio, bool blk_bias, int64_t dense_limit = 0) :
-        mctx(mctx), ratio(ratio), blk_bias(blk_bias), dense_limit(dense_limit) {}
+    llm_graph_input_qsa(
+            const llama_memory_hybrid_idx_context * mctx,
+            uint32_t ratio,
+            bool     blk_bias,
+            int64_t  dense_limit  = 0,
+            bool     compact_mask = false,
+            bool     has_swa      = false) :
+        mctx(mctx), ratio(ratio), blk_bias(blk_bias), dense_limit(dense_limit),
+        compact_mask(compact_mask), has_swa(has_swa) {}
     virtual ~llm_graph_input_qsa() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        if (dense_limit <= 0) {
+        if (dense_limit > 0) {
+            return;
+        }
+        if (!compact_mask) {
+            if (zero_f32 != nullptr && zero_f32->buffer != nullptr) {
+                GGML_ASSERT(ggml_backend_buffer_is_host(zero_f32->buffer));
+                *(float *) zero_f32->data = 0.0f;
+            }
             mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias,
                     dirty_blk_cells, dirty_blk_pos, dirty_bias);
+            return;
+        }
+
+        // Compact delta-scattered inputs: 100% bit-identical to set_input_qsa + set_input_kq_mask
+        // while shrinking persistent mask/bias memory from O(n_kv * n_tps) to O(n_kv + n_tps^2).
+        GGML_ASSERT(ggml_backend_buffer_is_host(cell_blk->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host(base_mask->buffer));
+        if (zero_f32 != nullptr && zero_f32->buffer != nullptr) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(zero_f32->buffer));
+            *(float *) zero_f32->data = 0.0f;
+        }
+
+        const int64_t n_kv     = cell_blk->ne[0];
+        const int64_t r        = (int64_t) ratio;
+        const int64_t n_blocks = blk_pos->ne[0] / 4;
+        const int64_t n_tps    = (int64_t) ubatch->n_tokens;
+        const int64_t m_blk    = u_blk_idxs->ne[0];
+        const llama_seq_id seq0 = ubatch->seq_id[0][0];
+
+        int32_t * dst_cell_blk      = (int32_t *) cell_blk->data;
+        int32_t * dst_blk_cells     = (int32_t *) blk_cells->data;
+        int32_t * dst_blk_pos       = (int32_t *) blk_pos->data;
+        float   * dst_base_blk_bias = (float   *) base_blk_bias->data;
+        int32_t * dst_u_blk_idxs    = (int32_t *) u_blk_idxs->data;
+        float   * dst_u_blk_vals    = (float   *) u_blk_vals->data;
+        int32_t * dst_u_mask_idxs   = (int32_t *) u_mask_idxs->data;
+
+        for (int64_t sec = 0; sec < 4; ++sec) {
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                dst_blk_pos[sec * n_blocks + b] = (int32_t) (b * r);
+            }
+        }
+
+        llama_pos p_min = ubatch->pos[0];
+        llama_pos p_max = ubatch->pos[0];
+        for (int64_t i = 1; i < n_tps; ++i) {
+            if (ubatch->pos[i] < p_min) p_min = ubatch->pos[i];
+            if (ubatch->pos[i] > p_max) p_max = ubatch->pos[i];
+        }
+
+        // 1. Indexer block mapping + compact block bias (mirrors llama-memory-hybrid-idx.cpp:502-620).
+        const auto & idx_cells = mctx->get_idx()->get_kv()->get_cells(seq0);
+        std::vector<int32_t> blk_of((size_t) n_kv, -1);
+        std::vector<int32_t> filled((size_t) n_blocks, 0);
+        std::fill(dst_blk_cells, dst_blk_cells + r * n_blocks, 0);
+
+        bool oor = false;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (idx_cells.is_empty(j)) {
+                continue;
+            }
+            const llama_pos p = idx_cells.pos_get(j);
+            const int64_t   b = (int64_t) p / r;
+            if (b >= n_blocks) {
+                oor = true;
+                continue;
+            }
+            blk_of[(size_t) j] = (int32_t) b;
+            dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+            filled[(size_t) b]++;
+        }
+        GGML_ASSERT(!oor && "qsa: cell position runs past the cell window");
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            dst_cell_blk[j] = blk_of[(size_t) j] < 0 ? 0 : blk_of[(size_t) j];
+        }
+
+        const int64_t b_min       = ((int64_t) p_min + 1) / r;
+        const int64_t b_max_clamp = std::min<int64_t>(((int64_t) p_max + 1) / r, n_blocks);
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            dst_base_blk_bias[b] = (b >= b_min) ? 1e9f : (filled[(size_t) b] < r ? -INFINITY : 0.0f);
+        }
+
+        const int64_t n_delta_blk = std::max<int64_t>(0, b_max_clamp - b_min);
+        if (n_delta_blk == 0) {
+            for (int64_t d = 0; d < m_blk; ++d) {
+                dst_u_blk_idxs[d] = 0;
+            }
+            const float b0_val = dst_base_blk_bias[0];
+            for (int64_t i = 0; i < n_tps; ++i) {
+                float * row = dst_u_blk_vals + i * m_blk;
+                for (int64_t d = 0; d < m_blk; ++d) {
+                    row[d] = b0_val;
+                }
+            }
+        } else {
+            for (int64_t d = 0; d < m_blk; ++d) {
+                dst_u_blk_idxs[d] = (int32_t) (b_min + std::min<int64_t>(d, n_delta_blk - 1));
+            }
+            for (int64_t i = 0; i < n_tps; ++i) {
+                const int64_t tail_start = (((int64_t) ubatch->pos[i] + 1) / r) * r;
+                float * row = dst_u_blk_vals + i * m_blk;
+                for (int64_t d = 0; d < m_blk; ++d) {
+                    const int64_t b = dst_u_blk_idxs[d];
+                    row[d] = (b * r >= tail_start) ? 1e9f : (filled[(size_t) b] < r ? -INFINITY : 0.0f);
+                }
+            }
+        }
+
+        // 2. Causal attention mask base + per-query unmasked ubatch cells (mirrors set_input_kq_mask_impl).
+        const auto & attn_cells = mctx->get_attn()->get_kv()->get_cells(seq0);
+        std::vector<int32_t> u_cells;
+        u_cells.reserve((size_t) n_tps);
+        int32_t first_past_cell = -1;
+
+        if (base_mask->type == GGML_TYPE_F16) {
+            ggml_fp16_t * dst_bm = (ggml_fp16_t *) base_mask->data;
+            const ggml_fp16_t keep_h = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t drop_h = ggml_fp32_to_fp16(-INFINITY);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (!attn_cells.is_empty(j) && attn_cells.seq_has(j, seq0)) {
+                    const llama_pos p0 = attn_cells.pos_get(j);
+                    if (p0 < p_min) {
+                        dst_bm[j] = keep_h;
+                        if (first_past_cell < 0) {
+                            first_past_cell = (int32_t) j;
+                        }
+                        continue;
+                    }
+                    if (p0 <= p_max) {
+                        u_cells.push_back((int32_t) j);
+                    }
+                }
+                dst_bm[j] = drop_h;
+            }
+        } else {
+            float * dst_bm = (float *) base_mask->data;
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (!attn_cells.is_empty(j) && attn_cells.seq_has(j, seq0)) {
+                    const llama_pos p0 = attn_cells.pos_get(j);
+                    if (p0 < p_min) {
+                        dst_bm[j] = 0.0f;
+                        if (first_past_cell < 0) {
+                            first_past_cell = (int32_t) j;
+                        }
+                        continue;
+                    }
+                    if (p0 <= p_max) {
+                        u_cells.push_back((int32_t) j);
+                    }
+                }
+                dst_bm[j] = -INFINITY;
+            }
+        }
+
+        GGML_ASSERT((int64_t) u_cells.size() <= n_tps);
+        const bool is_2d = ubatch->is_pos_2d();
+        for (int64_t i = 0; i < n_tps; ++i) {
+            const llama_pos p1   = ubatch->pos[i];
+            const llama_pos p1_x = is_2d ? ubatch->pos[i + n_tps * 2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[i + n_tps]     : 0;
+            int32_t * row = dst_u_mask_idxs + i * n_tps;
+            int64_t cnt = 0;
+            for (int32_t j : u_cells) {
+                const llama_pos p0 = attn_cells.pos_get(j);
+                if (p0 > p1) {
+                    continue;
+                }
+                if (is_2d && p0 == p1 && attn_cells.ext_get(j).is_2d_gt(p1_x, p1_y)) {
+                    continue;
+                }
+                row[cnt++] = j;
+            }
+            const int32_t pad = (cnt > 0) ? row[cnt - 1] : (first_past_cell >= 0 ? first_past_cell : 0);
+            for (int64_t c = cnt; c < n_tps; ++c) {
+                row[c] = pad;
+            }
         }
     }
 
@@ -753,7 +1019,7 @@ public:
             return false;
         }
 
-        const int64_t n_kv     = idx->get_n_kv();
+        const int64_t n_kv = idx->get_n_kv();
         if (dense_limit > 0) {
             return k_idxs->ne[0] == params.ubatch.n_tokens && n_kv <= dense_limit;
         }
@@ -763,20 +1029,38 @@ public:
         bool res = true;
 
         res &= params.ubatch.n_tokens % n_stream == 0;
+        const int64_t n_tps = (int64_t) params.ubatch.n_tokens / n_stream;
 
         res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
         res &= cell_blk->ne[0]  == n_kv;
         res &= cell_blk->ne[1]  == n_stream;
         res &= blk_cells->ne[0] == (int64_t) ratio*n_blocks;
         res &= blk_pos->ne[0]   == 4*n_blocks*n_stream;
-        res &= bias->ne[0]      == (blk_bias ? n_blocks : n_kv);
-        res &= bias->ne[1]      == params.ubatch.n_tokens/n_stream;
 
         const bool want_tree_dirty = blk_bias && params.ubatch.n_tree_nodes > 0 && n_stream == 1 &&
-            (int64_t) params.ubatch.n_tree_nodes == params.ubatch.n_tokens / n_stream;
+            (int64_t) params.ubatch.n_tree_nodes == n_tps;
+        const bool want_compact = qsa_can_use_compact_mask(
+                mctx, params.ubatch, n_kv, (int64_t) ratio, n_stream, blk_bias, want_tree_dirty, has_swa);
+        res &= (compact_mask == want_compact);
+
+        if (compact_mask) {
+            const int64_t m_blk = (n_tps + (int64_t) ratio - 1) / (int64_t) ratio + 1;
+            res &= base_mask != nullptr     && base_mask->ne[0] == n_kv;
+            res &= u_mask_idxs != nullptr   && u_mask_idxs->ne[0] == n_tps && u_mask_idxs->ne[1] == n_tps;
+            res &= base_blk_bias != nullptr && base_blk_bias->ne[0] == n_blocks;
+            res &= u_blk_idxs != nullptr    && u_blk_idxs->ne[0] == m_blk;
+            res &= u_blk_vals != nullptr    && u_blk_vals->ne[1] == m_blk && u_blk_vals->ne[2] == n_tps;
+            return res;
+        }
+
+        res &= bias != nullptr;
+        if (bias != nullptr) {
+            res &= bias->ne[0] == (blk_bias ? n_blocks : n_kv);
+            res &= bias->ne[1] == n_tps;
+        }
+
         res &= (dirty_blk_cells != nullptr) == want_tree_dirty;
         if (dirty_blk_cells != nullptr && want_tree_dirty) {
-            const int64_t n_tps   = params.ubatch.n_tokens / n_stream;
             const int64_t n_dirty = (n_tps + (int64_t) ratio - 2) / (int64_t) ratio + 1;
             res &= dirty_bias->ne[0] == n_dirty && dirty_bias->ne[1] == n_tps;
         }
@@ -794,6 +1078,13 @@ public:
     ggml_tensor * dirty_blk_cells = nullptr;   // I32 [ratio*n_dirty*n_tps, 1]
     ggml_tensor * dirty_blk_pos   = nullptr;   // I32 [4*n_dirty*n_tps]
     ggml_tensor * dirty_bias      = nullptr;   // F32 [n_dirty, n_tps, 1]
+    // compact delta-scattered mask/bias inputs for long-context single-sequence prefill (>32M pairs)
+    ggml_tensor * base_mask       = nullptr;   // F16/F32 [n_kv, 1, 1, 1]
+    ggml_tensor * u_mask_idxs     = nullptr;   // I32 [n_tps, n_tps, 1, 1]
+    ggml_tensor * base_blk_bias   = nullptr;   // F32 [n_blocks, 1, 1]
+    ggml_tensor * u_blk_idxs      = nullptr;   // I32 [m_blk, 1, 1, 1]
+    ggml_tensor * u_blk_vals      = nullptr;   // F32 [1, m_blk, n_tps, 1]
+    ggml_tensor * zero_f32        = nullptr;   // F32 [1, 1, 1, 1] = 0.0f (shared 4B scalar)
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t ratio;
@@ -802,7 +1093,44 @@ public:
     const bool blk_bias;
     // >0 when n_kv <= indexer_top_k + ratio - 1: top-k selects every KV cell so QSA masking is a no-op
     const int64_t dense_limit;
+    const bool    compact_mask;
+    const bool    has_swa;
 };
+
+static ggml_tensor * qsa_build_slice_causal_mask(
+        ggml_context * ctx0,
+        ggml_tensor *  base_mask,
+        ggml_tensor *  u_mask_idxs,
+        ggml_tensor *  zero_f32,
+        int64_t        n_kv,
+        int64_t        n_tps,
+        int64_t        t0,
+        int64_t        s_len) {
+    ggml_tensor * m_s = ggml_repeat_4d(ctx0, base_mask, n_kv, s_len, 1, 1);
+    ggml_tensor * m_s_4d = ggml_view_4d(ctx0, m_s, 1, n_kv, s_len, 1,
+            m_s->nb[0], m_s->nb[1], m_s->nb[2], 0);
+    ggml_tensor * u_mi_s = ggml_view_4d(ctx0, u_mask_idxs, n_tps, s_len, 1, 1,
+            u_mask_idxs->nb[1], u_mask_idxs->nb[2], u_mask_idxs->nb[3],
+            (size_t) t0 * u_mask_idxs->nb[1]);
+    ggml_tensor * u_z_s = ggml_repeat_4d(ctx0, zero_f32, 1, n_tps, s_len, 1);
+    m_s_4d = ggml_set_rows(ctx0, m_s_4d, u_z_s, u_mi_s);
+    return ggml_view_4d(ctx0, m_s_4d, n_kv, s_len, 1, 1,
+            m_s_4d->nb[2], m_s_4d->nb[3], m_s_4d->nb[3], 0);
+}
+
+static int64_t qsa_compact_slice_step(int64_t n_kv, int64_t n_tps, int64_t pair_cap, int64_t max_slices) {
+    int64_t s_step = pair_cap / std::max<int64_t>(1, n_kv);
+    if (s_step >= 32) {
+        s_step &= ~31LL;
+    } else if (s_step >= 8) {
+        s_step &= ~7LL;
+    } else {
+        s_step = std::max<int64_t>(1, s_step);
+    }
+    const int64_t min_for_nodes = (n_tps + max_slices - 1) / max_slices;
+    s_step = std::max<int64_t>(s_step, min_for_nodes);
+    return std::min<int64_t>(s_step, n_tps);
+}
 
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -842,6 +1170,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ubatch.n_tree_nodes > 0 && n_stream == 1 && (int64_t) ubatch.n_tree_nodes == n_tps;
     const int64_t n_dirty = tree_dirty ? ((n_tps + r - 2) / r + 1) : 0;
 
+    const bool has_swa = (hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+    const bool compact_mask = !dense_skip && qsa_can_use_compact_mask(
+            mctx_hyb, ubatch, n_kv, r, n_stream, blk_bias, tree_dirty, has_swa);
+    const int64_t m_blk = compact_mask ? ((n_tps + r - 1) / r + 1) : 0;
+
     // nothing above depends on the layer, so the layers sharing a ratio share one input set
     llm_graph_input_qsa * inp = nullptr;
 
@@ -849,28 +1182,47 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     if (it != qsa_inps.end()) {
         inp = it->second;
     } else {
-        auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias, dense_skip ? dense_limit : 0);
+        auto qsa = std::make_unique<llm_graph_input_qsa>(
+                mctx_hyb, (uint32_t) r, blk_bias, dense_skip ? dense_limit : 0, compact_mask, has_swa);
 
         qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
         if (!dense_skip) {
             qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
             qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_blocks, n_stream);
             qsa->blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_blocks*n_stream);
-            qsa->bias      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream);
 
             ggml_set_input(qsa->cell_blk);
             ggml_set_input(qsa->blk_cells);
             ggml_set_input(qsa->blk_pos);
-            ggml_set_input(qsa->bias);
 
-            if (tree_dirty) {
-                qsa->dirty_blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_dirty*n_tps, 1);
-                qsa->dirty_blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_dirty*n_tps);
-                qsa->dirty_bias      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_dirty, n_tps, 1);
+            qsa->zero_f32 = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1);
+            ggml_set_input(qsa->zero_f32);
 
-                ggml_set_input(qsa->dirty_blk_cells);
-                ggml_set_input(qsa->dirty_blk_pos);
-                ggml_set_input(qsa->dirty_bias);
+            if (compact_mask) {
+                qsa->base_mask     = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv, 1, 1, 1);
+                qsa->u_mask_idxs   = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, n_tps, n_tps, 1, 1);
+                qsa->base_blk_bias = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_blocks, 1, 1);
+                qsa->u_blk_idxs    = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, m_blk, 1, 1, 1);
+                qsa->u_blk_vals    = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, m_blk, n_tps, 1);
+
+                ggml_set_input(qsa->base_mask);
+                ggml_set_input(qsa->u_mask_idxs);
+                ggml_set_input(qsa->base_blk_bias);
+                ggml_set_input(qsa->u_blk_idxs);
+                ggml_set_input(qsa->u_blk_vals);
+            } else {
+                qsa->bias = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream);
+                ggml_set_input(qsa->bias);
+
+                if (tree_dirty) {
+                    qsa->dirty_blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_dirty*n_tps, 1);
+                    qsa->dirty_blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_dirty*n_tps);
+                    qsa->dirty_bias      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_dirty, n_tps, 1);
+
+                    ggml_set_input(qsa->dirty_blk_cells);
+                    ggml_set_input(qsa->dirty_blk_pos);
+                    ggml_set_input(qsa->dirty_bias);
+                }
             }
         }
 
@@ -890,34 +1242,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         return nullptr;
     }
 
-    // one key head, so rows are contiguous. get_k gives [idx_dim, n_head_kv, n_kv, n_stream].
-    ggml_tensor * k_all = mctx_idx->get_k(ctx0, il);
-    k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
-
-    // gathers per stream: blk_cells row s indexes stream s's own cells
-    ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
-    members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
-
-    // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled = nullptr;
-    for (int64_t i = 0; i < r; ++i) {
-        ggml_tensor * slice = ggml_cont(ctx0,
-                ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
-                        members->nb[2], members->nb[3], i*members->nb[1]));
-        pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
-    }
-    pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
-    cb(pooled, "indexer_k_pooled", il);
-
-    // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_blocks*n_stream);
-    pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
-    pooled = ggml_rope_multi(ctx0, pooled, inp->blk_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
-    cb(pooled, "indexer_k", il);
-
+    // Compute indexer queries first so chunked K-pooling (>128K) can immediately score each
+    // K chunk without ever materializing a monolithic 128 MiB pooled tensor or 256 MiB concat.
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
@@ -926,15 +1252,214 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             ext_factor, attn_factor, beta_fast, beta_slow);
     cb(q, "indexer_q", il);
 
+    // one key head, so rows are contiguous. get_k gives [idx_dim, n_head_kv, n_kv, n_stream].
+    ggml_tensor * k_all = mctx_idx->get_k(ctx0, il);
+    k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
+
+    auto score_slice_chunk = [&](ggml_tensor * k_chunk, ggml_tensor * q_flat, int64_t b_len, int64_t s_len) -> ggml_tensor * {
+        ggml_tensor * sc = ggml_mul_mat(ctx0, k_chunk, q_flat);
+        sc = ggml_reshape_4d(ctx0, sc, b_len, n_idx_h, s_len, 1);
+        sc = ggml_relu_inplace(ctx0, sc);
+        sc = ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 0, 2, 3));
+        sc = ggml_sum_rows(ctx0, sc);
+        return ggml_reshape_3d(ctx0, sc, b_len, s_len, 1);
+    };
+
+    // Block-chunk K mean-pooling + RMSNorm + M-RoPE + immediate block scoring when members
+    // [idx_dim, r*n_blocks] exceeds 26M floats (104 MiB, i.e., n_kv > 208K at idx_dim=128).
+    // Fusing scoring into <= 5 K chunks avoids both the 512 MiB members spike and the 256 MiB
+    // pooled concat spike at 1M context while keeping graph nodes comfortably below max_nodes.
+    const int64_t k_pool_elems_cap = 26LL * 1024LL * 1024LL;
+    const int64_t k_pool_elems     = idx_dim * r * n_blocks;
+    const bool    chunk_k_pool     = (n_stream == 1 && !tree_dirty && n_blocks > 1 && k_pool_elems > k_pool_elems_cap);
+
+    ggml_tensor * pooled = nullptr;
+    std::vector<ggml_tensor *> sc_chunks;
+    if (!chunk_k_pool) {
+        // gathers per stream: blk_cells row s indexes stream s's own cells
+        ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
+        members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
+
+        // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
+        for (int64_t i = 0; i < r; ++i) {
+            ggml_tensor * slice = ggml_cont(ctx0,
+                    ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
+                            members->nb[2], members->nb[3], (size_t) i * members->nb[1]));
+            pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
+        }
+        pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
+        cb(pooled, "indexer_k_pooled", il);
+
+        // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_blocks*n_stream);
+        pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+        pooled = ggml_rope_multi(ctx0, pooled, inp->blk_pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
+        cb(pooled, "indexer_k", il);
+    } else {
+        const int64_t n_k_chunks = std::min<int64_t>(5, (k_pool_elems + k_pool_elems_cap - 1) / k_pool_elems_cap);
+        const int64_t blk_chunk  = (n_blocks + n_k_chunks - 1) / n_k_chunks;
+        const int64_t mm_cap     = 12LL * 1024LL * 1024LL; // <= 48 MiB mul_mat + 48 MiB permute
+        sc_chunks.reserve((size_t) n_k_chunks);
+
+        for (int64_t b0 = 0; b0 < n_blocks; b0 += blk_chunk) {
+            const int64_t b_len = std::min<int64_t>(blk_chunk, n_blocks - b0);
+            ggml_tensor * bc_s = ggml_view_2d(
+                    ctx0, inp->blk_cells, r * b_len, 1,
+                    inp->blk_cells->nb[1], (size_t) (r * b0) * inp->blk_cells->nb[0]);
+            ggml_tensor * mem_s = ggml_get_rows(ctx0, k_all, bc_s);
+            mem_s = ggml_reshape_4d(ctx0, mem_s, idx_dim, r, b_len, 1);
+
+            ggml_tensor * p_s = nullptr;
+            for (int64_t i = 0; i < r; ++i) {
+                ggml_tensor * sl = ggml_cont(ctx0,
+                        ggml_view_3d(ctx0, mem_s, idx_dim, b_len, 1,
+                                mem_s->nb[2], mem_s->nb[3], (size_t) i * mem_s->nb[1]));
+                p_s = p_s ? ggml_add(ctx0, p_s, sl) : sl;
+            }
+            p_s = ggml_scale(ctx0, p_s, 1.0f / (float) r);
+            p_s = ggml_reshape_3d(ctx0, p_s, idx_dim, 1, b_len);
+
+            // blk_pos stores 4 mrope sections of n_blocks contiguous I32s each.
+            ggml_tensor * bp_s = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, inp->blk_pos, b_len, 4,
+                            (size_t) n_blocks * inp->blk_pos->nb[0],
+                            (size_t) b0 * inp->blk_pos->nb[0]));
+            bp_s = ggml_reshape_1d(ctx0, bp_s, 4 * b_len);
+
+            p_s = build_norm(p_s, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+            p_s = ggml_rope_multi(ctx0, p_s, bp_s, nullptr,
+                    n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+            p_s = ggml_reshape_3d(ctx0, p_s, idx_dim, b_len, 1);
+
+            // Immediately score p_s against all queries (splitting queries if b_len*n_idx_h*n_tps > 8M)
+            // so mem_s and p_s are freed before the next K chunk.
+            const int64_t q_step_raw = mm_cap / std::max<int64_t>(1, b_len * n_idx_h);
+            const int64_t q_step = std::min<int64_t>(n_tps, std::max<int64_t>(1, q_step_raw));
+            ggml_tensor * sc_c = nullptr;
+            for (int64_t qt0 = 0; qt0 < n_tps; qt0 += q_step) {
+                const int64_t q_len = std::min<int64_t>(q_step, n_tps - qt0);
+                ggml_tensor * q_s = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, q_len,
+                        q->nb[1], q->nb[2], (size_t) qt0 * q->nb[2]);
+                ggml_tensor * q_flat = ggml_reshape_3d(ctx0, ggml_cont(ctx0, q_s), idx_dim, n_idx_h * q_len, 1);
+                ggml_tensor * sc_part = score_slice_chunk(p_s, q_flat, b_len, q_len);
+                ggml_build_forward_expand(gf, sc_part);
+                sc_c = sc_c ? ggml_concat(ctx0, sc_c, sc_part, 1) : sc_part;
+            }
+            ggml_build_forward_expand(gf, sc_c);
+            sc_chunks.push_back(sc_c);
+        }
+    }
+
+    const int64_t width = std::min<int64_t>(n_kv, (int64_t) hparams.indexer_top_k + r - 1);
+
+    auto run_expand_and_topk = [&](ggml_tensor * sc_in, ggml_tensor * mask_in, int64_t s_tps, bool emit_cb) -> ggml_tensor * {
+        ggml_tensor * exp = ggml_get_rows(ctx0,
+                ggml_cont(ctx0, ggml_permute(ctx0, sc_in, 1, 0, 2, 3)), inp->cell_blk);
+        exp = ggml_cont(ctx0, ggml_permute(ctx0, exp, 1, 0, 2, 3));
+
+        if (blk_bias) {
+            // flash attention keeps the mask in f16; the scores are f32
+            // exp is freshly materialized by ggml_cont(permute), so in-place add
+            // avoids a second concurrent [n_kv, s_tps] F32 allocation.
+            ggml_tensor * mask = mask_in->type == GGML_TYPE_F32 ? mask_in : ggml_cast(ctx0, mask_in, GGML_TYPE_F32);
+            exp = ggml_add_inplace(ctx0, exp, ggml_reshape_3d(ctx0, mask, n_kv, s_tps, n_stream));
+        } else {
+            exp = ggml_add_inplace(ctx0, exp, mask_in);
+        }
+        if (emit_cb) {
+            cb(exp, "indexer_score_tokens", il);
+        }
+        return ggml_cont(ctx0, ggml_top_k(ctx0, exp, width));
+    };
+
+    if (compact_mask) {
+        // Pass 1 (delta-scattered sliced QSA): compute lightning indexer score + block bias +
+        // causal mask + expand + top-k in <= 16 token slices (<= 8M pairs/slice) so peak dynamic
+        // scratch stays <= 280 MiB even at 1M context while keeping global MoE/GDN ubatch wide.
+        const int64_t s_step = qsa_compact_slice_step(n_kv, n_tps, 8LL * 1024LL * 1024LL, 16);
+        const int64_t mm_elems_cap = 8LL * 1024LL * 1024LL;
+
+        ggml_tensor * top_k = nullptr;
+        for (int64_t t0 = 0; t0 < n_tps; t0 += s_step) {
+            const int64_t s_len = std::min<int64_t>(s_step, n_tps - t0);
+
+            ggml_tensor * sc_s = nullptr;
+            if (chunk_k_pool) {
+                // Zero-copy slice [t0, t0+s_len) out of each K-chunk score and concat only the small slice.
+                for (ggml_tensor * sc_c : sc_chunks) {
+                    ggml_tensor * sc_cv = ggml_view_3d(ctx0, sc_c, sc_c->ne[0], s_len, 1,
+                            sc_c->nb[1], (size_t) s_len * sc_c->nb[1],
+                            (size_t) t0 * sc_c->nb[1]);
+                    sc_s = sc_s ? ggml_concat(ctx0, sc_s, sc_cv, 0) : sc_cv;
+                }
+                if (sc_chunks.size() == 1) {
+                    sc_s = ggml_cont(ctx0, sc_s);
+                }
+            } else {
+                ggml_tensor * q_s = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, s_len,
+                        q->nb[1], q->nb[2], (size_t) t0 * q->nb[2]);
+                ggml_tensor * q_flat = ggml_reshape_3d(ctx0, ggml_cont(ctx0, q_s), idx_dim, n_idx_h * s_len, 1);
+                if (n_blocks * n_idx_h * s_len <= mm_elems_cap || n_blocks <= 1) {
+                    sc_s = score_slice_chunk(pooled, q_flat, n_blocks, s_len);
+                } else {
+                    const int64_t b_half = n_blocks / 2;
+                    const int64_t b_rem  = n_blocks - b_half;
+                    ggml_tensor * k0 = ggml_view_3d(ctx0, pooled, idx_dim, b_half, 1,
+                            pooled->nb[1], pooled->nb[2], 0);
+                    ggml_tensor * k1 = ggml_view_3d(ctx0, pooled, idx_dim, b_rem, 1,
+                            pooled->nb[1], pooled->nb[2], (size_t) b_half * pooled->nb[1]);
+                    ggml_tensor * sc0 = score_slice_chunk(k0, q_flat, b_half, s_len);
+                    ggml_build_forward_expand(gf, sc0);
+                    ggml_tensor * sc1 = score_slice_chunk(k1, q_flat, b_rem, s_len);
+                    ggml_build_forward_expand(gf, sc1);
+                    sc_s = ggml_concat(ctx0, sc0, sc1, 0);
+                }
+            }
+
+            ggml_tensor * bias_s = ggml_repeat_4d(ctx0, inp->base_blk_bias, n_blocks, s_len, 1, 1);
+            ggml_tensor * bias_s_4d = ggml_view_4d(ctx0, bias_s, 1, n_blocks, s_len, 1,
+                    bias_s->nb[0], bias_s->nb[1], bias_s->nb[2], 0);
+            ggml_tensor * u_bv_s = ggml_view_4d(ctx0, inp->u_blk_vals, 1, m_blk, s_len, 1,
+                    inp->u_blk_vals->nb[1], inp->u_blk_vals->nb[2], inp->u_blk_vals->nb[3],
+                    (size_t) t0 * inp->u_blk_vals->nb[2]);
+            bias_s_4d = ggml_set_rows(ctx0, bias_s_4d, u_bv_s, inp->u_blk_idxs);
+            bias_s = ggml_view_3d(ctx0, bias_s_4d, n_blocks, s_len, 1, bias_s_4d->nb[2], bias_s_4d->nb[3], 0);
+            sc_s = ggml_add_inplace(ctx0, sc_s, bias_s);
+
+            ggml_tensor * m_s = qsa_build_slice_causal_mask(
+                    ctx0, inp->base_mask, inp->u_mask_idxs, inp->zero_f32, n_kv, n_tps, t0, s_len);
+
+            ggml_tensor * tk_s = run_expand_and_topk(sc_s, m_s, s_len, /*emit_cb=*/false);
+            // Force sequential evaluation so ggml-alloc reuses sc_s, bias_s, m_s, and exp across slices.
+            ggml_build_forward_expand(gf, tk_s);
+            top_k = top_k ? ggml_concat(ctx0, top_k, tk_s, 1) : tk_s;
+        }
+
+        top_k = ggml_reshape_4d(ctx0, top_k, width, n_tps, 1, 1);
+        cb(top_k, "indexer_top_k", il);
+        return top_k;
+    }
+
     // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
     // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
-    ggml_tensor * score = ggml_mul_mat(ctx0, pooled,
-            ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tps, n_stream));
-    score = ggml_reshape_4d(ctx0, score, n_blocks, n_idx_h, n_tps, n_stream);
-    score = ggml_relu_inplace(ctx0, score);
-    score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
-    score = ggml_sum_rows(ctx0, score);
-    score = ggml_reshape_3d(ctx0, score, n_blocks, n_tps, n_stream);
+    ggml_tensor * score = nullptr;
+    if (chunk_k_pool) {
+        for (ggml_tensor * sc_c : sc_chunks) {
+            score = score ? ggml_concat(ctx0, score, sc_c, 0) : sc_c;
+        }
+    } else {
+        score = ggml_mul_mat(ctx0, pooled,
+                ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tps, n_stream));
+        score = ggml_reshape_4d(ctx0, score, n_blocks, n_idx_h, n_tps, n_stream);
+        score = ggml_relu_inplace(ctx0, score);
+        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
+        score = ggml_sum_rows(ctx0, score);
+        score = ggml_reshape_3d(ctx0, score, n_blocks, n_tps, n_stream);
+    }
     cb(score, "indexer_score", il);
 
     // one value per block, so it is cheaper to bias here than after the cells are expanded
@@ -953,7 +1478,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         for (int64_t i = 0; i < r; ++i) {
             ggml_tensor * slice = ggml_cont(ctx0,
                     ggml_view_3d(ctx0, members_d, idx_dim, n_dirty, n_tps,
-                            members_d->nb[2], members_d->nb[3], i*members_d->nb[1]));
+                            members_d->nb[2], members_d->nb[3], (size_t) i * members_d->nb[1]));
             pooled_d = pooled_d ? ggml_add(ctx0, pooled_d, slice) : slice;
         }
         pooled_d = ggml_scale(ctx0, pooled_d, 1.0f/(float) r);
@@ -975,64 +1500,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     }
 
     // Compute QSA token expansion + top-k. When n_kv * n_tps exceeds 8M pairs on a single
-    // non-tree stream (e.g. 32K @ u1024, 64K @ u512, 128K @ u256), slice along n_tps into
-    // contiguous sub-batches of <= 8M pairs so the F32 expanded + mask_cast working set stays
+    // non-tree stream (e.g. 32K @ u1024, 64K @ u512, 128K @ u256, 1M @ u32), slice along n_tps
+    // into contiguous sub-batches of <= 8M pairs so the F32 expanded + mask_cast working set stays
     // capped at <= 64 MiB (100% bit-exact, preserves HTP_GET_ROWS_KERNEL_EXPAND_ADD fusion).
-    const int64_t width = std::min<int64_t>(n_kv, (int64_t) hparams.indexer_top_k + r - 1);
     const int64_t qsa_slice_pair_cap = 8LL * 1024LL * 1024LL;
-    const bool slice_qsa = (n_stream == 1 && !tree_dirty && n_tps > 64 &&
-                            (int64_t) n_kv * (int64_t) n_tps > qsa_slice_pair_cap);
-
-    auto run_expand_and_topk = [&](ggml_tensor * sc_in, ggml_tensor * mask_in, int64_t s_tps) -> ggml_tensor * {
-        ggml_tensor * exp = ggml_get_rows(ctx0,
-                ggml_cont(ctx0, ggml_permute(ctx0, sc_in, 1, 0, 2, 3)), inp->cell_blk);
-        exp = ggml_cont(ctx0, ggml_permute(ctx0, exp, 1, 0, 2, 3));
-
-        if (blk_bias) {
-            // flash attention keeps the mask in f16; the scores are f32
-            // exp is freshly materialized by ggml_cont(permute), so in-place add
-            // avoids a second concurrent [n_kv, s_tps] F32 allocation.
-            ggml_tensor * mask = mask_in->type == GGML_TYPE_F32 ? mask_in : ggml_cast(ctx0, mask_in, GGML_TYPE_F32);
-            exp = ggml_add_inplace(ctx0, exp, ggml_reshape_3d(ctx0, mask, n_kv, s_tps, n_stream));
-        } else {
-            exp = ggml_add_inplace(ctx0, exp, mask_in);
-        }
-        if (!slice_qsa) {
-            cb(exp, "indexer_score_tokens", il);
-        }
-        return ggml_cont(ctx0, ggml_top_k(ctx0, exp, width));
-    };
+    const int64_t raw_slice = qsa_slice_pair_cap / std::max<int64_t>(1, n_kv);
+    const int64_t slice_tok = raw_slice >= 32
+        ? (raw_slice & ~31LL)
+        : (raw_slice >= 8 ? (raw_slice & ~7LL) : std::max<int64_t>(1, raw_slice));
+    const bool slice_qsa = (n_stream == 1 && !tree_dirty && n_tps > slice_tok &&
+                            n_kv * n_tps > qsa_slice_pair_cap);
 
     ggml_tensor * top_k = nullptr;
     if (!slice_qsa) {
-        top_k = run_expand_and_topk(score, blk_bias ? kq_mask : inp->bias, n_tps);
+        top_k = run_expand_and_topk(score, blk_bias ? kq_mask : inp->bias, n_tps, /*emit_cb=*/true);
     } else {
-        int64_t slice_tok = std::max<int64_t>(32, (qsa_slice_pair_cap / n_kv) & ~31LL);
-        if (slice_tok >= n_tps) {
-            top_k = run_expand_and_topk(score, blk_bias ? kq_mask : inp->bias, n_tps);
-        } else {
-            ggml_tensor * mask_src = blk_bias ? kq_mask : inp->bias;
-            for (int64_t t0 = 0; t0 < n_tps; t0 += slice_tok) {
-                const int64_t s_len = std::min<int64_t>(slice_tok, n_tps - t0);
-                ggml_tensor * sc_s = ggml_view_3d(
-                        ctx0, score, score->ne[0], s_len, 1,
-                        score->nb[1], (size_t) s_len * score->nb[1],
-                        (size_t) t0 * score->nb[1]);
-                ggml_tensor * m_s = blk_bias
-                    ? ggml_view_4d(
-                            ctx0, mask_src, n_kv, s_len, 1, 1,
-                            mask_src->nb[1], (size_t) s_len * mask_src->nb[1],
-                            (size_t) s_len * mask_src->nb[1],
-                            (size_t) t0 * mask_src->nb[1])
-                    : ggml_view_3d(
-                            ctx0, mask_src, n_kv, s_len, 1,
-                            mask_src->nb[1], (size_t) s_len * mask_src->nb[1],
-                            (size_t) t0 * mask_src->nb[1]);
-                ggml_tensor * tk_s = run_expand_and_topk(sc_s, m_s, s_len);
-                // Force sequential evaluation so ggml-alloc reuses the slice scratch across slices.
-                ggml_build_forward_expand(gf, tk_s);
-                top_k = top_k ? ggml_concat(ctx0, top_k, tk_s, 1) : tk_s;
-            }
+        ggml_tensor * mask_src = blk_bias ? kq_mask : inp->bias;
+        for (int64_t t0 = 0; t0 < n_tps; t0 += slice_tok) {
+            const int64_t s_len = std::min<int64_t>(slice_tok, n_tps - t0);
+            ggml_tensor * sc_s = ggml_view_3d(
+                    ctx0, score, score->ne[0], s_len, 1,
+                    score->nb[1], (size_t) s_len * score->nb[1],
+                    (size_t) t0 * score->nb[1]);
+            ggml_tensor * m_s = blk_bias
+                ? ggml_view_4d(
+                        ctx0, mask_src, n_kv, s_len, 1, 1,
+                        mask_src->nb[1], (size_t) s_len * mask_src->nb[1],
+                        (size_t) s_len * mask_src->nb[1],
+                        (size_t) t0 * mask_src->nb[1])
+                : ggml_view_3d(
+                        ctx0, mask_src, n_kv, s_len, 1,
+                        mask_src->nb[1], (size_t) s_len * mask_src->nb[1],
+                        (size_t) t0 * mask_src->nb[1]);
+            ggml_tensor * tk_s = run_expand_and_topk(sc_s, m_s, s_len, /*emit_cb=*/false);
+            // Force sequential evaluation so ggml-alloc reuses the slice scratch across slices.
+            ggml_build_forward_expand(gf, tk_s);
+            top_k = top_k ? ggml_concat(ctx0, top_k, tk_s, 1) : tk_s;
         }
     }
 
@@ -1085,44 +1588,100 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // Expand top_k before building the sparse KQ mask so the 4 mask ops
     // (FILL(0), FILL(-inf), SET_ROWS, ADD) are emitted adjacently for
     // HTP_OP_TOP_K_MASK fusion instead of interleaving the indexer subgraph
-    // between FILL(0) and FILL(-inf).
+    // between FILL(0) and FILL(-inf). Also triggers B2 streaming KV gather once per layer.
     ggml_build_forward_expand(gf, top_k);
-
-    ggml_tensor * kq_mask = inp->get_kq_mask();
-
-    // prepare new kq mask - starts filled with -INFINITY
-    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
-
-    // reshape KQ mask into tensor with rows of size 1:
-    // [n_kv, n_batch, 1, n_stream] -> [1, n_kv, n_batch, n_stream]
-    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3], kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
-
-    // reshape top_k indices: [n_top_k, n_batch, 1, n_stream] -> [n_top_k, n_batch, n_stream, 1]
-    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
-
-    // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
-    // this will be our source of zero values for unmasking top k mask elements
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-
-    // modify KQ mask by unmasking elements that are in top_k indices
-    // ggml_set_rows([1, n_kv, n_batch, n_stream], [1, n_top_k, n_batch, n_stream], [n_top_k, n_batch, n_stream, 1])
-    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
-
-    // reshape to restore the original shape of KQ mask:
-    // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
-    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
-
-    // combine with the original kq mask in-place on kq_mask_all (avoids a second concurrent
-    // [n_kv, n_batch] F16 buffer = saves 64 MiB at 32K@u1024 / 64K@u512 / 128K@u256,
-    // while keeping HTP_OP_TOP_K_MASK fusion intact).
-    kq_mask_top_k = ggml_add_inplace(ctx0, kq_mask_top_k, kq_mask);
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, kq_scale, il);
+    const uint32_t r = hparams.dsv4_compress_ratios[il];
+    const auto qsa_it = qsa_inps.find(r);
+    llm_graph_input_qsa * qsa_inp = (qsa_it != qsa_inps.end()) ? qsa_it->second : nullptr;
+
+    ggml_tensor * cur = nullptr;
+    if (qsa_inp != nullptr && qsa_inp->compact_mask) {
+        // Pass 2 (delta-scattered sliced FlashAttention): rebuild per-slice causal mask and
+        // run TOP_K_MASK + FLASH_ATTN_EXT in <= 4 slices (<= 32M pairs = <= 64 MiB per mask)
+        // so monolithic [n_kv, n_tokens] kq_mask is never allocated in the compute buffer.
+        const int64_t n_kv      = qsa_inp->base_mask->ne[0];
+        const int64_t n_tps     = top_k->ne[1];
+        const int64_t width     = top_k->ne[0];
+        const int64_t s_step_fa = qsa_compact_slice_step(n_kv, n_tps, 32LL * 1024LL * 1024LL, 4);
+
+        for (int64_t t0 = 0; t0 < n_tps; t0 += s_step_fa) {
+            const int64_t s_len = std::min<int64_t>(s_step_fa, n_tps - t0);
+
+            ggml_tensor * m_s = qsa_build_slice_causal_mask(
+                    ctx0, qsa_inp->base_mask, qsa_inp->u_mask_idxs, qsa_inp->zero_f32, n_kv, n_tps, t0, s_len);
+            ggml_tensor * zeros_base = ggml_repeat_4d(ctx0, qsa_inp->zero_f32, 1, width, s_len, 1);
+            // Expand m_s and zeros_base before the 4-op TOP_K_MASK pattern so FILL(-inf),
+            // FILL(0), SET_ROWS, ADD remain strictly adjacent for HTP_OP_TOP_K_MASK fusion.
+            ggml_build_forward_expand(gf, m_s);
+            ggml_build_forward_expand(gf, zeros_base);
+
+            ggml_tensor * kq_mask_all = ggml_fill(ctx0, m_s, -INFINITY);
+            kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], 1,
+                    kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+
+            ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, width, s_len, 1, 1,
+                    top_k->nb[1], (size_t) s_len * top_k->nb[1], (size_t) s_len * top_k->nb[1],
+                    (size_t) t0 * top_k->nb[1]);
+
+            ggml_tensor * zeros = ggml_fill(ctx0, zeros_base, 0.0f);
+
+            ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+            kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, 1,
+                    kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+            kq_mask_top_k = ggml_add_inplace(ctx0, kq_mask_top_k, m_s);
+
+            ggml_tensor * q_s = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], s_len,
+                    q->nb[1], q->nb[2], (size_t) t0 * q->nb[2]);
+
+            ggml_tensor * attn_s = build_attn_mha(q_s, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, kq_scale, il);
+            // Force sequential evaluation so ggml-alloc frees m_s & kq_mask_all before next slice.
+            ggml_build_forward_expand(gf, attn_s);
+            cur = cur ? ggml_concat(ctx0, cur, attn_s, 1) : attn_s;
+        }
+    } else {
+        ggml_tensor * kq_mask = inp->get_kq_mask();
+
+        // prepare new kq mask - starts filled with -INFINITY
+        ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
+
+        // reshape KQ mask into tensor with rows of size 1:
+        // [n_kv, n_batch, 1, n_stream] -> [1, n_kv, n_batch, n_stream]
+        kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3], kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+
+        // reshape top_k indices: [n_top_k, n_batch, 1, n_stream] -> [n_top_k, n_batch, n_stream, 1]
+        ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
+
+        // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
+        // build from shared 4B zero_f32 via repeat so ggml-alloc frees it after each layer
+        // instead of pinning 10x permanent leaf buffers across full-attention layers.
+        ggml_tensor * zeros_base = (qsa_inp != nullptr && qsa_inp->zero_f32 != nullptr)
+            ? ggml_repeat_4d(ctx0, qsa_inp->zero_f32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2])
+            : ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+        if (qsa_inp != nullptr && qsa_inp->zero_f32 != nullptr) {
+            ggml_build_forward_expand(gf, zeros_base);
+        }
+        ggml_tensor * zeros = ggml_fill(ctx0, zeros_base, 0.0f);
+
+        // modify KQ mask by unmasking elements that are in top_k indices
+        // ggml_set_rows([1, n_kv, n_batch, n_stream], [1, n_top_k, n_batch, n_stream], [n_top_k, n_batch, n_stream, 1])
+        ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+
+        // reshape to restore the original shape of KQ mask:
+        // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
+        kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+
+        // combine with the original kq mask in-place on kq_mask_all (avoids a second concurrent
+        // [n_kv, n_batch] F16 buffer = saves 64 MiB at 32K@u1024 / 64K@u512 / 128K@u256,
+        // while keeping HTP_OP_TOP_K_MASK fusion intact).
+        kq_mask_top_k = ggml_add_inplace(ctx0, kq_mask_top_k, kq_mask);
+
+        cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
