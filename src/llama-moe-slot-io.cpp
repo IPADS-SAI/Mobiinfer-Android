@@ -524,7 +524,8 @@ void lookahead_expert_prefetch::observe_demand(int layer, uint64_t epoch, int ro
         cancel_refresh_tasks([&](const task & t) {
             return llama_moe::prefetch_schedule::due(t.epoch, t.layer, epoch, layer);
         }, true);
-    } else if (enabled && g_prefetch_cancel_stale.load(std::memory_order_relaxed)) {
+    } else if (enabled && g_prefetch_cancel_stale.load(std::memory_order_relaxed) &&
+               queued_count.load(std::memory_order_acquire) > 0) {
         // Even when refresh=0 (default), cancel queued FIFO prefetch tasks that are
         // already due/expired once demand reaches (epoch, layer). Prevents wasted
         // UFS reads and st.mutex contention for layers that have already arrived.
@@ -582,6 +583,7 @@ void lookahead_expert_prefetch::observe_demand(int layer, uint64_t epoch, int ro
                         }
                     }
                 }
+                sync_queued_count_locked();
             }
         }
         if (!removed_managed.empty()) {
@@ -720,28 +722,50 @@ void lookahead_expert_prefetch::refreshed_predictions_into(int32_t layer, uint64
 }
 
 
-bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near) {
+bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near,
+                                              std::vector<int32_t> * out_armed) {
     auto context = moe_handoff_context{0, epoch, layer, rows, "prefetch", 0, "window"};
     moe_handoff_arm_span arm_span(handoff, context);
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (near) {
-            if (!refresh_schedule.refine(layer, epoch)) return false;
-            ++refresh_near_updates;
+    auto fill_out_armed_locked = [&]() {
+        if (!out_armed) return;
+        const auto * p = refresh_schedule.find(layer, epoch);
+        if (p) {
+            out_armed->assign(p->experts.begin(), p->experts.begin() + p->spent);
         } else {
-            if (!refresh_schedule.begin(layer, epoch, read_n)) return false;
-            ++refresh_plans;
+            out_armed->clear();
         }
-        if (handoff) handoff->emit(near ? "REFRESH_NEAR" : "REFRESH_PLAN", context, -1, -1,
-            refresh_schedule.allowance(layer, epoch, near));
-    }
-    if (near) cancel_refresh_tasks([&](const task & t) {
-        return t.epoch == epoch && t.layer == layer && std::find(pred.begin(), pred.end(), t.expert) == pred.end();
-    }, false);
-
+    };
     std::unique_lock<std::mutex> lock(mtx);
+    if (near) {
+        if (!refresh_schedule.refine(layer, epoch)) return false;
+        ++refresh_near_updates;
+    } else {
+        if (!refresh_schedule.begin(layer, epoch, read_n)) return false;
+        ++refresh_plans;
+    }
+    if (handoff) handoff->emit(near ? "REFRESH_NEAR" : "REFRESH_PLAN", context, -1, -1,
+        refresh_schedule.allowance(layer, epoch, near));
+    if (near && !queue.empty()) {
+        // Check under the existing lock whether any queued task for (layer, epoch) is obsolete;
+        // only drop mtx and run cancel_refresh_tasks when an actual cancellation is needed.
+        const bool need_cancel = std::any_of(queue.begin(), queue.end(), [&](const task & t) {
+            return t.request && t.epoch == epoch && t.layer == layer &&
+                   std::find(pred.begin(), pred.end(), t.expert) == pred.end();
+        });
+        if (need_cancel) {
+            lock.unlock();
+            cancel_refresh_tasks([&](const task & t) {
+                return t.epoch == epoch && t.layer == layer && std::find(pred.begin(), pred.end(), t.expert) == pred.end();
+            }, false);
+            lock.lock();
+        }
+    }
+
     const int32_t limit = refresh_schedule.allowance(layer, epoch, near);
-    if (!enabled || quit || !limit || pred.empty()) return true;
+    if (!enabled || quit || !limit || pred.empty()) {
+        fill_out_armed_locked();
+        return true;
+    }
     if (handoff) handoff->emit("ARM_ATTEMPT", context);
     auto existing = std::find_if(jobs.begin(), jobs.end(), [&](const auto & entry) {
         return entry.second.to_window && entry.second.layer == layer && entry.second.epoch == epoch;
@@ -750,6 +774,7 @@ bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<i
     if (new_job && pending_jobs >= std::max(1, queue_cap)) {
         ++n_arm_skipped;
         if (handoff) handoff->emit("ARM_SKIP", context, -1, -1, pending_jobs);
+        fill_out_armed_locked();
         return true;
     }
     const uint64_t id = new_job ? next_job++ : existing->first;
@@ -818,8 +843,10 @@ bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<i
             }
         } catch (...) {
             while (pushed) { queue.pop_back(); --pushed; }
+            sync_queued_count_locked();
             throw;
         }
+        sync_queued_count_locked();
         for (int i = 0; i < count; ++i) {
             const auto & t = tasks[(size_t) i];
             refresh_schedule.created(layer, epoch, t.expert);
@@ -832,7 +859,13 @@ bool lookahead_expert_prefetch::arm_refreshed(int32_t layer, const std::vector<i
         if (timing_enabled) { timings[(size_t) layer].epoch = epoch; timings[(size_t) layer].arm_ns = submitted_ns; }
         ++n_armed;
         finish_refresh_task_locked(task{layer, -1, true, -1, id, submitted_ns, epoch, rows, {}});
-        lock.unlock(); cv_go.notify_all();
+        fill_out_armed_locked();
+        lock.unlock();
+        if (count == 1) {
+            cv_go.notify_one();
+        } else if (count > 1) {
+            cv_go.notify_all();
+        }
     } catch (...) {
         const auto error = std::current_exception();
         if (lock.owns_lock()) lock.unlock();
@@ -923,8 +956,10 @@ bool lookahead_expert_prefetch::arm_managed(int32_t layer, const std::vector<int
             }
         } catch (...) {
             while (pushed) { queue.pop_back(); --pushed; }
+            sync_queued_count_locked();
             throw;
         }
+        sync_queued_count_locked();
         jobs.at(id).remaining = count;
         if (!count) {
             jobs.erase(id); --pending_jobs;
@@ -933,7 +968,12 @@ bool lookahead_expert_prefetch::arm_managed(int32_t layer, const std::vector<int
         }
         if (timing_enabled) { timings[(size_t) layer].epoch = epoch; timings[(size_t) layer].arm_ns = job.arm_ns; }
         ++n_armed;
-        lock.unlock(); cv_go.notify_all();
+        lock.unlock();
+        if (count == 1) {
+            cv_go.notify_one();
+        } else if (count > 1) {
+            cv_go.notify_all();
+        }
     } catch (...) {
         if (lock.owns_lock()) lock.unlock();
         for (int i = 0; i < count; ++i) cancel_fn(layer, tasks[(size_t) i].request);
@@ -1019,6 +1059,7 @@ void lookahead_expert_prefetch::arm(int32_t layer_next, const std::vector<int32_
             handoff->emit("QUEUE_ENQUEUE", qctx, job.expert[k], -1, (int32_t) queue.size());
         }
     }
+    sync_queued_count_locked();
     if (timing_enabled) {
         auto & t = timings[(size_t) layer_next];
         t.epoch = epoch;
@@ -1026,7 +1067,11 @@ void lookahead_expert_prefetch::arm(int32_t layer_next, const std::vector<int32_
     }
     n_armed.fetch_add(1, std::memory_order_relaxed);
     lk.unlock();
-    cv_go.notify_all();
+    if (job.n == 1) {
+        cv_go.notify_one();
+    } else if (job.n > 1) {
+        cv_go.notify_all();
+    }
 }
 
 
@@ -1125,6 +1170,7 @@ void lookahead_expert_prefetch::worker_loop() {
                 } else {
                     t = queue.front(); queue.pop_front();
                 }
+                sync_queued_count_locked();
             }
             run_single(t);
             continue;
@@ -1172,6 +1218,7 @@ void lookahead_expert_prefetch::worker_loop() {
                     }
                 }
             }
+            sync_queued_count_locked();
         }
 
         const int64_t start_ns = timing_enabled ? now_ns() : 0;

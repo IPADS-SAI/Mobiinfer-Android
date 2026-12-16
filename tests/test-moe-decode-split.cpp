@@ -62,6 +62,23 @@ static void test_env_and_mode_parsing() {
     set_env_var("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "auto");
     check(llama_moe_env_config::from_env().decode_split_overlap == mode::auto_mode, "env auto -> auto");
     set_env_var("LLAMA_MOE_DECODE_SPLIT_OVERLAP", nullptr);
+
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", nullptr);
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_PROFILE", nullptr);
+    {
+        const auto cfg = llama_moe_env_config::from_env();
+        check(cfg.decode_split_defer_lookahead, "defer lookahead defaults to true");
+        check(!cfg.decode_split_profile, "decode split profile defaults to false");
+    }
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", "0");
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_PROFILE", "1");
+    {
+        const auto cfg = llama_moe_env_config::from_env();
+        check(!cfg.decode_split_defer_lookahead, "defer lookahead=0 disables deferral");
+        check(cfg.decode_split_profile, "decode split profile=1 enables profiling");
+    }
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", nullptr);
+    set_env_var("LLAMA_MOE_DECODE_SPLIT_PROFILE", nullptr);
 }
 
 static void test_auto_policy_matrix() {

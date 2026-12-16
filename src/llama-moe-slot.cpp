@@ -797,6 +797,29 @@ llama_moe_slot_runtime::impl::~impl() {
                 (double) decode_split_io_ns.load(std::memory_order_relaxed) / 1e6,
                 (double) decode_split_wait_b_ns.load(std::memory_order_relaxed) / 1e6,
                 (double) decode_split_hidden_ns.load(std::memory_order_relaxed) / 1e6);
+        if (env.decode_split_profile && decode_split_prof.layers > 0) {
+            const double nl = (double) decode_split_prof.layers;
+            const double ns = (double) std::max<uint64_t>(1, decode_split_prof.split_layers);
+            moe_log("decode-split-profile: layers=%llu split=%llu defer_la=%d | "
+                    "A_us/l(pre=%.1f lock=%.1f plan=%.1f launch=%.1f la=%.1f commit=%.1f sum=%.1f) | "
+                    "B_us/s(la=%.1f wait=%.1f fin=%.1f wr=%.1f)",
+                    (unsigned long long) decode_split_prof.layers,
+                    (unsigned long long) decode_split_prof.split_layers,
+                    env.decode_split_defer_lookahead ? 1 : 0,
+                    decode_split_prof.a_pre_lock_ns / (nl * 1e3),
+                    decode_split_prof.a_lock_wait_ns / (nl * 1e3),
+                    decode_split_prof.a_plan_ns / (nl * 1e3),
+                    decode_split_prof.a_launch_ns / (ns * 1e3),
+                    decode_split_prof.a_lookahead_ns / (nl * 1e3),
+                    decode_split_prof.a_commit_ns / (nl * 1e3),
+                    (decode_split_prof.a_pre_lock_ns + decode_split_prof.a_lock_wait_ns +
+                     decode_split_prof.a_plan_ns + decode_split_prof.a_launch_ns +
+                     decode_split_prof.a_lookahead_ns + decode_split_prof.a_commit_ns) / (nl * 1e3),
+                    decode_split_prof.b_lookahead_ns / (ns * 1e3),
+                    decode_split_prof.b_wait_ns / (ns * 1e3),
+                    decode_split_prof.b_finish_ns / (ns * 1e3),
+                    decode_split_prof.b_write_ns / (ns * 1e3));
+        }
     }
     if (cur.n_layers > 0) {
         flush_ubatch(cur.n_tokens <= 1 ? "decode" : "prefill",
@@ -2042,6 +2065,7 @@ void llama_moe_slot_runtime::impl::abort_decode_split_layer(int layer) {
     }
     ds.active = false;
     ds.has_b = false;
+    ds.has_lookahead_pred = false;
     ds.pending.clear();
     ds.joined_experts.clear();
     ds.io_needed_copy.clear();
@@ -2054,6 +2078,9 @@ void llama_moe_slot_runtime::impl::abort_decode_split_layer(int layer) {
 }
 
 void llama_moe_slot_runtime::impl::abort_all_decode_split() {
+    if (!any_decode_split_active && active_decode_split_layer < 0) {
+        return;
+    }
     if (active_decode_split_layer >= 0) {
         abort_decode_split_layer(active_decode_split_layer);
     }
@@ -2062,6 +2089,7 @@ void llama_moe_slot_runtime::impl::abort_all_decode_split() {
             abort_decode_split_layer(il);
         }
     }
+    any_decode_split_active = false;
 }
 
 bool llama_moe_slot_runtime::prefill_cache_warmed() const {
@@ -2286,8 +2314,10 @@ bool llama_moe_slot_runtime::arm_l0_lookahead(
                     la.queue.pop_back();
                     --pushed;
                 }
+                la.sync_queued_count_locked();
                 throw;
             }
+            la.sync_queued_count_locked();
             la.jobs.at(id).remaining = count;
             if (!count) {
                 la.jobs.erase(id);
@@ -2300,7 +2330,11 @@ bool llama_moe_slot_runtime::arm_l0_lookahead(
             }
             ++la.n_armed;
             lock.unlock();
-            la.cv_go.notify_all();
+            if (count == 1) {
+                la.cv_go.notify_one();
+            } else if (count > 1) {
+                la.cv_go.notify_all();
+            }
         } catch (...) {
             if (lock.owns_lock()) {
                 lock.unlock();
@@ -2366,13 +2400,18 @@ bool llama_moe_slot_runtime::arm_l0_lookahead(
         la.queue.push_back(lookahead_expert_prefetch::task{
             layer, -1, true, job.expert[k], id, job.arm_ns, epoch, rows, {}});
     }
+    la.sync_queued_count_locked();
     if (la.timing_enabled) {
         la.timings[(size_t) layer].epoch = epoch;
         la.timings[(size_t) layer].arm_ns = job.arm_ns;
     }
     la.n_armed.fetch_add(1, std::memory_order_relaxed);
     lk.unlock();
-    la.cv_go.notify_all();
+    if (job.n == 1) {
+        la.cv_go.notify_one();
+    } else if (job.n > 1) {
+        la.cv_go.notify_all();
+    }
     return true;
 }
 
@@ -4738,6 +4777,68 @@ inline std::pair<int32_t, int32_t> llama_moe_slot_runtime::impl::process_compute
     return {alloc_lo, alloc_hi};
 }
 
+bool llama_moe_slot_runtime::impl::process_record_recall_and_prepare_keep_hints(
+        int layer, layer_state & state, bool managed, bool do_recall, bool do_keep,
+        const std::vector<uint8_t> & requested) {
+    auto & pred = state.scratch_pred_in;
+    if (do_keep) {
+        pred.clear();
+    }
+    if (do_recall || do_keep) {
+        std::lock_guard<std::mutex> lk(pred_mtx);
+        if (do_recall) {
+            const auto & hist = pred_hist[(size_t) layer];
+            const size_t hlen = pred_hist_len[(size_t) layer];
+            for (size_t hi = 0; hi < hlen; ++hi) {
+                const auto & entry = hist[hi];
+                const int32_t k = layer - entry.first;
+                if (k < 1 || k > 8) {
+                    continue;
+                }
+                uint64_t hit = 0;
+                for (int32_t e : entry.second) {
+                    if (e >= 0 && e < n_expert && requested[(size_t) e]) {
+                        hit++;
+                    }
+                }
+                recall_hit[k]  += hit;
+                recall_pred[k] += entry.second.size();
+            }
+            pred_hist_len[(size_t) layer] = 0;
+        }
+        if (do_keep) {
+            auto & armed = predicted[(size_t) layer];
+            auto & hint  = pred_hint[(size_t) layer];
+            if (!armed.empty()) {
+                pred.insert(pred.end(), armed.begin(), armed.end());
+                armed.clear();
+            }
+            if (!hint.empty()) {
+                pred.insert(pred.end(), hint.begin(), hint.end());
+                hint.clear();
+            }
+        }
+    }
+    if (!do_keep) {
+        return false;
+    }
+    if (managed) {
+        state.manager->set_hints(pred);
+        return false;
+    }
+    if (pred.empty()) {
+        return false;
+    }
+    auto & keep = state.scratch_keep;
+    keep.assign((size_t) n_expert, 0);
+    for (int32_t e : pred) {
+        if (e >= 0 && e < n_expert) {
+            keep[(size_t) e] = 1;
+        }
+    }
+    return true;
+}
+
 bool llama_moe_slot_runtime::impl::process_prepare_keep_hints(int layer, layer_state & state, bool managed) {
     auto & pred = state.scratch_pred_in;
     pred.clear();
@@ -5280,19 +5381,79 @@ static void read_f32_logits_tensor(const ggml_tensor * tensor, std::vector<float
     }
 }
 
-void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, layer_state & state, const ggml_tensor * lookahead_pred, int32_t eff_pf_depth, int32_t n_rows, const moe_handoff_context & trace_context) {
+void llama_moe_slot_runtime::impl::snapshot_lookahead_pred_for_phase_b(
+        const ggml_tensor * lookahead_pred, decode_phase_b_state & ds) {
+    ds.has_lookahead_pred = false;
+    if (!lookahead_pred) {
+        return;
+    }
+    ds.lookahead_type = lookahead_pred->type;
+    ds.lookahead_ne0  = lookahead_pred->ne[0];
+    ds.lookahead_ne1  = lookahead_pred->ne[1];
+    if (lookahead_pred->type == GGML_TYPE_F32) {
+        const size_t n_cols = (size_t) lookahead_pred->ne[0];
+        const size_t n_r    = (size_t) lookahead_pred->ne[1];
+        const size_t row_bytes = n_cols * sizeof(float);
+        const bool contiguous = lookahead_pred->nb[0] == sizeof(float) &&
+                                (n_r <= 1 || lookahead_pred->nb[1] == row_bytes);
+        if (const uint8_t * hsrc = host_data(lookahead_pred)) {
+            ds.lookahead_f32.resize(n_cols * n_r);
+            if (contiguous) {
+                std::memcpy(ds.lookahead_f32.data(), hsrc, n_r * row_bytes);
+            } else {
+                for (size_t r = 0; r < n_r; ++r) {
+                    std::memcpy(ds.lookahead_f32.data() + r * n_cols,
+                                hsrc + r * lookahead_pred->nb[1], row_bytes);
+                }
+            }
+        } else {
+            read_f32_logits_tensor(lookahead_pred, ds.lookahead_f32);
+        }
+        ds.has_lookahead_pred = true;
+    } else if (lookahead_pred->type == GGML_TYPE_I32) {
+        read_i32_ids(lookahead_pred, ds.lookahead_i32);
+        ds.has_lookahead_pred = true;
+    }
+}
+
+void llama_moe_slot_runtime::impl::process_lookahead_predictions_from_snapshot(
+        int layer, layer_state & state, decode_phase_b_state & ds) {
+    if (!ds.has_lookahead_pred) {
+        return;
+    }
+    ds.has_lookahead_pred = false;
+    process_lookahead_predictions_core(layer, state, ds.eff_pf_depth, ds.n_rows, ds.trace_context, nullptr, &ds);
+}
+
+void llama_moe_slot_runtime::impl::process_lookahead_predictions(
+        int layer, layer_state & state, const ggml_tensor * lookahead_pred,
+        int32_t eff_pf_depth, int32_t n_rows, const moe_handoff_context & trace_context) {
+    process_lookahead_predictions_core(layer, state, eff_pf_depth, n_rows, trace_context, lookahead_pred, nullptr);
+}
+
+void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
+        int layer, layer_state & state, int32_t eff_pf_depth, int32_t n_rows,
+        const moe_handoff_context & trace_context,
+        const ggml_tensor * lookahead_pred,
+        const decode_phase_b_state * snap) {
     auto & all_ids = state.scratch_all_ids;
     int32_t ranks_total = 0;
     int32_t rows        = 0;
     int32_t horizon     = 0;
 
-    if (lookahead_pred->type == GGML_TYPE_F32 &&
+    const ggml_type pred_type = snap ? snap->lookahead_type : lookahead_pred->type;
+    const int64_t pred_ne0    = snap ? snap->lookahead_ne0  : lookahead_pred->ne[0];
+    const int64_t pred_ne1    = snap ? snap->lookahead_ne1  : lookahead_pred->ne[1];
+
+    if (pred_type == GGML_TYPE_F32 &&
         owner_runtime && owner_runtime->momentum_state &&
-        lookahead_pred->ne[0] == n_expert && n_rows > 0 &&
-        lookahead_pred->ne[1] >= n_rows && (lookahead_pred->ne[1] % n_rows) == 0) {
+        pred_ne0 == n_expert && n_rows > 0 &&
+        pred_ne1 >= n_rows && (pred_ne1 % n_rows) == 0) {
         auto * ms = owner_runtime->momentum_state.get();
         const float * logits_ptr = nullptr;
-        {
+        if (snap) {
+            logits_ptr = snap->lookahead_f32.data();
+        } else {
             auto c = trace_context; c.source = "prediction";
             moe_handoff_span get(handoff_trace, "PRED_GET_BEGIN", "PRED_GET_DONE", c);
             const size_t row_bytes = (size_t) lookahead_pred->ne[0] * sizeof(float);
@@ -5326,7 +5487,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
         // Block 0 holds cur_logits (z_true for `layer`); update delta_z_ring[layer].
         ms->momentum.observe_cur_logits(layer, graph_epoch, logits_ptr, n_rows);
 
-        const int32_t n_blocks    = (int32_t) (lookahead_pred->ne[1] / n_rows);
+        const int32_t n_blocks    = (int32_t) (pred_ne1 / n_rows);
         const int32_t horizon_eff = std::min<int32_t>(env.lookahead_horizon, n_blocks - 1);
         if (horizon_eff <= 0) {
             return;
@@ -5351,8 +5512,8 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
     } else {
         // pred 的形状是 [horizon*depth, rows]：ne0 上连着 horizon 个目标层，
         // 第 kb 块（0 基）= 目标层 `layer + kb + 1`。horizon==1 时与旧行为完全一致。
-        ranks_total = (int32_t) lookahead_pred->ne[0];
-        rows        = (int32_t) lookahead_pred->ne[1];
+        ranks_total = (int32_t) pred_ne0;
+        rows        = (int32_t) pred_ne1;
         const int32_t depth       = std::max(1, lookahead.depth);
         const int32_t horizon_env = env.lookahead_horizon;
         // 建图侧按 depth 插了 H 块、运行侧按 horizon 切块；两边不一致会**沿 ne0 切错**，
@@ -5380,7 +5541,9 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
             }
         }
 
-        {
+        if (snap) {
+            all_ids.assign(snap->lookahead_i32.begin(), snap->lookahead_i32.end());
+        } else {
             auto c = trace_context; c.source = "prediction";
             moe_handoff_span get(handoff_trace, "PRED_GET_BEGIN", "PRED_GET_DONE", c);
             read_i32_ids(lookahead_pred, all_ids); get.complete();
@@ -5560,8 +5723,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
             if (cached_skipped > 0) {
                 lookahead.n_pred_cached.fetch_add(cached_skipped, std::memory_order_relaxed);
             }
-            if (lookahead.arm_refreshed(target, need_read, graph_epoch, n_rows, refresh_near)) {
-                lookahead.refreshed_predictions_into(target, graph_epoch, prior_armed);
+            if (lookahead.arm_refreshed(target, need_read, graph_epoch, n_rows, refresh_near, &prior_armed)) {
                 std::lock_guard<std::mutex> lk(pred_mtx);
                 predicted[(size_t) target].assign(prior_armed.begin(), prior_armed.end());
             }
@@ -6106,9 +6268,7 @@ void llama_moe_slot_runtime::process(
         }
     } selected_guard{*pimpl, state, process_lock, experts, trace_context, managed};
 
-    if (pimpl->lookahead.enabled && layer < (int) pimpl->pred_hist.size()) {
-        pimpl->process_record_recall(layer, requested);
-    }
+    const bool do_recall = pimpl->lookahead.enabled && layer < (int) pimpl->pred_hist.size();
     if (eff_pf_depth > 0 && !lookahead_step) {
         pimpl->lookahead.reset();
     } else if (lookahead_step && !window_mode && !pimpl->direct_prefetch) {
@@ -6118,8 +6278,9 @@ void llama_moe_slot_runtime::process(
     const auto alloc_range = pimpl->process_compute_alloc_range(state, window_mode, lookahead_step);
     const int32_t alloc_lo = alloc_range.first;
     const int32_t alloc_hi = alloc_range.second;
-    const bool has_keep = window_mode && eff_pf_depth > 0 &&
-        pimpl->process_prepare_keep_hints(layer, state, managed);
+    const bool do_keep = window_mode && eff_pf_depth > 0;
+    const bool has_keep = pimpl->process_record_recall_and_prepare_keep_hints(
+        layer, state, managed, do_recall, do_keep, requested);
 
     auto & pending = state.scratch_pending;
     pending.clear();
@@ -6206,6 +6367,9 @@ void llama_moe_slot_runtime::process_decode_phase_a(
         ~active_guard() { a.fetch_sub(1, std::memory_order_relaxed); }
     } guard_(pimpl->decode_active);
 
+    const bool prof = pimpl->env.decode_split_profile;
+    const int64_t tp0 = prof ? now_ns() : 0;
+
     llama_moe_slot_runtime::impl::safe_slot_ids_guard safe_slots{pimpl.get(), ids_a};
     pimpl->abort_all_decode_split();
     pimpl->ensure_unparked();
@@ -6227,11 +6391,6 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     const bool phase_reuse = pimpl->model.moe_phase_reuse();
     const int32_t eff_pf_depth = pimpl->effective_lookahead_depth();
     const bool lookahead_step = eff_pf_depth > 0 && n_rows <= lookahead_prefetch_max_rows();
-
-    if (lookahead_step) {
-        std::vector<lookahead_expert_prefetch::hit> ignored;
-        pimpl->lookahead.take(layer, ignored);
-    }
 
     const int64_t t_enter_ns = now_ns();
     pimpl->prefill_warm_drain();
@@ -6261,9 +6420,18 @@ void llama_moe_slot_runtime::process_decode_phase_a(
         std::memset(requested.data(), 0, requested.size());
     }
 
+    const int64_t tp_lock0 = prof ? now_ns() : 0;
+    if (prof) {
+        pimpl->decode_split_prof.layers++;
+        pimpl->decode_split_prof.a_pre_lock_ns += tp_lock0 - tp0;
+    }
     pimpl->handoff_trace.emit("PROCESS_LOCK_WAIT", trace_context);
     std::unique_lock<std::mutex> lock(state.mutex);
     moe_handoff_lock_scope process_lock(pimpl->handoff_trace, lock, trace_context);
+    const int64_t tp_plan0 = prof ? now_ns() : 0;
+    if (prof) {
+        pimpl->decode_split_prof.a_lock_wait_ns += tp_plan0 - tp_lock0;
+    }
 
     if (!pimpl->was_window) {
         pimpl->process_enter_window_phase(layer, state);
@@ -6343,17 +6511,15 @@ void llama_moe_slot_runtime::process_decode_phase_a(
         ds.has_b = false;
     });
 
-    if (pimpl->lookahead.enabled && layer < (int) pimpl->pred_hist.size()) {
-        pimpl->process_record_recall(layer, requested);
-    }
+    const bool do_recall = pimpl->lookahead.enabled && layer < (int) pimpl->pred_hist.size();
     if (eff_pf_depth > 0 && !lookahead_step) {
         pimpl->lookahead.reset();
     }
     const auto alloc_range = pimpl->process_compute_alloc_range(state, /*window_mode=*/true, lookahead_step);
     const int32_t alloc_lo = alloc_range.first;
     const int32_t alloc_hi = alloc_range.second;
-    const bool has_keep = eff_pf_depth > 0 &&
-        pimpl->process_prepare_keep_hints(layer, state, managed);
+    const bool has_keep = pimpl->process_record_recall_and_prepare_keep_hints(
+        layer, state, managed, do_recall, eff_pf_depth > 0, requested);
 
     auto & pending = state.scratch_pending;
     pending.clear();
@@ -6483,6 +6649,11 @@ void llama_moe_slot_runtime::process_decode_phase_a(
 
     process_lock.release();
 
+    const int64_t tp_launch0 = prof ? now_ns() : 0;
+    if (prof) {
+        pimpl->decode_split_prof.a_plan_ns += tp_launch0 - tp_plan0;
+    }
+
     auto * pimpl_raw = pimpl.get();
     const bool started = pimpl->decode_split_driver.start(1, [pimpl_raw, &state, &ds]() {
         ds.io_begin_ns = now_ns();
@@ -6535,7 +6706,9 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     ds.active         = true;
     ds.has_b          = true;
     ds.async_launched = true;
+    ds.has_lookahead_pred = false;
     pimpl->active_decode_split_layer = layer;
+    pimpl->any_decode_split_active = true;
     phase_a_guard.commit();
 
     auto post_start_guard = llama_moe::decode_split::make_unwind_guard([&]() {
@@ -6546,10 +6719,30 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     pimpl->decode_split_phase_a_slots.fetch_add(plan.n_hit_pos, std::memory_order_relaxed);
     pimpl->decode_split_phase_b_slots.fetch_add(plan.n_miss_pos, std::memory_order_relaxed);
 
+    const int64_t tp_la0 = prof ? now_ns() : 0;
+    if (prof) {
+        pimpl->decode_split_prof.split_layers++;
+        pimpl->decode_split_prof.a_launch_ns += tp_la0 - tp_launch0;
+    }
+
     if (lookahead_step && lookahead_pred) {
-        pimpl->process_lookahead_predictions(layer, state, lookahead_pred, eff_pf_depth, n_rows, trace_context);
+        if (pimpl->env.decode_split_defer_lookahead) {
+            // Snapshot lookahead_pred (~0.4 us memcpy) and defer top-K + mutex/arm work
+            // to the start of Phase B so the DSP immediately launches Phase A while lookahead
+            // executes in parallel with Phase B's UFS read window.
+            pimpl->snapshot_lookahead_pred_for_phase_b(lookahead_pred, ds);
+        } else {
+            pimpl->process_lookahead_predictions(layer, state, lookahead_pred, eff_pf_depth, n_rows, trace_context);
+        }
+    }
+    const int64_t tp_com0 = prof ? now_ns() : 0;
+    if (prof) {
+        pimpl->decode_split_prof.a_lookahead_ns += tp_com0 - tp_la0;
     }
     safe_slots.commit(ids_a_vec);
+    if (prof) {
+        pimpl->decode_split_prof.a_commit_ns += now_ns() - tp_com0;
+    }
     post_start_guard.commit();
     process_lock.complete();
     callback.complete();
@@ -6611,6 +6804,18 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
         pimpl->abort_decode_split_layer(layer);
     });
 
+    const bool prof = pimpl->env.decode_split_profile;
+
+    // Run deferred lookahead predictions BEFORE waiting on Phase B UFS IO so the
+    // momentum/top-K/lock work overlaps with the in-flight UFS read for free.
+    if (ds.has_lookahead_pred) {
+        const int64_t tla0 = prof ? now_ns() : 0;
+        pimpl->process_lookahead_predictions_from_snapshot(layer, state, ds);
+        if (prof) {
+            pimpl->decode_split_prof.b_lookahead_ns += now_ns() - tla0;
+        }
+    }
+
     // Wait ONLY for the remaining tail max(0, t_io - t_phaseA) of the overlapped UFS read.
     const int64_t tw0 = now_ns();
     if (ds.async_launched) {
@@ -6623,11 +6828,15 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
     pimpl->decode_split_wait_b_ns.fetch_add(wait_b_ns, std::memory_order_relaxed);
     pimpl->decode_split_hidden_ns.fetch_add(hidden_ns, std::memory_order_relaxed);
     pimpl->install_ns.fetch_add(wait_b_ns, std::memory_order_relaxed);
+    if (prof) {
+        pimpl->decode_split_prof.b_wait_ns += wait_b_ns;
+    }
 
     if (ds.io_err) {
         std::rethrow_exception(ds.io_err);
     }
 
+    const int64_t tf0 = prof ? now_ns() : 0;
     {
         std::unique_lock<std::mutex> lock(state.mutex);
         moe_handoff_lock_scope process_lock(pimpl->handoff_trace, lock, ds.trace_context);
@@ -6682,11 +6891,18 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
     }
     pimpl->process_record_and_log_layer(layer, state, ids_b, ds.n_unique, ds.resident_at_lookup,
                                         /*window_mode=*/true, ds.managed, ds.timing);
+    const int64_t twr0 = prof ? now_ns() : 0;
+    if (prof) {
+        pimpl->decode_split_prof.b_finish_ns += twr0 - tf0;
+    }
 
     {
         const int64_t t0 = now_ns();
         pimpl->write_i32_ids(ids_b, ds.ids_b);
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    }
+    if (prof) {
+        pimpl->decode_split_prof.b_write_ns += now_ns() - twr0;
     }
     ids_b_committed = true;
     safe_b_guard.commit();
@@ -6694,6 +6910,7 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
     abort_guard.commit();
     ds.active = false;
     ds.has_b = false;
+    ds.has_lookahead_pred = false;
     ds.pending.clear();
     ds.joined_experts.clear();
     ds.io_needed_copy.clear();
@@ -6702,6 +6919,7 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
     if (pimpl->active_decode_split_layer == layer) {
         pimpl->active_decode_split_layer = -1;
     }
+    pimpl->any_decode_split_active = false;
 }
 
 

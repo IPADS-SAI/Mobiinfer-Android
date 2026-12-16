@@ -145,6 +145,8 @@ struct llama_moe_env_config {
     int32_t     dsp_slot_map_stage2_streak = 6;   // LLAMA_MOE_DSP_STAGE2_STREAK (0=immediate, 1..32=0-miss streak to graduate)
     bool        dsp_slot_map_stage2_warm_promote = false; // LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE (opt-in: promote partial layers when adaptive depth hits 0)
     llama_moe::decode_split::mode decode_split_overlap = llama_moe::decode_split::mode::auto_mode; // LLAMA_MOE_DECODE_SPLIT_OVERLAP (0=off, 1=on, auto)
+    bool        decode_split_defer_lookahead = true;  // LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD (1=overlap lookahead pred with Phase B UFS wait)
+    bool        decode_split_profile         = false; // LLAMA_MOE_DECODE_SPLIT_PROFILE (opt-in per-phase breakdown summary)
 
     // ── 2. Prefill & Shared Pool ─────────────────────────────────────────────
     bool        prefill_prefetch          = false; // LLAMA_MOE_PREFILL_PREFETCH
