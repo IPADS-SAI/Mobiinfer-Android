@@ -3425,7 +3425,16 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // Zero-copy prompt view for pure-text sessions (avoids copying O(n_ctx)
+                        // tokens on every speculative step); only filter via get_text_tokens()
+                        // when multimodal placeholders may be present.
+                        const llama_tokens * spec_prompt_ptr = nullptr;
+                        if (!slot.prompt.tokens.has_mtmd) {
+                            spec_prompt_ptr = &slot.prompt.tokens.get_tokens();
+                        } else {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            spec_prompt_ptr  = &slot.spec_prompt;
+                        }
 
                         int eff_draft_max = n_draft_max;
                         float eff_draft_p_min = -1.0f;
@@ -3469,7 +3478,7 @@ private:
                             /* .n_max                  = */ eff_draft_max,
                             /* .n_past                 = */ slot.prompt.n_tokens(),
                             /* .id_last                = */ slot.sampled,
-                            /* .prompt                 = */ &slot.spec_prompt,
+                            /* .prompt                 = */ spec_prompt_ptr,
                             /* .result                 = */ &slot.spec_draft,
                             /* .p_min                  = */ eff_draft_p_min,
                             /* .eff_window_slots       = */ eff_window_slots,
@@ -4835,8 +4844,15 @@ private:
                     slot.spec_tree_anchor_pos = -1;
                 } else {
                     // verify and try to accept the draft (linear chain path)
-                    // save the sampler sampler state in case we need to restore it
-                    common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                    // Only clone sampler state when a checkpoint rollback can actually occur
+                    // (since n_rollback <= n_draft, n_draft <= llama_n_rs_seq guarantees RS rollback
+                    // without ever needing to restore sampler state).
+                    const bool may_use_ckpt_tgt =
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                        q4diag::env_force_ckpt() ||
+                       (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                        n_draft > llama_n_rs_seq(ctx_tgt));
+                    common_sampler_ptr smpl_save(may_use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
@@ -4930,6 +4946,7 @@ private:
                             }
 
                             slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                            GGML_ASSERT(smpl_save != nullptr);
                             slot.smpl = std::move(smpl_save);
 
                             continue;

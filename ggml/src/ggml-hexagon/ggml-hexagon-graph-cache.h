@@ -1,6 +1,7 @@
 #ifndef GGML_HEXAGON_GRAPH_CACHE_H
 #define GGML_HEXAGON_GRAPH_CACHE_H
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -122,16 +123,37 @@ public:
     // Mutable lookup used to refresh dynamic per-step op_params (such as
     // DDTree tree_parent[]) inside cached opnodes without invalidating the
     // split cache entry.
+    //
+    // Scheduler splits execute in strictly sequential order (0, 1, ..., N-1) on
+    // every decode/verify step, so checking `(last_hit_idx_ + 1) % n` and
+    // `last_hit_idx_` before falling back to a linear scan turns steady-state
+    // lookups from O(N) into O(1) (1 comparison per split).
     T * get_mut(uint64_t uid) {
         if (uid == 0) {
             ++misses_;
             return nullptr;
         }
-        for (entry & e : entries_) {
-            if (e.uid == uid) {
-                e.stamp = ++tick_;
+        const size_t n = entries_.size();
+        if (n > 0) {
+            const size_t next_idx = (last_hit_idx_ + 1 < n) ? (last_hit_idx_ + 1) : 0;
+            if (entries_[next_idx].uid == uid) {
+                entries_[next_idx].stamp = ++tick_;
+                last_hit_idx_            = next_idx;
                 ++hits_;
-                return &e.value;
+                return &entries_[next_idx].value;
+            }
+            if (last_hit_idx_ < n && last_hit_idx_ != next_idx && entries_[last_hit_idx_].uid == uid) {
+                entries_[last_hit_idx_].stamp = ++tick_;
+                ++hits_;
+                return &entries_[last_hit_idx_].value;
+            }
+        }
+        for (size_t idx = 0; idx < n; ++idx) {
+            if (entries_[idx].uid == uid) {
+                entries_[idx].stamp = ++tick_;
+                last_hit_idx_       = idx;
+                ++hits_;
+                return &entries_[idx].value;
             }
         }
         ++misses_;
@@ -148,6 +170,10 @@ public:
     // - Otherwise, evicts LRU entries as needed to satisfy both `capacity_`
     //   and `max_total_nodes_`, stores `value`, and returns a pointer to it.
     const T * put(uint64_t uid, T && value) {
+        return put_mut(uid, std::move(value));
+    }
+
+    T * put_mut(uint64_t uid, T && value) {
         if (uid == 0) {
             ++ignored_puts_;
             return nullptr;
@@ -182,6 +208,9 @@ public:
                     ++evictions_;
                 }
 
+                if (idx < entries_.size()) {
+                    last_hit_idx_ = idx;
+                }
                 ++puts_;
                 return &entries_[idx].value;
             }
@@ -202,6 +231,7 @@ public:
 
         entries_.push_back(entry{ uid, std::move(value), stamp });
         total_nodes_ += new_nodes;
+        last_hit_idx_ = entries_.size() - 1;
         ++puts_;
         return &entries_.back().value;
     }
@@ -212,6 +242,7 @@ public:
         entries_.clear();
         total_nodes_     = 0;
         tick_            = 0;
+        last_hit_idx_    = 0;
         hits_            = 0;
         misses_          = 0;
         puts_            = 0;
@@ -278,8 +309,14 @@ private:
         const size_t last = entries_.size() - 1;
         if (idx != last) {
             entries_[idx] = std::move(entries_[last]);
+            if (last_hit_idx_ == last) {
+                last_hit_idx_ = idx;
+            }
         }
         entries_.pop_back();
+        if (last_hit_idx_ >= entries_.size()) {
+            last_hit_idx_ = 0;
+        }
     }
 
     size_t             capacity_        = GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES;
@@ -287,12 +324,84 @@ private:
     std::vector<entry> entries_;
     size_t             total_nodes_     = 0;
     uint64_t           tick_            = 0;
+    size_t             last_hit_idx_    = 0;
     uint64_t           hits_            = 0;
     uint64_t           misses_          = 0;
     uint64_t           puts_            = 0;
     uint64_t           evictions_       = 0;
     uint64_t           ignored_puts_    = 0;
     uint64_t           oversized_skips_ = 0;
+};
+
+// Fixed-capacity, zero-allocation ring buffer mapping in-flight batch sequence
+// numbers (`seq >= 1`) to single-byte flags (e.g. `batch_spin`, `batch_bw_decode`).
+//
+// Replaces per-batch `std::unordered_map<uint64_t, uint8_t>` insert/erase on
+// the hot submission/completion path. Missing or overwritten sequence entries
+// conservatively report `false`, matching the previous map lookup contract.
+template <size_t CAPACITY = 256>
+class ggml_hexagon_seq_flag_ring {
+    static_assert((CAPACITY & (CAPACITY - 1)) == 0 && CAPACITY > 0, "CAPACITY must be a power of two");
+
+public:
+    void set(uint64_t seq, uint8_t value) {
+        if (seq == 0) {
+            return;
+        }
+        auto & s = slots_[seq & kMask];
+        if (!s.valid) {
+            ++live_count_;
+        }
+        s.seq   = seq;
+        s.val   = value;
+        s.valid = true;
+    }
+
+    bool get_nonzero(uint64_t seq) const {
+        if (live_count_ == 0 || seq == 0) {
+            return false;
+        }
+        const auto & s = slots_[seq & kMask];
+        return s.valid && s.seq == seq && s.val != 0;
+    }
+
+    void erase(uint64_t seq) {
+        if (live_count_ == 0 || seq == 0) {
+            return;
+        }
+        auto & s = slots_[seq & kMask];
+        if (s.valid && s.seq == seq) {
+            s.valid = false;
+            s.seq   = 0;
+            s.val   = 0;
+            --live_count_;
+        }
+    }
+
+    void clear() {
+        if (live_count_ == 0) {
+            return;
+        }
+        for (auto & s : slots_) {
+            s = {};
+        }
+        live_count_ = 0;
+    }
+
+    bool   empty() const { return live_count_ == 0; }
+    size_t size()  const { return live_count_; }
+
+private:
+    static constexpr uint64_t kMask = (uint64_t) (CAPACITY - 1);
+
+    struct slot {
+        uint64_t seq   = 0;
+        uint8_t  val   = 0;
+        bool     valid = false;
+    };
+
+    std::array<slot, CAPACITY> slots_{};
+    size_t                     live_count_ = 0;
 };
 
 #endif // GGML_HEXAGON_GRAPH_CACHE_H

@@ -1437,6 +1437,12 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> scratch_need_read;
         std::vector<int32_t> scratch_armed;
         std::vector<int32_t> scratch_used;
+        std::vector<uint8_t> scratch_is_miss;
+        std::vector<int32_t> scratch_joined_experts;
+        std::vector<int32_t> scratch_ids_a;
+        std::vector<int32_t> scratch_ids_b;
+        std::vector<int32_t> scratch_pf_ids;
+        std::vector<uint32_t> scratch_pf_freq;
     };
     struct map_userdata {
         llama_moe_slot_runtime * runtime = nullptr;

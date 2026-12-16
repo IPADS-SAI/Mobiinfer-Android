@@ -3167,7 +3167,17 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
         }
         // Reset hit-log sentinel so end_stage2_step() only replays layers that
         // actually executed and hit 100% on DSP during this step.
-        ggml_backend_tensor_set(st.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+        // Direct host pointer write avoids per-layer flush_mtx lock overhead when
+        // stage2_hit_log lives in a host-addressable buffer and already holds -1.
+        if (uint8_t * hptr = pimpl->host_data(st.stage2_hit_log)) {
+            int32_t cur_sentinel = 0;
+            std::memcpy(&cur_sentinel, hptr, sizeof(cur_sentinel));
+            if (cur_sentinel != sentinel) {
+                std::memcpy(hptr, &sentinel, sizeof(sentinel));
+            }
+        } else {
+            ggml_backend_tensor_set(st.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+        }
     }
 
     pimpl->stage2_step_active = true;
@@ -3208,11 +3218,21 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                     !st.stage2_hot.load(std::memory_order_acquire)) {
                     continue;
                 }
-                ggml_backend_tensor_get(st.stage2_hit_log, log_ids, 0, count * sizeof(int32_t));
-                if (log_ids[0] < 0) {
-                    continue; // Layer missed (handled by process()) or did not run Stage-2
+                if (uint8_t * hptr = pimpl->host_data(st.stage2_hit_log)) {
+                    int32_t first_id = -1;
+                    std::memcpy(&first_id, hptr, sizeof(first_id));
+                    if (first_id < 0) {
+                        continue; // Layer missed (handled by process()) or did not run Stage-2
+                    }
+                    std::memcpy(log_ids, hptr, count * sizeof(int32_t));
+                    std::memcpy(hptr, &sentinel, sizeof(sentinel));
+                } else {
+                    ggml_backend_tensor_get(st.stage2_hit_log, log_ids, 0, count * sizeof(int32_t));
+                    if (log_ids[0] < 0) {
+                        continue; // Layer missed (handled by process()) or did not run Stage-2
+                    }
+                    ggml_backend_tensor_set(st.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
                 }
-                ggml_backend_tensor_set(st.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
                 if ((int) il == pimpl->first_moe_layer) {
                     observe_l0_experts(log_ids, n_rows, (int32_t) pimpl->model.hparams.n_expert_used);
                 }
@@ -5770,9 +5790,10 @@ void llama_moe_slot_runtime::impl::process_publish_tail(
         ? (last_moe_layer - 1) : last_moe_layer;
     if (prefill_pf_mode && layer + 1 <= last_prefill_layer) {
         if (lookahead_pred) {
-            std::vector<int32_t> pf_ids;
+            auto & pf_ids = state.scratch_pf_ids;
             read_i32_ids(lookahead_pred, pf_ids);
-            std::vector<uint32_t> pf_freq((size_t) n_expert, 0);
+            auto & pf_freq = state.scratch_pf_freq;
+            pf_freq.assign((size_t) n_expert, 0);
             std::vector<int32_t> pf_unique;
             pf_unique.reserve((size_t) n_expert);
             for (int32_t e : pf_ids) {
@@ -6322,13 +6343,16 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
     // Classify requested experts into already-resident hits (Phase A) vs misses/joined loads (Phase B).
-    std::vector<uint8_t> is_miss((size_t) pimpl->n_expert, 0);
+    // Reuse layer-local scratch buffers so 40-layer speculative steps incur zero heap churn.
+    auto & is_miss = state.scratch_is_miss;
+    is_miss.assign((size_t) pimpl->n_expert, 0);
     for (const auto & item : pending) {
         if (item.expert >= 0 && item.expert < pimpl->n_expert) {
             is_miss[(size_t) item.expert] = 1;
         }
     }
-    std::vector<int32_t> joined_experts;
+    auto & joined_experts = state.scratch_joined_experts;
+    joined_experts.clear();
     if (managed) {
         for (size_t i = 0; i < state.manager->selected_size(); ++i) {
             const int32_t e = state.manager->selected_ids()[i];
@@ -6339,8 +6363,8 @@ void llama_moe_slot_runtime::process_decode_phase_a(
         }
     }
 
-    std::vector<int32_t> ids_a_vec;
-    std::vector<int32_t> ids_b_vec;
+    auto & ids_a_vec = state.scratch_ids_a;
+    auto & ids_b_vec = state.scratch_ids_b;
     const auto plan = llama_moe::decode_split::partition_ids(
         experts.data(), slots.data(), count, is_miss.data(), (size_t) pimpl->n_expert, ids_a_vec, ids_b_vec);
     pimpl->decode_split_layers_total.fetch_add(1, std::memory_order_relaxed);
@@ -6407,12 +6431,13 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     } else {
         ds.io_needed_copy.clear();
     }
-    ds.pending        = std::move(pending);
+    ds.pending.swap(pending);
     pending.clear();
     pending_moved_to_ds = true;
-    ds.joined_experts = std::move(joined_experts);
-    ds.is_miss        = std::move(is_miss);
-    ds.ids_b          = std::move(ids_b_vec);
+    ds.joined_experts.swap(joined_experts);
+    joined_experts.clear();
+    ds.is_miss.swap(is_miss);
+    ds.ids_b.swap(ids_b_vec);
     ds.timing         = {};
     ds.io_err         = nullptr;
 
