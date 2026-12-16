@@ -286,9 +286,9 @@
     <string name="eta_unknown">calculating…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DSpark draft, vision projector and 40 expert layers</string>
     <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q4_0 draft</string>
-    <string name="model_desc_qwen4_q40">Qwen4-35B-A3B Q4_0 high-precision on-device MoE (40-layer Q4_0 Hexagon experts + DFlash2 P2_CROWN Q4_0 draft + vision mmproj, ~32.8 GB; recommended for 16 GB+ RAM devices)</string>
-    <string name="model_desc_qwen4_q4k">Qwen4-35B-A3B Q4_K high-precision on-device MoE (imatrix Q4_K near-F16 accuracy 40-layer Hexagon experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+ RAM devices)</string>
-    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 SL80K_v22 draft, ~25.0 GB)</string>
+    <string name="model_desc_qwen4_q40">Qwen4-35B-A3B Q4_0 high-precision on-device MoE (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0 draft, ~32.8 GB; recommended for 16 GB+ RAM devices)</string>
+    <string name="model_desc_qwen4_q4k">Qwen4-35B-A3B Q4_K high-precision on-device MoE (imatrix Q4_K near-F16 accuracy 40-layer Hexagon experts + DFlash2 Q4_0 draft, ~34.7 GB; recommended for 16 GB+ RAM devices)</string>
+    <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 Q4_0 draft, ~25.0 GB)</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
     <string name="model_desc_qwen35_35b_q2k">Qwen3.5 35B-A3B low-memory on-device MoE (Q2_K imatrix); downloads main model, vision projector, DSpark draft and 41 expert layers</string>
     <string name="model_desc_qwen35_35b_q2k_std">Qwen3.5-35B-A3B Q2_K standard single-file GGUF (~13.2 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>

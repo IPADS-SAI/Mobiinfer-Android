@@ -23,11 +23,21 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import io.noties.markwon.Markwon
+import io.noties.markwon.ext.tables.TablePlugin
 
 class ChatAdapter(
     private val markwon: Markwon,
     private val streamingMarkwon: Markwon = markwon
 ) : ListAdapter<ChatMessage, RecyclerView.ViewHolder>(DiffCallback()) {
+
+    private val tablePlugin: TablePlugin? = markwon.getPlugin(TablePlugin::class.java)
+    private val emptySpanned: Spanned = SpannableString("")
+
+    private fun unscheduleTableRows(tv: TextView) {
+        // TableRowsScheduler is package-private; TablePlugin.beforeSetText() is
+        // Markwon's public entry point to TableRowsScheduler.unschedule(tv).
+        tablePlugin?.beforeSetText(tv, emptySpanned)
+    }
 
     companion object {
         private const val TYPE_WELCOME = 0
@@ -801,7 +811,19 @@ class ChatAdapter(
             // content above the picture.
             val hideWholeBubble = item.waitingForImage && item.text.isBlank()
             itemView.visibility = if (hideWholeBubble) View.GONE else View.VISIBLE
-            if (hideWholeBubble) return
+            if (hideWholeBubble) {
+                if (lastRenderedWithTables) {
+                    unscheduleTableRows(tvText)
+                    lastRenderedWithTables = false
+                }
+                if (lastRenderedThinkingWithTables) {
+                    unscheduleTableRows(tvThinkingText)
+                    lastRenderedThinkingWithTables = false
+                }
+                lastRenderedDisplay = null
+                lastRenderedThinking = null
+                return
+            }
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
             val showStatusInPrefillSpinner = item.isGenerating &&
                 item.text.isEmpty() &&
@@ -868,6 +890,8 @@ class ChatAdapter(
          */
         fun showPending(waiting: Boolean) {
             itemView.visibility = View.VISIBLE
+            unscheduleTableRows(tvText)
+            unscheduleTableRows(tvThinkingText)
             lastRenderedDisplay = null
             lastRenderedWithTables = false
             lastRenderedThinking = null
@@ -935,6 +959,9 @@ class ChatAdapter(
 
                 val normalizedThinking = MarkdownEscape.normalizeResponseText(parsed.thinkingText)
                 if (normalizedThinking != lastRenderedThinking || withTables != lastRenderedThinkingWithTables) {
+                    if (lastRenderedThinkingWithTables && !withTables) {
+                        unscheduleTableRows(tvThinkingText)
+                    }
                     lastRenderedThinking = normalizedThinking
                     lastRenderedThinkingWithTables = withTables
                     activeMarkwon.setMarkdown(tvThinkingText, normalizedThinking)
@@ -946,6 +973,9 @@ class ChatAdapter(
                     tvThinkingText.visibility = if (thinkingExpanded) View.VISIBLE else View.GONE
                 }
             } else {
+                if (lastRenderedThinkingWithTables) {
+                    unscheduleTableRows(tvThinkingText)
+                }
                 lastRenderedThinking = null
                 lastRenderedThinkingWithTables = false
                 layoutThinking.visibility = View.GONE
@@ -956,11 +986,17 @@ class ChatAdapter(
                 tvText.visibility = View.VISIBLE
                 val normalizedDisplay = MarkdownEscape.normalizeResponseText(display)
                 if (normalizedDisplay != lastRenderedDisplay || withTables != lastRenderedWithTables) {
+                    if (lastRenderedWithTables && !withTables) {
+                        unscheduleTableRows(tvText)
+                    }
                     lastRenderedDisplay = normalizedDisplay
                     lastRenderedWithTables = withTables
                     activeMarkwon.setMarkdown(tvText, normalizedDisplay)
                 }
             } else {
+                if (lastRenderedWithTables) {
+                    unscheduleTableRows(tvText)
+                }
                 lastRenderedDisplay = null
                 lastRenderedWithTables = false
                 tvText.visibility = View.GONE

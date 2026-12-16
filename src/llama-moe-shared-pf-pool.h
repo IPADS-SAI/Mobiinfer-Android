@@ -249,6 +249,16 @@ inline int32_t compute_pf_delta_prealloc_chunks(
     return pf_delta_bank_ledger::required_chunks_for_slot(uncached - 1, chunk_slots);
 }
 
+// Remaining delta chunks needed for a bank to reach `target_chunks` (0 when full).
+// Enables incremental top-up after partial cancellation (e.g. progressive_boot_step)
+// while keeping already-full banks a zero-spawn no-op.
+inline int32_t pf_delta_prealloc_deficit(int32_t current_chunks, int32_t target_chunks) {
+    if (target_chunks <= 0 || current_chunks >= target_chunks) {
+        return 0;
+    }
+    return target_chunks - std::max<int32_t>(0, current_chunks);
+}
+
 // Conservative MemAvailable guard for speculative async delta-chunk preallocation.
 // Returns true when `avail_kb <= 0` (probe unavailable on non-Linux hosts) or when
 // `avail_kb` remains at or above `floor_kb` after reserving `chunk_kb`.

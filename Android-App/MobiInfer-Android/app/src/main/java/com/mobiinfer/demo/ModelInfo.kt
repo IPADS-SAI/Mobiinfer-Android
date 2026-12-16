@@ -478,9 +478,9 @@ data class ModelInfo(
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
             ),
-            // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + P2_CROWN
-            // DFlash2 Q4_0 draft + vision mmproj in bundle, ~32.8 GB; saturates
-            // LPDDR5X bandwidth on 16 GB+ Snapdragon devices).
+            // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0
+            // draft, text-only in App, ~32.8 GB; saturates LPDDR5X bandwidth on
+            // 16 GB+ Snapdragon devices).
             ModelInfo(
                 id = "qwen4-35b-a3b-q40",
                 displayName = "Qwen4-35B-A3B (Q4_0, NPU)",

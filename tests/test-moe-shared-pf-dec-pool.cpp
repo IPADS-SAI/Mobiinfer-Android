@@ -972,6 +972,58 @@ static void test_pf_delta_prealloc_sizing_and_mem_guard() {
     CHECK(llama_moe::pf_delta_prealloc_mem_allows(-1, kFloor, kChunk), "unavailable probe (-1) allowed");
 }
 
+static void test_pf_delta_partial_cancel_and_incremental_topup() {
+    // Simulate progressive_boot_step cancelling async prealloc after 1 Bank-0 chunk landed:
+    // pf_delta_in_use is true, Bank 0 has 1/4 chunks, Bank 1 has 0/4 chunks.
+    constexpr int32_t kTarget = 4;
+    llama_moe::pf_delta_bank_ledger ledgers[2];
+    int32_t owned_chunks = 0;
+    bool delta_in_use = false;
+
+    auto topup_step = [&](int32_t bank_id, int32_t max_new) {
+        int32_t made = 0;
+        while (made < max_new &&
+               llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[bank_id].chunks.size(), kTarget) > 0) {
+            ledgers[bank_id].chunks.push_back({ /*borrowed=*/false, owned_chunks++, 0 });
+            delta_in_use = true;
+            ++made;
+        }
+        return made;
+    };
+
+    // 1. Initial boot prealloc lands 1 chunk on Bank 0 before cancellation.
+    CHECK(topup_step(0, 1) == 1, "initial prealloc lands 1 chunk before cancel");
+    CHECK(delta_in_use, "pf_delta_in_use set after first chunk");
+    CHECK(llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[0].chunks.size(), kTarget) == 3,
+          "Bank 0 still has deficit=3 after partial cancel");
+    CHECK(llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[1].chunks.size(), kTarget) == 4,
+          "Bank 1 still has deficit=4 after partial cancel");
+
+    // 2. Re-arming prefetch_first_layer tops up only missing chunks with zero double-allocation.
+    CHECK(topup_step(0, kTarget) == 3, "incremental top-up adds only 3 missing Bank-0 chunks");
+    CHECK(topup_step(1, kTarget) == 4, "incremental top-up adds 4 Bank-1 chunks");
+    CHECK(owned_chunks == 8, "exact 8 chunks allocated across 2 banks (zero double-allocation)");
+    CHECK(llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[0].chunks.size(), kTarget) == 0,
+          "Bank 0 deficit is 0 once full");
+    CHECK(llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[1].chunks.size(), kTarget) == 0,
+          "Bank 1 deficit is 0 once full");
+    CHECK(topup_step(0, kTarget) == 0 && topup_step(1, kTarget) == 0,
+          "re-arming when full is a zero-allocation no-op");
+
+    // 3. Decode Step 1 releases all owned chunks -> steady-state decode RAM = 0, Turn 2 re-arms cleanly.
+    CHECK(llama_moe::should_release_pf_delta_on_layer(0, 0, /*phase_window=*/true, delta_in_use),
+          "Decode Step 1 triggers release_pf_delta_pool");
+    ledgers[0].reset_all();
+    ledgers[1].reset_all();
+    owned_chunks = 0;
+    delta_in_use = false;
+    CHECK(llama_moe::pf_delta_prealloc_deficit((int32_t) ledgers[0].chunks.size(), kTarget) == kTarget,
+          "Turn 2 Bank 0 deficit returns to target after Decode release");
+    CHECK(llama_moe::pf_delta_prealloc_deficit(5, 4) == 0, "over-filled ledger reports 0 deficit");
+    CHECK(llama_moe::pf_delta_prealloc_deficit(-1, 4) == 4, "negative current clamped to 0");
+    CHECK(llama_moe::pf_delta_prealloc_deficit(0, 0) == 0, "zero target reports 0 deficit");
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -988,6 +1040,7 @@ int main() {
     test_prefill_io_coalesce_lpt_and_order();
     test_prefill_io_coalesced_preadv_and_crc();
     test_pf_delta_prealloc_sizing_and_mem_guard();
+    test_pf_delta_partial_cancel_and_incremental_topup();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

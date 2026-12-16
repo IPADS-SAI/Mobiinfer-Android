@@ -1881,13 +1881,20 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
     const long avail_mb = avail_kb / 1024;
     if (!reclaim_experiment.empty()) {
         if (reclaim_finished || avail_mb >= low_mb) return 0;
-        if (was_window) release_pf_delta_pool();
+        if (was_window) {
+            lookahead.drain();
+            drain_prefill_workers(true);
+            release_pf_delta_pool();
+        }
         return was_window ? reclaim_growth_pages(4, true) : 0;
     }
     const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
-    // Quiesce async delta prealloc before pressure/restore inspects chunk_pool_ledger;
-    // under low memory, also reclaim any preallocated delta ION chunks immediately.
+    // Quiesce in-flight lookahead, prefill workers, and async delta prealloc
+    // before pressure/restore inspects chunk_pool_ledger; under low memory,
+    // also reclaim any preallocated delta ION chunks immediately.
     if (avail_mb < low_mb) {
+        lookahead.drain();
+        drain_prefill_workers(true);
         release_pf_delta_pool();
     } else if (pf_delta_prealloc_active.load(std::memory_order_acquire)) {
         join_pf_delta_prealloc(/*cancel=*/true);
@@ -1990,6 +1997,8 @@ size_t llama_moe_slot_runtime::impl::release_window_slabs(size_t target_bytes) {
         if (decode_active.load(std::memory_order_relaxed) != 0) {
             return 0;
         }
+        lookahead.drain();
+        drain_prefill_workers(true);
         release_pf_delta_pool();
         size_t released = 0;
         for (;;) {
