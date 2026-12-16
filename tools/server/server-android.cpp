@@ -20,7 +20,10 @@
 
 namespace {
 
-constexpr int max_context_size = 128 * 1024;
+constexpr int max_context_size = 1024 * 1024;
+constexpr int streaming_kv_ctx_threshold = 128 * 1024;
+constexpr uint32_t streaming_kv_page_size = 16384u;
+constexpr uint32_t streaming_kv_init_pages = 1u;
 std::atomic<bool> stop_requested{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 
@@ -48,6 +51,11 @@ void apply_android_runtime_defaults(const common_params & params) {
         set_env_default("OMP_WAIT_POLICY", "PASSIVE");
     }
     set_env_default("GGML_HEXAGON_OPPOLL", "1");
+    if (params.n_ctx > streaming_kv_ctx_threshold) {
+        // Above 128K (up to 1M), a single Q8_0 streaming KV staging layer reaches
+        // ~1,088 MiB; ensure static mbuf >= 1536M and dyn mbuf >= 512M by default.
+        set_env_default("GGML_HEXAGON_MBUF", "512M,1536M,4G");
+    }
 
     if (!params.moe_experts.empty()) {
         set_env_default("LLAMA_MOE_PREWARM_PIN", "0");
@@ -93,8 +101,24 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (params.n_ctx < 1 || params.n_ctx > max_context_size) {
-        std::fputs("Specify --ctx-size between 1 and 131072 tokens.\n", stderr);
+        std::fputs("Specify --ctx-size between 1 and 1048576 tokens.\n", stderr);
         return 1;
+    }
+    if (params.n_ctx > streaming_kv_ctx_threshold) {
+        if (params.cache_type_k != GGML_TYPE_Q8_0 || params.cache_type_v != GGML_TYPE_Q8_0) {
+            std::fprintf(stderr, "Forcing Q8_0 KV cache for ultra-long context (%d > %d).\n",
+                         params.n_ctx, streaming_kv_ctx_threshold);
+            params.cache_type_k = GGML_TYPE_Q8_0;
+            params.cache_type_v = GGML_TYPE_Q8_0;
+        }
+        params.kv_paged = true;
+        params.kv_paged_explicit = true;
+        if (params.kv_page_size == 0) {
+            params.kv_page_size = streaming_kv_page_size;
+        }
+        if (params.kv_paged_init_pages == 0) {
+            params.kv_paged_init_pages = streaming_kv_init_pages;
+        }
     }
     if (params.n_parallel < 1) {
         params.n_parallel = 1;
@@ -120,6 +144,16 @@ int main(int argc, char ** argv) {
     if (!context.load_model(params)) {
         std::fputs("Model load failed. See preceding runtime logs.\n", stderr);
         return 1;
+    }
+    if (params.n_ctx > streaming_kv_ctx_threshold) {
+        if (llama_context * lctx = context.get_llama_context()) {
+            const size_t saved = llama_context_kv_flash_offload(lctx, /*idle_full_evict=*/false);
+            const llama_pressure_stats ps = llama_context_get_pressure_stats(lctx);
+            std::fprintf(stderr,
+                         "Upfront streaming KV offload for ctx=%d: mode=%d saved=%.2f MiB (%zu bytes)\n",
+                         params.n_ctx, (int) ps.kv_offload_mode,
+                         saved / (1024.0 * 1024.0), saved);
+        }
     }
 
     server_routes routes(params, context);

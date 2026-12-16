@@ -123,6 +123,73 @@ class PrefillProgressAndLongContextTest {
     }
 
     @Test
+    fun qwen4UnlocksExperimental1mStreamingWhileQwen35Stays128kAndRamTiersGateSafely() {
+        val modelsById = ModelInfo.AVAILABLE_MODELS.associateBy { it.id }
+
+        val qwen4Ids = listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")
+        for (id in qwen4Ids) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertTrue("$id should unlock streaming 1M context", ModelPrefsStore.supportsStreamingMillionContext(m))
+            assertEquals(1_048_576, ModelPrefsStore.modelMaxContextSize(m))
+            // 16 GB+ device unlocks 256K / 512K / 1M
+            assertEquals(1_048_576, ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L))
+            assertEquals(1_048_576, ModelPrefsStore.effectiveMaxContextSizeFor(m, 14_000L))
+            assertEquals(
+                listOf(4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576),
+                PrefillProgress.contextPresetsFor(ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L))
+            )
+            // 12 GB device unlocks up to 256K (1.13 GiB streaming KV+idx)
+            assertEquals(262_144, ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L))
+            assertEquals(
+                listOf(4096, 8192, 16384, 32768, 65536, 131072, 262144),
+                PrefillProgress.contextPresetsFor(ModelPrefsStore.effectiveMaxContextSizeFor(m, 12_000L))
+            )
+            // 10 GB -> 64K, 8 GB -> 32K
+            assertEquals(65_536, ModelPrefsStore.effectiveMaxContextSizeFor(m, 10_000L))
+            assertEquals(32_768, ModelPrefsStore.effectiveMaxContextSizeFor(m, 8_000L))
+        }
+
+        // Qwen3.5 and all non-Qwen4 models remain strictly isolated from 256K-1M
+        val nonQwen4Ids = listOf(
+            "qwen35-35b-a3b",
+            "qwen35-35b-a3b-q2k",
+            "qwen35-35b-a3b-q3km",
+            "sage-a1.5",
+            "q2k-full",
+            "minicpm-v-4_7",
+            "qwen3-30b-a3b",
+            "qwen3-vl-4b-instruct"
+        )
+        for (id in nonQwen4Ids) {
+            val m = requireNotNull(modelsById[id]) { "Missing model $id" }
+            assertFalse("$id must NOT unlock 1M streaming tier", ModelPrefsStore.supportsStreamingMillionContext(m))
+            assertEquals(m.maxContextSize, ModelPrefsStore.modelMaxContextSize(m))
+            assertTrue(
+                "$id effective max on 16GB must stay <= 128K",
+                ModelPrefsStore.effectiveMaxContextSizeFor(m, 16_000L) <= 131_072
+            )
+        }
+
+        // Streaming KV threshold & peak KV math (3/10 FA + 10/10 idx-K = 4,624 B/tok -> 4.52 GiB @ 1M)
+        assertFalse(PrefillProgress.usesStreamingKvOffload(131_072))
+        assertTrue(PrefillProgress.usesStreamingKvOffload(262_144))
+        assertTrue(PrefillProgress.usesStreamingKvOffload(524_288))
+        assertTrue(PrefillProgress.usesStreamingKvOffload(1_048_576))
+        assertEquals(1156, PrefillProgress.estimatedQwen4PeakKvMb(262_144))
+        assertEquals(2312, PrefillProgress.estimatedQwen4PeakKvMb(524_288))
+        assertEquals(4624, PrefillProgress.estimatedQwen4PeakKvMb(1_048_576))
+
+        // Slider alignment up to 1M lands cleanly on 1024-token grid
+        for (raw in listOf(131_072, 262_144, 524_288, 1_000_000, 1_048_576, 2_000_000)) {
+            val aligned = PrefillProgress.alignContextSize(raw, 1024, 1_048_576, 1024)
+            assertTrue("aligned=$aligned must be in [1024, 1048576]", aligned in 1024..1_048_576)
+            assertEquals(0, (aligned - 1024) % 1024)
+        }
+        assertEquals(1_048_576, PrefillProgress.alignContextSize(1_048_576, 1024, 1_048_576, 1024))
+        assertEquals(131_072, PrefillProgress.alignContextSize(1_048_576, 1024, 131_072, 1024))
+    }
+
+    @Test
     fun shortFastPromptSuppressesNoisyProgressIndicator() {
         val p = PrefillProgress(processed = 32, total = 64, cached = 0, elapsedMs = 80L)
         assertFalse(p.shouldDisplay())

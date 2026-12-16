@@ -821,6 +821,118 @@ static void test_low_ram_base_slimming() {
     }
 }
 
+static void test_qwen4_1m_streaming_kv() {
+    // 1. Streaming KV activation & clamping gates
+    CHECK(!moe_should_use_streaming_kv(131072, /*is_qwen4=*/true,  false), "128K does not enable upfront streaming KV");
+    CHECK(moe_should_use_streaming_kv(262144,  /*is_qwen4=*/true,  false), "256K enables streaming KV on Qwen4");
+    CHECK(moe_should_use_streaming_kv(524288,  /*is_qwen4=*/true,  false), "512K enables streaming KV on Qwen4");
+    CHECK(moe_should_use_streaming_kv(1048576, /*is_qwen4=*/true,  false), "1M enables streaming KV on Qwen4");
+    CHECK(!moe_should_use_streaming_kv(1048576, /*is_qwen4=*/false, false), "non-Qwen4 never enables Qwen4 streaming KV");
+    CHECK(!moe_should_use_streaming_kv(1048576, /*is_qwen4=*/true,  true),  "low_vmem never enables streaming KV");
+
+    // Context size clamping across architectures & RAM tiers
+    CHECK(moe_clamp_context_size(1048576, true,  false, false, 16LL * kGiB) == 1048576, "Qwen4 16GB unlocks 1M");
+    CHECK(moe_clamp_context_size(2097152, true,  false, false, 16LL * kGiB) == 1048576, "Qwen4 16GB caps at 1M");
+    CHECK(moe_clamp_context_size(1048576, true,  false, false, 12LL * kGiB) == 262144,  "Qwen4 12GB caps at 256K");
+    CHECK(moe_clamp_context_size(1048576, true,  false, false, 8LL  * kGiB) == 131072,  "Qwen4 8GB caps at 128K");
+    CHECK(moe_clamp_context_size(1048576, true,  false, true,  16LL * kGiB) == 4096,    "Qwen4 low_vmem caps at 4K");
+    CHECK(moe_clamp_context_size(1048576, false, true,  false, 16LL * kGiB) == 131072,  "Qwen3.5 stays capped at 128K");
+    CHECK(moe_clamp_context_size(1048576, false, false, false, 16LL * kGiB) == 32768,   "Other hybrid models stay capped at 32K");
+
+    // 2. Paged KV policy above 128K uses 16K pages (<= 64 reallocs to 1M) + 1 init page,
+    //    cannot be bypassed by runtime.json/env, and leaves <=128K untouched at 256/2.
+    for (int ctx : { 262144, 524288, 1048576 }) {
+        const auto pol = moe_resolve_kv_paged_policy(ctx, /*has_cfg=*/true, /*cfg=*/false, 0, 0, "0");
+        CHECK(pol.enabled && pol.page_size == kStreamingKvPageSize && pol.init_pages == kStreamingKvInitPages,
+              "ctx=%d forces paged KV with 16K/1 geometry (got en=%d ps=%u ip=%u)",
+              ctx, (int) pol.enabled, pol.page_size, pol.init_pages);
+        const auto custom = moe_resolve_kv_paged_policy(ctx, true, true, 32768u, 2u);
+        CHECK(custom.enabled && custom.page_size == 32768u && custom.init_pages == 2u,
+              "ctx=%d honors explicit page_size/init_pages override", ctx);
+    }
+
+    // 3. Elastic 16 GB Qwen4 Q2_K / Q3_K / Q4_0 @ 256K / 512K / 1M:
+    //    Streaming KV (3/10 FA + 10/10 idx-K = 4,624 B/tok -> 4.52 GiB @ 1M) reserves 256K
+    //    streaming working set upfront and keeps healthy K=4 decode windows within 10.2 GB.
+    for (int ctx : { 262144, 524288, 1048576 }) {
+        auto p_q2 = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+        p_q2.context_size = ctx;
+        p_q2.kv_q8_0 = true;
+        p_q2.kv_paged = true;
+        p_q2.kv_streaming = true;
+        p_q2.draft_swa = true;
+        const auto plan_q2 = moe_plan_memory(p_q2);
+        CHECK(plan_q2.kv_streaming && plan_q2.kv_q8_0, "Qwen4 Q2_K %dK streaming+Q8_0 flags set", ctx / 1024);
+        CHECK(plan_q2.ubatch == 1024 && plan_q2.elastic_compute_cap == 256 && plan_q2.chunk.k == 4,
+              "Qwen4 Q2_K 16G elastic %dK keeps u1024/ec256/K=4 (got u=%d ec=%d K=%d)",
+              ctx / 1024, plan_q2.ubatch, plan_q2.elastic_compute_cap, plan_q2.chunk.k);
+        CHECK(plan_q2.total_slots >= 140 && plan_q2.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen4 Q2_K 16G elastic %dK healthy W=%d est=%.2f GB",
+              ctx / 1024, plan_q2.total_slots, plan_q2.estimated_bytes / 1e9);
+
+        auto p_q3 = make_qwen4_q3k(10200, 16, /*elastic=*/true);
+        p_q3.context_size = ctx;
+        p_q3.kv_q8_0 = true;
+        p_q3.kv_paged = true;
+        p_q3.kv_streaming = true;
+        p_q3.draft_swa = true;
+        const auto plan_q3 = moe_plan_memory(p_q3);
+        CHECK(plan_q3.kv_streaming && plan_q3.chunk.k == 4 && plan_q3.total_slots >= 72 &&
+              plan_q3.estimated_bytes <= 10200LL * kDecMB,
+              "Qwen4 Q3_K 16G elastic %dK healthy K=%d W=%d est=%.2f GB",
+              ctx / 1024, plan_q3.chunk.k, plan_q3.total_slots, plan_q3.estimated_bytes / 1e9);
+    }
+
+    // 4. Elastic 12 GB Qwen4 Q2_K @ 256K fits cleanly within 8.5 GB with K=4 chunks
+    {
+        auto p12 = make_qwen4_q2k(8500, 12, /*elastic=*/true);
+        p12.context_size = 262144;
+        p12.kv_q8_0 = true;
+        p12.kv_paged = true;
+        p12.kv_streaming = true;
+        p12.draft_swa = true;
+        const auto plan12 = moe_plan_memory(p12);
+        CHECK(plan12.kv_streaming && plan12.chunk.k == 4 && plan12.total_slots >= 80 &&
+              plan12.estimated_bytes <= 8500LL * kDecMB,
+              "Qwen4 Q2_K 12G elastic 256K: K=%d W=%d est=%.2f GB",
+              plan12.chunk.k, plan12.total_slots, plan12.estimated_bytes / 1e9);
+    }
+
+    // 5. Non-elastic 16 GB Qwen4 Q2_K & Q3_K @ 1M:
+    //    Must reserve full 4.52 GiB (4,624 MiB) streaming KV+idx minus 150 MiB base + 256 MiB
+    //    capped QSA mask = 4,730 MiB extra_ctx_bytes, cap ubatch to 256 (avoiding u1024 permanent
+    //    compute spike), and keep a healthy non-zero W within 10.2 GB!
+    {
+        auto p1m = make_qwen4_q2k(10200, 16, /*elastic=*/false);
+        p1m.context_size = 1048576;
+        p1m.kv_q8_0 = true;
+        p1m.kv_paged = true;
+        p1m.draft_swa = true;
+        const auto plan1m = moe_plan_memory(p1m);
+        // Exact math: 1,048,576 * (3*1088 + 10*136) = 4,624 MiB - 150 MiB base = 4,474 MiB + 256 MiB mask = 4,730 MiB
+        CHECK(plan1m.kv_streaming, "non-elastic 1M auto-enables streaming KV accounting");
+        CHECK(plan1m.extra_ctx_bytes == 4730LL * kMiB,
+              "non-elastic 1M Qwen4 extra_ctx=%.1f MiB (expected 4730.0 MiB)",
+              plan1m.extra_ctx_bytes / (double) kMiB);
+        CHECK(plan1m.ubatch == 256 && plan1m.prefill_banks == 1,
+              "non-elastic 1M caps ubatch=%d banks=%d", plan1m.ubatch, plan1m.prefill_banks);
+        CHECK(plan1m.cache_slots >= 48 && plan1m.estimated_bytes <= 10200LL * kDecMB,
+              "non-elastic 1M Qwen4 Q2_K healthy cache=%d est=%.2f GB",
+              plan1m.cache_slots, plan1m.estimated_bytes / 1e9);
+
+        auto p1m_q3 = make_qwen4_q3k(10200, 16, /*elastic=*/false);
+        p1m_q3.context_size = 1048576;
+        p1m_q3.kv_q8_0 = true;
+        p1m_q3.kv_paged = true;
+        p1m_q3.draft_swa = true;
+        const auto plan1m_q3 = moe_plan_memory(p1m_q3);
+        CHECK(plan1m_q3.kv_streaming && plan1m_q3.cache_slots >= 24 &&
+              plan1m_q3.estimated_bytes <= 10200LL * kDecMB,
+              "non-elastic 1M Qwen4 Q3_K healthy cache=%d est=%.2f GB",
+              plan1m_q3.cache_slots, plan1m_q3.estimated_bytes / 1e9);
+    }
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
@@ -830,6 +942,7 @@ int main() {
     test_qwen4_64k_128k_paged();
     test_qwen35_64k_128k_paged();
     test_low_ram_base_slimming();
+    test_qwen4_1m_streaming_kv();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

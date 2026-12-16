@@ -321,6 +321,12 @@ class ModelPrefsStoreTest {
         assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
 
+        // 1M streaming context round-trip and clean downsizing clamp when switching to 128K model
+        ModelPrefsStore.setContextSize(prefs, ModelPrefsStore.MAX_STREAMING_CONTEXT_SIZE, 1_048_576)
+        assertEquals(1_048_576, ModelPrefsStore.getContextSize(prefs, ModelPrefsStore.MAX_STREAMING_CONTEXT_SIZE))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+        assertEquals(131_072, ModelPrefsStore.getContextSize(prefs, ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE))
+
         ModelPrefsStore.setElasticResizeEnabled(prefs, false)
         assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))

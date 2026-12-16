@@ -257,7 +257,7 @@
     <string name="dma_pacing_enabled_toast">Anti-jank mode enabled (active immediately)</string>
     <string name="dma_pacing_disabled_toast">Switched to maximum foreground speed</string>
     <string name="context_size_title">Context length</string>
-    <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; hybrid GDN models support 16K–32K, and Qwen4 / Qwen3.5 unlock up to 64K–128K with automatic on-demand paged + Q8_0 KV above 8K.</string>
+    <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; hybrid GDN models support 16K–32K, Qwen3.5 unlocks up to 128K, and Qwen4 unlocks up to 1M experimental context (paged + Q8_0 KV above 8K, streaming KV offload above 128K).</string>
     <string name="context_size_value">%1$d tokens</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
@@ -265,8 +265,12 @@
     <string name="context_size_preset_32k">32K</string>
     <string name="context_size_preset_64k">64K</string>
     <string name="context_size_preset_128k">128K</string>
+    <string name="context_size_preset_256k">256K</string>
+    <string name="context_size_preset_512k">512K</string>
+    <string name="context_size_preset_1m">1M</string>
     <string name="context_size_kv_q8_hint">On-demand paged + native Q8_0 KV active (&gt;8K) · ~4 MiB cold start</string>
     <string name="context_size_ultra_long_hint">Ultra-long context: on-demand paged + Q8_0 KV enforced (~4 MiB startup, up to ~%1$.2f GiB KV at full capacity); very long prompts take longer to prefill.</string>
+    <string name="context_size_streaming_experimental_hint">Note: 256K–1M ultra-long context is experimental and may be unstable; streaming KV offload will be enabled automatically (16 GB+ RAM recommended).</string>
     <string name="prefill_progress_with_rate">Reading prompt… %1$d / %2$d (%3$d tok/s)</string>
     <string name="prefill_progress_no_rate">Reading prompt… %1$d / %2$d</string>
     <string name="context_limit_reached">Context limit reached; the reply was truncated. Increase the context length in Model Manager.</string>

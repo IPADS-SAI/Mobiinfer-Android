@@ -454,19 +454,29 @@ class ModelManagerActivity : AppCompatActivity() {
         16384 to findViewById(R.id.btn_ctx_16k),
         32768 to findViewById(R.id.btn_ctx_32k),
         65536 to findViewById(R.id.btn_ctx_64k),
-        131072 to findViewById(R.id.btn_ctx_128k)
+        131072 to findViewById(R.id.btn_ctx_128k),
+        262144 to findViewById(R.id.btn_ctx_256k),
+        524288 to findViewById(R.id.btn_ctx_512k),
+        1048576 to findViewById(R.id.btn_ctx_1m)
     )
 
     private fun updateContextHintView(kvHintView: TextView, tokens: Int) {
         when {
+            PrefillProgress.usesStreamingKvOffload(tokens) -> {
+                kvHintView.setText(R.string.context_size_streaming_experimental_hint)
+                kvHintView.setTextColor(getColor(R.color.welcome_chipset_standard))
+                kvHintView.visibility = View.VISIBLE
+            }
             PrefillProgress.isUltraLongContext(tokens) -> {
                 val modelId = LlamaEngine.getSelectedModel(this).id
                 val peakGb = PrefillProgress.estimatedUltraLongPeakKvMb(tokens, modelId) / 1024.0
                 kvHintView.text = getString(R.string.context_size_ultra_long_hint, peakGb)
+                kvHintView.setTextColor(getColor(R.color.primary))
                 kvHintView.visibility = View.VISIBLE
             }
             PrefillProgress.usesQ8KvCache(tokens) -> {
                 kvHintView.setText(R.string.context_size_kv_q8_hint)
+                kvHintView.setTextColor(getColor(R.color.primary))
                 kvHintView.visibility = View.VISIBLE
             }
             else -> {
@@ -537,13 +547,19 @@ class ModelManagerActivity : AppCompatActivity() {
         val currentSize = LlamaEngine.getContextSize(this)
         syncContextSlider(findViewById(R.id.slider_context_size), maxSize, currentSize)
         val presetButtons = contextPresetButtons()
+        var hasStreamingPreset = false
         for ((preset, button) in presetButtons) {
             val supported = preset <= maxSize
+            if (supported && PrefillProgress.usesStreamingKvOffload(preset)) {
+                hasStreamingPreset = true
+            }
             button.visibility = if (supported) View.VISIBLE else View.GONE
             val active = currentSize == preset
             button.isSelected = active
             button.alpha = if (active) 1f else 0.72f
         }
+        findViewById<View>(R.id.layout_context_presets_streaming).visibility =
+            if (hasStreamingPreset) View.VISIBLE else View.GONE
         findViewById<TextView>(R.id.tv_context_size_value).text =
             getString(R.string.context_size_value, currentSize)
         updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
