@@ -792,12 +792,13 @@ private:
             return false;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-            input_tokens.has_mtmd || input_tokens.has_media() ||
+            input_tokens.has_media() ||
             n_swa != 0) {
             return false;
         }
-        const llama_tokens & raw_prompt = input_tokens.get_tokens();
-        if (raw_prompt.size() < kv_snapshot_min_tokens) {
+        const llama_tokens raw_prompt = input_tokens.get_text_tokens();
+        if (raw_prompt.size() != input_tokens.size() ||
+            raw_prompt.size() < kv_snapshot_min_tokens) {
             return false;
         }
 
@@ -891,8 +892,7 @@ private:
             return;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-            slot.task->tokens.has_mtmd || slot.task->tokens.has_media() ||
-            slot.prompt.tokens.has_media() ||
+            slot.task->tokens.has_media() || slot.prompt.tokens.has_media() ||
             n_swa != 0) {
             return;
         }
@@ -3990,10 +3990,19 @@ private:
                     // 返回 >0 表示已接管，跳过下面的「逐 chunk 解码」与「逐 token 入批」两个循环。
                     if (prefill_media_embd_batch(slot, input_tokens, n_batch) > 0) {
                         has_mtmd = true;
+                    }
+                    if (!slot.is_processing()) {
+                        continue;
                     } else {
 
                     // check if we should process the image
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
+                    while (slot.is_processing() && slot.prompt.n_tokens() < slot.task->n_tokens() && input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
+                        if (mctx == nullptr) {
+                            SLT_ERR(slot, "%s\n", "multimodal chunk received without loaded mtmd context");
+                            send_error(slot, "multimodal context is not loaded", ERROR_TYPE_INVALID_REQUEST);
+                            slot.release();
+                            break;
+                        }
                         // process the image
                         size_t n_tokens_out = 0;
                         int64_t vision_start = mtmd_get_vision_encode_time_us(mctx);
@@ -4003,7 +4012,7 @@ private:
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
                             send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
                             slot.release();
-                            continue;
+                            break;
                         }
 
                         if (ctx_dft) {
@@ -4029,6 +4038,9 @@ private:
                         }
 
                         has_mtmd = true;
+                    }
+                    if (!slot.is_processing()) {
+                        continue;
                     }
 
                     // add prompt tokens for processing in the current batch

@@ -304,6 +304,7 @@ completion_outcome run_completion(
     task.params.stream              = false;
     task.params.return_tokens       = true;
     task.params.sampling.ignore_eos = true;
+    task.params.sampling.logit_bias.push_back({ 2, -INFINITY }); // EOS token id = 2 in populate_vocab()
     task.params.sampling.temp       = 0.0f;
     task.params.sampling.seed       = 42;
     task.tokens.has_mtmd            = mark_input_mtmd;
@@ -368,18 +369,21 @@ int main() {
     const std::vector<llama_token> doc_prefix  = make_prompt(96, 1);
     const std::vector<llama_token> doc2_prefix = make_prompt(104, 2);
     const std::vector<llama_token> doc3_prefix = make_prompt(96, 3);
+    const std::vector<llama_token> doc4_prefix = make_prompt(96, 4);
     const std::vector<llama_token> q2_suffix   = make_prompt(16, 11);
     const std::vector<llama_token> q3_suffix   = make_prompt(12, 23);
     const std::vector<llama_token> other_turn  = make_prompt(48, 37);
 
     const std::vector<llama_token> doc_plus_q2  = concat_tokens(doc_prefix, q2_suffix);
     const std::vector<llama_token> doc2_plus_q2 = concat_tokens(doc2_prefix, q2_suffix);
+    const std::vector<llama_token> doc4_plus_q2 = concat_tokens(doc4_prefix, q2_suffix);
     constexpr int kPredict = 8;
 
     try {
         // ── Baseline reference (no snapshot store) ───────────────────────────
         llama_tokens ref_q2_tokens;
         llama_tokens ref_doc2_q2_tokens;
+        llama_tokens ref_doc4_q2_tokens;
         {
             server_harness ref_srv;
             REQUIRE(ref_srv.start({
@@ -391,10 +395,13 @@ int main() {
 
             const auto r1 = run_completion(ref_srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false);
             const auto r2 = run_completion(ref_srv.ctx, doc2_plus_q2, kPredict, /*cache_prompt=*/false);
+            const auto r4 = run_completion(ref_srv.ctx, doc4_plus_q2, kPredict, /*cache_prompt=*/false);
             ref_q2_tokens      = r1.tokens;
             ref_doc2_q2_tokens = r2.tokens;
+            ref_doc4_q2_tokens = r4.tokens;
             REQUIRE((int) ref_q2_tokens.size() == kPredict, "ref_q2 token count");
             REQUIRE((int) ref_doc2_q2_tokens.size() == kPredict, "ref_doc2_q2 token count");
+            REQUIRE((int) ref_doc4_q2_tokens.size() == kPredict, "ref_doc4_q2 token count");
             ref_srv.stop();
         }
 
@@ -457,47 +464,96 @@ int main() {
                             r3.n_prompt_tokens_cache, (unsigned long long) st.hits);
             }
 
-            // Scenario 5: Multimodal prompt skips disk snapshot; switching from mtmd turn -> text-only hits cleanly
+            // Scenario 5: VLM pure-text (has_mtmd=true, has_media=false) MUST save & hit cleanly
+            // without GGML_ASSERT(!has_mtmd); actual media (has_media=true / LLAMA_TOKEN_NULL)
+            // MUST skip disk snapshot restore & save; subsequent text-only turn hits cleanly.
             {
                 const auto st_before = srv.ctx.get_kv_snapshot_stats();
-                // 5A: Incoming input_tokens.has_mtmd = true must skip disk snapshot restore AND save.
-                const auto r_mtmd = run_completion(
-                    srv.ctx, doc_plus_q2, 4, /*cache_prompt=*/false, /*mark_input_mtmd=*/true);
-                sync_server_idle(srv.ctx);
-                const auto st_after_mtmd = srv.ctx.get_kv_snapshot_stats();
-                CHECK_MSG(r_mtmd.n_prompt_tokens_cache == 0,
-                          "input_tokens.has_mtmd must skip disk snapshot restore");
-                CHECK_MSG(st_after_mtmd.hits == st_before.hits,
-                          "input_tokens.has_mtmd must not increment snapshot hits");
-                CHECK_MSG(st_after_mtmd.entry_count == st_before.entry_count,
-                          "input_tokens.has_mtmd must not save a disk snapshot");
 
-                // 5B: Immediately switch to text-only long-doc prompt (cache_prompt=false) on same slot -> HIT!
-                const auto r_text_after_mtmd = run_completion(
+                // 5A: Pure-text prompt with has_mtmd=true, has_media()=false (simulates VLM with
+                //     mctx != nullptr and empty cli_files) -> auto-SAVES cleanly!
+                const auto r_vlm_save = run_completion(
+                    srv.ctx, doc4_prefix, 4, /*cache_prompt=*/false, /*mark_input_mtmd=*/true);
+                sync_server_idle(srv.ctx);
+                const auto st_after_vlm_save = srv.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(r_vlm_save.n_prompt_tokens_cache == 0,
+                          "cold VLM pure-text prompt should prefill from scratch");
+                CHECK_MSG(st_after_vlm_save.entry_count == st_before.entry_count + 1u,
+                          "pure-text prompt with has_mtmd=true & has_media=false must auto-SAVE");
+                CHECK_MSG(st_after_vlm_save.saves == st_before.saves + 1u,
+                          "pure-text prompt with has_mtmd=true & has_media=false must increment saves");
+
+                // 5B: Reopened pure-text prompt with has_mtmd=true, has_media()=false -> HITS disk snapshot
+                //     bit-exact without hitting GGML_ASSERT(!has_mtmd)!
+                const auto r_vlm_hit = run_completion(
+                    srv.ctx, doc4_plus_q2, kPredict, /*cache_prompt=*/false, /*mark_input_mtmd=*/true);
+                sync_server_idle(srv.ctx);
+                const auto st_after_vlm_hit = srv.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(st_after_vlm_hit.hits == st_before.hits + 1u,
+                          "pure-text prompt with has_mtmd=true & has_media=false must HIT disk snapshot");
+                CHECK_MSG(r_vlm_hit.n_prompt_tokens_cache == (int32_t) doc4_prefix.size(),
+                          "VLM pure-text snapshot restore must skip full 96-tok prefix");
+                CHECK_MSG(r_vlm_hit.tokens == ref_doc4_q2_tokens,
+                          "VLM pure-text snapshot restore must match reference greedy tokens");
+
+                // 5C: Prompt containing media sentinel token (LLAMA_TOKEN_NULL after matching
+                //     doc_prefix) must NOT hit or save disk snapshots and must leave slot healthy.
+                {
+                    auto rd = srv.ctx.get_response_reader();
+                    server_task media_task(SERVER_TASK_TYPE_COMPLETION);
+                    media_task.id                     = rd.get_new_id();
+                    media_task.id_slot                = 0;
+                    media_task.params.n_predict       = 4;
+                    media_task.params.cache_prompt    = false;
+                    media_task.params.stream          = false;
+                    media_task.params.return_tokens   = true;
+                    media_task.params.sampling.temp   = 0.0f;
+                    media_task.tokens.has_mtmd        = true;
+                    media_task.tokens.insert(doc_prefix);
+                    media_task.tokens.insert(llama_tokens{ LLAMA_TOKEN_NULL });
+                    CHECK(media_task.tokens.get_text_tokens().size() == doc_prefix.size());
+                    CHECK(media_task.tokens.size() == doc_prefix.size() + 1u);
+
+                    rd.post_task(std::move(media_task));
+                    auto media_res = rd.next([]() { return false; });
+                    REQUIRE(media_res != nullptr, "media task response was null");
+                    CHECK_MSG(media_res->is_error(), "unmapped media sentinel prompt must be rejected cleanly");
+                    sync_server_idle(srv.ctx);
+
+                    const auto st_after_media = srv.ctx.get_kv_snapshot_stats();
+                    CHECK_MSG(st_after_media.hits == st_after_vlm_hit.hits,
+                              "prompt with LLAMA_TOKEN_NULL must NOT hit disk snapshot");
+                    CHECK_MSG(st_after_media.saves == st_after_vlm_hit.saves,
+                              "prompt with LLAMA_TOKEN_NULL must NOT save disk snapshot");
+                    CHECK_MSG(st_after_media.entry_count == st_after_vlm_hit.entry_count,
+                              "prompt with LLAMA_TOKEN_NULL must leave entry_count unchanged");
+                }
+
+                // 5D: Immediately switch to text-only doc_plus_q2 (both cache_prompt=false & true) -> HIT!
+                const auto r_text_after_media = run_completion(
                     srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/false, /*mark_input_mtmd=*/false);
                 sync_server_idle(srv.ctx);
                 const auto st_after_text = srv.ctx.get_kv_snapshot_stats();
-                CHECK_MSG(st_after_text.hits == st_before.hits + 1u,
-                          "text-only prompt after mtmd turn must hit disk snapshot");
-                CHECK_MSG(r_text_after_mtmd.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
-                          "text-only prompt after mtmd turn must restore full prefix");
-                CHECK_MSG(r_text_after_mtmd.tokens == ref_q2_tokens,
-                          "text-only prompt after mtmd turn must match reference greedy tokens");
+                CHECK_MSG(st_after_text.hits == st_after_vlm_hit.hits + 1u,
+                          "text-only prompt after media turn must hit disk snapshot");
+                CHECK_MSG(r_text_after_media.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
+                          "text-only prompt after media turn must restore full prefix");
+                CHECK_MSG(r_text_after_media.tokens == ref_q2_tokens,
+                          "text-only prompt after media turn must match reference greedy tokens");
 
-                // 5C: Run a shorter mtmd turn with different prefix, then text-only doc_plus_q2 with cache_prompt=true
                 (void) run_completion(srv.ctx, other_turn, 2, /*cache_prompt=*/false, /*mark_input_mtmd=*/true);
                 sync_server_idle(srv.ctx);
                 const auto r_text_cached = run_completion(
                     srv.ctx, doc_plus_q2, kPredict, /*cache_prompt=*/true, /*mark_input_mtmd=*/false);
                 sync_server_idle(srv.ctx);
                 const auto st_after_cached = srv.ctx.get_kv_snapshot_stats();
-                CHECK_MSG(st_after_cached.hits == st_before.hits + 2u,
-                          "text-only cache_prompt=true turn after different mtmd turn must hit disk snapshot");
+                CHECK_MSG(st_after_cached.hits == st_after_vlm_hit.hits + 2u,
+                          "text-only cache_prompt=true turn after different has_mtmd turn must hit disk snapshot");
                 CHECK_MSG(r_text_cached.n_prompt_tokens_cache == (int32_t) doc_prefix.size(),
-                          "restored prefix length mismatch on mtmd->text cache_prompt=true transition");
+                          "restored prefix length mismatch on has_mtmd->text cache_prompt=true transition");
                 CHECK_MSG(r_text_cached.tokens == ref_q2_tokens,
-                          "greedy tokens mismatch on mtmd->text cache_prompt=true transition");
-                std::printf("[Scenario 5] PASS: input_tokens.has_mtmd skipped; mtmd->text transition HIT bit-exact\n");
+                          "greedy tokens mismatch on has_mtmd->text cache_prompt=true transition");
+                std::printf("[Scenario 5] PASS: VLM pure-text (has_mtmd=true, has_media=false) SAVED & HIT; has_media()=true skipped; transition HIT bit-exact\n");
             }
 
             // Scenario 6: Runtime set_kv_snapshot_enabled(false/true) and clear_kv_snapshots()
