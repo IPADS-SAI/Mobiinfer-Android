@@ -1065,7 +1065,9 @@ class ChatAdapter(
                             oldItem.imageBitmap == newItem.imageBitmap &&
                             oldItem.imageInfo == newItem.imageInfo &&
                             oldItem.isPrefilling == newItem.isPrefilling &&
-                            oldItem.isVideo == newItem.isVideo
+                            oldItem.isVideo == newItem.isVideo &&
+                            oldItem.documentName == newItem.documentName &&
+                            oldItem.documentMeta == newItem.documentMeta
                 oldItem is ChatMessage.AiMessage && newItem is ChatMessage.AiMessage ->
                     // waitingForImage and status are part of the bubble: a
                     // submitList() that only changed them was treated as

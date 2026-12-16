@@ -2886,19 +2886,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleSelectedDocument(uri: Uri) {
         documentExtractJob?.cancel()
-        val displayName = getFileName(uri)
-        val rawSizeHint = getFileSize(uri)
-        val mimeType = contentResolver.getType(uri)
 
         attachedDocument = null
         isExtractingDocument = true
         layoutDocumentAttachment.visibility = View.VISIBLE
-        tvDocumentName.text = displayName
-        tvDocumentMeta.text = getString(R.string.doc_extracting)
+        tvDocumentName.text = getString(R.string.doc_extracting)
+        tvDocumentMeta.text = ""
         progressDocumentExtract.visibility = View.VISIBLE
 
         documentExtractJob = lifecycleScope.launch(Dispatchers.IO) {
             val selfJob = coroutineContext[Job]
+            val displayName = getFileName(uri)
+            val rawSizeHint = getFileSize(uri)
+            val mimeType = contentResolver.getType(uri)
+            withContext(Dispatchers.Main) {
+                if (documentExtractJob === selfJob && !isDestroyed && !isFinishing) {
+                    tvDocumentName.text = displayName
+                    tvDocumentMeta.text = getString(R.string.doc_extracting)
+                }
+            }
             val currentContextSize = LlamaEngine.getContextSize(applicationContext)
             val maxContextSize = LlamaEngine.getMaxContextSize(applicationContext)
             val result = try {
@@ -2934,7 +2940,7 @@ class MainActivity : AppCompatActivity() {
                         val doc = result.document
                         attachedDocument = doc
                         renderAttachedDocumentChip(doc)
-                        if (doc.wasTruncated) {
+                        if (doc.wasTruncated && !isDestroyed && !isFinishing) {
                             val recommended = doc.recommendedContextSize
                             val toastMsg = if (recommended != null) {
                                 getString(
@@ -2956,11 +2962,13 @@ class MainActivity : AppCompatActivity() {
                     }
                     is DocumentTextExtractor.ExtractionResult.Failure -> {
                         clearAttachedDocument()
-                        Toast.makeText(
-                            this@MainActivity,
-                            documentErrorMessage(result.code),
-                            Toast.LENGTH_LONG
-                        ).show()
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                documentErrorMessage(result.code),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
             }
@@ -3307,7 +3315,7 @@ class MainActivity : AppCompatActivity() {
         cursor?.use {
             if (it.moveToFirst()) {
                 val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex >= 0) {
+                if (nameIndex >= 0 && !it.isNull(nameIndex)) {
                     return it.getString(nameIndex)
                 }
             }

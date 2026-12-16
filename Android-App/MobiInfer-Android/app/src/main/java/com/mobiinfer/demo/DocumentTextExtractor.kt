@@ -42,11 +42,14 @@ object DocumentTextExtractor {
     const val MAX_RAW_FILE_BYTES: Long = 20L * 1024L * 1024L
     const val MAX_FULL_EXTRACT_CHARS: Int = 1_500_000
     const val MAX_DOCX_XML_BYTES: Int = 16 * 1024 * 1024
+    const val MAX_ZIP_TOTAL_DECOMPRESSED_BYTES: Long = 32L * 1024L * 1024L
     const val MAX_ZIP_ENTRIES: Int = 1024
     const val MAX_PDF_STREAM_BYTES: Int = 8 * 1024 * 1024
     const val MAX_PDF_TOTAL_DECOMPRESSED_BYTES: Int = 24 * 1024 * 1024
     const val MAX_PDF_STREAMS: Int = 4096
     private const val MAX_PDF_XOBJECT_DEPTH: Int = 8
+    private const val MAX_PDF_PAGE_TREE_DEPTH: Int = 64
+    private const val MAX_PDF_ARRAY_DEPTH: Int = 32
     private const val MAX_CMAP_RANGE_SPAN: Int = 65_536
 
     /**
@@ -398,12 +401,16 @@ object DocumentTextExtractor {
 
     private fun zipContainsWordDocument(bytes: ByteArray): Boolean {
         return runCatching {
+            val remainingBudget = longArrayOf(MAX_ZIP_TOTAL_DECOMPRESSED_BYTES)
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                 var entries = 0
                 while (entries < 64) {
                     val entry = zis.nextEntry ?: break
                     entries++
                     if (entry.name.equals("word/document.xml", ignoreCase = true)) return true
+                    if (!entry.isDirectory) {
+                        drainZipEntryBounded(zis, entry.size, remainingBudget)
+                    }
                 }
             }
             false
@@ -527,6 +534,7 @@ object DocumentTextExtractor {
         }
         var documentXmlBytes: ByteArray? = null
         try {
+            val remainingZipBudget = longArrayOf(MAX_ZIP_TOTAL_DECOMPRESSED_BYTES)
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                 var entryCount = 0
                 while (true) {
@@ -548,15 +556,23 @@ object DocumentTextExtractor {
                         )
                     }
                     if (!entry.isDirectory && name.equals("word/document.xml", ignoreCase = true)) {
-                        documentXmlBytes = readBoundedBytes(zis, MAX_DOCX_XML_BYTES.toLong())
+                        val xmlLimit = minOf(MAX_DOCX_XML_BYTES.toLong(), remainingZipBudget[0])
+                        if (entry.size > xmlLimit) {
+                            throw TooLargeException("DOCX XML entry size exceeds limit")
+                        }
+                        val xml = readBoundedBytes(zis, xmlLimit)
+                        remainingZipBudget[0] -= xml.size.toLong()
+                        documentXmlBytes = xml
                         break
+                    } else if (!entry.isDirectory) {
+                        drainZipEntryBounded(zis, entry.size, remainingZipBudget)
                     }
                 }
             }
         } catch (e: TooLargeException) {
             return ExtractionResult.Failure(
                 ExtractionErrorCode.FILE_TOO_LARGE,
-                "DOCX XML entry exceeded safety limit"
+                "DOCX archive exceeded decompressed safety limit"
             )
         } catch (e: Exception) {
             return ExtractionResult.Failure(
@@ -599,7 +615,21 @@ object DocumentTextExtractor {
         )
     }
 
+    private class ExtractCharLimitReached : org.xml.sax.SAXException("Maximum extracted character count reached")
+
+    private fun containsXmlDoctypeOrEntity(xmlBytes: ByteArray): Boolean {
+        val decoded = decodeTextWithFallback(xmlBytes)
+        return Regex("<!\\s*(DOCTYPE|ENTITY)\\b", RegexOption.IGNORE_CASE).containsMatchIn(decoded)
+    }
+
     private fun parseDocxXml(xmlBytes: ByteArray): String {
+        // Android's ExpatReader does not recognize Apache Xerces's disallow-doctype-decl
+        // feature, so reject DOCTYPE/ENTITY declarations explicitly before SAX parsing to
+        // block Billion Laughs / XXE expansion on both Android and JVM.
+        if (containsXmlDoctypeOrEntity(xmlBytes)) {
+            throw SecurityException("DOCTYPE and ENTITY declarations are not permitted in DOCX XML")
+        }
+
         val factory = SAXParserFactory.newInstance().apply {
             isNamespaceAware = true
             runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
@@ -627,7 +657,7 @@ object DocumentTextExtractor {
                 qName: String?,
                 attributes: Attributes?
             ) {
-                if (out.length >= MAX_FULL_EXTRACT_CHARS) return
+                if (out.length >= MAX_FULL_EXTRACT_CHARS) throw ExtractCharLimitReached()
                 val tag = localTag(localName, qName)
                 when (tag) {
                     "tbl" -> tableDepth++
@@ -661,12 +691,14 @@ object DocumentTextExtractor {
             }
 
             override fun characters(ch: CharArray, start: Int, length: Int) {
-                if (!inText || out.length >= MAX_FULL_EXTRACT_CHARS) return
+                if (!inText) return
+                if (out.length >= MAX_FULL_EXTRACT_CHARS) throw ExtractCharLimitReached()
                 val allowed = minOf(length, MAX_FULL_EXTRACT_CHARS - out.length)
                 if (allowed > 0) {
                     out.append(ch, start, allowed)
                     currentParagraphHasText = true
                 }
+                if (out.length >= MAX_FULL_EXTRACT_CHARS) throw ExtractCharLimitReached()
             }
 
             override fun endElement(uri: String?, localName: String?, qName: String?) {
@@ -706,7 +738,11 @@ object DocumentTextExtractor {
             }
         }
 
-        parser.parse(ByteArrayInputStream(xmlBytes), handler)
+        try {
+            parser.parse(ByteArrayInputStream(xmlBytes), handler)
+        } catch (_: ExtractCharLimitReached) {
+            // Stopped early once MAX_FULL_EXTRACT_CHARS was collected.
+        }
         return out.toString()
     }
 
@@ -1232,17 +1268,27 @@ object DocumentTextExtractor {
 
         var current = bytes.copyOfRange(obj.streamStart, obj.streamEnd)
         for (filter in filters) {
+            val remaining = minOf(
+                MAX_PDF_STREAM_BYTES,
+                MAX_PDF_TOTAL_DECOMPRESSED_BYTES - totalBudget[0]
+            )
+            if (remaining <= 0) return null
             current = when (filter) {
                 "/FlateDecode", "/Fl" -> {
-                    val inflated = inflateBounded(
-                        current,
-                        minOf(MAX_PDF_STREAM_BYTES, MAX_PDF_TOTAL_DECOMPRESSED_BYTES - totalBudget[0])
-                    ) ?: return null
+                    val inflated = inflateBounded(current, remaining) ?: return null
                     totalBudget[0] += inflated.size
                     applyDecodePredictorIfNeeded(inflated, obj.dictText)
                 }
-                "/ASCIIHexDecode", "/AHx" -> decodeAsciiHex(current)
-                "/ASCII85Decode", "/A85" -> decodeAscii85(current)
+                "/ASCIIHexDecode", "/AHx" -> {
+                    val decoded = decodeAsciiHex(current, remaining) ?: return null
+                    totalBudget[0] += decoded.size
+                    decoded
+                }
+                "/ASCII85Decode", "/A85" -> {
+                    val decoded = decodeAscii85(current, remaining) ?: return null
+                    totalBudget[0] += decoded.size
+                    decoded
+                }
                 else -> return null
             }
         }
@@ -1338,8 +1384,9 @@ object DocumentTextExtractor {
         }
     }
 
-    private fun decodeAsciiHex(data: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream(data.size / 2)
+    private fun decodeAsciiHex(data: ByteArray, maxOutBytes: Int): ByteArray? {
+        if (maxOutBytes <= 0) return null
+        val out = ByteArrayOutputStream(minOf(data.size / 2, maxOutBytes).coerceAtLeast(16))
         var hi = -1
         for (b in data) {
             val c = b.toInt().toChar()
@@ -1349,16 +1396,21 @@ object DocumentTextExtractor {
             if (hi < 0) {
                 hi = v
             } else {
+                if (out.size() >= maxOutBytes) return null
                 out.write((hi shl 4) or v)
                 hi = -1
             }
         }
-        if (hi >= 0) out.write(hi shl 4)
+        if (hi >= 0) {
+            if (out.size() >= maxOutBytes) return null
+            out.write(hi shl 4)
+        }
         return out.toByteArray()
     }
 
-    private fun decodeAscii85(data: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream(data.size)
+    private fun decodeAscii85(data: ByteArray, maxOutBytes: Int): ByteArray? {
+        if (maxOutBytes <= 0) return null
+        val out = ByteArrayOutputStream(minOf(data.size, maxOutBytes).coerceAtLeast(16))
         val tuple = IntArray(5)
         var count = 0
         var i = 0
@@ -1368,12 +1420,14 @@ object DocumentTextExtractor {
             if (c == '~'.code) break
             if (c <= 32) continue
             if (c == 'z'.code && count == 0) {
+                if (out.size() + 4 > maxOutBytes) return null
                 out.write(0); out.write(0); out.write(0); out.write(0)
                 continue
             }
             if (c !in 33..117) continue
             tuple[count++] = c - 33
             if (count == 5) {
+                if (out.size() + 4 > maxOutBytes) return null
                 var v = 0L
                 for (k in 0 until 5) v = v * 85L + tuple[k]
                 out.write(((v shr 24) and 0xFF).toInt())
@@ -1384,6 +1438,7 @@ object DocumentTextExtractor {
             }
         }
         if (count > 1) {
+            if (out.size() + (count - 1) > maxOutBytes) return null
             for (k in count until 5) tuple[k] = 84
             var v = 0L
             for (k in 0 until 5) v = v * 85L + tuple[k]
@@ -1446,24 +1501,25 @@ object DocumentTextExtractor {
         fun walk(
             nodeRef: Int,
             inheritedFonts: Map<String, PdfFont>,
-            inheritedXObjects: Map<String, Int>
+            inheritedXObjects: Map<String, Int>,
+            depth: Int
         ) {
-            if (result.size >= 4096 || !visited.add(nodeRef)) return
+            if (depth > MAX_PDF_PAGE_TREE_DEPTH || result.size >= 4096 || !visited.add(nodeRef)) return
             val obj = objects[nodeRef] ?: return
             val (nodeFonts, nodeXObjs) = resolveResources(obj.dictText)
             val mergedFonts = if (nodeFonts.isEmpty()) inheritedFonts else inheritedFonts + nodeFonts
             val mergedXObjs = if (nodeXObjs.isEmpty()) inheritedXObjects else inheritedXObjects + nodeXObjs
             val kids = extractIndirectRefsInValue(obj.dictText, "/Kids")
             if (kids.isNotEmpty() && containsNameToken(obj.dictText, "/Pages")) {
-                for (kid in kids) walk(kid, mergedFonts, mergedXObjs)
+                for (kid in kids) walk(kid, mergedFonts, mergedXObjs, depth + 1)
             } else if (containsNameToken(obj.dictText, "/Page") && !containsNameToken(obj.dictText, "/Pages")) {
                 result.add(PageEntry(nodeRef, inheritedFonts, inheritedXObjects))
             } else if (kids.isNotEmpty()) {
-                for (kid in kids) walk(kid, mergedFonts, mergedXObjs)
+                for (kid in kids) walk(kid, mergedFonts, mergedXObjs, depth + 1)
             }
         }
 
-        walk(pagesRootRef, emptyMap(), emptyMap())
+        walk(pagesRootRef, emptyMap(), emptyMap(), 0)
         return result
     }
 
@@ -1700,151 +1756,184 @@ object DocumentTextExtractor {
         val n = bytes.size
         var i = 0
 
-        fun readToken(): PdfToken? {
+        fun readToken(arrayDepth: Int = 0): PdfToken? {
             while (i < n) {
-                val b = bytes[i].toInt() and 0xFF
-                if (b <= 32) {
-                    i++
-                    continue
-                }
-                if (b == '%'.code) {
-                    while (i < n && bytes[i] != '\n'.code.toByte() && bytes[i] != '\r'.code.toByte()) i++
-                    continue
-                }
-                break
-            }
-            if (i >= n) return null
-
-            val b = bytes[i].toInt() and 0xFF
-            return when (b) {
-                '('.code -> {
-                    val out = ByteArrayOutputStream()
-                    i++ // skip '('
-                    var depth = 1
-                    while (i < n && depth > 0) {
-                        val c = bytes[i].toInt() and 0xFF
+                while (i < n) {
+                    val b = bytes[i].toInt() and 0xFF
+                    if (b <= 32) {
                         i++
-                        when (c) {
-                            '\\'.code -> {
-                                if (i >= n) break
-                                val esc = bytes[i].toInt() and 0xFF
-                                i++
-                                when (esc) {
-                                    'n'.code -> out.write('\n'.code)
-                                    'r'.code -> out.write('\r'.code)
-                                    't'.code -> out.write('\t'.code)
-                                    'b'.code -> out.write('\b'.code)
-                                    'f'.code -> out.write(0x0C)
-                                    '('.code, ')'.code, '\\'.code -> out.write(esc)
-                                    '\r'.code -> {
-                                        if (i < n && bytes[i] == '\n'.code.toByte()) i++
-                                    }
-                                    '\n'.code -> Unit
-                                    in '0'.code..'7'.code -> {
-                                        var oct = esc - '0'.code
-                                        repeat(2) {
-                                            if (i < n) {
-                                                val d = bytes[i].toInt() and 0xFF
-                                                if (d in '0'.code..'7'.code) {
-                                                    oct = (oct shl 3) or (d - '0'.code)
-                                                    i++
+                        continue
+                    }
+                    if (b == '%'.code) {
+                        while (i < n && bytes[i] != '\n'.code.toByte() && bytes[i] != '\r'.code.toByte()) i++
+                        continue
+                    }
+                    break
+                }
+                if (i >= n) return null
+
+                val b = bytes[i].toInt() and 0xFF
+                when (b) {
+                    '('.code -> {
+                        val out = ByteArrayOutputStream()
+                        i++ // skip '('
+                        var depth = 1
+                        while (i < n && depth > 0) {
+                            val c = bytes[i].toInt() and 0xFF
+                            i++
+                            when (c) {
+                                '\\'.code -> {
+                                    if (i >= n) break
+                                    val esc = bytes[i].toInt() and 0xFF
+                                    i++
+                                    when (esc) {
+                                        'n'.code -> out.write('\n'.code)
+                                        'r'.code -> out.write('\r'.code)
+                                        't'.code -> out.write('\t'.code)
+                                        'b'.code -> out.write('\b'.code)
+                                        'f'.code -> out.write(0x0C)
+                                        '('.code, ')'.code, '\\'.code -> out.write(esc)
+                                        '\r'.code -> {
+                                            if (i < n && bytes[i] == '\n'.code.toByte()) i++
+                                        }
+                                        '\n'.code -> Unit
+                                        in '0'.code..'7'.code -> {
+                                            var oct = esc - '0'.code
+                                            repeat(2) {
+                                                if (i < n) {
+                                                    val d = bytes[i].toInt() and 0xFF
+                                                    if (d in '0'.code..'7'.code) {
+                                                        oct = (oct shl 3) or (d - '0'.code)
+                                                        i++
+                                                    }
                                                 }
                                             }
+                                            out.write(oct and 0xFF)
                                         }
-                                        out.write(oct and 0xFF)
+                                        else -> out.write(esc)
                                     }
-                                    else -> out.write(esc)
+                                }
+                                '('.code -> {
+                                    depth++
+                                    out.write('('.code)
+                                }
+                                ')'.code -> {
+                                    depth--
+                                    if (depth > 0) out.write(')'.code)
+                                }
+                                else -> out.write(c)
+                            }
+                        }
+                        return PdfToken.Str(out.toByteArray())
+                    }
+                    '<'.code -> {
+                        if (i + 1 < n && bytes[i + 1] == '<'.code.toByte()) {
+                            // Inline dictionary << ... >> inside content stream: skip iteratively
+                            i += 2
+                            var depth = 1
+                            while (i + 1 < n && depth > 0) {
+                                if (bytes[i] == '<'.code.toByte() && bytes[i + 1] == '<'.code.toByte()) {
+                                    depth++; i += 2
+                                } else if (bytes[i] == '>'.code.toByte() && bytes[i + 1] == '>'.code.toByte()) {
+                                    depth--; i += 2
+                                } else {
+                                    i++
                                 }
                             }
-                            '('.code -> {
-                                depth++
-                                out.write('('.code)
-                            }
-                            ')'.code -> {
-                                depth--
-                                if (depth > 0) out.write(')'.code)
-                            }
-                            else -> out.write(c)
-                        }
-                    }
-                    PdfToken.Str(out.toByteArray())
-                }
-                '<'.code -> {
-                    if (i + 1 < n && bytes[i + 1] == '<'.code.toByte()) {
-                        // Inline dictionary << ... >> inside content stream: skip cleanly
-                        i += 2
-                        var depth = 1
-                        while (i + 1 < n && depth > 0) {
-                            if (bytes[i] == '<'.code.toByte() && bytes[i + 1] == '<'.code.toByte()) {
-                                depth++; i += 2
-                            } else if (bytes[i] == '>'.code.toByte() && bytes[i + 1] == '>'.code.toByte()) {
-                                depth--; i += 2
-                            } else {
+                            if (depth > 0) i = n
+                            continue
+                        } else {
+                            i++ // skip '<'
+                            val out = ByteArrayOutputStream()
+                            var hi = -1
+                            while (i < n) {
+                                val c = (bytes[i].toInt() and 0xFF).toChar()
                                 i++
+                                if (c == '>') break
+                                val v = hexValue(c)
+                                if (v < 0) continue
+                                if (hi < 0) hi = v else {
+                                    out.write((hi shl 4) or v)
+                                    hi = -1
+                                }
                             }
+                            if (hi >= 0) out.write(hi shl 4)
+                            return PdfToken.Str(out.toByteArray())
                         }
-                        readToken()
-                    } else {
-                        i++ // skip '<'
-                        val out = ByteArrayOutputStream()
-                        var hi = -1
-                        while (i < n) {
-                            val c = (bytes[i].toInt() and 0xFF).toChar()
-                            i++
-                            if (c == '>') break
-                            val v = hexValue(c)
-                            if (v < 0) continue
-                            if (hi < 0) hi = v else {
-                                out.write((hi shl 4) or v)
-                                hi = -1
-                            }
-                        }
-                        if (hi >= 0) out.write(hi shl 4)
-                        PdfToken.Str(out.toByteArray())
                     }
-                }
-                '['.code -> {
-                    i++
-                    val items = ArrayList<PdfToken>()
-                    while (i < n) {
-                        while (i < n && (bytes[i].toInt() and 0xFF) <= 32) i++
-                        if (i >= n) break
-                        if (bytes[i] == ']'.code.toByte()) {
-                            i++
-                            break
-                        }
-                        val sub = readToken() ?: break
-                        items.add(sub)
-                    }
-                    PdfToken.Arr(items)
-                }
-                ']'.code -> {
-                    i++
-                    readToken()
-                }
-                '/'.code -> {
-                    val start = i
-                    i++
-                    while (i < n && !isPdfDelimiterOrWs((bytes[i].toInt() and 0xFF).toChar())) i++
-                    PdfToken.Name(String(bytes, start, i - start, Charsets.ISO_8859_1))
-                }
-                else -> {
-                    val start = i
-                    while (i < n && !isPdfDelimiterOrWs((bytes[i].toInt() and 0xFF).toChar())) i++
-                    val word = String(bytes, start, i - start, Charsets.ISO_8859_1)
-                    if (word.isEmpty()) {
+                    '['.code -> {
                         i++
-                        readToken()
-                    } else {
-                        val num = word.toDoubleOrNull()
-                        if (num != null) PdfToken.Num(num) else PdfToken.Op(word)
+                        if (arrayDepth >= MAX_PDF_ARRAY_DEPTH) {
+                            // Deeply nested array: skip balanced brackets iteratively to prevent StackOverflowError
+                            var depth = 1
+                            while (i < n && depth > 0) {
+                                when (bytes[i].toInt() and 0xFF) {
+                                    '['.code -> { depth++; i++ }
+                                    ']'.code -> { depth--; i++ }
+                                    '('.code -> {
+                                        i++
+                                        var pDepth = 1
+                                        while (i < n && pDepth > 0) {
+                                            when (bytes[i].toInt() and 0xFF) {
+                                                '\\'.code -> i = minOf(n, i + 2)
+                                                '('.code -> { pDepth++; i++ }
+                                                ')'.code -> { pDepth--; i++ }
+                                                else -> i++
+                                            }
+                                        }
+                                    }
+                                    else -> i++
+                                }
+                            }
+                            continue
+                        }
+                        val items = ArrayList<PdfToken>()
+                        while (i < n) {
+                            while (i < n && (bytes[i].toInt() and 0xFF) <= 32) i++
+                            if (i >= n) break
+                            if (bytes[i] == ']'.code.toByte()) {
+                                i++
+                                break
+                            }
+                            val sub = readToken(arrayDepth + 1)
+                            if (sub == null) {
+                                if (i < n && bytes[i] == ']'.code.toByte()) i++
+                                break
+                            }
+                            items.add(sub)
+                        }
+                        return PdfToken.Arr(items)
+                    }
+                    ']'.code -> {
+                        if (arrayDepth > 0) return null
+                        i++
+                        continue
+                    }
+                    '/'.code -> {
+                        val start = i
+                        i++
+                        while (i < n && !isPdfDelimiterOrWs((bytes[i].toInt() and 0xFF).toChar())) i++
+                        return PdfToken.Name(String(bytes, start, i - start, Charsets.ISO_8859_1))
+                    }
+                    else -> {
+                        val start = i
+                        while (i < n && !isPdfDelimiterOrWs((bytes[i].toInt() and 0xFF).toChar())) i++
+                        val word = String(bytes, start, i - start, Charsets.ISO_8859_1)
+                        if (word.isEmpty()) {
+                            i++
+                            continue
+                        } else {
+                            val num = word.toDoubleOrNull()
+                            return if (num != null) PdfToken.Num(num) else PdfToken.Op(word)
+                        }
                     }
                 }
             }
+            return null
         }
 
         while (i < n) {
-            val tok = readToken() ?: break
+            val tok = readToken(0) ?: break
             tokens.add(tok)
         }
         return tokens
@@ -2267,6 +2356,25 @@ object DocumentTextExtractor {
     }
 
     private class TooLargeException(message: String) : Exception(message)
+
+    private fun drainZipEntryBounded(
+        zis: ZipInputStream,
+        declaredSize: Long,
+        remainingBudget: LongArray
+    ) {
+        if (declaredSize > remainingBudget[0]) {
+            throw TooLargeException("Skipped ZIP entry exceeds total decompressed budget")
+        }
+        val buf = ByteArray(8_192)
+        while (true) {
+            val n = zis.read(buf)
+            if (n < 0) break
+            remainingBudget[0] -= n.toLong()
+            if (remainingBudget[0] < 0L) {
+                throw TooLargeException("Skipped ZIP entries exceeded total decompressed budget")
+            }
+        }
+    }
 
     private fun readBoundedBytes(input: InputStream, maxBytes: Long): ByteArray {
         val baos = ByteArrayOutputStream()

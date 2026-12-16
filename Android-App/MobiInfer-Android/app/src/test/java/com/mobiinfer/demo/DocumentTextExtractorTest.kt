@@ -461,6 +461,157 @@ class DocumentTextExtractorTest {
         val xxeDocx = buildZip(mapOf("word/document.xml" to xxeXml.toByteArray(Charsets.UTF_8)))
         val res = DocumentTextExtractor.extractFromBytes(xxeDocx, "xxe.docx")
         assertTrue("XXE payload must never expand external entities", res is DocumentTextExtractor.ExtractionResult.Failure)
+
+        // Billion Laughs (UTF-8 and UTF-16LE) rejected before SAX parsing
+        val billionLaughs = """
+            <?xml version="1.0"?>
+            <!DOCTYPE lolz [
+              <!ENTITY lol "lol">
+              <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+            ]>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body><w:p><w:r><w:t>&lol2;</w:t></w:r></w:p></w:body>
+            </w:document>
+        """.trimIndent()
+        val blUtf8 = buildZip(mapOf("word/document.xml" to billionLaughs.toByteArray(Charsets.UTF_8)))
+        assertEquals(
+            DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE,
+            (DocumentTextExtractor.extractFromBytes(blUtf8, "lol.docx") as DocumentTextExtractor.ExtractionResult.Failure).code
+        )
+        val blUtf16 = buildZip(
+            mapOf(
+                "word/document.xml" to (byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + billionLaughs.toByteArray(Charsets.UTF_16LE))
+            )
+        )
+        assertEquals(
+            DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE,
+            (DocumentTextExtractor.extractFromBytes(blUtf16, "lol16.docx") as DocumentTextExtractor.ExtractionResult.Failure).code
+        )
+    }
+
+    @Test
+    fun rejectsDocxSkippedEntryZipBomb() {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            // Place a >32 MiB highly-compressible dummy entry BEFORE word/document.xml
+            zos.putNextEntry(ZipEntry("word/media/bomb.bin"))
+            val zeros = ByteArray(65_536)
+            var written = 0L
+            while (written <= DocumentTextExtractor.MAX_ZIP_TOTAL_DECOMPRESSED_BYTES + 131_072L) {
+                zos.write(zeros)
+                written += zeros.size
+            }
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("word/document.xml"))
+            zos.write(
+                "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Hidden</w:t></w:r></w:p></w:body></w:document>"
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+        val payload = baos.toByteArray()
+        assertTrue("Skipped-entry bomb should be tiny compressed", payload.size < 256 * 1024)
+
+        val res = DocumentTextExtractor.extractFromBytes(payload, "skipped_bomb.docx")
+        assertTrue(res is DocumentTextExtractor.ExtractionResult.Failure)
+        assertEquals(
+            DocumentTextExtractor.ExtractionErrorCode.FILE_TOO_LARGE,
+            (res as DocumentTextExtractor.ExtractionResult.Failure).code
+        )
+    }
+
+    @Test
+    fun blocksPdfFlateAndAscii85Bombs() {
+        // 1) FlateDecode bomb (> 8 MiB uncompressed from ~10 KB compressed)
+        val bigRaw = ByteArray(DocumentTextExtractor.MAX_PDF_STREAM_BYTES + 131_072) { 'A'.code.toByte() }
+        val compressedBomb = deflate(bigRaw)
+        assertTrue(compressedBomb.size < 128 * 1024)
+        val flateBombPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3 to "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+            ),
+            streams = listOf(Triple(4, "<< /Filter /FlateDecode >>", compressedBomb))
+        )
+        val flateRes = DocumentTextExtractor.extractFromBytes(flateBombPdf, "flate_bomb.pdf")
+        assertTrue("Flate bomb must fail cleanly without OOM", flateRes is DocumentTextExtractor.ExtractionResult.Failure)
+
+        // 2) ASCII85Decode 'z'-bomb (each 'z' expands 1 byte -> 4 zero bytes; 2.2M 'z' -> 8.8 MiB > 8 MiB cap)
+        val zCount = (DocumentTextExtractor.MAX_PDF_STREAM_BYTES / 4) + 1024
+        val zBomb = ByteArray(zCount + 2) { 'z'.code.toByte() }.apply {
+            this[zCount] = '~'.code.toByte()
+            this[zCount + 1] = '>'.code.toByte()
+        }
+        val a85BombPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3 to "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+            ),
+            streams = listOf(Triple(4, "<< /Filter /ASCII85Decode >>", zBomb))
+        )
+        val a85Res = DocumentTextExtractor.extractFromBytes(a85BombPdf, "a85_bomb.pdf")
+        assertTrue("ASCII85 z-bomb must fail cleanly without OOM", a85Res is DocumentTextExtractor.ExtractionResult.Failure)
+    }
+
+    @Test
+    fun survivesDeepNestedPdfArraysAndDeepPagesChainWithoutStackOverflow() {
+        // Deeply nested '[' + stray ']' + inline dicts followed by valid text
+        val nestedContent = (
+            "[".repeat(5000) + "]".repeat(5000) +
+                "]".repeat(5000) +
+                "<<>>".repeat(2000) +
+                "\nBT /F1 12 Tf 72 700 Td (Survived deep tokens!) Tj ET"
+            ).toByteArray(Charsets.ISO_8859_1)
+
+        val deepArrayPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3 to "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+            ),
+            streams = listOf(Triple(4, "<< >>", nestedContent))
+        )
+        val arrRes = DocumentTextExtractor.extractFromBytes(deepArrayPdf, "deep_arrays.pdf")
+        assertTrue("Expected safe parse after deep brackets, got $arrRes", arrRes is DocumentTextExtractor.ExtractionResult.Success)
+        assertTrue((arrRes as DocumentTextExtractor.ExtractionResult.Success).document.text.contains("Survived deep tokens!"))
+
+        // Deep /Pages tree chain (> 64 levels, 200 levels) must terminate without StackOverflowError
+        val objects = mutableListOf<Pair<Int, String>>()
+        objects.add(1 to "<< /Type /Catalog /Pages 2 0 R >>")
+        val depth = 200
+        for (node in 2 until 2 + depth) {
+            objects.add(node to "<< /Type /Pages /Kids [${node + 1} 0 R] /Count 1 >>")
+        }
+        val leafPage = 2 + depth
+        val contentObj = leafPage + 1
+        objects.add(leafPage to "<< /Type /Page /Parent ${leafPage - 1} 0 R /Contents $contentObj 0 R >>")
+
+        val deepPagesPdf = buildSyntheticPdf(
+            objects = objects,
+            streams = listOf(
+                Triple(contentObj, "<< >>", "BT (Fallback stream text) Tj ET".toByteArray(Charsets.ISO_8859_1))
+            )
+        )
+        // Must not throw StackOverflowError; fallback stream scan still extracts cleanly
+        val pagesRes = DocumentTextExtractor.extractFromBytes(deepPagesPdf, "deep_pages.pdf")
+        assertTrue("Expected non-crashing result on deep /Pages chain, got $pagesRes", pagesRes is DocumentTextExtractor.ExtractionResult.Success)
+    }
+
+    @Test
+    fun chatAdapterDiffDetectsDocumentBadgeChanges() {
+        val diff = ChatAdapter.DiffCallback()
+        val base = ChatMessage.UserMessage(
+            id = 42L,
+            text = "Summarize this",
+            documentName = "a.pdf",
+            documentMeta = "PDF · 10 KB · ~1K tokens"
+        )
+        assertTrue(diff.areContentsTheSame(base, base.copy()))
+        assertFalse(diff.areContentsTheSame(base, base.copy(documentName = "b.pdf")))
+        assertFalse(diff.areContentsTheSame(base, base.copy(documentMeta = "PDF · 10 KB · ~2K tokens")))
+        assertFalse(diff.areContentsTheSame(base, base.copy(documentName = null)))
     }
 
     // ------------------------------------------------------------------ Helpers
