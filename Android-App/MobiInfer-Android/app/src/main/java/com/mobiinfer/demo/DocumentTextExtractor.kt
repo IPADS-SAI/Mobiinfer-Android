@@ -70,6 +70,16 @@ object DocumentTextExtractor {
         "sql", "sh", "bash", "zsh", "rs", "go", "rb", "php", "swift", "gradle", "cmake"
     )
 
+    internal fun isSupportedExtension(ext: String): Boolean {
+        val normalized = ext.trim().lowercase(Locale.ROOT).removePrefix(".")
+        if (normalized.isEmpty()) return false
+        return normalized == "pdf" ||
+            normalized == "docx" ||
+            normalized in PLAIN_TEXT_EXTENSIONS ||
+            normalized in MARKDOWN_EXTENSIONS ||
+            normalized in CODE_EXTENSIONS
+    }
+
     enum class DocumentFormat(val label: String) {
         TEXT("TXT"),
         MARKDOWN("MD"),

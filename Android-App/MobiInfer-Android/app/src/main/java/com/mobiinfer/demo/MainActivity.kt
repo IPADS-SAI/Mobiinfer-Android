@@ -28,6 +28,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -135,6 +136,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingImageQuestion: String? = null
     // Image/video chosen before the model was ready; processed after it loads.
     private var pendingMediaUri: Uri? = null
+    private var pendingMediaFromShare = false
     private var isProcessingVideo = false
     private var hasAutoLoaded = false
     private var loadedModelId: String? = null
@@ -194,6 +196,14 @@ class MainActivity : AppCompatActivity() {
         // If the selected model is a TTS model, redirect to TtsActivity immediately.
         // The chat interface is only meaningful for LLM/VLM models.
         if (shouldRedirectToTts()) {
+            if (ShareIntentParser.extractRawSnapshot(intent) != null) {
+                ShareIntentParser.consumeShareIntent(intent)
+                Toast.makeText(
+                    this,
+                    R.string.share_tts_mode_unsupported_toast,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
             startActivity(Intent(this, TtsActivity::class.java))
             finish()
             return
@@ -238,8 +248,122 @@ class MainActivity : AppCompatActivity() {
         setupClickListeners()
         initEngine()
 
+        if (savedInstanceState == null) {
+            handleIncomingShareIntent(intent)
+        }
+
         // Silent once-a-day check; the manual entry is in the drawer footer.
         checkForUpdates(manual = false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        val snapshot = ShareIntentParser.extractRawSnapshot(incoming) ?: return
+        // Consume immediately on the UI thread before any async work so screen
+        // rotation or activity recreation can never replay the shared payload.
+        ShareIntentParser.consumeShareIntent(incoming)
+        setIntent(Intent(Intent.ACTION_MAIN))
+
+        if (generationJob?.isActive == true ||
+            isProcessingVideo ||
+            isExtractingDocument ||
+            isInlineModelLoad ||
+            isInlineDownloading
+        ) {
+            Toast.makeText(this, R.string.share_busy_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (snapshot.needsProviderMetadataLookup) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val result = ShareIntentParser.evaluateSnapshot(
+                    snapshot = snapshot,
+                    appPackageName = packageName,
+                    resolveStreamMimeType = { uri -> contentResolver.getType(uri) },
+                    resolveDisplayName = { uri -> getFileName(uri) }
+                )
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed && !isFinishing) {
+                        applyShareResult(result)
+                    }
+                }
+            }
+        } else {
+            val result = ShareIntentParser.evaluateSnapshot(
+                snapshot = snapshot,
+                appPackageName = packageName
+            )
+            applyShareResult(result)
+        }
+    }
+
+    private fun applyShareResult(result: ShareIntentParser.ShareResult) {
+        if (result is ShareIntentParser.ShareResult.Ignored) return
+        if (drawerLayout.isDrawerOpen(GravityCompat.START)) {
+            drawerLayout.closeDrawer(GravityCompat.START)
+        }
+        when (result) {
+            is ShareIntentParser.ShareResult.Ignored -> Unit
+            is ShareIntentParser.ShareResult.Document -> {
+                if (isImageMode()) {
+                    Toast.makeText(
+                        this,
+                        R.string.share_doc_image_mode_unsupported_toast,
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
+                RuntimeLogBuffer.log("share", "Accepted shared document (${result.mimeType ?: "ext"})")
+                handleSelectedDocument(Uri.parse(result.uriString))
+            }
+            is ShareIntentParser.ShareResult.Image -> {
+                if (!isSelectedModelVisionAvailable()) {
+                    Toast.makeText(
+                        this,
+                        R.string.share_image_vision_unsupported_toast,
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
+                val uri = Uri.parse(result.uriString)
+                RuntimeLogBuffer.log("share", "Accepted shared image (${result.mimeType ?: "ext"})")
+                if (!ensureModelLoadedForMedia(uri, fromShare = true)) return
+                handleSelectedImage(uri, persistUriPermission = false)
+            }
+            is ShareIntentParser.ShareResult.PlainText -> {
+                val existing = etInput.text?.toString().orEmpty()
+                val (merged, mergedTruncated) =
+                    ShareIntentParser.mergeSharedTextIntoDraft(existing, result.text)
+                etInput.setText(merged)
+                etInput.setSelection(merged.length)
+                val toastRes = if (result.wasTruncated || mergedTruncated) {
+                    R.string.share_text_truncated_toast
+                } else {
+                    R.string.share_text_imported_toast
+                }
+                Toast.makeText(this, toastRes, Toast.LENGTH_SHORT).show()
+            }
+            is ShareIntentParser.ShareResult.Rejected -> {
+                Log.w(TAG, "Rejected incoming share intent: ${result.reason}")
+                RuntimeLogBuffer.log("share", "Rejected share: ${result.reason}")
+                val toastRes = when (result.reason) {
+                    ShareIntentParser.RejectionReason.UNSAFE_URI_SCHEME,
+                    ShareIntentParser.RejectionReason.APP_PRIVATE_URI,
+                    ShareIntentParser.RejectionReason.MALFORMED_INTENT ->
+                        R.string.share_rejected_unsafe_uri_toast
+                    ShareIntentParser.RejectionReason.UNSUPPORTED_TYPE ->
+                        R.string.share_rejected_unsupported_toast
+                    ShareIntentParser.RejectionReason.EMPTY_PAYLOAD ->
+                        R.string.share_rejected_empty_toast
+                }
+                Toast.makeText(this, toastRes, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun initViews() {
@@ -2911,7 +3035,15 @@ class MainActivity : AppCompatActivity() {
             val selfJob = coroutineContext[Job]
             val displayName = getFileName(uri)
             val rawSizeHint = getFileSize(uri)
-            val mimeType = contentResolver.getType(uri)
+            val mimeType = try {
+                contentResolver.getType(uri)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Provider denied MIME lookup", e)
+                null
+            } catch (e: Exception) {
+                Log.w(TAG, "Provider MIME lookup failed", e)
+                null
+            }
             withContext(Dispatchers.Main) {
                 if (documentExtractJob === selfJob && !isDestroyed && !isFinishing) {
                     tvDocumentName.text = displayName
@@ -3060,16 +3192,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getFileSize(uri: Uri): Long {
-        val cursor = contentResolver.query(uri, null, null, null, null)
-        cursor?.use {
-            if (it.moveToFirst()) {
-                val sizeIndex = it.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                if (sizeIndex >= 0 && !it.isNull(sizeIndex)) {
-                    return it.getLong(sizeIndex)
+        return try {
+            val cursor = contentResolver.query(uri, null, null, null, null)
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val sizeIndex = it.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (sizeIndex >= 0 && !it.isNull(sizeIndex)) {
+                        return it.getLong(sizeIndex)
+                    }
                 }
             }
+            -1L
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Provider denied file size query", e)
+            -1L
+        } catch (e: Exception) {
+            Log.w(TAG, "Provider file size query failed", e)
+            -1L
         }
-        return -1L
     }
 
     private fun handleSelectedMedia(uri: Uri) {
@@ -3103,7 +3243,7 @@ class MainActivity : AppCompatActivity() {
      * stashed and the normal inline-loading flow resumes it afterwards.
      * Returns true only when the model is ready and the caller can proceed.
      */
-    private fun ensureModelLoadedForMedia(uri: Uri): Boolean {
+    private fun ensureModelLoadedForMedia(uri: Uri, fromShare: Boolean = false): Boolean {
         if (isInlineModelLoad || isInlineDownloading) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return false
@@ -3112,6 +3252,7 @@ class MainActivity : AppCompatActivity() {
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
         if (isModelReady && loadedModelId == selected.id && !budgetReload) return true
         pendingMediaUri = uri
+        pendingMediaFromShare = fromShare
         if (!LlamaEngine.modelsExist(applicationContext, selected)) {
             showDownloadPrompt()
         } else {
@@ -3120,34 +3261,57 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private fun readBoundedImageBytes(uri: Uri): ByteArray {
+        val rawSizeHint = getFileSize(uri)
+        if (rawSizeHint > ShareIntentParser.MAX_IMAGE_BYTES) {
+            throw RuntimeException(getString(R.string.share_image_too_large_toast))
+        }
+        return contentResolver.openInputStream(uri)?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > ShareIntentParser.MAX_IMAGE_BYTES) {
+                    throw RuntimeException(getString(R.string.share_image_too_large_toast))
+                }
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        } ?: throw RuntimeException(getString(R.string.error_read_image))
+    }
+
     private fun prepareImage(uri: Uri): PreparedImage {
         val startNs = System.nanoTime()
         val prompt = pendingImageQuestion ?: getString(R.string.image_only_prompt)
         pendingImageQuestion = null
-        val imageData = contentResolver.openInputStream(uri)?.use { input ->
-            val bitmap = BitmapFactory.decodeStream(input)
-                ?: throw RuntimeException(getString(R.string.error_decode_image))
-            val scaleFactor = LlamaEngine.getImageScaleFactor(applicationContext)
-            val scaledWidth = (bitmap.width * scaleFactor).roundToInt().coerceAtLeast(1)
-            val scaledHeight = (bitmap.height * scaleFactor).roundToInt().coerceAtLeast(1)
-            val modelBitmap = if (scaledWidth == bitmap.width && scaledHeight == bitmap.height) {
-                bitmap
-            } else {
-                Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
-            }
-            val stream = ByteArrayOutputStream()
-            modelBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-            if (modelBitmap !== bitmap) modelBitmap.recycle()
-            Triple(stream.toByteArray(), bitmap, Pair(scaledWidth, scaledHeight))
-        } ?: throw RuntimeException(getString(R.string.error_read_image))
-
-        val (bytes, bitmap, scaledSize) = imageData
+        val rawBytes = readBoundedImageBytes(uri)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val sampleSize = ShareIntentParser.computeBoundedSampleSize(bounds.outWidth, bounds.outHeight)
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            ?: throw RuntimeException(getString(R.string.error_decode_image))
+        val scaleFactor = LlamaEngine.getImageScaleFactor(applicationContext)
+        val scaledWidth = (bitmap.width * scaleFactor).roundToInt().coerceAtLeast(1)
+        val scaledHeight = (bitmap.height * scaleFactor).roundToInt().coerceAtLeast(1)
+        val modelBitmap = if (scaledWidth == bitmap.width && scaledHeight == bitmap.height) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, true)
+        }
+        val stream = ByteArrayOutputStream()
+        modelBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        if (modelBitmap !== bitmap) modelBitmap.recycle()
+        val bytes = stream.toByteArray()
         val imageInfo = getString(
             R.string.image_info_scaled,
             bitmap.width,
             bitmap.height,
-            scaledSize.first,
-            scaledSize.second,
+            scaledWidth,
+            scaledHeight,
             bytes.size / 1024
         )
         return PreparedImage(
@@ -3159,7 +3323,11 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun addImageUserMessage(uri: Uri, image: PreparedImage): Long {
+    private fun addImageUserMessage(
+        uri: Uri,
+        image: PreparedImage,
+        persistUri: Boolean = true
+    ): Long {
         val msgId = messageIdCounter++
         messages.add(
             ChatMessage.UserMessage(
@@ -3168,7 +3336,7 @@ class MainActivity : AppCompatActivity() {
                 imageBitmap = image.bitmap,
                 imageInfo = image.info,
                 isPrefilling = true,
-                imageUri = uri.toString()
+                imageUri = if (persistUri) uri.toString() else null
             )
         )
         chatAdapter.submitList(messages.toList()) {
@@ -3188,16 +3356,19 @@ class MainActivity : AppCompatActivity() {
     private fun handleSelectedImage(
         uri: Uri,
         preparedImage: PreparedImage? = null,
-        userMessageId: Long? = null
+        userMessageId: Long? = null,
+        persistUriPermission: Boolean = true
     ) {
-        takePersistableReadPermission(uri)
+        if (persistUriPermission) {
+            takePersistableReadPermission(uri)
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             var msgId = userMessageId
             try {
                 val image = preparedImage ?: prepareImage(uri)
                 if (msgId == null) {
                     withContext(Dispatchers.Main) {
-                        msgId = addImageUserMessage(uri, image)
+                        msgId = addImageUserMessage(uri, image, persistUri = persistUriPermission)
                     }
                 }
 
@@ -3324,14 +3495,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getFileName(uri: Uri): String {
-        val cursor = contentResolver.query(uri, null, null, null, null)
-        cursor?.use {
-            if (it.moveToFirst()) {
-                val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex >= 0 && !it.isNull(nameIndex)) {
-                    return it.getString(nameIndex)
+        try {
+            val cursor = contentResolver.query(uri, null, null, null, null)
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !it.isNull(nameIndex)) {
+                        val name = it.getString(nameIndex)
+                        if (!name.isNullOrBlank()) return name
+                    }
                 }
             }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Provider denied file name query", e)
+        } catch (e: Exception) {
+            Log.w(TAG, "Provider file name query failed", e)
         }
         return "file-${System.currentTimeMillis()}"
     }
@@ -3427,6 +3605,7 @@ class MainActivity : AppCompatActivity() {
         pendingDocument = attachedDoc
         pendingImageRequest = imageRequest
         pendingMediaUri = null
+        pendingMediaFromShare = false
         etInput.text = null
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -3599,6 +3778,7 @@ class MainActivity : AppCompatActivity() {
                             }
                             pendingDocument = null
                             pendingMediaUri = null
+                            pendingMediaFromShare = false
                             pendingImageQuestion = null
                             enableInput(true)
                             ModelDownloadController.acknowledge()
@@ -3634,6 +3814,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val mediaUri = pendingMediaUri
+        val mediaFromShare = pendingMediaFromShare
         if (pendingText == null && mediaUri == null) return
         if (isInlineModelLoad) return
         autoFollowStreaming = true
@@ -3682,7 +3863,11 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         mediaUri != null && preparedImage != null -> {
-                            imageMessageId = addImageUserMessage(mediaUri, preparedImage)
+                            imageMessageId = addImageUserMessage(
+                                mediaUri,
+                                preparedImage,
+                                persistUri = !mediaFromShare
+                            )
                         }
                     }
                     placeholderId = messageIdCounter++
@@ -3735,7 +3920,22 @@ class MainActivity : AppCompatActivity() {
                     enableInput(true)
                     if (mediaUri != null && preparedImage != null) {
                         pendingMediaUri = null
-                        handleSelectedImage(mediaUri, preparedImage, imageMessageId)
+                        pendingMediaFromShare = false
+                        if (!engine.isVisionSupported) {
+                            imageMessageId?.let { setImagePrefilling(it, false) }
+                            Toast.makeText(
+                                this@MainActivity,
+                                R.string.share_image_vision_unsupported_toast,
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            handleSelectedImage(
+                                mediaUri,
+                                preparedImage,
+                                imageMessageId,
+                                persistUriPermission = !mediaFromShare
+                            )
+                        }
                     } else if (pendingText != null) {
                         sendPrompt(
                             pendingText,
@@ -3763,6 +3963,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     pendingDocument = null
                     pendingMediaUri = null
+                    pendingMediaFromShare = false
                     pendingImageQuestion = null
                     enableInput(true)
                     showChatModelLoadError(e)
