@@ -822,11 +822,14 @@ public:
             const llama_memory_hybrid_idx_context * mctx,
             uint32_t ratio,
             bool     blk_bias,
-            int64_t  dense_limit  = 0,
-            bool     compact_mask = false,
-            bool     has_swa      = false) :
+            int64_t  dense_limit   = 0,
+            bool     compact_mask  = false,
+            bool     has_swa       = false,
+            bool     use_blk_cache = false,
+            int64_t  upd_n_blocks  = 0) :
         mctx(mctx), ratio(ratio), blk_bias(blk_bias), dense_limit(dense_limit),
-        compact_mask(compact_mask), has_swa(has_swa) {}
+        compact_mask(compact_mask), has_swa(has_swa),
+        use_blk_cache(use_blk_cache), upd_n_blocks(upd_n_blocks) {}
     virtual ~llm_graph_input_qsa() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -841,6 +844,9 @@ public:
             }
             mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias,
                     dirty_blk_cells, dirty_blk_pos, dirty_bias);
+            if (use_blk_cache && upd_n_blocks > 0) {
+                mctx->set_input_qsa_upd(upd_blk_cells, upd_blk_pos, upd_blk_idxs, ratio);
+            }
             return;
         }
 
@@ -855,22 +861,24 @@ public:
 
         const int64_t n_kv     = cell_blk->ne[0];
         const int64_t r        = (int64_t) ratio;
-        const int64_t n_blocks = blk_pos->ne[0] / 4;
+        const int64_t n_blocks = (n_kv + r - 1) / r;
         const int64_t n_tps    = (int64_t) ubatch->n_tokens;
         const int64_t m_blk    = u_blk_idxs->ne[0];
         const llama_seq_id seq0 = ubatch->seq_id[0][0];
 
         int32_t * dst_cell_blk      = (int32_t *) cell_blk->data;
-        int32_t * dst_blk_cells     = (int32_t *) blk_cells->data;
-        int32_t * dst_blk_pos       = (int32_t *) blk_pos->data;
+        int32_t * dst_blk_cells     = blk_cells != nullptr ? (int32_t *) blk_cells->data : nullptr;
+        int32_t * dst_blk_pos       = blk_pos   != nullptr ? (int32_t *) blk_pos->data   : nullptr;
         float   * dst_base_blk_bias = (float   *) base_blk_bias->data;
         int32_t * dst_u_blk_idxs    = (int32_t *) u_blk_idxs->data;
         float   * dst_u_blk_vals    = (float   *) u_blk_vals->data;
         int32_t * dst_u_mask_idxs   = (int32_t *) u_mask_idxs->data;
 
-        for (int64_t sec = 0; sec < 4; ++sec) {
-            for (int64_t b = 0; b < n_blocks; ++b) {
-                dst_blk_pos[sec * n_blocks + b] = (int32_t) (b * r);
+        if (dst_blk_pos != nullptr) {
+            for (int64_t sec = 0; sec < 4; ++sec) {
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    dst_blk_pos[sec * n_blocks + b] = (int32_t) (b * r);
+                }
             }
         }
 
@@ -885,7 +893,9 @@ public:
         const auto & idx_cells = mctx->get_idx()->get_kv()->get_cells(seq0);
         std::vector<int32_t> blk_of((size_t) n_kv, -1);
         std::vector<int32_t> filled((size_t) n_blocks, 0);
-        std::fill(dst_blk_cells, dst_blk_cells + r * n_blocks, 0);
+        if (dst_blk_cells != nullptr) {
+            std::fill(dst_blk_cells, dst_blk_cells + r * n_blocks, 0);
+        }
 
         bool oor = false;
         for (int64_t j = 0; j < n_kv; ++j) {
@@ -899,13 +909,19 @@ public:
                 continue;
             }
             blk_of[(size_t) j] = (int32_t) b;
-            dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+            if (dst_blk_cells != nullptr) {
+                dst_blk_cells[b * r + ((int64_t) p % r)] = (int32_t) j;
+            }
             filled[(size_t) b]++;
         }
         GGML_ASSERT(!oor && "qsa: cell position runs past the cell window");
 
         for (int64_t j = 0; j < n_kv; ++j) {
             dst_cell_blk[j] = blk_of[(size_t) j] < 0 ? 0 : blk_of[(size_t) j];
+        }
+
+        if (use_blk_cache && upd_n_blocks > 0) {
+            mctx->set_input_qsa_upd(upd_blk_cells, upd_blk_pos, upd_blk_idxs, ratio);
         }
 
         const int64_t b_min       = ((int64_t) p_min + 1) / r;
@@ -1034,11 +1050,29 @@ public:
         res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
         res &= cell_blk->ne[0]  == n_kv;
         res &= cell_blk->ne[1]  == n_stream;
-        res &= blk_cells->ne[0] == (int64_t) ratio*n_blocks;
-        res &= blk_pos->ne[0]   == 4*n_blocks*n_stream;
 
         const bool want_tree_dirty = blk_bias && params.ubatch.n_tree_nodes > 0 && n_stream == 1 &&
             (int64_t) params.ubatch.n_tree_nodes == n_tps;
+        const bool want_blk_cache = mctx->can_use_blk_cache_for_ratio(ratio, n_kv, n_stream, want_tree_dirty);
+        res &= (use_blk_cache == want_blk_cache);
+
+        if (use_blk_cache) {
+            if (want_blk_cache) {
+                const int64_t want_upd = mctx->get_qsa_upd_bucket(ratio, n_tps, n_blocks);
+                res &= (upd_n_blocks == want_upd);
+                if (upd_n_blocks > 0) {
+                    res &= upd_blk_cells != nullptr && upd_blk_cells->ne[0] == (int64_t) ratio * upd_n_blocks;
+                    res &= upd_blk_pos   != nullptr && upd_blk_pos->ne[0]   == 4 * upd_n_blocks;
+                    res &= upd_blk_idxs  != nullptr && upd_blk_idxs->ne[0]  == upd_n_blocks;
+                } else {
+                    res &= upd_blk_cells == nullptr && upd_blk_pos == nullptr && upd_blk_idxs == nullptr;
+                }
+            }
+        } else {
+            res &= blk_cells != nullptr && blk_cells->ne[0] == (int64_t) ratio * n_blocks;
+            res &= blk_pos   != nullptr && blk_pos->ne[0]   == 4 * n_blocks * n_stream;
+        }
+
         const bool want_compact = qsa_can_use_compact_mask(
                 mctx, params.ubatch, n_kv, (int64_t) ratio, n_stream, blk_bias, want_tree_dirty, has_swa);
         res &= (compact_mask == want_compact);
@@ -1069,10 +1103,14 @@ public:
     }
 
     // per stream: a cell index names a different token in each stream
-    ggml_tensor * k_idxs          = nullptr;   // I32 [n_tokens]
+    ggml_tensor * k_idxs          = nullptr;   // I32/I64 [n_tokens]
     ggml_tensor * cell_blk        = nullptr;   // I32 [n_kv, n_stream]
-    ggml_tensor * blk_cells       = nullptr;   // I32 [ratio*n_blocks, n_stream]
-    ggml_tensor * blk_pos         = nullptr;   // I32 [4*n_blocks*n_stream]
+    ggml_tensor * blk_cells       = nullptr;   // I32 [ratio*n_blocks, n_stream] (uncached fallback only)
+    ggml_tensor * blk_pos         = nullptr;   // I32 [4*n_blocks*n_stream]      (uncached fallback only)
+    // cached pooled block-key update inputs (only allocated when use_blk_cache && upd_n_blocks > 0)
+    ggml_tensor * upd_blk_cells   = nullptr;   // I32 [ratio*upd_n_blocks, 1]
+    ggml_tensor * upd_blk_pos     = nullptr;   // I32 [4*upd_n_blocks]
+    ggml_tensor * upd_blk_idxs    = nullptr;   // I64 [upd_n_blocks]
     ggml_tensor * bias            = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
     // optional per-query dirty block inputs for single-sequence tree verification
     ggml_tensor * dirty_blk_cells = nullptr;   // I32 [ratio*n_dirty*n_tps, 1]
@@ -1095,6 +1133,8 @@ public:
     const int64_t dense_limit;
     const bool    compact_mask;
     const bool    has_swa;
+    const bool    use_blk_cache;
+    const int64_t upd_n_blocks;
 };
 
 static ggml_tensor * qsa_build_slice_causal_mask(
@@ -1175,6 +1215,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             mctx_hyb, ubatch, n_kv, r, n_stream, blk_bias, tree_dirty, has_swa);
     const int64_t m_blk = compact_mask ? ((n_tps + r - 1) / r + 1) : 0;
 
+    const bool use_blk_cache = !dense_skip &&
+        mctx_hyb->can_use_blk_cache(il, (uint32_t) r, n_kv, n_stream, tree_dirty);
+    const int64_t n_upd = use_blk_cache ? mctx_hyb->get_qsa_upd_bucket((uint32_t) r, n_tps, n_blocks) : 0;
+
     // nothing above depends on the layer, so the layers sharing a ratio share one input set
     llm_graph_input_qsa * inp = nullptr;
 
@@ -1183,17 +1227,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         inp = it->second;
     } else {
         auto qsa = std::make_unique<llm_graph_input_qsa>(
-                mctx_hyb, (uint32_t) r, blk_bias, dense_skip ? dense_limit : 0, compact_mask, has_swa);
+                mctx_hyb, (uint32_t) r, blk_bias, dense_skip ? dense_limit : 0, compact_mask, has_swa,
+                use_blk_cache, n_upd);
 
         qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
         if (!dense_skip) {
-            qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
-            qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_blocks, n_stream);
-            qsa->blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_blocks*n_stream);
-
+            qsa->cell_blk = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
             ggml_set_input(qsa->cell_blk);
-            ggml_set_input(qsa->blk_cells);
-            ggml_set_input(qsa->blk_pos);
+
+            if (use_blk_cache) {
+                if (n_upd > 0) {
+                    qsa->upd_blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r * n_upd, 1);
+                    qsa->upd_blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * n_upd);
+                    qsa->upd_blk_idxs  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_upd);
+
+                    ggml_set_input(qsa->upd_blk_cells);
+                    ggml_set_input(qsa->upd_blk_pos);
+                    ggml_set_input(qsa->upd_blk_idxs);
+                }
+            } else {
+                qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_blocks, n_stream);
+                qsa->blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_blocks*n_stream);
+
+                ggml_set_input(qsa->blk_cells);
+                ggml_set_input(qsa->blk_pos);
+            }
 
             qsa->zero_f32 = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1);
             ggml_set_input(qsa->zero_f32);
@@ -1252,10 +1310,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             ext_factor, attn_factor, beta_fast, beta_slow);
     cb(q, "indexer_q", il);
 
-    // one key head, so rows are contiguous. get_k gives [idx_dim, n_head_kv, n_kv, n_stream].
-    ggml_tensor * k_all = mctx_idx->get_k(ctx0, il);
-    k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
-
     auto score_slice_chunk = [&](ggml_tensor * k_chunk, ggml_tensor * q_flat, int64_t b_len, int64_t s_len) -> ggml_tensor * {
         ggml_tensor * sc = ggml_mul_mat(ctx0, k_chunk, q_flat);
         sc = ggml_reshape_4d(ctx0, sc, b_len, n_idx_h, s_len, 1);
@@ -1265,19 +1319,76 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         return ggml_reshape_3d(ctx0, sc, b_len, s_len, 1);
     };
 
+    ggml_tensor * k_all = nullptr;
+    auto get_k_all = [&]() -> ggml_tensor * {
+        if (!k_all) {
+            // one key head, so rows are contiguous. get_k gives [idx_dim, n_head_kv, n_kv, n_stream].
+            k_all = mctx_idx->get_k(ctx0, il);
+            k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
+        }
+        return k_all;
+    };
+
     // Block-chunk K mean-pooling + RMSNorm + M-RoPE + immediate block scoring when members
     // [idx_dim, r*n_blocks] exceeds 26M floats (104 MiB, i.e., n_kv > 208K at idx_dim=128).
-    // Fusing scoring into <= 5 K chunks avoids both the 512 MiB members spike and the 256 MiB
-    // pooled concat spike at 1M context while keeping graph nodes comfortably below max_nodes.
+    // When use_blk_cache is active, completed block keys already live in persistent blk_k_cache,
+    // so only newly-completed dirty blocks (typically 0..2 on decode, u/4 on prefill) are pooled.
     const int64_t k_pool_elems_cap = 26LL * 1024LL * 1024LL;
     const int64_t k_pool_elems     = idx_dim * r * n_blocks;
-    const bool    chunk_k_pool     = (n_stream == 1 && !tree_dirty && n_blocks > 1 && k_pool_elems > k_pool_elems_cap);
+    const bool    chunk_k_pool     = !use_blk_cache &&
+        (n_stream == 1 && !tree_dirty && n_blocks > 1 && k_pool_elems > k_pool_elems_cap);
 
     ggml_tensor * pooled = nullptr;
     std::vector<ggml_tensor *> sc_chunks;
-    if (!chunk_k_pool) {
+    if (use_blk_cache) {
+        if (n_upd > 0) {
+            ggml_tensor * k_src = get_k_all();
+            // Chunk rare large rebuilds (e.g., dense->sparse transition or post-shift/state_read at 1M)
+            // at <= 16384 blocks (<= 32 MiB members + 8 MiB pooled) so compute scratch stays bounded.
+            constexpr int64_t k_max_upd_chunk = 16384;
+            for (int64_t u0 = 0; u0 < n_upd; u0 += k_max_upd_chunk) {
+                const int64_t u_len = std::min<int64_t>(k_max_upd_chunk, n_upd - u0);
+                ggml_tensor * bc_u = (u0 == 0 && u_len == n_upd)
+                    ? inp->upd_blk_cells
+                    : ggml_view_2d(ctx0, inp->upd_blk_cells, r * u_len, 1,
+                            inp->upd_blk_cells->nb[1], (size_t) (r * u0) * inp->upd_blk_cells->nb[0]);
+                ggml_tensor * mem_u = ggml_get_rows(ctx0, k_src, bc_u);
+                mem_u = ggml_reshape_4d(ctx0, mem_u, idx_dim, r, u_len, 1);
+
+                ggml_tensor * p_u = nullptr;
+                for (int64_t i = 0; i < r; ++i) {
+                    ggml_tensor * sl = ggml_cont(ctx0,
+                            ggml_view_3d(ctx0, mem_u, idx_dim, u_len, 1,
+                                    mem_u->nb[2], mem_u->nb[3], (size_t) i * mem_u->nb[1]));
+                    p_u = p_u ? ggml_add(ctx0, p_u, sl) : sl;
+                }
+                p_u = ggml_scale(ctx0, p_u, 1.0f / (float) r);
+                p_u = ggml_reshape_3d(ctx0, p_u, idx_dim, 1, u_len);
+
+                ggml_tensor * bp_u = (u0 == 0 && u_len == n_upd)
+                    ? inp->upd_blk_pos
+                    : ggml_reshape_1d(ctx0, ggml_cont(ctx0,
+                            ggml_view_2d(ctx0, inp->upd_blk_pos, u_len, 4,
+                                    (size_t) n_upd * inp->upd_blk_pos->nb[0],
+                                    (size_t) u0 * inp->upd_blk_pos->nb[0])), 4 * u_len);
+
+                p_u = build_norm(p_u, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+                p_u = ggml_rope_multi(ctx0, p_u, bp_u, nullptr,
+                        n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+
+                ggml_tensor * idx_u = (u0 == 0 && u_len == n_upd)
+                    ? inp->upd_blk_idxs
+                    : ggml_view_1d(ctx0, inp->upd_blk_idxs, u_len, (size_t) u0 * inp->upd_blk_idxs->nb[0]);
+
+                ggml_build_forward_expand(gf, mctx_hyb->cpy_blk_k(ctx0, p_u, idx_u, il));
+            }
+        }
+        pooled = mctx_hyb->get_blk_k(ctx0, il, (uint32_t) n_blocks);
+        cb(pooled, "indexer_k", il);
+    } else if (!chunk_k_pool) {
         // gathers per stream: blk_cells row s indexes stream s's own cells
-        ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
+        ggml_tensor * members = ggml_get_rows(ctx0, get_k_all(), inp->blk_cells);
         members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
 
         // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
@@ -1299,6 +1410,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
         cb(pooled, "indexer_k", il);
     } else {
+        ggml_tensor * k_src = get_k_all();
         const int64_t n_k_chunks = std::min<int64_t>(5, (k_pool_elems + k_pool_elems_cap - 1) / k_pool_elems_cap);
         const int64_t blk_chunk  = (n_blocks + n_k_chunks - 1) / n_k_chunks;
         const int64_t mm_cap     = 12LL * 1024LL * 1024LL; // <= 48 MiB mul_mat + 48 MiB permute
@@ -1309,7 +1421,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             ggml_tensor * bc_s = ggml_view_2d(
                     ctx0, inp->blk_cells, r * b_len, 1,
                     inp->blk_cells->nb[1], (size_t) (r * b0) * inp->blk_cells->nb[0]);
-            ggml_tensor * mem_s = ggml_get_rows(ctx0, k_all, bc_s);
+            ggml_tensor * mem_s = ggml_get_rows(ctx0, k_src, bc_s);
             mem_s = ggml_reshape_4d(ctx0, mem_s, idx_dim, r, b_len, 1);
 
             ggml_tensor * p_s = nullptr;
@@ -1406,17 +1518,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                 if (n_blocks * n_idx_h * s_len <= mm_elems_cap || n_blocks <= 1) {
                     sc_s = score_slice_chunk(pooled, q_flat, n_blocks, s_len);
                 } else {
-                    const int64_t b_half = n_blocks / 2;
-                    const int64_t b_rem  = n_blocks - b_half;
-                    ggml_tensor * k0 = ggml_view_3d(ctx0, pooled, idx_dim, b_half, 1,
-                            pooled->nb[1], pooled->nb[2], 0);
-                    ggml_tensor * k1 = ggml_view_3d(ctx0, pooled, idx_dim, b_rem, 1,
-                            pooled->nb[1], pooled->nb[2], (size_t) b_half * pooled->nb[1]);
-                    ggml_tensor * sc0 = score_slice_chunk(k0, q_flat, b_half, s_len);
-                    ggml_build_forward_expand(gf, sc0);
-                    ggml_tensor * sc1 = score_slice_chunk(k1, q_flat, b_rem, s_len);
-                    ggml_build_forward_expand(gf, sc1);
-                    sc_s = ggml_concat(ctx0, sc0, sc1, 0);
+                    const int64_t b_step_raw = std::max<int64_t>(1, mm_elems_cap / std::max<int64_t>(1, n_idx_h * s_len));
+                    const int64_t b_step = b_step_raw >= 64 ? (b_step_raw & ~63LL) : b_step_raw;
+                    for (int64_t b0 = 0; b0 < n_blocks; b0 += b_step) {
+                        const int64_t b_len = std::min<int64_t>(b_step, n_blocks - b0);
+                        ggml_tensor * kb = ggml_view_3d(ctx0, pooled, idx_dim, b_len, 1,
+                                pooled->nb[1], pooled->nb[2], (size_t) b0 * pooled->nb[1]);
+                        ggml_tensor * sc_b = score_slice_chunk(kb, q_flat, b_len, s_len);
+                        ggml_build_forward_expand(gf, sc_b);
+                        sc_s = sc_s ? ggml_concat(ctx0, sc_s, sc_b, 0) : sc_b;
+                    }
                 }
             }
 
@@ -1452,13 +1563,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             score = score ? ggml_concat(ctx0, score, sc_c, 0) : sc_c;
         }
     } else {
-        score = ggml_mul_mat(ctx0, pooled,
-                ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tps, n_stream));
-        score = ggml_reshape_4d(ctx0, score, n_blocks, n_idx_h, n_tps, n_stream);
-        score = ggml_relu_inplace(ctx0, score);
-        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
-        score = ggml_sum_rows(ctx0, score);
-        score = ggml_reshape_3d(ctx0, score, n_blocks, n_tps, n_stream);
+        const int64_t mm_noncompact_cap = 12LL * 1024LL * 1024LL; // <= 48 MiB mul_mat + 48 MiB permute
+        ggml_tensor * q_flat = ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tps, n_stream);
+        if (n_stream == 1 && n_blocks > 1 && n_blocks * n_idx_h * n_tps > mm_noncompact_cap) {
+            const int64_t b_step_raw = std::max<int64_t>(1, mm_noncompact_cap / std::max<int64_t>(1, n_idx_h * n_tps));
+            const int64_t b_step = b_step_raw >= 64 ? (b_step_raw & ~63LL) : b_step_raw;
+            for (int64_t b0 = 0; b0 < n_blocks; b0 += b_step) {
+                const int64_t b_len = std::min<int64_t>(b_step, n_blocks - b0);
+                ggml_tensor * kb = ggml_view_3d(ctx0, pooled, idx_dim, b_len, 1,
+                        pooled->nb[1], pooled->nb[2], (size_t) b0 * pooled->nb[1]);
+                ggml_tensor * sc_b = score_slice_chunk(kb, q_flat, b_len, n_tps);
+                ggml_build_forward_expand(gf, sc_b);
+                score = score ? ggml_concat(ctx0, score, sc_b, 0) : sc_b;
+            }
+        } else {
+            score = ggml_mul_mat(ctx0, pooled, q_flat);
+            score = ggml_reshape_4d(ctx0, score, n_blocks, n_idx_h, n_tps, n_stream);
+            score = ggml_relu_inplace(ctx0, score);
+            score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));
+            score = ggml_sum_rows(ctx0, score);
+            score = ggml_reshape_3d(ctx0, score, n_blocks, n_tps, n_stream);
+        }
     }
     cb(score, "indexer_score", il);
 
@@ -1471,7 +1596,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         // Blocks overlapping speculative tree branches have per-query ancestor members:
         // pool and score just those n_dirty <= ceil(m/r)+1 blocks per tree node and append
         // them to `score` so cell_blk routes dirty cells to their exact branch block score.
-        ggml_tensor * members_d = ggml_get_rows(ctx0, k_all, inp->dirty_blk_cells);
+        ggml_tensor * members_d = ggml_get_rows(ctx0, get_k_all(), inp->dirty_blk_cells);
         members_d = ggml_reshape_4d(ctx0, members_d, idx_dim, r, n_dirty, n_tps);
 
         ggml_tensor * pooled_d = nullptr;

@@ -2843,6 +2843,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (mctx) {
+        mctx->on_compute_success();
+    }
+
     // Optional rollback snapshot readback (LLAMA_Q4_RS_DUMP=1).  The graph is
     // submitted asynchronously, so sync before reading the cache planes back.
     if (q4rsdump::enabled()) {
