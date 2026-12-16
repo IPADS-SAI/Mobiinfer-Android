@@ -2,7 +2,7 @@
 #include "llama-moe-prefill-io.h"
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-slot-manager.h"
-#include "minicpm47_memory.h"
+#include "moe-memory-fixture.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -248,8 +248,7 @@ static void test_memory_plan_shared_pf_dec_pool() {
         p.n_active_layers    = 40;
         p.n_expert           = 256;
         p.n_expert_used      = 8;
-        p.layer0_bytes       = l0_bytes;
-        p.total_expert_bytes = 40LL * l0_bytes;
+        set_test_layout(p, {{40, l0_bytes}});
         p.dense_bytes        = 13089000096LL;
         p.draft_bytes        = (l0_bytes < 300LL * kMiB) ? 233599104LL : 431124608LL;
         p.draft_n_max        = (l0_bytes < 300LL * kMiB) ? 5 : 3;
@@ -260,53 +259,25 @@ static void test_memory_plan_shared_pf_dec_pool() {
         return p;
     };
 
-    // Qwen4 Q2_K 16G elastic: shared pool shrinks prefill bank from 252 MiB -> ~1 MiB stub + ~138 MiB delta
-    // freeing Decode RAM and growing W strictly within 10.2 GB!
-    {
-        const auto base   = moe_plan_memory(make_probe(10200, 16, 264241152LL, true, false));
-        const auto shared = moe_plan_memory(make_probe(10200, 16, 264241152LL, true, true));
-        CHECK(shared.shared_pf_dec_pool, "shared flag set");
-        CHECK(shared.total_slots > base.total_slots,
-              "Qwen4 Q2_K 16G shared total=%d > base=%d", shared.total_slots, base.total_slots);
-        CHECK(shared.estimated_bytes <= 10200LL * kDecMB,
-              "Qwen4 Q2_K 16G shared peak=%.2f GB <= 10.2 GB", shared.estimated_bytes / 1e9);
-        CHECK(shared.decode_estimated_bytes < shared.estimated_bytes,
-              "Qwen4 Q2_K 16G decode=%.2f GB < peak=%.2f GB (delta released)",
-              shared.decode_estimated_bytes / 1e9, shared.estimated_bytes / 1e9);
-        CHECK(shared.prefill_delta_slots == 256 - shared.cache_slots,
-              "Q2_K delta_slots=%d == 256 - %d", shared.prefill_delta_slots, shared.cache_slots);
-        CHECK(shared.chunk.k == 4 && shared.chunk.base_chunks < shared.chunk.k,
-              "Q2_K valid K=%d base=%d", shared.chunk.k, shared.chunk.base_chunks);
-    }
-
-    // Qwen4 Q3_K 16G elastic
-    {
-        const auto base   = moe_plan_memory(make_probe(10200, 16, 402653184LL, true, false));
-        const auto shared = moe_plan_memory(make_probe(10200, 16, 402653184LL, true, true));
-        CHECK(shared.total_slots > base.total_slots,
-              "Qwen4 Q3_K 16G shared total=%d > base=%d", shared.total_slots, base.total_slots);
-        CHECK(shared.estimated_bytes <= 10200LL * kDecMB,
-              "Qwen4 Q3_K 16G shared peak=%.2f GB <= 10.2 GB", shared.estimated_bytes / 1e9);
-        CHECK(shared.decode_estimated_bytes < shared.estimated_bytes,
-              "Qwen4 Q3_K 16G decode=%.2f GB < peak=%.2f GB",
-              shared.decode_estimated_bytes / 1e9, shared.estimated_bytes / 1e9);
-    }
-
-    // 12 GB & low-budget sweep: always valid, strictly within peak budget, never regresses slots!
-    for (int b : { 5600, 6500, 7200, 8500, 10200, 12000 }) {
-        for (int64_t l0 : { 264241152LL, 402653184LL }) {
-            const auto base   = moe_plan_memory(make_probe(b, b >= 10000 ? 16 : 12, l0, true, false));
-            const auto shared = moe_plan_memory(make_probe(b, b >= 10000 ? 16 : 12, l0, true, true));
-            CHECK(shared.total_slots >= base.total_slots,
-                  "budget=%d l0=%lld shared W=%d >= base W=%d",
-                  b, (long long) l0, shared.total_slots, base.total_slots);
-            CHECK(shared.estimated_bytes <= (int64_t) b * kDecMB,
-                  "budget=%d l0=%lld shared peak=%.2f GB <= %.2f GB",
-                  b, (long long) l0, shared.estimated_bytes / 1e9, b / 1e3);
-            if (shared.chunk.k > 0) {
-                CHECK(shared.chunk.base_chunks < shared.chunk.k &&
-                      shared.chunk.total_slots == shared.total_slots,
-                      "budget=%d valid chunk K=%d base=%d", b, shared.chunk.k, shared.chunk.base_chunks);
+    // Cold fill and pressure may leave no reusable Decode slots. Compare
+    // against the actual staging allocation, not a predicted cache hit rate.
+    for (int b : { 5200, 5600, 6500, 7200, 8500, 10200, 12000 }) {
+        for (int64_t layer : { 264241152LL, 402653184LL }) {
+            const auto p = make_probe(b, b >= 10000 ? 16 : 12, layer, true, true);
+            const auto plan = moe_plan_memory(p);
+            CHECK(plan.estimated_bytes <= int64_t(b) * kDecMB,
+                  "budget=%d shared peak=%.2f GB", b, plan.estimated_bytes / 1e9);
+            CHECK(plan.shared_pf_dec_pool || !plan.chunk.k, "shared pool requires valid paging geometry");
+            if (plan.shared_pf_dec_pool) {
+                const int cs = plan.chunk.chunk_slots;
+                if (!cs) { CHECK(false, "missing chunks"); continue; }
+                const int64_t cold = int64_t((p.n_expert + cs - 1) / cs) * cs * (layer / p.n_expert) * plan.prefill_banks;
+                CHECK(plan.prefill_delta_slots == p.n_expert && plan.prefill_delta_bytes == cold,
+                      "budget=%d full cold-miss peak", b);
+                CHECK(plan.estimated_bytes - plan.decode_estimated_bytes == cold,
+                      "temporary delta is released on Decode");
+                CHECK(plan.chunk.base_chunks < plan.chunk.k && plan.chunk.total_slots == plan.total_slots,
+                      "budget=%d valid chunk geometry", b);
             }
         }
     }
@@ -321,18 +292,6 @@ static void test_memory_plan_shared_pf_dec_pool() {
         CHECK(plan.decode_estimated_bytes == plan.estimated_bytes && plan.decode_estimated_bytes > 0,
               "low_vmem decode_estimated_bytes=%lld == estimated_bytes=%lld",
               (long long) plan.decode_estimated_bytes, (long long) plan.estimated_bytes);
-    }
-
-    // [P1-5] Tight budget where stub + delta >= legacy_bank_bytes must gracefully fall back to legacy.
-    {
-        auto p = make_probe(5200, 12, 402653184LL, true, true);
-        const auto base   = moe_plan_memory([&]() { auto q = p; q.shared_pf_dec_pool = false; return q; }());
-        const auto shared = moe_plan_memory(p);
-        CHECK(shared.estimated_bytes <= 5200LL * kDecMB || shared.total_slots == base.total_slots,
-              "tight 5200 MB fallback peak=%.2f GB shared=%d",
-              shared.estimated_bytes / 1e9, (int) shared.shared_pf_dec_pool);
-        CHECK(shared.total_slots >= base.total_slots,
-              "tight 5200 MB never regresses slots: %d >= %d", shared.total_slots, base.total_slots);
     }
 }
 

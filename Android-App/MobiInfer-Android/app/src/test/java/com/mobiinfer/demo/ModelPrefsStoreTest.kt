@@ -405,7 +405,7 @@ class ModelPrefsStoreTest {
             "nativeGetBackendDescription" to emptyList(),
             "setDmaPaceModeNative" to listOf(Int::class.javaPrimitiveType),
             "getDmaPaceModeNative" to emptyList(),
-            "load" to listOf(String::class.java, String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
+            "load" to listOf(String::class.java, String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java),
             "setImageTokenLimitsNative" to listOf(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType),
             "setElasticResizeEnabledNative" to listOf(Boolean::class.javaPrimitiveType),
             "loadMmproj" to listOf(String::class.java, Int::class.javaPrimitiveType),

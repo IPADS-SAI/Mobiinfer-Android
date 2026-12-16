@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-moe-compute.h"
 
 #include <cstdint>
 #include <cstring>
@@ -20,6 +21,8 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_model;
+struct llama_moe_routed_views;
 
 struct llama_memory_context_i;
 class llama_moe_slot_runtime;
@@ -664,7 +667,6 @@ struct llm_graph_params {
     // n_tokens 不足以区分：单 token 的 prefill 与 decode 都是 1。
     bool moe_decode_phase = false;
     int  moe_window_max_rows = 0;
-    bool moe_prefill_warmed = false;
     uint64_t moe_window_generation = 0;
     uint64_t moe_dsp_fastpath_generation = 0;
     const llama_cross            * cross;
@@ -801,7 +803,6 @@ struct llm_graph_params {
             moe_slots == other.moe_slots &&
             moe_decode_phase == other.moe_decode_phase &&
             moe_window_max_rows == other.moe_window_max_rows &&
-            moe_prefill_warmed == other.moe_prefill_warmed &&
             moe_window_generation == other.moe_window_generation &&
             moe_dsp_fastpath_generation == other.moe_dsp_fastpath_generation &&
             aux_rows == other.aux_rows &&
@@ -1016,6 +1017,7 @@ struct llm_graph_context {
     // inside a large prefill ubatch, so graph tensor binding (.dec vs prefill bank)
     // must check cur->ne[1] rather than ubatch.n_tokens.
     bool use_moe_decode_window(const ggml_tensor * cur) const;
+    llama_moe_routed_views moe_routed_views(const llama_model & model, int il, const ggml_tensor * cur) const;
 
     //
     // common
@@ -1031,11 +1033,16 @@ struct llm_graph_context {
               ggml_tensor * cur,
               ggml_tensor * w_s = nullptr) const;
 
-    // do mat_mul_id, while optionally apply lora
+    // do mat_mul_id, while optionally apply lora.
+    // ids index the main matrix view; lora_ids index LoRA A/B and default to ids
+    // only for non-expert tables. lora_name is the canonical model weight name;
+    // when null the tensor's own name is used (existing non-expert behavior).
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
-              ggml_tensor * ids) const;
+              ggml_tensor * ids,
+              ggml_tensor * lora_ids = nullptr,
+              const char * lora_name = nullptr) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,
@@ -1073,6 +1080,66 @@ struct llm_graph_context {
 
     // build MoE FFN without bias tensors
     ggml_tensor * build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp = nullptr);
+
+    struct moe_route_inputs {
+        ggml_tensor * router_input = nullptr;
+        ggml_tensor * logits_in = nullptr;
+        ggml_tensor * gate_inp = nullptr;
+        ggml_tensor * gate_inp_b = nullptr;
+        ggml_tensor * exp_probs_b = nullptr;
+        int64_t n_expert = 0;
+        int64_t n_expert_used = 0;
+        llama_expert_gating_func_type gating_op = LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX;
+        bool norm_w = false;
+        float w_scale = 1.0f;
+        int il = -1;
+    };
+
+    struct moe_phase {
+        ggml_tensor * ids = nullptr;         // main-matrix index (slot or logical)
+        ggml_tensor * logical_ids = nullptr; // logical IDs for aux/LoRA, never masked
+        ggml_tensor * patch_gate = nullptr;  // existing gate projection for in-place patch
+        ggml_tensor * patch_up = nullptr;    // existing up projection for in-place patch
+        ggml_tensor * patch_down = nullptr;  // existing down projection for in-place patch
+        bool gate_first = false;             // preserve split path op ordering
+        bool skip_zero = false;              // masked phase A: keep unwritten rows
+        bool quiet = false;                  // split segments emit their own callbacks
+        const char * up_cb = nullptr;
+        const char * gate_cb = nullptr;
+        const char * act_cb = nullptr;
+        const char * down_cb = nullptr;
+    };
+
+    struct moe_projection {
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * up = nullptr;
+        ggml_tensor * gate_up = nullptr;
+    };
+
+    llama_moe::moe_route_result build_moe_route(const moe_route_inputs & in) const;
+    llama_moe::moe_weight_bindings build_moe_weight_bindings(const llama_moe::moe_weight_tensors & tensors, int il) const;
+    moe_projection build_moe_up_gate(
+            ggml_tensor * cur,
+            const llama_moe::moe_route_result & route,
+            const llama_moe::moe_weight_bindings & weights,
+            const moe_phase & phase) const;
+    ggml_tensor * build_moe_activate_down(
+            const moe_projection & projections,
+            const llama_moe::moe_route_result & route,
+            const llama_moe::moe_weight_bindings & weights,
+            llm_ffn_op_type type_op,
+            const moe_phase & phase) const;
+    ggml_tensor * build_moe_forward(
+            ggml_tensor * cur,
+            const llama_moe::moe_route_result & route,
+            const llama_moe::moe_weight_bindings & weights,
+            llm_ffn_op_type type_op,
+            const moe_phase & phase) const;
+    ggml_tensor * build_moe_ffn_from_route(
+            ggml_tensor * cur,
+            const llama_moe::moe_route_result & route,
+            const llama_moe::moe_weight_bindings & weights,
+            llm_ffn_op_type type_op) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1118,6 +1185,13 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr) const;
+
+    // Standard routed MoE layer with an optional gated shared expert (Qwen3.5/Qwen4).
+    ggml_tensor * build_moe_ffn_with_shared(
+             const llama_model & model,
+             ggml_tensor * cur,
+                     int   il,
+             ggml_tensor * router_logits = nullptr) const;
 
     //
     // inputs

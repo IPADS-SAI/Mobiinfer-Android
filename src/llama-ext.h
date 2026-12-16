@@ -7,6 +7,13 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+
+class llama_moe_experts;
+
+// Reuse the immutable package that was admitted during budget planning.
+LLAMA_API llama_model * llama_model_load_with_experts(
+        const char * path, llama_model_params params, std::shared_ptr<const llama_moe_experts> experts);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(

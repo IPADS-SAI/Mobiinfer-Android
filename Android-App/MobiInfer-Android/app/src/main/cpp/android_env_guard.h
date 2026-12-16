@@ -5,6 +5,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -171,16 +172,42 @@ private:
 
 using ManagedEnvRegistry = ScopedEnvGuard;
 
-inline bool env_flag_enabled(const char * name) {
-    if (!name || *name == '\0') {
-        return false;
-    }
-    const char * v = std::getenv(name);
-    return v && *v &&
-           std::strcmp(v, "0") != 0 &&
-           std::strcmp(v, "false") != 0 &&
-           std::strcmp(v, "off") != 0;
+inline bool env_value_enabled(const char * v) {
+    return v && *v && std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
 }
+
+inline bool env_flag_enabled(const char * name) {
+    return name && *name && env_value_enabled(std::getenv(name));
+}
+
+// Configuration probes need to see earlier overrides without exposing a
+// half-planned runtime to the rest of the process.
+class PendingEnv {
+public:
+    const char * get(const char * name) const {
+        const auto it = changes.find(name);
+        if (it == changes.end()) return std::getenv(name);
+        return it->second ? it->second->c_str() : nullptr;
+    }
+    bool enabled(const char * name) const { return env_value_enabled(get(name)); }
+    void set(const char * name, const std::string & value) { changes[name] = value; }
+    void unset(const char * name) { changes[name] = std::nullopt; }
+    bool apply_override(const char * name, const std::string & value) {
+        if (value.empty()) return false;
+        if (value == "unset") unset(name);
+        else set(name, value);
+        return true;
+    }
+    void commit(ScopedEnvGuard & guard) const {
+        for (const auto & [key, value] : changes) {
+            if (value) guard.set(key.c_str(), *value);
+            else guard.unset(key.c_str());
+        }
+    }
+private:
+    std::unordered_map<std::string, std::optional<std::string>> changes;
+};
 
 // Single shared Android system property reader used by both llama_jni.cpp and
 // moe_runtime.cpp. Returns an empty string when unset or on non-Android hosts.
@@ -228,7 +255,8 @@ inline int android_prop_get_int(const char * prop, int fallback, bool allow_zero
 
 // Apply a pre-read property value to `env_name` through `guard`.
 // Empty value is a no-op; "unset" unsets; any other value sets `env_name`.
-inline bool android_apply_prop_override_value(ScopedEnvGuard & guard,
+template<class Env>
+inline bool android_apply_prop_override_value(Env & guard,
                                               const char * env_name,
                                               const std::string & prop_value) {
     if (prop_value.empty()) {
@@ -240,7 +268,8 @@ inline bool android_apply_prop_override_value(ScopedEnvGuard & guard,
 // Read an Android system property and apply it through `guard` (tracking its
 // previous env state for automatic restoration). Returns true iff the property
 // was non-empty.
-inline bool android_apply_prop_override(ScopedEnvGuard & guard,
+template<class Env>
+inline bool android_apply_prop_override(Env & guard,
                                         const char * prop,
                                         const char * env_name,
                                         std::string * out_value = nullptr) {

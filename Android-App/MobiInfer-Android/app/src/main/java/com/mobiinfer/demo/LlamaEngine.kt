@@ -575,20 +575,27 @@ class LlamaEngine private constructor(
                     ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
                 val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
                 val clearingLegacyManifest = hasExpertsManifestUpdate(context, model)
-                downloadBundle(
+                ModelStorage.invalidateTrustedPackage(context, model)
+                val manifestEntries = downloadBundle(
                     context, dir, msBase, bundleManifest, sink,
                     deferManifestPath = manifestRelativePath,
                     clearLegacyManifest = clearingLegacyManifest,
                 )
+                val extraEntries = ArrayList<Pair<String, String>>()
                 model.supplementalDraftSha256?.let { checksum ->
-                    val draft = File(dir, requireNotNull(model.draftFileName))
+                    val draftName = requireNotNull(model.draftFileName)
+                    val draft = File(dir, draftName)
                     val parent = requireNotNull(draft.parentFile)
                     parent.mkdirs()
                     sink.message(draft.name)
                     downloadFileMultiSource(context, parent, draft.name,
                         listOf(FileSource("ModelScope", URL("$msBase/${model.draftFileName}"))), null, sink,
                         checksum)
+                    extraEntries.add(checksum to draftName)
                 }
+                ModelStorage.recordTrustedPackage(
+                    context, model, bundleManifest, manifestEntries, extraEntries,
+                )
                 sink.message(context.getString(R.string.download_all_complete))
                 return@withContext
             }
@@ -1322,7 +1329,7 @@ class LlamaEngine private constructor(
             sink: ProgressSink,
             deferManifestPath: String? = null,
             clearLegacyManifest: Boolean = false,
-        ) {
+        ): List<Pair<String, String>> {
             val manifestUrl = URL("$msBase/$manifestName")
             Log.i(TAG, "Fetching bundle manifest: $manifestUrl")
             val rawEntries = fetchChecksumManifest(manifestUrl)
@@ -1362,6 +1369,7 @@ class LlamaEngine private constructor(
                     sha256,
                 )
             }
+            return rawEntries
         }
 
         // Fetches and parses a `sha256  <path>` checksum manifest. Blank lines
@@ -1572,7 +1580,7 @@ class LlamaEngine private constructor(
     private external fun nativeGetBackendDescription(): String
     private external fun setDmaPaceModeNative(mode: Int)
     private external fun getDmaPaceModeNative(): Int
-    private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
+    private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int, profileRequest: String): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
     private external fun setElasticResizeEnabledNative(enabled: Boolean)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
@@ -1775,8 +1783,9 @@ class LlamaEngine private constructor(
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
+                val profileRequest = MoeProfile.buildRequest(context, modelInfo, pathToModel)
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
+                    load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize, profileRequest)
                 }.let {
                     if (it != 0) throw modelLoadFailure("Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }

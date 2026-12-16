@@ -107,6 +107,47 @@ static void clear_test_envs() {
     }
 }
 
+static void test_model_snapshot() {
+    clear_test_envs();
+    set_env("LLAMA_MOE_DECODE_WINDOW", "24");
+    set_env("LLAMA_MOE_LAYER_WINDOWS", "0:20,2:22");
+    set_env("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+    set_env("LLAMA_MOE_PHASE_REUSE", "1");
+    set_env("LLAMA_MOE_SHARED_PF_DEC_POOL", "1");
+    set_env("LLAMA_MOE_PREFILL_BANKS", "2");
+    set_env("LLAMA_MOE_PREFILL_PREFETCH_TOPK", "12");
+    set_env("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", "512");
+    set_env("LLAMA_MOE_CHUNK_ONLINE_REBALANCE", "0");
+    set_env("LLAMA_MOE_LOOKAHEAD_MOMENTUM", "0");
+    set_env("LLAMA_MOE_L0_LUT_PREFETCH", "0");
+    const auto captured = llama_moe_env_config::from_env();
+    for (const char * name : {"LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LAYER_WINDOWS",
+            "LLAMA_MOE_DYNAMIC_WINDOW", "LLAMA_MOE_PHASE_REUSE", "LLAMA_MOE_SHARED_PF_DEC_POOL",
+            "LLAMA_MOE_PREFILL_BANKS", "LLAMA_MOE_PREFILL_PREFETCH_TOPK", "LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS",
+            "LLAMA_MOE_CHUNK_ONLINE_REBALANCE", "LLAMA_MOE_LOOKAHEAD_MOMENTUM", "LLAMA_MOE_L0_LUT_PREFETCH"}) {
+        unset_env(name);
+    }
+    const auto next = llama_moe_env_config::from_env();
+    EXPECT_TRUE(captured.decode_window_raw == "24" && next.decode_window_raw.empty());
+    EXPECT_TRUE(captured.layer_windows_raw == "0:20,2:22" && next.layer_windows_raw.empty());
+    EXPECT_TRUE(captured.dynamic_window && !next.dynamic_window);
+    EXPECT_TRUE(captured.phase_reuse && !next.phase_reuse);
+    EXPECT_TRUE(captured.shared_pf_dec_pool && !next.shared_pf_dec_pool);
+    EXPECT_EQ(captured.resolved_prefill_banks(false), 2);
+    EXPECT_EQ(next.resolved_prefill_banks(false), 1);
+    EXPECT_EQ(next.resolved_prefill_banks(true), 2);
+    set_env("LLAMA_MOE_PREFILL_BANKS", "1");
+    EXPECT_EQ(llama_moe_env_config::from_env().resolved_prefill_banks(true), 1);
+    EXPECT_EQ(next.resolved_prefill_banks(true), 2);
+    unset_env("LLAMA_MOE_PREFILL_BANKS");
+    EXPECT_EQ(captured.prefill_prefetch_topk, 12);
+    EXPECT_EQ(next.prefill_prefetch_topk, 0);
+    EXPECT_EQ(captured.prefill_prefetch_all_rows, 512);
+    EXPECT_TRUE(!captured.chunk_online_rebalance && next.chunk_online_rebalance);
+    EXPECT_TRUE(!captured.momentum.enabled && next.momentum.enabled);
+    EXPECT_TRUE(!captured.l0_lut_prefetch && next.l0_lut_prefetch);
+}
+
 static void test_primitives() {
     clear_test_envs();
 
@@ -335,6 +376,7 @@ static void test_case_insensitive_false_tokens() {
 
 int main() {
     test_primitives();
+    test_model_snapshot();
     test_per_instance_isolation();
     test_validators_and_parsers();
     test_live_hooks();

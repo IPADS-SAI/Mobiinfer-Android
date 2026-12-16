@@ -90,13 +90,6 @@ inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
     return true;
 }
 
-// A vision budget change invalidates the text profile but keeps explicit widths.
-inline void reset_vision_layer_windows(bool custom) {
-    if (!custom) {
-        unsetenv("LLAMA_MOE_LAYER_WINDOWS");
-    }
-}
-
 // Default speculative draft length (n_max) and confidence early-stop threshold (p_min)
 // calibrated from SM8850/SM8975 real-device sweeps:
 //   - Qwen4 DFlash2: n_max=5 on Q2_K, n_max=3 on Q3_K/Q4_K; narrow initial window
@@ -226,8 +219,9 @@ inline int resolve_spec_ddtree_max_rows(int cfg_rows, int draft_n_max) {
 // Chunk paging requires all three MoE expert tensor families to share one HTP buffer
 // type (src/llama-moe-slot.cpp); dual-HTP layer splitting (e.g. SM8750 HTP0+HTP1)
 // splits layers across two buffer types and must fall back to standard dynamic window.
-inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp) {
-    return arch_supports_elastic && n_htp <= 1;
+// Low-VMEM sessions use the same unpaged geometry as the budget solver.
+inline bool supports_chunk_paging(bool arch_supports_elastic, int n_htp, bool low_vmem = false) {
+    return arch_supports_elastic && !low_vmem && n_htp <= 1;
 }
 
 // Shared zero-evict Prefill/Decode expert pool (Design A+, LLAMA_MOE_SHARED_PF_DEC_POOL=1)
@@ -238,8 +232,7 @@ inline bool supports_shared_pf_dec_pool(
         bool baseless_pool,
         bool arch_supports_elastic,
         int  n_htp) {
-    return chunk_paging && !low_vmem && !baseless_pool &&
-           supports_chunk_paging(arch_supports_elastic, n_htp);
+    return chunk_paging && !baseless_pool && supports_chunk_paging(arch_supports_elastic, n_htp, low_vmem);
 }
 
 // Deterministically select the best speculative draft filename from a directory

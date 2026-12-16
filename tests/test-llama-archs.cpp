@@ -220,7 +220,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, n_ff);
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(2));
-        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(1));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(arch == LLM_ARCH_QWEN3MOE ? 2 : 1));
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
         ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,         uint32_t(2)); // sigmoid
         ms.add_kv(LLM_KV_EXPERT_GROUP_SCALE,         1.0f);
@@ -606,6 +606,16 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {},
                                 LLAMA_SPLIT_MODE_LAYER, encode, target.second.get());
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_QWEN3MOE) {
+                            // Reducing Top-K must also reduce the number of views in the FFN sum.
+                            auto * ctx = model_and_ctx_cpu.second.get();
+                            llama_memory_clear(llama_get_memory(ctx), true);
+                            llama_set_n_expert_used(ctx, 1);
+                            const auto reduced = get_logits(model_and_ctx_cpu.first.get(), ctx, {tokens[0]}, false);
+                            GGML_ASSERT(llama_n_expert_used(ctx) == 1 && !reduced.empty() && std::isfinite(reduced[0]));
+                            llama_set_n_expert_used(ctx, 0);
+                            GGML_ASSERT(llama_n_expert_used(ctx) == 2);
+                        }
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llm_arch_supports_sm_tensor(arch)) {
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, dc.devs,

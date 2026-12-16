@@ -285,6 +285,8 @@ public:
         uint64_t demand_scopes   = 0;
         uint64_t prefetch_waits  = 0;
         uint64_t prefetch_passed = 0;
+        uint64_t prefetch_limited = 0;
+        size_t prefetch_bytes = 0, peak_prefetch_bytes = 0;
     };
 
     class demand_scope {
@@ -313,6 +315,45 @@ public:
             }
         }
     };
+
+    // Only actual, concurrent speculative reads hold this lease. A rejected
+    // read is left for demand; no worker waits while owning an expert slot.
+    class prefetch_scope {
+        friend class demand_priority_gate;
+        demand_priority_gate * gate_ = nullptr;
+        size_t bytes_ = 0;
+        prefetch_scope(demand_priority_gate & gate, size_t bytes) noexcept : gate_(&gate), bytes_(bytes) {}
+    public:
+        prefetch_scope() = default;
+        prefetch_scope(const prefetch_scope &) = delete;
+        prefetch_scope & operator=(const prefetch_scope &) = delete;
+        prefetch_scope(prefetch_scope && other) noexcept
+            : gate_(std::exchange(other.gate_, nullptr)), bytes_(other.bytes_) {}
+        prefetch_scope & operator=(prefetch_scope && other) noexcept {
+            if (this != &other) { reset(); gate_ = std::exchange(other.gate_, nullptr); bytes_ = other.bytes_; }
+            return *this;
+        }
+        ~prefetch_scope() { reset(); }
+        explicit operator bool() const noexcept { return gate_ != nullptr; }
+        void reset() noexcept {
+            if (gate_) std::exchange(gate_, nullptr)->prefetch_bytes_.fetch_sub(bytes_, std::memory_order_relaxed);
+        }
+    };
+
+    prefetch_scope try_acquire_prefetch(size_t bytes, size_t limit) noexcept {
+        if (!bytes || !limit || closed_.load(std::memory_order_acquire)) return {};
+        size_t active = prefetch_bytes_.load(std::memory_order_relaxed);
+        do {
+            if (bytes > limit || active > limit - bytes) {
+                prefetch_limited_.fetch_add(1, std::memory_order_relaxed);
+                return {};
+            }
+        } while (!prefetch_bytes_.compare_exchange_weak(active, active + bytes, std::memory_order_relaxed));
+        size_t peak = peak_prefetch_bytes_.load(std::memory_order_relaxed);
+        while (peak < active + bytes && !peak_prefetch_bytes_.compare_exchange_weak(
+                peak, active + bytes, std::memory_order_relaxed)) {}
+        return prefetch_scope(*this, bytes);
+    }
 
     demand_priority_gate() = default;
     demand_priority_gate(const demand_priority_gate &) = delete;
@@ -364,6 +405,9 @@ public:
         s.demand_scopes   = demand_scopes_.load(std::memory_order_relaxed);
         s.prefetch_waits  = prefetch_waits_.load(std::memory_order_relaxed);
         s.prefetch_passed = prefetch_passed_.load(std::memory_order_relaxed);
+        s.prefetch_limited = prefetch_limited_.load(std::memory_order_relaxed);
+        s.prefetch_bytes = prefetch_bytes_.load(std::memory_order_relaxed);
+        s.peak_prefetch_bytes = peak_prefetch_bytes_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -387,6 +431,8 @@ private:
     std::atomic<uint64_t> demand_scopes_{0};
     std::atomic<uint64_t> prefetch_waits_{0};
     std::atomic<uint64_t> prefetch_passed_{0};
+    std::atomic<size_t> prefetch_bytes_{0}, peak_prefetch_bytes_{0};
+    std::atomic<uint64_t> prefetch_limited_{0};
     std::mutex              mtx_;
     std::condition_variable cv_;
 };

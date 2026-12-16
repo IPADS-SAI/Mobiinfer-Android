@@ -525,12 +525,12 @@ static void test_model_config_isolation() {
     const bool builtin_is_custom = load(defaults, true);
     assert(!builtin_is_custom);
     expect("512", kExpectedQwen4LayerWindows);
-    minicpm47::reset_vision_layer_windows(builtin_is_custom);
+    load(defaults, false);
     expect("512", nullptr);
     const bool overridden = load(custom, true);
     assert(overridden);
     expect("256", "0:180,39:140");
-    minicpm47::reset_vision_layer_windows(overridden);
+    load(custom, false);
     expect("256", "0:180,39:140");
     const bool explicit_uniform = load(uniform, true);
     assert(!explicit_uniform);
@@ -794,6 +794,7 @@ static void test_chunk_paging_htp_policy() {
     using minicpm47::supports_chunk_paging;
 
     assert(supports_chunk_paging(true, 1));
+    assert(!supports_chunk_paging(true, 1, true));
     assert(supports_chunk_paging(true, 0));
     assert(!supports_chunk_paging(true, 2));
     assert(!supports_chunk_paging(false, 1));

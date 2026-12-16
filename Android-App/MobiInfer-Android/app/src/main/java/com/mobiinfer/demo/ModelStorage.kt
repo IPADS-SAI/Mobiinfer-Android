@@ -6,7 +6,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.Collections
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -37,6 +36,39 @@ object ModelStorage {
 
     fun modelPath(context: Context, model: ModelInfo): String =
         File(modelDirFor(context, model), model.ggufFileName).absolutePath
+
+    private fun privateStem(raw: String): String =
+        raw.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "_" }
+
+    internal fun trustedPackageFile(context: Context, model: ModelInfo): File =
+        File(File(context.filesDir, MoeProfile.TRUST_DIR), "${privateStem(model.effectiveDirName)}.json")
+
+    internal fun profileFile(context: Context, model: ModelInfo): File =
+        File(File(context.filesDir, MoeProfile.PROFILE_DIR), "${privateStem(model.id)}.json")
+
+    internal fun invalidateTrustedPackage(context: Context, model: ModelInfo) {
+        try {
+            MoeProfile.invalidateTrust(trustedPackageFile(context, model))
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot clear prior package identity for ${model.id}", e)
+        }
+    }
+
+    internal fun recordTrustedPackage(
+        context: Context,
+        model: ModelInfo,
+        manifestName: String,
+        manifestEntries: List<Pair<String, String>>,
+        extraEntries: List<Pair<String, String>> = emptyList(),
+    ): Boolean = try {
+        MoeProfile.recordTrust(
+            trustedPackageFile(context, model), File(modelDirFor(context, model)),
+            model, manifestName, manifestEntries, extraEntries,
+        )
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed to record trusted package for ${model.id}: ${e.message}")
+        false
+    }
 
     fun mmprojPath(context: Context, model: ModelInfo): String? {
         val mmproj = model.mmprojFileName ?: return null
@@ -273,7 +305,7 @@ object ModelStorage {
 
     internal fun computeMd5(file: File): String = computeDigest(file, "MD5")
 
-    private fun cachedSha256(file: File): String? {
+    internal fun cachedSha256(file: File): String? {
         val key = file.absolutePath
         val lock = fileSha256Locks.computeIfAbsent(key) { Any() }
         synchronized(lock) {
@@ -312,12 +344,11 @@ object ModelStorage {
         hasExpertsManifestUpdate(context, model) || hasDraftUpdate(context, model)
 
     internal fun missingExpertFile(context: Context, model: ModelInfo): File? {
-        model.missingRequiredDraftFile(File(modelDirFor(context, model)))?.let { return it }
+        val root = File(modelDirFor(context, model))
+        model.missingRequiredDraftFile(root)?.let { return it }
         val name = model.expertsDirectory ?: return null
-        val dir = File(modelDirFor(context, model), name)
-        return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
-            File(dir, "layer_%03d.bin".format(Locale.ROOT, it))
-        }).firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }
+        val paths = MoeProfile.expertPaths(root, model) ?: return File(root, "$name/manifest.json")
+        return MoeProfile.missingFile(root, paths)
     }
 
     private val LEGACY_FILE_RENAMES: Map<String, List<Pair<String, String>>> = mapOf(

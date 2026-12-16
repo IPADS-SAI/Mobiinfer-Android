@@ -2,14 +2,18 @@
 
 #include "ggml.h"
 #include "llama-moe-config.h"
+#include "llama-moe-route.h"
+#include "llama-moe-step.h"
 
 #include <memory>
 #include <vector>
 
 struct llama_model;
+struct llama_moe_routed_views;
 
 namespace llama_moe {
 struct lookahead_momentum_state;
+struct moe_layer_execution;
 }
 
 class llama_moe_slot_runtime {
@@ -20,16 +24,19 @@ public:
     static int normalize_prefetch_depth(int bank, int requested) {
         return llama_moe::config::normalize_prefetch_depth(bank, requested);
     }
-    explicit llama_moe_slot_runtime(const llama_model & model);
+    llama_moe_slot_runtime(const llama_model & model, uint32_t max_rows);
     ~llama_moe_slot_runtime();
 
     bool uses_layer(int layer) const;
+    const llama_moe::moe_layer_execution * layer_execution(int layer) const;
+    llama_moe_routed_views routed_views(int layer, bool use_decode) const;
+    const char * original_weight_name(const ggml_tensor * view) const;
+    const llama_moe::route::lookahead_targets & lookahead_targets(int layer) const;
     bool lookahead_prefetch_enabled() const;
     bool lookahead_momentum_enabled() const;
     bool prefill_prefetch_enabled() const;
     bool prefill_split_overlap_enabled() const;
     bool decode_split_overlap_enabled(int layer, int n_rows) const;
-    bool prefill_cache_warmed() const;
     void prefetch_first_layer(int n_rows);
     void begin_ubatch(const int32_t * tokens, const int32_t * pos, int32_t n_tokens,
                       bool single_seq = true, int32_t seq_id = 0);
@@ -73,7 +80,19 @@ public:
     /// Stage-2 decode-step lifecycle hooks around graph compute.
     bool begin_stage2_step(int n_rows);
     void end_stage2_step(bool ok);
-    void commit_stage2_transitions();
+
+    /// Unified step transaction boundary shared with llama_context.
+    /// begin_graph_step registers one submitted graph (returns true when the
+    /// existing Stage-2 immediate-sync path is active). capture_step_state moves
+    /// uncommitted history into the step after compute. finish_graph_step is the
+    /// single settlement point: it commits adaptive/Stage-2 transitions only
+    /// on success and otherwise discards staged work and invalidates mappings
+    /// whose consumers could not be drained safely.
+    bool begin_graph_step(uint64_t epoch, int n_rows);
+    void capture_step_state(llama_moe::step_runtime_state & out);
+    bool finish_graph_step(uint64_t epoch, bool success,
+                           llama_moe::step_runtime_state & captured);
+    uint64_t required_io_error_count() const;
     /// Single-point Stage-2 DSP int16 slot-table invalidation & publish helpers
     /// (for external prefetchers such as Draft-window async expert prefetch).
     /// Pass `layer < 0` to mark all Stage-2 layers dirty.
@@ -91,6 +110,8 @@ public:
     bool decode_in_flight() const;
     size_t pool_bytes() const;
     int64_t total_unique() const;
+    // Historical name: completed expert reads, including bank and prefetch.
+    // Demand query misses are reported separately by total_demand_miss().
     int64_t total_miss() const;
     int64_t total_demand_miss() const;
     int64_t total_wait_ns() const;
@@ -101,20 +122,15 @@ public:
     // 0 = off (no next-layer predict / prefetch). 1..16 = predicted experts per layer.
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);
-    void set_lookahead_pred(ggml_tensor * pred_ids);
+    void set_lookahead_pred(int layer, ggml_tensor * pred_ids, const llama_moe::route::prediction_blocks & blocks);
+    int prefill_target(int layer) const;
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
-        int layer, bool deferred);
-    // Backward-compatible overloads used by the pre-A2 call sites. The merged
-    // tree keeps the branch's deferred list implementation; `deferred` is
-    // accepted for API compatibility and ignored here.
-    ggml_tensor * build_slot_ids_tensor(
-        ggml_context * ctx,
-        ggml_tensor * expert_ids,
-        int layer);
+        int layer, bool deferred = false);
     void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
-                 bool deferred, const ggml_tensor * lookahead_pred = nullptr);
+                 bool deferred, const ggml_tensor * lookahead_pred = nullptr,
+                 const llama_moe::route::prediction_blocks & blocks = {});
     void process(int layer, const ggml_tensor * expert_ids, ggml_tensor * slot_ids,
                  const ggml_tensor * lookahead_pred = nullptr);
 
@@ -140,6 +156,7 @@ public:
         int64_t writeids;   // write_i32_ids：把 slot_ids 写回计算后端
         int64_t miss;       // 本次前向真正 miss 的 (行, 专家) 次数（各层累计）
         int64_t bytes;      // 本次前向真正读到的字节（各层累计）
+        uint64_t l0_updates; // 已成功结算并写入首层预测表的 token 数
         int64_t unique;     // 本次前向各层专家**并集**大小之和（= 实际要做的 matvec 次数）
     };
     counters counters_snapshot() const;
@@ -158,7 +175,8 @@ public:
     ggml_tensor * build_decode_phase_b(ggml_context * ctx, ggml_tensor * ids_a,
                                        ggml_tensor * dep, int layer);
     void process_decode_phase_a(int layer, const ggml_tensor * expert_ids, ggml_tensor * ids_a,
-                                const ggml_tensor * lookahead_pred = nullptr);
+                                const ggml_tensor * lookahead_pred = nullptr,
+                                const llama_moe::route::prediction_blocks & blocks = {});
     void process_decode_phase_b(int layer, ggml_tensor * ids_b);
     /// 末尾保留多少个位置用于「延后读取」。0 = 关闭 A2。
     int  matmul_split() const;
@@ -181,9 +199,6 @@ public:
             llama_moe::config::default_prefill_prefetch_all_rows;
     static int parse_prefill_prefetch_all_rows(const char * env_value) {
         return llama_moe::config::parse_prefill_prefetch_all_rows(env_value);
-    }
-    static int prefill_prefetch_all_rows_threshold() {
-        return llama_moe::config::prefill_prefetch_all_rows_threshold();
     }
     static bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
         return llama_moe::config::should_prefill_prefetch_all(n_rows, threshold);

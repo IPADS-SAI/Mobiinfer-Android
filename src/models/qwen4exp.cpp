@@ -261,17 +261,28 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags);
         }
 
-        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        if (!moe_slot_bank_enabled() || mtp_only || is_mtp) {
+        const auto * moe_layer = moe_layer_info(il);
+        const bool routed = !moe_layer || moe_layer->ffn == llama_moe::moe_layer_ffn::MOE_LAYER_FFN_ROUTED;
+        const bool shared = !moe_layer || moe_layer->has_shared;
+        if (routed && (!moe_layer || moe_layer->has_router)) {
+            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), { n_embd, n_expert }, flags);
+        }
+        if (routed && (!moe_slot_bank_enabled() || mtp_only || is_mtp)) {
             const int expert_flags = (flags & TENSOR_SKIP) ? (flags | TENSOR_NOT_REQUIRED) : flags;
             layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, expert_flags);
-            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, expert_flags);
+            if (!moe_layer || moe_layer->has_gate) {
+                create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, expert_flags);
+            } else {
+                layer.ffn_up_exps = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "weight", il), { n_embd, n_ff_exp, n_expert }, expert_flags);
+            }
         }
 
-        layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
-        layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
-        layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
-        layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
+        if (shared) {
+            layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+            layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
+            layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
+            layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
+        }
     }
 
     if (!mtp_only && moe_slot_bank_enabled()) {
@@ -550,7 +561,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 &inject, il);
 
         ggml_tensor * router_logits = build_expert_lookahead(model, cur, il, n_main, model.layers[il].ffn_gate_inp);
-        cur = build_layer_ffn(cur, il, router_logits);
+        cur = build_moe_ffn_with_shared(model, cur, il, router_logits);
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, inject, il);
@@ -661,7 +672,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cur = build_hc_mix(res_hc,
             layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
             layer.hc_ffn_inject, layer.hc_ffn_down_inject, &inject, il);
-    cur    = build_layer_ffn(cur, il);
+    cur    = build_moe_ffn_with_shared(model, cur, il);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
     // the next draft step reads this residual as its h
@@ -1395,73 +1406,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(cur, "linear_attn_out", il);
 
     cur = ggml_reshape_2d(ctx0, cur, n_embd, n_seq_tokens * n_seqs);
-
-    return cur;
-}
-
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * router_logits) {
-    GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
-
-    const auto & L = model.layers[il];
-    const bool use_dec_window = use_moe_decode_window(cur);
-    ggml_tensor * p_up   = use_dec_window && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
-    ggml_tensor * p_gate = use_dec_window && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
-    ggml_tensor * p_down = use_dec_window && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
-    ggml_tensor * p_gu   = use_dec_window && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
-
-    // Schedule shared expert before build_moe_ffn so its compute overlaps with
-    // Layer L MoE prefill prefetch AND its gate+add sits right after ffn_moe_out
-    // for HTP WSUM_SHEXP fusion (eliminates ffn_moe_out DDR round-trip).
-    ggml_tensor * ffn_shexp   = nullptr;
-    ggml_tensor * shared_gate = nullptr;
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-        ggml_build_forward_expand(gf, ffn_shexp);
-        ggml_build_forward_expand(gf, shared_gate);
-    }
-
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
-            p_up,
-            p_gate,
-            p_down,
-            nullptr,
-            n_expert, n_expert_used,
-            LLM_FFN_SILU, true,
-            hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            router_logits, p_gu,
-            model.layers[il].ffn_up_exps_s,
-            model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s);
-    cb(moe_out, "ffn_moe_out", il);
-
-    // shared experts, as in the Qwen3Next reference
-    if (ffn_shexp != nullptr) {
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
-
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cb(cur, "ffn_out", il);
-    } else {
-        cur = moe_out;
-    }
 
     return cur;
 }

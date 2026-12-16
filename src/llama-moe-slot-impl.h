@@ -39,6 +39,7 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-moe-bindings.h"
 #include "llama-moe-experts.h"
 
 #include <algorithm>
@@ -59,6 +60,7 @@
 #include <memory>
 #include <new>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -99,7 +101,6 @@ moe_slab_bind_sparse_fn moe_slab_bind_sparse_proc(ggml_tensor * t);
 bool   moe_mark_compact_if_needed(ggml_backend_buffer_type_t buft, ggml_tensor * t, bool compact_q3k);
 void   moe_unmark_compact(ggml_backend_buffer_type_t buft, ggml_tensor * t);
 void   moe_unmark_compact_all(ggml_backend_buffer_type_t buft, const std::vector<ggml_tensor *> & tensors);
-size_t moe_packed_slot_bytes(ggml_backend_buffer_type_t buft, const ggml_tensor * src, bool compact_q3k);
 
 #if defined(__linux__)
 bool k8_backtrace_enabled();
@@ -113,10 +114,7 @@ evict_override parse_evict_spec(const char * v, const char * what);
 evict_override evict_policy_from_cfg(const llama_moe_env_config & cfg);
 std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_moe_env_config & cfg);
 
-extern std::atomic<bool> g_o_direct_ok;
-
-void moe_set_io_demand_priority(bool enabled);
-void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice);
+void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice, bool demand_prio = false);
 
 // Optional persistent helpers avoid pthread creation for every MoE layer.
 // Each caller owns a pool; prefetch never competes with main-path jobs here.
@@ -130,6 +128,7 @@ class moe_io_pool {
     int max_threads_cap = 0;
     int io_threads_cfg = 4;
     bool enabled_cfg = true;
+    bool demand_priority = true;
     bool pin_non_prime_cfg = false;
     int io_nice_cfg = 0;
     bool quit = false;
@@ -144,12 +143,10 @@ class moe_io_pool {
     bool ensure_threads() {
         if (!threads.empty()) return true;
         const int cap = max_threads_cap > 0 ? std::min(max_threads_cap, io_threads_cfg) : io_threads_cfg;
-        const bool pin = pin_non_prime_cfg;
-        const int nice = io_nice_cfg;
         try {
             for (int id = 0; id < cap; ++id) {
-                threads.emplace_back([this, id, pin, nice]() {
-                    moe_configure_io_worker_thread("moe-io", pin, nice);
+                threads.emplace_back([this, id]() {
+                    moe_configure_io_worker_thread("moe-io", pin_non_prime_cfg, io_nice_cfg, demand_priority);
                     uint64_t seen = 0;
                     std::unique_lock<std::mutex> lock(mutex);
                     for (;;) {
@@ -173,6 +170,7 @@ public:
     void configure(const llama_moe_env_config & env) {
         io_threads_cfg    = env.io_threads;
         enabled_cfg       = env.io_pool;
+        demand_priority   = env.io_demand_priority;
         pin_non_prime_cfg = env.pin_non_prime;
         io_nice_cfg       = env.io_nice;
     }
@@ -554,7 +552,6 @@ using fixedva_unreserve_fn = bool (*)(ggml_backend_buffer_t, uint64_t, uint64_t)
 using fixedva_set_fn       = bool (*)(ggml_backend_buffer_t, uint64_t);
 using fixedva_premap_fn    = bool (*)(ggml_backend_buffer_t);
 using fixedva_hapmap_fn    = bool (*)(ggml_backend_buffer_t);
-using fixedva_mapsize_fn   = uint64_t (*)(ggml_backend_buffer_t);
 /// task-44: 撤销 fixed VA 的 DSP HAP 映射 + host fastrpc_munmap，**保留 reservation**。
 /// 必须在释放 fixed arena（buffer free / window_arenas[g].reset()）之前调用，
 /// 否则 reserved VA 上残留旧 HAP 映射，restore 用新 fd remap 同一 VA 会
@@ -570,7 +567,6 @@ struct fixedva_procs {
     fixedva_set_fn       set       = nullptr;
     fixedva_premap_fn    premap    = nullptr;
     fixedva_hapmap_fn    hapmap    = nullptr;
-    fixedva_mapsize_fn   map_size  = nullptr;
     fixedva_unmap_fn     unmap     = nullptr;
     extended_unmap_fn    ext_unmap = nullptr;
     fixedva_premap_fn    ext_prepare = nullptr;
@@ -593,6 +589,7 @@ struct lookahead_expert_prefetch {
     };
     bool timing_enabled = false;
     bool trace_enabled = false;
+    bool cancel_stale = true;
     std::vector<layer_timing> timings; // protected by mtx until worker is joined
 
     struct hit {
@@ -666,7 +663,7 @@ struct lookahead_expert_prefetch {
 
     /// 读一个专家。(layer, expert, slot, to_window)：to_window=true 表示写进目标层窗口，
     /// 此时 slot 无意义；false 表示写进乒乓区里的 slot 格。
-    std::function<read_result(int, int, int, bool, llama_moe::slot_manager::ticket)> read_fn;
+    std::function<read_result(const task &)> read_fn;
     /// R4a：一次读**同一层同一 epoch** 的一整批专家。只有 merge_prefetch_mode()!=0
     /// 时 worker 才会把 queue 里同层同 epoch 的 task 收成一批交给它；mode=0 时
     /// 永远走上面的 read_fn（逐专家，读顺序也不变）。
@@ -703,7 +700,6 @@ struct lookahead_expert_prefetch {
     std::atomic<uint64_t> n_used_from_pf{0};  // 主路径用到的专家里，落在**预读区**的次数
                                               // （用完不保留，本层结束就被重填冲掉）
     std::atomic<uint64_t> n_evict_total{0};   // 淘汰总次数
-    std::atomic<uint64_t> n_pred_bytes{0};    // worker 实际读进去的字节
     bool ready = false;
     moe_io_pool io_pool;
     bool pin_non_prime_cfg = false;
@@ -713,7 +709,7 @@ struct lookahead_expert_prefetch {
 
     void init(int32_t slots, int32_t experts, int32_t last_moe,
               const llama_moe_env_config & env,
-              std::function<read_result(int, int, int, bool, llama_moe::slot_manager::ticket)> fn, moe_handoff_trace * trace_sink);
+              std::function<read_result(const task &)> fn, moe_handoff_trace * trace_sink);
 
     void set_depth(int32_t want);
 
@@ -794,6 +790,7 @@ struct lookahead_expert_prefetch {
     /// MERGE_PREFETCH=0 的单专家旧路径。原样保留读顺序 / 计数 / trace，
     /// 不引入任何 batch 分配，保证默认行为（含热路径开销）不变。
     void run_single(const task & t);
+    void finish_task(const task & t, read_result result, bool failed, int64_t start_ns);
 
     /// 常驻读线程：从 FIFO 取一个 (层, 专家)，读进目标层窗口并发布。
     /// 并发度由线程数决定（默认 = LLAMA_MOE_IO_THREADS），不再是「每 job 现开 n 个线程」。
@@ -833,9 +830,8 @@ struct moe_window_arena {
     int    width = 0;
     int    prefetch = 0;
 
-    /// P1b: 两阶段发布用。create(publish=false) 只建张量/分配 buffer，不改
-    /// model->.dec；全部成功后调用 publish_dec_pointers() 才切换，保证局部
-    /// resize 分配失败时旧窗口的指针/缓存原样保留。
+    /// P1b: 两阶段发布用。create() 从不改已发布的上下文视图；全部成功后由 runtime
+    /// 统一发布，失败时旧窗口的指针/缓存原样保留。
     struct dec_entry {
         size_t        il = 0;
         int           fam = 0;
@@ -854,8 +850,6 @@ struct moe_window_arena {
     std::vector<k8_entry> k8_entries;
     bool k8_view = false;
 
-    void publish_dec_pointers(const llama_model & model) const;
-
     moe_window_arena() = default;
     moe_window_arena(const moe_window_arena &) = delete;
     moe_window_arena & operator=(const moe_window_arena &) = delete;
@@ -867,7 +861,7 @@ struct moe_window_arena {
     static std::unique_ptr<moe_window_arena> create(
             const llama_model & model, const llama_moe_env_config & env,
             const std::vector<int32_t> & widths, int prefetch,
-            size_t il_begin = 0, size_t il_end = (size_t) -1, bool publish = true,
+            size_t il_begin = 0, size_t il_end = (size_t) -1,
             bool is_resize = false, const std::vector<char> * split_layers = nullptr,
             bool chunk_paging = false, int32_t chunk_slots = 0,
             int32_t paging_base_chunks = 1);
@@ -885,11 +879,18 @@ struct llama_moe_slot_runtime::impl {
     using lookahead_expert_prefetch = llama_moe_detail::lookahead_expert_prefetch;
     using moe_window_arena = llama_moe_detail::moe_window_arena;
     using q4_self_io = llama_moe_detail::q4_self_io;
-    // Per-instance snapshot of all LLAMA_MOE_* environment variables (parsed once at ctor).
-    llama_moe_env_config env = llama_moe_env_config::from_env();
-    bool moe_o_direct() const {
-        return llama_moe_detail::g_o_direct_ok.load(std::memory_order_relaxed) && env.o_direct_mode == 1;
-    }
+    using moe_context_lease = llama_moe_detail::moe_context_lease;
+    using moe_dynamic_dec_bindings = llama_moe_detail::moe_dynamic_dec_bindings;
+    // Declared first so the context claims are released only after all other
+    // members (workers, caches, arenas) have been destroyed.
+    moe_context_lease lease;
+    moe_dynamic_dec_bindings dec_bindings;
+    // One model load supplies the loader, graph and every slot context.
+    const llama_moe_env_config & env;
+    bool direct_enabled = false;
+    // The file and target mapping can change between model loads.
+    std::atomic<int> direct_target_state{0}; // untested, zero-copy, bounce
+    bool moe_o_direct() const { return direct_enabled; }
     bool slot_manager_enabled() const {
         return env.expert_ready;
     }
@@ -1123,6 +1124,15 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<uint64_t> stage2_dsp_hits{0};
     std::atomic<uint64_t> stage2_dsp_misses{0};
 
+    // Step transaction state shared with llama_context. Cumulative counters
+    // let the context snapshot per-submission deltas without clearing them.
+    uint64_t active_step_epoch = 0;
+    int32_t  step_layers = 0;
+    std::atomic<uint64_t> required_io_errors{0};
+    void compute_partial_residency(uint32_t & num, uint32_t & den) const;
+    void commit_step_transitions(const llama_moe::step_runtime_state & snap);
+    void discard_failed_step(const llama_moe::step_runtime_state & snap);
+
     // Adaptive lookahead depth controller & per-step telemetry (main thread except atomic eff_depth).
     llama_moe::adaptive_lookahead_controller adaptive_lookahead;
     std::atomic<int32_t> adaptive_eff_depth{0};
@@ -1190,19 +1200,6 @@ struct llama_moe_slot_runtime::impl {
         ggml_tensor * chunk_routes = nullptr;
     };
 
-    // 一次读取要用的「打包视图」：prefill 和 decode 各有自己的一套张量与文件布局。
-    // 抽出来是为了让 read_expert_directv 能按阶段选，不用复制读取逻辑。
-    struct pack_view {
-        const std::vector<binding> * bindings = nullptr;
-        const std::vector<size_t>  * order    = nullptr;
-        size_t base = 0;
-        size_t stride = 0;
-        std::string path;
-        bool ok = false;
-
-        bool valid() const { return ok && bindings && order; }
-    };
-
     struct pending_install {
         int32_t expert = -1;
         int32_t slot = -1;
@@ -1243,8 +1240,8 @@ struct llama_moe_slot_runtime::impl {
     };
 
     struct layer_state {
+        llama_moe::route::lookahead_targets targets;
         bool enabled = false;
-        bool pack_ok = false;
         /// P2 实验：该层被整组释放（无窗口、走 bank 回退）。仅 slab 实验使用。
         bool slab_released = false;
         int32_t window_start = 0;   // 本层 decode 窗口的起始 slot（0 表示未启用窗口）
@@ -1325,16 +1322,17 @@ struct llama_moe_slot_runtime::impl {
         tiled_span tiled;
         mutable std::atomic<int> tiled_fd{-1};
 
-        // decode 专用的一套（每层独立窗口，ne[2] = c）。prefill 用上面那套。
-        bool dec_pack_ok = false;
-        size_t dec_pack_base = 0;
-        size_t dec_pack_stride = 0;
-        std::string dec_pack_path;
+        // Decode binds different destinations for the same source record.
         std::vector<binding> dec_bindings;
-        std::vector<size_t> dec_pack_order;
-        std::vector<int> dec_bind_fams; // binding index -> family
-        tiled_span dec_tiled;
-        mutable std::atomic<int> dec_tiled_fd{-1};
+        std::vector<int> bind_fams; // binding index -> family
+
+        const std::vector<binding> & io_bindings(bool window) const {
+            const auto & dst = window ? dec_bindings : bindings;
+            if (dst.empty() || dst.size() != pack_order.size()) {
+                throw std::runtime_error("read into an unbound MoE destination");
+            }
+            return dst;
+        }
 
         /// 预读成功发布进本窗口的次数（诊断用；与 n_hits 的区别是后者统计的是
         /// 主路径命中，这里统计 worker 的产出）。
@@ -1417,6 +1415,7 @@ struct llama_moe_slot_runtime::impl {
         llama_moe_slot_runtime * runtime = nullptr;
         int layer = -1;
         bool deferred = false;
+        llama_moe::route::prediction_blocks blocks;
     };
 
     moe_io_pool io_pool;
@@ -1618,6 +1617,7 @@ struct llama_moe_slot_runtime::impl {
     int32_t  shrunk_pf_cap = 8;
     bool     spec_demote_enabled = false;
     explicit impl(const llama_model & model);
+    llama_moe_routed_views routed_views(size_t il, bool use_decode) const;
 
     bool managers_active() const {
         return first_moe_layer >= 0 && layers[(size_t) first_moe_layer].manager != nullptr;
@@ -1625,12 +1625,33 @@ struct llama_moe_slot_runtime::impl {
     void map_k8_bases(moe_window_arena & arena);
     bool k8_view_live(size_t il);
     std::vector<ggml_tensor *> * k8_peers_live(size_t il, int fam);
-    bool bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
-                                std::string & fail);
+    struct staged_layer {
+        llama_moe_routed_views views;
+        std::vector<binding> bindings;
+        std::unique_ptr<llama_moe::slot_manager> manager;
+        std::vector<int32_t> slot_to_expert;
+        std::vector<uint64_t> slot_age;
+        std::vector<llama_moe::slot_manager::result> requests;
+
+        void prepare(size_t capacity, size_t experts);
+        void publish(layer_state & state) noexcept;
+    };
+    bool bind_decode_layer_from(size_t il, const llama_moe_routed_views & views, int32_t expect_width,
+                                std::vector<binding> & out, std::string & fail);
+    using arena_set = std::map<int32_t, std::unique_ptr<moe_window_arena>>;
+    using staged_layers = std::map<size_t, staged_layer>;
+    staged_layers stage_window_layers(const arena_set & arenas, const std::vector<int32_t> & widths,
+                                     int32_t prefetch, resize_phase_acc * profile = nullptr);
+    void publish_pressure_layers(staged_layers & staged, arena_set & arenas,
+                                 const std::vector<int32_t> & widths, bool to_pool);
+    void sort_cold_windows(std::vector<int32_t> & candidates, bool groups);
     bool bind_decode_tensors(std::string & fail, const std::vector<char> * only = nullptr);
     void recompute_dec_overlaps_prefill();
-    void clear_model_dec_pointers();
-    int32_t compute_window_max_rows_for(const std::vector<int32_t> & widths, int32_t prefetch) const;
+    void publish_dec_pointers(const moe_window_arena & arena) noexcept;
+    void teardown_view_lifecycle() noexcept;
+    int32_t backed_capacity(int32_t width, int32_t reserve) const;
+    int32_t compute_window_max_rows_for(const std::vector<int32_t> & widths, int32_t reserve,
+                                        std::string * why = nullptr) const;
     void compute_window_max_rows();
     void cache_snapshot(std::string & occupied, std::string & widths) const;
     void log_resize_profile(const char * ev, const char * tag, resize_phase_acc & p) const;
@@ -1648,11 +1669,7 @@ struct llama_moe_slot_runtime::impl {
     void free_arenas();
     const char * first_arena_buft_name() const;
     size_t layer_window_bytes_per_slot(size_t il) const;
-    bool manager_budget_ok(const std::vector<char> & affected,
-                           const std::vector<int32_t> & target, int32_t staged_prefetch,
-                           std::string & why) const;
     void drop_layer_state_locked(size_t il);
-    void clear_layer_dec_pointers(size_t il);
     void drop_decode_window_locked(resize_phase_acc * prof = nullptr);
     bool resize_decode_window_layers(const std::vector<int32_t> & widths);
     void recompute_window_bytes();
@@ -1761,14 +1778,11 @@ struct llama_moe_slot_runtime::impl {
     int32_t fallback_width_profile = 0;
     int32_t fallback_width_env() const;
     bool pool_enabled() const;
-    static void arena_family_tensors(const moe_window_arena & a, ggml_tensor * ts[4]);
-    void set_layer_dec_pointers(size_t il, const moe_window_arena & a);
-    void rename_arena_for_layer(moe_window_arena & a, size_t il);
+    bool compatible_fallback(const moe_window_arena & arena, size_t il) const;
     size_t release_pool(size_t target_bytes);
     size_t restore_pool(size_t target_bytes = 0);
     size_t grow_pool_to(int32_t target);
-    void prealloc_pool_budget(int32_t budget_mb);
-    void prealloc_pool_generic(int32_t count);
+    size_t pool_budget_bytes = 0;
     size_t release_with_fallback(size_t target_bytes);
     size_t restore_from_fallback(size_t target_bytes = 0);
     int64_t reclaim_growth_pages(int count, bool experimental);
@@ -1895,13 +1909,7 @@ struct llama_moe_slot_runtime::impl {
     ~impl();
     void bind(layer_state & state, ggml_tensor * tensor, int32_t expect_slots,
               std::vector<binding> * out = nullptr);
-    tiled_span get_tiled_span(const std::vector<binding> & bindings, const std::vector<size_t> & order,
-                              const std::string & raw_path) const;
-
-    using pack_out = layer_state;
-    static void finalize_pack(std::vector<binding> & bindings, std::vector<size_t> & order,
-                              bool & ok, size_t & base, size_t & stride, std::string & path);
-    static void finalize_pack(layer_state & state);
+    void finalize_pack(layer_state & state) const;
     int fd_for(const std::string & path);
 
     /// O_DIRECT 版读：先读进 4096 对齐的 thread-local scratch，再 memcpy 给各 iovec。
@@ -2023,6 +2031,9 @@ struct llama_moe_slot_runtime::impl {
     void record_prefetch_projection(const llama_moe::prefetch_merge::stats & p);
     void project_prefetch_tasks(const std::vector<lookahead_expert_prefetch::task> & tasks);
     lookahead_expert_prefetch::read_result read_prefetch_one(const lookahead_expert_prefetch::task & t);
+    size_t max_expert_read_bytes() const;
+    llama_moe::demand_priority_gate::prefetch_scope reserve_prefetch_bytes(
+        const layer_state & state, size_t count = 1);
     std::vector<lookahead_expert_prefetch::read_result> install_prefetch_batch(
         const std::vector<lookahead_expert_prefetch::task> & tasks);
 
@@ -2204,6 +2215,7 @@ struct llama_moe_slot_runtime::impl {
         const moe_handoff_context & trace_context, moe_handoff_lock_scope & process_lock);
     inline void process_accumulate_pending_runs(const layer_state & state);
     void process_lookahead_predictions(int layer, layer_state & state,
+                                       const llama_moe::route::prediction_blocks & blocks,
                                        const ggml_tensor * lookahead_pred, int32_t eff_pf_depth,
                                        int32_t n_rows, const moe_handoff_context & trace_context);
     void process_record_and_log_layer(
@@ -2232,7 +2244,6 @@ struct llama_moe_slot_runtime::impl {
     int32_t n_expert;
     int32_t n_slots;
     int n_enabled = 0;
-    int n_pack_ok = 0;
     bool shared_bank = false;
     // 按层 decode 缓存：每层分到 [layer*W, (layer+1)*W) 一段私有 slot 窗口，
     // 窗口内 LRU 跨 token 保留。prefill 不用窗口（一层要用 100+ 专家，装不下 W），
@@ -2307,6 +2318,9 @@ struct llama_moe_slot_runtime::impl {
     std::mutex resize_mutex;
     /// 每层窗口的总宽度（c_il + K），下标 = layer index。见 layer_state::window_width。
     std::vector<int32_t> layer_width;
+    // Preserve the actual per-layer plan while pressure temporarily shrinks
+    // or releases groups. A successful explicit resize supersedes this plan.
+    std::vector<int32_t> slab_widths;
     /// 统一 LRU：预读与主路径共用**整个窗口**（不分区）。**默认开启**。
     ///
     /// 为什么分区反而慢（实测，每 24 步）：
@@ -2322,6 +2336,7 @@ struct llama_moe_slot_runtime::impl {
     bool evict_logged = false;
     std::atomic<bool> was_window{false};
     int protected_layer = -1;
+    uint64_t protected_epoch = 0;
     int last_moe_layer = -1;
     int first_moe_layer = -1;
     uint64_t graph_epoch = 0;
@@ -2359,18 +2374,27 @@ struct llama_moe_slot_runtime::impl {
     io_stats stats;
     moe_handoff_trace handoff_trace;
     std::atomic<uint64_t> manager_coalesced{0}, manager_promoted{0}, manager_joined{0}, manager_reused{0};
-    std::atomic<uint64_t> manager_reads{0}, manager_evicted{0}, manager_stale{0}, manager_failed{0};
-    std::atomic<uint64_t> manager_demand_reads{0}, manager_prefetch_reads{0}, manager_prewarm_reads{0}, manager_retry_reads{0};
+    struct managed_read_counter {
+        std::atomic<uint64_t> count{0}, bytes{0};
+
+        void add(const layer_state & state) {
+            count.fetch_add(1, std::memory_order_relaxed);
+            bytes.fetch_add(state.pack_bytes, std::memory_order_relaxed);
+        }
+    };
+    managed_read_counter demand_reads, prefetch_reads, prewarm_reads;
+    std::atomic<uint64_t> manager_retry_reads{0}, manager_evicted{0}, manager_stale{0}, manager_failed{0};
     std::atomic<uint64_t> manager_quota_skipped{0}, manager_capacity_skipped{0};
     // Must outlive lookahead workers, including constructor unwinding.
     std::unique_ptr<llama_moe::io_admission> io_budget;
     std::vector<llama_moe::io_admission::key> io_needed_snapshot;
     lookahead_expert_prefetch lookahead;
+    // Graph callbacks must retain their own immutable compact block layout.
+    // Stable per source, projection subset and graph phase, even on graph reuse.
+    std::map<std::tuple<int, uint8_t, bool>, map_userdata> prediction_maps;
     ggml_tensor * lookahead_pending = nullptr;
+    map_userdata * pending_map = nullptr;
 
-    std::unique_ptr<const llama_model, void (*)(const llama_model *)> shared_decode_owner{
-        nullptr, [](const llama_model * model) { model->release_moe_shared_bank(); }
-    };
     std::unique_ptr<llama_moe::shared_slot_cache> shared_decode_cache;
     bool shared_decode_active = false;
     bool warned_multi_row_shared = false;
@@ -2428,7 +2452,6 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<int64_t>  decode_split_wait_b_ns{0};
     std::atomic<int64_t>  decode_split_hidden_ns{0};
     bool decode_split_layer_enabled(int layer, int n_rows) const;
-    size_t layer_expert_bytes(const layer_state & st) const;
     void abort_decode_split_layer(int layer);
     void abort_all_decode_split();
     std::atomic<uint64_t> prefill_ram_hits{0};

@@ -1625,9 +1625,13 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                // Partial scatter leaves masked rows for the other prefill phase.
                 if (i02 < 0) {
                     GGML_ASSERT(dst->op_params[0] == 1);
+                    // SwiGLU and the next quantizer read every row. A fresh partial
+                    // result needs defined values, an in-place scatter keeps phase A.
+                    if (dst->view_src == NULL) {
+                        memset((char *) dst->data + iid1*nb2 + id*nb1, 0, ne0*nb0);
+                    }
                     continue;
                 }
                 assert(i02 < n_as);

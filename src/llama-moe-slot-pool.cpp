@@ -35,7 +35,7 @@ struct paging_mode_constraints {
     bool     has_fixedva_layers = false;
     int32_t  matmul_split = 0;
     bool     has_k8_split = false;
-    llm_arch arch = LLM_ARCH_UNKNOWN;
+    bool supports_paging = false;
 };
 
 struct paging_arena_layer_plan {
@@ -139,8 +139,8 @@ void validate_paging_mode(const paging_mode_constraints & c, const llama_moe_env
     if (const char * bad_slab = env.first_incompatible_slab_env()) {
         reject_chunk_paging(std::string("incompatible with ") + bad_slab);
     }
-    if (c.arch != LLM_ARCH_QWEN35MOE && c.arch != LLM_ARCH_QWEN4EXP) {
-        reject_chunk_paging("requires the qwen35moe/qwen4exp decode layout (3 split families)");
+    if (!c.supports_paging) {
+        reject_chunk_paging("requires a model with a supported three-family decode layout");
     }
 }
 
@@ -227,14 +227,16 @@ paging_arena_layer_plan validate_paging_arena_layer(size_t il,
             "per chunk (entries=%zu parts=%zu chunks=%d)",
             il, arena.k8_entries.size(), arena.parts.size(), (int) chunks));
     }
-    bool fam_seen[4] = { false, false, false, false };
+    uint8_t remaining = llama_moe::moe_expert_family_split;
     for (const auto & ke : arena.k8_entries) {
-        if (ke.fam <= 0 || ke.fam >= 4 || fam_seen[ke.fam]) {
+        const auto & roles = llama_moe::expert_families;
+        const uint8_t bit = size_t(ke.fam) < roles.size() ? roles[ke.fam].bit : 0;
+        if (!(remaining & bit)) {
             throw std::runtime_error(format(
                 "chunk-paging: layer %zu requires exactly families gate/up/down (fam=%d)",
                 il, ke.fam));
         }
-        fam_seen[ke.fam] = true;
+        remaining &= ~bit;
         if (!ke.view || !ke.view->buffer || ke.view->ne[2] != per) {
             throw std::runtime_error(format(
                 "chunk-paging: layer %zu family %d base chunk is not a %d-slot backing",
@@ -405,7 +407,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     // Select the qualified W80 + eight lookahead slots layout. Explicit
     // paging and legacy experiments keep their own configuration semantics.
     default_global = env.chunk_paging_raw.empty() && dynamic_window &&
-            (model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) && !env.htp_packed_dir.empty() &&
+            model.moe_paging_supported() && !env.htp_packed_dir.empty() &&
             decode_window == 80 && prefetch_slots == 8 && window_max_rows <= 8 &&
             model.hparams.n_expert_used <= 8 && ownership_group == 1 &&
             !has_k8_split() && fixedva_layers.empty() && !slot_manager_enabled() &&
@@ -421,6 +423,11 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     for (size_t il = 0; il < layers.size(); ++il) {
         if (!layers[il].enabled) {
             continue;
+        }
+        const auto * plan = model.moe_layer_execution((int) il);
+        if (explicit_paging && (!plan || !plan->paging)) {
+            reject_chunk_paging(format("layer %zu: %s", il,
+                plan ? plan->paging_reason() : "missing model execution plan"));
         }
         enabled_layers.push_back(paging_layer_input{
             il,
@@ -480,7 +487,7 @@ void llama_moe_slot_runtime::impl::chunk_paging_init_config() {
     mode.has_fixedva_layers = !fixedva_layers.empty();
     mode.matmul_split = matmul_split;
     mode.has_k8_split = has_k8_split();
-    mode.arch = model.arch;
+    mode.supports_paging = model.moe_paging_supported();
     validate_paging_mode(mode, env);
 
     // 批宽（P1）：paging v1 只服务单 token decode —— 因为每层**只有 chunk 0 常驻**，
@@ -1205,10 +1212,10 @@ void llama_moe_slot_runtime::impl::init_chunk_pool(int64_t pressure_reserve_kib)
             auto & st = layers[(size_t) il];
             auto & arena = *window_arenas[(size_t) il];
             const int32_t gid = chunk_pool_layer_group[(size_t) il];
-            if (st.dec_pack_order.size() != st.shared_pack_order.size())
+            if (st.pack_order.size() != st.shared_pack_order.size())
                 throw std::runtime_error("chunk-pool: missing packed family order");
             for (size_t i = 0; i < st.shared_pack_order.size(); ++i) {
-                const int fam = st.dec_bind_fams.at(st.dec_pack_order[i]);
+                const int fam = st.bind_fams.at(st.pack_order[i]);
                 const auto & entries = arena.k8_entries;
                 const auto entry = std::find_if(entries.begin(), entries.end(),
                         [&](const auto & e) { return e.fam == fam; });
@@ -1634,7 +1641,7 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
     {
         llama_moe::chunk_pager::rebalance_config rb_cfg;
         rb_cfg.enabled = !chunk_pool_share_slots &&
-                         llama_moe::env::flag("LLAMA_MOE_CHUNK_ONLINE_REBALANCE", true);
+                         env.chunk_online_rebalance;
         pager->set_rebalance_config(rb_cfg);
     }
 
@@ -2421,16 +2428,15 @@ bool llama_moe_slot_runtime::impl::expand_shared_binding(size_t il) {
             if (verify_slot_enabled()) {
                 struct iovec weights[3];
                 size_t packed_stride = 0;
-                GGML_ASSERT(st.dec_pack_order.size() == 3);
+                GGML_ASSERT(st.pack_order.size() == 3);
                 for (size_t i = 0; i < 3; ++i) {
                     const size_t f = st.shared_pack_order[i];
                     const size_t bytes = grp.slot_bytes[f];
                     weights[i] = {(char *) pc.tensors[f]->data + offset * bytes, bytes};
                     packed_stride += bytes;
                 }
-                const std::string path = env.htp_packed_dir + "/" +
-                        st.dec_pack_path.substr(st.dec_pack_path.find_last_of('/') + 1);
-                if (!verify_slot_bytes(path, (size_t) expert * packed_stride, weights, 3))
+                const auto pos = st.expert_to_pos.at((size_t) expert);
+                if (!verify_slot_bytes(st.tiled.path, (size_t) pos * packed_stride, weights, 3))
                     throw std::runtime_error("chunk-pool: migrated expert weight verification failed");
             }
         }
@@ -3621,10 +3627,10 @@ bool llama_moe_slot_runtime::impl::publish_pf_route_to_decode(layer_state & st, 
             return false;
         }
         const int fam_idx = (int) std::distance(st.dec_bindings.begin(), src);
-        if (fam_idx < 0 || (size_t) fam_idx >= st.dec_bind_fams.size()) {
+        if (fam_idx < 0 || (size_t) fam_idx >= st.bind_fams.size()) {
             return false;
         }
-        const int fam_id = st.dec_bind_fams[(size_t) fam_idx];
+        const int fam_id = st.bind_fams[(size_t) fam_idx];
         const std::vector<ggml_tensor *> * peers = nullptr;
         for (const auto & ke : arena.k8_entries) {
             if (ke.il == il && ke.fam == fam_id && ke.peers.size() == (size_t) k8_backings && ke.peers[0]) {
@@ -3781,8 +3787,8 @@ bool llama_moe_slot_runtime::impl::resolve_pf_delta_slot_locked(
                 [&](const binding & db) { return db.entry == b.entry; });
             if (dec_it == st.dec_bindings.end()) return false;
             const int fam_idx = (int) std::distance(st.dec_bindings.begin(), dec_it);
-            if (fam_idx < 0 || (size_t) fam_idx >= st.dec_bind_fams.size()) return false;
-            const int fam_id = st.dec_bind_fams[(size_t) fam_idx];
+            if (fam_idx < 0 || (size_t) fam_idx >= st.bind_fams.size()) return false;
+            const int fam_id = st.bind_fams[(size_t) fam_idx];
             ggml_tensor * t = nullptr;
             for (size_t k = 0; k < pc.tensors.size() && k < arena.k8_entries.size(); ++k) {
                 if (pc.tensors[k] && arena.k8_entries[k].fam == fam_id) {

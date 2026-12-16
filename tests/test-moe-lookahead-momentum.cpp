@@ -1,3 +1,7 @@
+// This executable uses assertions as test checks, including in Release.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "llama-moe-lookahead-momentum.h"
 #include "llama-moe-prefetch-schedule.h"
 
@@ -139,6 +143,9 @@ void test_momentum_linearity_and_gamma_tiers() {
     // Observe true logits at layer 1 and layer 2 for pos=0
     mom.observe_cur_logits(1, /*epoch=*/1, z_true_prev.data(), 1);
     mom.observe_cur_logits(2, /*epoch=*/1, z_true_prev.data(), 1);
+    llama_moe::step_history pending;
+    mom.capture_ubatch(pending);
+    mom.finish_ubatch(pending, true);
 
     // Step 2: pos = 1 -> hits delta_z[pos=0]
     int32_t pos1 = 1;
@@ -203,6 +210,9 @@ void test_speculative_partial_accept_rollback_and_horizons() {
     mom.predict_topk(2, /*kb=*/0, /*epoch=*/10, z_pred_kb0.data(), 6, K, ids_tmp.data(), 2 * K, K);
     mom.predict_topk(2, /*kb=*/1, /*epoch=*/10, z_pred_kb1.data(), 6, K, ids_tmp.data(), 2 * K, K);
     mom.observe_cur_logits(2, /*epoch=*/10, z_true_L2.data(), 6);
+    llama_moe::step_history pending;
+    mom.capture_ubatch(pending);
+    mom.finish_ubatch(pending, true);
 
     // Step 11: speculative partial accept k_acc = 2 (accepted 100, 101; rejected 102..105!)
     // Next verify batch rewinds to pos = [102, 103, 104, 105, 106, 107].
@@ -249,9 +259,100 @@ void test_speculative_partial_accept_rollback_and_horizons() {
 
     // Verify prefill (> max_rows) resets the ring cleanly
     mom.begin_ubatch(nullptr, 64, true, 0);
+    mom.capture_ubatch(pending);
+    mom.finish_ubatch(pending, true);
     int32_t pos_after_pf = 102;
     mom.begin_ubatch(&pos_after_pf, 1, true, 0);
     assert(!mom.predict_topk(2, /*kb=*/0, /*epoch=*/14, z_probe.data(), 1, K, ids_step2.data(), 2 * K, K));
+}
+
+// H1 is resident. Only H2 is projected into compact block zero. The target
+// has no outgoing edges, and its observation must survive only a successful step.
+void test_compact_horizon_and_cancel() {
+    llama_moe::lookahead_momentum_config cfg;
+    cfg.enabled = true;
+    cfg.max_horizons = 2;
+    cfg.gamma_gdn = 0.5f;
+    llama_moe::lookahead_residual_momentum mom;
+    mom.init(7, 2, {}, cfg);
+    const float predicted[] = {1, 0};
+    const float actual[] = {1, 10};
+    int32_t id = -1;
+    for (int32_t pos = 0; pos < 3; ++pos) {
+        mom.begin_ubatch(&pos, 1, true);
+        const bool h2 = mom.predict_topk(6, 0, pos + 1, predicted, 1, 1, &id, 1, 1, 1);
+        assert(h2 == (pos == 1) && id == (pos == 1 ? 1 : 0));
+        if (pos == 1) {
+            const bool h1 = mom.predict_topk(6, 0, 2, predicted, 1, 1, &id, 1, 1);
+            assert(!h1 && id == 0);
+        }
+        mom.observe_cur_logits(6, pos + 1, actual, 1);
+        mom.observe_cur_logits(6, pos + 1, actual, 1);
+        llama_moe::step_history pending;
+        mom.capture_ubatch(pending);
+        mom.finish_ubatch(pending, pos == 0);
+        mom.finish_ubatch(pending, true);
+    }
+    assert(mom.snapshot().ring_updates == 1);
+}
+
+void test_delayed_momentum() {
+    llama_moe::lookahead_residual_momentum mom;
+    mom.init(1, 3, {}, {});
+    const float raw[] = {1, 0, 0, 1, 0, 0};
+    const float actual[] = {1, 9, 0, 1, 0, 9};
+    int32_t ids[2];
+    llama_moe::step_history steps[3];
+    const int32_t pos[] = {40, 41, 42, 43};
+    for (int i = 0; i < 3; ++i) {
+        const int n = i == 0 ? 2 : 1;
+        mom.begin_ubatch(pos + (i == 0 ? 0 : i + 1), n, true, 3);
+        assert(!mom.predict_topk(0, 0, i+1, raw, n, 1, ids, 1, 1));
+        mom.observe_cur_logits(0, i+1, actual, n);
+        mom.capture_ubatch(steps[i]);
+    }
+    assert(mom.snapshot().ring_updates == 0);
+    for (int i = 0; i < 3; ++i) mom.finish_ubatch(steps[i], i != 1);
+    assert(mom.snapshot().ring_updates == 3);
+    auto check = [&](int32_t next, int32_t expert) {
+        mom.begin_ubatch(&next, 1, true, 3);
+        const bool hit = mom.predict_topk(0, 0, 10, raw, 1, 1, ids, 1, 1);
+        assert(hit == (expert != 0) && ids[0] == expert);
+    };
+    check(41, 1);
+    check(42, 2);
+    check(43, 0); // the cancelled batch must leave a hole
+    check(44, 1);
+
+    // A pending reset masks the old turn. Only a successful prefill retires it.
+    for (bool commit : {false, true}) {
+        mom.begin_ubatch(nullptr, 64, true);
+        mom.capture_ubatch(steps[0]);
+        check(42, 0);
+        mom.finish_ubatch(steps[0], commit);
+        check(42, commit ? 0 : 2);
+    }
+}
+
+void test_l0_history_contents() {
+    for (bool delayed : {false, true}) {
+        llama_moe::lookahead_momentum_state state;
+        state.l0_lut.init(32, 2, true);
+        llama_moe::step_history steps[3];
+        for (int i = 0; i < 3; ++i) {
+            state.cur_tokens = {10, 20 + i}; // last writer wins for token 10
+            state.pending_l0 = {4*i, 4*i+1, 4*i+2, 4*i+3};
+            state.capture(steps[i]);
+            if (!delayed) state.finish(steps[i], i != 2);
+        }
+        if (delayed) {
+            for (int i = 0; i < 3; ++i) state.finish(steps[i], i != 2);
+        }
+        const int32_t tokens[] = {10, 20, 21, 22};
+        std::vector<int32_t> hits;
+        assert(state.l0_lut.lookup_batch(tokens, 4, hits) == 3);
+        assert(hits == std::vector<int32_t>({4, 5, 2, 3, 6, 7}));
+    }
 }
 
 void test_l0_token_lut_basic_and_prefill_warmup() {
@@ -370,6 +471,9 @@ int main() {
     test_topk_parity_and_edge_cases();
     test_momentum_linearity_and_gamma_tiers();
     test_speculative_partial_accept_rollback_and_horizons();
+    test_compact_horizon_and_cancel();
+    test_delayed_momentum();
+    test_l0_history_contents();
     test_l0_token_lut_basic_and_prefill_warmup();
     test_l0_token_lut_thread_safety();
     std::printf("test-moe-lookahead-momentum: ALL PASS\n");

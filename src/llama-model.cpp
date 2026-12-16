@@ -11,6 +11,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-moe-env.h"
+#include "llama-moe-bindings.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
 #include "llama-cparams.h"
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -47,6 +49,9 @@
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
+#define LLAMA_MOE_MODEL(id, cls, describe) case id: return new cls(params);
+#include "models/moe-registry.inc"
+#undef LLAMA_MOE_MODEL
         case LLM_ARCH_LLAMA:
             return new llama_model_llama(params);
         case LLM_ARCH_LLAMA4:
@@ -109,8 +114,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen2moe(params);
         case LLM_ARCH_QWEN3:
             return new llama_model_qwen3(params);
-        case LLM_ARCH_QWEN3MOE:
-            return new llama_model_qwen3moe(params);
         case LLM_ARCH_QWEN3VL:
             return new llama_model_qwen3vl(params);
         case LLM_ARCH_QWEN3VLMOE:
@@ -290,10 +293,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen3next(params);
         case LLM_ARCH_QWEN35:
             return new llama_model_qwen35(params);
-        case LLM_ARCH_QWEN35MOE:
-            return new llama_model_qwen35moe(params);
-        case LLM_ARCH_QWEN4EXP:
-            return new llama_model_qwen4exp(params);
         case LLM_ARCH_MISTRAL3:
             return new llama_model_mistral3(params);
         case LLM_ARCH_DFLASH:
@@ -1005,8 +1004,8 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 // LLAMA_MOE_* 布尔开关的统一解析：0/false/off = 关，1/true/on = 开，未设 = def，
 // 其它非空值按开并告警一次（每进程每变量一条）。
-static bool llama_moe_env_flag(const char * name, bool def) {
-    const char * v = std::getenv(name);
+static bool llama_moe_env_flag(const char * name, const std::string & raw, bool def) {
+    const char * v = raw.c_str();
     if (!v || !*v) {
         return def;
     }
@@ -1018,6 +1017,35 @@ static bool llama_moe_env_flag(const char * name, bool def) {
     }
     LLAMA_LOG_WARN("%s: %s=%s is not one of 0/1/true/false/on/off; treating it as enabled\n", "llama-model", name, v);
     return true;
+}
+
+static int32_t resolve_moe_decode_window(const llama_moe_env_config & config,
+        int32_t bank, int32_t routed_layers, int64_t top_k) {
+    if (config.baseless_pool) return 0;
+    const int32_t n_moe = routed_layers;
+    if (n_moe <= 0) {
+        return 0;
+    }
+    const std::string s = config.decode_window_raw;
+    if (s.empty()) return 80;
+
+    int32_t want;
+    if (s == "auto") {
+        want = bank / n_moe;
+    } else {
+        want = atoi(s.c_str());
+        if (want <= 0) {
+            return 0;
+        }
+    }
+
+    const int32_t lo = (int32_t) std::max<int64_t>(1, top_k);
+    if (want < lo) {
+        LLAMA_LOG_WARN("%s: MoE decode window %d < n_expert_used %d, clamped up\n",
+                __func__, (int) want, (int) lo);
+        want = lo;
+    }
+    return std::min(want, 1024);
 }
 
 struct llama_model::impl {
@@ -1056,9 +1084,16 @@ struct llama_model::impl {
     std::vector<layer_dev> dev_layer;
 
     bool has_tensor_overrides;
-    std::unique_ptr<llama_moe_experts> moe_experts;
+    std::shared_ptr<const llama_moe_experts> moe_experts;
+    llama_moe::moe_model_declaration moe_declaration;
+    llama_moe_env_config moe_config;
+    int32_t moe_decode_width = 0;
+    int32_t moe_prefetch_width = 0;
+    std::vector<int32_t> moe_layer_widths;
+    std::vector<llama_moe::moe_layer_execution> moe_execution;
     bool moe_shared_decode = false;
     std::atomic<bool> moe_shared_bank_in_use{false};
+    std::vector<std::pair<ggml_tensor *, llama_moe::expert_bank_key>> moe_bases;
     size_t moe_prefill_bank_bytes = 0;
     int32_t moe_prefill_bank_slots = 0;
     mutable std::atomic<int> moe_dynamic_contexts{0};
@@ -1073,12 +1108,12 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         throw std::invalid_argument("MoE experts path and slot bank size must be set together");
     }
     if (has_experts) {
-        pimpl->moe_experts = std::make_unique<llama_moe_experts>(params.moe_experts_path);
+        pimpl->moe_config = llama_moe_env_config::from_env();
         // 布尔开关：0/false/off = 关，1/true/on = 开，未设 = 默认关；
         // 其它非空值按"开"并告警（与本仓库 LLAMA_MOE_PHASE_REUSE 等只在"首字符非 0"上一致，
         // 但显式把 false/off 当成关 —— 否则 `=false` 会静默把窗口模式换成共享模式，
         // 连带让 lookahead/matmul-split 被禁用、bank 变常驻）。
-        pimpl->moe_shared_decode = llama_moe_env_flag("LLAMA_MOE_SHARED_DECODE", false);
+        pimpl->moe_shared_decode = llama_moe_env_flag("LLAMA_MOE_SHARED_DECODE", pimpl->moe_config.shared_decode_raw, false);
     }
 }
 
@@ -1094,6 +1129,17 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
 }
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {
+    load_hparams(ml, llama_moe::moe_model_registration_for(arch));
+}
+
+void llama_model_base::load_hparams(llama_model_loader & ml, const llama_moe::moe_model_registration * registration) {
+    if (params.moe_experts_path && *params.moe_experts_path) {
+        if (ml.moe_catalog && ml.moe_catalog->source() != params.moe_experts_path) {
+            throw std::invalid_argument("MoE preflight package differs from the selected expert path");
+        }
+        pimpl->moe_experts = ml.moe_catalog ? ml.moe_catalog :
+            std::make_shared<llama_moe_experts>(params.moe_experts_path, pimpl->moe_config.htp_packed_dir.c_str());
+    }
     const gguf_context * ctx = ml.metadata;
 
     // get metadata as string
@@ -1269,14 +1315,48 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    llama_moe::moe_model_meta moe_meta;
+    moe_meta.n_layer = hparams.n_layer;
+    moe_meta.nextn_predict_layers = hparams.nextn_predict_layers;
+    moe_meta.n_expert = hparams.n_expert;
+    moe_meta.n_expert_used = hparams.n_expert_used;
+    moe_meta.n_embd = hparams.n_embd;
+    moe_meta.n_ff_exp = hparams.n_ff_exp
+        ? (int64_t) hparams.n_ff_exp
+        : (hparams.n_expert_used ? (int64_t) hparams.n_ff() / (int64_t) hparams.n_expert_used : 0);
+    pimpl->moe_declaration = llama_moe::moe_model_declare(arch, moe_meta, registration);
+    if (!pimpl->moe_declaration.layers.empty()) {
+        bool has_routed = false;
+        for (const auto & layer_decl : pimpl->moe_declaration.layers) {
+            has_routed = has_routed || layer_decl.ffn == llama_moe::moe_layer_ffn::MOE_LAYER_FFN_ROUTED;
+        }
+        if (has_routed && (hparams.n_expert == 0 || hparams.n_expert_used == 0 ||
+                hparams.n_expert_used > hparams.n_expert)) {
+            throw std::runtime_error("MoE model declaration requires valid expert_count/expert_used_count");
+        }
+    }
+
     if (pimpl->moe_experts) {
-        if (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN3MOE && arch != LLM_ARCH_QWEN4EXP) {
-            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe and qwen4exp");
+        const auto & spec = pimpl->moe_declaration.spec;
+        if (!spec.external_experts) {
+            throw std::runtime_error(format("MoE experts: no external layout declared for %s", llm_arch_name(arch)));
         }
-        if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
-            pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
-            throw std::runtime_error("MoE experts expert counts do not match model metadata");
+        pimpl->moe_execution = pimpl->moe_experts->compile_execution(pimpl->moe_declaration);
+        std::vector<int32_t> routed;
+        for (size_t i = 0; i < pimpl->moe_execution.size(); ++i) {
+            if (pimpl->moe_execution[i].slots) routed.push_back(int32_t(i));
         }
+        const int32_t n_moe_layers = int32_t(routed.size());
+        const auto & cfg = pimpl->moe_config;
+        pimpl->moe_decode_width = resolve_moe_decode_window(cfg, params.moe_slot_bank, n_moe_layers, hparams.n_expert_used);
+        pimpl->moe_prefetch_width = cfg.lookahead_prefetch
+            ? llama_moe_slot_runtime::normalize_prefetch_depth(params.moe_slot_bank, cfg.lookahead_depth) : 0;
+        auto windows = llama_moe::config::resolve_layer_windows(cfg.layer_windows_raw.c_str(),
+            routed, hparams.n_layer, pimpl->moe_decode_width, (int32_t) hparams.n_expert_used);
+        for (const auto & ignored : windows.ignored) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_LAYER_WINDOWS: %s\n", __func__, ignored.c_str());
+        }
+        pimpl->moe_layer_widths = std::move(windows.widths);
         // bank 的下界是 top-k（一层的 unique 至少要能装下）。
         //
         // 上界**不再**限制到 n_expert：原先认为「slot 数超过专家数没意义」，
@@ -1286,7 +1366,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         if (params.moe_slot_bank < (int32_t) hparams.n_expert_used) {
             throw std::runtime_error("MoE slot bank must be at least expert_used_count");
         }
-        const int32_t n_moe_layers = pimpl->moe_experts->layer_count();
         constexpr int32_t kMoeSlotBankRamBaseline = 32;
         if (moe_shared_decode()) {
             if (moe_decode_window() != 0) {
@@ -1299,7 +1378,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             // 运行期 init_shared_decode() 拿 index 还要 LLAMA_MOE_HTP_PACKED_DIR 非空
             // （get_tiled_span() 没有这个 env 就直接返回空 index），所以载入期一并查：
             // 只查 manifest 的 checksums 会让"忘设 PACKED_DIR"这种情况漏到 context 构造期。
-            if (!pimpl->moe_experts->packed_index_complete() || !llama_moe::env::nonempty("LLAMA_MOE_HTP_PACKED_DIR")) {
+            if (!pimpl->moe_experts->packed_index_complete() || pimpl->moe_config.htp_packed_dir.empty()) {
                 throw std::runtime_error(
                     "LLAMA_MOE_SHARED_DECODE requires a CRC-indexed packed expert manifest: "
                     "point both --moe-experts and LLAMA_MOE_HTP_PACKED_DIR at the same packed dir "
@@ -1310,26 +1389,6 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             }
         } else if (n_moe_layers > 0 && params.moe_slot_bank > kMoeSlotBankRamBaseline * n_moe_layers) {
             throw std::runtime_error("MoE shared slot bank exceeds the bank=32-per-layer RAM budget");
-        }
-        const size_t bytes_all = pimpl->moe_experts->bytes_per_slot_all_layers();
-        const size_t bytes_one = n_moe_layers > 0 ? bytes_all / (size_t) n_moe_layers : 0;
-        LLAMA_LOG_INFO(
-            "%s: MoE experts shared slot bank: %d slots, %d layers, %.2f MiB resident (bank=32 x layers was %.2f MiB)\n",
-            __func__,
-            params.moe_slot_bank,
-            n_moe_layers,
-            (bytes_one * (size_t) params.moe_slot_bank) / 1024.0 / 1024.0,
-            (bytes_all * (size_t) kMoeSlotBankRamBaseline) / 1024.0 / 1024.0);
-        // bank 在两种模式下都是常驻的（分层窗口模式只是把 bank 再切成每层窗口），
-        // 超过 8 GiB 时提醒一次：这已经不是"多开一个开关"的量级。
-        const double resident_gib =
-            (double) (bytes_one * (size_t) params.moe_slot_bank) / 1024.0 / 1024.0 / 1024.0;
-        if (resident_gib > 8.0) {
-            LLAMA_LOG_WARN(
-                "%s: MoE slot bank keeps %d slots resident: %.2f GiB (%.2f MiB per expert, %s); "
-                "reduce --moe-slot-bank or free memory on this device\n",
-                __func__, params.moe_slot_bank, resident_gib, bytes_one / 1024.0 / 1024.0,
-                moe_shared_decode() ? "shared decode" : "per-layer windows");
         }
     }
 
@@ -1447,7 +1506,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        const int layer_gpu = llama_moe::layer_device_index(il - i_gpu_start, act_gpu_layers, splits);
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
@@ -1777,6 +1836,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
+    // Only the group leaders own storage. Validate the backend stride after
+    // binding, before any graph or slot worker can observe these views.
+    std::map<ggml_backend_buffer_t, size_t> bank_buffers;
+    for (const auto & [base, key] : pimpl->moe_bases) {
+        auto buffer = base->buffer;
+        if (!buffer) throw std::runtime_error("unbound MoE bank");
+        auto buft = ggml_backend_buffer_get_type(buffer);
+        const auto stride = llama_moe_detail::moe_packed_slot_bytes(buft, base, key.compact);
+        if (stride != key.packed) {
+            throw std::runtime_error(format("MoE bank '%s': planned stride %zu, bound %zu",
+                ggml_get_name(base), key.packed, stride));
+        }
+        bank_buffers[buffer] += key.bytes(base->ne[2]);
+    }
+    for (const auto & [buffer, bytes] : bank_buffers) {
+        const auto allocated = ggml_backend_buffer_get_size(buffer);
+        if (allocated < bytes) throw std::runtime_error("MoE group allocation exceeds its backing buffer");
+        LLAMA_LOG_INFO("%s: MoE %s groups planned=%.2f MiB buffer=%.2f MiB backing=%" PRIu64 " B\n", __func__,
+            ggml_backend_buffer_name(buffer), bytes / 1048576.0, allocated / 1048576.0,
+            llama_moe_detail::moe_backing_bytes(buffer));
+    }
+    pimpl->moe_bases.clear();
+
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &mlock_mmaps : nullptr, params.progress_callback, params.progress_callback_user_data)) {
@@ -1882,7 +1964,7 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
 
     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
-    const bool disabled = llama_moe::env::flag("LLAMA_MOE_NO_OWN_ALLOC", false);
+    const bool disabled = pimpl->moe_config.no_own_alloc;
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end() || disabled) {
@@ -2280,32 +2362,49 @@ size_t llama_model::moe_prefill_bank_bytes() const {
     return pimpl->moe_prefill_bank_bytes;
 }
 
-int32_t llama_model::moe_experts_layer_count() const {
-    return pimpl->moe_experts ? pimpl->moe_experts->layer_count() : 0;
+llama_moe_routed_views llama_model::moe_routed_views(const llama_layer & layer, bool use_dec_window) const {
+    return llama_moe_detail::expert_views(layer, use_dec_window, /*fallback_to_prefill=*/true);
+}
+
+const llama_moe::moe_model_spec & llama_model::moe_model_spec() const {
+    return pimpl->moe_declaration.spec;
+}
+
+const llama_moe_env_config & llama_model::moe_config() const {
+    return pimpl->moe_config;
+}
+
+const llama_moe::moe_layer_execution * llama_model::moe_layer_execution(int il) const {
+    return il >= 0 && (size_t) il < pimpl->moe_execution.size() ? &pimpl->moe_execution[(size_t) il] : nullptr;
+}
+
+bool llama_model::moe_paging_supported() const {
+    return !llama_moe::paging_rejection(pimpl->moe_execution);
 }
 
 bool llama_model::moe_phase_reuse() const {
     if (moe_dynamic_window()) {
         return false;
     }
-    return (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP) &&
-           llama_moe::env::flag("LLAMA_MOE_PHASE_REUSE", false);
+    return pimpl->moe_declaration.spec.phase_reuse &&
+        pimpl->moe_config.phase_reuse;
 }
 
 bool llama_model::moe_shared_pf_dec_pool() const {
-    if (!moe_dynamic_window() || moe_decode_window() <= 0 ||
+    if (!pimpl->moe_declaration.spec.shared_pf_dec_pool ||
+        !moe_dynamic_window() || moe_decode_window() <= 0 ||
         moe_slot_bank_size() != (int32_t) hparams.n_expert ||
         hparams.n_expert <= 0 || hparams.n_expert > 256) {
         return false;
     }
-    return llama_moe::env::flag("LLAMA_MOE_SHARED_PF_DEC_POOL", false);
+    return pimpl->moe_config.shared_pf_dec_pool;
 }
 
 bool llama_model::moe_dynamic_window() const {
-    if (!pimpl->moe_experts || (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP)) {
+    if (!pimpl->moe_experts || !pimpl->moe_declaration.spec.dynamic_window) {
         return false;
     }
-    return llama_moe::env::flag("LLAMA_MOE_DYNAMIC_WINDOW", false);
+    return pimpl->moe_config.dynamic_window;
 }
 
 bool llama_model::moe_claim_dynamic_context() const {
@@ -2318,16 +2417,10 @@ void llama_model::moe_release_dynamic_context() const {
 }
 
 int32_t llama_model::moe_prefill_banks() const {
-    // Under Design A+ shared prefill/decode pool (LLAMA_MOE_SHARED_PF_DEC_POOL=1),
-    // Bank 1 uses a 2 MiB stub plus temporary reclaimable delta chunks freed on decode
-    // (0 MiB steady decode RAM overhead), so default to 2 banks when unset to unlock
-    // double-buffered prefill overlap. Explicit LLAMA_MOE_PREFILL_BANKS always wins.
-    const int def_banks = moe_shared_pf_dec_pool() ? 2 : 1;
-    const int v = llama_moe::env::int_clamped("LLAMA_MOE_PREFILL_BANKS", def_banks, 1, 2);
-    if (v >= 2 && moe_slot_bank_size() == (int32_t) hparams.n_expert) {
-        return 2;
+    if (!moe_model_spec().prefill_acceleration || moe_slot_bank_size() != (int32_t) hparams.n_expert) {
+        return 1;
     }
-    return 1;
+    return pimpl->moe_config.resolved_prefill_banks(moe_shared_pf_dec_pool());
 }
 
 bool llama_model::moe_shared_decode() const {
@@ -2343,106 +2436,21 @@ void llama_model::release_moe_shared_bank() const {
 }
 
 int32_t llama_model::moe_decode_window() const {
-    if (llama_moe::env::str("LLAMA_MOE_BASELESS_POOL") == "1" || !pimpl->moe_experts) {
-        return 0;
-    }
-    const int32_t n_moe = pimpl->moe_experts->layer_count();
-    if (n_moe <= 0) {
-        return 0;
-    }
-    const std::string s = llama_moe::env::str("LLAMA_MOE_DECODE_WINDOW");
-    if (s.empty()) {
-        // **默认 80**（2026-11-05 起）：实测最优，见
-        // exps/pipe-in-layer-20261105/README.md §3.22/§3.23。
-        //
-        // 代价要写清楚：每层窗口 = (W + 预读暂存 K) 个槽 × 每专家约 1.29 MB，
-        // 40 层的 MoE 在 W=80/K=8 时约 4.5 GB。这是**拿内存换解码速度**的开关，
-        // 内存不够的机器请显式设 LLAMA_MOE_DECODE_WINDOW=0（关闭，退回整块 bank）
-        // 或一个更小的值（如 52）。
-        return 80;
-    }
-
-    int32_t want;
-    if (s == "auto") {
-        want = params.moe_slot_bank / n_moe;
-    } else {
-        want = atoi(s.c_str());
-        // "0" 表示**关闭**，不是「自动」。以前 0 会落到 auto 分支算出
-        // bank/层数（本模型是 6），而 6 < n_expert_used(8) —— 一个 token 装不下，
-        // 会在运行时抛错。这个语义陷阱让 `-moeDecodeWindow 0` 直接崩，已修。
-        if (want <= 0) {
-            return 0;
-        }
-    }
-
-    // 下界：一步至少要能装下本层用到的专家数，否则该层必然分配失败。
-    // 上界：每层张量的 ne[2] = 窗口宽度，Metal 的 mul_mat_id 要求 ne[2] <= 1024
-    // （这是每层张量的限制而不是总量，所以总量可以更大，受 RAM 约束）。
-    const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used);
-    if (want < lo) {
-        LLAMA_LOG_WARN("%s: MoE decode window %d < n_expert_used %d, clamped up\n",
-                __func__, (int) want, (int) lo);
-        want = lo;
-    }
-    return std::min(want, 1024);
+    return pimpl->moe_decode_width;
 }
 
-std::vector<int32_t> llama_model::moe_layer_windows() const {
-    std::vector<int32_t> out;
-    if (!pimpl->moe_experts) {
-        return out;
-    }
-    const int32_t n_moe = pimpl->moe_experts->layer_count();
-    if (n_moe <= 0) {
-        return out;
-    }
-    const int32_t base = moe_decode_window();
-    out.assign((size_t) n_moe, base);
-    if (base <= 0) {
-        return out;                     // 未启用窗口
-    }
-
-    const std::string s = llama_moe::env::str("LLAMA_MOE_LAYER_WINDOWS");
-    if (s.empty()) {
-        return out;                     // 没有按层覆盖 = 全部均匀
-    }
-
-    // 解析 "0:128,1:80" 这类覆盖。语义与旧实现逐位一致：非法项跳过/截断，
-    // 宁可直接退回均匀也不崩；解析器额外返回被忽略的项，这里打警告，
-    // 避免配置笔误再被静默吞掉（见 llama-moe-config.h、tests/test-moe-config.cpp）。
-    const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used);
-    const auto parsed = llama_moe::config::parse_layer_windows(s.c_str(), n_moe, base, lo, 1024);
-    for (const auto & ignored : parsed.ignored) {
-        LLAMA_LOG_WARN("%s: LLAMA_MOE_LAYER_WINDOWS: %s\n", __func__, ignored.c_str());
-    }
-    return parsed.widths;
+const std::vector<int32_t> & llama_model::moe_layer_windows() const {
+    return pimpl->moe_layer_widths;
 }
 
-int32_t llama_model::moe_layer_windows_total() const {
-    const auto w = moe_layer_windows();
-    int32_t sum = 0;
-    for (int32_t x : w) {
-        sum += x;
-    }
-    return sum;
-}
 
 int32_t llama_model::moe_prefetch_slots() const {
-    if (!pimpl->moe_experts) {
-        return 0;
-    }
-    if (!llama_moe::env::flag("LLAMA_MOE_LOOKAHEAD_PREFETCH", false)) {
-        return 0;
-    }
-    const int32_t k = llama_moe::env::int_clamped("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", 8, INT32_MIN, INT32_MAX);
-    return llama_moe_slot_runtime::normalize_prefetch_depth(params.moe_slot_bank, k);
+    return pimpl->moe_prefetch_width;
 }
 
 const std::vector<int32_t> * llama_model::moe_experts_order(int32_t layer) const {
-    if (!pimpl->moe_experts) {
-        return nullptr;
-    }
-    return pimpl->moe_experts->expert_order(layer);
+    return pimpl->moe_experts && pimpl->moe_config.expert_order
+        ? pimpl->moe_experts->expert_order(layer) : nullptr;
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
@@ -3282,38 +3290,98 @@ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std:
     return create_tensor(*ml, tn, ne, flags);
 }
 
+const llama_moe::moe_layer_decl * llama_model_base::moe_layer_info(int il) const {
+    if (il < 0 || (size_t) il >= pimpl->moe_declaration.layers.size()) {
+        return nullptr;
+    }
+    return &pimpl->moe_declaration.layers[(size_t) il];
+}
+
+ggml_tensor * llama_model_base::create_moe_routed_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tensor_name,
+        const std::initializer_list<int64_t> & dims, int flags, int64_t n_slots) {
+    const auto * execution = moe_layer_execution(tensor_name.bid);
+    if ((execution && !execution->slots) || (flags & TENSOR_SKIP)) {
+        // MTP has a separate graph and no slot runtime to populate a virtual bank.
+        return create_tensor(ml, tensor_name, dims, flags);
+    }
+    const bool required = !(flags & TENSOR_NOT_REQUIRED);
+    const std::string name = tensor_name.str();
+    // Only the slot-bank path feeds routed weights from the runtime expert
+    // store (pre-packed tiled bytes on the alloc-only buffer). A regular
+    // full-GGUF model keeps the normal buffer so the backend can lazily
+    // repack it on the first graph.
+    ggml_tensor * tensor = moe_slot_bank_enabled()
+        ? create_tensor_own_alloc(ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED)
+        : create_tensor         (ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED);
+
+    const auto * entry = moe_experts_entry(name.c_str());
+    if (entry && tensor_name.bid >= 0 && entry->layer != tensor_name.bid) {
+        throw std::runtime_error(format(
+            "expert tensor '%s' bid %d does not match manifest layer %d",
+            name.c_str(), tensor_name.bid, entry->layer));
+    }
+
+    if (!tensor && entry && moe_slot_bank_enabled()) {
+        tensor = create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
+    }
+    if (!tensor) {
+        if (required && moe_slot_bank_enabled()) {
+            throw std::runtime_error(format(
+                "routed tensor '%s' is in neither the GGUF nor the MoE experts", name.c_str()));
+        }
+        return tensor;
+    }
+    if (!moe_slot_bank_enabled()) {
+        return tensor;
+    }
+    if (!entry) {
+        throw std::runtime_error(format(
+            "MoE experts is missing routed tensor '%s'", name.c_str()));
+    }
+    if (entry->shape[0] != 0) {
+        if (dims.size() != entry->shape.size()) {
+            throw std::runtime_error(format(
+                "expert tensor '%s' (layer %d) shape rank mismatch: manifest=%zu expected=%zu",
+                name.c_str(), entry->layer, entry->shape.size(), dims.size()));
+        }
+        size_t di = 0;
+        for (const int64_t dim : dims) {
+            if (entry->shape[di] != dim) {
+                throw std::runtime_error(format(
+                    "expert tensor '%s' (layer %d) shape mismatch at dim %zu: manifest=%lld expected=%lld",
+                    name.c_str(), entry->layer, di, (long long) entry->shape[di], (long long) dim));
+            }
+            ++di;
+        }
+    }
+    // 核对「dims x 类型」的字节数 == experts 记录的 每专家字节 x 专家数。
+    // 模型的 expert_count 或量化档位与 experts 不一致时，这里立刻暴露，
+    // 而不是等到运行时读到错位字节（那种错是静默的）。
+    if (ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) hparams.n_expert) {
+        throw std::runtime_error(format(
+            "expert tensor '%s' (layer %d) byte size mismatch: tensor=%zu experts=%zu",
+            name.c_str(), entry->layer, ggml_nbytes(tensor),
+            entry->bytes_per_expert * (size_t) hparams.n_expert));
+    }
+
+    ml.virtualize_expert_tensor(
+        tensor,
+        hparams.n_expert,
+        n_slots,
+        entry->type,
+        entry->bytes_per_expert,
+        entry->compact_q3k);
+    return tensor;
+}
+
 void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags) {
     LLAMA_LOAD_LOCALS;
-    // ── decode 窗口的物理布局：按 (family, 量化档位) 分组，每组一个 base ──────
-    //
-    // 为什么必须按档位分组：**每个张量的 slot 步长必须等于该层自己的
-    // bytes_per_expert**。Q4_K_M 是混合量化 —— 实测 V47 的 down 有 20 层 Q6_K
-    // (860160 B/专家)、20 层 Q4_K (589824 B/专家)。若把档位不同的层都 alias 到
-    // 同一个 base，非组长的视图会按**自己的**步长寻址：层内读写自洽，但**跨层
-    // 会互相覆盖** —— 那是静默错误（不报错、结果错）。
-    //
-    // 组内所有层同档位，于是可以安全共用一个 base：
-    //   base: ne[2] = prefill 容量 + Σ(组内各层宽度)
-    //     ├─ prefill view（组内共享）: offset 0,                    ne[2] = prefill 容量
-    //     └─ decode view（每层一份） : offset prefill 容量 + Σ前几层, ne[2] = c_il + K
-    //
-    // prefill 段与各层 decode 窗口**物理分离**（这是「加载/空闲期预热」的前提）：
-    // 若两者重叠，prefill 会直接覆盖预热读进去的专家，预热只能在 prefill 之后重做
-    // ——那笔读就会串行阻塞首 token。分离后 prefill 只写 [0, prefill 容量)，
-    // 各层 decode 窗口 [prefill 容量, …) 不受影响，预热可提前到 prefill 之前。
-    //
-    // 代价：每组多 `prefill 容量` 个槽位（本模型 256 槽 ≈ 330 MiB/组）。
-    // 进图的每个张量 ne[2] 都很小（prefill 容量或 c_il+K），于是 Metal 的
-    // mul_mat_id 上限（ne[2] <= 1024）不再把 c 卡在 1024/层数。
+    // Bank ownership, device and quantization boundaries come from the
+    // same layout used for package admission. Offsets here are logical
+    // tensor bytes; the backend maps them to its own packed stride.
     const int64_t dec_c = moe_decode_window();
-    // 每层解码视图 = 缓存区 c + 预读暂存区 K。分区见 llama-moe-slot.cpp 的
-    // install_prefetch_into_window：预读只在暂存区分配，不会淘汰缓存区条目。
-    //
-    // **按层宽度**：各层的「容量→miss」曲线差别大（layer 0 要 c≈200 才饱和，多数层
-    // c≈96 就饱和），均匀分配会让冷层浪费 slot。逐层宽度由 LLAMA_MOE_LAYER_WINDOWS
-    // 指定，见 llama_model::moe_layer_windows()。
     const int64_t k_pf = moe_prefetch_slots();
-    const std::vector<int32_t> layer_c = moe_layer_windows();   // 下标 = MoE 层序号
+    const auto & layer_c = pimpl->moe_layer_widths;   // 下标 = 模型层号
     const bool dec_enabled = dec_c > 0 && !layer_c.empty();
     // 某个 MoE 层序号对应的总宽度（c_il + K）
     auto width_of = [&](int moe_idx) -> int64_t {
@@ -3327,21 +3395,11 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     const bool dynamic_window = moe_dynamic_window();
     const int64_t n_pf_banks = moe_prefill_banks();
 
-    const llm_tensor fam_ids[4] = {
-        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
-        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
-    };
-    // family -> (bytes_per_expert -> 层号升序)
-    // A bank belongs to one device; cross-device views cannot share allocation contexts.
-    using bank_key = std::tuple<size_t, ggml_type, ggml_backend_dev_t>;
-    std::map<bank_key, std::vector<int>> groups[4];
-    for (int il = 0; il < n_layers; ++il) {
-        for (int fi = 0; fi < 4; ++fi) {
-            const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
-            if (e) {
-                groups[fi][{e->bytes_per_expert, e->type, dev_layer(il)}].push_back(il);
-            }
-        }
+    llama_moe::expert_layout layout;
+    if (moe_slot_bank_enabled() && !(trunk_flags & TENSOR_SKIP)) {
+        std::vector<ggml_backend_dev_t> devices;
+        for (int il = 0; il < n_main; ++il) devices.push_back(dev_layer(il));
+        layout = pimpl->moe_experts->plan_layout(pimpl->moe_declaration, devices);
     }
 
     // Shared zero-evict Prefill/Decode pool: when enabled on a backend supporting
@@ -3351,9 +3409,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // and missing experts stream through reclaimable delta chunks freed on Decode.
     bool shared_pf_stub = false;
     if (moe_shared_pf_dec_pool() && dynamic_window && dec_enabled) {
-        const bool chunk_paging_on = llama_moe::env::str("LLAMA_MOE_CHUNK_PAGING") == "1";
-        const bool baseless_on     = llama_moe::env::str("LLAMA_MOE_BASELESS_POOL") == "1";
-        const bool has_packed_dir  = llama_moe::env::nonempty("LLAMA_MOE_HTP_PACKED_DIR");
+        const bool chunk_paging_on = pimpl->moe_config.chunk_paging_raw == "1";
+        const bool baseless_on     = pimpl->moe_config.baseless_pool;
+        const bool has_packed_dir  = !pimpl->moe_config.htp_packed_dir.empty();
         const char * reject_reason = nullptr;
 
         if (phase_reuse) {
@@ -3368,38 +3426,10 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             reject_reason = "prefill slot bank must cover all experts in 1..256";
         }
 
-        bool all_wide_supported = (reject_reason == nullptr);
-        bool saw_group = false;
-        for (int fi = 0; fi < 4 && all_wide_supported; ++fi) {
-            for (const auto & kv : groups[fi]) {
-                saw_group = true;
-                if (std::get<0>(kv.first) == 0) {
-                    all_wide_supported = false;
-                    reject_reason = "zero bytes_per_expert in manifest";
-                    break;
-                }
-                ggml_backend_dev_t dev = std::get<2>(kv.first);
-                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                using wide_ok_fn = bool (*)(ggml_backend_buffer_type_t);
-                auto wide_ok = reg ? (wide_ok_fn) ggml_backend_reg_get_proc_address(
-                        reg, "ggml_backend_chunk_routes_wide_supported") : nullptr;
-                auto bind_w  = reg ? ggml_backend_reg_get_proc_address(
-                        reg, "ggml_backend_chunk_routes_bind_wide") : nullptr;
-                auto unbind  = reg ? ggml_backend_reg_get_proc_address(
-                        reg, "ggml_backend_chunk_routes_unbind") : nullptr;
-                auto cfd     = reg ? ggml_backend_reg_get_proc_address(
-                        reg, "ggml_backend_chunk_fd") : nullptr;
-                auto bsync   = reg ? ggml_backend_reg_get_proc_address(
-                        reg, "ggml_backend_buffer_sync") : nullptr;
-                ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
-                if (!wide_ok || !buft || !wide_ok(buft) || !bind_w || !unbind || !cfd || !bsync) {
-                    all_wide_supported = false;
-                    reject_reason = "backend lacks wide chunk-routes / buffer-sync procs";
-                    break;
-                }
-            }
+        if (!reject_reason && !layout.supports_shared_prefill()) {
+            reject_reason = "backend lacks wide chunk-routes / buffer-sync procs";
         }
-        shared_pf_stub = saw_group && all_wide_supported;
+        shared_pf_stub = !reject_reason;
         if (!shared_pf_stub) {
             LLAMA_LOG_WARN("%s: LLAMA_MOE_SHARED_PF_DEC_POOL=1 requested, falling back to full %lld-slot prefill bank(s) (%s)\n",
                            __func__, (long long) prefill_cap, reject_reason ? reject_reason : "no MoE groups");
@@ -3408,23 +3438,16 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     const int64_t prefill_alloc_cap = shared_pf_stub ? 1 : prefill_cap;
     const int64_t prefill_total = prefill_alloc_cap * n_pf_banks;
 
-    // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
-    // 稍后统一改写成 base 上的 view。
+    // Allocate one base per group. With phase reuse the prefill banks
+    // overlap the tail of the Decode pool; otherwise they precede it.
     std::map<std::string, int64_t> group_slots;
-    for (int fi = 0; fi < 4; ++fi) {
-        for (const auto & kv : groups[fi]) {
-            // 组内各层的宽度可能不同（按层分配），所以要**逐个累加**，不能用
-            // n_members * 单层宽度。
-            int64_t group_total = 0;
-            for (int il : kv.second) {
-                group_total += width_of(il);
-            }
-            group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                (dec_enabled && !dynamic_window)
-                    ? (phase_reuse ? std::max(prefill_total, group_total)
-                                   : prefill_total + group_total)
-                    : prefill_total;
+    for (const auto & [key, layers] : layout.groups) {
+        int64_t decode_slots = 0;
+        if (dec_enabled && !dynamic_window) {
+            for (int il : layers) decode_slots += width_of(il);
         }
+        group_slots[tn(llama_moe::expert_families[key.family].tensor, "weight", layers.front()).str()] =
+            llama_moe::bank_slots(prefill_total, decode_slots, phase_reuse);
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
         const auto it = group_slots.find(name.str());
@@ -3434,67 +3457,17 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     auto create_routed_tensor = [&](const LLM_TN_IMPL & tensor_name,
                                     const std::initializer_list<int64_t> & dims,
                                     int flags) {
-        // 专家张量的内容来自 experts（运行时 preadv 写入），跟模型文件无关：
-        //  - 必须避开 mmap 的文件映射包装（否则启用 mmap 时落进只读映射，写不进去）
-        //  - gguf 里也可能根本没有它（用 strip_experts.py 剥离过），此时按 manifest 合成
-        //
-        // 这里一律先按「非必需」创建，避免 create_tensor 在 gguf 缺项时直接抛；
-        // 找不到来源时再按调用方传的 flags 决定是否报错。
-        const bool required = !(flags & TENSOR_NOT_REQUIRED);
-        // Only the slot-bank path feeds routed weights from the runtime expert
-        // store (pre-packed tiled bytes on the alloc-only buffer). A regular
-        // full-GGUF model keeps the normal buffer so the backend can lazily
-        // repack it on the first graph.
-        ggml_tensor * tensor = moe_slot_bank_enabled()
-            ? create_tensor_own_alloc(ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED)
-            : create_tensor         (ml, tensor_name, dims, flags | TENSOR_NOT_REQUIRED);
-
-        const auto * entry = moe_experts_entry(tensor_name.str().c_str());
-
-        if (!tensor && entry && moe_slot_bank_enabled()) {
-            tensor = create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
-        }
-        if (!tensor) {
-            if (required && moe_slot_bank_enabled()) {
-                throw std::runtime_error(format(
-                    "routed tensor '%s' is in neither the GGUF nor the MoE experts",
-                    tensor_name.str().c_str()));
-            }
-            return tensor;
-        }
-        if (!moe_slot_bank_enabled()) {
-            return tensor;
-        }
-        if (!entry) {
-            throw std::runtime_error(format(
-                "MoE experts is missing routed tensor '%s'",
-                tensor_name.str().c_str()));
-        }
-        // 核对「dims x 类型」的字节数 == experts 记录的 每专家字节 x 专家数。
-        // 模型的 expert_count 或量化档位与 experts 不一致时，这里立刻暴露，
-        // 而不是等到运行时读到错位字节（那种错是静默的）。
-        if (ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) n_expert) {
-            throw std::runtime_error(format(
-                "expert tensor '%s' byte size mismatch: tensor=%zu experts=%zu",
-                tensor_name.str().c_str(), ggml_nbytes(tensor),
-                entry->bytes_per_expert * (size_t) n_expert));
-        }
-
-        ml.virtualize_expert_tensor(
-            tensor,
-            n_expert,
-            slots_for(tensor_name),
-            entry->type,
-            entry->bytes_per_expert,
-            entry->compact_q3k);
-        return tensor;
+        return create_moe_routed_tensor(ml, tensor_name, dims, flags, slots_for(tensor_name));
     };
 
     auto create_routed_gate_up = [&](llama_layer & layer, int il, int64_t n_ff_exp, int flags) {
-        layer.ffn_gate_up_exps = create_routed_tensor(
-            tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
-            { n_embd, n_ff_exp * 2, n_expert },
-            TENSOR_NOT_REQUIRED | flags);
+        const auto * decl = moe_layer_info(il);
+        if (!decl || (decl->allowed_layouts & llama_moe::MOE_MODEL_LAYOUT_BIT_FUSED)) {
+            layer.ffn_gate_up_exps = create_routed_tensor(
+                tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il),
+                { n_embd, n_ff_exp * 2, n_expert },
+                TENSOR_NOT_REQUIRED | flags);
+        }
         if (!layer.ffn_gate_up_exps) {
             layer.ffn_gate_exps = create_routed_tensor(
                 tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", il),
@@ -3509,6 +3482,10 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
 
     const int64_t n_ff_exp = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
     for (int il = 0; il < n_layers; ++il) {
+        const auto * layer_decl = moe_layer_info(il);
+        if (layer_decl && layer_decl->ffn != llama_moe::moe_layer_ffn::MOE_LAYER_FFN_ROUTED) {
+            continue;
+        }
         const int flags = il < n_main ? trunk_flags : 0;
         auto & layer = layers[il];
         layer.ffn_down_exps = create_routed_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il),
@@ -3521,99 +3498,50 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // 名字很关键：运行时 `bind()` 按张量名查 experts，所以 prefill 视图必须沿用
     // 原始 GGUF 名；decode 视图加 `.dec` 后缀，由 `moe_experts_entry()` 剥掉再查。
     if (moe_slot_bank_enabled()) {
-        struct fam_t {
-            ggml_tensor * llama_layer::* pf;
-            ggml_tensor * llama_layer::* pf_dec;
-        };
-        const fam_t fams[4] = {
-            { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-            { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-            { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-            { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-        };
-
-        size_t resident = 0;
+        size_t resident = 0, logical = 0;
         int n_win = 0;
-        int n_grp = 0;
+        for (const auto & [key, members] : layout.groups) {
+            const auto & family = llama_moe_detail::expert_members[key.family];
+            ggml_tensor * base = layers[members.front()].*family.prefill;
+            if (!base || base->type != key.type || base->ne[0] != key.ne0 || base->ne[1] != key.ne1) {
+                throw std::runtime_error(format("incompatible MoE bank at layer %d", members.front()));
+            }
+            const auto bytes = key.bytes(base->ne[2]);
+            if (uint64_t(bytes) > SIZE_MAX - resident) throw std::overflow_error("MoE bank overflow");
+            resident += bytes;
+            logical += ggml_nbytes(base);
+            pimpl->moe_bases.emplace_back(base, key);
 
-        for (int fi = 0; fi < 4; ++fi) {
-            for (const auto & kv : groups[fi]) {
-                const std::vector<int> & members = kv.second;
-                if (members.empty()) {
-                    continue;
+            const int64_t pf_start = phase_reuse ? base->ne[2] - prefill_total : 0;
+            int64_t decode_offset = phase_reuse ? 0 : prefill_total;
+            for (int il : members) {
+                auto & layer = layers[il];
+                auto & pf = layer.*family.prefill;
+                if (!pf) throw std::runtime_error(format("missing MoE view at layer %d", il));
+                const int64_t bank = pf_start + (il % n_pf_banks) * prefill_alloc_cap;
+                const std::string name = ggml_get_name(pf);
+                if (pf == base) {
+                    // Keep the original name on the view for manifest lookup.
+                    ggml_set_name(base, (name + ".base").c_str());
+                    pf = ml.window_expert_slot_tensor(name.c_str(), base, bank, prefill_alloc_cap, key.raw);
+                } else {
+                    ml.alias_expert_slot_tensor(pf, base, size_t(bank) * key.raw);
                 }
-                const int first = members.front();
-                ggml_tensor * base = layers[first].*fams[fi].pf;
-                if (!base) {
-                    continue;
-                }
-                const auto * e = moe_experts_entry(ggml_get_name(base));
-                if (!e || e->bytes_per_expert == 0) {
-                    throw std::runtime_error(format(
-                        "MoE base '%s' has no usable experts entry", ggml_get_name(base)));
-                }
-                if (e->bytes_per_expert != std::get<0>(kv.first)) {
-                    throw std::runtime_error(format(
-                        "MoE group for '%s' has inconsistent expert bytes", ggml_get_name(base)));
-                }
-                resident += ggml_nbytes(base);
-                n_grp++;
-
-                int64_t group_total = 0;
+                ++n_win;
                 if (dec_enabled && !dynamic_window) {
-                    for (int il : members) {
-                        group_total += width_of(il);
-                    }
-                }
-                // Under phase_reuse, place prefill banks at the tail [group_total - prefill_total, group_total)
-                // when the decode pool is larger than prefill_total. Early MoE layers (0..3) have the widest
-                // expert dispersion and suffer the most from losing prefill-warm & cross-turn decode cache;
-                // overlapping only the concentrated tail layers keeps layers 0..(N-4) hot across turns.
-                const int64_t pf_base_slot = (phase_reuse && dec_enabled && !dynamic_window && group_total >= prefill_total)
-                    ? (group_total - prefill_total) : 0;
-
-                // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
-                // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
-                // n_pf_banks==2 时按层号奇偶分别指到 Bank 0 / Bank 1（相对 pf_base_slot）。
-                for (size_t j = 1; j < members.size(); ++j) {
-                    ggml_tensor * t = layers[members[j]].*fams[fi].pf;
-                    if (t) {
-                        const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
-                        ml.alias_expert_slot_tensor(
-                            t, base, (size_t) (pf_base_slot + bank_id * prefill_alloc_cap) * e->bytes_per_expert);
-                    }
-                }
-
-                // 组长的张量就是 base 本身（ne[2] = 组的容量），必须换成 view 才能进图：
-                // 否则 base 的 ne[2] 可能 > 1024，Metal 的 mul_mat_id 会断言崩溃。
-                for (size_t j = 0; j < members.size(); ++j) {
-                    auto & L = layers[members[j]];
-                    if (j == 0) {
-                        const std::string orig = ggml_get_name(base);
-                        ggml_set_name(base, (orig + ".base").c_str());
-                        const int64_t bank_id = (n_pf_banks > 1) ? (members[j] % n_pf_banks) : 0;
-                        L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, pf_base_slot + bank_id * prefill_alloc_cap, prefill_alloc_cap, e->bytes_per_expert);
-                    }
-                    n_win++;
-                    if (dec_enabled && !dynamic_window) {
-                        const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                        // 偏移 = prefill 段之后（非复用时）或 0（复用时，prefill 段在尾部）
-                        // + 组内**前面各层**宽度之和（各层宽度可能不同）。
-                        int64_t off = phase_reuse ? 0 : prefill_total;
-                        for (size_t k2 = 0; k2 < j; ++k2) {
-                            off += width_of(members[k2]);
-                        }
-                        const int64_t wj = width_of(members[j]);
-                        L.*fams[fi].pf_dec = ml.window_expert_slot_tensor(
-                            n2.c_str(), base, off, wj, e->bytes_per_expert);
-                    }
+                    const auto width = width_of(il);
+                    layer.*family.decode = ml.window_expert_slot_tensor(
+                        (name + ".dec").c_str(), base, decode_offset, width, key.raw);
+                    decode_offset += width;
                 }
             }
         }
-
         moe_set_prefill_bank_slots((int32_t) prefill_alloc_cap);
         moe_set_prefill_bank_bytes(resident);
+        if (resident > (uint64_t(8) << 30)) {
+            LLAMA_LOG_WARN("%s: MoE banks require %.2f GiB. Check the window and bank sizes.\n",
+                __func__, resident / 1073741824.0);
+        }
         if (shared_pf_stub) {
             LLAMA_LOG_INFO("%s: shared Prefill/Decode pool enabled: prefill bank stub=%lld slot(s)/bank (%.2f MiB resident vs %.2f MiB full)\n",
                            __func__, (long long) prefill_alloc_cap,
@@ -3624,12 +3552,12 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
             LLAMA_LOG_INFO("%s: phase-reuse enabled: prefill banks placed at pool tail; disjoint layers retain prefill warming\n", __func__);
         }
         LLAMA_LOG_INFO(
-            "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows (banks=%lld)%s\n",
-            __func__, n_grp, resident / 1024.0 / 1024.0, n_win, (long long) n_pf_banks,
+            "%s: MoE bank %zu groups, %.2f MiB logical, %.2f MiB allocated, %d prefill windows (banks=%lld)%s\n",
+            __func__, layout.groups.size(), logical / 1048576.0, resident / 1048576.0, n_win, (long long) n_pf_banks,
             dynamic_window ? " (dynamic decode arena: owned by slot runtime)"
                            : (dec_enabled ? format(", %d decode windows (c=%d, 按层宽度 %s)",
                                  n_win, (int) dec_c,
-                                 llama_moe::env::present("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
+                                 pimpl->moe_config.layer_windows_present ? "on" : "off").c_str()
                                           : " (no decode windows)"));
     }
 }

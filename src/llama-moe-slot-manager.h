@@ -424,6 +424,9 @@ public:
     bool is_backed(int32_t s) const {
         return s >= 0 && (size_t) s < slots.size() && slots[(size_t) s].backed;
     }
+    // In a unified window the prefetch reservation limits concurrent writers.
+    // Idle slots are also available to prefill. Backing holes are checked per slot.
+    int32_t prewarm_width() const { return unified ? (int32_t) slots.size() : cache_slots; }
     int32_t backed_slots() const { return backed_count; }
     int32_t expert_count() const { return (int32_t) entries.size(); }
     bool is_pinned(int32_t expert) const {
@@ -514,7 +517,7 @@ public:
         return start(expert, who, producer, false, cache_only);
     }
     // Zero-evict acquire for shared prefill cold-fill: reuses resident experts
-    // or claims ONLY a genuinely empty backed slot from heaps[0] (never evicts).
+    // or claims ONLY a genuinely empty backed slot (never evicts).
     result acquire_free_no_evict(int32_t expert, provenance producer, origin who = origin::prewarm, bool cache_only = true) {
         check_expert(expert); auto & e = entries[expert];
         if (e.value.state == phase::resident) return {e.value.request, {}, {}, outcome::reused, false};

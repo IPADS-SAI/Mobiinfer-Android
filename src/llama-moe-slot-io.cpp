@@ -102,18 +102,7 @@ std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_mo
     return out;
 }
 
-std::atomic<bool> g_o_direct_ok{false};
-
 namespace {
-
-// Zero-copy direct-to-target O_DIRECT auto-probe state:
-//   0 = untested, 1 = supported (e.g. non-PFNMAP host/anon buffer), 2 = unsupported (e.g. Android GKI ION/dma-heap VM_PFNMAP)
-std::atomic<int> g_o_direct_target_state{0};
-
-// Runtime behavior flags synced from llama_moe_env_config for lookahead_expert_prefetch
-// without altering llama-moe-slot-impl.h layout.
-std::atomic<bool> g_prefetch_cancel_stale{true};
-std::atomic<bool> g_io_demand_priority{true};
 
 // Thread-local wave unit count hint for sub-expert split selection.
 thread_local int  tl_io_wave_units    = 1;
@@ -195,13 +184,7 @@ void pin_demand_to_non_prime_perf_if_heterogeneous() {
 // Urgent DSP-blocking demand workers (`moe-io`) run at nice=0 and prefer homogeneous
 // non-Prime Performance cores (avoiding Little-core stragglers on 3-tier SoCs), while
 // speculative background prefetch workers (`moe-prefetch`) stay at nice=+4 on Android.
-void moe_set_io_demand_priority(bool enabled) {
-    g_io_demand_priority.store(enabled, std::memory_order_relaxed);
-}
-
-void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice) {
-    const bool is_demand = thread_name && std::strcmp(thread_name, "moe-io") == 0;
-    const bool demand_prio = is_demand && g_io_demand_priority.load(std::memory_order_relaxed);
+void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice, bool demand_prio) {
     const int effective_nice = demand_prio ? 0 : io_nice;
     (void) llama_configure_worker_thread_explicit(thread_name, pin_non_prime, effective_nice);
 #if defined(__linux__)
@@ -380,13 +363,12 @@ bool probe_o_direct(const std::string & path) {
 
 void lookahead_expert_prefetch::init(int32_t slots, int32_t experts, int32_t last_moe,
           const llama_moe_env_config & env,
-          std::function<read_result(int, int, int, bool, llama_moe::slot_manager::ticket)> fn, moe_handoff_trace * trace_sink) {
+          std::function<read_result(const task &)> fn, moe_handoff_trace * trace_sink) {
 #if defined(__linux__)
     moe_install_segv_backtrace(env.sigsegv_bt);
 #endif
     io_pool.configure(env);
-    g_prefetch_cancel_stale.store(env.prefetch_cancel_stale, std::memory_order_relaxed);
-    g_io_demand_priority.store(env.io_demand_priority, std::memory_order_relaxed);
+    cancel_stale = env.prefetch_cancel_stale;
     pin_non_prime_cfg = env.pin_non_prime;
     io_nice_cfg       = env.io_nice;
     handoff = trace_sink;
@@ -524,7 +506,7 @@ void lookahead_expert_prefetch::observe_demand(int layer, uint64_t epoch, int ro
         cancel_refresh_tasks([&](const task & t) {
             return llama_moe::prefetch_schedule::due(t.epoch, t.layer, epoch, layer);
         }, true);
-    } else if (enabled && g_prefetch_cancel_stale.load(std::memory_order_relaxed)) {
+    } else if (enabled && cancel_stale) {
         // Even when refresh=0 (default), cancel queued FIFO prefetch tasks that are
         // already due/expired once demand reaches (epoch, layer). Prevents wasted
         // UFS reads and st.mutex contention for layers that have already arrived.
@@ -690,7 +672,7 @@ void lookahead_expert_prefetch::take(int32_t layer, std::vector<hit> & out) {
     }
     const int32_t base = bank_base(arm_bank);
     for (int k = 0; k < arm_n; ++k) {
-        out.push_back({ arm_expert[k], base + k });
+        if (arm_expert[k] >= 0) out.push_back({ arm_expert[k], base + k });
     }
     arm_layer = -1;
     arm_n = 0;
@@ -1030,65 +1012,69 @@ void lookahead_expert_prefetch::arm(int32_t layer_next, const std::vector<int32_
 }
 
 
+void lookahead_expert_prefetch::finish_task(const task & t, read_result result, bool failed, int64_t start_ns) {
+    bool cancelled = false;
+    if ((failed || result == read_result::skipped) && t.request && cancel_fn) {
+        // A worker can skip before start_queued (stage transition or byte cap).
+        // Retire that exact queued generation so a future prediction can retry.
+        try { cancelled = cancel_fn(t.layer, t.request); } catch (...) { failed = true; }
+    }
+    if (failed) n_pred_errors.fetch_add(1, std::memory_order_relaxed);
+    else if (result == read_result::skipped) n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
+    else {
+        n_pred_read.fetch_add(1, std::memory_order_relaxed);
+        if (result == read_result::published) n_pred_published.fetch_add(1, std::memory_order_relaxed);
+        else n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lk(mtx);
+    if (cancelled && refresh) refresh_schedule.refund(t.layer, t.epoch, t.expert);
+    if (timing_enabled) {
+        auto & tm = timings[(size_t) t.layer];
+        tm.read_wall_ns += now_ns() - start_ns;
+        ++tm.reads;
+        tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
+        ++tm.overlap_n;
+    }
+    auto it = jobs.find(t.job);
+    if (it == jobs.end()) return;
+    auto & job = it->second;
+    if (!job.to_window && (failed || result != read_result::published)) {
+        const int k = t.slot - bank_base(job.layer & 1);
+        if (k >= 0 && k < job.n && job.expert[k] == t.expert) job.expert[k] = -1;
+    }
+    if (--job.remaining != 0) return;
+    const auto done = job;
+    jobs.erase(it);
+    --pending_jobs;
+    if (trace_enabled) moe_log("prefetch-job: layer=%d n=%d", done.layer, done.n);
+    if (timing_enabled) ++timings[(size_t) done.layer].jobs;
+    arm_layer = done.layer;
+    arm_bank = done.layer & 1;
+    arm_n = done.n;
+    memcpy(arm_expert, done.expert, sizeof(arm_expert));
+    if (handoff) handoff->emit("JOB_DONE", {done.id, done.epoch, done.layer, done.rows, "prefetch", 0,
+                                           done.to_window ? "window" : "bank"});
+    cv_done.notify_all();
+}
+
 void lookahead_expert_prefetch::run_single(const task & t) {
     scoped_wave_units pf_wave_hint(std::max(1, n_worker));
-    const moe_handoff_context task_context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0, t.to_window ? "window" : "bank"}, t.request);
-    moe_handoff_scope task_scope(handoff, task_context, t.expert, t.slot);
-    if (handoff) handoff->emit("TASK_BEGIN", task_context, t.expert, t.slot);
+    const moe_handoff_context context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0,
+                                                        t.to_window ? "window" : "bank"}, t.request);
+    moe_handoff_scope task_scope(handoff, context, t.expert, t.slot);
+    if (handoff) handoff->emit("TASK_BEGIN", context, t.expert, t.slot);
     const int64_t start_ns = timing_enabled ? now_ns() : 0;
+    read_result result = read_result::skipped;
+    bool failed = false;
     try {
-        const auto result = read_fn(t.layer, t.expert, t.slot, t.to_window, t.request);
-        if (handoff) handoff->emit("PF_RESULT", task_context, t.expert, t.slot, (int32_t) result);
-        if (result == read_result::skipped) {
-            n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            n_pred_read.fetch_add(1, std::memory_order_relaxed);
-            if (result == read_result::published) {
-                n_pred_published.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
+        result = read_fn(t);
+        if (handoff) handoff->emit("PF_RESULT", context, t.expert, t.slot, (int32_t) result);
     } catch (...) {
-        if (handoff) handoff->emit("PF_ERROR", task_context, t.expert, t.slot, -1);
-        n_pred_errors.fetch_add(1, std::memory_order_relaxed);
+        if (handoff) handoff->emit("PF_ERROR", context, t.expert, t.slot, -1);
+        failed = true;
     }
-    if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
-
-    job_meta done_job;
-    bool finished = false;
-    {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (timing_enabled) {
-            auto & tm = timings[(size_t) t.layer];
-            tm.read_wall_ns += now_ns() - start_ns;
-            tm.reads++;
-            tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
-            tm.overlap_n++;
-        }
-        auto it = jobs.find(t.job);
-        if (it != jobs.end() && --it->second.remaining == 0) {
-            done_job = it->second;
-            jobs.erase(it);
-            pending_jobs--;
-            finished = true;
-        }
-    }
-    if (finished) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (trace_enabled) {
-            moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
-        }
-        if (timing_enabled) {
-            timings[(size_t) done_job.layer].jobs++;
-        }
-        arm_layer = done_job.layer;
-        arm_bank = done_job.layer & 1;
-        arm_n = done_job.n;
-        memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
-        if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
-        cv_done.notify_all();
-    }
+    if (handoff) handoff->emit("TASK_DONE", context, t.expert, t.slot);
+    finish_task(t, result, failed, start_ns);
 }
 
 
@@ -1193,7 +1179,7 @@ void lookahead_expert_prefetch::worker_loop() {
             moe_handoff_scope task_scope(handoff, task_context, t.expert, t.slot);
             if (handoff) handoff->emit("TASK_BEGIN", task_context, t.expert, t.slot);
             try {
-                results[0] = read_fn(t.layer, t.expert, t.slot, t.to_window, t.request);
+                results[0] = read_fn(t);
                 if (handoff) handoff->emit("PF_RESULT", task_context, t.expert, t.slot, (int32_t) results[0]);
             } catch (...) {
                 if (handoff) handoff->emit("PF_ERROR", task_context, t.expert, t.slot, -1);
@@ -1202,67 +1188,17 @@ void lookahead_expert_prefetch::worker_loop() {
             if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
         }
 
-        // 记账 / 结果计数。批量读失败时整批算 error（read_batch_fn 已负责
-        // 把 managed request fail 掉；这里只记诊断）。
         for (size_t i = 0; i < batch.size(); ++i) {
             const task & t = batch[i];
             if (batch.size() > 1) {
-                const moe_handoff_context task_context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0, t.to_window ? "window" : "bank"}, t.request);
-                if (handoff) handoff->emit("TASK_BEGIN", task_context, t.expert, t.slot);
-                if (handoff) handoff->emit(failed ? "PF_ERROR" : "PF_RESULT", task_context, t.expert, t.slot,
-                    failed ? -1 : (int32_t) results[i]);
-                if (handoff) handoff->emit("TASK_DONE", task_context, t.expert, t.slot);
+                const auto context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0,
+                                                     t.to_window ? "window" : "bank"}, t.request);
+                if (handoff) handoff->emit("TASK_BEGIN", context, t.expert, t.slot);
+                if (handoff) handoff->emit(failed ? "PF_ERROR" : "PF_RESULT", context, t.expert, t.slot,
+                                         failed ? -1 : (int32_t) results[i]);
+                if (handoff) handoff->emit("TASK_DONE", context, t.expert, t.slot);
             }
-            if (failed) {
-                n_pred_errors.fetch_add(1, std::memory_order_relaxed);
-            } else if (results[i] == read_result::skipped) {
-                n_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                n_pred_read.fetch_add(1, std::memory_order_relaxed);
-                if (results[i] == read_result::published) {
-                    n_pred_published.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    n_pred_discarded.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-        }
-
-        std::vector<job_meta> done_jobs;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            const int64_t elapsed = timing_enabled ? now_ns() - start_ns : 0;
-            for (const task & t : batch) {
-                if (timing_enabled) {
-                    auto & tm = timings[(size_t) t.layer];
-                    tm.read_wall_ns += elapsed;
-                    tm.reads++;
-                    tm.overlap_ns += std::max<int64_t>(0, start_ns - t.arm_ns);
-                    tm.overlap_n++;
-                }
-                auto it = jobs.find(t.job);
-                if (it != jobs.end() && --it->second.remaining == 0) {
-                    done_jobs.push_back(it->second);
-                    jobs.erase(it);
-                    pending_jobs--;
-                }
-            }
-        }
-        for (const auto & done_job : done_jobs) {
-            std::lock_guard<std::mutex> lk(mtx);
-            if (trace_enabled) {
-                moe_log("prefetch-job: layer=%d n=%d", done_job.layer, done_job.n);
-            }
-            if (timing_enabled) {
-                timings[(size_t) done_job.layer].jobs++;
-            }
-            arm_layer = done_job.layer;
-            arm_bank = done_job.layer & 1;
-            arm_n = done_job.n;
-            memcpy(arm_expert, done_job.expert, sizeof(arm_expert));
-            // notify 在锁内，与老实现一致：drain()/set_depth() 的等待方醒来时
-            // 已经能看到 arm_* 全部落定。
-            if (handoff) handoff->emit("JOB_DONE", {done_job.id, done_job.epoch, done_job.layer, done_job.rows, "prefetch", 0, done_job.to_window ? "window" : "bank"});
-            cv_done.notify_all();
+            finish_task(t, failed ? read_result::skipped : results[i], failed, start_ns);
         }
     }
 }
@@ -1282,8 +1218,8 @@ int64_t llama_moe_slot_runtime::impl::read_managed_expert(layer_state & state, l
     // Policy uses explicit immutable owner/key values even when tracing is
     // disabled. The trace payload is diagnostic only and outlives the lease.
     auto read = [&]() {
-        ++manager_reads;
-        if (origin == llama_moe::io_admission::origin::demand) ++manager_demand_reads; else ++manager_prefetch_reads;
+        auto & counter = origin == llama_moe::io_admission::origin::demand ? demand_reads : prefetch_reads;
+        counter.add(state);
         if (retry) ++manager_retry_reads;
         if (data_ready) return (int64_t) 0;
         return read_expert_directv(state, request.expert, request.slot, true, io_out);
@@ -1442,129 +1378,61 @@ void llama_moe_slot_runtime::impl::bind(layer_state & state, ggml_tensor * tenso
             }
         }
     }
-    size_t tiled_bytes = 0;
-    if (tensor->buffer) {
-        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
-        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        using slot_size_fn = size_t (*)(const ggml_tensor *);
-        auto slot_size = reg ? (slot_size_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_expert_slot_size") : nullptr;
-        if (slot_size) {
-            tiled_bytes = slot_size(tensor);
-        } else if (reg) {
-            using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
-            auto pack = (pack_fn) ggml_backend_reg_get_proc_address(reg, entry->compact_q3k ?
-                "ggml_backend_pack_moe_expert_compact" : "ggml_backend_pack_moe_expert");
-            if (pack) {
-                tiled_bytes = pack(nullptr, nullptr, tensor->type, tensor->ne[0], tensor->ne[1]);
-            }
-        }
-    }
+    const size_t tiled_bytes = tensor->buffer ?
+        moe_packed_slot_bytes(ggml_backend_buffer_get_type(tensor->buffer), tensor, entry->compact_q3k) : 0;
     if (!env.htp_packed_dir.empty() && !tiled_bytes) {
         throw std::runtime_error(format("backend cannot bind offline tiled expert tensor '%s'", ggml_get_name(tensor)));
+    }
+    if (!tensor->buffer || !ggml_backend_buffer_is_host_addressable(tensor->buffer)) {
+        throw std::runtime_error(format("MoE slot tensor '%s' is not CPU-addressable", ggml_get_name(tensor)));
+    }
+    if (out) {
+        // The bank, window and every resize must use identical source records.
+        const auto & source = state.bindings.at(out->size());
+        if (source.entry != entry || (state.tiled.stride && source.tiled_bytes != tiled_bytes)) {
+            throw std::runtime_error(format("decode binding disagrees with MoE source '%s'", ggml_get_name(tensor)));
+        }
     }
     (out ? *out : state.bindings).push_back({ tensor, entry, tiled_bytes });
 }
 
 
 
-llama_moe_slot_runtime::impl::tiled_span llama_moe_slot_runtime::impl::get_tiled_span(const std::vector<binding> & bindings, const std::vector<size_t> & order,
-                          const std::string & raw_path) const {
-    if (env.htp_packed_dir.empty() || bindings.empty()) {
-        return {};
-    }
-    if (raw_path.empty() || bindings.size() > 8) {
-        throw std::runtime_error("invalid offline tiled expert families");
-    }
-    tiled_span result;
-    result.index = bindings.front().entry->packed.get();
-    for (const auto & b : bindings) {
-        if (b.entry->packed.get() != result.index) {
-            throw std::runtime_error("offline tiled expert families use different checksum indexes");
-        }
-        if (b.tiled_bytes > SIZE_MAX - result.stride) {
-            throw std::runtime_error("offline tiled expert stride overflows");
-        }
-        result.stride += b.tiled_bytes;
-    }
-    if (result.index) {
-        size_t offset = 0;
-        for (const size_t i : order) {
-            const auto & entry = *bindings[i].entry;
-            if (entry.offset != offset) {
-                throw std::runtime_error("offline tiled expert families are not contiguous in the manifest");
-            }
-            offset += entry.bytes_per_expert;
-        }
-        if (offset != bindings.front().entry->expert_stride) {
-            throw std::runtime_error("offline tiled expert families do not cover the manifest record");
-        }
-        if (result.stride != result.index->stride) {
-            throw std::runtime_error("offline tiled expert stride disagrees with its checksum index");
-        }
-        result.path = raw_path;
-    } else {
-        const size_t slash = raw_path.find_last_of("/\\");
-        result.path = env.htp_packed_dir + "/" + raw_path.substr(slash == std::string::npos ? 0 : slash + 1);
-    }
-    return result;
-}
-
-
-
-void llama_moe_slot_runtime::impl::finalize_pack(std::vector<binding> & bindings, std::vector<size_t> & order,
-                          bool & ok, size_t & base, size_t & stride, std::string & path) {
-    ok = false;
-    if (bindings.empty()) {
-        return;
-    }
-    const std::string & p = bindings[0].entry->path;
-    const size_t st = bindings[0].entry->expert_stride;
-    if (st == 0) {
-        return;
-    }
-    size_t min_off = (size_t) -1;
-    size_t max_end = 0;
-    for (const auto & b : bindings) {
-        if (b.entry->path != p || b.entry->expert_stride != st) {
-            return;
-        }
-        min_off = std::min(min_off, b.entry->offset);
-        max_end = std::max(max_end, b.entry->offset + b.entry->bytes_per_expert);
-    }
-    if (min_off == (size_t) -1 || max_end <= min_off || (max_end - min_off) > st) {
-        return;
-    }
-    for (const auto & b : bindings) {
-        if (b.entry->offset < min_off) {
-            return;
-        }
-        if ((b.entry->offset - min_off) + b.entry->bytes_per_expert > st) {
-            return;
-        }
-    }
-    ok = true;
-    base = min_off;
-    stride = st;
-    path = p;
-
+// The catalog has already validated record coverage, paths and offsets.
+// Resolve the source once, independently of the lifetime of either destination.
+void llama_moe_slot_runtime::impl::finalize_pack(layer_state & state) const {
+    const auto & bindings = state.bindings;
+    auto & order = state.pack_order;
     order.resize(bindings.size());
-    for (size_t i = 0; i < bindings.size(); ++i) {
-        order[i] = i;
-    }
+    std::iota(order.begin(), order.end(), size_t{0});
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         return bindings[a].entry->offset < bindings[b].entry->offset;
     });
+    const auto & first = *bindings[order.front()].entry;
+    state.pack_base = first.offset;
+    state.pack_stride = first.expert_stride;
+    state.pack_path = first.path;
+    const bool offline = !env.htp_packed_dir.empty();
+    for (const auto & b : bindings) {
+        const size_t bytes = offline ? b.tiled_bytes : b.entry->bytes_per_expert;
+        if (bytes > SIZE_MAX - state.pack_bytes) throw std::overflow_error("MoE read bytes overflow");
+        state.pack_bytes += bytes;
+    }
+    if (!offline) return;
+    auto & tiled = state.tiled;
+    tiled.index = first.packed.get();
+    tiled.stride = state.pack_bytes;
+    if (tiled.index && tiled.index->stride != tiled.stride) {
+        throw std::runtime_error("offline tiled expert stride disagrees with its checksum index");
+    }
+    if (first.tiled_source) {
+        tiled.path = first.path;
+    } else {
+        // Legacy packed directories mirror the raw shard basenames.
+        const size_t slash = first.path.find_last_of("/\\");
+        tiled.path = env.htp_packed_dir + "/" + first.path.substr(slash == std::string::npos ? 0 : slash + 1);
+    }
 }
-
-
-
-void llama_moe_slot_runtime::impl::finalize_pack(layer_state & state) {
-    finalize_pack(state.bindings, state.pack_order, state.pack_ok,
-                  state.pack_base, state.pack_stride, state.pack_path);
-    state.pack_bytes = state.pack_stride;
-}
-
-
 
 /// 取 fd（按路径缓存）。O_DIRECT 只能在 open() 时指定、不能用 fcntl 改已打开的 fd，
 /// 但读法在进程生命周期里是固定的（只有 0/1 两档，没有阶段切换），所以一张表就够。
@@ -1735,10 +1603,10 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
     // Fast path A: Zero-Copy Direct-to-Target O_DIRECT (no scratch bounce, no memcpy).
     // Auto-probes on the first 4 KiB-aligned target span; if the kernel rejects direct DMA
     // to this VMA (e.g. Android GKI dma-heap/rpcmem VM_PFNMAP returning -EFAULT), latches
-    // g_o_direct_target_state=2 once and falls through seamlessly to pipelined scratch bounce.
+    // direct_target_state=2 once and falls through seamlessly to pipelined scratch bounce.
     bool zerocopy_done = false;
     if (env.io_zerocopy_direct &&
-        g_o_direct_target_state.load(std::memory_order_relaxed) != 2 &&
+        direct_target_state.load(std::memory_order_relaxed) != 2 &&
         (offset & 4095u) == 0 &&
         llama_moe_iov_direct_aligned(iov, niov, 4096u)) {
         moe_handoff_span read_span(handoff_trace, "PREAD_BEGIN", "PREAD_DONE", handoff_thread.context,
@@ -1747,12 +1615,12 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
         int fb_errno = 0;
         if (llama_moe_preadv_direct_zerocopy(fd, offset, iov, niov, io, on_error, on_pread_done, fb_errno)) {
             int expected = 0;
-            if (g_o_direct_target_state.compare_exchange_strong(expected, 1, std::memory_order_relaxed)) {
+            if (direct_target_state.compare_exchange_strong(expected, 1, std::memory_order_relaxed)) {
                 moe_log("O_DIRECT direct-to-target: on (4 KiB aligned zero-copy active)");
             }
             zerocopy_done = true;
         } else {
-            if (g_o_direct_target_state.exchange(2, std::memory_order_relaxed) != 2) {
+            if (direct_target_state.exchange(2, std::memory_order_relaxed) != 2) {
                 moe_log("O_DIRECT direct-to-target: off (errno=%d %s, e.g. VM_PFNMAP/ION); using aligned scratch bounce",
                         fb_errno, fb_errno ? std::strerror(fb_errno) : "unsupported");
             }
@@ -1916,46 +1784,6 @@ int llama_moe_slot_runtime::impl::readv_span(const std::string & path, size_t of
 
 namespace {
 
-// One read view for prefill bank vs decode window layout selection. Keeps
-// references/pointers only: no path copy or allocation on the hot path.
-template <typename Bindings, typename Order, typename Path, typename Tiled, typename Fd>
-struct io_layout_view {
-    const Bindings * bindings;
-    const Order * order;
-    const Path * path;
-    size_t base;
-    size_t stride;
-    const Tiled * tiled;
-    Fd * tiled_fd;
-};
-
-template <typename State>
-auto select_io_layout(const State & state, bool window_mode) {
-    using Bindings = typename std::remove_cv<typename std::remove_reference<decltype(state.bindings)>::type>::type;
-    using Order = typename std::remove_cv<typename std::remove_reference<decltype(state.pack_order)>::type>::type;
-    using Path = typename std::remove_cv<typename std::remove_reference<decltype(state.pack_path)>::type>::type;
-    using Tiled = typename std::remove_cv<typename std::remove_reference<decltype(state.tiled)>::type>::type;
-    using Fd = typename std::remove_cv<typename std::remove_pointer<decltype(&state.dec_tiled_fd)>::type>::type;
-    return io_layout_view<Bindings, Order, Path, Tiled, Fd>{
-        window_mode ? &state.dec_bindings : &state.bindings,
-        window_mode ? &state.dec_pack_order : &state.pack_order,
-        window_mode ? &state.dec_pack_path : &state.pack_path,
-        window_mode ? state.dec_pack_base : state.pack_base,
-        window_mode ? state.dec_pack_stride : state.pack_stride,
-        window_mode ? &state.dec_tiled : &state.tiled,
-        window_mode ? &state.dec_tiled_fd : &state.tiled_fd,
-    };
-}
-
-template <typename Layout>
-int merge_layout_families(const Layout & layout) {
-    const int n_fam = (int) layout.order->size();
-    if (n_fam <= 0 || n_fam > 8 || layout.stride == 0 || layout.path->empty()) {
-        return -1;
-    }
-    return n_fam;
-}
-
 template <typename PosAt>
 bool check_run_positions(int count, PosAt pos_at, int32_t & pos0) {
     pos0 = -1;
@@ -1977,11 +1805,9 @@ inline bool merge_iov_within_limit(int count, int n_fam) {
     return (size_t) count * (size_t) n_fam <= 1024;   // IOV_MAX
 }
 
-template <typename Layout, typename SlotAt>
-void plan_raw_zerocopy_iov(const Layout & layout, int count, SlotAt slot_at,
+template <typename Bindings, typename SlotAt>
+void plan_raw_zerocopy_iov(const Bindings & bindings, const std::vector<size_t> & order, int count, SlotAt slot_at,
                            std::vector<struct iovec> & iov, size_t & total) {
-    const auto & bindings = *layout.bindings;
-    const auto & order = *layout.order;
     const int n_fam = (int) order.size();
     for (int e = 0; e < count; ++e) {
         const int32_t slot = slot_at(e);
@@ -1994,12 +1820,12 @@ void plan_raw_zerocopy_iov(const Layout & layout, int count, SlotAt slot_at,
     }
 }
 
-template <typename Owner, typename Layout>
-int tiled_fd_for(Owner & owner, const Layout & layout) {
-    auto & cached_fd = *layout.tiled_fd;
+template <typename Owner, typename State>
+int tiled_fd_for(Owner & owner, const State & state) {
+    auto & cached_fd = state.tiled_fd;
     int fd = cached_fd.load(std::memory_order_acquire);
     if (fd < 0) {
-        fd = owner.fd_for(layout.tiled->path);
+        fd = owner.fd_for(state.tiled.path);
         cached_fd.store(fd, std::memory_order_release);
     }
     return fd;
@@ -2032,15 +1858,12 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
     // 诊断三态（dummy/skip）的语义见 read_mode() 上面的长注释；合并读也复用它。
     const int mode = read_mode();
 
-    // decode 阶段读进**本层自己的窗口张量**（base 上的 view），prefill 读进共享那段。
-    // 两套的张量、文件偏移、步长都不同，所以整组一起切。
-    const auto layout = select_io_layout(state, window_mode);
-    const std::vector<binding> & bindings = *layout.bindings;
-    const std::vector<size_t>  & order    = *layout.order;
-    const std::string          & path     = *layout.path;
-    const size_t base   = layout.base;
-    const size_t stride = layout.stride;
-    const tiled_span & tiled = *layout.tiled;
+    const std::vector<binding> & bindings = state.io_bindings(window_mode);
+    const std::vector<size_t>  & order    = state.pack_order;
+    const std::string          & path     = state.pack_path;
+    const size_t base   = state.pack_base;
+    const size_t stride = state.pack_stride;
+    const tiled_span & tiled = state.tiled;
     if (expert < 0 || (size_t) expert >= state.expert_to_pos.size()) {
         throw std::runtime_error(format("MoE expert id %d is outside the order map", expert));
     }
@@ -2053,7 +1876,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
     const int32_t slot_use = slot;
     auto tensor_for = [&](size_t i) -> ggml_tensor * {
         {
-            const int fam0 = (order[i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[i]] : (int) order[i];
+            const int fam0 = (order[i] < state.bind_fams.size()) ? state.bind_fams[order[i]] : (int) order[i];
             if (window_mode && fam0 >= 0 && fam0 < 4 && !k8_view_live((size_t) state_idx)) {
                 auto * vp = k8_peers_live((size_t) state_idx, fam0);
                 if (vp && vp->size() == (size_t) this->k8_backings) {
@@ -2079,7 +1902,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
 
     auto k8_note = [&](size_t i, const void * ptr, size_t len, ggml_tensor * tf) {
         if (!window_mode) return;
-        const int fam0 = (order[i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[i]] : (int) order[i];
+        const int fam0 = (order[i] < state.bind_fams.size()) ? state.bind_fams[order[i]] : (int) order[i];
         auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) state_idx, fam0) : nullptr;
         int per = 0, g = 0, local = 0;
         if (!vp || vp->size() != (size_t) this->k8_backings) return;   // 只记录真正的 K8 层目标
@@ -2108,7 +1931,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
     };
 
     auto slot_for = [&](size_t i) -> int32_t {
-        const int fam0 = (order[i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[i]] : (int) order[i];
+        const int fam0 = (order[i] < state.bind_fams.size()) ? state.bind_fams[order[i]] : (int) order[i];
         if (window_mode && fam0 >= 0 && fam0 < 4 && !k8_view_live((size_t) state_idx)) {
             auto * vp = k8_peers_live((size_t) state_idx, fam0);
             if (vp && vp->size() == (size_t) this->k8_backings && (*vp)[0]->ne[2] > 0) {
@@ -2140,7 +1963,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
             }
             packed_iov[i] = { (uint8_t *) target->data + (size_t) local_slot * b.tiled_bytes, b.tiled_bytes };
             // PR K8: 校验写入地址确实落在目标层该 family 的 backing 内。
-            if (!shared && window_mode && !state.dec_bind_fams.empty()) {
+            if (!shared && window_mode && !state.bind_fams.empty()) {
                 k8_note(i, packed_iov[i].iov_base, packed_iov[i].iov_len, target);
             }
         }
@@ -2152,7 +1975,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
                 reserve_direct_read(incoming, packed_iov, order.size());
         int packed_fd = -1;
         if (!cached) {
-            packed_fd = tiled_fd_for(*this, layout);
+            packed_fd = tiled_fd_for(*this, state);
             readv_span(packed_fd, packed_offset, packed_iov, (int) order.size(), &io);
         }
         const int64_t read_ns = now_ns() - read_start;
@@ -2212,7 +2035,7 @@ int64_t llama_moe_slot_runtime::impl::read_expert_directv(const layer_state & st
         if (!tf || !tf->buffer) throw std::runtime_error("K8 target tensor/buffer null");
         uploads[(size_t) i] = backend_upload_moe_expert(tf);
         staging = staging || uploads[(size_t) i] != nullptr;
-        const int fami = (order[(size_t) i] < state.dec_bind_fams.size()) ? state.dec_bind_fams[order[(size_t) i]] : (int) order[(size_t) i];
+        const int fami = (order[(size_t) i] < state.bind_fams.size()) ? state.bind_fams[order[(size_t) i]] : (int) order[(size_t) i];
         if (window_mode && k8_view_live((size_t) state_idx)) {
             staging = true;
             if (!uploads[(size_t) i]) {
@@ -2334,17 +2157,13 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
     if (k <= 1 || !allow_merge) {
         return false;
     }
-    const auto layout = select_io_layout(state, window_mode);
-    const std::vector<binding> & bindings = *layout.bindings;
-    const std::vector<size_t>  & order    = *layout.order;
-    const std::string          & path     = *layout.path;
-    const size_t base   = layout.base;
-    const size_t stride = layout.stride;
-    const tiled_span & tiled = *layout.tiled;
-    const int n_fam = merge_layout_families(layout);
-    if (n_fam < 0) {
-        return false;
-    }
+    const std::vector<binding> & bindings = state.io_bindings(window_mode);
+    const std::vector<size_t>  & order    = state.pack_order;
+    const std::string          & path     = state.pack_path;
+    const size_t base   = state.pack_base;
+    const size_t stride = state.pack_stride;
+    const tiled_span & tiled = state.tiled;
+    const int n_fam = (int) bindings.size();
     int32_t pos0 = -1;
     if (!check_run_positions(k, [&](int i) -> int32_t {
         const int32_t e = items[i].expert;
@@ -2423,8 +2242,8 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
                     target = k8_entries[entry_idx].peers[(size_t) group];
                     local_slot = slot_use % state.k8_group_width;
                 } else if (window_mode) {
-                    const int fam0 = (order[(size_t) f] < state.dec_bind_fams.size())
-                        ? state.dec_bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
+                    const int fam0 = (order[(size_t) f] < state.bind_fams.size())
+                        ? state.bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
                     auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) trace_layer, fam0) : nullptr;
                     if (vp && vp->size() == (size_t) this->k8_backings && (*vp)[0] && (*vp)[0]->ne[2] > 0) {
                         const int per = (int) (*vp)[0]->ne[2];
@@ -2458,7 +2277,7 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
                 moe_o_direct(), offset, total)) {
             return false;   // O_DIRECT 非对齐 -> 调用方逐专家回退（RK-3）
         }
-        const int packed_fd = tiled_fd_for(*this, layout);
+        const int packed_fd = tiled_fd_for(*this, state);
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
         if (tiled.index && verify_crc_enabled()) {
             uint64_t verified = 0;
@@ -2570,7 +2389,7 @@ bool llama_moe_slot_runtime::impl::read_run_directv(const layer_state & state, c
             out.scatter = true;
         } else {
             // a) zero-copy：每 (专家, family) 直接指向目标 slot。
-            plan_raw_zerocopy_iov(layout, k, [&](int e) { return items[e].slot; }, iov, total);
+            plan_raw_zerocopy_iov(bindings, order, k, [&](int e) { return items[e].slot; }, iov, total);
             const size_t run_offset = base + (size_t) pos0 * stride;
             if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(
                     moe_o_direct(), run_offset, total)) {
@@ -2619,14 +2438,13 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
     if (u.count <= 1) {
         return false;
     }
-    const auto layout = select_io_layout(state, window_mode);
-    const std::vector<binding> & bindings = *layout.bindings;
-    const std::vector<size_t>  & fam_order = *layout.order;
-    const std::string          & path     = *layout.path;
-    const size_t base   = layout.base;
-    const size_t stride = layout.stride;
-    const int n_fam = merge_layout_families(layout);
-    if (n_fam < 0 || !merge_iov_within_limit(u.count, n_fam)) {
+    const std::vector<binding> & bindings = state.io_bindings(window_mode);
+    const std::vector<size_t>  & fam_order = state.pack_order;
+    const std::string          & path     = state.pack_path;
+    const size_t base   = state.pack_base;
+    const size_t stride = state.pack_stride;
+    const int n_fam = (int) bindings.size();
+    if (!merge_iov_within_limit(u.count, n_fam)) {
         return false;
     }
     int32_t pos0 = -1;
@@ -2659,7 +2477,7 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
 
     const int64_t t0 = now_ns();
     llama_moe_io_span_timing io;
-    const tiled_span & tiled = window_mode ? state.dec_tiled : state.tiled;
+    const tiled_span & tiled = state.tiled;
     if (tiled.stride) {
         if (global_slots || (direct_buft && direct_small) ||
             (window_mode && k8_view_live((size_t) trace_layer))) {
@@ -2707,8 +2525,8 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
                     target = k8_entries[entry_idx].peers[(size_t) group];
                     local_slot = slot_use % state.k8_group_width;
                 } else if (window_mode) {
-                    const int fam0 = (fam_order[(size_t) f] < state.dec_bind_fams.size())
-                        ? state.dec_bind_fams[fam_order[(size_t) f]] : (int) fam_order[(size_t) f];
+                    const int fam0 = (fam_order[(size_t) f] < state.bind_fams.size())
+                        ? state.bind_fams[fam_order[(size_t) f]] : (int) fam_order[(size_t) f];
                     auto * vp = (fam0 >= 0 && fam0 < 4) ? k8_peers_live((size_t) trace_layer, fam0) : nullptr;
                     if (vp && vp->size() == (size_t) this->k8_backings && (*vp)[0] && (*vp)[0]->ne[2] > 0) {
                         const int per = (int) (*vp)[0]->ne[2];
@@ -2741,12 +2559,7 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
                 moe_o_direct(), offset, total)) {
             return false;   // O_DIRECT 对齐不满足 -> 逐专家回退
         }
-        auto & cached_fd = window_mode ? state.dec_tiled_fd : state.tiled_fd;
-        int packed_fd = cached_fd.load(std::memory_order_acquire);
-        if (packed_fd < 0) {
-            packed_fd = fd_for(tiled.path);
-            cached_fd.store(packed_fd, std::memory_order_release);
-        }
+        const int packed_fd = tiled_fd_for(*this, state);
         readv_span(packed_fd, offset, iov.data(), (int) iov.size(), &io);
         if (tiled.index && verify_crc_enabled()) {
             uint64_t verified = 0;
@@ -2809,7 +2622,7 @@ bool llama_moe_slot_runtime::impl::read_prefetch_run_directv(const layer_state &
             return false;
         }
         const size_t offset = base + (size_t) pos0 * stride;
-        plan_raw_zerocopy_iov(layout, u.count,
+        plan_raw_zerocopy_iov(bindings, fam_order, u.count,
             [&](int j) { return items[(size_t) order[(size_t) (u.first + j)]].slot; },
             iov, total);
         if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(
@@ -2872,21 +2685,36 @@ void llama_moe_slot_runtime::impl::project_prefetch_tasks(const std::vector<look
 
 
 
-/// 单专家读：与 lookahead.init 里的 read_fn 完全同构（mode=0 / 回退 / mode=1
-/// 都走它）。
+size_t llama_moe_slot_runtime::impl::max_expert_read_bytes() const {
+    size_t bytes = 0;
+    for (const auto & state : layers) if (state.enabled) {
+        bytes = std::max(bytes, state.pack_bytes);
+    }
+    return bytes;
+}
+
+llama_moe::demand_priority_gate::prefetch_scope llama_moe_slot_runtime::impl::reserve_prefetch_bytes(
+        const layer_state & state, size_t count) {
+    const size_t bytes = state.pack_bytes;
+    const size_t reads = (size_t) std::max(0, adaptive_lookahead.effective_uncached_cap(false, effective_lookahead_depth()));
+    const size_t reference = adaptive_lookahead.pack_bytes();
+    const size_t limit = reads && reference > SIZE_MAX / reads ? SIZE_MAX : reads * reference;
+    if (count && bytes > SIZE_MAX / count) return {};
+    return adaptive_lookahead.demand_gate().try_acquire_prefetch(bytes * count, limit);
+}
+
 lookahead_expert_prefetch::read_result llama_moe_slot_runtime::impl::read_prefetch_one(const lookahead_expert_prefetch::task & t) {
-    if (direct_prefetch) {
-        return prefetch_direct_expert(t.layer, t.expert);
-    }
-    auto & st = layers[(size_t) t.layer];
-    if (t.to_window && st.manager) {
-        return install_managed_prefetch(t.layer, t.expert, t.request);
-    }
-    if (t.to_window) {
-        return install_prefetch_into_window(t.layer, t.expert);
-    }
-    read_expert_directv(st, t.expert, t.slot);
-    return lookahead_expert_prefetch::read_result::published;
+    using result = lookahead_expert_prefetch::read_result;
+    auto & gate = adaptive_lookahead.demand_gate();
+    if (!gate.wait_if_demand_active() || t.layer < 0 || (size_t) t.layer >= layers.size()) return result::skipped;
+    auto & state = layers[(size_t) t.layer];
+    auto bytes = reserve_prefetch_bytes(state);
+    if (!bytes) return result::skipped;
+    if (direct_prefetch) return prefetch_direct_expert(t.layer, t.expert);
+    if (t.to_window && state.manager) return install_managed_prefetch(t.layer, t.expert, t.request);
+    if (t.to_window) return install_prefetch_into_window(t.layer, t.expert);
+    read_expert_directv(state, t.expert, t.slot);
+    return result::published;
 }
 
 
@@ -2904,7 +2732,7 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
     const int n = (int) tasks.size();
     if (n <= 0) return results;
     if (direct_prefetch) {
-        for (int i = 0; i < n; ++i) results[(size_t) i] = prefetch_direct_expert(tasks[(size_t) i].layer, tasks[(size_t) i].expert);
+        for (int i = 0; i < n; ++i) results[(size_t) i] = read_prefetch_one(tasks[(size_t) i]);
         return results;
     }
 
@@ -2933,6 +2761,11 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
     }
     auto & st = layers[(size_t) layer];
     const bool window_mode = tasks.front().to_window;
+    auto bytes = reserve_prefetch_bytes(st, tasks.size());
+    if (!bytes) {
+        for (int i = 0; i < n; ++i) results[(size_t) i] = read_prefetch_one(tasks[(size_t) i]);
+        return results;
+    }
 
     struct claim_state {
         bool active = false;
@@ -2942,138 +2775,142 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
     };
     std::vector<claim_state> claims((size_t) n);
 
-    // 先按物理 position 排序再认领：不改数据落点语义，只让 slot 分配更连续。
-    std::vector<int> sorted((size_t) n);
-    std::iota(sorted.begin(), sorted.end(), 0);
-    std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) {
-        const int32_t ea = tasks[(size_t) a].expert;
-        const int32_t eb = tasks[(size_t) b].expert;
-        const int32_t pa = (ea >= 0 && (size_t) ea < st.expert_to_pos.size()) ? st.expert_to_pos[(size_t) ea] : INT32_MAX;
-        const int32_t pb = (eb >= 0 && (size_t) eb < st.expert_to_pos.size()) ? st.expert_to_pos[(size_t) eb] : INT32_MAX;
-        if (pa != pb) return pa < pb;
-        return a < b;
-    });
-
-    for (int i : sorted) {
-        const auto & t = tasks[(size_t) i];
-        if (t.expert < 0 || (size_t) t.expert >= st.expert_to_pos.size() ||
-            st.expert_to_pos[(size_t) t.expert] < 0) {
-            continue;
-        }
-        if (t.to_window && st.manager) {
-            auto context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0, "window"}, t.request);
-            handoff_trace.emit("PF_CLAIM_WAIT", context, t.expert);
-            llama_moe::slot_manager::result r;
-            {
-                std::lock_guard<std::mutex> lock(st.mutex);
-                handoff_trace.emit("PF_CLAIM_LOCKED", context, t.expert);
-                r = st.manager->start_queued(t.request);
-                context = handoff_request(context, r.request ? r.request : t.request);
-                handoff_trace.emit("PF_CLAIM_RESULT", context, t.expert, r.request.slot, (int32_t) r.action);
-                if (r.owner) trace_managed_claim(st, r, context);
-            }
-            if (!r.owner) {
-                if (r.action == llama_moe::slot_manager::outcome::stale) {
-                    ++manager_stale; handoff_trace.emit("CANCELLED_STALE_TASK", context, t.expert);
-                } else {
-                    moe_handoff_detail detail;
-                    const bool quota = r.action == llama_moe::slot_manager::outcome::writer_limit;
-                    detail.reason = quota ? "writer_limit" : "capacity";
-                    if (quota) ++manager_quota_skipped; else ++manager_capacity_skipped;
-                    handoff_trace.emit("REQUEST_CANCELLED", context, t.expert, -1, (int32_t) r.action, 0, {}, detail);
-                }
-                continue;
-            }
-            claims[(size_t) i].active = true;
-            claims[(size_t) i].request = r.request;
-            claims[(size_t) i].slot = r.request.slot;
-        } else if (t.to_window) {
-            auto context = handoff_thread.context; context.io_id = handoff_trace.new_io_id();
-            handoff_trace.emit("PF_CLAIM_WAIT", context, t.expert);
-            int32_t slot = -1;
-            {
-                std::lock_guard<std::mutex> lock(st.mutex);
-                handoff_trace.emit("PF_CLAIM_LOCKED", context, t.expert);
-                slot = claim_slot_in_window(st, t.expert, false, handoff_trace.enabled() ? &context : nullptr);
-                handoff_trace.emit("PF_CLAIM_RESULT", context, t.expert, slot, slot >= 0 ? 1 : 0);
-                if (slot >= 0) handoff_trace.emit("LEGACY_SLOT_CLAIM", context, t.expert, slot);
-            }
-            if (slot < 0) {
-                continue;
-            }
-            claims[(size_t) i].active = true;
-            claims[(size_t) i].slot = slot;
-        } else {
-            // 乒乓区：slot 在 arm() 时已固化，且 cap=1，不存在并发重复。
-            if (t.slot < 0) continue;
-            claims[(size_t) i].active = true;
-            claims[(size_t) i].slot = t.slot;
-        }
-    }
-
-    std::vector<pfmerge::item> items;
-    std::vector<int> src;
-    items.reserve((size_t) n);
-    src.reserve((size_t) n);
-    for (int i = 0; i < n; ++i) {
-        if (!claims[(size_t) i].active) continue;
-        pfmerge::item it;
-        it.layer  = layer;
-        it.expert = tasks[(size_t) i].expert;
-        it.slot   = claims[(size_t) i].slot;
-        it.pos    = st.expert_to_pos[(size_t) it.expert];
-        items.push_back(it);
-        src.push_back(i);
-    }
-    if (items.empty()) {
-        return results;
-    }
-
-    const auto plan = pfmerge::plan_batch(items, 2, merge_max_experts(), true);
-    record_prefetch_projection(plan.projection);
-
-    auto finish_item = [&](int idx, bool data_ready) {
-        const int ti = src[(size_t) idx];
-        const auto & t = tasks[(size_t) ti];
-        auto & c = claims[(size_t) ti];
-        auto context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0,
-            t.to_window ? "window" : "bank"}, c.request);
-        if (t.to_window && st.manager) {
-            moe_handoff_scope scope(handoff_trace.enabled() ? &handoff_trace : nullptr, context,
-                                    t.expert, c.slot);
-            handoff_trace.emit("PF_READ_SUBMIT", context, t.expert, c.slot);
-            (void) read_managed_expert(st, c.request, llama_moe::io_admission::origin::prefetch,
-                                       false, data_ready);
-            handoff_trace.emit("PF_PUBLISH_WAIT", context, t.expert, c.slot);
-            std::lock_guard<std::mutex> lock(st.mutex);
-            handoff_trace.emit("PF_PUBLISH_LOCKED", context, t.expert, c.slot);
-            const bool accepted = finish_managed(st, c.request, context, true);
-            if (accepted) {
-                ++st.n_prefetch_published;
-                mark_stage2_table_dirty(st);
-            }
-            results[(size_t) ti] = accepted ? pf_result::published : pf_result::discarded;
-        } else {
-            if (!data_ready) {
-                moe_handoff_scope scope(handoff_trace.enabled() ? &handoff_trace : nullptr, context,
-                                        t.expert, c.slot);
-                handoff_trace.emit("IO_OWNER", context, t.expert, c.slot,
-                    (int32_t) llama_moe::slot_manager::origin::prefetch);
-                read_expert_directv(st, t.expert, c.slot, window_mode);
-            }
-            if (t.to_window) {
-                std::lock_guard<std::mutex> lock(st.mutex);
-                const bool published = publish_slot_in_window(st, t.expert, c.slot);
-                results[(size_t) ti] = published ? pf_result::published : pf_result::discarded;
-            } else {
-                results[(size_t) ti] = pf_result::published;
-            }
-        }
-        c.finished = true;
-    };
-
     pfmerge::exec_stats exec;
     try {
+        // 先按物理 position 排序再认领：不改数据落点语义，只让 slot 分配更连续。
+        std::vector<int> sorted((size_t) n);
+        std::iota(sorted.begin(), sorted.end(), 0);
+        std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) {
+            const int32_t ea = tasks[(size_t) a].expert;
+            const int32_t eb = tasks[(size_t) b].expert;
+            const int32_t pa = (ea >= 0 && (size_t) ea < st.expert_to_pos.size()) ? st.expert_to_pos[(size_t) ea] : INT32_MAX;
+            const int32_t pb = (eb >= 0 && (size_t) eb < st.expert_to_pos.size()) ? st.expert_to_pos[(size_t) eb] : INT32_MAX;
+            if (pa != pb) return pa < pb;
+            return a < b;
+        });
+
+        for (int i : sorted) {
+            const auto & t = tasks[(size_t) i];
+            if (t.expert < 0 || (size_t) t.expert >= st.expert_to_pos.size() ||
+                st.expert_to_pos[(size_t) t.expert] < 0) {
+                continue;
+            }
+            if (t.to_window && st.manager) {
+                auto context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0, "window"}, t.request);
+                handoff_trace.emit("PF_CLAIM_WAIT", context, t.expert);
+                llama_moe::slot_manager::result r;
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    handoff_trace.emit("PF_CLAIM_LOCKED", context, t.expert);
+                    r = st.manager->start_queued(t.request);
+                    if (r.owner) {
+                        claims[(size_t) i].active = true;
+                        claims[(size_t) i].request = r.request;
+                        claims[(size_t) i].slot = r.request.slot;
+                    }
+                    context = handoff_request(context, r.request ? r.request : t.request);
+                    handoff_trace.emit("PF_CLAIM_RESULT", context, t.expert, r.request.slot, (int32_t) r.action);
+                    if (r.owner) trace_managed_claim(st, r, context);
+                }
+                if (!r.owner) {
+                    if (r.action == llama_moe::slot_manager::outcome::stale) {
+                        ++manager_stale; handoff_trace.emit("CANCELLED_STALE_TASK", context, t.expert);
+                    } else {
+                        moe_handoff_detail detail;
+                        const bool quota = r.action == llama_moe::slot_manager::outcome::writer_limit;
+                        detail.reason = quota ? "writer_limit" : "capacity";
+                        if (quota) ++manager_quota_skipped; else ++manager_capacity_skipped;
+                        handoff_trace.emit("REQUEST_CANCELLED", context, t.expert, -1, (int32_t) r.action, 0, {}, detail);
+                    }
+                    continue;
+                }
+            } else if (t.to_window) {
+                auto context = handoff_thread.context; context.io_id = handoff_trace.new_io_id();
+                handoff_trace.emit("PF_CLAIM_WAIT", context, t.expert);
+                int32_t slot = -1;
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    handoff_trace.emit("PF_CLAIM_LOCKED", context, t.expert);
+                    slot = claim_slot_in_window(st, t.expert, false, handoff_trace.enabled() ? &context : nullptr);
+                    if (slot >= 0) {
+                        claims[(size_t) i].active = true;
+                        claims[(size_t) i].slot = slot;
+                    }
+                    handoff_trace.emit("PF_CLAIM_RESULT", context, t.expert, slot, slot >= 0 ? 1 : 0);
+                    if (slot >= 0) handoff_trace.emit("LEGACY_SLOT_CLAIM", context, t.expert, slot);
+                }
+                if (slot < 0) {
+                    continue;
+                }
+            } else {
+                // 乒乓区：slot 在 arm() 时已固化，且 cap=1，不存在并发重复。
+                if (t.slot < 0) continue;
+                claims[(size_t) i].active = true;
+                claims[(size_t) i].slot = t.slot;
+            }
+        }
+
+        std::vector<pfmerge::item> items;
+        std::vector<int> src;
+        items.reserve((size_t) n);
+        src.reserve((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            if (!claims[(size_t) i].active) continue;
+            pfmerge::item it;
+            it.layer  = layer;
+            it.expert = tasks[(size_t) i].expert;
+            it.slot   = claims[(size_t) i].slot;
+            it.pos    = st.expert_to_pos[(size_t) it.expert];
+            items.push_back(it);
+            src.push_back(i);
+        }
+        if (items.empty()) {
+            return results;
+        }
+
+        const auto plan = pfmerge::plan_batch(items, 2, merge_max_experts(), true);
+        record_prefetch_projection(plan.projection);
+
+        auto finish_item = [&](int idx, bool data_ready) {
+            const int ti = src[(size_t) idx];
+            const auto & t = tasks[(size_t) ti];
+            auto & c = claims[(size_t) ti];
+            auto context = handoff_request({t.job, t.epoch, t.layer, t.rows, "prefetch", 0,
+                t.to_window ? "window" : "bank"}, c.request);
+            if (t.to_window && st.manager) {
+                moe_handoff_scope scope(handoff_trace.enabled() ? &handoff_trace : nullptr, context,
+                                        t.expert, c.slot);
+                handoff_trace.emit("PF_READ_SUBMIT", context, t.expert, c.slot);
+                (void) read_managed_expert(st, c.request, llama_moe::io_admission::origin::prefetch,
+                                           false, data_ready);
+                handoff_trace.emit("PF_PUBLISH_WAIT", context, t.expert, c.slot);
+                std::lock_guard<std::mutex> lock(st.mutex);
+                handoff_trace.emit("PF_PUBLISH_LOCKED", context, t.expert, c.slot);
+                const bool accepted = finish_managed(st, c.request, context, true);
+                if (accepted) {
+                    ++st.n_prefetch_published;
+                    mark_stage2_table_dirty(st);
+                }
+                results[(size_t) ti] = accepted ? pf_result::published : pf_result::discarded;
+            } else {
+                if (!data_ready) {
+                    moe_handoff_scope scope(handoff_trace.enabled() ? &handoff_trace : nullptr, context,
+                                            t.expert, c.slot);
+                    handoff_trace.emit("IO_OWNER", context, t.expert, c.slot,
+                        (int32_t) llama_moe::slot_manager::origin::prefetch);
+                    read_expert_directv(st, t.expert, c.slot, window_mode);
+                }
+                if (t.to_window) {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    const bool published = publish_slot_in_window(st, t.expert, c.slot);
+                    results[(size_t) ti] = published ? pf_result::published : pf_result::discarded;
+                } else {
+                    results[(size_t) ti] = pf_result::published;
+                }
+            }
+            c.finished = true;
+        };
+
         exec = pfmerge::execute_plan(plan,
             [&](const std::vector<int> & order, const pfmerge::unit & u) {
                 run_io_outcome out;
@@ -3382,10 +3219,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                 const size_t copy_bytes = dst.tiled_bytes ? dst.tiled_bytes : dst.entry->bytes_per_expert;
                 const std::vector<ggml_tensor *> * groups = nullptr;
                 int32_t per = 0;
-                if (chunk_paging && !state.dec_bind_fams.empty()) {
+                if (chunk_paging && !state.bind_fams.empty()) {
                     const int fam_idx = std::min<int>((int) std::distance(state.dec_bindings.begin(), src),
-                                                      (int) state.dec_bind_fams.size() - 1);
-                    const int fam_id = fam_idx >= 0 ? state.dec_bind_fams[(size_t) fam_idx] : -1;
+                                                      (int) state.bind_fams.size() - 1);
+                    const int fam_id = fam_idx >= 0 ? state.bind_fams[(size_t) fam_idx] : -1;
                     if (il_idx < window_arenas.size() && window_arenas[il_idx]) {
                         for (auto & ke : window_arenas[il_idx]->k8_entries) {
                             if (ke.il == il_idx && ke.fam == fam_id &&
@@ -3775,14 +3612,13 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         (env.io_chunk_steal >= 2 || !bg_prefetch_active);
 
     if (chunk_steal_policy) {
-        const auto layout = select_io_layout(state, window_mode);
-        const std::vector<binding> & bindings = *layout.bindings;
-        const std::vector<size_t>  & order    = *layout.order;
-        const tiled_span           & tiled    = *layout.tiled;
+        const std::vector<binding> & bindings = state.io_bindings(window_mode);
+        const std::vector<size_t>  & order    = state.pack_order;
+        const tiled_span           & tiled    = state.tiled;
         const int32_t state_idx = (int32_t) (&state - layers.data());
         const int n_fam = (int) order.size();
         const int zc_state = env.io_zerocopy_direct
-            ? g_o_direct_target_state.load(std::memory_order_relaxed) : 2;
+            ? direct_target_state.load(std::memory_order_relaxed) : 2;
         const int target_splits =
             (tiled.stride > 0 && n_fam > 0 && n_fam <= 8 &&
              !k8_view_live((size_t) state_idx) && zc_state != 1)
@@ -3878,8 +3714,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                     const binding & b = bindings[order[(size_t) f]];
                     ggml_tensor * target = b.tensor;
                     int32_t local_slot = item.slot;
-                    int fam0 = (order[(size_t) f] < state.dec_bind_fams.size())
-                        ? state.dec_bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
+                    int fam0 = (order[(size_t) f] < state.bind_fams.size())
+                        ? state.bind_fams[order[(size_t) f]] : (int) order[(size_t) f];
                     int k8_g = 0, k8_per = 0;
                     bool is_k8_peer = false;
                     if (shared) {
@@ -3929,7 +3765,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                     }
                     ctx.iov[f] = { ptr, b.tiled_bytes };
 #if defined(__linux__)
-                    if (is_k8_peer && !shared && !state.dec_bind_fams.empty() && k8_backtrace_enabled()) {
+                    if (is_k8_peer && !shared && !state.bind_fams.empty() && k8_backtrace_enabled()) {
                         k8_io_note((int) state_idx, item.expert, item.slot, item.slot,
                                    fam0, k8_g, local_slot, k8_per, ptr, b.tiled_bytes, target);
                     }
@@ -3941,7 +3777,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             }
             // If zero-copy O_DIRECT has not yet been probed on this process and the
             // first unit is 4 KiB-aligned, let one wave run through readv_span_direct
-            // so g_o_direct_target_state latches (1=RAM zerocopy, 2=ION bounce).
+            // so direct_target_state latches (1=RAM zerocopy, 2=ION bounce).
             if (layout_ok && zc_state == 0 && !planned.empty() &&
                 llama_moe_iov_direct_aligned(planned[0].iov, n_fam, 4096u)) {
                 layout_ok = false;
@@ -3957,7 +3793,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             llama_moe::io_admission::permit single_permit;
 
             try {
-                const int packed_fd = tiled_fd_for(*this, layout);
+                const int packed_fd = tiled_fd_for(*this, state);
                 for (auto & ctx : planned) {
                     const size_t u = ctx.wave_unit;
                     const auto & item = pending[(size_t) unit_first[u]];
@@ -3966,9 +3802,6 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                     handoff_trace.emit("IO_OWNER", c, item.expert, item.slot,
                         (int32_t) llama_moe::slot_manager::origin::demand);
                     if (item.request) {
-                        ++manager_reads;
-                        ++manager_demand_reads;
-                        if (item.retry) ++manager_retry_reads;
                         if (io_budget && n_units == 1) {
                             const io_trace_payload payload{c, item.slot, 0};
                             single_permit = io_budget->acquire(
@@ -3976,6 +3809,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                                 llama_moe::io_admission::origin::demand, &payload);
                             ctx.has_permit = true;
                         }
+                        demand_reads.add(state);
+                        if (item.retry) ++manager_retry_reads;
                     }
 
                     const int64_t check_start = now_ns();

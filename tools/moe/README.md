@@ -462,3 +462,46 @@ python3 tools/moe/analyze_rtt.py trace-v2.jsonl --out-json rtt.json --out-tsv rt
 python3 -m unittest -v tools.moe.test_analyze_rtt
 python3 -m py_compile tools/moe/analyze_rtt.py
 ```
+
+## 从模型声明到专家窗口
+
+1. 在 [moe-registry.inc](../../src/models/moe-registry.inc) 注册原生模型类和声明工厂。[模型声明](../../src/llama-moe-model-spec.h)按 GGUF 绝对层号描述主干、MTP、稠密层、路由器、共享专家和允许的权重组合。Android 预检和原生模型实例用同一工厂。新增模型仍由原生适配器实现自己的数值语义，标准路由和专家计算继续用 llama.cpp 的 `build_moe_ffn`，可复用 `build_moe_ffn_with_shared`。
+2. 外置专家走[清单和布局规划](../../src/llama-moe-experts.cpp)。装载时核对角色、类型、形状、专家顺序、文件边界及后端步长，再生成[逐层执行计划](../../src/llama-moe-plan.h)。模型允许分离或融合的 Gate/Up 才能接入对应外置包。当前分页还要求分离的 Gate、Up、Down 和兼容后端。没有外置专家的 GGUF 保留原生计算路径。新数学算子或同层同角色混用多种物理类型需要额外的内核支持。
+3. 图和调度器共用预测目标。默认只预测连续的路由层，遇到稠密层或 MTP 尾部就停止。跨越稠密层需要适配器用 `moe_prediction_edges` 显式声明向前的预测关系。路由与 LoRA 使用逻辑专家 ID，文件顺序只决定读取位置，当前槽号只索引本次计算的权重视图。
+4. 每次提交独立保留首层 token 与专家的对应关系及预测残差。图执行完成后按提交顺序发布成功步骤的历史，取消和失败只丢弃本步记录。
+5. 动态视图随上下文释放。需求读与预取通过 Slot Manager 合并在途任务，按代次发布同一专家的全部角色。预热可以利用空闲槽，需求优先。静态资格由计划给出，实际行数、LoRA、设备能力和内存压力决定当次可用路径。压力恢复保留每层独立宽度，跨层复用要求全部角色共享相容的底层布局。
+
+[内存规划](../../Android-App/MobiInfer-Android/app/src/main/cpp/minicpm47_memory.h)分别计算源张量、请求读取和实际分配。每个设备、角色、类型、形状、打包方式与对齐组合形成一个物理组。等宽 Decode 窗口的边际成本为所有活动层各一个槽的分配量之和。非等宽窗口逐层乘以对应宽度。静态别名允许复用时，组内 Prefill 与 Decode 取较大值，同时存在的分配相加。共享分页还需计算临时补充页。比较日志时将 buffer 字节与后端映射的额外开销分开。
+
+### 如何解释读取增加
+
+| 观察项 | 含义 |
+|---|---|
+| Android 的 `expert_reads` 和兼容字段 `miss` | 累计的专家读取次数，含投机读取。不能直接当作需求未命中次数 |
+| `cache-summary` | 分别记录 bank 与窗口的需求。需求加入在途预取可能记作窗口 miss，同时避免新读 |
+| `slot-manager-summary` | 托管窗口的 `reads = own_reads + pf_reads + prewarm_reads`。各来源的 `*_requested_bytes` 按实际读取步长累计，预热重挂已有数据不会发起读取 |
+| `io-summary` | 含初始化和预取的请求字节与区间请求数。合并读取时一次区间请求可以覆盖多个专家。设备实际读量另看系统计数 |
+
+比较预取开关时固定模型包、输入、输出、物理窗口总宽和 I/O 线程数，同时观察新发需求读、预取采用、等待时间和请求字节。可用[交错层测试](../../tests/test-moe-fixture-a.cpp)检查路由和外置权重等价性，用[原生变体测试](../../tests/test-moe-fixture-b.cpp)检查不支持的外置路径会被明确拒绝。
+
+## Android 设备与模型配置
+
+`generate_profile.py` 把人工验证过的参数写成一份 `moe_profile` v1 文档。它不连接设备、不搜索参数。下面用占位标识展示格式，部署时替换为实际设备、模型和已验证的清单。
+
+```sh
+python3 tools/moe/generate_profile.py \
+  --profile-id example-text-4k --device example-device --soc example-soc \
+  --ram-tier-gib 15 --backend hexagon --htp-sessions 2 \
+  --model-id example-moe --quant Q3_K --checksums SHA256SUMS \
+  --runtime-compat moe-v1 --mode text --context-size 4096 --budget-mb 7500 \
+  --prefetch 4 --io-threads 4 --output example-moe.json
+```
+
+- 设备取 Android 的 `Build.DEVICE` 和 `Build.SOC_MODEL`，RAM 取 `ActivityManager.MemoryInfo.totalMem` 按 GiB 向上取整。HTP 会话数以运行时实际可用的会话为准。文本和视觉分别使用 `text` 和 `vision`。
+- 模型 ID 与量化取应用模型注册表。清单使用包根目录下的相对路径，包含主模型、专家清单和全部分层权重。若草稿单独校验，追加一次 `--checksums draft.SHA256SUMS`。工具对相对路径排序去重，以小写摘要、两个空格、路径和换行组成 UTF-8 文本，再计算 SHA-256。也可用 `--package-revision` 传入安装时记录的摘要。生成器只计算标识，应用独立校验包。
+- 除示例中的两项，还可设置 `--cache-slots`、`--lookahead-horizon`、`--draft-n-max` 和 `--spec-io-adaptive true|false`。后两者需要实际启用兼容的草稿模型。省略表示继承。显式的 `0`、`false` 会保留。
+- 将文件部署到应用私有目录 `files/moe-profiles/<model-id>.json`，大小上限为 64 KiB。应用在加载时读取一次。若无私有文件，也可读取主 GGUF 同目录下 `runtime.json` 中的 `moe_profile`。两个来源不会叠加。不要修改校验清单覆盖的文件。
+- 现有显式参数按原优先级逐项覆盖配置，未指定的值采用运行时默认值。`--runtime-json PATH` 只读检查同名顶层字段并报告覆盖情况。加上 `--merge-runtime --output runtime.candidate.json` 可生成合并副本，只替换副本的 `moe_profile` 字段，其余顶层设置保留。`--output` 只创建新文件，省略时输出到标准输出。
+- Android 从专家目录的 `manifest.json` 读取路由专家条目的 `repacked_file`。可使用交错层和自定义相对文件名。清单上限为 8 MiB，清单和全部引用分片都要纳入包校验。
+- 自动分页在布局或容量不支持时回退。显式启用 `chunk_paging` 时，不兼容的布局或容量会使加载失败。融合 Gate/Up 包应关闭分页或使用自动选择。
+- 应用在校验安装包后保存身份记录。旧安装缺失记录、包文件大小或修改时间变化、目标不符、配置非法或预算不足时，跳过可选配置。检查加载日志中的 `MoE profile` 和 `expert configuration`，确认来源与实际值。移除私有文件后重新加载即可回退到包内设置和默认值。

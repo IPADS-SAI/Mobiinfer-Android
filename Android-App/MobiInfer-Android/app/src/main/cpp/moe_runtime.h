@@ -28,7 +28,7 @@ struct MoeWindowStats {
     size_t   pool_bytes = 0;
     uint64_t generation = 0;
     int64_t  unique_experts = 0;
-    int64_t  miss_experts = 0;
+    int64_t  expert_reads = 0;
     // Three-tier KV-First pressure ladder & Flash KV streamer observability
     int32_t  pressure_tier = 0;
     int32_t  kv_offload_mode = 0;
@@ -75,7 +75,7 @@ public:
 
     MoeRuntime(const std::string & model, const std::string & experts, int memory_budget_mb = 6000,
                int context_size = 4096, int image_min_tokens = -1, int image_max_tokens = -1,
-               bool elastic_resize = false);
+               bool elastic_resize = false, const std::string & profile_request = {});
     ~MoeRuntime();
     void setVisionPath(const std::string & path);
     bool start();
@@ -110,6 +110,7 @@ public:
     MoeWindowStats moeWindowStats() const;
     std::string moeWindowStatsJson() const;
 private:
+    void configure(bool vision, bool allow_draft);
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
