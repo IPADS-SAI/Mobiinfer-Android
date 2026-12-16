@@ -22,12 +22,9 @@
 
 ## 最新动态
 
-- [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速与 Q4_0 / 分屏体验升级**：
-  - 高精度 **Q2_K（Fast-LES-Q4_0）+ 通用重对齐 DFlash2 Q4_0 草稿**在日常结构化任务上解码达 **65.1–71.2 tok/s**，1K–10K 长上下文 Prefill 达 **570–597 tok/s**（`+71%–95%`）
-  - 支持 **32K–128K** Sliced QSA 超长上下文（按需分页 + 原生 Q8_0 KV）；0-spill HVX `Q2_K` / `Q3_K` / `Q4_0` 内核打满 LPDDR5X 带宽
-  - 新增 **[Qwen4-35B-A3B Q4_0 Hexagon](https://www.modelscope.cn/models/fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0)**（~32.8 GB）精度档位；App 默认开启**弹性专家缓存**，新增**零闪烁原生 Markdown 表格渲染**，16 GB 手机与《原神》分屏并发推理达 **45.4 tok/s** 且游戏 **0% 掉帧**
+- [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速与**：**Q2_K量化版本Decode速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
 - [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
-- [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：**Qwen4-35B-A3B（Q2_K）**成为默认主线模型，骁龙 8 Elite Gen5 解码达 **34.1 tok/s**、长上下文 Prefill 达 **253–509 tok/s**；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
+- [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：Qwen4-35B-A3B（Q2_K）成为默认主线模型，骁龙 8 Elite Gen5 解码达 34.1 tok/s、长上下文 Prefill 达 253–509 tok/s；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
 - [2026.11.23] 🚀 发布 **MobiInfer-Android v0.4.6**，Q2 tiled 专家包让 35B-A3B 解码达到 31.1 tok/s
