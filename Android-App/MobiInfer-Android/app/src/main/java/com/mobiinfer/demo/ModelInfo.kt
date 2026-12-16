@@ -493,84 +493,7 @@ data class ModelInfo(
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937"
             ),
-            // Full Q2_K expert pack uploaded by this project. Text-only bundle:
-            // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
-            ModelInfo(
-                id = "q2k-full",
-                displayName = "MiniCPM-V-4.7 35B-A3B (Q2_K, NPU)",
-                descriptionResName = "model_desc_v47_npu",
-                ggufFileName = "dense/minicpm47-q2kdense-q1exp-30tps.gguf",
-                expertsDirectory = "experts",
-                expertsLayerCount = 40,
-                // Q4_K_M DSpark draft paired with this Q2_K dense, enumerated by
-                // the bundle's SHA256SUMS so the downloader fetches it too.
-                // Without it the runtime finds no draft next to the main GGUF
-                // and silently decodes autoregressively.
-                draftFileName = "dense/dspark-MiniCPM-V-4_7-q2k-q4km.gguf",
-                msRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k",
-                bundleManifestFile = "SHA256SUMS",
-                // Same convention as the other bundles: the payload total in
-                // decimal GB, excluding the checksum manifest itself.
-                totalBytes = 12_085_731_803L
-            ),
-            // MiniCPM-V 4.7 Q3 multimodal bundle (vision + video + DSpark Q8_0).
-            ModelInfo(
-                id = "minicpm-v-4_7",
-                displayName = "MiniCPM-V-4.7 35B-A3B (Q3, NPU)",
-                descriptionResName = "model_desc_v47_npu",
-                ggufFileName = "minicpm47-les-hexagon.gguf",
-                mmprojFileName = "mmproj-MiniCPM-V-4_7-real-f16-pad4320.gguf",
-                expertsDirectory = "experts-htp-tiled",
-                msRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon",
-                bundleManifestFile = "SHA256SUMS",
-                draftFileName = "dspark-MiniCPM-V-4_7-q8_0.gguf",
-                totalBytes = 19_315_173_512L
-            ),
-            // Sage-A1.5 35B-A3B (qwen35moe) Hexagon bundle: vision + text
-            // agentic MoE with a 41st MTP expert layer and fine-tuned Q4_0
-            // DSpark draft (soupEA, ~219 MiB). Same hexagon-tiled-v1 expert
-            // layout as the Qwen3.5 bundle.
-            ModelInfo(
-                id = "sage-a1.5",
-                displayName = "Sage-A1.5 35B-A3B (Q4_K_M, NPU)",
-                descriptionResName = "model_desc_sage_a1_5",
-                ggufFileName = "models/sage-a1.5-les-hexagon.gguf",
-                mmprojFileName = "models/Sage-A1.5-mmproj.gguf",
-                expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 41,
-                draftFileName = "models/dspark-Sage-A1.5-Q4_0.gguf",
-                draftSha256 = "18a975aa78b09d7775910d1592519ce466f714f5e0572395d70efdc867b83373",
-                draftOptionalForInference = true,
-                msRepo = "fengerhu1/Sage-A1.5-gguf-hexagon",
-                bundleManifestFile = "SHA256SUMS",
-                imageMinTokens = 1024,
-                imageMaxTokens = 1024,
-                defaultImageScaleFactor = 1.0f,
-                totalBytes = 24_862_408_763L
-            ),
-            // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: vision + text, same
-            // tiled-expert layout as the MiniCPM 4.7 bundle. Main GGUF and the
-            // fine-tuned Q4_0 DSpark draft (soup1234, ~219 MiB) live under
-            // `models/`, experts under `experts-htp-tiled/`; all enumerated by
-            // the SHA256SUMS manifest.
-            ModelInfo(
-                id = "qwen35-35b-a3b",
-                displayName = "Qwen3.5-35B-A3B (Q4_K_M, NPU)",
-                descriptionResName = "model_desc_qwen35_35b",
-                ggufFileName = "models/qwen35-les-hexagon.gguf",
-                mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
-                expertsDirectory = "experts-htp-tiled",
-                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
-                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
-                draftOptionalForInference = true,
-                msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon",
-                bundleManifestFile = "SHA256SUMS",
-                imageMinTokens = 1024,
-                imageMaxTokens = 1024,
-                defaultImageScaleFactor = 1.0f,
-                totalBytes = 24_873_673_131L
-            ),
-            // Same Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
+            // Qwen3.5-35B-A3B Hexagon bundle at the low-memory tier: Q2_K
             // dense weights and Q2_K/Q3_K experts, imatrix-weighted, paired with
             // the fine-tuned Q4_0 DSpark draft. 41 tiled layers (40 + MTP).
             ModelInfo(
@@ -621,6 +544,83 @@ data class ModelInfo(
                 imageMaxTokens = 1024,
                 defaultImageScaleFactor = 1.0f,
                 totalBytes = 20_246_758_210L
+            ),
+            // Qwen3.5-35B-A3B (qwen35moe) Hexagon bundle: vision + text, same
+            // tiled-expert layout as the MiniCPM 4.7 bundle. Main GGUF and the
+            // fine-tuned Q4_0 DSpark draft (~219 MiB) live under
+            // `models/`, experts under `experts-htp-tiled/`; all enumerated by
+            // the SHA256SUMS manifest.
+            ModelInfo(
+                id = "qwen35-35b-a3b",
+                displayName = "Qwen3.5-35B-A3B (Q4_K_M, NPU)",
+                descriptionResName = "model_desc_qwen35_35b",
+                ggufFileName = "models/qwen35-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen3.5-35B-A3B-Q8_0.gguf",
+                expertsDirectory = "experts-htp-tiled",
+                draftFileName = "models/dspark-Qwen3.5-35B-A3B-Q4_0.gguf",
+                draftSha256 = "cc45c63cc2de3d00a2f787af458ccdbee3fc98f5c8604ac4fda4fdaf0101966f",
+                draftOptionalForInference = true,
+                msRepo = "fengerhu1/Qwen3.5-35B-A3B-gguf-hexagon",
+                bundleManifestFile = "SHA256SUMS",
+                imageMinTokens = 1024,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                totalBytes = 24_873_673_131L
+            ),
+            // Full Q2_K expert pack uploaded by this project. Text-only bundle:
+            // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
+            ModelInfo(
+                id = "q2k-full",
+                displayName = "MiniCPM-V-4.7 35B-A3B (Q2_K, NPU)",
+                descriptionResName = "model_desc_v47_npu",
+                ggufFileName = "dense/minicpm47-q2kdense-q1exp-30tps.gguf",
+                expertsDirectory = "experts",
+                expertsLayerCount = 40,
+                // Q4_K_M DSpark draft paired with this Q2_K dense, enumerated by
+                // the bundle's SHA256SUMS so the downloader fetches it too.
+                // Without it the runtime finds no draft next to the main GGUF
+                // and silently decodes autoregressively.
+                draftFileName = "dense/dspark-MiniCPM-V-4_7-q2k-q4km.gguf",
+                msRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k",
+                bundleManifestFile = "SHA256SUMS",
+                // Same convention as the other bundles: the payload total in
+                // decimal GB, excluding the checksum manifest itself.
+                totalBytes = 12_085_731_803L
+            ),
+            // MiniCPM-V 4.7 Q3 multimodal bundle (vision + video + DSpark Q8_0).
+            ModelInfo(
+                id = "minicpm-v-4_7",
+                displayName = "MiniCPM-V-4.7 35B-A3B (Q3, NPU)",
+                descriptionResName = "model_desc_v47_npu",
+                ggufFileName = "minicpm47-les-hexagon.gguf",
+                mmprojFileName = "mmproj-MiniCPM-V-4_7-real-f16-pad4320.gguf",
+                expertsDirectory = "experts-htp-tiled",
+                msRepo = "fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "dspark-MiniCPM-V-4_7-q8_0.gguf",
+                totalBytes = 19_315_173_512L
+            ),
+            // Sage-A1.5 35B-A3B (qwen35moe) Hexagon bundle: vision + text
+            // agentic MoE with a 41st MTP expert layer and fine-tuned Q4_0
+            // DSpark draft (~219 MiB). Same hexagon-tiled-v1 expert
+            // layout as the Qwen3.5 bundle.
+            ModelInfo(
+                id = "sage-a1.5",
+                displayName = "Sage-A1.5 35B-A3B (Q4_K_M, NPU)",
+                descriptionResName = "model_desc_sage_a1_5",
+                ggufFileName = "models/sage-a1.5-les-hexagon.gguf",
+                mmprojFileName = "models/Sage-A1.5-mmproj.gguf",
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 41,
+                draftFileName = "models/dspark-Sage-A1.5-Q4_0.gguf",
+                draftSha256 = "18a975aa78b09d7775910d1592519ce466f714f5e0572395d70efdc867b83373",
+                draftOptionalForInference = true,
+                msRepo = "fengerhu1/Sage-A1.5-gguf-hexagon",
+                bundleManifestFile = "SHA256SUMS",
+                imageMinTokens = 1024,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                totalBytes = 24_862_408_763L
             ),
             // Qwen3-30B-A3B (qwen3moe) Hexagon bundle: text-only MoE, no draft and
             // no mmproj. Same hexagon-tiled-v1 expert layout (48 layers).
