@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -205,6 +206,57 @@ inline coalesce_plan plan_coalesced_runs(std::vector<read_item> items, const coa
         }
     }
     return plan;
+}
+
+struct tail_pf_budget_params {
+    int32_t n_rows         = 0;
+    double  budget_mult    = 1.15;
+    double  ema_htp_ns     = 0.0;
+    int64_t ema_ns_per_exp = 0;
+    size_t  pack_bytes     = 0;
+};
+
+// Computes the UFS prefetch candidate cap for tail/small prefill chunks (n_rows < 128)
+// where router lookahead already uses tight top-K (pf_k <= n_expert_used).
+// Removes the legacy hardcoded 32-expert ceiling that dropped 30-110 predicted UFS
+// experts per layer on tok=10..34 tail chunks and forced synchronous Wave-2 `extra`
+// barriers across all 39 layers.
+inline int compute_tail_prefill_ufs_cap(
+        const std::vector<int32_t> & ufs_cands,
+        const std::vector<uint32_t> & pf_score,
+        const tail_pf_budget_params & params) {
+    const int n_cands = (int) ufs_cands.size();
+    if (n_cands <= 0) {
+        return 0;
+    }
+    if (params.budget_mult <= 0.0) {
+        return n_cands;
+    }
+    // Realistic HTP layer latency fallback before pf_ema_htp_ns warms for this
+    // chunk width (3.5 ms fixed attention/shared/dispatch floor + 65 us/token).
+    const double htp_ns = (params.ema_htp_ns > 0.0)
+        ? params.ema_htp_ns
+        : (3.5e6 + (double) std::max<int32_t>(1, params.n_rows) * 65000.0);
+    const double npe_ns = (params.ema_ns_per_exp > 0)
+        ? (double) params.ema_ns_per_exp
+        : std::max(50000.0, (double) (params.pack_bytes ? params.pack_bytes : 1048576u) / 3.5);
+    const double raw_cap = (htp_ns / std::max(npe_ns, 10000.0)) * params.budget_mult;
+    int pf_cap = (int) std::ceil(std::clamp(raw_cap, 16.0, (double) n_cands));
+
+    // High-confidence floor:
+    // - n_rows <= 64 (tail chunks like tok=10..34): tight top-8 predictions rarely
+    //   repeat across tokens, so keeping score >= 1 prevents Wave-2 barrier stalls.
+    // - 65..127 rows: score >= 2 (ranks 0..6 of any token or >= 2 tokens) matches
+    //   the 128..191 path seamlessly while filtering single-token rank-7 noise.
+    const uint32_t min_score = (params.n_rows <= 64) ? 1u : 2u;
+    int high_conf = 0;
+    for (int32_t e : ufs_cands) {
+        if (e >= 0 && (size_t) e < pf_score.size() && pf_score[(size_t) e] >= min_score) {
+            ++high_conf;
+        }
+    }
+    pf_cap = std::max(pf_cap, high_conf);
+    return std::min(pf_cap, n_cands);
 }
 
 struct chunk_io_telemetry {

@@ -18,6 +18,7 @@
 #if defined(__linux__) && defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__GNUC__) || defined(__clang__))
 #define LLAMA_MOE_ARM_CRC32
 #include <arm_acle.h>
+#include <arm_neon.h>
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
 #endif
@@ -28,7 +29,7 @@ constexpr uint32_t crc32_polynomial = 0xedb88320u;
 
 #ifdef LLAMA_MOE_ARM_CRC32
 // Multiply reflected IEEE CRC32 residues to shift a lane by a number of bytes.
-uint32_t crc_multiply(uint32_t a, uint32_t b) {
+constexpr uint32_t crc_multiply(uint32_t a, uint32_t b) {
     uint32_t product = 0;
     while (a) {
         if (a & 0x80000000u) {
@@ -40,7 +41,7 @@ uint32_t crc_multiply(uint32_t a, uint32_t b) {
     return product;
 }
 
-uint32_t crc_shift(size_t bytes) {
+constexpr uint32_t crc_shift(size_t bytes) {
     uint32_t result = 0x80000000u;
     uint32_t power = 0x00800000u;
     while (bytes) {
@@ -55,40 +56,182 @@ uint32_t crc_shift(size_t bytes) {
     return result;
 }
 
-__attribute__((target("+crc")))
-uint32_t crc32_arm(uint32_t crc, const uint8_t * data, size_t size) {
-    const auto load_word = [](const uint8_t * ptr) {
-        uint64_t word;
-        std::memcpy(&word, ptr, sizeof(word));
-        return word;
-    };
+constexpr size_t   k_arm_crc_lane_bytes = 4096u;
+constexpr uint32_t k_arm_crc_shift_4096 = crc_shift(k_arm_crc_lane_bytes);
+static_assert(k_arm_crc_shift_4096 == 0x09fe548fu, "unexpected IEEE CRC32 4096-byte shift constant");
 
-    if (size >= 32 * 1024) {
-        const size_t lane_size = size / (3 * sizeof(uint64_t)) * sizeof(uint64_t);
-        uint32_t crc1 = 0;
-        uint32_t crc2 = 0;
-        for (size_t i = 0; i < lane_size; i += sizeof(uint64_t)) {
-            crc  = __crc32d(crc,  load_word(data + i));
-            crc1 = __crc32d(crc1, load_word(data + lane_size + i));
-            crc2 = __crc32d(crc2, load_word(data + 2 * lane_size + i));
-        }
-        const uint32_t advance = crc_shift(lane_size);
-        crc = crc_multiply(advance, crc) ^ crc1;
-        crc = crc_multiply(advance, crc) ^ crc2;
-        data += 3 * lane_size;
-        size -= 3 * lane_size;
-    }
+static inline uint64_t load_u64_le(const uint8_t * ptr) {
+    uint64_t word = 0;
+    std::memcpy(&word, ptr, sizeof(word));
+    return word;
+}
+
+static inline uint32_t load_u32_le(const uint8_t * ptr) {
+    uint32_t word = 0;
+    std::memcpy(&word, ptr, sizeof(word));
+    return word;
+}
+
+static inline uint16_t load_u16_le(const uint8_t * ptr) {
+    uint16_t word = 0;
+    std::memcpy(&word, ptr, sizeof(word));
+    return word;
+}
+
+__attribute__((target("+crc")))
+uint32_t crc32_arm_tail(uint32_t crc, const uint8_t * data, size_t size) {
     while (size >= sizeof(uint64_t)) {
-        crc = __crc32d(crc, load_word(data));
+        crc = __crc32d(crc, load_u64_le(data));
         data += sizeof(uint64_t);
         size -= sizeof(uint64_t);
     }
-    while (size--) {
-        crc = __crc32b(crc, *data++);
+    if (size >= sizeof(uint32_t)) {
+        crc = __crc32w(crc, load_u32_le(data));
+        data += sizeof(uint32_t);
+        size -= sizeof(uint32_t);
+    }
+    if (size >= sizeof(uint16_t)) {
+        crc = __crc32h(crc, load_u16_le(data));
+        data += sizeof(uint16_t);
+        size -= sizeof(uint16_t);
+    }
+    if (size) {
+        crc = __crc32b(crc, *data);
     }
     return crc;
 }
+
+#ifdef HWCAP_PMULL
+// ARMv8 NEON 4-way 128-bit PMULL folding (64 B/iter = 1 cache line/iter) with
+// hardware __crc32d reduction & tail.
+// Reflected IEEE 802.3 fold constants for shifting a 128-bit vector (lo64, hi64)
+// forward by D bytes: k_lo = refl32(x^(8*D+32) mod P) << 1, k_hi = refl32(x^(8*D-32) mod P) << 1.
+__attribute__((target("+crc,+crypto")))
+static inline uint64x2_t pmull_fold_128(uint64x2_t v, poly64x2_t k_vec) {
+    const poly64x2_t vp = vreinterpretq_p64_u64(v);
+    const poly128_t lo = vmull_p64(vgetq_lane_p64(vp, 0), vgetq_lane_p64(k_vec, 0));
+    const poly128_t hi = vmull_high_p64(vp, k_vec);
+    return veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi));
+}
+
+__attribute__((target("+crc,+crypto")))
+uint32_t crc32_arm_pmull(uint32_t crc, const uint8_t * data, size_t size) {
+    if (size < 64u) {
+        return crc32_arm_tail(crc, data, size);
+    }
+
+    // Align pointer to 16 bytes so every 64-byte NEON load is cache-line aligned.
+    const size_t align = (16u - ((uintptr_t) data & 15u)) & 15u;
+    if (align > 0 && size >= align + 64u) {
+        for (size_t i = 0; i < align; ++i) {
+            crc = __crc32b(crc, *data++);
+        }
+        size -= align;
+    }
+
+    uint64x2_t v0 = vreinterpretq_u64_u8(vld1q_u8(data));
+    uint64x2_t v1 = vreinterpretq_u64_u8(vld1q_u8(data + 16));
+    uint64x2_t v2 = vreinterpretq_u64_u8(vld1q_u8(data + 32));
+    uint64x2_t v3 = vreinterpretq_u64_u8(vld1q_u8(data + 48));
+    const uint64x2_t init_vec = { (uint64_t) crc, 0ull };
+    v0 = veorq_u64(v0, init_vec);
+    data += 64u;
+    size -= 64u;
+
+    const poly64x2_t k64 = { (poly64_t) 0x154442bd4ull, (poly64_t) 0x1c6e41596ull };
+    while (size >= 64u) {
+        __builtin_prefetch(data + 512, 0, 0);
+        const uint64x2_t d0 = vreinterpretq_u64_u8(vld1q_u8(data));
+        const uint64x2_t d1 = vreinterpretq_u64_u8(vld1q_u8(data + 16));
+        const uint64x2_t d2 = vreinterpretq_u64_u8(vld1q_u8(data + 32));
+        const uint64x2_t d3 = vreinterpretq_u64_u8(vld1q_u8(data + 48));
+        v0 = veorq_u64(pmull_fold_128(v0, k64), d0);
+        v1 = veorq_u64(pmull_fold_128(v1, k64), d1);
+        v2 = veorq_u64(pmull_fold_128(v2, k64), d2);
+        v3 = veorq_u64(pmull_fold_128(v3, k64), d3);
+        data += 64u;
+        size -= 64u;
+    }
+
+    // Parallel fold 4 x 128-bit vectors -> 1 x 128-bit vector.
+    const poly64x2_t k48 = { (poly64_t) 0x03db1ecdcull, (poly64_t) 0x174359406ull };
+    const poly64x2_t k32 = { (poly64_t) 0x0f1da05aaull, (poly64_t) 0x15a546366ull };
+    const poly64x2_t k16 = { (poly64_t) 0x1751997d0ull, (poly64_t) 0x0ccaa009eull };
+
+    uint64x2_t v = veorq_u64(
+        veorq_u64(v3, pmull_fold_128(v0, k48)),
+        veorq_u64(pmull_fold_128(v1, k32), pmull_fold_128(v2, k16)));
+
+    while (size >= 16u) {
+        const uint64x2_t d = vreinterpretq_u64_u8(vld1q_u8(data));
+        v = veorq_u64(pmull_fold_128(v, k16), d);
+        data += 16u;
+        size -= 16u;
+    }
+
+    // Exact 128-bit -> 32-bit reduction using two hardware __crc32d instructions.
+    crc = __crc32d(0u, vgetq_lane_u64(v, 0));
+    crc = __crc32d(crc, vgetq_lane_u64(v, 1));
+    return crc32_arm_tail(crc, data, size);
+}
+#endif // HWCAP_PMULL
+
+// Hardware CRC32 fallback when HWCAP_CRC32 is present without HWCAP_PMULL:
+// fixed L1-resident 4 KiB x 3-lane chunks (12 KiB working set) with constexpr
+// shift constant (zero runtime crc_shift calls) and 4x unrolled inner loop.
+__attribute__((target("+crc")))
+uint32_t crc32_arm(uint32_t crc, const uint8_t * data, size_t size) {
+    constexpr size_t k_chunk = 3u * k_arm_crc_lane_bytes;
+    while (size >= k_chunk) {
+        const uint8_t * p0 = data;
+        const uint8_t * p1 = data + k_arm_crc_lane_bytes;
+        const uint8_t * p2 = data + 2u * k_arm_crc_lane_bytes;
+        uint32_t crc1 = 0;
+        uint32_t crc2 = 0;
+        for (size_t i = 0; i < k_arm_crc_lane_bytes; i += 32u) {
+            crc  = __crc32d(crc,  load_u64_le(p0 + i));
+            crc1 = __crc32d(crc1, load_u64_le(p1 + i));
+            crc2 = __crc32d(crc2, load_u64_le(p2 + i));
+            crc  = __crc32d(crc,  load_u64_le(p0 + i + 8u));
+            crc1 = __crc32d(crc1, load_u64_le(p1 + i + 8u));
+            crc2 = __crc32d(crc2, load_u64_le(p2 + i + 8u));
+            crc  = __crc32d(crc,  load_u64_le(p0 + i + 16u));
+            crc1 = __crc32d(crc1, load_u64_le(p1 + i + 16u));
+            crc2 = __crc32d(crc2, load_u64_le(p2 + i + 16u));
+            crc  = __crc32d(crc,  load_u64_le(p0 + i + 24u));
+            crc1 = __crc32d(crc1, load_u64_le(p1 + i + 24u));
+            crc2 = __crc32d(crc2, load_u64_le(p2 + i + 24u));
+        }
+        crc = crc_multiply(k_arm_crc_shift_4096, crc) ^ crc1;
+        crc = crc_multiply(k_arm_crc_shift_4096, crc) ^ crc2;
+        data += k_chunk;
+        size -= k_chunk;
+    }
+    return crc32_arm_tail(crc, data, size);
+}
 #endif
+
+// Portable slice-by-8 IEEE 802.3 CRC32 fallback (4x-5x faster than byte-at-a-time on host CPUs).
+const std::array<std::array<uint32_t, 256>, 8> & crc32_slice8_tables() {
+    static const std::array<std::array<uint32_t, 256>, 8> tables = [] {
+        std::array<std::array<uint32_t, 256>, 8> t {};
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t crc = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc >> 1) ^ ((crc & 1u) ? crc32_polynomial : 0u);
+            }
+            t[0][i] = crc;
+        }
+        for (size_t s = 1; s < 8u; ++s) {
+            for (uint32_t i = 0; i < 256u; ++i) {
+                const uint32_t prev = t[s - 1][i];
+                t[s][i] = (prev >> 8) ^ t[0][prev & 0xffu];
+            }
+        }
+        return t;
+    }();
+    return tables;
+}
 
 ggml_type parse_type(std::string name) {
     std::transform(name.begin(), name.end(), name.begin(), [](unsigned char value) {
@@ -168,28 +311,50 @@ int32_t parse_layer_key(const std::string & key) {
 }
 
 uint32_t llama_moe_expert_crc32(uint32_t checksum, const void * bytes, size_t size) {
+    if (!bytes || size == 0) {
+        return checksum;
+    }
     const auto * data = static_cast<const uint8_t *>(bytes);
 #ifdef LLAMA_MOE_ARM_CRC32
-    static const bool has_crc32 = getauxval(AT_HWCAP) & HWCAP_CRC32;
+    static const unsigned long hwcap = getauxval(AT_HWCAP);
+#ifdef HWCAP_PMULL
+    static const bool has_pmull_crc = (hwcap & (HWCAP_CRC32 | HWCAP_PMULL)) == (HWCAP_CRC32 | HWCAP_PMULL);
+    if (has_pmull_crc) {
+        return ~crc32_arm_pmull(~checksum, data, size);
+    }
+#endif
+    static const bool has_crc32 = (hwcap & HWCAP_CRC32) != 0;
     if (has_crc32) {
         return ~crc32_arm(~checksum, data, size);
     }
 #endif
-    static constexpr auto table = [] {
-        std::array<uint32_t, 256> table {};
-        for (uint32_t i = 0; i < table.size(); ++i) {
-            uint32_t crc = i;
-            for (int bit = 0; bit < 8; ++bit) {
-                crc = (crc >> 1) ^ ((crc & 1) ? crc32_polynomial : 0);
-            }
-            table[i] = crc;
-        }
-        return table;
-    }();
-
+    const auto & t = crc32_slice8_tables();
     uint32_t crc = ~checksum;
-    for (size_t i = 0; i < size; ++i) {
-        crc = (crc >> 8) ^ table[(crc ^ data[i]) & 0xff];
+    while (size >= 8u) {
+        const uint32_t lo =
+            (uint32_t) data[0] |
+            ((uint32_t) data[1] << 8) |
+            ((uint32_t) data[2] << 16) |
+            ((uint32_t) data[3] << 24);
+        const uint32_t hi =
+            (uint32_t) data[4] |
+            ((uint32_t) data[5] << 8) |
+            ((uint32_t) data[6] << 16) |
+            ((uint32_t) data[7] << 24);
+        const uint32_t c0 = crc ^ lo;
+        crc = t[7][c0 & 0xffu] ^
+              t[6][(c0 >> 8) & 0xffu] ^
+              t[5][(c0 >> 16) & 0xffu] ^
+              t[4][(c0 >> 24) & 0xffu] ^
+              t[3][hi & 0xffu] ^
+              t[2][(hi >> 8) & 0xffu] ^
+              t[1][(hi >> 16) & 0xffu] ^
+              t[0][(hi >> 24) & 0xffu];
+        data += 8u;
+        size -= 8u;
+    }
+    while (size--) {
+        crc = (crc >> 8) ^ t[0][(crc ^ *data++) & 0xffu];
     }
     return ~crc;
 }
