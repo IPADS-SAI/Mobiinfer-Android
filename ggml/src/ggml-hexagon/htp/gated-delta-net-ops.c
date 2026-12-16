@@ -2058,7 +2058,9 @@ static inline void gdn_exp2_f16x4(
     const HVX_Vector zero_v      = Q6_V_vzero();
     const HVX_Vector half_hf_v   = Q6_Vh_vsplat_R(0x3800);
     const HVX_Vector v_clamp_min = hvx_vec_splat_f16(-24.0f);
-    const HVX_Vector c_e5        = Q6_Vh_vsplat_R(0x5082);
+    // IEEE fp16 E5 (0x0909 = 1.53661e-4 ~= ln(2)^6 / 720) for Vqf16*Vhf (avoids LLVM 21
+    // -enable-xqf-gen rewriting vmpy(vsplat(0x5082).qf16, xf.qf16) into vmpy_qf16_mix_hf).
+    const HVX_Vector c_e5_hf     = Q6_Vh_vsplat_R(0x0909);
     const HVX_Vector c_e4        = Q6_Vh_vsplat_R(0x157d);
     const HVX_Vector c_e3        = Q6_Vh_vsplat_R(0x20ed);
     const HVX_Vector c_e2        = Q6_Vh_vsplat_R(0x2b1b);
@@ -2086,10 +2088,10 @@ static inline void gdn_exp2_f16x4(
     HVX_Vector xf2 = Q6_Vqf16_vsub_VhfVhf(x2, f2);
     HVX_Vector xf3 = Q6_Vqf16_vsub_VhfVhf(x3, f3);
 
-    HVX_Vector y0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(c_e5, xf0), c_e4);
-    HVX_Vector y1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(c_e5, xf1), c_e4);
-    HVX_Vector y2 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(c_e5, xf2), c_e4);
-    HVX_Vector y3 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(c_e5, xf3), c_e4);
+    HVX_Vector y0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(xf0, c_e5_hf), c_e4);
+    HVX_Vector y1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(xf1, c_e5_hf), c_e4);
+    HVX_Vector y2 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(xf2, c_e5_hf), c_e4);
+    HVX_Vector y3 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(xf3, c_e5_hf), c_e4);
 
     y0 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(y0, xf0), c_e3);
     y1 = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vqf16(y1, xf1), c_e3);

@@ -230,7 +230,12 @@ static inline HVX_Vector hvx_vec_exp2_f16(HVX_Vector x_v) {
     HVX_Vector x_qf16 = Q6_Vqf16_vsub_VhfVhf(x_v, f_v);        // fractional part in qf16
 
     // Horner: y = ((((E5*x + E4)*x + E3)*x + E2)*x + E1)*x + E0
-    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16); // E5*x
+    // Use IEEE fp16 E5 (0x0909 = 1.53661e-4 ~= ln(2)^6 / 720) with Vqf16*Vhf instead of
+    // Q6_Vqf16_vmpy_Vqf16Vqf16(Q6_Vh_vsplat_R(0x5082), x_qf16). Under -enable-xqf-gen on
+    // v79/v81/v85, hexagon-clang 21 rewrites vmpy(vsplat(0x5082).qf16, x.qf16) into
+    // V6_vmpy_qf16_mix_hf(x.qf16, 0x5082.hf), misinterpreting raw qf16 bits 0x5082 as
+    // IEEE fp16 +36.0625 (causing up to 0.1445 error in hvx_sigmoid_f16_aa / swiglu_f16).
+    HVX_Vector y = Q6_Vqf16_vmpy_Vqf16Vhf(x_qf16, Q6_Vh_vsplat_R(0x0909));   // E5*x
     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x157d));        // + E4
     y            = Q6_Vqf16_vmpy_Vqf16Vqf16(y, x_qf16);
     y            = Q6_Vqf16_vadd_Vqf16Vhf(y, Q6_Vh_vsplat_R(0x20ed));        // + E3
