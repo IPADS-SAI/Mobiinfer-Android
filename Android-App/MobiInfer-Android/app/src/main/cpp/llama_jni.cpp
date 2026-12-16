@@ -1043,8 +1043,52 @@ Java_com_mobiinfer_demo_LlamaEngine_startLocalApiNative(JNIEnv * env, jobject, j
 
 extern "C"
 JNIEXPORT jint JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_startLocalApiWithHostNative(
+        JNIEnv * env, jobject, jstring host, jint port, jstring key) {
+    if (!g_moe_runtime) return -1;
+    std::string bind_host = MoeRuntime::kLocalApiLoopbackHost;
+    if (host != nullptr) {
+        ScopedJniUtfChars host_chars(env, host);
+        if (!host_chars) return 0;
+        try {
+            bind_host = host_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    if (!MoeRuntime::isValidLocalApiBindHost(bind_host)) {
+        LOGw("Rejecting unsupported local API bind host: '%s'", bind_host.c_str());
+        return -3;
+    }
+    std::string api_key;
+    if (key != nullptr) {
+        ScopedJniUtfChars key_chars(env, key);
+        if (!key_chars) return 0;
+        try {
+            api_key = key_chars.str();
+        } catch (...) {
+            return 0;
+        }
+    }
+    try {
+        return g_moe_runtime->startLocalApi(static_cast<int>(port), api_key, bind_host);
+    } catch (const std::exception & e) {
+        LOGe("Cannot start local API on %s:%d: %s", bind_host.c_str(), static_cast<int>(port), e.what());
+        return 0;
+    }
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
 Java_com_mobiinfer_demo_LlamaEngine_localApiPortNative(JNIEnv *, jobject) {
     return g_moe_runtime ? g_moe_runtime->localApiPort() : 0;
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_mobiinfer_demo_LlamaEngine_localApiBindHostNative(JNIEnv * env, jobject) {
+    const std::string host = g_moe_runtime ? g_moe_runtime->localApiBindHost() : "";
+    return env->NewStringUTF(host.c_str());
 }
 
 extern "C"

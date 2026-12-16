@@ -408,6 +408,28 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun localApiLanAccessDefaultsFalsePersistsAndMapsBindHost() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("local_api_lan_enabled", ModelPrefsStore.KEY_LOCAL_API_LAN_ENABLED)
+        assertEquals("127.0.0.1", ModelPrefsStore.LOCAL_API_BIND_LOOPBACK)
+        assertEquals("0.0.0.0", ModelPrefsStore.LOCAL_API_BIND_LAN)
+
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+        assertEquals("127.0.0.1", ModelPrefsStore.localApiBindHost(false))
+        assertEquals("0.0.0.0", ModelPrefsStore.localApiBindHost(true))
+
+        ModelPrefsStore.setLocalApiLanEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+        assertFalse(
+            "Toggling Local API LAN access must not force a model reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+
+        ModelPrefsStore.setLocalApiLanEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isLocalApiLanEnabled(prefs))
+    }
+
+    @Test
     fun allLlamaEngineJniNativeMethodsAndCallbacksPreserveExactSignatures() {
         val expectedNativeMethods = mapOf(
             "init" to listOf(String::class.java, Boolean::class.javaPrimitiveType),
@@ -437,7 +459,9 @@ class ModelPrefsStoreTest {
             "restoreHistory" to listOf(Array<String>::class.java, Array<String>::class.java, IntArray::class.java, Array<ByteArray>::class.java),
             "resetPerformanceStatsNative" to emptyList(),
             "startLocalApiNative" to listOf(Int::class.javaPrimitiveType, String::class.java),
+            "startLocalApiWithHostNative" to listOf(String::class.java, Int::class.javaPrimitiveType, String::class.java),
             "localApiPortNative" to emptyList(),
+            "localApiBindHostNative" to emptyList(),
             "stopLocalApiNative" to emptyList(),
             "readPerformanceStatsNative" to emptyList(),
             "wasContextTruncatedNative" to emptyList(),

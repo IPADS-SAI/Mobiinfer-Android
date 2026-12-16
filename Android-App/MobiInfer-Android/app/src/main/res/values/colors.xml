@@ -24,4 +24,5 @@
     <color name="ic_launcher_background">#FFFFFFFF</color>
     <color name="welcome_chipset_standard">#8A5700</color>
     <color name="welcome_chipset_supported">#187038</color>
+    <color name="local_api_lan_warning">#8A5700</color>
 </resources>

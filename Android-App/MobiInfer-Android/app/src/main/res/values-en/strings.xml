@@ -6,12 +6,17 @@
     <string name="local_api_starting">Starting…</string>
     <string name="local_api_running">Running</string>
     <string name="local_api_scope">This device only (127.0.0.1)</string>
+    <string name="local_api_scope_lan">LAN access enabled (0.0.0.0) — trusted Wi-Fi only</string>
+    <string name="local_api_scope_lan_no_ip">LAN access enabled (0.0.0.0) — no Wi-Fi LAN IP detected</string>
+    <string name="local_api_lan_title">Allow LAN Access</string>
+    <string name="local_api_lan_warning">Only enable on trusted Wi-Fi (unauthenticated). Devices on the same network can call this API directly.</string>
     <string name="local_api_start">Start</string>
     <string name="local_api_stop">Stop</string>
     <string name="local_api_copy_address">Copy address</string>
     <string name="local_api_address_copied">API address copied</string>
     <string name="local_api_connect_computer">Connect a computer</string>
     <string name="local_api_connect_details">Connect the phone via USB and enable USB debugging. On the computer, run: adb forward tcp:%1$d tcp:%1$d</string>
+    <string name="local_api_connect_details_lan">Computers on the same Wi-Fi can connect directly to http://%1$s:%2$d/v1 (or via USB: adb forward tcp:%2$d tcp:%2$d)</string>
     <string name="local_api_model_missing">Download the selected model first.</string>
     <string name="local_api_unsupported">Select an NPU chat model that supports the local API.</string>
     <string name="local_api_invalid_port">Port must be between 1024 and 65535.</string>
