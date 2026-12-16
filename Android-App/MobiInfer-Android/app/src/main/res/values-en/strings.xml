@@ -321,6 +321,31 @@
     <string name="runtime_logs_copied">Runtime logs copied</string>
     <string name="runtime_logs_close">Close</string>
 
+    <string name="benchmark_run">Run Benchmark</string>
+    <string name="benchmark_title">Performance Self-Test</string>
+    <string name="benchmark_model_not_loaded">Load a chat or multimodal model first before running the benchmark.</string>
+    <string name="benchmark_engine_busy">Model is currently busy. Wait for the active task to finish.</string>
+    <string name="benchmark_status_preparing">Preparing clean benchmark context…</string>
+    <string name="benchmark_status_prefilling">Prefilling benchmark prompt…</string>
+    <string name="benchmark_status_decoding">Decoding %1$d / %2$d (TTFT %3$d ms)…</string>
+    <string name="benchmark_failed">Benchmark failed: %1$s</string>
+    <string name="benchmark_cancelled">Benchmark stopped.</string>
+    <string name="benchmark_copy_report">Copy Report</string>
+    <string name="benchmark_report_copied">Markdown benchmark report copied</string>
+    <string name="benchmark_rerun">Re-run</string>
+    <string name="benchmark_stop">Stop</string>
+    <string name="benchmark_close">Close</string>
+    <string name="benchmark_label_model">Model</string>
+    <string name="benchmark_label_backend">Backend</string>
+    <string name="benchmark_label_device">Device</string>
+    <string name="benchmark_label_config">Config</string>
+    <string name="benchmark_label_prefill">Prefill</string>
+    <string name="benchmark_label_ttft">TTFT</string>
+    <string name="benchmark_label_decode">Decode</string>
+    <string name="benchmark_label_tokens">Tokens</string>
+    <string name="benchmark_label_total_time">Wall Time</string>
+    <string name="benchmark_unavailable">N/A</string>
+
     <string name="debug_logs_title">Debug logs</string>
     <string name="debug_logs_toggle">Enable debug logging</string>
     <string name="debug_logs_description">Debug builds only. When enabled, app logs and the most recent abnormal-exit report are kept across restarts (up to about 512 KB). Off by default.</string>
