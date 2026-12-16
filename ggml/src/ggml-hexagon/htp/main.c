@@ -835,6 +835,25 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     h->ctx = (struct htp_context *) block;
     struct htp_context * ctx = h->ctx;
     ctx->footprint = footprint;
+
+    // L1D/L2-cached scratchpad for compact Q2_K Q8_1_S16 activations.
+    // Allocated separately from the unified context block so hex_l2fetch_block(ctx, ctx->footprint)
+    // never pollutes L2 with up to 2 MiB on every graph launch; 2 MiB covers MoE Down up to m=256
+    // (8 * 256 * 768 B = 1.5 MiB) and Gate/Up (256 * 3072 B = 768 KiB) without falling back to
+    // uncached VTCM scalar loads during short/medium prefill.
+    {
+        size_t q2k_act_size = 2u * 1024u * 1024u;
+        void * q2k_act_buf  = memalign(4096, q2k_act_size);
+        if (!q2k_act_buf) {
+            q2k_act_size = 256u * 1024u;
+            q2k_act_buf  = memalign(4096, q2k_act_size);
+        }
+        if (q2k_act_buf) {
+            memset(q2k_act_buf, 0, q2k_act_size);
+            ctx->q2k_act_cache      = (uint8_t *) q2k_act_buf;
+            ctx->q2k_act_cache_size = q2k_act_size;
+        }
+    }
     htp_mmap_stats_init(&ctx->mmap_stats, HTP_MAX_MMAPS);
 
     ctx->thread_id   = fastrpc_tid;
@@ -1143,6 +1162,12 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
         free(ctx->ddr_spad_base);
         ctx->ddr_spad_base = NULL;
         ctx->ddr_spad_size = 0;
+    }
+
+    if (ctx->q2k_act_cache) {
+        free(ctx->q2k_act_cache);
+        ctx->q2k_act_cache      = NULL;
+        ctx->q2k_act_cache_size = 0;
     }
 
     for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {

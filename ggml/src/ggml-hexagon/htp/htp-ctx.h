@@ -157,6 +157,10 @@ struct htp_context {
     void *                 ddr_spad_base;
     size_t                 ddr_spad_size;
 
+    // L1D/L2-cached compact Q2_K activation buffer (allocated separately via memalign(4096, ...) outside ctx->footprint)
+    uint8_t *              q2k_act_cache;
+    size_t                 q2k_act_cache_size;
+
     // P1-I.1: Adaptive DMA64 bus-master pacing state
     uint32_t               dma_pace_ap_cyc_per_kb;
     uint32_t               dma_pace_flags;
