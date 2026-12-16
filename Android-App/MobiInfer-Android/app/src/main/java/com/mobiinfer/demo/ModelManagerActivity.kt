@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.View
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
@@ -69,6 +70,8 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiLanIp: String? = null
     private var localApiBusy = false
     private var updatingLocalApiLanSwitch = false
+    private var benchmarkJob: Job? = null
+    private var benchmarkDialog: AlertDialog? = null
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -512,6 +515,173 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_view_runtime_logs).setOnClickListener {
             showRuntimeLogViewerDialog()
         }
+        findViewById<MaterialButton>(R.id.btn_run_benchmark).setOnClickListener {
+            onRunBenchmarkClicked()
+        }
+    }
+
+    private fun onRunBenchmarkClicked() {
+        if (isDestroyed || isFinishing) return
+        if (benchmarkJob?.isActive == true) return
+        val state = engine.state.value
+        val isBusy = state is LlamaState.Generating ||
+            state is LlamaState.ProcessingUserPrompt ||
+            state is LlamaState.ProcessingSystemPrompt ||
+            state is LlamaState.LoadingModel ||
+            state is LlamaState.UnloadingModel
+        if (isBusy) {
+            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!engine.isModelLoaded) {
+            Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
+            return
+        }
+        showBenchmarkDialog()
+    }
+
+    private fun showBenchmarkDialog() {
+        if (isDestroyed || isFinishing) return
+        val dp = resources.displayMetrics.density
+        val padH = (16 * dp).roundToInt()
+        val padV = (12 * dp).roundToInt()
+
+        val tvReport = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextIsSelectable(true)
+            setText(R.string.benchmark_status_preparing)
+            setPaddingRelative(padH, padV, padH, padV)
+        }
+        val scrollView = ScrollView(this).apply {
+            addView(tvReport)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.benchmark_title)
+            .setView(scrollView)
+            .setPositiveButton(R.string.benchmark_copy_report, null)
+            .setNeutralButton(R.string.benchmark_rerun, null)
+            .setNegativeButton(R.string.benchmark_stop, null)
+            .create()
+        benchmarkDialog = dialog
+
+        var latestReport: BenchmarkReport? = null
+        val displayLabels = BenchmarkReport.DisplayLabels(
+            model = getString(R.string.benchmark_label_model),
+            backend = getString(R.string.benchmark_label_backend),
+            device = getString(R.string.benchmark_label_device),
+            config = getString(R.string.benchmark_label_config),
+            prefill = getString(R.string.benchmark_label_prefill),
+            ttft = getString(R.string.benchmark_label_ttft),
+            decode = getString(R.string.benchmark_label_decode),
+            tokens = getString(R.string.benchmark_label_tokens),
+            totalTime = getString(R.string.benchmark_label_total_time),
+            unavailable = getString(R.string.benchmark_unavailable),
+        )
+
+        fun setRunningUi(running: Boolean) {
+            if (isDestroyed || isFinishing || !dialog.isShowing) return
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = !running && latestReport != null
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = !running
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setText(
+                if (running) R.string.benchmark_stop else R.string.benchmark_close
+            )
+        }
+
+        fun startRun() {
+            if (isDestroyed || isFinishing || !dialog.isShowing) return
+            if (!engine.isModelLoaded) {
+                Toast.makeText(this, R.string.benchmark_model_not_loaded, Toast.LENGTH_SHORT).show()
+                return
+            }
+            latestReport = null
+            tvReport.setText(R.string.benchmark_status_preparing)
+            setRunningUi(true)
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+            benchmarkJob?.cancel()
+            benchmarkJob = lifecycleScope.launch {
+                try {
+                    val report = BenchmarkRunner.run(applicationContext, engine) { progress ->
+                        runOnUiThread {
+                            if (isDestroyed || isFinishing || !dialog.isShowing) return@runOnUiThread
+                            tvReport.text = when (progress) {
+                                BenchmarkRunner.Progress.Preparing ->
+                                    getString(R.string.benchmark_status_preparing)
+                                BenchmarkRunner.Progress.Prefilling ->
+                                    getString(R.string.benchmark_status_prefilling)
+                                is BenchmarkRunner.Progress.Decoding ->
+                                    getString(
+                                        R.string.benchmark_status_decoding,
+                                        progress.emittedChunks,
+                                        progress.targetTokens,
+                                        progress.ttftMs
+                                    )
+                            }
+                        }
+                    }
+                    latestReport = report
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        tvReport.text = report.toDisplayText(displayLabels)
+                    }
+                } catch (e: CancellationException) {
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        tvReport.setText(R.string.benchmark_cancelled)
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "In-app benchmark failed", e)
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        tvReport.text = getString(
+                            R.string.benchmark_failed,
+                            e.message ?: e.javaClass.simpleName
+                        )
+                    }
+                } finally {
+                    if (!isDestroyed && !isFinishing) {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    setRunningUi(false)
+                }
+            }
+        }
+
+        dialog.setOnDismissListener {
+            if (benchmarkJob?.isActive == true) {
+                engine.cancelGeneration()
+                benchmarkJob?.cancel()
+            }
+            benchmarkJob = null
+            if (!isDestroyed && !isFinishing) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            if (benchmarkDialog === dialog) {
+                benchmarkDialog = null
+            }
+        }
+
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val report = latestReport ?: return@setOnClickListener
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("MobiInfer Benchmark", report.toMarkdownReport()))
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, R.string.benchmark_report_copied, Toast.LENGTH_SHORT).show()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            startRun()
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener {
+            if (benchmarkJob?.isActive == true) {
+                engine.cancelGeneration()
+                benchmarkJob?.cancel()
+            } else {
+                dialog.dismiss()
+            }
+        }
+        startRun()
     }
 
     private fun showRuntimeLogViewerDialog() {
@@ -1444,6 +1614,18 @@ class ModelManagerActivity : AppCompatActivity() {
         if (!isChangingConfigurations && !isFinishing) {
             engine.updateElasticCoResidency(true)
         }
+    }
+
+    override fun onDestroy() {
+        if (benchmarkJob?.isActive == true) {
+            engine.cancelGeneration()
+            benchmarkJob?.cancel()
+        }
+        benchmarkJob = null
+        benchmarkDialog?.dismiss()
+        benchmarkDialog = null
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

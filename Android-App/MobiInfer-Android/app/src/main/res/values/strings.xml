@@ -317,6 +317,31 @@
     <string name="runtime_logs_copied">已复制运行日志</string>
     <string name="runtime_logs_close">关闭</string>
 
+    <string name="benchmark_run">性能自测</string>
+    <string name="benchmark_title">端侧性能自测</string>
+    <string name="benchmark_model_not_loaded">请先加载一个文本/多模态模型后再运行性能自测</string>
+    <string name="benchmark_engine_busy">模型正在运行中，请等待当前任务完成后再测</string>
+    <string name="benchmark_status_preparing">正在准备干净的测试上下文…</string>
+    <string name="benchmark_status_prefilling">预热与 Prefill 计算中…</string>
+    <string name="benchmark_status_decoding">生成中 %1$d / %2$d（首字延迟 %3$d ms）…</string>
+    <string name="benchmark_failed">性能自测失败：%1$s</string>
+    <string name="benchmark_cancelled">性能自测已停止。</string>
+    <string name="benchmark_copy_report">复制报告</string>
+    <string name="benchmark_report_copied">已复制 Markdown 性能报告</string>
+    <string name="benchmark_rerun">重新测试</string>
+    <string name="benchmark_stop">停止</string>
+    <string name="benchmark_close">关闭</string>
+    <string name="benchmark_label_model">模型</string>
+    <string name="benchmark_label_backend">后端</string>
+    <string name="benchmark_label_device">设备</string>
+    <string name="benchmark_label_config">配置</string>
+    <string name="benchmark_label_prefill">Prefill 速度</string>
+    <string name="benchmark_label_ttft">首字延迟 (TTFT)</string>
+    <string name="benchmark_label_decode">Decode 速度</string>
+    <string name="benchmark_label_tokens">Token 统计</string>
+    <string name="benchmark_label_total_time">总耗时</string>
+    <string name="benchmark_unavailable">无数据</string>
+
     <string name="debug_logs_title">调试日志</string>
     <string name="debug_logs_toggle">启用调试日志</string>
     <string name="debug_logs_description">仅 Debug 版本提供。开启后会持续保存应用日志和上次异常退出信息，重启后仍可查看；最多保留约 512 KB。默认关闭。</string>

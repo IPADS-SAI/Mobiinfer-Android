@@ -317,6 +317,11 @@ object RuntimeLogBuffer {
 
     private fun destroyProcessSafe(process: Process) {
         try {
+            process.outputStream.close()
+        } catch (_: Throwable) {
+            // Ignore cleanup errors.
+        }
+        try {
             process.destroy()
         } catch (_: Throwable) {
             // Ignore cleanup errors.

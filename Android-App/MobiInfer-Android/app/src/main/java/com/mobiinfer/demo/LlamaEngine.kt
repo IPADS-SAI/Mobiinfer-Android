@@ -1992,6 +1992,13 @@ class LlamaEngine private constructor(
         Log.i(TAG, "enable_thinking=$enable")
     }
 
+    /** Updates native thinking mode without mutating persisted SharedPreferences. */
+    suspend fun setEnableThinkingTransient(enable: Boolean) = withContext(llamaDispatcher) {
+        if (nativeLoaded && !_nativeCallTimedOut) {
+            setEnableThinkingNative(enable)
+        }
+    }
+
     /**
      * Declares the tools the model may call. Has to run right before the
      * system prompt is processed: the prompt it applies to is the only one
@@ -2086,6 +2093,26 @@ class LlamaEngine private constructor(
     suspend fun readVisionEncodingMs(): Long? = withContext(llamaDispatcher) {
         val values = readPerformanceStatsNative()
         values.getOrNull(4)?.takeIf { it.isFinite() && it >= 0.0 }?.toLong()
+    }
+
+    data class NativePerformanceStats(
+        val prefillMs: Double,
+        val prefillTokens: Int,
+        val decodeMs: Double,
+        val decodeTokens: Int,
+    )
+
+    suspend fun readPerformanceStatsSnapshot(): NativePerformanceStats = withContext(llamaDispatcher) {
+        val values = readPerformanceStatsNative()
+        if (values.size < 4) {
+            return@withContext NativePerformanceStats(0.0, 0, 0.0, 0)
+        }
+        NativePerformanceStats(
+            prefillMs = values[0].takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            prefillTokens = values[1].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+            decodeMs = values[2].takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+            decodeTokens = values[3].takeIf { it.isFinite() && it >= 0.0 }?.toInt() ?: 0,
+        )
     }
 
     suspend fun readPerformanceRates(): Pair<Double?, Double?> = withContext(llamaDispatcher) {
@@ -2421,6 +2448,14 @@ class LlamaEngine private constructor(
     /** True while a model is resident in memory (loading/generating excluded). */
     val isModelLoaded: Boolean
         get() = _state.value is LlamaState.ModelReady
+
+    val currentLoadedContextSize: Int
+        get() = loadedContextSize
+
+    /** Signals MainActivity to re-apply system prompt and restore chat history on return. */
+    fun markSettingsChatSetupPending() {
+        settingsChatSetupPending = true
+    }
 
     fun claimSettingsChatSetup(): Boolean {
         if (!settingsChatSetupPending || !isReady || loadedModelId != getSelectedModel(context).id) return false
