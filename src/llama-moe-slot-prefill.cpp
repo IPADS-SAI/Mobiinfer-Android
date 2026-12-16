@@ -603,7 +603,10 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
     const bool paging_layer = chunk_paging && pager && layer >= 0 && chunk_paging_pl((size_t) layer) >= 0;
     if (st.k8_missing && !paging_layer) return;
     // Copying into overlapping decode views would corrupt live prefill weights.
-    if (st.dec_overlaps_prefill) return;
+    // Hybrid-reusable layers warm ONLY their physically disjoint decode families
+    // (skipping exclusive prefill-bank families), and are reset before Decode.
+    if (st.dec_overlaps_prefill && !st.prefill_hybrid_reuse) return;
+    if (st.prefill_hybrid_reuse && verify_slot_enabled()) return;
     const int rows = std::min(prefill_warm_rows(), n_rows);
     if (rows <= 0 || !shared_bank || decode_window <= 0 || st.dec_bindings.empty()) return;
     // Warm up to all currently backed cache slots on this layer (full window
@@ -624,7 +627,12 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
     using pack_fn = size_t (*)(void *, const void *, int, int64_t, int64_t);
     struct family_copy { const binding * src; const binding * dst; size_t bytes; const std::vector<ggml_tensor *> * groups; };
     std::vector<family_copy> families;
-    for (const auto & src : st.bindings) {
+    for (size_t bi = 0; bi < st.bindings.size(); ++bi) {
+        if (st.prefill_hybrid_reuse &&
+            (bi >= st.binding_dec_disjoint.size() || !st.binding_dec_disjoint[bi])) {
+            continue;
+        }
+        const auto & src = st.bindings[bi];
         auto dst = std::find_if(st.dec_bindings.begin(), st.dec_bindings.end(),
             [&](const binding & b) { return b.entry == src.entry; });
         if (dst == st.dec_bindings.end()) throw std::runtime_error("prefill warm family missing");
@@ -658,6 +666,7 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
         }
         families.push_back({ &src, &*dst, bytes, groups });
     }
+    if (families.empty()) return;
 
     const int64_t start = now_ns();
     std::vector<prewarm_place> placed;
@@ -866,10 +875,12 @@ void llama_moe_slot_runtime::impl::warm_from_prefill(layer_state & st, int layer
     if (!placed.empty()) {
         mark_stage2_table_dirty(st);
     }
-    prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
-        [&](const prewarm_place & p) { return p.layer == layer; }), prewarm_placed.end());
-    prewarm_placed.insert(prewarm_placed.end(), placed.begin(), placed.end());
-    prewarm_ready = !prewarm_placed.empty();
+    if (!st.dec_overlaps_prefill) {
+        prewarm_placed.erase(std::remove_if(prewarm_placed.begin(), prewarm_placed.end(),
+            [&](const prewarm_place & p) { return p.layer == layer; }), prewarm_placed.end());
+        prewarm_placed.insert(prewarm_placed.end(), placed.begin(), placed.end());
+        prewarm_ready = !prewarm_placed.empty();
+    }
     moe_log("prefill-warm: layer=%d rows=%d rank_first=%d nth=%d experts=%zu copied=%.1fMiB wall=%.3fms",
             layer, rows, (int) rank_first, n_th, placed.size(), mib_of(copied), ms_of(now_ns() - start));
     if (verify) moe_log("prefill-warm-verify: layer=%d copied=%zu verified=%zu bad=%zu",
@@ -1148,6 +1159,7 @@ llama_moe::prefill_dec_ram_hit_context llama_moe_slot_runtime::impl::make_prefil
     ctx.enabled              = st.enabled;
     ctx.window_mode          = window_mode;
     ctx.dec_overlaps_prefill = st.dec_overlaps_prefill;
+    ctx.hybrid_prefill_reuse = st.prefill_hybrid_reuse && !pf_shared_routes_active;
     ctx.slab_released        = st.slab_released;
     ctx.has_dec_bindings     = !st.dec_bindings.empty();
     ctx.bindings_match       = st.bindings.size() == st.dec_bindings.size();
@@ -1307,6 +1319,7 @@ struct shared_pf_installer {
     // prefill_dec_ram_hit_eligible() 守卫直接得到全 -1/空，不触碰 Decode slot map。
     void snapshot_decode_state() {
         auto dec_reuse_ctx = rt.make_prefill_dec_ram_hit_ctx(state, /*window_mode=*/false);
+        dec_reuse_ctx.hybrid_prefill_reuse = false;
         dec_reuse_ctx.feature_enabled = true;
         const bool dec_reuse_eligible = llama_moe::prefill_dec_ram_hit_eligible(dec_reuse_ctx);
         allow_cold_fill = dec_reuse_eligible &&
@@ -2258,7 +2271,9 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
             ram_hits.reserve((size_t) n_expert);
             for (int32_t e = 0; e < n_expert; ++e) {
                 if (pf_score[(size_t) e] == 0) continue;
-                const bool is_hit = llama_moe::resolve_prefill_dec_ram_hit_slot(
+                const bool excl_ok = !tgt.prefill_hybrid_reuse ||
+                    (e < 512 && tgt.pf_exclusive_resident[(size_t) e].load(std::memory_order_acquire) != 0);
+                const bool is_hit = excl_ok && llama_moe::resolve_prefill_dec_ram_hit_slot(
                     ram_hit_ctx, e, [&](int32_t slot) { return tgt.window_slot_backed(slot); }) >= 0;
                 if (is_hit) {
                     ram_hits.push_back(e);

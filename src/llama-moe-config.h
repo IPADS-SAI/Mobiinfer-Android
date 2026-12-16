@@ -69,6 +69,27 @@ inline int resolve_prefill_warm_threads(int env_threads, int io_threads, size_t 
     return (int) std::min<size_t>((size_t) want, n_jobs);
 }
 
+// Decide whether a prefill ubatch should run warm_from_prefill():
+//   - Decode / tiny ubatches (<= 8 tokens): never warm.
+//   - Cold decode cache (!cache_warmed): warm once on the first wide prefill
+//     ubatch so all subsequent prompt chunks immediately get dec_ram_hit.
+//   - Already-warmed decode cache: only refresh on the caller-designated final
+//     prefill batch's last ubatch (is_final_chunk && moe_prefill_final), avoiding
+//     redundant mid-prompt memcpy, cache thrashing, and synchronize() stalls.
+inline bool should_enable_prefill_warm(
+        bool is_final_chunk,
+        bool moe_prefill_final,
+        bool cache_warmed,
+        int32_t ubatch_tokens) {
+    if (ubatch_tokens <= 8) {
+        return false;
+    }
+    if (!cache_warmed) {
+        return true;
+    }
+    return is_final_chunk && moe_prefill_final;
+}
+
 // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS: threshold at which prefill prefetches all
 // experts for the next layer instead of running the lookahead router. <= 0 disables.
 inline constexpr int default_prefill_prefetch_all_rows = 512;

@@ -185,6 +185,7 @@ public:
     /// 调用期间不得有 decode 在飞（App：mmproj 卸载后、prefill 前）。
     void prewarm_experts();
     int32_t prefill_warm_rows() const;
+    bool prefill_warm_enabled() const;
     void set_prefill_warm_enabled(bool enabled);
     // Post-verify feedback: demote newly-missed experts loaded solely for rejected speculative rows (> n_accepted).
     void spec_feedback(int32_t n_accepted);

@@ -3665,15 +3665,12 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
 
         if (moe_slots) {
             const bool is_final_chunk = (n_tokens_prev + ubatch.n_tokens == n_tokens_all);
-            const bool is_first_multi_chunk = (n_tokens_prev == 0 && !is_final_chunk && ubatch.n_tokens > 8);
-            const bool want_warm = (is_final_chunk && moe_prefill_final) || is_first_multi_chunk;
-            if (want_warm) {
+            const bool cache_warmed   = moe_slots->prefill_cache_warmed();
+            const bool want_warm      = llama_moe::config::should_enable_prefill_warm(
+                is_final_chunk, moe_prefill_final, cache_warmed, (int32_t) ubatch.n_tokens);
+            if (want_warm != moe_slots->prefill_warm_enabled()) {
                 synchronize();
-                moe_slots->set_prefill_warm_enabled(true);
-            } else if (!is_final_chunk && ubatch.n_tokens > 8) {
-                // Middle chunks of a long prompt: dec_bindings is already warmed by chunk 0;
-                // skip redundant warm_from_prefill while keeping dec_ram_hit active!
-                moe_slots->set_prefill_warm_enabled(false);
+                moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx, status);

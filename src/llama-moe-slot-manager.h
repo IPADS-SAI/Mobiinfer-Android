@@ -662,12 +662,134 @@ public:
     }
 };
 
+// Physical byte interval [lo, hi) inside an opaque backend buffer handle.
+struct binding_buffer_range {
+    const void * buffer = nullptr;
+    uintptr_t    lo     = 0;
+    uintptr_t    hi     = 0;
+
+    bool valid() const { return buffer != nullptr && hi > lo; }
+    bool overlaps(const binding_buffer_range & other) const {
+        return valid() && other.valid() && buffer == other.buffer && lo < other.hi && hi > other.lo;
+    }
+};
+
+// Per-layer classification of decode-window vs prefill-bank physical overlap:
+//   - `dec_overlaps_prefill`: true iff any decode binding overlaps any layer's
+//     prefill bank (Decode entry/exit MUST reset this layer's decode cache).
+//   - `binding_dec_disjoint[i]`: true iff binding `i`'s decode window is disjoint
+//     from all prefill banks (safe to warm & RAM-copy during prefill).
+//   - `binding_pf_bank_exclusive[i]`: true iff no other enabled layer's prefill
+//     bank overlaps binding `i`'s prefill bank (data stays valid across prefill
+//     chunks until Decode enters window mode).
+//   - `hybrid_prefill_reuse`: true when `dec_overlaps_prefill` is true AND
+//     identity bank mapping (`identity_bank_slots`) holds AND every binding is
+//     either `dec_disjoint` (with >=1 disjoint) or `pf_bank_exclusive` (with >=1
+//     exclusive). Unlocks prefill warm + RAM-hit on mixed-quant early layers
+//     (e.g., Q5_K down + Q3_K gate/up under phase_reuse=1 with 2 banks) with zero
+//     extra RAM while preserving full Decode reset safety.
+struct layer_prefill_reuse_plan {
+    bool                 dec_overlaps_prefill = false;
+    bool                 hybrid_prefill_reuse = false;
+    std::vector<uint8_t> binding_dec_disjoint;
+    std::vector<uint8_t> binding_pf_bank_exclusive;
+};
+
+inline layer_prefill_reuse_plan classify_layer_prefill_reuse(
+        const std::vector<binding_buffer_range> & layer_pf_bindings,
+        const std::vector<binding_buffer_range> & layer_dec_bindings,
+        const std::vector<binding_buffer_range> & other_layers_pf_bindings,
+        bool identity_bank_slots,
+        const std::vector<binding_buffer_range> & mid_prefill_window_writes = {}) {
+    layer_prefill_reuse_plan plan;
+    const size_t n_pf  = layer_pf_bindings.size();
+    const size_t n_dec = layer_dec_bindings.size();
+    plan.binding_dec_disjoint.assign(n_pf, 0);
+    plan.binding_pf_bank_exclusive.assign(n_pf, 0);
+
+    // Check decode-vs-all-prefill overlap across all dec bindings.
+    auto overlaps_any_pf = [&](const binding_buffer_range & r) -> bool {
+        if (!r.valid()) {
+            return false;
+        }
+        for (const auto & pf : layer_pf_bindings) {
+            if (r.overlaps(pf)) {
+                return true;
+            }
+        }
+        for (const auto & pf : other_layers_pf_bindings) {
+            if (r.overlaps(pf)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i < n_dec; ++i) {
+        if (overlaps_any_pf(layer_dec_bindings[i])) {
+            plan.dec_overlaps_prefill = true;
+            break;
+        }
+    }
+
+    if (n_pf == 0 || n_pf != n_dec) {
+        return plan;
+    }
+
+    size_t n_disjoint = 0;
+    size_t n_excl_only = 0;
+    bool all_covered = true;
+    for (size_t i = 0; i < n_pf; ++i) {
+        const auto & pf  = layer_pf_bindings[i];
+        const auto & dec = layer_dec_bindings[i];
+        const bool dec_disjoint = dec.valid() && !overlaps_any_pf(dec);
+        bool pf_exclusive = pf.valid();
+        if (pf_exclusive) {
+            for (const auto & opf : other_layers_pf_bindings) {
+                if (pf.overlaps(opf)) {
+                    pf_exclusive = false;
+                    break;
+                }
+            }
+        }
+        if (pf_exclusive) {
+            // A final-layer output slice running in 1-row window mode mid-prefill
+            // writes into `last_moe_layer.dec_bindings`; reject exclusivity if
+            // any such mid-prefill write overlaps this layer's prefill bank.
+            for (const auto & w : mid_prefill_window_writes) {
+                if (pf.overlaps(w)) {
+                    pf_exclusive = false;
+                    break;
+                }
+            }
+        }
+        plan.binding_dec_disjoint[i]      = dec_disjoint ? 1 : 0;
+        plan.binding_pf_bank_exclusive[i] = pf_exclusive ? 1 : 0;
+        if (dec_disjoint) {
+            ++n_disjoint;
+        } else if (pf_exclusive) {
+            ++n_excl_only;
+        } else {
+            all_covered = false;
+        }
+    }
+
+    plan.hybrid_prefill_reuse =
+        plan.dec_overlaps_prefill &&
+        identity_bank_slots &&
+        all_covered &&
+        n_disjoint > 0 &&
+        n_excl_only > 0;
+    return plan;
+}
+
 // Eligibility parameters for copying an expert from the decode window into the
 // prefill bank (`dec_ram_hit`) during `!window_mode`.
 struct prefill_dec_ram_hit_context {
     bool enabled              = false; // layer enabled
     bool window_mode          = false; // must be false (prefill bank path)
     bool dec_overlaps_prefill = false; // decode storage must be disjoint from prefill bank
+    bool hybrid_prefill_reuse = false; // partial disjoint + exclusive pf-bank prefill reuse
     bool slab_released        = false; // decode window must still be live
     bool has_dec_bindings     = false; // !state.dec_bindings.empty()
     bool bindings_match       = false; // state.bindings.size() == state.dec_bindings.size()
@@ -691,7 +813,7 @@ inline bool prefill_dec_ram_hit_eligible(const prefill_dec_ram_hit_context & ctx
     return ctx.enabled &&
            !ctx.window_mode &&
            ctx.manager != nullptr &&
-           !ctx.dec_overlaps_prefill &&
+           (!ctx.dec_overlaps_prefill || ctx.hybrid_prefill_reuse) &&
            !ctx.slab_released &&
            ctx.has_dec_bindings &&
            ctx.bindings_match &&

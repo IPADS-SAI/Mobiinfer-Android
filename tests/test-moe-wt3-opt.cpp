@@ -1250,6 +1250,206 @@ static void test_prefill_dec_ram_hit_unmanaged_p0() {
     std::printf("[PASS] test_prefill_dec_ram_hit_unmanaged_p0 (unmanaged=0 hits, managed=100%% hits, chunk-unback/reset safe)\n");
 }
 
+static void test_hybrid_prefill_reuse_and_warm_gating() {
+    using llama_moe::binding_buffer_range;
+    using llama_moe::classify_layer_prefill_reuse;
+    using llama_moe::config::should_enable_prefill_warm;
+
+    // 1. Prefill-warm gating: cold chunk warms once; warmed middle/non-final
+    //    chunks never re-warm; final prompt chunk refreshes once; decode never warms.
+    assert(!should_enable_prefill_warm(false, false, false, 1));
+    assert(!should_enable_prefill_warm(true,  true,  false, 8));
+    assert( should_enable_prefill_warm(false, false, false, 512));
+    assert( should_enable_prefill_warm(true,  false, false, 495));
+    assert(!should_enable_prefill_warm(false, false, true,  512));
+    assert(!should_enable_prefill_warm(true,  false, true,  512)); // regression: ubatch 1 of non-final n_batch=1024
+    assert(!should_enable_prefill_warm(false, true,  true,  512)); // ubatch 0 of final n_batch=1024
+    assert( should_enable_prefill_warm(true,  true,  true,  213)); // final ubatch of final prompt batch
+
+    // 2. Mixed-quant 2-bank phase_reuse=1 geometry (mirrors Qwen4-35B-A3B Q3_K_M):
+    //    - gate / up (Q3_K): 40 layers sharing one buffer; pf banks sit at tail [2048..2560)
+    //    - down (Q5_K): ONLY L0 (bank 0 [0..256)) & L1 (bank 1 [256..512)); dec [0..64), [64..128)
+    //    - down (Q4_K): L2..L39 sharing one buffer; pf banks at tail [1920..2432)
+    const void * buf_gate   = reinterpret_cast<const void *>(0x1000);
+    const void * buf_up     = reinterpret_cast<const void *>(0x2000);
+    const void * buf_down_q5 = reinterpret_cast<const void *>(0x3000);
+    const void * buf_down_q4 = reinterpret_cast<const void *>(0x4000);
+    constexpr uintptr_t S = 1024; // 1 unit per slot
+
+    // L0 under 2-bank phase_reuse: gate/up disjoint, down exclusive Bank 0.
+    const std::vector<binding_buffer_range> l0_pf = {
+        { buf_gate,    2048 * S, 2304 * S },
+        { buf_up,      2048 * S, 2304 * S },
+        { buf_down_q5,    0 * S,  256 * S },
+    };
+    const std::vector<binding_buffer_range> l0_dec = {
+        { buf_gate,       0 * S,   64 * S },
+        { buf_up,         0 * S,   64 * S },
+        { buf_down_q5,    0 * S,   64 * S },
+    };
+    const std::vector<binding_buffer_range> l1_pf = {
+        { buf_gate,    2304 * S, 2560 * S },
+        { buf_up,      2304 * S, 2560 * S },
+        { buf_down_q5,  256 * S,  512 * S },
+    };
+    const std::vector<binding_buffer_range> l2_pf = {
+        { buf_gate,    2048 * S, 2304 * S },
+        { buf_up,      2048 * S, 2304 * S },
+        { buf_down_q4, 1920 * S, 2176 * S },
+    };
+    std::vector<binding_buffer_range> other_for_l0 = l1_pf;
+    other_for_l0.insert(other_for_l0.end(), l2_pf.begin(), l2_pf.end());
+
+    const auto p_l0 = classify_layer_prefill_reuse(l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true);
+    assert(p_l0.dec_overlaps_prefill);
+    assert(p_l0.hybrid_prefill_reuse);
+    assert(p_l0.binding_dec_disjoint.size() == 3);
+    assert(p_l0.binding_dec_disjoint[0] == 1 && p_l0.binding_dec_disjoint[1] == 1 && p_l0.binding_dec_disjoint[2] == 0);
+    assert(p_l0.binding_pf_bank_exclusive[0] == 0 && p_l0.binding_pf_bank_exclusive[1] == 0 && p_l0.binding_pf_bank_exclusive[2] == 1);
+
+    // Non-identity bank mapping must reject hybrid reuse even when bank is exclusive.
+    const auto p_l0_nonid = classify_layer_prefill_reuse(l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/false);
+    assert(p_l0_nonid.dec_overlaps_prefill);
+    assert(!p_l0_nonid.hybrid_prefill_reuse);
+
+    // 1-bank mode: L1 shares Q5_K bank [0..256) with L0 -> NOT exclusive -> rejected!
+    std::vector<binding_buffer_range> other_1bank = {
+        { buf_gate,    2048 * S, 2304 * S },
+        { buf_up,      2048 * S, 2304 * S },
+        { buf_down_q5,    0 * S,  256 * S },
+    };
+    const auto p_l0_1bank = classify_layer_prefill_reuse(l0_pf, l0_dec, other_1bank, /*identity_bank_slots=*/true);
+    assert(p_l0_1bank.dec_overlaps_prefill);
+    assert(!p_l0_1bank.hybrid_prefill_reuse);
+    assert(p_l0_1bank.binding_pf_bank_exclusive[2] == 0);
+
+    // P0 regression: {L0, L_last} sharing the elevated-quant down buffer under
+    // 2-bank phase_reuse=1. L_last's 1-row prefill_tail_output_layer writes into
+    // L_last_dec mid-prefill; if L_last_dec overlaps L0_pf[down], L0 MUST reject
+    // exclusivity & hybrid_prefill_reuse!
+    const std::vector<binding_buffer_range> l_last_dec_overlap = {
+        { buf_gate,    2496 * S, 2560 * S },
+        { buf_up,      2496 * S, 2560 * S },
+        { buf_down_q5,   64 * S,  128 * S }, // overlaps L0's bank 0 [0..256)
+    };
+    const auto p_l0_last_overlap = classify_layer_prefill_reuse(
+        l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true, l_last_dec_overlap);
+    assert(p_l0_last_overlap.dec_overlaps_prefill);
+    assert(!p_l0_last_overlap.hybrid_prefill_reuse);
+    assert(p_l0_last_overlap.binding_pf_bank_exclusive[2] == 0);
+
+    // Contrast: when L_last_dec lives in a disjoint quant buffer (e.g. Q4_K down),
+    // L0's Q5_K bank 0 remains exclusive and hybrid_prefill_reuse stays enabled.
+    const std::vector<binding_buffer_range> l_last_dec_disjoint = {
+        { buf_gate,    2496 * S, 2560 * S },
+        { buf_up,      2496 * S, 2560 * S },
+        { buf_down_q4, 2368 * S, 2432 * S },
+    };
+    const auto p_l0_last_disjoint = classify_layer_prefill_reuse(
+        l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true, l_last_dec_disjoint);
+    assert(p_l0_last_disjoint.dec_overlaps_prefill);
+    assert(p_l0_last_disjoint.hybrid_prefill_reuse);
+    assert(p_l0_last_disjoint.binding_pf_bank_exclusive[2] == 1);
+
+    // Disjoint middle layer (L2): full disjoint reuse, NOT hybrid.
+    const std::vector<binding_buffer_range> l2_dec = {
+        { buf_gate,     128 * S,  192 * S },
+        { buf_up,       128 * S,  192 * S },
+        { buf_down_q4,    0 * S,   64 * S },
+    };
+    const auto p_l2 = classify_layer_prefill_reuse(l2_pf, l2_dec, l0_pf, /*identity_bank_slots=*/true);
+    assert(!p_l2.dec_overlaps_prefill);
+    assert(!p_l2.hybrid_prefill_reuse);
+
+    // Tail overlapped layer (L32): all 3 families overlap shared pf bank -> rejected!
+    const std::vector<binding_buffer_range> l32_dec = {
+        { buf_gate,    2048 * S, 2112 * S },
+        { buf_up,      2048 * S, 2112 * S },
+        { buf_down_q4, 1920 * S, 1984 * S },
+    };
+    const auto p_l32 = classify_layer_prefill_reuse(l2_pf, l32_dec, l0_pf, /*identity_bank_slots=*/true);
+    assert(p_l32.dec_overlaps_prefill);
+    assert(!p_l32.hybrid_prefill_reuse);
+
+    // 3. Verify prefill_dec_ram_hit_eligible + end-to-end hybrid chunk1->chunk2->decode-reset data integrity.
+    std::mutex mtx;
+    constexpr int32_t kExperts = 32;
+    constexpr int32_t kWindow  = 8;
+    constexpr size_t  kFamBytes = 16;
+    llama_moe::slot_manager mgr(mtx, kExperts, kWindow, kWindow, true, 0);
+
+    llama_moe::prefill_dec_ram_hit_context ctx;
+    ctx.enabled              = true;
+    ctx.window_mode          = false;
+    ctx.dec_overlaps_prefill = true;
+    ctx.hybrid_prefill_reuse = false;
+    ctx.has_dec_bindings     = true;
+    ctx.bindings_match       = true;
+    ctx.feature_enabled      = true;
+    ctx.manager              = &mgr;
+    assert(!llama_moe::prefill_dec_ram_hit_eligible(ctx));
+    ctx.hybrid_prefill_reuse = true;
+    assert(llama_moe::prefill_dec_ram_hit_eligible(ctx));
+
+    // Simulate 3 families: gate/up disjoint (dec_buf), down exclusive (pf_down overlaps dec_down).
+    std::vector<uint8_t> ssd_gate((size_t) kExperts * kFamBytes), ssd_up((size_t) kExperts * kFamBytes), ssd_down((size_t) kExperts * kFamBytes);
+    for (int32_t e = 0; e < kExperts; ++e) {
+        std::memset(ssd_gate.data() + (size_t) e * kFamBytes, (uint8_t) (0x10 + e), kFamBytes);
+        std::memset(ssd_up.data()   + (size_t) e * kFamBytes, (uint8_t) (0x50 + e), kFamBytes);
+        std::memset(ssd_down.data() + (size_t) e * kFamBytes, (uint8_t) (0x90 + e), kFamBytes);
+    }
+    std::vector<uint8_t> pf_gate((size_t) kExperts * kFamBytes, 0), pf_up((size_t) kExperts * kFamBytes, 0), pf_down((size_t) kExperts * kFamBytes, 0);
+    std::vector<uint8_t> dec_gate((size_t) kWindow * kFamBytes, 0), dec_up((size_t) kWindow * kFamBytes, 0);
+    std::vector<uint8_t> pf_excl_res((size_t) kExperts, 0);
+
+    // Chunk 1: read experts {3, 7, 12} from SSD into identity prefill bank, warm ONLY gate/up into dec.
+    for (int32_t e : {3, 7, 12}) {
+        std::memcpy(pf_gate.data() + (size_t) e * kFamBytes, ssd_gate.data() + (size_t) e * kFamBytes, kFamBytes);
+        std::memcpy(pf_up.data()   + (size_t) e * kFamBytes, ssd_up.data()   + (size_t) e * kFamBytes, kFamBytes);
+        std::memcpy(pf_down.data() + (size_t) e * kFamBytes, ssd_down.data() + (size_t) e * kFamBytes, kFamBytes);
+        pf_excl_res[(size_t) e] = 1;
+        auto r = mgr.acquire(e, {1, 0}, llama_moe::slot_manager::origin::prewarm, true);
+        assert(r.owner);
+        std::memcpy(dec_gate.data() + (size_t) r.request.slot * kFamBytes, pf_gate.data() + (size_t) e * kFamBytes, kFamBytes);
+        std::memcpy(dec_up.data()   + (size_t) r.request.slot * kFamBytes, pf_up.data()   + (size_t) e * kFamBytes, kFamBytes);
+        assert(mgr.complete(r.request));
+    }
+    // Other layers overwrite shared pf_gate / pf_up between Chunk 1 and Chunk 2, while exclusive pf_down survives!
+    std::fill(pf_gate.begin(), pf_gate.end(), 0xCC);
+    std::fill(pf_up.begin(),   pf_up.end(),   0xDD);
+
+    // Chunk 2: request {3, 7, 15} -> 3 & 7 hit RAM (copy gate/up, keep down in-place), 15 misses SSD.
+    int n_hits = 0, n_misses = 0;
+    for (int32_t e : {3, 7, 15}) {
+        const int32_t src = pf_excl_res[(size_t) e]
+            ? llama_moe::resolve_prefill_dec_ram_hit_slot(ctx, e, [](int32_t) { return true; })
+            : -1;
+        if (src >= 0) {
+            ++n_hits;
+            std::memcpy(pf_gate.data() + (size_t) e * kFamBytes, dec_gate.data() + (size_t) src * kFamBytes, kFamBytes);
+            std::memcpy(pf_up.data()   + (size_t) e * kFamBytes, dec_up.data()   + (size_t) src * kFamBytes, kFamBytes);
+            // pf_down untouched!
+        } else {
+            ++n_misses;
+            std::memcpy(pf_gate.data() + (size_t) e * kFamBytes, ssd_gate.data() + (size_t) e * kFamBytes, kFamBytes);
+            std::memcpy(pf_up.data()   + (size_t) e * kFamBytes, ssd_up.data()   + (size_t) e * kFamBytes, kFamBytes);
+            std::memcpy(pf_down.data() + (size_t) e * kFamBytes, ssd_down.data() + (size_t) e * kFamBytes, kFamBytes);
+            pf_excl_res[(size_t) e] = 1;
+        }
+        assert(std::memcmp(pf_gate.data() + (size_t) e * kFamBytes, ssd_gate.data() + (size_t) e * kFamBytes, kFamBytes) == 0);
+        assert(std::memcmp(pf_up.data()   + (size_t) e * kFamBytes, ssd_up.data()   + (size_t) e * kFamBytes, kFamBytes) == 0);
+        assert(std::memcmp(pf_down.data() + (size_t) e * kFamBytes, ssd_down.data() + (size_t) e * kFamBytes, kFamBytes) == 0);
+    }
+    assert(n_hits == 2 && n_misses == 1);
+
+    // Entering Decode resets both manager and pf_excl_res -> Turn 2 starts 100% clean.
+    mgr.reset_binding();
+    std::fill(pf_excl_res.begin(), pf_excl_res.end(), 0);
+    assert(llama_moe::resolve_prefill_dec_ram_hit_slot(ctx, 3, [](int32_t) { return true; }) == -1);
+
+    std::printf("[PASS] test_hybrid_prefill_reuse_and_warm_gating (2-bank hybrid L0/L1, 1-bank guard, warm gating, 0-corruption)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1266,6 +1466,7 @@ int main() {
     test_adaptive_speculative_controller();
     test_slot_manager_spec_demote();
     test_prefill_dec_ram_hit_unmanaged_p0();
+    test_hybrid_prefill_reuse_and_warm_gating();
     std::printf("ALL WT-3 HOST TESTS PASSED!\n");
     return 0;
 }

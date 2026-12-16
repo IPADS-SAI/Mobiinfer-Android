@@ -750,46 +750,97 @@ bool llama_moe_slot_runtime::impl::bind_decode_tensors(std::string & fail, const
 /// Compute exact per-layer physical overlap between decode windows and
 /// prefill bank(s) in the same base buffer. Store per-tensor intervals
 /// (never merge across gaps between distinct families or quant groups
-/// sharing one ggml_backend_buffer_t).
+/// sharing one ggml_backend_buffer_t). Also classify hybrid-reusable layers
+/// whose only overlapping family(ies) live in an exclusive prefill bank.
 void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
-    std::unordered_map<ggml_backend_buffer_t, std::vector<std::pair<uintptr_t, uintptr_t>>> pf_ranges;
-    for (const auto & st : layers) {
+    auto range_of = [](const binding & b) -> llama_moe::binding_buffer_range {
+        if (!b.tensor || !b.tensor->buffer || !b.tensor->data) {
+            return {};
+        }
+        const uintptr_t lo = (uintptr_t) b.tensor->data;
+        const uintptr_t hi = lo + ggml_nbytes(b.tensor);
+        return { b.tensor->buffer, lo, hi };
+    };
+
+    const bool identity_bank_slots = (n_slots == n_expert && n_expert > 0 && n_expert <= 512);
+
+    std::vector<std::vector<llama_moe::binding_buffer_range>> per_layer_pf(layers.size());
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const auto & st = layers[il];
         if (!st.enabled) continue;
+        per_layer_pf[il].reserve(st.bindings.size());
         for (const auto & b : st.bindings) {
-            if (!b.tensor || !b.tensor->buffer || !b.tensor->data) continue;
-            const uintptr_t lo = (uintptr_t) b.tensor->data;
-            const uintptr_t hi = lo + ggml_nbytes(b.tensor);
-            auto & vec = pf_ranges[b.tensor->buffer];
-            if (std::find(vec.begin(), vec.end(), std::make_pair(lo, hi)) == vec.end()) {
-                vec.emplace_back(lo, hi);
+            per_layer_pf[il].push_back(range_of(b));
+        }
+    }
+
+    // `last_moe_layer` can run a 1-row window slice (`prefill_tail_output_layer`)
+    // mid-prefill without resetting other layers; collect its decode ranges so
+    // any earlier layer whose prefill bank overlaps them rejects exclusivity.
+    std::vector<llama_moe::binding_buffer_range> last_layer_dec_ranges;
+    if (last_moe_layer >= 0 && last_moe_layer > first_moe_layer &&
+        (size_t) last_moe_layer < layers.size() && layers[(size_t) last_moe_layer].enabled) {
+        const auto & last_st = layers[(size_t) last_moe_layer];
+        last_layer_dec_ranges.reserve(last_st.dec_bindings.size());
+        for (const auto & db : last_st.dec_bindings) {
+            const auto r = range_of(db);
+            if (r.valid()) {
+                last_layer_dec_ranges.push_back(r);
             }
         }
     }
+    const std::vector<llama_moe::binding_buffer_range> empty_ranges;
+
     int n_dec = 0;
     int n_overlap = 0;
-    for (auto & st : layers) {
+    int n_hybrid = 0;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        auto & st = layers[il];
         if (!st.enabled) continue;
         if (!st.dec_bindings.empty()) n_dec++;
-        st.dec_overlaps_prefill = false;
-        for (const auto & db : st.dec_bindings) {
-            if (!db.tensor || !db.tensor->buffer || !db.tensor->data) continue;
-            auto it = pf_ranges.find(db.tensor->buffer);
-            if (it == pf_ranges.end()) continue;
-            const uintptr_t lo = (uintptr_t) db.tensor->data;
-            const uintptr_t hi = lo + ggml_nbytes(db.tensor);
-            for (const auto & iv : it->second) {
-                if (lo < iv.second && hi > iv.first) {
-                    st.dec_overlaps_prefill = true;
-                    break;
+
+        std::vector<llama_moe::binding_buffer_range> matched_dec;
+        if (st.bindings.size() == st.dec_bindings.size()) {
+            matched_dec.reserve(st.bindings.size());
+            for (const auto & pf_b : st.bindings) {
+                auto it = std::find_if(st.dec_bindings.begin(), st.dec_bindings.end(),
+                    [&](const binding & db) { return db.entry == pf_b.entry; });
+                matched_dec.push_back(it != st.dec_bindings.end() ? range_of(*it) : llama_moe::binding_buffer_range{});
+            }
+        } else {
+            matched_dec.reserve(st.dec_bindings.size());
+            for (const auto & db : st.dec_bindings) {
+                matched_dec.push_back(range_of(db));
+            }
+        }
+
+        std::vector<llama_moe::binding_buffer_range> other_pf;
+        for (size_t other = 0; other < layers.size(); ++other) {
+            if (other == il || !layers[other].enabled) continue;
+            for (const auto & r : per_layer_pf[other]) {
+                if (r.valid()) {
+                    other_pf.push_back(r);
                 }
             }
-            if (st.dec_overlaps_prefill) break;
         }
+
+        const auto & mid_pf_writes = (last_moe_layer >= 0 && il != (size_t) last_moe_layer)
+            ? last_layer_dec_ranges : empty_ranges;
+        const auto plan = llama_moe::classify_layer_prefill_reuse(
+            per_layer_pf[il], matched_dec, other_pf, identity_bank_slots, mid_pf_writes);
+        st.dec_overlaps_prefill      = plan.dec_overlaps_prefill;
+        st.prefill_hybrid_reuse      = plan.hybrid_prefill_reuse;
+        st.binding_dec_disjoint      = plan.binding_dec_disjoint;
+        st.binding_pf_bank_exclusive = plan.binding_pf_bank_exclusive;
+        st.clear_pf_exclusive_resident();
+
         if (st.dec_overlaps_prefill) n_overlap++;
+        if (st.prefill_hybrid_reuse) n_hybrid++;
     }
+    pf_l0_last_mask.clear();
     if (n_overlap > 0) {
-        moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint layers keep prefill-warm & RAM-hit)",
-                n_overlap, n_dec, n_dec - n_overlap);
+        moe_log("decode-cache: phase-reuse overlap=%d/%d layers (%d disjoint + %d hybrid layers keep prefill-warm & RAM-hit)",
+                n_overlap, n_dec, n_dec - n_overlap, n_hybrid);
     }
 }
 
@@ -1459,6 +1510,8 @@ void llama_moe_slot_runtime::impl::drop_layer_state_locked(size_t il) {
         st.manager.reset();
     }
     clear_layer_cache(st);
+    st.clear_pf_exclusive_resident();
+    st.dec_warmed_once.store(false, std::memory_order_release);
     st.dec_bindings.clear();
     st.dec_pack_order.clear();
     st.dec_pack_ok = false;
