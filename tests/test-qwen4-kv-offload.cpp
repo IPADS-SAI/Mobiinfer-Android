@@ -1932,6 +1932,164 @@ static void test_multislot_graph_cache_shrink_and_release(gguf_context * gguf) {
     verify_alternating("multi-slot alternating (1,2,4) bit-exact after manual release_buffers");
 }
 
+static void test_zero_fdatasync_and_block_dedup() {
+    std::printf("\n=== Test: Zero-fdatasync Unaligned O_DIRECT, Tail-Block RAM Hit & 64-Tok Block Dedup ===\n");
+    const uint32_t k_row = 544;
+    const uint32_t v_row = 544;
+    const std::string path = "/tmp/test_qwen4_zero_fsync_" + std::to_string(getpid()) + ".bin";
+
+    auto fill_row = [](uint8_t * k, uint8_t * v, uint32_t kr, uint32_t vr, uint32_t fa, uint32_t tok, uint32_t epoch) {
+        const uint32_t seed_k = (fa * 0x9e3779b1u) ^ (tok * 0x85ebca6bu) ^ (epoch * 0xc2b2ae35u) ^ 0x11111111u;
+        const uint32_t seed_v = (fa * 0x9e3779b1u) ^ (tok * 0x85ebca6bu) ^ (epoch * 0xc2b2ae35u) ^ 0x77777777u;
+        for (uint32_t i = 0; i < kr; ++i) {
+            k[i] = (uint8_t) ((seed_k + i * 31u) & 0xFFu);
+        }
+        for (uint32_t i = 0; i < vr; ++i) {
+            v[i] = (uint8_t) ((seed_v + i * 37u) & 0xFFu);
+        }
+    };
+    auto verify_row = [](const uint8_t * k, const uint8_t * v, uint32_t kr, uint32_t vr, uint32_t fa, uint32_t tok, uint32_t epoch) -> bool {
+        const uint32_t seed_k = (fa * 0x9e3779b1u) ^ (tok * 0x85ebca6bu) ^ (epoch * 0xc2b2ae35u) ^ 0x11111111u;
+        const uint32_t seed_v = (fa * 0x9e3779b1u) ^ (tok * 0x85ebca6bu) ^ (epoch * 0xc2b2ae35u) ^ 0x77777777u;
+        for (uint32_t i = 0; i < kr; ++i) {
+            if (k[i] != (uint8_t) ((seed_k + i * 31u) & 0xFFu)) return false;
+        }
+        for (uint32_t i = 0; i < vr; ++i) {
+            if (v[i] != (uint8_t) ((seed_v + i * 37u) & 0xFFu)) return false;
+        }
+        return true;
+    };
+
+    // 1. Unaligned 13-token chat prefix + multi-chunk 1024-tok prefill + 6-tok decode appends + overwrites + reset
+    {
+        llama_qwen4_kv_streamer::config cfg{};
+        cfg.n_fa_layers   = 4;
+        cfg.n_ctx_max     = 8192;
+        cfg.k_row_bytes   = k_row;
+        cfg.v_row_bytes   = v_row;
+        cfg.idx_row_bytes = 0;
+        cfg.n_slots       = 2;
+        cfg.backing_path  = path;
+        cfg.o_direct      = 1;
+        cfg.interleave_kv = 1;
+        cfg.block_tokens  = 64;
+        cfg.unlink_on_open = true;
+        cfg.unlink_on_close = true;
+        cfg.qsa_block_cache_bytes = 0; // explicitly test cache=0 block dedup + tail-block zero-readback
+
+        llama_qwen4_kv_streamer streamer(cfg);
+        std::vector<std::vector<uint32_t>> expected_epoch(cfg.n_fa_layers, std::vector<uint32_t>(cfg.n_ctx_max, 0));
+        auto do_write = [&](uint32_t fa, uint32_t pos, uint32_t cnt, uint32_t epoch) {
+            std::vector<uint8_t> kb((size_t) cnt * k_row);
+            std::vector<uint8_t> vb((size_t) cnt * v_row);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                fill_row(kb.data() + (size_t) i * k_row, vb.data() + (size_t) i * v_row,
+                         k_row, v_row, fa, pos + i, epoch);
+                expected_epoch[fa][pos + i] = epoch;
+            }
+            streamer.write_tokens(fa, pos, cnt, kb.data(), vb.data());
+        };
+
+        // Mimic real App Qwen4 chat template: 13-token header followed by 1024-token prefill chunks
+        // (13 % 64 != 0 -> every chunk has BOTH unaligned leading AND trailing partial blocks!)
+        for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+            do_write(fa, 0, 13, 1);
+            do_write(fa, 13, 1024, 1);
+            do_write(fa, 1037, 1024, 1);
+            // 10 consecutive 6-token speculative decode appends across block boundaries
+            uint32_t p = 2061;
+            for (uint32_t step = 0; step < 10; ++step) {
+                do_write(fa, p, 6, 2 + step);
+                p += 6;
+            }
+            // Mid-block partial overwrite inside an earlier flushed block (exercises O_DIRECT RMW)
+            do_write(fa, 128 + 11, 19, 99);
+            // Full-block overwrite spanning a previously cached tail block
+            do_write(fa, 192, 128, 100);
+        }
+
+        const uint32_t total_live = 2061 + 60;
+        const auto st_writes = streamer.get_stats();
+        check(st_writes.fdatasync_calls == 0,
+              "unaligned 13-tok prefix + 1024-tok prefill + 6-tok decode + RMW performs 0 fdatasync calls");
+
+        // Verify 100% bit-exact dense readback across all 4 layers
+        for (uint32_t fa = 0; fa < cfg.n_fa_layers; ++fa) {
+            auto dv = streamer.acquire_layer(fa, total_live);
+            bool ok = (dv.n_tokens == total_live);
+            for (uint32_t t = 0; ok && t < total_live; ++t) {
+                if (!verify_row(dv.k_data + (size_t) t * k_row, dv.v_data + (size_t) t * v_row,
+                                k_row, v_row, fa, t, expected_epoch[fa][t])) {
+                    ok = false;
+                }
+            }
+            check(ok, "zero-fdatasync dense readback bit-exact across all unaligned writes & RMW");
+        }
+        check(streamer.get_stats().fdatasync_calls == 0, "dense readback after unaligned writes keeps fdatasync_calls == 0");
+
+        // Verify 64-token block deduplication with cache=0:
+        // Request 8 scattered r=4 QSA blocks ALL inside the SAME 64-token interleaved block 0
+        // (r=4 blocks {0, 2, 4, 6, 8, 10, 12, 14} -> tokens [0..3], [8..11], ..., [56..59])
+        // Must issue at most 1 pread syscall (not 8!).
+        streamer.reset_stats();
+        const uint32_t scattered_r4[8] = { 0, 2, 4, 6, 8, 10, 12, 14 };
+        auto gv_dedup = streamer.gather_qsa_blocks(0, scattered_r4, 8, 4, 0, 0, 0);
+        const auto st_dedup = streamer.get_stats();
+        bool ok_dedup = (gv_dedup.n_tokens == 32);
+        for (uint32_t b = 0; ok_dedup && b < 8; ++b) {
+            for (uint32_t j = 0; ok_dedup && j < 4; ++j) {
+                const uint32_t src_tok = scattered_r4[b] * 4u + j;
+                const uint32_t dst_tok = b * 4u + j;
+                if (!verify_row(gv_dedup.k_data + (size_t) dst_tok * k_row,
+                                gv_dedup.v_data + (size_t) dst_tok * v_row,
+                                k_row, v_row, 0, src_tok, expected_epoch[0][src_tok])) {
+                    ok_dedup = false;
+                }
+            }
+        }
+        check(ok_dedup, "cache=0 64-tok block dedup gather is 100% bit-exact");
+        check(st_dedup.qsa_pread_syscalls == 1,
+              "8 scattered r=4 runs inside one 64-tok block coalesce to exactly 1 pread syscall");
+        check(st_dedup.fdatasync_calls == 0, "QSA gather keeps fdatasync_calls == 0");
+
+        // Verify active tail-block RAM hit: write 4 tokens to tail block 40 (pos 2560..2563)
+        // and immediately gather those tail tokens -> 0 pread syscalls when O_DIRECT is active!
+        do_write(0, 2560, 4, 200);
+        streamer.reset_stats();
+        auto gv_tail = streamer.gather_qsa_blocks(0, nullptr, 0, 4, 2560, 4, 0);
+        const auto st_tail = streamer.get_stats();
+        bool ok_tail = (gv_tail.n_tokens == 4);
+        for (uint32_t j = 0; ok_tail && j < 4; ++j) {
+            if (!verify_row(gv_tail.k_data + (size_t) j * k_row,
+                            gv_tail.v_data + (size_t) j * v_row,
+                            k_row, v_row, 0, 2560u + j, expected_epoch[0][2560u + j])) {
+                ok_tail = false;
+            }
+        }
+        check(ok_tail, "active tail-block gather is 100% bit-exact");
+        if (streamer.o_direct_active()) {
+            check(st_tail.qsa_pread_syscalls == 0,
+                  "active tail-block gather served straight from RAM with 0 pread syscalls");
+        }
+
+        // Verify reset_backing_storage clears tail block cache and high-water mark cleanly
+        streamer.reset_backing_storage();
+        do_write(0, 0, 17, 300);
+        auto gv_post_reset = streamer.gather_qsa_blocks(0, nullptr, 0, 4, 0, 17, 0);
+        bool ok_reset = (gv_post_reset.n_tokens == 17);
+        for (uint32_t j = 0; ok_reset && j < 17; ++j) {
+            if (!verify_row(gv_post_reset.k_data + (size_t) j * k_row,
+                            gv_post_reset.v_data + (size_t) j * v_row,
+                            k_row, v_row, 0, j, 300)) {
+                ok_reset = false;
+            }
+        }
+        check(ok_reset, "post-reset_backing_storage unaligned write & gather is 100% bit-exact");
+        check(streamer.get_stats().fdatasync_calls == 0, "post-reset fdatasync_calls remains 0");
+    }
+    std::remove(path.c_str());
+}
+
 int main() {
     llama_backend_init();
 
@@ -1962,6 +2120,7 @@ int main() {
     test_path_b_3to1_kv_streamer();
     test_path_b_parallel_odirect_and_coherence();
     test_qsa_hot_block_lru_cache();
+    test_zero_fdatasync_and_block_dedup();
     test_1m_sparse_streaming_and_zero_leak();
 
     // 7. Unified non-prime thread affinity & worker naming primitives (llama-thread-affinity.h)

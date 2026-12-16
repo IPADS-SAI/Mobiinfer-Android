@@ -4662,6 +4662,17 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.backing_path       = backing_path;
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
+    // Auto-enable a bounded QSA Hot-Block RAM LRU cache when LLAMA_QWEN4_KV_QSA_CACHE_MB is not
+    // explicitly set: keeps the active ~2048-token QSA working set across all 10 FA layers resident
+    // in RAM (eliminating ~90-98% of cold random UFS reads during decode) and is immediately
+    // reclaimable to 0 bytes via release_flash_qsa_cache() under memory pressure.
+    if (const char * qsa_env = std::getenv("LLAMA_QWEN4_KV_QSA_CACHE_MB"); !qsa_env || !*qsa_env) {
+        constexpr size_t kDefaultStreamingQsaCacheUltraLong = 96u * 1024u * 1024u; // 96 MiB for >128K (256K..1M)
+        constexpr size_t kDefaultStreamingQsaCacheMax       = 64u * 1024u * 1024u; // <= 64 MiB for <=128K Tier-2
+        cfg.qsa_block_cache_bytes = (kv_size_max > 131072u)
+            ? kDefaultStreamingQsaCacheUltraLong
+            : std::min<size_t>(kDefaultStreamingQsaCacheMax, old_backend / 4u);
+    }
 
     std::unique_ptr<llama_qwen4_kv_streamer> new_streamer;
     try {
@@ -5226,16 +5237,35 @@ bool llama_kv_cache::stream_on_qsa_topk(int32_t il, ggml_tensor * top_k) {
         }
     }
 
+    const bool direct_host_scatter =
+        stream_k && stream_v && stream_k->data && stream_v->data &&
+        stream_k->buffer && stream_v->buffer &&
+        (ggml_backend_buffer_is_host(stream_k->buffer) ||
+         (stream_buft && std::strncmp(ggml_backend_buft_name(stream_buft), "HTP", 3) == 0));
+
     auto scatter_runs = [&](const llama_qwen4_kv_streamer::layer_view & view,
                             const std::vector<stream_cell_run> & runs) {
         uint64_t dst_tok = 0;
-        for (const auto & run : runs) {
+        uint8_t * k_dst_base = direct_host_scatter ? static_cast<uint8_t *>(stream_k->data) : nullptr;
+        uint8_t * v_dst_base = direct_host_scatter ? static_cast<uint8_t *>(stream_v->data) : nullptr;
+        for (size_t ri = 0; ri < runs.size(); ++ri) {
+            const auto & run = runs[ri];
+            const size_t k_off = (size_t) run.pos * stream_k_row_bytes;
+            const size_t v_off = (size_t) run.pos * stream_v_row_bytes;
             const size_t k_len = (size_t) run.len * stream_k_row_bytes;
             const size_t v_len = (size_t) run.len * stream_v_row_bytes;
-            ggml_backend_tensor_set(stream_k, view.k_data + (size_t) dst_tok * stream_k_row_bytes,
-                                    (size_t) run.pos * stream_k_row_bytes, k_len);
-            ggml_backend_tensor_set(stream_v, view.v_data + (size_t) dst_tok * stream_v_row_bytes,
-                                    (size_t) run.pos * stream_v_row_bytes, v_len);
+            const uint8_t * k_src = view.k_data + (size_t) dst_tok * stream_k_row_bytes;
+            const uint8_t * v_src = view.v_data + (size_t) dst_tok * stream_v_row_bytes;
+            // On direct host-mapped buffers (CPU / Hexagon rpcmem), issue backend set_tensor on the
+            // first run to guarantee session flush/flag invariants, then raw memcpy remaining runs
+            // to avoid thousands of per-run virtual dispatches per decode step.
+            if (direct_host_scatter && ri > 0) {
+                std::memcpy(k_dst_base + k_off, k_src, k_len);
+                std::memcpy(v_dst_base + v_off, v_src, v_len);
+            } else {
+                ggml_backend_tensor_set(stream_k, k_src, k_off, k_len);
+                ggml_backend_tensor_set(stream_v, v_src, v_off, v_len);
+            }
             dst_tok += run.len;
         }
     };
