@@ -1,5 +1,7 @@
 #pragma once
 
+#include "src/llama-moe-layout.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -8,94 +10,41 @@
 #include <limits>
 #include <stdexcept>
 
-// Estimates for the tiled MiniCPM-V 4.7/Q8 DSpark/pad4320 vision bundle.
-// Decimal MB/GB; this is not an allocator-enforced process limit.
-struct MiniCPM47MemoryConfig {
-    static constexpr int min_mb = 5200;
-    static constexpr int batch = 512;
-    static constexpr int draft = 3;
-    static constexpr bool phase_reuse = true;
-    static constexpr int64_t slot_bytes = 40LL * 1572864;
-    // Qwen35MoE in this bundle has 256 experts per layer. A wider per-layer
-    // decode window cannot hold more distinct experts, so RAM above this is
-    // simply wasted.
-    static constexpr int max_useful_slots = 256;
+// Unified MoE runtime memory planning defaults (decimal MB/GB; these are
+// planner targets, not allocator-enforced process limits).
+inline constexpr int kMoeMinBudgetMb  = 5200;
+inline constexpr int kMoeDefaultBatch = 512;
+inline constexpr int kMoeDefaultDraft = 3;
 
-    int budget_mb;
-    int bank;
-    int ubatch;
-    int prefetch;
-    int cache_slots;
-    int64_t estimated_bytes;
-};
-
-inline MiniCPM47MemoryConfig minicpm47_memory_config(int budget_mb) {
-    if (budget_mb < MiniCPM47MemoryConfig::min_mb) {
-        throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be at least 5200 MB");
+inline int64_t moe_byte_sum(int64_t a, int64_t b) {
+    if (a < 0 || b < 0 || a > std::numeric_limits<int64_t>::max() - b) {
+        throw std::overflow_error("MoE memory byte sum overflow");
     }
-    // Keep the graph/bank profile fixed so every additional 62.9 decimal MB
-    // buys one slot per layer. Changing profiles at 5.9 GB previously made
-    // the slot count fall when the user increased the slider.
-    // The shared phase pool permits a larger prompt chunk without reserving
-    // a second full expert bank. Draft3 verification needs capacity for up to
-    // 32 distinct experts per layer; smaller windows fall back to the bank.
-    // Existing calibration used eager vision + Q8 draft1 and phase reuse;
-    // the draft3 default has not been remeasured against that calibration.
-    const int bank = 256;
-    const int ubatch = 128;
-    const int64_t fixed_bytes = 4650000000LL;
-    const int total_slots = int(std::min<int64_t>(
-        (int64_t(budget_mb) * 1000000 - fixed_bytes) / MiniCPM47MemoryConfig::slot_bytes,
-        MiniCPM47MemoryConfig::max_useful_slots));
-    // Match bench/bench.sh defaults (PREFETCH=1 DEPTH=8 READ=8 WINDOW=80):
-    // 8 prefetch slots + 72..80 window slots. With the 10200 MB default budget
-    // this yields exactly 88 slots -> window 80 (see LlamaEngine default).
-    // Small budgets keep the old prefetch=0 behavior so the window does not
-    // shrink below what the device could already run.
-    const int prefetch = total_slots >= 80 ? 8 : 0;
-    if (total_slots < prefetch + 8) {
-        throw std::invalid_argument("MiniCPM-V 4.7 budget leaves fewer than 8 expert cache slots");
-    }
-    return {budget_mb, bank, ubatch, prefetch, total_slots - prefetch,
-            fixed_bytes + total_slots * MiniCPM47MemoryConfig::slot_bytes};
+    return a + b;
 }
 
-// Low-VMEM variant for Hexagon v73 and older (Snapdragon 8 Gen 2 / 8 Gen 1).
-// Those parts map the DSP session through a 32-bit HAP_mmap with a ~2 GiB
-// single-block limit, and `ndev` is forced to 1, so the whole session must fit
-// under that. The normal layout needs ~2.9 GiB (weights 1.41 G + bank 0.53 G +
-// vision 0.39 G + decode window 0.40 G + KV/RS 0.29 G) and fails to map.
-// This variant shrinks the expert bank and ubatch. The caller must additionally
-// run vision on the CPU and disable speculative decoding (ubatch=1..2 conflicts
-// with the draft-length assertion); see moe_runtime.cpp.
-inline MiniCPM47MemoryConfig minicpm47_low_vmem_config(int budget_mb) {
-    if (budget_mb < MiniCPM47MemoryConfig::min_mb) {
-        throw std::invalid_argument("MiniCPM-V 4.7 memory budget must be at least 5200 MB");
+inline int64_t moe_byte_product(int64_t a, int64_t b) {
+    if (a < 0 || b < 0 || (b > 0 && a > std::numeric_limits<int64_t>::max() / b)) {
+        throw std::overflow_error("MoE memory byte product overflow");
     }
-    // Small fixed bank: the DSP mapping is the constraint here, not host RAM.
-    // bank=16 with ubatch=2 keeps the published `ubatch <= bank / 8` rule.
-    const int bank = 16;
-    const int ubatch = 2;
-    const int prefetch = 0;
-    const int cache_slots = 8;
-    const int64_t fixed_bytes = 4650000000LL;
-    return {budget_mb, bank, ubatch, prefetch, cache_slots - prefetch,
-            fixed_bytes + (int64_t) cache_slots * MiniCPM47MemoryConfig::slot_bytes};
+    return a * b;
 }
 
 // Physical probe of an on-disk MoE bundle + device RAM used by moe_plan_memory()
 // to derive the decode cache window, prefetch depth, ubatch/batch, and chunk-paging
 // geometry from one unified formula across all models (Qwen4, Qwen3.5, MiniCPM-4.7,
-// Sage-A1.5, Qwen3-30B) and quantizations (Q2_K, Q3_K, Q3_K_M, Q4_K_M).
+// Sage-A1.5, Qwen3-30B) and quantizations (Q2_K, Q3_K, Q3_K_M, Q4_0, Q4_K_M).
 struct MoeMemoryProbe {
     int budget_mb = 10200;               // Slider / device budget (min 5200 MB; 3800 MB when low_ram_slimming is enabled)
     int context_size = 4096;             // Target KV context length
     int64_t phys_ram_bytes = 0;          // Device physical RAM in bytes (0 = unknown)
     int n_active_layers = 40;            // Active MoE layers allocated in decode window
+    int n_attention_layers = -1;         // Optional explicit full-attention layer count (-1 = derive from n_active_layers/is_hybrid_gdn)
     int n_expert = 256;                  // Experts per layer (from manifest.json)
     int n_expert_used = 8;               // Top-k experts per token (from manifest.json)
     int64_t total_expert_bytes = 0;      // Sum of active layer_NNN.bin bytes (0 = fallback)
     int64_t layer0_bytes = 0;            // Single expert layer file size (0 = derive/fallback)
+    llama_moe::expert_layout layout;     // Optional per-(family, device, quant) physical bank grouping
     int64_t dense_bytes = 0;             // Main GGUF bytes (if >= 4 GB, experts are embedded and skipped)
     int64_t draft_bytes = 0;             // Speculative draft GGUF bytes (0 if none)
     int64_t mmproj_bytes = 0;            // Vision projector GGUF bytes (0 if none)
@@ -113,6 +62,16 @@ struct MoeMemoryProbe {
     bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
     bool low_ram_slimming = false;       // 100%-lossless low-RAM slimming (u16 elastic compute, compact draft/sched/vocab, 4K paged KV)
     bool ddtree_enabled = false;         // Tree-verify speculative decoding (disables linear deferred-commit GDN)
+
+    int attention_layers() const {
+        if (n_attention_layers >= 0) {
+            return n_attention_layers;
+        }
+        const int n = !layout.layer_bytes.empty()
+            ? (int) layout.layer_bytes.size()
+            : (n_active_layers > 0 ? n_active_layers : 40);
+        return is_hybrid_gdn ? std::max(1, n / 4) : n;
+    }
 };
 
 // Auto-enable native Hexagon Q8_0 target KV quantization above 8K context (16K-32K).
@@ -267,8 +226,7 @@ inline KvPagedPolicy moe_resolve_kv_paged_policy(
 // fixed recurrent state and only n_layers/4 (10) full-attention layers, so KV scales
 // at just 20 KiB/tok (F16) or 10.625 KiB/tok (Q8_0) for target attention.
 inline int64_t moe_kv_bytes_per_token(const MoeMemoryProbe & probe, bool target_q8_0) {
-    const int n_layers = probe.n_active_layers > 0 ? probe.n_active_layers : 40;
-    const int n_attn_layers = probe.is_hybrid_gdn ? std::max(1, n_layers / 4) : n_layers;
+    const int n_attn_layers = probe.attention_layers();
     // All supported MoE models use n_embd_k_gqa = n_embd_v_gqa = 512 per full-attn layer
     // (2x256 on Qwen4/Qwen3.5/MiniCPM-4.7, 4x128 on Qwen3-30B):
     //   F16:  K+V = 2 * 512 * 2 B        = 2048 B/tok/layer
@@ -309,6 +267,7 @@ struct MoeMemoryPlan {
     int n_expert_used = 8;
     int n_active_layers = 40;
     int64_t slot_bytes = 0;
+    int64_t bank_bytes = 0;              // Prefill bank / stub+delta peak charge
     int64_t fixed_bytes = 0;
     int64_t extra_ctx_bytes = 0;
     int64_t pool_bytes = 0;
@@ -416,7 +375,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const bool allow_low_floor = probe.low_ram_slimming || probe.low_vmem;
     const int min_budget_mb = allow_low_floor
         ? kLowRamSlimmingMinMb
-        : MiniCPM47MemoryConfig::min_mb;
+        : kMoeMinBudgetMb;
     if (probe.budget_mb < min_budget_mb) {
         throw std::invalid_argument(allow_low_floor
             ? "MoE memory budget must be at least 3800 MB"
@@ -427,18 +386,34 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     constexpr int64_t kGiB = 1024LL * kMiB;
     constexpr int64_t kLegacyLayerBytes = 384LL * kMiB; // 402,653,184 B (Q3 fallback)
 
-    const int n_layers = probe.n_active_layers > 0 ? probe.n_active_layers : 40;
+    const bool has_layout = !probe.layout.groups.empty();
+    if (has_layout) {
+        if (probe.layout.slot_bytes <= 0 || probe.layout.delta_stride <= 0 ||
+            probe.layout.layer_bytes.empty() ||
+            probe.layout.layer_bytes.size() > (size_t) std::numeric_limits<int>::max()) {
+            throw std::invalid_argument("incomplete MoE physical layout (call expert_layout::finish() first)");
+        }
+    }
+    const int n_layers = has_layout
+        ? (int) probe.layout.layer_bytes.size()
+        : (probe.n_active_layers > 0 ? probe.n_active_layers : 40);
     const int n_expert = probe.n_expert > 0 ? probe.n_expert : 256;
     const int n_expert_used = probe.n_expert_used > 0
         ? std::min(probe.n_expert_used, n_expert)
         : std::min(8, n_expert);
-    const int64_t layer0_bytes = probe.layer0_bytes > 0
-        ? probe.layer0_bytes
-        : (probe.total_expert_bytes > 0 ? probe.total_expert_bytes / n_layers : kLegacyLayerBytes);
-    const int64_t total_expert_bytes = probe.total_expert_bytes > 0
-        ? probe.total_expert_bytes
-        : (int64_t) n_layers * layer0_bytes;
-    const int64_t slot_bytes = std::max<int64_t>(1, total_expert_bytes / n_expert);
+    const int64_t total_expert_bytes = has_layout
+        ? moe_byte_product(probe.layout.slot_bytes, n_expert)
+        : (probe.total_expert_bytes > 0
+            ? probe.total_expert_bytes
+            : (int64_t) n_layers * (probe.layer0_bytes > 0 ? probe.layer0_bytes : kLegacyLayerBytes));
+    const int64_t layer0_bytes = has_layout
+        ? std::max<int64_t>(1, total_expert_bytes / n_layers)
+        : (probe.layer0_bytes > 0
+            ? probe.layer0_bytes
+            : (probe.total_expert_bytes > 0 ? probe.total_expert_bytes / n_layers : kLegacyLayerBytes));
+    const int64_t slot_bytes = has_layout
+        ? probe.layout.slot_bytes
+        : std::max<int64_t>(1, total_expert_bytes / n_expert);
 
     MoeMemoryPlan plan{};
     plan.budget_mb = probe.budget_mb;
@@ -459,8 +434,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         plan.verify_rows = 1;
         plan.phase_reuse = true;
         plan.fixed_bytes = 4650000000LL;
-        plan.pool_bytes = (int64_t) plan.total_slots * slot_bytes;
-        plan.estimated_bytes = plan.fixed_bytes + plan.pool_bytes;
+        plan.pool_bytes = moe_byte_product(plan.total_slots, slot_bytes);
+        plan.estimated_bytes = moe_byte_sum(plan.fixed_bytes, plan.pool_bytes);
         plan.decode_estimated_bytes = plan.estimated_bytes;
         plan.shared_pf_dec_pool = false;
         return plan;
@@ -476,7 +451,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const bool is_16g_device = probe.phys_ram_bytes >= 14LL * kGiB;
     const bool streaming_kv = !probe.low_vmem && probe.kv_paged &&
         (probe.kv_streaming || moe_should_use_streaming_kv(probe.context_size, probe.is_qwen4, probe.low_vmem));
-    const int64_t avg_layer_bytes = probe.total_expert_bytes > 0
+    const int64_t avg_layer_bytes = (has_layout || probe.total_expert_bytes > 0)
         ? (total_expert_bytes / n_layers)
         : layer0_bytes;
     const bool is_q2k_layer = avg_layer_bytes < 300LL * kMiB;
@@ -542,7 +517,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     //   - KV(4k) + HTP/Java runtime baseline (~420 MiB) + exact extra KV & KQ mask above 4096 ctx
     const int eff_draft = std::max(0, probe.draft_n_max);
     bool use_shared_pf_pool = probe.chunk_paging && probe.shared_pf_dec_pool && !probe.low_vmem;
-    const int64_t expert_bytes = std::max<int64_t>(1, layer0_bytes / n_expert);
+    const int64_t expert_bytes = has_layout
+        ? probe.layout.delta_stride
+        : std::max<int64_t>(1, layer0_bytes / n_expert);
     // Under chunk_paging with wide prefill (ubatch > 256), LLAMA_ELASTIC_COMPUTE_UBATCH=256
     // reserves only a 256-token (~308 MiB) permanent HTP compute buffer at idle/decode and
     // temporarily borrows shrinkable growth chunks during >256-token prefill bursts,
@@ -582,7 +559,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         //   and are excluded when paged; non-SWA drafts (Qwen3.5 DSpark, 5 layers * 2048 B/tok)
         //   are capped at 32K by server-context.cpp and auto-suspend past 32K, so their KV
         //   never grows beyond min(budgeted_ctx, 32768).
-        const int n_attn_layers = probe.is_hybrid_gdn ? std::max(1, n_layers / 4) : n_layers;
+        const int n_attn_layers = probe.attention_layers();
         const int n_resident_attn_layers = streaming_kv ? std::min(3, n_attn_layers) : n_attn_layers;
         const int64_t attn_bpt = probe.kv_q8_0 ? 1088LL : 2048LL;
         int64_t target_only_bpt = (int64_t) n_resident_attn_layers * attn_bpt;
@@ -665,8 +642,11 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
     const int verify_rows = eff_draft > 0 ? std::clamp(eff_draft + 1, 1, 8) : 1;
 
+    const int64_t legacy_bank_bytes = has_layout
+        ? probe.layout.bank_bytes(moe_byte_product(n_expert, prefill_banks))
+        : moe_byte_product(layer0_bytes, prefill_banks);
     int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
-        ? (layer0_bytes * (int64_t) prefill_banks)
+        ? legacy_bank_bytes
         : 0;
     int prefill_delta_slots = 0;
     int64_t prefill_delta_bytes = 0;
@@ -713,25 +693,28 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         //   - Released on Decode -> 0 MiB idle prefill delta during Decode!
         // Monotonic fixed-point solve: if stub + delta ever meets or exceeds legacy_bank_bytes
         // (e.g. tight budget with coarse chunk rounding), fall back cleanly to legacy accounting.
-        const int64_t legacy_bank_bytes = layer0_bytes * (int64_t) prefill_banks;
-        const int64_t stub_bytes = (int64_t) prefill_banks * expert_bytes;
+        const int64_t stub_bytes = has_layout
+            ? probe.layout.bank_bytes(prefill_banks)
+            : moe_byte_product(prefill_banks, expert_bytes);
         int64_t cur_bank = stub_bytes;
         bool converged = false;
         for (int it = 0; it < 16; ++it) {
-            solve_window(non_bank_fixed + cur_bank, total_w, prefetch, chunk);
+            solve_window(moe_byte_sum(non_bank_fixed, cur_bank), total_w, prefetch, chunk);
             const int cache_w = std::max(0, total_w - prefetch);
             const int delta_s = std::max(1, n_expert - cache_w);
             const int cs = chunk.chunk_slots > 0 ? chunk.chunk_slots : delta_s;
             const int delta_chunks = (delta_s + cs - 1) / cs;
-            const int64_t d_bytes = (int64_t) delta_chunks * (int64_t) cs * expert_bytes * (int64_t) prefill_banks;
-            const int64_t next_bank = stub_bytes + d_bytes;
+            const int64_t d_bytes = moe_byte_product(
+                moe_byte_product((int64_t) delta_chunks * (int64_t) cs, expert_bytes),
+                prefill_banks);
+            const int64_t next_bank = moe_byte_sum(stub_bytes, d_bytes);
             if (next_bank >= legacy_bank_bytes) {
                 use_shared_pf_pool = false;
                 break;
             }
             prefill_delta_slots = delta_s;
             prefill_delta_bytes = d_bytes;
-            const int64_t peak = non_bank_fixed + next_bank + (int64_t) total_w * slot_bytes;
+            const int64_t peak = moe_byte_sum(moe_byte_sum(non_bank_fixed, next_bank), moe_byte_product(total_w, slot_bytes));
             if (next_bank <= cur_bank && peak <= budget_bytes) {
                 cur_bank = next_bank;
                 converged = true;
@@ -750,15 +733,16 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             prefill_delta_slots = 0;
             prefill_delta_bytes = 0;
             bank_bytes = legacy_bank_bytes;
-            solve_window(non_bank_fixed + bank_bytes, total_w, prefetch, chunk);
+            solve_window(moe_byte_sum(non_bank_fixed, bank_bytes), total_w, prefetch, chunk);
         }
     } else {
-        solve_window(non_bank_fixed + bank_bytes, total_w, prefetch, chunk);
+        solve_window(moe_byte_sum(non_bank_fixed, bank_bytes), total_w, prefetch, chunk);
     }
 
-    const int64_t fixed_bytes = non_bank_fixed + bank_bytes;
+    const int64_t fixed_bytes = moe_byte_sum(non_bank_fixed, bank_bytes);
 
     plan.bank = 256;
+    plan.bank_bytes = bank_bytes;
     plan.batch = batch;
     plan.ubatch = ubatch;
     plan.prefill_banks = prefill_banks;
@@ -775,8 +759,8 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     plan.prefill_delta_bytes = prefill_delta_bytes;
     plan.fixed_bytes = fixed_bytes;
     plan.extra_ctx_bytes = extra_ctx_bytes;
-    plan.pool_bytes = (int64_t) total_w * slot_bytes;
-    plan.estimated_bytes = fixed_bytes + plan.pool_bytes;
+    plan.pool_bytes = moe_byte_product(total_w, slot_bytes);
+    plan.estimated_bytes = moe_byte_sum(fixed_bytes, plan.pool_bytes);
     plan.decode_estimated_bytes = plan.estimated_bytes - prefill_delta_bytes;
     plan.chunk = chunk;
     return plan;

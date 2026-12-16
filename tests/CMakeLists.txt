@@ -638,7 +638,11 @@ if (UNIX)
 endif()
 
 add_executable(test-moe-memory-plan test-moe-memory-plan.cpp)
-target_include_directories(test-moe-memory-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+target_include_directories(test-moe-memory-plan PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+target_compile_features(test-moe-memory-plan PRIVATE cxx_std_17)
 llama_test(test-moe-memory-plan)
 
 if (UNIX)
@@ -676,8 +680,11 @@ set_tests_properties(test-moe-release-compaction PROPERTIES TIMEOUT 10)
 
 add_executable(test-moe-shared-pf-dec-pool test-moe-shared-pf-dec-pool.cpp)
 target_include_directories(test-moe-shared-pf-dec-pool PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/ggml/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+target_compile_features(test-moe-shared-pf-dec-pool PRIVATE cxx_std_17)
 llama_test(test-moe-shared-pf-dec-pool)
 set_tests_properties(test-moe-shared-pf-dec-pool PROPERTIES TIMEOUT 10)
 

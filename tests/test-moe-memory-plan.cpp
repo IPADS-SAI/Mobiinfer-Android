@@ -1,4 +1,4 @@
-#include "minicpm47_memory.h"
+#include "moe_memory.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -949,6 +949,90 @@ static void test_qwen4_1m_streaming_kv() {
     }
 }
 
+static void test_physical_layout_grouping() {
+    CHECK(kMoeMinBudgetMb == 5200 && kMoeDefaultBatch == 512 && kMoeDefaultDraft == 3,
+          "unified MoE planner constants preserved");
+
+    // 1. Homogeneous 40-layer physical layout must match scalar probe bit-for-bit.
+    const size_t q2_mat = 344064; // 2048x512 Q2_K single family matrix
+    const int64_t q2_exp = 3LL * (int64_t) q2_mat;
+    const int64_t q2_layer = 256LL * q2_exp;
+
+    auto scalar = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    scalar.layer0_bytes = q2_layer;
+    scalar.total_expert_bytes = 40LL * q2_layer;
+    scalar.shared_pf_dec_pool = true;
+    const auto plan_scalar = moe_plan_memory(scalar);
+
+    auto grouped = scalar;
+    grouped.layer0_bytes = 0;
+    grouped.total_expert_bytes = 0;
+    const llama_moe::expert_bank_key g_q2 { 1, nullptr, GGML_TYPE_Q2_K, 2048, 512, false, q2_mat, q2_mat, 1 };
+    const llama_moe::expert_bank_key u_q2 { 2, nullptr, GGML_TYPE_Q2_K, 2048, 512, false, q2_mat, q2_mat, 1 };
+    const llama_moe::expert_bank_key d_q2 { 3, nullptr, GGML_TYPE_Q2_K, 512, 2048, false, q2_mat, q2_mat, 1 };
+    for (int32_t il = 0; il < 40; ++il) {
+        grouped.layout.add(il, g_q2);
+        grouped.layout.add(il, u_q2);
+        grouped.layout.add(il, d_q2);
+    }
+    grouped.layout.finish();
+    const auto plan_grouped = moe_plan_memory(grouped);
+
+    CHECK(plan_grouped.slot_bytes == plan_scalar.slot_bytes &&
+          plan_grouped.total_slots == plan_scalar.total_slots &&
+          plan_grouped.cache_slots == plan_scalar.cache_slots &&
+          plan_grouped.prefill_delta_slots == plan_scalar.prefill_delta_slots &&
+          plan_grouped.prefill_delta_bytes == plan_scalar.prefill_delta_bytes &&
+          plan_grouped.bank_bytes == plan_scalar.bank_bytes &&
+          plan_grouped.estimated_bytes == plan_scalar.estimated_bytes &&
+          plan_grouped.decode_estimated_bytes == plan_scalar.decode_estimated_bytes &&
+          plan_grouped.shared_pf_dec_pool == plan_scalar.shared_pf_dec_pool,
+          "homogeneous expert_layout matches scalar moe_plan_memory bit-for-bit");
+
+    // 2. Heterogeneous per-layer quant (32 Q2_K layers + 8 Q4_0 layers) charges
+    //    both physical pack groups in delta_stride and bank_bytes while preserving
+    //    Design A+ delta_s = max(1, n_expert - cache_w).
+    const size_t q4_mat = 589824; // 2048x512 Q4_0 single family matrix
+    auto hetero = make_qwen4_q2k(12000, 16, /*elastic=*/true);
+    hetero.layer0_bytes = 0;
+    hetero.total_expert_bytes = 0;
+    hetero.shared_pf_dec_pool = true;
+    const llama_moe::expert_bank_key g_q4 { 1, nullptr, GGML_TYPE_Q4_0, 2048, 512, false, q4_mat, q4_mat, 1 };
+    const llama_moe::expert_bank_key u_q4 { 2, nullptr, GGML_TYPE_Q4_0, 2048, 512, false, q4_mat, q4_mat, 1 };
+    const llama_moe::expert_bank_key d_q4 { 3, nullptr, GGML_TYPE_Q4_0, 512, 2048, false, q4_mat, q4_mat, 1 };
+    for (int32_t il = 0; il < 32; ++il) {
+        hetero.layout.add(il, g_q2);
+        hetero.layout.add(il, u_q2);
+        hetero.layout.add(il, d_q2);
+    }
+    for (int32_t il = 32; il < 40; ++il) {
+        hetero.layout.add(il, g_q4);
+        hetero.layout.add(il, u_q4);
+        hetero.layout.add(il, d_q4);
+    }
+    hetero.layout.finish();
+    const auto plan_hetero = moe_plan_memory(hetero);
+    CHECK(plan_hetero.slot_bytes == 32LL * 3LL * (int64_t) q2_mat + 8LL * 3LL * (int64_t) q4_mat,
+          "heterogeneous layout exact slot_bytes=%lld", (long long) plan_hetero.slot_bytes);
+    CHECK(plan_hetero.shared_pf_dec_pool &&
+          plan_hetero.prefill_delta_slots == std::max(1, 256 - plan_hetero.cache_slots),
+          "heterogeneous layout preserves Design A+ delta_s=%d (cache=%d)",
+          plan_hetero.prefill_delta_slots, plan_hetero.cache_slots);
+    CHECK(plan_hetero.bank_bytes > 0 && plan_hetero.decode_estimated_bytes < plan_hetero.estimated_bytes,
+          "heterogeneous layout separates prefill peak from steady decode RAM");
+
+    // 3. Unfinished expert_layout (groups populated without finish()) must throw cleanly.
+    auto unfinished = hetero;
+    unfinished.layout.delta_stride = 0;
+    bool threw = false;
+    try {
+        (void) moe_plan_memory(unfinished);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    CHECK(threw, "unfinished expert_layout rejected with invalid_argument");
+}
+
 int main() {
     test_16g_verified_profiles();
     test_12g_and_low_budgets();
@@ -959,6 +1043,7 @@ int main() {
     test_qwen35_64k_128k_paged();
     test_low_ram_base_slimming();
     test_qwen4_1m_streaming_kv();
+    test_physical_layout_grouping();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

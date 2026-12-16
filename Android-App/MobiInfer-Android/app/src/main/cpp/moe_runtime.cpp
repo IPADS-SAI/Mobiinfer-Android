@@ -2,7 +2,7 @@
 #include "moe_kvsnap.h"
 #include "android_env_guard.h"
 #include "src/llama-thread-affinity.h"
-#include "minicpm47_memory.h"
+#include "moe_memory.h"
 #include "minicpm47_moe_config.h"
 #include "logging.h"
 #include "server-common.h"
@@ -1543,7 +1543,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (impl->dspark) {
         if (mtp_self) {
             spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
-            resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : MiniCPM47MemoryConfig::draft;
+            resolved_n_max = cfg_draft_n_max > 0 ? cfg_draft_n_max : kMoeDefaultDraft;
             resolved_n_base = resolved_n_max;
         } else if (resolved_draft_path.empty()) {
             LOGw("MoE runtime: %s in %s; disabling speculative decoding",
@@ -1571,7 +1571,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             dft_in.qwen35         = qwen35;
             dft_in.sage           = sage;
             dft_in.is_q2k_layer   = is_q2k_layer;
-            dft_in.fallback_draft = MiniCPM47MemoryConfig::draft;
+            dft_in.fallback_draft = kMoeDefaultDraft;
             const int default_n_base = minicpm47::default_draft_n_max(dft_in);
             const char * adapt_env = std::getenv("LLAMA_SPEC_ADAPTIVE");
             const bool adapt_disabled = adapt_env && (std::strcmp(adapt_env, "0") == 0 ||
@@ -1645,7 +1645,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (cfg_ubatch == -1 && benchmark_batch > 0 && benchmark_ubatch > benchmark_batch) {
         benchmark_ubatch = benchmark_batch;
     }
-    if (benchmark_ubatch < 1 || benchmark_ubatch > std::max(MiniCPM47MemoryConfig::batch, benchmark_batch)) {
+    if (benchmark_ubatch < 1 || benchmark_ubatch > std::max(kMoeDefaultBatch, benchmark_batch)) {
         throw std::invalid_argument("Benchmark ubatch must be 1..batch");
     }
     if (benchmark_bank < 256 && benchmark_ubatch > benchmark_bank / 8) {
@@ -1694,7 +1694,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.kv_page_size = kv_paged_policy.page_size;
     p.kv_paged_init_pages = kv_paged_policy.init_pages;
     impl->kv_paged_active = kv_paged_policy.enabled;
-    p.n_batch = benchmark_batch > 0 ? benchmark_batch : MiniCPM47MemoryConfig::batch;
+    p.n_batch = benchmark_batch > 0 ? benchmark_batch : kMoeDefaultBatch;
     p.n_ubatch = benchmark_ubatch;
     impl->elastic_active = dynamic_window || baseless_pool_on || chunk_paging_on;
     if (cfg_ubatch == -1 && benchmark_ubatch >= 128 &&
