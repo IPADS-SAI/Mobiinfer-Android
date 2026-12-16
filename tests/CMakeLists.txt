@@ -480,6 +480,18 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
+# Read-only moe_profile v1 schema/parser/serializer and MoE package verification tests.
+add_executable(test-moe-profile test-moe-profile.cpp)
+target_include_directories(test-moe-profile PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/vendor)
+target_link_libraries(test-moe-profile PRIVATE ggml)
+target_compile_features(test-moe-profile PRIVATE cxx_std_17)
+llama_test(test-moe-profile)
+set_tests_properties(test-moe-profile PROPERTIES TIMEOUT 30)
+
 # Pure graph-side MoE routing topology & execution-path priority tests.
 add_executable(test-moe-route test-moe-route.cpp)
 target_include_directories(test-moe-route PRIVATE ${PROJECT_SOURCE_DIR}/src)
