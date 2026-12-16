@@ -731,6 +731,7 @@ struct ggml_hexagon_compiled_batch {
 
 struct ggml_hexagon_cached_graph {
     std::vector<htp_opnode>                  nodes;
+    size_t                                   node_count       = 0;
     ggml_hexagon_oppoll_hint                 oppoll_hint{};
     ggml_hexagon_bw_decode_hint              bw_hint{};
     bool                                     has_moe_slot_map = false;
@@ -738,7 +739,7 @@ struct ggml_hexagon_cached_graph {
     bool                                     compiled_valid   = false;
     std::vector<ggml_hexagon_compiled_batch> compiled_batches;
 
-    size_t size() const { return nodes.size(); }
+    size_t size() const { return node_count; }
 };
 
 struct ggml_hexagon_event {
@@ -4450,6 +4451,18 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     // capacity 1 this reproduces the legacy `cached_uid == graph->uid` test;
     // uid == 0 is never cached and always returns nullptr.
     ggml_hexagon_cached_graph * entry_ptr = sess->graph_cache.get_mut(graph->uid);
+    const bool compiled_replay_allowed =
+        opt_compiled_batch_cache != 0 &&
+        !opt_profile &&
+        !opt_verbose &&
+        sess->mdev.count == 1;
+    // If a cached entry released its raw htp_opnode vector after compiling wire
+    // batches, but compiled replay is unavailable for this call, rebuild cleanly.
+    if (entry_ptr != nullptr && entry_ptr->nodes.empty() && entry_ptr->node_count > 0 &&
+        !(compiled_replay_allowed && entry_ptr->compiled_valid &&
+          !entry_ptr->has_dynamic_tree && !entry_ptr->has_moe_slot_map)) {
+        entry_ptr = nullptr;
+    }
     const bool cache_hit = (entry_ptr != nullptr);
     if (entry_ptr != nullptr && entry_ptr->has_dynamic_tree &&
         !htp_kparams_refresh_dynamic_tree(entry_ptr->nodes.data(), entry_ptr->nodes.size())) {
@@ -4538,6 +4551,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             local_entry.nodes.push_back(std::move(node));
         }
 
+        local_entry.node_count = local_entry.nodes.size();
+
         if (graph->uid != 0) {
             entry_ptr = sess->graph_cache.put_mut(graph->uid, std::move(local_entry));
         }
@@ -4561,7 +4576,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     // compute nodes leaves the open batch state untouched.
     sess->sync_bw_mode();
     const bool bw_active = sess->bw_ctrl.is_active();
-    if ((opt_oppoll == 2 || bw_active) && !nodes_ptr->empty()) {
+    if ((opt_oppoll == 2 || bw_active) && entry_ptr->node_count > 0) {
         const ggml_hexagon_oppoll_hint    & hint    = entry_ptr->oppoll_hint;
         const ggml_hexagon_bw_decode_hint & bw_hint = entry_ptr->bw_hint;
         bool graph_poll = hint.poll_decode();
@@ -4591,19 +4606,21 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     const bool has_moe_slot_map = entry_ptr->has_moe_slot_map;
 
     if (!has_moe_slot_map) {
-        const bool can_use_compiled =
-            opt_compiled_batch_cache != 0 &&
+        const bool can_use_compiled_entry =
+            compiled_replay_allowed &&
             graph->uid != 0 &&
             entry_ptr != &local_entry &&
-            !nodes_ptr->empty() &&
-            !entry_ptr->has_dynamic_tree &&
-            !opt_profile &&
-            !opt_verbose &&
-            sess->mdev.count == 1 &&
-            sess->op_batch->empty();
+            entry_ptr->node_count > 0 &&
+            !entry_ptr->has_dynamic_tree;
 
-        if (can_use_compiled && entry_ptr->compiled_valid) {
-            sess->flush_peers();
+        if (can_use_compiled_entry && entry_ptr->compiled_valid) {
+            // Preserve exact FIFO ordering if a previous non-compiled split left
+            // ops open in op_batch before replaying this split's compiled batches.
+            if (!sess->op_batch->empty()) {
+                sess->flush_async();
+            } else {
+                sess->flush_peers();
+            }
             for (const auto & cb : entry_ptr->compiled_batches) {
                 sess->flush_compiled_batch(cb);
             }
@@ -4613,12 +4630,14 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             return GGML_STATUS_SUCCESS;
         }
 
+        const bool can_capture_compiled = can_use_compiled_entry && sess->op_batch->empty();
+
         struct compile_sink_guard {
             ggml_hexagon_session * sess;
             ~compile_sink_guard() { sess->compile_sink = nullptr; }
         } sink_guard { sess };
 
-        if (can_use_compiled) {
+        if (can_capture_compiled) {
             entry_ptr->compiled_batches.clear();
             entry_ptr->compiled_valid = false;
             sess->compile_sink = &entry_ptr->compiled_batches;
@@ -4628,13 +4647,16 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             sess->enqueue_op(node);
         }
 
-        if (can_use_compiled) {
+        if (can_capture_compiled) {
             if (!sess->op_batch->empty()) {
                 sess->flush_async();
             }
             sess->compile_sink = nullptr;
             if (sess->last_error <= HTP_STATUS_OK && !entry_ptr->compiled_batches.empty()) {
                 entry_ptr->compiled_valid = true;
+                // Release redundant ~900 B/node htp_opnode vector once compiled wire
+                // batches are sealed, cutting per-graph Hexagon cache RAM by ~90%.
+                std::vector<htp_opnode>().swap(entry_ptr->nodes);
             } else {
                 entry_ptr->compiled_batches.clear();
             }

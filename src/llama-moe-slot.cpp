@@ -5230,7 +5230,11 @@ void llama_moe_slot_runtime::impl::process_finish_window_layer(
         }
         if (stage2_step_active && state.stage2_hit_log) {
             const int32_t sentinel = -1;
-            ggml_backend_tensor_set(state.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+            if (uint8_t * hptr = host_data(state.stage2_hit_log)) {
+                std::memcpy(hptr, &sentinel, sizeof(sentinel));
+            } else {
+                ggml_backend_tensor_set(state.stage2_hit_log, &sentinel, 0, sizeof(sentinel));
+            }
         }
     }
     if (window_mode) {
@@ -5287,14 +5291,40 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
         lookahead_pred->ne[0] == n_expert && n_rows > 0 &&
         lookahead_pred->ne[1] >= n_rows && (lookahead_pred->ne[1] % n_rows) == 0) {
         auto * ms = owner_runtime->momentum_state.get();
+        const float * logits_ptr = nullptr;
         {
             auto c = trace_context; c.source = "prediction";
             moe_handoff_span get(handoff_trace, "PRED_GET_BEGIN", "PRED_GET_DONE", c);
-            read_f32_logits_tensor(lookahead_pred, ms->scratch_logits);
+            const size_t row_bytes = (size_t) lookahead_pred->ne[0] * sizeof(float);
+            const bool contiguous = lookahead_pred->nb[0] == sizeof(float) &&
+                                    (lookahead_pred->ne[1] <= 1 || lookahead_pred->nb[1] == row_bytes);
+            if (const uint8_t * hsrc = host_data(lookahead_pred)) {
+                if (contiguous && (reinterpret_cast<uintptr_t>(hsrc) % alignof(float)) == 0) {
+                    // Direct zero-copy, zero-lock read from host-mapped backend buffer
+                    // (scheduler already synchronized HTP before invoking CPU map_custom).
+                    logits_ptr = reinterpret_cast<const float *>(hsrc);
+                } else {
+                    const int64_t n_cols = lookahead_pred->ne[0];
+                    const int64_t n_r    = lookahead_pred->ne[1];
+                    ms->scratch_logits.resize((size_t) n_cols * (size_t) n_r);
+                    if (contiguous) {
+                        std::memcpy(ms->scratch_logits.data(), hsrc, (size_t) n_r * row_bytes);
+                    } else {
+                        for (int64_t r = 0; r < n_r; ++r) {
+                            std::memcpy(ms->scratch_logits.data() + (size_t) r * (size_t) n_cols,
+                                        hsrc + (size_t) r * lookahead_pred->nb[1], row_bytes);
+                        }
+                    }
+                    logits_ptr = ms->scratch_logits.data();
+                }
+            } else {
+                read_f32_logits_tensor(lookahead_pred, ms->scratch_logits);
+                logits_ptr = ms->scratch_logits.data();
+            }
             get.complete();
         }
         // Block 0 holds cur_logits (z_true for `layer`); update delta_z_ring[layer].
-        ms->momentum.observe_cur_logits(layer, graph_epoch, ms->scratch_logits.data(), n_rows);
+        ms->momentum.observe_cur_logits(layer, graph_epoch, logits_ptr, n_rows);
 
         const int32_t n_blocks    = (int32_t) (lookahead_pred->ne[1] / n_rows);
         const int32_t horizon_eff = std::min<int32_t>(env.lookahead_horizon, n_blocks - 1);
@@ -5313,7 +5343,7 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions(int layer, laye
         for (int32_t kb = 0; kb < horizon_eff; ++kb) {
             const int32_t target = layer + kb + 1;
             const int32_t kb_k = (kb > 0 && rows > 1) ? std::min<int32_t>(depth_k, 6) : depth_k;
-            const float * pf_block = ms->scratch_logits.data() + (size_t) (kb + 1) * block_floats;
+            const float * pf_block = logits_ptr + (size_t) (kb + 1) * block_floats;
             ms->momentum.predict_topk(
                 target, kb, graph_epoch, pf_block, rows, kb_k,
                 all_ids.data(), ranks_total, depth_k);
@@ -6534,10 +6564,28 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
 
     bool ids_b_committed = false;
     auto write_all_masked = [&](ggml_tensor * t) {
-        const size_t n = (size_t) t->ne[0] * (size_t) t->ne[1];
-        std::vector<int32_t> masked(n, -1);
+        const int64_t n_ids    = t->ne[0];
+        const int64_t n_tokens = t->ne[1];
+        const size_t row_bytes = (size_t) n_ids * sizeof(int32_t);
+        const size_t n         = (size_t) n_ids * (size_t) n_tokens;
         const int64_t t0 = now_ns();
-        pimpl->write_i32_ids(t, masked);
+        if (uint8_t * dst = pimpl->host_data(t)) {
+            const bool contiguous = t->nb[0] == sizeof(int32_t) &&
+                                    (n_tokens <= 1 || t->nb[1] == row_bytes);
+            if (contiguous) {
+                std::memset(dst, 0xFF, n * sizeof(int32_t));
+            } else {
+                for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                    std::memset(dst + (size_t) tok * t->nb[1], 0xFF, row_bytes);
+                }
+            }
+        } else {
+            if (pimpl->safe_slot_ids.size() != n) {
+                pimpl->safe_slot_ids.resize(n);
+            }
+            std::fill(pimpl->safe_slot_ids.begin(), pimpl->safe_slot_ids.end(), -1);
+            pimpl->write_i32_ids(t, pimpl->safe_slot_ids);
+        }
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     };
     auto safe_b_guard = llama_moe::decode_split::make_unwind_guard([&]() {
@@ -6584,11 +6632,14 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
         std::unique_lock<std::mutex> lock(state.mutex);
         moe_handoff_lock_scope process_lock(pimpl->handoff_trace, lock, ds.trace_context);
 
-        state.scratch_pending = ds.pending;
+        state.scratch_pending.swap(ds.pending);
+        ds.pending.clear();
 
         if (ds.managed) {
             const auto & experts = state.scratch_experts;
             auto & slots = state.scratch_slots;
+            ds.ids_b.resize(experts.size());
+            const size_t n_exp = (size_t) pimpl->n_expert;
             for (size_t pos = 0; pos < experts.size(); ++pos) {
                 const int32_t e = experts[pos];
                 const auto o = state.manager->lookup(e);
@@ -6596,11 +6647,10 @@ void llama_moe_slot_runtime::process_decode_phase_b(int layer, ggml_tensor * ids
                     throw std::runtime_error("selected MoE request did not become Resident in decode phase B");
                 }
                 slots[pos] = o.request.slot;
+                ds.ids_b[pos] = (e >= 0 && (size_t) e < n_exp && ds.is_miss[(size_t) e] != 0)
+                                    ? o.request.slot
+                                    : -1;
             }
-            llama_moe::decode_split::refresh_phase_b_ids(
-                experts.data(), experts.size(), ds.is_miss.data(), (size_t) pimpl->n_expert,
-                [&](int32_t e) { return state.manager->lookup(e).request.slot; },
-                ds.ids_b);
         } else {
             for (const auto & item : state.scratch_pending) {
                 state.slot_to_expert[(size_t) item.slot] = item.expert;

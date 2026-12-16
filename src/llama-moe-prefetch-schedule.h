@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -137,18 +138,20 @@ inline void precision_filter_predicted_experts(
     const int32_t max_single_rank = far_horizon ? 1 : 3;
 
     struct candidate {
-        int32_t expert     = -1;
-        int32_t score      = 0;
-        int16_t votes      = 0;
-        int16_t best_rank  = 0x7fff;
-        int32_t first_pos  = 0x7fffffff;
+        int32_t expert;
+        int32_t score;
+        int16_t votes;
+        int16_t best_rank;
+        int32_t first_pos;
     };
 
     // Fast zero-allocation stack storage for standard MoE expert counts (<= 512).
+    // Leave stack arrays uninitialized and memset only the active n_expert index
+    // slots (avoids ~10 KiB of redundant zero-init on every 80x/step invocation).
     static constexpr int32_t kStackMaxExperts = 512;
-    std::array<int16_t, kStackMaxExperts> stack_idx{};
-    std::array<int16_t, kStackMaxExperts> stack_row_mark{};
-    std::array<candidate, kStackMaxExperts> stack_cands{};
+    int16_t   stack_idx[kStackMaxExperts];
+    int16_t   stack_row_mark[kStackMaxExperts];
+    candidate stack_cands[kStackMaxExperts];
     std::vector<int16_t> heap_idx;
     std::vector<int16_t> heap_row_mark;
     std::vector<candidate> heap_cands;
@@ -157,11 +160,11 @@ inline void precision_filter_predicted_experts(
     int16_t * row_mark = nullptr;
     candidate * cands = nullptr;
     if (n_expert <= kStackMaxExperts) {
-        std::fill_n(stack_idx.data(), n_expert, (int16_t) -1);
-        std::fill_n(stack_row_mark.data(), n_expert, (int16_t) -1);
-        expert_to_cand = stack_idx.data();
-        row_mark       = stack_row_mark.data();
-        cands          = stack_cands.data();
+        std::memset(stack_idx, 0xFF, (size_t) n_expert * sizeof(int16_t));
+        std::memset(stack_row_mark, 0xFF, (size_t) n_expert * sizeof(int16_t));
+        expert_to_cand = stack_idx;
+        row_mark       = stack_row_mark;
+        cands          = stack_cands;
     } else {
         heap_idx.assign((size_t) n_expert, (int16_t) -1);
         heap_row_mark.assign((size_t) n_expert, (int16_t) -1);

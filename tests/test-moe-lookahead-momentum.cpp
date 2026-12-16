@@ -71,6 +71,50 @@ void test_topk_parity_and_edge_cases() {
     std::vector<int32_t> got_big(8, -1);
     llama_moe::extract_topk_indices_f32(big.data(), 600, 8, got_big.data());
     assert(got_big == reference_topk(big, 8));
+
+    // 3. Non-multiple-of-4 n_expert (SIMD tail), fused delta_z, all-non-finite prefix, and -FLT_MAX ties
+    {
+        constexpr int32_t E = 259;
+        std::vector<float> scores(E), dz(E);
+        for (int32_t i = 0; i < E; ++i) {
+            scores[(size_t) i] = dist(rng);
+            dz[(size_t) i]     = dist(rng) * 0.25f;
+        }
+        // Prefix of non-finite values so initial seeded min_val == -FLT_MAX
+        for (int32_t i = 0; i < 12; ++i) {
+            scores[(size_t) i] = (i % 3 == 0) ? std::numeric_limits<float>::quiet_NaN()
+                               : (i % 3 == 1) ? std::numeric_limits<float>::infinity()
+                                              : -std::numeric_limits<float>::infinity();
+        }
+        // Tail elements (indices 256..258) contain top values and exact ties
+        scores[256] = 25.0f; dz[256] = 0.0f;
+        scores[257] = 25.0f; dz[257] = 0.0f;
+        scores[258] = 30.0f; dz[258] = 0.0f;
+        scores[128] = 25.0f; dz[128] = 0.0f;
+        scores[64]  = -FLT_MAX; dz[64] = 0.0f;
+
+        std::vector<float> fused(E);
+        const float gamma = 0.75f;
+        for (int32_t i = 0; i < E; ++i) {
+            fused[(size_t) i] = scores[(size_t) i] + gamma * dz[(size_t) i];
+        }
+        for (int32_t k : { 1, 3, 4, 6, 8, 16 }) {
+            std::vector<int32_t> got((size_t) k, -1);
+            llama_moe::extract_topk_fused_f32(scores.data(), dz.data(), gamma, E, k, got.data());
+            const auto ref = reference_topk(fused, k);
+            assert(got == ref);
+        }
+
+        // All non-finite / -FLT_MAX vector must break ties deterministically by lowest index 0..k-1
+        std::vector<float> all_bad(259, std::numeric_limits<float>::quiet_NaN());
+        all_bad[10] = -std::numeric_limits<float>::infinity();
+        all_bad[20] = -FLT_MAX;
+        std::vector<int32_t> got_bad(8, -1);
+        llama_moe::extract_topk_fused_f32(all_bad.data(), nullptr, 0.0f, 259, 8, got_bad.data());
+        for (int32_t i = 0; i < 8; ++i) {
+            assert(got_bad[(size_t) i] == i);
+        }
+    }
 }
 
 void test_momentum_linearity_and_gamma_tiers() {
