@@ -4835,8 +4835,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {
         if (cparams.fused_gdn_ar && cparams.fused_gdn_ch) {
             // Fused GDN uses a single op per layer regardless of n_tokens (~5.4K nodes on 40L Qwen4);
-            // 10 * n_tensors (~10.2K) keeps ~1.9x headroom while cutting sched/graph_cache RSS >3x.
-            return std::max<uint32_t>(8192u, 10u * model.n_tensors());
+            // 10 * n_tensors (~10.2K) keeps ~1.9x headroom at <=32K while cutting sched/graph_cache RSS >3x.
+            // Above 32K on Qwen4, compact sliced QSA+FA (up to 16-32 slices/layer x 10 FA layers up to 1M)
+            // adds ~6-9K graph nodes; reserve 20 * n_tensors (~20.4K) so 64K-1M never overflows ctx0.
+            const uint32_t mult = (model.arch == LLM_ARCH_QWEN4EXP && cparams.n_ctx > 32768u) ? 20u : 10u;
+            return std::max<uint32_t>(8192u, mult * model.n_tensors());
         }
         return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
