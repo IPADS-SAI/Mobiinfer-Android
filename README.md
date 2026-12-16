@@ -48,35 +48,40 @@
 
 ## 介绍
 
-> **骁龙旗舰用 Hexagon NPU 跑 35B-A3B 级 MoE；`main` 分支（下个版本发布）新增 Android 7.0+（`arm64-v8a`）非骁龙手机 Vulkan 移动 GPU / ARM CPU 自动回退**
+> 骁龙手机用 Hexagon NPU 跑 35B-A3B 级 MoE；
 
-MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，并集成 **Vulkan 移动 GPU** 与 **ARM KleidiAI CPU** 自动回退链路：在骁龙手机上打通**端侧大 MoE 模型**完整路径（专家权重常驻闪存、按需流式加载进 NPU、LES 前瞻调度、**DFlash2 / DSpark 投机采样**与**弹性专家缓存**）；在非骁龙安卓设备上自动切换至标准未重排 GGUF 权重仓库与 Vulkan GPU / 零拷贝 `mmap` CPU 推理。
+MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手机上打通**端侧大 MoE 模型**完整路径（专家预取调度、DFlash2 / DSpark 投机采样与**弹性专家缓存**）
 
 仓库提供[Android 应用安装包](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)和源码（`Android-App/`），安装后即可在手机上直接使用。
 
 **支持的设备**
+目前支持搭载 骁龙8 Elite、骁龙8 Elite Gen5 和 骁龙8 Elite Gen 6 （第四代至第六代骁龙芯片）的安卓手机
 
+<table align="center">
+  <tr>
+    <td align="center" valign="top">
+      <video src="https://github.com/user-attachments/assets/87e9afdc-ce84-453c-9264-64083ccab243" width="180" controls muted loop playsinline></video>
+    </td>
+    <td align="center" valign="top">
+      <video src="https://github.com/user-attachments/assets/711f3ebf-db47-4ca6-a31e-25097cb633fa" width="180" controls muted loop playsinline></video>
+    </td>
+  </tr>
+</table>
 
-| 搭载芯片 | 手机型号 |
-|--|--|
-| 骁龙8 Elite | 一加13、红米K80 Pro、小米15 / 小米15 Ultra、真我GT7 Pro、iQOO 13、红魔11S Pro、荣耀Magic7系列、iQOO Neo10 Pro+ |
-| 骁龙8 Gen5 | 一加Ace 6T、iQOO Z11 Turbo、vivo S50 Pro mini、Redmi K100 Pro、真我GT8、联想拯救者Y70、STEPX Neo 先行版 |
-| 骁龙8 Elite Gen5 | 小米17系列（含Pro/Pro Max/Ultra）、一加15、真我GT8 Pro、红米K90 Pro Max、iQOO 15、荣耀Magic8系列、三星Galaxy S26系列、红魔游戏手机、vivo X300系列 |
-| 其余安卓手机（天玑 / Exynos / Tensor 等，Android 7.0+ `arm64-v8a`） | `main` 分支自动回退 **Vulkan 移动 GPU → ARM CPU**，自动切换标准 GGUF 权重仓库（默认推荐 Qwen3-VL-4B，也支持标准版 Qwen4 / Qwen3.5 35B-A3B） |
-
-<p align="center">
-  <a href="https://github.com/user-attachments/assets/04808bb8-9cc6-42f6-bc0f-78fcf0fc454e"><img src="https://github.com/user-attachments/assets/04808bb8-9cc6-42f6-bc0f-78fcf0fc454e" width="23%" alt="App 内文生图" /></a>
-  <a href="https://github.com/user-attachments/assets/da987639-8818-4434-8b31-c8fbf861dcaa"><img src="https://github.com/user-attachments/assets/da987639-8818-4434-8b31-c8fbf861dcaa" width="23%" alt="MOSS-Image 生成的海报" /></a>
-  <img src="Android-App/assets/screenshoot/index.jpg" width="23%" alt="MobiInfer 首页" />
-  <img src="Android-App/assets/screenshoot/setting.jpg" width="23%" alt="MobiInfer 设置页" />
-</p>
+<table align="center">
+  <tr>
+    <td width="280" align="center">
+      <a href="https://github.com/user-attachments/assets/04808bb8-9cc6-42f6-bc0f-78fcf0fc454e"><img src="https://github.com/user-attachments/assets/04808bb8-9cc6-42f6-bc0f-78fcf0fc454e" width="100%" alt="App 内文生图" /></a>
+    </td>
+    <td width="280" align="center">
+      <a href="https://github.com/user-attachments/assets/da987639-8818-4434-8b31-c8fbf861dcaa"><img src="https://github.com/user-attachments/assets/da987639-8818-4434-8b31-c8fbf861dcaa" width="100%" alt="MOSS-Image 生成的海报" /></a>
+   
+  </tr>
+</table>
 
 ---
 
 ## 核心
-
-- 🚀 **三级异构后端自动调度**
-  **Hexagon NPU（HTP HVX/HMX）→ Vulkan 移动 GPU → ARM KleidiAI CPU** 自动探测与回退，支持 Flash-Attention、Gated Delta Net、DMA 队列与多设备切分
 
 - 🧠 **端侧大 MoE 专家卸载**
   专家权重外置闪存、按需流式加载进 HTP
