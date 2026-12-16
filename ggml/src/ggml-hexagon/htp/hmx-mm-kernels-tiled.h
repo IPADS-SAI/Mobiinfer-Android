@@ -3192,7 +3192,8 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
             uint32_t mapping_stride,
             size_t dst_nb1,
             size_t dst_nb2,
-            uint32_t cne1) {
+            uint32_t cne1,
+            bool defer_flush) {
     assert(n_cols % HTP_MM_HMX_TILE_N_COLS == 0);
     if (start_row >= cne1 || n_rows == 0) {
         return;
@@ -3254,7 +3255,9 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
         }
     }
 
-    dma_queue_flush(dma_q);
+    if (!defer_flush) {
+        dma_queue_flush(dma_q);
+    }
 }
 
 static void transfer_output_chunk_fp16_to_fp32_scattered(
