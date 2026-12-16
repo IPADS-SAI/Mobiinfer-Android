@@ -1075,6 +1075,9 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
     dspark_sl.async_pending = false;
+    if (moe_slots) {
+        settle_moe_steps(true);
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2140,6 +2143,9 @@ void llama_context::graph_cache_activate(int idx) {
     }
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
+        if (moe_slots) {
+            settle_moe_steps(true);
+        }
         ggml_backend_sched_graph_slot_t slot = graph_cache[idx].sched_slot;
         GGML_ASSERT(slot != nullptr);
         ggml_backend_sched_slot_swap(sched.get(), slot);
@@ -2372,9 +2378,36 @@ void llama_context::graph_cache_clear() {
     active_graph_slot = 0;
 }
 
+void llama_context::settle_moe_steps(bool drained) {
+    if (!moe_slots) {
+        return;
+    }
+    bool any_failed = false;
+    moe_step_ledger.settle_ready(drained, [&](llama_moe::step_result & step) {
+        const bool committed = step.committed;
+        moe_slots->finish_graph_step(step.epoch, committed, step.runtime);
+        if (!committed) {
+            any_failed = true;
+        }
+    });
+    if (any_failed) {
+        // A failed or cancelled step must not leave stale reusable graph state;
+        // rebuild cleanly on the next submission.
+        graph_cache_invalidate();
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (moe_slots) {
         moe_slots->ensure_unparked();
+        if (moe_step_ledger.size() == moe_step_ledger.capacity()) {
+            // Drain only the backend scheduler + FIFO step ledger here; calling
+            // this->synchronize() mid-decode would flush n_queued_tokens / t_p_eval_us.
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            settle_moe_steps(true);
+        }
     }
     if (memory) {
         if (memory->is_evicted() && !memory->ensure_buffers()) {
@@ -2407,6 +2440,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (mctx) {
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
+            if (moe_slots) {
+                settle_moe_steps(true);
+            }
         }
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2491,6 +2527,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
             // that the previous compute is still reading.
             ggml_backend_sched_synchronize(sched.get());
+            if (moe_slots) {
+                settle_moe_steps(true);
+            }
         }
         res = graph_cache[hit_idx].res.get();
         graph_cache[hit_idx].last_used = ++graph_cache_tick;
@@ -2653,6 +2692,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ggml_backend_sched_eval_callback active_cb = cparams.cb_eval;
     void * active_cb_ud = cparams.cb_eval_user_data;
 
+    bool q4_fence_override = false;
     if (model.arch == LLM_ARCH_QWEN4EXP && cparams.cb_eval == q4_target_split_fence) {
         const char * scope = std::getenv("LLAMA_Q4_TARGET_SYNC_SCOPE");
         const int mode = scope && std::strcmp(scope, "3") == 0 ? 3 :
@@ -2672,7 +2712,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // Set this for every graph, including reuse and transitions back to
         // wide prefill. Keep cparams (and all non-automatic callbacks) intact.
         active_cb = guarded ? cparams.cb_eval : nullptr;
-        ggml_backend_sched_set_eval_callback(sched.get(), active_cb, active_cb_ud);
+        q4_fence_override = true;
         if (const char * dir = std::getenv("LLAMA_Q4_TARGET_SYNC_DIR"); dir && *dir) {
             char path[1024];const int n = std::snprintf(path,sizeof(path),"%s/q4-target-sync.jsonl",dir);
             if (n < 0 || size_t(n) >= sizeof(path)) throw std::runtime_error("target sync trace path too long");
@@ -2689,6 +2729,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         llama_kv_cache *                 kv      = nullptr;
         ggml_backend_sched_eval_callback prev_cb = nullptr;
         void *                           prev_ud = nullptr;
+        llama_moe::step_result *         step    = nullptr;
     };
     struct kv_stream_hook_guard {
         ggml_backend_sched_t             sched   = nullptr;
@@ -2738,8 +2779,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return true;
         };
         auto * ctx = static_cast<kv_stream_cb_ctx *>(ud);
+        auto finish_answer = [&](bool result, bool kv_failure = false) {
+            if (!ctx || !ctx->step) {
+                return result;
+            }
+            return ctx->step->note_eval(ask, result, kv_failure ||
+                    (!result && ctx->kv && ctx->kv->stream_has_io_error()));
+        };
         if (ctx && ctx->kv && ctx->kv->stream_has_io_error()) {
-            return false;
+            return finish_answer(false, true);
         }
         if (t && ctx && ctx->kv) {
             int32_t il = -1;
@@ -2749,12 +2797,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         return true;
                     }
                     if (!ctx->kv->stream_on_pre_attn(il)) {
-                        return false;
+                        return finish_answer(false, true);
                     }
                     if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
-                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                        return finish_answer(ctx->prev_cb(t, false, ctx->prev_ud));
                     }
-                    return true;
+                    return finish_answer(true);
                 }
             } else if (std::strncmp(t->name, "indexer_top_k-", 14) == 0 && parse_layer_suffix(t->name + 14, il)) {
                 if (ctx->kv->stream_is_b2_layer(il)) {
@@ -2762,12 +2810,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         return true;
                     }
                     if (!ctx->kv->stream_on_qsa_topk(il, t)) {
-                        return false;
+                        return finish_answer(false, true);
                     }
                     if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
-                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                        return finish_answer(ctx->prev_cb(t, false, ctx->prev_ud));
                     }
-                    return true;
+                    return finish_answer(true);
                 }
             } else if ((std::strncmp(t->name, "kqv_out-", 8) == 0 && parse_layer_suffix(t->name + 8, il)) ||
                        (std::strncmp(t->name, "attn_pregate-", 13) == 0 && parse_layer_suffix(t->name + 13, il))) {
@@ -2776,20 +2824,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         return true;
                     }
                     if (!ctx->kv->stream_on_post_attn(il)) {
-                        return false;
+                        return finish_answer(false, true);
                     }
                     if (ctx->prev_cb && ctx->prev_cb(t, true, ctx->prev_ud)) {
-                        return ctx->prev_cb(t, false, ctx->prev_ud);
+                        return finish_answer(ctx->prev_cb(t, false, ctx->prev_ud));
                     }
-                    return true;
+                    return finish_answer(true);
                 }
             }
         }
-        return ctx && ctx->prev_cb ? ctx->prev_cb(t, ask, ctx->prev_ud) : false;
+        return finish_answer(ctx && ctx->prev_cb ? ctx->prev_cb(t, ask, ctx->prev_ud) : false);
     };
 
-    kv_stream_cb_ctx stream_cb_ctx{ stream_kv, active_cb, active_cb_ud };
-    kv_stream_hook_guard stream_guard;
+    bool streaming = false;
     if (kv_streaming_now && mctx) {
         const llama_kv_cache::slot_info * sinfo_ptr = nullptr;
         if (auto * mhyb = dynamic_cast<llama_memory_hybrid_context *>(mctx)) {
@@ -2818,21 +2865,103 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ret = GGML_STATUS_FAILED;
                 return nullptr;
             }
-            stream_guard.install(sched.get(), stream_kv, kv_stream_eval_cb, &stream_cb_ctx, active_cb, active_cb_ud);
+            streaming = true;
         }
     }
 
-    const bool moe_stage2_step = moe_slots && moe_slots->begin_stage2_step((int) ubatch.n_tokens);
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (moe_stage2_step) {
+    // Retain the native asynchronous path when neither streaming nor an eval
+    // callback is active (wrapping an absent callback would force ggml to sync).
+    auto * step = moe_slots ? moe_step_ledger.begin() : nullptr;
+    GGML_ASSERT(!moe_slots || step != nullptr);
+    kv_stream_cb_ctx stream_cb_ctx{ streaming ? stream_kv : nullptr, active_cb, active_cb_ud, step };
+    kv_stream_hook_guard stream_guard;
+    if (streaming || (step && active_cb)) {
+        stream_guard.install(sched.get(), stream_cb_ctx.kv, kv_stream_eval_cb, &stream_cb_ctx, active_cb, active_cb_ud);
+    } else if (q4_fence_override) {
+        ggml_backend_sched_set_eval_callback(sched.get(), active_cb, active_cb_ud);
+    }
+
+    // RAII unwind guard: if begin_graph_step() or graph_compute() throws,
+    // drain the scheduler, release Stage-2 decode_active, discard deferred
+    // split-worker state, and settle the step as failed so nothing leaks.
+    struct moe_step_unwind_guard {
+        llama_context *          ctx    = nullptr;
+        llama_moe::step_result * step   = nullptr;
+        kv_stream_hook_guard *   guard  = nullptr;
+        bool                     stage2 = false;
+        bool                     active = false;
+
+        ~moe_step_unwind_guard() noexcept {
+            if (!active || !ctx || !step) {
+                return;
+            }
+            try {
+                if (guard) {
+                    guard->release();
+                }
+                if (ctx->sched) {
+                    ggml_backend_sched_synchronize(ctx->sched.get());
+                }
+                if (ctx->moe_slots) {
+                    ctx->moe_slots->discard_deferred();
+                    if (stage2) {
+                        ctx->moe_slots->end_stage2_step(false);
+                    }
+                    ctx->moe_slots->capture_step_state(step->runtime);
+                }
+                step->fail(llama_moe::step_failure::STEP_FAILURE_REQUIRED_IO);
+                step->note_completed();
+                ctx->settle_moe_steps(true);
+            } catch (...) {
+                // Never throw from a destructor during stack unwinding.
+            }
+        }
+    };
+    moe_step_unwind_guard step_unwind{ this, step, &stream_guard, false, step != nullptr };
+
+    const bool moe_stage2_step = step && moe_slots->begin_graph_step(step->epoch, (int) ubatch.n_tokens);
+    step_unwind.stage2 = moe_stage2_step;
+    auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    bool drained = status != GGML_STATUS_SUCCESS;
+    if (moe_stage2_step && !drained) {
         ggml_backend_sched_synchronize(sched.get());
-        moe_slots->end_stage2_step(status == GGML_STATUS_SUCCESS);
+        drained = true;
     }
-    if (moe_slots && status == GGML_STATUS_SUCCESS) {
-        moe_slots->commit_stage2_transitions();
-    }
-    const bool stream_err = stream_guard.active && stream_kv->stream_has_io_error();
+    const bool callback_sync = stream_guard.active;
     stream_guard.release();
+    const bool stream_err = streaming && stream_kv->stream_has_io_error();
+    if (step) {
+        step->note_submitted(status);
+        if (stream_err) {
+            step->fail(llama_moe::step_failure::STEP_FAILURE_KV_STREAM);
+        }
+        if (status == GGML_STATUS_SUCCESS) {
+            if (step->failed()) {
+                status = GGML_STATUS_FAILED;
+            } else if (step->cancelled()) {
+                status = GGML_STATUS_ABORTED;
+            }
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            if (!drained) {
+                ggml_backend_sched_synchronize(sched.get());
+                drained = true;
+            }
+            // Also discard deferred split-worker state when eval callback cancel
+            // or KV stream failure flipped status after graph_compute returned SUCCESS.
+            moe_slots->discard_deferred();
+        }
+        if (moe_stage2_step) {
+            moe_slots->end_stage2_step(status == GGML_STATUS_SUCCESS);
+            step_unwind.stage2 = false;
+        }
+        moe_slots->capture_step_state(step->runtime);
+        if (drained || callback_sync || (backends.size() == 1 && backends.front().get() == backend_cpu)) {
+            step->note_completed();
+            settle_moe_steps(drained);
+        }
+        step_unwind.active = false;
+    }
     if (status != GGML_STATUS_SUCCESS || stream_err) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d (stream_err=%d)\n",
                 __func__, status, stream_err ? 1 : 0);
@@ -2851,11 +2980,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // submitted asynchronously, so sync before reading the cache planes back.
     if (q4rsdump::enabled()) {
         ggml_backend_sched_synchronize(sched.get());
+        if (moe_slots) {
+            settle_moe_steps(true);
+        }
         q4rsdump::after_compute();
     }
 
     if (q4gdnstate::needs_readback(this)) {
         ggml_backend_sched_synchronize(sched.get());
+        if (moe_slots) {
+            settle_moe_steps(true);
+        }
         q4gdnstate::after_compute(this, ubatch.n_tokens, ubatch.pos ? ubatch.pos[0] : -1);
     }
 
@@ -6419,12 +6554,21 @@ size_t llama_context::moe_window_bytes() const {
 }
 
 bool llama_context::moe_resize_window(int32_t width) {
-    return moe_slots && moe_slots->resize_decode_window((int) width);
+    if (!moe_slots) {
+        return false;
+    }
+    if (!moe_step_ledger.empty()) {
+        synchronize();
+    }
+    return moe_slots->resize_decode_window((int) width);
 }
 
 bool llama_context::moe_resize_window_layers(const int32_t * widths, int32_t n_widths) {
     if (!moe_slots || !widths || n_widths <= 0) {
         return false;
+    }
+    if (!moe_step_ledger.empty()) {
+        synchronize();
     }
     return moe_slots->resize_decode_window_layers(
         std::vector<int32_t>(widths, widths + n_widths));

@@ -480,6 +480,22 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
+# Pure graph-side MoE routing topology & execution-path priority tests.
+add_executable(test-moe-route test-moe-route.cpp)
+target_include_directories(test-moe-route PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(test-moe-route PRIVATE cxx_std_17)
+llama_test(test-moe-route)
+set_tests_properties(test-moe-route PROPERTIES TIMEOUT 30)
+
+# Per-submission MoE step transaction & FIFO delayed settlement tests.
+add_executable(test-moe-step test-moe-step.cpp)
+target_include_directories(test-moe-step PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_features(test-moe-step PRIVATE cxx_std_17)
+llama_test(test-moe-step)
+set_tests_properties(test-moe-step PROPERTIES TIMEOUT 30)
+
 # layer-window / evict / prefetch 配置解析（纯函数）：空串、非法项、越界层号、
 # 负 depth、BANK 太小、REFRESH 前置条件。不需要模型、后端或线程。
 add_executable(test-moe-config test-moe-config.cpp)

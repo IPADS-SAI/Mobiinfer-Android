@@ -344,11 +344,11 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         // decode 阶段选每层独立窗口张量，prefill 用共享窗口。
-        const auto & L = model.layers[il];
         const bool use_dec_window = use_moe_decode_window(cur);
-        ggml_tensor * p_up   = use_dec_window && L.ffn_up_exps_dec   ? L.ffn_up_exps_dec   : L.ffn_up_exps;
-        ggml_tensor * p_gate = use_dec_window && L.ffn_gate_exps_dec ? L.ffn_gate_exps_dec : L.ffn_gate_exps;
-        ggml_tensor * p_down = use_dec_window && L.ffn_down_exps_dec ? L.ffn_down_exps_dec : L.ffn_down_exps;
+        const auto views = moe_routed_views(model, il, use_dec_window);
+        ggml_tensor * p_up   = views.up;
+        ggml_tensor * p_gate = views.gate;
+        ggml_tensor * p_down = views.down;
 
         ggml_tensor * moe_out =
             build_moe_ffn(cur,

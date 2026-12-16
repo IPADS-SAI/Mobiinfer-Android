@@ -304,20 +304,12 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
 
-    // MoE-SSD decode 专用 slot 张量。指向**同一块 buffer 上本层自己的偏移**
-    // （`view_offs = il * c * bytes_per_expert`），ne[2] = 每层窗口宽度 c，
-    // 所以层间不共用 slot，decode 缓存能跨 token 保留。
-    //
-    // 为什么不复用上面那几个：上面那份是 40 层 alias 到偏移 0 的共享张量，
-    // 它的 ne[2] = bank（最大 1000）——而 Metal 的 `mul_mat_id` 要求 ne[2] <= 1024
-    // （threadgroup 维度），所以共享张量把每层窗口卡在 25。拆成每层张量后
-    // 每层 ne[2] = c（小），c 的上限就只剩 RAM。
-    //
-    // 为空表示没启用（未开 experts，或窗口宽度为 0）。
-    mutable struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
-    mutable struct ggml_tensor * ffn_down_exps_dec    = nullptr;
-    mutable struct ggml_tensor * ffn_up_exps_dec      = nullptr;
-    mutable struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
+    // Load-time Decode views for static windows. Dynamic decode arenas belong to
+    // the owning context's slot runtime and never mutate these model views.
+    struct ggml_tensor * ffn_gate_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_down_exps_dec    = nullptr;
+    struct ggml_tensor * ffn_up_exps_dec      = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps_dec = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;

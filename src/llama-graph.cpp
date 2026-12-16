@@ -4,6 +4,7 @@
 #include "llama-model.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-moe-route.h"
 #include "llama-moe-slot.h"
 
 #include "llama-kv-cache.h"
@@ -1193,11 +1194,26 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 }
 
 bool llm_graph_context::use_moe_decode_window(const ggml_tensor * cur) const {
-    if (!moe_slots || moe_slots->decode_window() <= 0) {
+    if (!moe_slots) {
         return false;
     }
     const int64_t n_rows = cur ? cur->ne[1] : n_tokens;
-    return n_rows <= moe_slots->window_max_rows();
+    return llama_moe::route::is_decode_window(n_rows, moe_slots->decode_window(), moe_slots->window_max_rows());
+}
+
+llama_moe_routed_views llm_graph_context::moe_routed_views(const llama_model & model, int il, bool use_dec_window) const {
+    const auto & L = model.layers[(size_t) il];
+    if (use_dec_window && moe_slots) {
+        if (const auto * dyn = moe_slots->dec_views(il)) {
+            llama_moe_routed_views out;
+            out.up      = dyn->up      ? dyn->up      : L.ffn_up_exps;
+            out.gate    = dyn->gate    ? dyn->gate    : L.ffn_gate_exps;
+            out.down    = dyn->down    ? dyn->down    : L.ffn_down_exps;
+            out.gate_up = dyn->gate_up ? dyn->gate_up : L.ffn_gate_up_exps;
+            return out;
+        }
+    }
+    return model.moe_routed_views(L, use_dec_window);
 }
 
 ggml_tensor * llm_graph_context::build_cvec(
@@ -1551,30 +1567,37 @@ ggml_tensor * llm_graph_context::build_ffn(
 ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & model, ggml_tensor * router_input, int il, int end_layer, ggml_tensor * cur_gate_inp) {
     ggml_tensor * lookahead_next = nullptr;
     ggml_tensor * cur_logits     = nullptr;
+    const int n_model_layers = (int) model.layers.size();
+    const int eff_end = std::min(end_layer, n_model_layers);
+    const auto has_router = [&](int32_t layer) -> bool {
+        return layer >= 0 && layer < eff_end && model.layers[(size_t) layer].ffn_gate_inp != nullptr;
+    };
+    const bool valid_source = router_input != nullptr && has_router(il);
     const bool cur_layer_dsp_fastpath =
         moe_slots && (moe_slots->layer_dsp_slot_table(il, (int) ubatch.n_tokens) != nullptr ||
                       moe_slots->layer_dsp_stage2_eligible(il, (int) ubatch.n_tokens));
-    if (!cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
+    if (valid_source && !cur_layer_dsp_fastpath && moe_slots && moe_slots->lookahead_prefetch_enabled() &&
         ubatch.n_tokens <= (uint32_t) moe_slots->lookahead_prefetch_max_rows()) {
         const bool use_momentum =
             moe_slots->lookahead_momentum_enabled() &&
             cur_gate_inp != nullptr &&
             model.hparams.n_expert > 0 &&
-            router_input != nullptr &&
             router_input->ne[1] == (int64_t) ubatch.n_tokens;
+        const int pf_depth = std::min<int>(moe_slots->lookahead_prefetch_depth(), (int) model.hparams.n_expert);
         const int horizon = moe_slots->lookahead_horizon();
+        const auto targets = (use_momentum || pf_depth > 0)
+            ? llama_moe::route::build_lookahead_targets(il, eff_end, horizon, has_router)
+            : llama_moe::route::lookahead_targets{};
         bool all_targets_fastpath = true;
         std::vector<ggml_tensor *> pf_weights;
-        pf_weights.reserve((size_t) horizon);
-        for (int k = 1; k <= horizon && il + k < end_layer; ++k) {
-            if (model.layers[il + k].ffn_gate_inp == nullptr) {
-                break;
-            }
-            if (moe_slots->layer_dsp_slot_table(il + k, (int) ubatch.n_tokens) == nullptr &&
-                !moe_slots->layer_dsp_stage2_eligible(il + k, (int) ubatch.n_tokens)) {
+        pf_weights.reserve((size_t) targets.count);
+        for (int i = 0; i < targets.count; ++i) {
+            const int32_t target = targets.layers[i];
+            if (moe_slots->layer_dsp_slot_table(target, (int) ubatch.n_tokens) == nullptr &&
+                !moe_slots->layer_dsp_stage2_eligible(target, (int) ubatch.n_tokens)) {
                 all_targets_fastpath = false;
             }
-            pf_weights.push_back(model.layers[il + k].ffn_gate_inp);
+            pf_weights.push_back(model.layers[(size_t) target].ffn_gate_inp);
         }
         if (all_targets_fastpath) {
             pf_weights.clear();
@@ -1603,12 +1626,11 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                     cb(lookahead_next, "prefetch_logits_cat", il);
                     ggml_build_forward_expand(gf, lookahead_next);
                 }
-            } else {
-                const int pf_depth = moe_slots->lookahead_prefetch_depth();
+            } else if (pf_depth > 0) {
                 std::vector<ggml_tensor *> preds;
                 preds.reserve(pf_logits.size());
                 for (ggml_tensor * prefetch_router_logits : pf_logits) {
-                    ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth > 0 && pf_depth <= 32)
+                    ggml_tensor * top = (model.hparams.n_expert == 256 && pf_depth <= 32)
                         ? ggml_top_k(ctx0, prefetch_router_logits, pf_depth)
                         : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_depth));
                     cb(top, "prefetch_topk", il);
@@ -1631,29 +1653,30 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
             ggml_build_forward_expand(gf, cur_logits);
             lookahead_next = cur_logits;
         }
-    } else if (moe_slots && moe_slots->prefill_prefetch_enabled() &&
+    } else if (valid_source && moe_slots && moe_slots->prefill_prefetch_enabled() &&
                ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
-               il + 1 < end_layer - 1 && model.layers[il + 1].ffn_gate_inp != nullptr) {
+               il + 1 < eff_end - 1 && has_router(il + 1)) {
         const int pf_all_rows = moe_prefill_pf_all_rows >= 0
             ? moe_prefill_pf_all_rows
             : moe_slots->prefill_prefetch_all_rows_for_chunk();
         const bool use_all =
             llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows);
-        if (!use_all) {
+        const int pf_k_raw = moe_prefill_pf_topk > 0
+            ? moe_prefill_pf_topk
+            : moe_slots->prefill_prefetch_topk_for_chunk(
+                  (int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used);
+        const int pf_k = std::min<int>(pf_k_raw, (int) model.hparams.n_expert);
+        if (!use_all && pf_k > 0) {
             if (cur_gate_inp != nullptr) {
                 cur_logits = build_lora_mm(cur_gate_inp, router_input);
                 cb(cur_logits, "ffn_moe_logits", il);
                 ggml_build_forward_expand(gf, cur_logits);
             }
             ggml_tensor * prefetch_router_logits =
-                build_lora_mm(model.layers[il + 1].ffn_gate_inp, router_input);
+                build_lora_mm(model.layers[(size_t) (il + 1)].ffn_gate_inp, router_input);
             cb(prefetch_router_logits, "prefill_pf_logits", il);
             ggml_build_forward_expand(gf, prefetch_router_logits);
-            const int pf_k = moe_prefill_pf_topk > 0
-                ? moe_prefill_pf_topk
-                : moe_slots->prefill_prefetch_topk_for_chunk(
-                      (int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used);
-            ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k > 0 && pf_k <= 32)
+            ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k <= 32)
                 ? ggml_top_k(ctx0, prefetch_router_logits, pf_k)
                 : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));
             cb(top, "prefill_pf_topk", il);

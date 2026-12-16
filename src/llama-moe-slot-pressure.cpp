@@ -619,11 +619,11 @@ void llama_moe_slot_runtime::impl::arena_family_tensors(const moe_window_arena &
 void llama_moe_slot_runtime::impl::set_layer_dec_pointers(size_t il, const moe_window_arena & a) {
     ggml_tensor * ts[4];
     arena_family_tensors(a, ts);
-    auto & L = const_cast<llama_layer &>(model.layers[il]);
-    L.ffn_gate_up_exps_dec = ts[0];
-    L.ffn_gate_exps_dec    = ts[1];
-    L.ffn_up_exps_dec      = ts[2];
-    L.ffn_down_exps_dec    = ts[3];
+    llama_moe_routed_views view;
+    for (size_t fi = 0; fi < llama_moe::expert_families.size(); ++fi) {
+        llama_moe_detail::expert_view(view, (int) fi) = ts[fi];
+    }
+    dec_bindings.publish(il, view);
 }
 
 
@@ -2247,7 +2247,7 @@ size_t llama_moe_slot_runtime::impl::restore_window_slabs(size_t target_bytes) {
     }
     std::vector<char> restored(layers.size(), 0);
     for (auto & kv : created) {
-        kv.second->publish_dec_pointers(model);
+        kv.second->publish_dec_bindings(dec_bindings);
         const int32_t g = kv.first;
         if ((size_t) g >= window_arenas.size()) {
             window_arenas.resize((size_t) n_arena_groups);

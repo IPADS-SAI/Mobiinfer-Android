@@ -2086,12 +2086,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * router_logits) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
-    const auto & L = model.layers[il];
     const bool use_dec_window = use_moe_decode_window(cur);
-    ggml_tensor * p_up   = use_dec_window && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
-    ggml_tensor * p_gate = use_dec_window && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
-    ggml_tensor * p_down = use_dec_window && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
-    ggml_tensor * p_gu   = use_dec_window && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
+    const auto views = moe_routed_views(model, il, use_dec_window);
+    ggml_tensor * p_up   = views.up;
+    ggml_tensor * p_gate = views.gate;
+    ggml_tensor * p_down = views.down;
+    ggml_tensor * p_gu   = views.gate_up;
 
     // Schedule shared expert before build_moe_ffn so its compute overlaps with
     // Layer L MoE prefill prefetch AND its gate+add sits right after ffn_moe_out
