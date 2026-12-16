@@ -950,6 +950,28 @@ static void test_prefill_io_coalesced_preadv_and_crc() {
 #endif
 }
 
+static void test_pf_delta_prealloc_sizing_and_mem_guard() {
+    // Q2_K W=160 (cache_cap=156, chunk_slots=32) -> 100 uncached -> 4 chunks/bank
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(256, 156, 32) == 4, "Q2_K W=160 needs 4 chunks/bank");
+    // Q3_K W=128 (cache_cap=124, chunk_slots=32) -> 132 uncached -> 5 chunks/bank
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(256, 124, 32) == 5, "Q3_K W=128 needs 5 chunks/bank");
+    // Q4_0 W=96  (cache_cap=92,  chunk_slots=32) -> 164 uncached -> 6 chunks/bank
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(256, 92,  32) == 6, "Q4_0 W=96 needs 6 chunks/bank");
+    // Fully resident (cache_cap == n_expert) or invalid args -> 0 chunks
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(256, 256, 32) == 0, "fully resident needs 0 delta chunks");
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(256, 300, 32) == 0, "over-clamped cache_cap needs 0");
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(0, 128, 32) == 0, "n_expert=0 needs 0");
+    CHECK(llama_moe::compute_pf_delta_prealloc_chunks(256, 128, 0) == 0, "chunk_slots=0 needs 0");
+
+    // Memory safety floor boundaries (512 MiB floor + 32 MiB chunk = 544 MiB)
+    constexpr int64_t kFloor = 512LL * 1024;
+    constexpr int64_t kChunk = 32LL * 1024;
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(kFloor + kChunk, kFloor, kChunk), "exact floor+chunk allowed");
+    CHECK(!llama_moe::pf_delta_prealloc_mem_allows(kFloor + kChunk - 1, kFloor, kChunk), "1 KiB below floor rejected");
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(0, kFloor, kChunk), "unavailable probe (0) allowed");
+    CHECK(llama_moe::pf_delta_prealloc_mem_allows(-1, kFloor, kChunk), "unavailable probe (-1) allowed");
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -965,6 +987,7 @@ int main() {
     test_shared_pf_unmanaged_guard();
     test_prefill_io_coalesce_lpt_and_order();
     test_prefill_io_coalesced_preadv_and_crc();
+    test_pf_delta_prealloc_sizing_and_mem_guard();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

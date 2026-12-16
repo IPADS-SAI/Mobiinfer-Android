@@ -779,6 +779,7 @@ llama_moe_slot_runtime::impl::~impl() {
     abort_all_decode_split();
     prefill_warm_stop();
     prefill_pf_stop();
+    join_pf_delta_prealloc(/*cancel=*/true);
     if (direct_prefetch) {
         adaptive_lookahead.demand_gate().close();
         lookahead.stop();
@@ -2096,14 +2097,27 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
         pimpl->pf_prof.reset_chunk();
         pimpl->pf_prof.chunk_reset_by_l0 = true;
     }
+    // On Turn 2+ (after Decode freed pf_delta_owned), kick async delta prealloc BEFORE
+    // submitting Layer 0 so Bank 1 ION mapping overlaps Layer 0 UFS I/O even if the
+    // prefill worker allocates a Bank 0 chunk and sets pf_delta_in_use immediately.
+    if (pimpl->pf_delta_pool_active && pimpl->env.prefill_delta_prealloc &&
+        !pimpl->pf_delta_in_use.load(std::memory_order_acquire) &&
+        !pimpl->pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+        pimpl->prealloc_pf_delta_pool_async();
+    }
     pimpl->prefill_pf_submit(l0, std::move(pf_all));
     pimpl->prefill_pf_first_layer_primed = true;
 }
 
 void llama_moe_slot_runtime::cancel_first_layer_prefetch() {
     pimpl->prefill_pf_drain(true);
+    pimpl->join_pf_delta_prealloc(/*cancel=*/true);
     pimpl->prefill_pf_first_layer_primed = false;
     pimpl->pf_prof.chunk_reset_by_l0 = false;
+}
+
+void llama_moe_slot_runtime::prealloc_pf_delta_pool_async() {
+    pimpl->prealloc_pf_delta_pool_async();
 }
 
 void llama_moe_slot_runtime::observe_l0_experts(const int32_t * expert_ids, int32_t n_rows, int32_t stride) {
@@ -3717,7 +3731,8 @@ void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t
     if (pf_delta_pool_active &&
         llama_moe::should_release_pf_delta_on_layer(
             layer, first_moe_layer, phase_window,
-            pf_delta_in_use.load(std::memory_order_acquire))) {
+            pf_delta_in_use.load(std::memory_order_acquire) ||
+                pf_delta_prealloc_active.load(std::memory_order_acquire))) {
         release_pf_delta_pool();
     }
 }

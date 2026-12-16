@@ -1173,7 +1173,12 @@ struct llama_moe_slot_runtime::impl {
         int32_t               group_id = 0;
         bool                  quarantined = false;
     };
+    std::mutex pf_delta_alloc_mtx;
     std::mutex pf_delta_mutex;
+    std::mutex pf_delta_prealloc_mtx;
+    std::thread pf_delta_prealloc_thread;
+    std::atomic<bool> pf_delta_prealloc_cancel{false};
+    std::atomic<bool> pf_delta_prealloc_active{false};
     std::vector<pf_delta_group> pf_delta_groups;
     std::vector<int32_t>        pf_delta_layer_group; // [il] -> index in pf_delta_groups (-1 if none)
     std::vector<pf_delta_chunk> pf_delta_owned;
@@ -1878,7 +1883,13 @@ struct llama_moe_slot_runtime::impl {
     void release_pf_delta_pool();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);
+    bool ensure_pf_delta_one_chunk(int32_t dgid, int bank_id, int32_t target_chunks,
+                                   int64_t safety_floor_kb, bool allow_borrow,
+                                   const std::atomic<bool> * cancel_flag = nullptr,
+                                   bool * allocated_new = nullptr, bool * mem_stopped = nullptr);
     bool ensure_pf_delta_chunks(int32_t dgid, int bank_id, int32_t need_slots);
+    void prealloc_pf_delta_pool_async();
+    void join_pf_delta_prealloc(bool cancel);
     bool resolve_pf_delta_slot_locked(
             const layer_state & st, size_t il, int32_t dgid, int bank_id, int32_t delta_slot,
             struct iovec * iov_out, int32_t * fd_out, int32_t * off_out, ggml_tensor ** routes_out);

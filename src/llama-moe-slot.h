@@ -32,6 +32,7 @@ public:
     bool prefill_cache_warmed() const;
     void prefetch_first_layer(int n_rows);
     void cancel_first_layer_prefetch();
+    void prealloc_pf_delta_pool_async();
     void begin_ubatch(const int32_t * tokens, const int32_t * pos, int32_t n_tokens,
                       bool single_seq = true, int32_t seq_id = 0);
     int  lookahead_prefetch_depth() const;

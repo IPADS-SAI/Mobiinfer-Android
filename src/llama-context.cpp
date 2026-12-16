@@ -553,6 +553,12 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    // Overlap Cold Chunk 0 ION delta-bank allocation + FastRPC mapping with post-load
+    // startup / tokenization (safe after sched_reserve(); released on Decode Step 1).
+    if (moe_slots) {
+        moe_slots->prealloc_pf_delta_pool_async();
+    }
 }
 
 llama_context::~llama_context() {

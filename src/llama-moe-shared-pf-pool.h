@@ -234,4 +234,30 @@ struct pf_delta_bank_ledger {
     }
 };
 
+// Target delta chunks per bank for async prefill delta-bank preallocation:
+// backs the worst-case uncached experts `n_expert - cache_cap` per layer.
+inline int32_t compute_pf_delta_prealloc_chunks(
+        int32_t n_expert, int32_t cache_cap, int32_t chunk_slots) {
+    if (n_expert <= 0 || chunk_slots <= 0) {
+        return 0;
+    }
+    const int32_t clamped_cap = std::clamp<int32_t>(cache_cap, 0, n_expert);
+    const int32_t uncached    = n_expert - clamped_cap;
+    if (uncached <= 0) {
+        return 0;
+    }
+    return pf_delta_bank_ledger::required_chunks_for_slot(uncached - 1, chunk_slots);
+}
+
+// Conservative MemAvailable guard for speculative async delta-chunk preallocation.
+// Returns true when `avail_kb <= 0` (probe unavailable on non-Linux hosts) or when
+// `avail_kb` remains at or above `floor_kb` after reserving `chunk_kb`.
+inline bool pf_delta_prealloc_mem_allows(
+        int64_t avail_kb, int64_t floor_kb, int64_t chunk_kb) {
+    if (avail_kb <= 0) {
+        return true;
+    }
+    return avail_kb >= std::max<int64_t>(0, floor_kb) + std::max<int64_t>(0, chunk_kb);
+}
+
 } // namespace llama_moe

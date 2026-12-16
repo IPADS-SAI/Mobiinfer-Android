@@ -478,6 +478,7 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     cfg.prefill_sort_reads = flag("LLAMA_MOE_PREFILL_SORT_READS", false);
     cfg.prefill_profile    = flag("LLAMA_MOE_PREFILL_PROFILE", false);
     cfg.prefill_adaptive_io = flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
+    cfg.prefill_delta_prealloc = flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
     if (const char * ar = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {
         char * end = nullptr;
         const long parsed = std::strtol(ar, &end, 10);
