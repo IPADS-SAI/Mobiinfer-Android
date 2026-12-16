@@ -310,6 +310,77 @@ int main() {
                false, false, 0.0f, -INFINITY, false, false, false, false, false, 1u, 1,
                false, 0 });
 
+    // 9. Dead REPEAT absorption + 1-row resident zero_mask_row at 1M on 12 MiB VTCM (v85)
+    {
+        ggml_init_params gp = { 4u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        const int64_t n_kv = 1048576;
+        const int64_t n_top = 2051;
+        const int64_t n_batch = 32;
+
+        ggml_tensor * zero_row = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 1, 1, 1);
+        ggml_tensor * zero_f32 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1);
+        ggml_tensor * top_k_3d = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, n_batch, 1, 1);
+
+        ggml_tensor * tmpl_s     = ggml_repeat_4d(ctx, zero_row, n_kv, n_batch, 1, 1);
+        ggml_tensor * zeros_base = ggml_repeat_4d(ctx, zero_f32, 1, n_top, n_batch, 1);
+        ggml_tensor * ninf_t     = ggml_fill(ctx, tmpl_s, -INFINITY);
+        ggml_tensor * view1      = ggml_view_4d(ctx, ninf_t, 1, n_kv, n_batch, 1,
+                                                ninf_t->nb[0], ninf_t->nb[1], ninf_t->nb[2], 0);
+        ggml_tensor * zeros_t    = ggml_fill(ctx, zeros_base, 0.0f);
+        ggml_tensor * sr_t       = ggml_set_rows(ctx, view1, zeros_t, top_k_3d);
+        ggml_tensor * view3      = ggml_view_4d(ctx, sr_t, n_kv, n_batch, 1, 1,
+                                                sr_t->nb[2], sr_t->nb[3], sr_t->nb[3], 0);
+        ggml_tensor * add_t      = ggml_add_inplace(ctx, view3, zero_row);
+
+        // Give distinct mock buffers so overlap checks behave realistically
+        zero_row->data   = (void *) (uintptr_t) 0x10000000ULL;
+        zero_f32->data   = (void *) (uintptr_t) 0x20000000ULL;
+        top_k_3d->data   = (void *) (uintptr_t) 0x30000000ULL;
+        tmpl_s->data     = (void *) (uintptr_t) 0x40000000ULL;
+        zeros_base->data = (void *) (uintptr_t) 0x50000000ULL;
+        ninf_t->data     = (void *) (uintptr_t) 0x60000000ULL;
+        view1->data      = ninf_t->data;
+        zeros_t->data    = (void *) (uintptr_t) 0x70000000ULL;
+        sr_t->data       = ninf_t->data;
+        view3->data      = ninf_t->data;
+        add_t->data      = ninf_t->data;
+
+        ggml_hexagon_tensor_set_flags(tmpl_s,     HTP_TENSOR_FUSEABLE);
+        ggml_hexagon_tensor_set_flags(zeros_base, HTP_TENSOR_FUSEABLE);
+        ggml_hexagon_tensor_set_flags(ninf_t,     HTP_TENSOR_FUSEABLE);
+        ggml_hexagon_tensor_set_flags(zeros_t,    HTP_TENSOR_FUSEABLE);
+        ggml_hexagon_tensor_set_flags(sr_t,       HTP_TENSOR_FUSEABLE);
+
+        htp_opnode ops[6];
+        ops[0].opcode = HTP_OP_REPEAT; ops[0].node = tmpl_s;     ops[0].inputs = { zero_row }; ops[0].outputs = { tmpl_s };
+        ops[1].opcode = HTP_OP_REPEAT; ops[1].node = zeros_base; ops[1].inputs = { zero_f32 }; ops[1].outputs = { zeros_base };
+        ops[2].opcode = HTP_OP_FILL;   ops[2].node = ninf_t;     ops[2].inputs = { tmpl_s };   ops[2].outputs = { ninf_t };
+        float f_ninf = -INFINITY; std::memcpy(&ops[2].params[0], &f_ninf, sizeof(float));
+        ops[3].opcode = HTP_OP_FILL;   ops[3].node = zeros_t;    ops[3].inputs = { zeros_base }; ops[3].outputs = { zeros_t };
+        float f_zero = 0.0f; std::memcpy(&ops[3].params[0], &f_zero, sizeof(float));
+        ops[4].opcode = HTP_OP_SET_ROWS; ops[4].node = sr_t;     ops[4].inputs = { zeros_t, top_k_3d, view1 }; ops[4].outputs = { sr_t };
+        ops[5].opcode = HTP_OP_ADD;    ops[5].node = add_t;      ops[5].inputs = { view3, zero_row }; ops[5].outputs = { add_t };
+        ops[5].params[15] = HTP_BINARY_VARIANT_NONE;
+
+        uint32_t op_flags[6] = { 0, 0, 0, 0, 0, 0 };
+        unsigned int n_ops = 6;
+        ggml_hexagon_session sess;
+        sess.vtcm_size = 12u * 1024u * 1024u; // 12 MiB v85 VTCM
+        sess.n_hvx     = 8;
+        opt_opfusion   = 1;
+
+        const bool fused = htp_fusion_try_fuse_top_k_mask(&sess, ops, n_ops, op_flags);
+        check(fused && n_ops == 1 && ops[0].opcode == HTP_OP_TOP_K_MASK && ops[0].fused.size() == 5,
+              "dead_repeat_absorb_1m_12m_vtcm: 6 ops -> 1 HTP_OP_TOP_K_MASK (resident 1M mask)");
+        if (fused) {
+            const auto * kp = ops[0].kparams<htp_top_k_mask_kernel_params>();
+            check((kp->flags & HTP_TOP_K_MASK_MASK_RESIDENT) != 0 && kp->n_kv == (uint32_t) n_kv,
+                  "dead_repeat_absorb_1m_12m_vtcm: mask_resident=1 & n_kv=1M");
+        }
+        ggml_free(ctx);
+    }
+
     std::printf("\ntest-top-k-mask-fusion: %s (%d failure(s))\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }

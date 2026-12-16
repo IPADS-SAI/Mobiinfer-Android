@@ -490,6 +490,177 @@ static void test_htp_1m_solver_contracts() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: 100%-Lossless Block-Level QSA TOP_K parity vs Token-Level QSA TOP_K
+//         across non-compact prefill, all t_rem in {0,1,2,3} decode, compact
+//         sliced QSA+FA with resident zero_mask_row, and seq_rm holes.
+// ---------------------------------------------------------------------------
+static void set_env_var(const char * key, const char * val) {
+#if defined(_WIN32)
+    _putenv_s(key, val ? val : "");
+#else
+    if (val != nullptr) {
+        setenv(key, val, 1);
+    } else {
+        unsetenv(key);
+    }
+#endif
+}
+
+static void compare_logits(
+        const char * label,
+        const float * a,
+        const float * b,
+        uint32_t n_vocab,
+        float tol) {
+    CHECK(a != nullptr && b != nullptr, "%s: logits non-null", label);
+    if (!a || !b) return;
+    float max_diff = 0.0f;
+    uint32_t arg_a = 0, arg_b = 0;
+    for (uint32_t v = 0; v < n_vocab; ++v) {
+        CHECK(std::isfinite(a[v]) && std::isfinite(b[v]), "%s: logits finite at v=%u", label, v);
+        const float d = std::fabs(a[v] - b[v]);
+        if (d > max_diff) max_diff = d;
+        if (a[v] > a[arg_a]) arg_a = v;
+        if (b[v] > b[arg_b]) arg_b = v;
+    }
+    std::printf("  %-58s max_diff=%.3e argmax=%u/%u\n", label, max_diff, arg_a, arg_b);
+    CHECK(max_diff <= tol, "%s: max_diff=%.3e exceeds %.1e", label, max_diff, tol);
+    CHECK(arg_a == arg_b, "%s: argmax mismatch (%u vs %u)", label, arg_a, arg_b);
+}
+
+static void test_qsa_block_topk_lossless_parity() {
+    std::printf("[Test 5] Block-level QSA TOP_K vs token-level QSA lossless parity...\n");
+
+    const uint32_t n_vocab = 64;
+    // r=4, indexer_top_k=16 -> width=19, k_blk = ceil(19/4) + 1 = 6 -> needs >= 24 past tokens.
+    auto gguf = build_qwen4_gguf(
+        /*n_layer=*/4, /*n_ctx_train=*/65536,
+        /*idx_dim=*/32, /*n_idx_h=*/2, /*comp_ratio=*/4, /*indexer_top_k=*/16);
+    auto devs = cpu_only_devs();
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback = silent_progress;
+    mp.devices = devs.data();
+    size_t seed = 2026;
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data_det, &seed, mp));
+    CHECK(model != nullptr, "init Qwen4 block-topk parity model");
+    if (!model) return;
+
+    auto make_ctx = [&](uint32_t n_ctx, uint32_t ubatch) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = n_ctx;
+        cp.n_batch         = 1024;
+        cp.n_ubatch        = ubatch;
+        cp.n_seq_max       = 1;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k          = GGML_TYPE_F16;
+        cp.type_v          = GGML_TYPE_F16;
+        cp.kv_paged        = false;
+        return llama_context_ptr(llama_init_from_model(model.get(), cp));
+    };
+
+    // 5a. Non-compact prefill + decode across all t_rem in {0, 1, 2, 3} + seq_rm past & tail holes.
+    {
+        auto make_seq = [&](size_t n, size_t off) {
+            std::vector<llama_token> v(n);
+            for (size_t i = 0; i < n; ++i) {
+                v[i] = (llama_token) (((i + off) * 29 + 7) % n_vocab);
+            }
+            return v;
+        };
+
+        auto run_noncompact = [&](const char * mode_val, std::vector<std::vector<float>> & snaps) {
+            set_env_var("LLAMA_QSA_BLOCK_TOPK", mode_val);
+            auto ctx = make_ctx(4096, 256);
+            CHECK(ctx != nullptr, "init non-compact ctx (mode=%s)", mode_val);
+            if (!ctx) return;
+
+            // Warmup 64 tokens (pos 0..63 -> 16 complete blocks >= k_blk=6)
+            CHECK(decode_tokens(ctx.get(), make_seq(64, 0), 0) == 0, "5a warmup 64 (mode=%s)", mode_val);
+            // Prefill 97 tokens (pos 64..160 -> exercises block_topk non-compact prefill & unaligned end)
+            CHECK(decode_tokens(ctx.get(), make_seq(97, 64), 64) == 0, "5a prefill 97 (mode=%s)", mode_val);
+            const float * lp = llama_get_logits(ctx.get());
+            snaps.emplace_back(lp, lp + n_vocab);
+
+            // Decode 4 consecutive tokens covering all t_rem = (pos+1)%4 in {2, 3, 0, 1}
+            for (int step = 0; step < 4; ++step) {
+                const int pos = 161 + step;
+                CHECK(decode_tokens(ctx.get(), { (llama_token) ((pos * 13 + 5) % n_vocab) }, pos) == 0,
+                      "5a decode pos=%d (mode=%s)", pos, mode_val);
+                const float * ld = llama_get_logits(ctx.get());
+                snaps.emplace_back(ld, ld + n_vocab);
+            }
+
+            // Create a mid-block past hole (remove pos 21 -> block 5 becomes incomplete, filled=3<4)
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 21, 22);
+            CHECK(decode_tokens(ctx.get(), { (llama_token) 19 }, 165) == 0, "5a decode after past hole (mode=%s)", mode_val);
+            const float * lh1 = llama_get_logits(ctx.get());
+            snaps.emplace_back(lh1, lh1 + n_vocab);
+
+            // Create a hole inside the active tail block (pos 164 removed, decode pos 166 -> t_rem=3 with slot 0 missing)
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 164, 165);
+            CHECK(decode_tokens(ctx.get(), { (llama_token) 23 }, 166) == 0, "5a decode after tail hole (mode=%s)", mode_val);
+            const float * lh2 = llama_get_logits(ctx.get());
+            snaps.emplace_back(lh2, lh2 + n_vocab);
+        };
+
+        std::vector<std::vector<float>> snaps_tok, snaps_blk;
+        run_noncompact("0", snaps_tok);
+        run_noncompact("1", snaps_blk);
+        CHECK(snaps_tok.size() == 7 && snaps_blk.size() == 7, "5a snapshot count");
+        const char * labels[7] = {
+            "5a non-compact prefill (97 tok @ pos 64..160)",
+            "5a decode pos=161 (t_rem=2)",
+            "5a decode pos=162 (t_rem=3)",
+            "5a decode pos=163 (t_rem=0)",
+            "5a decode pos=164 (t_rem=1)",
+            "5a decode after past mid-block seq_rm hole",
+            "5a decode after tail-block seq_rm hole (fallback)",
+        };
+        for (size_t i = 0; i < snaps_tok.size() && i < snaps_blk.size(); ++i) {
+            compare_logits(labels[i], snaps_blk[i].data(), snaps_tok[i].data(), n_vocab, 1e-4f);
+        }
+    }
+
+    // 5b. Compact sliced QSA+FA (>32M pairs, p_min >= k_blk*r -> block_topk + Pass-2 zero_mask_row)
+    {
+        std::vector<llama_token> warmup(64);
+        for (size_t i = 0; i < warmup.size(); ++i) {
+            warmup[i] = (llama_token) ((i * 19 + 1) % n_vocab);
+        }
+        std::vector<llama_token> chunk(544); // 65536 * 544 = 35.6M > 32M -> compact_mask = true!
+        for (size_t i = 0; i < chunk.size(); ++i) {
+            chunk[i] = (llama_token) (((i + 64) * 31 + 11) % n_vocab);
+        }
+
+        auto run_compact = [&](const char * mode_val, std::vector<float> & out_logits) {
+            set_env_var("LLAMA_QSA_BLOCK_TOPK", mode_val);
+            auto ctx = make_ctx(65536, 1024);
+            CHECK(ctx != nullptr, "init compact 64K ctx (mode=%s)", mode_val);
+            if (!ctx) return;
+            CHECK(decode_tokens(ctx.get(), warmup, 0) == 0, "5b warmup 64 (mode=%s)", mode_val);
+            CHECK(decode_tokens(ctx.get(), chunk, 64) == 0, "5b compact chunk 544 @ pos 64..607 (mode=%s)", mode_val);
+            const float * l = llama_get_logits(ctx.get());
+            if (l) {
+                out_logits.assign(l, l + n_vocab);
+            }
+        };
+
+        std::vector<float> lc_tok, lc_blk;
+        run_compact("0", lc_tok);
+        run_compact("1", lc_blk);
+        CHECK(lc_tok.size() == n_vocab && lc_blk.size() == n_vocab, "5b compact logits size");
+        if (lc_tok.size() == n_vocab && lc_blk.size() == n_vocab) {
+            compare_logits("5b compact sliced QSA+FA + zero_mask_row (544 @ 64K)",
+                           lc_blk.data(), lc_tok.data(), n_vocab, 1e-4f);
+        }
+    }
+
+    set_env_var("LLAMA_QSA_BLOCK_TOPK", nullptr);
+}
+
 int main() {
     llama_backend_init();
 
@@ -497,6 +668,7 @@ int main() {
     test_qwen4_40l_1m_compute_scratch_bounds();
     test_qsa_compact_vs_monolithic_parity();
     test_htp_1m_solver_contracts();
+    test_qsa_block_topk_lossless_parity();
 
     llama_backend_free();
 

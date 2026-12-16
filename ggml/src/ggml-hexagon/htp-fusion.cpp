@@ -5584,23 +5584,56 @@ bool htp_fusion_try_fuse_top_k_mask(const struct ggml_hexagon_session * sess, st
         return false;
     }
 
-    const ggml_tensor * n0 = ops[base + 0].node;
-    const ggml_tensor * n1 = ops[base + 1].node;
-    const ggml_tensor * n2 = ops[base + 2].node;
-    const ggml_tensor * n3 = ops[base + 3].node;
+    // Optionally absorb up to 2 immediately preceding single-use dead REPEAT ops that only
+    // supply shape/type templates for FILL(-inf) and FILL(0) (e.g. zeros_base and tmpl_s).
+    unsigned int absorb_base = base;
+    const ggml_tensor * ninf_src  = ninf_t->src[0];
+    const ggml_tensor * zeros_src = zeros_t->src[0];
+    for (int pass = 0; pass < 2 && absorb_base > 0; ++pass) {
+        const unsigned int prev = absorb_base - 1;
+        if (op_flags[prev] != 0) {
+            break;
+        }
+        const htp_opnode & op_p = ops[prev];
+        if (op_p.opcode != HTP_OP_REPEAT || op_p.outputs.size() != 1 || !op_p.fused.empty() ||
+            !op_p.node || op_p.node->op != GGML_OP_REPEAT) {
+            break;
+        }
+        if (strstr(op_p.node->name, "/q4_nf") != nullptr) {
+            break;
+        }
+        const ggml_tensor * r_t = op_p.node;
+        if (r_t == kq_mask || r_t == top_k_3d || !ggml_hexagon_tensor_is_fuseable(r_t)) {
+            break;
+        }
+        if (r_t != ninf_src && r_t != zeros_src) {
+            break;
+        }
+        absorb_base = prev;
+    }
 
-    htp_opnode & out = ops[base];
+    const ggml_tensor * first_node = ops[absorb_base].node;
+    const ggml_tensor * fused_nodes[6];
+    unsigned int n_fused = 0;
+    for (unsigned int k = absorb_base + 1; k < n_ops && n_fused < 6; ++k) {
+        fused_nodes[n_fused++] = ops[k].node;
+    }
+
+    htp_opnode & out = ops[absorb_base];
     out.dummy.clear();
     const ggml_tensor * top_k_ptr = out.add_dummy(top_k_view);
     out.opcode  = HTP_OP_TOP_K_MASK;
-    out.node    = n0;
+    out.node    = first_node;
     out.inputs  = { kq_mask, top_k_ptr };
     out.outputs = { add_t };
     memset(out.params, 0, sizeof(out.params));
     out.set_kparams(kparams);
-    out.fused   = { n1, n2, n3 };
+    out.fused.clear();
+    for (unsigned int k = 0; k < n_fused; ++k) {
+        out.fused.push_back(fused_nodes[k]);
+    }
 
-    n_ops = base + 1;
+    n_ops = absorb_base + 1;
     return true;
 }
 
