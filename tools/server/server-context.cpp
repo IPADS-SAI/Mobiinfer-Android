@@ -792,7 +792,7 @@ private:
             return false;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-            input_tokens.has_mtmd || slot.prompt.tokens.has_mtmd ||
+            input_tokens.has_mtmd || input_tokens.has_media() ||
             n_swa != 0) {
             return false;
         }
@@ -891,12 +891,14 @@ private:
             return;
         }
         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-            slot.prompt.tokens.has_mtmd ||
+            slot.task->tokens.has_mtmd || slot.task->tokens.has_media() ||
+            slot.prompt.tokens.has_media() ||
             n_swa != 0) {
             return;
         }
-        const llama_tokens & raw_prompt = slot.prompt.tokens.get_tokens();
-        if (raw_prompt.size() < kv_snapshot_min_tokens) {
+        const llama_tokens raw_prompt = slot.prompt.tokens.get_text_tokens();
+        if (raw_prompt.size() != slot.prompt.tokens.size() ||
+            raw_prompt.size() < kv_snapshot_min_tokens) {
             return;
         }
         if (slot.n_prompt_tokens_cache > 0 &&
