@@ -452,6 +452,9 @@ class ModelPrefsStoreTest {
             "nativePressureCancel" to emptyList(),
             "nativeMoeStats" to emptyList(),
             "nativeSetCacheDir" to listOf(String::class.java),
+            "nativeConfigureKvSnapshots" to listOf(String::class.java, Boolean::class.javaPrimitiveType, Long::class.javaPrimitiveType),
+            "nativeGetKvSnapshotStats" to emptyList(),
+            "nativeClearKvSnapshots" to emptyList(),
             "consumeHtpLoadRejection" to emptyList(),
         )
 
@@ -468,5 +471,29 @@ class ModelPrefsStoreTest {
             Long::class.javaPrimitiveType,
         )
         assertEquals(Void.TYPE, callback.returnType)
+    }
+
+    @Test
+    fun kvSnapshotPreferenceDefaultsTruePersistsLiveAndFormatsBytesCleanly() {
+        val prefs = FakeSharedPreferences()
+        assertEquals("kv_snapshot_enabled", ModelPrefsStore.KEY_KV_SNAPSHOT_ENABLED)
+        assertEquals(2560L * 1024L * 1024L, ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES)
+        assertEquals(8, ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES)
+
+        assertTrue(ModelPrefsStore.isKvSnapshotEnabled(prefs))
+        ModelPrefsStore.setKvSnapshotEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isKvSnapshotEnabled(prefs))
+        assertFalse(
+            "Toggling KV snapshot applies live and must not force a model reload",
+            ModelPrefsStore.consumeRuntimeReloadPending(prefs)
+        )
+        ModelPrefsStore.setKvSnapshotEnabled(prefs, true)
+        assertTrue(ModelPrefsStore.isKvSnapshotEnabled(prefs))
+
+        assertEquals("0 MB", ModelPrefsStore.formatKvSnapshotBytes(0L))
+        assertEquals("0 MB", ModelPrefsStore.formatKvSnapshotBytes(-10L))
+        assertEquals("<1 MB", ModelPrefsStore.formatKvSnapshotBytes(512_000L))
+        assertEquals("128 MB", ModelPrefsStore.formatKvSnapshotBytes(128L * 1024L * 1024L))
+        assertEquals("2.5 GB", ModelPrefsStore.formatKvSnapshotBytes(ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES))
     }
 }

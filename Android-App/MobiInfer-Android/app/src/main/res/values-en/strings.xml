@@ -455,4 +455,17 @@
     <string name="doc_err_empty">No readable text could be extracted from this document.</string>
     <string name="doc_err_corrupted">Could not parse this document; the file may be corrupted or malformed.</string>
     <string name="doc_wait_extracting">Extracting document, please wait…</string>
+
+    <!-- Long-Document KV Snapshot Cache -->
+    <string name="kv_snapshot_title">Long-Document KV Snapshot Cache</string>
+    <string name="kv_snapshot_toggle">Enable long-document KV snapshot cache</string>
+    <string name="kv_snapshot_description">Automatically caches KV states for 4K+ long documents and chats to local storage (2.5 GB LRU cap, up to 8 sessions) so reopening or switching back restores in under a second without re-prefilling. On by default.</string>
+    <string name="kv_snapshot_usage">Used %1$s / %2$s (%3$d sessions)</string>
+    <string name="kv_snapshot_clear">Clear KV Snapshots</string>
+    <string name="kv_snapshot_clear_confirm_title">Clear KV Snapshot Cache</string>
+    <string name="kv_snapshot_clear_confirm_message">Clear all %1$d cached KV snapshots (%2$s)? Your chat history is kept; long documents will simply re-prefill next time.</string>
+    <string name="kv_snapshot_cleared_toast">KV snapshot cache cleared</string>
+    <string name="kv_snapshot_empty_toast">No cached KV snapshots to clear</string>
+    <string name="kv_snapshot_enabled_toast">Long-document KV snapshot cache enabled (active immediately)</string>
+    <string name="kv_snapshot_disabled_toast">Long-document KV snapshot cache disabled (active immediately)</string>
 </resources>

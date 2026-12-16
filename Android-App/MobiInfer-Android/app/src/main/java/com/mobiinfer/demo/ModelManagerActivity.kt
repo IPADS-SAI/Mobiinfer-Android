@@ -133,6 +133,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupElasticResize()
         setupDmaPacing()
         setupContextSize()
+        setupKvSnapshots()
         setupImageParameters()
         setupDebugLogs()
 
@@ -597,6 +598,91 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private var latestKvSnapshotStats = ModelPrefsStore.KvSnapshotStats(
+        totalBytes = 0L,
+        maxBytes = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_BYTES,
+        entryCount = 0,
+        maxEntries = ModelPrefsStore.DEFAULT_KV_SNAPSHOT_MAX_ENTRIES
+    )
+
+    private fun setupKvSnapshots() {
+        val toggle = findViewById<MaterialSwitch>(R.id.switch_kv_snapshot)
+        toggle.isChecked = LlamaEngine.isKvSnapshotEnabled(this)
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            LlamaEngine.setKvSnapshotEnabled(this, enabled)
+            lifecycleScope.launch(Dispatchers.IO) {
+                engine.setKvSnapshotEnabledLive(enabled)
+            }
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(
+                    this,
+                    if (enabled) R.string.kv_snapshot_enabled_toast else R.string.kv_snapshot_disabled_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        val btnClear = findViewById<MaterialButton>(R.id.btn_clear_kv_snapshots)
+        btnClear.setOnClickListener {
+            val stats = latestKvSnapshotStats
+            if (stats.entryCount == 0 && stats.totalBytes == 0L) {
+                Toast.makeText(this, R.string.kv_snapshot_empty_toast, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            AlertDialog.Builder(this)
+                .setTitle(R.string.kv_snapshot_clear_confirm_title)
+                .setMessage(
+                    getString(
+                        R.string.kv_snapshot_clear_confirm_message,
+                        stats.entryCount,
+                        ModelPrefsStore.formatKvSnapshotBytes(stats.totalBytes)
+                    )
+                )
+                .setPositiveButton(R.string.confirm) { _, _ ->
+                    btnClear.isEnabled = false
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        engine.clearKvSnapshots()
+                        val updated = engine.readKvSnapshotStats()
+                        withContext(Dispatchers.Main) {
+                            if (isDestroyed || isFinishing) return@withContext
+                            btnClear.isEnabled = true
+                            renderKvSnapshotStats(updated)
+                            Toast.makeText(
+                                this@ModelManagerActivity,
+                                R.string.kv_snapshot_cleared_toast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
+        renderKvSnapshotStats(latestKvSnapshotStats)
+        refreshKvSnapshotStats()
+    }
+
+    private fun refreshKvSnapshotStats() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val stats = engine.readKvSnapshotStats()
+            withContext(Dispatchers.Main) {
+                if (!isDestroyed && !isFinishing) {
+                    renderKvSnapshotStats(stats)
+                }
+            }
+        }
+    }
+
+    private fun renderKvSnapshotStats(stats: ModelPrefsStore.KvSnapshotStats) {
+        latestKvSnapshotStats = stats
+        findViewById<TextView>(R.id.tv_kv_snapshot_usage).text = getString(
+            R.string.kv_snapshot_usage,
+            ModelPrefsStore.formatKvSnapshotBytes(stats.totalBytes),
+            ModelPrefsStore.formatKvSnapshotBytes(stats.maxBytes),
+            stats.entryCount
+        )
+        updateMemoryBudgetVisibility()
+    }
+
     private fun updateMemoryBudgetVisibility() {
         val isHexagonNpu = LlamaEngine.isBackendProbed() &&
             LlamaEngine.getActiveBackend().isHexagonNpu
@@ -609,6 +695,12 @@ class ModelManagerActivity : AppCompatActivity() {
             if (isMoe && !elasticOn) View.VISIBLE else View.GONE
         findViewById<View>(R.id.card_dma_pacing).visibility =
             if (isHexagonNpu) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.card_kv_snapshot).visibility =
+            if (isMoe || latestKvSnapshotStats.totalBytes > 0L || latestKvSnapshotStats.entryCount > 0) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         refreshContextPresets()
     }
 
@@ -1124,6 +1216,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForMode()?.id ?: "")
         updateMemoryBudgetVisibility()
+        refreshKvSnapshotStats()
         refreshStates()
     }
 

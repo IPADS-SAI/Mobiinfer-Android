@@ -33,6 +33,7 @@ object ModelPrefsStore {
     const val KEY_CONTEXT_SIZE = "context_size_tokens"
     const val KEY_ELASTIC_RESIZE = "moe_elastic_resize_enabled"
     const val KEY_DMA_PACING = "htp_dma_pacing_foreground_enabled"
+    const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_LOCAL_API_PORT = "local_api_port"
@@ -97,6 +98,28 @@ object ModelPrefsStore {
     const val MIN_LOCAL_API_PORT = 1024
     const val MAX_LOCAL_API_PORT = 65535
     const val DEFAULT_LOCAL_API_PORT = 8080
+
+    const val DEFAULT_KV_SNAPSHOT_MAX_BYTES = 2560L * 1024L * 1024L // 2.5 GiB
+    const val DEFAULT_KV_SNAPSHOT_MAX_ENTRIES = 8
+
+    data class KvSnapshotStats(
+        val totalBytes: Long,
+        val maxBytes: Long,
+        val entryCount: Int,
+        val maxEntries: Int
+    )
+
+    fun formatKvSnapshotBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        val gib = 1024.0 * 1024.0 * 1024.0
+        val mib = 1024.0 * 1024.0
+        return when {
+            safe >= (1024L * 1024L * 1024L) -> String.format(java.util.Locale.US, "%.1f GB", safe / gib)
+            safe == 0L -> "0 MB"
+            safe < (1024L * 1024L) -> "<1 MB"
+            else -> String.format(java.util.Locale.US, "%.0f MB", safe / mib)
+        }
+    }
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -315,6 +338,19 @@ object ModelPrefsStore {
 
     internal fun setForegroundDmaPacingEnabled(preferences: SharedPreferences, enabled: Boolean) {
         preferences.edit().putBoolean(KEY_DMA_PACING, enabled).apply()
+    }
+
+    fun isKvSnapshotEnabled(context: Context): Boolean =
+        isKvSnapshotEnabled(prefs(context))
+
+    internal fun isKvSnapshotEnabled(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_KV_SNAPSHOT_ENABLED, true)
+
+    fun setKvSnapshotEnabled(context: Context, enabled: Boolean) =
+        setKvSnapshotEnabled(prefs(context), enabled)
+
+    internal fun setKvSnapshotEnabled(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_KV_SNAPSHOT_ENABLED, enabled).apply()
     }
 
     /** Returns true once after a load-time setting changed. */

@@ -323,6 +323,11 @@ struct MoeRuntime::Impl {
     uint64_t kvsnap_max_bytes = 256ULL * 1024ULL * 1024ULL;
     std::string kvsnap_dir_override;
     std::unique_ptr<mobiinfer::KvSnapStore> kvsnap_store;
+
+    // Disk-backed LRU session KV snapshot store for long-document / long-chat prefill skip.
+    std::shared_ptr<llama_kv_snapshot_store> session_kv_snapshot_store;
+    std::shared_ptr<std::atomic<bool>>       session_kv_snapshot_enabled_flag;
+    uint32_t                                 session_kv_snapshot_min_tokens = 4096;
     uint64_t model_file_size = 0;
     int64_t model_file_mtime_ns = 0;
     uint64_t draft_file_size = 0;
@@ -2313,6 +2318,21 @@ void MoeRuntime::setVisionPath(const std::string & path) {
     }
 }
 
+void MoeRuntime::setSessionKvSnapshotStore(
+        std::shared_ptr<llama_kv_snapshot_store> store,
+        std::shared_ptr<std::atomic<bool>>       enabled_flag,
+        uint32_t                                 min_tokens) {
+    impl->session_kv_snapshot_store = std::move(store);
+    impl->session_kv_snapshot_enabled_flag = std::move(enabled_flag);
+    impl->session_kv_snapshot_min_tokens = min_tokens;
+    if (impl->server && impl->session_kv_snapshot_store) {
+        impl->server->set_kv_snapshot_store(
+            impl->session_kv_snapshot_store,
+            impl->session_kv_snapshot_enabled_flag,
+            impl->session_kv_snapshot_min_tokens);
+    }
+}
+
 bool MoeRuntime::start() {
     impl->last_error.clear();
     common_log_set_file(common_log_main(), (impl->directory + "/runtime.log").c_str());
@@ -2338,6 +2358,12 @@ bool MoeRuntime::start() {
         ++attempts;
         const auto attempt_tp = steady_clock::now();
         impl->server = std::make_unique<server_context>();
+        if (impl->session_kv_snapshot_store) {
+            impl->server->set_kv_snapshot_store(
+                impl->session_kv_snapshot_store,
+                impl->session_kv_snapshot_enabled_flag,
+                impl->session_kv_snapshot_min_tokens);
+        }
         const auto mmproj_retry_until = impl->vision_htp
             ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
             : steady_clock::time_point{};
