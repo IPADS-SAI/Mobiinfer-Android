@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-moe-plan.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -555,6 +556,13 @@ struct llama_layer {
     struct llama_layer_nextn nextn;
 };
 
+struct llama_moe_routed_views {
+    struct ggml_tensor * up = nullptr;
+    struct ggml_tensor * gate = nullptr;
+    struct ggml_tensor * down = nullptr;
+    struct ggml_tensor * gate_up = nullptr;
+};
+
 struct llama_device {
     bool is_meta;
 
@@ -694,6 +702,10 @@ struct llama_model {
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
+
+    llama_moe::moe_model_spec moe_model_spec() const;
+    llama_moe::moe_model_declaration moe_model_declaration() const;
+    llama_moe_routed_views moe_routed_views(const llama_layer & layer, bool use_dec_window) const;
 
     bool moe_slot_bank_enabled() const;
     int32_t moe_slot_bank_size() const;

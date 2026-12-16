@@ -31,11 +31,17 @@ add_library(llama
             llama-memory-hybrid-idx.cpp
             llama-memory-recurrent.cpp
             llama-mmap.cpp
+            llama-moe-bindings.h
+            llama-moe-compute.h
             llama-moe-env.cpp
             llama-moe-env.h
+            llama-moe-expert-roles.inc
             llama-moe-experts.cpp
             llama-moe-experts.h
             llama-moe-evict.h
+            llama-moe-layout.h
+            llama-moe-model-spec.h
+            llama-moe-plan.h
             llama-moe-chunk-pager.cpp
             llama-moe-chunk-pager.h
             llama-moe-slot.cpp

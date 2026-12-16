@@ -114,10 +114,7 @@ ggml_type parse_type(std::string name) {
 }
 
 bool routed_family(const std::string & family) {
-    return family == "ffn_gate_exps" ||
-           family == "ffn_up_exps" ||
-           family == "ffn_down_exps" ||
-           family == "ffn_gate_up_exps";
+    return llama_moe::routed_family_bit(family) != 0;
 }
 
 /// Parse a JSON array that must be a permutation of [0, n_expert).
@@ -233,10 +230,11 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
     }
 
     const auto backend_layout = manifest.value("backend_layout", std::string());
-    const bool compact = backend_layout == "hexagon-tiled-q3k-compact-v1";
+    pack_layout_ = llama_moe::parse_moe_pack_layout(backend_layout);
+    const bool compact = pack_layout_ == llama_moe::moe_pack_layout::MOE_PACK_LAYOUT_HEXAGON_TILED_Q3K_COMPACT_V1;
     const char * packed_dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
     if (manifest.contains("backend_layout")) {
-        if (backend_layout != "hexagon-tiled-v1" && !compact) {
+        if (!llama_moe::moe_pack_is_tiled(pack_layout_)) {
             throw std::runtime_error("unsupported backend expert layout");
         }
         if (!packed_dir || !*packed_dir || !fs::equivalent(fs::path(packed_dir), manifest_dir)) {
@@ -256,6 +254,7 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
     }
 
     const auto & model = manifest.at("model");
+    model_arch_ = model.value("arch", std::string());
     n_expert = model.at("expert_count").get<int32_t>();
     n_expert_used = model.at("expert_used_count").get<int32_t>();
     if (n_expert <= 0 || n_expert_used <= 0 || n_expert_used > n_expert) {
@@ -274,8 +273,7 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
             auto packed = std::make_shared<llama_moe_packed_shard>();
             const auto & stride = shard.at("stride");
             const auto & checksums = shard.at("crc32");
-            if (filename.has_root_path() || !filename.has_filename() || filename.filename() == "." ||
-                std::find(filename.begin(), filename.end(), fs::path("..")) != filename.end() ||
+            if (!llama_moe::valid_shard_path(filename) ||
                 !stride.is_number_unsigned() || stride.get<uint64_t>() == 0 ||
                 stride.get<uint64_t>() > std::numeric_limits<size_t>::max() / (size_t) n_expert ||
                 !checksums.is_array() || checksums.size() != (size_t) n_expert) {
@@ -321,6 +319,9 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
         entry.tensor_name = item.at("tensor_name").get<std::string>();
         entry.tensor_family = family;
         const auto filename = item.at("repacked_file").get<std::string>();
+        if (!llama_moe::valid_shard_path(filename)) {
+            throw std::runtime_error(format("invalid MoE experts shard path '%s'", filename.c_str()));
+        }
         entry.path = (manifest_dir / filename).string();
         entry.type = parse_type(item.at("quant_type").get<std::string>());
         entry.offset = item.at("repacked_offset").get<size_t>();
@@ -330,7 +331,13 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
         entry.expert_count = item.value(
             "expert_count",
             entry.bytes_per_expert == 0 ? 0 : (int32_t) (entry.tensor_bytes / entry.bytes_per_expert));
-        entry.compact_q3k = compact && entry.type == GGML_TYPE_Q3_K;
+        if (item.contains("shape") && item.at("shape").is_array() && item.at("shape").size() == 3) {
+            const auto & shape = item.at("shape");
+            if (shape[0].is_number_integer() && shape[1].is_number_integer() && shape[2].is_number_integer()) {
+                entry.shape = { shape[0].get<int64_t>(), shape[1].get<int64_t>(), shape[2].get<int64_t>() };
+            }
+        }
+        entry.compact_q3k = llama_moe::moe_pack_is_compact_q3k(pack_layout_, entry.type);
         if (!packed_shards.empty()) {
             const auto found = packed_shards.find(filename);
             if (found == packed_shards.end()) {
@@ -366,6 +373,7 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
 
         bytes_per_slot += entry.bytes_per_expert;
         layers.insert(entry.layer);
+        layer_families_[entry.layer] |= llama_moe::routed_family_bit(family);
         if (!entries.emplace(entry.tensor_name, std::move(entry)).second) {
             throw std::runtime_error("duplicate tensor in MoE experts manifest");
         }
@@ -476,4 +484,77 @@ const std::vector<int32_t> * llama_moe_experts::expert_order(int32_t layer) cons
 
 bool llama_moe_experts::has_expert_order() const {
     return order_enabled;
+}
+
+llama_moe::moe_pack_layout llama_moe_experts::pack_layout() const {
+    return pack_layout_;
+}
+
+const std::string & llama_moe_experts::model_arch() const {
+    return model_arch_;
+}
+
+uint8_t llama_moe_experts::layer_families(int32_t layer) const {
+    const auto found = layer_families_.find(layer);
+    return found == layer_families_.end() ? 0 : found->second;
+}
+
+llama_moe::moe_file_pos llama_moe_experts::file_pos_for(int32_t layer, llama_moe::moe_logical_id logical) const {
+    return llama_moe::resolve_file_pos(logical, expert_order(layer), n_expert);
+}
+
+std::vector<llama_moe::moe_layer_execution> llama_moe_experts::compile_execution(
+        const llama_moe::moe_model_declaration & decl) const {
+    using namespace llama_moe;
+    if (decl.meta.n_expert != (uint32_t) n_expert || decl.meta.n_expert_used != (uint32_t) n_expert_used) {
+        throw std::runtime_error("MoE experts expert counts do not match model metadata");
+    }
+    if (!model_arch_.empty() && decl.arch != LLM_ARCH_UNKNOWN && model_arch_ != llm_arch_name(decl.arch)) {
+        throw std::runtime_error(format("MoE expert manifest arch '%s' differs from GGUF '%s'",
+            model_arch_.c_str(), llm_arch_name(decl.arch)));
+    }
+    for (const auto & [il, families] : layer_families_) {
+        const auto * layer = il >= 0 ? decl.at((uint32_t) il) : nullptr;
+        if (!layer || layer->ffn != moe_layer_ffn::MOE_LAYER_FFN_ROUTED ||
+                !moe_model_supports_layout(decl.spec, families) ||
+                !moe_model_supports_layer_layout(*layer, families)) {
+            throw std::runtime_error(format("MoE expert layer %d: incompatible %s layout",
+                il, moe_expert_layout_name(families)));
+        }
+    }
+
+    std::vector<moe_layer_execution> plan;
+    plan.reserve(decl.layers.size());
+    for (size_t il = 0; il < decl.layers.size(); ++il) {
+        const auto & layer = decl.layers[il];
+        const uint8_t families = layer_families((int32_t) il);
+        plan.push_back(compile_moe_layer_execution(decl.spec, layer, families, true));
+        if (layer.stage == moe_layer_stage::MOE_LAYER_STAGE_TRUNK &&
+                layer.ffn == moe_layer_ffn::MOE_LAYER_FFN_ROUTED &&
+                !plan.back().slots) {
+            throw std::runtime_error(format("MoE experts missing routed layer %zu", il));
+        }
+    }
+
+    if (decl.meta.n_embd > 0 && decl.meta.n_ff_exp > 0) {
+        for (const auto & [name, e] : entries) {
+            const uint8_t family = routed_family_bit(e.tensor_family);
+            const llm_tensor role = expert_families[(size_t) expert_family_index(family)].tensor;
+            if (decl.arch != LLM_ARCH_UNKNOWN && name != LLM_TN(decl.arch)(role, "weight", e.layer)) {
+                throw std::runtime_error(format(
+                    "MoE expert name '%s' differs from declared layer %d and family '%s'",
+                    name.c_str(), e.layer, e.tensor_family.c_str()));
+            }
+            const auto [cols, rows] = moe_expert_shape(family, decl.meta);
+            if (e.shape[0] > 0 && (e.shape[0] != cols || e.shape[1] != rows)) {
+                throw std::runtime_error(format(
+                    "MoE expert layer %d: shape mismatch for '%s'", e.layer, name.c_str()));
+            }
+            if (!moe_expert_bytes_valid(e.type, cols, rows, e.bytes_per_expert)) {
+                throw std::runtime_error(format(
+                    "MoE expert layer %d: byte size mismatch for '%s'", e.layer, name.c_str()));
+            }
+        }
+    }
+    return plan;
 }
