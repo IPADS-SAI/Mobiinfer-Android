@@ -436,6 +436,20 @@ int main() {
         expect_true(effective_pf_probation(true, true, false),   "explicit 1 + LRU -> pf_probation ON");
     }
 
+    // 8. Auto-LRFU threshold evaluates cache_slots (window_width - prefetch_slots), not total slots
+    {
+        using llama_moe::config::should_auto_enable_lrfu;
+        expect_true(should_auto_enable_lrfu(140, 12, 256),  "Q3_K W=128+pf12 (140) -> auto LRFU ON");
+        expect_true(should_auto_enable_lrfu(104, 8,  256),  "Q4_0 W=96+pf8 (104) -> auto LRFU ON");
+        expect_true(should_auto_enable_lrfu(64,  8,  256),  "Q3_K W=56+pf8 (64) -> auto LRFU ON");
+        expect_true(!should_auto_enable_lrfu(192, 16, 256), "Q2_K W=176+pf16 (192) -> auto LRFU OFF (LRU)");
+        expect_true(!should_auto_enable_lrfu(172, 16, 256), "Q2_K W=156+pf16 (172) -> auto LRFU OFF (LRU)");
+        expect_true(!should_auto_enable_lrfu(141, 12, 256), "cache=129 (141-12) -> auto LRFU OFF");
+        expect_true(!should_auto_enable_lrfu(256, 16, 256), "all-resident W=256 -> auto LRFU OFF");
+        expect_true(!should_auto_enable_lrfu(128, 0,  128), "small all-resident W=E=128 -> auto LRFU OFF");
+        expect_true(!should_auto_enable_lrfu(0,   0,  256), "W=0 -> auto LRFU OFF");
+    }
+
     if (failures) {
         std::printf("%d FAILURE(S)\n", failures);
         return 1;

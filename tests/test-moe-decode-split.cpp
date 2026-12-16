@@ -149,6 +149,34 @@ static void test_auto_policy_matrix() {
     check(!should_enable(make(mode::on, 256, kQ4KBytes)),        "all-resident W>=E always OFF");
     check(!should_enable(make(mode::on, 0, kQ4KBytes)),          "W=0 always OFF");
 
+    // Prefetch-reserve aware cache_slots threshold:
+    // effective_window = cache_slots + prefetch_slots; policy evaluates cache_slots so
+    // e.g. 16 GB Q3_K W=128+pf12 (140 total) enables decode-split while Q2_K W=128+pf12
+    // and W=176+pf16 stay OFF and all-resident W>=E stays OFF.
+    {
+        auto make_pf = [](int32_t cache, int32_t pf, size_t bytes, int32_t rows = 1) {
+            policy_input in;
+            in.cfg_mode         = mode::auto_mode;
+            in.n_expert         = 256;
+            in.effective_window = cache + pf;
+            in.prefetch_slots   = pf;
+            in.n_rows           = rows;
+            in.expert_bytes     = bytes;
+            in.window_mode      = true;
+            return in;
+        };
+        check(should_enable(make_pf(128, 12, kQ3KBytes, 1)),  "Q3_K W=128+pf12 (140) rows=1 auto ON");
+        check(should_enable(make_pf(128, 12, kQ3KBytes, 4)),  "Q3_K W=128+pf12 (140) rows=4 auto ON");
+        check(should_enable(make_pf(56,  8,  kQ3KBytes, 1)),  "Q3_K W=56+pf8 (64) rows=1 auto ON");
+        check(should_enable(make_pf(96,  8,  kQ4KBytes, 1)),  "Q4_0 W=96+pf8 (104) rows=1 auto ON");
+        check(should_enable(make_pf(192, 16, kQ4KBytes, 2)),  "Q4_K W=192+pf16 (208) rows=2 auto ON");
+        check(!should_enable(make_pf(192, 16, kQ4KBytes, 1)), "Q4_K W=192+pf16 (208) rows=1 auto OFF");
+        check(should_enable(make_pf(96,  8,  kQ2KBytes, 1)),  "Q2_K W=96+pf8 (104) rows=1 auto ON");
+        check(!should_enable(make_pf(128, 12, kQ2KBytes, 4)), "Q2_K W=128+pf12 (140) auto OFF");
+        check(!should_enable(make_pf(176, 16, kQ2KBytes, 4)), "Q2_K W=176+pf16 (192) auto OFF");
+        check(!should_enable(make_pf(240, 16, kQ4KBytes, 4)), "all-resident W=240+pf16 (256) auto OFF");
+    }
+
     auto blocked = make(mode::on, 96, kQ4KBytes);
     blocked.window_mode = false;
     check(!should_enable(blocked), "!window_mode always OFF");

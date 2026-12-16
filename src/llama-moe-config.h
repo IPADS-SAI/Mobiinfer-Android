@@ -529,6 +529,26 @@ inline std::string refresh_missing_text(unsigned missing) {
     return out;
 }
 
+// Auto-LRFU eviction threshold (evaluated against cache slots excluding the K
+// lookahead prefetch reserve slots): enables LRFU (and auto pf_probation) on
+// partial windows up to cache<=128 (e.g. 16 GB Q3_K W=128+pf12 = 140 slots),
+// while keeping high-residency windows (e.g. Q2_K W=176+pf16) and all-resident
+// windows (window_width >= n_expert) on lightweight LRU.
+inline constexpr int32_t kAutoLrfuMaxCacheSlots = 128;
+
+inline bool should_auto_enable_lrfu(
+        int32_t window_width, int32_t prefetch_slots, int32_t n_expert) {
+    if (window_width <= 0) {
+        return false;
+    }
+    if (n_expert > 0 && window_width >= n_expert) {
+        return false;
+    }
+    const int32_t pf = std::max<int32_t>(0, prefetch_slots);
+    const int32_t cache_slots = (window_width > pf) ? (window_width - pf) : window_width;
+    return cache_slots <= kAutoLrfuMaxCacheSlots;
+}
+
 // Resolve whether prefetch probation should be enabled for a managed layer:
 //   - Explicit LLAMA_MOE_PF_PROBATION=0/1 always takes precedence.
 //   - Otherwise auto-enable whenever a non-LRU eviction policy (LRFU/LFU) is active,

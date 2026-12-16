@@ -61,7 +61,8 @@ inline const char * mode_name(mode m) {
 struct policy_input {
     mode    cfg_mode         = mode::auto_mode;
     int32_t n_expert         = 0;
-    int32_t effective_window = 0; // active backed decode window slots for this layer
+    int32_t effective_window = 0; // active backed decode window slots (cache + prefetch) for this layer
+    int32_t prefetch_slots   = 0; // lookahead prefetch reserve slots inside effective_window
     int32_t n_rows           = 1; // decode/verify batch width (tokens in ubatch)
     size_t  expert_bytes     = 0; // total bytes per expert (gate + up + down)
     bool    window_mode      = false;
@@ -108,8 +109,11 @@ inline bool should_enable(const policy_input & in) {
     constexpr size_t kLargeExpertBytes  = 1536u * 1024u; // 1.5 MiB (Q4_K / Q4_0 / Q8_0)
     constexpr size_t kMediumExpertBytes = 1152u * 1024u; // 1.15 MiB (Q3_K)
 
-    const int64_t w = (int64_t) in.effective_window;
-    const int64_t e = (int64_t) in.n_expert;
+    const int64_t pf = in.prefetch_slots > 0 ? (int64_t) in.prefetch_slots : 0;
+    const int64_t w  = ((int64_t) in.effective_window > pf)
+        ? ((int64_t) in.effective_window - pf)
+        : (int64_t) in.effective_window;
+    const int64_t e  = (int64_t) in.n_expert;
 
     if (in.expert_bytes >= kLargeExpertBytes && in.n_rows >= kAutoHighHitMinRows && w * 4 <= e * 3) {
         return true;

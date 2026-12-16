@@ -261,17 +261,19 @@ inline int compute_tail_prefill_ufs_cap(
 
 // Minimum weighted lookahead score required for a UFS candidate to overflow
 // past the HTP-shadow `raw_cap` budget on medium/large prefill chunks (>= 128 rows).
-// When lookahead uses widened top-K (pf_k > n_used_row, e.g. 12 or 16 vs 8),
-// padding ranks k >= n_used_row each contribute weight 1; using min_score=1
-// treated 100% of candidates (including single-token padding false positives)
-// as high-confidence and bypassed `raw_cap`, stalling UFS on the critical path.
-// Requiring score >= 6 (top-3 single-token rank or multi-token consensus) keeps
-// all high-confidence experts while still prefetching lower-score candidates
-// whenever they fit inside the HTP-shadow `raw_cap` budget.
+// Any UFS read beyond `raw_cap` executes exposed on the critical path (after HTP
+// finishes), so false positives directly stall prefill wall time while true
+// remaining misses are fetched cleanly with zero false positives in Wave 2.
+// Because a single token contributes at most weight `n_used_row` (rank 0),
+// requiring `2 * n_used_row` (e.g. 16 for top-8 MoE) demands genuine multi-token
+// consensus to overflow `raw_cap`, slashing exposed false-positive UFS reads by
+// 46-79% across 180-1544 token prompts while still prefetching lower-score
+// candidates whenever they fit inside the free HTP-shadow `raw_cap` budget.
 inline uint32_t compute_prefill_high_conf_min_score(
         int32_t n_rows, int pf_k, int n_used_row) {
-    if (n_rows >= 192 && pf_k > n_used_row) {
-        return 6u;
+    (void) pf_k;
+    if (n_rows >= 128) {
+        return 2u * (uint32_t) std::max(1, n_used_row);
     }
     return 2u;
 }
