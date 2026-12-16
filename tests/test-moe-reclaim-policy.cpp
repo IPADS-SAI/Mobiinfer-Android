@@ -168,6 +168,24 @@ int main() {
         CHECK(pst2.gate.next_restore_us == 45'000'000 + 5'000'000);
         CHECK(pst2.gate.next_release_us == 45'000'000 + 5'000'000);
 
+        // Separate high samples must not count as a continuous high interval.
+        non_paging_pressure_state interrupted;
+        in.now_us = 50'000'000;
+        in.avail_mb = in.high_mb + in.need_mb;
+        CHECK(decide_non_paging_pressure(in, interrupted).action == non_paging_action::hold);
+        in.now_us += 1'000'000;
+        --in.avail_mb;
+        CHECK(decide_non_paging_pressure(in, interrupted).action == non_paging_action::hold);
+        CHECK(interrupted.high_since_us == 0);
+        in.now_us += 2'000'000;
+        ++in.avail_mb;
+        CHECK(decide_non_paging_pressure(in, interrupted).action == non_paging_action::hold);
+        CHECK(interrupted.high_since_us == in.now_us);
+        in.now_us += 2'999'999;
+        CHECK(decide_non_paging_pressure(in, interrupted).action == non_paging_action::hold);
+        ++in.now_us;
+        CHECK(decide_non_paging_pressure(in, interrupted).action == non_paging_action::restore);
+
         // Idle fallback pool trim predicate checks base depth, headroom, and trim cooldown.
         CHECK(!should_trim_idle_fallback_pool(/*base=*/-1, /*size=*/2, 2000, 1200, 300, 100, 0));
         CHECK(!should_trim_idle_fallback_pool(/*base=*/2,  /*size=*/2, 2000, 1200, 300, 100, 0));

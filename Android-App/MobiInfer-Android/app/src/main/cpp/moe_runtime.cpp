@@ -1742,7 +1742,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     if (impl->image_min_tokens > 0) p.image_min_tokens = impl->image_min_tokens;
     p.image_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
-    p.enable_reasoning = 0;
+    p.enable_reasoning = impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
     p.sampling.temp = 0.0f;
     p.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
     p.sampling.seed = 42;
@@ -2341,6 +2341,8 @@ bool MoeRuntime::start() {
         const auto mmproj_retry_until = impl->vision_htp
             ? start_tp + std::chrono::milliseconds(kStartRetryBudgetMs)
             : steady_clock::time_point{};
+        impl->params.enable_reasoning =
+            impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
         if (ok && has_mmproj) {
             impl->vision_htp = impl->params.mmproj_use_gpu;
@@ -2515,6 +2517,13 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     }
     if (!api_key.empty()) http_params.api_keys.push_back(api_key);
 
+    const auto meta = impl->server->get_meta();
+    const bool template_supports_thinking =
+        meta.chat_params.use_jinja &&
+        meta.chat_params.tmpls &&
+        common_chat_templates_support_enable_thinking(meta.chat_params.tmpls.get());
+    const bool server_default_thinking = meta.chat_params.enable_thinking;
+
     auto routes = std::make_unique<server_routes>(impl->params, *impl->server);
     routes->update_meta(*impl->server);
     auto http = std::make_unique<server_http_context>();
@@ -2564,9 +2573,12 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
         };
     };
 
-    auto wrap_chat_handler = [this, wrap_handler](const server_http_context::handler_t & handler) -> server_http_context::handler_t {
+    auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
+                              server_default_thinking](
+                                 const server_http_context::handler_t & handler) -> server_http_context::handler_t {
         auto wrapped = wrap_handler(handler);
-        return [this, wrapped](const server_http_req & req) -> server_http_res_ptr {
+        return [this, wrapped, template_supports_thinking, server_default_thinking](
+                   const server_http_req & req) -> server_http_res_ptr {
             // Track active Local API requests so boot_pacer stays quiet during
             // external inference, and bump slot_external_seq before & after so
             // any preloaded UI `.kvsnap` in slot 0 is never assumed still intact.
@@ -2580,6 +2592,27 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
                     active->fetch_sub(1, std::memory_order_acq_rel);
                 }
             } guard{&impl->api_active_requests, &impl->slot_external_seq};
+
+            // Reflect live Deep Thinking UI toggles without mutating server_context's
+            // shared chat_params concurrently. Explicit per-request
+            // chat_template_kwargs.enable_thinking always takes precedence.
+            const bool want_thinking =
+                template_supports_thinking && impl->thinking.load(std::memory_order_acquire);
+            if (want_thinking != server_default_thinking && !req.body.empty()) {
+                auto body = nlohmann::ordered_json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+                if (!body.is_discarded() && body.is_object()) {
+                    const auto it = body.find("chat_template_kwargs");
+                    const bool has_explicit_override =
+                        it != body.end() && !it->is_null() &&
+                        (!it->is_object() || it->contains("enable_thinking"));
+                    if (!has_explicit_override) {
+                        body["chat_template_kwargs"]["enable_thinking"] = want_thinking;
+                        server_http_req patched = req;
+                        patched.body = body.dump();
+                        return wrapped(patched);
+                    }
+                }
+            }
             return wrapped(req);
         };
     };
@@ -2594,7 +2627,9 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
     impl->api_routes = std::move(routes);
     impl->api_http = std::move(http);
     impl->api_port.store(bound_port, std::memory_order_release);
-    LOGi("MoE runtime: local OpenAI API listening on http://127.0.0.1:%d/v1", bound_port);
+    LOGi("MoE runtime: local OpenAI API listening on http://127.0.0.1:%d/v1 (thinking=%d)",
+         bound_port,
+         (template_supports_thinking && impl->thinking.load(std::memory_order_acquire)) ? 1 : 0);
     return bound_port;
 }
 

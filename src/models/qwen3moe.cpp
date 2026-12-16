@@ -44,6 +44,11 @@ void llama_model_qwen3moe::load_arch_tensors(llama_model_loader & ml) {
         return (int64_t) layer_c[(size_t) moe_idx] + k_pf;
     };
     const int64_t prefill_cap = moe_slot_bank_size();
+    const int32_t n_pf_banks = moe_prefill_banks();
+    const int64_t prefill_total = prefill_cap * n_pf_banks;
+    // Prefetch writes the next layer while the current layer is still reading.
+    // Use the model layer number even when a device or dtype splits a group.
+    auto prefill_offset = [&](int il) { return (il % n_pf_banks) * prefill_cap; };
     const bool phase_reuse = moe_phase_reuse();
 
     const llm_tensor fam_ids[3] = {
@@ -72,8 +77,8 @@ void llama_model_qwen3moe::load_arch_tensors(llama_model_loader & ml) {
                 group_total += width_of(il);
             }
             group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (phase_reuse ? std::max(prefill_cap, group_total)
-                                          : prefill_cap + group_total) : prefill_cap;
+                dec_enabled ? (phase_reuse ? std::max(prefill_total, group_total)
+                                          : prefill_total + group_total) : prefill_total;
         }
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
@@ -209,7 +214,8 @@ void llama_model_qwen3moe::load_arch_tensors(llama_model_loader & ml) {
                 for (size_t j = 1; j < members.size(); ++j) {
                     ggml_tensor * t = layers[members[j]].*fams[fi].pf;
                     if (t) {
-                        ml.alias_expert_slot_tensor(t, base);
+                        ml.alias_expert_slot_tensor(
+                            t, base, (size_t) prefill_offset(members[j]) * e->bytes_per_expert);
                     }
                 }
 
@@ -220,12 +226,12 @@ void llama_model_qwen3moe::load_arch_tensors(llama_model_loader & ml) {
                         const std::string orig = ggml_get_name(base);
                         ggml_set_name(base, (orig + ".base").c_str());
                         L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
+                            orig.c_str(), base, prefill_offset(first), prefill_cap, e->bytes_per_expert);
                     }
                     n_win++;
                     if (dec_enabled) {
                         const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                        int64_t off = phase_reuse ? 0 : prefill_cap;
+                        int64_t off = phase_reuse ? 0 : prefill_total;
                         for (size_t k2 = 0; k2 < j; ++k2) {
                             off += width_of(members[k2]);
                         }
