@@ -1317,7 +1317,9 @@ static __attribute__((noinline)) void top_k_hvx_threshold_desc(
     uint32_t max_key = 0u;
     // Caller (compute_row_sort) allocates indices with >= chunk_elems * sizeof(int32_t) >= n_vecs16 * 128 B
     // (128-byte aligned), so we pack 16-bit upper keys into indices in-flight before emission overwrites it.
-    uint16_t * keys16_scratch = (uint16_t *) indices;
+    // Self-guard on n >= 64 and 128-byte alignment so any future caller with a smaller/unaligned buffer
+    // safely falls back to the 32-bit key scan path.
+    uint16_t * keys16_scratch = (n >= 64u && ((uintptr_t) indices & 127u) == 0u) ? (uint16_t *) indices : NULL;
     top_k_f32_to_key_u32_buf(values, keys16_scratch, n, &min_key, &max_key);
     top_k_hvx_threshold_keys_desc((uint32_t *) values, indices, keys16_scratch, n, k, min_key, max_key);
 }
