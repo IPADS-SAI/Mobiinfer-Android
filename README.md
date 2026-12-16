@@ -27,12 +27,12 @@
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
 - [2026.11.24] 📦 发布 **MobiInfer-Android v0.4.7**，Qwen3.5-35B-A3B 三档精度可选，最小 15.1 GB
 - [2026.11.23] 🚀 发布 **MobiInfer-Android v0.4.6**，Q2 tiled 专家包让 35B-A3B 解码达到 31.1 tok/s
-- [2026.11.11] 🚀 发布 **MobiInfer-Android v0.4.5**，MiniCPM-V 4.7 解码 23.3 tok/s，可与其他 App 并行推理
-- [2026.11.02] 🎨 支持 **MOSS-Image 端侧文生图**，9B TE + fp16 5B DiT 在 Hexagon NPU 上运行
+
 
 <details>
 <summary>更早的更新</summary>
-
+- [2026.11.11] 🚀 发布 **MobiInfer-Android v0.4.5**，MiniCPM-V 4.7 解码 23.3 tok/s，可与其他 App 并行推理
+- [2026.11.02] 🎨 支持 **MOSS-Image 端侧文生图**，9B TE + fp16 5B DiT 在 Hexagon NPU 上运行
 - [2026.10.29] 🛠️ 发布 **MobiInfer-Android v0.3.1-alpha**，改进 Hexagon 内存布局与加载超时处理，补充 v73 skel，并增强映射失败和调试日志诊断。
 - [2026.10.22] 🔥 **Day-0 适配** InternScience 最新 **Sage-A1.5 35B-A3B** 在手机上的运行，支持 41 层专家从 HTP tiled 包流式加载。
 - [2026.10.19] 🛠️ 支持 Qwen3-30B-A3B / Qwen3.5-MoE-35B-A3B，MoE 专家可走外置槽位与 LES。
@@ -77,7 +77,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，并集成 **
 - 🧠 **端侧大 MoE 专家卸载**
   专家权重外置闪存、按需流式加载进 HTP
 
-- ⚡ **LES 前瞻专家调度**
+- ⚡ **预取专家调度**
   跨层预测下一层专家并提前预取，命中先算、未命中并行加载
 
 - 🎯 **DFlash2 / DSpark 投机采样**
@@ -116,8 +116,8 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，并集成 **
 
 ## 性能数据
 
-> 📱 **Snapdragon 8 Elite Gen5（Hexagon v81）**：Qwen4-35B-A3B（Q2_K + DFlash2 Q4_0）与 Qwen3.5-35B-A3B（Q2_K imatrix + DFlash）在 vivo 16 GB 样机（App 开箱默认配置、单 HTP0、纯文本）实测；MiniCPM-V 4.7 在 iQOO 15 Ultra / vivo 样机实测。
-> 📱 **Snapdragon 8 Elite（Hexagon v79）**：OnePlus 13（HTP0 + HTP1），纯文本实测，128-token 输出。
+> 📱 **Snapdragon 8 Elite Gen5（Hexagon v81）** 
+> 📱 **Snapdragon 8 Elite（Hexagon v79）** 
 
 | 模型 | 配置 | SoC | Prompt长度 | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
