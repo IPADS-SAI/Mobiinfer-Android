@@ -461,6 +461,7 @@ private:
     std::vector<uint8_t>         stream_wb_k;
     std::vector<uint8_t>         stream_wb_v;
     std::vector<int32_t>         stream_topk_buf;
+    std::vector<uint64_t>        stream_hist_bitset;
     bool                         stream_io_error = false;
 
     size_t stream_backend_bytes() const;
