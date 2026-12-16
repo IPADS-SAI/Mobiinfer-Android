@@ -167,6 +167,12 @@
     <string name="thinking_in_progress">Thinking…</string>
     <string name="model_loading_in_progress">Loading model…</string>
     <string name="thinking_process">Thinking</string>
+    <string name="copy_code">Copy code</string>
+    <string name="copy_code_count">Copy code (%1$d)</string>
+    <string name="copy_code_picker_title">Copy code block</string>
+    <string name="copy_code_generic_label">Code</string>
+    <string name="code_copied">Code copied</string>
+    <string name="code_copied_with_lang">Copied %1$s code</string>
 
     <!-- ModelInfo descriptions -->
     <string name="model_desc_v4">Lightweight multimodal model with image understanding (4.1B)</string>

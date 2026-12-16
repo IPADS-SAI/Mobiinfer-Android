@@ -163,6 +163,12 @@
     <string name="thinking_in_progress">思考中…</string>
     <string name="model_loading_in_progress">加载模型中…</string>
     <string name="thinking_process">思考过程</string>
+    <string name="copy_code">复制代码</string>
+    <string name="copy_code_count">复制代码 (%1$d)</string>
+    <string name="copy_code_picker_title">选择要复制的代码块</string>
+    <string name="copy_code_generic_label">代码</string>
+    <string name="code_copied">已复制代码</string>
+    <string name="code_copied_with_lang">已复制 %1$s 代码</string>
 
     <!-- ModelInfo descriptions -->
     <string name="model_desc_v4">轻量级多模态模型，支持图文理解 (4.1B)</string>
