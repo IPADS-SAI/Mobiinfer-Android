@@ -362,7 +362,10 @@ object ConversationStore {
                                 imageInfo = o.optString("imageInfo", null),
                                 isVideo = o.optBoolean("isVideo", false),
                                 imageUri = uri,
-                                isImagePrompt = o.optBoolean("isImagePrompt", false)
+                                isImagePrompt = o.optBoolean("isImagePrompt", false),
+                                documentName = o.optString("documentName", "").takeIf { it.isNotBlank() },
+                                documentMeta = o.optString("documentMeta", "").takeIf { it.isNotBlank() },
+                                promptText = o.optString("promptText", "").takeIf { it.isNotBlank() }
                             )
                         )
                     }
@@ -422,6 +425,9 @@ object ConversationStore {
                         put("isVideo", m.isVideo)
                         m.imageUri?.let { put("imageUri", it) }
                         if (m.isImagePrompt) put("isImagePrompt", true)
+                        m.documentName?.let { put("documentName", it) }
+                        m.documentMeta?.let { put("documentMeta", it) }
+                        m.promptText?.let { put("promptText", it) }
                     }
                 )
                 is ChatMessage.AiMessage -> {
@@ -468,7 +474,7 @@ object ConversationStore {
         // content (a user turn or a real assistant reply).  Empty "new chat"
         // entries must never appear in the history list.
         val hasContent = messages.any { m ->
-            (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null)) ||
+            (m is ChatMessage.UserMessage && (m.text.isNotBlank() || m.imageUri != null || m.documentName != null)) ||
             (m is ChatMessage.AiMessage && !m.isLoadingPlaceholder && m.text.isNotBlank()) ||
             (m is ChatMessage.ImageResult && !m.isGenerating && m.pngPath != null) ||
             (m is ChatMessage.UserMessage && m.isImagePrompt)
@@ -502,9 +508,11 @@ object ConversationStore {
 
     /** First user line, trimmed - used as the drawer label. Null if none yet. */
     fun autoTitle(messages: List<ChatMessage>): String? {
-        val first = messages.firstOrNull { it is ChatMessage.UserMessage && it.text.isNotBlank() }
-            as? ChatMessage.UserMessage ?: return null
-        val clean = first.text.replace('\n', ' ').trim()
+        val first = messages.firstOrNull {
+            it is ChatMessage.UserMessage && (it.text.isNotBlank() || !it.documentName.isNullOrBlank())
+        } as? ChatMessage.UserMessage ?: return null
+        val raw = first.text.ifBlank { first.documentName.orEmpty() }
+        val clean = raw.replace('\n', ' ').trim()
         return if (clean.length <= TITLE_MAX) clean else clean.substring(0, TITLE_MAX) + "…"
     }
 
@@ -541,7 +549,9 @@ object ConversationStore {
                 is ChatMessage.UserMessage -> {
                     // A user bubble may be a pure image turn (empty text); the
                     // model still needs a non-empty content string there.
-                    val text = m.text.ifBlank { if (m.imageUri != null) "" else "" }
+                    // Document turns keep their compact question in `text` and
+                    // store the full XML-wrapped payload in `promptText`.
+                    val text = m.promptText ?: m.text.ifBlank { if (m.imageUri != null) "" else "" }
                     turns.add(
                         ChatHistoryTurn(
                             role = "user",
