@@ -5380,6 +5380,8 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
         tiled_dequant_task_fn_t dq_fn = hmx_get_dequant_worker_fn(wt, is_tiled);
         if (dq_fn != NULL) {
             has_any_dequant = true;
+        } else if (is_tiled && wt != HTP_TYPE_F16 && wt != HTP_TYPE_F32 && wt != HTP_TYPE_BF16) {
+            return HTP_STATUS_NO_SUPPORT;
         }
         wmeta[p].wtype          = wt;
         wmeta[p].row_stride     = p_rs;
