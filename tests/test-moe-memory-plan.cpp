@@ -208,10 +208,33 @@ static void test_12g_and_low_budgets() {
     const auto q35_q3 = moe_plan_memory(make_qwen35(8500, 12, 430000000LL, 1550000000LL, true));
     const auto q35_q4 = moe_plan_memory(make_qwen35(8500, 12, 545000000LL, 1800000000LL, true));
 
-    CHECK(q4_q2.ubatch == 256 && q4_q2.total_slots >= 124 && q4_q2.chunk.k == 4,
-          "12G Qwen4 Q2_K u=%d total=%d K=%d", q4_q2.ubatch, q4_q2.total_slots, q4_q2.chunk.k);
-    CHECK(q4_q3.total_slots >= 76 && q4_q3.chunk.k == 4,
-          "12G Qwen4 Q3_K total=%d K=%d", q4_q3.total_slots, q4_q3.chunk.k);
+    CHECK(q4_q2.ubatch == 512 && q4_q2.batch == 1024 && q4_q2.prefill_banks == 2 &&
+          q4_q2.total_slots >= 124 && q4_q2.chunk.k == 4,
+          "12G Qwen4 Q2_K elastic u=%d b=%d banks=%d total=%d K=%d",
+          q4_q2.ubatch, q4_q2.batch, q4_q2.prefill_banks, q4_q2.total_slots, q4_q2.chunk.k);
+    CHECK(q4_q3.ubatch == 512 && q4_q3.batch == 1024 && q4_q3.prefill_banks == 2 &&
+          q4_q3.total_slots >= 72 && q4_q3.chunk.k == 4,
+          "12G Qwen4 Q3_K elastic u=%d b=%d banks=%d total=%d K=%d",
+          q4_q3.ubatch, q4_q3.batch, q4_q3.prefill_banks, q4_q3.total_slots, q4_q3.chunk.k);
+
+    // Mid-budget elastic Qwen4 (6000..9700 MB) keeps u512/b1024/2-bank floor while
+    // < 6000 MB stays at u128/b256/1-bank and high-budget 16G stays at u1024.
+    {
+        for (int b_mid : { 6000, 7600, 9700 }) {
+            const auto pm = moe_plan_memory(make_qwen4_q2k(b_mid, 16, /*elastic=*/true));
+            CHECK(pm.ubatch == 512 && pm.batch == 1024 && pm.prefill_banks == 2 &&
+                  pm.elastic_compute_cap == 256 && pm.estimated_bytes <= (int64_t) b_mid * kDecMB,
+                  "mid-budget elastic %dMB keeps u512/b1024/pb2 (got u=%d b=%d banks=%d ec=%d est=%.2fGB)",
+                  b_mid, pm.ubatch, pm.batch, pm.prefill_banks, pm.elastic_compute_cap, pm.estimated_bytes / 1e9);
+        }
+        const auto p_low = moe_plan_memory(make_qwen4_q2k(5800, 8, /*elastic=*/true));
+        CHECK(p_low.ubatch == 128 && p_low.batch == 256 && p_low.prefill_banks == 1,
+              "sub-6GB elastic 5800MB stays safe at u128/b256/pb1 (got u=%d b=%d banks=%d)",
+              p_low.ubatch, p_low.batch, p_low.prefill_banks);
+        const auto p_non_el = moe_plan_memory(make_qwen4_q2k(7600, 16, /*elastic=*/false));
+        CHECK(p_non_el.ubatch == 128 && p_non_el.prefill_banks == 1,
+              "non-elastic 7600MB keeps u128/pb1 (got u=%d banks=%d)", p_non_el.ubatch, p_non_el.prefill_banks);
+    }
     CHECK(q35_q2.total_slots > q35_q3.total_slots && q35_q3.total_slots > q35_q4.total_slots,
           "12G Qwen3.5 ordering: Q2=%d > Q3=%d > Q4=%d",
           q35_q2.total_slots, q35_q3.total_slots, q35_q4.total_slots);
@@ -509,9 +532,11 @@ static void test_mixed_quant_bundle() {
               "mix12 16G elastic within decimal 10.2 GB (est=%.2f GB)", mix12.estimated_bytes / 1e9);
 
         const auto mix12_12g = moe_plan_memory(make_mix12(8500, 12, /*elastic=*/true));
-        CHECK(mix12_12g.ubatch == 256 && mix12_12g.chunk.k == 4 && mix12_12g.estimated_bytes <= 8500LL * kDecMB,
-              "mix12 12G elastic u=%d K=%d total=%d est=%.2f GB",
-              mix12_12g.ubatch, mix12_12g.chunk.k, mix12_12g.total_slots, mix12_12g.estimated_bytes / 1e9);
+        CHECK(mix12_12g.ubatch == 512 && mix12_12g.prefill_banks == 2 &&
+              mix12_12g.chunk.k == 4 && mix12_12g.estimated_bytes <= 8500LL * kDecMB,
+              "mix12 12G elastic u=%d banks=%d K=%d total=%d est=%.2f GB",
+              mix12_12g.ubatch, mix12_12g.prefill_banks, mix12_12g.chunk.k,
+              mix12_12g.total_slots, mix12_12g.estimated_bytes / 1e9);
     }
 
     // Non-elastic 16G Qwen4: avg < 300 MiB still qualifies for u1024/b1024/2-bank tier

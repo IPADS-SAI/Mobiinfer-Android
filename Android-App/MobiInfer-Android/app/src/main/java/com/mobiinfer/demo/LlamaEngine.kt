@@ -162,9 +162,12 @@ class LlamaEngine private constructor(
         const val DMA_PACE_MODE_HYBRID = 3
 
         // MoE memory pressure thresholds (MB / ms); overridable via
-        // `adb shell setprop debug.mobiinfer.pressure_*` at runtime.
+        // `adb shell setprop debug.mobiinfer.pressure_*` or
+        // `LLAMA_MOE_CHUNK_SHRINK_LOW_MB` / `LLAMA_MOE_CHUNK_GROW_HIGH_MB`.
         const val PRESSURE_LOW_MB = 1000
         const val PRESSURE_HIGH_MB = 2200
+        const val PRESSURE_CO_RESIDENT_LOW_MB = 750
+        const val PRESSURE_CO_RESIDENT_HIGH_MB = 1350
         const val PRESSURE_STANDALONE_LOW_MB = 350
         const val PRESSURE_STANDALONE_HIGH_MB = 480
         const val PRESSURE_NEED_MB = 400

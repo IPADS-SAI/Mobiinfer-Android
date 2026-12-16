@@ -1889,8 +1889,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             const bool enable_pb = has_cfg_progressive_boot ? cfg_progressive_boot : true;
             env.set_bool("LLAMA_MOE_PROGRESSIVE_BOOT", enable_pb);
         }
-        if (cfg_boot_window >= 16 && cfg_boot_window <= 256 && !std::getenv("LLAMA_MOE_BOOT_WINDOW")) {
-            env.set_int("LLAMA_MOE_BOOT_WINDOW", cfg_boot_window);
+        const int phys_avg_w = impl->cache_slots + prefetch;
+        if (!std::getenv("LLAMA_MOE_BOOT_WINDOW")) {
+            if (cfg_boot_window >= 16 && cfg_boot_window <= 256) {
+                env.set_int("LLAMA_MOE_BOOT_WINDOW", cfg_boot_window);
+            } else {
+                // Start boot_window higher (min(phys_avg_W, 160)) for snappy out-of-the-box
+                // R1 warm-up; try_prealloc_one()'s 1200 MiB RAM safety reserve still halts
+                // synchronously if device MemAvailable is tight.
+                const int auto_boot_w = std::clamp(std::min(phys_avg_w, 160), 16, 256);
+                env.set_int("LLAMA_MOE_BOOT_WINDOW", auto_boot_w);
+            }
         }
         if (cfg_boot_step_chunks >= 1 && cfg_boot_step_chunks <= 32 && !std::getenv("LLAMA_MOE_BOOT_STEP_CHUNKS")) {
             env.set_int("LLAMA_MOE_BOOT_STEP_CHUNKS", cfg_boot_step_chunks);

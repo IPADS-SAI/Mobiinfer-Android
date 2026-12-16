@@ -262,7 +262,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupRecyclerView() {
-        chatAdapter = ChatAdapter(MarkdownRenderer.create(this))
+        chatAdapter = ChatAdapter(
+            MarkdownRenderer.create(this),
+            MarkdownRenderer.createStreaming(this)
+        )
         lifecycleScope.launch {
             combine(LlamaEngine.backendProbedFlow, LlamaEngine.htpLoadRejectedFlow) { _, _ -> Unit }.collect {
                 val index = chatAdapter.currentList.indexOfFirst { it is ChatMessage.WelcomeCard }
@@ -318,6 +321,7 @@ class MainActivity : AppCompatActivity() {
 
         recyclerChat.layoutManager = LinearLayoutManager(this)
         recyclerChat.adapter = chatAdapter
+        (recyclerChat.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         recyclerChat.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(view: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {

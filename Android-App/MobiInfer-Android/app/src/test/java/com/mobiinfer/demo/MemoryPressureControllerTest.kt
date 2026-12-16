@@ -621,6 +621,62 @@ class MemoryPressureControllerTest {
     }
 
     @Test
+    fun coResidentUsesSplitScreenWatermarksWhileSoloTrimKeepsDefaults() = runBlocking {
+        val recordedSteps = CopyOnWriteArrayList<Pair<Int, Int>>()
+        val soloLatch = CountDownLatch(1)
+        val coResDropLatch = CountDownLatch(1)
+        val availMb = AtomicInteger(900)
+
+        val ctrl = newController(
+            elasticEnabled = { true },
+            kvPagedActive = { false },
+            availMb = { availMb.get() },
+            watchPollIntervalMs = 10L,
+            onStep = { lowMb, highMb, _, _, _ ->
+                recordedSteps += (lowMb to highMb)
+                if (lowMb == LlamaEngine.PRESSURE_LOW_MB && highMb == LlamaEngine.PRESSURE_HIGH_MB) {
+                    soloLatch.countDown()
+                }
+                if (lowMb == LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB &&
+                    highMb == LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB &&
+                    availMb.get() < LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB
+                ) {
+                    coResDropLatch.countDown()
+                }
+                longArrayOf(1L, 0L, 0L, 128L, 128L, 256L, 1L, 0L, 0L, 0L)
+            },
+        )
+        ctrl.attach()
+
+        // 1. Solo foreground onLowMemory keeps 1000 / 2200 thresholds.
+        MoeMemoryPressure.onLowMemory()
+        assertTrue("solo low memory should use 1000/2200", soloLatch.await(1500, TimeUnit.MILLISECONDS))
+
+        // 2. Co-resident split-screen uses 750 / 1350: 900 MB stays above shrink watermark.
+        recordedSteps.clear()
+        ctrl.updateElasticCoResidency(true)
+        delay(80L)
+        assertTrue(
+            "co-resident initial check should pass 750/1350",
+            recordedSteps.any {
+                it.first == LlamaEngine.PRESSURE_CO_RESIDENT_LOW_MB &&
+                    it.second == LlamaEngine.PRESSURE_CO_RESIDENT_HIGH_MB
+            }
+        )
+        val countAt900 = recordedSteps.size
+        delay(50L)
+        assertEquals("900 MB must not trigger co-resident watcher shrink (low=750)", countAt900, recordedSteps.size)
+
+        // 3. Dropping below 750 MB triggers co-resident watcher shrink with 750 / 1350.
+        availMb.set(700)
+        assertTrue(
+            "availMb=700 should trigger co-resident watcher with 750/1350",
+            coResDropLatch.await(1500, TimeUnit.MILLISECONDS)
+        )
+        ctrl.detach()
+    }
+
+    @Test
     fun llamaEngineJniExternalContractRemainsBackwardCompatible() {
         val nativeMethods = LlamaEngine::class.java.declaredMethods
             .filter { Modifier.isNative(it.modifiers) }

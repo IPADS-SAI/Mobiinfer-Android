@@ -303,8 +303,9 @@ dependencies {
     implementation("androidx.coordinatorlayout:coordinatorlayout:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
 
-    // Markdown rendering for AI streaming responses (headings, bold, lists, code, etc.)
+    // Markdown rendering for AI streaming responses (headings, bold, lists, code, tables, etc.)
     implementation("io.noties.markwon:core:4.6.2")
+    implementation("io.noties.markwon:ext-tables:4.6.2")
     implementation("io.noties.markwon:syntax-highlight:4.6.2") {
         // Kotlin already supplies these annotations under the newer artifact.
         exclude(group = "org.jetbrains", module = "annotations-java5")

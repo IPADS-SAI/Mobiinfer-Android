@@ -102,7 +102,7 @@ struct llama_moe_env_config {
     bool        io_demand_priority       = true;  // LLAMA_MOE_IO_DEMAND_PRIORITY (demand nice=0 + homogeneous non-prime Perf affinity)
     bool        prefetch_cancel_stale    = true;  // LLAMA_MOE_PREFETCH_CANCEL_STALE (cancel queued <=L prefetch tasks even when refresh=0)
     bool        pin_non_prime            = false; // LLAMA_MOE_PIN_NON_PRIME (default on Android: true)
-    int         io_nice                  = 0;     // LLAMA_MOE_IO_NICE (default on Android: 4)
+    int         io_nice                  = 0;     // LLAMA_MOE_IO_NICE (default: 0)
     bool        expert_ready             = false; // LLAMA_MOE_EXPERT_READY == "1"
     std::string expert_ready_raw;                 // raw for reject_inert_slot_manager_env
     std::string evict_raw;                        // LLAMA_MOE_EVICT

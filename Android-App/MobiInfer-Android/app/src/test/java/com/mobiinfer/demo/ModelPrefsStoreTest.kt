@@ -127,7 +127,7 @@ class ModelPrefsStoreTest {
         prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_V2_MB] = 8200
         ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
         assertEquals(8200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
-        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
         ModelPrefsStore.setElasticResizeEnabled(prefs, false)
         ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
         assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
@@ -314,11 +314,15 @@ class ModelPrefsStoreTest {
     fun contextSizeElasticResizeAndDmaPacingRoundTrip() {
         val prefs = FakeSharedPreferences()
         assertEquals(ModelPrefsStore.DEFAULT_CONTEXT_SIZE, ModelPrefsStore.getContextSize(prefs, 32768))
-        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
         assertFalse(ModelPrefsStore.isForegroundDmaPacingEnabled(prefs))
 
         ModelPrefsStore.setContextSize(prefs, 32768, 16384)
         assertEquals(16384, ModelPrefsStore.getContextSize(prefs, 32768))
+        assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
+
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
         assertTrue(ModelPrefsStore.consumeRuntimeReloadPending(prefs))
 
         ModelPrefsStore.setElasticResizeEnabled(prefs, true)

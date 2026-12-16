@@ -438,20 +438,28 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     //   compute reserves 256 tokens permanently, leaving K=4x43 (W=172, ~3.4 GiB reclaimable).
     // - High-budget 16 GB text Qwen4 Q3_K (ctx <= 16K) unlocks u512/b1024 with 2 prefill
     //   banks (K=4, ~3.0 GiB reclaimable).
-    // - 32K context, eager mmproj, 12 GB / tight budgets (<10.2 GB), and non-Qwen4 Q2_K
+    // - Mid-budget elastic Qwen4 (chunk_paging=1, budget >= 6000 MB, text, ctx <= 16K or
+    //   paged KV) keeps a u512/b1024 floor with 2 prefill banks (elastic compute caps
+    //   permanent compute RAM at 256 or 16 tokens while avoiding 2.4-3.2x TTFT drops).
+    // - Low budgets (< 6000 MB), 32K non-paged context, eager mmproj, and non-Qwen4 Q2_K
     //   MoE bundles keep u256/b512 (or u128/b256 on tight budgets) with 1 bank.
     int ubatch = 128;
     int batch = 512;
     int prefill_banks = 1;
     if (probe.is_qwen4) {
-        // Above 16K context (e.g. 32K), cap ubatch to 256 even on 16 GB so Qwen4's
-        // F32 QSA attention mask/score scratch buffers ([n_kv, ubatch]) stay ~84 MiB
+        // Above 16K context (e.g. 32K) without paged KV, cap ubatch to 256 even on 16 GB so
+        // Qwen4's F32 QSA attention mask/score scratch buffers ([n_kv, ubatch]) stay ~84 MiB
         // instead of spiking to ~384 MiB at u1024.
+        const bool mid_budget_elastic_u512 =
+            probe.chunk_paging &&
+            !probe.eager_mmproj &&
+            (probe.context_size <= 16384 || probe.kv_paged) &&
+            probe.budget_mb >= 6000;
         if (is_q2k_layer && high_budget_16g) {
             ubatch = 1024;
             batch = 1024;
             prefill_banks = 2;
-        } else if (!is_q2k_layer && high_budget_16g) {
+        } else if ((!is_q2k_layer && high_budget_16g) || mid_budget_elastic_u512) {
             ubatch = 512;
             batch = 1024;
             prefill_banks = 2;

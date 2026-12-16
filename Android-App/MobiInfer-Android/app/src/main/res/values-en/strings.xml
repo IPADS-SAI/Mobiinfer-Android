@@ -30,12 +30,12 @@
 
     <string name="welcome_desc">I can help you learn, get inspired, and work faster — and I can also understand images for you.</string>
     <string name="welcome_desc_text">I can help you learn, get inspired, and work faster — ask me anything.</string>
-    <string name="suggestion_1">Python binary search tree</string>
-    <string name="suggestion_1_prompt">Implement a binary search tree in Python with recursive insertion, search, and in-order traversal. Store each value only once. Output only one Markdown code block labeled python. Use four spaces for indentation and try to keep each line within 28 characters. Do not include examples, comments, or explanations.</string>
+    <string name="suggestion_1">Private SMS\nexpense ledger</string>
+    <string name="suggestion_1_prompt">Organize the 8 payment SMS records below offline into a Markdown expense table (header: | Date | Time | Merchant | Category | Amount |). Choose Category only from Dining/Transport/Shopping/Medical/Utilities, keep original field values verbatim, and end with one sentence stating the total count without extra commentary:\n1. 05-10 08:25 Card Starbucks JingAn 38.00\n2. 05-10 12:18 Card FreshBite Xujiahui 42.50\n3. 05-11 09:05 RideShare Express Trip 29.80\n4. 05-11 19:40 Grocery FreshMart Mall 126.40\n5. 05-12 10:15 City Hospital Outpatient Fee 50.00\n6. 05-12 14:30 State Grid May Electricity 186.20\n7. 05-13 18:10 TeaHouse Harbor Plaza 19.00\n8. 05-14 08:50 Metro Line 2 Fare 5.00</string>
     <string name="suggestion_2">What is in this picture?</string>
     <string name="image_only_prompt">Describe this image in detail and point out the key information.</string>
-    <string name="suggestion_1_text">Summarize the\nclass chat</string>
-    <string name="suggestion_text_prompt">Read this class group chat and write a short reminder for Grandma about the school trip. Use the latest confirmed details from the teacher. Ignore guesses and messages about other grades. Use four lines for departure, pickup, what to bring, and what parents need to do.\n\nMonday, Ms. Lin: Our tentative plan is to visit the botanical garden on April 18. Meet at the south gate at 8:30 am and return there at 4 pm. This is only a survey, so please wait before arranging time off.\nA parent: I saw a message about a science museum on April 17. Are we leaving at 7:40?\nMs. Lin: That is for fifth grade. Our class is in third grade.\nTuesday, Ms. Lin: The greenhouse is closed for repairs. We are looking at Riverbend Nature Park instead. Please wait for the bus company to confirm.\nA parent: Can we meet the bus at the park instead of coming back to school?\nMs. Lin: All children must return to school with the class.\nWednesday, Ms. Lin: Wear the spring uniform and sneakers. Pack a water bottle, tissues and a trash bag. The school will provide lunch and utensils. Submit the permission form in the class app by 8 pm on April 16, even if your child is not attending. If it rains, check the group announcement at 6:30 am on the day of the trip.\nA parent: Should we still meet at the south gate?\nThursday, Ms. Lin: Final plan for our class. We are going to Riverbend Nature Park on April 19. Meet at the north gate of the school at 8:10 am. Pick up children at the east gate of the school at 3:40 pm. The instructions from Wednesday still apply.</string>
+    <string name="suggestion_1_text">Group chat\nto action board</string>
+    <string name="suggestion_text_prompt">Turn the work group chat below into a clear Markdown action board with a `### Key Decisions` bullet list and a `### Action Items` table (header: | # | Owner | Task | Deadline |). Keep original names and times verbatim with no extra filler:\nAlex: We ship v2.0 next Wednesday, and all APIs must freeze by Friday EOD.\nMaya: I will share the redesigned home mockups in the group for sign-off before Thursday 18:00.\nKevin: I will handle Android crash fixes and regression testing, with the test report ready before Friday 16:00.\nChloe: I will prepare the app store release notes and promo screenshots before Saturday 12:00.\nDavid: I will finish deploying the staged rollout script before Monday 10:00 and stay on call on launch day.\nAlex: Great, final go/no-go meeting on Monday 14:00 in Room 3F, everyone attends.</string>
     <string name="suggestion_2_text">Write a short poem about spring.</string>
     <string name="model_management">Model Management</string>
     <string name="image_scale_title">Image scale</string>
@@ -248,7 +248,7 @@
     <string name="memory_budget_use_max">Use device maximum</string>
     <string name="elastic_resize_title">Elastic expert cache resize</string>
     <string name="elastic_resize_toggle">Enable elastic expert cache resize</string>
-    <string name="elastic_resize_description">For MoE models; applies on the next model load. Manages expert caches as per-layer elastic slabs that automatically release gigabytes in ~10 ms under memory pressure and regrow once RAM recovers. Off by default.</string>
+    <string name="elastic_resize_description">For MoE models; applies on the next model load. Manages expert caches as per-layer elastic slabs that automatically release gigabytes in ~10 ms under memory pressure and regrow once RAM recovers. On by default.</string>
     <string name="elastic_resize_enabled_toast">Elastic resize enabled; applies on next model load</string>
     <string name="elastic_resize_disabled_toast">Elastic resize disabled; applies on next model load</string>
     <string name="dma_pacing_title">Anti-jank mode (adaptive DMA pacing)</string>
@@ -285,7 +285,8 @@
     <string name="model_running">Running</string>
     <string name="eta_unknown">calculating…</string>
     <string name="model_desc_qwen35_35b">Qwen3.5 35B-A3B on-device MoE; downloads main model, DSpark draft, vision projector and 40 expert layers</string>
-    <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 m2v15 Q4_0 draft</string>
+    <string name="model_desc_qwen4">Qwen4-35B-A3B Q3_K Compact on-device MoE; downloads main model, compact 40-layer Hexagon experts and DFlash2 Q4_0 draft</string>
+    <string name="model_desc_qwen4_q40">Qwen4-35B-A3B Q4_0 high-precision on-device MoE (40-layer Q4_0 Hexagon experts + DFlash2 P2_CROWN Q4_0 draft + vision mmproj, ~32.8 GB; recommended for 16 GB+ RAM devices)</string>
     <string name="model_desc_qwen4_q4k">Qwen4-35B-A3B Q4_K high-precision on-device MoE (imatrix Q4_K near-F16 accuracy 40-layer Hexagon experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+ RAM devices)</string>
     <string name="model_desc_qwen4_q2k">Qwen4-35B-A3B Q2_K fast/compact tier (Fast-LES-Q4_0 dense + imatrix Q2_K 40-layer experts + DFlash2 SL80K_v22 draft, ~25.0 GB)</string>
     <string name="model_desc_qwen4_q2k_std">Qwen4-35B-A3B Q2_K standard single-file GGUF (~23.8 GB, for non-Snapdragon Vulkan GPU / CPU mmap inference)</string>
