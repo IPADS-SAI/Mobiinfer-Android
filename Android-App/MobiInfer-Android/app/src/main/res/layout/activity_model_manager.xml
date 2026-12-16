@@ -141,7 +141,7 @@
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
-            <androidx.recyclerview.widget.RecyclerView
+            <com.mobiinfer.demo.ExpandedRecyclerView
                 android:id="@+id/recycler_models"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

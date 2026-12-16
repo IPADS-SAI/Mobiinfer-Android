@@ -643,13 +643,15 @@ class ModelManagerActivity : AppCompatActivity() {
             onDelete = { model -> confirmDelete(model) }
         )
 
-        recyclerModels.layoutManager = LinearLayoutManager(this)
+        // ExpandedRecyclerView measures every model card inside the outer ScrollView
+        // (plain wrap_content RecyclerView clips at one viewport height). Disable
+        // internal vertical scrolling so the outer ScrollView owns all scroll gestures.
+        recyclerModels.layoutManager = object : LinearLayoutManager(this) {
+            override fun canScrollVertically(): Boolean = false
+        }
         recyclerModels.adapter = modelAdapter
-        // The list lives inside a ScrollView; a wrap_content RecyclerView there
-        // measures against the viewport height and clips the last row(s). A
-        // small unaveraged adapter keeps that from happening in the first
-        // place, so the explicit height freeze is enough.
         recyclerModels.isNestedScrollingEnabled = false
+        recyclerModels.overScrollMode = View.OVER_SCROLL_NEVER
         recyclerModels.setHasFixedSize(false)
         modelAdapter.setProgressTarget(ModelDownloadController.runningModelId())
     }

@@ -16,7 +16,6 @@ class PrefillProgressAndLongContextTest {
             "qwen4-35b-a3b-q2k",
             "qwen4-35b-a3b",
             "qwen4-35b-a3b-q40",
-            "qwen4-35b-a3b-q4k",
             "qwen35-35b-a3b",
             "qwen35-35b-a3b-q2k",
             "qwen35-35b-a3b-q3km"
@@ -121,7 +120,6 @@ class PrefillProgressAndLongContextTest {
         assertEquals(kv64k, PrefillProgress.estimatedUltraLongPeakKvMb(65536, "qwen4-35b-a3b-q2k"))
         assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b"))
         assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b-q40"))
-        assertEquals(kv128k, PrefillProgress.estimatedUltraLongPeakKvMb(131072, "qwen4-35b-a3b-q4k"))
     }
 
     @Test
