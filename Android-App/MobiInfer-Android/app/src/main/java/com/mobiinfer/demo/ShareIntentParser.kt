@@ -35,6 +35,7 @@ object ShareIntentParser {
     const val MAX_IMAGE_PIXELS = 16_777_216L // 4096 x 4096
 
     internal const val EXTRA_SHARE_CONSUMED = "com.mobiinfer.demo.internal.SHARE_CONSUMED"
+    private const val MAX_PERCENT_DECODE_PASSES = 3
 
     private val SUPPORTED_DOCUMENT_MIMES = setOf(
         "application/pdf",
@@ -334,23 +335,31 @@ object ShareIntentParser {
      */
     internal fun validateContentUri(uriString: String, appPackageName: String): RejectionReason? {
         val raw = uriString.trim()
-        if (raw.isEmpty()) return RejectionReason.UNSAFE_URI_SCHEME
-        if (raw.any { it == '\u0000' || it == '\r' || it == '\n' }) {
-            return RejectionReason.UNSAFE_URI_SCHEME
-        }
+        if (raw.isEmpty() || containsControlChar(raw)) return RejectionReason.UNSAFE_URI_SCHEME
 
         val schemeIdx = raw.indexOf("://")
         if (schemeIdx <= 0) return RejectionReason.UNSAFE_URI_SCHEME
         val scheme = raw.substring(0, schemeIdx).lowercase(Locale.ROOT)
         if (scheme != "content") return RejectionReason.UNSAFE_URI_SCHEME
 
+        if (containsControlChar(percentDecodeFixedPoint(raw))) {
+            return RejectionReason.UNSAFE_URI_SCHEME
+        }
+
         val afterScheme = raw.substring(schemeIdx + 3)
         val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let {
             if (it < 0) afterScheme.length else it
         }
         val rawAuthority = afterScheme.substring(0, authorityEnd)
-        // Strip optional userinfo (`user@`) and `:port` to isolate host/authority.
-        val authorityHost = rawAuthority
+        val decodedAuthority = percentDecodeFixedPoint(rawAuthority)
+        if (containsControlChar(decodedAuthority) ||
+            decodedAuthority.contains('/') ||
+            decodedAuthority.contains('\\')
+        ) {
+            return RejectionReason.UNSAFE_URI_SCHEME
+        }
+        // Strip optional userinfo (`user@`) and `:port` after percent-decoding to isolate host/authority.
+        val authorityHost = decodedAuthority
             .substringAfterLast('@')
             .substringBefore(':')
             .trim()
@@ -371,15 +380,19 @@ object ShareIntentParser {
         } else {
             ""
         }
-        val decodedPath = percentDecodeLenient(rawPath)
+        val decodedPath = percentDecodeFixedPoint(rawPath)
+        if (containsControlChar(decodedPath)) {
+            return RejectionReason.UNSAFE_URI_SCHEME
+        }
+        val normalizedPath = decodedPath
             .replace('\\', '/')
             .lowercase(Locale.ROOT)
-        if (containsPathTraversal(decodedPath)) {
+        if (containsPathTraversal(normalizedPath)) {
             return RejectionReason.APP_PRIVATE_URI
         }
         if (pkgLower.isNotEmpty() && (
-                decodedPath.contains("/data/data/$pkgLower") ||
-                Regex("/data/user/\\d+/${Regex.escape(pkgLower)}(?:/|$)").containsMatchIn(decodedPath)
+                normalizedPath.contains("/data/data/$pkgLower") ||
+                Regex("/data/user/\\d+/${Regex.escape(pkgLower)}(?:/|$)").containsMatchIn(normalizedPath)
             )
         ) {
             return RejectionReason.APP_PRIVATE_URI
@@ -467,6 +480,19 @@ object ShareIntentParser {
     private fun containsPathTraversal(normalizedPath: String): Boolean {
         if (normalizedPath.isEmpty()) return false
         return normalizedPath.split('/').any { it == ".." }
+    }
+
+    private fun containsControlChar(value: String): Boolean =
+        value.any { it.code <= 0x1F || it.code == 0x7F }
+
+    private fun percentDecodeFixedPoint(input: String): String {
+        var current = input
+        repeat(MAX_PERCENT_DECODE_PASSES) {
+            val next = percentDecodeLenient(current)
+            if (next == current) return current
+            current = next
+        }
+        return current
     }
 
     private fun percentDecodeLenient(input: String): String {

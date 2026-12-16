@@ -3689,6 +3689,7 @@ class MainActivity : AppCompatActivity() {
         pendingDocument = null
         pendingImageRequest = null
         pendingMediaUri = null
+        pendingMediaFromShare = false
         pendingImageQuestion = null
         enableInput(true)
         etInput.requestFocus()

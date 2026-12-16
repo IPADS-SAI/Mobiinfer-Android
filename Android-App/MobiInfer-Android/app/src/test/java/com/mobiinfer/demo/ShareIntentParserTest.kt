@@ -176,6 +176,11 @@ class ShareIntentParserTest {
             "content:///missing-authority/doc.pdf",
             "content://com.example.files/doc.pdf\r\nInjected",
             "content://com.example.files/doc\u0000.pdf",
+            "content://com.example.files/doc%00.pdf",
+            "content://com.example.files/doc%2500.pdf",
+            "content://com.example.files/doc%0d%0a.pdf",
+            "content://com.example%00.files/doc.pdf",
+            "content://com.example%2ffiles/doc.pdf",
             ""
         )
         for (uri in unsafeUris) {
@@ -193,11 +198,15 @@ class ShareIntentParserTest {
 
         val privateUris = listOf(
             "content://$pkg.fileprovider/generated_images/out.png",
+            "content://$pkg%2efileprovider/generated_images/out.png",
+            "content://$pkg%252efileprovider/generated_images/out.png",
+            "content://spoof%40$pkg%2efileprovider/generated_images/out.png",
             "content://$pkg/files/secret.txt",
             "content://spoof@$pkg.fileprovider/generated_images/out.png",
             "content://COM.MOBIINFER.DEMO.FILEPROVIDER/a.pdf",
             "content://com.example.files/../../data/data/$pkg/shared_prefs/model_prefs.xml",
             "content://com.example.files/%2e%2e/%2e%2e/secret.pdf",
+            "content://com.example.files/%252e%252e/secret.pdf",
             "content://com.example.files/data/data/$pkg/files/conversations/1.json",
             "content://com.example.files/data/user/0/$pkg/files/kv_snapshots/index.bin"
         )
