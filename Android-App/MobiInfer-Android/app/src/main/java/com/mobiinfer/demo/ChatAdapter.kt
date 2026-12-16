@@ -762,10 +762,26 @@ class ChatAdapter(
         private val ivVideoBadge: ImageView = itemView.findViewById(R.id.iv_video_play_badge)
         private val tvImageInfo: TextView = itemView.findViewById(R.id.tv_image_info)
         private val progressImage: LinearProgressIndicator = itemView.findViewById(R.id.progress_image)
+        private val layoutDocument: View = itemView.findViewById(R.id.layout_user_document)
+        private val tvDocumentName: TextView = itemView.findViewById(R.id.tv_user_document_name)
+        private val tvDocumentMeta: TextView = itemView.findViewById(R.id.tv_user_document_meta)
 
         fun bind(item: ChatMessage.UserMessage) {
             tvText.text = item.text
             tvText.visibility = if (item.text.isNotBlank()) View.VISIBLE else View.GONE
+
+            if (!item.documentName.isNullOrBlank()) {
+                layoutDocument.visibility = View.VISIBLE
+                tvDocumentName.text = item.documentName
+                if (!item.documentMeta.isNullOrBlank()) {
+                    tvDocumentMeta.visibility = View.VISIBLE
+                    tvDocumentMeta.text = item.documentMeta
+                } else {
+                    tvDocumentMeta.visibility = View.GONE
+                }
+            } else {
+                layoutDocument.visibility = View.GONE
+            }
 
             if (item.imageBitmap != null) {
                 ivImage.setImageBitmap(item.imageBitmap)
@@ -1049,7 +1065,9 @@ class ChatAdapter(
                             oldItem.imageBitmap == newItem.imageBitmap &&
                             oldItem.imageInfo == newItem.imageInfo &&
                             oldItem.isPrefilling == newItem.isPrefilling &&
-                            oldItem.isVideo == newItem.isVideo
+                            oldItem.isVideo == newItem.isVideo &&
+                            oldItem.documentName == newItem.documentName &&
+                            oldItem.documentMeta == newItem.documentMeta
                 oldItem is ChatMessage.AiMessage && newItem is ChatMessage.AiMessage ->
                     // waitingForImage and status are part of the bubble: a
                     // submitList() that only changed them was treated as

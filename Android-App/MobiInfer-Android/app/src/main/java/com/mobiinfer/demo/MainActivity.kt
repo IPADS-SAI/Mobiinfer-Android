@@ -38,6 +38,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.imagegen.MemoryBudget
@@ -71,7 +72,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etInput: TextInputEditText
     private lateinit var btnSend: ImageButton
     private lateinit var btnImage: ImageButton
+    private lateinit var btnDocument: ImageButton
     private lateinit var btnThink: MaterialButton
+    private lateinit var layoutDocumentAttachment: View
+    private lateinit var tvDocumentName: TextView
+    private lateinit var tvDocumentMeta: TextView
+    private lateinit var progressDocumentExtract: LinearProgressIndicator
+    private lateinit var btnRemoveDocument: ImageButton
     private lateinit var btnModelManager: ImageButton
     private lateinit var btnModelSelect: ImageButton
     private lateinit var cardInputBar: View
@@ -132,6 +139,10 @@ class MainActivity : AppCompatActivity() {
     private var hasAutoLoaded = false
     private var loadedModelId: String? = null
     private var pendingPrompt: String? = null
+    private var attachedDocument: DocumentTextExtractor.ExtractedDocument? = null
+    private var pendingDocument: DocumentTextExtractor.ExtractedDocument? = null
+    private var documentExtractJob: Job? = null
+    private var isExtractingDocument = false
     private var downloadPromptId: Long = -1L
     private var downloadModelId: String? = null
     private var pendingImageRequest: ImageRequest? = null
@@ -238,7 +249,13 @@ class MainActivity : AppCompatActivity() {
         etInput = findViewById(R.id.et_input)
         btnSend = findViewById(R.id.btn_send)
         btnImage = findViewById(R.id.btn_image)
+        btnDocument = findViewById(R.id.btn_document)
         btnThink = findViewById(R.id.btn_think)
+        layoutDocumentAttachment = findViewById(R.id.layout_document_attachment)
+        tvDocumentName = findViewById(R.id.tv_document_name)
+        tvDocumentMeta = findViewById(R.id.tv_document_meta)
+        progressDocumentExtract = findViewById(R.id.progress_document_extract)
+        btnRemoveDocument = findViewById(R.id.btn_remove_document)
         btnModelManager = findViewById(R.id.btn_model_manager)
         btnModelSelect = findViewById(R.id.btn_model_select)
         cardInputBar = findViewById(R.id.card_input_bar)
@@ -440,6 +457,7 @@ class MainActivity : AppCompatActivity() {
         messageIdCounter = (loaded.maxOfOrNull { it.id } ?: 0L) + 1L
         isImagePrefilled = false
         pendingImageProcessingMs = null
+        clearAttachedDocument()
         chatAdapter.submitList(messages.toList())
         refreshConversationList()
 
@@ -625,6 +643,15 @@ class MainActivity : AppCompatActivity() {
         // only fed to the model if the loaded model is V-4.6 (gated in
         // [handleSelectedMedia] / [LlamaEngine.isVideoUnderstandingSupported]).
         btnImage.setOnClickListener { getMedia.launch(arrayOf("image/*", "video/*")) }
+        btnDocument.setOnClickListener {
+            when {
+                isBusy() -> explainBusy()
+                isExtractingDocument ->
+                    Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
+                else -> getDocument.launch(DocumentTextExtractor.PICKER_MIME_TYPES)
+            }
+        }
+        btnRemoveDocument.setOnClickListener { clearAttachedDocument() }
         btnThink.setOnClickListener {
             val next = !LlamaEngine.getEnableThinking(this)
             engine.setEnableThinking(next)
@@ -789,6 +816,7 @@ class MainActivity : AppCompatActivity() {
         messageIdCounter = 1L
         isImagePrefilled = false
         pendingImageProcessingMs = null
+        clearAttachedDocument()
         chatAdapter.submitList(messages.toList())
     }
 
@@ -909,6 +937,8 @@ class MainActivity : AppCompatActivity() {
                         btnSend.isEnabled = true
                         btnSend.alpha = if (isProcessingVideo) 0.38f else 1f
                         btnImage.isEnabled = false
+                        btnDocument.isEnabled = false
+                        btnDocument.alpha = 0.38f
                     }
                     is LlamaState.UnloadingModel -> {
                         isModelReady = false
@@ -936,8 +966,14 @@ class MainActivity : AppCompatActivity() {
         btnSend.alpha = if (enable) 1f else 0.38f
         if (!enable) {
             btnImage.isEnabled = false
+            btnDocument.isEnabled = false
+            btnDocument.alpha = 0.38f
         } else {
             btnImage.isEnabled = engine.isVisionSupported
+            val allowDoc = !isImageMode()
+            btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
+            btnDocument.isEnabled = allowDoc
+            btnDocument.alpha = if (allowDoc) 1f else 0.38f
         }
     }
 
@@ -970,6 +1006,10 @@ class MainActivity : AppCompatActivity() {
         btnSend.alpha = 1f
         btnImage.isEnabled = false
         btnImage.visibility = View.GONE
+        val allowDoc = !isImageMode()
+        btnDocument.visibility = if (allowDoc) View.VISIBLE else View.GONE
+        btnDocument.isEnabled = allowDoc
+        btnDocument.alpha = if (allowDoc) 1f else 0.38f
         val supportsThinking = LlamaEngine.getSelectedModel(applicationContext).supportsThinking
         btnThink.visibility = if (supportsThinking) View.VISIBLE else View.GONE
         if (supportsThinking) refreshThinkButton()
@@ -1078,9 +1118,16 @@ class MainActivity : AppCompatActivity() {
             // never disappears just because a picture model is selected.
             btnImage.visibility = View.GONE
             btnImage.isEnabled = false
+            btnDocument.visibility = View.GONE
+            btnDocument.isEnabled = false
+            clearAttachedDocument()
             etInput.setHint(R.string.image_prompt_hint)
             etInput.contentDescription = getString(R.string.image_prompt_hint)
         } else {
+            btnDocument.visibility = View.VISIBLE
+            btnDocument.isEnabled = etInput.isEnabled
+            btnDocument.alpha = if (etInput.isEnabled) 1f else 0.38f
+            refitAttachedDocumentIfNeeded()
             etInput.setHint(R.string.hint_input)
             etInput.contentDescription = getString(R.string.hint_input)
         }
@@ -2829,6 +2876,189 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val getDocument = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            handleSelectedDocument(uri)
+        }
+    }
+
+    private fun handleSelectedDocument(uri: Uri) {
+        documentExtractJob?.cancel()
+
+        attachedDocument = null
+        isExtractingDocument = true
+        layoutDocumentAttachment.visibility = View.VISIBLE
+        tvDocumentName.text = getString(R.string.doc_extracting)
+        tvDocumentMeta.text = ""
+        progressDocumentExtract.visibility = View.VISIBLE
+
+        documentExtractJob = lifecycleScope.launch(Dispatchers.IO) {
+            val selfJob = coroutineContext[Job]
+            val displayName = getFileName(uri)
+            val rawSizeHint = getFileSize(uri)
+            val mimeType = contentResolver.getType(uri)
+            withContext(Dispatchers.Main) {
+                if (documentExtractJob === selfJob && !isDestroyed && !isFinishing) {
+                    tvDocumentName.text = displayName
+                    tvDocumentMeta.text = getString(R.string.doc_extracting)
+                }
+            }
+            val currentContextSize = LlamaEngine.getContextSize(applicationContext)
+            val maxContextSize = LlamaEngine.getMaxContextSize(applicationContext)
+            val result = try {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    DocumentTextExtractor.extract(
+                        inputStream = stream,
+                        fileName = displayName,
+                        mimeType = mimeType,
+                        rawSizeHint = rawSizeHint,
+                        contextSizeTokens = currentContextSize,
+                        maxModelContextSize = maxContextSize
+                    )
+                } ?: DocumentTextExtractor.ExtractionResult.Failure(
+                    DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE,
+                    "Unable to open input stream"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Document extraction failed for $displayName", e)
+                DocumentTextExtractor.ExtractionResult.Failure(
+                    DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE,
+                    e.message
+                )
+            }
+
+            withContext(Dispatchers.Main) {
+                if (documentExtractJob !== selfJob) return@withContext
+                isExtractingDocument = false
+                progressDocumentExtract.visibility = View.GONE
+                when (result) {
+                    is DocumentTextExtractor.ExtractionResult.Success -> {
+                        val doc = result.document
+                        attachedDocument = doc
+                        renderAttachedDocumentChip(doc)
+                        if (doc.wasTruncated && !isDestroyed && !isFinishing) {
+                            val recommended = doc.recommendedContextSize
+                            val toastMsg = if (recommended != null) {
+                                getString(
+                                    R.string.doc_context_recommend_toast,
+                                    DocumentTextExtractor.formatTokenCount(doc.estimatedOriginalTokens),
+                                    DocumentTextExtractor.formatContextPreset(recommended)
+                                )
+                            } else {
+                                getString(
+                                    R.string.doc_truncated_toast,
+                                    doc.originalCharCount,
+                                    DocumentTextExtractor.formatTokenCount(doc.estimatedOriginalTokens),
+                                    doc.extractedCharCount,
+                                    DocumentTextExtractor.formatTokenCount(doc.estimatedTokens)
+                                )
+                            }
+                            Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    is DocumentTextExtractor.ExtractionResult.Failure -> {
+                        clearAttachedDocument()
+                        if (!isDestroyed && !isFinishing) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                documentErrorMessage(result.code),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun documentErrorMessage(code: DocumentTextExtractor.ExtractionErrorCode): String =
+        when (code) {
+            DocumentTextExtractor.ExtractionErrorCode.UNSUPPORTED_FORMAT ->
+                getString(R.string.doc_err_unsupported)
+            DocumentTextExtractor.ExtractionErrorCode.FILE_TOO_LARGE ->
+                getString(R.string.doc_err_too_large)
+            DocumentTextExtractor.ExtractionErrorCode.ENCRYPTED_OR_PROTECTED ->
+                getString(R.string.doc_err_encrypted)
+            DocumentTextExtractor.ExtractionErrorCode.PDF_SCANNED_OR_IMAGE_ONLY ->
+                getString(R.string.doc_err_pdf_scanned)
+            DocumentTextExtractor.ExtractionErrorCode.EMPTY_CONTENT ->
+                getString(R.string.doc_err_empty)
+            DocumentTextExtractor.ExtractionErrorCode.CORRUPTED_FILE ->
+                getString(R.string.doc_err_corrupted)
+        }
+
+    private fun formatDocumentMeta(doc: DocumentTextExtractor.ExtractedDocument): String {
+        val base = if (doc.pageCount != null && doc.pageCount > 0) {
+            getString(
+                R.string.doc_meta_summary_pages,
+                doc.format.label,
+                doc.pageCount,
+                DocumentTextExtractor.formatFileSize(doc.rawBytes),
+                DocumentTextExtractor.formatTokenCount(doc.estimatedTokens)
+            )
+        } else {
+            getString(
+                R.string.doc_meta_summary,
+                doc.format.label,
+                DocumentTextExtractor.formatFileSize(doc.rawBytes),
+                DocumentTextExtractor.formatTokenCount(doc.estimatedTokens)
+            )
+        }
+        return if (doc.wasTruncated) {
+            base + "\n" + getString(
+                R.string.doc_meta_truncated,
+                DocumentTextExtractor.formatTokenCount(doc.estimatedTokens),
+                DocumentTextExtractor.formatTokenCount(doc.estimatedOriginalTokens)
+            )
+        } else {
+            base
+        }
+    }
+
+    private fun renderAttachedDocumentChip(doc: DocumentTextExtractor.ExtractedDocument) {
+        layoutDocumentAttachment.visibility = View.VISIBLE
+        progressDocumentExtract.visibility = View.GONE
+        tvDocumentName.text = doc.fileName
+        tvDocumentMeta.text = formatDocumentMeta(doc)
+    }
+
+    private fun clearAttachedDocument() {
+        documentExtractJob?.cancel()
+        documentExtractJob = null
+        isExtractingDocument = false
+        attachedDocument = null
+        if (::layoutDocumentAttachment.isInitialized) {
+            layoutDocumentAttachment.visibility = View.GONE
+            progressDocumentExtract.visibility = View.GONE
+        }
+    }
+
+    private fun refitAttachedDocumentIfNeeded() {
+        val doc = attachedDocument ?: return
+        val currentCtx = LlamaEngine.getContextSize(applicationContext)
+        val maxCtx = LlamaEngine.getMaxContextSize(applicationContext)
+        val refitted = doc.refitToContext(currentCtx, maxCtx)
+        attachedDocument = refitted
+        renderAttachedDocumentChip(refitted)
+    }
+
+    private fun getFileSize(uri: Uri): Long {
+        val cursor = contentResolver.query(uri, null, null, null, null)
+        cursor?.use {
+            if (it.moveToFirst()) {
+                val sizeIndex = it.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                if (sizeIndex >= 0 && !it.isNull(sizeIndex)) {
+                    return it.getLong(sizeIndex)
+                }
+            }
+        }
+        return -1L
+    }
+
     private fun handleSelectedMedia(uri: Uri) {
         val mime = contentResolver.getType(uri).orEmpty()
         val selected = LlamaEngine.getSelectedModel(applicationContext)
@@ -3085,7 +3315,7 @@ class MainActivity : AppCompatActivity() {
         cursor?.use {
             if (it.moveToFirst()) {
                 val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex >= 0) {
+                if (nameIndex >= 0 && !it.isNull(nameIndex)) {
                     return it.getString(nameIndex)
                 }
             }
@@ -3094,17 +3324,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleUserInput() {
-        val userMsg = etInput.text.toString().trim()
-        if (userMsg.isEmpty()) {
+        if (isExtractingDocument) {
+            Toast.makeText(this, R.string.doc_wait_extracting, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val rawInput = etInput.text.toString().trim()
+        val currentDoc = attachedDocument
+        if (rawInput.isEmpty() && currentDoc == null) {
             Toast.makeText(this, R.string.toast_empty_input, Toast.LENGTH_SHORT).show()
             return
         }
 
         val selected = LlamaEngine.getSelectedModel(applicationContext)
         if (selected.isImage && isImageMode()) {
-            beginImageGeneration(userMsg)
+            if (rawInput.isEmpty()) {
+                Toast.makeText(this, R.string.toast_empty_input, Toast.LENGTH_SHORT).show()
+                return
+            }
+            beginImageGeneration(rawInput)
             return
         }
+
+        val effectiveDoc = currentDoc?.refitToContext(
+            LlamaEngine.getContextSize(applicationContext),
+            LlamaEngine.getMaxContextSize(applicationContext)
+        )
+        val defaultQuestion = getString(R.string.doc_default_question)
+        val userMsg = rawInput.ifEmpty { defaultQuestion }
+        val promptOverride = effectiveDoc?.let {
+            DocumentTextExtractor.buildPrompt(it, rawInput, defaultQuestion)
+        }
+
         // A changed memory budget is only consumed while loading the model, so
         // force one reload on the next request instead of reusing the old one.
         val budgetReload = LlamaEngine.consumeRuntimeReloadPending(applicationContext)
@@ -3124,7 +3374,8 @@ class MainActivity : AppCompatActivity() {
         val promptStaleForTool = appliedTool != null &&
             appliedTool != LlamaEngine.isImageToolEnabled(applicationContext)
         if (isModelReady && loadedModelId == selected.id && !budgetReload && !promptStaleForTool) {
-            sendPrompt(userMsg)
+            clearAttachedDocument()
+            sendPrompt(userMsg, attachedDoc = effectiveDoc, promptOverride = promptOverride)
             return
         }
         if (promptStaleForTool) {
@@ -3134,7 +3385,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        beginModelFlow(userMsg)
+        beginModelFlow(userMsg, attachedDoc = effectiveDoc)
     }
 
     /**
@@ -3142,7 +3393,11 @@ class MainActivity : AppCompatActivity() {
      * (download inline in the chat stream if not) and then load the model, all
      * without leaving the home screen and without any dialog.
      */
-    private fun beginModelFlow(userMsg: String, imageRequest: ImageRequest? = null) {
+    private fun beginModelFlow(
+        userMsg: String,
+        imageRequest: ImageRequest? = null,
+        attachedDoc: DocumentTextExtractor.ExtractedDocument? = null
+    ) {
         if (isInlineDownloading || isInlineModelLoad) {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
@@ -3154,7 +3409,9 @@ class MainActivity : AppCompatActivity() {
             CriticalLog.log("chat", "beginModelFlow ignored: a stream is already active")
             return
         }
+        clearAttachedDocument()
         pendingPrompt = userMsg
+        pendingDocument = attachedDoc
         pendingImageRequest = imageRequest
         pendingMediaUri = null
         etInput.text = null
@@ -3233,6 +3490,11 @@ class MainActivity : AppCompatActivity() {
         removeDownloadPrompt()
         pendingPrompt?.let { etInput.setText(it) }
         pendingPrompt = null
+        pendingDocument?.let { doc ->
+            attachedDocument = doc
+            renderAttachedDocumentChip(doc)
+        }
+        pendingDocument = null
         pendingImageRequest = null
         pendingMediaUri = null
         pendingImageQuestion = null
@@ -3318,6 +3580,11 @@ class MainActivity : AppCompatActivity() {
                             ).show()
                             pendingPrompt?.let { etInput.setText(it) }
                             pendingPrompt = null
+                            pendingDocument?.let { doc ->
+                                attachedDocument = doc
+                                renderAttachedDocumentChip(doc)
+                            }
+                            pendingDocument = null
                             pendingMediaUri = null
                             pendingImageQuestion = null
                             enableInput(true)
@@ -3342,12 +3609,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadModelThenSend(modelId: String? = null) {
         val pendingText = pendingPrompt
+        val pendingDoc = pendingDocument
         val imageModel = modelId?.let { ModelInfo.findModelFor(it, LlamaEngine.getActiveBackend()) }
             ?: LlamaEngine.getSelectedModel(applicationContext)
         if (imageModel.isImage && pendingText != null) {
             val request = pendingImageRequest
             pendingImageRequest = null
             pendingPrompt = null
+            pendingDocument = null
             beginImageGeneration(pendingText, request, imageModel)
             return
         }
@@ -3362,6 +3631,19 @@ class MainActivity : AppCompatActivity() {
 
         val ggufFile = File(LlamaEngine.modelPath(applicationContext))
         val mmprojFile = LlamaEngine.mmprojPath(applicationContext)?.let { File(it) }
+        val effectivePendingDoc = pendingDoc?.refitToContext(
+            LlamaEngine.getContextSize(applicationContext),
+            LlamaEngine.getMaxContextSize(applicationContext)
+        )
+        val pendingPromptOverride = if (pendingText != null && effectivePendingDoc != null) {
+            DocumentTextExtractor.buildPrompt(
+                effectivePendingDoc,
+                pendingText,
+                getString(R.string.doc_default_question)
+            )
+        } else {
+            null
+        }
 
         lifecycleScope.launch(Dispatchers.IO) {
             var placeholderId = -1L
@@ -3375,7 +3657,15 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     when {
                         pendingText != null -> {
-                            messages.add(ChatMessage.UserMessage(id = messageIdCounter++, text = pendingText))
+                            messages.add(
+                                ChatMessage.UserMessage(
+                                    id = messageIdCounter++,
+                                    text = pendingText,
+                                    documentName = effectivePendingDoc?.fileName,
+                                    documentMeta = effectivePendingDoc?.let { formatDocumentMeta(it) },
+                                    promptText = pendingPromptOverride
+                                )
+                            )
                         }
                         mediaUri != null && preparedImage != null -> {
                             imageMessageId = addImageUserMessage(mediaUri, preparedImage)
@@ -3427,12 +3717,18 @@ class MainActivity : AppCompatActivity() {
                     loadedModelId = LlamaEngine.getSelectedModel(applicationContext).id
                     updateUIForModelType()
                     pendingPrompt = null
+                    pendingDocument = null
                     enableInput(true)
                     if (mediaUri != null && preparedImage != null) {
                         pendingMediaUri = null
                         handleSelectedImage(mediaUri, preparedImage, imageMessageId)
                     } else if (pendingText != null) {
-                        sendPrompt(pendingText, userMessageAlreadyAdded = true)
+                        sendPrompt(
+                            pendingText,
+                            userMessageAlreadyAdded = true,
+                            attachedDoc = effectivePendingDoc,
+                            promptOverride = pendingPromptOverride
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -3447,6 +3743,11 @@ class MainActivity : AppCompatActivity() {
                     isModelReady = false
                     pendingPrompt?.let { etInput.setText(it) }
                     pendingPrompt = null
+                    pendingDocument?.let { doc ->
+                        attachedDocument = doc
+                        renderAttachedDocumentChip(doc)
+                    }
+                    pendingDocument = null
                     pendingMediaUri = null
                     pendingImageQuestion = null
                     enableInput(true)
@@ -3491,7 +3792,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendPrompt(userMsg: String, userMessageAlreadyAdded: Boolean = false) {
+    private fun sendPrompt(
+        userMsg: String,
+        userMessageAlreadyAdded: Boolean = false,
+        attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
+        promptOverride: String? = null
+    ) {
         autoFollowStreaming = true
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -3508,7 +3814,10 @@ class MainActivity : AppCompatActivity() {
                 id = msgId,
                 text = userMsg,
                 imageBitmap = null,
-                imageInfo = null
+                imageInfo = null,
+                documentName = attachedDoc?.fileName,
+                documentMeta = attachedDoc?.let { formatDocumentMeta(it) },
+                promptText = promptOverride
             )
             messages.add(userMessage)
             chatAdapter.submitList(messages.toList()) {
@@ -3578,7 +3887,7 @@ class MainActivity : AppCompatActivity() {
                     chatAdapter.updatePrefillStatus(aiMsgId, label)
                 }
             }
-            engine.sendUserPrompt(userMsg)
+            engine.sendUserPrompt(promptOverride ?: userMsg)
                 .onCompletion { cause ->
                     prefillStatusJob.cancel()
                     withContext(NonCancellable) {
