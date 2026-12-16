@@ -312,6 +312,15 @@
     <string name="eta_hours_minutes">%1$dh %2$dm</string>
     <string name="eta_minutes_seconds">%1$dm %2$ds</string>
     <string name="eta_seconds">%1$ds</string>
+    <string name="runtime_logs_title">Runtime logs</string>
+    <string name="runtime_logs_description">View recent model load, NPU backend, KV snapshot, memory pressure, and Local API logs (API keys automatically redacted) for troubleshooting.</string>
+    <string name="runtime_logs_view">View Runtime Logs</string>
+    <string name="runtime_logs_loading">Loading runtime logs…</string>
+    <string name="runtime_logs_refresh">Refresh</string>
+    <string name="runtime_logs_copy">Copy logs</string>
+    <string name="runtime_logs_copied">Runtime logs copied</string>
+    <string name="runtime_logs_close">Close</string>
+
     <string name="debug_logs_title">Debug logs</string>
     <string name="debug_logs_toggle">Enable debug logging</string>
     <string name="debug_logs_description">Debug builds only. When enabled, app logs and the most recent abnormal-exit report are kept across restarts (up to about 512 KB). Off by default.</string>

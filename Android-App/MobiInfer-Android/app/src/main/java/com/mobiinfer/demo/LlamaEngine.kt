@@ -1670,6 +1670,7 @@ class LlamaEngine private constructor(
     private external fun nativeClearKvSnapshots(): Boolean
 
     fun setKvSnapshotEnabledLive(enabled: Boolean) {
+        RuntimeLogBuffer.log("kv-snapshot", "Enabled=$enabled")
         if (!nativeLoaded) return
         runCatching {
             nativeConfigureKvSnapshots(
@@ -1703,7 +1704,10 @@ class LlamaEngine private constructor(
     fun clearKvSnapshots(): Boolean {
         if (nativeLoaded) {
             val cleared = runCatching { nativeClearKvSnapshots() }.getOrDefault(false)
-            if (cleared) return true
+            if (cleared) {
+                RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (native)")
+                return true
+            }
         }
         val dir = File(context.filesDir, "kv_snapshots")
         if (!dir.exists()) return true
@@ -1713,6 +1717,7 @@ class LlamaEngine private constructor(
                     child.delete()
                 }
             }
+            RuntimeLogBuffer.log("kv-snapshot", "Cleared snapshots (fallback)")
             true
         }.getOrDefault(false)
     }
@@ -1768,6 +1773,7 @@ class LlamaEngine private constructor(
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
                 Log.i(TAG, "Probed runtime backend: $probedBackend ($probedDesc)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($probedDesc)")
                 DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$probedDesc")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
@@ -1778,6 +1784,7 @@ class LlamaEngine private constructor(
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
             } catch (e: LinkageError) {
                 Log.e(TAG, "Native library is incompatible with this device", e)
+                RuntimeLogBuffer.log("backend", "Native init LinkageError: ${e.message}")
                 CriticalLog.log("llama", "native init LinkageError: ${e.message}")
                 val wrapped = RuntimeException("无法加载本地推理库，请检查安装包与设备兼容性。", e)
                 backendInitError = wrapped
@@ -1786,6 +1793,7 @@ class LlamaEngine private constructor(
                 _state.value = LlamaState.Error(wrapped)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load native library", e)
+                RuntimeLogBuffer.log("backend", "Native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 CriticalLog.log("llama", "native init failed: ${e.javaClass.simpleName}: ${e.message}")
                 backendInitError = e
                 _activeBackend.value = RuntimeBackend.CPU
@@ -1855,6 +1863,10 @@ class LlamaEngine private constructor(
                 }
                 val elasticEnabled = isElasticResizeEnabled(context)
                 val requestedContextSize = getContextSize(context)
+                RuntimeLogBuffer.log(
+                    "model",
+                    "Loading ${modelInfo.id} (ctx=$requestedContextSize, budget=${getMemoryBudgetMb(context)}MB, elastic=$elasticEnabled)"
+                )
                 loadedElasticResize = elasticEnabled
                 loadedContextSize = requestedContextSize
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
@@ -1921,6 +1933,10 @@ class LlamaEngine private constructor(
                 loadedBackendDescription = actualDesc
                 if (actualBackend.isHexagonNpu) _htpLoadRejected.value = false
                 Log.i(TAG, "Model loaded on $actualBackend ($actualDesc)!")
+                RuntimeLogBuffer.log(
+                    "model",
+                    "Ready: ${modelInfo.id} on $actualBackend ($actualDesc), ctx=$loadedContextSize, kv_paged=$loadedKvPaged"
+                )
                 CriticalLog.log("llama", "model ready: ${modelInfo.id} ($actualBackend)")
                 DebugLogBridge.dump(
                     "backend",
@@ -1935,6 +1951,7 @@ class LlamaEngine private constructor(
                 attachPressureOwner()
             } catch (e: Exception) {
                 Log.e(TAG, (e.message ?: "Error loading model") + "\n" + pathToModel, e)
+                RuntimeLogBuffer.log("model", "Load failed (${modelInfo.id}): ${e.message}")
                 CriticalLog.log("llama", "loadModel failed (${modelInfo.id}): ${e.message}")
                 detachPressureOwner()
                 if (e !is NativeCallTimeoutException && nativeLoaded) {
@@ -2438,10 +2455,15 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = trimmedKey
                 _localApiBindHost.value = bindHost
                 _localApiPort.value = boundPort
+                RuntimeLogBuffer.log(
+                    "local-api",
+                    "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+                )
             } else {
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
             }
             boundPort
         }
@@ -2461,10 +2483,15 @@ class LlamaEngine private constructor(
             if (boundPort > 0) {
                 _localApiBindHost.value = bindHost
                 _localApiPort.value = boundPort
+                RuntimeLogBuffer.log(
+                    "local-api",
+                    "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${activeLocalApiKey.isNotEmpty()})"
+                )
             } else {
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$currentPort (code=$boundPort)")
             }
             boundPort
         }
@@ -2498,12 +2525,16 @@ class LlamaEngine private constructor(
     }
 
     suspend fun stopLocalApi() = withContext(NonCancellable + llamaDispatcher) {
+        val wasRunning = _localApiPort.value > 0
         if (nativeLoaded && !_nativeCallTimedOut) {
             stopLocalApiNative()
         }
         activeLocalApiKey = ""
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         _localApiPort.value = 0
+        if (wasRunning) {
+            RuntimeLogBuffer.log("local-api", "Stopped")
+        }
     }
 
     /**
@@ -2546,6 +2577,7 @@ class LlamaEngine private constructor(
             loadedBackend = null
             loadedBackendDescription = ""
             _state.value = LlamaState.Initialized
+            RuntimeLogBuffer.log("model", "Unloaded model")
             Log.i(TAG, "Model unloaded")
         }
     }

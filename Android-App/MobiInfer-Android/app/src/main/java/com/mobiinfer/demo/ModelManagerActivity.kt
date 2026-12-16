@@ -2,11 +2,13 @@ package com.mobiinfer.demo
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.widget.EditText
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -139,6 +141,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupContextSize()
         setupKvSnapshots()
         setupImageParameters()
+        setupRuntimeLogs()
         setupDebugLogs()
 
         val probed = LlamaEngine.isBackendProbed()
@@ -185,6 +188,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         findViewById<View>(R.id.local_api_action).setOnClickListener { toggleLocalApi() }
+        findViewById<View>(R.id.local_api_view_logs).setOnClickListener { showRuntimeLogViewerDialog() }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -502,6 +506,86 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun setupRuntimeLogs() {
+        findViewById<MaterialButton>(R.id.btn_view_runtime_logs).setOnClickListener {
+            showRuntimeLogViewerDialog()
+        }
+    }
+
+    private fun showRuntimeLogViewerDialog() {
+        if (isDestroyed || isFinishing) return
+        val dp = resources.displayMetrics.density
+        val padH = (16 * dp).roundToInt()
+        val padV = (12 * dp).roundToInt()
+
+        val tvLogs = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+            setText(R.string.runtime_logs_loading)
+            setPaddingRelative(padH, padV, padH, padV)
+        }
+        val scrollView = ScrollView(this).apply {
+            addView(tvLogs)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.runtime_logs_title)
+            .setView(scrollView)
+            .setPositiveButton(R.string.runtime_logs_copy, null)
+            .setNeutralButton(R.string.runtime_logs_refresh, null)
+            .setNegativeButton(R.string.runtime_logs_close, null)
+            .create()
+
+        var latestSnapshot: String? = null
+        var loadJob: Job? = null
+
+        fun reloadLogs() {
+            loadJob?.cancel()
+            latestSnapshot = null
+            tvLogs.setText(R.string.runtime_logs_loading)
+            val backendDesc = LlamaEngine.getLoadedBackendDescription()
+                .ifBlank { LlamaEngine.getActiveBackendDescription() }
+                .ifBlank { LlamaEngine.getActiveBackend().name }
+            val modelId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(this).id
+            val apiInfo = if (localApiPort > 0) "$localApiBindHost:$localApiPort" else "stopped"
+            val header = "device=${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})\n" +
+                "backend=$backendDesc | model=$modelId | local_api=$apiInfo"
+            loadJob = lifecycleScope.launch {
+                val snapshot = withContext(Dispatchers.IO) {
+                    RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = header)
+                }
+                if (isDestroyed || isFinishing || !dialog.isShowing) return@launch
+                latestSnapshot = snapshot
+                tvLogs.text = snapshot
+                scrollView.post {
+                    if (!isDestroyed && !isFinishing && dialog.isShowing) {
+                        scrollView.fullScroll(View.FOCUS_DOWN)
+                    }
+                }
+            }
+        }
+
+        dialog.setOnDismissListener {
+            loadJob?.cancel()
+            loadJob = null
+        }
+
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            reloadLogs()
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val content = latestSnapshot ?: return@setOnClickListener
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("MobiInfer Runtime Logs", content))
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, R.string.runtime_logs_copied, Toast.LENGTH_SHORT).show()
+            }
+        }
+        reloadLogs()
     }
 
     private fun setupDebugLogs() {
