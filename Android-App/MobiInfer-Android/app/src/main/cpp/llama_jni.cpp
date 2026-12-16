@@ -31,7 +31,7 @@
 #include "q4-trace.h"
 #include "q4-diag.h"
 #include "moe_runtime.h"
-#include "minicpm47_memory.h"
+#include "moe_memory.h"
 #include "jni_utf8.h"
 
 template<class T>

@@ -2,7 +2,7 @@
 #include "llama-moe-prefill-io.h"
 #include "llama-moe-shared-pf-pool.h"
 #include "llama-moe-slot-manager.h"
-#include "minicpm47_memory.h"
+#include "moe_memory.h"
 
 #include <cstdio>
 #include <cstdlib>

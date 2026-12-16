@@ -25,6 +25,8 @@ object ModelPrefsStore {
     const val KEY_DEFAULT_MODEL_APPLIED = "default_model_applied_id"
     const val KEY_IMAGE_MAX_SLICE = "image_max_slice_nums"
     const val KEY_IMAGE_SCALE_FACTOR = "image_scale_factor"
+    // Persisted SharedPreferences keys intentionally keep their legacy "minicpm47_*"
+    // prefix so upgrading users never lose their saved memory budget setting.
     const val KEY_MEMORY_BUDGET_MB = "minicpm47_memory_budget_v3_mb"
     const val KEY_MEMORY_BUDGET_V2_MB = "minicpm47_memory_budget_v2_mb"
     const val KEY_RUNTIME_RELOAD = "minicpm47_memory_budget_reload_pending"

@@ -53,10 +53,10 @@ endif()
 
 add_subdirectory(${LLAMA_SRC} ${CMAKE_BINARY_DIR}/build-llama)
 
-# Reuse the exact CLI inference core for MiniCPM 4.7 speculative decoding.
+# Reuse the exact CLI inference core for MoE speculative decoding.
 # Reuse the HTTP routes for the app's optional loopback API, without web UI assets.
 set(SERVER_CORE ${LLAMA_SRC}/tools/server)
-add_library(minicpm47_core STATIC
+add_library(moe_server_core STATIC
         ${SERVER_CORE}/server-chat.cpp
         ${SERVER_CORE}/server-task.cpp
         ${SERVER_CORE}/server-queue.cpp
@@ -64,12 +64,12 @@ add_library(minicpm47_core STATIC
         ${SERVER_CORE}/server-context.cpp
         ${SERVER_CORE}/server-http.cpp
         ${SERVER_CORE}/q4-rs-probe.cpp)
-target_compile_definitions(minicpm47_core PRIVATE LLAMA_HTTP_NO_UI)
-set_target_properties(minicpm47_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(minicpm47_core PUBLIC ${SERVER_CORE}
+target_compile_definitions(moe_server_core PRIVATE LLAMA_HTTP_NO_UI)
+set_target_properties(moe_server_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(moe_server_core PUBLIC ${SERVER_CORE}
         PRIVATE ${LLAMA_SRC} ${LLAMA_SRC}/vendor ${LLAMA_SRC}/common
         ${LLAMA_SRC}/tools/omni ${LLAMA_SRC}/tools/omni/voxcpm2)
-target_link_libraries(minicpm47_core PRIVATE llama-common omni mtmd voxcpm2_runtime cpp-httplib)
+target_link_libraries(moe_server_core PRIVATE llama-common omni mtmd voxcpm2_runtime cpp-httplib)
 
 if(NOT DEFINED LLAMA_INSTALL_VERSION)
     set(LLAMA_INSTALL_VERSION "0.0.0")
@@ -102,7 +102,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
         llama
-        minicpm47_core
+        moe_server_core
         llama-common
         mtmd
         voxcpm2_runtime
