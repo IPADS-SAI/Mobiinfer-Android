@@ -2097,11 +2097,11 @@ void llama_moe_slot_runtime::prefetch_first_layer(int n_rows) {
         pimpl->pf_prof.reset_chunk();
         pimpl->pf_prof.chunk_reset_by_l0 = true;
     }
-    // On Turn 2+ (after Decode freed pf_delta_owned), kick async delta prealloc BEFORE
-    // submitting Layer 0 so Bank 1 ION mapping overlaps Layer 0 UFS I/O even if the
-    // prefill worker allocates a Bank 0 chunk and sets pf_delta_in_use immediately.
+    // On Turn 2+ (after Decode freed pf_delta_owned) or after a partial cancel
+    // (e.g. progressive_boot_step joined prealloc after >=1 chunk landed), kick
+    // async delta prealloc BEFORE submitting Layer 0 so missing chunks top up
+    // incrementally in parallel with Layer 0 UFS I/O (no-op when already full).
     if (pimpl->pf_delta_pool_active && pimpl->env.prefill_delta_prealloc &&
-        !pimpl->pf_delta_in_use.load(std::memory_order_acquire) &&
         !pimpl->pf_delta_prealloc_active.load(std::memory_order_acquire)) {
         pimpl->prealloc_pf_delta_pool_async();
     }

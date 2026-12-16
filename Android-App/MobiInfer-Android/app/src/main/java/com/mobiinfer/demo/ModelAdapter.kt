@@ -42,6 +42,7 @@ class ModelAdapter(
         val tvState: TextView = itemView.findViewById(R.id.tv_model_state)
         val ivSelected: ImageView = itemView.findViewById(R.id.iv_selected)
         val tvRunning: TextView = itemView.findViewById(R.id.tv_running)
+        val tvSize: TextView = itemView.findViewById(R.id.tv_model_size)
         val progress: LinearProgressIndicator = itemView.findViewById(R.id.progress_model)
         val btnDownload: MaterialButton = itemView.findViewById(R.id.btn_model_download)
         val btnPause: MaterialButton = itemView.findViewById(R.id.btn_model_pause)
@@ -71,6 +72,13 @@ class ModelAdapter(
             if (isSelected) R.drawable.ic_radio_on else R.drawable.ic_radio_off
         )
         holder.tvRunning.visibility = if (ui.running) View.VISIBLE else View.GONE
+        val sizeLabel = ModelInfo.formatApproxStorageSize(model.installedBytes)
+        if (sizeLabel != null) {
+            holder.tvSize.text = sizeLabel
+            holder.tvSize.visibility = View.VISIBLE
+        } else {
+            holder.tvSize.visibility = View.GONE
+        }
 
         val showProgress = ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED
         holder.progress.visibility = if (showProgress) View.VISIBLE else View.GONE

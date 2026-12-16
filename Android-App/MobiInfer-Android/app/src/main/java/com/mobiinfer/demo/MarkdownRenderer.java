@@ -28,7 +28,7 @@ public final class MarkdownRenderer {
     /** Full Markdown renderer with native table formatting for completed messages. */
     public static Markwon create(Context context) {
         float density = context.getResources().getDisplayMetrics().density;
-        int cellPadding = Math.round(6f * density);
+        int cellPadding = Math.round(4f * density);
         int borderWidth = Math.max(1, Math.round(density));
         TableTheme tableTheme = TableTheme.buildWithDefaults(context)
                 .tableCellPadding(cellPadding)

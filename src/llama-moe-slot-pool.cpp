@@ -3503,9 +3503,12 @@ void llama_moe_slot_runtime::impl::init_shared_pf_routes() {
 
 
 void llama_moe_slot_runtime::impl::release_pf_delta_pool() {
-    // Always cancel & join any in-flight async delta prealloc BEFORE checking
-    // pf_delta_in_use so a preallocating thread cannot race teardown or leak
-    // chunks into Decode after an early return.
+    // Signal async prealloc cancel first, drain any in-flight prefill workers
+    // that may be writing into delta chunks, then join the prealloc thread
+    // BEFORE checking pf_delta_in_use so neither worker can race teardown or
+    // leak chunks into Decode after an early return.
+    pf_delta_prealloc_cancel.store(true, std::memory_order_release);
+    drain_prefill_workers(true);
     join_pf_delta_prealloc(/*cancel=*/true);
     if (!pf_delta_pool_active) {
         return;
@@ -3861,6 +3864,24 @@ void llama_moe_slot_runtime::impl::prealloc_pf_delta_pool_async() {
         }
     }
     if (!any_needed) {
+        return;
+    }
+
+    const int n_banks = std::min<int>(2, std::max<int>(1, model.moe_prefill_banks()));
+    bool any_deficit = false;
+    {
+        std::lock_guard<std::mutex> dlock(pf_delta_mutex);
+        for (int bank_id = 0; bank_id < n_banks && !any_deficit; ++bank_id) {
+            for (size_t dgid = 0; dgid < target_chunks_by_group.size(); ++dgid) {
+                const int32_t have = (int32_t) pf_delta_groups[dgid].ledgers[(size_t) bank_id].chunks.size();
+                if (llama_moe::pf_delta_prealloc_deficit(have, target_chunks_by_group[dgid]) > 0) {
+                    any_deficit = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!any_deficit) {
         return;
     }
 

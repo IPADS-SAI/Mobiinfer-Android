@@ -314,7 +314,6 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
-            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -330,7 +329,6 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
-            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km"
@@ -352,7 +350,6 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
-            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -478,9 +475,9 @@ data class ModelInfo(
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc"
             ),
-            // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + P2_CROWN
-            // DFlash2 Q4_0 draft + vision mmproj in bundle, ~32.8 GB; saturates
-            // LPDDR5X bandwidth on 16 GB+ Snapdragon devices).
+            // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0
+            // draft, text-only in App, ~32.8 GB; saturates LPDDR5X bandwidth on
+            // 16 GB+ Snapdragon devices).
             ModelInfo(
                 id = "qwen4-35b-a3b-q40",
                 displayName = "Qwen4-35B-A3B (Q4_0, NPU)",
@@ -495,24 +492,6 @@ data class ModelInfo(
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937"
-            ),
-            // Qwen4-35B-A3B Q4_K high-precision tier (imatrix Q4_K 40-layer Hexagon
-            // experts + DFlash2 m2v15 Q4_0 draft, ~34.7 GB; recommended for 16 GB+
-            // RAM Snapdragon devices).
-            ModelInfo(
-                id = "qwen4-35b-a3b-q4k",
-                displayName = "Qwen4-35B-A3B (Q4_K, NPU)",
-                descriptionResName = "model_desc_qwen4_q4k",
-                ggufFileName = "models/qwen4-les-hexagon.gguf",
-                msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4k",
-                bundleManifestFile = "SHA256SUMS",
-                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
-                draftSha256 = "01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d",
-                draftOptionalForInference = true,
-                totalBytes = 34_737_929_722L,
-                expertsDirectory = "experts-htp-tiled",
-                expertsLayerCount = 40,
-                expertsManifestSha256 = "89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92"
             ),
             // Full Q2_K expert pack uploaded by this project. Text-only bundle:
             // experts/ + dense/ + SHA256SUMS from fengerhu1/MiniCPM-V-4.7-35B-A3B-gguf-hexagon-q2k.
@@ -748,6 +727,21 @@ data class ModelInfo(
             val raw = AVAILABLE_MODELS.firstOrNull { it.id == modelId } ?: return null
             if (!raw.isSupportedOn(backend)) return null
             return raw.resolvedForBackend(backend)
+        }
+
+        /**
+         * Formats an approximate on-disk storage footprint in decimal GB/MB
+         * (matching bundle totals in [AVAILABLE_MODELS], e.g. "~25.0 GB" or "~850 MB").
+         * Returns null when [bytes] is non-positive.
+         */
+        fun formatApproxStorageSize(bytes: Long): String? {
+            if (bytes <= 0L) return null
+            return if (bytes >= 1_000_000_000L) {
+                String.format(java.util.Locale.US, "~%.1f GB", bytes / 1_000_000_000.0)
+            } else {
+                val mb = ((bytes + 500_000L) / 1_000_000L).coerceAtLeast(1L)
+                "~$mb MB"
+            }
         }
     }
 }

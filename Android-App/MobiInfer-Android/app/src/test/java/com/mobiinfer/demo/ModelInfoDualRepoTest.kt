@@ -18,7 +18,7 @@ class ModelInfoDualRepoTest {
         val legacyDraft = root.resolve("models/Qwen3.5-35B-A3B-DFlash-Q8_0.gguf")
         legacyDraft.parentFile?.mkdirs()
         legacyDraft.writeText("legacy draft")
-        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-q4k")) {
+        for (id in listOf("sage-a1.5", "qwen35-35b-a3b", "qwen35-35b-a3b-q2k", "qwen35-35b-a3b-q3km", "qwen4-35b-a3b", "qwen4-35b-a3b-q40")) {
             val model = requireNotNull(ModelInfo.findModelFor(id, RuntimeBackend.NPU_HEXAGON))
             assertFalse(root.resolve(requireNotNull(model.draftFileName)).exists())
             assertNull(model.missingRequiredDraftFile(root))
@@ -68,28 +68,11 @@ class ModelInfoDualRepoTest {
         assertTrue(q40.supportsUltraLongContext)
         assertTrue(q40.supportsThinking)
 
-        val q4k = requireNotNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
-        assertEquals("Qwen4-35B-A3B (Q4_K, NPU)", q4k.displayName)
-        assertEquals("model_desc_qwen4_q4k", q4k.descriptionResName)
-        assertEquals("models/qwen4-les-hexagon.gguf", q4k.ggufFileName)
-        assertEquals("fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4k", q4k.msRepo)
-        assertEquals("SHA256SUMS", q4k.bundleManifestFile)
-        assertEquals("models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf", q4k.draftFileName)
-        assertEquals("01c0d9fec79f6fb0962881ec125167c88c07a731c398ee96e1029b339602051d", q4k.draftSha256)
-        assertTrue(q4k.draftOptionalForInference)
-        assertEquals(34_737_929_722L, q4k.totalBytes)
-        assertEquals("experts-htp-tiled", q4k.expertsDirectory)
-        assertEquals(40, q4k.expertsLayerCount)
-        assertEquals("89050ff8e2592a9d1af1d005e358431090e813e2e6f0000a451db1e6a7058f92", q4k.expertsManifestSha256)
-        assertEquals("qwen4-35b-a3b-q4k", q4k.effectiveDirName)
-        assertNull(q4k.mmprojFileName)
-        assertTrue(q4k.isTextOnly)
-        assertTrue(q4k.isHybridGdn)
-        assertTrue(q4k.supportsUltraLongContext)
-        assertTrue(q4k.supportsThinking)
+        // Retired Q4_K tier (replaced by Q4_0) returns null so upgrading users fall back to default.
+        assertNull(ModelInfo.findModelFor("qwen4-35b-a3b-q4k", RuntimeBackend.NPU_HEXAGON))
 
         val npuIds = ModelInfo.availableModelsFor(RuntimeBackend.NPU_HEXAGON).map { it.id }
-        assertEquals(listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40", "qwen4-35b-a3b-q4k"), npuIds.take(4))
+        assertEquals(listOf("qwen4-35b-a3b-q2k", "qwen4-35b-a3b", "qwen4-35b-a3b-q40"), npuIds.take(3))
     }
 
     @Test
@@ -148,5 +131,27 @@ class ModelInfoDualRepoTest {
         assertEquals(RuntimeBackend.CPU, RuntimeBackend.fromNativeCode("CPU"))
         assertEquals(RuntimeBackend.CPU, RuntimeBackend.fromNativeCode(null))
         assertEquals(RuntimeBackend.CPU, RuntimeBackend.fromNativeCode("unknown"))
+    }
+
+    @Test
+    fun everyModelExposesPositiveStorageSizeAndFormatsCleanly() {
+        assertNull(ModelInfo.formatApproxStorageSize(0L))
+        assertNull(ModelInfo.formatApproxStorageSize(-1L))
+        assertEquals("~1 MB", ModelInfo.formatApproxStorageSize(100_000L))
+        assertEquals("~850 MB", ModelInfo.formatApproxStorageSize(850_000_000L))
+        assertEquals("~3.3 GB", ModelInfo.formatApproxStorageSize(3_333_461_920L))
+        assertEquals("~25.0 GB", ModelInfo.formatApproxStorageSize(25_015_114_132L))
+        assertEquals("~32.8 GB", ModelInfo.formatApproxStorageSize(32_755_528_959L))
+
+        for (model in ModelInfo.AVAILABLE_MODELS) {
+            assertTrue("${model.id} must declare installedBytes > 0", model.installedBytes > 0L)
+            assertNotNull("${model.id} must format storage size", ModelInfo.formatApproxStorageSize(model.installedBytes))
+        }
+        for (backend in RuntimeBackend.values()) {
+            for (model in ModelInfo.availableModelsFor(backend)) {
+                assertTrue("${model.id} ($backend) must declare installedBytes > 0", model.installedBytes > 0L)
+                assertNotNull("${model.id} ($backend) must format storage size", ModelInfo.formatApproxStorageSize(model.installedBytes))
+            }
+        }
     }
 }
