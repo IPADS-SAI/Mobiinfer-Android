@@ -53,7 +53,8 @@ static volatile exp2_batch_fn g_fn_4x  = hvx_exp2_f16_batch_4x;
 static volatile exp2_batch_fn g_fn_sig = hvx_sigmoid_f16_batch;
 
 // Sweep all normal fp16 values in [-24.0, +14.0] plus edge cases (-65504, -30, -0.0, +0.0).
-#define MAX_VECS 512
+// 39,172 finite inputs fit in 613 vectors -> 640 covers the full range without truncation.
+#define MAX_VECS 640
 static __fp16 g_in[MAX_VECS * 64]   __attribute__((aligned(128)));
 static __fp16 g_out1[MAX_VECS * 64] __attribute__((aligned(128)));
 static __fp16 g_out4[MAX_VECS * 64] __attribute__((aligned(128)));

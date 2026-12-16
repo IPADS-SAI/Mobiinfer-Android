@@ -344,6 +344,7 @@ static int run_case(
 
     int   m_diffs = 0;
     int   d_diffs = 0;
+    int   l_bad   = 0;
     float max_l   = 0.0f;
     for (uint32_t j = 0; j < n_rows_g; ++j) {
         uint32_t ma, mb;
@@ -351,6 +352,10 @@ static int run_case(
         memcpy(&mb, &m_opt[j], 4);
         if (ma != mb) {
             m_diffs++;
+        }
+        if (isnan(l_opt[j]) || isinf(l_opt[j]) || isnan(l_ref[j]) || isinf(l_ref[j])) {
+            l_bad++;
+            continue;
         }
         float ld = fabsf(l_ref[j] - l_opt[j]);
         if (ld > max_l) {
@@ -364,15 +369,15 @@ static int run_case(
     }
 
     if (measure_cycles) {
-        printf("  %-20s | ref=%6llu opt=%6llu (%.2fx) | p=%d m=%d d=%d max_l=%.2e\n",
+        printf("  %-20s | ref=%6llu opt=%6llu (%.2fx) | p=%d m=%d d=%d l_bad=%d max_l=%.2e\n",
                name, (unsigned long long) (t1 - t0), (unsigned long long) (t3 - t2),
-               (double) (t1 - t0) / (double) (t3 - t2), p_diffs, m_diffs, d_diffs, max_l);
+               (double) (t1 - t0) / (double) (t3 - t2), p_diffs, m_diffs, d_diffs, l_bad, max_l);
     } else {
-        printf("  %-20s | parity | p=%d m=%d d=%d max_l=%.2e\n",
-               name, p_diffs, m_diffs, d_diffs, max_l);
+        printf("  %-20s | parity | p=%d m=%d d=%d l_bad=%d max_l=%.2e\n",
+               name, p_diffs, m_diffs, d_diffs, l_bad, max_l);
     }
 
-    return (p_diffs == 0 && m_diffs == 0 && d_diffs == 0 && max_l == 0.0f) ? 0 : 1;
+    return (p_diffs == 0 && m_diffs == 0 && d_diffs == 0 && l_bad == 0 && max_l == 0.0f) ? 0 : 1;
 }
 
 int main(void) {
@@ -612,7 +617,7 @@ int main(void) {
         hvx_copy_128(ddr_d4ref, d4_ref,  d4_elems * 2);
         hvx_copy_128(ddr_d4opt, d4_opt,  d4_elems * 2);
 
-        int p4_diffs = 0, m4_diffs = 0, d4_diffs = 0;
+        int p4_diffs = 0, m4_diffs = 0, d4_diffs = 0, l4_bad = 0;
         float max_l4 = 0.0f;
         for (size_t idx = 0; idx < p4_elems; ++idx) {
             if (ddr_pref[idx] != ddr_popt[idx]) p4_diffs++;
@@ -621,15 +626,19 @@ int main(void) {
             uint32_t ma, mb;
             memcpy(&ma, &m4_ref[j], 4); memcpy(&mb, &m4_opt[j], 4);
             if (ma != mb) m4_diffs++;
+            if (isnan(l4_opt[j]) || isinf(l4_opt[j]) || isnan(l4_ref[j]) || isinf(l4_ref[j])) {
+                l4_bad++;
+                continue;
+            }
             float ld = fabsf(l4_ref[j] - l4_opt[j]);
             if (ld > max_l4) max_l4 = ld;
         }
         for (size_t idx = 0; idx < d4_elems; ++idx) {
             if (ddr_d4ref[idx] != ddr_d4opt[idx]) d4_diffs++;
         }
-        printf("  %-20s | parity | p=%d m=%d d=%d max_l=%.2e\n",
-               "mt4_r256_g8_192", p4_diffs, m4_diffs, d4_diffs, max_l4);
-        if (p4_diffs != 0 || m4_diffs != 0 || d4_diffs != 0 || max_l4 != 0.0f) {
+        printf("  %-20s | parity | p=%d m=%d d=%d l_bad=%d max_l=%.2e\n",
+               "mt4_r256_g8_192", p4_diffs, m4_diffs, d4_diffs, l4_bad, max_l4);
+        if (p4_diffs != 0 || m4_diffs != 0 || d4_diffs != 0 || l4_bad != 0 || max_l4 != 0.0f) {
             fails++;
         }
     }
@@ -654,8 +663,306 @@ int main(void) {
         fails += run_case("nonassoc_f16_rnd", &a, 8, 64, 832, 832, true, true, true, false);
     }
 
+    // 13. Pair-parallel multi-thread masked softmax (0-ULP parity across n_rows_g=128/192/70/67)
+    {
+        static HVX_Vector pair_rowmax[HTP_MAX_NHVX][3] __attribute__((aligned(128)));
+        static HVX_Vector pair_rowsum[HTP_MAX_NHVX][3] __attribute__((aligned(128)));
+        static uint16_t   ddr_pmask[192 * 256]         __attribute__((aligned(128)));
+        static uint16_t   ddr_pdref[6 * 1024]          __attribute__((aligned(128)));
+        static uint16_t   ddr_pdopt[6 * 1024]          __attribute__((aligned(128)));
+        static float      pm_ref[192], pl_ref[192], pm_opt[192], pl_opt[192];
+
+        const struct {
+            const char * name;
+            uint32_t     G;
+            uint32_t     n_rows_g;
+            uint32_t     kv_rows;
+            uint32_t     n_use;
+        } pcases[] = {
+            { "pair_r128_g8_192", 8, 128, 192, HTP_MAX_NHVX },
+            { "pair_r192_g8_192", 8, 192, 192, HTP_MAX_NHVX },
+            { "pair_r70_g1_170",  1,  70, 170, HTP_MAX_NHVX },
+            { "pair_r67_g1_170",  1,  67, 170, HTP_MAX_NHVX },
+        };
+
+        for (size_t ci = 0; ci < sizeof(pcases) / sizeof(pcases[0]); ++ci) {
+            const uint32_t G_c         = pcases[ci].G;
+            const uint32_t n_rows_g_c  = pcases[ci].n_rows_g;
+            const uint32_t kv_rows_c   = pcases[ci].kv_rows;
+            const uint32_t n_use_c     = pcases[ci].n_use;
+            const uint32_t Bc_c        = 192;
+            const uint32_t n_row_tiles = (uint32_t) (hex_align_up(n_rows_g_c, 32) / 32);
+            const size_t   n_rvec      = hmx_ceil_div(n_rows_g_c, 64);
+
+            // Mix all-(-inf), block-4 QSA sparse, and all-zero rows across queries
+            for (uint32_t q = 0; q < 192; ++q) {
+                for (uint32_t c = 0; c < 256; ++c) {
+                    if (c >= kv_rows_c) {
+                        ddr_pmask[q * 256 + c] = 0xfc00u;
+                    } else if ((q % 5u) == 0u) {
+                        ddr_pmask[q * 256 + c] = 0xfc00u; // all -inf row
+                    } else if ((q % 5u) == 1u) {
+                        ddr_pmask[q * 256 + c] = 0x0000u; // all zero row
+                    } else {
+                        const uint32_t blk4 = c >> 2;
+                        ddr_pmask[q * 256 + c] = (((q + blk4) % 7u) == 0u) ? 0x0000u : 0xfc00u;
+                    }
+                }
+            }
+            hvx_copy_128(a.mask_vtcm, ddr_pmask, sizeof(ddr_pmask));
+
+            struct hmx_fa_context fp;
+            memset(&fp, 0, sizeof(fp));
+            fp.G               = G_c;
+            fp.div_G           = init_fastdiv_values(G_c);
+            fp.n_hvx           = n_use_c;
+            fp.mask_broadcast  = true;
+            fp.row_buf_stride  = 4;
+            fp.vtcm_s_tiles[0] = a.s_tiles;
+            fp.vtcm_m_vec      = a.m_vec;
+            fp.vtcm_l_vec      = a.l_vec;
+            fp.vtcm_row_bufs   = (HVX_Vector *) (V + 0x0B0000); // enough for up to 8 threads * 2 * 4 = 8 KiB
+            fp.ddr_sfm_rowmax  = pair_rowmax;
+            fp.ddr_sfm_rowsum  = pair_rowsum;
+
+            struct htp_tensor mtp;
+            memset(&mtp, 0, sizeof(mtp));
+
+            fa_softmax_args_t sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.factx                = &fp;
+            sp.buf_idx              = 0;
+            sp.kv_rows              = kv_rows_c;
+            sp.n_rows_g             = n_rows_g_c;
+            sp.n_col_tiles          = hmx_ceil_div(kv_rows_c, 32);
+            sp.n_tiles_per_bc       = Bc_c / 32;
+            sp.n_row_tiles          = n_row_tiles;
+            sp.n_row_tiles_g_br     = n_row_tiles;
+            sp.Bc                   = Bc_c;
+            sp.G                    = G_c;
+            sp.mask                 = &mtp;
+            sp.mask_vtcm            = a.mask_vtcm;
+            sp.mask_vtcm_row_stride = 256;
+            const uint32_t n_pairs  = (uint32_t) (hex_align_up(n_rows_g_c, 2) >> 1);
+            sp.pairs_per_t          = (n_pairs + n_use_c - 1u) / n_use_c;
+
+            struct htp_thread_trace trp = { 0 };
+            htp_thread_t            thp = { NULL, &trp };
+            const size_t p_elems = (size_t) n_row_tiles * (Bc_c / 32) * 1024u;
+            const size_t d_elems = (size_t) n_row_tiles * 1024u;
+            __fp16 * dp_ref = (__fp16 *) (V + 0x0A0000);
+            __fp16 * dp_opt = (__fp16 *) (V + 0x0A6000);
+
+            hvx_splat_u8_a((char *) a.p_ref, 0x55, p_elems * 2);
+            hvx_splat_u8_a((char *) a.p_opt, 0x55, p_elems * 2);
+            hvx_splat_u8_a((char *) dp_ref,  0x00, d_elems * 2);
+            hvx_splat_u8_a((char *) dp_opt,  0x00, d_elems * 2);
+
+            // Reference: single-threaded fa_softmax_ref
+            hvx_splat_f32_a((char *) a.m_vec, HTP_FA_M_INITIAL_VAL, 192);
+            hvx_splat_u8_a((char *) a.l_vec, 0, 192 * 4);
+            fp.vtcm_p_tiles[0] = a.p_ref;
+            fp.vtcm_d_tiles[0] = dp_ref;
+            fa_softmax_ref(&thp, 1, 0, &sp, true, true, G_c == 1);
+            memcpy(pm_ref, a.m_vec, n_rows_g_c * sizeof(float));
+            memcpy(pl_ref, a.l_vec, n_rows_g_c * sizeof(float));
+
+            // Pair-parallel multi-thread + OR-merge + fa_sfm_update_ml_and_d
+            hvx_splat_f32_a((char *) a.m_vec, HTP_FA_M_INITIAL_VAL, 192);
+            hvx_splat_u8_a((char *) a.l_vec, 0, 192 * 4);
+            fp.vtcm_p_tiles[0] = a.p_opt;
+            fp.vtcm_d_tiles[0] = dp_opt;
+            for (unsigned int tid = 0; tid < n_use_c; ++tid) {
+                if (G_c == 1) {
+                    fa_softmax_thread_mask_broadcast_pair_g1(&thp, n_use_c, tid, &sp);
+                } else {
+                    fa_softmax_thread_mask_broadcast_pair_gn(&thp, n_use_c, tid, &sp);
+                }
+            }
+            const size_t     total_even = hex_align_up(n_rows_g_c, 2);
+            const HVX_Vector v_neg_inf  = Q6_Vh_vsplat_R(0xfbff);
+            for (size_t v = 0; v < n_rvec; ++v) {
+                HVX_Vector merged_max = pair_rowmax[0][v];
+                HVX_Vector merged_sum = pair_rowsum[0][v];
+                for (uint32_t t = 1u; t < n_use_c; ++t) {
+                    merged_max = Q6_V_vor_VV(merged_max, pair_rowmax[t][v]);
+                    merged_sum = Q6_V_vor_VV(merged_sum, pair_rowsum[t][v]);
+                }
+                const size_t v_base  = v * 64u;
+                const size_t v_owned = (total_even > v_base) ? hex_smin(total_even - v_base, (size_t) 64u) : 0u;
+                if (v_owned < 64u) {
+                    const HVX_VectorPred q_owned = Q6_Q_vsetq2_R(v_owned * sizeof(__fp16));
+                    merged_max = Q6_V_vmux_QVV(q_owned, merged_max, v_neg_inf);
+                }
+                fa_sfm_update_ml_and_d(&fp, &sp, v, merged_max, merged_sum);
+            }
+            hvx_gather_sync(dp_opt);
+            memcpy(pm_opt, a.m_vec, n_rows_g_c * sizeof(float));
+            memcpy(pl_opt, a.l_vec, n_rows_g_c * sizeof(float));
+
+            hvx_copy_128(ddr_pref,  a.p_ref, p_elems * 2);
+            hvx_copy_128(ddr_popt,  a.p_opt, p_elems * 2);
+            hvx_copy_128(ddr_pdref, dp_ref,  d_elems * 2);
+            hvx_copy_128(ddr_pdopt, dp_opt,  d_elems * 2);
+
+            int p_d = 0, m_d = 0, d_d = 0, l_b = 0;
+            float ml = 0.0f;
+            const size_t n_dt = (kv_rows_c + 63u) >> 6;
+            for (size_t rt = 0; rt < n_row_tiles; ++rt) {
+                for (size_t dt = 0; dt < n_dt; ++dt) {
+                    const size_t base = (rt * (Bc_c / 32) + dt * 2) * 1024;
+                    for (size_t r1 = 0; r1 < 32; r1 += 2) {
+                        if (rt * 32 + r1 >= hex_align_up(n_rows_g_c, 2)) break;
+                        for (size_t k = 0; k < 64; ++k) {
+                            if (ddr_pref[base + (r1 / 2) * 64 + k] != ddr_popt[base + (r1 / 2) * 64 + k]) p_d++;
+                            if (ddr_pref[base + (16 + r1 / 2) * 64 + k] != ddr_popt[base + (16 + r1 / 2) * 64 + k]) p_d++;
+                        }
+                    }
+                }
+            }
+            for (uint32_t j = 0; j < n_rows_g_c; ++j) {
+                uint32_t ma, mb;
+                memcpy(&ma, &pm_ref[j], 4); memcpy(&mb, &pm_opt[j], 4);
+                if (ma != mb) m_d++;
+                if (isnan(pl_opt[j]) || isinf(pl_opt[j]) || isnan(pl_ref[j]) || isinf(pl_ref[j])) {
+                    l_b++;
+                    continue;
+                }
+                float ld = fabsf(pl_ref[j] - pl_opt[j]);
+                if (ld > ml) ml = ld;
+            }
+            for (size_t idx = 0; idx < d_elems; ++idx) {
+                if (ddr_pdref[idx] != ddr_pdopt[idx]) d_d++;
+            }
+            printf("  %-20s | parity | p=%d m=%d d=%d l_bad=%d max_l=%.2e\n",
+                   pcases[ci].name, p_d, m_d, d_d, l_b, ml);
+            if (p_d != 0 || m_d != 0 || d_d != 0 || l_b != 0 || ml != 0.0f) {
+                fails++;
+            }
+        }
+    }
+
+    // 14. Block-4 sparse scan + run coalescing + VTCM mask compaction (fa_scan_compact_sparse_runs)
+    {
+        static uint16_t    ddr_qsa_mask[16 * 1024] __attribute__((aligned(128)));
+        static fa_kv_run_t runs[FA_SPARSE_MAX_RUNS];
+        static uint16_t    c_rb[FA_SPARSE_MAX_CHUNKS + 1];
+        static uint16_t    c_rows[FA_SPARSE_MAX_CHUNKS];
+        dma_queue          dq;
+        memset(&dq, 0, sizeof(dq));
+
+        // 14a. Realistic block-4 QSA sparse mask across multiple stripes + ragged nek1=1022
+        const uint32_t n_q = 16, nek1 = 1022, Bc_s = 192;
+        for (uint32_t r = 0; r < n_q; ++r) {
+            for (uint32_t c = 0; c < nek1; ++c) {
+                const uint32_t blk4 = c >> 2;
+                // Keep ~25% of block-4s globally, with varying per-query subsets + non-zero mask bias (-0.5h = 0xb800)
+                const bool global_act = ((blk4 % 9u) == 0u) || ((blk4 % 11u) == 1u) || (blk4 == 255u);
+                const bool row_act    = global_act && (((r + blk4) & 3u) != 0u);
+                ddr_qsa_mask[r * 1024 + c] = row_act ? (((r + c) & 1u) ? 0x0000u : 0xb800u) : 0xfc00u;
+            }
+        }
+        struct htp_tensor mt_s;
+        memset(&mt_s, 0, sizeof(mt_s));
+        mt_s.data  = (dma_addr_t) (uintptr_t) ddr_qsa_mask;
+        mt_s.nb[1] = 1024 * sizeof(__fp16);
+
+        void *   stripe_scratch = (void *) (V + 0x000000);
+        __fp16 * vtcm_m_dst     = (__fp16 *) (V + 0x020000);
+        size_t   chk_elems      = 0;
+        // Force multi-stripe by giving 8 KiB scratch (16 rows * 256 cols = 8 KiB per stripe -> 4 stripes!)
+        const uint32_t n_chk = fa_scan_compact_sparse_runs(
+            NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
+            stripe_scratch, 8192u, vtcm_m_dst, 65536u, 256u,
+            runs, c_rb, c_rows, &chk_elems);
+
+        int scan_errs = 0;
+        if (n_chk == 0u || chk_elems != (size_t) n_q * 256u) {
+            scan_errs++;
+        } else {
+            // Reconstruct coverage bitmap and verify:
+            // (1) Every active column in ddr_qsa_mask is covered EXACTLY once by compacted runs.
+            // (2) Every compacted mask cell in vtcm_m_dst matches ddr_qsa_mask bit-for-bit.
+            static uint8_t covered[1024];
+            memset(covered, 0, sizeof(covered));
+            for (uint32_t ch = 0; ch < n_chk; ++ch) {
+                uint32_t col_off = 0;
+                const uint32_t rb = c_rb[ch], re = c_rb[ch + 1u];
+                if (re <= rb || (re - rb) > 12u || c_rows[ch] > Bc_s) {
+                    scan_errs++;
+                }
+                __fp16 * ch_m = vtcm_m_dst + (size_t) ch * chk_elems;
+                for (uint32_t ri = rb; ri < re; ++ri) {
+                    for (uint32_t k = 0; k < runs[ri].len; ++k) {
+                        const uint32_t gc = runs[ri].start + k;
+                        if (gc >= nek1 || covered[gc]) {
+                            scan_errs++;
+                            continue;
+                        }
+                        covered[gc] = 1;
+                        for (uint32_t r = 0; r < n_q; ++r) {
+                            uint16_t got;
+                            memcpy(&got, ch_m + (size_t) r * 256u + col_off + k, 2);
+                            if (got != ddr_qsa_mask[r * 1024 + gc]) {
+                                scan_errs++;
+                            }
+                        }
+                    }
+                    col_off += runs[ri].len;
+                }
+                if (col_off != c_rows[ch]) {
+                    scan_errs++;
+                }
+            }
+            // Verify NO active cell was dropped!
+            for (uint32_t c = 0; c < nek1; ++c) {
+                if (!covered[c]) {
+                    for (uint32_t r = 0; r < n_q; ++r) {
+                        if (ddr_qsa_mask[r * 1024 + c] != 0xfc00u) {
+                            scan_errs++;
+                        }
+                    }
+                }
+            }
+        }
+        printf("  %-20s | chunks=%u runs=%u errs=%d\n",
+               "sparse_scan_qsa", (unsigned) n_chk, n_chk ? (unsigned) c_rb[n_chk] : 0u, scan_errs);
+        if (scan_errs != 0) fails++;
+
+        // 14b. All-(-inf) mask -> emits 1 dummy run [0, 4) with -inf mask
+        for (uint32_t r = 0; r < n_q; ++r) {
+            for (uint32_t c = 0; c < nek1; ++c) {
+                ddr_qsa_mask[r * 1024 + c] = 0xfc00u;
+            }
+        }
+        const uint32_t n_chk_inf = fa_scan_compact_sparse_runs(
+            NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
+            stripe_scratch, 8192u, vtcm_m_dst, 65536u, 256u,
+            runs, c_rb, c_rows, &chk_elems);
+        int inf_errs = (n_chk_inf != 1u || c_rows[0] != 4u || runs[0].start != 0u || runs[0].len != 4u) ? 1 : 0;
+        for (uint32_t r = 0; r < n_q && !inf_errs; ++r) {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                uint16_t got;
+                memcpy(&got, vtcm_m_dst + (size_t) r * 256u + c, 2);
+                if (got != 0xfc00u) inf_errs++;
+            }
+        }
+        printf("  %-20s | chunks=%u errs=%d\n", "sparse_scan_all_ninf", (unsigned) n_chk_inf, inf_errs);
+        if (inf_errs != 0) fails++;
+
+        // 14c. Dense mask exceeding max_active_budget -> returns 0 cleanly (dense fallback)
+        memset(ddr_qsa_mask, 0, sizeof(ddr_qsa_mask));
+        const uint32_t n_chk_dense = fa_scan_compact_sparse_runs(
+            NULL, 1u, &dq, &mt_s, 0, n_q, 0, nek1, Bc_s, 12u, 640u, FA_SPARSE_GAP_BRIDGE_BLK4,
+            stripe_scratch, 8192u, vtcm_m_dst, 65536u, 256u,
+            runs, c_rb, c_rows, &chk_elems);
+        int dense_errs = (n_chk_dense != 0u) ? 1 : 0;
+        printf("  %-20s | chunks=%u errs=%d\n", "sparse_scan_dense_fb", (unsigned) n_chk_dense, dense_errs);
+        if (dense_errs != 0) fails++;
+    }
+
     if (fails == 0) {
-        printf("test-fa-hmx-softmax-sim (arch=v%d): PASS (all 16 checks 0-ULP bit-exact!)\n", __HVX_ARCH__);
+        printf("test-fa-hmx-softmax-sim (arch=v%d): PASS (all 23 checks 0-ULP bit-exact!)\n", __HVX_ARCH__);
         return 0;
     }
     printf("test-fa-hmx-softmax-sim (arch=v%d): FAIL (%d checks failed)\n", __HVX_ARCH__, fails);
