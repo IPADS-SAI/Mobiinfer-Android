@@ -105,6 +105,35 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun freshSm8850UsesElasticProfileOnlyAt16GbAndAbove() {
+        val gib = 1024L * 1024 * 1024
+        for (ram in listOf(14 * gib, 15596872L * 1024, 24 * gib)) {
+            val prefs = FakeSharedPreferences()
+            ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", ram)
+            assertEquals(11200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+            assertTrue(ModelPrefsStore.isElasticResizeEnabled(prefs))
+            assertEquals(4096, ModelPrefsStore.getContextSize(prefs, 16384))
+        }
+        for ((soc, ram) in listOf("SM8850" to 12 * gib, "SM8750" to 16 * gib, "" to 24 * gib)) {
+            val prefs = FakeSharedPreferences()
+            ModelPrefsStore.seedDeviceDefaults(prefs, soc, ram)
+            assertTrue(prefs.data.isEmpty())
+        }
+    }
+
+    @Test
+    fun deviceDefaultsNeverOverwriteExistingPreferences() {
+        val prefs = FakeSharedPreferences()
+        prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_V2_MB] = 8200
+        ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
+        assertEquals(8200, ModelPrefsStore.getMemoryBudgetMb(prefs, 12800))
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+        ModelPrefsStore.setElasticResizeEnabled(prefs, false)
+        ModelPrefsStore.seedDeviceDefaults(prefs, "SM8850", 16L shl 30)
+        assertFalse(ModelPrefsStore.isElasticResizeEnabled(prefs))
+    }
+
+    @Test
     fun memoryBudgetMigratesFromV2AndMarksReloadPendingOnce() {
         val prefs = FakeSharedPreferences()
         prefs.data[ModelPrefsStore.KEY_MEMORY_BUDGET_V2_MB] = 7400
