@@ -450,6 +450,26 @@ target_link_libraries(test-moe-prefetch-merge-fuzz PRIVATE Threads::Threads)
 llama_test(test-moe-prefetch-merge-fuzz)
 set_tests_properties(test-moe-prefetch-merge-fuzz PROPERTIES TIMEOUT 60)
 
+# Declarative MoE model registry, pack/quant spec, execution plan, and layout tests.
+add_executable(test-moe-model-spec test-moe-model-spec.cpp)
+target_include_directories(test-moe-model-spec PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+target_link_libraries(test-moe-model-spec PRIVATE ggml)
+llama_test(test-moe-model-spec)
+set_tests_properties(test-moe-model-spec PROPERTIES TIMEOUT 30)
+
+# Logical / File-Position / Slot ID decoupling, role bindings, and manifest compilation tests.
+add_executable(test-moe-compute test-moe-compute.cpp)
+target_include_directories(test-moe-compute PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+target_link_libraries(test-moe-compute PRIVATE llama ggml)
+llama_test(test-moe-compute)
+set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
+
 # layer-window / evict / prefetch 配置解析（纯函数）：空串、非法项、越界层号、
 # 负 depth、BANK 太小、REFRESH 前置条件。不需要模型、后端或线程。
 add_executable(test-moe-config test-moe-config.cpp)
