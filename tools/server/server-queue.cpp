@@ -131,6 +131,29 @@ void server_queue::wakeup() {
     condition_tasks.notify_one();
 }
 
+bool server_queue::wait_interruptible(int64_t duration_ms) {
+    if (duration_ms <= 0) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    auto should_stop = [&]() -> bool {
+        if (!running) {
+            return true;
+        }
+        for (const auto & t : queue_tasks) {
+            if (t.type == SERVER_TASK_TYPE_CANCEL) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (should_stop()) {
+        return true;
+    }
+    return condition_tasks.wait_for(
+            lock, std::chrono::milliseconds(duration_ms), should_stop);
+}
+
 void server_queue::start_loop(int64_t idle_sleep_ms) {
     running = true;
     time_last_task = ggml_time_ms();

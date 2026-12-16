@@ -7,6 +7,7 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-thermal-guard.h"
 #include "q4-rs-probe.h"
 #include "q4-trace.h"
 #include "q4-diag.h"
@@ -709,8 +710,9 @@ public:
     int32_t batch_cap     = 0;
     bool    batch_is_embd = false;
 
-    server_queue    queue_tasks;
-    server_response queue_results;
+    server_queue         queue_tasks;
+    server_response      queue_results;
+    server_thermal_guard thermal_guard;
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
@@ -4845,6 +4847,41 @@ private:
                 slot.print_timings_tg();
 
                 SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) ids.size() - 1, (int) n_draft, slot.prompt.n_tokens());
+            }
+        }
+
+        // Inter-chunk thermal pacing for long-context prefill (e.g. 128K-1M on mobile).
+        // Zero overhead on short prompts (< min_prompt_tokens), cool thermals (< SEVERE), or decode.
+        {
+            bool    has_active       = false;
+            bool    has_generating   = false;
+            int32_t max_prefill_toks = 0;
+            for (const auto & slot : slots) {
+                if (slot.state != SLOT_STATE_IDLE) {
+                    has_active = true;
+                }
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    has_generating = true;
+                } else if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    max_prefill_toks = std::max(max_prefill_toks, slot.n_prompt_tokens_processed);
+                }
+            }
+            if (!has_active) {
+                thermal_guard.reset_streak();
+            } else if (!has_generating && max_prefill_toks > 0) {
+                const auto pace = thermal_guard.maybe_pace(
+                        max_prefill_toks,
+                        [this](int64_t slice_ms) { return queue_tasks.wait_interruptible(slice_ms); },
+                        [this]() {
+                            if (ctx_tgt) {
+                                llama_synchronize(ctx_tgt);
+                            }
+                        });
+                if (pace.paused) {
+                    SRV_WRN("[thermal-guard] status=%d streak=%d prompt_tokens=%d paused=%" PRId64 "ms%s\n",
+                            pace.status, pace.severe_streak, max_prefill_toks, pace.paused_ms,
+                            pace.interrupted ? " (interrupted)" : "");
+                }
             }
         }
 

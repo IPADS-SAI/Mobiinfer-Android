@@ -63,6 +63,10 @@ public:
     // wake an idle start_loop iteration so update_slots() runs on the worker thread
     void wakeup();
 
+    // Sleep up to duration_ms on condition_tasks, returning true immediately if the
+    // server is terminating or a cancel task has been queued.
+    bool wait_interruptible(int64_t duration_ms);
+
     /**
      * Main loop consists of these steps:
      * - Wait until a new task arrives
