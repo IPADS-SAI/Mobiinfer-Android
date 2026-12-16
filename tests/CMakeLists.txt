@@ -631,6 +631,15 @@ target_include_directories(test-moe-shared-pf-dec-pool PRIVATE
 llama_test(test-moe-shared-pf-dec-pool)
 set_tests_properties(test-moe-shared-pf-dec-pool PROPERTIES TIMEOUT 10)
 
+# The production decode test needs an external model and expert bundle.
+add_executable(test-moe-production-decode test-moe-production-decode.cpp)
+target_compile_features(test-moe-production-decode PRIVATE cxx_std_17)
+target_link_libraries(test-moe-production-decode PRIVATE llama)
+llama_test(test-moe-production-decode)
+set_tests_properties(test-moe-production-decode PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 60)
+
 add_executable(test-dspark-shortlist test-dspark-shortlist.cpp)
 target_include_directories(test-dspark-shortlist PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src

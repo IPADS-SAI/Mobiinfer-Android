@@ -116,6 +116,11 @@ inline non_paging_decision decide_non_paging_pressure(
         st.high_since_us = 0;
         return { non_paging_action::release, (size_t) (in.low_mb - in.avail_mb) << 20 };
     }
+    // An interrupted high interval cannot satisfy the restore delay. Leave
+    // both cooldown deadlines and any in-progress cooldown untouched.
+    if (!want_restore && in.now_us >= st.gate.next_restore_us) {
+        st.high_since_us = 0;
+    }
     if (g == pressure_gate::restore) {
         bool settle = true;
         if (in.restore_delay_ms > 0) {
