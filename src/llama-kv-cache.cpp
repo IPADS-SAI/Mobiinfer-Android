@@ -4662,6 +4662,28 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     cfg.backing_path       = backing_path;
     cfg.unlink_on_open     = true;
     cfg.unlink_on_close    = true;
+    // Match interleaved block granularity to fine-grained QSA compression ratios (e.g. Qwen4 r=4):
+    // 64-token blocks (68 KiB) cause 16x read amplification on scattered r=4 QSA gathers and blow
+    // up the 10-layer working set (~238 MiB > 96 MiB LRU -> 0% thrashing); 8-token blocks (8.5 KiB
+    // RAM / 12 KiB aligned on disk) cut read amp 5.7x and fit ~2.2-3x inside the 96 MiB LRU!
+    uint32_t min_qsa_r = 0;
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        if (il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0) {
+            const uint32_t r = (uint32_t) hparams.dsv4_compress_ratios[il];
+            min_qsa_r = (min_qsa_r == 0) ? r : std::min(min_qsa_r, r);
+        }
+    }
+    if (min_qsa_r > 0 && min_qsa_r <= 8u) {
+        cfg.block_tokens = 8u;
+    }
+    if (const char * bt_env = std::getenv("LLAMA_KV_OFFLOAD_BLOCK_TOKENS"); bt_env && *bt_env) {
+        char * end = nullptr;
+        const long v = std::strtol(bt_env, &end, 10);
+        if (end != bt_env && v >= 4 && v <= 256) {
+            cfg.block_tokens = (uint32_t) v;
+        }
+    }
     // Auto-enable a bounded QSA Hot-Block RAM LRU cache when LLAMA_QWEN4_KV_QSA_CACHE_MB is not
     // explicitly set: keeps the active ~2048-token QSA working set across all 10 FA layers resident
     // in RAM (eliminating ~90-98% of cold random UFS reads during decode) and is immediately
