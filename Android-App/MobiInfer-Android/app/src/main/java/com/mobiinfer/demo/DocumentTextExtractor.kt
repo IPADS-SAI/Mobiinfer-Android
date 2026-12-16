@@ -824,9 +824,12 @@ object DocumentTextExtractor {
             unpackObjectStream(stmObj.dictText, streamBytes, objects)
         }
 
-        // Also check any XRef stream dictionary for /Encrypt
+        // Also check any XRef stream dictionary for /Encrypt and standalone encryption dicts
+        // (e.g., linearized or incremental-update PDFs where /Encrypt lives in a secondary dict).
         for (obj in objects.values) {
-            if (containsNameToken(obj.dictText, "/XRef") && hasEncryptEntry(obj.dictText)) {
+            if ((containsNameToken(obj.dictText, "/XRef") && hasEncryptEntry(obj.dictText)) ||
+                isStandardEncryptDict(obj.dictText)
+            ) {
                 return ExtractionResult.Failure(
                     ExtractionErrorCode.ENCRYPTED_OR_PROTECTED,
                     "PDF is encrypted or password-protected"
@@ -1061,10 +1064,10 @@ object DocumentTextExtractor {
 
         val normalized = normalizeText(combined)
         if (normalized.isBlank() || !hasReadableContent(normalized)) {
-            return if (imageStreamCount > 0) {
+            return if (imageStreamCount > 0 || pages.isNotEmpty()) {
                 ExtractionResult.Failure(
                     ExtractionErrorCode.PDF_SCANNED_OR_IMAGE_ONLY,
-                    "PDF contains $imageStreamCount image stream(s) and no extractable text"
+                    "PDF has ${pages.size} page(s) and $imageStreamCount image stream(s) with no extractable text"
                 )
             } else {
                 ExtractionResult.Failure(
@@ -2014,12 +2017,38 @@ object DocumentTextExtractor {
     // ------------------------------------------------------------------ PDF Dict Helpers
 
     private fun isImageObjectDict(dictText: String): Boolean =
-        containsNameToken(dictText, "/Image") && containsNameToken(dictText, "/Subtype")
+        (containsNameToken(dictText, "/Image") && containsNameToken(dictText, "/Subtype")) ||
+            containsNameToken(dictText, "/DCTDecode") ||
+            containsNameToken(dictText, "/JPXDecode") ||
+            containsNameToken(dictText, "/CCITTFaxDecode") ||
+            containsNameToken(dictText, "/JBIG2Decode")
 
     private fun hasEncryptEntry(dictText: String): Boolean {
-        val m = Regex("/Encrypt\\b\\s*([^\\s/>\\]]+)").find(dictText) ?: return false
-        return !m.groupValues[1].equals("null", ignoreCase = true)
+        var idx = dictText.indexOf("/Encrypt")
+        while (idx >= 0) {
+            val afterKey = idx + "/Encrypt".length
+            if (afterKey == dictText.length || isPdfDelimiterOrWs(dictText[afterKey])) {
+                var pos = afterKey
+                while (pos < dictText.length && dictText[pos].isWhitespace()) pos++
+                if (pos >= dictText.length) return false
+                // `/Encrypt null` means unencrypted; any ref, inline `<<...>>` dict, or name means encrypted.
+                val rest = dictText.substring(pos)
+                if (!rest.startsWith("null", ignoreCase = true) ||
+                    (rest.length > 4 && !isPdfDelimiterOrWs(rest[4]))
+                ) {
+                    return true
+                }
+            }
+            idx = dictText.indexOf("/Encrypt", afterKey)
+        }
+        return false
     }
+
+    private fun isStandardEncryptDict(dictText: String): Boolean =
+        containsNameToken(dictText, "/Standard") &&
+            containsNameToken(dictText, "/Filter") &&
+            containsNameToken(dictText, "/O") &&
+            containsNameToken(dictText, "/U")
 
     private fun containsNameToken(dictText: String, name: String): Boolean {
         var idx = dictText.indexOf(name)
@@ -2265,7 +2294,7 @@ object DocumentTextExtractor {
             normalizedFullText
         }
         val originalChars = normalizedFullText.length
-        val originalTokens = estimateTokens(boundedFull)
+        val originalTokens = estimateTokens(normalizedFullText)
         val tokenBudget = documentTokenBudget(contextSizeTokens)
         val charCap = maxCharsOverride?.coerceAtLeast(1) ?: MAX_FULL_EXTRACT_CHARS
         val fitted = fitTextToBudget(boundedFull, tokenBudget, charCap)

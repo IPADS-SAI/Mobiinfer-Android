@@ -43,6 +43,97 @@ object ModelStorage {
         return File(modelDirFor(context, model), mmproj).absolutePath
     }
 
+    /**
+     * Resolves the effective vision projector (`mmproj`) path for [model]:
+     *  1. Returns the catalog-declared [mmprojPath] when present and complete.
+     *  2. Otherwise auto-detects a user-sideloaded `mmproj*.gguf` placed in the
+     *     model's directory (or `models/` / GGUF parent subdir) so models whose
+     *     catalog entry is text-only (such as Qwen4) gain vision immediately when
+     *     a local projector is dropped alongside the weights.
+     * Returns null for text-to-image / TTS models or when no complete mmproj exists.
+     */
+    fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo): String? {
+        if (model.isImage || model.isTts) return null
+        val catalogPath = mmprojPath(context, model)
+        if (catalogPath != null) {
+            val catalogFile = File(catalogPath)
+            if (isCompleteGgufFile(catalogFile)) return catalogFile.absolutePath
+        }
+        val rootDir = File(modelDirFor(context, model))
+        return findSideloadedMmproj(rootDir, model.ggufFileName)?.absolutePath
+    }
+
+    /**
+     * True when [model] supports image input — either declared multimodal in the
+     * catalog OR backed by a locally sideloaded `mmproj*.gguf` file on disk.
+     */
+    fun hasVisionSupport(context: Context, model: ModelInfo): Boolean {
+        if (model.isImage || model.isTts) return false
+        if (!model.isTextOnly) return true
+        return resolveEffectiveMmprojPath(context, model) != null
+    }
+
+    /**
+     * Scans [modelRootDir] (plus `models/` and the parent directory of
+     * [ggufRelativePath] if nested) for a complete, non-empty `mmproj*.gguf`
+     * file, preferring Hexagon HTP padded (`pad4320`) and high-precision
+     * (`q8_0`/`f16`/`bf16`) projectors deterministically.
+     */
+    internal fun findSideloadedMmproj(
+        modelRootDir: File,
+        ggufRelativePath: String? = null
+    ): File? {
+        val searchDirs = linkedSetOf<File>()
+        if (modelRootDir.isDirectory) searchDirs += modelRootDir
+        val modelsSubdir = File(modelRootDir, "models")
+        if (modelsSubdir.isDirectory) searchDirs += modelsSubdir
+        if (!ggufRelativePath.isNullOrBlank()) {
+            val ggufParent = File(modelRootDir, ggufRelativePath).parentFile
+            if (ggufParent != null && ggufParent.isDirectory) {
+                searchDirs += ggufParent
+            }
+        }
+        if (searchDirs.isEmpty()) return null
+
+        val candidates = mutableListOf<File>()
+        val seenPaths = hashSetOf<String>()
+        for (dir in searchDirs) {
+            val files = dir.listFiles() ?: continue
+            for (file in files) {
+                val lower = file.name.lowercase(Locale.ROOT)
+                if (!lower.startsWith("mmproj") || !lower.endsWith(".gguf")) continue
+                if (!isCompleteGgufFile(file)) continue
+                val key = try {
+                    file.canonicalPath
+                } catch (_: Throwable) {
+                    file.absolutePath
+                }
+                if (seenPaths.add(key)) {
+                    candidates += file
+                }
+            }
+        }
+        return candidates.minWithOrNull(
+            compareBy<File>(
+                { mmprojPreferenceRank(it.name) },
+                { it.name.lowercase(Locale.ROOT) },
+                { it.absolutePath },
+            )
+        )
+    }
+
+    private fun isCompleteGgufFile(file: File): Boolean =
+        file.isFile && file.length() > 0L && !File(file.path + ".part").exists()
+
+    private fun mmprojPreferenceRank(fileName: String): Int {
+        val lower = fileName.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("pad4320") -> 0
+            lower.contains("q8_0") || lower.contains("f16") || lower.contains("bf16") -> 1
+            else -> 2
+        }
+    }
+
     fun acousticPath(context: Context, model: ModelInfo): String? {
         val acoustic = model.acousticFileName ?: return null
         return File(modelDirFor(context, model), acoustic).absolutePath

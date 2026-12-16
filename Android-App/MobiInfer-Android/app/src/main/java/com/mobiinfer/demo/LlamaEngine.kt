@@ -308,6 +308,10 @@ class LlamaEngine private constructor(
         fun modelPath(context: Context): String = ModelStorage.modelPath(context, getSelectedModel(context))
         fun modelPath(context: Context, model: ModelInfo): String = ModelStorage.modelPath(context, model)
         fun mmprojPath(context: Context): String? = ModelStorage.mmprojPath(context, getSelectedModel(context))
+        fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo = getSelectedModel(context)): String? =
+            ModelStorage.resolveEffectiveMmprojPath(context, model)
+        fun hasVisionSupport(context: Context, model: ModelInfo = getSelectedModel(context)): Boolean =
+            ModelStorage.hasVisionSupport(context, model)
         fun acousticPath(context: Context): String? = ModelStorage.acousticPath(context, getSelectedModel(context))
         fun imageTextEncoderPath(context: Context): String? = ModelStorage.imageTextEncoderPath(context, getSelectedModel(context))
         fun imageVaePath(context: Context): String? = ModelStorage.imageVaePath(context, getSelectedModel(context))
@@ -1888,6 +1892,12 @@ class LlamaEngine private constructor(
 
                     val sliceCap = getImageMaxSliceNums(context)
                     Log.i(TAG, "Loading mmproj (image_max_slice_nums=$sliceCap)... \n$pathToMmproj")
+                    if (modelInfo.mmprojFileName == null) {
+                        RuntimeLogBuffer.log(
+                            "vision",
+                            "Loading sideloaded mmproj: ${File(pathToMmproj).name} (image_tokens=${modelInfo.imageMinTokens}..${modelInfo.imageMaxTokens})"
+                        )
+                    }
                     withNativeTimeout("load mmproj", LOAD_TIMEOUT_SECONDS) {
                         loadMmproj(pathToMmproj, sliceCap)
                     }.let {
@@ -2468,7 +2478,7 @@ class LlamaEngine private constructor(
         val reloadPending = consumeRuntimeReloadPending(context)
         if (isReady && loadedModelId == model.id && !reloadPending) return@withContext
         if (isReady || _state.value is LlamaState.Error) unloadModelInner()
-        val mmproj = if (!model.isTextOnly) mmprojPath(context)?.takeIf { File(it).exists() } else null
+        val mmproj = resolveEffectiveMmprojPath(context, model)
         loadModel(modelPath(context), mmproj, fromApiSettings = true)
     }
 

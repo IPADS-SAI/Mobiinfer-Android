@@ -1,11 +1,16 @@
 package com.mobiinfer.demo
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
+import android.os.PowerManager
+import android.os.Process
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Pure-Kotlin reproducible in-app performance self-test using the currently
@@ -37,6 +42,45 @@ object BenchmarkRunner {
         ) : Progress()
     }
 
+    internal interface BenchmarkEngine {
+        val isModelLoaded: Boolean
+        val currentLoadedContextSize: Int
+        suspend fun clearContext()
+        suspend fun setEnableThinkingTransient(enable: Boolean)
+        suspend fun resetPerformanceStats()
+        fun sendUserPrompt(message: String, predictLength: Int): Flow<String>
+        suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats
+        fun markSettingsChatSetupPending()
+    }
+
+    internal data class RunMetadata(
+        val modelName: String,
+        val modelId: String,
+        val backendLabel: String,
+        val deviceLabel: String,
+        val fallbackContextSize: Int,
+        val memoryBudgetMb: Int?,
+        val savedThinking: Boolean,
+        val speculativeLabel: String?,
+        val readPeakRamMb: () -> Int? = { null },
+        val readThermalStatus: () -> String? = { null },
+        val nanoTime: () -> Long = { System.nanoTime() },
+    )
+
+    private class LlamaEngineAdapter(private val engine: LlamaEngine) : BenchmarkEngine {
+        override val isModelLoaded: Boolean get() = engine.isModelLoaded
+        override val currentLoadedContextSize: Int get() = engine.currentLoadedContextSize
+        override suspend fun clearContext() = engine.clearContext()
+        override suspend fun setEnableThinkingTransient(enable: Boolean) =
+            engine.setEnableThinkingTransient(enable)
+        override suspend fun resetPerformanceStats() = engine.resetPerformanceStats()
+        override fun sendUserPrompt(message: String, predictLength: Int): Flow<String> =
+            engine.sendUserPrompt(message, predictLength)
+        override suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats =
+            engine.readPerformanceStatsSnapshot()
+        override fun markSettingsChatSetupPending() = engine.markSettingsChatSetupPending()
+    }
+
     /**
      * Executes a single clean benchmark pass against the currently loaded model
      * on [Dispatchers.IO], restoring thinking mode and clearing the temporary
@@ -46,9 +90,7 @@ object BenchmarkRunner {
         context: Context,
         engine: LlamaEngine,
         onProgress: (Progress) -> Unit = {},
-    ): BenchmarkReport = withContext(Dispatchers.IO) {
-        check(engine.isModelLoaded) { "Model must be loaded and idle before running benchmark" }
-
+    ): BenchmarkReport {
         val appCtx = context.applicationContext
         val savedThinking = LlamaEngine.getEnableThinking(appCtx)
         val loadedId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(appCtx).id
@@ -58,18 +100,46 @@ object BenchmarkRunner {
             .ifBlank { LlamaEngine.getActiveBackendDescription() }
             .ifBlank { LlamaEngine.getActiveBackend().name }
         val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})"
-        val contextSize = engine.currentLoadedContextSize.takeIf { it > 0 }
-            ?: LlamaEngine.getContextSize(appCtx)
         val memoryBudgetMb = if (modelInfo.expertsDirectory != null) {
             LlamaEngine.getMemoryBudgetMb(appCtx)
         } else {
             null
         }
+        val speculativeLabel = resolveSpeculativeLabel(appCtx, modelInfo)
+        val metadata = RunMetadata(
+            modelName = modelInfo.displayName,
+            modelId = modelInfo.id,
+            backendLabel = backendLabel,
+            deviceLabel = deviceLabel,
+            fallbackContextSize = LlamaEngine.getContextSize(appCtx),
+            memoryBudgetMb = memoryBudgetMb,
+            savedThinking = savedThinking,
+            speculativeLabel = speculativeLabel,
+            readPeakRamMb = { readProcessPeakRamMb(appCtx) },
+            readThermalStatus = { readThermalStatusLabel(appCtx) },
+        )
+        return runWithEngine(LlamaEngineAdapter(engine), metadata, onProgress)
+    }
+
+    internal suspend fun runWithEngine(
+        engine: BenchmarkEngine,
+        metadata: RunMetadata,
+        onProgress: (Progress) -> Unit = {},
+    ): BenchmarkReport = withContext(Dispatchers.IO) {
+        check(engine.isModelLoaded) { "Model must be loaded and idle before running benchmark" }
+
+        val contextSize = engine.currentLoadedContextSize.takeIf { it > 0 }
+            ?: metadata.fallbackContextSize
+        val thermalBefore = runSafe { metadata.readThermalStatus() }
+        var peakRamMb = runSafe { metadata.readPeakRamMb() } ?: 0
 
         // Ensure returning to MainActivity cleanly restores the user's chat
         // system prompt and conversation history after this self-test.
         engine.markSettingsChatSetupPending()
-        RuntimeLogBuffer.log("benchmark", "Starting self-test (model=${modelInfo.id}, backend=$backendLabel, max_tokens=$TARGET_DECODE_TOKENS)")
+        RuntimeLogBuffer.log(
+            "benchmark",
+            "Starting self-test (model=${metadata.modelId}, backend=${metadata.backendLabel}, max_tokens=$TARGET_DECODE_TOKENS)"
+        )
 
         try {
             onProgress(Progress.Preparing)
@@ -78,14 +148,14 @@ object BenchmarkRunner {
             engine.resetPerformanceStats()
 
             onProgress(Progress.Prefilling)
-            val startNs = System.nanoTime()
+            val startNs = metadata.nanoTime()
             var firstTokenNs = 0L
             var emittedChunks = 0
 
             engine.sendUserPrompt(BENCHMARK_PROMPT, predictLength = TARGET_DECODE_TOKENS).collect { chunk ->
                 if (chunk.isNotEmpty()) {
                     if (firstTokenNs == 0L) {
-                        firstTokenNs = System.nanoTime()
+                        firstTokenNs = metadata.nanoTime()
                     }
                     emittedChunks++
                     val ttftMs = ((firstTokenNs - startNs) / 1_000_000L).coerceAtLeast(1L)
@@ -93,7 +163,7 @@ object BenchmarkRunner {
                 }
             }
 
-            val endNs = System.nanoTime()
+            val endNs = metadata.nanoTime()
             val totalMs = ((endNs - startNs) / 1_000_000L).coerceAtLeast(1L)
             val ttftMs = if (firstTokenNs > 0L) {
                 ((firstTokenNs - startNs) / 1_000_000L).coerceAtLeast(1L)
@@ -101,14 +171,18 @@ object BenchmarkRunner {
                 totalMs
             }
 
+            val postRamMb = runSafe { metadata.readPeakRamMb() } ?: 0
+            peakRamMb = maxOf(peakRamMb, postRamMb)
+            val thermalAfter = runSafe { metadata.readThermalStatus() }
+
             val stats = engine.readPerformanceStatsSnapshot()
             val report = BenchmarkReport.fromStats(
-                modelName = modelInfo.displayName,
-                modelId = modelInfo.id,
-                backendLabel = backendLabel,
-                deviceLabel = deviceLabel,
+                modelName = metadata.modelName,
+                modelId = metadata.modelId,
+                backendLabel = metadata.backendLabel,
+                deviceLabel = metadata.deviceLabel,
                 contextSizeTokens = contextSize,
-                memoryBudgetMb = memoryBudgetMb,
+                memoryBudgetMb = metadata.memoryBudgetMb,
                 nativePrefillMs = stats.prefillMs,
                 nativePrefillTokens = stats.prefillTokens,
                 nativeDecodeMs = stats.decodeMs,
@@ -116,6 +190,10 @@ object BenchmarkRunner {
                 emittedChunks = emittedChunks,
                 ttftMs = ttftMs,
                 totalMs = totalMs,
+                peakRamMb = peakRamMb.takeIf { it > 0 },
+                thermalBefore = thermalBefore,
+                thermalAfter = thermalAfter,
+                speculativeLabel = metadata.speculativeLabel,
             )
             RuntimeLogBuffer.log("benchmark", report.toLogLine())
             report
@@ -128,7 +206,7 @@ object BenchmarkRunner {
         } finally {
             withContext(NonCancellable) {
                 try {
-                    engine.setEnableThinkingTransient(savedThinking)
+                    engine.setEnableThinkingTransient(metadata.savedThinking)
                 } catch (_: Throwable) {
                     // Best-effort restore.
                 }
@@ -143,4 +221,45 @@ object BenchmarkRunner {
             }
         }
     }
+
+    private fun resolveSpeculativeLabel(context: Context, model: ModelInfo): String? {
+        val draftName = model.draftFileName ?: return null
+        val draftFile = File(ModelStorage.modelDirFor(context, model), draftName)
+        if (!draftFile.isFile || draftFile.length() <= 0L) return null
+        val lower = draftName.lowercase()
+        return when {
+            lower.contains("dflash") -> "DFlash2"
+            lower.contains("dspark") -> "DSpark"
+            else -> "Draft"
+        }
+    }
+
+    private fun readProcessPeakRamMb(context: Context): Int? {
+        val procMb = runSafe {
+            val status = File("/proc/self/status").readText()
+            BenchmarkReport.parseProcStatusPeakRssMb(status)
+        }
+        val pssMb = runSafe {
+            val am = context.getSystemService(ActivityManager::class.java) ?: return@runSafe null
+            val info = am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull() ?: return@runSafe null
+            val totalPssKb = info.totalPss
+            if (totalPssKb > 0) (totalPssKb / 1024).coerceAtLeast(1) else null
+        }
+        return listOfNotNull(procMb, pssMb).maxOrNull()
+    }
+
+    private fun readThermalStatusLabel(context: Context): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return runSafe {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return@runSafe null
+            BenchmarkReport.formatThermalStatusCode(pm.currentThermalStatus)
+        }
+    }
+
+    private inline fun <T> runSafe(block: () -> T): T? =
+        try {
+            block()
+        } catch (_: Throwable) {
+            null
+        }
 }

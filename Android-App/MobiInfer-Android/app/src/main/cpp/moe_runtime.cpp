@@ -1755,8 +1755,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     } else {
         env.unset("MTMD_BACKEND_DEVICE");
     }
-    if (impl->image_min_tokens > 0) p.image_min_tokens = impl->image_min_tokens;
-    p.image_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
+    const int eff_max_tokens = impl->image_max_tokens > 0 ? impl->image_max_tokens : 64;
+    const int eff_min_tokens = impl->image_min_tokens > 0
+        ? std::min(impl->image_min_tokens, eff_max_tokens)
+        : -1;
+    if (eff_min_tokens > 0) p.image_min_tokens = eff_min_tokens;
+    p.image_max_tokens = eff_max_tokens;
     p.enable_reasoning = impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
     p.sampling.temp = 0.0f;
     p.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;

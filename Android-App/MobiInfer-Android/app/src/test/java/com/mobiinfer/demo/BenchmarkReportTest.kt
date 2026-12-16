@@ -1,5 +1,9 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -153,5 +157,154 @@ class BenchmarkReportTest {
         val words = BenchmarkRunner.BENCHMARK_PROMPT.split(Regex("\\s+")).filter { it.isNotBlank() }
         assertTrue("Prompt should be ~150+ words (~200+ tokens)", words.size in 140..260)
         assertEquals(64, BenchmarkRunner.TARGET_DECODE_TOKENS)
+    }
+
+    @Test
+    fun parsesPeakRamAndThermalDiagnosticsIntoMarkdownReport() {
+        val procStatus = """
+            Name:   mobiinfer
+            VmPeak:  12345678 kB
+            VmHWM:    6291456 kB
+            VmRSS:    5242880 kB
+        """.trimIndent()
+        assertEquals(6144, BenchmarkReport.parseProcStatusPeakRssMb(procStatus))
+
+        val rssOnlyStatus = "VmRSS:\t2048000 kB\n"
+        assertEquals(2000, BenchmarkReport.parseProcStatusPeakRssMb(rssOnlyStatus))
+        assertNull(BenchmarkReport.parseProcStatusPeakRssMb(""))
+
+        assertEquals("Normal", BenchmarkReport.formatThermalStatusCode(0))
+        assertEquals("Moderate", BenchmarkReport.formatThermalStatusCode(2))
+        assertEquals("Shutdown", BenchmarkReport.formatThermalStatusCode(6))
+        assertNull(BenchmarkReport.formatThermalStatusCode(-1))
+        assertEquals("Normal", BenchmarkReport.formatThermalSummary("Normal", "Normal"))
+        assertEquals("Normal -> Moderate", BenchmarkReport.formatThermalSummary("Normal", "Moderate"))
+
+        val report = BenchmarkReport.fromStats(
+            modelName = "Qwen4-35B-A3B",
+            modelId = "qwen4-35b-a3b",
+            backendLabel = "Hexagon NPU",
+            deviceLabel = "Phone",
+            contextSizeTokens = 8192,
+            memoryBudgetMb = 10200,
+            nativePrefillMs = 400.0,
+            nativePrefillTokens = 220,
+            nativeDecodeMs = 1500.0,
+            nativeDecodeTokens = 64,
+            emittedChunks = 64,
+            ttftMs = 420L,
+            totalMs = 1920L,
+            peakRamMb = 6144,
+            thermalBefore = "Normal",
+            thermalAfter = "Light",
+            speculativeLabel = "DFlash2",
+        )
+        val md = report.toMarkdownReport()
+        assertTrue(md.contains("`spec=DFlash2`"))
+        assertTrue(md.contains("| Peak RAM | 6144 MB |"))
+        assertTrue(md.contains("| Thermal | Normal -> Light |"))
+        assertTrue(report.toLogLine().contains("peak_ram=6144MB"))
+        assertTrue(report.toLogLine().contains("thermal=Normal -> Light"))
+    }
+
+    @Test
+    fun runnerRestoresThinkingClearsContextAndSurvivesCancelOrFailure() = runBlocking {
+        class FakeEngine(
+            override var isModelLoaded: Boolean = true,
+            private val mode: String = "ok",
+        ) : BenchmarkRunner.BenchmarkEngine {
+            override val currentLoadedContextSize: Int = 8192
+            val thinkingHistory = mutableListOf<Boolean>()
+            var clearCount = 0
+            var resetStatsCount = 0
+            var chatSetupMarkedCount = 0
+
+            override suspend fun clearContext() {
+                clearCount++
+            }
+
+            override suspend fun setEnableThinkingTransient(enable: Boolean) {
+                thinkingHistory += enable
+            }
+
+            override suspend fun resetPerformanceStats() {
+                resetStatsCount++
+            }
+
+            override fun sendUserPrompt(message: String, predictLength: Int): Flow<String> = flow {
+                emit("tok1 ")
+                if (mode == "cancel") throw CancellationException("User cancelled")
+                if (mode == "fail") throw IllegalStateException("Decode failed")
+                emit("tok2")
+            }
+
+            override suspend fun readPerformanceStatsSnapshot(): LlamaEngine.NativePerformanceStats =
+                LlamaEngine.NativePerformanceStats(300.0, 220, 1200.0, 64)
+
+            override fun markSettingsChatSetupPending() {
+                chatSetupMarkedCount++
+            }
+        }
+
+        // 1) Normal run with savedThinking = true
+        val okEngine = FakeEngine(isModelLoaded = true, mode = "ok")
+        var clockNs = 1_000_000_000L
+        var thermCall = 0
+        val okMeta = BenchmarkRunner.RunMetadata(
+            modelName = "Qwen4",
+            modelId = "qwen4",
+            backendLabel = "HTP",
+            deviceLabel = "TestDevice",
+            fallbackContextSize = 4096,
+            memoryBudgetMb = 10200,
+            savedThinking = true,
+            speculativeLabel = "DFlash2",
+            readPeakRamMb = { 5500 },
+            readThermalStatus = { if (thermCall++ == 0) "Normal" else "Light" },
+            nanoTime = { clockNs += 250_000_000L; clockNs },
+        )
+        val okReport = BenchmarkRunner.runWithEngine(okEngine, okMeta)
+        assertEquals(listOf(false, true), okEngine.thinkingHistory)
+        assertEquals(2, okEngine.clearCount)
+        assertEquals(1, okEngine.resetStatsCount)
+        assertTrue(okEngine.chatSetupMarkedCount >= 2)
+        assertEquals(5500, okReport.peakRamMb)
+        assertEquals("Normal -> Light", okReport.thermalSummary)
+
+        // 2) Mid-decode cancellation still restores thinking and clears temporary KV state
+        val cancelEngine = FakeEngine(isModelLoaded = true, mode = "cancel")
+        var caughtCancel = false
+        try {
+            BenchmarkRunner.runWithEngine(cancelEngine, okMeta)
+        } catch (_: CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue("CancellationException must propagate", caughtCancel)
+        assertEquals(listOf(false, true), cancelEngine.thinkingHistory)
+        assertEquals(2, cancelEngine.clearCount)
+
+        // 3) Mid-decode failure still restores thinking and clears temporary KV state
+        val failEngine = FakeEngine(isModelLoaded = true, mode = "fail")
+        var caughtFail = false
+        try {
+            BenchmarkRunner.runWithEngine(failEngine, okMeta)
+        } catch (_: IllegalStateException) {
+            caughtFail = true
+        }
+        assertTrue("Failure exception must propagate", caughtFail)
+        assertEquals(listOf(false, true), failEngine.thinkingHistory)
+        assertEquals(2, failEngine.clearCount)
+
+        // 4) Unloaded model rejects cleanly without mutating engine state
+        val unloadedEngine = FakeEngine(isModelLoaded = false)
+        var caughtUnloaded = false
+        try {
+            BenchmarkRunner.runWithEngine(unloadedEngine, okMeta)
+        } catch (_: IllegalStateException) {
+            caughtUnloaded = true
+        }
+        assertTrue(caughtUnloaded)
+        assertTrue(unloadedEngine.thinkingHistory.isEmpty())
+        assertEquals(0, unloadedEngine.clearCount)
     }
 }

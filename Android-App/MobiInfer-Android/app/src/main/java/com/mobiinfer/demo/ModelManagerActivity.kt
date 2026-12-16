@@ -522,7 +522,10 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun onRunBenchmarkClicked() {
         if (isDestroyed || isFinishing) return
-        if (benchmarkJob?.isActive == true) return
+        if (benchmarkJob?.isActive == true || localApiBusy) {
+            Toast.makeText(this, R.string.benchmark_engine_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
         val state = engine.state.value
         val isBusy = state is LlamaState.Generating ||
             state is LlamaState.ProcessingUserPrompt ||
@@ -578,6 +581,8 @@ class ModelManagerActivity : AppCompatActivity() {
             tokens = getString(R.string.benchmark_label_tokens),
             totalTime = getString(R.string.benchmark_label_total_time),
             unavailable = getString(R.string.benchmark_unavailable),
+            peakRam = getString(R.string.benchmark_label_peak_ram),
+            thermal = getString(R.string.benchmark_label_thermal),
         )
 
         fun setRunningUi(running: Boolean) {
@@ -1101,7 +1106,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private fun selectModel(model: ModelInfo) {
         val previous = LlamaEngine.getSelectedModel(this)
-        if (localApiBusy) {
+        if (localApiBusy || benchmarkJob?.isActive == true) {
             modelAdapter.updateSelection(previous.id)
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
@@ -1540,6 +1545,10 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun confirmDelete(model: ModelInfo) {
+        if (benchmarkJob?.isActive == true) {
+            Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_dialog_title)
             .setMessage(getString(R.string.delete_dialog_message, model.displayName, model.ggufFileName))

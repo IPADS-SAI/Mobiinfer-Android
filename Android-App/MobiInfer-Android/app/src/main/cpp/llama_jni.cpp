@@ -1422,8 +1422,12 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     mparams.image_max_slice_nums = g_image_max_slice_nums;
 
     mparams.n_threads = N_THREADS;
-    if (g_image_min_tokens > 0) mparams.image_min_tokens = g_image_min_tokens;
     if (g_image_max_tokens > 0) mparams.image_max_tokens = g_image_max_tokens;
+    if (g_image_min_tokens > 0) {
+        mparams.image_min_tokens = (g_image_max_tokens > 0)
+            ? std::min(g_image_min_tokens, g_image_max_tokens)
+            : g_image_min_tokens;
+    }
     if (tight_vmem) {
         // Keep the image-token budget inside the reduced context. Without
         // this, a 3072x4096 photo expands to ~4M pixels / 9 slices and the
@@ -1732,8 +1736,12 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
                 mparams.print_timings = false;
                 mparams.image_max_slice_nums = g_image_max_slice_nums;
                 mparams.n_threads = N_THREADS;
-                if (g_image_min_tokens > 0) mparams.image_min_tokens = g_image_min_tokens;
                 if (g_image_max_tokens > 0) mparams.image_max_tokens = g_image_max_tokens;
+                if (g_image_min_tokens > 0) {
+                    mparams.image_min_tokens = (g_image_max_tokens > 0)
+                        ? std::min(g_image_min_tokens, g_image_max_tokens)
+                        : g_image_min_tokens;
+                }
                 g_ctx_vision = mtmd_init_from_file(g_loaded_mmproj_path.c_str(), g_model, mparams);
                 if (!g_ctx_vision) {
                     LOGe("%s: CPU fallback failed to reload mmproj", __func__);

@@ -614,6 +614,78 @@ class DocumentTextExtractorTest {
         assertFalse(diff.areContentsTheSame(base, base.copy(documentName = null)))
     }
 
+    @Test
+    fun detectsInlineAndStandaloneEncryptedPdfsAndScannedPagesWithoutText() {
+        // 1) Inline /Encrypt<<...>> dictionary without whitespace in trailer
+        val inlineEncPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3 to "<< /Type /Page /Parent 2 0 R >>"
+            ),
+            streams = emptyList(),
+            trailerExtra = "/Encrypt<< /Filter /Standard /V 4 >>"
+        )
+        val inlineEncRes = DocumentTextExtractor.extractFromBytes(inlineEncPdf, "inline_enc.pdf")
+        assertTrue(inlineEncRes is DocumentTextExtractor.ExtractionResult.Failure)
+        assertEquals(
+            DocumentTextExtractor.ExtractionErrorCode.ENCRYPTED_OR_PROTECTED,
+            (inlineEncRes as DocumentTextExtractor.ExtractionResult.Failure).code
+        )
+
+        // 2) Standalone Standard encryption dictionary object (incremental/linearized PDF)
+        val standaloneEncPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3 to "<< /Type /Page /Parent 2 0 R >>",
+                4 to "<< /Filter /Standard /V 4 /R 4 /O <AABB> /U <CCDD> >>"
+            ),
+            streams = emptyList()
+        )
+        val standaloneEncRes = DocumentTextExtractor.extractFromBytes(standaloneEncPdf, "standalone_enc.pdf")
+        assertTrue(standaloneEncRes is DocumentTextExtractor.ExtractionResult.Failure)
+        assertEquals(
+            DocumentTextExtractor.ExtractionErrorCode.ENCRYPTED_OR_PROTECTED,
+            (standaloneEncRes as DocumentTextExtractor.ExtractionResult.Failure).code
+        )
+
+        // 3) Scanned multi-page PDF with pages & /DCTDecode (or inline BI/EI image) and 0 extractable text
+        val scannedPagesPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                3 to "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+                4 to "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>"
+            ),
+            streams = listOf(
+                Triple(5, "<< >>", "q 600 0 0 800 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \u0000 EI Q".toByteArray(Charsets.ISO_8859_1))
+            )
+        )
+        val scannedRes = DocumentTextExtractor.extractFromBytes(scannedPagesPdf, "scanned_inline.pdf")
+        assertTrue(scannedRes is DocumentTextExtractor.ExtractionResult.Failure)
+        assertEquals(
+            DocumentTextExtractor.ExtractionErrorCode.PDF_SCANNED_OR_IMAGE_ONLY,
+            (scannedRes as DocumentTextExtractor.ExtractionResult.Failure).code
+        )
+
+        // 4) Explicit `/Encrypt null` is unencrypted and extracts normally
+        val nullEncPdf = buildSyntheticPdf(
+            listOf(
+                1 to "<< /Type /Catalog /Pages 2 0 R >>",
+                2 to "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                3 to "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"
+            ),
+            streams = listOf(
+                Triple(4, "<< >>", "BT (Plain unencrypted PDF) Tj ET".toByteArray(Charsets.ISO_8859_1))
+            ),
+            trailerExtra = "/Encrypt null"
+        )
+        val nullEncRes = DocumentTextExtractor.extractFromBytes(nullEncPdf, "unencrypted.pdf")
+        assertTrue("Expected /Encrypt null PDF to succeed, got $nullEncRes", nullEncRes is DocumentTextExtractor.ExtractionResult.Success)
+        assertEquals(1, (nullEncRes as DocumentTextExtractor.ExtractionResult.Success).document.pageCount)
+    }
+
     // ------------------------------------------------------------------ Helpers
 
     private fun buildZip(entries: Map<String, ByteArray>): ByteArray {
