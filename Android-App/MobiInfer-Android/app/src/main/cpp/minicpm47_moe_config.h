@@ -149,9 +149,10 @@ inline float resolve_draft_p_min(float cfg_draft_p_min, float auto_p_min) {
 }
 
 // Dynamic adaptive speculative decoding policy (calibrated on SM8850 / SM8750 devices):
-//   - Qwen4 Q3_K DFlash2 (>= 9 GB): starts at n_base=5, expands to n_max_cap=6 on code/JSON
-//     (+20.8% on zh_fib, +9.5% on agent_json) and contracts to 3 on sustained prose while
-//     keeping LLAMA_QWEN4_RS=6 < 7 so q4_fused_verify & FP16 GDN snapshots stay enabled.
+//   - Qwen4 Q3_K DFlash2 (>= 7 GB / 12 GB+ devices): starts at n_base=5, expands to n_max_cap=6
+//     on code/structured outputs (+21..25% on 12 GB W=64, +20.8% on 16 GB zh_fib) and contracts
+//     to 3 on sustained prose while keeping LLAMA_QWEN4_RS=6 < 7 so q4_fused_verify & FP16 GDN
+//     snapshots stay enabled. Sub-7 GB budgets stay at n_base=3 / n_max_cap=3.
 //   - Qwen3.5 Q2_K DSpark (>= 9 GB): starts at n_base=5, expands to n_max_cap=7 on high-confidence
 //     streaks (verify_rows=8 <= WINDOW_MAX_ROWS=8) with p_min_ext=0.45.
 //   - Qwen4 Q2_K DFlash2 (full budget, W~172): static n_max=5, p_min=0.00 is already Pareto-optimal
@@ -164,9 +165,9 @@ inline bool default_adaptive_draft_enabled(const DraftDefaultsInput & in) {
 
 inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
-    if (budget_mb >= 9000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
-        // On full-budget Q3_K (where p_min=0.30 already prunes uncertain tails per step),
-        // starting at n_base=5 lets code/JSON hit n=6 immediately while prose contracts to 3.
+    if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
+        // On 12 GB+ Q3_K (where p_min=0.30 already prunes uncertain tails per step),
+        // starting at n_base=5 lets code/JSON/tables hit n=5..6 immediately while prose contracts to 3.
         return std::max(base, 5);
     }
     return base;
@@ -174,6 +175,9 @@ inline int default_adaptive_draft_n_base(const DraftDefaultsInput & in, int budg
 
 inline int default_adaptive_draft_n_max_cap(const DraftDefaultsInput & in, int budget_mb) {
     const int base = default_draft_n_max(in);
+    if (budget_mb >= 7000 && in.is_dflash && in.qwen4 && !in.is_q2k_layer) {
+        return std::max(base, 6);
+    }
     if (budget_mb < 9000) {
         return base;
     }

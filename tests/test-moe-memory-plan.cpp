@@ -234,6 +234,32 @@ static void test_12g_and_low_budgets() {
         const auto p_non_el = moe_plan_memory(make_qwen4_q2k(7600, 16, /*elastic=*/false));
         CHECK(p_non_el.ubatch == 128 && p_non_el.prefill_banks == 1,
               "non-elastic 7600MB keeps u128/pb1 (got u=%d banks=%d)", p_non_el.ubatch, p_non_el.prefill_banks);
+
+        // 12 GB non-elastic phase_reuse=1 Qwen4 Q3_K (e.g. Hexagon v79, 8000..8500 MB)
+        // unlocks u512/b1024/pb2 + pf=8 lookahead prefetch at W>=64 while staying within budget.
+        for (int b12 : { 8000, 8500 }) {
+            auto p_v79 = make_qwen4_q3k(b12, 12, /*elastic=*/false);
+            p_v79.phase_reuse = true;
+            p_v79.draft_n_max = 6;
+            const auto plan_v79 = moe_plan_memory(p_v79);
+            CHECK(plan_v79.ubatch == 512 && plan_v79.batch == 1024 && plan_v79.prefill_banks == 2,
+                  "12G phase_reuse Q3_K %dMB unlocks u512/b1024/pb2 (got u=%d b=%d pb=%d)",
+                  b12, plan_v79.ubatch, plan_v79.batch, plan_v79.prefill_banks);
+            CHECK(plan_v79.total_slots >= 64 && plan_v79.prefetch == 8 &&
+                  plan_v79.cache_slots == plan_v79.total_slots - 8,
+                  "12G phase_reuse Q3_K %dMB enables pf=8 at W=%d (cache=%d pf=%d)",
+                  b12, plan_v79.total_slots, plan_v79.cache_slots, plan_v79.prefetch);
+            CHECK(plan_v79.estimated_bytes <= (int64_t) b12 * kDecMB,
+                  "12G phase_reuse Q3_K %dMB fits budget (est=%.2fGB)",
+                  b12, plan_v79.estimated_bytes / 1e9);
+        }
+        auto p_v79_vis = make_qwen4_q3k(8500, 12, /*elastic=*/false);
+        p_v79_vis.phase_reuse = true;
+        p_v79_vis.eager_mmproj = true;
+        const auto plan_v79_vis = moe_plan_memory(p_v79_vis);
+        CHECK(plan_v79_vis.ubatch == 128 && plan_v79_vis.prefill_banks == 1,
+              "12G phase_reuse Q3_K eager vision stays safe at u128/pb1 (got u=%d pb=%d)",
+              plan_v79_vis.ubatch, plan_v79_vis.prefill_banks);
     }
     CHECK(q35_q2.total_slots > q35_q3.total_slots && q35_q3.total_slots > q35_q4.total_slots,
           "12G Qwen3.5 ordering: Q2=%d > Q3=%d > Q4=%d",
