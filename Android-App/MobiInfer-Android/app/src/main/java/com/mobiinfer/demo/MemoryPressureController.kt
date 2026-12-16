@@ -313,6 +313,13 @@ internal class MemoryPressureController(
                 "kv_trimmed_bytes=$kvTrimmedBytes kv_offloaded_bytes=$kvOffloadedBytes " +
                 "window_bytes=$windowBytes pool_bytes=$poolBytes full_bytes=$fullBytes generation=$generation"
         )
+        if (executed) {
+            RuntimeLogBuffer.log(
+                "pressure",
+                "tier=$pressureTier reason=${request.reason} delta=${deltaBytes / (1024 * 1024)}MB " +
+                    "kv_trim=${kvTrimmedBytes / (1024 * 1024)}MB kv_offload=${kvOffloadedBytes / (1024 * 1024)}MB"
+            )
+        }
         if (busy) {
             MoeMemoryPressure.requeue(request)
         }

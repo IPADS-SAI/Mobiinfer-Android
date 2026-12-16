@@ -308,6 +308,15 @@
     <string name="eta_hours_minutes">%1$d小时%2$d分钟</string>
     <string name="eta_minutes_seconds">%1$d分%2$d秒</string>
     <string name="eta_seconds">%1$d秒</string>
+    <string name="runtime_logs_title">运行日志</string>
+    <string name="runtime_logs_description">查看模型加载、NPU 后端、KV 快照、内存调度与本地 API 的近期运行日志（自动脱敏密钥），便于排查与反馈问题。</string>
+    <string name="runtime_logs_view">查看运行日志</string>
+    <string name="runtime_logs_loading">正在读取运行日志…</string>
+    <string name="runtime_logs_refresh">刷新</string>
+    <string name="runtime_logs_copy">复制日志</string>
+    <string name="runtime_logs_copied">已复制运行日志</string>
+    <string name="runtime_logs_close">关闭</string>
+
     <string name="debug_logs_title">调试日志</string>
     <string name="debug_logs_toggle">启用调试日志</string>
     <string name="debug_logs_description">仅 Debug 版本提供。开启后会持续保存应用日志和上次异常退出信息，重启后仍可查看；最多保留约 512 KB。默认关闭。</string>
