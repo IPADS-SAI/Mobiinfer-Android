@@ -617,7 +617,7 @@ uint32_t llama_context::elastic_compute_cap() const {
 
 uint32_t llama_context::effective_ubatch_for_n_kv(uint32_t n_kv) const {
     const uint32_t base = cparams.n_ubatch;
-    if (!cparams.causal_attn || model.arch == LLM_ARCH_DFLASH || base <= 64u || n_kv <= 16384u) {
+    if (!cparams.causal_attn || model.arch == LLM_ARCH_DFLASH || base <= 32u || n_kv <= 16384u) {
         return base;
     }
     const char * env = std::getenv("LLAMA_LONG_CTX_UBATCH_CAP");
@@ -625,13 +625,39 @@ uint32_t llama_context::effective_ubatch_for_n_kv(uint32_t n_kv) const {
         return base;
     }
     const bool has_qsa = (model.arch == LLM_ARCH_QWEN4EXP) || (model.hparams.indexer_head_size > 0);
+    // Single-sequence causal Qwen4 uses delta-scattered sliced QSA + sliced FlashAttention inside
+    // qwen4exp.cpp (eliminating monolithic [n_kv, ubatch] masks/biases and keeping dynamic compute
+    // scratch <= 320 MiB even at 1M context). Keep global n_ubatch wide so the 30 GDN + 40 MoE
+    // layers avoid 2x-8x redundant UFS expert sweeps while capping per-layer graph slices <= 8:
+    //   <=128K: u1024 | 256K: u512 | 512K: u256 | 1M: u128 | >1M: u64.
+    const bool qwen4_sliced_qsa = (model.arch == LLM_ARCH_QWEN4EXP) &&
+                                  (cparams.n_seq_max <= 1u) &&
+                                  !model.hparams.use_alibi &&
+                                  (model.hparams.swa_type == LLAMA_SWA_TYPE_NONE);
     uint32_t cap = base;
-    if (has_qsa) {
-        // Token-sliced QSA top-k caps F32 [n_kv, slice] scratch to <= 64 MiB and in-place
-        // sparse mask add avoids a second [n_kv, ubatch] F16 buffer, allowing up to 32M
-        // (n_kv * ubatch) pairs safely below Hexagon's 256-512 MiB opt_mbuf_dyn ceiling:
-        //   <=32K: u1024 | 64K: u512 | 128K: u256 | >128K: u128 (2x fewer UFS sweeps!).
-        if (n_kv > 131072u) {
+    if (qwen4_sliced_qsa) {
+        if (n_kv > 1048576u) {
+            cap = 64u;
+        } else if (n_kv > 524288u) {
+            cap = 128u;
+        } else if (n_kv > 262144u) {
+            cap = 256u;
+        } else if (n_kv > 131072u) {
+            cap = 512u;
+        } else {
+            cap = 1024u;
+        }
+    } else if (has_qsa) {
+        // Multi-seq Qwen4 or other QSA/DSA models without delta-scattered mask slicing:
+        // keep monolithic [n_kv, ubatch] <= 32M pairs (<= 64 MiB F16 mask) safely below
+        // Hexagon's 512 MiB opt_mbuf_dyn ceiling all the way through 1M context.
+        if (n_kv > 1048576u) {
+            cap = 16u;
+        } else if (n_kv > 524288u) {
+            cap = 32u;
+        } else if (n_kv > 262144u) {
+            cap = 64u;
+        } else if (n_kv > 131072u) {
             cap = 128u;
         } else if (n_kv > 65536u) {
             cap = 256u;
@@ -641,8 +667,18 @@ uint32_t llama_context::effective_ubatch_for_n_kv(uint32_t n_kv) const {
             cap = 1024u;
         }
     } else if (n_kv > 65536u) {
-        // Non-QSA models at >64K: keep F16 KQ mask <= 64 MiB.
-        cap = 256u;
+        // Non-QSA models at >64K: keep F16 KQ mask <= 64 MiB (<= 32M pairs) through 1M.
+        if (n_kv > 1048576u) {
+            cap = 16u;
+        } else if (n_kv > 524288u) {
+            cap = 32u;
+        } else if (n_kv > 262144u) {
+            cap = 64u;
+        } else if (n_kv > 131072u) {
+            cap = 128u;
+        } else {
+            cap = 256u;
+        }
     }
     const uint32_t floor_u = std::max<uint32_t>(1u, cparams.n_seq_max);
     return std::min(base, std::max(floor_u, cap));
