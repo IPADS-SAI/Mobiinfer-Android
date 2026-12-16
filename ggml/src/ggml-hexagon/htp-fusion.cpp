@@ -5852,7 +5852,7 @@ bool htp_fusion_try_fuse_qsa_lightning_indexer(
     if (!htp_is_permute_1023(perm_view, relu_out)) return false;
     if (sum_op.node->src[0] != perm_cont) return false;
 
-    if (k_in->type != GGML_TYPE_F32 || q_in->type != GGML_TYPE_F32 ||
+    if ((k_in->type != GGML_TYPE_F32 && k_in->type != GGML_TYPE_F16) || q_in->type != GGML_TYPE_F32 ||
         mm_out->type != GGML_TYPE_F32 || sum_out->type != GGML_TYPE_F32) {
         return false;
     }

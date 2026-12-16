@@ -2152,6 +2152,23 @@ ggml_type llama_kv_cache::type_v() const {
     return layers.empty() || !layers[0].v ? GGML_TYPE_COUNT : layers[0].v->type;
 }
 
+std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
+    std::vector<uint32_t> ids;
+    ids.reserve(layers.size());
+    for (const auto & layer : layers) {
+        ids.push_back(layer.il);
+    }
+    return ids;
+}
+
+ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    return layers[it->second].k;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
