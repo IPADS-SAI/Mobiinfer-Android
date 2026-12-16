@@ -122,6 +122,11 @@ bool work_queue_run(work_queue_t q, work_queue_func_t fn, void * data, unsigned 
         th_dma[i].tail = 0;
         htp_thread_t th = { .dma_q = &th_dma[i], .trace = &th_tr[i] };
         fn(&th, n_workers, i, data);
+        if (th_dma[i].head != th_dma[i].tail) {
+            printf("FAIL: work_queue_run worker %u left %u unflushed DMA entries!\n",
+                   i, (unsigned) (th_dma[i].tail - th_dma[i].head));
+            exit(1);
+        }
     }
     return true;
 }
@@ -439,12 +444,157 @@ static void test_mmid_3stage_and_nchunk_halving(void) {
     CHECK(diffs0 == 0 && diffs1 == 0, "mmid 3-stage bitwise parity");
     CHECK(g_hmx_max_inflight == 2u, "mmid 3-stage actually keeps 2 HMX jobs in flight (got %u)", (unsigned) g_hmx_max_inflight);
 
-    // 1c. Verify single-weight (Down, n_weights=1) keeps fuse_scatter_stage=false
+    // 1c. Verify single-weight Down (n_weights=1, K=512, N=2048, Q4_K, ragged expert counts
+    //     cne1={1,2,3,7,16,48}) enables 3-stage fused + deferred-flush dma_out_spad + dma_act_spad
+    //     and matches serial reference with 0 bitwise diffs under deferred-pop HMX FIFO!
     {
-        struct hmx_mmid_pipeline pipe_down;
-        CHECK(hmx_mmid_pipeline_init(&pipe_down, &octx, &mmctx, 1, true), "mmid n_weights=1 init");
-        CHECK(!pipe_down.fuse_scatter_stage, "mmid n_weights=1 (Down) disables 3-stage fused scatter");
-        printf("  [1b] Single-weight (n_weights=1) guard: fuse_scatter_stage=%d\n", (int) pipe_down.fuse_scatter_stage);
+        const int Kd = 512;
+        const int Nd = 2048;
+        const int n_exp_d = 6;
+        const int n_tok_d = 48;
+        const int top_k_d = 8;
+        const int wtype_d = HTP_TYPE_Q4_K;
+        const size_t tsize_d = htp_tensor_get_tile_size(wtype_d);
+        const size_t atile_d = htp_tensor_get_tile_padded_size(wtype_d);
+        const size_t tk_d    = htp_tensor_get_tile_k(wtype_d);
+        const size_t w_exp_tiles_d = ((size_t) Nd / 32u) * ((size_t) Kd / tk_d);
+        const size_t w_exp_bytes_d = w_exp_tiles_d * tsize_d;
+        const size_t wstride_d     = w_exp_bytes_d / (size_t) Nd;
+
+        uint8_t * w_dn   = (uint8_t *) aligned_alloc(128, (size_t) n_exp_d * w_exp_bytes_d);
+        float   * act_dn = (float *)   aligned_alloc(128, (size_t) n_tok_d * top_k_d * Kd * sizeof(float));
+        float   * out_r  = (float *)   aligned_alloc(128, (size_t) n_tok_d * top_k_d * Nd * sizeof(float));
+        float   * out_o  = (float *)   aligned_alloc(128, (size_t) n_tok_d * top_k_d * Nd * sizeof(float));
+        CHECK(w_dn && act_dn && out_r && out_o, "alloc test 1c down");
+
+        fill_q4k_tiles(w_dn, (size_t) n_exp_d * w_exp_tiles_d, 0x31415926u);
+        for (int i = 0; i < n_tok_d * top_k_d * Kd; ++i) {
+            act_dn[i] = ((i * 13) % 29 - 14) * 0.03125f;
+        }
+        const uint32_t target_cnts[6] = { 1u, 2u, 3u, 7u, 16u, 48u };
+        uint32_t map_stride_d = 48u;
+        struct mmid_row_mapping * map_d = (struct mmid_row_mapping *) calloc((size_t) n_exp_d * map_stride_d, sizeof(*map_d));
+        uint32_t exp_cnts_d[6] = { 0 };
+        uint32_t slot_cursor = 0u;
+        for (int e = 0; e < n_exp_d; ++e) {
+            for (uint32_t r = 0; r < target_cnts[e]; ++r) {
+                const uint32_t tok = slot_cursor / (uint32_t) top_k_d;
+                const uint32_t sl  = slot_cursor % (uint32_t) top_k_d;
+                map_d[(size_t) e * map_stride_d + r].i1 = sl;
+                map_d[(size_t) e * map_stride_d + r].i2 = tok;
+                exp_cnts_d[e]++;
+                slot_cursor++;
+            }
+        }
+
+        struct htp_tensor tw_d = { .data = (dma_addr_t) (uintptr_t) w_dn, .type = wtype_d, .flags = HTP_TENSOR_TILED,
+                                   .ne = { (uint32_t) Kd, (uint32_t) Nd, (uint32_t) n_exp_d, 1 },
+                                   .nb = { 1, (uint32_t) wstride_d, (uint32_t) w_exp_bytes_d, (uint32_t) ((size_t) n_exp_d * w_exp_bytes_d) } };
+        struct htp_tensor ta_d = { .data = (dma_addr_t) (uintptr_t) act_dn, .type = HTP_TYPE_F32, .flags = 0,
+                                   .ne = { (uint32_t) Kd, (uint32_t) top_k_d, (uint32_t) n_tok_d, 1 },
+                                   .nb = { 4, (uint32_t) (Kd * 4), (uint32_t) (top_k_d * Kd * 4), 0 } };
+        struct htp_tensor td_d = { .data = (dma_addr_t) (uintptr_t) out_r, .type = HTP_TYPE_F32, .flags = 0,
+                                   .ne = { (uint32_t) Nd, (uint32_t) top_k_d, (uint32_t) n_tok_d, 1 },
+                                   .nb = { 4, (uint32_t) (Nd * 4), (uint32_t) (top_k_d * Nd * 4), 0 } };
+
+        struct htp_mm_kernel_params kp_d;
+        memset(&kp_d, 0, sizeof(kp_d));
+        kp_d.n_hmx             = 1;
+        kp_d.n_hvx             = 8;
+        kp_d.tile_size         = (int32_t) tsize_d;
+        kp_d.aligned_tile_size = (int32_t) atile_d;
+
+        struct htp_ops_context octx_d;
+        memset(&octx_d, 0, sizeof(octx_d));
+        octx_d.ctx     = &ctx;
+        octx_d.op      = HTP_OP_MUL_MAT_ID;
+        octx_d.src[0]  = &tw_d;
+        octx_d.src[1]  = &ta_d;
+        octx_d.dsts[0] = &td_d;
+        octx_d.n_hvx   = 8;
+        memcpy(octx_d.kernel_params, &kp_d, sizeof(kp_d));
+
+        struct htp_mm_context mmctx_d;
+        memset(&mmctx_d, 0, sizeof(mmctx_d));
+        mmctx_d.octx              = &octx_d;
+        mmctx_d.act               = &ta_d;
+        mmctx_d.matrix_rows       = map_d;
+        mmctx_d.mapping_stride    = map_stride_d;
+        mmctx_d.n_as              = (uint32_t) n_exp_d;
+        mmctx_d.matrix_row_counts = exp_cnts_d;
+
+        // Serial reference
+        memset(out_r, 0, (size_t) n_tok_d * top_k_d * Nd * sizeof(float));
+        struct hmx_mmid_pipeline pipe_d_ref;
+        CHECK(hmx_mmid_pipeline_init(&pipe_d_ref, &octx_d, &mmctx_d, 1, false), "down serial init");
+        pipe_d_ref.dma_act_spad = NULL;
+        pipe_d_ref.dma_out_spad = NULL;
+        for (int e = 0; e < n_exp_d; ++e) {
+            const int cne1 = (int) exp_cnts_d[e];
+            for (int mr = 0; mr < cne1; mr += (int) pipe_d_ref.m_chunk) {
+                const int m_rows = MIN((int) pipe_d_ref.m_chunk, cne1 - mr);
+                for (int nc = 0; nc < Nd;) {
+                    const int n_cols = MIN((int) pipe_d_ref.n_chunk, Nd - nc);
+                    struct hmx_mmid_chunk ch = {
+                        .weight        = tw_d.data + (size_t) e * w_exp_bytes_d + (size_t) nc * wstride_d,
+                        .dst           = out_r + nc,
+                        .dst_nb1       = td_d.nb[1],
+                        .dst_nb2       = td_d.nb[2],
+                        .expert        = e,
+                        .expert_rows   = cne1,
+                        .m_start       = mr,
+                        .m_rows        = m_rows,
+                        .n_cols        = n_cols,
+                        .first_n_chunk = (nc == 0),
+                    };
+                    CHECK(hmx_mmid_pipeline_submit(&pipe_d_ref, &ch), "down serial submit");
+                    nc += n_cols;
+                }
+            }
+        }
+        CHECK(hmx_mmid_pipeline_finish(&pipe_d_ref), "down serial finish");
+
+        // 3-stage fused + deferred-flush dma_out_spad + DMA-overlapped wait_dma
+        td_d.data = (dma_addr_t) (uintptr_t) out_o;
+        memset(out_o, 0, (size_t) n_tok_d * top_k_d * Nd * sizeof(float));
+        g_hmx_max_inflight = 0;
+        g_wq_calls = 0;
+        struct hmx_mmid_pipeline pipe_d_opt;
+        CHECK(hmx_mmid_pipeline_init(&pipe_d_opt, &octx_d, &mmctx_d, 1, true), "down 3-stage init");
+        CHECK(pipe_d_opt.fuse_scatter_stage, "down 3-stage fuse_scatter_stage=true");
+        CHECK(pipe_d_opt.dma_out_spad != NULL, "down has dma_out_spad");
+        CHECK(pipe_d_opt.dma_act_spad != NULL, "down has dma_act_spad");
+        for (int e = 0; e < n_exp_d; ++e) {
+            const int cne1 = (int) exp_cnts_d[e];
+            for (int mr = 0; mr < cne1; mr += (int) pipe_d_opt.m_chunk) {
+                const int m_rows = MIN((int) pipe_d_opt.m_chunk, cne1 - mr);
+                for (int nc = 0; nc < Nd;) {
+                    const int n_cols = MIN((int) pipe_d_opt.n_chunk, Nd - nc);
+                    struct hmx_mmid_chunk ch = {
+                        .weight        = tw_d.data + (size_t) e * w_exp_bytes_d + (size_t) nc * wstride_d,
+                        .dst           = out_o + nc,
+                        .dst_nb1       = td_d.nb[1],
+                        .dst_nb2       = td_d.nb[2],
+                        .expert        = e,
+                        .expert_rows   = cne1,
+                        .m_start       = mr,
+                        .m_rows        = m_rows,
+                        .n_cols        = n_cols,
+                        .first_n_chunk = (nc == 0),
+                    };
+                    CHECK(hmx_mmid_pipeline_submit(&pipe_d_opt, &ch), "down 3-stage submit");
+                    nc += n_cols;
+                }
+            }
+        }
+        CHECK(hmx_mmid_pipeline_finish(&pipe_d_opt), "down 3-stage finish");
+
+        const int diffs_d = memcmp(out_r, out_o, (size_t) n_tok_d * top_k_d * Nd * sizeof(float)) != 0;
+        printf("  [1b] 3-stage Down Q4_K (n_exp=%d ragged cne1=1..48 K=%d N=%d): max_inflight=%u wq_calls=%u diffs=%d\n",
+               n_exp_d, Kd, Nd, (unsigned) g_hmx_max_inflight, (unsigned) g_wq_calls, diffs_d);
+        CHECK(diffs_d == 0, "down 3-stage bitwise parity");
+        CHECK(g_hmx_max_inflight == 2u, "down 3-stage keeps 2 HMX jobs in flight (got %u)", (unsigned) g_hmx_max_inflight);
+        free(map_d); free(w_dn); free(act_dn); free(out_r); free(out_o);
     }
 
     // 1d. Verify 8 MiB VTCM n_chunk halving (512 -> 256) unlocks 100% act_f16_cache for 1024 tokens!

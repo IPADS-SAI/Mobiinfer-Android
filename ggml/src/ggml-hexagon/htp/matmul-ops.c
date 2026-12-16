@@ -3654,6 +3654,7 @@ typedef struct {
     dma_addr_t                      src_addr;
     const float                   * src;
     const float                   * src_up;
+    uint32_t                        worker_offset;
     uint32_t                        n_tasks;
     uint32_t                        n_tot_chunks;
     uint32_t                        pairs_base;
@@ -3678,6 +3679,7 @@ typedef struct {
     uint8_t                       * dma_out_spad;
     size_t                          dma_out_row_bytes;
     float                         * dst;
+    uint32_t                        worker_offset;
     uint32_t                        n_tasks;
     uint32_t                        n_tot_chunks;
     uint32_t                        pairs_base;
@@ -3802,19 +3804,32 @@ typedef struct {
     output_transfer_scattered_task_state_t    out;
     activation_transfer_gathered_task_state_t act;
     tiled_dequantize_state_t                  dq;
+    struct htp_context *                      ctx;
+    dma_queue *                               weight_dma_q;
+    uint16_t                                  dma_slot;
+    atomic_uint                               raw_ready; // 0=pending, 1=ok, 2=err
+    atomic_uint                               dq_next;   // dynamic tile cursor for load-balanced dequant
+    uint32_t                                  dq_step;
     bool                                      has_out;
     bool                                      has_act;
     bool                                      has_dq;
+    bool                                      wait_dma;
 } hmx_mmid_fused_stage_state_t;
 
-static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data);
+static void * hmx_mmid_wait_dma(struct htp_context * ctx, dma_queue * dma, uint16_t id);
+static bool transfer_output_chunk_scattered_worker_impl(
+        const htp_thread_t * th, unsigned int i, output_transfer_scattered_task_state_t * st, bool defer_flush);
 
-static inline void hmx_mmid_pair_slice(uint32_t i, uint32_t pairs_base, uint32_t pairs_rem,
+// Distribute remainder pairs onto the highest-indexed tasks so worker 0 (htp-main, which runs
+// cacheable HVX I/O and polls ctx->dma[0]) gets the fewest rows while DMA workers 1..n-1 absorb
+// remainder pairs. Contiguous order is preserved so the last task still owns trailing pad rows.
+static inline void hmx_mmid_pair_slice(uint32_t ti, uint32_t n_tasks, uint32_t pairs_base, uint32_t pairs_rem,
                                        uint32_t * vtcm_start_row_out, uint32_t * max_rows_out) {
-    const uint32_t pair_start = (i < pairs_rem)
-        ? i * (pairs_base + 1u)
-        : pairs_rem * (pairs_base + 1u) + (i - pairs_rem) * pairs_base;
-    const uint32_t my_pairs = pairs_base + (i < pairs_rem ? 1u : 0u);
+    const uint32_t normal_cnt = n_tasks - pairs_rem;
+    const uint32_t pair_start = (ti < normal_cnt)
+        ? ti * pairs_base
+        : normal_cnt * pairs_base + (ti - normal_cnt) * (pairs_base + 1u);
+    const uint32_t my_pairs = pairs_base + (ti >= normal_cnt ? 1u : 0u);
     *vtcm_start_row_out = pair_start * 2u;
     *max_rows_out       = my_pairs * 2u;
 }
@@ -3823,18 +3838,19 @@ static void transfer_activation_chunk_gathered_worker_fn(const htp_thread_t * th
     (void) n;
     const activation_transfer_gathered_task_state_t * st = data;
     struct htp_thread_trace * tr = th->trace;
-    if (i >= st->n_tasks) {
+    if (i < st->worker_offset || i >= st->worker_offset + st->n_tasks) {
         return;
     }
 
+    const uint32_t ti = i - st->worker_offset;
     uint32_t vtcm_start_row_u = 0;
     uint32_t max_rows_u = 0;
-    hmx_mmid_pair_slice(i, st->pairs_base, st->pairs_rem, &vtcm_start_row_u, &max_rows_u);
+    hmx_mmid_pair_slice(ti, st->n_tasks, st->pairs_base, st->pairs_rem, &vtcm_start_row_u, &max_rows_u);
     const int vtcm_start_row = (int) vtcm_start_row_u;
     const int start_row = (int) st->start_row + vtcm_start_row;
     const int remaining = MAX(0, MIN((int) st->cne1 - start_row, (int) st->n_tot_chunks - vtcm_start_row));
     const int n_rows = MIN(remaining, (int) max_rows_u);
-    const bool is_last = (i + 1u == st->n_tasks);
+    const bool is_last = (ti + 1u == st->n_tasks);
     if (n_rows <= 0 && !is_last) {
         return;
     }
@@ -3887,31 +3903,81 @@ static void transfer_activation_chunk_gathered_worker_fn(const htp_thread_t * th
 
 static void hmx_mmid_fused_stage_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
     hmx_mmid_fused_stage_state_t * st = (hmx_mmid_fused_stage_state_t *) data;
-    if (st->has_out && i < st->out.n_tasks) {
-        transfer_output_chunk_scattered_worker_fn(th, st->out.n_tasks, i, &st->out);
-    }
-    if (st->has_act && i < st->act.n_tasks) {
+
+    // 1) Run activation gather(c) and output scatter(c-2) immediately while weight DMA(c) completes.
+    if (st->has_act && i >= st->act.worker_offset && i < st->act.worker_offset + st->act.n_tasks) {
         transfer_activation_chunk_gathered_worker_fn(th, st->act.n_tasks, i, &st->act);
     }
-    if (st->has_dq && i < st->dq.n_tasks) {
-        dequantize_tiled_worker_loop(th, n, i, &st->dq);
+    bool deferred_out_dma = false;
+    if (st->has_out && i >= st->out.worker_offset && i < st->out.worker_offset + st->out.n_tasks) {
+        deferred_out_dma = transfer_output_chunk_scattered_worker_impl(th, i, &st->out, st->has_dq);
+    }
+
+    // 2) Synchronize weight DMA(c) on worker 0 (htp-main, owner of ctx->dma[0]) before dequant(c).
+    if (st->has_dq) {
+        const bool participates = (st->dq_step > 0u) || (i < st->dq.n_tasks);
+        bool dq_ok = false;
+        if (st->wait_dma) {
+            if (i == 0u) {
+                void * raw = hmx_mmid_wait_dma(st->ctx, st->weight_dma_q, st->dma_slot);
+                st->dq.src = (const uint8_t *) raw;
+                atomic_store_explicit(&st->raw_ready, raw ? 1u : 2u, memory_order_release);
+                dq_ok = (raw != NULL);
+            } else if (participates) {
+                unsigned int r;
+                while ((r = atomic_load_explicit(&st->raw_ready, memory_order_acquire)) == 0u) {
+                    hex_pause();
+                }
+                dq_ok = (r == 1u);
+            }
+        } else {
+            dq_ok = participates;
+        }
+        // 3) Dequant(c) (pure VTCM HVX compute) overlaps both deferred scatter(c-2) DMA writes
+        //    and in-flight weight DMA(c+1) / HMX(c-1). Use dynamic atomic tile stealing so
+        //    workers that finished gather/scatter early (especially worker 0 when DMA workers
+        //    handle all I/O) absorb extra dequant tiles instead of idling at the barrier.
+        if (dq_ok && participates) {
+            if (st->dq_step > 0u) {
+                struct htp_thread_trace * tr = th->trace;
+                htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
+                const uint32_t tot  = st->dq.n_tot_tiles;
+                const uint32_t step = st->dq_step;
+                for (;;) {
+                    const uint32_t start = atomic_fetch_add_explicit(&st->dq_next, step, memory_order_relaxed);
+                    if (start >= tot) {
+                        break;
+                    }
+                    const uint32_t end = MIN(start + step, tot);
+                    st->dq.task_fn(&st->dq, start, end);
+                }
+                htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_W_DEQUANT, i);
+            } else if (i < st->dq.n_tasks) {
+                dequantize_tiled_worker_loop(th, n, i, &st->dq);
+            }
+        }
+    }
+
+    if (deferred_out_dma) {
+        dma_queue_flush(th->dma_q);
     }
 }
 
-static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data) {
-    (void) n;
-    output_transfer_scattered_task_state_t *st = data;
+static bool transfer_output_chunk_scattered_worker_impl(
+        const htp_thread_t * th, unsigned int i, output_transfer_scattered_task_state_t * st, bool defer_flush) {
     struct htp_thread_trace * tr = th->trace;
-    if (i >= st->n_tasks) {
-        return;
+    if (i < st->worker_offset || i >= st->worker_offset + st->n_tasks) {
+        return false;
     }
+    const uint32_t ti = i - st->worker_offset;
     uint32_t vtcm_start_row_u = 0;
     uint32_t max_rows_u = 0;
-    hmx_mmid_pair_slice(i, st->pairs_base, st->pairs_rem, &vtcm_start_row_u, &max_rows_u);
+    hmx_mmid_pair_slice(ti, st->n_tasks, st->pairs_base, st->pairs_rem, &vtcm_start_row_u, &max_rows_u);
     const int vtcm_start_row = (int) vtcm_start_row_u;
     const int start_row = (int) st->start_row + vtcm_start_row;
     const int remaining = MIN((int) st->cne1 - start_row, (int) st->n_tot_chunks - vtcm_start_row);
     const int n_rows = MIN(remaining, (int) max_rows_u);
+    bool deferred = false;
     if (n_rows > 0) {
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
         if (i > 0u && st->dma_out_spad && (size_t) st->n_cols * sizeof(float) <= st->dma_out_row_bytes) {
@@ -3919,7 +3985,8 @@ static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, u
                 th->dma_q, st->dma_out_spad + (size_t) (i - 1u) * 4u * st->dma_out_row_bytes, st->dma_out_row_bytes,
                 (dma_addr_t) (uintptr_t) st->dst, st->vtcm_src, start_row, vtcm_start_row, n_rows, st->n_cols,
                 st->matrix_rows, st->cur_a, st->mapping_stride,
-                st->dst_nb1, st->dst_nb2, st->cne1);
+                st->dst_nb1, st->dst_nb2, st->cne1, defer_flush);
+            deferred = defer_flush;
         } else {
             transfer_output_chunk_fp16_to_fp32_scattered(
                 st->dst, st->vtcm_src, start_row, vtcm_start_row, n_rows, st->n_cols,
@@ -3928,6 +3995,12 @@ static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, u
         }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
     }
+    return deferred;
+}
+
+static void transfer_output_chunk_scattered_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void *data) {
+    (void) n;
+    transfer_output_chunk_scattered_worker_impl(th, i, (output_transfer_scattered_task_state_t *) data, false);
 }
 
 // --- HMX Dispatchers & Entry Points ---
@@ -6037,12 +6110,15 @@ static inline void hmx_mmid_init_act_gather_state(
             int n_hvx,
             int k_valid) {
     const int valid_rows = (start_row < cne1) ? MIN(n_rows, cne1 - start_row) : 0;
+    uint32_t worker_offset = 0u;
     uint32_t actual_hvx = 1u;
     uint32_t pairs_base = 0u;
     uint32_t pairs_rem  = 0u;
     if (valid_rows > 0) {
         const uint32_t n_pairs = ((uint32_t) valid_rows + 1u) / 2u;
-        actual_hvx = MIN((uint32_t) n_hvx, n_pairs);
+        const bool use_dma_only = (dma_act_spad != NULL && !act_f16_cache && !src_up && n_hvx > 1);
+        worker_offset = use_dma_only ? 1u : 0u;
+        actual_hvx = use_dma_only ? MIN((uint32_t) (n_hvx - 1), n_pairs) : MIN((uint32_t) n_hvx, n_pairs);
         pairs_base = n_pairs / actual_hvx;
         pairs_rem  = n_pairs % actual_hvx;
     }
@@ -6056,6 +6132,7 @@ static inline void hmx_mmid_init_act_gather_state(
         .src_addr          = src_addr,
         .src               = src,
         .src_up            = src_up,
+        .worker_offset     = worker_offset,
         .n_tasks           = actual_hvx,
         .n_tot_chunks      = (uint32_t) n_rows,
         .pairs_base        = pairs_base,
@@ -6102,11 +6179,13 @@ static void transfer_activation_chunk_gathered_threaded(
             int k_valid) {
     if (n_rows <= 0) return;
     activation_transfer_gathered_task_state_t state;
-    hmx_mmid_init_act_gather_state(&state, dst, act_f16_cache, act_f16_cache_n_tokens, dma_act_spad, dma_act_row_bytes, src_addr, src, src_up,
+    hmx_mmid_init_act_gather_state(&state, dst, act_f16_cache, act_f16_cache_n_tokens, dma_act_spad, dma_act_row_bytes,
+                                   src_addr, src, src_up,
                                    start_row, n_rows, k_block,
                                    matrix_rows, cur_a, mapping_stride, ne11, nb11, nb12, up_nb1, up_nb2,
                                    cne1, n_hvx, k_valid);
-    work_queue_run(ctx->hvx_queue, transfer_activation_chunk_gathered_worker_fn, &state, state.n_tasks);
+    work_queue_run(ctx->hvx_queue, transfer_activation_chunk_gathered_worker_fn, &state,
+                   state.worker_offset + state.n_tasks);
 }
 
 static inline bool hmx_mmid_init_out_scatter_state(
@@ -6130,7 +6209,10 @@ static inline bool hmx_mmid_init_out_scatter_state(
     if (valid_rows <= 0) return false;
 
     const uint32_t n_pairs    = ((uint32_t) valid_rows + 1u) / 2u;
-    const uint32_t actual_hvx = MIN((uint32_t) n_hvx, n_pairs);
+    const bool use_dma_only   = (dma_out_spad != NULL && (size_t) n_cols * sizeof(float) <= dma_out_row_bytes &&
+                                 n_hvx > 1);
+    const uint32_t worker_offset = use_dma_only ? 1u : 0u;
+    const uint32_t actual_hvx = use_dma_only ? MIN((uint32_t) (n_hvx - 1), n_pairs) : MIN((uint32_t) n_hvx, n_pairs);
     const uint32_t pairs_base = n_pairs / actual_hvx;
     const uint32_t pairs_rem  = n_pairs % actual_hvx;
 
@@ -6139,6 +6221,7 @@ static inline bool hmx_mmid_init_out_scatter_state(
         .dma_out_spad      = dma_out_spad,
         .dma_out_row_bytes = dma_out_row_bytes,
         .dst               = dst,
+        .worker_offset     = worker_offset,
         .n_tasks           = actual_hvx,
         .n_tot_chunks      = (uint32_t) n_rows,
         .pairs_base        = pairs_base,
@@ -6178,7 +6261,8 @@ static void transfer_output_chunk_scattered_threaded(
             dst_nb1, dst_nb2, cne1, n_hvx)) {
         return;
     }
-    work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state, state.n_tasks);
+    work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state,
+                   state.worker_offset + state.n_tasks);
 }
 
 static void * hmx_mmid_wait_dma(struct htp_context * ctx, dma_queue * dma, uint16_t id) {
@@ -6488,35 +6572,13 @@ static bool hmx_mmid_pipeline_init(
     }
     hmx_init_column_scales(pipe->scales, Q6_V_vsplat_R(0x3c00));
 
-    // Carve remaining VTCM (especially abundant on 12 MB v85) for:
+    // Carve remaining VTCM (especially abundant on 12 MB v85) in priority order:
     // 1) Pre-converted FP16 activation cache for ne11==1 routed matmuls (eliminates top-k redundant DDR reads & conversions)
     // 2) Per-worker (i = 1..n_hvx-1, whose hardware DM0 is independent of htp-main's ctx->dma[0]) VTCM-staged DMA
-    //    output writeback & uncached activation gather.
+    //    output writeback (eliminates L2 write-allocate RFO for n_chunk >= 512, hidden behind dequant via defer_flush)
+    // 3) Per-worker VTCM-staged DMA uncached activation gather (for down_proj k >= 512).
     const uint32_t dma_workers = (octx->n_hvx > 1) ? (uint32_t) (octx->n_hvx - 1) : 0u;
     size_t vtcm_cursor = hex_align_up(layout.total_bytes + (overlap ? layout.act_area_bytes : 0), 128);
-
-    // Only stage scattered output writeback via DMA for wide rows (>= 4 KiB, e.g. down_proj n_cols=2048);
-    // narrow rows (<= 2 KiB, e.g. gate+up n_cols=512) have lower latency with direct HVX stores.
-    // Require 128B (2x L2 cache line) stride alignment across all outputs so worker 0's cacheable HVX stores
-    // never false-share an L2 line with workers 1..n_hvx-1's L2-bypass DMA writes.
-    if (dma_workers > 0u && n_chunk >= 1024) {
-        bool dst_l2_aligned = true;
-        for (uint32_t w = 0; w < n_weights; ++w) {
-            if (((octx->dsts[w]->nb[1] & (VLEN - 1)) != 0) || ((octx->dsts[w]->nb[2] & (VLEN - 1)) != 0)) {
-                dst_l2_aligned = false;
-                break;
-            }
-        }
-        if (dst_l2_aligned) {
-            const size_t out_row_bytes = hex_align_up((size_t) n_chunk * sizeof(float), 128);
-            const size_t out_spad_bytes = (size_t) dma_workers * 4u * out_row_bytes;
-            if (vtcm_cursor <= ctx->vtcm_size && out_spad_bytes <= ctx->vtcm_size - vtcm_cursor) {
-                pipe->dma_out_spad = (uint8_t *) ctx->vtcm_base + vtcm_cursor;
-                pipe->dma_out_row_bytes = out_row_bytes;
-                vtcm_cursor += out_spad_bytes;
-            }
-        }
-    }
 
     if (act->ne[1] == 1 && act->ne[3] == 1 && !act_up && act->type == HTP_TYPE_F32 &&
             (k % 64u) == 0 && act->ne[2] > 0 && n_active_experts > 1 &&
@@ -6569,7 +6631,32 @@ static bool hmx_mmid_pipeline_init(
         }
     }
 
-    // Stage uncached activation gather via worker DMA (helps down_proj k>=512 by keeping 7/8th off L2).
+    // Stage scattered output writeback via L2-bypass DMA for wide rows (n_chunk >= 1024, e.g.
+    // down_proj N=2048 -> 8 KiB/row). Narrow gate+up rows (N=512 -> 2 KiB/row) stay on L2
+    // write-combining HVX stores because per-2KiB DMA descriptor + flush stalls outweigh RFO.
+    // Require 128B stride alignment across all outputs for clean DMA/L2 isolation.
+    if (dma_workers > 0u && n_chunk >= 1024) {
+        bool dst_l2_aligned = true;
+        for (uint32_t w = 0; w < n_weights; ++w) {
+            if (((octx->dsts[w]->nb[1] & (VLEN - 1)) != 0) || ((octx->dsts[w]->nb[2] & (VLEN - 1)) != 0)) {
+                dst_l2_aligned = false;
+                break;
+            }
+        }
+        if (dst_l2_aligned) {
+            const size_t out_row_bytes = hex_align_up((size_t) n_chunk * sizeof(float), 128);
+            const size_t out_spad_bytes = (size_t) dma_workers * 4u * out_row_bytes;
+            if (vtcm_cursor <= ctx->vtcm_size && out_spad_bytes <= ctx->vtcm_size - vtcm_cursor) {
+                pipe->dma_out_spad = (uint8_t *) ctx->vtcm_base + vtcm_cursor;
+                pipe->dma_out_row_bytes = out_row_bytes;
+                vtcm_cursor += out_spad_bytes;
+            }
+        }
+    }
+
+    // Stage uncached activation gather via worker DMA for down_proj (k >= 512): keeps all
+    // activation reads off L2 and lets worker 0 (htp-main) skip gather+scatter completely,
+    // poll weight DMA at t=0, and absorb extra dequant tiles via dynamic tile stealing.
     if (dma_workers > 0u && !pipe->act_f16_cache && !act_up && act->type == HTP_TYPE_F32 && k >= 512) {
         const size_t act_row_bytes = hex_align_up((size_t) k * sizeof(float), 128);
         const size_t act_spad_bytes = (size_t) dma_workers * 4u * act_row_bytes;
@@ -6579,12 +6666,10 @@ static bool hmx_mmid_pipeline_init(
             vtcm_cursor += act_spad_bytes;
         }
     }
-    // Enable 3-stage fused scatter(c-2)+gather(c)+dequant(c) pipeline (1 work_queue_run/chunk,
-    // 2 in-flight HMX jobs, zero DM0 bubble) for multi-weight routed matmuls (n_weights >= 2,
-    // e.g. gate+up n_cols=512), where every expert runs paired (first_n_chunk=T, F) chunks and
-    // direct HVX scatter is lightweight. Single-weight wide down_proj (n_weights == 1, n_cols=2048)
-    // keeps the 2-stage schedule so heavy scattered output writes overlap HMX without delaying launch.
-    pipe->fuse_scatter_stage = overlap && (n_weights >= 2u) && (pipe->dma_out_spad == NULL);
+    // Enable 3-stage fused gather(c)+scatter(c-2)+wait_dma(c)+dequant(c) pipeline (1 work_queue_run/chunk,
+    // 2 in-flight HMX jobs, zero DM0 bubble, deferred scatter DMA flush hidden behind dequant) for all
+    // overlapped routed matmuls (both gate+up n_weights>=2 and single-weight down_proj n_weights==1).
+    pipe->fuse_scatter_stage = overlap;
     return true;
 }
 
@@ -6614,15 +6699,10 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
     }
 
     const bool use_fused_wq = pipe->fuse_scatter_stage
-        ? (has_out || pipe->hmx_count > 0u)
+        ? true
         : (pipe->overlap && pipe->hmx_count > 0u && chunk->first_n_chunk && pipe->dequant && chunk->m_rows > 0);
 
     if (use_fused_wq) {
-        void * raw = hmx_mmid_wait_dma(ctx, pipe->weight_dma_q, slot);
-        if (!raw) {
-            return false;
-        }
-
         hmx_mmid_fused_stage_state_t fs = {0};
         int total_threads = 0;
 
@@ -6634,7 +6714,7 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
                 pipe->matrix_rows, out_chunk.expert, pipe->mapping_stride,
                 out_chunk.dst_nb1, out_chunk.dst_nb2, out_chunk.expert_rows, pipe->n_hvx);
             if (fs.has_out) {
-                total_threads = MAX(total_threads, (int) fs.out.n_tasks);
+                total_threads = MAX(total_threads, (int) (fs.out.worker_offset + fs.out.n_tasks));
             }
         }
 
@@ -6652,7 +6732,7 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
                     pipe->act_up ? pipe->act_up->nb[1] : 0, pipe->act_up ? pipe->act_up->nb[2] : 0,
                     chunk->expert_rows, pipe->n_hvx, pipe->act->ne[0]);
                 fs.has_act = true;
-                total_threads = MAX(total_threads, (int) fs.act.n_tasks);
+                total_threads = MAX(total_threads, (int) (fs.act.worker_offset + fs.act.n_tasks));
             }
         }
 
@@ -6666,7 +6746,7 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
 
             fs.dq = (tiled_dequantize_state_t) {
                 .dst               = pipe->weight[slot],
-                .src               = (const uint8_t *) raw,
+                .src               = NULL,
                 .task_fn           = pipe->dequant,
                 .n_k_tiles_div     = pipe->div_k_tiles,
                 .n_k_tiles         = k_tiles,
@@ -6682,12 +6762,37 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
                 .weight_type       = pipe->weight_type,
             };
             fs.has_dq = true;
-            const int dq_threads = hex_smin((int) dq_n_tasks, pipe->n_hvx);
-            total_threads = MAX(total_threads, dq_threads);
+            fs.ctx = ctx;
+            fs.weight_dma_q = pipe->weight_dma_q;
+            fs.dma_slot = (uint16_t) slot;
+            fs.wait_dma = true;
+            atomic_init(&fs.raw_ready, 0u);
+            atomic_init(&fs.dq_next, 0u);
+            const uint32_t dq_threads_u = (uint32_t) hex_smin((int) dq_n_tasks, pipe->n_hvx);
+            // Enable dynamic atomic tile stealing ONLY when I/O is asymmetric (worker_offset > 0,
+            // i.e. DMA workers 1..n-1 handle gather/scatter while worker 0 polls weight DMA at t=0
+            // and starts dequant early). Symmetric I/O (Gate+Up, worker_offset == 0) keeps static
+            // slicing to avoid shared-line atomic contention when all workers start simultaneously.
+            const bool asymmetric_io = (fs.has_act && fs.act.worker_offset > 0u) ||
+                                       (fs.has_out && fs.out.worker_offset > 0u);
+            if (asymmetric_io && dq_threads_u > 1u && n_tot_tiles >= 4u * dq_threads_u) {
+                uint32_t step = (uint32_t) (n_tot_tiles / (4u * dq_threads_u));
+                if (step > 32u) step = 32u;
+                if (step < 4u)  step = 4u;
+                fs.dq_step = step;
+            } else {
+                fs.dq_step = 0u;
+            }
+            total_threads = MAX(total_threads, (int) dq_threads_u);
         }
 
         if (total_threads > 0) {
             work_queue_run(ctx->hvx_queue, hmx_mmid_fused_stage_worker_fn, &fs, (unsigned int) total_threads);
+            if (fs.wait_dma && atomic_load_explicit(&fs.raw_ready, memory_order_relaxed) != 1u) {
+                return false;
+            }
+        } else if (!hmx_mmid_wait_dma(ctx, pipe->weight_dma_q, slot)) {
+            return false;
         }
     } else {
         if (chunk->first_n_chunk) {
