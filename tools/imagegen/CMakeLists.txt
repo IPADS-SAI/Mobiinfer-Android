@@ -22,6 +22,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64"))
+    # Android 15+/16+ 16 KB ELF page-size alignment for libimagegen.so & libstable-diffusion.so.
+    add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+endif()
+
 if(NOT SDCPP_SOURCE_DIR)
     get_filename_component(SDCPP_SOURCE_DIR
         "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/sdcpp-hexagon" ABSOLUTE)
