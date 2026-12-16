@@ -894,7 +894,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     bool config_had_prefill_prefetch_topk = false;
     bool config_had_prefill_prefetch_all_rows = false;
     int cfg_prefill_prefetch = (qwen4 && !low_vmem) ? 1 : 0;
-    int cfg_prefill_prefetch_topk = (qwen4 && !low_vmem) ? 8 : 0;
+    int cfg_prefill_prefetch_topk = 0;
     int cfg_prefill_prefetch_all_rows = minicpm47::default_prefill_prefetch_all_rows;
     int cfg_prefill_dec_ram_hit = 1;
     int cfg_prefill_split = 0;
@@ -1434,10 +1434,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (!config_had_prefill_prefetch) {
             cfg_prefill_prefetch = 1;
         }
-        if (!config_had_prefill_prefetch_topk) {
-            cfg_prefill_prefetch_topk = 8;
-        }
         if (!config_had_prefill_prefetch_all_rows && expert_arch == "qwen35moe") {
+            config_had_prefill_prefetch_all_rows = true;
             cfg_prefill_prefetch_all_rows = 0;
         }
     }
@@ -2155,13 +2153,17 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     } else {
         env.unset("LLAMA_MOE_MERGE_MAX_EXPERTS");
     }
-    if (cfg_prefill_prefetch_topk > 0) {
+    if (config_had_prefill_prefetch_topk && cfg_prefill_prefetch_topk > 0) {
         env.set_int("LLAMA_MOE_PREFILL_PREFETCH_TOPK", cfg_prefill_prefetch_topk);
     } else {
         env.unset("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
     }
     env.track("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
-    minicpm47::apply_prefetch_all_rows(cfg_prefill_prefetch_all_rows);
+    if (config_had_prefill_prefetch_all_rows) {
+        minicpm47::apply_prefetch_all_rows(cfg_prefill_prefetch_all_rows);
+    } else {
+        env.unset("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+    }
     env.set_bool("LLAMA_MOE_PREFILL_DEC_RAM_HIT", cfg_prefill_dec_ram_hit != 0);
     env.set_int("LLAMA_MOE_PREFILL_SPLIT", cfg_prefill_split);
     env.set_bool("GGML_HEXAGON_MOE_HMX_PIPELINE", cfg_moe_hmx_pipeline != 0);

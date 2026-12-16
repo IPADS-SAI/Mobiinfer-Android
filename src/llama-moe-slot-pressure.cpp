@@ -1861,6 +1861,13 @@ int64_t llama_moe_slot_runtime::impl::pressure_step(int32_t low_mb, int32_t high
         return was_window ? reclaim_growth_pages(4, true) : 0;
     }
     const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
+    // Quiesce async delta prealloc before pressure/restore inspects chunk_pool_ledger;
+    // under low memory, also reclaim any preallocated delta ION chunks immediately.
+    if (avail_mb < low_mb) {
+        release_pf_delta_pool();
+    } else if (pf_delta_prealloc_active.load(std::memory_order_acquire)) {
+        join_pf_delta_prealloc(/*cancel=*/true);
+    }
     if (global_pressure) {
         // A quarantined backing remains mapped. Do not discard further
         // residents in this context after the backend has refused an unmap.
