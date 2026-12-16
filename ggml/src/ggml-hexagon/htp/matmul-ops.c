@@ -101,6 +101,11 @@ struct htp_mm_context {
          const void * restrict vx0, const void * restrict vx1,
          const void * restrict vy0);
 
+    void (*vec_dot_4x1)(const uint32_t n, float * restrict s0,
+         const void * restrict vx0, const void * restrict vx1,
+         const void * restrict vx2, const void * restrict vx3,
+         const void * restrict vy0);
+
     void (*vec_dot_2x2)(const uint32_t n, float * restrict s0, float * restrict s1,
          const void * restrict vx0, const void * restrict vx1,
          const void * restrict vy0, const void * restrict vy1);
@@ -1960,25 +1965,41 @@ static void hvx_mv_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
     const uint8_t * restrict act_col = (const uint8_t *) act_data;
     float * restrict dst_col         = (float *) dst->data;
 
-    const uint32_t src0_end_row_x2 = src0_start_row + ((src0_end_row - src0_start_row) & ~1U);
-
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
     const uint32_t n_prefetch = kparams->n_prefetch;
     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
     const uint32_t prefetch_mask = n_prefetch - 1;
 
-    // Prefill vtcm with 2x src0 rows
-    if (src0_start_row < src0_end_row) {
-        if (src2) {
-            float * vtcm_bias_ptr = (float *) mmctx->vtcm_bias + src0_start_row;
-            const dma_addr_t src2_addr = src2->data + src0_start_row * sizeof(float);
-            int slice_size = (int)src0_end_row - (int)src0_start_row;
-            if (slice_size > 0) {
-                dma_queue_push(dma_q, dma_make_data(vtcm_bias_ptr, src2_addr),
-                               slice_size * sizeof(float), slice_size * sizeof(float), slice_size * sizeof(float), 1);
-                dma_queue_pop_nowait(dma_q);
-            }
+    if (src0_start_row >= src0_end_row) {
+        return;
+    }
+
+    const bool use_4x1 = (mmctx->vec_dot_4x1 != NULL) && (n_prefetch >= 4u) &&
+                         (mmctx->vtcm_src0_size_per_hvx >= 4u * src0_stride);
+    const uint32_t src0_end_row_x4 = src0_start_row + ((src0_end_row - src0_start_row) & ~3U);
+    const uint32_t src0_end_row_x2 = src0_start_row + ((src0_end_row - src0_start_row) & ~1U);
+
+    // Prefill vtcm with bias + src0 rows
+    if (src2) {
+        float * vtcm_bias_ptr = (float *) mmctx->vtcm_bias + src0_start_row;
+        const dma_addr_t src2_addr = src2->data + src0_start_row * sizeof(float);
+        int slice_size = (int)src0_end_row - (int)src0_start_row;
+        if (slice_size > 0) {
+            dma_queue_push(dma_q, dma_make_data(vtcm_bias_ptr, src2_addr),
+                           slice_size * sizeof(float), slice_size * sizeof(float), slice_size * sizeof(float), 1);
+            dma_queue_pop_nowait(dma_q);
         }
+    }
+    if (use_4x1) {
+        for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x4; ir0 += 4) {
+            const uint32_t is0 = (ir0 - src0_start_row);
+            if (is0 >= n_prefetch) {
+                break;
+            }
+            dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + ir0 * src0_row_size),
+                           src0_stride, src0_row_size, src0_row_size, 4);
+        }
+    } else {
         for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
             const uint32_t is0 = (ir0 - src0_start_row);
             if (is0 >= n_prefetch) {
@@ -1989,30 +2010,56 @@ static void hvx_mv_2d_flat(const htp_thread_t * th, unsigned int nth, unsigned i
         }
     }
 
+    uint32_t tail_ir0;
+    if (use_4x1) {
+        // Process src0 rows in 4-row DMA bursts (4x1 matvec)
+        for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x4; ir0 += 4) {
+            const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+            mmctx->vec_dot_4x1(ne00, &tmp[ir0 - src0_start_row],
+                               ss0, ss0 + src0_stride, ss0 + 2 * src0_stride, ss0 + 3 * src0_stride, act_col);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
 
-    if (src0_start_row >= src0_end_row) {
-        return;
-    }
-
-    // Process src0 rows
-    for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
-        const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
-        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
-        mmctx->vec_dot_2x1(ne00, &tmp[ir0 - src0_start_row], ss0, ss0 + src0_stride, act_col);
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
-
-        // Prefetch next (n + vtcm_nrows) row
-        const uint32_t pr0 = (ir0 + n_prefetch);
-        const uint32_t is0 = (pr0 - src0_start_row) & prefetch_mask;
-        if (pr0 < src0_end_row_x2) {
-            dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + pr0 * src0_row_size),
-                           src0_stride, src0_row_size, src0_row_size, 2);
+            const uint32_t pr0 = (ir0 + n_prefetch);
+            const uint32_t is0 = (pr0 - src0_start_row) & prefetch_mask;
+            if (pr0 < src0_end_row_x4) {
+                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + pr0 * src0_row_size),
+                               src0_stride, src0_row_size, src0_row_size, 4);
+            }
         }
+        tail_ir0 = src0_end_row_x4;
+        if (tail_ir0 + 2u <= src0_end_row) {
+            const uint32_t is0 = (tail_ir0 - src0_start_row) & prefetch_mask;
+            dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + tail_ir0 * src0_row_size),
+                           src0_stride, src0_row_size, src0_row_size, 2);
+            const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, tail_ir0);
+            mmctx->vec_dot_2x1(ne00, &tmp[tail_ir0 - src0_start_row], ss0, ss0 + src0_stride, act_col);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, tail_ir0);
+            tail_ir0 += 2u;
+        }
+    } else {
+        // Process src0 rows in 2-row bursts (2x1 matvec)
+        for (uint32_t ir0 = src0_start_row; ir0 < src0_end_row_x2; ir0 += 2) {
+            const uint8_t * ss0 = (void *) dma_queue_pop(dma_q).dst;
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+            mmctx->vec_dot_2x1(ne00, &tmp[ir0 - src0_start_row], ss0, ss0 + src0_stride, act_col);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir0);
+
+            // Prefetch next (n + vtcm_nrows) row
+            const uint32_t pr0 = (ir0 + n_prefetch);
+            const uint32_t is0 = (pr0 - src0_start_row) & prefetch_mask;
+            if (pr0 < src0_end_row_x2) {
+                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + pr0 * src0_row_size),
+                               src0_stride, src0_row_size, src0_row_size, 2);
+            }
+        }
+        tail_ir0 = src0_end_row_x2;
     }
 
     // Process the last row (if any)
-    if (src0_end_row != src0_end_row_x2) {
-        const uint32_t ir0 = src0_end_row_x2;
+    if (tail_ir0 < src0_end_row) {
+        const uint32_t ir0 = tail_ir0;
         const uint32_t is0 = (ir0 - src0_start_row) & prefetch_mask;
         dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + is0 * src0_stride, src0_row + ir0 * src0_row_size),
                        src0_stride, src0_row_size, src0_row_size, 1);
@@ -3101,6 +3148,8 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
     mmctx->src0_nrows_per_hvx = fastdiv(nrows + octx->n_hvx - 1, &octx->n_hvx_div);
     if (is_tiled) {
         mmctx->src0_nrows_per_hvx = hex_round_up(mmctx->src0_nrows_per_hvx, 32);
+    } else if (kparams->kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM && act_nrows == 1u && kparams->n_prefetch >= 4u) {
+        mmctx->src0_nrows_per_hvx = hex_round_up(mmctx->src0_nrows_per_hvx, 4);
     } else {
         mmctx->src0_nrows_per_hvx += (mmctx->src0_nrows_per_hvx & 1); // round up to even
     }
@@ -3142,6 +3191,7 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
             mmctx->type            = "f32-f32";
             mmctx->vec_dot_1x1     = flat_vec_dot_f32_f32_aa_1x1;
             mmctx->vec_dot_2x1     = flat_vec_dot_f32_f32_aa_2x1;
+            mmctx->vec_dot_4x1     = flat_vec_dot_f32_f32_aa_4x1;
             mmctx->vec_dot_2x2     = flat_vec_dot_f32_f32_aa_2x2;
             act_row_size           = kparams->act_row_size;
             break;
