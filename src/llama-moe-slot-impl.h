@@ -740,13 +740,20 @@ struct lookahead_expert_prefetch {
     // Queue bookkeeping never calls the layer authority while mtx is held.
     // A removed task remains in remaining until its exact queued ticket has
     // been cancelled, just as a popped worker remains counted until return.
+    std::atomic<size_t> queued_count{0};
+    void sync_queued_count_locked() {
+        queued_count.store(queue.size(), std::memory_order_release);
+    }
     void finish_refresh_task_locked(const task & t);
 
     template<class Predicate> void cancel_refresh_tasks(Predicate obsolete, bool expired) {
+        if (queued_count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
         std::vector<task> removed;
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if (std::none_of(queue.begin(), queue.end(), [&](const task & t) { return t.request && obsolete(t); })) return;
+            if (queue.empty() || std::none_of(queue.begin(), queue.end(), [&](const task & t) { return t.request && obsolete(t); })) return;
             // Reserve before the first erase: allocation failure must not leave
             // an unowned removed task contributing to job.remaining forever.
             removed.reserve(queue.size());
@@ -754,6 +761,7 @@ struct lookahead_expert_prefetch {
                 if (!it->request || !obsolete(*it)) { ++it; continue; }
                 removed.push_back(*it); it = queue.erase(it);
             }
+            sync_queued_count_locked();
         }
         std::exception_ptr error;
         for (const auto & t : removed) {
@@ -786,7 +794,8 @@ struct lookahead_expert_prefetch {
 
     void refreshed_predictions_into(int32_t layer, uint64_t epoch, std::vector<int32_t> & out);
 
-    bool arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near);
+    bool arm_refreshed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows, bool near,
+                       std::vector<int32_t> * out_armed = nullptr);
 
     bool arm_managed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
 
@@ -2164,6 +2173,12 @@ struct llama_moe_slot_runtime::impl {
         std::vector<int32_t> joined_experts;
         std::vector<uint8_t> is_miss;
         std::vector<int32_t> ids_b;
+        bool has_lookahead_pred = false;
+        ggml_type lookahead_type = GGML_TYPE_F32;
+        int64_t lookahead_ne0 = 0;
+        int64_t lookahead_ne1 = 0;
+        std::vector<float> lookahead_f32;
+        std::vector<int32_t> lookahead_i32;
         install_timing timing{};
         std::exception_ptr io_err;
     };
@@ -2237,6 +2252,9 @@ struct llama_moe_slot_runtime::impl {
     inline std::pair<int32_t, int32_t> process_compute_alloc_range(
         const layer_state & state, bool window_mode, bool lookahead_step);
     bool process_prepare_keep_hints(int layer, layer_state & state, bool managed);
+    bool process_record_recall_and_prepare_keep_hints(
+        int layer, layer_state & state, bool managed, bool do_recall, bool do_keep,
+        const std::vector<uint8_t> & requested);
     void process_build_pending(
         int layer, layer_state & state, bool window_mode, bool managed,
         bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
@@ -2261,6 +2279,15 @@ struct llama_moe_slot_runtime::impl {
     void process_lookahead_predictions(int layer, layer_state & state,
                                        const ggml_tensor * lookahead_pred, int32_t eff_pf_depth,
                                        int32_t n_rows, const moe_handoff_context & trace_context);
+    void snapshot_lookahead_pred_for_phase_b(const ggml_tensor * lookahead_pred,
+                                             decode_phase_b_state & ds);
+    void process_lookahead_predictions_from_snapshot(int layer, layer_state & state,
+                                                     decode_phase_b_state & ds);
+    void process_lookahead_predictions_core(int layer, layer_state & state,
+                                            int32_t eff_pf_depth, int32_t n_rows,
+                                            const moe_handoff_context & trace_context,
+                                            const ggml_tensor * lookahead_pred,
+                                            const decode_phase_b_state * snap);
     void process_record_and_log_layer(
         int layer, layer_state & state, const ggml_tensor * expert_ids, int n_unique,
         int32_t resident_at_lookup, bool window_mode, bool managed, const install_timing & timing);
@@ -2473,6 +2500,21 @@ struct llama_moe_slot_runtime::impl {
     std::vector<prefill_phase_b_state> phase_b_states;
     std::vector<decode_phase_b_state> decode_split_states;
     int active_decode_split_layer = -1;
+    bool any_decode_split_active = false;
+    struct decode_split_prof_acc {
+        uint64_t layers          = 0;
+        uint64_t split_layers    = 0;
+        int64_t  a_pre_lock_ns   = 0;
+        int64_t  a_lock_wait_ns  = 0;
+        int64_t  a_plan_ns       = 0;
+        int64_t  a_launch_ns     = 0;
+        int64_t  a_lookahead_ns  = 0;
+        int64_t  a_commit_ns     = 0;
+        int64_t  b_lookahead_ns  = 0;
+        int64_t  b_wait_ns       = 0;
+        int64_t  b_finish_ns     = 0;
+        int64_t  b_write_ns      = 0;
+    } decode_split_prof;
     std::atomic<uint64_t> decode_split_layers_total{0};
     std::atomic<uint64_t> decode_split_layers_split{0};
     std::atomic<uint64_t> decode_split_layers_all_hit{0};

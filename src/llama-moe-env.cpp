@@ -477,6 +477,8 @@ llama_moe_env_config llama_moe_env_config::from_env() {
     }
     cfg.prefill_sort_reads = flag("LLAMA_MOE_PREFILL_SORT_READS", false);
     cfg.prefill_profile    = flag("LLAMA_MOE_PREFILL_PROFILE", false);
+    cfg.decode_split_defer_lookahead = flag("LLAMA_MOE_DECODE_SPLIT_DEFER_LOOKAHEAD", true);
+    cfg.decode_split_profile         = flag("LLAMA_MOE_DECODE_SPLIT_PROFILE", false);
     cfg.prefill_adaptive_io = flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
     cfg.prefill_delta_prealloc = flag("LLAMA_MOE_PREFILL_DELTA_PREALLOC", true);
     if (const char * ar = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {

@@ -259,6 +259,23 @@ inline int compute_tail_prefill_ufs_cap(
     return std::min(pf_cap, n_cands);
 }
 
+// Minimum weighted lookahead score required for a UFS candidate to overflow
+// past the HTP-shadow `raw_cap` budget on medium/large prefill chunks (>= 128 rows).
+// When lookahead uses widened top-K (pf_k > n_used_row, e.g. 12 or 16 vs 8),
+// padding ranks k >= n_used_row each contribute weight 1; using min_score=1
+// treated 100% of candidates (including single-token padding false positives)
+// as high-confidence and bypassed `raw_cap`, stalling UFS on the critical path.
+// Requiring score >= 6 (top-3 single-token rank or multi-token consensus) keeps
+// all high-confidence experts while still prefetching lower-score candidates
+// whenever they fit inside the HTP-shadow `raw_cap` budget.
+inline uint32_t compute_prefill_high_conf_min_score(
+        int32_t n_rows, int pf_k, int n_used_row) {
+    if (n_rows >= 192 && pf_k > n_used_row) {
+        return 6u;
+    }
+    return 2u;
+}
+
 struct chunk_io_telemetry {
     uint64_t batches    = 0;
     uint64_t runs       = 0;

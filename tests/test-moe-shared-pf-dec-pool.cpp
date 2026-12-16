@@ -1126,6 +1126,17 @@ static void test_tail_prefill_ufs_cap() {
         const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
         CHECK(cap == 96, "budget_mult=0 keeps all 96 tail candidates (got %d)", cap);
     }
+
+    // 7. Widened-topK high-confidence min_score floor for >=128-row chunks:
+    //    prevents single-token padding ranks (w=1) from bypassing HTP-shadow raw_cap.
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/12, /*n_used=*/8) == 6u,
+          "ub=512 widened pf_k=12 requires score>=6 to overflow HTP shadow");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/16, /*n_used=*/8) == 6u,
+          "ub=512 widened pf_k=16 requires score>=6 to overflow HTP shadow");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/512, /*pf_k=*/8, /*n_used=*/8) == 2u,
+          "ub=512 tight pf_k=8 uses score>=2 floor");
+    CHECK(compute_prefill_high_conf_min_score(/*n_rows=*/128, /*pf_k=*/12, /*n_used=*/8) == 2u,
+          "medium chunk n_rows=128 uses score>=2 floor");
 }
 
 int main() {
