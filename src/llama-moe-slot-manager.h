@@ -699,7 +699,8 @@ inline layer_prefill_reuse_plan classify_layer_prefill_reuse(
         const std::vector<binding_buffer_range> & layer_pf_bindings,
         const std::vector<binding_buffer_range> & layer_dec_bindings,
         const std::vector<binding_buffer_range> & other_layers_pf_bindings,
-        bool identity_bank_slots) {
+        bool identity_bank_slots,
+        const std::vector<binding_buffer_range> & mid_prefill_window_writes = {}) {
     layer_prefill_reuse_plan plan;
     const size_t n_pf  = layer_pf_bindings.size();
     const size_t n_dec = layer_dec_bindings.size();
@@ -746,6 +747,17 @@ inline layer_prefill_reuse_plan classify_layer_prefill_reuse(
         if (pf_exclusive) {
             for (const auto & opf : other_layers_pf_bindings) {
                 if (pf.overlaps(opf)) {
+                    pf_exclusive = false;
+                    break;
+                }
+            }
+        }
+        if (pf_exclusive) {
+            // A final-layer output slice running in 1-row window mode mid-prefill
+            // writes into `last_moe_layer.dec_bindings`; reject exclusivity if
+            // any such mid-prefill write overlaps this layer's prefill bank.
+            for (const auto & w : mid_prefill_window_writes) {
+                if (pf.overlaps(w)) {
                     pf_exclusive = false;
                     break;
                 }

@@ -1321,6 +1321,34 @@ static void test_hybrid_prefill_reuse_and_warm_gating() {
     assert(!p_l0_1bank.hybrid_prefill_reuse);
     assert(p_l0_1bank.binding_pf_bank_exclusive[2] == 0);
 
+    // P0 regression: {L0, L_last} sharing the elevated-quant down buffer under
+    // 2-bank phase_reuse=1. L_last's 1-row prefill_tail_output_layer writes into
+    // L_last_dec mid-prefill; if L_last_dec overlaps L0_pf[down], L0 MUST reject
+    // exclusivity & hybrid_prefill_reuse!
+    const std::vector<binding_buffer_range> l_last_dec_overlap = {
+        { buf_gate,    2496 * S, 2560 * S },
+        { buf_up,      2496 * S, 2560 * S },
+        { buf_down_q5,   64 * S,  128 * S }, // overlaps L0's bank 0 [0..256)
+    };
+    const auto p_l0_last_overlap = classify_layer_prefill_reuse(
+        l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true, l_last_dec_overlap);
+    assert(p_l0_last_overlap.dec_overlaps_prefill);
+    assert(!p_l0_last_overlap.hybrid_prefill_reuse);
+    assert(p_l0_last_overlap.binding_pf_bank_exclusive[2] == 0);
+
+    // Contrast: when L_last_dec lives in a disjoint quant buffer (e.g. Q4_K down),
+    // L0's Q5_K bank 0 remains exclusive and hybrid_prefill_reuse stays enabled.
+    const std::vector<binding_buffer_range> l_last_dec_disjoint = {
+        { buf_gate,    2496 * S, 2560 * S },
+        { buf_up,      2496 * S, 2560 * S },
+        { buf_down_q4, 2368 * S, 2432 * S },
+    };
+    const auto p_l0_last_disjoint = classify_layer_prefill_reuse(
+        l0_pf, l0_dec, other_for_l0, /*identity_bank_slots=*/true, l_last_dec_disjoint);
+    assert(p_l0_last_disjoint.dec_overlaps_prefill);
+    assert(p_l0_last_disjoint.hybrid_prefill_reuse);
+    assert(p_l0_last_disjoint.binding_pf_bank_exclusive[2] == 1);
+
     // Disjoint middle layer (L2): full disjoint reuse, NOT hybrid.
     const std::vector<binding_buffer_range> l2_dec = {
         { buf_gate,     128 * S,  192 * S },

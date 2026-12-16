@@ -774,6 +774,23 @@ void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
         }
     }
 
+    // `last_moe_layer` can run a 1-row window slice (`prefill_tail_output_layer`)
+    // mid-prefill without resetting other layers; collect its decode ranges so
+    // any earlier layer whose prefill bank overlaps them rejects exclusivity.
+    std::vector<llama_moe::binding_buffer_range> last_layer_dec_ranges;
+    if (last_moe_layer >= 0 && last_moe_layer > first_moe_layer &&
+        (size_t) last_moe_layer < layers.size() && layers[(size_t) last_moe_layer].enabled) {
+        const auto & last_st = layers[(size_t) last_moe_layer];
+        last_layer_dec_ranges.reserve(last_st.dec_bindings.size());
+        for (const auto & db : last_st.dec_bindings) {
+            const auto r = range_of(db);
+            if (r.valid()) {
+                last_layer_dec_ranges.push_back(r);
+            }
+        }
+    }
+    const std::vector<llama_moe::binding_buffer_range> empty_ranges;
+
     int n_dec = 0;
     int n_overlap = 0;
     int n_hybrid = 0;
@@ -807,8 +824,10 @@ void llama_moe_slot_runtime::impl::recompute_dec_overlaps_prefill() {
             }
         }
 
+        const auto & mid_pf_writes = (last_moe_layer >= 0 && il != (size_t) last_moe_layer)
+            ? last_layer_dec_ranges : empty_ranges;
         const auto plan = llama_moe::classify_layer_prefill_reuse(
-            per_layer_pf[il], matched_dec, other_pf, identity_bank_slots);
+            per_layer_pf[il], matched_dec, other_pf, identity_bank_slots, mid_pf_writes);
         st.dec_overlaps_prefill      = plan.dec_overlaps_prefill;
         st.prefill_hybrid_reuse      = plan.hybrid_prefill_reuse;
         st.binding_dec_disjoint      = plan.binding_dec_disjoint;

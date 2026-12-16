@@ -1440,6 +1440,7 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
     pf_l0_last_mask.clear();
     protected_layer = -1;
     was_window = false;
+    cur_ubatch_tokens = 0;
     invalidate_all_dsp_fastpath();
     parked.store(true, std::memory_order_release);
     moe_log("park expert memory: %d metal buffer(s)", n_ok);
@@ -1873,14 +1874,25 @@ int llama_moe_slot_runtime::impl::prefill_prefetch_topk_effective(int32_t n_rows
     if (first_moe_layer < 0 || (size_t) first_moe_layer >= layers.size()) {
         return std::min<int>(n_expert, std::max<int>(1, (int) n_expert_used));
     }
-    // Check the first prefill-RAM-hit eligible layer (not hardcoded L0, which
-    // may overlap under phase_reuse=1 on mixed-quant models) for warm state.
-    const layer_state * ref = &layers[(size_t) first_moe_layer];
+    // Prefer a fully disjoint eligible layer over a hybrid layer so Turn 2
+    // Chunk 0 sees L2..L31 as warm immediately after Decode reset hybrid L0/L1.
+    const layer_state * ref = nullptr;
     for (const auto & cand : layers) {
-        if (prefill_dec_ram_hit_eligible(cand)) {
+        if (!cand.dec_overlaps_prefill && prefill_dec_ram_hit_eligible(cand)) {
             ref = &cand;
             break;
         }
+    }
+    if (!ref) {
+        for (const auto & cand : layers) {
+            if (prefill_dec_ram_hit_eligible(cand)) {
+                ref = &cand;
+                break;
+            }
+        }
+    }
+    if (!ref) {
+        ref = &layers[(size_t) first_moe_layer];
     }
     const auto & st = *ref;
     int32_t eff_w = st.window_width > 0 ? st.window_width : decode_window;

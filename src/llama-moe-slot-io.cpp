@@ -3334,9 +3334,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     std::vector<ram_hit> hits;
     std::vector<fam_pair> fams;
     std::atomic<size_t> ram_hit_next{0};
+    std::atomic<size_t> ram_hit_copied{0};
     bool ram_hit_overlapped = false;
     int64_t ram_hit_t0 = 0;
-    size_t ram_hit_bytes_local = 0;
+    size_t ram_hit_per_exp_bytes = 0;
     struct ram_hit_join_guard {
         moe_io_pool & pool;
         bool & active;
@@ -3380,7 +3381,8 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
             for (size_t bi = 0; bi < state.bindings.size(); ++bi) {
                 if (state.prefill_hybrid_reuse &&
                     bi < state.binding_pf_bank_exclusive.size() &&
-                    state.binding_pf_bank_exclusive[bi]) {
+                    state.binding_pf_bank_exclusive[bi] &&
+                    !(bi < state.binding_dec_disjoint.size() && state.binding_dec_disjoint[bi])) {
                     // Exclusive prefill-bank family is already resident in-place at dst_slot == expert.
                     continue;
                 }
@@ -3448,10 +3450,10 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                                  groups,
                                  per });
             }
-            if (ok && !fams.empty()) {
+            if (ok && (!fams.empty() || state.prefill_hybrid_reuse)) {
                 ram_hit_t0 = now_ns();
                 const size_t nh = hits.size();
-                for (const auto & fp : fams) ram_hit_bytes_local += nh * fp.bytes;
+                for (const auto & fp : fams) ram_hit_per_exp_bytes += fp.bytes;
                 auto work = [&]() {
                     for (;;) {
                         const size_t idx = ram_hit_next.fetch_add(1, std::memory_order_relaxed);
@@ -3471,6 +3473,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                                         src_ptr,
                                         fp.bytes);
                         }
+                        ram_hit_copied.fetch_add(1, std::memory_order_relaxed);
                         if (pf_ready_dst && h.dst_slot >= 0 && h.dst_slot < 512) {
                             pf_ready_dst->ready[(size_t) h.dst_slot].store(1, std::memory_order_release);
                             const int c = pf_ready_dst->ready_cnt.fetch_add(1, std::memory_order_release) + 1;
@@ -3499,12 +3502,14 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
                         work();
                     }
                     const int64_t dt = now_ns() - ram_hit_t0;
+                    const size_t copied_hits = ram_hit_copied.load(std::memory_order_relaxed);
+                    const size_t copied_bytes = copied_hits * ram_hit_per_exp_bytes;
                     total.wall_ns += dt;
-                    total.n += (int) nh;
-                    total.bytes += ram_hit_bytes_local;
-                    total.copy_bytes += ram_hit_bytes_local;
-                    prefill_ram_hits.fetch_add((uint64_t) nh, std::memory_order_relaxed);
-                    prefill_ram_bytes.fetch_add((uint64_t) ram_hit_bytes_local, std::memory_order_relaxed);
+                    total.n += (int) copied_hits;
+                    total.bytes += copied_bytes;
+                    total.copy_bytes += copied_bytes;
+                    prefill_ram_hits.fetch_add((uint64_t) copied_hits, std::memory_order_relaxed);
+                    prefill_ram_bytes.fetch_add((uint64_t) copied_bytes, std::memory_order_relaxed);
                 }
                 ssd_list = &ssd_misses;
             }
@@ -3552,12 +3557,14 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         ram_hit_pool.wait();
         ram_hit_overlapped = false;
         const int64_t dt_all = now_ns() - ram_hit_t0;
+        const size_t copied_hits = ram_hit_copied.load(std::memory_order_relaxed);
+        const size_t copied_bytes = copied_hits * ram_hit_per_exp_bytes;
         if (dt_all > total.wall_ns) total.wall_ns = dt_all;
-        total.n += (int) hits.size();
-        total.bytes += ram_hit_bytes_local;
-        total.copy_bytes += ram_hit_bytes_local;
-        prefill_ram_hits.fetch_add((uint64_t) hits.size(), std::memory_order_relaxed);
-        prefill_ram_bytes.fetch_add((uint64_t) ram_hit_bytes_local, std::memory_order_relaxed);
+        total.n += (int) copied_hits;
+        total.bytes += copied_bytes;
+        total.copy_bytes += copied_bytes;
+        prefill_ram_hits.fetch_add((uint64_t) copied_hits, std::memory_order_relaxed);
+        prefill_ram_bytes.fetch_add((uint64_t) copied_bytes, std::memory_order_relaxed);
     }
     return total;
 }
