@@ -48,16 +48,154 @@ struct sum_rows_context {
     struct htp_ops_context * octx;
     const uint8_t * src_data;
     uint8_t       * dst_data;
+    dma_addr_t      src_addr;
+    dma_addr_t      dst_addr;
     uint32_t        ne00;
     size_t          src_stride;
     size_t          dst_stride;
     uint32_t        rows_per_hvx;
     uint32_t        total_rows;
+    uint32_t        block_rows;
     // opt-in: clamp the summed value (fused SUM_ROWS + CLAMP, see htp-fusion.cpp). Default off.
     uint32_t        clamp;
     float           cmin;
     float           cmax;
 };
+
+static inline void sum_rows_ne4_block_hvx(
+        const float * restrict src_vtcm,
+        float * restrict dst_vtcm,
+        uint32_t cnt,
+        bool do_clamp,
+        float cmin,
+        float cmax) {
+    const uint32_t n_vec32 = cnt >> 5;
+    const HVX_Vector * restrict vsrc = (const HVX_Vector *) src_vtcm;
+    HVX_Vector * restrict vdst       = (HVX_Vector *) dst_vtcm;
+
+    if (do_clamp) {
+        const HVX_Vector v_cmin = hvx_vec_splat_f32(cmin);
+        const HVX_Vector v_cmax = hvx_vec_splat_f32(cmax);
+        for (uint32_t j = 0; j < n_vec32; ++j) {
+            const HVX_Vector v0 = vsrc[j * 4u + 0u];
+            const HVX_Vector v1 = vsrc[j * 4u + 1u];
+            const HVX_Vector v2 = vsrc[j * 4u + 2u];
+            const HVX_Vector v3 = vsrc[j * 4u + 3u];
+
+            const HVX_VectorPair p0 = Q6_W_vdeal_VVR(v1, v0, -4);
+            const HVX_VectorPair p1 = Q6_W_vdeal_VVR(v3, v2, -4);
+
+            const HVX_Vector s01_23_a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p0), Q6_V_hi_W(p0)));
+            const HVX_Vector s01_23_b = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p1), Q6_V_hi_W(p1)));
+
+            const HVX_VectorPair q = Q6_W_vdeal_VVR(s01_23_b, s01_23_a, -4);
+            HVX_Vector sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(q), Q6_V_hi_W(q)));
+            sum = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(sum, v_cmin), v_cmax);
+            vdst[j] = sum;
+        }
+    } else {
+        for (uint32_t j = 0; j < n_vec32; ++j) {
+            const HVX_Vector v0 = vsrc[j * 4u + 0u];
+            const HVX_Vector v1 = vsrc[j * 4u + 1u];
+            const HVX_Vector v2 = vsrc[j * 4u + 2u];
+            const HVX_Vector v3 = vsrc[j * 4u + 3u];
+
+            const HVX_VectorPair p0 = Q6_W_vdeal_VVR(v1, v0, -4);
+            const HVX_VectorPair p1 = Q6_W_vdeal_VVR(v3, v2, -4);
+
+            const HVX_Vector s01_23_a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p0), Q6_V_hi_W(p0)));
+            const HVX_Vector s01_23_b = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p1), Q6_V_hi_W(p1)));
+
+            const HVX_VectorPair q = Q6_W_vdeal_VVR(s01_23_b, s01_23_a, -4);
+            vdst[j] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(q), Q6_V_hi_W(q)));
+        }
+    }
+
+    for (uint32_t i = n_vec32 << 5; i < cnt; ++i) {
+        const float * r = src_vtcm + (size_t) i * 4u;
+        float sum = (r[0] + r[1]) + (r[2] + r[3]);
+        if (do_clamp) {
+            sum = sum < cmin ? cmin : (sum > cmax ? cmax : sum);
+        }
+        dst_vtcm[i] = sum;
+    }
+}
+
+static void sum_rows_ne4_dma_thread_f32(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    const struct sum_rows_context * smctx = (const struct sum_rows_context *) data;
+
+    const uint32_t start_row = smctx->rows_per_hvx * ith;
+    const uint32_t end_row   = MIN(start_row + smctx->rows_per_hvx, smctx->total_rows);
+    if (start_row >= end_row) {
+        return;
+    }
+
+    const uint32_t n_rows     = end_row - start_row;
+    const uint32_t block_rows = smctx->block_rows;
+    const size_t   src_blk_b  = (size_t) block_rows * 4u * sizeof(float);
+    const size_t   dst_blk_b  = (size_t) block_rows * sizeof(float);
+    const size_t   th_vtcm_b  = 2u * (src_blk_b + dst_blk_b);
+
+    uint8_t * const vtcm_th = (uint8_t *) smctx->octx->ctx->vtcm_base + (size_t) ith * th_vtcm_b;
+    float * const src_buf[2] = {
+        (float *) vtcm_th,
+        (float *) (vtcm_th + src_blk_b),
+    };
+    float * const dst_buf[2] = {
+        (float *) (vtcm_th + 2u * src_blk_b),
+        (float *) (vtcm_th + 2u * src_blk_b + dst_blk_b),
+    };
+
+    const dma_addr_t src_base = smctx->src_addr + (uint64_t) start_row * 4u * sizeof(float);
+    const dma_addr_t dst_base = smctx->dst_addr + (uint64_t) start_row * sizeof(float);
+    const bool  do_clamp = smctx->clamp != 0u;
+    const float cmin     = smctx->cmin;
+    const float cmax     = smctx->cmax;
+    dma_queue * dma_q    = th->dma_q;
+
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
+
+    const uint32_t cnt0  = MIN(block_rows, n_rows);
+    const size_t   s0_b  = (size_t) cnt0 * 4u * sizeof(float);
+    const size_t   d0_b  = (size_t) cnt0 * sizeof(float);
+    dma_queue_push(dma_q, dma_make_data(src_buf[0], src_base), s0_b, s0_b, s0_b, 1u);
+    dma_queue_pop(dma_q);
+
+    if (cnt0 < n_rows) {
+        const uint32_t cnt1 = MIN(block_rows, n_rows - cnt0);
+        const size_t   s1_b = (size_t) cnt1 * 4u * sizeof(float);
+        dma_queue_push(dma_q, dma_make_data(src_buf[1], src_base + (uint64_t) cnt0 * 4u * sizeof(float)), s1_b, s1_b, s1_b, 1u);
+    }
+
+    sum_rows_ne4_block_hvx(src_buf[0], dst_buf[0], cnt0, do_clamp, cmin, cmax);
+    dma_queue_push(dma_q, dma_make_data(dst_base, dst_buf[0]), d0_b, d0_b, d0_b, 1u);
+
+    uint32_t bi = 1u;
+    for (uint32_t base = cnt0; base < n_rows; base += block_rows, ++bi) {
+        const uint32_t slot = bi & 1u;
+        const uint32_t cnt  = MIN(block_rows, n_rows - base);
+        const size_t   d_b  = (size_t) cnt * sizeof(float);
+
+        dma_queue_pop(dma_q); // read of block bi into src_buf[slot] finished
+        dma_queue_pop(dma_q); // write of block bi-1 from dst_buf[slot^1] finished
+
+        const uint32_t next_base = base + cnt;
+        if (next_base < n_rows) {
+            const uint32_t next_cnt = MIN(block_rows, n_rows - next_base);
+            const size_t   ns_b     = (size_t) next_cnt * 4u * sizeof(float);
+            dma_queue_push(dma_q, dma_make_data(src_buf[slot ^ 1u], src_base + (uint64_t) next_base * 4u * sizeof(float)),
+                           ns_b, ns_b, ns_b, 1u);
+        }
+
+        sum_rows_ne4_block_hvx(src_buf[slot], dst_buf[slot], cnt, do_clamp, cmin, cmax);
+        dma_queue_push(dma_q, dma_make_data(dst_base + (uint64_t) base * sizeof(float), dst_buf[slot]), d_b, d_b, d_b, 1u);
+    }
+
+    dma_queue_flush(dma_q);
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) start_row);
+}
 
 static void sum_rows_thread_f32(const htp_thread_t * th, unsigned int nth, unsigned int ith, void *data) {
     const struct sum_rows_context * smctx = (const struct sum_rows_context *) data;
@@ -185,11 +323,14 @@ int op_sum_rows(struct htp_ops_context * octx) {
         .octx            = octx,
         .src_data        = (const uint8_t *) src0->data + row_start * nb01,
         .dst_data        = (uint8_t *) dst->data + row_start * nb1,
+        .src_addr        = src0->data + (uint64_t) row_start * nb01,
+        .dst_addr        = dst->data + (uint64_t) row_start * nb1,
         .ne00            = ne00,
         .src_stride      = nb01,
         .dst_stride      = nb1,
         .rows_per_hvx    = rows_per_hvx,
         .total_rows      = nrows,
+        .block_rows      = 0u,
         .clamp           = 0,
         .cmin            = 0.0f,
         .cmax            = 0.0f,
@@ -201,6 +342,30 @@ int op_sum_rows(struct htp_ops_context * octx) {
         memcpy(&smctx.cmin, &octx->op_params[0], sizeof(float));
         memcpy(&smctx.cmax, &octx->op_params[1], sizeof(float));
         smctx.clamp = 1;
+    }
+
+    const bool ne4_dma_ok =
+        ne00 == 4u &&
+        nb01 == 4u * sizeof(float) &&
+        nb1  == sizeof(float) &&
+        nrows >= 64u &&
+        octx->ctx->vtcm_base != NULL &&
+        src0->size > 0u && dst->size > 0u &&
+        ((src0->data + src0->size <= dst->data) || (dst->data + dst->size <= src0->data));
+
+    if (ne4_dma_ok) {
+        const size_t vtcm_per_hvx = octx->ctx->vtcm_size / (2u * (size_t) n_hvx);
+        // Each thread uses 2 * block_rows * (16 + 4) = 40 * block_rows bytes of VTCM.
+        uint32_t block_rows = (uint32_t) hex_align_down(vtcm_per_hvx / 40u, 32u);
+        if (block_rows > 1024u) {
+            block_rows = 1024u;
+        }
+        if (block_rows >= 32u && (size_t) block_rows * 16u <= DMA_MAX_2D_ROW_SIZE) {
+            smctx.rows_per_hvx = (uint32_t) hex_align_up((size_t) (nrows + n_hvx - 1u) / n_hvx, 32u);
+            smctx.block_rows   = block_rows;
+            work_queue_run(octx->ctx->hvx_queue, sum_rows_ne4_dma_thread_f32, &smctx, n_hvx);
+            return HTP_STATUS_OK;
+        }
     }
 
     work_queue_run(octx->ctx->hvx_queue, sum_rows_thread_f32, &smctx, n_hvx);
