@@ -35,6 +35,13 @@
 #include <sys/system_properties.h>
 #endif
 
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#include <arm_neon.h>
+#define LLAMA_MOE_LOOKAHEAD_ARM64_NEON 1
+#else
+#define LLAMA_MOE_LOOKAHEAD_ARM64_NEON 0
+#endif
+
 namespace llama_moe {
 
 namespace detail {
@@ -128,14 +135,13 @@ inline void extract_topk_fused_f32(
         float   min_val = -FLT_MAX;
         int32_t min_idx = 0x7fffffff;
 
-        for (int32_t e = 0; e < n_expert; ++e) {
-            const float raw = use_mom ? (scores[e] + gamma * delta_z[e]) : scores[e];
-            const float s   = std::isfinite(raw) ? raw : -FLT_MAX;
+        auto consider = [&](float raw, int32_t e) {
+            const float s = std::isfinite(raw) ? raw : -FLT_MAX;
             if (s < min_val) {
-                continue;
+                return;
             }
             if (s == min_val && e >= min_idx) {
-                continue;
+                return;
             }
             int32_t pos = eff_k - 1;
             while (pos > 0 && (s > top_val[pos - 1] || (s == top_val[pos - 1] && e < top_idx[pos - 1]))) {
@@ -147,6 +153,41 @@ inline void extract_topk_fused_f32(
             top_idx[pos] = e;
             min_val = top_val[eff_k - 1];
             min_idx = top_idx[eff_k - 1];
+        };
+
+        // Seed the first eff_k candidates so min_val immediately rises above -FLT_MAX.
+        for (int32_t e = 0; e < eff_k; ++e) {
+            const float raw = use_mom ? (scores[e] + gamma * delta_z[e]) : scores[e];
+            consider(raw, e);
+        }
+
+        int32_t e = eff_k;
+#if LLAMA_MOE_LOOKAHEAD_ARM64_NEON
+        // 4-wide NEON fast-skip: whenever min_val > -FLT_MAX and all 4 lanes fail
+        // `raw >= min_val` (which also fails for NaN and -Inf, both sanitizing to -FLT_MAX),
+        // skip all 4 experts in one vector reduction (~94% of chunks for k <= 8, E = 256).
+        const float32x4_t v_gamma = vdupq_n_f32(gamma);
+        float32x4_t       v_min   = vdupq_n_f32(min_val);
+        for (; e + 4 <= n_expert; e += 4) {
+            float32x4_t v_raw = vld1q_f32(scores + e);
+            if (use_mom) {
+                v_raw = vaddq_f32(v_raw, vmulq_f32(vld1q_f32(delta_z + e), v_gamma));
+            }
+            if (min_val > -FLT_MAX && vmaxvq_u32(vcgeq_f32(v_raw, v_min)) == 0u) {
+                continue;
+            }
+            float tmp[4];
+            vst1q_f32(tmp, v_raw);
+            consider(tmp[0], e + 0);
+            consider(tmp[1], e + 1);
+            consider(tmp[2], e + 2);
+            consider(tmp[3], e + 3);
+            v_min = vdupq_n_f32(min_val);
+        }
+#endif
+        for (; e < n_expert; ++e) {
+            const float raw = use_mom ? (scores[e] + gamma * delta_z[e]) : scores[e];
+            consider(raw, e);
         }
         for (int32_t i = 0; i < eff_k; ++i) {
             out_ids[i] = top_idx[i];
@@ -358,7 +399,18 @@ public:
                 const float * z_t = z_true + (size_t) r * (size_t) n_expert_;
                 const float * z_p = pending_pred_ptr(lk, r);
                 float * dst = ring_ptr(lk, slot);
-                for (int32_t e = 0; e < n_expert_; ++e) {
+                int32_t e = 0;
+#if LLAMA_MOE_LOOKAHEAD_ARM64_NEON
+                const uint32x4_t  v_exp_mask = vdupq_n_u32(0x7F800000u);
+                const float32x4_t v_zero     = vdupq_n_f32(0.0f);
+                for (; e + 4 <= n_expert_; e += 4) {
+                    const float32x4_t diff = vsubq_f32(vld1q_f32(z_t + e), vld1q_f32(z_p + e));
+                    const uint32x4_t  non_fin =
+                        vceqq_u32(vandq_u32(vreinterpretq_u32_f32(diff), v_exp_mask), v_exp_mask);
+                    vst1q_f32(dst + e, vbslq_f32(non_fin, v_zero, diff));
+                }
+#endif
+                for (; e < n_expert_; ++e) {
                     const float diff = z_t[e] - z_p[e];
                     dst[e] = std::isfinite(diff) ? diff : 0.0f;
                 }

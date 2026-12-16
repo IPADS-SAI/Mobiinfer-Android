@@ -91,10 +91,10 @@ static void test_capacity_two_lru() {
 // 3. Default capacity (64): 41 target MoE-SSD splits + 4 draft splits = 45-split ping-pong.
 static void test_default_45_split_speculative_pingpong() {
     std::printf("\n[3] default capacity=64: 41 target + 4 draft (45-split) ping-pong\n");
-    cache_t cache; // default constructor -> capacity 64, max_total_nodes 32768
-    expect_size(cache.capacity(), GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES, "default capacity is 256");
+    cache_t cache; // default constructor -> capacity 512, max_total_nodes 65536
+    expect_size(cache.capacity(), GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES, "default capacity is 512");
     expect_size(cache.max_total_nodes(), GGML_HEXAGON_GRAPH_CACHE_DEFAULT_MAX_NODES,
-                "default max_total_nodes is 32768");
+                "default max_total_nodes is 65536");
 
     constexpr size_t N_TARGET = 41;
     constexpr size_t N_DRAFT  = 4;
@@ -490,10 +490,10 @@ static void test_normalization() {
     bool invalid = false;
     bool clamped = false;
 
-    expect_size(ggml_hexagon_graph_cache_capacity(nullptr, invalid, clamped), 256, "unset -> default 256");
+    expect_size(ggml_hexagon_graph_cache_capacity(nullptr, invalid, clamped), 512, "unset -> default 512");
     expect(invalid || clamped, false, "unset sets no warning flags");
 
-    expect_size(ggml_hexagon_graph_cache_capacity("", invalid, clamped), 256, "empty -> default 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("", invalid, clamped), 512, "empty -> default 512");
     expect(invalid || clamped, false, "empty sets no warning flags");
 
     expect_size(ggml_hexagon_graph_cache_capacity("1", invalid, clamped), 1, "1 -> legacy 1");
@@ -501,54 +501,55 @@ static void test_normalization() {
 
     expect_size(ggml_hexagon_graph_cache_capacity("2", invalid, clamped), 2, "2 -> 2");
     expect_size(ggml_hexagon_graph_cache_capacity("64", invalid, clamped), 64, "64 -> 64");
-    expect_size(ggml_hexagon_graph_cache_capacity("256", invalid, clamped), 256, "256 -> 256");
     expect_size(ggml_hexagon_graph_cache_capacity("512", invalid, clamped), 512, "512 -> 512");
-    expect(invalid || clamped, false, "512 sets no warning flags");
+    expect_size(ggml_hexagon_graph_cache_capacity("1024", invalid, clamped), 1024, "1024 -> 1024");
+    expect(invalid || clamped, false, "1024 sets no warning flags");
 
-    expect_size(ggml_hexagon_graph_cache_capacity("513", invalid, clamped), 512, "513 -> clamped 512");
-    expect(clamped, true, "513 sets clamped flag");
-    expect(invalid, false, "513 is not invalid");
+    expect_size(ggml_hexagon_graph_cache_capacity("1025", invalid, clamped), 1024, "1025 -> clamped 1024");
+    expect(clamped, true, "1025 sets clamped flag");
+    expect(invalid, false, "1025 is not invalid");
 
-    expect_size(ggml_hexagon_graph_cache_capacity("999999999999999999999999", invalid, clamped), 512,
-                "positive overflow -> clamped 512");
+    expect_size(ggml_hexagon_graph_cache_capacity("999999999999999999999999", invalid, clamped), 1024,
+                "positive overflow -> clamped 1024");
     expect(clamped, true, "positive overflow sets clamped flag");
     expect(invalid, false, "positive overflow is not invalid");
 
-    expect_size(ggml_hexagon_graph_cache_capacity("-999999999999999999999999", invalid, clamped), 256,
-                "negative overflow -> fallback 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("-999999999999999999999999", invalid, clamped), 512,
+                "negative overflow -> fallback 512");
     expect(invalid, true, "negative overflow sets invalid flag");
     expect(clamped, false, "negative overflow is not clamped");
 
-    expect_size(ggml_hexagon_graph_cache_capacity("0", invalid, clamped), 256, "0 -> fallback 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("0", invalid, clamped), 512, "0 -> fallback 512");
     expect(invalid, true, "0 sets invalid flag");
-    expect_size(ggml_hexagon_graph_cache_capacity("-3", invalid, clamped), 256, "negative -> fallback 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("-3", invalid, clamped), 512, "negative -> fallback 512");
     expect(invalid, true, "negative sets invalid flag");
-    expect_size(ggml_hexagon_graph_cache_capacity("abc", invalid, clamped), 256, "non-integer -> fallback 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("abc", invalid, clamped), 512, "non-integer -> fallback 512");
     expect(invalid, true, "non-integer sets invalid flag");
-    expect_size(ggml_hexagon_graph_cache_capacity("64x", invalid, clamped), 256, "trailing junk -> fallback 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("64x", invalid, clamped), 512, "trailing junk -> fallback 512");
     expect(invalid, true, "trailing junk sets invalid flag");
-    expect_size(ggml_hexagon_graph_cache_capacity("   ", invalid, clamped), 256, "whitespace only -> fallback 256");
+    expect_size(ggml_hexagon_graph_cache_capacity("   ", invalid, clamped), 512, "whitespace only -> fallback 512");
     expect(invalid, true, "whitespace only sets invalid flag");
 
     // Constructor defensive clamping.
     cache_t def;
-    expect_size(def.capacity(), 256, "default constructor capacity is 256");
-    cache_t big(999);
-    expect_size(big.capacity(), 512, "constructor clamps capacity > 512 to 512");
+    expect_size(def.capacity(), 512, "default constructor capacity is 512");
+    cache_t big(2048);
+    expect_size(big.capacity(), 1024, "constructor clamps capacity > 1024 to 1024");
     cache_t zero(0);
     expect_size(zero.capacity(), 1, "constructor clamps capacity 0 to 1");
 
-    // Multi-batch-width 41-split MoE speculative verify working set (3*41 + 4 = 127 UIDs):
-    // fits completely inside default 256-entry cache with 0 evictions after warmup.
-    for (uint64_t uid = 1; uid <= 127; ++uid) {
-        def.put(uid, intvec(30, (int) uid));
+    // Full 7-width decode-split speculative verify working set:
+    // widths 1..3 (3*41=123) + widths 4..7 (4*81=324) + draft (20) = 467 UIDs
+    // fits completely inside default 512-entry / 65536-node cache with 0 evictions.
+    for (uint64_t uid = 1; uid <= 467; ++uid) {
+        def.put(uid, intvec(80, (int) uid));
     }
-    expect_size(def.evictions(), 0, "127 active MoE split UIDs cause 0 evictions");
+    expect_size(def.evictions(), 0, "467 active decode-split MoE UIDs cause 0 evictions");
     const uint64_t hits_before = def.hits();
-    for (uint64_t uid = 1; uid <= 127; ++uid) {
-        expect(def.get(uid) != nullptr, true, "127 active MoE split UIDs all hit");
+    for (uint64_t uid = 1; uid <= 467; ++uid) {
+        expect(def.get(uid) != nullptr, true, "467 active decode-split MoE UIDs all hit");
     }
-    expect_u64(def.hits() - hits_before, 127, "100% cache hit rate across 127 split UIDs");
+    expect_u64(def.hits() - hits_before, 467, "100% cache hit rate across 467 decode-split UIDs");
 }
 
 // 12. Sequential O(1) cursor hint + put_mut() compiled-entry mutation + eviction safety.
