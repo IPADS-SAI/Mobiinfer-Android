@@ -56,13 +56,31 @@ static inline void htp_trace_event_stop(struct htp_thread_trace * tr, int evt, u
 #define HTP_WORK_QUEUE_H
 #define HMX_QUEUE_H
 #define HTP_DMA_H
+#define DMA_MAX_2D_ROW_SIZE 0xFFFFu
 typedef uint64_t dma_addr_t;
 typedef struct { dma_addr_t dst; dma_addr_t src; } dma_desc_t;
-typedef struct dma_queue_s { dma_desc_t r[64]; uint32_t h, t; } dma_queue;
+typedef struct dma_queue_s { dma_desc_t r[256]; uint32_t h, t; } dma_queue;
 #define dma_make_data(dst, src) ((dma_desc_t){ (dma_addr_t)(uintptr_t)(dst), (dma_addr_t)(uintptr_t)(src) })
-static inline bool dma_queue_push(dma_queue * q, dma_desc_t d, size_t ds, size_t ss, size_t w, size_t h) { (void)q; (void)d; (void)ds; (void)ss; (void)w; (void)h; return true; }
-static inline dma_desc_t dma_queue_pop(dma_queue * q) { (void)q; return (dma_desc_t){0, 0}; }
-static inline void dma_queue_flush(dma_queue * q) { (void)q; }
+static inline uint32_t dma_queue_capacity(dma_queue * q) { (void)q; return 256u; }
+static inline bool dma_queue_push(dma_queue * q, dma_desc_t d, size_t ds, size_t ss, size_t w, size_t h) {
+    if (d.dst && d.src && w > 0 && h > 0) {
+        uint8_t * dp = (uint8_t *)(uintptr_t)d.dst;
+        const uint8_t * sp = (const uint8_t *)(uintptr_t)d.src;
+        for (size_t row = 0; row < h; ++row) {
+            memcpy(dp + row * ds, sp + row * ss, w);
+        }
+    }
+    q->r[q->t & 255u] = d;
+    q->t++;
+    return true;
+}
+static inline dma_desc_t dma_queue_pop(dma_queue * q) {
+    if (q->h == q->t) return (dma_desc_t){0, 0};
+    dma_desc_t d = q->r[q->h & 255u];
+    q->h++;
+    return d;
+}
+static inline void dma_queue_flush(dma_queue * q) { q->h = q->t; }
 #define HTP_CTX_H
 #include "hex-fastdiv.h"
 #include "htp-ops.h"
