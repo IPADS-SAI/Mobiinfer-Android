@@ -1613,6 +1613,14 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Unified physical memory derivation across all models, quants, and RAM tiers.
     const MoeMemoryPlan plan = moe_plan_memory(probe);
+    // Keep 12 GB Qwen4 Q3_K adaptive speculative expansion gated on a healthy decode cache
+    // (>= 48 cache slots) so long-context / tight-window setups never over-verify on narrow windows.
+    if (resolved_adaptive && cfg_draft_n_max <= 0 &&
+        spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH && qwen4 && !is_q2k_layer &&
+        plan.cache_slots < 48) {
+        resolved_n_base = std::min(resolved_n_base, 3);
+        resolved_n_max  = std::min(resolved_n_max, 3);
+    }
     shared_pf_dec_pool_on = plan.shared_pf_dec_pool;
     probe.shared_pf_dec_pool = shared_pf_dec_pool_on;
     impl->memory_probe = probe;

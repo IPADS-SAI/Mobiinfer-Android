@@ -367,7 +367,7 @@ inline MoeChunkGeometry moe_select_nonuniform_chunk_geometry(
 inline int moe_prefetch_for_window(int total_w) {
     if (total_w >= 172) return 16;
     if (total_w >= 120) return 12;
-    if (total_w >= 80)  return 8;
+    if (total_w >= 64)  return 8;
     return 0;
 }
 
@@ -486,11 +486,22 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
             !probe.eager_mmproj &&
             (probe.context_size <= 16384 || probe.kv_paged) &&
             probe.budget_mb >= 6000;
+        // On non-elastic phase-reuse devices (e.g. Hexagon v79 where DMA64 chunk_paging is
+        // unavailable), 12 GB text budgets (>= 8000 MB) overlap prefill banks with the decode
+        // pool at zero extra bank RAM, so promoting to u512/b1024/2-bank delivers ~2.5x faster
+        // prefill while keeping W >= 64 within budget.
+        const bool mid_budget_phase_reuse_u512 =
+            !probe.chunk_paging &&
+            probe.phase_reuse &&
+            !probe.eager_mmproj &&
+            (probe.context_size <= 16384 ||
+             (probe.kv_paged && probe.context_size <= kUltraLongStreamingCtxThreshold)) &&
+            probe.budget_mb >= 8000;
         if (is_q2k_layer && high_budget_16g) {
             ubatch = 1024;
             batch = 1024;
             prefill_banks = 2;
-        } else if ((!is_q2k_layer && high_budget_16g) || mid_budget_elastic_u512) {
+        } else if ((!is_q2k_layer && high_budget_16g) || mid_budget_elastic_u512 || mid_budget_phase_reuse_u512) {
             ubatch = 512;
             batch = 1024;
             prefill_banks = 2;
@@ -662,9 +673,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         MoeChunkGeometry cg{};
         if (probe.chunk_paging) {
             cg = moe_select_chunk_geometry(raw_w, pf, verify_rows, n_expert_used, n_expert);
-            if (cg.k == 0 && pf > 0) {
+            if ((cg.k == 0 || cg.k > 4) && pf > 0) {
                 const auto retry = moe_select_chunk_geometry(raw_w, 0, verify_rows, n_expert_used, n_expert);
-                if (retry.k > 0) {
+                if (retry.k > 0 && (cg.k == 0 || retry.k <= 4)) {
                     pf = 0;
                     cg = retry;
                 }
