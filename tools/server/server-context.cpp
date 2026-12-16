@@ -3492,6 +3492,31 @@ private:
             }
         }
 
+        // Pre-arm MoE anchor-token early layers during the speculative draft HTP window (flash I/O idle).
+        if (!drafting.empty() && ctx_tgt != nullptr) {
+            std::array<llama_token, 8> anchor_tokens{};
+            int32_t n_anchors = 0;
+            for (const auto * slot_ptr : drafting) {
+                if (!slot_ptr || slot_ptr->sampled == LLAMA_TOKEN_NULL) {
+                    continue;
+                }
+                const llama_token tok = slot_ptr->sampled;
+                bool dup = false;
+                for (int32_t i = 0; i < n_anchors; ++i) {
+                    if (anchor_tokens[(size_t) i] == tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && n_anchors < (int32_t) anchor_tokens.size()) {
+                    anchor_tokens[(size_t) n_anchors++] = tok;
+                }
+            }
+            if (n_anchors > 0) {
+                llama_moe_prefetch_anchor(ctx_tgt, anchor_tokens.data(), n_anchors);
+            }
+        }
+
         // generate the actual drafts (if any)
         {
             common_speculative_draft(spec.get());

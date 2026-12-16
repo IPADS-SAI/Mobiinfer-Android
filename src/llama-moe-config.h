@@ -529,5 +529,14 @@ inline std::string refresh_missing_text(unsigned missing) {
     return out;
 }
 
+// Resolve whether prefetch probation should be enabled for a managed layer:
+//   - Explicit LLAMA_MOE_PF_PROBATION=0/1 always takes precedence.
+//   - Otherwise auto-enable whenever a non-LRU eviction policy (LRFU/LFU) is active,
+//     preventing newly-prefetched experts (with -inf LRFU / 0 LFU score) from being
+//     self-cannibalized by sibling prefetches and ensuring speculative demote() works.
+inline bool effective_pf_probation(bool has_explicit, bool explicit_val, bool non_lru_evict) {
+    return has_explicit ? explicit_val : non_lru_evict;
+}
+
 } // namespace config
 } // namespace llama_moe

@@ -193,6 +193,7 @@ struct llama_context {
     bool get_dflash_fused_inject() const { return dflash_fused_inject; }
 
     void moe_spec_feedback(int32_t n_accepted);
+    void moe_prefetch_anchor(const llama_token * tokens, int32_t n_tokens);
 
     void set_causal_attn(bool value);
     void set_warmup(bool value);

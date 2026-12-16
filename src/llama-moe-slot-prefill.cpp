@@ -76,6 +76,16 @@ static evict_override effective_global_evict(const llama_moe_env_config & cfg, i
     return {llama_moe::slot_manager::evict_policy::lru, 0};
 }
 
+static bool effective_pf_probation_for_policy(
+        const llama_moe_env_config & cfg,
+        llama_moe::slot_manager::evict_policy policy) {
+    const bool has_explicit = !cfg.pf_probation_raw.empty();
+    return llama_moe::config::effective_pf_probation(
+        has_explicit,
+        has_explicit ? cfg.pf_probation() : false,
+        policy != llama_moe::slot_manager::evict_policy::lru);
+}
+
 /// P1b：构造 slot_manager（含 pin/最坏选中预算校验），供 resize 预创建。
 std::unique_ptr<llama_moe::slot_manager> llama_moe_slot_runtime::impl::make_slot_manager(size_t il, int32_t window_width,
         int32_t prefetch, int32_t rows, std::string & why) const {
@@ -100,9 +110,10 @@ std::unique_ptr<llama_moe::slot_manager> llama_moe_slot_runtime::impl::make_slot
     const auto evict_layers = evict_layers_from_cfg(env);
     const auto override_it = evict_layers.find((int32_t) il);
     const auto evict_here = override_it != evict_layers.end() ? override_it->second : evict;
+    const bool layer_pf_probation = effective_pf_probation_for_policy(env, evict_here.first);
     std::unique_ptr<llama_moe::slot_manager> m(new llama_moe::slot_manager(
             const_cast<std::mutex &>(st.mutex), n_expert, window_width, cache,
-            prefetch_unified, prefetch, pf_probation, evict_here.first, evict_here.second));
+            prefetch_unified, prefetch, layer_pf_probation, evict_here.first, evict_here.second));
     for (int32_t e = 0; e < n_expert; ++e) {
         m->set_persistent(e, st.pinned_experts[(size_t) e] != 0);
     }
@@ -112,9 +123,17 @@ std::unique_ptr<llama_moe::slot_manager> llama_moe_slot_runtime::impl::make_slot
 
 
 void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * only) {
-    pf_probation = env.pf_probation();
-    if (pf_probation && (!slot_manager_enabled() || decode_window <= 0 || matmul_split > 0 || first_moe_layer < 0)) {
-        throw std::runtime_error("LLAMA_MOE_PF_PROBATION requires LLAMA_MOE_EXPERT_READY=1, decode window and matmul_split=0");
+    if (!env.pf_probation_raw.empty()) {
+        pf_probation = env.pf_probation();
+        if (pf_probation && (!slot_manager_enabled() || decode_window <= 0 || matmul_split > 0 || first_moe_layer < 0)) {
+            throw std::runtime_error("LLAMA_MOE_PF_PROBATION requires LLAMA_MOE_EXPERT_READY=1, decode window and matmul_split=0");
+        }
+    } else if (slot_manager_enabled() && decode_window > 0 && matmul_split == 0 && first_moe_layer >= 0) {
+        const int32_t ref_w = decode_window + prefetch_slots;
+        const auto evict = effective_global_evict(env, ref_w);
+        pf_probation = effective_pf_probation_for_policy(env, evict.first);
+    } else {
+        pf_probation = false;
     }
     if (!slot_manager_enabled()) {
         if (decode_window > 0) {
@@ -201,8 +220,12 @@ void llama_moe_slot_runtime::impl::init_slot_managers(const std::vector<char> * 
         const size_t layer_ix = (size_t) (&st - layers.data());
         const auto override_it = evict_layers.find((int32_t) layer_ix);
         const auto evict_here = override_it != evict_layers.end() ? override_it->second : evict;
+        const bool layer_pf_probation = effective_pf_probation_for_policy(env, evict_here.first);
+        if (layer_pf_probation) {
+            pf_probation = true;
+        }
         st.manager.reset(new llama_moe::slot_manager(st.mutex, n_expert, st.window_width,
-            st.window_width - prefetch_slots, prefetch_unified, prefetch_slots, pf_probation,
+            st.window_width - prefetch_slots, prefetch_unified, prefetch_slots, layer_pf_probation,
             evict_here.first, evict_here.second));
         st.requests.resize((size_t) n_expert);
         for (int32_t e = 0; e < n_expert; ++e) st.manager->set_persistent(e, st.pinned_experts[(size_t) e] != 0);

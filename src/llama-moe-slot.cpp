@@ -2415,6 +2415,152 @@ bool llama_moe_slot_runtime::arm_l0_lookahead(
     return true;
 }
 
+bool llama_moe_slot_runtime::arm_l0_lut(
+        const int32_t * tokens,
+        int32_t n_tokens,
+        int32_t max_reads_cap) {
+    if (!momentum_state || !pimpl || !momentum_state->l0_lut.enabled() || !tokens || n_tokens <= 0) {
+        return false;
+    }
+    if (n_tokens > pimpl->window_max_rows || n_tokens > lookahead_prefetch_max_rows()) {
+        return false;
+    }
+    if (!pimpl->lookahead.enabled || !pimpl->lookahead.window_mode ||
+        pimpl->lookahead.read_n <= 0 || pimpl->decode_window <= 0) {
+        return false;
+    }
+    const int32_t eff_pf_depth = pimpl->effective_lookahead_depth();
+    if (eff_pf_depth <= 0) {
+        return false;
+    }
+    // Only arm after decode-window phase is live and unparked so we never race
+    // prefill workers, phase switching, or parked memory teardown.
+    if (!pimpl->was_window.load(std::memory_order_acquire) ||
+        pimpl->parked.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const int32_t l0 = pimpl->first_moe_layer;
+    if (l0 < 0 || (size_t) l0 >= pimpl->layers.size()) {
+        return false;
+    }
+    auto & st = pimpl->layers[(size_t) l0];
+    if (!st.enabled || st.slab_released ||
+        st.dsp_fastpath_ready.load(std::memory_order_acquire) ||
+        st.stage2_hot.load(std::memory_order_acquire) ||
+        (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)) {
+        return false;
+    }
+    // Keep L0 LUT prefetch OFF at high decode windows (W >= 192 or L0 residency >= 85%)
+    // for zero regression on warm/high-residency regimes.
+    const int32_t eff_w = st.window_width > 0 ? st.window_width : pimpl->decode_window;
+    if (pimpl->decode_window >= 192 || eff_w >= 192 ||
+        (pimpl->n_expert > 0 && (double) eff_w * 100.0 / (double) pimpl->n_expert >= 85.0)) {
+        return false;
+    }
+    // Respect chunk_paging base-only / pressure-shrunk throttling.
+    int32_t shrunk_cap = 0;
+    if (pimpl->chunk_paging && st.k8_missing != 0) {
+        const int32_t base_slots = pimpl->pager
+            ? pimpl->pager->base_chunks() * pimpl->pager->slots_per_chunk()
+            : 0;
+        int32_t backed_slots = 0;
+        if (st.manager) {
+            backed_slots = st.manager->backed_slots();
+        } else if (pimpl->pager) {
+            const int32_t pl = pimpl->chunk_paging_pl((size_t) l0);
+            if (pl >= 0) {
+                backed_slots = pimpl->pager->resident_chunks_in_layer(pl) *
+                               pimpl->pager->slots_per_chunk();
+            }
+        }
+        const bool pressure_shrunk = pimpl->pager &&
+            pimpl->chunk_paging_full_budget_chunks > 0 &&
+            pimpl->pager->resident_chunks() < pimpl->chunk_paging_full_budget_chunks;
+        if (backed_slots <= base_slots) {
+            return false;
+        }
+        if (pressure_shrunk) {
+            if (pimpl->shrunk_pf_cap <= 0) {
+                return false;
+            }
+            shrunk_cap = pimpl->shrunk_pf_cap;
+        }
+    }
+
+    auto & hit_ids = momentum_state->scratch_l0_hit_ids;
+    const int32_t hit_rows = momentum_state->l0_lut.lookup_batch(tokens, n_tokens, hit_ids);
+    if (hit_rows <= 0) {
+        return false;
+    }
+    const int32_t n_used = momentum_state->l0_lut.n_used();
+    const int32_t active_width = std::max<int32_t>(1, std::min(n_used, eff_pf_depth));
+    auto & pred = momentum_state->scratch_l0_pred;
+    llama_moe::precision_filter_predicted_experts(
+        hit_ids.data(), hit_rows, n_used, /*kb=*/0, n_used, active_width,
+        pimpl->n_expert, /*far_horizon=*/false, pred);
+    if (pred.empty()) {
+        return false;
+    }
+    if (shrunk_cap > 0 && (int32_t) pred.size() > shrunk_cap) {
+        pred.resize((size_t) shrunk_cap);
+    }
+
+    int32_t cap = max_reads_cap > 0
+        ? max_reads_cap
+        : pimpl->adaptive_lookahead.effective_uncached_cap(false, eff_pf_depth);
+    if (shrunk_cap > 0 && cap > shrunk_cap) {
+        cap = shrunk_cap;
+    }
+    auto & need_read = momentum_state->scratch_l0_need_read;
+    need_read.clear();
+    if (pimpl->direct_prefetch && pimpl->global_slots) {
+        std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
+        for (int32_t e : pred) {
+            if (!pimpl->global_slots->contains(l0, e)) {
+                need_read.push_back(e);
+            }
+        }
+    } else {
+        std::lock_guard<std::mutex> lk(st.mutex);
+        for (int32_t e : pred) {
+            if (e >= 0 && e < pimpl->n_expert && pimpl->cached_slot(st, e, true) < 0) {
+                need_read.push_back(e);
+            }
+        }
+    }
+    pimpl->lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(), std::memory_order_relaxed);
+    if (need_read.empty()) {
+        return false;
+    }
+    if (cap > 0 && (int32_t) need_read.size() > cap) {
+        need_read.resize((size_t) cap);
+    }
+    {
+        std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
+        pimpl->predicted[(size_t) l0].assign(pred.begin(), pred.end());
+        pimpl->pred_hint[(size_t) l0].assign(pred.begin(), pred.end());
+    }
+    if (arm_l0_lookahead(l0, need_read, pimpl->graph_epoch + 1, n_tokens)) {
+        momentum_state->l0_lut.record_arm(need_read.size());
+        return true;
+    }
+    return false;
+}
+
+void llama_moe_slot_runtime::prefetch_anchor(const int32_t * tokens, int32_t n_tokens) {
+    if (!momentum_state || !pimpl || !tokens || n_tokens <= 0) {
+        return;
+    }
+    if (pimpl->decode_active.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    // Pre-arm anchor token(s)' L0 experts during the idle UFS window while the
+    // speculative draft model runs on DSP. Allow up to n_used (8) reads since
+    // flash is completely idle and the anchor token is guaranteed to be row 0.
+    const int32_t cap = std::max<int32_t>(1, momentum_state->l0_lut.n_used());
+    (void) arm_l0_lut(tokens, n_tokens, cap);
+}
+
 void llama_moe_slot_runtime::begin_ubatch(
         const int32_t * tokens,
         const int32_t * pos,
@@ -2440,125 +2586,8 @@ void llama_moe_slot_runtime::begin_ubatch(
     }
 
     // Arm async L0 LUT prefetch before set_inputs() + tok_embd + L0 attention/GDN.
-    if (!momentum_state->l0_lut.enabled() || !tokens || n_tokens <= 0) {
-        return;
-    }
-    if (n_tokens > pimpl->window_max_rows || n_tokens > lookahead_prefetch_max_rows()) {
-        return;
-    }
-    if (!pimpl->lookahead.enabled || !pimpl->lookahead.window_mode ||
-        pimpl->lookahead.read_n <= 0 || pimpl->decode_window <= 0) {
-        return;
-    }
-    const int32_t eff_pf_depth = pimpl->effective_lookahead_depth();
-    if (eff_pf_depth <= 0) {
-        return;
-    }
-    // Only arm after decode-window phase is live and unparked so we never race
-    // prefill workers, phase switching, or parked memory teardown.
-    if (!pimpl->was_window.load(std::memory_order_acquire) ||
-        pimpl->parked.load(std::memory_order_acquire)) {
-        return;
-    }
-    const int32_t l0 = pimpl->first_moe_layer;
-    if (l0 < 0 || (size_t) l0 >= pimpl->layers.size()) {
-        return;
-    }
-    auto & st = pimpl->layers[(size_t) l0];
-    if (!st.enabled || st.slab_released ||
-        st.dsp_fastpath_ready.load(std::memory_order_acquire) ||
-        st.stage2_hot.load(std::memory_order_acquire) ||
-        (pimpl->env.dsp_slot_map_stage2 && pimpl->env.dsp_slot_map_stage2_streak == 0)) {
-        return;
-    }
-    // Keep L0 LUT prefetch OFF at high decode windows (W >= 192 or L0 residency >= 85%)
-    // for zero regression on warm/high-residency regimes.
-    const int32_t eff_w = st.window_width > 0 ? st.window_width : pimpl->decode_window;
-    if (pimpl->decode_window >= 192 || eff_w >= 192 ||
-        (pimpl->n_expert > 0 && (double) eff_w * 100.0 / (double) pimpl->n_expert >= 85.0)) {
-        return;
-    }
-    // Respect chunk_paging base-only / pressure-shrunk throttling.
-    int32_t shrunk_cap = 0;
-    if (pimpl->chunk_paging && st.k8_missing != 0) {
-        const int32_t base_slots = pimpl->pager
-            ? pimpl->pager->base_chunks() * pimpl->pager->slots_per_chunk()
-            : 0;
-        int32_t backed_slots = 0;
-        if (st.manager) {
-            backed_slots = st.manager->backed_slots();
-        } else if (pimpl->pager) {
-            const int32_t pl = pimpl->chunk_paging_pl((size_t) l0);
-            if (pl >= 0) {
-                backed_slots = pimpl->pager->resident_chunks_in_layer(pl) *
-                               pimpl->pager->slots_per_chunk();
-            }
-        }
-        const bool pressure_shrunk = pimpl->pager &&
-            pimpl->chunk_paging_full_budget_chunks > 0 &&
-            pimpl->pager->resident_chunks() < pimpl->chunk_paging_full_budget_chunks;
-        if (backed_slots <= base_slots) {
-            return;
-        }
-        if (pressure_shrunk) {
-            if (pimpl->shrunk_pf_cap <= 0) {
-                return;
-            }
-            shrunk_cap = pimpl->shrunk_pf_cap;
-        }
-    }
-
-    auto & hit_ids = momentum_state->scratch_l0_hit_ids;
-    const int32_t hit_rows = momentum_state->l0_lut.lookup_batch(tokens, n_tokens, hit_ids);
-    if (hit_rows <= 0) {
-        return;
-    }
-    const int32_t n_used = momentum_state->l0_lut.n_used();
-    const int32_t active_width = std::max<int32_t>(1, std::min(n_used, eff_pf_depth));
-    auto & pred = momentum_state->scratch_l0_pred;
-    llama_moe::precision_filter_predicted_experts(
-        hit_ids.data(), hit_rows, n_used, /*kb=*/0, n_used, active_width,
-        pimpl->n_expert, /*far_horizon=*/false, pred);
-    if (pred.empty()) {
-        return;
-    }
-    if (shrunk_cap > 0 && (int32_t) pred.size() > shrunk_cap) {
-        pred.resize((size_t) shrunk_cap);
-    }
-
-    const int32_t total_uncached_cap = pimpl->adaptive_lookahead.effective_uncached_cap(false, eff_pf_depth);
-    auto & need_read = momentum_state->scratch_l0_need_read;
-    need_read.clear();
-    if (pimpl->direct_prefetch && pimpl->global_slots) {
-        std::lock_guard<std::mutex> lock(pimpl->packed_mutex);
-        for (int32_t e : pred) {
-            if (!pimpl->global_slots->contains(l0, e)) {
-                need_read.push_back(e);
-            }
-        }
-    } else {
-        std::lock_guard<std::mutex> lk(st.mutex);
-        for (int32_t e : pred) {
-            if (e >= 0 && e < pimpl->n_expert && pimpl->cached_slot(st, e, true) < 0) {
-                need_read.push_back(e);
-            }
-        }
-    }
-    pimpl->lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(), std::memory_order_relaxed);
-    if (need_read.empty()) {
-        return;
-    }
-    if (total_uncached_cap > 0 && (int32_t) need_read.size() > total_uncached_cap) {
-        need_read.resize((size_t) total_uncached_cap);
-    }
-    {
-        std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-        pimpl->predicted[(size_t) l0].assign(pred.begin(), pred.end());
-        pimpl->pred_hint[(size_t) l0].assign(pred.begin(), pred.end());
-    }
-    if (arm_l0_lookahead(l0, need_read, pimpl->graph_epoch + 1, n_tokens)) {
-        momentum_state->l0_lut.record_arm(need_read.size());
-    }
+    const int32_t l0_cap = n_tokens > 1 ? std::max<int32_t>(1, momentum_state->l0_lut.n_used()) : 0;
+    (void) arm_l0_lut(tokens, n_tokens, l0_cap);
 }
 
 int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
@@ -5542,6 +5571,10 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         }
 
         if (snap) {
+            if (ranks_total <= 0 || rows <= 0 ||
+                snap->lookahead_i32.size() < (size_t) ranks_total * (size_t) rows) {
+                return;
+            }
             all_ids.assign(snap->lookahead_i32.begin(), snap->lookahead_i32.end());
         } else {
             auto c = trace_context; c.source = "prediction";
@@ -5616,8 +5649,11 @@ void llama_moe_slot_runtime::impl::process_lookahead_predictions_core(
         //   horizon=1 相同，但**发起时刻提前了 horizon 层** —— 这正是流水要的。
         // Optional first-layer coverage only: the original farthest job
         // keeps its read budget and still follows H1 in the existing loop.
-        const bool refresh_far = lookahead.refresh && horizon > 1 && kb + 1 == horizon && target < last_moe_layer;
-        const bool refresh_near = lookahead.refresh && horizon > 1 && kb == 0 && target < last_moe_layer && !extra_h1_front;
+        const bool refresh_far = llama_moe::prefetch_schedule::should_refresh_far(
+            lookahead.refresh, horizon, kb, target, last_moe_layer);
+        const bool refresh_near = llama_moe::prefetch_schedule::should_refresh_near(
+            lookahead.refresh, horizon, env.lookahead_horizon, kb,
+            target, first_moe_layer, last_moe_layer, extra_h1_front);
         const bool near_fill_arm = near_fill && chunk_pool_share_slots &&
             !extra_h1_front && kb == 0 && horizon > 1;
         const bool regular_arm = (kb + 1 == horizon || extra_h1_front);

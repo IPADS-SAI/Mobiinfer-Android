@@ -37,6 +37,7 @@ public:
     void prealloc_pf_delta_pool_async();
     void begin_ubatch(const int32_t * tokens, const int32_t * pos, int32_t n_tokens,
                       bool single_seq = true, int32_t seq_id = 0);
+    void prefetch_anchor(const int32_t * tokens, int32_t n_tokens);
     int  lookahead_prefetch_depth() const;
     /// 提前**几层**提交 gate 预测（跨层流水的 horizon）。1 = 只预测下一层（旧行为）。
     /// 建图时按它插 horizon 个 gate，process() 时按它逐个 arm 目标层。
@@ -268,6 +269,7 @@ private:
         void * userdata);
 
     void observe_l0_experts(const int32_t * expert_ids, int32_t n_rows, int32_t stride);
+    bool arm_l0_lut(const int32_t * tokens, int32_t n_tokens, int32_t max_reads_cap);
     bool arm_l0_lookahead(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int32_t rows);
 
     struct impl;
