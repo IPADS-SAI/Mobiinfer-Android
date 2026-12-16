@@ -511,4 +511,16 @@
     <string name="kv_snapshot_empty_toast">当前没有可清理的 KV 快照</string>
     <string name="kv_snapshot_enabled_toast">已开启长文档 KV 快照秒恢复（立即生效）</string>
     <string name="kv_snapshot_disabled_toast">已关闭长文档 KV 快照秒恢复（立即生效）</string>
+
+    <!-- Share-sheet (ACTION_SEND) import -->
+    <string name="share_text_imported_toast">已导入分享的文本内容</string>
+    <string name="share_text_truncated_toast">分享的文本过长，已自动截断至安全上限</string>
+    <string name="share_image_vision_unsupported_toast">当前模型不支持图片理解，请切换至多模态模型后再分享图片</string>
+    <string name="share_doc_image_mode_unsupported_toast">当前为生图模式，请切换回对话模型后再分享文档</string>
+    <string name="share_tts_mode_unsupported_toast">当前选中语音模型，请先切换为对话模型后再分享内容</string>
+    <string name="share_busy_toast">正在生成回复，请等待当前任务完成后再分享</string>
+    <string name="share_rejected_unsafe_uri_toast">为保障安全，仅支持从系统分享读取安全内容</string>
+    <string name="share_rejected_unsupported_toast">暂不支持分享此类型文件（支持 PDF / DOCX / 文本 / 图片）</string>
+    <string name="share_rejected_empty_toast">未检测到可导入的分享内容</string>
+    <string name="share_image_too_large_toast">图片过大（上限 20 MB），请压缩后再试</string>
 </resources>

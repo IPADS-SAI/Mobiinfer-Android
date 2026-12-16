@@ -515,4 +515,16 @@
     <string name="kv_snapshot_empty_toast">No cached KV snapshots to clear</string>
     <string name="kv_snapshot_enabled_toast">Long-document KV snapshot cache enabled (active immediately)</string>
     <string name="kv_snapshot_disabled_toast">Long-document KV snapshot cache disabled (active immediately)</string>
+
+    <!-- Share-sheet (ACTION_SEND) import -->
+    <string name="share_text_imported_toast">Imported shared text into chat input</string>
+    <string name="share_text_truncated_toast">Shared text was truncated to the safety limit</string>
+    <string name="share_image_vision_unsupported_toast">Active model does not support images. Switch to a vision model before sharing an image.</string>
+    <string name="share_doc_image_mode_unsupported_toast">Image generation mode is active. Switch to a chat model before sharing a document.</string>
+    <string name="share_tts_mode_unsupported_toast">A TTS model is currently selected. Switch to a chat model before sharing content.</string>
+    <string name="share_busy_toast">A response is currently generating. Wait for it to finish before sharing.</string>
+    <string name="share_rejected_unsafe_uri_toast">Blocked unsafe share URI for security reasons</string>
+    <string name="share_rejected_unsupported_toast">Unsupported shared file type (supports PDF, DOCX, text, and images)</string>
+    <string name="share_rejected_empty_toast">No shareable content found in the incoming share</string>
+    <string name="share_image_too_large_toast">Image is too large (max 20 MB). Please resize and try again.</string>
 </resources>
