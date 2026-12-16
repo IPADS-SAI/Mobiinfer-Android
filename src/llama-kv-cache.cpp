@@ -598,9 +598,15 @@ void llama_kv_cache::clear(bool data) {
             sync_cb();
         }
         if (flash_streamer) {
-            flash_streamer->reset_backing_storage();
+            try {
+                flash_streamer->reset_backing_storage();
+            } catch (const std::exception & e) {
+                LLAMA_LOG_WARN("%s: reset_backing_storage failed during clear: %s (falling back to invalidate_slots)\n",
+                        __func__, e.what());
+                flash_streamer->invalidate_slots();
+            }
         }
-        if (paged_enabled && n_pages_alloc > n_pages_min) {
+        if (paged_enabled && n_pages_alloc != n_pages_min) {
             resize_storage(n_pages_min);
         }
         if (data) {
@@ -3273,6 +3279,15 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
                 }
                 ++storage_gen;
                 ++buf_gen;
+            } else {
+                // Rollback also failed under double-OOM: clear allocated-page bookkeeping and bump
+                // generations so graph_cache never references freed staging pointers and future
+                // ensure_capacity_for_cells() calls always reallocate cleanly.
+                n_pages_alloc = 0;
+                kv_size_alloc = 0;
+                ++storage_gen;
+                ++buf_gen;
+                stream_saved_bytes.store(0, std::memory_order_release);
             }
             return false;
         }
@@ -4794,8 +4809,18 @@ bool llama_kv_cache::disable_flash_streaming() {
         sync_cb();
     }
 
-    const uint32_t alloc_cells = get_alloc_size();
-    const uint32_t n_live      = get_used_cells_max_p1();
+    const uint32_t n_live = get_used_cells_max_p1();
+    uint32_t alloc_cells  = get_alloc_size();
+    uint32_t restore_pages = n_pages_alloc;
+    if (paged_enabled && alloc_cells == 0) {
+        // Recover cleanly if a prior double-OOM during streaming resize left n_pages_alloc == 0.
+        restore_pages = std::max(n_pages_min, (n_live + page_size - 1) / page_size);
+        alloc_cells   = std::min(kv_size_max, restore_pages * page_size);
+    }
+    if (alloc_cells == 0) {
+        LLAMA_LOG_WARN("%s: cannot restore Flash KV buffers with alloc_cells=0\n", __func__);
+        return false;
+    }
 
     if (paged_enabled) {
         std::vector<uint8_t> staging;
@@ -4808,8 +4833,13 @@ bool llama_kv_cache::disable_flash_streaming() {
                 for (auto & layer : layers) {
                     layer.k = stream_k;
                     layer.v = stream_v;
-                    layer.k_stream.assign(1, stream_k_view);
-                    layer.v_stream.assign(1, stream_v_view);
+                    if (stream_k_view && stream_v_view) {
+                        layer.k_stream.assign(1, stream_k_view);
+                        layer.v_stream.assign(1, stream_v_view);
+                    } else {
+                        layer.k_stream.clear();
+                        layer.v_stream.clear();
+                    }
                 }
                 LLAMA_LOG_WARN("%s: OOM reallocating full paged KV buffers; retaining Flash KV streaming\n", __func__);
                 return false;
@@ -4872,13 +4902,22 @@ bool llama_kv_cache::disable_flash_streaming() {
             for (auto & layer : layers) {
                 layer.k = stream_k;
                 layer.v = stream_v;
-                layer.k_stream.assign(1, stream_k_view);
-                layer.v_stream.assign(1, stream_v_view);
+                if (stream_k_view && stream_v_view) {
+                    layer.k_stream.assign(1, stream_k_view);
+                    layer.v_stream.assign(1, stream_v_view);
+                } else {
+                    layer.k_stream.clear();
+                    layer.v_stream.clear();
+                }
             }
             return false;
         }
     }
 
+    if (paged_enabled) {
+        n_pages_alloc = restore_pages;
+        kv_size_alloc = alloc_cells;
+    }
     flash_streaming.store(false, std::memory_order_release);
     stream_saved_bytes.store(0, std::memory_order_release);
     teardown_flash_streamer_files();
