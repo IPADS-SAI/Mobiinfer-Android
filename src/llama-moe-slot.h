@@ -31,6 +31,7 @@ public:
     bool decode_split_overlap_enabled(int layer, int n_rows) const;
     bool prefill_cache_warmed() const;
     void prefetch_first_layer(int n_rows);
+    void cancel_first_layer_prefetch();
     void begin_ubatch(const int32_t * tokens, const int32_t * pos, int32_t n_tokens,
                       bool single_seq = true, int32_t seq_id = 0);
     int  lookahead_prefetch_depth() const;
@@ -188,6 +189,9 @@ public:
     static bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
         return llama_moe::config::should_prefill_prefetch_all(n_rows, threshold);
     }
+    int  prefill_prefetch_all_rows_for_chunk() const;
+    int  prefill_prefetch_topk_for_chunk(int32_t n_rows, int32_t n_expert_used) const;
+    bool prefill_adaptive_io_enabled() const;
 
 private:
     static void map_custom_slab(

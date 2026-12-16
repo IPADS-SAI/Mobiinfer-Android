@@ -665,6 +665,8 @@ struct llm_graph_params {
     bool moe_decode_phase = false;
     int  moe_window_max_rows = 0;
     bool moe_prefill_warmed = false;
+    int  moe_prefill_pf_all_rows = -1;
+    int  moe_prefill_pf_topk     = 0;
     uint64_t moe_window_generation = 0;
     uint64_t moe_dsp_fastpath_generation = 0;
     const llama_cross            * cross;
@@ -802,6 +804,8 @@ struct llm_graph_params {
             moe_decode_phase == other.moe_decode_phase &&
             moe_window_max_rows == other.moe_window_max_rows &&
             moe_prefill_warmed == other.moe_prefill_warmed &&
+            moe_prefill_pf_all_rows == other.moe_prefill_pf_all_rows &&
+            moe_prefill_pf_topk == other.moe_prefill_pf_topk &&
             moe_window_generation == other.moe_window_generation &&
             moe_dsp_fastpath_generation == other.moe_dsp_fastpath_generation &&
             aux_rows == other.aux_rows &&
@@ -995,6 +999,8 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     llama_moe_slot_runtime       * moe_slots;
     bool                           moe_decode_phase;
+    int                            moe_prefill_pf_all_rows;
+    int                            moe_prefill_pf_topk;
     const llama_cross            * cross;
 
     std::map<llama_seq_id, llama_sampler *> samplers;

@@ -2102,6 +2102,11 @@ size_t llama_moe_slot_runtime::impl::restore_window_slabs(size_t target_bytes) {
         if (decode_active.load(std::memory_order_relaxed) != 0) {
             return 0;
         }
+        // Quiesce in-flight lookahead and prefill workers before mutating the
+        // chunk pool (matches chunk_paging_alloc_next() and non-paging restore).
+        lookahead.drain();
+        drain_prefill_workers(true);
+        release_pf_delta_pool();
         size_t allocated = 0;
         for (;;) {
             size_t one = 0;

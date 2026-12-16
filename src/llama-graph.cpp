@@ -1169,6 +1169,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     moe_slots        (params.moe_slots),
     moe_decode_phase (params.moe_decode_phase),
+    moe_prefill_pf_all_rows (params.moe_prefill_pf_all_rows),
+    moe_prefill_pf_topk     (params.moe_prefill_pf_topk),
     cross            (params.cross),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -1626,7 +1628,9 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
     } else if (moe_slots && moe_slots->prefill_prefetch_enabled() &&
                ubatch.n_tokens > (uint32_t) moe_slots->lookahead_prefetch_max_rows() &&
                il + 1 < end_layer - 1 && model.layers[il + 1].ffn_gate_inp != nullptr) {
-        const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+        const int pf_all_rows = moe_prefill_pf_all_rows >= 0
+            ? moe_prefill_pf_all_rows
+            : moe_slots->prefill_prefetch_all_rows_for_chunk();
         const bool use_all =
             llama_moe_slot_runtime::should_prefill_prefetch_all((int32_t) ubatch.n_tokens, pf_all_rows);
         if (!use_all) {
@@ -1639,16 +1643,10 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
                 build_lora_mm(model.layers[il + 1].ffn_gate_inp, router_input);
             cb(prefetch_router_logits, "prefill_pf_logits", il);
             ggml_build_forward_expand(gf, prefetch_router_logits);
-            const char * env_pf_topk = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
-            const int pf_k_raw = (env_pf_topk && *env_pf_topk && std::atoi(env_pf_topk) > 0)
-                ? std::atoi(env_pf_topk)
-                : (int) model.hparams.n_expert_used + 4;
-            // For short prompts (<128 tokens), avoid rank 9..12 false-positive inflation
-            // by keeping exact top-(n_expert_used) per token. Long prompts (>=128) unchanged.
-            const int pf_k_eff = (ubatch.n_tokens < 128 && pf_k_raw > (int) model.hparams.n_expert_used)
-                ? (int) model.hparams.n_expert_used
-                : pf_k_raw;
-            const int pf_k = std::min<int>((int) model.hparams.n_expert, pf_k_eff);
+            const int pf_k = moe_prefill_pf_topk > 0
+                ? moe_prefill_pf_topk
+                : moe_slots->prefill_prefetch_topk_for_chunk(
+                      (int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used);
             ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k > 0 && pf_k <= 32)
                 ? ggml_top_k(ctx0, prefetch_router_logits, pf_k)
                 : ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, pf_k));
