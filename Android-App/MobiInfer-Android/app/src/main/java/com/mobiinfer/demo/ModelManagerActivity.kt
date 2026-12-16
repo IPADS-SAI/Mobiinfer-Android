@@ -268,7 +268,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 port = 0
             } finally {
                 localApiBusy = false
-                renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                if (!isDestroyed && !isFinishing) {
+                    renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                }
             }
         }
     }
@@ -431,7 +433,9 @@ class ModelManagerActivity : AppCompatActivity() {
                 if (port < 0) port = 0
             } finally {
                 localApiBusy = false
-                renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                if (!isDestroyed && !isFinishing) {
+                    renderLocalApi(port, message, bindHost = bindHost, lanIp = lanIp)
+                }
             }
         }
     }

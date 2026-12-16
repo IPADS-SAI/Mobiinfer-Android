@@ -1,6 +1,10 @@
 package com.mobiinfer.demo
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
@@ -15,6 +19,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -804,6 +810,8 @@ class ChatAdapter(
         private val tvText: TextView = itemView.findViewById(R.id.tv_ai_text)
         private val tvStatus: TextView = itemView.findViewById(R.id.tv_ai_status)
         private val tvMetrics: TextView = itemView.findViewById(R.id.tv_ai_metrics)
+        private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
+        private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
         private val btnStop: MaterialButton = itemView.findViewById(R.id.btn_stop_generating)
         private val layoutThinking: View = itemView.findViewById(R.id.layout_thinking)
         private val layoutThinkingHeader: View = itemView.findViewById(R.id.layout_thinking_header)
@@ -820,6 +828,8 @@ class ChatAdapter(
         private var lastRenderedWithTables = false
         private var lastRenderedThinking: String? = null
         private var lastRenderedThinkingWithTables = false
+        private var lastCodeBlockSource: String? = null
+        private var lastExtractedCodeBlocks: List<MarkdownCodeBlockExtractor.CodeBlock> = emptyList()
 
         fun bind(item: ChatMessage.AiMessage) {
             // A tool turn leaves the assistant bubble empty while the image is
@@ -838,6 +848,11 @@ class ChatAdapter(
                 }
                 lastRenderedDisplay = null
                 lastRenderedThinking = null
+                lastCodeBlockSource = null
+                lastExtractedCodeBlocks = emptyList()
+                layoutActions.visibility = View.GONE
+                btnCopyCode.visibility = View.GONE
+                btnCopyCode.setOnClickListener(null)
                 return
             }
             tvAiModel.text = modelNameOrNull(itemView).orEmpty()
@@ -912,6 +927,11 @@ class ChatAdapter(
             lastRenderedWithTables = false
             lastRenderedThinking = null
             lastRenderedThinkingWithTables = false
+            lastCodeBlockSource = null
+            lastExtractedCodeBlocks = emptyList()
+            layoutActions.visibility = View.GONE
+            btnCopyCode.visibility = View.GONE
+            btnCopyCode.setOnClickListener(null)
             tvText.text = ""
             tvText.visibility = View.VISIBLE
             prefillStatus.visibility = View.VISIBLE
@@ -998,9 +1018,11 @@ class ChatAdapter(
             }
 
             val display = parsed.responseText
+            var normalizedDisplayForCopy: String? = null
             if (display.isNotEmpty()) {
                 tvText.visibility = View.VISIBLE
                 val normalizedDisplay = MarkdownEscape.normalizeResponseText(display)
+                normalizedDisplayForCopy = normalizedDisplay
                 if (normalizedDisplay != lastRenderedDisplay || withTables != lastRenderedWithTables) {
                     if (lastRenderedWithTables && !withTables) {
                         unscheduleTableRows(tvText)
@@ -1017,6 +1039,88 @@ class ChatAdapter(
                 lastRenderedWithTables = false
                 tvText.visibility = View.GONE
             }
+            updateCodeCopyAction(normalizedDisplayForCopy, isGenerating)
+        }
+
+        private fun updateCodeCopyAction(normalizedDisplay: String?, isGenerating: Boolean) {
+            // Keep the action row hidden while streaming so token updates never
+            // cause RecyclerView height jitter or re-layout mid-generation.
+            if (isGenerating || normalizedDisplay.isNullOrEmpty()) {
+                layoutActions.visibility = View.GONE
+                btnCopyCode.visibility = View.GONE
+                btnCopyCode.setOnClickListener(null)
+                return
+            }
+            val blocks = if (normalizedDisplay == lastCodeBlockSource) {
+                lastExtractedCodeBlocks
+            } else {
+                MarkdownCodeBlockExtractor.extract(normalizedDisplay).also {
+                    lastCodeBlockSource = normalizedDisplay
+                    lastExtractedCodeBlocks = it
+                }
+            }
+            if (blocks.isEmpty()) {
+                layoutActions.visibility = View.GONE
+                btnCopyCode.visibility = View.GONE
+                btnCopyCode.setOnClickListener(null)
+                return
+            }
+            val ctx = itemView.context
+            btnCopyCode.text = if (blocks.size == 1) {
+                ctx.getString(R.string.copy_code)
+            } else {
+                ctx.getString(R.string.copy_code_count, blocks.size)
+            }
+            btnCopyCode.visibility = View.VISIBLE
+            layoutActions.visibility = View.VISIBLE
+            btnCopyCode.setOnClickListener {
+                if (blocks.size == 1) {
+                    copyCodeBlock(ctx, blocks[0])
+                } else {
+                    showCodeBlockPicker(ctx, blocks)
+                }
+            }
+        }
+
+        private fun copyCodeBlock(ctx: Context, block: MarkdownCodeBlockExtractor.CodeBlock) {
+            val clipboard = ctx.getSystemService(ClipboardManager::class.java)
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Code", block.code))
+            val toastText = if (block.language.isNotBlank()) {
+                ctx.getString(R.string.code_copied_with_lang, block.language)
+            } else {
+                ctx.getString(R.string.code_copied)
+            }
+            Toast.makeText(ctx, toastText, Toast.LENGTH_SHORT).show()
+        }
+
+        private fun showCodeBlockPicker(
+            ctx: Context,
+            blocks: List<MarkdownCodeBlockExtractor.CodeBlock>
+        ) {
+            val activity = findActivity(ctx)
+            if (activity != null && (activity.isFinishing || activity.isDestroyed)) return
+            val genericLabel = ctx.getString(R.string.copy_code_generic_label)
+            val labels = blocks.map { block ->
+                val title = MarkdownCodeBlockExtractor.formatBlockLabel(block, genericLabel)
+                val preview = MarkdownCodeBlockExtractor.firstLinePreview(block.code)
+                if (preview.isNotEmpty()) "$title · $preview" else title
+            }.toTypedArray()
+            AlertDialog.Builder(ctx)
+                .setTitle(R.string.copy_code_picker_title)
+                .setItems(labels) { _, which ->
+                    blocks.getOrNull(which)?.let { copyCodeBlock(ctx, it) }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+
+        private fun findActivity(context: Context): Activity? {
+            var current: Context? = context
+            while (current is ContextWrapper) {
+                if (current is Activity) return current
+                current = current.baseContext
+            }
+            return current as? Activity
         }
 
         private fun parseThinkingBlock(text: String, isGenerating: Boolean): ParsedThinking {
