@@ -504,10 +504,15 @@ static void test_adaptive_prefill_io_contract() {
     // - Small ubatch (<384, e.g. ub=256/128) -> tight top-8 even on Q2_K W=160
     EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 160, kQ2kBytes, 383), 8);
     EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 160, kQ2kBytes, 256), 8);
-    // - IO-bound Q3_K W=128 / Q4_0 W=96 / low-W Q2_K at ub=512 -> tight top-8
-    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 128, kQ3kBytes, 512), 8);
-    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ40Bytes, 512), 8);
-    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ2kBytes, 512), 8);
+    // - IO-bound Q3_K W=128 / Q4_0 W=96 / low-W Q2_K / cold progressive-boot:
+    //   * ub >= 512 uses 1.5*K = 12 to slash ~1,000+ synchronous Wave-2 extra misses
+    //   * 384 <= ub < 512 keeps tight top-8
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 128, kQ3kBytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ40Bytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ2kBytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 0,   kQ2kBytes, 512), 12);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 128, kQ3kBytes, 384), 8);
+    EXPECT_INT(config::resolve_adaptive_prefill_topk(256, 8, 96,  kQ40Bytes, 511), 8);
     // - Clamped to n_expert on small-expert models
     EXPECT_INT(config::resolve_adaptive_prefill_topk(12, 8, 4, 500000, 512), 12);
 }

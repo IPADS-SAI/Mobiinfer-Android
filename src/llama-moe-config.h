@@ -104,10 +104,13 @@ inline int resolve_adaptive_prefill_all_rows(
 
 // Physics-derived lookahead top-K per token during prefill when explicit
 // LLAMA_MOE_PREFILL_PREFETCH_TOPK is unset:
-// - Compute-balanced regime (ufs_mb <= 125 MB/L and n_rows >= 384, e.g. Q2_K W=160 ub=512):
+// - Compute-balanced regime (ufs_mb <= 125 MB/L and n_rows >= 384, e.g. Q2_K W>=144 ub=512):
 //   2*n_expert_used (16) slashes synchronous Wave-2 extra stalls while Wave-1 stays in HTP shadow.
-// - IO-bound regime (ufs_mb > 125 MB/L or n_rows < 384, e.g. Q3_K/Q4_0/low-W or ub<=256):
-//   tight n_expert_used (8) avoids false-positive UFS reads that inflate IO wall time.
+// - Large IO-bound / cold-boot chunks (ufs_mb > 125 MB/L and n_rows >= 512, e.g. cold
+//   progressive-boot ub=512 or Q3_K/Q4_0 ub=512): 1.5*n_expert_used (12) cuts the ~1,000+
+//   synchronous Wave-2 extra misses (39 barriers + shattered 1-expert LBA reads) without
+//   paying 2*K false-positive bandwidth.
+// - Smaller chunks (n_rows < 384, or IO-bound 384..511): tight n_expert_used (8).
 inline int resolve_adaptive_prefill_topk(
         int32_t n_expert, int32_t n_expert_used, int32_t effective_window,
         size_t expert_bytes, int32_t n_rows) {
@@ -117,7 +120,9 @@ inline int resolve_adaptive_prefill_topk(
     }
     const int32_t uncached = std::max<int32_t>(0, n_expert - std::max<int32_t>(0, effective_window));
     const double ufs_mb = ((double) uncached * (double) expert_bytes) / 1.0e6;
-    const int want = (ufs_mb <= 125.0) ? (base_k * 2) : base_k;
+    const int want = (ufs_mb <= 125.0)
+        ? (base_k * 2)
+        : ((n_rows >= 512) ? (base_k + (base_k + 1) / 2) : base_k);
     return std::min<int>((int) n_expert, want);
 }
 

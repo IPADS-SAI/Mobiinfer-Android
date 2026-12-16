@@ -1024,6 +1024,110 @@ static void test_pf_delta_partial_cancel_and_incremental_topup() {
     CHECK(llama_moe::pf_delta_prealloc_deficit(0, 0) == 0, "zero target reports 0 deficit");
 }
 
+static void test_tail_prefill_ufs_cap() {
+    using namespace llama_moe::prefill_io;
+
+    // 1. Empty candidate list -> 0.
+    {
+        std::vector<int32_t> empty_cands;
+        std::vector<uint32_t> scores(256, 0);
+        tail_pf_budget_params p;
+        p.n_rows = 34;
+        CHECK(compute_tail_prefill_ufs_cap(empty_cands, scores, p) == 0,
+              "empty tail candidates return 0");
+    }
+
+    // 2. Tail chunk tok=34 with 110 tight top-8 UFS candidates (cold/unwarmed ema_htp_ns=0):
+    //    must NOT be truncated at the legacy 32-expert ceiling!
+    {
+        std::vector<int32_t> cands;
+        std::vector<uint32_t> scores(256, 0);
+        for (int32_t e = 0; e < 110; ++e) {
+            cands.push_back(e);
+            scores[(size_t) e] = (e < 90) ? 4u : 1u;
+        }
+        tail_pf_budget_params p;
+        p.n_rows         = 34;
+        p.budget_mult    = 1.15;
+        p.ema_htp_ns     = 0.0;
+        p.ema_ns_per_exp = 320000; // 0.32 ms/expert
+        p.pack_bytes     = 1032192u;
+        const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
+        CHECK(cap == 110, "tok=34 keeps all 110 tight top-8 candidates instead of truncating at 32 (got %d)", cap);
+    }
+
+    // 3. Tail chunk tok=10 with 55 UFS candidates and warmed 5ms HTP EMA:
+    //    keeps all 55 score>=1 candidates (zero Wave-2 barrier truncation).
+    {
+        std::vector<int32_t> cands;
+        std::vector<uint32_t> scores(256, 0);
+        for (int32_t e = 0; e < 55; ++e) {
+            cands.push_back(e);
+            scores[(size_t) e] = (e < 45) ? 3u : 1u;
+        }
+        tail_pf_budget_params p;
+        p.n_rows         = 10;
+        p.budget_mult    = 1.15;
+        p.ema_htp_ns     = 5.0e6;
+        p.ema_ns_per_exp = 350000;
+        p.pack_bytes     = 1032192u;
+        const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
+        CHECK(cap == 55, "tok=10 keeps all 55 tight top-8 candidates (got %d)", cap);
+    }
+
+    // 4. Medium-small chunk tok=96 (65..127 regime): score>=2 high-confidence floor
+    //    retains all 80 high-confidence experts while filtering rank-7 singletons above shadow budget.
+    {
+        std::vector<int32_t> cands;
+        std::vector<uint32_t> scores(256, 0);
+        for (int32_t e = 0; e < 120; ++e) {
+            cands.push_back(e);
+            scores[(size_t) e] = (e < 80) ? 2u : 1u;
+        }
+        tail_pf_budget_params p;
+        p.n_rows         = 96;
+        p.budget_mult    = 1.15;
+        p.ema_htp_ns     = 10.0e6; // shadow budget = ceil(10/0.35 * 1.15) = 33 < 80 high_conf
+        p.ema_ns_per_exp = 350000;
+        p.pack_bytes     = 1032192u;
+        const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
+        CHECK(cap == 80, "tok=96 keeps 80 score>=2 experts without 32 cap and filters rank-7 singletons (got %d)", cap);
+    }
+
+    // 5. Small candidate counts (1 <= n_cands < 16): must stay precondition-free
+    //    (no std::clamp(val, 16, n_cands) hi < lo UB) and return n_cands cleanly.
+    {
+        for (int n_small : { 1, 5, 15 }) {
+            std::vector<int32_t> cands;
+            std::vector<uint32_t> scores(256, 0);
+            for (int32_t e = 0; e < n_small; ++e) {
+                cands.push_back(e);
+                scores[(size_t) e] = 1u;
+            }
+            tail_pf_budget_params p;
+            p.n_rows         = 10;
+            p.budget_mult    = 1.15;
+            p.ema_htp_ns     = 5.0e6;
+            p.ema_ns_per_exp = 350000;
+            p.pack_bytes     = 1032192u;
+            const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
+            CHECK(cap == n_small, "small n_cands=%d returns %d safely (got %d)", n_small, n_small, cap);
+        }
+    }
+
+    // 6. Disabled budget_mult (0.0) keeps all candidates with no artificial 32 cap.
+    {
+        std::vector<int32_t> cands;
+        std::vector<uint32_t> scores(256, 1);
+        for (int32_t e = 0; e < 96; ++e) cands.push_back(e);
+        tail_pf_budget_params p;
+        p.n_rows      = 40;
+        p.budget_mult = 0.0;
+        const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
+        CHECK(cap == 96, "budget_mult=0 keeps all 96 tail candidates (got %d)", cap);
+    }
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -1041,6 +1145,7 @@ int main() {
     test_prefill_io_coalesced_preadv_and_crc();
     test_pf_delta_prealloc_sizing_and_mem_guard();
     test_pf_delta_partial_cancel_and_incremental_topup();
+    test_tail_prefill_ufs_cap();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

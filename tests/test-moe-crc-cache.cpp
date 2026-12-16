@@ -220,6 +220,150 @@ static void test_multithreaded_concurrent_marks() {
     }
 }
 
+static uint32_t ref_crc32_bitwise(uint32_t checksum, const uint8_t * data, size_t len) {
+    uint32_t crc = ~checksum;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+        }
+    }
+    return ~crc;
+}
+
+static void gf2_clmul64(uint64_t a, uint64_t b, uint64_t & out_lo, uint64_t & out_hi) {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    for (int i = 0; i < 64; ++i) {
+        if ((b >> i) & 1ull) {
+            lo ^= (a << i);
+            if (i > 0) {
+                hi ^= (a >> (64 - i));
+            }
+        }
+    }
+    out_lo = lo;
+    out_hi = hi;
+}
+
+static uint32_t sim_pmull_crc32(uint32_t checksum, const uint8_t * data, size_t size) {
+    auto raw_crc32 = [](uint32_t crc, const uint8_t * p, size_t n) -> uint32_t {
+        return ~ref_crc32_bitwise(~crc, p, n);
+    };
+    auto ld64 = [](const uint8_t * p) -> uint64_t {
+        uint64_t w = 0;
+        for (int i = 0; i < 8; ++i) {
+            w |= (uint64_t) p[i] << (8 * i);
+        }
+        return w;
+    };
+    auto fold128 = [](uint64_t vlo, uint64_t vhi, uint64_t klo, uint64_t khi,
+                      uint64_t & rlo, uint64_t & rhi) {
+        uint64_t l0 = 0, h0 = 0, l1 = 0, h1 = 0;
+        gf2_clmul64(vlo, klo, l0, h0);
+        gf2_clmul64(vhi, khi, l1, h1);
+        rlo = l0 ^ l1;
+        rhi = h0 ^ h1;
+    };
+
+    uint32_t crc = ~checksum;
+    if (size >= 64u) {
+        uint64_t v0l = ld64(data) ^ (uint64_t) crc, v0h = ld64(data + 8);
+        uint64_t v1l = ld64(data + 16),             v1h = ld64(data + 24);
+        uint64_t v2l = ld64(data + 32),             v2h = ld64(data + 40);
+        uint64_t v3l = ld64(data + 48),             v3h = ld64(data + 56);
+        data += 64u;
+        size -= 64u;
+        constexpr uint64_t k64_lo = 0x154442bd4ull, k64_hi = 0x1c6e41596ull;
+        constexpr uint64_t k48_lo = 0x03db1ecdcull, k48_hi = 0x174359406ull;
+        constexpr uint64_t k32_lo = 0x0f1da05aaull, k32_hi = 0x15a546366ull;
+        constexpr uint64_t k16_lo = 0x1751997d0ull, k16_hi = 0x0ccaa009eull;
+        while (size >= 64u) {
+            uint64_t fl = 0, fh = 0;
+            fold128(v0l, v0h, k64_lo, k64_hi, fl, fh); v0l = fl ^ ld64(data);      v0h = fh ^ ld64(data + 8);
+            fold128(v1l, v1h, k64_lo, k64_hi, fl, fh); v1l = fl ^ ld64(data + 16); v1h = fh ^ ld64(data + 24);
+            fold128(v2l, v2h, k64_lo, k64_hi, fl, fh); v2l = fl ^ ld64(data + 32); v2h = fh ^ ld64(data + 40);
+            fold128(v3l, v3h, k64_lo, k64_hi, fl, fh); v3l = fl ^ ld64(data + 48); v3h = fh ^ ld64(data + 56);
+            data += 64u;
+            size -= 64u;
+        }
+        uint64_t f0l = 0, f0h = 0, f1l = 0, f1h = 0, f2l = 0, f2h = 0;
+        fold128(v0l, v0h, k48_lo, k48_hi, f0l, f0h);
+        fold128(v1l, v1h, k32_lo, k32_hi, f1l, f1h);
+        fold128(v2l, v2h, k16_lo, k16_hi, f2l, f2h);
+        uint64_t vl = v3l ^ f0l ^ f1l ^ f2l;
+        uint64_t vh = v3h ^ f0h ^ f1h ^ f2h;
+        while (size >= 16u) {
+            uint64_t fl = 0, fh = 0;
+            fold128(vl, vh, k16_lo, k16_hi, fl, fh);
+            vl = fl ^ ld64(data);
+            vh = fh ^ ld64(data + 8);
+            data += 16u;
+            size -= 16u;
+        }
+        uint8_t fin[16];
+        for (int i = 0; i < 8; ++i) {
+            fin[i]     = (uint8_t) ((vl >> (8 * i)) & 0xffu);
+            fin[8 + i] = (uint8_t) ((vh >> (8 * i)) & 0xffu);
+        }
+        crc = raw_crc32(0u, fin, 16u);
+    }
+    crc = raw_crc32(crc, data, size);
+    return ~crc;
+}
+
+static void test_crc32_ieee_parity_and_pmull_constants() {
+    // 1. Standard IEEE 802.3 check value & empty/null edge cases.
+    const char * check_vec = "123456789";
+    CHECK(llama_moe_expert_crc32(0u, check_vec, 9u) == 0xcbf43926u);
+    CHECK(llama_moe_expert_crc32(0u, nullptr, 0u) == 0u);
+    CHECK(llama_moe_expert_crc32(0x12345678u, check_vec, 0u) == 0x12345678u);
+    CHECK(llama_moe_expert_crc32(0x12345678u, nullptr, 16u) == 0x12345678u);
+
+    // 2. Deterministic pseudo-random buffer covering small, unaligned, multi-lane,
+    //    Q2_K family (~356 KiB), and full Q2_K expert (~1.05 MiB) spans.
+    std::vector<uint8_t> buf(1050000u);
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    for (size_t i = 0; i < buf.size(); ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        buf[i] = (uint8_t) ((rng * 0x2545f4914f6cdd1dull) >> 56);
+    }
+
+    // Exact match vs bit-by-bit IEEE reference across lengths 0..192 and unaligned offsets 0..15.
+    for (size_t off = 0; off < 16u; ++off) {
+        for (size_t len : { (size_t) 0, (size_t) 1, (size_t) 7, (size_t) 8, (size_t) 15, (size_t) 16,
+                            (size_t) 31, (size_t) 63, (size_t) 64, (size_t) 65, (size_t) 79, (size_t) 80,
+                            (size_t) 127, (size_t) 128, (size_t) 191, (size_t) 4096, (size_t) 12288,
+                            (size_t) 12301, (size_t) 32768 }) {
+            const uint32_t init = (uint32_t) (0xa5a55a5au ^ (off * 0x01010101u) ^ len);
+            const uint32_t ref  = ref_crc32_bitwise(init, buf.data() + off, len);
+            const uint32_t got  = llama_moe_expert_crc32(init, buf.data() + off, len);
+            CHECK(got == ref);
+            if (len <= 4096u) {
+                const uint32_t pmull_got = sim_pmull_crc32(init, buf.data() + off, len);
+                CHECK(pmull_got == ref);
+            }
+        }
+    }
+
+    // 3. Multi-segment chained verification (3 family tensors matching real MoE expert layout).
+    const size_t seg0 = 344064u; // ~336 KiB
+    const size_t seg1 = 344064u;
+    const size_t seg2 = 344064u;
+    const size_t full = seg0 + seg1 + seg2;
+    const uint32_t ref_full = ref_crc32_bitwise(0u, buf.data(), full);
+    const uint32_t got_full = llama_moe_expert_crc32(0u, buf.data(), full);
+    CHECK(got_full == ref_full);
+
+    uint32_t chained = 0u;
+    chained = llama_moe_expert_crc32(chained, buf.data(), seg0);
+    chained = llama_moe_expert_crc32(chained, buf.data() + seg0, seg1);
+    chained = llama_moe_expert_crc32(chained, buf.data() + seg0 + seg1, seg2);
+    CHECK(chained == ref_full);
+}
+
 } // namespace
 
 int main() {
@@ -227,6 +371,7 @@ int main() {
     test_first_read_corruption_and_second_read_skip();
     test_env_flag();
     test_multithreaded_concurrent_marks();
+    test_crc32_ieee_parity_and_pmull_constants();
 
     if (g_failures == 0) {
         std::printf("ALL test-moe-crc-cache checks PASSED\n");
