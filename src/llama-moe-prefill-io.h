@@ -241,7 +241,7 @@ inline int compute_tail_prefill_ufs_cap(
         ? (double) params.ema_ns_per_exp
         : std::max(50000.0, (double) (params.pack_bytes ? params.pack_bytes : 1048576u) / 3.5);
     const double raw_cap = (htp_ns / std::max(npe_ns, 10000.0)) * params.budget_mult;
-    int pf_cap = (int) std::ceil(std::clamp(raw_cap, 16.0, (double) n_cands));
+    int pf_cap = (int) std::ceil(std::min((double) n_cands, std::max(16.0, raw_cap)));
 
     // High-confidence floor:
     // - n_rows <= 64 (tail chunks like tok=10..34): tight top-8 predictions rarely

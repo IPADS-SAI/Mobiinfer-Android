@@ -1094,7 +1094,28 @@ static void test_tail_prefill_ufs_cap() {
         CHECK(cap == 80, "tok=96 keeps 80 score>=2 experts without 32 cap and filters rank-7 singletons (got %d)", cap);
     }
 
-    // 5. Disabled budget_mult (0.0) keeps all candidates with no artificial 32 cap.
+    // 5. Small candidate counts (1 <= n_cands < 16): must stay precondition-free
+    //    (no std::clamp(val, 16, n_cands) hi < lo UB) and return n_cands cleanly.
+    {
+        for (int n_small : { 1, 5, 15 }) {
+            std::vector<int32_t> cands;
+            std::vector<uint32_t> scores(256, 0);
+            for (int32_t e = 0; e < n_small; ++e) {
+                cands.push_back(e);
+                scores[(size_t) e] = 1u;
+            }
+            tail_pf_budget_params p;
+            p.n_rows         = 10;
+            p.budget_mult    = 1.15;
+            p.ema_htp_ns     = 5.0e6;
+            p.ema_ns_per_exp = 350000;
+            p.pack_bytes     = 1032192u;
+            const int cap = compute_tail_prefill_ufs_cap(cands, scores, p);
+            CHECK(cap == n_small, "small n_cands=%d returns %d safely (got %d)", n_small, n_small, cap);
+        }
+    }
+
+    // 6. Disabled budget_mult (0.0) keeps all candidates with no artificial 32 cap.
     {
         std::vector<int32_t> cands;
         std::vector<uint32_t> scores(256, 1);
