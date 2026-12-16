@@ -120,6 +120,13 @@ LLAMA_API bool    llama_pre_norm_valid             (const struct llama_context *
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+// Temporarily skip building & extracting embeddings_layer_inp tensors for a decode batch
+// without freeing the pre-allocated output buffers (used for lossless SWA-masked prompt prefixes).
+LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool skip);
+
+// True iff every layer of the model uses standard sliding-window attention (n_swa > 0).
+LLAMA_API bool llama_model_is_all_swa(const struct llama_model * model);
+
 // Flush any pending scheduler buffer reservation (e.g. after configuring layer_inp during init)
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 

@@ -502,7 +502,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(res_hc, "hc_init", -1);
 
     for (int il = 0; il < n_main; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        if (!params.embeddings_layer_inp_skip &&
+            (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -973,26 +974,67 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         score = ggml_concat(ctx0, score, score_d, 0);
     }
 
-    // every token of a block gets the block score; the budget is whole blocks, so top-k cuts on a block boundary
-    ggml_tensor * expanded = ggml_get_rows(ctx0,
-            ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3)), inp->cell_blk);
-    expanded = ggml_cont(ctx0, ggml_permute(ctx0, expanded, 1, 0, 2, 3));
-
-    if (blk_bias) {
-        // flash attention keeps the mask in f16; the scores are f32
-        // expanded is freshly materialized by ggml_cont(permute), so in-place add
-        // avoids a second concurrent [n_kv, n_tps] F32 allocation (saves 64-128 MiB at 64K-128K).
-        ggml_tensor * mask = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
-        expanded = ggml_add_inplace(ctx0, expanded, ggml_reshape_3d(ctx0, mask, n_kv, n_tps, n_stream));
-    } else {
-        expanded = ggml_add_inplace(ctx0, expanded, inp->bias);
-    }
-    cb(expanded, "indexer_score_tokens", il);
-
-    // the reference returns indexer_top_k + compress_ratio - 1: whole blocks plus the tail
+    // Compute QSA token expansion + top-k. When n_kv * n_tps exceeds 8M pairs on a single
+    // non-tree stream (e.g. 32K @ u1024, 64K @ u512, 128K @ u256), slice along n_tps into
+    // contiguous sub-batches of <= 8M pairs so the F32 expanded + mask_cast working set stays
+    // capped at <= 64 MiB (100% bit-exact, preserves HTP_GET_ROWS_KERNEL_EXPAND_ADD fusion).
     const int64_t width = std::min<int64_t>(n_kv, (int64_t) hparams.indexer_top_k + r - 1);
+    const int64_t qsa_slice_pair_cap = 8LL * 1024LL * 1024LL;
+    const bool slice_qsa = (n_stream == 1 && !tree_dirty && n_tps > 64 &&
+                            (int64_t) n_kv * (int64_t) n_tps > qsa_slice_pair_cap);
 
-    ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, expanded, width));
+    auto run_expand_and_topk = [&](ggml_tensor * sc_in, ggml_tensor * mask_in, int64_t s_tps) -> ggml_tensor * {
+        ggml_tensor * exp = ggml_get_rows(ctx0,
+                ggml_cont(ctx0, ggml_permute(ctx0, sc_in, 1, 0, 2, 3)), inp->cell_blk);
+        exp = ggml_cont(ctx0, ggml_permute(ctx0, exp, 1, 0, 2, 3));
+
+        if (blk_bias) {
+            // flash attention keeps the mask in f16; the scores are f32
+            // exp is freshly materialized by ggml_cont(permute), so in-place add
+            // avoids a second concurrent [n_kv, s_tps] F32 allocation.
+            ggml_tensor * mask = mask_in->type == GGML_TYPE_F32 ? mask_in : ggml_cast(ctx0, mask_in, GGML_TYPE_F32);
+            exp = ggml_add_inplace(ctx0, exp, ggml_reshape_3d(ctx0, mask, n_kv, s_tps, n_stream));
+        } else {
+            exp = ggml_add_inplace(ctx0, exp, mask_in);
+        }
+        if (!slice_qsa) {
+            cb(exp, "indexer_score_tokens", il);
+        }
+        return ggml_cont(ctx0, ggml_top_k(ctx0, exp, width));
+    };
+
+    ggml_tensor * top_k = nullptr;
+    if (!slice_qsa) {
+        top_k = run_expand_and_topk(score, blk_bias ? kq_mask : inp->bias, n_tps);
+    } else {
+        int64_t slice_tok = std::max<int64_t>(32, (qsa_slice_pair_cap / n_kv) & ~31LL);
+        if (slice_tok >= n_tps) {
+            top_k = run_expand_and_topk(score, blk_bias ? kq_mask : inp->bias, n_tps);
+        } else {
+            ggml_tensor * mask_src = blk_bias ? kq_mask : inp->bias;
+            for (int64_t t0 = 0; t0 < n_tps; t0 += slice_tok) {
+                const int64_t s_len = std::min<int64_t>(slice_tok, n_tps - t0);
+                ggml_tensor * sc_s = ggml_view_3d(
+                        ctx0, score, score->ne[0], s_len, 1,
+                        score->nb[1], (size_t) s_len * score->nb[1],
+                        (size_t) t0 * score->nb[1]);
+                ggml_tensor * m_s = blk_bias
+                    ? ggml_view_4d(
+                            ctx0, mask_src, n_kv, s_len, 1, 1,
+                            mask_src->nb[1], (size_t) s_len * mask_src->nb[1],
+                            (size_t) s_len * mask_src->nb[1],
+                            (size_t) t0 * mask_src->nb[1])
+                    : ggml_view_3d(
+                            ctx0, mask_src, n_kv, s_len, 1,
+                            mask_src->nb[1], (size_t) s_len * mask_src->nb[1],
+                            (size_t) t0 * mask_src->nb[1]);
+                ggml_tensor * tk_s = run_expand_and_topk(sc_s, m_s, s_len);
+                // Force sequential evaluation so ggml-alloc reuses the slice scratch across slices.
+                ggml_build_forward_expand(gf, tk_s);
+                top_k = top_k ? ggml_concat(ctx0, top_k, tk_s, 1) : tk_s;
+            }
+        }
+    }
 
     // build_attn_qsa reads [n_top_k, n_batch, 1, n_stream], matching the KQ mask.
     top_k = ggml_reshape_4d(ctx0, top_k, width, n_tps, 1, n_stream);
@@ -1071,8 +1113,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
     kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
 
-    // combine with the original kq mask
-    kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+    // combine with the original kq mask in-place on kq_mask_all (avoids a second concurrent
+    // [n_kv, n_batch] F16 buffer = saves 64 MiB at 32K@u1024 / 64K@u512 / 128K@u256,
+    // while keeping HTP_OP_TOP_K_MASK fusion intact).
+    kq_mask_top_k = ggml_add_inplace(ctx0, kq_mask_top_k, kq_mask);
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);

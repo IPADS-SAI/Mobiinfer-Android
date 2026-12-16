@@ -1952,10 +1952,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (min_pos > max_pos) {
                 continue;
             }
-            if (min_pos == 0 && ctx_guard_suspended[seq_id] && max_pos + 1 + block_need <= safe_ctx) {
+            if ((min_pos == 0 || llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) < 0) &&
+                ctx_guard_suspended[seq_id] && max_pos + 1 + block_need <= safe_ctx) {
                 ctx_guard_suspended[seq_id] = false;
-                LOG_INF("[spec] %s seq %d restarted at pos 0; resuming speculative decoding\n",
-                        is_dspark ? "draft-dspark" : "draft-dflash", (int) seq_id);
+                LOG_INF("[spec] %s seq %d restarted at pos %d; resuming speculative decoding\n",
+                        is_dspark ? "draft-dspark" : "draft-dflash", (int) seq_id, (int) min_pos);
             }
             if (ctx_guard_suspended[seq_id] || max_pos + 1 + block_need > safe_ctx) {
                 if (!ctx_guard_suspended[seq_id]) {

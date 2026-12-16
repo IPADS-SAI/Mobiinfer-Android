@@ -621,17 +621,18 @@ uint32_t llama_context::effective_ubatch_for_n_kv(uint32_t n_kv) const {
     const bool has_qsa = (model.arch == LLM_ARCH_QWEN4EXP) || (model.hparams.indexer_head_size > 0);
     uint32_t cap = base;
     if (has_qsa) {
-        // Bound Qwen4 QSA [n_kv, ubatch] F32 intermediate tensors to <= 64 MiB each
-        // (n_kv * ubatch <= 16M pairs), keeping total compute buffer safely below
-        // Hexagon's 512 MiB opt_mbuf_dyn ceiling across 32K / 64K / 128K+.
+        // Token-sliced QSA top-k caps F32 [n_kv, slice] scratch to <= 64 MiB and in-place
+        // sparse mask add avoids a second [n_kv, ubatch] F16 buffer, allowing up to 32M
+        // (n_kv * ubatch) pairs safely below Hexagon's 256-512 MiB opt_mbuf_dyn ceiling:
+        //   <=32K: u1024 | 64K: u512 | 128K: u256 | >128K: u128 (2x fewer UFS sweeps!).
         if (n_kv > 131072u) {
-            cap = 64u;
-        } else if (n_kv > 65536u) {
             cap = 128u;
-        } else if (n_kv > 32768u) {
+        } else if (n_kv > 65536u) {
             cap = 256u;
-        } else {
+        } else if (n_kv > 32768u) {
             cap = 512u;
+        } else {
+            cap = 1024u;
         }
     } else if (n_kv > 65536u) {
         // Non-QSA models at >64K: keep F16 KQ mask <= 64 MiB.
@@ -2391,16 +2392,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             // Lend growth chunks from chunk_paging so wide prefill bursts stay within budget
             // without permanently bloating the decode HTP compute buffer.
             if (moe_slots && moe_slots->chunk_paging_enabled()) {
-                const uint64_t bytes_per_tok = cparams.n_ubatch > 256 ? 650000ULL : 980000ULL;
-                const size_t extra_bytes = (size_t) (cparams.n_ubatch - ec_cap) * bytes_per_tok;
-                elastic_compute_lent_bytes = moe_slots->release_window_slabs(extra_bytes);
+                const uint32_t eff_tok = std::max(ubatch.n_tokens, ec_cap);
+                const uint64_t bytes_per_tok = eff_tok > 256 ? 650000ULL : 980000ULL;
+                const size_t extra_bytes = (eff_tok > ec_cap)
+                    ? (size_t) (eff_tok - ec_cap) * bytes_per_tok
+                    : 0;
+                elastic_compute_lent_bytes = extra_bytes > 0
+                    ? moe_slots->release_window_slabs(extra_bytes)
+                    : 0;
             } else {
                 elastic_compute_lent_bytes = 0;
             }
             elastic_compute_grown = true;
             LLAMA_LOG_INFO("%s: elastic compute grow for n_tokens=%u n_kv=%u (cap=%u, lent %.1f MiB from chunk_paging)\n",
                     __func__, ubatch.n_tokens, cur_n_kv, ec_cap, elastic_compute_lent_bytes / (1024.0 * 1024.0));
-        } else if (elastic_compute_grown && !wide_compute) {
+        } else if (elastic_compute_grown && !wide_compute && ubatch.n_tokens < 64u) {
             shrink_elastic_compute("decode/short", /*restore_chunks=*/true);
         }
     }
@@ -2564,9 +2570,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention.
-        // Only for large chunks (>=512) where Layer 0 activates most experts; smaller chunks
-        // (e.g. ubatch=128) only need ~50% of experts so prefetching all 256 wastes UFS bandwidth.
-        if (moe_slots && ubatch.n_tokens >= 512) {
+        // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
+        // prefetching Layer 0 immediately overlaps UFS reads with PLE + Layer 0 attention.
+        if (moe_slots && ubatch.n_tokens >= 192) {
             moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
         }
         if (moe_slots) {
@@ -3979,6 +3985,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    if (embeddings_layer_inp_skip) {
+        return;
+    }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -4904,6 +4913,7 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
+        /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -7412,6 +7422,12 @@ float * llama_get_embeddings_pre_norm_ith(llama_context * ctx, int32_t i) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool skip) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_skip(skip);
+    }
 }
 
 void llama_sched_reserve(llama_context * ctx) {

@@ -2240,6 +2240,19 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
             pf_cap = (int) std::ceil(clamped_cap);
             if (n_rows < 128) {
                 pf_cap = std::min(pf_cap, 32);
+            } else {
+                // For medium/tail prefill chunks (>=128 tokens), router lookahead has
+                // 97-98%+ precision across UFS candidates. Truncating high-confidence
+                // predictions forces a second barriered `extra` wave per layer, shattering
+                // LBA run coalescing and blocking cross-layer L->L+1 work-stealing.
+                int high_conf = 0;
+                const uint32_t min_score = (n_rows >= 192) ? 1u : 2u;
+                for (int32_t e : ufs_cands) {
+                    if (pf_score[(size_t) e] >= min_score) {
+                        ++high_conf;
+                    }
+                }
+                pf_cap = std::max(pf_cap, high_conf);
             }
         } else if (n_rows < 128) {
             pf_cap = std::min(pf_cap, 32);

@@ -3503,6 +3503,7 @@ typedef struct {
     const struct mmid_row_mapping * matrix_rows;
     __fp16                        * dst;
     const __fp16                  * act_f16_cache;
+    uint32_t                        act_f16_cache_n_tokens;
     uint8_t                       * dma_act_spad;
     size_t                          dma_act_row_bytes;
     dma_addr_t                      src_addr;
@@ -3693,9 +3694,16 @@ static void transfer_activation_chunk_gathered_worker_fn(const htp_thread_t * th
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_PREP, i);
     if (st->act_f16_cache) {
-        transfer_activation_chunk_fp16_cached_gathered_flat(
-            st->dst, st->act_f16_cache, start_row, vtcm_start_row, n_rows, write_rows, st->k_block,
-            st->matrix_rows, st->cur_a, st->mapping_stride);
+        if (st->act_f16_cache_n_tokens == UINT32_MAX) {
+            transfer_activation_chunk_fp16_cached_gathered_flat(
+                st->dst, st->act_f16_cache, start_row, vtcm_start_row, n_rows, write_rows, st->k_block,
+                st->matrix_rows, st->cur_a, st->mapping_stride);
+        } else {
+            transfer_activation_chunk_fp16_mixed_gathered_flat(
+                st->dst, st->act_f16_cache, st->act_f16_cache_n_tokens, st->src,
+                start_row, vtcm_start_row, n_rows, write_rows, st->k_block,
+                st->matrix_rows, st->cur_a, st->mapping_stride, st->nb12, st->k_valid);
+        }
     } else if (st->src_up) {
         if (st->ne11 == 1) {
             transfer_activation_chunk_fp32_swiglu_to_fp16_gathered_flat(
@@ -5778,6 +5786,7 @@ static inline void hmx_mmid_init_act_gather_state(
             activation_transfer_gathered_task_state_t * state,
             __fp16 *dst,
             const __fp16 *act_f16_cache,
+            uint32_t act_f16_cache_n_tokens,
             uint8_t *dma_act_spad,
             size_t dma_act_row_bytes,
             dma_addr_t src_addr,
@@ -5809,9 +5818,10 @@ static inline void hmx_mmid_init_act_gather_state(
     }
 
     *state = (activation_transfer_gathered_task_state_t) {
-        .dst               = dst,
-        .act_f16_cache     = act_f16_cache,
-        .dma_act_spad      = dma_act_spad,
+        .dst                    = dst,
+        .act_f16_cache          = act_f16_cache,
+        .act_f16_cache_n_tokens = act_f16_cache_n_tokens,
+        .dma_act_spad           = dma_act_spad,
         .dma_act_row_bytes = dma_act_row_bytes,
         .src_addr          = src_addr,
         .src               = src,
@@ -5840,6 +5850,7 @@ static void transfer_activation_chunk_gathered_threaded(
             struct htp_context *ctx,
             __fp16 *dst,
             const __fp16 *act_f16_cache,
+            uint32_t act_f16_cache_n_tokens,
             uint8_t *dma_act_spad,
             size_t dma_act_row_bytes,
             dma_addr_t src_addr,
@@ -5861,7 +5872,7 @@ static void transfer_activation_chunk_gathered_threaded(
             int k_valid) {
     if (n_rows <= 0) return;
     activation_transfer_gathered_task_state_t state;
-    hmx_mmid_init_act_gather_state(&state, dst, act_f16_cache, dma_act_spad, dma_act_row_bytes, src_addr, src, src_up,
+    hmx_mmid_init_act_gather_state(&state, dst, act_f16_cache, act_f16_cache_n_tokens, dma_act_spad, dma_act_row_bytes, src_addr, src, src_up,
                                    start_row, n_rows, k_block,
                                    matrix_rows, cur_a, mapping_stride, ne11, nb11, nb12, up_nb1, up_nb2,
                                    cne1, n_hvx, k_valid);
@@ -5983,6 +5994,7 @@ struct hmx_mmid_pipeline {
     __fp16 * output[2];
     __fp16 * scales;
     __fp16 * act_f16_cache;
+    uint32_t act_f16_cache_n_tokens;
     uint8_t * dma_act_spad;
     size_t dma_act_row_bytes;
     uint8_t * dma_out_spad;
@@ -6115,6 +6127,33 @@ static bool hmx_mmid_pipeline_init(
             }
         }
     }
+    // On 8 MiB VTCM targets (v79/v81), tightening m_chunk to 64 for high-reuse ne11==1 routed
+    // matmuls (e.g. Qwen4 gate+up K=2048 N=512 at M=512..1024, where mean rows/expert <= 32)
+    // frees ~0.625-1.25 MiB of VTCM for act_f16_cache with <25% extra chunks, eliminating
+    // 65-100% of 8x-redundant DDR activation reads & F32->FP16 conversions.
+    if (solved == 0 && overlap && n_chunk == max_n && m_chunk > 64u &&
+            act->ne[1] == 1 && act->ne[3] == 1 && !act_up && act->type == HTP_TYPE_F32 &&
+            (k % 64u) == 0 && act->ne[2] >= 256u && n_active_experts > 1 &&
+            total_expert_rows >= 4u * (uint64_t) act->ne[2]) {
+        struct htp_mm_hmx_vtcm_layout probe_l;
+        htp_mm_hmx_vtcm_layout_build(&probe_l, HTP_MM_KERNEL_HMX_2D, wtype, k, m_chunk, n_chunk, 1,
+                                     overlap, 0, tile_stride, 0);
+        const size_t probe_used = hex_align_up(probe_l.total_bytes + probe_l.act_area_bytes, 128);
+        size_t full_cache_bytes = 0;
+        if (!hex_mul_overflow((size_t) act->ne[2], (size_t) k * sizeof(__fp16), &full_cache_bytes) &&
+                (probe_used >= ctx->vtcm_size || full_cache_bytes > ctx->vtcm_size - probe_used)) {
+            uint32_t extra_m64 = 0;
+            for (uint32_t expert = 0; expert < mmctx->n_as; ++expert) {
+                const uint32_t cnt = mmctx->matrix_row_counts[expert];
+                if (cnt > 64u) {
+                    extra_m64 += (cnt + 63u) / 64u - 1u;
+                }
+            }
+            if ((uint64_t) extra_m64 * 4u < (uint64_t) n_active_experts) {
+                m_chunk = 64u;
+            }
+        }
+    }
     struct htp_mm_hmx_vtcm_layout layout;
     for (;;) {
         if (solved == 0) {
@@ -6207,18 +6246,34 @@ static bool hmx_mmid_pipeline_init(
             (k % 64u) == 0 && act->ne[2] > 0 && n_active_experts > 1 &&
             total_expert_rows >= 2u * (uint64_t) act->ne[2]) {
         const uint32_t n_tokens = act->ne[2];
+        const size_t row_f16_bytes = (size_t) k * sizeof(__fp16);
+        const size_t avail_vtcm = (vtcm_cursor <= ctx->vtcm_size) ? (ctx->vtcm_size - vtcm_cursor) : 0u;
+        const uint32_t max_fit_tokens = (row_f16_bytes > 0u) ? (uint32_t) (avail_vtcm / row_f16_bytes) : 0u;
+        uint32_t cache_tokens = 0u;
+        if (max_fit_tokens >= n_tokens) {
+            cache_tokens = n_tokens;
+        } else if (max_fit_tokens >= 64u && (uint64_t) max_fit_tokens * 4u >= (uint64_t) n_tokens &&
+                   total_expert_rows >= 4u * (uint64_t) n_tokens) {
+            cache_tokens = max_fit_tokens;
+        }
         size_t cache_bytes = 0;
-        if (!hex_mul_overflow((size_t) n_tokens, (size_t) k * sizeof(__fp16), &cache_bytes)) {
+        if (cache_tokens > 0u && !hex_mul_overflow((size_t) cache_tokens, row_f16_bytes, &cache_bytes)) {
             cache_bytes = hex_align_up(cache_bytes, 128);
-            const uint32_t fill_tasks = MIN((uint32_t) octx->n_hvx, n_tokens);
+            const uint32_t fill_tasks = MIN((uint32_t) octx->n_hvx, cache_tokens);
             const size_t row_f32_bytes = hex_align_up((size_t) k * sizeof(float), 128);
             const size_t scratch_needed = (size_t) fill_tasks * 2u * row_f32_bytes;
             // Reuse pipe->weight[0] (layout.scratch_bytes[0]) as temporary F32 DMA staging before weight work starts.
             uint8_t * fill_dma_spad = (layout.scratch_bytes[0] >= scratch_needed) ? (uint8_t *) pipe->weight[0] : NULL;
             const bool direct_src_aligned = hex_is_aligned((void *) act->data, VLEN) && ((act->nb[2] & (VLEN - 1)) == 0);
-            if ((fill_dma_spad != NULL || direct_src_aligned) &&
+            // Full cache only reads DDR during fill (via DMA spad or aligned HVX load);
+            // partial cache also reads uncached tokens directly via 128B-aligned HVX vmem in mixed gather.
+            const bool cache_io_ok = (cache_tokens >= n_tokens)
+                ? (fill_dma_spad != NULL || direct_src_aligned)
+                : direct_src_aligned;
+            if (cache_io_ok &&
                     vtcm_cursor <= ctx->vtcm_size && cache_bytes <= ctx->vtcm_size - vtcm_cursor) {
                 pipe->act_f16_cache = (__fp16 *) ((uint8_t *) ctx->vtcm_base + vtcm_cursor);
+                pipe->act_f16_cache_n_tokens = (cache_tokens >= n_tokens) ? UINT32_MAX : cache_tokens;
                 vtcm_cursor += cache_bytes;
 
                 hmx_mmid_act_cache_fill_state_t fill_state = {
@@ -6228,7 +6283,7 @@ static bool hmx_mmid_pipeline_init(
                     .src_addr      = act->data,
                     .src_ptr       = (const float *) act->data,
                     .src_nb2       = act->nb[2],
-                    .n_tokens      = n_tokens,
+                    .n_tokens      = cache_tokens,
                     .k_block       = k,
                     .k_valid       = act->ne[0],
                     .n_tasks       = fill_tasks,
@@ -6279,7 +6334,7 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
         hmx_mmid_gather_dequant_state_t gd_state;
         hmx_mmid_init_act_gather_state(
             &gd_state.act, pipe->act_tiles[pipe->act_slot],
-            pipe->act_f16_cache, pipe->dma_act_spad, pipe->dma_act_row_bytes,
+            pipe->act_f16_cache, pipe->act_f16_cache_n_tokens, pipe->dma_act_spad, pipe->dma_act_row_bytes,
             pipe->act->data, (const float *) pipe->act->data,
             pipe->act_up ? (const float *) pipe->act_up->data : NULL,
             chunk->m_start, chunk->m_rows, pipe->k,
@@ -6323,7 +6378,7 @@ static bool hmx_mmid_pipeline_compute(struct hmx_mmid_pipeline * pipe, unsigned 
             pipe->act_slot ^= pipe->overlap;
             transfer_activation_chunk_gathered_threaded(
                 ctx, pipe->act_tiles[pipe->act_slot],
-                pipe->act_f16_cache, pipe->dma_act_spad, pipe->dma_act_row_bytes,
+                pipe->act_f16_cache, pipe->act_f16_cache_n_tokens, pipe->dma_act_spad, pipe->dma_act_row_bytes,
                 pipe->act->data, (const float *) pipe->act->data,
                 pipe->act_up ? (const float *) pipe->act_up->data : NULL,
                 chunk->m_start, chunk->m_rows, pipe->k,
@@ -6562,7 +6617,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
         const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
 
         transfer_activation_chunk_gathered_threaded(
-            ctx, vtcm_f16_act, NULL, NULL, 0, (dma_addr_t) (uintptr_t) activation,
+            ctx, vtcm_f16_act, NULL, 0u, NULL, 0, (dma_addr_t) (uintptr_t) activation,
             activation, activation_up, (int) mr, (int) n_rows, k,
             matrix_rows, cur_a, mapping_stride, ne11, act_nb1, act_nb2, up_nb1, up_nb2, cne1, n_hvx, k_valid);
 

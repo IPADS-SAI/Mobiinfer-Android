@@ -2318,7 +2318,12 @@ void llama_model::moe_release_dynamic_context() const {
 }
 
 int32_t llama_model::moe_prefill_banks() const {
-    const int v = llama_moe::env::int_clamped("LLAMA_MOE_PREFILL_BANKS", 1, 1, 2);
+    // Under Design A+ shared prefill/decode pool (LLAMA_MOE_SHARED_PF_DEC_POOL=1),
+    // Bank 1 uses a 2 MiB stub plus temporary reclaimable delta chunks freed on decode
+    // (0 MiB steady decode RAM overhead), so default to 2 banks when unset to unlock
+    // double-buffered prefill overlap. Explicit LLAMA_MOE_PREFILL_BANKS always wins.
+    const int def_banks = moe_shared_pf_dec_pool() ? 2 : 1;
+    const int v = llama_moe::env::int_clamped("LLAMA_MOE_PREFILL_BANKS", def_banks, 1, 2);
     if (v >= 2 && moe_slot_bank_size() == (int32_t) hparams.n_expert) {
         return 2;
     }
@@ -2890,6 +2895,19 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 
 int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
+}
+
+bool llama_model_is_all_swa(const llama_model * model) {
+    if (!model || model->hparams.n_swa == 0 || model->hparams.swa_type != LLAMA_SWA_TYPE_STANDARD ||
+        model->hparams.n_layer == 0) {
+        return false;
+    }
+    for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
+        if (!model->hparams.is_swa(il)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 
