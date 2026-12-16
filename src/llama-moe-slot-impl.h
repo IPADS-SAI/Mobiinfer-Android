@@ -1351,7 +1351,7 @@ struct llama_moe_slot_runtime::impl {
         /// `LLAMA_MOE_PREWARM_PIN=0`). Unlike `protected_experts` (cleared every
         /// step), these are never evicted, so the resident hot set stays put.
         std::vector<uint8_t> pinned_experts;
-        bool dec_warmed_once = false;
+        std::atomic<bool> dec_warmed_once{false};
         /// True when this layer's decode window physically overlaps the shared
         /// prefill bank(s) in the same base buffer (only early layers under
         /// phase_reuse=1). Non-overlapping layers retain prefill-warm and
@@ -2055,6 +2055,8 @@ struct llama_moe_slot_runtime::impl {
     bool prefill_dec_ram_hit_eligible(const layer_state & st, bool window_mode = false) const;
     bool prefill_pf_active() const;
     bool prefill_split_active() const;
+    int  prefill_prefetch_all_rows_effective() const;
+    int  prefill_prefetch_topk_effective(int32_t n_rows, int32_t n_expert_used) const;
 
     struct bank_pf_state {
         int layer = -1;
@@ -2440,6 +2442,44 @@ struct llama_moe_slot_runtime::impl {
     std::atomic<int64_t>  prefill_split_wait_a_ns{0};
     std::atomic<int64_t>  prefill_split_wait_b_ns{0};
     std::atomic<int64_t>  prefill_pf_wait_ns{0};
+    struct pf_prof_chunk_acc {
+        int64_t  chunk_idx       = 0;
+        int64_t  chunk_start_ns  = 0;
+        int64_t  l0_wait_ns      = 0;
+        int64_t  htp_gap_ns_sum  = 0;
+        uint64_t extra_miss_sum  = 0;
+        bool     chunk_reset_by_l0 = false;
+        std::atomic<int64_t>  io_wall_ns_sum{0};
+        std::atomic<int64_t>  prep_ns_sum{0};
+        std::atomic<int64_t>  commit_ns_sum{0};
+        std::atomic<int64_t>  pread_ns_sum{0};
+        std::atomic<int64_t>  copy_ns_sum{0};
+        std::atomic<int64_t>  crc_ns_sum{0};
+        std::atomic<uint64_t> ufs_bytes_sum{0};
+        std::atomic<uint64_t> ram_hits_sum{0};
+        std::atomic<uint64_t> cold_fills_sum{0};
+        std::atomic<uint64_t> delta_misses_sum{0};
+        std::atomic<uint64_t> io_runs_sum{0};
+        std::atomic<uint64_t> io_th_sum{0};
+        void reset_chunk() {
+            chunk_start_ns = 0;
+            l0_wait_ns     = 0;
+            htp_gap_ns_sum = 0;
+            extra_miss_sum = 0;
+            io_wall_ns_sum.store(0, std::memory_order_relaxed);
+            prep_ns_sum.store(0, std::memory_order_relaxed);
+            commit_ns_sum.store(0, std::memory_order_relaxed);
+            pread_ns_sum.store(0, std::memory_order_relaxed);
+            copy_ns_sum.store(0, std::memory_order_relaxed);
+            crc_ns_sum.store(0, std::memory_order_relaxed);
+            ufs_bytes_sum.store(0, std::memory_order_relaxed);
+            ram_hits_sum.store(0, std::memory_order_relaxed);
+            cold_fills_sum.store(0, std::memory_order_relaxed);
+            delta_misses_sum.store(0, std::memory_order_relaxed);
+            io_runs_sum.store(0, std::memory_order_relaxed);
+            io_th_sum.store(0, std::memory_order_relaxed);
+        }
+    } pf_prof;
     int64_t               pf_prev_exit_ns = 0;
     int                   pf_prev_layer = -1;
     int                   pf_prev_nrows = 0;

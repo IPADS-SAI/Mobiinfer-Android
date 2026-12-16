@@ -85,6 +85,42 @@ inline bool should_prefill_prefetch_all(int32_t n_rows, int threshold) {
     return threshold > 0 && n_rows >= threshold;
 }
 
+// Physics-derived auto threshold for switching between router lookahead and
+// prefetch-all during prefill based on uncached UFS bytes per layer:
+//   ufs_all_mb = max(0, n_expert - effective_window) * expert_bytes / 1e6
+// - <= 125 MB/layer (e.g. Q2_K W>=144): threshold 576 (ub=512 uses lookahead to
+//   save ~24% UFS IO; >=576 / ub=1024 uses prefetch-all with ~0 exposed stall).
+// - > 125 MB/layer (e.g. Q3_K W<=128, Q4_0 W<=96, low-W Q2_K): threshold 768
+//   (ub=512..767 uses lookahead to save 31-40% UFS IO; ub=1024 uses prefetch-all).
+inline int resolve_adaptive_prefill_all_rows(
+        int32_t n_expert, int32_t effective_window, size_t expert_bytes) {
+    if (n_expert <= 0 || expert_bytes == 0) {
+        return default_prefill_prefetch_all_rows;
+    }
+    const int32_t uncached = std::max<int32_t>(0, n_expert - std::max<int32_t>(0, effective_window));
+    const double ufs_mb = ((double) uncached * (double) expert_bytes) / 1.0e6;
+    return (ufs_mb <= 125.0) ? 576 : 768;
+}
+
+// Physics-derived lookahead top-K per token during prefill when explicit
+// LLAMA_MOE_PREFILL_PREFETCH_TOPK is unset:
+// - Compute-balanced regime (ufs_mb <= 125 MB/L and n_rows >= 384, e.g. Q2_K W=160 ub=512):
+//   2*n_expert_used (16) slashes synchronous Wave-2 extra stalls while Wave-1 stays in HTP shadow.
+// - IO-bound regime (ufs_mb > 125 MB/L or n_rows < 384, e.g. Q3_K/Q4_0/low-W or ub<=256):
+//   tight n_expert_used (8) avoids false-positive UFS reads that inflate IO wall time.
+inline int resolve_adaptive_prefill_topk(
+        int32_t n_expert, int32_t n_expert_used, int32_t effective_window,
+        size_t expert_bytes, int32_t n_rows) {
+    const int base_k = std::max<int>(1, (int) n_expert_used);
+    if (n_rows < 384 || n_expert <= 0 || expert_bytes == 0) {
+        return std::min<int>((int) std::max<int32_t>(1, n_expert), base_k);
+    }
+    const int32_t uncached = std::max<int32_t>(0, n_expert - std::max<int32_t>(0, effective_window));
+    const double ufs_mb = ((double) uncached * (double) expert_bytes) / 1.0e6;
+    const int want = (ufs_mb <= 125.0) ? (base_k * 2) : base_k;
+    return std::min<int>((int) n_expert, want);
+}
+
 // ── Predicted expert candidate expansion (Issue #28 B08) ──────────────────
 //
 // `all_ids` is column-major [ranks_total, rows] where entry (row, j) lives at

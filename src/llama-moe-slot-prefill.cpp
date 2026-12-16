@@ -1263,6 +1263,12 @@ struct shared_pf_installer {
     std::atomic<int64_t> io_end_ns{0};
     std::atomic<int>     thread_count{0};
     int64_t              thread_ns[64]{};
+    int64_t              prep_ns = 0;
+    int64_t              commit_ns = 0;
+    std::atomic<int64_t> sum_pread_ns{0};
+    std::atomic<int64_t> sum_copy_ns{0};
+    std::atomic<int64_t> sum_crc_ns{0};
+    std::atomic<uint64_t> sum_pread_bytes{0};
     std::mutex           err_mtx;
     std::exception_ptr   err;
 
@@ -1572,8 +1578,8 @@ struct shared_pf_installer {
         }
 
         llama_moe::prefill_io::coalesce_config cfg;
-        cfg.max_run_experts  = 8;
-        cfg.max_run_bytes    = 8u * 1024u * 1024u;
+        cfg.max_run_experts  = rt.env.prefill_max_run_experts;
+        cfg.max_run_bytes    = (size_t) rt.env.prefill_max_run_mb * 1024u * 1024u;
         cfg.tail_cap_experts = 1;
         cfg.n_threads        = std::max(1, rt.env.io_threads);
         cfg.stride           = state.tiled.stride;
@@ -1634,7 +1640,13 @@ struct shared_pf_installer {
         }
 
         const size_t run_off = (size_t) run.pos0 * stride;
-        rt.readv_span(packed_fd, run_off, run_iov, (int) total_iov);
+        llama_moe_io_span_timing run_io;
+        rt.readv_span(packed_fd, run_off, run_iov, (int) total_iov, rt.env.prefill_profile ? &run_io : nullptr);
+        if (rt.env.prefill_profile) {
+            sum_pread_ns.fetch_add(run_io.pread_ns, std::memory_order_relaxed);
+            sum_copy_ns.fetch_add(run_io.copy_ns, std::memory_order_relaxed);
+            sum_pread_bytes.fetch_add(run_io.pread_bytes ? run_io.pread_bytes : ((uint64_t) k * stride), std::memory_order_relaxed);
+        }
 
         if (state.tiled.index && rt.verify_crc_enabled()) {
             const int32_t layer_idx = (int32_t) (&state - rt.layers.data());
@@ -1669,6 +1681,9 @@ struct shared_pf_installer {
             if (verified) {
                 rt.stats.crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
                 rt.stats.crc_reads.fetch_add(verified, std::memory_order_relaxed);
+                if (rt.env.prefill_profile) {
+                    sum_crc_ns.fetch_add(crc_ns_local, std::memory_order_relaxed);
+                }
             }
             if (skipped) {
                 rt.stats.crc_skipped.fetch_add(skipped, std::memory_order_relaxed);
@@ -1703,6 +1718,7 @@ struct shared_pf_installer {
         if (cf_committed.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
+        const int64_t tc0 = rt.env.prefill_profile ? now_ns() : 0;
         shared_pf_state_lock lock(state.mutex, async_locking);
         size_t filled = 0;
         for (size_t idx = 0; idx < cold_jobs.size(); ++idx) {
@@ -1721,11 +1737,14 @@ struct shared_pf_installer {
             }
         }
         if (filled > 0) {
-            state.dec_warmed_once = true;
+            state.dec_warmed_once.store(true, std::memory_order_release);
             rt.pf_direct_cold_fills.fetch_add((uint64_t) filled, std::memory_order_relaxed);
             total.n += (int) filled;
             total.bytes += filled * expert_bytes;
             total.pread_bytes += filled * expert_bytes;
+        }
+        if (rt.env.prefill_profile && tc0 > 0) {
+            commit_ns += now_ns() - tc0;
         }
     }
 
@@ -1775,6 +1794,35 @@ struct shared_pf_installer {
             total.wall_ns += io_wall;
             pf_io_record_batch(io_plan.runs.size(), n_io_exp,
                                thread_ns, thread_count.load(std::memory_order_acquire));
+        }
+        if (rt.env.prefill_profile) {
+            const int th = std::max(1, thread_count.load(std::memory_order_acquire));
+            const uint64_t bytes = sum_pread_bytes.load(std::memory_order_relaxed);
+            const int64_t pr_ns = sum_pread_ns.load(std::memory_order_relaxed);
+            const int64_t cp_ns = sum_copy_ns.load(std::memory_order_relaxed);
+            const int64_t cr_ns = sum_crc_ns.load(std::memory_order_relaxed);
+            rt.pf_prof.io_wall_ns_sum.fetch_add(io_wall, std::memory_order_relaxed);
+            rt.pf_prof.prep_ns_sum.fetch_add(prep_ns, std::memory_order_relaxed);
+            rt.pf_prof.commit_ns_sum.fetch_add(commit_ns, std::memory_order_relaxed);
+            rt.pf_prof.pread_ns_sum.fetch_add(pr_ns / th, std::memory_order_relaxed);
+            rt.pf_prof.copy_ns_sum.fetch_add(cp_ns / th, std::memory_order_relaxed);
+            rt.pf_prof.crc_ns_sum.fetch_add(cr_ns / th, std::memory_order_relaxed);
+            rt.pf_prof.ufs_bytes_sum.fetch_add(bytes, std::memory_order_relaxed);
+            rt.pf_prof.ram_hits_sum.fetch_add((uint64_t) plan.in_place_hits.size(), std::memory_order_relaxed);
+            rt.pf_prof.cold_fills_sum.fetch_add((uint64_t) cold_jobs.size(), std::memory_order_relaxed);
+            rt.pf_prof.delta_misses_sum.fetch_add((uint64_t) n_dm, std::memory_order_relaxed);
+            rt.pf_prof.io_runs_sum.fetch_add((uint64_t) io_plan.runs.size(), std::memory_order_relaxed);
+            rt.pf_prof.io_th_sum.fetch_add((uint64_t) th, std::memory_order_relaxed);
+            const double gbs = (io_wall > 0) ? ((double) bytes / (double) io_wall) : 0.0;
+            moe_log("prefill-prof-io: L=%zu hits=%zu cold=%zu dm=%zu runs=%zu maxk=%zu bytes=%.2fMiB wall=%.2fms gbs=%.2f prep=%.2fms commit=%.2fms pread_t=%.2fms copy_t=%.2fms crc_t=%.2fms th=%d",
+                       il, plan.in_place_hits.size(), cold_jobs.size(), n_dm,
+                       io_plan.runs.size(), io_plan.max_run_len,
+                       (double) bytes / (1024.0 * 1024.0),
+                       (double) io_wall / 1e6, gbs,
+                       (double) prep_ns / 1e6, (double) commit_ns / 1e6,
+                       (double) pr_ns / (double) th / 1e6,
+                       (double) cp_ns / (double) th / 1e6,
+                       (double) cr_ns / (double) th / 1e6, th);
         }
         if (n_dm > 0) {
             total.n += (int) n_dm;
@@ -2033,12 +2081,16 @@ void run_shared_pf_with_steal(
                                 }
                             }
                             if (!next_pending.empty()) {
+                                const int64_t tp0 = rt.env.prefill_profile ? now_ns() : 0;
                                 const uint64_t gen = rt.pf_chunk_gen.load(std::memory_order_acquire);
                                 const int32_t cur_slot = nb->begin_layer(gen);
                                 nb->snapshot_decode_state();
                                 nb->plan_layer(next_pending, cur_slot);
                                 nb->execute_in_place_hits();
                                 nb->prepare_fused_io();
+                                if (rt.env.prefill_profile && tp0 > 0) {
+                                    nb->prep_ns = now_ns() - tp0;
+                                }
                                 if (!nb->io_plan.runs.empty() && !nb->legacy_bank_fallback) {
                                     nb->io_start_ns.store(now_ns(), std::memory_order_release);
                                     ready_to_steal = true;
@@ -2196,7 +2248,8 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
         bool check_ram_hit = false;
         if (target >= 0 && target < (int) layers.size()) {
             const auto & tgt = layers[(size_t) target];
-            check_ram_hit = prefill_dec_ram_hit_eligible(tgt) && tgt.dec_warmed_once;
+            check_ram_hit = prefill_dec_ram_hit_eligible(tgt) &&
+                            tgt.dec_warmed_once.load(std::memory_order_acquire);
         }
         if (check_ram_hit) {
             auto & tgt = layers[(size_t) target];
@@ -2279,7 +2332,7 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
             });
         }
     } else {
-        const int pf_all_rows = llama_moe_slot_runtime::prefill_prefetch_all_rows_threshold();
+        const int pf_all_rows = prefill_prefetch_all_rows_effective();
         if (llama_moe_slot_runtime::should_prefill_prefetch_all(n_rows, pf_all_rows)) {
             req.resize((size_t) n_expert);
             for (int32_t e = 0; e < n_expert; ++e) {
@@ -2367,12 +2420,16 @@ void llama_moe_slot_runtime::impl::prefill_pf_ensure_started() {
                         const int bank_id = (n_banks > 1) ? (tgt % n_banks) : 0;
                         const int32_t dgid = (il < pf_delta_layer_group.size()) ? pf_delta_layer_group[il] : -1;
                         installer_t inst(*this, layers[il], il, bank_id, dgid, &tgt_bp);
+                        const int64_t tp0 = env.prefill_profile ? now_ns() : 0;
                         const uint64_t cur_gen = pf_chunk_gen.load(std::memory_order_acquire);
                         const int32_t cursor0 = inst.begin_layer(cur_gen);
                         inst.snapshot_decode_state();
                         inst.plan_layer(plist, cursor0);
                         inst.execute_in_place_hits();
                         inst.prepare_fused_io();
+                        if (env.prefill_profile && tp0 > 0) {
+                            inst.prep_ns = now_ns() - tp0;
+                        }
                         run_shared_pf_with_steal(*this, tgt, inst, /*allow_steal=*/true,
                                                  stolen_t, stolen_inst, early_done);
                         inst.finalize_fused_io();
@@ -2685,7 +2742,7 @@ void llama_moe_slot_runtime::impl::prefill_warm_ensure_started() {
             if (target >= 0 && target < (int) layers.size()) {
                 try {
                     warm_from_prefill(layers[(size_t) target], target, exps, slts, nrows);
-                    layers[(size_t) target].dec_warmed_once = true;
+                    layers[(size_t) target].dec_warmed_once.store(true, std::memory_order_release);
                 } catch (...) {
                 }
             }

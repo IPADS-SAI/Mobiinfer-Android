@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -209,7 +210,7 @@ private:
     uint64_t n_lfu_touch = 0, n_lfu_decay = 0;
     int32_t prefetch_limit;
     int32_t cache_slots;
-    int32_t backed_count;
+    std::atomic<int32_t> backed_count;
     bool unified;
     bool pf_probation;
     probation_counters probation;
@@ -424,7 +425,7 @@ public:
     bool is_backed(int32_t s) const {
         return s >= 0 && (size_t) s < slots.size() && slots[(size_t) s].backed;
     }
-    int32_t backed_slots() const { return backed_count; }
+    int32_t backed_slots() const { return backed_count.load(std::memory_order_acquire); }
     int32_t expert_count() const { return (int32_t) entries.size(); }
     bool is_pinned(int32_t expert) const {
         return expert >= 0 && (size_t) expert < entries.size() &&
@@ -450,7 +451,7 @@ public:
             for (int32_t s = lo; s < hi; ++s) {
                 if (!slots[(size_t) s].backed) {
                     slots[(size_t) s].backed = true;
-                    ++backed_count;
+                    backed_count.fetch_add(1, std::memory_order_release);
                     insert(s, slots[(size_t) s].region);
                 }
             }
@@ -462,7 +463,7 @@ public:
                 if (slots[(size_t) s].backed) {
                     evict(s);
                     slots[(size_t) s].backed = false;
-                    --backed_count;
+                    backed_count.fetch_sub(1, std::memory_order_release);
                 }
             }
         }

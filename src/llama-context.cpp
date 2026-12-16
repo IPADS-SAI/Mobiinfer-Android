@@ -2438,6 +2438,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     llm_graph_result * res = nullptr;
+    bool cache_miss_kicked_l0 = false;
     if (hit_idx >= 0) {
         //LLAMA_LOG_DEBUG("%s: reusing cached graph slot %d\n", __func__, hit_idx);
         if (hit_idx != active_graph_slot) {
@@ -2544,8 +2545,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
 
+        if (moe_slots && moe_slots->prefill_adaptive_io_enabled() && ubatch.n_tokens >= 192) {
+            // Overlap Layer 0 delta-chunk allocation + UFS prefetch with sched_alloc_graph
+            // and input upload (safe because model.build_graph already finished).
+            moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
+            cache_miss_kicked_l0 = true;
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            if (cache_miss_kicked_l0 && moe_slots) {
+                moe_slots->cancel_first_layer_prefetch();
+            }
             if (elastic_compute_grown) {
                 shrink_elastic_compute("alloc_graph_failed", /*restore_chunks=*/true);
             }
@@ -2569,10 +2580,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
-        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention.
+        // Early-kick Layer 0 MoE prefill prefetch before PLE/input upload & Layer 0 attention
+        // (covers graph-cache hits; cache misses already kicked before sched_alloc_graph when adaptive).
         // At >=192 tokens (192*8 = 1536 activations across 256 experts -> >99% coverage),
         // prefetching Layer 0 immediately overlaps UFS reads with PLE + Layer 0 attention.
-        if (moe_slots && ubatch.n_tokens >= 192) {
+        if (moe_slots && !cache_miss_kicked_l0 && ubatch.n_tokens >= 192) {
             moe_slots->prefetch_first_layer((int) ubatch.n_tokens);
         }
         if (moe_slots) {
@@ -4889,6 +4901,10 @@ llm_graph_params llama_context::graph_params(
         /*.moe_window_max_rows =*/ moe_slots != nullptr && moe_slots->decode_window() > 0
                                    ? moe_slots->window_max_rows() : 0,
         /*.moe_prefill_warmed =*/ moe_slots != nullptr && moe_slots->prefill_cache_warmed(),
+        /*.moe_prefill_pf_all_rows =*/ moe_slots != nullptr ? moe_slots->prefill_prefetch_all_rows_for_chunk() : -1,
+        /*.moe_prefill_pf_topk =*/ moe_slots != nullptr
+            ? moe_slots->prefill_prefetch_topk_for_chunk((int32_t) ubatch.n_tokens, (int32_t) model.hparams.n_expert_used)
+            : 0,
         /*.moe_window_generation =*/ moe_slots != nullptr ? moe_slots->window_generation() : 0,
         /*.moe_dsp_fastpath_generation =*/ moe_slots != nullptr ? moe_slots->dsp_fastpath_generation() : 0,
         /*.cross       =*/ &cross,

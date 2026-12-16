@@ -152,6 +152,14 @@ struct llama_moe_env_config {
     bool        prefill_dec_ram_hit       = true;  // LLAMA_MOE_PREFILL_DEC_RAM_HIT
     double      prefill_pf_budget_mult    = 1.15;  // LLAMA_MOE_PREFILL_PF_BUDGET
     bool        prefill_sort_reads        = false; // LLAMA_MOE_PREFILL_SORT_READS
+    bool        prefill_profile           = false; // LLAMA_MOE_PREFILL_PROFILE (opt-in per-layer UFS/HTP overlap trace)
+    bool        prefill_adaptive_io       = true;  // LLAMA_MOE_PREFILL_ADAPTIVE_IO (UFS-aware all_rows/topk + early L0)
+    bool        prefill_all_rows_present  = false; // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS explicit override
+    int         prefill_all_rows_val      = 512;
+    bool        prefill_pf_topk_present   = false; // LLAMA_MOE_PREFILL_PREFETCH_TOPK explicit override
+    int         prefill_pf_topk_val       = 0;
+    int         prefill_max_run_experts   = 8;     // LLAMA_MOE_PREFILL_MAX_RUN_EXP
+    int         prefill_max_run_mb        = 8;     // LLAMA_MOE_PREFILL_MAX_RUN_MB
     bool        prefill_zero_copy         = false; // LLAMA_MOE_PREFILL_ZERO_COPY
     bool        prefill_warm_rows_present = false; // LLAMA_MOE_PREFILL_WARM_ROWS
     int         prefill_warm_rows_val     = 0;

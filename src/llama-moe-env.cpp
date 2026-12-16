@@ -476,6 +476,26 @@ llama_moe_env_config llama_moe_env_config::from_env() {
         }
     }
     cfg.prefill_sort_reads = flag("LLAMA_MOE_PREFILL_SORT_READS", false);
+    cfg.prefill_profile    = flag("LLAMA_MOE_PREFILL_PROFILE", false);
+    cfg.prefill_adaptive_io = flag("LLAMA_MOE_PREFILL_ADAPTIVE_IO", true);
+    if (const char * ar = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS"); ar && *ar) {
+        char * end = nullptr;
+        const long parsed = std::strtol(ar, &end, 10);
+        if (end && end != ar) {
+            cfg.prefill_all_rows_present = true;
+            cfg.prefill_all_rows_val     = (int) std::max<long>(0, std::min<long>(65536, parsed));
+        }
+    }
+    if (const char * tk = std::getenv("LLAMA_MOE_PREFILL_PREFETCH_TOPK"); tk && *tk) {
+        char * end = nullptr;
+        const long parsed = std::strtol(tk, &end, 10);
+        if (end && end != tk && parsed > 0) {
+            cfg.prefill_pf_topk_present = true;
+            cfg.prefill_pf_topk_val     = (int) std::min<long>(256, parsed);
+        }
+    }
+    cfg.prefill_max_run_experts = int_clamped("LLAMA_MOE_PREFILL_MAX_RUN_EXP", 8, 1, 64);
+    cfg.prefill_max_run_mb      = int_clamped("LLAMA_MOE_PREFILL_MAX_RUN_MB", 8, 1, 64);
     cfg.prefill_zero_copy  = flag("LLAMA_MOE_PREFILL_ZERO_COPY", false);
     if (const char * wr = std::getenv("LLAMA_MOE_PREFILL_WARM_ROWS")) {
         cfg.prefill_warm_rows_present = true;
