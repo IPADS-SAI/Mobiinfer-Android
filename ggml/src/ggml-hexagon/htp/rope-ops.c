@@ -543,14 +543,9 @@ static void inline rope_neox_f32_inplace(struct htp_rope_context * rctx, uint8_t
 
 static __attribute__((noinline)) void rope_rms_norm_mul_f32_inplace(
         const struct htp_rope_context * rctx, uint8_t * src, uint32_t nr, uint32_t ne00) {
-    const uint8_t * restrict w = (const uint8_t *) rctx->rms_weight;
-    const size_t stride        = rctx->src0_row_size_aligned;
-    const float  eps           = rctx->rms_eps;
-    const float  scale         = rctx->rms_scale;
-    for (uint32_t i = 0; i < nr; i++) {
-        uint8_t * row = src + i * stride;
-        hvx_fast_rms_norm_mul_f32_inplace(row, w, (int) ne00, eps, scale);
-    }
+    hvx_fast_rms_norm_mul_f32_inplace_rows(
+        src, (const uint8_t *) rctx->rms_weight, nr, rctx->src0_row_size_aligned,
+        (int) ne00, rctx->rms_eps, rctx->rms_scale);
 }
 
 static __attribute__((noinline)) void rope_set_rows_pack_f32(
