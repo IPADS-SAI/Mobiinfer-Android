@@ -8,6 +8,7 @@
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
+#include "server-runtime-config.h"
 #include "server-thermal-guard.h"
 #include "q4-rs-probe.h"
 #include "q4-trace.h"
@@ -55,21 +56,6 @@ extern "C" void llama_server_set_moe_pressure_owner_cb(llama_server_moe_pressure
 }
 
 constexpr int HTTP_POLLING_SECONDS = 1;
-
-// ── 投机受理探针（诊断，默认关闭）────────────────────────────────────────────
-//
-// LLAMA_SPEC_PROBE=1 时，每轮投机采样打一行 `[spec] draft=<草稿数> acc=<受理数>`。
-// 用途：直接得到**逐名次受理概率** p_k = P(acc >= k)。p_k 与「多验证一行的边际
-// 成本」的比值决定 n_max 该取多少，而这是 DSpark 值不值得做的唯一判据。
-// 注意日志级别为 debug 的那条 "accepted %2zu/%2zu" 在部分受理路径上不会打印，
-// 所以这里单独埋点，不走日志系统。
-static bool spec_probe_on() {
-    static const bool on = [] {
-        const char * p = std::getenv("LLAMA_SPEC_PROBE");
-        return p && *p && *p != '0';
-    }();
-    return on;
-}
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
@@ -719,9 +705,10 @@ public:
     int32_t batch_cap     = 0;
     bool    batch_is_embd = false;
 
-    server_queue         queue_tasks;
-    server_response      queue_results;
-    server_thermal_guard thermal_guard;
+    server_queue          queue_tasks;
+    server_response       queue_results;
+    server_runtime_config runtime_cfg;
+    server_thermal_guard  thermal_guard{server_thermal_guard_config{}};
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
@@ -1180,14 +1167,6 @@ private:
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    static int32_t env_int(const char * name, int32_t fallback) {
-        const char * s = std::getenv(name);
-        if (!s || !*s) return fallback;
-        char * end = nullptr;
-        long v = std::strtol(s, &end, 10);
-        return end == s ? fallback : (int32_t) v;
-    }
-
     static int32_t read_memavailable_mb() {
         std::ifstream f("/proc/meminfo");
         if (!f) return -1;
@@ -1202,23 +1181,21 @@ private:
     }
 
     void init_auto_window() {
-        const char * enable = std::getenv("LLAMA_MOE_AUTO_WINDOW");
-        auto_window_enabled = enable && *enable && std::strcmp(enable, "0") != 0;
+        auto_window_enabled = runtime_cfg.moe_auto_window;
         if (!auto_window_enabled) return;
-        const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
-        if (!dyn || !*dyn || std::strcmp(dyn, "0") == 0) {
+        if (!runtime_cfg.moe_dynamic_window) {
             auto_window_enabled = false;
             SRV_WRN("%s", "auto-window: disabled because LLAMA_MOE_DYNAMIC_WINDOW is off\n");
             return;
         }
-        auto_low_mb       = env_int("LLAMA_MOE_AUTO_LOW_MB", auto_low_mb);
-        auto_high_mb      = env_int("LLAMA_MOE_AUTO_HIGH_MB", auto_high_mb);
-        auto_need_mb      = env_int("LLAMA_MOE_AUTO_NEED_MB", auto_need_mb);
-        auto_cooldown_ms  = std::max<int32_t>(100, env_int("LLAMA_MOE_AUTO_COOLDOWN_MS", auto_cooldown_ms));
-        auto_check_ms     = std::max<int32_t>(50, env_int("LLAMA_MOE_AUTO_CHECK_MS", auto_check_ms));
+        auto_low_mb       = runtime_cfg.moe_auto_low_mb;
+        auto_high_mb      = runtime_cfg.moe_auto_high_mb;
+        auto_need_mb      = runtime_cfg.moe_auto_need_mb;
+        auto_cooldown_ms  = runtime_cfg.moe_auto_cooldown_ms;
+        auto_check_ms     = runtime_cfg.moe_auto_check_ms;
         auto_target_width = llama_moe_window_width(ctx_tgt);
         if (auto_target_width <= 0) {
-            auto_target_width = env_int("LLAMA_MOE_AUTO_TARGET", 0);
+            auto_target_width = runtime_cfg.moe_auto_target;
         }
         SRV_INF("auto-window: enabled low=%d high=%d need=%d cooldown=%dms target=%d\n",
                 auto_low_mb, auto_high_mb, auto_need_mb, auto_cooldown_ms, auto_target_width);
@@ -1400,6 +1377,12 @@ private:
         kv_trim_pending = false;
 
         SRV_INF("loading model '%s'\n", params.model.path.c_str());
+
+        runtime_cfg = server_runtime_config::from_env();
+        thermal_guard.set_config(server_thermal_guard_config::from_runtime_config(runtime_cfg));
+        if (const std::string summary = runtime_cfg.format_summary(); !summary.empty()) {
+            SRV_INF("[server-cfg] %s\n", summary.c_str());
+        }
 
         params_base = params;
 
@@ -1668,14 +1651,7 @@ private:
                     dft_cap = dft_n_ctx_train;
                 }
                 if (!dft_has_swa && dft_cap > 32768u) {
-                    uint32_t non_swa_cap = 32768u;
-                    if (const char * env = std::getenv("LLAMA_DRAFT_MAX_CTX"); env && *env) {
-                        const int v = std::atoi(env);
-                        if (v > 0) {
-                            non_swa_cap = (uint32_t) v;
-                        }
-                    }
-                    dft_cap = std::min(dft_cap, non_swa_cap);
+                    dft_cap = std::min(dft_cap, runtime_cfg.draft_max_ctx);
                 }
                 if (dft_cap > 0 && dft_cap < dft_slot_ctx) {
                     SRV_INF("capping draft context size %u -> %u per slot (n_ctx_train=%u, swa=%d); "
@@ -1885,22 +1861,14 @@ private:
             slot.reset();
         }
 
-        {
-            const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
-            trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
-
-            if (trace) {
-                SRV_WRN("LLAMA_TRACE = %d\n", trace);
-            }
+        trace = runtime_cfg.trace;
+        if (trace) {
+            SRV_WRN("LLAMA_TRACE = %d\n", trace);
         }
 
-        {
-            const char * LLAMA_SERVER_SLOTS_DEBUG = getenv("LLAMA_SERVER_SLOTS_DEBUG");
-            slots_debug = LLAMA_SERVER_SLOTS_DEBUG ? atoi(LLAMA_SERVER_SLOTS_DEBUG) : 0;
-
-            if (slots_debug) {
-                SRV_WRN("LLAMA_SERVER_SLOTS_DEBUG = %d\n", slots_debug);
-            }
+        slots_debug = runtime_cfg.slots_debug;
+        if (slots_debug) {
+            SRV_WRN("LLAMA_SERVER_SLOTS_DEBUG = %d\n", slots_debug);
         }
 
         // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
@@ -3253,11 +3221,7 @@ private:
     // 由 MB_MEDIA_EMBD_BATCH=1 开启，默认关闭。
     // 返回写入 batch 的 token 数；0 表示没走这条路，调用方退回原逻辑。
     int32_t prefill_media_embd_batch(server_slot & slot, const server_tokens & input_tokens, int32_t n_batch_max) {
-        static const bool enabled = [] {
-            const char * e = std::getenv("MB_MEDIA_EMBD_BATCH");
-            return e && *e && *e != '0';
-        }();
-        if (!enabled) {
+        if (!runtime_cfg.media_embd_batch) {
             return 0;
         }
         // 只在「本批次还是空的」时接管：混合多个 slot 的情况太复杂，退回原路径。
@@ -3393,9 +3357,8 @@ private:
     }
 
     int32_t prefill_warm_tail() const {
-        const char * value = std::getenv("LLAMA_MOE_PREFILL_WARM_ROWS");
-        if (params_base.moe_experts.empty() || !value) return 0;
-        return std::min({256, std::max(0, std::atoi(value)),
+        if (params_base.moe_experts.empty() || runtime_cfg.moe_prefill_warm_rows <= 0) return 0;
+        return std::min({runtime_cfg.moe_prefill_warm_rows,
                          params_base.n_batch, params_base.n_ubatch});
     }
 
@@ -3546,11 +3509,7 @@ private:
 
             // Optional text-only recurrent checkpoints reduce history replay on
             // the next chat turn. Save before drafting or appending batch tokens.
-            static const int decode_checkpoint_step = [] {
-                const char * value = std::getenv("LLAMA_SERVER_DECODE_CHECKPOINT_STEP");
-                const int step = value ? std::atoi(value) : 0;
-                return step > 0 ? std::max(8, std::min(256, step)) : 0;
-            }();
+            const int decode_checkpoint_step = runtime_cfg.decode_checkpoint_step;
             const int64_t checkpoint_tokens = slot.prompt.n_tokens();
             const bool checkpoint_spacing = slot.prompt.checkpoints.empty() ||
                 checkpoint_tokens >= slot.prompt.checkpoints.back().n_tokens + decode_checkpoint_step;
@@ -3635,17 +3594,11 @@ private:
                             }
                             if (full_b > 0 && mapped_b > 0 && mapped_b * 100 < full_b * 85) {
                                 window_pressure_shrunk = true;
-                                if (const char * v = std::getenv("LLAMA_MOE_SHRUNK_DRAFT_PMIN"); v && *v) {
-                                    const float pm = std::strtof(v, nullptr);
-                                    if (pm > 0.0f && pm <= 1.0f) {
-                                        eff_draft_p_min = pm;
-                                    }
+                                if (runtime_cfg.moe_shrunk_draft_pmin > 0.0f) {
+                                    eff_draft_p_min = runtime_cfg.moe_shrunk_draft_pmin;
                                 }
-                                if (const char * v = std::getenv("LLAMA_MOE_SHRUNK_DRAFT_NMAX"); v && *v) {
-                                    const int nm = std::atoi(v);
-                                    if (nm > 0) {
-                                        eff_draft_max = std::min(eff_draft_max, nm);
-                                    }
+                                if (runtime_cfg.moe_shrunk_draft_nmax > 0) {
+                                    eff_draft_max = std::min(eff_draft_max, runtime_cfg.moe_shrunk_draft_nmax);
                                 }
                             }
                         }
@@ -4578,10 +4531,7 @@ private:
             // before the first draft step. Skip target hc_stream_mean + D2H layer-input extraction
             // and draft KV injection for fully-masked prompt chunks, and filter straddling chunks
             // to only rows >= swa_keep_from.
-            static const bool dflash_swa_skip_enabled = []() {
-                const char * env = std::getenv("LLAMA_DFLASH_SWA_SKIP");
-                return !env || !*env || std::strcmp(env, "0") != 0;
-            }();
+            const bool dflash_swa_skip_enabled = runtime_cfg.dflash_swa_skip;
             llama_pos dflash_swa_keep_from = -1;
             bool dflash_swa_skip_full = false;
             bool dflash_swa_skip_partial = false;
@@ -4653,8 +4603,7 @@ private:
             if (dflash_swa_skip_full) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
             }
-            const char * profile_target_env = getenv("LLAMA_PROFILE_TARGET");
-            const bool profile_target = profile_target_env && strcmp(profile_target_env, "1") == 0;
+            const bool profile_target = runtime_cfg.profile_target;
             const bool q4_trace = q4trace::enabled();
             bool q4_recompute = false;
             if (q4_trace) {
@@ -5042,7 +4991,7 @@ private:
                     });
                     slot.spec_i_batch.clear();
 
-                    if (spec_probe_on()) {
+                    if (runtime_cfg.spec_probe) {
                         fprintf(stderr, "[spec] draft=%zu acc=%d\n", n_draft, vr.n_accepted);
                     }
 
@@ -5146,11 +5095,7 @@ private:
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
-                    static const bool q4_rs_rows_probe = [] {
-                        const char * probe = std::getenv("LLAMA_Q4_RS_ROWS");
-                        return probe && *probe == '1';
-                    }();
-                    if (q4_rs_rows_probe) {
+                    if (runtime_cfg.q4_rs_rows_probe) {
                         const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                         const int32_t vocab_size = llama_vocab_n_tokens(vocab);
                         const llama_pos start = slot.prompt.tokens.pos_next() - (llama_pos) n_draft - 1;
@@ -5188,7 +5133,7 @@ private:
 
                     GGML_ASSERT(accepted.size() >= 1);
 
-                    if (spec_probe_on()) {
+                    if (runtime_cfg.spec_probe) {
                         fprintf(stderr, "[spec] draft=%zu acc=%zu\n", n_draft, accepted.size() - 1);
                     }
 
@@ -5200,7 +5145,7 @@ private:
                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                         (n_rollback > llama_n_rs_seq(ctx_tgt) || n_draft > llama_n_rs_seq(ctx_tgt)));
 
-                    if (q4_rs_rows_probe) {
+                    if (runtime_cfg.q4_rs_rows_probe) {
                         SLT_INF(slot, "Q4RSROLL end=%d drafts=%zu rollback=%u depth=%u path=%s\n",
                                 slot.prompt.tokens.pos_next(), n_draft, n_rollback, llama_n_rs_seq(ctx_tgt),
                                 n_rollback == 0 ? "none" : use_ckpt_tgt ? "checkpoint" : "rs");
@@ -5250,11 +5195,7 @@ private:
                     // Match the checkpoint cadence by decoding only the target-sampled
                     // replacement after an RS rollback, without re-evaluating its prefix.
                     if (n_rollback > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
-                        static const bool q4_rs_replacement_step = [] {
-                            const char * align = std::getenv("LLAMA_Q4_RS_REPLACEMENT_STEP");
-                            return align && *align == '1';
-                        }();
-                        slot.spec_decode_replacement = q4_rs_replacement_step;
+                        slot.spec_decode_replacement = runtime_cfg.q4_rs_replacement_step;
                     }
 
                     if (trace > 0) {
