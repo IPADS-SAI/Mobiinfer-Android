@@ -415,11 +415,11 @@ static int verify_all(void) {
         // --- Q3_K ---
         fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
         for (int r = 0; r < ref_r; r++) ref_q3k_fp64(k_arg, g_ref[r], g_w_q3k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-        for (int r = 0; r < 4; r++) g_fn_q3k_1(k_arg, g_out1[r], g_w_q3k, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-        g_fn_q3k_2(k_arg, g_out2[0], g_out2[1], g_w_q3k, g_act_q80[0], g_act_q80[1], vr, sz0, sz1);
-        g_fn_q3k_2(k_arg, g_out2[2], g_out2[3], g_w_q3k, g_act_q80[2], g_act_q80[3], vr, sz2, sz3);
+        for (int r = 0; r < 4; r++) g_fn_q3k_1(k_arg, g_out1[r], g_w_q3k, g_act_cmp[r], vr, use_sz ? g_bias[r] : NULL);
+        g_fn_q3k_2(k_arg, g_out2[0], g_out2[1], g_w_q3k, g_act_cmp[0], g_act_cmp[1], vr, sz0, sz1);
+        g_fn_q3k_2(k_arg, g_out2[2], g_out2[3], g_w_q3k, g_act_cmp[2], g_act_cmp[3], vr, sz2, sz3);
         g_fn_q3k_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q3k,
-                   g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr, sz0, sz1, sz2, sz3);
+                   g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr, sz0, sz1, sz2, sz3);
         e = check_vs_ref("Q3_K 32x1", g_out1, g_ref, vr, ref_r, &fails); if (e > mr_q3k) mr_q3k = e;
         e = check_vs_ref("Q3_K 32x2", g_out2, g_ref, vr, ref_r, &fails); if (e > mr_q3k) mr_q3k = e;
         e = check_vs_ref("Q3_K 32x4", g_out4, g_ref, vr, ref_r, &fails); if (e > mr_q3k) mr_q3k = e;
@@ -429,11 +429,11 @@ static int verify_all(void) {
         // --- Q3_K_COMPACT (aligned 128B) ---
         fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
         for (int r = 0; r < ref_r; r++) ref_q3kc_fp64(k_arg, g_ref[r], g_w_q3kc, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-        for (int r = 0; r < 4; r++) g_fn_q3kc_1(k_arg, g_out1[r], g_w_q3kc, g_act_q80[r], vr, use_sz ? g_bias[r] : NULL);
-        g_fn_q3kc_2(k_arg, g_out2[0], g_out2[1], g_w_q3kc, g_act_q80[0], g_act_q80[1], vr, sz0, sz1);
-        g_fn_q3kc_2(k_arg, g_out2[2], g_out2[3], g_w_q3kc, g_act_q80[2], g_act_q80[3], vr, sz2, sz3);
+        for (int r = 0; r < 4; r++) g_fn_q3kc_1(k_arg, g_out1[r], g_w_q3kc, g_act_cmp[r], vr, use_sz ? g_bias[r] : NULL);
+        g_fn_q3kc_2(k_arg, g_out2[0], g_out2[1], g_w_q3kc, g_act_cmp[0], g_act_cmp[1], vr, sz0, sz1);
+        g_fn_q3kc_2(k_arg, g_out2[2], g_out2[3], g_w_q3kc, g_act_cmp[2], g_act_cmp[3], vr, sz2, sz3);
         g_fn_q3kc_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q3kc,
-                    g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr, sz0, sz1, sz2, sz3);
+                    g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr, sz0, sz1, sz2, sz3);
         e = check_vs_ref("Q3_KC 32x1", g_out1, g_ref, vr, ref_r, &fails); if (e > mr_q3kc) mr_q3kc = e;
         e = check_vs_ref("Q3_KC 32x2", g_out2, g_ref, vr, ref_r, &fails); if (e > mr_q3kc) mr_q3kc = e;
         e = check_vs_ref("Q3_KC 32x4", g_out4, g_ref, vr, ref_r, &fails); if (e > mr_q3kc) mr_q3kc = e;
@@ -464,11 +464,11 @@ static int verify_all(void) {
             const uint8_t * wx = g_w_q3ks + offs[oi];
             fill_sentinel(g_ref); fill_sentinel(g_out1); fill_sentinel(g_out2); fill_sentinel(g_out4);
             ref_q3kc_fp64(k_arg, g_ref[0], wx, g_act_q80[0], 17u, g_bias[0]);
-            for (int r = 0; r < 4; r++) g_fn_q3kc_1(k_arg, g_out1[r], wx, g_act_q80[r], 17u, g_bias[r]);
-            g_fn_q3kc_2(k_arg, g_out2[0], g_out2[1], wx, g_act_q80[0], g_act_q80[1], 17u, g_bias[0], g_bias[1]);
-            g_fn_q3kc_2(k_arg, g_out2[2], g_out2[3], wx, g_act_q80[2], g_act_q80[3], 17u, g_bias[2], g_bias[3]);
+            for (int r = 0; r < 4; r++) g_fn_q3kc_1(k_arg, g_out1[r], wx, g_act_cmp[r], 17u, g_bias[r]);
+            g_fn_q3kc_2(k_arg, g_out2[0], g_out2[1], wx, g_act_cmp[0], g_act_cmp[1], 17u, g_bias[0], g_bias[1]);
+            g_fn_q3kc_2(k_arg, g_out2[2], g_out2[3], wx, g_act_cmp[2], g_act_cmp[3], 17u, g_bias[2], g_bias[3]);
             g_fn_q3kc_4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], wx,
-                        g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 17u,
+                        g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 17u,
                         g_bias[0], g_bias[1], g_bias[2], g_bias[3]);
             double e;
             e = check_vs_ref("Q3_KC_UNAL 32x1", g_out1, g_ref, 17u, 1, &fails); if (e > mr_q3kc) mr_q3kc = e;
@@ -527,8 +527,8 @@ int main(void) {
     init_data();
     int fails = verify_all();
     bench_one("Q2_K",         g_fn_q2k_1,  g_fn_q2k_2,  g_fn_q2k_4,  g_w_q2k,  g_act_s16[0], g_act_s16[1], g_act_s16[2], g_act_s16[3]);
-    bench_one("Q3_K",         g_fn_q3k_1,  g_fn_q3k_2,  g_fn_q3k_4,  g_w_q3k,  g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3]);
-    bench_one("Q3_K_COMPACT", g_fn_q3kc_1, g_fn_q3kc_2, g_fn_q3kc_4, g_w_q3kc, g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3]);
+    bench_one("Q3_K",         g_fn_q3k_1,  g_fn_q3k_2,  g_fn_q3k_4,  g_w_q3k,  g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
+    bench_one("Q3_K_COMPACT", g_fn_q3kc_1, g_fn_q3kc_2, g_fn_q3kc_4, g_w_q3kc, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_one("Q4_0",         g_fn_q40_1,  g_fn_q40_2,  g_fn_q40_4,  g_w_q40,  g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     if (fails == 0) {
         printf("PASS: ALL Q2_K/Q3_K/Q3_K_COMPACT/Q4_0 HVX SIM CHECKS PASSED\n");
