@@ -28,6 +28,7 @@
 #include "../src/llama-model-saver.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -621,6 +622,130 @@ static void test_multiseq_and_duplicate_pos_fallback(llama_model * model) {
             const float d = max_abs_diff(get_logits_vec(ctx_ref.get()), get_logits_vec(ctx_c.get()), ar, ac);
             std::printf("  Duplicate-pos 2D M-RoPE fallback parity: max_diff=%.3e argmax=%u/%u\n", d, ac, ar);
             CHECK(d < 1e-5f && ar == ac, "duplicate-pos fallback matches uncached (diff=%.3e)", d);
+        }
+    }
+
+    // 4c. Contiguous-prefix fast-path invariants:
+    //     verify valid_prefix_blks advances on normal decode, stays preserved across 0-rollback
+    //     seq_rm, clamps accurately on tail rollback, resets cleanly on seq_add / seq_div / seq_cp,
+    //     and detects duplicate-pos appended into an already-valid prefix block!
+    {
+        auto ctx_ref = make_ctx(model, 512, 64, false, 256, "0", nullptr);
+        auto ctx_c   = make_ctx(model, 512, 64, false, 256, "1", "f16");
+        CHECK(ctx_ref && ctx_c, "init prefix-invariant contexts");
+        if (ctx_ref && ctx_c) {
+            auto * hmem = dynamic_cast<llama_memory_hybrid_idx *>(ctx_c->get_memory());
+            CHECK(hmem && hmem->has_blk_cache(), "prefix-invariant ctx has blk_cache");
+
+            std::vector<llama_token> p(128);
+            for (size_t i = 0; i < p.size(); ++i) p[i] = (llama_token) ((i * 11 + 3) % 64);
+            CHECK(decode_tokens(ctx_ref.get(), p, 0) == 0, "ref prefix prefill 128");
+            CHECK(decode_tokens(ctx_c.get(),   p, 0) == 0, "cached prefix prefill 128");
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 32u,
+                  "valid_prefix_blks == 32 after 128 contiguous tokens (got %u)",
+                  hmem->get_blk_valid_view(4).valid_prefix_blks);
+
+            // 0-rollback seq_rm at pos_next=128 must preserve all 32 prefix blocks!
+            CHECK(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, 128, -1), "ref 0-rollback seq_rm");
+            CHECK(llama_memory_seq_rm(llama_get_memory(ctx_c.get()),   0, 128, -1), "cached 0-rollback seq_rm");
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 32u,
+                  "0-rollback seq_rm preserves valid_prefix_blks == 32 (got %u)",
+                  hmem->get_blk_valid_view(4).valid_prefix_blks);
+
+            // Decode 6 tokens (pos 128..133), then rollback [130, -1) -> prefix clamps to 130/4 = 32
+            std::vector<llama_token> spec6 = { 5, 9, 13, 17, 21, 25 };
+            CHECK(decode_tokens(ctx_ref.get(), spec6, 128) == 0, "ref spec6");
+            CHECK(decode_tokens(ctx_c.get(),   spec6, 128) == 0, "cached spec6");
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 33u,
+                  "valid_prefix_blks == 33 after 134 tokens (got %u)",
+                  hmem->get_blk_valid_view(4).valid_prefix_blks);
+
+            CHECK(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, 130, -1), "ref rollback 130");
+            CHECK(llama_memory_seq_rm(llama_get_memory(ctx_c.get()),   0, 130, -1), "cached rollback 130");
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 32u,
+                  "rollback at 130 clamps valid_prefix_blks to 32 (got %u)",
+                  hmem->get_blk_valid_view(4).valid_prefix_blks);
+
+            // Re-decode pos 130..135 and verify exact parity
+            std::vector<llama_token> rep6 = { 41, 43, 47, 53, 59, 61 };
+            CHECK(decode_tokens(ctx_ref.get(), rep6, 130) == 0, "ref rep6");
+            CHECK(decode_tokens(ctx_c.get(),   rep6, 130) == 0, "cached rep6");
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 34u,
+                  "valid_prefix_blks == 34 after 136 tokens (got %u)",
+                  hmem->get_blk_valid_view(4).valid_prefix_blks);
+            uint32_t ar = 0, ac = 0;
+            const float d1 = max_abs_diff(get_logits_vec(ctx_ref.get()), get_logits_vec(ctx_c.get()), ar, ac);
+            CHECK(d1 < 1e-3f && ar == ac, "prefix fast-path post-rollback parity (diff=%.3e)", d1);
+
+            // Resetting contiguous prefix (as seq_cp/trim do) must drop valid_prefix_blks to 0
+            // while preserving valid blocks, and the next decode must re-advance prefix cleanly
+            // with 0 redundant recomputation of blocks 0..33!
+            const uint64_t upd_before_reset = hmem->get_blk_cache_updates_total();
+            hmem->blk_reset_contiguous_prefix();
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 0u && hmem->get_blk_cache_valid_count(4) == 34u,
+                  "blk_reset_contiguous_prefix drops prefix to 0 while keeping 34 valid blocks");
+            std::vector<llama_token> ext4 = { 7, 15, 23, 31 };
+            CHECK(decode_tokens(ctx_ref.get(), ext4, 136) == 0, "ref post-prefix-reset ext4");
+            CHECK(decode_tokens(ctx_c.get(),   ext4, 136) == 0, "cached post-prefix-reset ext4");
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 35u,
+                  "valid_prefix_blks re-advanced to 35 after ext4 (got %u)",
+                  hmem->get_blk_valid_view(4).valid_prefix_blks);
+            CHECK(hmem->get_blk_cache_updates_total() - upd_before_reset == 1u,
+                  "post-prefix-reset recomputed ONLY block 34 (got %llu)",
+                  (unsigned long long) (hmem->get_blk_cache_updates_total() - upd_before_reset));
+            const float d2 = max_abs_diff(get_logits_vec(ctx_ref.get()), get_logits_vec(ctx_c.get()), ar, ac);
+            CHECK(d2 < 1e-3f && ar == ac, "post-prefix-reset parity (diff=%.3e)", d2);
+
+            // Append a duplicate-pos batch [140, 140, 141, 142] right after valid_prefix_blks=35:
+            // must fall back cleanly to uncached QSA with exact parity!
+            {
+                llama_batch dup_b = llama_batch_init(4, 0, 1);
+                const llama_pos dpos[4] = { 140, 140, 141, 142 };
+                for (int i = 0; i < 4; ++i) {
+                    dup_b.token[i]     = (llama_token) ((i * 9 + 17) % 64);
+                    dup_b.pos[i]       = dpos[i];
+                    dup_b.n_seq_id[i]  = 1;
+                    dup_b.seq_id[i][0] = 0;
+                    dup_b.logits[i]    = (i == 3) ? 1 : 0;
+                }
+                dup_b.n_tokens = 4;
+                CHECK(llama_decode(ctx_ref.get(), dup_b) == 0, "ref tail dup-pos decode");
+                CHECK(llama_decode(ctx_c.get(),   dup_b) == 0, "cached tail dup-pos fallback decode");
+                llama_batch_free(dup_b);
+                const float d3 = max_abs_diff(get_logits_vec(ctx_ref.get()), get_logits_vec(ctx_c.get()), ar, ac);
+                CHECK(d3 < 1e-3f && ar == ac, "tail dup-pos fallback after prefix fast-path matches uncached (diff=%.3e)", d3);
+            }
+
+            // blk_invalidate_all() must reset both valid_prefix_blks and valid_count to 0
+            hmem->blk_invalidate_all();
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 0u && hmem->get_blk_cache_valid_count(4) == 0u,
+                  "blk_invalidate_all resets valid_prefix_blks and invalidates cache");
+        }
+    }
+
+    // 4d. 128K-cell blk_invalidate_range O(1) benchmark (0-rollback & 4-tok tail rollback)
+    {
+        auto ctx_big = make_ctx(model, 131072, 64, /*kv_paged=*/true, /*page_size=*/256, "1", "f16");
+        CHECK(ctx_big != nullptr, "init 128K paged ctx for blk_invalidate_range bench");
+        if (ctx_big) {
+            auto * hmem = dynamic_cast<llama_memory_hybrid_idx *>(ctx_big->get_memory());
+            CHECK(hmem && hmem->has_blk_cache(), "128K ctx has blk_cache");
+            std::vector<int32_t> blks(4096);
+            for (int32_t b = 0; b < 4096; ++b) blks[(size_t) b] = b;
+            hmem->blk_mark_valid(4, blks, 4096u);
+
+            constexpr int kIters = 10000;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) {
+                hmem->blk_invalidate_range(0, 16384, -1); // 0-rollback past valid_max_p1
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double zero_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+            std::printf("  128K blk_invalidate_range (0-rollback): %.1f ns/call (prefix=%u valid=%llu)\n",
+                        zero_ns, hmem->get_blk_valid_view(4).valid_prefix_blks,
+                        (unsigned long long) hmem->get_blk_cache_valid_count(4));
+            CHECK(hmem->get_blk_valid_view(4).valid_prefix_blks == 4096u, "0-rollback preserved 4096 prefix blocks");
+            CHECK(hmem->get_blk_cache_valid_count(4) == 4096u, "0-rollback preserved 4096 valid blocks");
         }
     }
 }

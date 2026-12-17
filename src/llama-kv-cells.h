@@ -396,6 +396,76 @@ public:
         }
     }
 
+    // Iterate every cell index i in [0, n_cells) containing seq_id with pos in [p0, p1),
+    // invoking f(i) in ascending index order. Uses O(1) sequence min/max bounds and clean
+    // 1024-cell block summaries to skip empty/disjoint regions without scanning [0, n_cells).
+    // Safe if f(i) removes seq_id from cell i or adds another seq_id to cell i.
+    template<typename F>
+    void for_each_seq_cell_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, F && f) {
+        if (p0 < 0) {
+            p0 = 0;
+        }
+        if (n_used == 0 || p0 >= p1) {
+            return;
+        }
+
+        const auto get_tracker = [&](llama_seq_id s) -> const seq_pos_tracker * {
+            if (s >= 0 && s < 64) {
+                return ((size_t) s < seq_pos_lo.size()) ? &seq_pos_lo[s] : nullptr;
+            }
+            const auto it = seq_pos_hi.find(s);
+            return (it != seq_pos_hi.end()) ? &it->second : nullptr;
+        };
+
+        const seq_pos_tracker * tp = get_tracker(seq_id);
+        if (!tp || tp->count == 0) {
+            return;
+        }
+        if (!tp->max_dirty && p0 > tp->pos_max) {
+            return;
+        }
+        if (!tp->min_dirty && p1 <= tp->pos_min) {
+            return;
+        }
+
+        const llama_pos smin = seq_pos_min(seq_id);
+        const llama_pos smax = seq_pos_max(seq_id);
+        if (smax < 0 || p0 > smax || p1 <= smin) {
+            return;
+        }
+
+        const uint32_t i_min = used_min();
+        const uint32_t i_max = std::min<uint32_t>(used_max_p1(), (uint32_t) pos.size());
+        if (i_min >= i_max) {
+            return;
+        }
+
+        const uint32_t b_beg = i_min >> kSeqPosBlockShift;
+        const uint32_t b_end = (i_max - 1u) >> kSeqPosBlockShift;
+
+        for (uint32_t b = b_beg; b <= b_end; ++b) {
+            const seq_pos_tracker * cur_tp = get_tracker(seq_id);
+            if (!cur_tp || cur_tp->count == 0 || b >= cur_tp->blocks.size()) {
+                break;
+            }
+            const bool blk_dirty = (cur_tp->dirty_blocks[b >> 6] & (uint64_t(1) << (b & 63u))) != 0;
+            if (!blk_dirty) {
+                const auto & blk = cur_tp->blocks[b];
+                if (blk.pmin == -1 || blk.pmax < p0 || blk.pmin >= p1) {
+                    continue;
+                }
+            }
+            const uint32_t c_beg = std::max(i_min, b << kSeqPosBlockShift);
+            const uint32_t c_end = std::min(i_max, (b + 1u) << kSeqPosBlockShift);
+            for (uint32_t i = c_beg; i < c_end; ++i) {
+                const llama_pos p = pos[i];
+                if (p >= p0 && p < p1 && seq_has(i, seq_id)) {
+                    f(i);
+                }
+            }
+        }
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < n_cells);

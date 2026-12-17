@@ -100,6 +100,7 @@ struct server_slot {
 
     llama_tokens spec_draft;
     llama_tokens spec_prompt;
+    size_t kv_snapshot_saved_tokens = 0;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     common_speculative_ddtree spec_tree;
@@ -194,6 +195,7 @@ struct server_slot {
 
         prompt.tokens.clear();
         prompt.checkpoints.clear();
+        kv_snapshot_saved_tokens = 0;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -929,6 +931,7 @@ private:
                 slot.prompt.checkpoints.clear();
                 slot.spec_ckpt.clear();
                 slot.prompt.tokens.insert(loaded_tokens);
+                slot.kv_snapshot_saved_tokens = loaded_tokens.size();
                 const double load_ms = (ggml_time_us() - t0) / 1000.0;
                 LOG_INF("[kv-snapshot] HIT restored %zu tokens in %.1f ms (key=%.12s)\n",
                         loaded_tokens.size(), load_ms, e.key.c_str());
@@ -947,6 +950,7 @@ private:
             slot.prompt.tokens.clear();
             slot.prompt.checkpoints.clear();
             slot.spec_ckpt.clear();
+            slot.kv_snapshot_saved_tokens = 0;
             return false;
         }
         return false;
@@ -1013,14 +1017,21 @@ private:
             raw_prompt.size() < kv_snapshot_min_tokens) {
             return;
         }
-        if (slot.n_prompt_tokens_cache > 0 &&
-            slot.n_prompt_tokens_processed < k_kv_snapshot_min_new_tokens_resave) {
+        // Reset tracked watermark if the active prefix diverged/shrank before the last saved snapshot.
+        if (slot.kv_snapshot_saved_tokens > (size_t) std::max<int32_t>(0, slot.n_prompt_tokens_cache)) {
+            slot.kv_snapshot_saved_tokens = 0;
+        }
+        // Save immediately the first time a conversation crosses kv_snapshot_min_tokens (even if built
+        // across multiple smaller turns), then refresh whenever cumulative new tokens reach the threshold.
+        if (slot.kv_snapshot_saved_tokens > 0 &&
+            raw_prompt.size() < slot.kv_snapshot_saved_tokens + k_kv_snapshot_min_new_tokens_resave) {
             return;
         }
 
         const auto spec = build_kv_snapshot_spec();
         const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), raw_prompt.size());
         if (kv_snapshot_store->has_snapshot(key, spec)) {
+            slot.kv_snapshot_saved_tokens = raw_prompt.size();
             return;
         }
 
@@ -1034,6 +1045,7 @@ private:
             slot.t_start_generation += save_us;
         }
         if (ok) {
+            slot.kv_snapshot_saved_tokens = raw_prompt.size();
             LOG_INF("[kv-snapshot] SAVED %zu tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
                     raw_prompt.size(),
                     (double) saved_bytes / (1024.0 * 1024.0),
@@ -3537,12 +3549,12 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                         }
 
-                        // Zero-copy prompt view for pure-text sessions (avoids copying O(n_ctx)
-                        // tokens on every speculative step); only filter via get_text_tokens()
-                        // when multimodal placeholders may be present.
+                        // Zero-copy prompt view whenever no media chunks are present (even on VLM
+                        // sessions where has_mtmd == true); only filter via get_text_tokens() when
+                        // multimodal placeholders actually exist.
                         const llama_tokens * spec_prompt_ptr = nullptr;
-                        if (!slot.prompt.tokens.has_mtmd) {
-                            spec_prompt_ptr = &slot.prompt.tokens.get_tokens();
+                        if (!slot.prompt.tokens.has_media()) {
+                            spec_prompt_ptr = &slot.prompt.tokens.get_tokens_no_media();
                         } else {
                             slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                             spec_prompt_ptr  = &slot.spec_prompt;
@@ -5015,7 +5027,11 @@ private:
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
-                    if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+                    static const bool q4_rs_rows_probe = [] {
+                        const char * probe = std::getenv("LLAMA_Q4_RS_ROWS");
+                        return probe && *probe == '1';
+                    }();
+                    if (q4_rs_rows_probe) {
                         const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                         const int32_t vocab_size = llama_vocab_n_tokens(vocab);
                         const llama_pos start = slot.prompt.tokens.pos_next() - (llama_pos) n_draft - 1;
@@ -5065,7 +5081,7 @@ private:
                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                         (n_rollback > llama_n_rs_seq(ctx_tgt) || n_draft > llama_n_rs_seq(ctx_tgt)));
 
-                    if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+                    if (q4_rs_rows_probe) {
                         SLT_INF(slot, "Q4RSROLL end=%d drafts=%zu rollback=%u depth=%u path=%s\n",
                                 slot.prompt.tokens.pos_next(), n_draft, n_rollback, llama_n_rs_seq(ctx_tgt),
                                 n_rollback == 0 ? "none" : use_ckpt_tgt ? "checkpoint" : "rs");
@@ -5115,8 +5131,11 @@ private:
                     // Match the checkpoint cadence by decoding only the target-sampled
                     // replacement after an RS rollback, without re-evaluating its prefix.
                     if (n_rollback > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
-                        const char * align = std::getenv("LLAMA_Q4_RS_REPLACEMENT_STEP");
-                        slot.spec_decode_replacement = align && *align == '1';
+                        static const bool q4_rs_replacement_step = [] {
+                            const char * align = std::getenv("LLAMA_Q4_RS_REPLACEMENT_STEP");
+                            return align && *align == '1';
+                        }();
+                        slot.spec_decode_replacement = q4_rs_replacement_step;
                     }
 
                     if (trace > 0) {
