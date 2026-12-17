@@ -116,16 +116,22 @@ static __attribute__((noinline)) void legacy_vec_dot_q8_0_32x2(
     }
 }
 
+typedef void (*fn_q_t)(float * restrict, uint8_t * restrict, uint32_t);
+
 // Production indirect-call ABI pointers (prevents constant folding / inlining)
-static volatile fn1_t g_fn_leg1 = legacy_vec_dot_q8_0_32x1;
-static volatile fn2_t g_fn_leg2 = legacy_vec_dot_q8_0_32x2;
-static volatile fn1_t g_fn_opt1 = tiled_vec_dot_q8_0_32x1;
-static volatile fn2_t g_fn_opt2 = tiled_vec_dot_q8_0_32x2;
-static volatile fn4_t g_fn_opt4 = tiled_vec_dot_q8_0_32x4;
+static volatile fn1_t  g_fn_leg1 = legacy_vec_dot_q8_0_32x1;
+static volatile fn2_t  g_fn_leg2 = legacy_vec_dot_q8_0_32x2;
+static volatile fn1_t  g_fn_opt1 = tiled_vec_dot_q8_0_32x1;
+static volatile fn2_t  g_fn_opt2 = tiled_vec_dot_q8_0_32x2;
+static volatile fn4_t  g_fn_opt4 = tiled_vec_dot_q8_0_32x4;
+static volatile fn_q_t g_fn_qleg = quantize_row_f32_q8_0_tiled;
+static volatile fn_q_t g_fn_qcmp = quantize_row_f32_q8_compact_tiled;
 
 static uint8_t g_w_q80[MAX_TILES * 1152]      __attribute__((aligned(128)));
 static float   g_act_f32[4][MAX_K]            __attribute__((aligned(128)));
 static uint8_t g_act_q80[4][MAX_TILES * 1152] __attribute__((aligned(128)));
+static uint8_t g_act_q81[MAX_TILES * 1280]    __attribute__((aligned(128)));
+static uint8_t g_act_cmp[4][(MAX_K / 128) * HTP_MM_ACT_B128_SIZE_Q8_COMPACT] __attribute__((aligned(128)));
 static float   g_bias[4][32]                  __attribute__((aligned(128)));
 static float   g_ref[4][32]                   __attribute__((aligned(128)));
 static float   g_leg1[4][32]                  __attribute__((aligned(128)));
@@ -170,11 +176,73 @@ static void init_data(void) {
         for (uint32_t k = 0; k < MAX_K; k++) {
             g_act_f32[r][k] = -1.75f + 3.5f * ((float) (rng_u32() & 0xFFFFu) / 65536.0f);
         }
-        quantize_row_f32_q8_0_tiled(g_act_f32[r], g_act_q80[r], MAX_K);
+        g_fn_qleg(g_act_f32[r], g_act_q80[r], MAX_K);
+        g_fn_qcmp(g_act_f32[r], g_act_cmp[r], MAX_K);
         for (int i = 0; i < 32; i++) {
             g_bias[r][i] = -0.8f + 1.6f * ((float) (rng_u32() & 0xFFFFu) / 65536.0f);
         }
     }
+}
+
+static int verify_compact_quantizer(void) {
+    int fails = 0;
+    const uint32_t nb = MAX_K / 128u;
+    for (int r = 0; r < 4; r++) {
+        quantize_row_f32_q8_1_tiled(g_act_f32[r], g_act_q81, MAX_K);
+        const struct htp_q8_compact_b128 * cmp = (const struct htp_q8_compact_b128 *) g_act_cmp[r];
+        for (uint32_t b = 0; b < nb; b++) {
+            for (uint32_t sub = 0; sub < 4; sub++) {
+                const uint32_t kt = b * 4u + sub;
+                const uint8_t * q80 = g_act_q80[r] + kt * 1152u;
+                const uint8_t * q81 = g_act_q81    + kt * 1280u;
+                int32_t exp_lo = 0, exp_hi = 0;
+                for (int g = 0; g < 8; g++) {
+                    for (int j = 0; j < 4; j++) {
+                        int8_t ref_q = (int8_t) q80[g * 128 + j];
+                        int8_t got_q = cmp[b].q[sub * 32u + g * 4 + j];
+                        if (got_q != ref_q) {
+                            printf("FAIL [q8_compact q]: r=%d b=%u sub=%u idx=%d got=%d ref=%d\n",
+                                   r, (unsigned) b, (unsigned) sub, g * 4 + j, (int) got_q, (int) ref_q);
+                            fails++;
+                            return fails;
+                        }
+                        if (g < 4) exp_lo += (int32_t) got_q;
+                        else       exp_hi += (int32_t) got_q;
+                    }
+                }
+                uint16_t ref_d = 0, ref_s = 0;
+                memcpy(&ref_d, q80 + 1024, 2);
+                memcpy(&ref_s, q81 + 1152, 2);
+                uint32_t exp_ds = ((uint32_t) ref_s << 16) | (uint32_t) ref_d;
+                if (cmp[b].ds_f16[sub] != exp_ds) {
+                    printf("FAIL [q8_compact ds]: r=%d b=%u sub=%u got=0x%08lx exp=0x%08lx\n",
+                           r, (unsigned) b, (unsigned) sub,
+                           (unsigned long) cmp[b].ds_f16[sub], (unsigned long) exp_ds);
+                    fails++;
+                    return fails;
+                }
+                if (cmp[b].sum_lo16[sub] != exp_lo || cmp[b].sum_hi16[sub] != exp_hi ||
+                    cmp[b].sum_x8[sub] != 8 * (exp_lo + exp_hi)) {
+                    printf("FAIL [q8_compact sums]: r=%d b=%u sub=%u got=(%ld,%ld,%ld) exp=(%ld,%ld,%ld)\n",
+                           r, (unsigned) b, (unsigned) sub,
+                           (long) cmp[b].sum_lo16[sub], (long) cmp[b].sum_hi16[sub], (long) cmp[b].sum_x8[sub],
+                           (long) exp_lo, (long) exp_hi, (long) (8 * (exp_lo + exp_hi)));
+                    fails++;
+                    return fails;
+                }
+            }
+            for (int z = 0; z < 16; z++) {
+                if (cmp[b].pad[z] != 0u) {
+                    printf("FAIL [q8_compact pad]: r=%d b=%u pad[%d]=0x%08lx\n",
+                           r, (unsigned) b, z, (unsigned long) cmp[b].pad[z]);
+                    fails++;
+                    return fails;
+                }
+            }
+        }
+    }
+    printf("[PARITY] quantize_row_f32_q8_compact_tiled (4 x K=%u): 0 bit diffs vs q8_0/q8_1 tiled\n", (unsigned) MAX_K);
+    return fails;
 }
 
 static void ref_q80_fp64(uint32_t n, float * dst, const uint8_t * w, const uint8_t * a, uint32_t vr, const float * sz) {
@@ -275,6 +343,7 @@ static int verify_all(void) {
     const struct { uint32_t k; uint32_t vr; int sz_mode; } cases[] = {
         {   0u, 32u, 0 }, {   0u, 17u, 1 },
         {  32u,  1u, 0 }, {  32u, 17u, 1 }, {  32u, 32u, 2 },
+        {  64u, 17u, 0 }, {  96u, 32u, 1 }, { 128u, 32u, 2 }, { 160u, 17u, 1 },
         { 256u,  1u, 1 }, { 256u, 17u, 0 }, { 256u, 32u, 2 },
         { 512u, 17u, 0 }, { 512u, 32u, 1 }, { 512u, 32u, 2 },
         {2048u, 32u, 0 }, {2048u, 17u, 1 }, {2048u, 32u, 2 },
@@ -304,12 +373,12 @@ static int verify_all(void) {
         }
         for (int r = 0; r < 4; r++) {
             g_fn_leg1(k_arg, g_leg1[r], g_w_q80, g_act_q80[r], vr, sz[r]);
-            g_fn_opt1(k_arg, g_out1[r], g_w_q80, g_act_q80[r], vr, sz[r]);
+            g_fn_opt1(k_arg, g_out1[r], g_w_q80, g_act_cmp[r], vr, sz[r]);
         }
-        g_fn_opt2(k_arg, g_out2[0], g_out2[1], g_w_q80, g_act_q80[0], g_act_q80[1], vr, sz[0], sz[1]);
-        g_fn_opt2(k_arg, g_out2[2], g_out2[3], g_w_q80, g_act_q80[2], g_act_q80[3], vr, sz[2], sz[3]);
+        g_fn_opt2(k_arg, g_out2[0], g_out2[1], g_w_q80, g_act_cmp[0], g_act_cmp[1], vr, sz[0], sz[1]);
+        g_fn_opt2(k_arg, g_out2[2], g_out2[3], g_w_q80, g_act_cmp[2], g_act_cmp[3], vr, sz[2], sz[3]);
         g_fn_opt4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q80,
-                  g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], vr,
+                  g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], vr,
                   sz[0], sz[1], sz[2], sz[3]);
 
         double e;
@@ -342,24 +411,34 @@ static void bench_k(uint32_t k_val) {
     for (int i = 0; i < ITERS; i++) g_fn_leg2(k_arg, g_leg1[0], g_leg1[1], g_w_q80, g_act_q80[0], g_act_q80[1], 32, NULL, NULL);
     uint64_t cl2 = (hexagon_sim_read_pcycles() - t0) / ITERS;
 
-    g_fn_opt1(k_arg, g_out1[0], g_w_q80, g_act_q80[0], 32, NULL);
+    g_fn_opt1(k_arg, g_out1[0], g_w_q80, g_act_cmp[0], 32, NULL);
     t0 = hexagon_sim_read_pcycles();
-    for (int i = 0; i < ITERS; i++) g_fn_opt1(k_arg, g_out1[0], g_w_q80, g_act_q80[0], 32, NULL);
+    for (int i = 0; i < ITERS; i++) g_fn_opt1(k_arg, g_out1[0], g_w_q80, g_act_cmp[0], 32, NULL);
     uint64_t co1 = (hexagon_sim_read_pcycles() - t0) / ITERS;
 
-    g_fn_opt2(k_arg, g_out2[0], g_out2[1], g_w_q80, g_act_q80[0], g_act_q80[1], 32, NULL, NULL);
+    g_fn_opt2(k_arg, g_out2[0], g_out2[1], g_w_q80, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL);
     t0 = hexagon_sim_read_pcycles();
-    for (int i = 0; i < ITERS; i++) g_fn_opt2(k_arg, g_out2[0], g_out2[1], g_w_q80, g_act_q80[0], g_act_q80[1], 32, NULL, NULL);
+    for (int i = 0; i < ITERS; i++) g_fn_opt2(k_arg, g_out2[0], g_out2[1], g_w_q80, g_act_cmp[0], g_act_cmp[1], 32, NULL, NULL);
     uint64_t co2 = (hexagon_sim_read_pcycles() - t0) / ITERS;
 
     g_fn_opt4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q80,
-              g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL);
+              g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL);
     t0 = hexagon_sim_read_pcycles();
     for (int i = 0; i < ITERS; i++) {
         g_fn_opt4(k_arg, g_out4[0], g_out4[1], g_out4[2], g_out4[3], g_w_q80,
-                  g_act_q80[0], g_act_q80[1], g_act_q80[2], g_act_q80[3], 32, NULL, NULL, NULL, NULL);
+                  g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3], 32, NULL, NULL, NULL, NULL);
     }
     uint64_t co4 = (hexagon_sim_read_pcycles() - t0) / ITERS;
+
+    g_fn_qleg(g_act_f32[0], g_act_q80[0], k_arg);
+    t0 = hexagon_sim_read_pcycles();
+    for (int i = 0; i < ITERS; i++) g_fn_qleg(g_act_f32[0], g_act_q80[0], k_arg);
+    uint64_t cql = (hexagon_sim_read_pcycles() - t0) / ITERS;
+
+    g_fn_qcmp(g_act_f32[0], g_act_cmp[0], k_arg);
+    t0 = hexagon_sim_read_pcycles();
+    for (int i = 0; i < ITERS; i++) g_fn_qcmp(g_act_f32[0], g_act_cmp[0], k_arg);
+    uint64_t cqc = (hexagon_sim_read_pcycles() - t0) / ITERS;
 
     printf("[BENCH ] Q8_0 K=%4u: leg32x1=%5.2f/t -> opt32x1=%5.2f/t (%.2fx) | leg32x2=%5.2f/t -> opt32x2=%5.2f/t (%.2fx)\n",
            (unsigned) k_val, cl1 / nt, co1 / nt, (double) cl1 / (double) co1,
@@ -369,11 +448,15 @@ static void bench_k(uint32_t k_val) {
            (double) (2 * co2) / (double) co4,
            (double) (2 * cl2) / (double) co4,
            (double) (co2 + co1) / (double) co4);
+    printf("[BENCH ] QUANT K=%4u: q8_0_tiled=%llu cyc -> q8_compact=%llu cyc (%.2fx)\n",
+           (unsigned) k_val, (unsigned long long) cql, (unsigned long long) cqc,
+           (double) cql / (double) cqc);
 }
 
 int main(void) {
     init_data();
-    int fails = verify_all();
+    int fails = verify_compact_quantizer();
+    fails += verify_all();
     bench_k(512u);
     bench_k(2048u);
     if (fails == 0) {
