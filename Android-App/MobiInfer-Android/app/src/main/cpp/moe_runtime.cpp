@@ -233,6 +233,7 @@ struct MoeRuntime::Impl {
     std::unique_ptr<server_context> server;
     std::mutex api_mutex;
     std::unique_ptr<server_routes> api_routes;
+    const server_context * api_routes_owner = nullptr;
     std::unique_ptr<server_http_context> api_http;
     std::atomic<int> api_port{0};
     std::string api_bind_host;
@@ -2525,13 +2526,19 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         status_model_id = std::filesystem::path(impl->params.model.path).filename().string();
     }
 
-    if (!impl->api_routes) {
+    if (!impl->api_routes || impl->api_routes_owner != impl->server.get()) {
         impl->api_routes = std::make_unique<server_routes>(impl->params, *impl->server);
+        impl->api_routes_owner = impl->server.get();
     }
     impl->api_routes->update_meta(*impl->server);
     auto * routes_ptr = impl->api_routes.get();
     auto http = std::make_unique<server_http_context>();
-    if (!http->init(http_params, /*loopback_only=*/loopback_only, /*mobile_embedded=*/true)) return 0;
+    if (!http->init(http_params, /*loopback_only=*/loopback_only, /*mobile_embedded=*/true)) {
+        impl->api_routes.reset();
+        impl->api_routes_owner = nullptr;
+        return 0;
+    }
+    auto * http_raw = http.get();
 
     auto make_unauthorized_res = []() -> server_http_res_ptr {
         auto res = std::make_unique<server_http_res>();
@@ -2553,7 +2560,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                 make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
             if (require_auth) {
                 const auto verdict = mobiinfer::classify_http_request_auth(
-                    req.headers, api_key, internal_token, loopback_only);
+                    req.headers, req.remote_addr, api_key, internal_token, loopback_only);
                 if (!verdict.authorized) {
                     return make_unauthorized_res();
                 }
@@ -2616,7 +2623,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
                 api_key, internal_token, loopback_only, make_unauthorized_res](
                    const server_http_req & req) -> server_http_res_ptr {
             const auto auth = mobiinfer::classify_http_request_auth(
-                req.headers, api_key, internal_token, loopback_only);
+                req.headers, req.remote_addr, api_key, internal_token, loopback_only);
             if (!auth.authorized) {
                 return make_unauthorized_res();
             }
@@ -2680,7 +2687,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         };
     };
 
-    auto status_handler = [this, bind_host, port, loopback_only, status_model_id](
+    auto status_handler = [this, bind_host, http_raw, loopback_only, status_model_id](
                               const server_http_req &) -> server_http_res_ptr {
         mobiinfer::LocalApiStatusSnapshot snap;
         snap.ready = !impl->failed() && impl->server != nullptr && impl->worker.joinable();
@@ -2689,7 +2696,7 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         snap.http_external_active = impl->api_active_external_requests.load(std::memory_order_acquire);
         snap.bound_host = bind_host;
         const int active_port = impl->api_port.load(std::memory_order_acquire);
-        snap.bound_port = active_port > 0 ? active_port : port;
+        snap.bound_port = active_port > 0 ? active_port : http_raw->port;
         snap.lan_enabled = !loopback_only;
         snap.thinking = impl->thinking.load(std::memory_order_acquire);
         snap.model_id = status_model_id;
@@ -2710,7 +2717,11 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     http->get("/v1/status", wrap_handler(status_handler, /*require_auth=*/true));
     http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions));
     http->is_ready.store(true);
-    if (!http->start()) return 0;
+    if (!http->start()) {
+        impl->api_routes.reset();
+        impl->api_routes_owner = nullptr;
+        return 0;
+    }
 
     const int bound_port = http->port;
     impl->api_http = std::move(http);
@@ -2742,6 +2753,8 @@ std::string MoeRuntime::localApiInternalToken() const {
 void MoeRuntime::stopLocalApi() {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     if (!impl->api_http) {
+        impl->api_routes.reset();
+        impl->api_routes_owner = nullptr;
         impl->api_port.store(0, std::memory_order_release);
         impl->api_bind_host.clear();
         impl->api_key_active.clear();
@@ -2753,6 +2766,7 @@ void MoeRuntime::stopLocalApi() {
     if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
     impl->api_http.reset();
     impl->api_routes.reset();
+    impl->api_routes_owner = nullptr;
     impl->api_bind_host.clear();
     impl->api_key_active.clear();
     impl->api_port.store(0, std::memory_order_release);

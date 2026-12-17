@@ -123,24 +123,94 @@ inline bool is_loopback_host_header(const std::string & host_header) {
     return name == "127.0.0.1" || name == "localhost";
 }
 
+inline bool is_valid_ipv4_loopback(const std::string & ip) {
+    if (ip.empty()) {
+        return false;
+    }
+    int octets[4] = {};
+    int octet_idx = 0;
+    size_t pos = 0;
+    while (pos < ip.size()) {
+        if (octet_idx >= 4) {
+            return false;
+        }
+        size_t start = pos;
+        int val = 0;
+        while (pos < ip.size() && ip[pos] != '.') {
+            const unsigned char c = static_cast<unsigned char>(ip[pos]);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            val = val * 10 + (c - '0');
+            if (val > 255) {
+                return false;
+            }
+            ++pos;
+        }
+        const size_t digits = pos - start;
+        if (digits == 0 || digits > 3) {
+            return false;
+        }
+        // Reject leading zeros on multi-digit octets (e.g. "01") to prevent ambiguity.
+        if (digits > 1 && ip[start] == '0') {
+            return false;
+        }
+        octets[octet_idx++] = val;
+        if (pos < ip.size()) {
+            if (ip[pos] != '.' || pos + 1 >= ip.size()) {
+                return false;
+            }
+            ++pos;
+        }
+    }
+    return octet_idx == 4 && octets[0] == 127;
+}
+
+// Kernel-verified peer IP loopback check (fail-closed on empty/non-loopback):
+// accepts IPv4 loopback (127.0.0.0/8), IPv6 loopback (::1 / [::1]), and
+// IPv4-mapped IPv6 loopback (::ffff:127.0.0.0/8).
+inline bool is_loopback_remote_addr(const std::string & addr) {
+    if (addr.empty()) {
+        return false;
+    }
+    std::string s = to_lower_ascii(addr);
+    const auto first = s.find_first_not_of(" \t");
+    if (first == std::string::npos) {
+        return false;
+    }
+    const auto last = s.find_last_not_of(" \t");
+    s = s.substr(first, last - first + 1);
+    if (s == "::1" || s == "[::1]") {
+        return true;
+    }
+    static constexpr const char * kV4MappedPrefix = "::ffff:";
+    static constexpr size_t kV4MappedPrefixLen = 7;
+    if (s.size() > kV4MappedPrefixLen && s.compare(0, kV4MappedPrefixLen, kV4MappedPrefix) == 0) {
+        return is_valid_ipv4_loopback(s.substr(kV4MappedPrefixLen));
+    }
+    return is_valid_ipv4_loopback(s);
+}
+
 // Fail-closed request auth & source classification:
-// - Per-runtime internal_token is ONLY accepted when Host is loopback (even if
-//   the listener is bound to 0.0.0.0 for LAN).
+// - Per-runtime internal_token is ONLY accepted when the kernel-verified peer
+//   IP (`remote_addr`) is loopback AND (loopback_only || Host is loopback).
 // - When user_api_key is configured, external requests must present user_api_key.
 // - When user_api_key is empty, external requests are permitted; loopback-only
-//   requests with X-MobiInfer-Client: app (or valid internal_token) classify as app.
+//   requests from a loopback peer with X-MobiInfer-Client: app classify as app.
 inline HttpRequestAuthVerdict classify_http_request_auth(
         const std::map<std::string, std::string> & headers,
+        const std::string & remote_addr,
         const std::string & user_api_key,
         const std::string & internal_token,
         bool loopback_only) {
     const std::string presented = extract_bearer_or_api_key(headers);
     const std::string host_header = find_header_ci(headers, "host");
+    const bool loopback_peer = is_loopback_remote_addr(remote_addr);
     const bool loopback_host = is_loopback_host_header(host_header);
 
     const bool matches_internal = !internal_token.empty() && constant_time_equals(presented, internal_token);
     if (matches_internal) {
-        if (!loopback_only && !loopback_host) {
+        if (!loopback_peer || (!loopback_only && !loopback_host)) {
             return {false, false};
         }
         return {true, true};
@@ -152,7 +222,7 @@ inline HttpRequestAuthVerdict classify_http_request_auth(
     }
 
     const bool client_app = to_lower_ascii(find_header_ci(headers, "x-mobiinfer-client")) == "app";
-    return {true, loopback_only && client_app};
+    return {true, loopback_only && loopback_peer && client_app};
 }
 
 inline std::string build_local_api_status_json(const LocalApiStatusSnapshot & snap) {

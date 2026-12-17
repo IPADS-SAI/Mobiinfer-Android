@@ -2662,38 +2662,50 @@ class LlamaEngine private constructor(
         key: String = activeLocalApiKey,
     ): Int =
         withContext(llamaDispatcher) {
-            if (!isValidLocalApiPort(port)) return@withContext LOCAL_API_ERR_INVALID_PORT
-            if (!nativeLoaded || _nativeCallTimedOut || !isReady) return@withContext 0
-            if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
-                return@withContext LOCAL_API_ERR_UNSUPPORTED
-            }
-            val trimmedKey = key.trim()
-            val bindHost = localApiBindHost(lanEnabled)
-            val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
-            if (boundPort > 0) {
-                activeLocalApiKey = trimmedKey
-                publishLocalApiRunningState(boundPort, bindHost)
-                RuntimeLogBuffer.log(
-                    "local-api",
-                    "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
-                )
-            } else {
-                resetLocalApiState(stopService = true)
-                RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$port (code=$boundPort)")
-            }
-            boundPort
+            rebindLocalApiOnDispatcher(lanEnabled = lanEnabled, port = port, key = key)
         }
 
-    suspend fun restartLocalApiForLanChange(lanEnabled: Boolean): Int {
-        val currentPort = withContext(llamaDispatcher) {
-            if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
+    private fun rebindLocalApiOnDispatcher(
+        lanEnabled: Boolean,
+        port: Int,
+        key: String,
+    ): Int {
+        if (!isValidLocalApiPort(port)) return LOCAL_API_ERR_INVALID_PORT
+        if (!nativeLoaded || _nativeCallTimedOut || !isReady) return 0
+        if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
+            return LOCAL_API_ERR_UNSUPPORTED
         }
-        if (currentPort <= 0) {
-            withContext(llamaDispatcher) { resetLocalApiState(stopService = true) }
-            return 0
+        val trimmedKey = key.trim()
+        val bindHost = localApiBindHost(lanEnabled)
+        val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
+        if (boundPort > 0) {
+            activeLocalApiKey = trimmedKey
+            publishLocalApiRunningState(boundPort, bindHost)
+            RuntimeLogBuffer.log(
+                "local-api",
+                "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+            )
+        } else {
+            resetLocalApiState(stopService = true)
+            RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$port (code=$boundPort)")
         }
-        return rebindLocalApi(lanEnabled = lanEnabled, port = currentPort, key = activeLocalApiKey)
+        return boundPort
     }
+
+    suspend fun restartLocalApiForLanChange(lanEnabled: Boolean): Int =
+        withContext(llamaDispatcher) {
+            if (!nativeLoaded || _nativeCallTimedOut) return@withContext 0
+            val currentPort = localApiPortNative()
+            if (currentPort <= 0) {
+                resetLocalApiState(stopService = true)
+                return@withContext 0
+            }
+            rebindLocalApiOnDispatcher(
+                lanEnabled = lanEnabled,
+                port = currentPort,
+                key = activeLocalApiKey,
+            )
+        }
 
     suspend fun localApiInternalToken(): String = withContext(llamaDispatcher) {
         if (!nativeLoaded || _nativeCallTimedOut) "" else localApiInternalTokenNative()

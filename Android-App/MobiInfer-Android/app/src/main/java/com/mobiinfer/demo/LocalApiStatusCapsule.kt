@@ -43,6 +43,7 @@ internal class LocalApiStatusCapsule(
         currentInfo = info
         val uiState = buildUiState(info)
         if (!uiState.visible) {
+            dismissDialogs()
             container.visibility = View.GONE
             stopping = false
             return
