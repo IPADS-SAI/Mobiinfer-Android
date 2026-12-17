@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-config.h"
 #include "llama-memory.h"
 #include "llama-qwen4-kv-streamer.h"
 
@@ -319,6 +320,7 @@ public:
 private:
     const llama_model & model;
     const llama_hparams & hparams;
+    llama_kv_runtime_config kv_cfg;
 
     struct kv_layer {
         // layer index in the model
