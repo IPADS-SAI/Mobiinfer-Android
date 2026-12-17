@@ -1239,6 +1239,7 @@ static void name(const htp_thread_t * th, unsigned int nth, unsigned int ith, vo
 
 QUANTIZE_IMPL(quantize_f32_q8_0_tiled,     "quantize-f32-q8_0_tiled",     quantize_f32_q8_0_tiled_kernel,     htp_mm_q8_0_tiled_row_size(ne0))
 QUANTIZE_IMPL(quantize_f32_q8_1_tiled,     "quantize-f32-q8_1_tiled",     quantize_f32_q8_1_tiled_kernel,     htp_mm_q8_1_tiled_row_size(ne0))
+QUANTIZE_IMPL(quantize_f32_q8_compact_tiled, "quantize-f32-q8_compact_tiled", quantize_f32_q8_compact_tiled_kernel, htp_mm_q8_compact_b128_row_size(ne0))
 QUANTIZE_IMPL(quantize_f32_q8_1_s16_tiled, "quantize-f32-q8_1_s16_tiled", quantize_f32_q8_1_s16_tiled_kernel, htp_mm_q8_1_s16_compact_row_size(ne0))
 QUANTIZE_IMPL(quantize_f32_f16_tiled,      "quantize-f32-f16_tiled",      quantize_f32_f16_tiled_kernel,      htp_mm_f16_tiled_row_size(ne0))
 QUANTIZE_IMPL(quantize_f16_f16_tiled,      "quantize-f16-f16_tiled",      quantize_f16_f16_tiled_kernel,      htp_mm_f16_tiled_row_size(ne0))
@@ -1295,6 +1296,34 @@ static void quantize_f32_q8_1_tiled_block(const htp_thread_t * th, unsigned int 
         mmctx->quant_ib_last[ith],
         mmctx->vtcm_act_raw_stride,
         htp_mm_q8_1_tiled_row_size(src->ne[0]),
+        mmctx->quant_r[ith],
+        mmctx->quant_c[ith]
+    );
+
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, mmctx->quant_ib_first[ith]);
+}
+
+static void quantize_f32_q8_compact_tiled_block(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    struct htp_mm_context * mmctx = data;
+    if (mmctx->quant_ib_first[ith] >= mmctx->quant_ib_last[ith]) {
+        return;
+    }
+    struct htp_ops_context * octx = mmctx->octx;
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, mmctx->quant_ib_first[ith]);
+
+    const struct htp_tensor * src = mmctx->act;
+
+    quantize_f32_q8_compact_tiled_block_kernel(
+        (const float *) mmctx->vtcm_act_raw,
+        mmctx->vtcm_act,
+        NULL,
+        src->ne[0],
+        mmctx->quant_ib_first[ith],
+        mmctx->quant_ib_last[ith],
+        mmctx->vtcm_act_raw_stride,
+        htp_mm_q8_compact_b128_row_size(src->ne[0]),
         mmctx->quant_r[ith],
         mmctx->quant_c[ith]
     );
@@ -1386,13 +1415,16 @@ static void quantize_f16_f16_tiled_block(const htp_thread_t * th, unsigned int n
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_A_QUANT, mmctx->quant_ib_first[ith]);
 }
 
-// q8_1 for weight types with offsets (q8_1_s16 for Q2_K), f16_tiled for F16, otherwise q8_0
+// q8_compact for Q4_0/Q4_1/Q4_K/Q5_K/Q6_K, q8_1_s16 for Q2_K, f16_tiled for F16, otherwise legacy q8_1/q8_0
 static inline work_queue_func_t htp_mm_act_quant_row_func(int weight_type, int act_type) {
     if (weight_type == HTP_TYPE_F16) {
         return (act_type == HTP_TYPE_F16) ? quantize_f16_f16_tiled : quantize_f32_f16_tiled;
     }
     if (weight_type == HTP_TYPE_Q2_K) {
         return quantize_f32_q8_1_s16_tiled;
+    }
+    if (htp_mm_weight_uses_compact_q8(weight_type)) {
+        return quantize_f32_q8_compact_tiled;
     }
     return htp_mm_weight_has_offset(weight_type) ? quantize_f32_q8_1_tiled : quantize_f32_q8_0_tiled;
 }
@@ -1403,6 +1435,9 @@ static inline work_queue_func_t htp_mm_act_quant_block_func(int weight_type, int
     }
     if (weight_type == HTP_TYPE_Q2_K) {
         return quantize_f32_q8_1_s16_tiled_block;
+    }
+    if (htp_mm_weight_uses_compact_q8(weight_type)) {
+        return quantize_f32_q8_compact_tiled_block;
     }
     return htp_mm_weight_has_offset(weight_type) ? quantize_f32_q8_1_tiled_block : quantize_f32_q8_0_tiled_block;
 }
@@ -1721,6 +1756,8 @@ static void hvx_mm_swiglu_quant_row_task(const htp_thread_t * th, unsigned int n
             quantize_row_f32_f16_tiled((const float *) g_buf, dst_row, ne10);
         } else if (wtype == HTP_TYPE_Q2_K) {
             quantize_row_f32_q8_1_s16_tiled((float *) g_buf, dst_row, ne10);
+        } else if (htp_mm_weight_uses_compact_q8(wtype)) {
+            quantize_row_f32_q8_compact_tiled((float *) g_buf, dst_row, ne10);
         } else if (htp_mm_weight_has_offset(wtype)) {
             quantize_row_f32_q8_1_tiled((float *) g_buf, dst_row, ne10);
         } else {
@@ -3054,13 +3091,17 @@ static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
     }
 }
 
-// For Q2_K, tiled_vec_dot_q2_k_* reads compact struct htp_q8_1_s16_sb256 via scalar memd/memw
-// into vrmpy(Vub, Rb) / vdmpy(Vh, Rh). VTCM is uncached for scalar loads (~30 cyc/load),
-// whereas ctx->q2k_act_cache lives in L1D+L2-cached memory so <=32 KiB activations hit L1D at 1 cyc.
-// hex_l2flush evicts any stale clean L1D lines before HVX writes fresh super-blocks to L2.
+// For Q2_K and compact-Q8 types (Q4_0, Q4_1/Q4_K, Q5_K, Q6_K), tiled_vec_dot_* reads compact
+// activation structs via scalar memd/memw/memuh into vrmpy(Vub, Rb). VTCM is uncached for scalar
+// loads (~30 cyc/load), whereas ctx->q2k_act_cache lives in L1D+L2-cached memory so <=32 KiB
+// activations hit L1D at 1 cyc. hex_l2flush evicts any stale clean L1D lines before HVX writes.
+static inline bool htp_mm_weight_uses_l1d_act_cache(uint32_t wtype) {
+    return wtype == HTP_TYPE_Q2_K || htp_mm_weight_uses_compact_q8((int) wtype);
+}
+
 static inline uint8_t * htp_mm_select_q2k_act_buf(
         struct htp_context * ctx, uint32_t wtype, uint8_t * vtcm_fallback, size_t act_bytes) {
-    if (wtype == HTP_TYPE_Q2_K && ctx && ctx->q2k_act_cache &&
+    if (htp_mm_weight_uses_l1d_act_cache(wtype) && ctx && ctx->q2k_act_cache &&
         act_bytes > 0u && act_bytes <= ctx->q2k_act_cache_size) {
         hex_l2flush(ctx->q2k_act_cache, act_bytes);
         return ctx->q2k_act_cache;
@@ -3084,7 +3125,7 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->vec_dot_32x1   = tiled_vec_dot_q4_0_32x1;
             mmctx->vec_dot_32x2   = tiled_vec_dot_q4_0_32x2;
             mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q4_0_32x4 : NULL;
-            mmctx->use_32x4_for_3 = false;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
@@ -3109,10 +3150,11 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
             mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_Q6_K:
-            mmctx->type         = "q6_k_tiled-f32";
-            mmctx->vec_dot_32x1 = tiled_vec_dot_q6_k_32x1;
-            mmctx->vec_dot_32x2 = tiled_vec_dot_q6_k_32x2;
-            mmctx->vec_dot_32x4 = enable_32x4 ? tiled_vec_dot_q6_k_32x4 : NULL;
+            mmctx->type           = "q6_k_tiled-f32";
+            mmctx->vec_dot_32x1   = tiled_vec_dot_q6_k_32x1;
+            mmctx->vec_dot_32x2   = tiled_vec_dot_q6_k_32x2;
+            mmctx->vec_dot_32x4   = enable_32x4 ? tiled_vec_dot_q6_k_32x4 : NULL;
+            mmctx->use_32x4_for_3 = enable_32x4;
             return 0;
         case HTP_TYPE_Q3_K:
             mmctx->type         = "q3_k_tiled-f32";
@@ -3557,7 +3599,9 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
 
     uint8_t * const base = (uint8_t *) octx->ctx->vtcm_base;
     mmctx->vtcm_src0_stride = src0_row_size_padded;
-    mmctx->vtcm_act_stride  = (src0->type == HTP_TYPE_Q2_K) ? htp_mm_q8_1_s16_compact_row_size(ne10) : act_row_size;
+    mmctx->vtcm_act_stride  = (src0->type == HTP_TYPE_Q2_K)
+        ? htp_mm_q8_1_s16_compact_row_size(ne10)
+        : (htp_mm_weight_uses_compact_q8(src0->type) ? htp_mm_q8_compact_b128_row_size(ne10) : act_row_size);
     mmctx->vtcm_act      = htp_mm_select_q2k_act_buf(
         octx->ctx, src0->type, VTCM_LAYOUT_PTR(uint8_t, base, L.off_act),
         htp_mm_hvx_q2k_act_bytes(m_layout_rows, mmctx->vtcm_act_stride));
@@ -3586,7 +3630,7 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
             mmctx->cur_m_rows  = cur_m_rows;
 
             if (need_quant) {
-                if (src0->type == HTP_TYPE_Q2_K && m_start > 0 && mmctx->vtcm_act == octx->ctx->q2k_act_cache) {
+                if (htp_mm_weight_uses_l1d_act_cache(src0->type) && m_start > 0 && mmctx->vtcm_act == octx->ctx->q2k_act_cache) {
                     hex_l2flush(mmctx->vtcm_act, htp_mm_hvx_q2k_act_bytes(cur_m_rows, mmctx->vtcm_act_stride));
                 }
                 hvx_mm_transfer_act_dma(octx, kparams, act, mmctx->vtcm_act_raw, mmctx->vtcm_act_raw_stride, m_start, cur_m_rows);
@@ -8185,31 +8229,26 @@ static __attribute__((noinline, aligned(64))) void hmx_hc_pre_sp_epilogue_odd_ro
         const uint32_t c0 = tp * 2u;
 
         const HVX_Vector * t0 = base_out + c0 * tile_vstride;
-        HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(t0[0u * tile_vstride], one);
-        HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(t0[1u * tile_vstride], one);
-        HVX_VectorPair vp2 = Q6_Wqf32_vmpy_VhfVhf(t0[2u * tile_vstride], one);
-        HVX_VectorPair vp3 = Q6_Wqf32_vmpy_VhfVhf(t0[3u * tile_vstride], one);
+        HVX_Vector g0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(t0[0u * tile_vstride], one)));
+        HVX_Vector g1 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(t0[1u * tile_vstride], one)));
+        HVX_Vector g2 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(t0[2u * tile_vstride], one)));
+        HVX_Vector g3 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(t0[3u * tile_vstride], one)));
         HVX_Vector s0, s1, s2, s3;
-        hmx_hc_pre_sigmoid_x4(
-            Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp0)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp1)),
-            Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp2)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp3)),
-            &s0, &s1, &s2, &s3);
+        hmx_hc_pre_sigmoid_x4(g0, g1, g2, g3, &s0, &s1, &s2, &s3);
 #if __HVX_ARCH__ >= 81
         HVX_Vector acc0 = Q6_Vqf32_vmpy_VsfVsf(vx0_s0[c0 + 0u], s0);
         HVX_Vector acc1 = Q6_Vqf32_vmpy_VsfVsf(vx0_s0[c0 + 1u], s1);
         HVX_Vector acc2 = Q6_Vqf32_vmpy_VsfVsf(vx0_s0[c0 + 2u], s2);
         HVX_Vector acc3 = Q6_Vqf32_vmpy_VsfVsf(vx0_s0[c0 + 3u], s3);
 
+        #pragma clang loop unroll(disable)
         for (uint32_t s = 1u; s < 4u; ++s) {
             const HVX_Vector * ts = base_out + (s * 64u + c0) * tile_vstride;
-            vp0 = Q6_Wqf32_vmpy_VhfVhf(ts[0u * tile_vstride], one);
-            vp1 = Q6_Wqf32_vmpy_VhfVhf(ts[1u * tile_vstride], one);
-            vp2 = Q6_Wqf32_vmpy_VhfVhf(ts[2u * tile_vstride], one);
-            vp3 = Q6_Wqf32_vmpy_VhfVhf(ts[3u * tile_vstride], one);
-            hmx_hc_pre_sigmoid_x4(
-                Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp0)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp1)),
-                Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp2)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp3)),
-                &s0, &s1, &s2, &s3);
+            g0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[0u * tile_vstride], one)));
+            g1 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[1u * tile_vstride], one)));
+            g2 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[2u * tile_vstride], one)));
+            g3 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[3u * tile_vstride], one)));
+            hmx_hc_pre_sigmoid_x4(g0, g1, g2, g3, &s0, &s1, &s2, &s3);
             const HVX_Vector * vx0_s = vx0_s0 + s * 64u;
             acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(acc0, Q6_Vqf32_vmpy_VsfVsf(vx0_s[c0 + 0u], s0));
             acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(acc1, Q6_Vqf32_vmpy_VsfVsf(vx0_s[c0 + 1u], s1));
@@ -8227,16 +8266,14 @@ static __attribute__((noinline, aligned(64))) void hmx_hc_pre_sp_epilogue_odd_ro
         HVX_Vector acc2 = hvx_vec_mul_f32_f32(vx0_s0[c0 + 2u], s2);
         HVX_Vector acc3 = hvx_vec_mul_f32_f32(vx0_s0[c0 + 3u], s3);
 
+        #pragma clang loop unroll(disable)
         for (uint32_t s = 1u; s < 4u; ++s) {
             const HVX_Vector * ts = base_out + (s * 64u + c0) * tile_vstride;
-            vp0 = Q6_Wqf32_vmpy_VhfVhf(ts[0u * tile_vstride], one);
-            vp1 = Q6_Wqf32_vmpy_VhfVhf(ts[1u * tile_vstride], one);
-            vp2 = Q6_Wqf32_vmpy_VhfVhf(ts[2u * tile_vstride], one);
-            vp3 = Q6_Wqf32_vmpy_VhfVhf(ts[3u * tile_vstride], one);
-            hmx_hc_pre_sigmoid_x4(
-                Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp0)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp1)),
-                Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp2)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp3)),
-                &s0, &s1, &s2, &s3);
+            g0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[0u * tile_vstride], one)));
+            g1 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[1u * tile_vstride], one)));
+            g2 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[2u * tile_vstride], one)));
+            g3 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(ts[3u * tile_vstride], one)));
+            hmx_hc_pre_sigmoid_x4(g0, g1, g2, g3, &s0, &s1, &s2, &s3);
             const HVX_Vector * vx0_s = vx0_s0 + s * 64u;
             acc0 = hvx_vec_add_f32_f32(acc0, hvx_vec_mul_f32_f32(vx0_s[c0 + 0u], s0));
             acc1 = hvx_vec_add_f32_f32(acc1, hvx_vec_mul_f32_f32(vx0_s[c0 + 1u], s1));
@@ -9022,7 +9059,9 @@ static int hvx_mm_2d_hc_pre_f32(struct htp_ops_context * octx, const struct htp_
     }
 
     uint8_t * const base = (uint8_t *) ctx->vtcm_base;
-    mmctx->vtcm_act_stride     = (src0->type == HTP_TYPE_Q2_K) ? htp_mm_q8_1_s16_compact_row_size(256u) : kparams->act_row_size;
+    mmctx->vtcm_act_stride     = (src0->type == HTP_TYPE_Q2_K)
+        ? htp_mm_q8_1_s16_compact_row_size(256u)
+        : (htp_mm_weight_uses_compact_q8(src0->type) ? htp_mm_q8_compact_b128_row_size(256u) : kparams->act_row_size);
     mmctx->vtcm_act            = htp_mm_select_q2k_act_buf(
         ctx, src0->type, base + L.off_act, htp_mm_hvx_q2k_act_bytes(m, mmctx->vtcm_act_stride));
     mmctx->vtcm_act_raw_stride = htp_mm_act_raw_row_size(256u);
