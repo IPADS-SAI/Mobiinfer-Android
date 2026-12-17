@@ -290,7 +290,7 @@ class ModelManagerActivity : AppCompatActivity() {
         )
 
         localApiConfigDialog?.dismiss()
-        localApiConfigDialog = AlertDialog.Builder(this)
+        val pickerDialog = AlertDialog.Builder(this)
             .setTitle(R.string.local_api_copy_config_title)
             .setItems(presets.map { it.second }.toTypedArray()) { dialog, which ->
                 dialog.dismiss()
@@ -302,7 +302,12 @@ class ModelManagerActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton(R.string.cancel, null)
-            .show()
+            .create()
+        pickerDialog.setOnDismissListener {
+            if (localApiConfigDialog === pickerDialog) localApiConfigDialog = null
+        }
+        localApiConfigDialog = pickerDialog
+        pickerDialog.show()
     }
 
     private fun showLocalApiKeyIncludeDialog(
@@ -312,7 +317,7 @@ class ModelManagerActivity : AppCompatActivity() {
     ) {
         if (isDestroyed || isFinishing) return
         localApiConfigDialog?.dismiss()
-        localApiConfigDialog = AlertDialog.Builder(this)
+        val confirmDialog = AlertDialog.Builder(this)
             .setTitle(R.string.local_api_copy_key_confirm_title)
             .setMessage(R.string.local_api_copy_key_confirm_message)
             .setPositiveButton(R.string.local_api_copy_with_placeholder) { _, _ ->
@@ -322,7 +327,12 @@ class ModelManagerActivity : AppCompatActivity() {
                 copyLocalApiSnippet(preset, presetLabel, baseUrl, includeRealApiKey = true)
             }
             .setNegativeButton(R.string.cancel, null)
-            .show()
+            .create()
+        confirmDialog.setOnDismissListener {
+            if (localApiConfigDialog === confirmDialog) localApiConfigDialog = null
+        }
+        localApiConfigDialog = confirmDialog
+        confirmDialog.show()
     }
 
     private fun copyLocalApiSnippet(
@@ -332,7 +342,7 @@ class ModelManagerActivity : AppCompatActivity() {
         includeRealApiKey: Boolean,
     ) {
         if (isDestroyed || isFinishing) return
-        val model = LlamaEngine.getSelectedModel(this)
+        val model = LlamaEngine.resolveLoadedOrSelectedModel(this)
         val modelId = LlamaEngine.loadedModelId ?: model.id
         val authEnabled = engine.hasActiveLocalApiKey()
         val apiKey = if (includeRealApiKey && authEnabled) engine.activeLocalApiKey() else null

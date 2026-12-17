@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import java.util.Locale
+
 /**
  * Pure-Kotlin generator for ready-to-paste coding-agent configuration snippets
  * targeting MobiInfer's embedded OpenAI-compatible Local API server.
@@ -150,7 +152,7 @@ object LocalApiSnippetBuilder {
                 '\t' -> out.append("\\t")
                 else -> {
                     if (ch.code < 0x20) {
-                        out.append("\\u%04x".format(ch.code))
+                        out.append("\\u%04x".format(Locale.ROOT, ch.code))
                     } else {
                         out.append(ch)
                     }
@@ -169,8 +171,13 @@ object LocalApiSnippetBuilder {
     internal fun shellSingleQuote(raw: String): String =
         "'" + raw.replace("'", "'\"'\"'") + "'"
 
+    private fun sanitizeHeaderSafe(raw: String): String =
+        raw.replace("\r", "").replace("\n", "").trim()
+
     private fun normalizeBaseUrl(raw: String): String =
-        raw.trim().trimEnd('/').ifEmpty { LocalNetworkAddress.formatLoopbackEndpoint(ModelPrefsStore.DEFAULT_LOCAL_API_PORT) }
+        sanitizeHeaderSafe(raw).trimEnd('/').ifEmpty {
+            LocalNetworkAddress.formatLoopbackEndpoint(ModelPrefsStore.DEFAULT_LOCAL_API_PORT)
+        }
 
     private fun normalizeModelId(raw: String): String =
         raw.trim().ifEmpty { "mobiinfer-model" }
@@ -183,9 +190,9 @@ object LocalApiSnippetBuilder {
         }
 
     private fun resolveApiKeyWhenAuthEnabled(spec: ConfigSpec): String {
-        val trimmed = spec.apiKey?.trim().orEmpty()
-        return if (spec.includeRealApiKey && trimmed.isNotEmpty()) {
-            trimmed
+        val cleaned = sanitizeHeaderSafe(spec.apiKey.orEmpty())
+        return if (spec.includeRealApiKey && cleaned.isNotEmpty()) {
+            cleaned
         } else {
             PLACEHOLDER_API_KEY
         }

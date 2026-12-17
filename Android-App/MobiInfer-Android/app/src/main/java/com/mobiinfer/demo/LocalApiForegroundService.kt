@@ -49,6 +49,7 @@ class LocalApiForegroundService : Service() {
     private var mdnsActivePort = 0
     private var mdnsActiveModelId = ""
     private var stoppingFromAction = false
+    private var pendingStopStartId = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,7 +61,7 @@ class LocalApiForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (parseAction(intent?.action)) {
             ServiceAction.STOP -> {
-                handleStopAction()
+                handleStopAction(startId)
                 return START_NOT_STICKY
             }
             ServiceAction.START -> {
@@ -69,7 +70,7 @@ class LocalApiForegroundService : Service() {
                     Log.w(TAG, "Ignoring Local API start with invalid port=$port")
                     releaseAllResources()
                     stopForegroundCompat()
-                    stopSelf()
+                    stopSelf(startId)
                     return START_NOT_STICKY
                 }
                 stoppingFromAction = false
@@ -91,7 +92,11 @@ class LocalApiForegroundService : Service() {
                 )
 
                 val notification = buildNotification(config)
-                startForegroundWithNotification(notification)
+                if (!startForegroundWithNotification(notification)) {
+                    releaseAllResources()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 acquireWakeLock()
                 if (config.lanEnabled) {
                     acquireWifiLock()
@@ -112,25 +117,50 @@ class LocalApiForegroundService : Service() {
         }
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(
+            TAG,
+            "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); releasing resources and stopping"
+        )
+        // Android 15+ enforces a 6-hour cap on dataSync foreground services and
+        // grants only a few seconds after onTimeout() before raising
+        // RemoteServiceException; tear down FGS state synchronously first.
+        releaseAllResources()
+        stopForegroundCompat()
+        stopSelf(startId)
+        LlamaEngine.getInstanceOrNull()?.let { engine ->
+            CoroutineScope(Dispatchers.IO).launch(NonCancellable) {
+                try {
+                    engine.stopLocalApi()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to stop Local API on FGS timeout: ${e.message}")
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         releaseAllResources()
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
     }
 
-    private fun handleStopAction() {
+    private fun handleStopAction(startId: Int) {
+        pendingStopStartId = startId
         if (stoppingFromAction) return
         stoppingFromAction = true
-        Log.i(TAG, "Stop requested from Local API notification")
+        Log.i(TAG, "Stop requested from Local API notification (startId=$startId)")
         releaseAllResources()
         stopForegroundCompat()
         scope.launch(NonCancellable) {
             try {
-                LlamaEngine.getInstance(applicationContext).stopLocalApi()
+                LlamaEngine.getInstanceOrNull()?.stopLocalApi()
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to stop Local API from notification: ${e.message}")
             } finally {
-                stopSelf()
+                val latestStopId = pendingStopStartId
+                stoppingFromAction = false
+                stopSelf(latestStopId)
             }
         }
     }
@@ -141,8 +171,8 @@ class LocalApiForegroundService : Service() {
         releaseWakeLock()
     }
 
-    private fun startForegroundWithNotification(notification: Notification) {
-        try {
+    private fun startForegroundWithNotification(notification: Notification): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -152,10 +182,12 @@ class LocalApiForegroundService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (e: Exception) {
             // Android 12+ may throw ForegroundServiceStartNotAllowedException if
             // background-restricted; never crash the serving process.
             Log.w(TAG, "startForeground failed for Local API: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 
@@ -424,7 +456,8 @@ class LocalApiForegroundService : Service() {
         internal const val WIFI_LOCK_TAG = "MobiInfer:LocalApiWifiLock"
         internal const val MDNS_SERVICE_TYPE = "_openai._tcp."
         internal const val MDNS_SERVICE_NAME = "MobiInfer"
-        private const val WAKE_LOCK_TIMEOUT_MS = 12L * 60 * 60 * 1000L
+        // Aligned with Android 15+ dataSync foreground service 6-hour cap.
+        internal const val WAKE_LOCK_TIMEOUT_MS = 6L * 60 * 60 * 1000L
 
         internal fun parseAction(action: String?): ServiceAction = when (action) {
             null, ACTION_START -> ServiceAction.START

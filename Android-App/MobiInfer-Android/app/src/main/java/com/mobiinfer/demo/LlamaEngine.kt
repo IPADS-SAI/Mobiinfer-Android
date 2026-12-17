@@ -286,6 +286,23 @@ class LlamaEngine private constructor(
                 LlamaEngine(appContext, nativeLibDir).also { instance = it }
             }
 
+        /** Returns the live [LlamaEngine] singleton if already initialized, without triggering cold init. */
+        fun getInstanceOrNull(): LlamaEngine? = synchronized(this) { instance }
+
+        /**
+         * Resolves the currently loaded model (including retired weights) if one is
+         * active in native memory, falling back to the user's selected model.
+         */
+        fun resolveLoadedOrSelectedModel(context: Context): ModelInfo {
+            val id = loadedModelId
+            if (!id.isNullOrBlank()) {
+                val resolved = ModelInfo.findModelFor(id, getActiveBackend(), includeRetired = true)
+                    ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
+                if (resolved != null) return resolved
+            }
+            return getSelectedModel(context)
+        }
+
         fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
         fun setSelectedModel(context: Context, modelId: String) = ModelPrefsStore.setSelectedModel(context, modelId)
         fun applyDefaultModelIfNeeded(context: Context) = ModelPrefsStore.applyDefaultModelIfNeeded(
@@ -2616,7 +2633,7 @@ class LlamaEngine private constructor(
         } else {
             LocalNetworkAddress.formatLoopbackEndpoint(port)
         }
-        val model = getSelectedModel(context)
+        val model = resolveLoadedOrSelectedModel(context)
         val modelId = loadedModelId ?: model.id
         LocalApiForegroundService.start(
             context = context,

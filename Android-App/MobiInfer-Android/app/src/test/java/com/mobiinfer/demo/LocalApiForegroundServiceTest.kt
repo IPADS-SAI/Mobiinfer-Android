@@ -117,4 +117,17 @@ class LocalApiForegroundServiceTest {
         assertEquals("false", foundService!!.getAttributeNS(androidNs, "exported"))
         assertEquals("dataSync", foundService.getAttributeNS(androidNs, "foregroundServiceType"))
     }
+
+    @Test
+    fun overridesAndroid15OnTimeoutAndAlignsWakeLockToSixHourCap() {
+        val method = LocalApiForegroundService::class.java.getDeclaredMethod(
+            "onTimeout",
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        )
+        assertEquals(LocalApiForegroundService::class.java, method.declaringClass)
+        assertEquals(6L * 60 * 60 * 1000L, LocalApiForegroundService.WAKE_LOCK_TIMEOUT_MS)
+        // Cold JVM test process has no initialized LlamaEngine; getInstanceOrNull must not cold-init.
+        assertEquals(null, LlamaEngine.getInstanceOrNull())
+    }
 }

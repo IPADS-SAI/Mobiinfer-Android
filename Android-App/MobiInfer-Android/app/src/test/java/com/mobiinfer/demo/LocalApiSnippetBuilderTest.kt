@@ -251,4 +251,31 @@ class LocalApiSnippetBuilderTest {
         // Single quote inside modelId is escaped using POSIX '\'' idiom; payload stays inside single quotes.
         assertTrue(curl.contains("'\"'\"'\$(whoami)`id`"))
     }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun stripsCrLfFromBaseUrlAndApiKeyAndEscapesControlCharsInJson() {
+        val rawToken = listOf("tok1", "X-Injected: yes").joinToString("\r\n")
+        val spec = LocalApiSnippetBuilder.ConfigSpec(
+            baseUrl = "http://192.0.2.10:8080/v1\r\nX-Bad: 1",
+            modelId = "m1",
+            modelDisplayName = "Model\u0007Bell",
+            supportsThinking = false,
+            contextLimit = 8192,
+            authEnabled = true,
+            apiKey = rawToken,
+            includeRealApiKey = true,
+        )
+
+        val curl = LocalApiSnippetBuilder.buildCurlCommand(spec)
+        assertFalse(curl.contains("\r"))
+        assertTrue(curl.contains("'Authorization: Bearer tok1X-Injected: yes'"))
+        assertTrue(curl.contains("POST 'http://192.0.2.10:8080/v1X-Bad: 1/chat/completions'"))
+
+        val json = LocalApiSnippetBuilder.buildOpenCodeJson(spec)
+        assertTrue(json.contains("\\u0007"))
+        val parsed = parseJsonObject(json)
+        val modelObj = (((parsed["provider"] as Map<String, Any?>)["mobiinfer"] as Map<String, Any?>)["models"] as Map<String, Any?>)["m1"] as Map<String, Any?>
+        assertEquals("Model\u0007Bell", modelObj["name"])
+    }
 }
