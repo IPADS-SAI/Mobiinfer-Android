@@ -22,7 +22,7 @@ data class ModelRowUi(
 )
 
 class ModelAdapter(
-    private val models: List<ModelInfo>,
+    models: List<ModelInfo>,
     private val selectedModelId: String,
     private val onModelSelected: (ModelInfo) -> Unit,
     private val onDownload: (ModelInfo) -> Unit,
@@ -31,6 +31,7 @@ class ModelAdapter(
     private val onDelete: (ModelInfo) -> Unit
 ) : RecyclerView.Adapter<ModelAdapter.ViewHolder>() {
 
+    private var models: List<ModelInfo> = models
     private var currentSelectedId = selectedModelId
     private val states = mutableMapOf<String, ModelRowUi>()
     private var progressHolder: ViewHolder? = null
@@ -80,65 +81,83 @@ class ModelAdapter(
             holder.tvSize.visibility = View.GONE
         }
 
-        val showProgress = ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED
+        val showProgress = !model.retired &&
+            (ui.state == ModelRowState.DOWNLOADING || ui.state == ModelRowState.PAUSED)
         holder.progress.visibility = if (showProgress) View.VISIBLE else View.GONE
         if (showProgress) {
             holder.progress.isIndeterminate = false
             holder.progress.setProgressCompat((ui.fraction * 100f).toInt().coerceIn(0, 100), false)
         }
 
-        when (ui.state) {
-            ModelRowState.NOT_DOWNLOADED -> {
-                holder.tvState.visibility = View.GONE
-                holder.btnDownload.setText(R.string.model_download_confirm)
-                holder.btnDownload.visibility = View.VISIBLE
-                holder.btnPause.visibility = View.GONE
-                holder.btnResume.visibility = View.GONE
-                holder.btnDelete.visibility = View.GONE
+        if (model.retired) {
+            holder.tvState.visibility = View.VISIBLE
+            holder.tvState.text = if (ui.state == ModelRowState.READY) {
+                ctx.getString(R.string.model_retired_ready_state)
+            } else {
+                ctx.getString(R.string.model_retired_incomplete_state)
             }
-            ModelRowState.DOWNLOADING -> {
-                holder.tvState.visibility = View.VISIBLE
-                holder.tvState.text = ui.message ?: ctx.getString(R.string.status_downloading)
-                holder.btnDownload.visibility = View.GONE
-                holder.btnPause.visibility = View.VISIBLE
-                holder.btnResume.visibility = View.GONE
-                holder.btnDelete.visibility = View.GONE
-            }
-            ModelRowState.PAUSED -> {
-                holder.tvState.visibility = View.VISIBLE
-                holder.tvState.text = ui.message ?: ctx.getString(
-                    R.string.model_paused_progress,
-                    (ui.fraction * 100f).toInt().coerceIn(0, 100)
-                )
-                holder.btnDownload.visibility = View.GONE
-                holder.btnPause.visibility = View.GONE
-                holder.btnResume.visibility = View.VISIBLE
-                holder.btnDelete.visibility = View.VISIBLE
-            }
-            ModelRowState.READY -> {
-                holder.tvState.visibility = View.VISIBLE
-                holder.tvState.text = ctx.getString(R.string.model_ready_state)
-                holder.btnDownload.visibility = View.GONE
-                holder.btnPause.visibility = View.GONE
-                holder.btnResume.visibility = View.GONE
-                holder.btnDelete.visibility = View.VISIBLE
-            }
-            ModelRowState.UPDATE_AVAILABLE -> {
-                holder.tvState.visibility = View.VISIBLE
-                holder.tvState.text = ctx.getString(R.string.model_update_available_state)
-                holder.btnDownload.setText(R.string.model_update_confirm)
-                holder.btnDownload.visibility = View.VISIBLE
-                holder.btnPause.visibility = View.GONE
-                holder.btnResume.visibility = View.GONE
-                holder.btnDelete.visibility = View.VISIBLE
+            holder.btnDownload.visibility = View.GONE
+            holder.btnPause.visibility = View.GONE
+            holder.btnResume.visibility = View.GONE
+            holder.btnDelete.visibility = View.VISIBLE
+        } else {
+            when (ui.state) {
+                ModelRowState.NOT_DOWNLOADED -> {
+                    holder.tvState.visibility = View.GONE
+                    holder.btnDownload.setText(R.string.model_download_confirm)
+                    holder.btnDownload.visibility = View.VISIBLE
+                    holder.btnPause.visibility = View.GONE
+                    holder.btnResume.visibility = View.GONE
+                    holder.btnDelete.visibility = View.GONE
+                }
+                ModelRowState.DOWNLOADING -> {
+                    holder.tvState.visibility = View.VISIBLE
+                    holder.tvState.text = ui.message ?: ctx.getString(R.string.status_downloading)
+                    holder.btnDownload.visibility = View.GONE
+                    holder.btnPause.visibility = View.VISIBLE
+                    holder.btnResume.visibility = View.GONE
+                    holder.btnDelete.visibility = View.GONE
+                }
+                ModelRowState.PAUSED -> {
+                    holder.tvState.visibility = View.VISIBLE
+                    holder.tvState.text = ui.message ?: ctx.getString(
+                        R.string.model_paused_progress,
+                        (ui.fraction * 100f).toInt().coerceIn(0, 100)
+                    )
+                    holder.btnDownload.visibility = View.GONE
+                    holder.btnPause.visibility = View.GONE
+                    holder.btnResume.visibility = View.VISIBLE
+                    holder.btnDelete.visibility = View.VISIBLE
+                }
+                ModelRowState.READY -> {
+                    holder.tvState.visibility = View.VISIBLE
+                    holder.tvState.text = ctx.getString(R.string.model_ready_state)
+                    holder.btnDownload.visibility = View.GONE
+                    holder.btnPause.visibility = View.GONE
+                    holder.btnResume.visibility = View.GONE
+                    holder.btnDelete.visibility = View.VISIBLE
+                }
+                ModelRowState.UPDATE_AVAILABLE -> {
+                    holder.tvState.visibility = View.VISIBLE
+                    holder.tvState.text = ctx.getString(R.string.model_update_available_state)
+                    holder.btnDownload.setText(R.string.model_update_confirm)
+                    holder.btnDownload.visibility = View.VISIBLE
+                    holder.btnPause.visibility = View.GONE
+                    holder.btnResume.visibility = View.GONE
+                    holder.btnDelete.visibility = View.VISIBLE
+                }
             }
         }
 
-        if (ui.state == ModelRowState.DOWNLOADING && ui.message == null) {
+        if (!model.retired && ui.state == ModelRowState.DOWNLOADING && ui.message == null) {
             holder.tvState.text = ctx.getString(R.string.status_downloading)
         }
 
         holder.itemView.setOnClickListener {
+            if (model.retired && ui.state != ModelRowState.READY) {
+                onModelSelected(model)
+                return@setOnClickListener
+            }
             if (model.id != currentSelectedId) {
                 val oldIndex = models.indexOfFirst { it.id == currentSelectedId }
                 currentSelectedId = model.id
@@ -177,6 +196,20 @@ class ModelAdapter(
         states.putAll(newStates)
         notifyDataSetChanged()
     }
+
+    fun updateModelsAndStates(
+        newModels: List<ModelInfo>,
+        selectedId: String,
+        newStates: Map<String, ModelRowUi>
+    ) {
+        models = newModels
+        currentSelectedId = selectedId
+        states.clear()
+        states.putAll(newStates)
+        notifyDataSetChanged()
+    }
+
+    fun stateOf(modelId: String): ModelRowState? = states[modelId]?.state
 
     fun updateRow(modelId: String, ui: ModelRowUi) {
         states[modelId] = ui
