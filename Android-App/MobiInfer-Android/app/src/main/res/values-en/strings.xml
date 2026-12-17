@@ -555,4 +555,12 @@
     <string name="export_chat_label_video">Video attached</string>
     <string name="export_chat_label_generated_image">Generated image</string>
     <string name="export_chat_truncated_notice">... (Export truncated due to length limit)</string>
+
+    <!-- Diagnostic report export & multi-share -->
+    <string name="diagnostics_export">Export Diagnostics</string>
+    <string name="diagnostics_export_subject">MobiInfer Diagnostic Report</string>
+    <string name="diagnostics_export_chooser_title">Share Diagnostic Report</string>
+    <string name="diagnostics_copied_fallback_toast">Copied sanitized diagnostic report to clipboard</string>
+    <string name="diagnostics_export_failed_toast">Failed to export diagnostic report</string>
+    <string name="share_multiple_partial_toast">Imported the first attachment; %1$d additional item(s) skipped</string>
 </resources>

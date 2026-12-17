@@ -222,7 +222,7 @@ object BenchmarkRunner {
         }
     }
 
-    private fun resolveSpeculativeLabel(context: Context, model: ModelInfo): String? {
+    internal fun resolveSpeculativeLabel(context: Context, model: ModelInfo): String? {
         val draftName = model.draftFileName ?: return null
         val draftFile = File(ModelStorage.modelDirFor(context, model), draftName)
         if (!draftFile.isFile || draftFile.length() <= 0L) return null
@@ -248,7 +248,7 @@ object BenchmarkRunner {
         return listOfNotNull(procMb, pssMb).maxOrNull()
     }
 
-    private fun readThermalStatusLabel(context: Context): String? {
+    internal fun readThermalStatusLabel(context: Context): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return runSafe {
             val pm = context.getSystemService(PowerManager::class.java) ?: return@runSafe null

@@ -28,8 +28,10 @@ import java.util.Locale
 object ShareIntentParser {
 
     const val ACTION_SEND = "android.intent.action.SEND"
+    const val ACTION_SEND_MULTIPLE = "android.intent.action.SEND_MULTIPLE"
     const val FLAG_LAUNCHED_FROM_HISTORY = Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
     const val MAX_SHARED_TEXT_CHARS = 32_000
+    const val MAX_MULTI_SHARE_URIS = 16
     const val MAX_IMAGE_BYTES = 20L * 1024L * 1024L
     const val MAX_IMAGE_DIMENSION = 4096
     const val MAX_IMAGE_PIXELS = 16_777_216L // 4096 x 4096
@@ -67,12 +69,18 @@ object ShareIntentParser {
 
         data class Document(
             val uriString: String,
-            val mimeType: String?
+            val mimeType: String?,
+            val skippedCount: Int = 0,
+            val companionText: String? = null,
+            val companionTextTruncated: Boolean = false
         ) : ShareResult()
 
         data class Image(
             val uriString: String,
-            val mimeType: String?
+            val mimeType: String?,
+            val skippedCount: Int = 0,
+            val companionText: String? = null,
+            val companionTextTruncated: Boolean = false
         ) : ShareResult()
 
         data class PlainText(
@@ -94,11 +102,13 @@ object ShareIntentParser {
         val mimeType: String?,
         val streamUri: Uri?,
         val sharedText: String?,
-        val malformed: Boolean = false
+        val malformed: Boolean = false,
+        val streamUris: List<Uri> = listOfNotNull(streamUri),
+        val totalStreamCount: Int = streamUris.size
     ) {
         val needsProviderMetadataLookup: Boolean
             get() {
-                if (streamUri == null) return false
+                if (streamUris.isEmpty()) return false
                 val norm = normalizeMime(mimeType)
                 return norm.isEmpty() || norm == "*/*" || norm == "application/octet-stream"
             }
@@ -106,9 +116,9 @@ object ShareIntentParser {
 
     /**
      * Reads only the allowlisted fields (`action`, `flags`, `type`, `EXTRA_STREAM`
-     * or first `ClipData` URI, and `EXTRA_TEXT`) from [intent] inside defensive
-     * try/catch guards. Returns `null` when the intent is not a share action, was
-     * launched from Recents, or has already been consumed.
+     * or `ClipData` URIs capped at [MAX_MULTI_SHARE_URIS], and `EXTRA_TEXT`) from
+     * [intent] inside defensive try/catch guards. Returns `null` when the intent is
+     * not a share action, was launched from Recents, or has already been consumed.
      */
     fun extractRawSnapshot(intent: Intent?): RawShareSnapshot? {
         if (intent == null) return null
@@ -125,7 +135,7 @@ object ShareIntentParser {
                 malformed = true
             )
         }
-        if (action != ACTION_SEND) return null
+        if (action != ACTION_SEND && action != ACTION_SEND_MULTIPLE) return null
 
         val flags = intent.flags
         if ((flags and FLAG_LAUNCHED_FROM_HISTORY) != 0) return null
@@ -139,9 +149,29 @@ object ShareIntentParser {
         }
         if (alreadyConsumed) return null
 
-        val streamUri: Uri? = try {
-            IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                ?: extractFirstClipDataUri(intent)
+        val extractedUris: Pair<List<Uri>, Int> = try {
+            if (action == ACTION_SEND_MULTIPLE) {
+                val parcelableList = IntentCompat.getParcelableArrayListExtra(
+                    intent,
+                    Intent.EXTRA_STREAM,
+                    Uri::class.java
+                )
+                if (!parcelableList.isNullOrEmpty()) {
+                    val total = parcelableList.size
+                    val bounded = parcelableList.asSequence()
+                        .take(MAX_MULTI_SHARE_URIS)
+                        .filterNotNull()
+                        .toList()
+                    bounded to total
+                } else {
+                    extractClipDataUris(intent, MAX_MULTI_SHARE_URIS)
+                }
+            } else {
+                val single = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?: extractFirstClipDataUri(intent)
+                val list = listOfNotNull(single)
+                list to list.size
+            }
         } catch (_: BadParcelableException) {
             return RawShareSnapshot(action, flags, false, null, null, null, malformed = true)
         } catch (_: RuntimeException) {
@@ -150,6 +180,15 @@ object ShareIntentParser {
 
         val sharedText: String? = try {
             intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                ?: if (action == ACTION_SEND_MULTIPLE) {
+                    intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+                        ?.asSequence()
+                        ?.take(MAX_MULTI_SHARE_URIS)
+                        ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
+                        ?.firstOrNull()
+                } else {
+                    null
+                }
         } catch (_: BadParcelableException) {
             return RawShareSnapshot(action, flags, false, null, null, null, malformed = true)
         } catch (_: RuntimeException) {
@@ -162,14 +201,17 @@ object ShareIntentParser {
             null
         }
 
+        val (streamUris, totalCount) = extractedUris
         return RawShareSnapshot(
             action = action,
             flags = flags,
             alreadyConsumed = false,
             mimeType = intentMime,
-            streamUri = streamUri,
+            streamUri = streamUris.firstOrNull(),
             sharedText = sharedText,
-            malformed = false
+            malformed = false,
+            streamUris = streamUris,
+            totalStreamCount = totalCount
         )
     }
 
@@ -184,6 +226,54 @@ object ShareIntentParser {
         resolveDisplayName: ((Uri) -> String?)? = null
     ): ShareResult {
         if (snapshot.malformed) return ShareResult.Rejected(RejectionReason.MALFORMED_INTENT)
+
+        if (snapshot.action == ACTION_SEND_MULTIPLE) {
+            val boundedUris = snapshot.streamUris.take(MAX_MULTI_SHARE_URIS)
+            // Security-first: validate EVERY scanned URI before touching any ContentProvider.
+            for (uri in boundedUris) {
+                val err = validateContentUri(uri.toString(), appPackageName)
+                if (err != null) return ShareResult.Rejected(err)
+            }
+            val uriStrings = mutableListOf<String>()
+            val perItemMimes = mutableListOf<String?>()
+            val perItemNames = mutableListOf<String?>()
+            for (uri in boundedUris) {
+                uriStrings += uri.toString()
+                if (snapshot.needsProviderMetadataLookup) {
+                    val resolvedMime = try {
+                        resolveStreamMimeType?.invoke(uri)?.takeIf { it.isNotBlank() }
+                    } catch (_: SecurityException) {
+                        null
+                    } catch (_: RuntimeException) {
+                        null
+                    }
+                    val resolvedName = try {
+                        resolveDisplayName?.invoke(uri)
+                    } catch (_: SecurityException) {
+                        null
+                    } catch (_: RuntimeException) {
+                        null
+                    }
+                    perItemMimes += resolvedMime
+                    perItemNames += resolvedName
+                } else {
+                    perItemMimes += null
+                    perItemNames += null
+                }
+            }
+            return parseRawMultiple(
+                action = snapshot.action,
+                flags = snapshot.flags,
+                alreadyConsumed = snapshot.alreadyConsumed,
+                mimeType = snapshot.mimeType,
+                streamUris = uriStrings,
+                totalStreamCount = snapshot.totalStreamCount,
+                streamMimeTypes = perItemMimes,
+                streamDisplayNames = perItemNames,
+                sharedText = snapshot.sharedText,
+                appPackageName = appPackageName
+            )
+        }
 
         val streamUri = snapshot.streamUri
         var effectiveMime = snapshot.mimeType
@@ -244,6 +334,18 @@ object ShareIntentParser {
         return clip.getItemAt(0)?.uri
     }
 
+    private fun extractClipDataUris(intent: Intent, maxCount: Int): Pair<List<Uri>, Int> {
+        val clip = intent.clipData ?: return emptyList<Uri>() to 0
+        val total = clip.itemCount.coerceAtLeast(0)
+        if (total == 0) return emptyList<Uri>() to 0
+        val limit = total.coerceAtMost(maxCount)
+        val uris = ArrayList<Uri>(limit)
+        for (i in 0 until limit) {
+            clip.getItemAt(i)?.uri?.let { uris += it }
+        }
+        return uris to total
+    }
+
     /**
      * Marks and strips an already-handled share intent so screen rotation, locale
      * recreation, or duplicate delivery cannot re-import the same payload.
@@ -286,28 +388,15 @@ object ShareIntentParser {
             val uriError = validateContentUri(streamUri, appPackageName)
             if (uriError != null) return ShareResult.Rejected(uriError)
 
-            if (normalizedMime.startsWith("image/")) {
-                return ShareResult.Image(streamUri, normalizedMime)
-            }
-            if (isSupportedDocumentMime(normalizedMime)) {
-                return ShareResult.Document(streamUri, normalizedMime)
-            }
-            if (normalizedMime.isEmpty() ||
-                normalizedMime == "*/*" ||
-                normalizedMime == "application/octet-stream"
-            ) {
-                val ext = extractExtension(streamDisplayName) ?: extractExtensionFromUriPath(streamUri)
-                if (ext != null) {
-                    if (ext in SUPPORTED_IMAGE_EXTENSIONS) {
-                        return ShareResult.Image(streamUri, null)
-                    }
-                    if (DocumentTextExtractor.isSupportedExtension(ext)) {
-                        val concreteMime = normalizedMime.takeIf { it.isNotEmpty() && it != "*/*" }
-                        return ShareResult.Document(streamUri, concreteMime)
-                    }
-                }
-            }
-            return ShareResult.Rejected(RejectionReason.UNSUPPORTED_TYPE)
+            val (companion, companionTruncated) = sanitizeCompanionText(sharedText)
+            return classifySingleStream(
+                streamUri = streamUri,
+                normalizedMime = normalizedMime,
+                streamDisplayName = streamDisplayName,
+                skippedCount = 0,
+                companionText = companion,
+                companionTextTruncated = companionTruncated
+            ) ?: ShareResult.Rejected(RejectionReason.UNSUPPORTED_TYPE)
         }
 
         if (sharedText != null) {
@@ -327,6 +416,144 @@ object ShareIntentParser {
         }
 
         return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
+    }
+
+    /**
+     * Pure-Kotlin parser/sanitizer for `ACTION_SEND_MULTIPLE` batches.
+     *
+     * Security invariants:
+     * - Caps iteration to [MAX_MULTI_SHARE_URIS] entries to prevent huge-Parcel DoS.
+     * - Validates EVERY scanned URI with [validateContentUri] (fail closed: any
+     *   unsafe or app-private URI anywhere in the scanned batch rejects the share).
+     * - Picks the first supported attachment (image or document), records how many
+     *   extra items were skipped (`totalStreamCount - 1`), and preserves optional
+     *   capped companion text when present.
+     */
+    internal fun parseRawMultiple(
+        action: String?,
+        flags: Int = 0,
+        alreadyConsumed: Boolean = false,
+        mimeType: String? = null,
+        streamUris: List<String> = emptyList(),
+        totalStreamCount: Int = streamUris.size,
+        streamMimeTypes: List<String?> = emptyList(),
+        streamDisplayNames: List<String?> = emptyList(),
+        sharedText: String? = null,
+        appPackageName: String = "com.mobiinfer.demo"
+    ): ShareResult {
+        if (action != ACTION_SEND_MULTIPLE) return ShareResult.Ignored
+        if ((flags and FLAG_LAUNCHED_FROM_HISTORY) != 0) return ShareResult.Ignored
+        if (alreadyConsumed) return ShareResult.Ignored
+
+        val normalizedBatchMime = normalizeMime(mimeType)
+        val bounded = streamUris.take(MAX_MULTI_SHARE_URIS)
+        if (bounded.isEmpty()) {
+            if (sharedText != null) {
+                val textMimeAllowed = normalizedBatchMime.isEmpty() ||
+                    normalizedBatchMime == "*/*" ||
+                    normalizedBatchMime.startsWith("text/")
+                if (!textMimeAllowed) return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
+                val trimmed = sharedText.trim()
+                if (trimmed.isEmpty()) return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
+                val truncated = trimmed.length > MAX_SHARED_TEXT_CHARS
+                val capped = if (truncated) trimmed.substring(0, MAX_SHARED_TEXT_CHARS) else trimmed
+                return ShareResult.PlainText(text = capped, wasTruncated = truncated)
+            }
+            return ShareResult.Rejected(RejectionReason.EMPTY_PAYLOAD)
+        }
+
+        // Fail closed if ANY scanned URI violates URI scheme / app-private isolation.
+        for (uri in bounded) {
+            val uriError = validateContentUri(uri, appPackageName)
+            if (uriError != null) return ShareResult.Rejected(uriError)
+        }
+
+        val effectiveTotal = maxOf(totalStreamCount, bounded.size)
+        val skipped = (effectiveTotal - 1).coerceAtLeast(0)
+        val (companion, companionTruncated) = sanitizeCompanionText(sharedText)
+
+        for (i in bounded.indices) {
+            val uri = bounded[i]
+            val itemMime = normalizeMime(streamMimeTypes.getOrNull(i)).ifEmpty { normalizedBatchMime }
+            val itemName = streamDisplayNames.getOrNull(i)
+            val matched = classifySingleStream(
+                streamUri = uri,
+                normalizedMime = itemMime,
+                streamDisplayName = itemName,
+                skippedCount = skipped,
+                companionText = companion,
+                companionTextTruncated = companionTruncated
+            )
+            if (matched != null) return matched
+        }
+
+        return ShareResult.Rejected(RejectionReason.UNSUPPORTED_TYPE)
+    }
+
+    private fun classifySingleStream(
+        streamUri: String,
+        normalizedMime: String,
+        streamDisplayName: String?,
+        skippedCount: Int,
+        companionText: String?,
+        companionTextTruncated: Boolean
+    ): ShareResult? {
+        if (normalizedMime.startsWith("image/")) {
+            return ShareResult.Image(
+                uriString = streamUri,
+                mimeType = normalizedMime,
+                skippedCount = skippedCount,
+                companionText = companionText,
+                companionTextTruncated = companionTextTruncated
+            )
+        }
+        if (isSupportedDocumentMime(normalizedMime)) {
+            return ShareResult.Document(
+                uriString = streamUri,
+                mimeType = normalizedMime,
+                skippedCount = skippedCount,
+                companionText = companionText,
+                companionTextTruncated = companionTextTruncated
+            )
+        }
+        if (normalizedMime.isEmpty() ||
+            normalizedMime == "*/*" ||
+            normalizedMime == "application/octet-stream"
+        ) {
+            val ext = extractExtension(streamDisplayName) ?: extractExtensionFromUriPath(streamUri)
+            if (ext != null) {
+                if (ext in SUPPORTED_IMAGE_EXTENSIONS) {
+                    return ShareResult.Image(
+                        uriString = streamUri,
+                        mimeType = null,
+                        skippedCount = skippedCount,
+                        companionText = companionText,
+                        companionTextTruncated = companionTextTruncated
+                    )
+                }
+                if (DocumentTextExtractor.isSupportedExtension(ext)) {
+                    val concreteMime = normalizedMime.takeIf { it.isNotEmpty() && it != "*/*" }
+                    return ShareResult.Document(
+                        uriString = streamUri,
+                        mimeType = concreteMime,
+                        skippedCount = skippedCount,
+                        companionText = companionText,
+                        companionTextTruncated = companionTextTruncated
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun sanitizeCompanionText(sharedText: String?): Pair<String?, Boolean> {
+        val trimmed = sharedText?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null to false
+        return if (trimmed.length > MAX_SHARED_TEXT_CHARS) {
+            trimmed.substring(0, MAX_SHARED_TEXT_CHARS) to true
+        } else {
+            trimmed to false
+        }
     }
 
     /**
