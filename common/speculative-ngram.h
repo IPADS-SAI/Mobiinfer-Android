@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "common-runtime-config.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -123,41 +124,47 @@ inline bool common_speculative_ngram_parse_i32_env(const char * val, int32_t & o
 }
 
 // Overlay optional LLAMA_SPEC_NGRAM_PREMATCH* environment variables onto a base config.
-inline common_speculative_ngram_config common_speculative_ngram_apply_env(
-        common_speculative_ngram_config cfg) {
-    if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_PREMATCH"); v != nullptr && *v != '\0') {
+template <typename Lookup>
+inline common_speculative_ngram_config common_speculative_ngram_apply_lookup(
+        common_speculative_ngram_config cfg, const Lookup & lookup) {
+    if (const char * v = lookup("LLAMA_SPEC_NGRAM_PREMATCH"); v != nullptr && *v != '\0') {
         cfg.enabled = common_speculative_ngram_parse_bool_env(v, cfg.enabled);
     }
     int32_t iv = 0;
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MIN"), iv) && iv >= 2 && iv <= 12) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_MIN"), iv) && iv >= 2 && iv <= 12) {
         cfg.n_min = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MAX_GRAM"), iv) && iv >= 2 && iv <= 16) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_MAX_GRAM"), iv) && iv >= 2 && iv <= 16) {
         cfg.n_max_gram = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_AMBIG_MIN"), iv) && iv >= 2 && iv <= 16) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_AMBIG_MIN"), iv) && iv >= 2 && iv <= 16) {
         cfg.n_ambig_min = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MIN_DRAFT"), iv) && iv >= 1 && iv <= 16) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_MIN_DRAFT"), iv) && iv >= 1 && iv <= 16) {
         cfg.min_draft = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MAX_DRAFT"), iv) && iv >= 0) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_MAX_DRAFT"), iv) && iv >= 0) {
         cfg.max_draft = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_WINDOW"), iv) &&
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_WINDOW"), iv) &&
         iv >= COMMON_SPEC_NGRAM_MIN_WINDOW && iv <= COMMON_SPEC_NGRAM_MAX_WINDOW) {
         cfg.max_window = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_COOLDOWN"), iv) && iv >= 0 && iv <= 64) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_COOLDOWN"), iv) && iv >= 0 && iv <= 64) {
         cfg.cooldown_steps = iv;
     }
-    if (common_speculative_ngram_parse_i32_env(std::getenv("LLAMA_SPEC_NGRAM_MAX_COOLDOWN"), iv) && iv >= 0 && iv <= 128) {
+    if (common_speculative_ngram_parse_i32_env(lookup("LLAMA_SPEC_NGRAM_MAX_COOLDOWN"), iv) && iv >= 0 && iv <= 128) {
         cfg.max_cooldown_steps = iv;
     }
-    if (const char * v = std::getenv("LLAMA_SPEC_NGRAM_UNIQUE"); v != nullptr && *v != '\0') {
+    if (const char * v = lookup("LLAMA_SPEC_NGRAM_UNIQUE"); v != nullptr && *v != '\0') {
         cfg.require_unique = common_speculative_ngram_parse_bool_env(v, cfg.require_unique);
     }
     return cfg;
+}
+
+inline common_speculative_ngram_config common_speculative_ngram_apply_env(
+        common_speculative_ngram_config cfg) {
+    return common_speculative_ngram_apply_lookup(cfg, common_runtime_config::raw_env);
 }
 
 struct common_speculative_ngram_stats {

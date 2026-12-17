@@ -4,6 +4,7 @@
 #endif
 
 #include "llama-model.h"
+#include "llama-model-config.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1004,17 +1005,17 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 // LLAMA_MOE_* 布尔开关的统一解析：0/false/off = 关，1/true/on = 开，未设 = def，
 // 其它非空值按开并告警一次（每进程每变量一条）。
 static bool llama_moe_env_flag(const char * name, bool def) {
-    const char * v = std::getenv(name);
-    if (!v || !*v) {
+    const std::string v = llama_moe::env::str(name);
+    if (v.empty()) {
         return def;
     }
-    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) {
+    if (v == "0" || v == "false" || v == "off") {
         return false;
     }
-    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) {
+    if (v == "1" || v == "true" || v == "on") {
         return true;
     }
-    LLAMA_LOG_WARN("%s: %s=%s is not one of 0/1/true/false/on/off; treating it as enabled\n", "llama-model", name, v);
+    LLAMA_LOG_WARN("%s: %s=%s is not one of 0/1/true/false/on/off; treating it as enabled\n", "llama-model", name, v.c_str());
     return true;
 }
 
@@ -1847,6 +1848,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (const std::string model_cfg_summary = llama_model_config::from_env().format_summary(); !model_cfg_summary.empty()) {
+        LLAMA_LOG_INFO("[model-cfg] %s\n", model_cfg_summary.c_str());
+    }
+
     return true;
 }
 
@@ -1856,8 +1861,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
         buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
-        const char * env = std::getenv("LLAMA_Q4_DFLASH_SEL_CPU");
-        if (env && *env && *env != '0') {
+        if (llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;
         }
     }
@@ -2848,7 +2852,8 @@ int32_t llama_model_token_embd(
                         __func__, n_embd_inp, n_embd);
         return -1;
     }
-    if (getenv("MB_TOKEN_EMBD_DEBUG")) {
+    const bool token_embd_debug = llama_model_config::mb_token_embd_debug_from_env();
+    if (token_embd_debug) {
         LLAMA_LOG_INFO("%s: type=%s ne=[%lld,%lld] nb=[%zu,%zu]\n", __func__,
                        ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
                        t->nb[0], t->nb[1]);
@@ -2870,7 +2875,7 @@ int32_t llama_model_token_embd(
     const size_t row_bytes = t->nb[1];
     const int64_t n_vocab  = t->ne[1];
 
-    if (getenv("MB_TOKEN_EMBD_DEBUG")) {
+    if (token_embd_debug) {
         LLAMA_LOG_INFO("%s: type=%s ne=[%lld,%lld] nb=[%zu,%zu] view_offs=%zu data=%p n_vocab=%lld\n",
                        __func__, ggml_type_name(t->type),
                        (long long) t->ne[0], (long long) t->ne[1],

@@ -2,6 +2,7 @@
 #include "speculative.h"
 #include "speculative-adaptive.h"
 #include "speculative-ngram.h"
+#include "common-runtime-config.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -260,11 +261,8 @@ static int32_t common_speculative_draft_safe_ctx(const llama_context * ctx_dft) 
             limit = n_ctx_train;
         }
     }
-    if (const char * env = std::getenv("LLAMA_DRAFT_MAX_CTX"); env && *env) {
-        const int32_t v = std::atoi(env);
-        if (v > 0 && v < limit) {
-            limit = v;
-        }
+    if (const int32_t v = common_runtime_config::draft_max_ctx_from_env(); v > 0 && v < limit) {
+        limit = v;
     }
     return std::max<int32_t>(0, limit);
 }
@@ -1260,6 +1258,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // pending per-cycle record, filled by draft() and emitted by accept() (which gets a_k)
     int64_t a4_last_pool_us = 0;         // pool construction (aux logits read + top-k), set by a4_prepare
 
+    // Per-instance snapshot of MobiInfer common/ speculative runtime knobs.
+    common_runtime_config rt_cfg;
+
     // ---- task-22 roadmap knobs (both default OFF) -------------------------------------------
     // (1a) LLAMA_A4_RESYNC_AFTER_REJECT=1: after an all-reject cycle (last_accepted == 0) emit no
     //      proposals for the next cycle, so that the next commit is decided by a 1-row decode
@@ -1267,39 +1268,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // (2)  LLAMA_A4_GUARD_TAU=<float>: read the target's verify-row margins (already on the host) and
     //      if min(top1-top2) over rows 0..3 is below tau, emit no proposals this cycle and force a
     //      full (no-pool) draft next cycle. tau = 0 disables the guard.
-    static bool a4_resync_after_reject() {
-        static const bool on = [] {
-            const char * v = std::getenv("LLAMA_A4_RESYNC_AFTER_REJECT");
-            return v && *v && *v != '0';
-        }();
-        return on;
-    }
-
-    static bool a4_guard_log() {
-        static const bool on = [] {
-            const char * v = std::getenv("LLAMA_A4_GUARD_LOG");
-            return v && *v && *v != '0';
-        }();
-        return on;
-    }
-
-    static float a4_guard_tau() {
-        static const float v = [] {
-            const char * s = std::getenv("LLAMA_A4_GUARD_TAU");
-            return (s && *s) ? (float) std::atof(s) : 0.0f;
-        }();
-        return v;
-    }
-
-    static bool a4_allow_htp_pool() {
-        static const bool on = [] {
-            const char * v = std::getenv("LLAMA_A4_ALLOW_HTP_POOL");
-            // Only the exact string "1" enables the known-divergent HTP pool graph. Values such as
-            // off/false/yes must not silently turn it on.
-            return v != nullptr && std::strcmp(v, "1") == 0;
-        }();
-        return on;
-    }
+    bool a4_resync_after_reject() const { return rt_cfg.a4_resync_after_reject; }
+    bool a4_guard_log() const           { return rt_cfg.a4_guard_log; }
+    float a4_guard_tau() const          { return rt_cfg.a4_guard_tau; }
+    bool a4_allow_htp_pool() const      { return rt_cfg.a4_allow_htp_pool; }
 
     int64_t a4_last_nospec_cycle = -100; // last cycle where we emitted 0 proposals (anti-stickiness)
     bool a4_guard_force_full = false;    // pending full request for the NEXT draft(), set by the guard
@@ -1339,6 +1311,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         : common_speculative_impl(type, n_seq)
         , params(params.draft)
         , is_dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
+        , rt_cfg(common_runtime_config::from_env())
     {
         // If anything below throws after the A4 arm touched the borrowed contexts, undo it before
         // the object is considered constructed (the destructor will not run in that case).
@@ -1408,8 +1381,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
                 block_size = std::atoi(buf);
             }
-            const char * causal_env = std::getenv("LLAMA_DFLASH_CAUSAL");
-            if (causal_env && *causal_env && std::strcmp(causal_env, "0") != 0) {
+            if (rt_cfg.dflash_causal) {
                 if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
                     causal_attn = std::strcmp(buf, "true") == 0 || std::strcmp(buf, "1") == 0;
                 }
@@ -1421,6 +1393,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
         LOG_INF("%s: - block_size=%d, causal_attn=%d, mask_token_id=%d, n_extract=%u\n",
                 __func__, block_size, causal_attn ? 1 : 0, mask_token_id, target_layer_ids_n);
+        if (const std::string cfg_summary = rt_cfg.format_summary(); !cfg_summary.empty()) {
+            LOG_INF("[spec-cfg] %s\n", cfg_summary.c_str());
+        }
 
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
         // block_size-1 draft tokens, DSpark yield a full block_size draft tokens
@@ -1531,12 +1506,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // The real A4 arm builds the pool from the target aux head logits (T10). Until that
             // channel exists a DEV ONLY fallback can build the pool from the draft's own
             // full-vocab rows; it must be requested explicitly (flag or env) and is logged.
-            static const bool dev_pool_env = [] {
-                const char * value = std::getenv("LLAMA_DSPARK_A4_DEV_POOL");
-                return value && *value && *value != '0';
-            }();
             a4_pool_src_draft = this->params.pool_src == COMMON_SPECULATIVE_POOL_SRC_DRAFT ||
-                (this->params.pool_src == COMMON_SPECULATIVE_POOL_SRC_AUTO && dev_pool_env);
+                (this->params.pool_src == COMMON_SPECULATIVE_POOL_SRC_AUTO && rt_cfg.dspark_a4_dev_pool);
             if (a4_pool_src_draft) {
                 // the A4 full arm now runs the full-vocab head only on the head_k candidate rows, so the
                 // lookahead rows (head_k+1..) have no draft logits any more -> the dev-only source cannot
@@ -1554,24 +1525,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             a4_n_vocab = (int32_t) llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
             a4_htp = common_speculative_model_is_htp(model_tgt) || common_speculative_model_is_htp(model_dft);
-            {
-                const char * v = std::getenv("LLAMA_A4_ALLOW_HTP_POOL");
-                if (v != nullptr && *v != '\0' && std::strcmp(v, "1") != 0 && !a4_warned_htp_env) {
-                    a4_warned_htp_env = true;
-                    LOG_WRN("%s: LLAMA_A4_ALLOW_HTP_POOL='%s' is not exactly '1' - HTP pool stays "
-                            "disabled\n", __func__, v);
-                }
+            if (!rt_cfg.a4_allow_htp_pool_raw.empty() && !rt_cfg.a4_allow_htp_pool && !a4_warned_htp_env) {
+                a4_warned_htp_env = true;
+                LOG_WRN("%s: LLAMA_A4_ALLOW_HTP_POOL='%s' is not exactly '1' - HTP pool stays "
+                        "disabled\n", __func__, rt_cfg.a4_allow_htp_pool_raw.c_str());
             }
             a4_idx_buf   .assign(a4_n_vocab, 0);
             a4_merged_buf.assign(a4_n_vocab, 0.0f);
 
-            {
-                const char * stats_env = std::getenv("LLAMA_SPEC_A4_STATS");
-                a4_stats = stats_env && *stats_env && *stats_env != '0';
-
-                const char * timing_env = std::getenv("LLAMA_SPEC_A4_TIMING");
-                a4_timing = timing_env && *timing_env && *timing_env != '0';
-            }
+            a4_stats  = rt_cfg.spec_a4_stats;
+            a4_timing = rt_cfg.spec_a4_timing;
             a4_hist_a_k    .assign(a4_proposal_k + 1, 0);
             a4_hist_n_draft.assign(a4_proposal_k + 1, 0);
             a4_pend_mode    .assign(n_seq, 0);
@@ -1582,7 +1545,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             LOG_INF("%s: G2-A4 draft-pool arm: n_rs_seq=%u (LLAMA_A4_RS_SEQ override = %s)\n", __func__,
-                    llama_n_rs_seq(ctx_tgt), std::getenv("LLAMA_A4_RS_SEQ") ? std::getenv("LLAMA_A4_RS_SEQ") : "-");
+                    llama_n_rs_seq(ctx_tgt), rt_cfg.a4_rs_seq_present ? rt_cfg.a4_rs_seq_raw.c_str() : "-");
             LOG_INF("%s: G2-A4 draft-pool arm: block_rows=%d proposal_k=%d head_k=%d aux_rows=%d pool_size=%d mode=%s src=%s\n",
                     __func__, a4_block_rows, a4_proposal_k, a4_head_k, a4_aux_rows, a4_pool_size,
                     this->params.pool_mode == COMMON_SPECULATIVE_POOL_MODE_POOL ? "pool" :
@@ -1602,14 +1565,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             //  target_us +4.88, pool_us -1.54, total +3.45) - it does NOT pay for the 3 MB D2H it
             // removes. Default is therefore the host top-k path; the device channel stays behind an
             // explicit opt-in for reproduction only.
-            static const bool aux_topk_dev = [] {
-                const char * v = std::getenv("LLAMA_AUX_TOPK_DEV");
-                return v && *v && *v != '0';
-            }();
-            static const bool aux_topk_host = [] {   // legacy override: force the host path
-                const char * v = std::getenv("LLAMA_AUX_TOPK_HOST");
-                return v && *v && *v != '0';
-            }();
+            const bool aux_topk_dev  = rt_cfg.aux_topk_dev;
+            const bool aux_topk_host = rt_cfg.aux_topk_host; // legacy override: force the host path
             // the device channel is only defined for 3 aux rows and k <= 4096 - anything else must
             // explicitly fall back to the host F32 channel instead of hitting the setter assert
             const bool dev_topk_supported = a4_aux_rows == 3 && a4_pool_size <= 4096;
@@ -1666,19 +1623,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_sched_reserve(ctx_dft);
 
         // Cache per-instance runtime flags once at construction time.
-        {
-            const char * rs_rows_probe = std::getenv("LLAMA_Q4_RS_ROWS");
-            const bool rs_rows_on = rs_rows_probe && *rs_rows_probe == '1';
-            const char * fused_env = std::getenv("LLAMA_DFLASH_FUSED_INJECT");
-            use_fused_inject_cfg = !rs_rows_on && !(fused_env && fused_env[0] == '0' && fused_env[1] == '\0');
-            const char * defer_env = std::getenv("LLAMA_DFLASH_DEFER_PROCESS");
-            defer_process_cfg = !(defer_env && defer_env[0] == '0' && defer_env[1] == '\0');
-        }
+        use_fused_inject_cfg = !rt_cfg.q4_rs_rows && rt_cfg.dflash_fused_inject;
+        defer_process_cfg    = rt_cfg.dflash_defer_process;
 
         // Configure dynamic adaptive speculative length controller (non-A4 DFlash2 / DSpark).
         bool adapt_on = this->params.adaptive;
-        if (const char * v = std::getenv("LLAMA_SPEC_ADAPTIVE"); v && *v) {
-            adapt_on = std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+        if (rt_cfg.spec_adaptive >= 0) {
+            adapt_on = rt_cfg.spec_adaptive != 0;
         }
         adapt_cfg.enabled     = adapt_on && !a4_armed && this->params.n_max >= 2;
         adapt_cfg.n_max_cap   = std::max<int32_t>(1, this->params.n_max);
@@ -1893,10 +1844,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return true;
         }
 
-        static const bool media_features_enabled = [] {
-            const char * value = std::getenv("LLAMA_DSPARK_MEDIA_FEATURES");
-            return value && *value && *value != '0';
-        }();
+        const bool media_features_enabled = rt_cfg.dspark_media_features;
         // A vision model with mmproj prefills even text prompts as one embedding
         // batch ("route A"). DFlash must process those too, otherwise its KV is
         // never populated during prefill (ctx_dft pos_max == -1) and drafting
@@ -2086,7 +2034,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float * inp_g = llama_get_embeddings_pre_norm(ctx_dft);
                 GGML_ASSERT(inp_g && "DFlash encoder produced no output.");
 
-                if (const char * probe = std::getenv("LLAMA_Q4_RS_ROWS"); probe && *probe == '1') {
+                if (rt_cfg.q4_rs_rows) {
                     const auto hash_row = [](const float * data, size_t count) {
                         const auto * bytes = reinterpret_cast<const unsigned char *>(data);
                         uint64_t hash = 14695981039346656037ULL;
@@ -2274,28 +2222,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // the accept pattern stays comparable to the baseline; set LLAMA_A4_POOL_STATIC=1 to use fixed
         // ids instead (which makes every proposal garbage -> a_k=0 -> different chunking).
         // accepts a single cycle or a comma separated list, e.g. "41,42,43" (multi-point injection)
-        static const std::set<int64_t> force_pool_cycles = [] {
-            std::set<int64_t> out;
-            const char * v = std::getenv("LLAMA_A4_FORCE_POOL_CYCLE");
-            if (v == nullptr || *v == 0) {
-                return out;
-            }
-            const char * p = v;
-            while (*p) {
-                char * end = nullptr;
-                const long k = std::strtol(p, &end, 10);
-                if (end == p) {
-                    break;
-                }
-                if (k > 0) {
-                    out.insert((int64_t) k);
-                }
-                p = (*end == ',') ? end + 1 : end;
-            }
-            return out;
-        }();
         const int64_t cycle_1based = a4_n_pool_cycles + a4_n_full_cycles + 1;
-        const bool force_this = force_pool_cycles.count(cycle_1based) != 0;
+        const bool force_this = rt_cfg.a4_force_pool_cycles.count(cycle_1based) != 0;
 
         bool want_pool = false;
         switch (this->params.pool_mode) {
@@ -2391,11 +2319,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // K512/K256/K32 produce bit-identical diverging output on the phone, i.e. the proposals do not
         // matter but "a pool cycle happened" does. Static ids answer: is it the aux->pool data path,
         // or merely the presence of the pool graph in the draft decode?
-        static const bool pool_static = [] {
-            const char * v = std::getenv("LLAMA_A4_POOL_STATIC");
-            return v && *v && *v != '0';
-        }();
-        if (want_pool && pool_static) {
+        if (want_pool && rt_cfg.a4_pool_static) {
             for (int32_t i = 0; i < a4_pool_size; ++i) {
                 st.pool_first [i] = (llama_token) ((i*7919 +   11) % a4_n_vocab);
                 st.pool_shared[i] = (llama_token) ((i*7919 + 4099) % a4_n_vocab);
@@ -2433,12 +2357,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // target state really diverged (and the first differing offset localises the cycle); if they are
     // equal while the logits differ, the divergence is in the weights/buffers instead.
     //   LLAMA_A4_STATE_HASH=1  ->  A4STATE cycle=.. committed=.. bytes=.. hash=..
-    static bool a4_state_hash_on() {
-        static const bool on = [] {
-            const char * v = std::getenv("LLAMA_A4_STATE_HASH");
-            return v && *v && *v != '0';
-        }();
-        return on;
+    bool a4_state_hash_on() const {
+        return rt_cfg.a4_state_hash;
     }
 
     void a4_state_hash(llama_seq_id seq_id, int64_t cycle, int64_t committed) {
@@ -2549,19 +2469,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // does in between: the target verify decode + host sampling + batch build. The impl does not
         // own the target decode call, so this gap is the closest host-side "target_us".
 
-        static const bool margin_dbg = [] {
-            const char * v = std::getenv("LLAMA_SPEC_MARGIN_DBG");
-            return v && *v && *v != '0';
-        }();
-        static const bool state_hash = [] {
-            const char * v = std::getenv("LLAMA_A4_STATE_HASH");
-            return v && *v && *v != '0';
-        }();
         if (a4_armed) {
-            if (margin_dbg && a4_have_verify) {
+            if (rt_cfg.spec_margin_dbg && a4_have_verify) {
                 a4_margin_dbg(0);
             }
-            if (state_hash) {
+            if (rt_cfg.a4_state_hash) {
                 a4_state_hash(0, a4_n_pool_cycles + a4_n_full_cycles, a4_committed_tokens);
             }
         }
@@ -2658,11 +2570,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             int32_t n = (int32_t) dp.n_past;
-            static const bool use_target_positions = [] {
-                const char * value = std::getenv("LLAMA_DSPARK_TARGET_POSITIONS");
-                return value && *value && *value != '0';
-            }();
-            if (is_dspark && use_target_positions) {
+            if (is_dspark && rt_cfg.dspark_target_positions) {
                 // Multimodal token count differs from the target's logical
                 // M-RoPE position. Draft queries must follow the accepted prefix.
                 const llama_pos last = llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), seq_id);
@@ -2850,26 +2758,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         }
                         result.push_back((llama_token) pool[best]);
                     }
-                    if (LOG_LEVEL_DEBUG <= 0) {} // no-op guard
-                    if (a4_stats || std::getenv("LLAMA_SPEC_MARGIN_DBG")) {
-                        static const bool pool_dbg = [] {
-                            const char * v = std::getenv("LLAMA_SPEC_MARGIN_DBG");
-                            return v && *v && *v != '0';
-                        }();
-                        if (pool_dbg) {
-                            // log exactly the candidates produced by this cycle; proposal_k can be
-                            // smaller than 3 (e.g. --spec-proposal-k 1), so indexing the last
-                            // three entries would underflow the result vector.
-                            std::string cands;
-                            for (int32_t i = 0; i < a4_proposal_k; ++i) {
-                                if (i > 0) {
-                                    cands += ' ';
-                                }
-                                cands += std::to_string((int) result[result.size() - a4_proposal_k + i]);
+                    if (rt_cfg.spec_margin_dbg) {
+                        // log exactly the candidates produced by this cycle; proposal_k can be
+                        // smaller than 3 (e.g. --spec-proposal-k 1), so indexing the last
+                        // three entries would underflow the result vector.
+                        std::string cands;
+                        for (int32_t i = 0; i < a4_proposal_k; ++i) {
+                            if (i > 0) {
+                                cands += ' ';
                             }
-                            LOG_INF("A4POOL seq=%d n=%d cands=[%s]\n", (int) seq_id,
-                                    (int) result.size(), cands.c_str());
+                            cands += std::to_string((int) result[result.size() - a4_proposal_k + i]);
                         }
+                        LOG_INF("A4POOL seq=%d n=%d cands=[%s]\n", (int) seq_id,
+                                (int) result.size(), cands.c_str());
                     }
                 } else {
                     const int64_t t_full0 = a4_timing ? ggml_time_us() : 0;
@@ -2894,26 +2795,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // REAL pool ids, but replaces the proposals with deliberately wrong tokens so the caller
                 // rejects all of them (a_k=0, one token committed). Isolates "all-reject grouping" from
                 // "pool graph execution" (the latter is clean per the B43r control).
-                static const std::set<int64_t> force_reject_cycles = [] {
-                    std::set<int64_t> out;
-                    const char * v = std::getenv("LLAMA_A4_FORCE_REJECT_CYCLE");
-                    if (v == nullptr || *v == 0) {
-                        return out;
-                    }
-                    const char * p = v;
-                    while (*p) {
-                        char * end = nullptr;
-                        const long k = std::strtol(p, &end, 10);
-                        if (end == p) {
-                            break;
-                        }
-                        if (k > 0) {
-                            out.insert((int64_t) k);
-                        }
-                        p = (*end == ',') ? end + 1 : end;
-                    }
-                    return out;
-                }();
                 // a4_prepare() already counted THIS cycle, so the current index is `counters` (no +1).
                 // (the FORCE knob matches before that increment, where +1 is correct -> hence the two
                 //  different expressions; always cross-check with the A4CYCLE committed value.)
@@ -2938,7 +2819,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         a4_last_nospec_cycle = cyc_now;
                     }
                 }
-                if (a4_armed && force_reject_cycles.count(cyc_now) != 0 && !result.empty()) {
+                if (a4_armed && rt_cfg.a4_force_reject_cycles.count(cyc_now) != 0 && !result.empty()) {
                     for (size_t i = 0; i < result.size(); ++i) {
                         // ids 7,8,9,... : valid tokens, effectively never the target argmax here
                         result[i] = (llama_token) (7 + (int) (i % 8));

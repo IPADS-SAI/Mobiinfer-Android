@@ -11,23 +11,29 @@ This document is the canonical, mechanically audited inventory of runtime enviro
 | **Tier C** | Deprecated Aliases, Superseded Legacy Backends & Bring-Up Probes (removal candidates) | **70** |
 | **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **423** |
 
-> **Single-Point Config Architecture**: Core runtime subsystems now parse environment variables once per init/context through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths.
+> **Single-Point Config Architecture**: All 5 runtime trees now parse MobiInfer-owned environment variables through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`, `[model-cfg]`, `[android-cfg]`, `[server-cfg]`, `[spec-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths while preserving untouched upstream `llama.cpp` core lookups.
 
-### Consolidation Progress & Measured Raw Read Sites (Post-Batch-#3)
+### Consolidation Progress & Measured Raw Read Sites (Batch #4 Complete)
 
-Exact mechanical counts of active raw `getenv()` and `__system_property_get()` calls across the 5 runtime trees (excluding comments and `tests/`):
+Exact mechanical counts of active raw `getenv()` and `__system_property_get()` calls across all 5 runtime trees on `dev` (`08a761fd9`, excluding comments and `tests/`):
 
 | Subsystem / Tree | Consolidation Module | Status | Raw `getenv()` | Raw `__system_property_get()` | Notes |
 | --- | --- | --- | ---: | ---: | --- |
-| `ggml/src/ggml-hexagon/` | `ggml-hexagon-config.{h,cpp}` (#267, #275) | **Complete** | **2** | **0** | 1 in `ggml-hexagon-config.h` + 1 in `htp-bw-controller.h`; emits `[hexagon-cfg]`. |
+| `ggml/src/ggml-hexagon/` | `ggml-hexagon-config.{h,cpp}` (#267, #275) | **Complete** | **2** | **0** | Reduced `69 -> 2` (`-97.1%`); 1 in `ggml-hexagon-config.h` + 1 in `htp-bw-controller.h`; emits `[hexagon-cfg]`. |
 | `src/llama-context*` | `llama-context-config.h` (#269) | **Complete** | **3** | **0** | 1 single lookup in `llama-context-config.h` + 2 live test hooks in `llama-context.cpp`; emits `[ctx-cfg]`. |
 | `src/llama-kv*` / `streamer` / `recurrent` | `llama-kv-config.h` (#276) | **Complete** | **1** | **0** | Single lookup in `llama-kv-config.h`; emits `[kv-cfg]`. |
-| `src/llama-moe-*` | `llama-moe-env.{h,cpp}` + `llama-moe-lookahead-config.h` (#266, MoE runtime config) | **Complete** | **4** | **2** | Reduced `49 -> 4` `getenv()` (`-91.8%`) and `9 -> 2` `__system_property_get()` (`-77.8%`); 1 raw lookup in `llama-moe-env.cpp` + 3 standalone header helpers; emits `[moe-cfg]`. |
-| `src/` (remaining: models/probes/loader) | — | Tracked | **39** | **0** | Mostly model-specific debug/probe headers (`dflash.cpp`, `qwen4exp.cpp`, `q4-*-probe.h`). |
-| `Android-App/.../cpp/` | `android_prop_bridge.h` + `android_env_guard.h` (#274) | **Bridged** | **38** | **1** | Unified property/env bridges + `runtime.json` parsing (`moe_runtime.cpp`, `llama_jni.cpp`). |
-| `tools/server/` | — | Tracked | **37** | **0** | Server runtime, thermal guard, and `q4-rs-probe`. |
-| `common/` | — | Tracked | **84** | **0** | Speculative decoding (`speculative*.{cpp,h}`) & CLI arg defaults. |
-| **Total (5 runtime trees)** | — | — | **208** | **3** | Down from 583 scattered read sites prior to Phase 2 consolidation. |
+| `src/llama-moe-*` | `llama-moe-env.{h,cpp}` + `llama-moe-lookahead-config.h` (#266, #281) | **Complete** | **4** | **2** | Reduced `49 -> 4` `getenv()` (`-91.8%`) and `9 -> 2` `__system_property_get()` (`-77.8%`); 1 raw lookup in `llama-moe-env.cpp` + 3 standalone header helpers; emits `[moe-cfg]`. |
+| `src/` (models / graph / loader / probes) | `llama-model-config.h` (#283) | **Complete** | **17** | **0** | Total `src/` reduced `47 -> 25` (`-46.8%`); 1 single lookup in `llama-model-config.h` + 5 untouched upstream core lookups (`llama-batch.cpp`, `llama-graph.{h,cpp}`, `llama-model-loader.cpp`) + 1 `llama-thread-affinity.h` helper + 10 opt-in `src/q4-*.h` diagnostic probes; emits `[model-cfg]`. |
+| `Android-App/.../cpp/` | `android_env_guard.h` + `android_prop_bridge.h` (#274, #285) | **Complete** | **1** | **1** | Reduced `38 -> 1` `getenv()` (`-97.4%`); single `android_env_get()` + single `android_prop_get()` in `android_env_guard.h` with injectable `EnvLookupFn`; emits `[android-cfg]`. |
+| `tools/server/` | `server-runtime-config.h` (#284) | **Complete** | **13** | **0** | Reduced `37 -> 13` `getenv()` (`-64.9%`; MobiInfer `25 -> 1` single lookup); remaining 12 are 10 untouched upstream (`server-http.cpp`, `server-models.cpp`, `server-common.cpp`, `server.cpp`) + 2 `server-android.cpp` startup defaults; emits `[server-cfg]`. |
+| `common/` | `common-runtime-config.h` (#287) | **Complete** | **20** | **0** | Reduced `84 -> 20` `getenv()` (`-76.2%`; MobiInfer-owned `65 -> 1` single lookup in `common_runtime_config::raw_env()`); remaining 19 are untouched upstream (`common.cpp`, `arg.cpp`, `hf-cache.cpp`, `llguidance.cpp`, `speculative.cpp:LLAMA_TRACE`); emits `[spec-cfg]`. |
+| **Total (5 runtime trees)** | **All 5 trees consolidated** | **Complete** | **61** | **3** | **64** active raw read sites total — down from **583** pre-Phase-2 (**`-89.0%`**). |
+
+Breakdown of the remaining **61** active `getenv()` sites across the 5 runtime trees (`61 + 3 __system_property_get() = 64`):
+- **13** single-point config primitives & standalone header helpers (`8` authoritative config modules: `ggml-hexagon-config.h`, `llama-context-config.h`, `llama-kv-config.h`, `llama-moe-env.cpp`, `llama-model-config.h`, `android_env_guard.h`, `server-runtime-config.h`, `common-runtime-config.h`; plus `5` standalone helpers: `htp-bw-controller.h`, `llama-moe-config.h`, `llama-moe-lookahead-config.h`, `llama-moe-prefetch-merge.h`, `llama-thread-affinity.h`).
+- **34** untouched upstream `llama.cpp` core lookups (`src/` 5, `tools/server/` 10, `common/` 19) preserved verbatim for clean upstream merges.
+- **10** opt-in Qwen4 numeric/dump diagnostic probe headers (`src/q4-fa-numerics.h`, `src/q4-gdn-state-probe.h`, `src/q4-hc-norm-probe.h`, `src/q4-indexer-numerics.h`, `src/q4-rs-dump.h`).
+- **4** special-purpose hooks (`2` live test hooks in `src/llama-context.cpp` + `2` Android CLI startup defaults in `tools/server/server-android.cpp`).
 
 ## Change Governance: Class 1 vs. Class 2 Refactoring
 
@@ -74,13 +80,15 @@ Mutability definitions:
 | `LLAMA_MOE_CHUNK_PAGING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Enables dynamic chunk-paged MoE expert residency pool. |
 | `LLAMA_KV_OFFLOAD_DIR` | path | unset (disabled) | writable directory path | `load_time` | `src/llama-context-config.h` | Storage directory for long-context KV cache streaming offload. |
 | `LLAMA_KV_STREAMING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context-config.h` | Enables streaming KV offload for long-context attention. |
-| `LLAMA_THERMAL_GUARD` | bool | `1` | `0` or `1` | `per_step` | `tools/server/server-thermal-guard.h` | Enables thermal throttling guard on mobile/server decode. |
-| `ADSP_LIBRARY_PATH` | path list | system / app native lib dir | `;`-separated search directories | `load_time` | `Android-App/.../llama_jni.cpp` (FastRPC) | Qualcomm FastRPC search path for signed Hexagon DSP skels. |
+| `LLAMA_THERMAL_GUARD` | bool | `1` | `0` or `1` | `load_time` | `tools/server/server-runtime-config.h` (`server-thermal-guard.h`) | Enables thermal throttling guard on mobile/server decode. |
+| `ADSP_LIBRARY_PATH` | path list | system / app native lib dir | `;`-separated search directories | `load_time` | `Android-App/.../android_env_guard.h` (`llama_jni.cpp` FastRPC) | Qualcomm FastRPC search path for signed Hexagon DSP skels. |
 | `LLAMA_CACHE` | path | platform cache dir | writable directory path | `load_time` | `common/common.cpp` | Overrides local model/artifact cache root directory. |
 
 ## Tier B — Internal Debug, Tuning & Test Switches
 
 All Tier B variables default to `OFF` or `auto` and are intended for engineering tuning, profiling, or automated testing rather than end-user configuration. New switches should be added to an existing subsystem config struct rather than raw `getenv()` calls.
+
+> **Consolidation Note**: Per-variable tables below preserve baseline call-site provenance for auditability. Following Batch #4 consolidation, all MobiInfer-owned variables in these subsystems are read through their respective single-point config owners: `ggml-hexagon-config.h` (#267/#275), `llama-context-config.h` (#269), `llama-kv-config.h` (#276), `llama-moe-env.cpp` (#266/#281), `llama-model-config.h` (#283), `server-runtime-config.h` (#284), `android_env_guard.h` (#274/#285), and `common-runtime-config.h` (#287).
 
 ### Hexagon HTP & Graph Allocator Internal Switches (47)
 
@@ -303,7 +311,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_TEST_UNMAP_FAIL_PERSIST` | `src/llama-moe-env.cpp:287` |
 | `LLAMA_MOE_TEST_UNMAP_PASSES` | `src/llama-moe-env.cpp:250` |
 
-### Speculative Decoding, Adaptive Length, N-Gram & DFlash Switches (51)
+### Speculative Decoding, Adaptive Length, N-Gram & DFlash Switches (51 — Consolidated in `common/common-runtime-config.h` #287 / `tools/server/server-runtime-config.h` #284)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
@@ -383,7 +391,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_QSA_BLK_CACHE_TYPE` | `src/llama-memory-hybrid-idx.cpp:443` |
 | `LLAMA_QSA_BLOCK_TOPK` | `src/models/qwen4exp.cpp:819` |
 
-### Core Runtime, Qwen4 Execution & Graph Diagnostics (28)
+### Core Runtime, Qwen4 Execution & Graph Diagnostics (28 — Consolidated in `src/llama-model-config.h` #283 / `llama-context-config.h` #269 / `llama-kv-config.h` #276)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |
@@ -416,7 +424,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_STATE_IO_DROP_CACHE` | `src/llama-context.cpp:6060` |
 | `LLAMA_STATE_IO_THREADS` | `src/llama-context.cpp:5338` |
 
-### Server, Android JNI & Multimodal Runtime Switches (19)
+### Server, Android JNI & Multimodal Runtime Switches (19 — Consolidated in `tools/server/server-runtime-config.h` #284 / `Android-App/.../android_env_guard.h` #285)
 
 | Variable | Read Sites (Owner) |
 | --- | --- |

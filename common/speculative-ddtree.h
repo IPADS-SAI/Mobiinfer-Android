@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "common-runtime-config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -115,29 +116,35 @@ inline bool common_speculative_ddtree_parse_f32_env(const char * val, float & ou
 }
 
 // Overlay optional environment overrides (LLAMA_SPEC_DDTREE*) onto a base config.
-inline common_speculative_ddtree_config common_speculative_ddtree_apply_env(
-        common_speculative_ddtree_config cfg) {
-    if (const char * v = std::getenv("LLAMA_SPEC_DDTREE"); v != nullptr && *v != '\0') {
+template <typename Lookup>
+inline common_speculative_ddtree_config common_speculative_ddtree_apply_lookup(
+        common_speculative_ddtree_config cfg, const Lookup & lookup) {
+    if (const char * v = lookup("LLAMA_SPEC_DDTREE"); v != nullptr && *v != '\0') {
         cfg.enabled = common_speculative_ddtree_parse_bool_env(v, cfg.enabled);
     }
     int32_t iv = 0;
-    if (common_speculative_ddtree_parse_i32_env(std::getenv("LLAMA_SPEC_DDTREE_ROWS"), iv) && iv >= 2) {
+    if (common_speculative_ddtree_parse_i32_env(lookup("LLAMA_SPEC_DDTREE_ROWS"), iv) && iv >= 2) {
         cfg.max_rows = std::clamp<int32_t>(iv, 2, COMMON_SPEC_DDTREE_MAX_ROWS_CAP);
     }
-    if (common_speculative_ddtree_parse_i32_env(std::getenv("LLAMA_SPEC_DDTREE_TOPK"), iv) && iv >= 1) {
+    if (common_speculative_ddtree_parse_i32_env(lookup("LLAMA_SPEC_DDTREE_TOPK"), iv) && iv >= 1) {
         cfg.top_k = std::clamp<int32_t>(iv, 1, COMMON_SPEC_DDTREE_MAX_ROWS_CAP);
     }
-    if (common_speculative_ddtree_parse_i32_env(std::getenv("LLAMA_SPEC_DDTREE_MAX_DEPTH"), iv) && iv >= 1) {
+    if (common_speculative_ddtree_parse_i32_env(lookup("LLAMA_SPEC_DDTREE_MAX_DEPTH"), iv) && iv >= 1) {
         cfg.max_depth = std::clamp<int32_t>(iv, 1, COMMON_SPEC_DDTREE_MAX_ROWS_CAP - 1);
     }
     float fv = 0.0f;
-    if (common_speculative_ddtree_parse_f32_env(std::getenv("LLAMA_SPEC_DDTREE_TEMP"), fv) && fv > 1e-4f) {
+    if (common_speculative_ddtree_parse_f32_env(lookup("LLAMA_SPEC_DDTREE_TEMP"), fv) && fv > 1e-4f) {
         cfg.temp = fv;
     }
-    if (common_speculative_ddtree_parse_f32_env(std::getenv("LLAMA_SPEC_DDTREE_MIN_PROB"), fv) && fv >= 0.0f && fv <= 1.0f) {
+    if (common_speculative_ddtree_parse_f32_env(lookup("LLAMA_SPEC_DDTREE_MIN_PROB"), fv) && fv >= 0.0f && fv <= 1.0f) {
         cfg.min_cum_prob = fv;
     }
     return cfg;
+}
+
+inline common_speculative_ddtree_config common_speculative_ddtree_apply_env(
+        common_speculative_ddtree_config cfg) {
+    return common_speculative_ddtree_apply_lookup(cfg, common_runtime_config::raw_env);
 }
 
 struct common_speculative_ddtree_cand {

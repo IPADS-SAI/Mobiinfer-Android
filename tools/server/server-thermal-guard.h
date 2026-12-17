@@ -1,9 +1,10 @@
 #pragma once
 
+#include "server-runtime-config.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 
@@ -24,13 +25,9 @@ enum server_thermal_status : int {
 };
 
 struct server_thermal_guard_config {
-#ifdef __ANDROID__
-    bool    enabled              = true;
-#else
-    bool    enabled              = false;
-#endif
-    int32_t min_prompt_tokens    = 8192;
-    int64_t poll_interval_ms     = 2000;
+    bool    enabled              = server_runtime_config::k_default_thermal_guard_enabled;
+    int32_t min_prompt_tokens    = server_runtime_config::k_default_thermal_min_tokens;
+    int64_t poll_interval_ms     = server_runtime_config::k_default_thermal_poll_ms;
     int64_t severe_base_pause_ms = 2000;
     int64_t severe_step_pause_ms = 1000;
     int64_t severe_max_pause_ms  = 6000;
@@ -38,30 +35,20 @@ struct server_thermal_guard_config {
     int64_t critical_max_pause_ms = 8000;
     int64_t slice_ms             = 100;
 
-    static server_thermal_guard_config from_env() {
+    static server_thermal_guard_config from_runtime_config(const server_runtime_config & rcfg) {
         server_thermal_guard_config cfg;
-        if (const char * v = std::getenv("LLAMA_THERMAL_GUARD"); v && *v) {
-            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) {
-                cfg.enabled = false;
-            } else if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) {
-                cfg.enabled = true;
-            }
-        }
-        if (const char * v = std::getenv("LLAMA_THERMAL_GUARD_MIN_TOKENS"); v && *v) {
-            char * end = nullptr;
-            const long parsed = std::strtol(v, &end, 10);
-            if (end != v && parsed >= 0) {
-                cfg.min_prompt_tokens = static_cast<int32_t>(std::min<long>(parsed, 1L << 30));
-            }
-        }
-        if (const char * v = std::getenv("LLAMA_THERMAL_GUARD_POLL_MS"); v && *v) {
-            char * end = nullptr;
-            const long long parsed = std::strtoll(v, &end, 10);
-            if (end != v && parsed >= 0) {
-                cfg.poll_interval_ms = static_cast<int64_t>(std::min<long long>(parsed, 60000LL));
-            }
-        }
+        cfg.enabled           = rcfg.thermal_guard_enabled;
+        cfg.min_prompt_tokens = rcfg.thermal_guard_min_tokens;
+        cfg.poll_interval_ms  = rcfg.thermal_guard_poll_ms;
         return cfg;
+    }
+
+    static server_thermal_guard_config from_lookup(const server_runtime_config::env_lookup_fn & lookup) {
+        return from_runtime_config(server_runtime_config::from_lookup(lookup));
+    }
+
+    static server_thermal_guard_config from_env() {
+        return from_runtime_config(server_runtime_config::from_env());
     }
 };
 
@@ -180,6 +167,14 @@ public:
         cfg_(cfg),
         status_fn_(std::move(status_fn)),
         now_ms_fn_(std::move(now_ms_fn)) {}
+
+    void set_config(const server_thermal_guard_config & cfg) {
+        cfg_           = cfg;
+        has_polled_    = false;
+        last_poll_ms_  = 0;
+        last_status_   = SERVER_THERMAL_STATUS_NONE;
+        severe_streak_ = 0;
+    }
 
     void reset_streak() {
         severe_streak_ = 0;

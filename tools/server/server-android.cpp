@@ -95,7 +95,7 @@ int main(int argc, char ** argv) {
     common_params params;
     server_android::init_default_params(params);
 
-    common_init();
+    server_android::init_logging(params);
     const log_flush_guard flush_logs_on_exit;
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {

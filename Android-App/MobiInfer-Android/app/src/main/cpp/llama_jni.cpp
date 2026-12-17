@@ -143,10 +143,9 @@ static_assert(sizeof(htp_probe::system_req_payload) == 32, "system_req_payload A
 static int detect_htp_sessions(std::string & soc_out) {
     soc_out = mobiinfer::android_prop_get("ro.soc.model");
 
-    const char * override = getenv("MOBIINFER_HTP_SESSIONS");
-    if (override && *override) {
-        int n = atoi(override);
-        if (n >= 1 && n <= 2) return n;
+    if (const int override_n = mobiinfer::android_env_get_int_bounded("MOBIINFER_HTP_SESSIONS", 0, 1, 2);
+            override_n >= 1 && override_n <= 2) {
+        return override_n;
     }
 
     // Conservative default when we cannot measure: one session. Only the one
@@ -346,9 +345,8 @@ static int query_hexagon_arch() {
 static constexpr int kTightVmemArchThreshold = 79;
 
 static bool tight_htp_vmem() {
-    const char * override = getenv("MOBIINFER_TIGHT_VMEM");
-    if (override && *override) {
-        return *override != '0';
+    if (const int override_v = mobiinfer::android_env_leading_nonzero("MOBIINFER_TIGHT_VMEM"); override_v >= 0) {
+        return override_v != 0;
     }
     const int arch = query_hexagon_arch();
     if (arch <= 0) {
@@ -362,9 +360,8 @@ static bool tight_htp_vmem() {
 // the per-session mapping window. Overridable with MOBIINFER_LOW_VMEM=0/1.
 // Shares kTightVmemArchThreshold with tight_htp_vmem() (see note above).
 extern "C" int mobiinfer_low_vmem_required() {
-    const char * override = getenv("MOBIINFER_LOW_VMEM");
-    if (override && *override) {
-        return *override != '0';
+    if (const int override_v = mobiinfer::android_env_leading_nonzero("MOBIINFER_LOW_VMEM"); override_v >= 0) {
+        return override_v;
     }
 
     const int arch = query_hexagon_arch();
@@ -892,7 +889,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
             llama_log_set(llama_jni_log_callback, &profiling_log);
             LOGi("HTP profiling enabled; detailed records use runtime.log");
         }
-        if (!getenv("GGML_HEXAGON_MBUF")) {
+        if (!mobiinfer::android_env_is_set("GGML_HEXAGON_MBUF")) {
             const std::string mbuf_prop = mobiinfer::android_prop_get("debug.mobiinfer.hexagon_mbuf");
             if (!mbuf_prop.empty()) {
                 setenv("GGML_HEXAGON_MBUF", mbuf_prop.c_str(), 1);
@@ -911,7 +908,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
                 setenv("GGML_HEXAGON_MBUF", default_mbuf, 1);
             }
         }
-        LOGi("ADSP_LIBRARY_PATH=%s", getenv("ADSP_LIBRARY_PATH"));
+        const char * adsp_lib_path = mobiinfer::android_env_get("ADSP_LIBRARY_PATH");
+        LOGi("ADSP_LIBRARY_PATH=%s", adsp_lib_path ? adsp_lib_path : "(null)");
         ggml_backend_load_all_from_path(path_to_backend);
 
         if (ggml_backend_reg_count() == 0) {
@@ -3148,7 +3146,7 @@ static std::string g_kv_offload_cache_dir;
 extern "C" void mobiinfer_apply_kv_offload_dir(llama_context * ctx) {
     if (!ctx) return;
     // Explicit LLAMA_KV_OFFLOAD_DIR env takes precedence over app cache dir.
-    if (const char * env_dir = std::getenv("LLAMA_KV_OFFLOAD_DIR"); env_dir && *env_dir) {
+    if (mobiinfer::android_env_is_nonempty("LLAMA_KV_OFFLOAD_DIR")) {
         return;
     }
     std::string dir;
@@ -3206,16 +3204,7 @@ static int32_t read_proc_memavailable_mb() {
 }
 
 static int32_t pressure_env_int(const char * env_name, int32_t fallback, bool allow_zero = false) {
-    const char * raw = std::getenv(env_name);
-    if (!raw || !*raw) {
-        return fallback;
-    }
-    char * end = nullptr;
-    const long v = std::strtol(raw, &end, 10);
-    if (end == raw || (end && *end != '\0') || v < (allow_zero ? 0 : 1) || v > 65536) {
-        return fallback;
-    }
-    return (int32_t) v;
+    return mobiinfer::android_env_get_int_bounded(env_name, fallback, allow_zero ? 0 : 1, 65536);
 }
 
 static int32_t resolve_pressure_watermarks(
@@ -3570,8 +3559,7 @@ extern "C" int mobiinfer_pressure_worker_step(llama_context * ctx) {
     }
     MoeWindowStats stats{};
     stats.has_context = true;
-    const char * dyn = std::getenv("LLAMA_MOE_DYNAMIC_WINDOW");
-    stats.dynamic_window_env = dyn && *dyn && *dyn != '0';
+    stats.dynamic_window_env = mobiinfer::android_env_leading_nonzero("LLAMA_MOE_DYNAMIC_WINDOW") == 1;
     stats.width = llama_moe_window_width(ctx);
     const size_t mapped_after = llama_moe_chunk_paging_mapped_bytes(ctx);
     stats.window_bytes = mapped_after > 0 ? mapped_after : llama_moe_window_bytes(ctx);

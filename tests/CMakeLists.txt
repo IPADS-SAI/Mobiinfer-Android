@@ -794,6 +794,22 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-kv-config)
     set_tests_properties(test-kv-config PROPERTIES TIMEOUT 30)
 
+    add_executable(test-qwen4-model-config test-qwen4-model-config.cpp)
+    target_compile_features(test-qwen4-model-config PRIVATE cxx_std_17)
+    target_include_directories(test-qwen4-model-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    llama_test(test-qwen4-model-config)
+    set_tests_properties(test-qwen4-model-config PROPERTIES TIMEOUT 30)
+
+    add_executable(test-spec-runtime-config test-spec-runtime-config.cpp)
+    target_compile_features(test-spec-runtime-config PRIVATE cxx_std_17)
+    target_include_directories(test-spec-runtime-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    llama_test(test-spec-runtime-config)
+    set_tests_properties(test-spec-runtime-config PROPERTIES TIMEOUT 30)
+
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
@@ -824,6 +840,13 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     target_link_libraries(test-server-android-config PRIVATE llama llama-common)
     llama_test(test-server-android-config)
     set_tests_properties(test-server-android-config PROPERTIES TIMEOUT 30)
+
+    add_executable(test-server-runtime-config test-server-runtime-config.cpp)
+    target_compile_features(test-server-runtime-config PRIVATE cxx_std_17)
+    target_include_directories(test-server-runtime-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+    llama_test(test-server-runtime-config)
+    set_tests_properties(test-server-runtime-config PROPERTIES TIMEOUT 30)
 
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp

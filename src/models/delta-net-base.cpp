@@ -3,6 +3,7 @@
 
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
+#include "llama-model-config.h"
 #include "q4-rs-dump.h"
 #include "q4-rs-ring.h"
 
@@ -966,11 +967,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     // logits and the current state do not depend on its kernel choice.
     // Other recurrent archs (QWEN35/QWEN35MOE/QWEN3NEXT) keep the existing
     // combined K>1 op unchanged.
-    const char * fused_env = std::getenv("LLAMA_Q4_FUSED_RS_VERIFY");
+    const int fused_rs_verify = q4_fused_rs_verify;
     const bool q4_fused_verify = arch == LLM_ARCH_QWEN4EXP && keep && !tree_verify &&
         n_seq_tokens > 1 && n_seq_tokens < 8 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1 &&
-        fused_env && *fused_env && fused_env[1] == '\0' &&
-        (*fused_env == '1' || (*fused_env == '2' && mem_size == 1 && n_seqs == 1));
+        (fused_rs_verify == 1 || (fused_rs_verify == 2 && mem_size == 1 && n_seqs == 1));
     const bool q4_side_snapshots = keep && !tree_verify && arch == LLM_ARCH_QWEN4EXP && !q4_fused_verify;
     const int64_t K = (int64_t) cparams.n_rs_seq + 1;
     ggml_tensor * ssm_snaps_all = mctx_cur->get_s_snap_l(il);
@@ -1128,7 +1128,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
             }
         }
     }
-    if (q4_fused_verify && *fused_env == '1') {
+    if (q4_fused_verify && fused_rs_verify == 1) {
         for (int64_t plane = 0; plane < n_written; ++plane) {
             ggml_tensor * src_plane = ggml_view_2d(ctx0, gdn_out, D, n_seqs,
                 ggml_row_size(gdn_out->type, D),

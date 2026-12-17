@@ -33,6 +33,17 @@ inline void init_default_params(common_params & params) {
     params.speculative.draft.cpuparams_batch.poll = 0;
 }
 
+// Initialize common logging and prime the verbosity threshold BEFORE
+// common_params_parse() runs, because common_params_parser_init() triggers
+// backend registration (e.g. ggml_backend_hexagon_reg() -> [hexagon-cfg]
+// at GGML_LOG_LEVEL_INFO) prior to common_params_parse_ex() applying
+// params.verbosity. Explicit CLI flags (-lv / -v / --no-log-*) still
+// override these defaults during common_params_parse().
+inline void init_logging(const common_params & params) {
+    common_init();
+    common_log_set_verbosity_thold(params.verbosity);
+}
+
 inline bool is_loopback_host(const std::string & host) {
     if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]") {
         return true;
