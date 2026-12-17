@@ -347,17 +347,17 @@ static int verify_one_quant_case(
 }
 
 static void verify_all_parity(void) {
-    // Include K=32 (single tile: tests pipelined prolog/epilog with 0 loop iters!) and K=256/512/2048
-    const uint32_t Ks[4] = { 32, 256, 512, 2048 };
+    // Include K=32, 96, 160 (non-128/256 multiples + partial compact b128 tail!) and K=256/512/2048
+    const uint32_t Ks[6] = { 32, 96, 160, 256, 512, 2048 };
     int c_q3k = 0, c_q4k = 0, c_q5k = 0, c_q40 = 0;
 
-    for (int ki = 0; ki < 4; ki++) {
+    for (int ki = 0; ki < 6; ki++) {
         const uint32_t K = Ks[ki];
-        const int n_modes = (K == 32) ? 1 : 3;
+        const int n_modes = (K < 256) ? 1 : 3;
         for (int mode = 0; mode < n_modes; mode++) {
             fill_weights_and_acts(K, mode);
             c_q3k += verify_one_quant_case("Q3_K", K, mode, call_q3_k_32x1, call_q3_k_32x2, call_q3_k_32x4,
-                                           g_w_q3_k, g_act_q8_0, sizeof(g_act_q8_0[0]));
+                                           g_w_q3_k, g_act_cmp, sizeof(g_act_cmp[0]));
             c_q4k += verify_one_quant_case("Q4_K", K, mode, call_q4_1_32x1, call_q4_1_32x2, call_q4_1_32x4,
                                            g_w_q4_1, g_act_cmp, sizeof(g_act_cmp[0]));
             c_q5k += verify_one_quant_case("Q5_K", K, mode, call_q5_k_32x1, call_q5_k_32x2, call_q5_k_32x4,
@@ -367,10 +367,10 @@ static void verify_all_parity(void) {
         }
     }
 
-    printf("[PARITY] Q3_K  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q3k);
-    printf("[PARITY] Q4_K  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q4k);
-    printf("[PARITY] Q5_K  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q5k);
-    printf("[PARITY] Q4_0  : %d cases (K=32/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q40);
+    printf("[PARITY] Q3_K  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q3k);
+    printf("[PARITY] Q4_K  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q4k);
+    printf("[PARITY] Q5_K  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q5k);
+    printf("[PARITY] Q4_0  : %d cases (K=32/96/160/256/512/2048, mode=0/1/2, vr=1..32, sz=NULL/non-NULL/mixed) -> 0-ULP BIT-EXACT PASS\n", c_q40);
 }
 
 static void bench_quant_cycles(
@@ -438,7 +438,7 @@ int main(void) {
     fill_weights_and_acts(2048, 0);
     printf("--- L1D-warm (VTCM proxy, K=128) ---\n");
     bench_quant_cycles("Q3_K", 128, 16, call_q3_k_32x1, call_q3_k_32x2, call_q3_k_32x4,
-                       g_w_q3_k, g_act_q8_0[0], g_act_q8_0[1], g_act_q8_0[2], g_act_q8_0[3]);
+                       g_w_q3_k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q4_K", 128, 16, call_q4_1_32x1, call_q4_1_32x2, call_q4_1_32x4,
                        g_w_q4_1, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q5_K", 128, 16, call_q5_k_32x1, call_q5_k_32x2, call_q5_k_32x4,
@@ -448,7 +448,7 @@ int main(void) {
 
     printf("--- Full hidden dim (K=2048) ---\n");
     bench_quant_cycles("Q3_K", 2048, 4, call_q3_k_32x1, call_q3_k_32x2, call_q3_k_32x4,
-                       g_w_q3_k, g_act_q8_0[0], g_act_q8_0[1], g_act_q8_0[2], g_act_q8_0[3]);
+                       g_w_q3_k, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q4_K", 2048, 4, call_q4_1_32x1, call_q4_1_32x2, call_q4_1_32x4,
                        g_w_q4_1, g_act_cmp[0], g_act_cmp[1], g_act_cmp[2], g_act_cmp[3]);
     bench_quant_cycles("Q5_K", 2048, 4, call_q5_k_32x1, call_q5_k_32x2, call_q5_k_32x4,
