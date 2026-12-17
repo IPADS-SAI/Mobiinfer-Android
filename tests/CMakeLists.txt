@@ -771,3 +771,14 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-moe-kvsnap-progressive-boot)
     set_tests_properties(test-moe-kvsnap-progressive-boot PROPERTIES TIMEOUT 30)
 endif()
+
+# Single-point Hexagon backend configuration parser & summary formatting tests (pure host C++17).
+add_executable(test-hexagon-config
+    test-hexagon-config.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/ggml-hexagon-config.cpp)
+target_compile_features(test-hexagon-config PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-config PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+llama_test(test-hexagon-config)
+set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)
