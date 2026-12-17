@@ -18,12 +18,12 @@
 #define EXP_LOG2E   (0x3FB8AA3B)  // log2(e) = 1/ln(2) = 1.4426950408
 #define EXP_LOG2E_F 1.44269504f
 #define EXP_ONE     (0x3f800000)  // 1.0
-#define EXP_RANGE_R (0x42B17218)  // ln(FLT_MAX) approx = 88.7228
+#define EXP_RANGE_R (0x42B17217)  // 88.72283173f: largest IEEE FP32 with exp(x) <= FLT_MAX (avoids sNaN at iv=128)
 #define EXP_RANGE_L (0xC2AE0000)  // -87.0 (strictly normal 2^i * 2^f floor; <= -87 flushes to 0.0f)
 
-// Core HVX FP32 exp(x) = 2^iv * exp(r) on clamped [-87.0, +88.7228] using exact Cody-Waite
+// Core HVX FP32 exp(x) = 2^iv * exp(r) on clamped [-87.0, +88.722832] using exact Cody-Waite
 // range reduction and degree-5 Chebyshev minimax with c1 = c0 = 1.0f reused:
-//   max rel err < 5e-7 across [-87.0, +88.7228], bit-exact 1.0f at x=0.
+//   max rel err < 5e-7 across [-87.0, +88.722832], bit-exact 1.0f at x=0.
 static inline HVX_Vector hvx_vec_exp_f32_clamped(HVX_Vector in_vec) {
     const HVX_Vector v_min_x      = Q6_V_vsplat_R(EXP_RANGE_L);
     const HVX_Vector v_max_x      = Q6_V_vsplat_R(EXP_RANGE_R);

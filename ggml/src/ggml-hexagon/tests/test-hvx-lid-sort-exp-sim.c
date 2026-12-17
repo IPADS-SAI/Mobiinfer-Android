@@ -652,17 +652,64 @@ static __attribute__((noinline)) void legacy_hvx_exp_f32_aligned(
     }
 }
 
+static inline float exp_f32_from_bits(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static __attribute__((noinline)) void call_hvx_vec_exp_f32_direct(float * restrict dst, const float * restrict src) {
+    *(HVX_Vector *) dst = hvx_vec_exp_f32(*(const HVX_Vector *) src);
+}
+
 typedef void (*fn_exp_t)(uint8_t *, const uint8_t *, int, bool);
-static volatile fn_exp_t g_exp_a     = hvx_exp_f32_aligned;
-static volatile fn_exp_t g_exp_u     = hvx_exp_f32_unaligned;
-static volatile fn_exp_t g_exp_a_old = legacy_hvx_exp_f32_aligned;
+typedef void (*fn_exp_vec_t)(float *, const float *);
+static volatile fn_exp_t     g_exp_a      = hvx_exp_f32_aligned;
+static volatile fn_exp_t     g_exp_u      = hvx_exp_f32_unaligned;
+static volatile fn_exp_t     g_exp_a_old  = legacy_hvx_exp_f32_aligned;
+static volatile fn_exp_vec_t g_exp_direct = call_hvx_vec_exp_f32_direct;
 
 static float exp_src[1088] __attribute__((aligned(128)));
 static float exp_dst[1088] __attribute__((aligned(128)));
 
 static int test_exp_parity(void) {
-    const int sizes[4] = { 17, 32, 145, 1024 };
+    const int   sizes[4]   = { 17, 32, 145, 1024 };
+    const float max_finite = exp_f32_from_bits(0x42B17217u); // largest FP32 with exp(x) <= FLT_MAX
+    const float min_inf    = exp_f32_from_bits(0x42B17218u); // 1 ULP above max_finite -> +Inf
     double max_rel = 0.0;
+
+    // Direct unguarded hvx_vec_exp_f32 boundary check: must saturate cleanly with ZERO NaN.
+    {
+        for (int i = 0; i < 32; ++i) {
+            exp_src[i] = 0.0f;
+        }
+        exp_src[0] = max_finite;
+        exp_src[1] = min_inf;
+        exp_src[2] = 100.0f;
+        exp_src[3] = INFINITY;
+        exp_src[4] = -INFINITY;
+        exp_src[5] = -87.0f;
+        exp_src[6] = 0.0f;
+        g_exp_direct(exp_dst, exp_src);
+        for (int i = 0; i < 7; ++i) {
+            float g = exp_dst[i];
+            if (isnan(g)) {
+                printf("FAIL hvx_vec_exp_f32 direct NaN at lane %d (x=%g)\n", i, exp_src[i]);
+                return 1;
+            }
+            if (i <= 3) {
+                if (isinf(g) || !(g > 3.0e38f)) {
+                    printf("FAIL hvx_vec_exp_f32 direct saturation lane %d (x=%g): got=%g\n", i, exp_src[i], g);
+                    return 1;
+                }
+            } else if (i == 4 || i == 5) {
+                if (g != 0.0f) {
+                    printf("FAIL hvx_vec_exp_f32 direct underflow lane %d (x=%g): got=%g\n", i, exp_src[i], g);
+                    return 1;
+                }
+            }
+        }
+    }
 
     for (int unaligned = 0; unaligned <= 1; ++unaligned) {
         int off = unaligned ? 3 : 0;
@@ -671,14 +718,17 @@ static int test_exp_parity(void) {
             for (int neg = 0; neg <= 1; ++neg) {
                 for (int i = 0; i < n; ++i) {
                     float x;
-                    if (i == 0)      x = 0.0f;
-                    else if (i == 1) x = -0.0f;
-                    else if (i == 2) x = -87.0f;
-                    else if (i == 3) x = -92.5f;
-                    else if (i == 4) x = 88.7228f;
-                    else if (i == 5) x = 90.0f;
-                    else if (i == 6) x = 95.0f;
-                    else if (i == 7) x = -86.5f;
+                    if (i == 0)       x = 0.0f;
+                    else if (i == 1)  x = -0.0f;
+                    else if (i == 2)  x = -87.0f;
+                    else if (i == 3)  x = -92.5f;
+                    else if (i == 4)  x = 88.7228f;
+                    else if (i == 5)  x = max_finite; // 0x42B17217 -> finite
+                    else if (i == 6)  x = min_inf;    // 0x42B17218 -> +Inf
+                    else if (i == 7)  x = 95.0f;
+                    else if (i == 8)  x = INFINITY;
+                    else if (i == 9)  x = -INFINITY;
+                    else if (i == 10) x = -86.5f;
                     else {
                         float t = (float) i / (float) (n > 1 ? n - 1 : 1);
                         x = -86.5f + t * (88.5f - (-86.5f));
@@ -707,7 +757,7 @@ static int test_exp_parity(void) {
                         printf("FAIL hvx_exp_f32 NaN at x=%g (u=%d n=%d neg=%d)\n", x, unaligned, n, neg);
                         return 1;
                     }
-                    if (x > 88.72284f) {
+                    if (x > max_finite) {
                         if (!(isinf(g) && g > 0.0f)) {
                             printf("FAIL hvx_exp_f32 expected +inf at x=%g, got %g\n", x, g);
                             return 1;
