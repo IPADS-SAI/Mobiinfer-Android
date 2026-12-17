@@ -39,7 +39,8 @@
 #                          (refused by default: published versions are immutable)
 #   --no-verify            Skip the post-publish download/checksum checks
 #   --no-push              Do not create/push the tag, touch GitCode or publish
-#                          update.json (implies skipping static-host deploy)
+#                          update.json (implies --no-chengdu unless --chengdu)
+#   --no-chengdu           Do not upload the APK / update.json to Chengdu
 #   --no-mirror-apk        Omit static-host APK URLs from update.json and skip
 #                          uploading APKs to the static host (still deploys
 #                          update.json when static-host deploy is active)
@@ -144,14 +145,20 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if (( DO_CHENGDU || DO_MIRROR_APK )) && [[ -z "$PUBLIC_BASE" ]]; then
-    die "PUBLIC_BASE is unset; copy scripts/release.local.env.example to scripts/release.local.env (or pass --no-mirror-apk with --no-push)"
+if (( DO_CHENGDU )) && [[ -z "$PUBLIC_BASE" ]]; then
+    die "PUBLIC_BASE is unset; copy scripts/release.local.env.example to scripts/release.local.env"
 fi
 if [[ -n "$NOTES_FILE" && ! -f "$NOTES_FILE" ]]; then
     die "notes file not found: $NOTES_FILE"
 fi
 if [[ -n "$NOTES_EN_FILE" && ! -f "$NOTES_EN_FILE" ]]; then
     die "English notes file not found: $NOTES_EN_FILE"
+fi
+if [[ -n "$APK" && ! -f "$APK" ]]; then
+    die "APK not found: $APK"
+fi
+if [[ -n "$DEBUG_APK_SRC" && ! -f "$DEBUG_APK_SRC" ]]; then
+    die "debug APK not found: $DEBUG_APK_SRC"
 fi
 if (( DO_PUSH )) && [[ -z "$GITCODE_REPO" ]]; then
     die "GITCODE_REPO is unset (scripts/release.local.env)"
@@ -347,10 +354,6 @@ if (( DO_DEBUG )); then
     if (( DO_PUSH )); then
         gc release upload "$TAG" "$DEBUG_APK" -R "$GITCODE_REPO"
     fi
-    if (( DO_CHENGDU && DO_MIRROR_APK )); then
-        scp -F "${HOME}/.ssh/config" -o BatchMode=yes \
-            "$DEBUG_APK" "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
-    fi
     if (( DO_GITHUB )); then
         gh release upload "$TAG" "$DEBUG_APK" -R "$GITHUB_REPO" --clobber
     fi
@@ -361,7 +364,7 @@ fi
 GITCODE_URL=""
 [[ -n "$GITCODE_REPO" ]] && GITCODE_URL="https://gitcode.com/$GITCODE_REPO/releases/download/$TAG/MobiInfer-Android-v$VERSION_NAME.apk"
 CHENGDU_URL=""
-if (( DO_MIRROR_APK )) && [[ -n "$PUBLIC_BASE" ]]; then
+if (( DO_CHENGDU && DO_MIRROR_APK )) && [[ -n "$PUBLIC_BASE" ]]; then
     CHENGDU_URL="$PUBLIC_BASE/apk/MobiInfer-Android-v$VERSION_NAME.apk"
 fi
 GITHUB_URL=""
@@ -371,7 +374,7 @@ GITHUB_DEBUG_URL=""
 GITCODE_DEBUG_URL=""
 [[ -n "$GITCODE_REPO" ]] && GITCODE_DEBUG_URL="https://gitcode.com/$GITCODE_REPO/releases/download/$TAG/MobiInfer-Android-v$VERSION_NAME-debug.apk"
 CHENGDU_DEBUG_URL=""
-if (( DO_MIRROR_APK )) && [[ -n "$PUBLIC_BASE" ]]; then
+if (( DO_CHENGDU && DO_MIRROR_APK )) && [[ -n "$PUBLIC_BASE" ]]; then
     CHENGDU_DEBUG_URL="$PUBLIC_BASE/apk/MobiInfer-Android-v$VERSION_NAME-debug.apk"
 fi
 
@@ -504,6 +507,9 @@ if (( DO_CHENGDU )); then
         ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT/apk'"
         scp "${scp_opts[@]}" "$DIST_APK" "$DIST/SHA256SUMS" \
             "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
+        if (( DO_DEBUG )); then
+            scp "${scp_opts[@]}" "$DEBUG_APK" "$CHENGDU_HOST:$CHENGDU_WEBROOT/apk/"
+        fi
     else
         ssh "${scp_opts[@]}" "$CHENGDU_HOST" "mkdir -p '$CHENGDU_WEBROOT'"
     fi
@@ -513,6 +519,11 @@ if (( DO_CHENGDU )); then
         remote_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
             "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DIST_APK")'" | cut -d' ' -f1)
         [[ "$remote_sha" == "$sha" ]] || die "uploaded APK hash mismatch on $CHENGDU_HOST"
+        if (( DO_DEBUG )); then
+            remote_dbg_sha=$(ssh "${scp_opts[@]}" "$CHENGDU_HOST" \
+                "sha256sum '$CHENGDU_WEBROOT/apk/$(basename "$DEBUG_APK")'" | cut -d' ' -f1)
+            [[ "$remote_dbg_sha" == "$DEBUG_SHA" ]] || die "uploaded debug APK hash mismatch on $CHENGDU_HOST"
+        fi
         log "mirror APK hash verified"
     fi
 fi
