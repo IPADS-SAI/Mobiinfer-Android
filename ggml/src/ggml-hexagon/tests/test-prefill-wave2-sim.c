@@ -834,6 +834,99 @@ static void test_mixed_quant_mm_nx(void) {
     }
 
     free(w_q6k); free(w_q4k); free(act); free(r_q6); free(r_q4); free(o_q6); free(o_q4);
+
+    // 3b. Weight-stationary single-pass multi-chunk MUL_MAT_NX (e.g. hc_down+hc_inject:
+    //     K=2048, N0=256 Q4_K + N1=4 Q6_K, M=193 (odd!) > m_chunk=64 -> 0 bitwise diffs)
+    {
+        const int Kw  = 2048;
+        const int Mw  = 193;
+        const int N0w = 256; // Q4_K
+        const int N1w = 4;   // Q6_K (partial tile)
+
+        const size_t nt4w = ((size_t) N0w / 32u) * ((size_t) Kw / tk4);
+        const size_t ws4w = (nt4w * ts4) / (size_t) N0w;
+        const size_t nt6w = hmx_ceil_div((size_t) N1w, 32u) * ((size_t) Kw / tk6);
+        const size_t ws6w = (nt6w * ts6) / (size_t) N1w;
+
+        uint8_t * w0 = (uint8_t *) aligned_alloc(128, nt4w * ts4);
+        uint8_t * w1 = (uint8_t *) aligned_alloc(128, nt6w * ts6);
+        float   * aw = (float *)   aligned_alloc(128, (size_t) Mw * Kw * sizeof(float));
+        float   * r0 = (float *)   aligned_alloc(128, (size_t) Mw * N0w * sizeof(float));
+        float   * r1 = (float *)   aligned_alloc(128, (size_t) Mw * N1w * sizeof(float));
+        float   * o0 = (float *)   aligned_alloc(128, (size_t) Mw * N0w * sizeof(float));
+        float   * o1 = (float *)   aligned_alloc(128, (size_t) Mw * N1w * sizeof(float));
+        CHECK(w0 && w1 && aw && r0 && r1 && o0 && o1, "alloc test 3b");
+
+        fill_q4k_tiles(w0, nt4w, 0x11223344u);
+        fill_q6k_tiles(w1, nt6w, 0x55667788u);
+        for (int i = 0; i < Mw * Kw; ++i) aw[i] = ((i * 23) % 37 - 18) * 0.03125f;
+
+        const struct fastdiv_values div6  = init_fastdiv_values(6);
+        const struct fastdiv_values divkw = init_fastdiv_values(Kw);
+        ctx.n_hvx = 6;
+        ctx.vtcm_size = sizeof(g_vtcm);
+
+        struct htp_tensor tw0 = { .data = (dma_addr_t) (uintptr_t) w0, .type = HTP_TYPE_Q4_K, .flags = HTP_TENSOR_TILED, .ne = {(uint32_t) Kw, (uint32_t) N0w, 1, 1}, .nb = {1, (uint32_t) ws4w, 0, 0} };
+        struct htp_tensor tw1 = { .data = (dma_addr_t) (uintptr_t) w1, .type = HTP_TYPE_Q6_K, .flags = HTP_TENSOR_TILED, .ne = {(uint32_t) Kw, (uint32_t) N1w, 1, 1}, .nb = {1, (uint32_t) ws6w, 0, 0} };
+        struct htp_tensor taw = { .data = (dma_addr_t) (uintptr_t) aw, .type = HTP_TYPE_F32,  .ne = {(uint32_t) Kw, (uint32_t) Mw, 1, 1}, .nb = {4, (uint32_t) (Kw * 4), 0, 0} };
+        struct htp_tensor td0 = { .data = (dma_addr_t) (uintptr_t) r0, .type = HTP_TYPE_F32,  .ne = {(uint32_t) N0w, (uint32_t) Mw, 1, 1}, .nb = {4, (uint32_t) (N0w * 4), 0, 0} };
+        struct htp_tensor td1 = { .data = (dma_addr_t) (uintptr_t) r1, .type = HTP_TYPE_F32,  .ne = {(uint32_t) N1w, (uint32_t) Mw, 1, 1}, .nb = {4, (uint32_t) (N1w * 4), 0, 0} };
+
+        struct htp_mm_kernel_params kp_w;
+        memset(&kp_w, 0, sizeof(kp_w));
+        kp_w.kernel_type       = HTP_MM_KERNEL_HMX_2D;
+        kp_w.n_hmx             = 1;
+        kp_w.n_hvx             = 6;
+        kp_w.n_act_hvx         = 6;
+        kp_w.n_weights         = 2;
+        kp_w.m_chunk           = 64;
+        kp_w.n_chunk           = 128;
+        kp_w.tile_size         = (int32_t) ts6;
+        kp_w.aligned_tile_size = (int32_t) ps6;
+        kp_w.div_n_act_hvx     = div6;
+        kp_w.div_ne00_padded   = divkw;
+
+        struct htp_ops_context octx_w;
+        memset(&octx_w, 0, sizeof(octx_w));
+        octx_w.ctx     = &ctx;
+        octx_w.op      = HTP_OP_MUL_MAT_NX;
+        octx_w.n_hvx   = 6;
+        octx_w.src[0]  = &tw0; octx_w.src[1]  = &tw1; octx_w.src[2] = &taw;
+        octx_w.dsts[0] = &td0; octx_w.dsts[1] = &td1;
+
+        kp_w.pipeline = 0;
+        memset(r0, 0, (size_t) Mw * N0w * sizeof(float));
+        memset(r1, 0, (size_t) Mw * N1w * sizeof(float));
+        g_wq_calls = 0;
+        g_dma_bytes_total = 0;
+        const int rc_ref = hmx_mm_nx_2d_f32(&octx_w, &kp_w);
+        const uint32_t wq_r = g_wq_calls;
+        const uint64_t dma_r = g_dma_bytes_total;
+
+        kp_w.pipeline = 1;
+        td0.data = (dma_addr_t) (uintptr_t) o0;
+        td1.data = (dma_addr_t) (uintptr_t) o1;
+        memset(o0, 0, (size_t) Mw * N0w * sizeof(float));
+        memset(o1, 0, (size_t) Mw * N1w * sizeof(float));
+        g_wq_calls = 0;
+        g_dma_bytes_total = 0;
+        const int rc_opt = hmx_mm_nx_2d_f32(&octx_w, &kp_w);
+        const uint32_t wq_o = g_wq_calls;
+        const uint64_t dma_o = g_dma_bytes_total;
+
+        const int d0 = memcmp(r0, o0, (size_t) Mw * N0w * sizeof(float)) != 0;
+        const int d1 = memcmp(r1, o1, (size_t) Mw * N1w * sizeof(float)) != 0;
+        printf("  [3b] Weight-Stationary NX v2 (Q4_K 256 + Q6_K 4, K=%d M=%d mc=64): rc=(%d,%d) wq=(%u->%u) dma=(%llu->%llu) diffs=(%d,%d)\n",
+               Kw, Mw, rc_ref, rc_opt, (unsigned) wq_r, (unsigned) wq_o,
+               (unsigned long long) dma_r, (unsigned long long) dma_o, d0, d1);
+        CHECK(rc_ref == HTP_STATUS_OK && rc_opt == HTP_STATUS_OK && d0 == 0 && d1 == 0,
+              "Weight-Stationary NX v2 bitwise parity failed rc=(%d,%d) d=(%d,%d)", rc_ref, rc_opt, d0, d1);
+        CHECK(wq_o < wq_r && dma_o < dma_r,
+              "Weight-Stationary NX v2 should cut wq (%u vs %u) and weight DMA (%llu vs %llu)",
+              (unsigned) wq_o, (unsigned) wq_r, (unsigned long long) dma_o, (unsigned long long) dma_r);
+
+        free(w0); free(w1); free(aw); free(r0); free(r1); free(o0); free(o1);
+    }
 }
 
 int main(void) {
