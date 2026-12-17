@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-model.h"
+#include "llama-model-config.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 
@@ -105,6 +106,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
     std::map<uint64_t, ggml_tensor *> tree_conv_idx_cache;
     // Shared per-graph input that refreshes tree_parent op_params on reused tree graphs
     llm_graph_input_i * tree_op_params_inp = nullptr;
+    // Per-graph snapshot of LLAMA_Q4_FUSED_RS_VERIFY (read once per graph build, not per layer)
+    int q4_fused_rs_verify = llama_model_config::q4_fused_rs_verify_from_env();
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
@@ -1968,6 +1971,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         const llama_model & model;
+        llama_model_config  mcfg = llama_model_config::from_env();
     };
 
     struct graph_mtp : public graph {

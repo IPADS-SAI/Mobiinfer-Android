@@ -794,6 +794,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-kv-config)
     set_tests_properties(test-kv-config PROPERTIES TIMEOUT 30)
 
+    add_executable(test-qwen4-model-config test-qwen4-model-config.cpp)
+    target_compile_features(test-qwen4-model-config PRIVATE cxx_std_17)
+    target_include_directories(test-qwen4-model-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    llama_test(test-qwen4-model-config)
+    set_tests_properties(test-qwen4-model-config PROPERTIES TIMEOUT 30)
+
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
