@@ -52,6 +52,7 @@ object LocalServerChatClient {
 
     private const val MAX_ERROR_BODY_BYTES = 8 * 1024
     private const val MAX_STATUS_BODY_BYTES = 16 * 1024
+    private const val MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024
     private const val SSE_READER_BUFFER_BYTES = 8 * 1024
 
     class LocalServerHttpException(
@@ -341,19 +342,27 @@ object LocalServerChatClient {
                 val status = try {
                     conn.responseCode
                 } catch (e: HttpRetryException) {
-                    val errStream = conn.errorStream
-                    val errText = if (errStream != null) {
-                        readBoundedUtf8(errStream, MAX_ERROR_BODY_BYTES)
-                    } else {
-                        e.message ?: ""
+                    val errText = try {
+                        conn.errorStream?.use { readBoundedUtf8(it, MAX_ERROR_BODY_BYTES) }
+                            ?: e.message.orEmpty()
+                    } catch (_: IOException) {
+                        e.message.orEmpty()
                     }
                     throw LocalServerHttpException(e.responseCode(), errText)
                 }
                 if (status != HttpURLConnection.HTTP_OK) {
-                    val errStream = conn.errorStream ?: conn.inputStream
-                    val errText = if (errStream != null) {
-                        readBoundedUtf8(errStream, MAX_ERROR_BODY_BYTES)
+                    val errStream = conn.errorStream ?: if (status < 400) {
+                        try {
+                            conn.inputStream
+                        } catch (_: IOException) {
+                            null
+                        }
                     } else {
+                        null
+                    }
+                    val errText = try {
+                        errStream?.use { readBoundedUtf8(it, MAX_ERROR_BODY_BYTES) }.orEmpty()
+                    } catch (_: IOException) {
                         ""
                     }
                     throw LocalServerHttpException(status, errText)
@@ -495,12 +504,15 @@ object LocalServerChatClient {
     ): StreamEvent.Completed {
         val dataBuf = StringBuilder(256)
         val toolAccumulators = LinkedHashMap<Int, ToolCallAccumulator>()
+        var eventType: String? = null
         var finishReason: String? = null
         var timings: ServerTimings? = null
         var usage: ServerUsage? = null
         var doneSeen = false
 
         suspend fun flushEvent() {
+            val currentEventType = eventType
+            eventType = null
             if (dataBuf.isEmpty()) return
             val payload = dataBuf.toString().trim()
             dataBuf.setLength(0)
@@ -515,6 +527,17 @@ object LocalServerChatClient {
                 return
             }
             val root = parsed as? Map<*, *> ?: return
+
+            // 0. Mid-stream server error events (`event: error` or OpenAI `{"error": ...}`).
+            val errorObj = root["error"] as? Map<*, *>
+            if (errorObj != null) {
+                val code = errorObj["code"].asIntOrDefault(500)
+                throw LocalServerHttpException(code, payload)
+            }
+            if (currentEventType == "error" && (root.containsKey("message") || root.containsKey("code"))) {
+                val code = root["code"].asIntOrDefault(500)
+                throw LocalServerHttpException(code, payload)
+            }
 
             // 1. Prompt prefill progress (`prompt_progress` from server_context or `mobi_progress`).
             val progressObj = (root["prompt_progress"] ?: root["mobi_progress"]) as? Map<*, *>
@@ -613,8 +636,16 @@ object LocalServerChatClient {
                 // SSE comment / heartbeat line.
                 continue
             }
+            if (line.startsWith("event:")) {
+                eventType = line.substring(6).trim()
+                continue
+            }
             if (line.startsWith("data:")) {
                 val valueStart = if (line.length > 5 && line[5] == ' ') 6 else 5
+                val added = (line.length - valueStart) + if (dataBuf.isNotEmpty()) 1 else 0
+                if (dataBuf.length + added > MAX_SSE_EVENT_BYTES) {
+                    throw IOException("SSE event exceeds $MAX_SSE_EVENT_BYTES bytes limit")
+                }
                 if (dataBuf.isNotEmpty()) dataBuf.append('\n')
                 dataBuf.append(line, valueStart, line.length)
             }
@@ -976,9 +1007,11 @@ object LocalServerChatClient {
                 }
                 val raw = s.substring(start, pos)
                 return if (isFloat) {
-                    raw.toDoubleOrNull() ?: throw IllegalArgumentException("Invalid double '$raw'")
+                    raw.toDoubleOrNull()?.takeIf { it.isFinite() }
+                        ?: throw IllegalArgumentException("Invalid or non-finite double '$raw'")
                 } else {
-                    raw.toLongOrNull() ?: raw.toDoubleOrNull()
+                    raw.toLongOrNull()
+                        ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }
                         ?: throw IllegalArgumentException("Invalid integer '$raw'")
                 }
             }

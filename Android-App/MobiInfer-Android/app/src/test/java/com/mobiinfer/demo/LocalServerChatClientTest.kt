@@ -13,6 +13,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.StringReader
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
@@ -428,6 +431,128 @@ class LocalServerChatClientTest {
             } catch (e: LocalServerChatClient.LocalServerHttpException) {
                 assertEquals(401, e.statusCode)
                 assertTrue(e.errorBody.contains("Unauthorized"))
+            }
+        }
+
+        // Empty-body HTTP 503 must cleanly produce LocalServerHttpException(503, "") without failing on inputStream.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.sendResponseHeaders(503, -1)
+                    exchange.close()
+                }
+            }
+        ) { port ->
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-503",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on empty-body HTTP 503")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(503, e.statusCode)
+                assertEquals("", e.errorBody)
+            }
+        }
+    }
+
+    @Test
+    fun streamChatCompletionThrowsOnMidStreamSseErrors() {
+        // 1. llama-server style `event: error` with flat code/message/type payload.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val sse = "event: error\ndata: {\"code\":400,\"message\":\"request exceeds context size\",\"type\":\"exceed_context_size_error\"}\n\n"
+                        out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        ) { port ->
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-err-1",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("too long")),
+                    ),
+                ) {}
+                fail("Expected LocalServerHttpException on mid-stream event: error")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(400, e.statusCode)
+                assertTrue(e.errorBody.contains("exceed_context_size_error"))
+            }
+        }
+
+        // 2. OpenAI-style mid-stream `{"error":{"code":500,"message":"..."}}` after partial delta.
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { out ->
+                        val sse = "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n" +
+                            "data: {\"error\":{\"code\":500,\"message\":\"inference worker failed\"}}\n\n"
+                        out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        ) { port ->
+            val seen = mutableListOf<LocalServerChatClient.StreamEvent>()
+            try {
+                LocalServerChatClient.streamChatCompletion(
+                    port = port,
+                    internalToken = "tok-err-2",
+                    request = LocalServerChatClient.ChatCompletionRequest(
+                        model = "qwen4-35b-a3b-q2k",
+                        messages = listOf(LocalServerChatClient.ChatMessage.User("hi")),
+                    ),
+                ) { seen += it }
+                fail("Expected LocalServerHttpException on OpenAI-style mid-stream error")
+            } catch (e: LocalServerChatClient.LocalServerHttpException) {
+                assertEquals(500, e.statusCode)
+                assertTrue(e.errorBody.contains("inference worker failed"))
+                assertEquals(1, seen.filterIsInstance<LocalServerChatClient.StreamEvent.ContentDelta>().size)
+                assertTrue(seen.none { it is LocalServerChatClient.StreamEvent.Completed })
+            }
+        }
+    }
+
+    @Test
+    fun minimalJsonRejectsNonFiniteOverflowAndSseEnforcesEventSizeCap() {
+        for (badNum in listOf("1e9999", "-1e9999", "1E309")) {
+            try {
+                LocalServerChatClient.MinimalJson.parse(badNum)
+                fail("Expected IllegalArgumentException for non-finite overflow number '$badNum'")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+
+        // Oversized single SSE event (> 4 MiB) must fail fast with IOException.
+        val oversized = StringBuilder(4 * 1024 * 1024 + 128)
+        oversized.append("data: ")
+        val chunk = "a".repeat(65_536)
+        repeat(65) { oversized.append(chunk) }
+        oversized.append("\n\n")
+        runBlocking {
+            try {
+                LocalServerChatClient.parseSseStream(BufferedReader(StringReader(oversized.toString()))) {}
+                fail("Expected IOException for oversized SSE event")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("exceeds"))
             }
         }
     }
