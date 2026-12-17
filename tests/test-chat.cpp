@@ -5571,6 +5571,109 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_agent_tool_choice_and_thinking_history() {
+    printf("[%s]\n", __func__);
+
+    // 1. Null-field resilience for OpenAI coding-agent message history
+    {
+        const json msgs_json = json::array({
+            {
+                {"role", "assistant"},
+                {"content", nullptr},
+                {"reasoning_content", nullptr},
+                {"tool_calls", json::array({
+                    {
+                        {"id", nullptr},
+                        {"type", "function"},
+                        {"function", {{"name", "get_status"}}}
+                    }
+                })}
+            },
+            {
+                {"role", "tool"},
+                {"tool_call_id", nullptr},
+                {"name", nullptr},
+                {"content", "ok"}
+            },
+            {
+                {"role", "assistant"},
+                {"content", "done"},
+                {"tool_calls", nullptr}
+            }
+        });
+        const auto parsed = common_chat_msgs_parse_oaicompat(msgs_json);
+        assert_equals(static_cast<size_t>(3), parsed.size());
+        assert_equals(static_cast<size_t>(1), parsed[0].tool_calls.size());
+        assert_equals(std::string("get_status"), parsed[0].tool_calls[0].name);
+        assert_equals(std::string("{}"), parsed[0].tool_calls[0].arguments);
+        assert_equals(std::string(""), parsed[0].reasoning_content);
+        assert_equals(std::string(""), parsed[1].tool_name);
+        assert_equals(std::string(""), parsed[1].tool_call_id);
+        assert_equals(static_cast<size_t>(0), parsed[2].tool_calls.size());
+    }
+
+    // 2. Qwen4-35B-A3B.jinja: history keeps <think></think> -> thinking_stripped_in_history == false,
+    //    AND named tool_choice preserves byte-for-byte identical prompt while narrowing grammar to ONLY that tool.
+    {
+        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        common_chat_msg user_msg;
+        user_msg.role    = "user";
+        user_msg.content = "Check status";
+
+        common_chat_templates_inputs base_in;
+        base_in.messages         = { user_msg };
+        base_in.tools           = { special_function_tool, python_tool };
+        base_in.enable_thinking = true;
+        base_in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+        const auto auto_params = common_chat_templates_apply(tmpls.get(), base_in);
+        assert_equals(true, auto_params.supports_thinking);
+        assert_equals(false, auto_params.thinking_stripped_in_history);
+
+        common_chat_templates_inputs named_in = base_in;
+        named_in.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        named_in.tool_choice_name = "special_function";
+        const auto named_params = common_chat_templates_apply(tmpls.get(), named_in);
+
+        // Prompt must stay byte-for-byte identical (100% prefix KV cache reuse!)
+        assert_equals(auto_params.prompt, named_params.prompt);
+        assert_equals(false, named_params.grammar_lazy);
+        assert_equals(true, named_params.grammar.find("special_function") != std::string::npos);
+        assert_equals(true, named_params.grammar.find("python") == std::string::npos);
+
+        // Unknown function name must throw std::invalid_argument
+        common_chat_templates_inputs bad_in = base_in;
+        bad_in.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        bad_in.tool_choice_name = "unknown_tool";
+        bool threw = false;
+        try {
+            (void) common_chat_templates_apply(tmpls.get(), bad_in);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert_equals(true, threw);
+    }
+
+    // 3. Qwen3.5-4B.jinja: strips <think>\n on historical assistant turns -> thinking_stripped_in_history == true
+    {
+        auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
+        common_chat_msg user_msg;
+        user_msg.role    = "user";
+        user_msg.content = "Check status";
+
+        common_chat_templates_inputs in;
+        in.messages         = { user_msg };
+        in.tools            = { special_function_tool };
+        in.enable_thinking  = true;
+        in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+        const auto p = common_chat_templates_apply(tmpls.get(), in);
+        assert_equals(true, p.supports_thinking);
+        assert_equals(true, p.thinking_stripped_in_history);
+        assert_equals(std::string("<think>"), p.thinking_start_tag);
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -5649,6 +5752,7 @@ int main(int argc, char ** argv) {
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
+        test_agent_tool_choice_and_thinking_history();
         test_template_generation_prompt();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
