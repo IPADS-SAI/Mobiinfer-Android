@@ -156,6 +156,9 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         n_pack_ok, n_enabled, (int) n_slots, shared_bank ? "on" : "off",
         (int) n_expert, env.io_threads, stride0,
         env.park_window ? "on" : "off");
+    if (const std::string cfg_summary = env.format_summary(); !cfg_summary.empty()) {
+        LLAMA_LOG_INFO("[moe-cfg] %s\n", cfg_summary.c_str());
+    }
 
     // recall(k) 的预测历史：按层存「谁在哪层提交的预测」，到该层执行时逐条结算。
     // 在 init() 里定容，避免塞进 ctor 的初始化列表（那边字段顺序很挤，加一项会触发 -Wreorder-ctor）。

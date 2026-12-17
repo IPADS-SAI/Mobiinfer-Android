@@ -1636,8 +1636,7 @@ void llama_moe_slot_runtime::impl::init_chunk_paging(bool restoring_at_boundary)
 
     {
         llama_moe::chunk_pager::rebalance_config rb_cfg;
-        rb_cfg.enabled = !chunk_pool_share_slots &&
-                         llama_moe::env::flag("LLAMA_MOE_CHUNK_ONLINE_REBALANCE", true);
+        rb_cfg.enabled = !chunk_pool_share_slots && env.chunk_online_rebalance;
         pager->set_rebalance_config(rb_cfg);
     }
 

@@ -11,7 +11,23 @@ This document is the canonical, mechanically audited inventory of runtime enviro
 | **Tier C** | Deprecated Aliases, Superseded Legacy Backends & Bring-Up Probes (removal candidates) | **70** |
 | **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **423** |
 
-> **Hexagon Backend Single-Point Config (`ggml-hexagon-config.{h,cpp}`)**: All `GGML_HEXAGON_*` and Hexagon-local runtime knobs are parsed through one authoritative module (`ggml/src/ggml-hexagon/ggml-hexagon-config.h` + `ggml-hexagon-config.cpp`) at backend initialization, emitting a single deterministic `[hexagon-cfg]` summary line rather than reading scattered `getenv()` calls across hot solver paths.
+> **Single-Point Config Architecture**: Core runtime subsystems now parse environment variables once per init/context through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths.
+
+### Consolidation Progress & Measured Raw Read Sites (Post-Batch-#3)
+
+Exact mechanical counts of active raw `getenv()` and `__system_property_get()` calls across the 5 runtime trees (excluding comments and `tests/`):
+
+| Subsystem / Tree | Consolidation Module | Status | Raw `getenv()` | Raw `__system_property_get()` | Notes |
+| --- | --- | --- | ---: | ---: | --- |
+| `ggml/src/ggml-hexagon/` | `ggml-hexagon-config.{h,cpp}` (#267, #275) | **Complete** | **2** | **0** | 1 in `ggml-hexagon-config.h` + 1 in `htp-bw-controller.h`; emits `[hexagon-cfg]`. |
+| `src/llama-context*` | `llama-context-config.h` (#269) | **Complete** | **3** | **0** | 1 single lookup in `llama-context-config.h` + 2 live test hooks in `llama-context.cpp`; emits `[ctx-cfg]`. |
+| `src/llama-kv*` / `streamer` / `recurrent` | `llama-kv-config.h` (#276) | **Complete** | **1** | **0** | Single lookup in `llama-kv-config.h`; emits `[kv-cfg]`. |
+| `src/llama-moe-*` | `llama-moe-env.{h,cpp}` + `llama-moe-lookahead-config.h` (#266, MoE runtime config) | **Complete** | **4** | **2** | Reduced `49 -> 4` `getenv()` (`-91.8%`) and `9 -> 2` `__system_property_get()` (`-77.8%`); 1 raw lookup in `llama-moe-env.cpp` + 3 standalone header helpers; emits `[moe-cfg]`. |
+| `src/` (remaining: models/probes/loader) | — | Tracked | **39** | **0** | Mostly model-specific debug/probe headers (`dflash.cpp`, `qwen4exp.cpp`, `q4-*-probe.h`). |
+| `Android-App/.../cpp/` | `android_prop_bridge.h` + `android_env_guard.h` (#274) | **Bridged** | **38** | **1** | Unified property/env bridges + `runtime.json` parsing (`moe_runtime.cpp`, `llama_jni.cpp`). |
+| `tools/server/` | — | Tracked | **37** | **0** | Server runtime, thermal guard, and `q4-rs-probe`. |
+| `common/` | — | Tracked | **84** | **0** | Speculative decoding (`speculative*.{cpp,h}`) & CLI arg defaults. |
+| **Total (5 runtime trees)** | — | — | **208** | **3** | Down from 583 scattered read sites prior to Phase 2 consolidation. |
 
 ## Change Governance: Class 1 vs. Class 2 Refactoring
 
@@ -51,13 +67,13 @@ Mutability definitions:
 | `GGML_HEXAGON_VMEM` | size | `3200M` (`>=v75`), `3000M` (`v73`) | size with `K`/`M`/`G` suffix (default MiB) | `load_time` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp` | 32-bit DSP virtual address window limit for mapped buffers. |
 | `GGML_HEXAGON_DMA_PACE_MODE` | int | `0` | `0` (off), `1` (AP-guided), `2` (DSP autonomous), `3` (hybrid) | `between_rounds` | `ggml/src/ggml-hexagon/htp-bw-controller.h` | Adaptive LPDDR bus-master pacing for foreground coexistence. |
 | `GGML_HEXAGON_PROFILE` | int/CSV | `0` | `0` (off), `1` (basic), `2` (PMU), `3` (trace), or 8 comma-separated PMU event IDs | `load_time` | `ggml/src/ggml-hexagon/ggml-hexagon-config.cpp` | Enables per-op DSP profiling / PMU / timeline trace. |
-| `LLAMA_MOE_HTP_PACKED_DIR` | path | unset (sibling `experts-htp-tiled/`) | existing packed expert directory | `load_time` | `src/llama-moe-experts.cpp` | Explicit directory containing repacked MoE expert shards and manifest. |
+| `LLAMA_MOE_HTP_PACKED_DIR` | path | unset (sibling `experts-htp-tiled/`) | existing packed expert directory | `load_time` | `src/llama-moe-env.cpp` | Explicit directory containing repacked MoE expert shards and manifest. |
 | `LLAMA_MOE_DECODE_WINDOW` | int | auto from memory budget | `>= 1` resident expert slots per layer | `load_time` | `src/llama-moe-env.cpp` | Number of resident MoE expert slots per layer in decode cache. |
 | `LLAMA_MOE_O_DIRECT` | bool | `0` (App default `1`) | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Opens MoE expert shards with `O_DIRECT` to bypass page cache bloat. |
 | `LLAMA_MOE_IO_THREADS` | int | auto (`4` on Android) | `1..16` | `load_time` | `src/llama-moe-env.cpp` | Worker thread count for asynchronous MoE expert storage I/O. |
-| `LLAMA_MOE_CHUNK_PAGING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context.cpp` / `src/llama-moe-env.cpp` | Enables dynamic chunk-paged MoE expert residency pool. |
-| `LLAMA_KV_OFFLOAD_DIR` | path | unset (disabled) | writable directory path | `load_time` | `src/llama-context.cpp` | Storage directory for long-context KV cache streaming offload. |
-| `LLAMA_KV_STREAMING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context.cpp` | Enables streaming KV offload for long-context attention. |
+| `LLAMA_MOE_CHUNK_PAGING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Enables dynamic chunk-paged MoE expert residency pool. |
+| `LLAMA_KV_OFFLOAD_DIR` | path | unset (disabled) | writable directory path | `load_time` | `src/llama-context-config.h` | Storage directory for long-context KV cache streaming offload. |
+| `LLAMA_KV_STREAMING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context-config.h` | Enables streaming KV offload for long-context attention. |
 | `LLAMA_THERMAL_GUARD` | bool | `1` | `0` or `1` | `per_step` | `tools/server/server-thermal-guard.h` | Enables thermal throttling guard on mobile/server decode. |
 | `ADSP_LIBRARY_PATH` | path list | system / app native lib dir | `;`-separated search directories | `load_time` | `Android-App/.../llama_jni.cpp` (FastRPC) | Qualcomm FastRPC search path for signed Hexagon DSP skels. |
 | `LLAMA_CACHE` | path | platform cache dir | writable directory path | `load_time` | `common/common.cpp` | Overrides local model/artifact cache root directory. |
@@ -145,7 +161,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_CHUNK_MAP_RESERVE` | `src/llama-moe-env.cpp:536` |
 | `LLAMA_MOE_CHUNK_MAX_MAPS` | `src/llama-moe-env.cpp:523` |
 | `LLAMA_MOE_CHUNK_NEAR_PREFETCH` | `src/llama-moe-env.cpp:567` |
-| `LLAMA_MOE_CHUNK_ONLINE_REBALANCE` | `src/llama-moe-slot-pool.cpp:1640` |
+| `LLAMA_MOE_CHUNK_ONLINE_REBALANCE` | `src/llama-moe-env.cpp` (`llama_moe_env_config::chunk_online_rebalance`) |
 | `LLAMA_MOE_CHUNK_OPS_MAX` | `src/llama-moe-env.cpp:522` |
 | `LLAMA_MOE_CHUNK_POOL_CHUNKS` | `src/llama-moe-env.cpp:535` |
 | `LLAMA_MOE_CHUNK_POOL_CHURN` | `src/llama-moe-env.cpp:548` |
@@ -175,7 +191,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_DSP_STAGE2_WARM_PROMOTE` | `src/llama-moe-env.cpp:442` |
 | `LLAMA_MOE_DUMMY_READ` | `src/llama-moe-env.cpp:655` |
 | `LLAMA_MOE_DYNAMIC_WINDOW` | `src/llama-model.cpp:2326`, `tools/server/server-context.cpp:1161`, `Android-App/MobiInfer-Android/app/src/main/cpp/llama_jni.cpp:3624`, `Android-App/MobiInfer-Android/app/src/main/cpp/moe_runtime.cpp:3195` |
-| `LLAMA_MOE_EXPERT_ORDER` | `src/llama-moe-experts.cpp:605` |
+| `LLAMA_MOE_EXPERT_ORDER` | `src/llama-moe-env.cpp` (`llama_moe_env_config::expert_order` / `expert_order_enabled()`) |
 | `LLAMA_MOE_FADVISE_RANDOM` | `src/llama-moe-env.cpp:405` |
 | `LLAMA_MOE_GLOBAL_FLOOR` | `src/llama-moe-env.cpp:551` |
 | `LLAMA_MOE_GLOBAL_POOL` | `src/llama-moe-env.cpp:549`, `src/llama-moe-env.cpp:550` |
@@ -206,7 +222,7 @@ All Tier B variables default to `OFF` or `auto` and are intended for engineering
 | `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH` | `src/llama-model.cpp:2455`, `src/llama-moe-env.cpp:358` |
 | `LLAMA_MOE_MATMUL_SPLIT` | `src/llama-moe-env.cpp:384` |
 | `LLAMA_MOE_MERGE_MAX_EXPERTS` | `src/llama-moe-env.cpp:399` |
-| `LLAMA_MOE_MERGE_PREFETCH` | `src/llama-moe-env.cpp:397`, `src/llama-moe-env.cpp:398`, `src/llama-moe-prefetch-merge.h:47` |
+| `LLAMA_MOE_MERGE_PREFETCH` | `src/llama-moe-env.cpp` (`llama_moe_env_config::merge_prefetch`), `src/llama-moe-prefetch-merge.h:47` (standalone helper) |
 | `LLAMA_MOE_MERGE_READS` | `src/llama-moe-env.cpp:395`, `src/llama-moe-env.cpp:396` |
 | `LLAMA_MOE_MERGE_SCRATCH_MB` | `src/llama-moe-env.cpp:401` |
 | `LLAMA_MOE_NO_OWN_ALLOC` | `src/llama-model.cpp:1883` |
