@@ -1,6 +1,7 @@
 #include "llama-moe-env.h"
 #include "llama-moe-config.h"
 #include "llama-moe-io-timing.h"
+#include "llama-moe-lookahead-config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,21 +24,6 @@ namespace {
 // Single raw environment lookup point for the entire MoE runtime.
 const char * raw_env(const char * name) {
     return (name && *name) ? std::getenv(name) : nullptr;
-}
-
-// Single Android system-property lookup point for the MoE runtime.
-std::string read_android_prop(const char * prop_name) {
-#if defined(__ANDROID__)
-    if (prop_name && *prop_name) {
-        char prop_val[PROP_VALUE_MAX] = {0};
-        if (__system_property_get(prop_name, prop_val) > 0 && prop_val[0] != '\0') {
-            return std::string(prop_val);
-        }
-    }
-#else
-    (void) prop_name;
-#endif
-    return std::string();
 }
 
 bool eq_icase(const char * a, const char * b) {
@@ -99,6 +85,28 @@ int parse_int_clamped_strtol(const char * raw, int default_val, int min_val, int
     return (int) v;
 }
 
+} // namespace
+
+// Single Android system-property lookup point for the MoE runtime and lookahead config.
+std::string read_android_prop(const char * prop_name) {
+#if defined(__ANDROID__)
+    if (prop_name && *prop_name) {
+        char prop_val[PROP_VALUE_MAX] = {0};
+        if (__system_property_get(prop_name, prop_val) > 0 && prop_val[0] != '\0') {
+            return std::string(prop_val);
+        }
+    }
+#else
+    (void) prop_name;
+#endif
+    return std::string();
+}
+
+namespace {
+const bool g_register_lookahead_prop_lookup = []() {
+    llama_moe::detail::register_default_prop_lookup(&read_android_prop);
+    return true;
+}();
 } // namespace
 
 bool present(const char * name) {
@@ -294,6 +302,7 @@ bool live_test_unmap_fail_persist() {
 // ── llama_moe_env_config implementation ──────────────────────────────────────
 
 llama_moe_env_config llama_moe_env_config::from_env() {
+    llama_moe::detail::register_default_prop_lookup(&llama_moe::env::read_android_prop);
     return from_lookup(
         [](const char * name) { return llama_moe::env::raw_env(name); },
         [](const char * prop) { return llama_moe::env::read_android_prop(prop); });

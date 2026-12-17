@@ -14,6 +14,8 @@
 //   4. Concise deterministic [model-cfg] summary (empty when all fields are at
 //      their defaults, so default runs emit zero extra log noise).
 
+#include "llama-context-config.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -24,8 +26,8 @@ struct llama_model_config {
     using lookup_fn = std::function<const char *(const char *)>;
 
     // ── DFlash / DSpark / A4 ─────────────────────────────────────────────────
-    bool dflash_sel_cpu    = false; // LLAMA_Q4_DFLASH_SEL_CPU (non-empty and != '0')
-    int  dflash_sync_scope = 0;     // LLAMA_Q4_DFLASH_SYNC_SCOPE ('1'..'6', else 0)
+    bool dflash_sel_cpu    = false; // LLAMA_Q4_DFLASH_SEL_CPU (parse_bool, default false)
+    int  dflash_sync_scope = 0;     // LLAMA_Q4_DFLASH_SYNC_SCOPE ('1'..'7', else 0; 7 = whole-graph un-fenced)
     bool dflash_slice_opt  = true;  // LLAMA_Q4_DFLASH_SLICE_OPT (false iff exact "0")
     bool a4_fake_gather    = false; // LLAMA_A4_FAKEGATHER (non-empty and != '0')
 
@@ -39,11 +41,11 @@ struct llama_model_config {
     bool qsa_blk_cache_f32  = false; // LLAMA_QSA_BLK_CACHE_TYPE ("f32"/"F32" -> F32, else F16)
 
     // ── Delta-Net / GDN Speculative Verify ───────────────────────────────────
-    int  q4_fused_rs_verify = 0;     // LLAMA_Q4_FUSED_RS_VERIFY (exact "1"->1, "2"->2, else 0)
+    int  q4_fused_rs_verify = 0;     // LLAMA_Q4_FUSED_RS_VERIFY (trimmed "1"->1, "2"->2, else 0)
 
     // ── Model & Graph Diagnostics ────────────────────────────────────────────
     bool mb_token_embd_debug = false; // MB_TOKEN_EMBD_DEBUG (present, even if empty)
-    bool mb_dump_inp_embd    = false; // MB_DUMP_INP_EMBD (non-empty and != '0')
+    bool mb_dump_inp_embd    = false; // MB_DUMP_INP_EMBD (parse_bool, default false)
 
     // ── Derived helpers ──────────────────────────────────────────────────────
     bool dflash_tag_enc() const {
@@ -64,7 +66,7 @@ struct llama_model_config {
 
     // ── Single-variable zero-overhead helpers (no std::function, 1 getenv) ───
     static bool parse_dflash_sel_cpu(const char * v) {
-        return v && *v != '\0' && *v != '0';
+        return llama_ctx_env::parse_bool(v, false);
     }
 
     static bool parse_qsa_block_topk(const char * v) {
@@ -72,21 +74,14 @@ struct llama_model_config {
     }
 
     static int parse_q4_fused_rs_verify(const char * v) {
-        if (v && v[0] == '1' && v[1] == '\0') {
+        const std::string s = llama_ctx_env::trim_ascii(v);
+        if (s == "1") {
             return 1;
         }
-        if (v && v[0] == '2' && v[1] == '\0') {
+        if (s == "2") {
             return 2;
         }
         return 0;
-    }
-
-    static bool parse_mb_token_embd_debug(const char * v) {
-        return v != nullptr;
-    }
-
-    static bool parse_mb_dump_inp_embd(const char * v) {
-        return v && *v != '\0' && *v != '0';
     }
 
     static bool dflash_sel_cpu_from_env() {
@@ -102,11 +97,11 @@ struct llama_model_config {
     }
 
     static bool mb_token_embd_debug_from_env() {
-        return parse_mb_token_embd_debug(default_lookup("MB_TOKEN_EMBD_DEBUG"));
+        return from_env().mb_token_embd_debug;
     }
 
     static bool mb_dump_inp_embd_from_env() {
-        return parse_mb_dump_inp_embd(default_lookup("MB_DUMP_INP_EMBD"));
+        return from_env().mb_dump_inp_embd;
     }
 
     // ── Loaders ──────────────────────────────────────────────────────────────
@@ -132,7 +127,7 @@ private:
         // DFlash / DSpark / A4
         cfg.dflash_sel_cpu = parse_dflash_sel_cpu(get("LLAMA_Q4_DFLASH_SEL_CPU"));
         if (const char * v = get("LLAMA_Q4_DFLASH_SYNC_SCOPE")) {
-            if (v[0] >= '1' && v[0] <= '6' && v[1] == '\0') {
+            if (v[0] >= '1' && v[0] <= '7' && v[1] == '\0') {
                 cfg.dflash_sync_scope = v[0] - '0';
             }
         }
@@ -182,8 +177,8 @@ private:
         cfg.q4_fused_rs_verify = parse_q4_fused_rs_verify(get("LLAMA_Q4_FUSED_RS_VERIFY"));
 
         // Model & Graph Diagnostics
-        cfg.mb_token_embd_debug = parse_mb_token_embd_debug(get("MB_TOKEN_EMBD_DEBUG"));
-        cfg.mb_dump_inp_embd    = parse_mb_dump_inp_embd(get("MB_DUMP_INP_EMBD"));
+        cfg.mb_token_embd_debug = (get("MB_TOKEN_EMBD_DEBUG") != nullptr);
+        cfg.mb_dump_inp_embd    = llama_ctx_env::parse_bool(get("MB_DUMP_INP_EMBD"), false);
 
         return cfg;
     }

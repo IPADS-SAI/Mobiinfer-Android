@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-context-config.h"
+#include "llama-model-config.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -53,23 +54,34 @@ struct llama_kv_runtime_config {
     using env_lookup_fn = std::function<const char *(const char *)>;
 
     static bool parse_htp_opfusion_gdn_cpy(const char * val) {
-        const std::string s = llama_ctx_env::trim_ascii(val);
-        if (s.empty()) {
+        if (val == nullptr) {
             return true;
         }
-        if (s[0] == '-') {
+        const std::string s = llama_ctx_env::trim_ascii(val);
+        if (s.empty() || s[0] == '-') {
             return false;
         }
         errno = 0;
         char * end = nullptr;
         const unsigned long long mask = std::strtoull(s.c_str(), &end, 0);
         if (end == s.c_str() || *end != '\0') {
-            return true;
+            return false;
         }
         if (mask == 0ull) {
             return false;
         }
         return mask == 1ull || (mask & (1ull << 6)) != 0ull;
+    }
+
+    static bool parse_htp_gdn_select(const char * val) {
+        if (val == nullptr) {
+            return true;
+        }
+        int64_t parsed = 0;
+        if (!llama_ctx_env::try_parse_int64_exact(val, parsed)) {
+            return false;
+        }
+        return parsed >= 1;
     }
 
     bool htp_opfilter_excludes_gdn() const {
@@ -211,11 +223,10 @@ struct llama_kv_runtime_config {
         cfg.gdn_deferred_commit  = llama_ctx_env::parse_bool(get("LLAMA_GDN_DEFERRED_COMMIT"), false);
         cfg.q4_gdn_fp16_snap     = llama_ctx_env::parse_bool(get("LLAMA_Q4_GDN_FP16_SNAP"), true);
         cfg.q4_gdn_direct_slot   = llama_ctx_env::parse_bool(get("LLAMA_Q4_GDN_DIRECT_SLOT"), true);
-        cfg.q4_fused_rs_verify   = static_cast<int32_t>(
-            llama_ctx_env::parse_int64_clamped(get("LLAMA_Q4_FUSED_RS_VERIFY"), 0, 0, 16));
+        cfg.q4_fused_rs_verify   = llama_model_config::parse_q4_fused_rs_verify(get("LLAMA_Q4_FUSED_RS_VERIFY"));
         cfg.q4_rs_host_buffer    = llama_ctx_env::parse_bool(get("LLAMA_Q4_RS_HOST_BUFFER"), false);
         cfg.htp_opfusion_gdn_cpy = parse_htp_opfusion_gdn_cpy(get("GGML_HEXAGON_OPFUSION"));
-        cfg.htp_gdn_select       = llama_ctx_env::parse_bool(get("GGML_HEXAGON_GDN_SELECT"), true);
+        cfg.htp_gdn_select       = parse_htp_gdn_select(get("GGML_HEXAGON_GDN_SELECT"));
         if (const char * v = get("GGML_HEXAGON_OPFILTER"); v && *v) {
             cfg.htp_opfilter = v;
         }
