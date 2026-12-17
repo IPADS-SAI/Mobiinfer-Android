@@ -682,12 +682,13 @@ class MemoryPressureControllerTest {
             .filter { Modifier.isNative(it.modifiers) }
             .map { it.name }
         assertEquals(
-            "LlamaEngine must keep exact 50-method native JNI contract (40 legacy + 7 local API + 3 KV snapshot)",
-            50,
+            "LlamaEngine must keep exact 51-method native JNI contract (40 legacy + 7 local API + 3 KV snapshot + 1 sampling temperature)",
+            51,
             nativeMethods.size
         )
         assertTrue(nativeMethods.contains("nativeMoeStats"))
         assertTrue(nativeMethods.contains("nativePressureStep"))
+        assertTrue(nativeMethods.contains("setSamplingTemperatureNative"))
         assertTrue(nativeMethods.contains("startLocalApiNative"))
         assertTrue(nativeMethods.contains("startLocalApiWithHostNative"))
         assertTrue(nativeMethods.contains("rebindLocalApiNative"))

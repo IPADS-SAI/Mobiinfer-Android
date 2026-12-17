@@ -225,6 +225,9 @@ static bool split_thinking_content(const std::string & raw, std::string & reason
     return true;
 }
 
+static_assert(mobiinfer::kSamplingRandomSeed == LLAMA_DEFAULT_SEED,
+              "kSamplingRandomSeed must match LLAMA_DEFAULT_SEED");
+
 struct MoeRuntime::Impl {
     // Declared first so it is destroyed LAST (after server/worker teardown)
     // and unwinds cleanly even if the MoeRuntime constructor throws.
@@ -279,6 +282,8 @@ struct MoeRuntime::Impl {
     bool reasoning_started = false;
     bool reasoning_closed = false;
     std::atomic<bool> thinking{false};
+    std::atomic<float> sampling_temp{mobiinfer::kSamplingTempDefault};
+    mobiinfer::RuntimeSamplingOverride runtime_sampling_override{};
     bool vision_htp = true;
     bool dspark = true;
     bool cache_prompt = false;
@@ -655,6 +660,37 @@ struct MoeRuntime::Impl {
         reader.reset();
     }
 
+    void apply_effective_sampling(common_params_sampling & out) const {
+        const auto eff = mobiinfer::resolve_effective_sampling(
+            sampling_temp.load(std::memory_order_acquire),
+            runtime_sampling_override);
+        out.temp           = eff.temp;
+        out.top_k          = eff.top_k;
+        out.top_p          = eff.top_p;
+        out.penalty_repeat = eff.penalty_repeat;
+        out.seed           = eff.seed;
+        out.user_sampling_config |=
+            COMMON_PARAMS_SAMPLING_CONFIG_TEMP |
+            COMMON_PARAMS_SAMPLING_CONFIG_TOP_K |
+            COMMON_PARAMS_SAMPLING_CONFIG_TOP_P |
+            COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
+    }
+
+    // Keep server_context's shared baseline OpenAI-neutral so external Local API
+    // requests can freely select greedy (temp=0 -> fast_greedy) or stochastic
+    // (temp>0 -> top_k=40) without inheriting in-app top_k=1 or repeat_penalty=1.1.
+    void apply_server_baseline_sampling(common_params_sampling & out) const {
+        const auto base = mobiinfer::resolve_server_baseline_sampling(
+            sampling_temp.load(std::memory_order_acquire),
+            runtime_sampling_override);
+        out.temp           = base.temp;
+        out.top_k          = base.top_k;
+        out.top_p          = base.top_p;
+        out.penalty_repeat = base.penalty_repeat;
+        out.seed           = base.seed;
+        out.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
+    }
+
     bool apply_vision_memory_budget(const char * reason,
                                     bool require_known_mmproj_bytes,
                                     MoeMemoryProbe & out_probe,
@@ -958,6 +994,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     std::ifstream config_file(dir + "/runtime.json");
     if (config_file) {
         const auto config = nlohmann::json::parse(config_file);
+        impl->runtime_sampling_override = mobiinfer::parse_runtime_sampling_override(config);
         impl->vision_htp = config.value("vision_htp", impl->vision_htp);
         impl->dspark = config.value("dspark", impl->dspark);
         impl->label = config.value("label", std::string());
@@ -1678,9 +1715,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (eff_min_tokens > 0) p.image_min_tokens = eff_min_tokens;
     p.image_max_tokens = eff_max_tokens;
     p.enable_reasoning = impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
-    p.sampling.temp = 0.0f;
-    p.sampling.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
-    p.sampling.seed = 42;
+    impl->apply_server_baseline_sampling(p.sampling);
     p.sampling.no_perf = false;
 
     if (impl->dspark) {
@@ -2293,6 +2328,7 @@ bool MoeRuntime::start() {
             : steady_clock::time_point{};
         impl->params.enable_reasoning =
             impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
+        impl->apply_server_baseline_sampling(impl->params.sampling);
         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
         if (ok && has_mmproj) {
             impl->vision_htp = impl->params.mmproj_use_gpu;
@@ -2780,6 +2816,17 @@ void MoeRuntime::setThinking(bool enabled) {
     impl->thinking.store(enabled, std::memory_order_release);
 }
 
+void MoeRuntime::setSamplingTemperature(float temp) {
+    const float sanitized = mobiinfer::sanitize_ui_sampling_temperature(temp);
+    impl->sampling_temp.store(sanitized, std::memory_order_release);
+    if (impl->runtime_sampling_override.has_temp) {
+        LOGi("MoE runtime: sampling temp updated to %.1f (overridden by runtime.json temp=%.2f)",
+             (double) sanitized, (double) impl->runtime_sampling_override.temp);
+    } else {
+        LOGi("MoE runtime: sampling temp updated to %.1f", (double) sanitized);
+    }
+}
+
 void MoeRuntime::setSystemPrompt(const std::string & text) {
     impl->cancel_requested.store(false, std::memory_order_release);
     common_chat_msg msg;
@@ -3016,11 +3063,13 @@ void MoeRuntime::submit(const std::string & text, int n_predict) {
     impl->cache_prompt = true;
     task.params.timings_per_token = true;
     task.params.sampling = impl->params.sampling;
+    impl->apply_effective_sampling(task.params.sampling);
     task.params.speculative = impl->params.speculative;
     task.params.chat_parser_params = common_chat_parser_params(formatted);
     if (!formatted.parser.empty()) task.params.chat_parser_params.parser.load(formatted.parser);
-    LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d",
-         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict);
+    LOGi("MoE runtime: request: vision=%s dspark=%d images=%zu max_tokens=%d temp=%.2f",
+         impl->vision_htp ? "HTP" : "CPU", impl->dspark, impl->files.size(), n_predict,
+         (double) task.params.sampling.temp);
     impl->reader->post_task(std::move(task));
     active_guard.flag = nullptr; // Ownership transferred to active request until finish().
 }

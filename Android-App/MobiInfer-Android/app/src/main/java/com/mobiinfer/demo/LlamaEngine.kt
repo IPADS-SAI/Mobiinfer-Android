@@ -153,6 +153,11 @@ class LlamaEngine private constructor(
         const val MAX_ULTRA_LONG_CONTEXT_SIZE = ModelPrefsStore.MAX_ULTRA_LONG_CONTEXT_SIZE
         const val CONTEXT_SIZE_STEP = ModelPrefsStore.CONTEXT_SIZE_STEP
 
+        const val DEFAULT_SAMPLING_TEMPERATURE = ModelPrefsStore.DEFAULT_SAMPLING_TEMPERATURE
+        const val MIN_SAMPLING_TEMPERATURE = ModelPrefsStore.MIN_SAMPLING_TEMPERATURE
+        const val MAX_SAMPLING_TEMPERATURE = ModelPrefsStore.MAX_SAMPLING_TEMPERATURE
+        const val SAMPLING_TEMPERATURE_STEP = ModelPrefsStore.SAMPLING_TEMPERATURE_STEP
+
         // Adaptive DMA transfer pacing modes (P1-I.1):
         //   0 = off (foreground active chat, zero overhead)
         //   1 = host vddrbw sysfs + AP DSP slack
@@ -320,6 +325,17 @@ class LlamaEngine private constructor(
         fun setImageScaleFactorPref(context: Context, factor: Float) = ModelPrefsStore.setImageScaleFactorPref(context, factor)
         fun getEnableThinking(context: Context): Boolean = ModelPrefsStore.getEnableThinking(context)
         fun setEnableThinkingPref(context: Context, enable: Boolean) = ModelPrefsStore.setEnableThinkingPref(context, enable)
+        fun getSamplingTemperature(context: Context): Float = ModelPrefsStore.getSamplingTemperature(context)
+
+        /**
+         * Persists the user's sampling temperature (`0.0..1.5`, step `0.1`) and pushes
+         * it live to the native runtime without triggering any model reload.
+         */
+        fun setSamplingTemperature(context: Context, temp: Float): Float {
+            val sanitized = ModelPrefsStore.setSamplingTemperature(context, temp)
+            getInstanceOrNull()?.applySamplingTemperatureLive(sanitized)
+            return sanitized
+        }
         fun isValidLocalApiPort(port: Int): Boolean = ModelPrefsStore.isValidLocalApiPort(port)
         fun parseValidLocalApiPort(raw: String): Int? = ModelPrefsStore.parseValidLocalApiPort(raw)
         fun getLocalApiPort(context: Context): Int = ModelPrefsStore.getLocalApiPort(context)
@@ -1747,6 +1763,7 @@ class LlamaEngine private constructor(
     private external fun setMinicpmvVersionNative(version: Int)
     // MiniCPM5 / V-4.6 thinking toggle. Default off.
     private external fun setEnableThinkingNative(enable: Boolean)
+    private external fun setSamplingTemperatureNative(temp: Float)
     // 0 if no mmproj is loaded.  46 / 460 / 461 = MiniCPM-V-4.6 family.
     // Used by [isVideoUnderstandingSupported] to gate the video path.
     private external fun getMinicpmvVersionNative(): Int
@@ -2015,6 +2032,7 @@ class LlamaEngine private constructor(
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
                 setEnableThinkingNative(getEnableThinking(context))
+                setSamplingTemperatureNative(getSamplingTemperature(context))
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
                 }.let {
@@ -2096,6 +2114,7 @@ class LlamaEngine private constructor(
                 settingsChatSetupPending = fromApiSettings
                 _cancelGeneration = false
                 setEnableThinkingNative(getEnableThinking(context))
+                setSamplingTemperatureNative(getSamplingTemperature(context))
                 _state.value = LlamaState.ModelReady
                 attachPressureOwner()
             } catch (e: Exception) {
@@ -2142,6 +2161,17 @@ class LlamaEngine private constructor(
         }
         Log.i(TAG, "enable_thinking=$enable")
     }
+
+    internal fun applySamplingTemperatureLive(temp: Float) {
+        val sanitized = SamplingTemperature.sanitize(temp)
+        if (nativeLoaded) {
+            setSamplingTemperatureNative(sanitized)
+        }
+        Log.i(TAG, "sampling_temperature=$sanitized")
+    }
+
+    fun setSamplingTemperature(temp: Float): Float =
+        setSamplingTemperature(context, temp)
 
     /** Updates native thinking mode without mutating persisted SharedPreferences. */
     suspend fun setEnableThinkingTransient(enable: Boolean) = withContext(llamaDispatcher) {

@@ -109,6 +109,7 @@ public:
     void stopLocalApi();
     std::string lastError() const;
     void setThinking(bool enabled);
+    void setSamplingTemperature(float temp);
     void setSystemPrompt(const std::string & text);
     void addImage(const uint8_t * data, size_t size);
     void submit(const std::string & text, int n_predict);

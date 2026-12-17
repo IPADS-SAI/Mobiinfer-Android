@@ -161,6 +161,7 @@ class ModelManagerActivity : AppCompatActivity() {
         setupElasticResize()
         setupDmaPacing()
         setupContextSize()
+        setupSamplingTemperature()
         setupKvSnapshots()
         setupImageParameters()
         setupRuntimeLogs()
@@ -1405,6 +1406,40 @@ class ModelManagerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.tv_context_size_value).text =
             getString(R.string.context_size_value, currentSize)
         updateContextHintView(findViewById(R.id.tv_context_size_kv_hint), currentSize)
+    }
+
+    private fun setupSamplingTemperature() {
+        val slider = findViewById<Slider>(R.id.slider_sampling_temp)
+        val valueView = findViewById<TextView>(R.id.tv_sampling_temp_value)
+        val resetButton = findViewById<MaterialButton>(R.id.btn_sampling_temp_reset)
+
+        fun showTemp(temp: Float) {
+            val clean = SamplingTemperature.sanitize(temp)
+            valueView.text = SamplingTemperature.formatLabel(this, clean)
+            resetButton.visibility = if (SamplingTemperature.isDefault(clean)) View.GONE else View.VISIBLE
+        }
+
+        val initialTemp = SamplingTemperature.sanitize(LlamaEngine.getSamplingTemperature(this))
+        slider.valueFrom = LlamaEngine.MIN_SAMPLING_TEMPERATURE
+        slider.valueTo = LlamaEngine.MAX_SAMPLING_TEMPERATURE
+        slider.stepSize = LlamaEngine.SAMPLING_TEMPERATURE_STEP
+        slider.value = initialTemp
+        slider.setLabelFormatter { value -> SamplingTemperature.formatValue(value) }
+        showTemp(initialTemp)
+
+        slider.addOnChangeListener { _, value, fromUser ->
+            val sanitized = SamplingTemperature.sanitize(value)
+            showTemp(sanitized)
+            if (fromUser) {
+                LlamaEngine.setSamplingTemperature(this, sanitized)
+            }
+        }
+        resetButton.setOnClickListener {
+            val defaultTemp = LlamaEngine.DEFAULT_SAMPLING_TEMPERATURE
+            LlamaEngine.setSamplingTemperature(this, defaultTemp)
+            slider.value = defaultTemp
+            showTemp(defaultTemp)
+        }
     }
 
     private fun setupElasticResize() {
