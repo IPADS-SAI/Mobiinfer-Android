@@ -801,6 +801,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-qwen4-model-config)
     set_tests_properties(test-qwen4-model-config PROPERTIES TIMEOUT 30)
 
+    add_executable(test-spec-runtime-config test-spec-runtime-config.cpp)
+    target_compile_features(test-spec-runtime-config PRIVATE cxx_std_17)
+    target_include_directories(test-spec-runtime-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    llama_test(test-spec-runtime-config)
+    set_tests_properties(test-spec-runtime-config PROPERTIES TIMEOUT 30)
+
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src

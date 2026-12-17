@@ -1,6 +1,7 @@
 #include "sampling.h"
 
 #include "common.h"
+#include "common-runtime-config.h"
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
@@ -295,10 +296,7 @@ static inline float apply_penalty_scalar(
 }
 
 static bool q4_rs_rows_probe_enabled() {
-    static const bool on = [] {
-        const char * probe = std::getenv("LLAMA_Q4_RS_ROWS");
-        return probe && *probe == '1';
-    }();
+    static const bool on = common_runtime_config::q4_rs_rows_from_env();
     return on;
 }
 

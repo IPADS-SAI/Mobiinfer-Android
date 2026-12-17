@@ -39,6 +39,8 @@
 //       selects DFlash (A4 is DSpark/qwen35moe-only), so the App logs the
 //       exact refusal instead of changing the model shape.  Default 0.
 
+#include "common-runtime-config.h"
+
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -105,15 +107,15 @@ inline bool apply_debug_flag(const char * value, const char * name) {
 }
 
 inline bool env_force_ckpt() {
-    return parse_force_ckpt(std::getenv("LLAMA_Q4_FORCE_CKPT"));
+    return parse_force_ckpt(common_runtime_config::raw_env("LLAMA_Q4_FORCE_CKPT"));
 }
 
 inline bool env_rs_sync() {
-    return parse_debug_flag(std::getenv("LLAMA_Q4_RS_SYNC"));
+    return parse_debug_flag(common_runtime_config::raw_env("LLAMA_Q4_RS_SYNC"));
 }
 
 inline bool env_a4_force() {
-    return parse_debug_flag(std::getenv("LLAMA_Q4_A4_FORCE"));
+    return parse_debug_flag(common_runtime_config::raw_env("LLAMA_Q4_A4_FORCE"));
 }
 
 // The explicit synchronization is only meaningful for a bounded RS ring.  For

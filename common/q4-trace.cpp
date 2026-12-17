@@ -1,4 +1,5 @@
 #include "q4-trace.h"
+#include "common-runtime-config.h"
 #include "log.h"
 
 #include <atomic>
@@ -29,7 +30,7 @@ std::atomic<uint64_t> g_update_bytes{0};
 std::atomic<uint64_t> g_load_bytes{0};
 
 bool env_on(const char * name) {
-    const char * v = std::getenv(name);
+    const char * v = common_runtime_config::raw_env(name);
     return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
 }
 
