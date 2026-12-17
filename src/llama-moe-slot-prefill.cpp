@@ -1408,6 +1408,7 @@ struct shared_pf_installer {
             }
         }
         if (zc_ok > 0) {
+            state.dec_warmed_once.store(true, std::memory_order_release);
             const size_t zc_bytes = zc_ok * expert_bytes;
             total.n += (int) zc_ok;
             total.bytes += zc_bytes;
@@ -2297,17 +2298,31 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
         bool check_ram_hit = false;
         if (target >= 0 && target < (int) layers.size()) {
             const auto & tgt = layers[(size_t) target];
-            check_ram_hit = prefill_dec_ram_hit_eligible(tgt) &&
-                            tgt.dec_warmed_once.load(std::memory_order_acquire);
+            auto probe_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+            if (pf_shared_routes_active) {
+                probe_ctx.hybrid_prefill_reuse = false;
+                probe_ctx.feature_enabled      = true;
+            }
+            const bool eligible = llama_moe::prefill_dec_ram_hit_eligible(probe_ctx);
+            const bool disjoint_managed = (tgt.manager != nullptr) && !tgt.dec_overlaps_prefill;
+            check_ram_hit = llama_moe::prefill_io::should_exempt_dec_ram_hits_from_pf_cap(
+                eligible,
+                tgt.dec_warmed_once.load(std::memory_order_acquire),
+                pf_shared_routes_active,
+                disjoint_managed);
         }
         if (check_ram_hit) {
             auto & tgt = layers[(size_t) target];
             std::lock_guard<std::mutex> lk(tgt.mutex);
-            const auto ram_hit_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+            auto ram_hit_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+            if (pf_shared_routes_active) {
+                ram_hit_ctx.hybrid_prefill_reuse = false;
+                ram_hit_ctx.feature_enabled      = true;
+            }
             ram_hits.reserve((size_t) n_expert);
             for (int32_t e = 0; e < n_expert; ++e) {
                 if (pf_score[(size_t) e] == 0) continue;
-                const bool excl_ok = !tgt.prefill_hybrid_reuse ||
+                const bool excl_ok = !ram_hit_ctx.hybrid_prefill_reuse ||
                     (e < 512 && tgt.pf_exclusive_resident[(size_t) e].load(std::memory_order_acquire) != 0);
                 const bool is_hit = excl_ok && llama_moe::resolve_prefill_dec_ram_hit_slot(
                     ram_hit_ctx, e, [&](int32_t slot) { return tgt.window_slot_backed(slot); }) >= 0;
