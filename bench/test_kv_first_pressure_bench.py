@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -184,6 +185,61 @@ class TestKvFirstPressureBench(unittest.TestCase):
             )
             self.assertIn("Scenario 1", res.stdout)
             self.assertTrue(p_out.is_file())
+
+    def test_tap_prompt_chip_prefers_resource_id_and_falls_back(self) -> None:
+        dev = kvb.DeviceHarness(serial="EXAMPLE_SERIAL_0001")
+        dev.adb = MagicMock(return_value="")
+
+        with patch.object(dev, "find_ui_center", side_effect=[(320, 1400)]) as mock_find:
+            dev.tap_prompt_chip()
+            mock_find.assert_called_once_with(
+                resource_id=f"{kvb.PKG}:id/btn_suggestion_1", attempts=25, sleep_s=0.5
+            )
+            dev.adb.assert_called_once_with("shell", "input tap 320 1400")
+
+        dev.adb.reset_mock()
+        with patch.object(dev, "find_ui_center", side_effect=[None, (410, 1520)]) as mock_find:
+            dev.tap_prompt_chip()
+            self.assertEqual(mock_find.call_count, 2)
+            self.assertEqual(
+                mock_find.call_args_list[1].kwargs["text_any"],
+                ("消费短信", "斐波那契", "Fibonacci"),
+            )
+            dev.adb.assert_called_once_with("shell", "input tap 410 1520")
+
+    def test_bench_runtime_cfg_pins_deterministic_greedy(self) -> None:
+        single = kvb.build_bench_runtime_cfg(
+            prompt_file="prompt_s1.txt", max_tokens=128, label="B_s1", kv_type="q8_0"
+        )
+        self.assertEqual(single["temperature"], 0.0)
+        self.assertEqual(single["seed"], 42)
+        self.assertEqual(single["benchmark_prompt_file"], "prompt_s1.txt")
+        self.assertNotIn("benchmark_prompt_files", single)
+
+        multi = kvb.build_bench_runtime_cfg(
+            prompt_files=["t1.txt", "t2.txt"], max_tokens=64, label="B_s3", kv_type="q8_0"
+        )
+        self.assertEqual(multi["temperature"], 0.0)
+        self.assertEqual(multi["seed"], 42)
+        self.assertEqual(multi["benchmark_prompt_files"], ["t1.txt", "t2.txt"])
+
+    def test_parse_kv_snapshot_save_and_restore_timings(self) -> None:
+        log_v057 = """
+        12-17 17:05:00.100 I [kv-snapshot] SAVED prefix 256 tokens (5.12 MiB in 12.4 ms, key=aaaa1111bbbb)
+        12-17 17:05:20.200 I [kv-snapshot] SAVED 7676 tokens (153.08 MiB in 104.7 ms, key=664537d3d9ef)
+        12-17 17:05:35.300 I [kv-snapshot] HIT restored 7676 tokens in 218.5 ms (key=664537d3d9ef)
+        """
+        parsed = kvb.parse_telemetry_from_logs(log_v057)
+        self.assertAlmostEqual(parsed["kv_telemetry"]["offload_save_ms"], 104.7, places=2)
+        self.assertAlmostEqual(parsed["kv_telemetry"]["offload_reload_ms"], 218.5, places=2)
+
+        log_restored_alt = """
+        12-17 17:06:00.100 I [kv-snapshot] SAVED 8192 tokens (160.00 MiB in 95.3 ms, key=deadbeef1234)
+        12-17 17:06:10.200 I MoE runtime: kvsnap HIT (on-submit) key=deadbeef1234 tokens=8192 bytes=167772160 load_ms=141.6
+        """
+        parsed2 = kvb.parse_telemetry_from_logs(log_restored_alt)
+        self.assertAlmostEqual(parsed2["kv_telemetry"]["offload_save_ms"], 95.3, places=2)
+        self.assertAlmostEqual(parsed2["kv_telemetry"]["offload_reload_ms"], 141.6, places=2)
 
 
 if __name__ == "__main__":
