@@ -2042,6 +2042,42 @@ bool llama_kv_cache::ensure_capacity_for_cells(uint32_t required_cells) {
     return false;
 }
 
+bool llama_kv_cache::ensure_capacity_for_restore(uint32_t cell_count) {
+    if (evicted) {
+        return false;
+    }
+    if (!paged_enabled) {
+        return cell_count <= get_size();
+    }
+    if (cell_count > kv_size_max) {
+        LLAMA_LOG_ERROR("%s: cell_count = %u exceeds kv_size_max = %u\n", __func__, cell_count, kv_size_max);
+        return false;
+    }
+    const uint32_t needed_pages = std::max(n_pages_min, (cell_count + page_size - 1) / page_size);
+    if (needed_pages <= n_pages_alloc) {
+        // Reuse existing paged allocation in-place unless massively oversized (> 2x + >= 64 spare pages).
+        if (n_pages_alloc > needed_pages * 2 && (n_pages_alloc - needed_pages) >= 64) {
+            return resize_storage(needed_pages, needed_pages <= n_pages_min ? 0u : cell_count);
+        }
+        return true;
+    }
+    uint32_t target_pages = needed_pages;
+    const uint32_t growth_quantum_cells = llama_kv_growth_quantum_cells(cell_count);
+    if (growth_quantum_cells > 0u && page_size < growth_quantum_cells) {
+        const uint32_t quantum_pages = std::max(1u, growth_quantum_cells / page_size);
+        target_pages = std::min(n_pages_max, ((needed_pages + quantum_pages - 1) / quantum_pages) * quantum_pages);
+    }
+    if (resize_storage(target_pages, cell_count)) {
+        return true;
+    }
+    if (target_pages > needed_pages) {
+        LLAMA_LOG_WARN("%s: quantized paged KV restore resize to %u pages failed; retrying exact %u pages\n",
+                __func__, target_pages, needed_pages);
+        return resize_storage(needed_pages, cell_count);
+    }
+    return false;
+}
+
 bool llama_kv_cache::ensure_capacity_for_sinfo(const slot_info & sinfo) {
     if (!paged_enabled) {
         return true;
@@ -2992,6 +3028,7 @@ bool llama_kv_cache::resize_storage_group(
         uint32_t               old_alloc_cells,
         uint32_t               new_alloc_cells,
         uint32_t               copy_cells,
+        uint32_t               skip_zero_cells,
         std::vector<uint8_t> & staging) {
     const size_t n_group_layers = group.layer_indices.size();
     if (n_group_layers == 0) {
@@ -3069,7 +3106,27 @@ bool llama_kv_cache::resize_storage_group(
 
     if (!hparams.no_alloc) {
         if (!group.buf || old_alloc_cells == 0 || copy_cells == 0) {
-            ggml_backend_buffer_clear(new_buf.get(), 0);
+            if (skip_zero_cells > 0 && !v_trans && n_stream == 1) {
+                // Restore fast path: cells [0, skip_zero_cells) are about to be overwritten
+                // directly from the state stream; only zero any trailing padding cells.
+                const uint32_t zero_start = std::min(skip_zero_cells, new_alloc_cells);
+                const uint32_t zero_cells = new_alloc_cells - zero_start;
+                if (zero_cells > 0) {
+                    for (const auto & item : created) {
+                        const auto & old_layer = layers[item.ikv];
+                        if (item.k) {
+                            const size_t row_bytes = ggml_row_size(item.k->type, old_layer.n_embd_k_gqa);
+                            kv_zero_tensor_bytes(item.k, (size_t) zero_start * row_bytes, (size_t) zero_cells * row_bytes, row_bytes, staging);
+                        }
+                        if (item.v) {
+                            const size_t row_bytes = ggml_row_size(item.v->type, old_layer.n_embd_v_gqa);
+                            kv_zero_tensor_bytes(item.v, (size_t) zero_start * row_bytes, (size_t) zero_cells * row_bytes, row_bytes, staging);
+                        }
+                    }
+                }
+            } else {
+                ggml_backend_buffer_clear(new_buf.get(), 0);
+            }
         } else {
             for (const auto & item : created) {
                 const auto & old_layer = layers[item.ikv];
@@ -3141,7 +3198,7 @@ bool llama_kv_cache::rollback_storage_group(
         uint32_t               copy_cells,
         std::vector<uint8_t> & staging) {
     // Fast path: try shrinking directly while old buffer is live.
-    if (resize_storage_group(group, cur_alloc_cells, target_alloc_cells, copy_cells, staging)) {
+    if (resize_storage_group(group, cur_alloc_cells, target_alloc_cells, copy_cells, /*skip_zero_cells=*/ 0, staging)) {
         return true;
     }
 
@@ -3206,7 +3263,7 @@ bool llama_kv_cache::rollback_storage_group(
     group.buf.reset();
     group.ctx.reset();
 
-    if (!resize_storage_group(group, /*old_alloc_cells=*/ 0, target_alloc_cells, /*copy_cells=*/ 0, staging)) {
+    if (!resize_storage_group(group, /*old_alloc_cells=*/ 0, target_alloc_cells, /*copy_cells=*/ 0, /*skip_zero_cells=*/ 0, staging)) {
         return false;
     }
 
@@ -3247,7 +3304,7 @@ bool llama_kv_cache::rollback_storage_group(
     return true;
 }
 
-bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
+bool llama_kv_cache::resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cells) {
     GGML_ASSERT(paged_enabled);
     GGML_ASSERT(!in_prepare);
     GGML_ASSERT(new_n_pages >= n_pages_min && new_n_pages <= n_pages_max);
@@ -3369,16 +3426,19 @@ bool llama_kv_cache::resize_storage(uint32_t new_n_pages) {
         sync_cb();
     }
 
-    uint32_t max_used_p1 = 0;
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        max_used_p1 = std::max(max_used_p1, v_cells[s].used_max_p1());
+    uint32_t copy_cells = 0;
+    if (skip_zero_cells == 0) {
+        uint32_t max_used_p1 = 0;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            max_used_p1 = std::max(max_used_p1, v_cells[s].used_max_p1());
+        }
+        copy_cells = old_alloc_cells == 0 ? 0 : std::min({ old_alloc_cells, new_alloc_cells, max_used_p1 });
     }
-    const uint32_t copy_cells = old_alloc_cells == 0 ? 0 : std::min({ old_alloc_cells, new_alloc_cells, max_used_p1 });
 
     std::vector<uint8_t> staging;
 
     for (size_t g = 0; g < storage_groups.size(); ++g) {
-        if (!resize_storage_group(storage_groups[g], old_alloc_cells, new_alloc_cells, copy_cells, staging)) {
+        if (!resize_storage_group(storage_groups[g], old_alloc_cells, new_alloc_cells, copy_cells, skip_zero_cells, staging)) {
             // Roll back already-resized groups back to old_alloc_cells if we were growing an existing cache.
             if (old_n_pages > 0 && old_alloc_cells > 0) {
                 for (size_t rb = 0; rb < g; ++rb) {
@@ -3799,6 +3859,9 @@ const slot_info_vec_t *   sinfos_in) {
                 clear(true);
             } else {
                 seq_rm(seq_id, -1, -1);
+                if (n_stream == 1 && v_cells[0].get_used() == 0) {
+                    clear(true);
+                }
             }
             throw std::runtime_error("failed to restore kv cache");
         }
@@ -3811,38 +3874,84 @@ const slot_info_vec_t *   sinfos_in) {
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
     const auto & cells = v_cells[cr.strm];
+    const bool has_mrope = hparams.n_pos_per_embd() > 1;
+    const bool has_ple   = hparams.ple_n_heads > 0;
+
+    constexpr size_t k_flush_bytes = 64u * 1024u;
+    const size_t max_rec_bytes =
+        sizeof(llama_pos) + sizeof(uint32_t) +
+        (has_mrope ? 2u * sizeof(llama_pos) : 0u) +
+        (has_ple   ? sizeof(llama_token)    : 0u) +
+        (size_t) std::max<uint32_t>(1u, n_seq_max) * sizeof(llama_seq_id);
+    std::vector<uint8_t> buf(k_flush_bytes + max_rec_bytes);
+    size_t buf_used = 0;
+
+    auto append_raw = [&buf, &buf_used](const void * src, size_t n) {
+        std::memcpy(buf.data() + buf_used, src, n);
+        buf_used += n;
+    };
+
+    std::vector<llama_seq_id> seq_ids;
+    if (seq_id == -1) {
+        seq_ids.reserve(n_seq_max);
+    }
 
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
-            std::vector<llama_seq_id> seq_ids;
+            const llama_pos pos = cells.pos_get(i);
 
-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
-                if (cur == seq_id || seq_id == -1) {
+            if (seq_id != -1) {
+                const bool has_seq = cells.seq_has(i, seq_id);
+                const uint32_t n_seq_id = has_seq ? 1u : 0u;
+                append_raw(&pos, sizeof(pos));
+                append_raw(&n_seq_id, sizeof(n_seq_id));
+                if (has_mrope || has_ple) {
+                    const auto & ext = cells.ext_get(i);
+                    if (has_mrope) {
+                        append_raw(&ext.x, sizeof(ext.x));
+                        append_raw(&ext.y, sizeof(ext.y));
+                    }
+                    if (has_ple) {
+                        append_raw(&ext.tok, sizeof(ext.tok));
+                    }
+                }
+                if (has_seq) {
+                    append_raw(&seq_id, sizeof(seq_id));
+                }
+            } else {
+                seq_ids.clear();
+                for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
                     if (cells.seq_has(i, cur)) {
                         seq_ids.push_back(cur);
                     }
                 }
+                const uint32_t n_seq_id = (uint32_t) seq_ids.size();
+                append_raw(&pos, sizeof(pos));
+                append_raw(&n_seq_id, sizeof(n_seq_id));
+                if (has_mrope || has_ple) {
+                    const auto & ext = cells.ext_get(i);
+                    if (has_mrope) {
+                        append_raw(&ext.x, sizeof(ext.x));
+                        append_raw(&ext.y, sizeof(ext.y));
+                    }
+                    if (has_ple) {
+                        append_raw(&ext.tok, sizeof(ext.tok));
+                    }
+                }
+                if (!seq_ids.empty()) {
+                    append_raw(seq_ids.data(), seq_ids.size() * sizeof(llama_seq_id));
+                }
             }
 
-            const llama_pos pos     = cells.pos_get(i);
-            const uint32_t n_seq_id = seq_ids.size();
-
-            io.write(&pos,      sizeof(pos));
-            io.write(&n_seq_id, sizeof(n_seq_id));
-
-            const auto & ext = cells.ext_get(i);
-            if (hparams.n_pos_per_embd() > 1) {
-                io.write(&ext.x, sizeof(ext.x));
-                io.write(&ext.y, sizeof(ext.y));
-            }
-            if (hparams.ple_n_heads > 0) {
-                io.write(&ext.tok, sizeof(ext.tok));
-            }
-
-            for (const auto & seq_id : seq_ids) {
-                io.write(&seq_id, sizeof(seq_id));
+            if (buf_used >= k_flush_bytes) {
+                io.write(buf.data(), buf_used);
+                buf_used = 0;
             }
         }
+    }
+
+    if (buf_used > 0) {
+        io.write(buf.data(), buf_used);
     }
 }
 
@@ -3991,8 +4100,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     auto & head  = v_heads[strm];
 
     if (dest_seq_id != -1) {
-        // single sequence
-        seq_rm(dest_seq_id, -1, -1);
+        // single sequence: avoid shrinking paged buffers right before restoring cell_count cells
+        seq_rm_cells(dest_seq_id, -1, -1, /*allow_reclaim=*/ false);
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -4000,35 +4109,56 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         ubatch.seq_id_unq[0] = dest_seq_id;
 
-        for (uint32_t i = 0; i < cell_count; ++i) {
-            llama_pos pos;
-            uint32_t n_seq_id;
+        const bool has_mrope = hparams.n_pos_per_embd() > 1;
+        const bool has_ple   = hparams.ple_n_heads > 0;
+        const size_t rec_bytes =
+            sizeof(llama_pos) +
+            sizeof(uint32_t) +
+            (has_mrope ? 2u * sizeof(llama_pos) : 0u) +
+            (has_ple   ? sizeof(llama_token)    : 0u) +
+            sizeof(llama_seq_id);
 
-            io.read(&pos,      sizeof(pos));
-            io.read(&n_seq_id, sizeof(n_seq_id));
+        constexpr uint32_t k_chunk_cells = 4096u;
+        std::vector<uint8_t> chunk_buf(std::min(cell_count, k_chunk_cells) * rec_bytes);
 
-            if (n_seq_id != 1) {
-                LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
-                return false;
+        for (uint32_t i0 = 0; i0 < cell_count; i0 += k_chunk_cells) {
+            const uint32_t n_cur = std::min(k_chunk_cells, cell_count - i0);
+            io.read(chunk_buf.data(), (size_t) n_cur * rec_bytes);
+
+            const uint8_t * p = chunk_buf.data();
+            for (uint32_t k = 0; k < n_cur; ++k) {
+                const uint32_t i = i0 + k;
+                llama_pos pos = 0;
+                uint32_t  n_seq_id = 0;
+
+                std::memcpy(&pos, p, sizeof(pos));
+                p += sizeof(pos);
+                std::memcpy(&n_seq_id, p, sizeof(n_seq_id));
+                p += sizeof(n_seq_id);
+
+                if (n_seq_id != 1) {
+                    LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
+                    return false;
+                }
+
+                if (has_mrope) {
+                    std::memcpy(&ubatch.pos[i + ubatch.n_tokens*2], p, sizeof(llama_pos));
+                    p += sizeof(llama_pos);
+                    std::memcpy(&ubatch.pos[i + ubatch.n_tokens], p, sizeof(llama_pos));
+                    p += sizeof(llama_pos);
+                }
+                if (has_ple) {
+                    std::memcpy(&ubatch.token[i], p, sizeof(llama_token));
+                    p += sizeof(llama_token);
+                }
+
+                // discard saved seq_id - we use dest_seq_id instead
+                p += sizeof(llama_seq_id);
+
+                ubatch.pos[i]      = pos;
+                ubatch.n_seq_id[i] = n_seq_id;
+                ubatch.seq_id[i]   = &dest_seq_id;
             }
-
-            if (hparams.n_pos_per_embd() > 1) {
-                io.read(&ubatch.pos[i + ubatch.n_tokens*2], sizeof(llama_pos));
-                io.read(&ubatch.pos[i + ubatch.n_tokens], sizeof(llama_pos));
-            }
-            if (hparams.ple_n_heads > 0) {
-                io.read(&ubatch.token[i], sizeof(llama_token));
-            }
-
-            // read the sequence id, but directly discard it - we will use dest_seq_id instead
-            {
-                llama_seq_id seq_id;
-                io.read(&seq_id, sizeof(seq_id));
-            }
-
-            ubatch.pos[i]      = pos;
-            ubatch.n_seq_id[i] = n_seq_id;
-            ubatch.seq_id[i]   = &dest_seq_id;
         }
 
         if (sinfo_in) {
@@ -4170,7 +4300,19 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             sync_cb();
         }
         if (paged_enabled) {
-            if (!ensure_capacity_for_sinfo(sinfo)) {
+            // In multi-stream restores, flush any deferred reads from earlier streams
+            // before resize_storage() can reallocate or copy backing buffers.
+            if (n_stream > 1) {
+                io.flush();
+            }
+            const bool can_skip_zero =
+                !flash_streaming && !this->v_trans && n_stream == 1 &&
+                sinfo.is_contiguous() && sinfo.head() == 0 &&
+                v_cells[0].get_used() == cell_count;
+            const bool cap_ok = can_skip_zero
+                ? ensure_capacity_for_restore(cell_count)
+                : ensure_capacity_for_sinfo(sinfo);
+            if (!cap_ok) {
                 LLAMA_LOG_ERROR("%s: failed to grow paged kv cache to restore %u cells\n", __func__, cell_count);
                 return false;
             }
@@ -4899,7 +5041,7 @@ bool llama_kv_cache::disable_flash_streaming() {
     if (paged_enabled) {
         std::vector<uint8_t> staging;
         for (size_t g = 0; g < storage_groups.size(); ++g) {
-            if (!resize_storage_group(storage_groups[g], /*old_alloc_cells=*/ 0, alloc_cells, /*copy_cells=*/ 0, staging)) {
+            if (!resize_storage_group(storage_groups[g], /*old_alloc_cells=*/ 0, alloc_cells, /*copy_cells=*/ 0, /*skip_zero_cells=*/ 0, staging)) {
                 for (size_t rb = 0; rb < g; ++rb) {
                     storage_groups[rb].buf.reset();
                     storage_groups[rb].ctx.reset();

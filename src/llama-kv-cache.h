@@ -221,6 +221,7 @@ public:
     uint64_t get_storage_gen() const;
 
     bool ensure_capacity_for_cells(uint32_t required_cells);
+    bool ensure_capacity_for_restore(uint32_t cell_count);
     bool ensure_capacity_for_sinfo(const slot_info & sinfo);
     bool ensure_capacity_for_sinfos(const slot_info_vec_t & sinfos);
 
@@ -505,8 +506,8 @@ private:
 
     bool   seq_rm_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool allow_reclaim);
 
-    bool   resize_storage(uint32_t new_n_pages);
-    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
+    bool   resize_storage(uint32_t new_n_pages, uint32_t skip_zero_cells = 0);
+    bool   resize_storage_group(kv_storage_group & group, uint32_t old_alloc_cells, uint32_t new_alloc_cells, uint32_t copy_cells, uint32_t skip_zero_cells, std::vector<uint8_t> & staging);
     bool   rollback_storage_group(kv_storage_group & group, uint32_t cur_alloc_cells, uint32_t target_alloc_cells, uint32_t copy_cells, std::vector<uint8_t> & staging);
     size_t compact_pages();
 

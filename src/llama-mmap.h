@@ -14,7 +14,7 @@ using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
 struct llama_file {
-    llama_file(const char * fname, const char * mode, bool use_direct_io = false);
+    llama_file(const char * fname, const char * mode, bool use_direct_io = false, size_t buffer_size = 0);
     llama_file(FILE * file);
     ~llama_file();
 
@@ -32,6 +32,13 @@ struct llama_file {
 
     void write_raw(const void * ptr, size_t len) const;
     void write_u32(uint32_t val) const;
+
+    void flush() const;
+    void preallocate(size_t bytes) const;
+    bool pread_supported() const;
+    bool pread_raw(void * ptr, size_t len, size_t offset) const;
+    void advise_sequential() const;
+    void advise_dontneed() const;
 
     size_t read_alignment() const;
     bool has_direct_io() const;
