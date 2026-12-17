@@ -874,7 +874,11 @@ private:
             }
 
             // Failed restore: leave slot + context cleanly empty for normal prefill.
-            common_context_seq_rm(ctx_tgt, slot.id, -1, -1);
+            if (slots.size() == 1) {
+                llama_memory_clear(llama_get_memory(ctx_tgt), true);
+            } else {
+                common_context_seq_rm(ctx_tgt, slot.id, -1, -1);
+            }
             if (ctx_dft) {
                 common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
             }

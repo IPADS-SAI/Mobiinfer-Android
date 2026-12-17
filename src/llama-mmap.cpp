@@ -428,7 +428,7 @@ struct llama_file::impl {
     }
 
     void preallocate(size_t bytes) const {
-#if defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE)
+#if defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE) && defined(_GNU_SOURCE) && (!defined(__ANDROID__) || __ANDROID_API__ >= 21)
         const int target_fd = raw_fd();
         if (target_fd >= 0 && bytes > 0 && bytes <= (size_t) (std::numeric_limits<off_t>::max)()) {
             (void) ::fallocate(target_fd, FALLOC_FL_KEEP_SIZE, 0, (off_t) bytes);

@@ -914,6 +914,55 @@ static void test_fast_io_parity_and_paged_reuse(llama_model * model) {
                 fs::remove(trunc_snap, ec);
             }
         }
+
+        // Shrink-to-n_pages_min (> 64 spare pages) followed by mid-restore failure must
+        // leave backing KV buffers cleanly zeroed so subsequent short decode matches reference.
+        {
+            namespace fs = std::filesystem;
+            const fs::path src_c   = dir.path / ("snap_" + kC + ".bin");
+            const fs::path trunc_c = dir.path / "truncated_shrink_min.bin";
+            std::error_code ec;
+            fs::copy_file(src_c, trunc_c, fs::copy_options::overwrite_existing, ec);
+            const uintmax_t orig_c = fs::file_size(trunc_c, ec);
+            CHECK(!ec && orig_c > 2048u, "copied snap C for shrink-fail test (%llu B)", (unsigned long long) orig_c);
+            if (!ec && orig_c > 2048u) {
+                fs::resize_file(trunc_c, orig_c - 1024u, ec);
+                CHECK(!ec, "truncated snap C by 1024 B");
+
+                auto ctx_big = make_paged_ctx(17408); // 68 pages (page_size=256, n_pages_min=1)
+                CHECK(ctx_big != nullptr, "init 68-page ctx for shrink-fail test");
+                if (ctx_big) {
+                    // Grow paged KV to >= 66 pages (> 2x + >= 64 spare pages over needed_pages=1)
+                    const auto fill = make_prompt(16896, 83);
+                    CHECK(decode_chunked(ctx_big.get(), fill, 0, /*seq_id=*/ 0, /*chunk=*/ 256) == 0,
+                          "grow paged ctx to 66 pages");
+
+                    std::vector<llama_token> tok_buf(pC.size());
+                    size_t n_tok = 0;
+                    const size_t nread = llama_state_seq_load_file(
+                            ctx_big.get(), trunc_c.string().c_str(), 0, tok_buf.data(), tok_buf.size(), &n_tok);
+                    CHECK(nread == 0, "shrink-to-min truncated restore rejected (nread=%zu)", nread);
+                    CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_big.get()), 0) == -1,
+                          "seq 0 empty after shrink-to-min failed restore");
+
+                    // Fresh 16-token decode must match clean reference context bit-for-bit
+                    const auto short_p = make_prompt(16, 137);
+                    CHECK(decode_chunked(ctx_big.get(), short_p, 0) == 0, "post-rollback short decode");
+                    const float * got_lg = llama_get_logits(ctx_big.get());
+
+                    auto ctx_clean = make_paged_ctx(17408);
+                    CHECK(ctx_clean != nullptr && decode_chunked(ctx_clean.get(), short_p, 0) == 0,
+                          "clean reference short decode");
+                    const float * ref_lg = llama_get_logits(ctx_clean.get());
+                    if (got_lg && ref_lg) {
+                        std::vector<float> ref_vec(ref_lg, ref_lg + 64);
+                        const float diff = max_abs_diff(ref_vec, got_lg);
+                        CHECK(diff == 0.0f, "post-shrink-fail zeroing parity max_diff=%g", diff);
+                    }
+                }
+                fs::remove(trunc_c, ec);
+            }
+        }
     }
 
     // 2. Multi-sequence (n_seq_max = 2) + non-flash-attn (v_trans = true) isolation test

@@ -2057,7 +2057,7 @@ bool llama_kv_cache::ensure_capacity_for_restore(uint32_t cell_count) {
     if (needed_pages <= n_pages_alloc) {
         // Reuse existing paged allocation in-place unless massively oversized (> 2x + >= 64 spare pages).
         if (n_pages_alloc > needed_pages * 2 && (n_pages_alloc - needed_pages) >= 64) {
-            return resize_storage(needed_pages, cell_count);
+            return resize_storage(needed_pages, needed_pages <= n_pages_min ? 0u : cell_count);
         }
         return true;
     }
@@ -3859,6 +3859,9 @@ const slot_info_vec_t *   sinfos_in) {
                 clear(true);
             } else {
                 seq_rm(seq_id, -1, -1);
+                if (n_stream == 1 && v_cells[0].get_used() == 0) {
+                    clear(true);
+                }
             }
             throw std::runtime_error("failed to restore kv cache");
         }
@@ -4098,7 +4101,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
     if (dest_seq_id != -1) {
         // single sequence: avoid shrinking paged buffers right before restoring cell_count cells
-        seq_rm_cells(dest_seq_id, -1, -1, /*allow_reclaim=*/ cell_count == 0);
+        seq_rm_cells(dest_seq_id, -1, -1, /*allow_reclaim=*/ false);
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 

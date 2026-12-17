@@ -32,6 +32,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -5528,7 +5529,11 @@ public:
             std::vector<std::thread> workers;
             workers.reserve(n_threads - 1u);
             for (size_t t = 1u; t < n_threads; ++t) {
-                workers.emplace_back(worker);
+                try {
+                    workers.emplace_back(worker);
+                } catch (const std::system_error &) {
+                    break;
+                }
             }
             worker();
             for (auto & th : workers) {
@@ -6020,6 +6025,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
                     memory->clear(true);
                 } else {
                     memory->seq_rm(seq_id, -1, -1);
+                    if (memory->get_used_cells_max_p1() == 0) {
+                        memory->clear(true);
+                    }
                 }
             }
             throw;
