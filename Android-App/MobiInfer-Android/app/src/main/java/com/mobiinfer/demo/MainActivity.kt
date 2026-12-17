@@ -325,6 +325,19 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                     return
                 }
+                result.companionText?.let { companion ->
+                    val existing = etInput.text?.toString().orEmpty()
+                    val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
+                    etInput.setText(merged)
+                    etInput.setSelection(merged.length)
+                }
+                if (result.skippedCount > 0) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.share_multiple_partial_toast, result.skippedCount),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
                 RuntimeLogBuffer.log("share", "Accepted shared document (${result.mimeType ?: "ext"})")
                 handleSelectedDocument(Uri.parse(result.uriString))
             }
@@ -336,6 +349,21 @@ class MainActivity : AppCompatActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                     return
+                }
+                result.companionText?.let { companion ->
+                    val existing = etInput.text?.toString().orEmpty()
+                    val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
+                    pendingImageQuestion = merged
+                    if (existing.isNotBlank()) {
+                        etInput.text = null
+                    }
+                }
+                if (result.skippedCount > 0) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.share_multiple_partial_toast, result.skippedCount),
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
                 val uri = Uri.parse(result.uriString)
                 RuntimeLogBuffer.log("share", "Accepted shared image (${result.mimeType ?: "ext"})")
@@ -3302,7 +3330,9 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
                     exportDir.listFiles()?.forEach { old ->
-                        if (old.isFile) old.delete()
+                        if (old.isFile && old.name.startsWith("mobiinfer-chat-")) {
+                            old.delete()
+                        }
                     }
                     val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
                     val target = File(exportDir, fileName)

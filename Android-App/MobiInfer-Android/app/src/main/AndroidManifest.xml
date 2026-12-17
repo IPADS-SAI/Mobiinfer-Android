@@ -73,6 +73,17 @@
                 <data android:mimeType="text/*" />
                 <data android:mimeType="image/*" />
             </intent-filter>
+            <!-- Graceful multi-item share target (imports first supported attachment + caption). -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
         </activity>
         <activity
             android:name=".ModelManagerActivity"

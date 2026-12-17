@@ -551,4 +551,12 @@
     <string name="export_chat_label_video">已附视频</string>
     <string name="export_chat_label_generated_image">生成图片</string>
     <string name="export_chat_truncated_notice">…（对话过长，导出内容已截断至安全上限）</string>
+
+    <!-- Diagnostic report export & multi-share -->
+    <string name="diagnostics_export">导出诊断报告</string>
+    <string name="diagnostics_export_subject">MobiInfer 诊断报告</string>
+    <string name="diagnostics_export_chooser_title">分享诊断报告</string>
+    <string name="diagnostics_copied_fallback_toast">已将脱敏诊断报告复制到剪贴板</string>
+    <string name="diagnostics_export_failed_toast">导出诊断报告失败</string>
+    <string name="share_multiple_partial_toast">已导入第 1 个附件，其余 %1$d 个已忽略</string>
 </resources>

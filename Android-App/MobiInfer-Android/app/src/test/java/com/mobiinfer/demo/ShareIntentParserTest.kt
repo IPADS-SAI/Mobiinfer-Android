@@ -299,4 +299,137 @@ class ShareIntentParserTest {
         assertTrue(DocumentTextExtractor.isSupportedExtension(".docx"))
         assertTrue(DocumentTextExtractor.isSupportedExtension("md"))
     }
+
+    @Test
+    fun multiShareImportsFirstSupportedAttachmentCountsSkippedAndKeepsCompanionText() {
+        val photos = listOf(
+            "content://media/external/images/media/101",
+            "content://media/external/images/media/102",
+            "content://media/external/images/media/103"
+        )
+        val imageResult = ShareIntentParser.parseRawMultiple(
+            action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+            mimeType = "image/*",
+            streamUris = photos,
+            sharedText = "  Describe this screenshot  ",
+            appPackageName = pkg
+        )
+        assertEquals(
+            ShareIntentParser.ShareResult.Image(
+                uriString = photos[0],
+                mimeType = "image/*",
+                skippedCount = 2,
+                companionText = "Describe this screenshot",
+                companionTextTruncated = false
+            ),
+            imageResult
+        )
+
+        // Mixed generic batch: first item is unsupported (.apk), second is .pdf -> picks .pdf.
+        val mixed = listOf(
+            "content://com.example.files/shared/1",
+            "content://com.example.files/shared/2",
+            "content://com.example.files/shared/3"
+        )
+        val docResult = ShareIntentParser.parseRawMultiple(
+            action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+            mimeType = "*/*",
+            streamUris = mixed,
+            streamMimeTypes = listOf("application/octet-stream", "application/pdf", "image/png"),
+            streamDisplayNames = listOf("installer.apk", "spec.pdf", "diagram.png"),
+            appPackageName = pkg
+        )
+        assertEquals(
+            ShareIntentParser.ShareResult.Document(
+                uriString = mixed[1],
+                mimeType = "application/pdf",
+                skippedCount = 2
+            ),
+            docResult
+        )
+    }
+
+    @Test
+    fun multiShareEnforcesMaxUriCapAndFailsClosedOnMaliciousUriInAnySlot() {
+        // 25 valid URIs exceeds MAX_MULTI_SHARE_URIS (16): imports #0, skips 24.
+        val manyUris = (1..25).map { "content://media/external/images/media/$it" }
+        val capped = ShareIntentParser.parseRawMultiple(
+            action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+            mimeType = "image/jpeg",
+            streamUris = manyUris,
+            totalStreamCount = manyUris.size,
+            appPackageName = pkg
+        ) as ShareIntentParser.ShareResult.Image
+        assertEquals(manyUris.first(), capped.uriString)
+        assertEquals(24, capped.skippedCount)
+
+        // Own-authority or percent-encoded FileProvider URI in a later slot MUST reject the entire batch.
+        assertEquals(
+            ShareIntentParser.ShareResult.Rejected(ShareIntentParser.RejectionReason.APP_PRIVATE_URI),
+            ShareIntentParser.parseRawMultiple(
+                action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+                mimeType = "image/*",
+                streamUris = listOf(
+                    "content://media/external/images/media/1",
+                    "content://$pkg%2efileprovider/generated_images/secret.png"
+                ),
+                appPackageName = pkg
+            )
+        )
+        assertEquals(
+            ShareIntentParser.ShareResult.Rejected(ShareIntentParser.RejectionReason.UNSAFE_URI_SCHEME),
+            ShareIntentParser.parseRawMultiple(
+                action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+                mimeType = "image/*",
+                streamUris = listOf(
+                    "content://media/external/images/media/1",
+                    "file:///data/data/$pkg/shared_prefs/model_prefs.xml"
+                ),
+                appPackageName = pkg
+            )
+        )
+        assertEquals(
+            ShareIntentParser.ShareResult.Rejected(ShareIntentParser.RejectionReason.UNSAFE_URI_SCHEME),
+            ShareIntentParser.parseRawMultiple(
+                action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+                mimeType = "application/pdf",
+                streamUris = listOf(
+                    "content://com.example.files/a.pdf",
+                    "content://com.example.files/b%00.pdf"
+                ),
+                appPackageName = pkg
+            )
+        )
+
+        // History relaunch and already-consumed guards apply identically to ACTION_SEND_MULTIPLE.
+        assertEquals(
+            ShareIntentParser.ShareResult.Ignored,
+            ShareIntentParser.parseRawMultiple(
+                action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+                flags = ShareIntentParser.FLAG_LAUNCHED_FROM_HISTORY,
+                mimeType = "image/*",
+                streamUris = listOf("content://media/external/images/media/1"),
+                appPackageName = pkg
+            )
+        )
+        assertEquals(
+            ShareIntentParser.ShareResult.Ignored,
+            ShareIntentParser.parseRawMultiple(
+                action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+                alreadyConsumed = true,
+                mimeType = "image/*",
+                streamUris = listOf("content://media/external/images/media/1"),
+                appPackageName = pkg
+            )
+        )
+        assertEquals(
+            ShareIntentParser.ShareResult.Rejected(ShareIntentParser.RejectionReason.EMPTY_PAYLOAD),
+            ShareIntentParser.parseRawMultiple(
+                action = ShareIntentParser.ACTION_SEND_MULTIPLE,
+                mimeType = "image/*",
+                streamUris = emptyList(),
+                appPackageName = pkg
+            )
+        )
+    }
 }
