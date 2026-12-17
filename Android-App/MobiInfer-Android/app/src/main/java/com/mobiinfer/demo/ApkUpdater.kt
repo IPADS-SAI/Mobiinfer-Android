@@ -215,7 +215,7 @@ object ApkUpdater {
                     httpStatus = code,
                 )
             } finally {
-                runCatching { conn.disconnect() }
+                disconnectQuietly(conn)
             }
         }
         return MirrorProbeResult(url = startUrl, reachable = false)
@@ -231,7 +231,7 @@ object ApkUpdater {
         suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation {
                 Dispatchers.IO.dispatch(EmptyCoroutineContext) {
-                    runCatching { conn.disconnect() }
+                    disconnectQuietly(conn)
                 }
             }
             Dispatchers.IO.dispatch(EmptyCoroutineContext) {
@@ -240,17 +240,24 @@ object ApkUpdater {
                     if (cont.isActive) {
                         cont.resume(code)
                     } else {
-                        runCatching { conn.disconnect() }
+                        disconnectQuietly(conn)
                     }
                 } catch (t: Throwable) {
                     if (cont.isActive) {
                         cont.resumeWithException(t)
                     } else {
-                        runCatching { conn.disconnect() }
+                        disconnectQuietly(conn)
                     }
                 }
             }
         }
+
+    private fun disconnectQuietly(conn: HttpURLConnection) {
+        try {
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+    }
 
     private fun openHttpsFollowingSafeRedirects(startUrl: String): HttpURLConnection? {
         var current = startUrl
