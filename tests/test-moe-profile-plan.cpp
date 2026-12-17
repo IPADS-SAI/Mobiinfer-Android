@@ -376,6 +376,74 @@ int main() {
     }
     CHECK(plan_moe_chunks(mixed, 160, 12, 4, true, chunks).k == 4 && chunks == 133);
 
+    // Regression (P1 #1): shared_pf_dec_pool must charge only missing experts (n_expert - cache_slots),
+    // never the full n_expert bank, preserving chunk_paging && shared_pf_dec_pool on 16 GB Qwen4 Q2_K.
+    {
+        auto shared_probe = probe;
+        shared_probe.budget_mb = 10200;
+        shared_probe.chunk_paging = true;
+        shared_probe.shared_pf_dec_pool = true;
+        const auto resolved_shared = resolve_moe_profile(shared_probe, {}, {});
+        CHECK(resolved_shared.probe.chunk_paging && resolved_shared.probe.shared_pf_dec_pool);
+        CHECK(resolved_shared.plan.shared_pf_dec_pool && resolved_shared.paging_fallback.empty());
+        CHECK(resolved_shared.plan.prefill_delta_slots ==
+              std::max(1, resolved_shared.plan.n_expert - resolved_shared.plan.cache_slots));
+        CHECK(resolved_shared.plan.decode_estimated_bytes < resolved_shared.plan.estimated_bytes);
+        CHECK(resolved_shared.plan.estimated_bytes <= int64_t(shared_probe.budget_mb) * 1000000);
+
+        // Also verify !has_layout scalar fallback path preserves shared_pf_dec_pool & recomputes delta_slots.
+        auto scalar_shared = shared_probe;
+        scalar_shared.layout = {};
+        const auto resolved_scalar = resolve_moe_profile(scalar_shared, {}, {});
+        CHECK(resolved_scalar.probe.chunk_paging && resolved_scalar.probe.shared_pf_dec_pool);
+        CHECK(resolved_scalar.plan.shared_pf_dec_pool && resolved_scalar.paging_fallback.empty());
+        CHECK(resolved_scalar.plan.prefill_delta_slots ==
+              std::max(1, resolved_scalar.plan.n_expert - resolved_scalar.plan.cache_slots));
+        CHECK(resolved_scalar.plan.prefill_delta_bytes > 0);
+        CHECK(resolved_scalar.plan.estimated_bytes <= int64_t(scalar_shared.budget_mb) * 1000000);
+    }
+
+    // Regression (P1 #2): plan_moe_chunks uses layout.layer_bytes.size() (32 & 48 layers) even when
+    // probe.n_active_layers remains at its default 40.
+    for (int n_layers : {32, 48}) {
+        MoeMemoryProbe non40;
+        // Intentionally leave non40.n_active_layers at default 40!
+        CHECK(non40.n_active_layers == 40);
+        for (int il = 0; il < n_layers; ++il) {
+            const size_t bytes = (size_t) (il == 0 ? 2 : 1) * 1024 * 1024;
+            non40.layout.add(il, {1, nullptr, GGML_TYPE_F32, 1, 1, false, bytes, bytes, 1});
+        }
+        non40.layout.finish();
+        int non40_chunks = 0;
+        const auto non40_geom = plan_moe_chunks(non40, 160, 12, 4, true, non40_chunks);
+        CHECK(non40_geom.k == 4);
+        CHECK(non40_chunks >= 3 * n_layers + 6 && non40_chunks < 4 * n_layers);
+        CHECK(moe_nonuniform_pool_bytes(non40, non40_geom, non40_chunks) <= 160 * non40.layout.slot_bytes);
+    }
+
+    // Regression (P2 #1): 128-expert models default bank to n_expert (128), not hardcoded 256.
+    {
+        MoeMemoryProbe e128;
+        e128.n_expert = 128;
+        e128.n_expert_used = 8;
+        e128.budget_mb = 10200;
+        e128.phase_reuse = false;
+        set_test_layout(e128, {{48, 128LL * (1 << 20)}});
+        const auto p128 = moe_plan_memory(e128);
+        CHECK(p128.bank == 128);
+        CHECK(p128.bank_bytes == e128.layout.bank_bytes(128LL * p128.prefill_banks));
+    }
+
+    // Regression (P2 #2): resolve_moe_window rejects non-positive n_expert / n_expert_used cleanly.
+    {
+        MoeMemoryPlan bad_plan = moe_plan_memory(probe);
+        bad_plan.n_expert_used = 0;
+        CHECK(resolve_moe_window(probe, bad_plan, {16, 0, 2, false}) != nullptr);
+        bad_plan = moe_plan_memory(probe);
+        bad_plan.n_expert = 0;
+        CHECK(resolve_moe_window(probe, bad_plan, {16, 0, 2, false}) != nullptr);
+    }
+
     std::printf("test-moe-profile-plan: all checks passed\n");
     return 0;
 }

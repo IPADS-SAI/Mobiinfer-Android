@@ -48,7 +48,8 @@ struct MoeWindowRequest {
 inline const char * resolve_moe_window(const MoeMemoryProbe & probe, MoeMemoryPlan & plan,
                                        const MoeWindowRequest & request) {
     const int cache = request.cache, pf = request.prefetch;
-    if (cache < std::max(8, plan.n_expert_used) || pf < 0 || cache > plan.n_expert - pf ||
+    if (plan.n_expert <= 0 || plan.n_expert_used <= 0 ||
+            cache < std::max(8, plan.n_expert_used) || pf < 0 || cache > plan.n_expert - pf ||
             plan.bank < plan.n_expert_used || (pf && (plan.bank < 2LL * pf + plan.n_expert_used ||
             pf != llama_moe::config::normalize_prefetch_depth(plan.bank, pf)))) {
         return "window exceeds bank or expert count";
@@ -63,6 +64,7 @@ inline const char * resolve_moe_window(const MoeMemoryProbe & probe, MoeMemoryPl
     const auto & layout = probe.layout;
     const bool has_layout = !layout.groups.empty() && !layout.layer_bytes.empty();
     int64_t bank_bytes = plan.bank_bytes, delta = plan.prefill_delta_bytes;
+    int delta_slots = plan.prefill_delta_slots;
     int64_t pool_bytes = moe_byte_product(width, plan.slot_bytes);
     if (probe.chunk_paging) {
         if (request.chunk_slots || request.backings) {
@@ -92,9 +94,23 @@ inline const char * resolve_moe_window(const MoeMemoryProbe & probe, MoeMemoryPl
             width = geom.total_slots;
             pool_bytes = moe_byte_product(width, plan.slot_bytes);
         }
-        if (plan.shared_pf_dec_pool && has_layout) {
-            delta = moe_prefill_delta_bytes(plan.n_expert, geom.chunk_slots, layout.delta_stride, plan.prefill_banks);
-            bank_bytes = moe_byte_sum(layout.bank_bytes(plan.prefill_banks), delta);
+        if (plan.shared_pf_dec_pool) {
+            const int delta_s = std::max(1, plan.n_expert - std::max(0, width - pf));
+            const int cs = geom.chunk_slots > 0 ? geom.chunk_slots : delta_s;
+            const int64_t layer0_bytes = probe.layer0_bytes > 0
+                ? probe.layer0_bytes
+                : (probe.total_expert_bytes > 0
+                    ? probe.total_expert_bytes / std::max(1, plan.n_active_layers)
+                    : 384LL * 1024LL * 1024LL);
+            const int64_t expert_bytes = has_layout
+                ? layout.delta_stride
+                : std::max<int64_t>(1, layer0_bytes / plan.n_expert);
+            const int64_t stub_bytes = has_layout
+                ? layout.bank_bytes(plan.prefill_banks)
+                : moe_byte_product(plan.prefill_banks, expert_bytes);
+            delta_slots = delta_s;
+            delta = moe_prefill_delta_bytes(delta_s, cs, expert_bytes, plan.prefill_banks);
+            bank_bytes = moe_byte_sum(stub_bytes, delta);
         }
     } else if (has_layout) {
         std::vector<int32_t> widths;
@@ -123,6 +139,7 @@ inline const char * resolve_moe_window(const MoeMemoryProbe & probe, MoeMemoryPl
     plan.chunk = geom;
     plan.budget_chunks = chunks;
     plan.bank_bytes = bank_bytes;
+    plan.prefill_delta_slots = delta_slots;
     plan.prefill_delta_bytes = delta;
     plan.pool_bytes = pool_bytes;
     plan.fixed_bytes = fixed;

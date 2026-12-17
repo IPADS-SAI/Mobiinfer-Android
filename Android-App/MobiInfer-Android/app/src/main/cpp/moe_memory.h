@@ -413,12 +413,15 @@ inline MoeChunkGeometry plan_moe_chunks(
         int rows, bool nonuniform, int & chunks) {
     chunks = 0;
     if (nonuniform) {
+        const int eff_layers = !probe.layout.layer_bytes.empty()
+            ? (int) probe.layout.layer_bytes.size()
+            : probe.n_active_layers;
         auto geom = moe_select_nonuniform_chunk_geometry(
             width, prefetch, rows, probe.n_expert_used,
-            probe.n_expert, probe.n_active_layers, chunks);
+            probe.n_expert, eff_layers, chunks);
         if (chunks > 0 && !probe.layout.layer_bytes.empty() && probe.layout.slot_bytes > 0) {
             const int64_t budget = moe_byte_product(width, probe.layout.slot_bytes);
-            const int minimum = 3 * (int) probe.layout.layer_bytes.size() + 6;
+            const int minimum = 3 * eff_layers + 6;
             while (chunks >= minimum && moe_nonuniform_pool_bytes(probe, geom, chunks) > budget) {
                 --chunks;
             }
@@ -727,7 +730,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
     const int verify_rows = eff_draft > 0 ? std::clamp(eff_draft + 1, 1, 8) : 1;
 
-    const int bank = probe.requested_bank > 0 ? probe.requested_bank : 256;
+    const int bank = probe.requested_bank > 0 ? probe.requested_bank : n_expert;
     const int64_t legacy_bank_bytes = has_layout
         ? probe.layout.bank_bytes(moe_byte_product(bank, prefill_banks))
         : moe_byte_product(layer0_bytes, prefill_banks);

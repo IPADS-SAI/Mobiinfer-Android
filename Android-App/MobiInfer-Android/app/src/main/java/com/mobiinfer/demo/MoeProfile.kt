@@ -56,7 +56,7 @@ internal object MoeProfile {
     private fun revisionOf(entries: Map<String, String>): String {
         val text = buildString { for ((path, sha) in entries) append(sha).append("  ").append(path).append('\n') }
         return MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     internal fun revision(entries: List<Pair<String, String>>): String? =
