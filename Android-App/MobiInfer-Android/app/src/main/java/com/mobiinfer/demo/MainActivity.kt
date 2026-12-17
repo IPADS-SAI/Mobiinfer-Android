@@ -173,6 +173,24 @@ class MainActivity : AppCompatActivity() {
             tvDocumentMeta = tvDocumentMeta,
             btnExpandDocumentContext = btnExpandDocumentContext,
             progressDocumentExtract = progressDocumentExtract,
+            loadedVisionSupportOverride = {
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                when {
+                    selected.isImage || selected.isTts -> false
+                    isModelReady && loadedModelId == selected.id && ::engine.isInitialized ->
+                        engine.isVisionSupported
+                    else -> null
+                }
+            },
+            isVideoSupported = {
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                if (isModelReady && loadedModelId == selected.id && ::engine.isInitialized) {
+                    selected.supportsVideo && engine.isVideoUnderstandingSupported
+                } else {
+                    selected.supportsVideo
+                }
+            },
+            onRouteToMedia = ::handleSelectedMedia,
         )
     }
 
@@ -1978,7 +1996,8 @@ class MainActivity : AppCompatActivity() {
         val mmprojFile = mmprojPathStr?.let { File(it) }
 
         val ggufMissing = !ggufFile.exists()
-        val mmprojMissing = !model.isTextOnly && (mmprojFile == null || !mmprojFile.exists())
+        val mmprojMissing = !model.isTextOnly && !model.mmprojOptionalForInference &&
+            (mmprojFile == null || !mmprojFile.exists())
 
         // modelsExist() also validates bundle payloads (expert layers + draft),
         // so a partially-downloaded flow-through model is treated as "not
@@ -2057,17 +2076,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleSelectedMedia(uri: Uri) {
         lifecycleScope.launch {
-            val mime = withContext(Dispatchers.IO) {
-                try {
+            val (mime, displayName) = withContext(Dispatchers.IO) {
+                val resolvedMime = try {
                     contentResolver.getType(uri).orEmpty()
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to resolve media MIME type", e)
                     ""
                 }
+                val resolvedName = if (MediaAttachmentHelper.needsDisplayNameFallback(resolvedMime)) {
+                    MediaAttachmentHelper.getFileName(this@MainActivity, uri)
+                } else {
+                    null
+                }
+                resolvedMime to resolvedName
             }
             if (isDestroyed || isFinishing) return@launch
             val selected = LlamaEngine.getSelectedModel(applicationContext)
-            when (MediaAttachmentHelper.classifyMediaMime(mime)) {
+            when (MediaAttachmentHelper.classifyMediaMime(mime, displayName)) {
                 MediaAttachmentHelper.MediaKind.VIDEO -> {
                     if (!selected.supportsVideo) {
                         Toast.makeText(this@MainActivity, R.string.video_only_v46, Toast.LENGTH_LONG).show()
@@ -3161,8 +3186,31 @@ class MainActivity : AppCompatActivity() {
             clearChatUI()
             updateUIForModelType()
             pendingRestore = currentConversationId != null
-        } else if (LlamaEngine.getSelectedModel(applicationContext).supportsThinking) {
-            refreshThinkButton()
+        } else {
+            val selected = LlamaEngine.getSelectedModel(applicationContext)
+            if (selected.supportsThinking) {
+                refreshThinkButton()
+            }
+            if (returningFromInternal && !selected.isImage && !selected.isTts) {
+                lifecycleScope.launch {
+                    val hasDiskVision = withContext(Dispatchers.IO) {
+                        LlamaEngine.hasVisionSupport(applicationContext, selected)
+                    }
+                    if (isDestroyed || isFinishing) return@launch
+                    val current = LlamaEngine.getSelectedModel(applicationContext)
+                    if (current.id != selected.id) return@launch
+                    val effectiveVision = if (isModelReady && loadedModelId == current.id && ::engine.isInitialized) {
+                        engine.isVisionSupported
+                    } else {
+                        hasDiskVision
+                    }
+                    tvTitle.setText(if (effectiveVision) R.string.app_title else R.string.app_title_text)
+                    val showImageBtn = effectiveVision && !isImageMode()
+                    btnImage.visibility = if (showImageBtn) View.VISIBLE else View.GONE
+                    btnImage.isEnabled = showImageBtn && etInput.isEnabled
+                    refreshWelcomeCard(!effectiveVision)
+                }
+            }
         }
         if (!prepareChatAfterSettingsLoad() && pendingRestore && engine.isReady) {
             restoreCurrentConversationHistory()

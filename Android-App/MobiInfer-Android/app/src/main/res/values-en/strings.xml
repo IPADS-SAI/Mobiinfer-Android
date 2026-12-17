@@ -520,6 +520,7 @@
     <string name="doc_context_recommend_toast">Document is ~%1$s tokens and was truncated to fit; consider raising Context Length to %2$s in Settings</string>
     <string name="doc_truncated_toast">Document has %1$d chars (~%2$s tokens); truncated to %3$d chars (~%4$s tokens) to fit current context</string>
     <string name="doc_err_unsupported">Unsupported file format. Please pick a PDF, DOCX, TXT, Markdown, or source code file.</string>
+    <string name="doc_image_vision_unavailable_toast">The current model does not have vision weights installed. Switch to a vision model or update to download the vision projector.</string>
     <string name="doc_err_too_large">File is too large (20 MB limit). Please split it before importing.</string>
     <string name="doc_err_encrypted">This document is encrypted or password-protected and cannot be parsed.</string>
     <string name="doc_err_pdf_scanned">This PDF appears to be scanned/image-only with no extractable text. Try a vision model with a screenshot, or convert to TXT/DOCX.</string>

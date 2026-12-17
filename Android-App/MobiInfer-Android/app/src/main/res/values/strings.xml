@@ -516,6 +516,7 @@
     <string name="doc_context_recommend_toast">文档约 %1$s tokens，已截断至当前上下文窗口；建议在设置中将上下文调至 %2$s</string>
     <string name="doc_truncated_toast">文档共 %1$d 字（约 %2$s tokens），已截断至当前上下文窗口（%3$d 字 / 约 %4$s tokens）</string>
     <string name="doc_err_unsupported">暂不支持该文件格式，请选择 PDF、DOCX、TXT、Markdown 或常见代码文件</string>
+    <string name="doc_image_vision_unavailable_toast">当前模型暂不支持识图，请切换到视觉模型或更新下载视觉权重</string>
     <string name="doc_err_too_large">文件过大（上限 20 MB），请拆分后再导入</string>
     <string name="doc_err_encrypted">该文档已加密或受密码保护，无法直接解析</string>
     <string name="doc_err_pdf_scanned">该 PDF 为扫描图片版或未包含可提取文字，建议使用视觉模型截图提问，或转为 TXT/DOCX 后导入</string>
