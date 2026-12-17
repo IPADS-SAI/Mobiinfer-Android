@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvTitleModel: TextView
     private lateinit var loadingOverlay: View
     private lateinit var tvLoadingText: TextView
+    private lateinit var localApiStatusCapsule: LocalApiStatusCapsule
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var recyclerConversations: RecyclerView
     private lateinit var conversationAdapter: ConversationAdapter
@@ -358,6 +359,14 @@ class MainActivity : AppCompatActivity() {
         syncSelectedModelUi()
         loadingOverlay = findViewById(R.id.loading_overlay)
         tvLoadingText = findViewById(R.id.tv_loading_text)
+        localApiStatusCapsule = LocalApiStatusCapsule(
+            activity = this,
+            container = findViewById(R.id.layout_local_api_capsule),
+            labelView = findViewById(R.id.tv_local_api_capsule_label),
+            copyButton = findViewById(R.id.btn_local_api_capsule_copy),
+            stopButton = findViewById(R.id.btn_local_api_capsule_stop),
+            engineProvider = { if (::engine.isInitialized) engine else null },
+        )
         drawerLayout = findViewById(R.id.drawer_layout)
         recyclerConversations = findViewById(R.id.recycler_conversations)
     }
@@ -1032,6 +1041,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun observeEngineState() {
+        lifecycleScope.launch {
+            engine.localApiRunningInfoFlow.collect { info ->
+                if (::localApiStatusCapsule.isInitialized) {
+                    localApiStatusCapsule.render(info)
+                }
+            }
+        }
         lifecycleScope.launch {
             engine.state.collect { state ->
                 val activeInference = state is LlamaState.LoadingModel ||
@@ -3296,6 +3312,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         updateKeepScreenOn(false)
         otaUpdateCoordinator.dismissDialogs()
+        if (::localApiStatusCapsule.isInitialized) {
+            localApiStatusCapsule.dismissDialogs()
+        }
         // Never let the image stack go away underneath a running draw; the job
         // outlives this Activity and finishes on the native thread it owns.
         val imageBusy = imageJob?.isActive == true || imageStackCoordinator.isGenerating

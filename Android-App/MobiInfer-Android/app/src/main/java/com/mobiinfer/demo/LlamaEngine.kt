@@ -1663,11 +1663,24 @@ class LlamaEngine private constructor(
     @Volatile
     private var settingsChatSetupPending = false
 
+    data class LocalApiRunningInfo(
+        val port: Int = 0,
+        val bindHost: String = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
+        val lanEnabled: Boolean = false,
+        val displayUrl: String = "",
+    ) {
+        val isRunning: Boolean
+            get() = port > 0
+    }
+
     private val _localApiPort = MutableStateFlow(0)
     val localApiPortFlow: StateFlow<Int> = _localApiPort.asStateFlow()
 
     private val _localApiBindHost = MutableStateFlow(ModelPrefsStore.LOCAL_API_BIND_LOOPBACK)
     val localApiBindHostFlow: StateFlow<String> = _localApiBindHost.asStateFlow()
+
+    private val _localApiRunningInfo = MutableStateFlow(LocalApiRunningInfo())
+    val localApiRunningInfoFlow: StateFlow<LocalApiRunningInfo> = _localApiRunningInfo.asStateFlow()
 
     // Kept strictly in memory (never persisted to SharedPreferences) so toggling
     // LAN access while the API is running preserves the session's active API key.
@@ -1767,8 +1780,10 @@ class LlamaEngine private constructor(
     private external fun resetPerformanceStatsNative()
     private external fun startLocalApiNative(port: Int, key: String): Int
     private external fun startLocalApiWithHostNative(host: String, port: Int, key: String): Int
+    private external fun rebindLocalApiNative(host: String, port: Int, key: String): Int
     private external fun localApiPortNative(): Int
     private external fun localApiBindHostNative(): String
+    private external fun localApiInternalTokenNative(): String
     private external fun stopLocalApiNative()
     private external fun readPerformanceStatsNative(): DoubleArray
     private external fun wasContextTruncatedNative(): Boolean
@@ -2624,67 +2639,130 @@ class LlamaEngine private constructor(
             val boundPort = startLocalApiWithHostNative(bindHost, port, trimmedKey)
             if (boundPort > 0) {
                 activeLocalApiKey = trimmedKey
-                _localApiBindHost.value = bindHost
-                _localApiPort.value = boundPort
-                syncLocalApiService(boundPort, bindHost)
+                publishLocalApiRunningState(boundPort, bindHost)
                 RuntimeLogBuffer.log(
                     "local-api",
                     "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
                 )
             } else {
-                activeLocalApiKey = ""
-                _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-                _localApiPort.value = 0
-                LocalApiForegroundService.stop(context)
+                resetLocalApiState(stopService = true)
                 RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
             }
             boundPort
         }
+
+    /**
+     * Zero-reload listener rebind: stops only the HTTP socket and re-binds
+     * ([lanEnabled], [port], [key]) while keeping the loaded model, MoE
+     * weights, and KV cache untouched in RAM.
+     */
+    suspend fun rebindLocalApi(
+        lanEnabled: Boolean,
+        port: Int = _localApiPort.value.takeIf { it > 0 } ?: DEFAULT_LOCAL_API_PORT,
+        key: String = activeLocalApiKey,
+    ): Int =
+        withContext(llamaDispatcher) {
+            rebindLocalApiOnDispatcher(lanEnabled = lanEnabled, port = port, key = key)
+        }
+
+    private fun rebindLocalApiOnDispatcher(
+        lanEnabled: Boolean,
+        port: Int,
+        key: String,
+    ): Int {
+        if (!isValidLocalApiPort(port)) return LOCAL_API_ERR_INVALID_PORT
+        if (!nativeLoaded || _nativeCallTimedOut || !isReady) return 0
+        if (loadedModelId != getSelectedModel(context).id || getLoadedBackend()?.isHexagonNpu != true) {
+            return LOCAL_API_ERR_UNSUPPORTED
+        }
+        val trimmedKey = key.trim()
+        val bindHost = localApiBindHost(lanEnabled)
+        val boundPort = rebindLocalApiNative(bindHost, port, trimmedKey)
+        if (boundPort > 0) {
+            activeLocalApiKey = trimmedKey
+            publishLocalApiRunningState(boundPort, bindHost)
+            RuntimeLogBuffer.log(
+                "local-api",
+                "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
+            )
+        } else {
+            resetLocalApiState(stopService = true)
+            RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$port (code=$boundPort)")
+        }
+        return boundPort
+    }
 
     suspend fun restartLocalApiForLanChange(lanEnabled: Boolean): Int =
         withContext(llamaDispatcher) {
             if (!nativeLoaded || _nativeCallTimedOut) return@withContext 0
             val currentPort = localApiPortNative()
             if (currentPort <= 0) {
-                activeLocalApiKey = ""
-                _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-                _localApiPort.value = 0
-                LocalApiForegroundService.stop(context)
+                resetLocalApiState(stopService = true)
                 return@withContext 0
             }
-            val bindHost = localApiBindHost(lanEnabled)
-            val boundPort = startLocalApiWithHostNative(bindHost, currentPort, activeLocalApiKey)
-            if (boundPort > 0) {
-                _localApiBindHost.value = bindHost
-                _localApiPort.value = boundPort
-                syncLocalApiService(boundPort, bindHost)
-                RuntimeLogBuffer.log(
-                    "local-api",
-                    "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${activeLocalApiKey.isNotEmpty()})"
-                )
-            } else {
-                activeLocalApiKey = ""
-                _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-                _localApiPort.value = 0
-                LocalApiForegroundService.stop(context)
-                RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$currentPort (code=$boundPort)")
-            }
-            boundPort
+            rebindLocalApiOnDispatcher(
+                lanEnabled = lanEnabled,
+                port = currentPort,
+                key = activeLocalApiKey,
+            )
         }
 
-    private fun syncLocalApiService(port: Int, bindHost: String) {
-        if (port <= 0) {
-            LocalApiForegroundService.stop(context)
-            return
-        }
+    suspend fun localApiInternalToken(): String = withContext(llamaDispatcher) {
+        if (!nativeLoaded || _nativeCallTimedOut) "" else localApiInternalTokenNative()
+    }
+
+    private fun computeDisplayUrl(port: Int, bindHost: String): String {
+        if (port <= 0) return ""
         val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
-        val endpoint = if (lanEnabled) {
+        return if (lanEnabled) {
             LocalNetworkAddress.findLanIpv4Address()
                 ?.let { LocalNetworkAddress.formatLanEndpoint(it, port) }
                 ?: LocalNetworkAddress.formatLoopbackEndpoint(port)
         } else {
             LocalNetworkAddress.formatLoopbackEndpoint(port)
         }
+    }
+
+    private fun publishLocalApiRunningState(port: Int, bindHost: String) {
+        val normalizedHost = if (bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN) {
+            ModelPrefsStore.LOCAL_API_BIND_LAN
+        } else {
+            ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        }
+        val lanEnabled = normalizedHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        val endpoint = computeDisplayUrl(port, normalizedHost)
+        _localApiBindHost.value = normalizedHost
+        _localApiPort.value = port
+        _localApiRunningInfo.value = LocalApiRunningInfo(
+            port = port,
+            bindHost = normalizedHost,
+            lanEnabled = lanEnabled,
+            displayUrl = endpoint,
+        )
+        syncLocalApiService(port, normalizedHost, endpoint)
+    }
+
+    private fun resetLocalApiState(stopService: Boolean) {
+        activeLocalApiKey = ""
+        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+        _localApiPort.value = 0
+        _localApiRunningInfo.value = LocalApiRunningInfo()
+        if (stopService) {
+            LocalApiForegroundService.stop(context)
+        }
+    }
+
+    private fun syncLocalApiService(
+        port: Int,
+        bindHost: String,
+        endpointOverride: String? = null,
+    ) {
+        if (port <= 0) {
+            LocalApiForegroundService.stop(context)
+            return
+        }
+        val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        val endpoint = endpointOverride ?: computeDisplayUrl(port, bindHost)
         val model = resolveLoadedOrSelectedModel(context)
         val modelId = loadedModelId ?: model.id
         LocalApiForegroundService.start(
@@ -2699,17 +2777,24 @@ class LlamaEngine private constructor(
 
     suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
         val port = if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
-        _localApiPort.value = port
         if (port <= 0) {
-            _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+            resetLocalApiState(stopService = false)
         } else {
             val host = localApiBindHostNative()
-            _localApiBindHost.value =
-                if (host == ModelPrefsStore.LOCAL_API_BIND_LAN) {
-                    ModelPrefsStore.LOCAL_API_BIND_LAN
-                } else {
-                    ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-                }
+            val normalized = if (host == ModelPrefsStore.LOCAL_API_BIND_LAN) {
+                ModelPrefsStore.LOCAL_API_BIND_LAN
+            } else {
+                ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
+            }
+            val lanEnabled = normalized == ModelPrefsStore.LOCAL_API_BIND_LAN
+            _localApiBindHost.value = normalized
+            _localApiPort.value = port
+            _localApiRunningInfo.value = LocalApiRunningInfo(
+                port = port,
+                bindHost = normalized,
+                lanEnabled = lanEnabled,
+                displayUrl = computeDisplayUrl(port, normalized),
+            )
         }
         port
     }
@@ -2730,10 +2815,7 @@ class LlamaEngine private constructor(
         if (nativeLoaded && !_nativeCallTimedOut) {
             stopLocalApiNative()
         }
-        activeLocalApiKey = ""
-        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-        _localApiPort.value = 0
-        LocalApiForegroundService.stop(context)
+        resetLocalApiState(stopService = true)
         if (wasRunning) {
             RuntimeLogBuffer.log("local-api", "Stopped")
         }
@@ -2771,10 +2853,7 @@ class LlamaEngine private constructor(
             _mmprojLoaded = false
             _state.value = LlamaState.UnloadingModel
             stopLocalApiNative()
-            activeLocalApiKey = ""
-            _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-            _localApiPort.value = 0
-            LocalApiForegroundService.stop(context)
+            resetLocalApiState(stopService = true)
             unload()
             loadedModelId = null
             loadedBackend = null
@@ -2794,10 +2873,7 @@ class LlamaEngine private constructor(
         _readyForSystemPrompt = false
         settingsChatSetupPending = false
         appliedSystemPrompt = null
-        activeLocalApiKey = ""
-        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-        _localApiPort.value = 0
-        LocalApiForegroundService.stop(context)
+        resetLocalApiState(stopService = true)
         _cancelGeneration = false
         _state.value = when {
             _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
@@ -2825,10 +2901,7 @@ class LlamaEngine private constructor(
                     _mmprojLoaded = false
                     _state.value = LlamaState.UnloadingModel
                     stopLocalApiNative()
-                    activeLocalApiKey = ""
-                    _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-                    _localApiPort.value = 0
-                    LocalApiForegroundService.stop(context)
+                    resetLocalApiState(stopService = true)
                     unload()
                     loadedModelId = null
                     loadedBackend = null
@@ -2844,10 +2917,7 @@ class LlamaEngine private constructor(
                     appliedSystemPrompt = null
                     if (nativeLoaded) {
                         stopLocalApiNative()
-                        activeLocalApiKey = ""
-                        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
-                        _localApiPort.value = 0
-                        LocalApiForegroundService.stop(context)
+                        resetLocalApiState(stopService = true)
                         unload()
                         _state.value = LlamaState.Initialized
                     }
@@ -2886,7 +2956,7 @@ class LlamaEngine private constructor(
                         settingsChatSetupPending = false
                         appliedSystemPrompt = null
                         _mmprojLoaded = false
-                        _localApiPort.value = 0
+                        resetLocalApiState(stopService = false)
                         if (nativeLoaded) {
                             stopLocalApiNative()
                             when (_state.value) {

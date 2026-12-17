@@ -23,6 +23,10 @@
     <string name="local_api_preset_curl">curl Smoke Test</string>
     <string name="local_api_config_copied">Copied %1$s config</string>
     <string name="local_api_config_copy_failed">Failed to copy config</string>
+    <string name="local_api_capsule_running">Local API · %1$s</string>
+    <string name="local_api_capsule_copy">Copy Config</string>
+    <string name="local_api_capsule_stop">Stop</string>
+    <string name="local_api_capsule_stopped_toast">Local API stopped (model kept loaded)</string>
     <string name="local_api_copy_key_confirm_title">Include API Key?</string>
     <string name="local_api_copy_key_confirm_message">API key auth is enabled. Using the YOUR_API_KEY placeholder is recommended to avoid exposing your key in clipboard history.</string>
     <string name="local_api_copy_with_placeholder">Use Placeholder (Recommended)</string>
