@@ -84,6 +84,9 @@ class ModelManagerActivity : AppCompatActivity() {
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
+    private var orphanedStorageDialog: AlertDialog? = null
+    private var latestOrphanedDirs: List<ModelStorage.OrphanedModelDir> = emptyList()
+    private var orphanedCleanupInProgress = false
 
     // Which family the page is showing. Persisted so a return visit lands on
     // the same tab the user left.
@@ -149,6 +152,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
         setupLocalApiSettings()
         setupModelList()
+        setupOrphanedModelStorage()
         setupImageScale()
         setupMemoryBudget()
         setupElasticResize()
@@ -275,6 +279,7 @@ class ModelManagerActivity : AppCompatActivity() {
         localApiBusy = true
         findViewById<View>(R.id.local_api_action).isEnabled = false
         findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
         val previousPort = localApiPort
         lifecycleScope.launch {
             var port = 0
@@ -417,6 +422,7 @@ class ModelManagerActivity : AppCompatActivity() {
         ViewCompat.getWindowInsetsController(keyField)?.hide(WindowInsetsCompat.Type.ime())
         findViewById<View>(R.id.local_api_action).isEnabled = false
         findViewById<MaterialSwitch>(R.id.local_api_lan_switch).isEnabled = false
+        findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).isEnabled = false
         lifecycleScope.launch {
             var port = localApiPort
             var bindHost = localApiBindHost
@@ -742,8 +748,8 @@ class ModelManagerActivity : AppCompatActivity() {
         val selected = LlamaEngine.getSelectedModel(appCtx)
         val loadedId = LlamaEngine.loadedModelId
         val activeModel = loadedId?.let { id ->
-            ModelInfo.findModelFor(id, LlamaEngine.getActiveBackend())
-                ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == id }
+            ModelInfo.findModelFor(id, LlamaEngine.getActiveBackend(), includeRetired = true)
+                ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
         } ?: selected
         val backendDesc = LlamaEngine.getLoadedBackendDescription()
             .ifBlank { LlamaEngine.getActiveBackendDescription() }
@@ -1445,6 +1451,11 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
             return
         }
+        if (model.retired && modelAdapter.stateOf(model.id) != ModelRowState.READY) {
+            modelAdapter.updateSelection(previous.id)
+            Toast.makeText(this, R.string.model_retired_incomplete_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
         if (model.id != previous.id) {
             LlamaEngine.setSelectedModel(this, model.id)
             lifecycleScope.launch {
@@ -1454,12 +1465,140 @@ class ModelManagerActivity : AppCompatActivity() {
         }
         updateMemoryBudgetVisibility()
         refreshImageParameters()
-        val notice = if (LlamaEngine.modelsExist(this, model)) {
+        val notice = if (modelAdapter.stateOf(model.id) == ModelRowState.READY ||
+            modelAdapter.stateOf(model.id) == ModelRowState.UPDATE_AVAILABLE
+        ) {
             getString(R.string.model_switched_lazy, model.displayName)
         } else {
             getString(R.string.model_not_downloaded_hint)
         }
         Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun setupOrphanedModelStorage() {
+        findViewById<MaterialButton>(R.id.btn_clean_orphaned_models).setOnClickListener {
+            confirmCleanOrphanedModelStorage()
+        }
+    }
+
+    private fun renderOrphanedModelStorage(orphans: List<ModelStorage.OrphanedModelDir>) {
+        latestOrphanedDirs = orphans
+        val card = findViewById<View>(R.id.card_orphaned_model_storage)
+        if (orphans.isEmpty()) {
+            card.visibility = View.GONE
+            return
+        }
+        val totalBytes = orphans.sumOf { it.sizeBytes }
+        val namesPreview = orphans.take(3).joinToString(", ") { it.dirName } +
+            if (orphans.size > 3) "…" else ""
+        findViewById<TextView>(R.id.tv_orphaned_models_title).text = getString(
+            R.string.orphaned_models_title,
+            StoragePreflight.formatStorageSize(totalBytes)
+        )
+        findViewById<TextView>(R.id.tv_orphaned_models_subtitle).text = getString(
+            R.string.orphaned_models_subtitle,
+            orphans.size,
+            namesPreview
+        )
+        findViewById<MaterialButton>(R.id.btn_clean_orphaned_models).isEnabled = !orphanedCleanupInProgress
+        card.visibility = View.VISIBLE
+    }
+
+    private fun confirmCleanOrphanedModelStorage() {
+        if (isDestroyed || isFinishing || orphanedCleanupInProgress) return
+        if (ModelStorage.isAnyDownloadActive()) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_orphaned_models)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val activeBackend = if (LlamaEngine.isBackendProbed()) LlamaEngine.getActiveBackend() else null
+            val orphans = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
+                }
+            } finally {
+                if (!isDestroyed && !isFinishing && !orphanedCleanupInProgress) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            renderOrphanedModelStorage(orphans)
+            if (orphans.isEmpty()) {
+                Toast.makeText(this@ModelManagerActivity, R.string.orphaned_models_clean_empty, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val totalBytes = orphans.sumOf { it.sizeBytes }
+            val details = orphans.joinToString("\n") { dir ->
+                "• ${dir.dirName} (${StoragePreflight.formatStorageSize(dir.sizeBytes)})"
+            }
+            orphanedStorageDialog?.dismiss()
+            val dialog = AlertDialog.Builder(this@ModelManagerActivity)
+                .setTitle(R.string.orphaned_models_confirm_title)
+                .setMessage(
+                    getString(
+                        R.string.orphaned_models_confirm_message,
+                        orphans.size,
+                        StoragePreflight.formatStorageSize(totalBytes),
+                        details
+                    )
+                )
+                .setPositiveButton(R.string.delete) { _, _ ->
+                    executeCleanOrphanedModelStorage(activeBackend)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .create()
+            dialog.setOnDismissListener {
+                if (orphanedStorageDialog === dialog) {
+                    orphanedStorageDialog = null
+                }
+            }
+            orphanedStorageDialog = dialog
+            dialog.show()
+        }
+    }
+
+    private fun executeCleanOrphanedModelStorage(activeBackend: RuntimeBackend?) {
+        if (isDestroyed || isFinishing || orphanedCleanupInProgress) return
+        if (ModelStorage.isAnyDownloadActive()) {
+            Toast.makeText(this, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
+        orphanedCleanupInProgress = true
+        val btn = findViewById<MaterialButton>(R.id.btn_clean_orphaned_models)
+        btn.isEnabled = false
+        lifecycleScope.launch {
+            val (deletedCount, reclaimedBytes) = try {
+                withContext(Dispatchers.IO) {
+                    ModelStorage.deleteAllOrphanedModelDirs(
+                        context = applicationContext,
+                        activeBackend = activeBackend,
+                        isDownloadActiveProvider = ModelStorage::isAnyDownloadActive
+                    )
+                }
+            } finally {
+                orphanedCleanupInProgress = false
+                if (!isDestroyed && !isFinishing) {
+                    btn.isEnabled = true
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (deletedCount < 0) {
+                Toast.makeText(this@ModelManagerActivity, R.string.clean_incomplete_downloads_busy, Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            refreshStates()
+            Toast.makeText(
+                this@ModelManagerActivity,
+                getString(
+                    R.string.orphaned_models_clean_done,
+                    deletedCount,
+                    StoragePreflight.formatStorageSize(reclaimedBytes)
+                ),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     private fun setupModelList() {
@@ -1730,33 +1869,73 @@ class ModelManagerActivity : AppCompatActivity() {
         val status = ModelDownloadController.status.value
         val running = status as? ModelDownloadController.Status.Running
         val paused = status as? ModelDownloadController.Status.Paused
-        val models = modelsForMode()
+        val probed = LlamaEngine.isBackendProbed()
+        val activeBackend = LlamaEngine.getActiveBackend()
+        val currentImageMode = imageMode
         val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
-            val states = withContext(Dispatchers.IO) {
-                models.associate { model ->
-                    val ui = when {
-                        runningId == model.id ->
-                            ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
-                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, model) ->
-                            ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
-                        LlamaEngine.modelsExist(this@ModelManagerActivity, model) ->
+            data class RefreshResult(
+                val models: List<ModelInfo>,
+                val selectedId: String,
+                val states: Map<String, ModelRowUi>,
+                val orphans: List<ModelStorage.OrphanedModelDir>
+            )
+            val result = withContext(Dispatchers.IO) {
+                val resolvedModels = if (!probed) {
+                    emptyList()
+                } else {
+                    ModelInfo.availableModelsFor(
+                        backend = activeBackend,
+                        includeInstalledRetired = { retiredModel ->
+                            ModelStorage.hasAnyLocalFiles(applicationContext, retiredModel)
+                        }
+                    ).filter { it.isImage == currentImageMode }
+                }
+                val resolvedStates = resolvedModels.associate { model ->
+                    val ui = if (model.retired) {
+                        if (LlamaEngine.modelsExist(applicationContext, model)) {
                             ModelRowUi(ModelRowState.READY)
-                        else -> {
-                            val progress = LlamaEngine.partialDownloadProgress(this@ModelManagerActivity, model)
-                                ?: paused?.takeIf { it.modelId == model.id }?.progress
-                            if (progress != null) {
-                                ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
-                            } else {
-                                ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                        } else {
+                            ModelRowUi(ModelRowState.PAUSED)
+                        }
+                    } else {
+                        when {
+                            runningId == model.id ->
+                                ModelRowUi(ModelRowState.DOWNLOADING, running?.fraction ?: 0f, running?.message)
+                            LlamaEngine.hasBundleUpdate(applicationContext, model) ->
+                                ModelRowUi(ModelRowState.UPDATE_AVAILABLE)
+                            LlamaEngine.modelsExist(applicationContext, model) ->
+                                ModelRowUi(ModelRowState.READY)
+                            else -> {
+                                val progress = LlamaEngine.partialDownloadProgress(applicationContext, model)
+                                    ?: paused?.takeIf { it.modelId == model.id }?.progress
+                                if (progress != null) {
+                                    ModelRowUi(ModelRowState.PAUSED, progress.fraction, progress.message)
+                                } else {
+                                    ModelRowUi(ModelRowState.NOT_DOWNLOADED)
+                                }
                             }
                         }
                     }.copy(running = loadedId == model.id)
                     model.id to ui
                 }
+                val selected = LlamaEngine.getSelectedModel(applicationContext)
+                val resolvedSelectedId = if (selected.isImage == currentImageMode) selected.id else ""
+                val resolvedOrphans = if (probed) {
+                    ModelStorage.findOrphanedModelDirs(applicationContext, activeBackend)
+                } else {
+                    emptyList()
+                }
+                RefreshResult(resolvedModels, resolvedSelectedId, resolvedStates, resolvedOrphans)
             }
-            modelAdapter.setStates(states)
+            if (isDestroyed || isFinishing) return@launch
+            modelAdapter.updateModelsAndStates(
+                newModels = result.models,
+                selectedId = result.selectedId,
+                newStates = result.states
+            )
+            renderOrphanedModelStorage(result.orphans)
         }
     }
 
@@ -1818,8 +1997,8 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 ModelDownloadController.busyEvents.collect { busy ->
-                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend())
-                        ?: ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == busy.runningModelId }
+                    val running = ModelInfo.findModelFor(busy.runningModelId, LlamaEngine.getActiveBackend(), includeRetired = true)
+                        ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == busy.runningModelId }
                     Toast.makeText(
                         this@ModelManagerActivity,
                         getString(
@@ -1834,6 +2013,10 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun requestDownload(model: ModelInfo) {
+        if (model.retired) {
+            Toast.makeText(this, R.string.model_retired_download_disabled, Toast.LENGTH_SHORT).show()
+            return
+        }
         if (ModelDownloadController.isRunning) {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
@@ -1953,9 +2136,22 @@ class ModelManagerActivity : AppCompatActivity() {
             val deletedDir = dir.exists() && dir.deleteRecursively()
             val releasedExtras = releaseOwnedExtras(model)
             val deleted = deletedDir || releasedExtras
+            val stillPresent = ModelStorage.hasAnyLocalFiles(applicationContext, model)
+            if (model.retired && !stillPresent) {
+                val storedId = ModelPrefsStore.prefs(applicationContext)
+                    .getString(ModelPrefsStore.KEY_SELECTED_MODEL, null)
+                if (storedId == model.id) {
+                    val fallback = ModelInfo.defaultModelFor(LlamaEngine.getActiveBackend())
+                    LlamaEngine.setSelectedModel(applicationContext, fallback.id)
+                    LlamaEngine.markModelSwitched(applicationContext)
+                }
+            }
             withContext(Dispatchers.Main) {
+                if (isDestroyed || isFinishing) return@withContext
                 val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
                 if (paused?.modelId == model.id) ModelDownloadController.acknowledge()
+                updateMemoryBudgetVisibility()
+                refreshLocalApi()
                 refreshStates()
                 val messageRes = if (deleted) R.string.model_files_deleted else R.string.toast_no_files_to_delete
                 Toast.makeText(this@ModelManagerActivity, messageRes, Toast.LENGTH_SHORT).show()
@@ -2008,6 +2204,8 @@ class ModelManagerActivity : AppCompatActivity() {
         benchmarkDialog = null
         logViewerDialog?.dismiss()
         logViewerDialog = null
+        orphanedStorageDialog?.dismiss()
+        orphanedStorageDialog = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()
     }

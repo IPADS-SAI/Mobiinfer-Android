@@ -28,6 +28,9 @@ object ModelStorage {
     // races (concurrent delete/download) never crash the caller.
     private val fileSha256Cache = ConcurrentHashMap<String, Pair<String, String>>()
     private val fileSha256Locks = ConcurrentHashMap<String, Any>()
+    // In-memory cache of whether a model directory currently has local files on disk,
+    // updated by off-main scans/deletes so Main-thread getSelectedModel() never does disk I/O.
+    private val localFilesPresenceCache = ConcurrentHashMap<String, Boolean>()
 
     fun modelDir(context: Context): String =
         File(context.filesDir, MODEL_SUBDIR).absolutePath
@@ -322,6 +325,325 @@ object ModelStorage {
         var total = 0L
         dir.walkTopDown().forEach { if (it.isFile) total += it.length() }
         return total
+    }
+
+    /**
+     * True when [model]'s per-model directory exists on disk and contains at
+     * least one regular file (bounded traversal, short-circuits on first file).
+     * Updates the in-memory presence cache for lock-free Main-thread reads.
+     */
+    fun hasAnyLocalFiles(context: Context, model: ModelInfo): Boolean {
+        val present = hasAnyLocalFiles(File(modelDirFor(context, model)))
+        localFilesPresenceCache[model.id] = present
+        return present
+    }
+
+    /** Pure in-memory lookup populated by off-main scans/deletes; null when unknown. */
+    fun cachedHasAnyLocalFiles(modelId: String): Boolean? =
+        localFilesPresenceCache[modelId]
+
+    fun markLocalFilesPresence(modelId: String, present: Boolean) {
+        localFilesPresenceCache[modelId] = present
+    }
+
+    fun invalidateLocalFilesPresence(modelId: String) {
+        localFilesPresenceCache.remove(modelId)
+    }
+
+    internal fun clearLocalFilesPresenceCache() {
+        localFilesPresenceCache.clear()
+    }
+
+    internal fun hasAnyLocalFiles(modelDir: File, maxDepth: Int = 4): Boolean {
+        if (!modelDir.isDirectory) return false
+        val rootCanonical = try {
+            modelDir.canonicalPath
+        } catch (_: Throwable) {
+            return false
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        return containsAnyRegularFile(modelDir, rootCanonical, rootPrefix, depth = 0, maxDepth = maxDepth)
+    }
+
+    private fun containsAnyRegularFile(
+        dir: File,
+        expectedDirCanonical: String,
+        rootPrefix: String,
+        depth: Int,
+        maxDepth: Int
+    ): Boolean {
+        if (depth > maxDepth) return false
+        val children = dir.listFiles() ?: return false
+        for (child in children) {
+            val childCanonical = try {
+                child.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            val expectedChild = expectedDirCanonical + File.separator + child.name
+            if (childCanonical != expectedChild || !childCanonical.startsWith(rootPrefix)) continue
+            if (child.isFile) return true
+            if (child.isDirectory && containsAnyRegularFile(child, childCanonical, rootPrefix, depth + 1, maxDepth)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    data class OrphanedModelDir(
+        val dirName: String,
+        val sizeBytes: Long,
+        val fileCount: Int
+    )
+
+    val RESERVED_MODEL_DIR_NAMES: Set<String> = setOf(
+        "shared",
+        "kv_snapshots",
+        "downloads",
+        "tmp",
+        "cache"
+    )
+
+    private const val MAX_ORPHAN_WALK_DEPTH = 16
+
+    /**
+     * Scans `files/models/` for unknown/orphaned model subdirectories that are
+     * neither in [ModelInfo.knownStorageDirNames] nor [RESERVED_MODEL_DIR_NAMES].
+     * Symlinks escaping `files/models/` are strictly ignored.
+     */
+    fun findOrphanedModelDirs(
+        context: Context,
+        activeBackend: RuntimeBackend? = null
+    ): List<OrphanedModelDir> =
+        findOrphanedModelDirs(
+            modelsRoot = File(modelDir(context)),
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend)
+        )
+
+    internal fun findOrphanedModelDirs(
+        modelsRoot: File,
+        knownDirNames: Set<String>
+    ): List<OrphanedModelDir> {
+        if (!modelsRoot.isDirectory) return emptyList()
+        val rootCanonical = try {
+            modelsRoot.canonicalPath
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        val entries = modelsRoot.listFiles() ?: return emptyList()
+        val orphans = mutableListOf<OrphanedModelDir>()
+        for (entry in entries) {
+            val name = entry.name
+            if (isUnsafeDirName(name)) continue
+            if (name in knownDirNames || name in RESERVED_MODEL_DIR_NAMES) continue
+            if (!entry.isDirectory) continue
+            val entryCanonical = try {
+                entry.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            // Reject symlinks or path traversal outside modelsRoot.
+            if (entryCanonical != rootPrefix + name) continue
+            val stats = measureDirectoryTreeSafe(entry, entryCanonical, entryCanonical + File.separator, depth = 0)
+            if (stats.first > 0L || stats.second > 0) {
+                orphans += OrphanedModelDir(
+                    dirName = name,
+                    sizeBytes = stats.first,
+                    fileCount = stats.second
+                )
+            }
+        }
+        return orphans.sortedWith(compareByDescending<OrphanedModelDir> { it.sizeBytes }.thenBy { it.dirName })
+    }
+
+    /**
+     * Deletes a single orphaned model directory under `files/models/` with
+     * strict canonical-root containment and symlink-escape protection.
+     *
+     * Returns reclaimed bytes (`>= 0L`) on success, or `-1L` when blocked
+     * (active download, reserved/known directory, unsafe name, or symlink escape).
+     */
+    fun deleteOrphanedModelDir(
+        context: Context,
+        dirName: String,
+        activeBackend: RuntimeBackend? = null,
+        isDownloadActive: Boolean = isAnyDownloadActive()
+    ): Long =
+        deleteOrphanedModelDir(
+            modelsRoot = File(modelDir(context)),
+            dirName = dirName,
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
+            isDownloadActive = isDownloadActive
+        )
+
+    internal fun deleteOrphanedModelDir(
+        modelsRoot: File,
+        dirName: String,
+        knownDirNames: Set<String>,
+        isDownloadActive: Boolean = false
+    ): Long {
+        if (isDownloadActive) return -1L
+        if (isUnsafeDirName(dirName)) return -1L
+        if (dirName in knownDirNames || dirName in RESERVED_MODEL_DIR_NAMES) return -1L
+        if (!modelsRoot.isDirectory) return -1L
+        val rootCanonical = try {
+            modelsRoot.canonicalPath
+        } catch (_: Throwable) {
+            return -1L
+        }
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) {
+            rootCanonical
+        } else {
+            rootCanonical + File.separator
+        }
+        val target = File(modelsRoot, dirName)
+        if (!target.exists() || !target.isDirectory) return -1L
+        val targetCanonical = try {
+            target.canonicalPath
+        } catch (_: Throwable) {
+            return -1L
+        }
+        if (targetCanonical != rootPrefix + dirName) return -1L
+        val reclaimed = deleteDirectoryTreeSafe(target, targetCanonical, targetCanonical + File.separator, depth = 0)
+        if (!target.exists()) {
+            localFilesPresenceCache[dirName] = false
+        } else {
+            localFilesPresenceCache.remove(dirName)
+        }
+        return reclaimed
+    }
+
+    /**
+     * Deletes all orphaned directories under `files/models/`.
+     * Re-checks [isDownloadActiveProvider] before each directory so a download
+     * starting mid-cleanup halts further deletion cleanly.
+     * Returns `Pair(deletedDirCount, reclaimedBytes)`, or `Pair(-1, 0L)` if
+     * blocked before any directory was deleted.
+     */
+    fun deleteAllOrphanedModelDirs(
+        context: Context,
+        activeBackend: RuntimeBackend? = null,
+        isDownloadActiveProvider: () -> Boolean = ::isAnyDownloadActive
+    ): Pair<Int, Long> =
+        deleteAllOrphanedModelDirs(
+            modelsRoot = File(modelDir(context)),
+            knownDirNames = ModelInfo.knownStorageDirNames(activeBackend),
+            isDownloadActiveProvider = isDownloadActiveProvider
+        )
+
+    internal fun deleteAllOrphanedModelDirs(
+        modelsRoot: File,
+        knownDirNames: Set<String>,
+        isDownloadActiveProvider: () -> Boolean = { false }
+    ): Pair<Int, Long> {
+        if (isDownloadActiveProvider()) return -1 to 0L
+        val orphans = findOrphanedModelDirs(modelsRoot, knownDirNames)
+        var deletedDirs = 0
+        var totalReclaimed = 0L
+        for (orphan in orphans) {
+            if (isDownloadActiveProvider()) {
+                return if (deletedDirs > 0) deletedDirs to totalReclaimed else -1 to 0L
+            }
+            val reclaimed = deleteOrphanedModelDir(
+                modelsRoot = modelsRoot,
+                dirName = orphan.dirName,
+                knownDirNames = knownDirNames,
+                isDownloadActive = false
+            )
+            if (reclaimed >= 0L) {
+                deletedDirs++
+                totalReclaimed += reclaimed
+            }
+        }
+        return deletedDirs to totalReclaimed
+    }
+
+    private fun isUnsafeDirName(name: String): Boolean =
+        name.isBlank() ||
+            name == "." ||
+            name == ".." ||
+            name.contains('/') ||
+            name.contains('\\') ||
+            name.indexOf('\u0000') >= 0
+
+    private fun measureDirectoryTreeSafe(
+        dir: File,
+        expectedDirCanonical: String,
+        rootPrefix: String,
+        depth: Int
+    ): Pair<Long, Int> {
+        if (depth > MAX_ORPHAN_WALK_DEPTH) return 0L to 0
+        val children = dir.listFiles() ?: return 0L to 0
+        var bytes = 0L
+        var files = 0
+        for (child in children) {
+            val childCanonical = try {
+                child.canonicalPath
+            } catch (_: Throwable) {
+                continue
+            }
+            val expectedChild = expectedDirCanonical + File.separator + child.name
+            if (childCanonical != expectedChild || !childCanonical.startsWith(rootPrefix)) {
+                // Skip symlinks pointing outside or elsewhere to prevent double-counting/escape.
+                continue
+            }
+            if (child.isFile) {
+                bytes += child.length().coerceAtLeast(0L)
+                files++
+            } else if (child.isDirectory) {
+                val (subBytes, subFiles) = measureDirectoryTreeSafe(
+                    child, childCanonical, rootPrefix, depth + 1
+                )
+                bytes += subBytes
+                files += subFiles
+            }
+        }
+        return bytes to files
+    }
+
+    private fun deleteDirectoryTreeSafe(
+        dir: File,
+        expectedDirCanonical: String,
+        rootPrefix: String,
+        depth: Int
+    ): Long {
+        if (depth > MAX_ORPHAN_WALK_DEPTH) return 0L
+        var reclaimed = 0L
+        val children = dir.listFiles() ?: emptyArray()
+        for (child in children) {
+            val childCanonical = try {
+                child.canonicalPath
+            } catch (_: Throwable) {
+                // Broken symlink — safe to unlink directly without traversing.
+                child.delete()
+                continue
+            }
+            val expectedChild = expectedDirCanonical + File.separator + child.name
+            if (childCanonical != expectedChild || !childCanonical.startsWith(rootPrefix)) {
+                // Symlink inside the orphaned directory: unlink the symlink itself, NEVER recurse.
+                child.delete()
+                continue
+            }
+            if (child.isDirectory) {
+                reclaimed += deleteDirectoryTreeSafe(child, childCanonical, rootPrefix, depth + 1)
+            } else {
+                val len = if (child.isFile) child.length().coerceAtLeast(0L) else 0L
+                if (child.delete()) {
+                    reclaimed += len
+                }
+            }
+        }
+        dir.delete()
+        return reclaimed
     }
 
     /** Directories scanned for orphaned `.tmp`/`.part` incomplete download staging files. */

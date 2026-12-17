@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.Looper
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -370,12 +371,35 @@ object ModelPrefsStore {
     }
 
     fun getSelectedModel(context: Context, activeBackend: RuntimeBackend): ModelInfo =
-        getSelectedModel(prefs(context), activeBackend)
+        getSelectedModel(prefs(context), activeBackend) { retiredModel ->
+            val onMainThread = try {
+                Looper.getMainLooper()?.thread == Thread.currentThread()
+            } catch (_: Throwable) {
+                false
+            }
+            if (onMainThread) {
+                // Never run synchronous directory traversal on the Main thread;
+                // use the cache populated by off-main scans/deletes (defaulting
+                // to true on cold start until off-main startup verifies disk).
+                ModelStorage.cachedHasAnyLocalFiles(retiredModel.id) ?: true
+            } else {
+                ModelStorage.hasAnyLocalFiles(context, retiredModel)
+            }
+        }
 
-    internal fun getSelectedModel(preferences: SharedPreferences, activeBackend: RuntimeBackend): ModelInfo {
+    internal fun getSelectedModel(
+        preferences: SharedPreferences,
+        activeBackend: RuntimeBackend,
+        hasLocalFilesCheck: (ModelInfo) -> Boolean = { false }
+    ): ModelInfo {
         val defaultModel = ModelInfo.defaultModelFor(activeBackend)
         val modelId = preferences.getString(KEY_SELECTED_MODEL, defaultModel.id) ?: defaultModel.id
-        return ModelInfo.findModelFor(modelId, activeBackend) ?: defaultModel
+        val resolved = ModelInfo.findModelFor(modelId, activeBackend, includeRetired = true)
+            ?: return defaultModel
+        if (resolved.retired && !hasLocalFilesCheck(resolved)) {
+            return defaultModel
+        }
+        return resolved
     }
 
     fun setSelectedModel(context: Context, modelId: String) =
@@ -406,10 +430,15 @@ object ModelPrefsStore {
     ) {
         val targetDefault = ModelInfo.defaultModelFor(activeBackend)
         val current = preferences.getString(KEY_SELECTED_MODEL, null)
-        val currentSupported = ModelInfo.findModelFor(current, activeBackend)
+        val currentResolved = ModelInfo.findModelFor(current, activeBackend, includeRetired = true)
+        val currentSupported = when {
+            currentResolved == null -> null
+            currentResolved.retired && !modelsExistCheck(currentResolved) -> null
+            else -> currentResolved
+        }
         if (current != null && currentSupported == null) {
-            // Stored selection is NPU-only and unsupported on this device;
-            // fall back cleanly to the GPU/CPU default.
+            // Stored selection is unsupported on this device or a retired model
+            // without complete local weights; fall back cleanly to default.
             preferences.edit()
                 .putString(KEY_SELECTED_MODEL, targetDefault.id)
                 .putString(KEY_DEFAULT_MODEL_APPLIED, targetDefault.id)
@@ -725,7 +754,7 @@ object ModelPrefsStore {
 
     internal fun extraOwners(context: Context, name: String): List<String> {
         val p = prefs(context)
-        return ModelInfo.AVAILABLE_MODELS
+        return ModelInfo.ALL_KNOWN_MODELS
             .filter { it.extraFiles.contains(name) && p.getBoolean(extraOwnerKey(it.id, name), false) }
             .map { it.id }
     }

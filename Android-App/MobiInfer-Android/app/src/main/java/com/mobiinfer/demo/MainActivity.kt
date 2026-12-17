@@ -4114,17 +4114,25 @@ class MainActivity : AppCompatActivity() {
             try {
                 LlamaEngine.awaitBackendProbed()
                 val resolved = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
-                if (resolved != null) {
-                    val spaceDecision = withContext(Dispatchers.IO) {
-                        StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+                if (resolved == null) {
+                    if (!isDestroyed && !isFinishing) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.model_retired_download_disabled,
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
-                    if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
-                        return@launch
-                    }
-                    if (!spaceDecision.hasEnoughSpace) {
-                        showInsufficientStorageDialog(resolved.displayName, spaceDecision)
-                        return@launch
-                    }
+                    return@launch
+                }
+                val spaceDecision = withContext(Dispatchers.IO) {
+                    StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+                }
+                if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
+                    return@launch
+                }
+                if (!spaceDecision.hasEnoughSpace) {
+                    showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+                    return@launch
                 }
                 if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
                     return@launch

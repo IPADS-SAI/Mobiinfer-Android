@@ -534,6 +534,9 @@ class LlamaEngine private constructor(
             model: ModelInfo,
             onProgress: (DownloadProgress) -> Unit
         ) = withContext(Dispatchers.IO) {
+            if (model.retired) {
+                throw IllegalStateException("Retired model '${model.id}' cannot be downloaded")
+            }
             try {
                 downloadModelsInner(context, model, onProgress)
             } catch (e: DownloadInterruptedException) {

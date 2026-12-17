@@ -206,6 +206,13 @@ data class ModelInfo(
      * a developer device never collides with an existing HTP-tiled bundle.
      */
     val storageDirName: String? = null,
+    /**
+     * True for retired catalog entries retained solely so existing upgraders
+     * who already downloaded the weights can continue running them or delete
+     * them to reclaim storage. Retired models are hidden unless local files
+     * exist on disk and never allow fresh downloads.
+     */
+    val retired: Boolean = false,
 ) {
     /** Effective subdirectory name under `files/models/`. */
     val effectiveDirName: String
@@ -314,6 +321,7 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
+            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -329,6 +337,7 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
+            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km"
@@ -350,6 +359,7 @@ data class ModelInfo(
         get() = id == "qwen4-35b-a3b-q2k" ||
             id == "qwen4-35b-a3b" ||
             id == "qwen4-35b-a3b-q40" ||
+            id == "qwen4-35b-a3b-q4k" ||
             id == "qwen35-35b-a3b" ||
             id == "qwen35-35b-a3b-q2k" ||
             id == "qwen35-35b-a3b-q3km" ||
@@ -709,15 +719,57 @@ data class ModelInfo(
             )
         )
 
+        /**
+         * Retired catalog entries kept solely for upgrade continuity: hidden
+         * unless local files already exist on disk, runnable when complete,
+         * never downloadable, and deletable from Model Manager.
+         */
+        val RETIRED_MODELS: List<ModelInfo> = listOf(
+            ModelInfo(
+                id = "qwen4-35b-a3b-q4k",
+                displayName = "Qwen4-35B-A3B (Q4_K, NPU)",
+                descriptionResName = "model_desc_qwen4_q4k_retired",
+                ggufFileName = "models/qwen4-les-hexagon.gguf",
+                bundleManifestFile = "SHA256SUMS",
+                draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
+                draftOptionalForInference = true,
+                totalBytes = 34_737_929_722L,
+                expertsDirectory = "experts-htp-tiled",
+                expertsLayerCount = 40,
+                imageMinTokens = 64,
+                imageMaxTokens = 1024,
+                defaultImageScaleFactor = 1.0f,
+                retired = true
+            )
+        )
+
+        /** All active + retired catalog entries. */
+        val ALL_KNOWN_MODELS: List<ModelInfo> = AVAILABLE_MODELS + RETIRED_MODELS
+
         // The default selection is Qwen4-35B-A3B Q2_K (first in AVAILABLE_MODELS).
         val DEFAULT_MODEL = AVAILABLE_MODELS.firstOrNull { it.id == "qwen4-35b-a3b-q2k" }
             ?: AVAILABLE_MODELS.first()
 
-        /** Models runnable on [backend], resolved to their backend-appropriate weight repos. */
-        fun availableModelsFor(backend: RuntimeBackend): List<ModelInfo> =
-            AVAILABLE_MODELS
+        /**
+         * Models runnable on [backend], resolved to their backend-appropriate
+         * weight repos. When [includeInstalledRetired] is provided, retired
+         * models supported on [backend] that still have files on disk are
+         * appended so upgrading users can run or delete them.
+         */
+        fun availableModelsFor(
+            backend: RuntimeBackend,
+            includeInstalledRetired: ((ModelInfo) -> Boolean)? = null
+        ): List<ModelInfo> {
+            val active = AVAILABLE_MODELS
                 .filter { it.isSupportedOn(backend) }
                 .map { it.resolvedForBackend(backend) }
+            if (includeInstalledRetired == null) return active
+            val installedRetired = RETIRED_MODELS
+                .filter { it.isSupportedOn(backend) }
+                .map { it.resolvedForBackend(backend) }
+                .filter(includeInstalledRetired)
+            return if (installedRetired.isEmpty()) active else active + installedRetired
+        }
 
         /** Default model for [backend]. Non-Snapdragon devices start on compact Qwen3-VL-4B. */
         fun defaultModelFor(backend: RuntimeBackend): ModelInfo {
@@ -730,12 +782,49 @@ data class ModelInfo(
                 ?: DEFAULT_MODEL.resolvedForBackend(backend)
         }
 
-        /** Looks up [modelId] resolved for [backend], or null when unsupported on [backend]. */
-        fun findModelFor(modelId: String?, backend: RuntimeBackend): ModelInfo? {
+        /**
+         * Looks up [modelId] resolved for [backend], or null when unsupported on [backend].
+         * Set [includeRetired] = true when resolving an already-installed retired model
+         * (e.g. for running, benchmarking, or deleting local weights); fresh downloads
+         * keep [includeRetired] = false so retired tiers are never re-downloaded.
+         */
+        fun findModelFor(
+            modelId: String?,
+            backend: RuntimeBackend,
+            includeRetired: Boolean = false
+        ): ModelInfo? {
             if (modelId.isNullOrBlank()) return null
-            val raw = AVAILABLE_MODELS.firstOrNull { it.id == modelId } ?: return null
+            val pool = if (includeRetired) ALL_KNOWN_MODELS else AVAILABLE_MODELS
+            val raw = pool.firstOrNull { it.id == modelId } ?: return null
             if (!raw.isSupportedOn(backend)) return null
             return raw.resolvedForBackend(backend)
+        }
+
+        /**
+         * All known per-model directory names under `files/models/`.
+         * Active models (both tiled and `-std` variants) are always included so
+         * switching backends or tabs never misclassifies an active model as an
+         * orphan. Retired models are included when supported on [activeBackend]
+         * (where they already appear as cards in Model Manager), or always when
+         * [activeBackend] is null.
+         */
+        fun knownStorageDirNames(activeBackend: RuntimeBackend? = null): Set<String> {
+            val names = LinkedHashSet<String>()
+            fun addModelDirs(model: ModelInfo) {
+                names += model.effectiveDirName
+                if (model.standardVariant != null) {
+                    names += "${model.id}-std"
+                }
+            }
+            for (model in AVAILABLE_MODELS) {
+                addModelDirs(model)
+            }
+            for (model in RETIRED_MODELS) {
+                if (activeBackend == null || model.isSupportedOn(activeBackend)) {
+                    addModelDirs(model)
+                }
+            }
+            return names
         }
 
         /**
