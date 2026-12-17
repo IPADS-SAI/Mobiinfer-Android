@@ -28,6 +28,9 @@ internal class DocumentAttachmentCoordinator(
     private val tvDocumentMeta: TextView,
     private val btnExpandDocumentContext: MaterialButton,
     private val progressDocumentExtract: View,
+    private val loadedVisionSupportOverride: () -> Boolean?,
+    private val isVideoSupported: () -> Boolean,
+    private val onRouteToMedia: (Uri) -> Unit,
 ) {
     var attachedDocument: DocumentTextExtractor.ExtractedDocument? = null
         private set
@@ -61,6 +64,39 @@ internal class DocumentAttachmentCoordinator(
             } catch (e: Exception) {
                 Log.w(TAG, "Provider MIME lookup failed", e)
                 null
+            }
+            val pickerRoute = MediaAttachmentHelper.classifyDocumentPickerRoute(mimeType, displayName)
+            if (pickerRoute != MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT) {
+                val diskVisionAvailable = if (pickerRoute == MediaAttachmentHelper.DocumentPickerRoute.IMAGE) {
+                    val selected = LlamaEngine.getSelectedModel(appCtx)
+                    LlamaEngine.hasVisionSupport(appCtx, selected)
+                } else {
+                    false
+                }
+                withContext(Dispatchers.Main) {
+                    if (documentExtractJob !== selfJob) return@withContext
+                    resetDocumentChipState()
+                    if (activity.isDestroyed || activity.isFinishing) return@withContext
+                    val visionAvailable = loadedVisionSupportOverride() ?: diskVisionAvailable
+                    when (resolveMediaPickAction(pickerRoute, visionAvailable, isVideoSupported())) {
+                        MediaPickAction.ROUTE_IMAGE,
+                        MediaPickAction.ROUTE_VIDEO -> onRouteToMedia(uri)
+                        MediaPickAction.SHOW_VISION_UNAVAILABLE ->
+                            Toast.makeText(
+                                activity,
+                                R.string.doc_image_vision_unavailable_toast,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        MediaPickAction.SHOW_VIDEO_UNSUPPORTED ->
+                            Toast.makeText(
+                                activity,
+                                R.string.video_only_v46,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        MediaPickAction.EXTRACT_DOCUMENT -> Unit
+                    }
+                }
+                return@launch
             }
             withContext(Dispatchers.Main) {
                 if (documentExtractJob === selfJob && !activity.isDestroyed && !activity.isFinishing) {
@@ -145,6 +181,10 @@ internal class DocumentAttachmentCoordinator(
 
     fun clearAttachedDocument() {
         documentExtractJob?.cancel()
+        resetDocumentChipState()
+    }
+
+    private fun resetDocumentChipState() {
         documentExtractJob = null
         isExtractingDocument = false
         attachedDocument = null
@@ -242,8 +282,28 @@ internal class DocumentAttachmentCoordinator(
         }
     }
 
+    internal enum class MediaPickAction {
+        EXTRACT_DOCUMENT,
+        ROUTE_IMAGE,
+        SHOW_VISION_UNAVAILABLE,
+        ROUTE_VIDEO,
+        SHOW_VIDEO_UNSUPPORTED,
+    }
+
     companion object {
         private const val TAG = "DocumentAttachmentCoord"
+
+        internal fun resolveMediaPickAction(
+            route: MediaAttachmentHelper.DocumentPickerRoute,
+            visionAvailable: Boolean,
+            videoSupported: Boolean,
+        ): MediaPickAction = when (route) {
+            MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT -> MediaPickAction.EXTRACT_DOCUMENT
+            MediaAttachmentHelper.DocumentPickerRoute.IMAGE ->
+                if (visionAvailable) MediaPickAction.ROUTE_IMAGE else MediaPickAction.SHOW_VISION_UNAVAILABLE
+            MediaAttachmentHelper.DocumentPickerRoute.VIDEO ->
+                if (videoSupported) MediaPickAction.ROUTE_VIDEO else MediaPickAction.SHOW_VIDEO_UNSUPPORTED
+        }
 
         internal fun errorMessageRes(code: DocumentTextExtractor.ExtractionErrorCode): Int =
             when (code) {

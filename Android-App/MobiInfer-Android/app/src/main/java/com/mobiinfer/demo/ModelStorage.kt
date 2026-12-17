@@ -69,25 +69,31 @@ object ModelStorage {
      *     a local projector is dropped alongside the weights.
      * Returns null for text-to-image / TTS models or when no complete mmproj exists.
      */
-    fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo): String? {
+    fun resolveEffectiveMmprojPath(context: Context, model: ModelInfo): String? =
+        resolveEffectiveMmprojPath(File(modelDirFor(context, model)), model)
+
+    internal fun resolveEffectiveMmprojPath(modelRootDir: File, model: ModelInfo): String? {
         if (model.isImage || model.isTts) return null
-        val catalogPath = mmprojPath(context, model)
-        if (catalogPath != null) {
-            val catalogFile = File(catalogPath)
+        val catalogName = model.mmprojFileName
+        if (catalogName != null) {
+            val catalogFile = File(modelRootDir, catalogName)
             if (isCompleteGgufFile(catalogFile)) return catalogFile.absolutePath
         }
-        val rootDir = File(modelDirFor(context, model))
-        return findSideloadedMmproj(rootDir, model.ggufFileName)?.absolutePath
+        return findSideloadedMmproj(modelRootDir, model.ggufFileName)?.absolutePath
     }
 
     /**
-     * True when [model] supports image input — either declared multimodal in the
-     * catalog OR backed by a locally sideloaded `mmproj*.gguf` file on disk.
+     * True when [model] supports image input — either declared multimodal with
+     * a required projector, OR (for text-only / optional-projector models such
+     * as Qwen4) when a complete `mmproj*.gguf` file is actually present on disk.
      */
-    fun hasVisionSupport(context: Context, model: ModelInfo): Boolean {
+    fun hasVisionSupport(context: Context, model: ModelInfo): Boolean =
+        hasVisionSupport(File(modelDirFor(context, model)), model)
+
+    internal fun hasVisionSupport(modelRootDir: File, model: ModelInfo): Boolean {
         if (model.isImage || model.isTts) return false
-        if (!model.isTextOnly) return true
-        return resolveEffectiveMmprojPath(context, model) != null
+        if (!model.isTextOnly && !model.mmprojOptionalForInference) return true
+        return resolveEffectiveMmprojPath(modelRootDir, model) != null
     }
 
     /**
@@ -315,20 +321,27 @@ object ModelStorage {
     /** Per-model completeness check (any model, not just the selection). */
     fun modelsExist(context: Context, model: ModelInfo): Boolean {
         val dir = File(modelDirFor(context, model))
-        if (missingExpertFile(context, model) != null) return false
-        if (!File(dir, model.ggufFileName).exists()) return false
         if (model.extraFiles.isNotEmpty()) {
+            if (missingExpertFile(dir, model) != null) return false
+            if (!File(dir, model.ggufFileName).exists()) return false
             return model.extraFiles.all { name ->
                 adoptIfAlreadyInstalled(context, model, name)
                 hasExtraFile(context, model, name)
             }
         }
+        return modelsExistInDir(dir, model)
+    }
+
+    internal fun modelsExistInDir(dir: File, model: ModelInfo): Boolean {
+        if (missingExpertFile(dir, model) != null) return false
+        if (!File(dir, model.ggufFileName).exists()) return false
         if (model.isTextOnly) return true
         if (model.isTts) {
             val acoustic = model.acousticFileName ?: return true
             return File(dir, acoustic).exists()
         }
         val mmproj = model.mmprojFileName ?: return true
+        if (model.mmprojOptionalForInference) return true
         return File(dir, mmproj).exists()
     }
 
@@ -775,13 +788,31 @@ object ModelStorage {
         return !digest.equals(expected, ignoreCase = true)
     }
 
-    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
-        hasExpertsManifestUpdate(context, model) || hasDraftUpdate(context, model)
+    fun hasMmprojUpdate(context: Context, model: ModelInfo): Boolean {
+        if (!modelsExist(context, model)) return false
+        return hasMmprojUpdateInDir(File(modelDirFor(context, model)), model)
+    }
 
-    internal fun missingExpertFile(context: Context, model: ModelInfo): File? {
-        model.missingRequiredDraftFile(File(modelDirFor(context, model)))?.let { return it }
+    internal fun hasMmprojUpdateInDir(modelRootDir: File, model: ModelInfo): Boolean {
+        val expected = model.mmprojSha256 ?: return false
+        val mmprojName = model.mmprojFileName ?: return false
+        val mmproj = File(modelRootDir, mmprojName)
+        val digest = cachedSha256(mmproj) ?: return model.mmprojOptionalForInference
+        return !digest.equals(expected, ignoreCase = true)
+    }
+
+    fun hasBundleUpdate(context: Context, model: ModelInfo): Boolean =
+        hasExpertsManifestUpdate(context, model) ||
+            hasDraftUpdate(context, model) ||
+            hasMmprojUpdate(context, model)
+
+    internal fun missingExpertFile(context: Context, model: ModelInfo): File? =
+        missingExpertFile(File(modelDirFor(context, model)), model)
+
+    internal fun missingExpertFile(modelRootDir: File, model: ModelInfo): File? {
+        model.missingRequiredDraftFile(modelRootDir)?.let { return it }
         val name = model.expertsDirectory ?: return null
-        val dir = File(modelDirFor(context, model), name)
+        val dir = File(modelRootDir, name)
         return (listOf(File(dir, "manifest.json")) + (0 until model.expertsLayerCount).map {
             File(dir, "layer_%03d.bin".format(Locale.ROOT, it))
         }).firstOrNull { !it.isFile || !it.canRead() || it.length() == 0L }

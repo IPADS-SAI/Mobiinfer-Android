@@ -149,6 +149,16 @@ data class ModelInfo(
     /** Checksum for a draft uploaded separately from the bundle manifest. */
     val supplementalDraftSha256: String? = null,
     /**
+     * Optional SHA-256 of [mmprojFileName] inside a bundle. When an already-
+     * downloaded text-only bundle gains a vision projector upstream, a mismatch
+     * or missing file flags the row as update-available so existing users can
+     * tap Update to pull only the projector while reusing dense/expert/draft
+     * weights.
+     */
+    val mmprojSha256: String? = null,
+    /** Lets existing bundles continue running text-only until [mmprojFileName] is downloaded. */
+    val mmprojOptionalForInference: Boolean = false,
+    /**
      * Size in bytes of the payload the downloader cannot count from
      * [ggufBytes] / [mmprojBytes] / [extraFileBytes] (bundle models, whose
      * payloads are enumerated by [bundleManifestFile]). For a plain
@@ -270,6 +280,8 @@ data class ModelInfo(
                 draftSha256 = null,
                 draftOptionalForInference = false,
                 supplementalDraftSha256 = null,
+                mmprojSha256 = null,
+                mmprojOptionalForInference = false,
                 totalBytes = if (std.totalBytes > 0L) std.totalBytes else (std.ggufBytes ?: 0L) + (std.mmprojBytes ?: 0L),
                 bundleManifestFile = std.bundleManifestFile,
                 storageDirName = "${id}-std",
@@ -291,6 +303,13 @@ data class ModelInfo(
         if (draftOptionalForInference) return null
         val draft = File(bundle, name)
         return draft.takeUnless { it.isFile && it.canRead() && it.length() > 0 }
+    }
+
+    internal fun missingRequiredMmprojFile(bundle: File): File? {
+        val name = mmprojFileName ?: return null
+        if (mmprojOptionalForInference) return null
+        val mmproj = File(bundle, name)
+        return mmproj.takeUnless { it.isFile && it.canRead() && it.length() > 0 }
     }
 
     /** True for text-only models that have no vision projector. */
@@ -447,12 +466,15 @@ data class ModelInfo(
                 displayName = "Qwen4-35B-A3B (Q2_K, NPU)",
                 descriptionResName = "model_desc_qwen4_q2k",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
+                mmprojOptionalForInference = true,
                 quant = "Q2_K",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q2k",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
                 draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
-                totalBytes = 25_015_114_132L,
+                totalBytes = 25_504_863_028L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "e41abfb3c50fdf45eb394b52417fcfcd7144756aed28b46634fc9f25aed06bea",
@@ -481,13 +503,16 @@ data class ModelInfo(
                 displayName = "Qwen4-35B-A3B (Q3_K Compact, NPU)",
                 descriptionResName = "model_desc_qwen4",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
+                mmprojOptionalForInference = true,
                 quant = "Q3_K",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q3k-compact",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
                 draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
                 draftOptionalForInference = true,
-                totalBytes = 28_446_475_490L,
+                totalBytes = 28_936_224_386L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "2e1c1fdb8d4669b89460f1fede0e4452d573143ac3cad8787d589a41f522dffc",
@@ -496,20 +521,23 @@ data class ModelInfo(
                 defaultImageScaleFactor = 1.0f
             ),
             // Qwen4-35B-A3B Q4_0 tier (40-layer Q4_0 Hexagon experts + DFlash2 Q4_0
-            // draft, text-only in App, ~32.8 GB; saturates LPDDR5X bandwidth on
-            // 16 GB+ Snapdragon devices).
+            // draft + optional padded Q8_0 vision projector, ~33.2 GB; saturates
+            // LPDDR5X bandwidth on 16 GB+ Snapdragon devices).
             ModelInfo(
                 id = "qwen4-35b-a3b-q40",
                 displayName = "Qwen4-35B-A3B (Q4_0, NPU)",
                 descriptionResName = "model_desc_qwen4_q40",
                 ggufFileName = "models/qwen4-les-hexagon.gguf",
+                mmprojFileName = "models/mmproj-Qwen4-35B-A3B-Q8_0-pad4320.gguf",
+                mmprojSha256 = "9fefdcf7665ecb98cb390596b375f3f4ecd32a2da25eabaa3aad08a261ecc50e",
+                mmprojOptionalForInference = true,
                 quant = "Q4_0",
                 msRepo = "fengerhu1/Qwen4-35B-A3B-gguf-hexagon-q4_0",
                 bundleManifestFile = "SHA256SUMS",
                 draftFileName = "models/Qwen4-35B-A3B-Dflash2-Q4_0.gguf",
                 draftSha256 = "ba43e1c6c960162b23119a2f2d05908bac73a9893eaf15af233469685d2a7fe3",
                 draftOptionalForInference = true,
-                totalBytes = 32_755_528_959L,
+                totalBytes = 33_245_277_855L,
                 expertsDirectory = "experts-htp-tiled",
                 expertsLayerCount = 40,
                 expertsManifestSha256 = "47746d3dfb6cf06179ffa17b0ab7e513164d628fa35c6396ade571c8780ee937",

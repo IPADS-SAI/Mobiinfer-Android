@@ -19,6 +19,119 @@ class MediaAndDocumentCoordinatorTest {
         assertEquals(MediaAttachmentHelper.MediaKind.IMAGE, MediaAttachmentHelper.classifyMediaMime(null))
         assertEquals(MediaAttachmentHelper.MediaKind.UNSUPPORTED, MediaAttachmentHelper.classifyMediaMime("application/pdf"))
         assertEquals(MediaAttachmentHelper.MediaKind.UNSUPPORTED, MediaAttachmentHelper.classifyMediaMime("audio/mpeg"))
+        assertEquals(MediaAttachmentHelper.MediaKind.UNSUPPORTED, MediaAttachmentHelper.classifyMediaMime("image/svg+xml"))
+        assertEquals(
+            MediaAttachmentHelper.MediaKind.IMAGE,
+            MediaAttachmentHelper.classifyMediaMime("application/octet-stream", "screenshot.PNG"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.MediaKind.IMAGE,
+            MediaAttachmentHelper.classifyMediaMime("application/octet-stream", "photo.jpeg"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.MediaKind.VIDEO,
+            MediaAttachmentHelper.classifyMediaMime("application/octet-stream", "clip.mp4"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.MediaKind.VIDEO,
+            MediaAttachmentHelper.classifyMediaMime("", "recording.mov"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.MediaKind.UNSUPPORTED,
+            MediaAttachmentHelper.classifyMediaMime("application/octet-stream", "notes.pdf"),
+        )
+    }
+
+    @Test
+    fun classifyDocumentPickerRouteRoutesImagesAndVideosWithExtensionFallback() {
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("image/png", "diagram.png"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("image/jpeg", "photo.jpg"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("image/webp", "sticker.webp"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("application/octet-stream", "IMG_001.JPG"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+            MediaAttachmentHelper.classifyDocumentPickerRoute(null, "capture.heic"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.VIDEO,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("video/mp4", "demo.mp4"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.VIDEO,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("application/octet-stream", "demo.webm"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("image/svg+xml", "vector.svg"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("application/pdf", "paper.pdf"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("application/octet-stream", "README.md"),
+        )
+        assertEquals(
+            MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT,
+            MediaAttachmentHelper.classifyDocumentPickerRoute("", "Makefile"),
+        )
+    }
+
+    @Test
+    fun documentCoordinatorResolvesMediaPickActionsForVisionAndVideoCapabilities() {
+        assertEquals(
+            DocumentAttachmentCoordinator.MediaPickAction.ROUTE_IMAGE,
+            DocumentAttachmentCoordinator.resolveMediaPickAction(
+                route = MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+                visionAvailable = true,
+                videoSupported = false,
+            ),
+        )
+        assertEquals(
+            DocumentAttachmentCoordinator.MediaPickAction.SHOW_VISION_UNAVAILABLE,
+            DocumentAttachmentCoordinator.resolveMediaPickAction(
+                route = MediaAttachmentHelper.DocumentPickerRoute.IMAGE,
+                visionAvailable = false,
+                videoSupported = false,
+            ),
+        )
+        assertEquals(
+            DocumentAttachmentCoordinator.MediaPickAction.ROUTE_VIDEO,
+            DocumentAttachmentCoordinator.resolveMediaPickAction(
+                route = MediaAttachmentHelper.DocumentPickerRoute.VIDEO,
+                visionAvailable = true,
+                videoSupported = true,
+            ),
+        )
+        assertEquals(
+            DocumentAttachmentCoordinator.MediaPickAction.SHOW_VIDEO_UNSUPPORTED,
+            DocumentAttachmentCoordinator.resolveMediaPickAction(
+                route = MediaAttachmentHelper.DocumentPickerRoute.VIDEO,
+                visionAvailable = true,
+                videoSupported = false,
+            ),
+        )
+        assertEquals(
+            DocumentAttachmentCoordinator.MediaPickAction.EXTRACT_DOCUMENT,
+            DocumentAttachmentCoordinator.resolveMediaPickAction(
+                route = MediaAttachmentHelper.DocumentPickerRoute.DOCUMENT,
+                visionAvailable = false,
+                videoSupported = false,
+            ),
+        )
     }
 
     @Test
