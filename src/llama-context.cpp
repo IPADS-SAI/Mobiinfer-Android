@@ -747,7 +747,7 @@ size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_c
     if (!elastic_compute_grown && elastic_compute_lent_bytes == 0) {
         return 0;
     }
-    synchronize();
+    sync_backends_no_perf();
     size_t compute_before = 0;
     if (sched) {
         for (ggml_backend_t backend : backend_ptrs) {
@@ -797,7 +797,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
-    synchronize();
+    sync_backends_no_perf();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1068,18 +1068,26 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
-void llama_context::synchronize() {
+bool llama_context::sync_backends_no_perf() {
     if (gdn_commit_sched) {
         ggml_backend_sched_synchronize(gdn_commit_sched.get());
     }
     if (!sched) {
-        return;
+        return false;
     }
 
     ggml_backend_sched_synchronize(sched.get());
     dspark_sl.async_pending = false;
     if (moe_slots) {
         settle_moe_steps(true);
+    }
+
+    return true;
+}
+
+void llama_context::synchronize() {
+    if (!sync_backends_no_perf()) {
+        return;
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -2406,10 +2414,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (moe_step_ledger.size() == moe_step_ledger.capacity()) {
             // Drain only the backend scheduler + FIFO step ledger here; calling
             // this->synchronize() mid-decode would flush n_queued_tokens / t_p_eval_us.
-            if (sched) {
-                ggml_backend_sched_synchronize(sched.get());
-            }
-            settle_moe_steps(true);
+            sync_backends_no_perf();
         }
     }
     if (memory) {
@@ -2470,7 +2475,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const uint32_t cur_n_kv = memory ? memory->get_n_kv_alloc() : cparams.n_ctx_seq;
         const bool wide_compute = is_wide_elastic_compute(ubatch.n_tokens, cur_n_kv);
         if (wide_compute && !elastic_compute_grown) {
-            synchronize();
+            sync_backends_no_perf();
             // Lend growth chunks from chunk_paging so wide prefill bursts stay within budget
             // without permanently bloating the decode HTP compute buffer.
             if (moe_slots && moe_slots->chunk_paging_enabled()) {
@@ -3672,7 +3677,7 @@ int llama_context::decode_run_ubatches(llama_memory_context_i * mctx, const deco
             const bool want_warm      = llama_moe::config::should_enable_prefill_warm(
                 is_final_chunk, moe_prefill_final, cache_warmed, (int32_t) ubatch.n_tokens);
             if (want_warm != moe_slots->prefill_warm_enabled()) {
-                synchronize();
+                sync_backends_no_perf();
                 moe_slots->set_prefill_warm_enabled(want_warm);
             }
         }
@@ -4073,7 +4078,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)
             LLAMA_LOG_DEBUG("%s: reallocating output buffer from size %.02f MiB to %.02f MiB\n", __func__, prev_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);
 #endif
-            synchronize();
+            sync_backends_no_perf();
 
             // TODO: not needed?
             buf_output = nullptr;
@@ -6009,7 +6014,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 
     // restore the context state
     {
-        synchronize();
+        sync_backends_no_perf();
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
         const size_t nread = state_seq_read_data(io, seq_id, flags);
@@ -7093,7 +7098,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict) {
     if (!memory) {
         return 0;
     }
-    synchronize();
+    sync_backends_no_perf();
     const size_t live_prev_offloaded = sync_live_kv_offload_state();
 
     const std::string dir = resolve_kv_offload_dir();
@@ -7199,7 +7204,7 @@ bool llama_context::kv_flash_restore() {
     if (!memory) {
         return false;
     }
-    synchronize();
+    sync_backends_no_perf();
 
     if (cur_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
         llama_kv_cache * attn_kv = get_attn_kv_cache();
@@ -7815,11 +7820,19 @@ llama_pressure_stats llama_context_get_pressure_stats(const llama_context * ctx)
 }
 
 size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict) {
-    return ctx ? ctx->kv_flash_offload(idle_full_evict) : 0;
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    return ctx->kv_flash_offload(idle_full_evict);
 }
 
 bool llama_context_kv_flash_restore(llama_context * ctx) {
-    return ctx ? ctx->kv_flash_restore() : false;
+    if (!ctx) {
+        return false;
+    }
+    ctx->synchronize();
+    return ctx->kv_flash_restore();
 }
 
 bool llama_context_kv_ensure_resident(llama_context * ctx) {

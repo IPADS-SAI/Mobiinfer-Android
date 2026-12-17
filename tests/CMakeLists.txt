@@ -733,6 +733,16 @@ target_link_libraries(test-dspark-shortlist PRIVATE llama llama-common)
 llama_test(test-dspark-shortlist)
 set_tests_properties(test-dspark-shortlist PROPERTIES TIMEOUT 30)
 
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
+    target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+    target_link_libraries(test-perf-timer-mid-decode-sync PRIVATE llama llama-common)
+    llama_test(test-perf-timer-mid-decode-sync)
+    set_tests_properties(test-perf-timer-mid-decode-sync PROPERTIES TIMEOUT 30)
+endif()
+
 if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     add_executable(test-server-e2e-smoke
         test-server-e2e-smoke.cpp
