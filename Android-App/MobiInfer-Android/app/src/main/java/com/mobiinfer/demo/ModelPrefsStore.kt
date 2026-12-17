@@ -37,6 +37,7 @@ object ModelPrefsStore {
     const val KEY_KV_SNAPSHOT_ENABLED = "kv_snapshot_enabled"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
+    const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
     const val KEY_LOCAL_API_PORT = "local_api_port"
     const val KEY_LOCAL_API_LAN_ENABLED = "local_api_lan_enabled"
 
@@ -76,6 +77,11 @@ object ModelPrefsStore {
     const val MAX_ULTRA_LONG_CONTEXT_SIZE = 131072
     const val MAX_STREAMING_CONTEXT_SIZE = 1048576
     const val CONTEXT_SIZE_STEP = 1024
+
+    const val DEFAULT_SAMPLING_TEMPERATURE = SamplingTemperature.DEFAULT
+    const val MIN_SAMPLING_TEMPERATURE = SamplingTemperature.MIN
+    const val MAX_SAMPLING_TEMPERATURE = SamplingTemperature.MAX
+    const val SAMPLING_TEMPERATURE_STEP = SamplingTemperature.STEP
 
     const val MIN_IMAGE_GEN_SIDE = 256
     const val MAX_IMAGE_GEN_SIDE = 1024
@@ -518,6 +524,35 @@ object ModelPrefsStore {
 
     internal fun setEnableThinkingPref(preferences: SharedPreferences, enable: Boolean) {
         preferences.edit().putBoolean(KEY_ENABLE_THINKING, enable).apply()
+    }
+
+    fun getSamplingTemperature(context: Context): Float =
+        getSamplingTemperature(prefs(context))
+
+    internal fun getSamplingTemperature(preferences: SharedPreferences): Float {
+        if (!preferences.contains(KEY_SAMPLING_TEMPERATURE)) {
+            return DEFAULT_SAMPLING_TEMPERATURE
+        }
+        val stored = try {
+            preferences.getFloat(KEY_SAMPLING_TEMPERATURE, DEFAULT_SAMPLING_TEMPERATURE)
+        } catch (_: ClassCastException) {
+            DEFAULT_SAMPLING_TEMPERATURE
+        }
+        return SamplingTemperature.sanitize(stored)
+    }
+
+    /**
+     * Persists a sanitized sampling temperature (`0.0f..1.5f` on the `0.1f` grid).
+     * Never marks [KEY_RUNTIME_RELOAD] because temperature updates apply live
+     * on the next turn without reloading the model.
+     */
+    fun setSamplingTemperature(context: Context, temp: Float): Float =
+        setSamplingTemperature(prefs(context), temp)
+
+    internal fun setSamplingTemperature(preferences: SharedPreferences, temp: Float): Float {
+        val sanitized = SamplingTemperature.sanitize(temp)
+        preferences.edit().putFloat(KEY_SAMPLING_TEMPERATURE, sanitized).apply()
+        return sanitized
     }
 
     fun getImageGenWidth(context: Context): Int =

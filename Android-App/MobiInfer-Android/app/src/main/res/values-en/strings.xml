@@ -293,6 +293,13 @@
     <string name="context_size_title">Context length</string>
     <string name="context_size_description">Maximum tokens per request (prompt, history, images and reply all count). Defaults to 4096; hybrid GDN models support 16K–32K, Qwen3.5 unlocks up to 128K, and Qwen4 unlocks up to 1M experimental context (paged + Q8_0 KV above 8K, streaming KV offload above 128K).</string>
     <string name="context_size_value">%1$d tokens</string>
+    <string name="sampling_temp_title">Sampling temperature</string>
+    <string name="sampling_temp_description">Controls reply randomness: 0.0 is deterministic greedy decoding, 0.6 is balanced (default), and higher values produce more creative output. Takes effect immediately on the next reply without reloading the model.</string>
+    <string name="sampling_temp_reset">Default</string>
+    <string name="sampling_temp_tier_greedy">Greedy</string>
+    <string name="sampling_temp_tier_focused">Focused</string>
+    <string name="sampling_temp_tier_balanced">Balanced (Default)</string>
+    <string name="sampling_temp_tier_creative">Creative</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>

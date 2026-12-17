@@ -805,6 +805,104 @@ static void test_local_api_status_auth_and_mobi_progress() {
     }
 }
 
+static void test_sampling_temperature_policy_and_runtime_override() {
+    // 1. UI sanitization: NaN / +/-Inf -> 0.6, clamping [0.0, 1.5], 0.1 grid snapping, -0.0 -> +0.0.
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(0.6f) - 0.6f) < 1e-6f, "default 0.6 preserved");
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(std::numeric_limits<float>::quiet_NaN()) - 0.6f) < 1e-6f,
+          "NaN falls back to 0.6");
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(std::numeric_limits<float>::infinity()) - 0.6f) < 1e-6f,
+          "+Inf falls back to 0.6");
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(-std::numeric_limits<float>::infinity()) - 0.6f) < 1e-6f,
+          "-Inf falls back to 0.6");
+    CHECK(mobiinfer::sanitize_ui_sampling_temperature(-0.5f) == 0.0f &&
+              !std::signbit(mobiinfer::sanitize_ui_sampling_temperature(-0.0f)),
+          "negative and -0.0 clamp to positive +0.0");
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(2.4f) - 1.5f) < 1e-6f, "above max clamps to 1.5");
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(0.64f) - 0.6f) < 1e-6f, "0.64 snaps to 0.6");
+    CHECK(std::fabs(mobiinfer::sanitize_ui_sampling_temperature(0.66f) - 0.7f) < 1e-6f, "0.66 snaps to 0.7");
+
+    // 2. Interactive sampling (default 0.6, no runtime.json override) -> fast NEON top-k=40, top_p=0.95, repeat=1.1, random seed.
+    {
+        const mobiinfer::RuntimeSamplingOverride none{};
+        const auto eff = mobiinfer::resolve_effective_sampling(0.6f, none);
+        CHECK(!eff.greedy, "0.6 is interactive (non-greedy)");
+        CHECK(std::fabs(eff.temp - 0.6f) < 1e-6f, "interactive temp=0.6");
+        CHECK(eff.top_k == 40, "interactive top_k=40 for NEON 248K fast sampler");
+        CHECK(std::fabs(eff.top_p - 0.95f) < 1e-6f, "interactive top_p=0.95");
+        CHECK(std::fabs(eff.penalty_repeat - 1.1f) < 1e-6f, "interactive repeat_penalty=1.1");
+        CHECK(eff.seed == mobiinfer::kSamplingRandomSeed, "interactive uses random seed");
+    }
+
+    // 3. Greedy sampling (UI 0.0, no runtime.json override) -> exact deterministic argmax (top_k=1, repeat=1.0, seed=42).
+    {
+        const mobiinfer::RuntimeSamplingOverride none{};
+        const auto eff = mobiinfer::resolve_effective_sampling(0.0f, none);
+        CHECK(eff.greedy, "0.0 is greedy");
+        CHECK(eff.temp == 0.0f, "greedy temp=0.0");
+        CHECK(eff.top_k == 1, "greedy top_k=1");
+        CHECK(std::fabs(eff.top_p - 1.0f) < 1e-6f, "greedy top_p=1.0");
+        CHECK(std::fabs(eff.penalty_repeat - 1.0f) < 1e-6f, "greedy repeat_penalty=1.0");
+        CHECK(eff.seed == 42u, "greedy seed=42");
+    }
+
+    // 4. Explicit runtime.json "temperature": 0.0, "seed": 42 (benchmark format) beats UI temp 0.6!
+    {
+        const auto cfg = nlohmann::json::parse(R"({"temperature": 0.0, "seed": 42, "max_tokens": 128})");
+        const auto rt = mobiinfer::parse_runtime_sampling_override(cfg);
+        CHECK(rt.has_temp && rt.temp == 0.0f, "runtime.json temperature=0.0 parsed");
+        CHECK(rt.has_seed && rt.seed == 42u, "runtime.json seed=42 parsed");
+        const auto eff = mobiinfer::resolve_effective_sampling(0.6f, rt);
+        CHECK(eff.greedy && eff.temp == 0.0f && eff.top_k == 1 && eff.seed == 42u,
+              "runtime.json temperature=0.0 overrides UI 0.6 for bit-exact benchmarks");
+    }
+
+    // 5. Explicit runtime.json "temp" key takes precedence over UI 0.0 (and over "temperature" if both present).
+    {
+        const auto cfg = nlohmann::json::parse(R"({"temp": 0.8, "temperature": 0.0, "seed": 777})");
+        const auto rt = mobiinfer::parse_runtime_sampling_override(cfg);
+        CHECK(rt.has_temp && std::fabs(rt.temp - 0.8f) < 1e-6f, "runtime.json temp takes precedence over temperature");
+        CHECK(rt.has_seed && rt.seed == 777u, "runtime.json explicit seed=777 parsed");
+        const auto eff = mobiinfer::resolve_effective_sampling(0.0f, rt);
+        CHECK(!eff.greedy && std::fabs(eff.temp - 0.8f) < 1e-6f && eff.top_k == 40 && eff.seed == 777u,
+              "runtime.json temp=0.8 overrides UI 0.0 with explicit seed");
+    }
+
+    // 6. runtime.json without temp leaves UI temperature active (while honoring seed=-1 -> random if set).
+    {
+        const auto cfg = nlohmann::json::parse(R"({"max_tokens": 256, "label": "smoke"})");
+        const auto rt = mobiinfer::parse_runtime_sampling_override(cfg);
+        CHECK(!rt.has_temp && !rt.has_seed, "runtime.json without temp/seed has no override");
+        const auto eff = mobiinfer::resolve_effective_sampling(1.2f, rt);
+        CHECK(!eff.greedy && std::fabs(eff.temp - 1.2f) < 1e-6f && eff.seed == mobiinfer::kSamplingRandomSeed,
+              "UI temp 1.2 applies when runtime.json omits temp");
+    }
+
+    // 7. File-based load_runtime_sampling_override round-trip + malformed JSON graceful fallback.
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+            ("mobiinfer_sampling_override_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream ofs(tmp_dir / "runtime.json");
+            ofs << R"({"temperature": 0.0, "seed": 42})";
+        }
+        std::string err;
+        const auto rt = mobiinfer::load_runtime_sampling_override(tmp_dir.string(), &err);
+        CHECK(err.empty() && rt.has_temp && rt.temp == 0.0f && rt.has_seed && rt.seed == 42u,
+              "load_runtime_sampling_override reads runtime.json cleanly");
+        {
+            std::ofstream ofs(tmp_dir / "runtime.json");
+            ofs << "{broken json";
+        }
+        const auto bad = mobiinfer::load_runtime_sampling_override(tmp_dir.string(), &err);
+        CHECK(!err.empty() && !bad.has_temp && !bad.has_seed,
+              "malformed runtime.json returns empty override and error string");
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+}
+
 int main() {
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -819,6 +917,7 @@ int main() {
     test_unified_runtime_json_kv_paged_and_summary();
     test_single_point_android_env_helpers_and_isolation();
     test_local_api_status_auth_and_mobi_progress();
+    test_sampling_temperature_policy_and_runtime_override();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

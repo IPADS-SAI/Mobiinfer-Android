@@ -4,7 +4,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -312,6 +317,135 @@ inline std::string select_preferred_draft(const std::vector<std::string> & filen
         }
     }
     return best;
+}
+
+// Live in-app sampling temperature defaults & resolution policy.
+// Default 0.6 enables PR #236's NEON 248K fast sampler (top_k=40, top_p=0.95,
+// repeat_penalty=1.1, random seed) for lively chat and higher speculative
+// acceptance, while 0.0 switches to exact deterministic greedy argmax (top_k=1,
+// repeat_penalty=1.0, seed=42). An explicit `runtime.json` `"temp"` /
+// `"temperature"` override always takes precedence so deterministic regression
+// benchmarks remain bit-exact regardless of persisted UI preferences.
+inline constexpr float    kSamplingTempDefault              = 0.6f;
+inline constexpr float    kSamplingTempMin                  = 0.0f;
+inline constexpr float    kSamplingTempMax                  = 1.5f;
+inline constexpr float    kSamplingRuntimeOverrideMax       = 2.0f;
+inline constexpr int32_t  kSamplingInteractiveTopK          = 40;
+inline constexpr float    kSamplingInteractiveTopP          = 0.95f;
+inline constexpr float    kSamplingInteractiveRepeatPenalty = 1.1f;
+inline constexpr uint32_t kSamplingGreedySeed               = 42u;
+inline constexpr uint32_t kSamplingRandomSeed               = 0xFFFFFFFFu; // == LLAMA_DEFAULT_SEED
+
+inline float sanitize_ui_sampling_temperature(float temp) {
+    if (!std::isfinite(temp)) {
+        return kSamplingTempDefault;
+    }
+    const float clamped = std::clamp(temp, kSamplingTempMin, kSamplingTempMax);
+    const int tenths = static_cast<int>(std::lround(clamped * 10.0f));
+    const int bounded_tenths = std::clamp(tenths, 0, 15);
+    return bounded_tenths == 0 ? 0.0f : static_cast<float>(bounded_tenths) / 10.0f;
+}
+
+struct RuntimeSamplingOverride {
+    bool     has_temp = false;
+    float    temp     = 0.0f;
+    bool     has_seed = false;
+    uint32_t seed     = kSamplingGreedySeed;
+};
+
+inline RuntimeSamplingOverride parse_runtime_sampling_override(const nlohmann::json & config) {
+    RuntimeSamplingOverride out{};
+    if (!config.is_object()) {
+        return out;
+    }
+    const char * temp_key = nullptr;
+    if (config.contains("temp") && config["temp"].is_number()) {
+        temp_key = "temp";
+    } else if (config.contains("temperature") && config["temperature"].is_number()) {
+        temp_key = "temperature";
+    }
+    if (temp_key != nullptr) {
+        const double raw = config[temp_key].get<double>();
+        if (std::isfinite(raw)) {
+            out.has_temp = true;
+            const double clamped = std::clamp(raw, 0.0, static_cast<double>(kSamplingRuntimeOverrideMax));
+            out.temp = clamped <= 0.0 ? 0.0f : static_cast<float>(clamped);
+        }
+    }
+    if (config.contains("seed") && config["seed"].is_number_integer()) {
+        const int64_t raw_seed = config["seed"].get<int64_t>();
+        if (raw_seed == -1) {
+            out.has_seed = true;
+            out.seed = kSamplingRandomSeed;
+        } else if (raw_seed >= 0 &&
+                   raw_seed <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+            out.has_seed = true;
+            out.seed = static_cast<uint32_t>(raw_seed);
+        }
+    }
+    return out;
+}
+
+inline RuntimeSamplingOverride load_runtime_sampling_override(
+        const std::string & model_dir,
+        std::string * out_error = nullptr) {
+    if (model_dir.empty()) {
+        return {};
+    }
+    std::ifstream ifs(model_dir + "/runtime.json");
+    if (!ifs) {
+        return {};
+    }
+    try {
+        return parse_runtime_sampling_override(nlohmann::json::parse(ifs));
+    } catch (const std::exception & e) {
+        if (out_error) {
+            *out_error = e.what();
+        }
+        return {};
+    } catch (...) {
+        if (out_error) {
+            *out_error = "unknown error";
+        }
+        return {};
+    }
+}
+
+struct EffectiveSamplingParams {
+    float    temp           = kSamplingTempDefault;
+    int32_t  top_k          = kSamplingInteractiveTopK;
+    float    top_p          = kSamplingInteractiveTopP;
+    float    penalty_repeat = kSamplingInteractiveRepeatPenalty;
+    uint32_t seed           = kSamplingRandomSeed;
+    bool     greedy         = false;
+};
+
+inline EffectiveSamplingParams resolve_effective_sampling(
+        float ui_temp,
+        const RuntimeSamplingOverride & rt_override) {
+    const float eff_temp = rt_override.has_temp
+        ? ((std::isfinite(rt_override.temp) && rt_override.temp > 0.0f)
+               ? std::min(rt_override.temp, kSamplingRuntimeOverrideMax)
+               : 0.0f)
+        : sanitize_ui_sampling_temperature(ui_temp);
+
+    EffectiveSamplingParams out{};
+    if (eff_temp <= 0.0f) {
+        out.temp           = 0.0f;
+        out.top_k          = 1;
+        out.top_p          = 1.0f;
+        out.penalty_repeat = 1.0f;
+        out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingGreedySeed;
+        out.greedy         = true;
+    } else {
+        out.temp           = eff_temp;
+        out.top_k          = kSamplingInteractiveTopK;
+        out.top_p          = kSamplingInteractiveTopP;
+        out.penalty_repeat = kSamplingInteractiveRepeatPenalty;
+        out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingRandomSeed;
+        out.greedy         = false;
+    }
+    return out;
 }
 
 } // namespace mobiinfer

@@ -289,6 +289,13 @@
     <string name="context_size_title">上下文长度</string>
     <string name="context_size_description">单次请求可用的最大 token 数（提示词、历史、图片和回复都算在内）。默认 4096；混合线性注意力模型支持 16K–32K，Qwen3.5 支持最高 128K，Qwen4 支持最高 1M 实验性超长上下文（超过 8K 自动启用按需分页 + Q8_0 KV，超过 128K 自动启用流式 KV 卸载）。</string>
     <string name="context_size_value">%1$d tokens</string>
+    <string name="sampling_temp_title">采样温度 (Temperature)</string>
+    <string name="sampling_temp_description">控制回复的随机性与创造力：0.0 为确定性贪心输出，默认 0.6 兼顾自然流畅与准确度，数值越高越有创意。调节后立即对下一轮回复生效，无需重新加载模型。</string>
+    <string name="sampling_temp_reset">默认</string>
+    <string name="sampling_temp_tier_greedy">贪心确定</string>
+    <string name="sampling_temp_tier_focused">偏严谨</string>
+    <string name="sampling_temp_tier_balanced">推荐均衡</string>
+    <string name="sampling_temp_tier_creative">更有创意</string>
     <string name="context_size_preset_4k">4K</string>
     <string name="context_size_preset_8k">8K</string>
     <string name="context_size_preset_16k">16K</string>
