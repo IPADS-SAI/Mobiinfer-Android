@@ -715,7 +715,12 @@ set_tests_properties(test-moe-profile-plan PROPERTIES TIMEOUT 30)
 
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
-    target_include_directories(test-android-env-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_include_directories(test-android-env-guard PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/vendor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_compile_features(test-android-env-guard PRIVATE cxx_std_17)
     llama_test(test-android-env-guard)
     set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
 endif()

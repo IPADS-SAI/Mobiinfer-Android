@@ -1,11 +1,19 @@
 #include "android_env_guard.h"
+#include "android_prop_bridge.h"
+#include "moe_config.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -316,6 +324,207 @@ static void test_prop_int_and_flag_helpers() {
     ::setenv(kFlag, "1", 1);
     CHECK(mobiinfer::env_flag_enabled(kFlag), "1 flag is true");
     ::unsetenv(kFlag);
+
+    // Float parser hygiene
+    CHECK(std::fabs(mobiinfer::android_prop_parse_float("0.35", -1.0f) - 0.35f) < 1e-6f, "valid float parses");
+    CHECK(std::fabs(mobiinfer::android_prop_parse_float(" 0.0 ", -1.0f) - 0.0f) < 1e-6f, "padded zero float parses");
+    CHECK(mobiinfer::android_prop_parse_float("", -1.0f) == -1.0f, "empty float returns fallback");
+    CHECK(mobiinfer::android_prop_parse_float("abc", -1.0f) == -1.0f, "non-numeric float rejected");
+    CHECK(mobiinfer::android_prop_parse_float("0.5xyz", -1.0f) == -1.0f, "trailing junk float rejected");
+    CHECK(mobiinfer::android_prop_parse_float("nan", -1.0f) == -1.0f, "NaN float rejected");
+    CHECK(mobiinfer::android_prop_parse_float("inf", -1.0f) == -1.0f, "Inf float rejected");
+}
+
+static void test_declarative_prop_bridge_tables_and_rollback() {
+    auto verify_table = [](const mobiinfer::PropEnvMapping * entries, size_t count,
+                           std::set<std::string> & seen_props, const char * label) {
+        for (size_t i = 0; i < count; ++i) {
+            CHECK(entries[i].prop != nullptr && std::strncmp(entries[i].prop, "debug.mobiinfer.", 16) == 0,
+                  "%s[%zu] prop has debug.mobiinfer. prefix", label, i);
+            CHECK(entries[i].env != nullptr && entries[i].env[0] != '\0',
+                  "%s[%zu] env is non-empty", label, i);
+            CHECK(seen_props.insert(entries[i].prop).second,
+                  "%s[%zu] duplicate prop %s", label, i, entries[i].prop);
+        }
+    };
+
+    std::set<std::string> jni_props;
+    verify_table(mobiinfer::kJniInitDirectPropBridges,
+                 std::size(mobiinfer::kJniInitDirectPropBridges), jni_props, "kJniInitDirectPropBridges");
+    verify_table(mobiinfer::kJniInitDmaPacePropBridges,
+                 std::size(mobiinfer::kJniInitDmaPacePropBridges), jni_props, "kJniInitDmaPacePropBridges");
+
+    std::set<std::string> moe_props;
+    verify_table(mobiinfer::kMoePreSlabPropOverrides,
+                 std::size(mobiinfer::kMoePreSlabPropOverrides), moe_props, "kMoePreSlabPropOverrides");
+    verify_table(mobiinfer::kMoeChunkPropOverrides,
+                 std::size(mobiinfer::kMoeChunkPropOverrides), moe_props, "kMoeChunkPropOverrides");
+    verify_table(mobiinfer::kMoeSpecAndRuntimePropOverrides,
+                 std::size(mobiinfer::kMoeSpecAndRuntimePropOverrides), moe_props, "kMoeSpecAndRuntimePropOverrides");
+
+    // 1. One-time init bridge sets non-empty props and unsets empty props.
+    const mobiinfer::PropEnvMapping init_table[] = {
+        { "debug.mobiinfer.test_a", "MOBIINFER_TEST_BRIDGE_A" },
+        { "debug.mobiinfer.test_b", "MOBIINFER_TEST_BRIDGE_B" },
+    };
+    ::setenv("MOBIINFER_TEST_BRIDGE_B", "stale_value", 1);
+    ::unsetenv("MOBIINFER_TEST_BRIDGE_A");
+    const std::unordered_map<std::string, std::string> init_props = {
+        { "debug.mobiinfer.test_a", "7" },
+    };
+    auto mock_reader = [&](const char * prop) -> std::string {
+        const auto it = init_props.find(prop);
+        return it != init_props.end() ? it->second : std::string();
+    };
+    const size_t bridged = mobiinfer::android_bridge_props_to_env(init_table, mock_reader);
+    CHECK(bridged == 1, "one-time bridge reports 1 set prop");
+    CHECK(env_equals("MOBIINFER_TEST_BRIDGE_A", "7"), "non-empty prop mirrored to env");
+    CHECK(env_equals("MOBIINFER_TEST_BRIDGE_B", nullptr), "empty prop clears stale env");
+    ::unsetenv("MOBIINFER_TEST_BRIDGE_A");
+
+    // 2. Scoped table override + guarded moe_config helpers restore cleanly on MoE -> dense switch.
+    ::unsetenv("LLAMA_MOE_CHUNK_PAGING");
+    ::setenv("LLAMA_MOE_OWNERSHIP_GROUP", "keep_outer", 1);
+    ::unsetenv("LLAMA_MOE_LAYER_WINDOWS");
+    ::unsetenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
+    const std::unordered_map<std::string, std::string> moe_override_props = {
+        { "debug.mobiinfer.chunk_paging", "1" },
+        { "debug.mobiinfer.ownership_group", "unset" },
+    };
+    auto moe_reader = [&](const char * prop) -> std::string {
+        const auto it = moe_override_props.find(prop);
+        return it != moe_override_props.end() ? it->second : std::string();
+    };
+    std::vector<std::string> applied_keys;
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        const size_t count = mobiinfer::android_apply_prop_overrides(
+            guard, mobiinfer::kMoePreSlabPropOverrides, moe_reader,
+            [&](const char * prop, const char *, const std::string &) {
+                applied_keys.push_back(prop);
+            });
+        CHECK(count == 2, "2 scoped overrides applied");
+        CHECK(applied_keys.size() == 2, "callback invoked twice");
+        CHECK(env_equals("LLAMA_MOE_CHUNK_PAGING", "1"), "chunk_paging override active");
+        CHECK(env_equals("LLAMA_MOE_OWNERSHIP_GROUP", nullptr), "ownership_group unset inside scope");
+
+        CHECK(mobiinfer::apply_layer_windows(guard, "0:200,1:180", false), "guarded layer windows applied");
+        CHECK(env_equals("LLAMA_MOE_LAYER_WINDOWS", "0:200,1:180"), "layer windows visible inside scope");
+        mobiinfer::apply_prefetch_all_rows(guard, 256);
+        CHECK(env_equals("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", "256"), "guarded prefetch_all_rows visible");
+        mobiinfer::reset_vision_layer_windows(guard, false);
+        CHECK(env_equals("LLAMA_MOE_LAYER_WINDOWS", nullptr), "guarded reset clears non-custom layer windows");
+    }
+    CHECK(env_equals("LLAMA_MOE_CHUNK_PAGING", nullptr), "chunk_paging restored to absent on unload");
+    CHECK(env_equals("LLAMA_MOE_OWNERSHIP_GROUP", "keep_outer"), "ownership_group restored to prior value");
+    CHECK(env_equals("LLAMA_MOE_LAYER_WINDOWS", nullptr), "layer windows restored to absent");
+    CHECK(env_equals("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", nullptr), "prefetch_all_rows restored to absent");
+    ::unsetenv("LLAMA_MOE_OWNERSHIP_GROUP");
+}
+
+static void test_unified_runtime_json_kv_paged_and_summary() {
+    using nlohmann::json;
+
+    // 1. parse_json_bool_or_int & parse_runtime_kv_paged_json
+    {
+        const json obj = {
+            { "kv_paged", true },
+            { "kv_page_size", 512 },
+            { "kv_paged_init_pages", 4 },
+        };
+        const auto cfg = mobiinfer::parse_runtime_kv_paged_json(obj);
+        CHECK(cfg.has_kv_paged && cfg.kv_paged, "boolean kv_paged=true parsed");
+        CHECK(cfg.page_size == 512, "kv_page_size=512 parsed");
+        CHECK(cfg.init_pages == 4, "kv_paged_init_pages=4 parsed");
+
+        const auto pol = mobiinfer::resolve_runtime_kv_paged_policy(
+            4096, cfg, /*low_vmem=*/false, /*budget_mb=*/10200, nullptr, nullptr, nullptr);
+        CHECK(pol.enabled && pol.page_size == 512 && pol.init_pages == 4,
+              "resolved policy honors runtime.json kv_paged settings");
+    }
+    {
+        const json obj = {
+            { "kv_paged", 0 },
+            { "kv_page_size", -16 },
+            { "kv_paged_init_pages", 0 },
+        };
+        const auto cfg = mobiinfer::parse_runtime_kv_paged_json(obj);
+        CHECK(cfg.has_kv_paged && !cfg.kv_paged, "integer kv_paged=0 parsed as false");
+        CHECK(cfg.page_size == 0 && cfg.init_pages == 0, "non-positive page sizes ignored");
+    }
+    {
+        const auto cfg = mobiinfer::parse_runtime_kv_paged_json(json::array({1, 2, 3}));
+        CHECK(!cfg.has_kv_paged && cfg.page_size == 0 && cfg.init_pages == 0,
+              "non-object JSON safely ignored");
+    }
+
+    // 2. load_runtime_kv_paged_config from real temp directory (valid, malformed, missing)
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("mobiinfer_env_guard_test_" + std::to_string(getpid()));
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+        std::string err;
+        const auto missing = mobiinfer::load_runtime_kv_paged_config(tmp_dir.string(), &err);
+        CHECK(!missing.has_kv_paged && err.empty(), "missing runtime.json returns empty config with no error");
+    }
+    {
+        std::ofstream f(tmp_dir / "runtime.json", std::ios::trunc);
+        f << R"({"kv_paged": 1, "kv_page_size": 256, "kv_paged_init_pages": 3})";
+        f.close();
+        std::string err;
+        const auto loaded = mobiinfer::load_runtime_kv_paged_config(tmp_dir.string(), &err);
+        CHECK(err.empty() && loaded.has_kv_paged && loaded.kv_paged &&
+              loaded.page_size == 256 && loaded.init_pages == 3,
+              "valid runtime.json loaded identically");
+    }
+    {
+        std::ofstream f(tmp_dir / "runtime.json", std::ios::trunc);
+        f << "{not valid json";
+        f.close();
+        std::string err;
+        const auto bad = mobiinfer::load_runtime_kv_paged_config(tmp_dir.string(), &err);
+        CHECK(!bad.has_kv_paged && !err.empty(), "malformed runtime.json returns empty config + error");
+    }
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    // 3. Deterministic [android-cfg] summary formatting
+    {
+        mobiinfer::AndroidEffectiveConfigSummary s{};
+        s.runtime_mode  = "moe";
+        s.backend       = "hexagon";
+        s.budget_mb     = 10200;
+        s.context_size  = 16384;
+        s.kv_type_k     = "q8_0";
+        s.kv_type_v     = "q8_0";
+        s.kv_paged      = true;
+        s.kv_page_size  = 256;
+        s.kv_init_pages = 2;
+        s.kv_streaming  = false;
+        s.thinking      = true;
+        s.elastic       = true;
+        s.chunk_paging  = true;
+        s.cache_slots   = 164;
+        s.prefetch      = 8;
+        s.ubatch        = 1024;
+        s.draft_n_max   = 5;
+        s.guarded_envs  = 38;
+        const std::string line = mobiinfer::format_android_effective_config(s);
+        CHECK(line == "[android-cfg] mode=moe backend=hexagon budget_mb=10200 ctx=16384 kv=q8_0/q8_0 "
+                      "kv_paged=1(256/2) kv_stream=0 thinking=1 elastic=1 chunk_paging=1 "
+                      "cache=164 prefetch=8 ubatch=1024 draft_n_max=5 guarded_envs=38",
+              "deterministic MoE [android-cfg] summary matches exact format");
+    }
+    {
+        mobiinfer::AndroidEffectiveConfigSummary s{};
+        s.runtime_mode = nullptr;
+        s.backend = nullptr;
+        s.kv_type_k = nullptr;
+        s.kv_type_v = nullptr;
+        const std::string line = mobiinfer::format_android_effective_config(s);
+        CHECK(line.rfind("[android-cfg] mode=unknown backend=unknown", 0) == 0,
+              "null strings handled safely in [android-cfg] formatter");
+    }
 }
 
 int main() {
@@ -328,6 +537,8 @@ int main() {
     test_exception_unwinding_zero_leak();
     test_moe_full_env_matrix_zero_sticky_residue();
     test_prop_int_and_flag_helpers();
+    test_declarative_prop_bridge_tables_and_rollback();
+    test_unified_runtime_json_kv_paged_and_summary();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

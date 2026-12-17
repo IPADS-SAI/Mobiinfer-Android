@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "android_env_guard.h"
+#include "android_prop_bridge.h"
 #include "logging.h"
 #include "chat.h"
 #include "nlohmann/json.hpp"
@@ -746,7 +747,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         }
         using kmp_set_blocktime_fn = void (*)(int);
         if (auto fn = reinterpret_cast<kmp_set_blocktime_fn>(dlsym(RTLD_DEFAULT, "kmp_set_blocktime"))) {
-            fn(std::atoi(kmp_val));
+            fn(mobiinfer::android_prop_parse_int(kmp_val, 0, /*allow_zero=*/true));
         }
         LOGi("OpenMP wait: KMP_BLOCKTIME=%s", kmp_val);
         // Default to polling via the dedicated nonblocking DSP queue API.
@@ -775,58 +776,31 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
                 "debug.mobiinfer.q4_trace", "LLAMA_Q4_TRACE");
         LOGi("Qwen4 trace: LLAMA_Q4_TRACE=%s", !q4_trace_property.empty() ? q4_trace_property.c_str() : "(unset)");
         q4trace::init_from_env();
-        // Logits rollback probe.  Off unless debug.mobiinfer.q4_probe is set.
-        // Optional companion properties select the matrix subset and attach the
-        // APK/model SHA-256 recorded by the device harness to every probe line.
+        // Logits rollback probe & one-time process-init debug property bridges.
+        // Direct (prop -> env) bridges are declared centrally in kJniInitDirectPropBridges.
         using mobiinfer::android_bridge_prop_to_env;
-        android_bridge_prop_to_env("debug.mobiinfer.q4_fused_rs_verify", "LLAMA_Q4_FUSED_RS_VERIFY");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_hc_group_norm", "LLAMA_Q4_HC_GROUP_NORM");
+        using mobiinfer::android_set_or_unset_env;
+        constexpr const char * kAppFilesDir = "/data/user/0/com.mobiinfer.demo/files";
+        mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDirectPropBridges);
         const auto q4_target_sync = android_bridge_prop_to_env("debug.mobiinfer.q4_target_sync_scope", "LLAMA_Q4_TARGET_SYNC_SCOPE");
-        if ((q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
-            !q4_trace_property.empty() && q4_trace_property[0] == '1') {
-            setenv("LLAMA_Q4_TARGET_SYNC_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        } else {
-            unsetenv("LLAMA_Q4_TARGET_SYNC_DIR");
-        }
-        android_bridge_prop_to_env("debug.mobiinfer.q4_fa_fixed_bc", "LLAMA_Q4_FA_FIXED_BC");
+        const bool q4_target_sync_on =
+            (q4_target_sync == "0" || q4_target_sync == "1" || q4_target_sync == "2" || q4_target_sync == "3") &&
+            !q4_trace_property.empty() && q4_trace_property[0] == '1';
+        android_set_or_unset_env("LLAMA_Q4_TARGET_SYNC_DIR", q4_target_sync_on, kAppFilesDir);
         const auto q4_fa_num = android_bridge_prop_to_env("debug.mobiinfer.q4_fa_numerics", "LLAMA_Q4_FA_NUMERICS");
-        if (q4_fa_num == "1" || q4_fa_num == "2") setenv("LLAMA_Q4_FA_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_FA_NUMERICS_DIR");
+        android_set_or_unset_env("LLAMA_Q4_FA_NUMERICS_DIR", q4_fa_num == "1" || q4_fa_num == "2", kAppFilesDir);
         const auto q4_hc_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_hc_norm_dump", "LLAMA_Q4_HC_NORM_DUMP");
-        if (q4_hc_dump == "1") setenv("LLAMA_Q4_HC_NORM_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_HC_NORM_DIR");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_verify_slot", "LLAMA_MOE_VERIFY_SLOT");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_dsp_boundary", "LLAMA_Q4_DSP_BOUNDARY");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_boundary_op_mask", "LLAMA_Q4_BOUNDARY_OP_MASK");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_rs_host_buffer", "LLAMA_Q4_RS_HOST_BUFFER");
+        android_set_or_unset_env("LLAMA_Q4_HC_NORM_DIR", q4_hc_dump == "1", kAppFilesDir);
         const auto q4_indexer_num = android_bridge_prop_to_env("debug.mobiinfer.q4_indexer_numerics", "LLAMA_Q4_INDEXER_NUMERICS");
-        if (q4_indexer_num == "1" || q4_indexer_num == "2")
-            setenv("LLAMA_Q4_INDEXER_NUMERICS_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_INDEXER_NUMERICS_DIR");
+        android_set_or_unset_env("LLAMA_Q4_INDEXER_NUMERICS_DIR", q4_indexer_num == "1" || q4_indexer_num == "2", kAppFilesDir);
         const auto q4_state_dump = android_bridge_prop_to_env("debug.mobiinfer.q4_gdn_state_dump", "LLAMA_Q4_GDN_STATE_DUMP");
-        if (q4_state_dump == "1") setenv("LLAMA_Q4_GDN_STATE_DIR", "/data/user/0/com.mobiinfer.demo/files", 1);
-        else unsetenv("LLAMA_Q4_GDN_STATE_DIR");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_fa_select", "GGML_HEXAGON_FA_SELECT");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_io_timing", "LLAMA_Q4_IO_TIMING");
+        android_set_or_unset_env("LLAMA_Q4_GDN_STATE_DIR", q4_state_dump == "1", kAppFilesDir);
         const std::string q4_dsp_profile_prop = mobiinfer::android_prop_get("debug.mobiinfer.q4_dsp_profile");
         if (!q4_dsp_profile_prop.empty()) {
-            setenv("GGML_HEXAGON_PROFILE", q4_dsp_profile_prop.c_str(), 1);
+            android_set_or_unset_env("GGML_HEXAGON_PROFILE", true, q4_dsp_profile_prop.c_str());
         }
-        if (q4_dsp_profile_prop == "1") {
-            setenv("LLAMA_Q4_DSP_PROFILE_PATH", "/data/user/0/com.mobiinfer.demo/files/q4-ops.tsv", 1);
-        } else {
-            unsetenv("LLAMA_Q4_DSP_PROFILE_PATH");
-        }
-        android_bridge_prop_to_env("debug.mobiinfer.qwen4_ple_prefetch", "LLAMA_QWEN4_PLE_PREFETCH");
-        android_bridge_prop_to_env("debug.mobiinfer.qwen4_ple_hoist", "LLAMA_QWEN4_PLE_HOIST");
-        android_bridge_prop_to_env("debug.mobiinfer.gallocr_fusion_layout", "GGML_GALLOCR_FUSION_LAYOUT");
-        android_bridge_prop_to_env("debug.mobiinfer.gallocr_ssm_conv", "GGML_GALLOCR_FUSION_SSM_CONV");
-        android_bridge_prop_to_env("debug.mobiinfer.hex_opfusion", "GGML_HEXAGON_OPFUSION");
-        android_bridge_prop_to_env("debug.mobiinfer.hex_fuse_qsa_expand_add", "GGML_HEXAGON_FUSE_QSA_EXPAND_ADD");
-        android_bridge_prop_to_env("debug.mobiinfer.hex_4row", "GGML_HEXAGON_4ROW");
-        android_bridge_prop_to_env("debug.mobiinfer.hmx_smallm_pipe", "GGML_HEXAGON_HMX_SMALLM_PIPELINE");
-        android_bridge_prop_to_env("debug.mobiinfer.q4_rs_replacement_step", "LLAMA_Q4_RS_REPLACEMENT_STEP");
+        android_set_or_unset_env("LLAMA_Q4_DSP_PROFILE_PATH", q4_dsp_profile_prop == "1",
+                                 "/data/user/0/com.mobiinfer.demo/files/q4-ops.tsv");
         const std::string q4_probe       = android_bridge_prop_to_env("debug.mobiinfer.q4_probe",       "LLAMA_Q4_PROBE");
         const std::string q4_probe_cases = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_cases", "LLAMA_Q4_PROBE_CASES");
         const std::string q4_probe_refs  = android_bridge_prop_to_env("debug.mobiinfer.q4_probe_refs",  "LLAMA_Q4_PROBE_REFS");
@@ -854,10 +828,8 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         std::string q4_gdn_env = "(unset, library default 2)";
         if (q4_gdn.set_env) {
             q4_gdn_env = std::to_string(q4_gdn.effective);
-            setenv("GGML_HEXAGON_GDN_SELECT", q4_gdn_env.c_str(), 1);
-        } else {
-            unsetenv("GGML_HEXAGON_GDN_SELECT");
         }
+        android_set_or_unset_env("GGML_HEXAGON_GDN_SELECT", q4_gdn.set_env, q4_gdn_env.c_str());
         LOGi("Qwen4 GDN select: debug.mobiinfer.q4_gdn_select=%s -> GGML_HEXAGON_GDN_SELECT=%s effective=%d (%s)%s",
              !q4_gdn_select_property.empty() ? q4_gdn_select_property.c_str() : "(unset)",
              q4_gdn_env.c_str(), q4_gdn.effective, q4diag::gdn_select_mode(q4_gdn.effective),
@@ -866,11 +838,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // after htp_iface_hwinfo() at session open (search "Q4 GDN select").
         const std::string q4_force_ckpt_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_force_ckpt");
         const bool q4_force_ckpt = q4diag::parse_force_ckpt(q4_force_ckpt_property.c_str());
-        if (q4_force_ckpt) {
-            setenv("LLAMA_Q4_FORCE_CKPT", "1", 1);
-        } else {
-            unsetenv("LLAMA_Q4_FORCE_CKPT");
-        }
+        android_set_or_unset_env("LLAMA_Q4_FORCE_CKPT", q4_force_ckpt, "1");
         LOGi("Qwen4 force checkpoint: debug.mobiinfer.q4_force_ckpt=%s -> LLAMA_Q4_FORCE_CKPT=%s",
              !q4_force_ckpt_property.empty() ? q4_force_ckpt_property.c_str() : "(unset)",
              q4_force_ckpt ? "1" : "(unset)");
@@ -878,11 +846,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         // (src/q4-rs-dump.h); unset/0 leaves every dump path compiled but idle.
         const std::string q4_rs_dump_property = mobiinfer::android_prop_get("debug.mobiinfer.q4_rs_dump");
         const bool q4_rs_dump = !q4_rs_dump_property.empty() && q4_rs_dump_property != "0";
-        if (q4_rs_dump) {
-            setenv("LLAMA_Q4_RS_DUMP", "1", 1);
-        } else {
-            unsetenv("LLAMA_Q4_RS_DUMP");
-        }
+        android_set_or_unset_env("LLAMA_Q4_RS_DUMP", q4_rs_dump, "1");
         LOGi("Qwen4 RS dump: debug.mobiinfer.q4_rs_dump=%s -> LLAMA_Q4_RS_DUMP=%s",
              !q4_rs_dump_property.empty() ? q4_rs_dump_property.c_str() : "(unset)",
              q4_rs_dump ? "1" : "(unset)");
@@ -916,14 +880,7 @@ Java_com_mobiinfer_demo_LlamaEngine_init(JNIEnv *env, jobject /*unused*/, jstrin
         const std::string dma_pace_prop = android_bridge_prop_to_env(
                 "debug.mobiinfer.dma_pace_mode", "GGML_HEXAGON_DMA_PACE_MODE");
         g_dma_pace_prop_override.store(!dma_pace_prop.empty(), std::memory_order_release);
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_l1", "GGML_HEXAGON_DMA_PACE_L1");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_l2", "GGML_HEXAGON_DMA_PACE_L2");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_force", "GGML_HEXAGON_DMA_PACE_FORCE");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_single_flight", "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_auto_max", "GGML_HEXAGON_DMA_PACE_AUTO_MAX");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_auto_thresh", "GGML_HEXAGON_DMA_PACE_AUTO_THRESH");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_hw_l1", "GGML_HEXAGON_DMA_PACE_HW_L1");
-        android_bridge_prop_to_env("debug.mobiinfer.dma_pace_hw_l2", "GGML_HEXAGON_DMA_PACE_HW_L2");
+        mobiinfer::android_bridge_props_to_env(mobiinfer::kJniInitDmaPacePropBridges);
         LOGi("HTP adaptive DMA pacing: debug.mobiinfer.dma_pace_mode=%s (pinned=%d)",
              !dma_pace_prop.empty() ? dma_pace_prop.c_str() : "(unset, lifecycle-managed)",
              g_dma_pace_prop_override.load(std::memory_order_acquire) ? 1 : 0);
@@ -1394,24 +1351,18 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     llama_model_meta_val_str(g_model, "general.architecture", architecture, sizeof(architecture));
     const RuntimeBackend active_backend = g_active_backend;
     const bool tight_vmem = (active_backend == RuntimeBackend::NPU_HEXAGON) && tight_htp_vmem();
+    mobiinfer::ScopedEnvGuard mtmd_env_guard;
     if (active_backend == RuntimeBackend::NPU_HEXAGON) {
         mparams.use_gpu = (std::string(architecture) == "qwen3vl") && !tight_vmem;
-        if (mparams.use_gpu) {
-            setenv("MTMD_BACKEND_DEVICE", "HTP0", 1);
-        } else {
-            unsetenv("MTMD_BACKEND_DEVICE");
-        }
+        mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", mparams.use_gpu, "HTP0");
     } else if (active_backend == RuntimeBackend::GPU_VULKAN) {
         ggml_backend_dev_t vk0 = find_vulkan_gpu_device();
         mparams.use_gpu = (vk0 != nullptr);
-        if (vk0) {
-            setenv("MTMD_BACKEND_DEVICE", ggml_backend_dev_name(vk0), 1);
-        } else {
-            unsetenv("MTMD_BACKEND_DEVICE");
-        }
+        mtmd_env_guard.set_or_unset("MTMD_BACKEND_DEVICE", vk0 != nullptr,
+                                    vk0 ? ggml_backend_dev_name(vk0) : nullptr);
     } else {
         mparams.use_gpu = false;
-        unsetenv("MTMD_BACKEND_DEVICE");
+        mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
     }
     LOGi("Vision backend request: architecture=%s tight_vmem=%d active=%s use_gpu=%d",
          architecture, tight_vmem ? 1 : 0, runtime_backend_code(active_backend),
@@ -1443,9 +1394,10 @@ Java_com_mobiinfer_demo_LlamaEngine_loadMmproj(JNIEnv *env, jobject,
     if (!g_ctx_vision && mparams.use_gpu && active_backend == RuntimeBackend::GPU_VULKAN) {
         LOGw("%s: Vulkan vision init failed; retrying mmproj on CPU", __func__);
         mparams.use_gpu = false;
-        unsetenv("MTMD_BACKEND_DEVICE");
+        mtmd_env_guard.unset("MTMD_BACKEND_DEVICE");
         g_ctx_vision = mtmd_init_from_file(mmproj_path, g_model, mparams);
     }
+    mtmd_env_guard.restore();
     std::string loaded_mmproj = mmproj_path_utf.str();
     mmproj_path_utf.release();
 
@@ -1584,48 +1536,21 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         ctx_params.type_v = GGML_TYPE_Q8_0;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     }
-    bool has_cfg_kv_paged = false;
-    bool cfg_kv_paged = false;
-    uint32_t cfg_kv_page_size = 0;
-    uint32_t cfg_kv_paged_init_pages = 0;
+    mobiinfer::RuntimeKvPagedConfig kv_paged_cfg{};
     if (!g_loaded_model_path.empty()) {
         const size_t slash = g_loaded_model_path.find_last_of('/');
         const std::string model_dir = (slash == std::string::npos)
             ? std::string(".")
             : g_loaded_model_path.substr(0, slash);
-        std::ifstream cfg_file(model_dir + "/runtime.json");
-        if (cfg_file) {
-            try {
-                const auto cfg = nlohmann::json::parse(cfg_file);
-                if (cfg.contains("kv_paged")) {
-                    if (cfg["kv_paged"].is_boolean()) {
-                        has_cfg_kv_paged = true;
-                        cfg_kv_paged = cfg["kv_paged"].get<bool>();
-                    } else if (cfg["kv_paged"].is_number_integer()) {
-                        has_cfg_kv_paged = true;
-                        cfg_kv_paged = cfg["kv_paged"].get<int>() != 0;
-                    }
-                }
-                if (cfg.contains("kv_page_size") && cfg["kv_page_size"].is_number_integer()) {
-                    const int v = cfg["kv_page_size"].get<int>();
-                    if (v > 0) cfg_kv_page_size = (uint32_t) v;
-                }
-                if (cfg.contains("kv_paged_init_pages") && cfg["kv_paged_init_pages"].is_number_integer()) {
-                    const int v = cfg["kv_paged_init_pages"].get<int>();
-                    if (v > 0) cfg_kv_paged_init_pages = (uint32_t) v;
-                }
-            } catch (const std::exception & e) {
-                LOGw("%s: ignoring malformed runtime.json in %s: %s",
-                     __func__, model_dir.c_str(), e.what());
-            }
+        std::string parse_err;
+        kv_paged_cfg = mobiinfer::load_runtime_kv_paged_config(model_dir, &parse_err);
+        if (!parse_err.empty()) {
+            LOGw("%s: ignoring malformed runtime.json in %s: %s",
+                 __func__, model_dir.c_str(), parse_err.c_str());
         }
     }
-    const KvPagedPolicy kv_paged = moe_resolve_kv_paged_policy(
-            effective_n_ctx, has_cfg_kv_paged, cfg_kv_paged, cfg_kv_page_size, cfg_kv_paged_init_pages,
-            std::getenv("LLAMA_KV_PAGED"),
-            std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
-            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"),
-            low_vmem);
+    const KvPagedPolicy kv_paged = mobiinfer::resolve_runtime_kv_paged_policy(
+            effective_n_ctx, kv_paged_cfg, low_vmem);
     ctx_params.kv_paged            = kv_paged.enabled;
     ctx_params.kv_paged_explicit   = true;
     ctx_params.kv_page_size        = kv_paged.page_size;
@@ -1653,6 +1578,28 @@ static llama_context *init_context(llama_model *model, const int n_ctx = DEFAULT
         }
         mobiinfer_pressure_set_kv_paged(kv_paged.enabled ? 1 : 0);
         mobiinfer_pressure_set_kv_streaming_pinned(streaming_upfront ? 1 : 0);
+        {
+            mobiinfer::AndroidEffectiveConfigSummary summary{};
+            summary.runtime_mode  = "dense";
+            summary.backend       = runtime_backend_code(g_active_backend);
+            summary.budget_mb     = 0;
+            summary.context_size  = effective_n_ctx;
+            summary.kv_type_k     = ggml_type_name(ctx_params.type_k);
+            summary.kv_type_v     = ggml_type_name(ctx_params.type_v);
+            summary.kv_paged      = kv_paged.enabled;
+            summary.kv_page_size  = kv_paged.page_size;
+            summary.kv_init_pages = kv_paged.init_pages;
+            summary.kv_streaming  = streaming_upfront;
+            summary.thinking      = g_enable_thinking;
+            summary.elastic       = false;
+            summary.chunk_paging  = false;
+            summary.cache_slots   = 0;
+            summary.prefetch      = 0;
+            summary.ubatch        = ctx_params.n_ubatch;
+            summary.draft_n_max   = 0;
+            summary.guarded_envs  = 0;
+            LOGi("%s", mobiinfer::format_android_effective_config(summary).c_str());
+        }
     }
     return context;
 }
@@ -1730,9 +1677,10 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
         g_model = llama_model_load_from_file(g_loaded_model_path.c_str(), cpu_params);
         if (g_model) {
             if (!g_loaded_mmproj_path.empty()) {
+                mobiinfer::ScopedEnvGuard cpu_mtmd_guard;
                 mtmd_context_params mparams = mtmd_context_params_default();
                 mparams.use_gpu = false;
-                unsetenv("MTMD_BACKEND_DEVICE");
+                cpu_mtmd_guard.unset("MTMD_BACKEND_DEVICE");
                 mparams.print_timings = false;
                 mparams.image_max_slice_nums = g_image_max_slice_nums;
                 mparams.n_threads = N_THREADS;
@@ -1743,6 +1691,7 @@ Java_com_mobiinfer_demo_LlamaEngine_prepare(JNIEnv * /*env*/, jobject /*unused*/
                         : g_image_min_tokens;
                 }
                 g_ctx_vision = mtmd_init_from_file(g_loaded_mmproj_path.c_str(), g_model, mparams);
+                cpu_mtmd_guard.restore();
                 if (!g_ctx_vision) {
                     LOGe("%s: CPU fallback failed to reload mmproj", __func__);
                     set_last_error("CPU fallback failed to reload mmproj");

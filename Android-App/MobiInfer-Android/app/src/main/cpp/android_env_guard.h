@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -118,6 +119,13 @@ public:
         return ::unsetenv(name) == 0;
     }
 
+    bool set_or_unset(const char * name, bool enabled, const char * value) {
+        if (enabled && value && *value != '\0') {
+            return set(name, value);
+        }
+        return unset(name);
+    }
+
     // Apply a property/override string: empty is a no-op, literal "unset"
     // removes the variable, any other non-empty string sets it.
     bool apply_override(const char * name, const char * value) {
@@ -226,6 +234,25 @@ inline int android_prop_get_int(const char * prop, int fallback, bool allow_zero
     return android_prop_parse_int(android_prop_get(prop), fallback, allow_zero);
 }
 
+inline float android_prop_parse_float(const std::string & raw, float fallback) {
+    if (raw.empty()) {
+        return fallback;
+    }
+    errno = 0;
+    char * endptr = nullptr;
+    const float parsed = std::strtof(raw.c_str(), &endptr);
+    if (errno == ERANGE || endptr == nullptr || endptr == raw.c_str() || !std::isfinite(parsed)) {
+        return fallback;
+    }
+    while (*endptr != '\0' && std::isspace(static_cast<unsigned char>(*endptr))) {
+        ++endptr;
+    }
+    if (*endptr != '\0') {
+        return fallback;
+    }
+    return parsed;
+}
+
 // Apply a pre-read property value to `env_name` through `guard`.
 // Empty value is a no-op; "unset" unsets; any other value sets `env_name`.
 inline bool android_apply_prop_override_value(ScopedEnvGuard & guard,
@@ -251,19 +278,31 @@ inline bool android_apply_prop_override(ScopedEnvGuard & guard,
     return android_apply_prop_override_value(guard, env_name, val);
 }
 
+// One-time process-init helper: set `env_name` to `value` when `enabled` and
+// `value` is non-empty, otherwise unset `env_name`.
+inline void android_set_or_unset_env(const char * env_name, bool enabled, const char * value) {
+    if (!env_name || *env_name == '\0') {
+        return;
+    }
+    if (enabled && value && *value != '\0') {
+        ::setenv(env_name, value, 1);
+    } else {
+        ::unsetenv(env_name);
+    }
+}
+
+// One-time process-init bridge: mirror a pre-read property string into a
+// process environment variable (setting it when non-empty, unsetting otherwise).
+inline std::string android_bridge_prop_value_to_env(const char * env_name, const std::string & val) {
+    android_set_or_unset_env(env_name, !val.empty(), val.c_str());
+    return val;
+}
+
 // One-time process-init bridge: mirror an Android system property into a
 // process environment variable (setting it when non-empty, unsetting otherwise)
 // and return the raw property string.
 inline std::string android_bridge_prop_to_env(const char * prop, const char * env_name) {
-    const std::string val = android_prop_get(prop);
-    if (env_name && *env_name != '\0') {
-        if (!val.empty()) {
-            ::setenv(env_name, val.c_str(), 1);
-        } else {
-            ::unsetenv(env_name);
-        }
-    }
-    return val;
+    return android_bridge_prop_value_to_env(env_name, android_prop_get(prop));
 }
 
 } // namespace mobiinfer
