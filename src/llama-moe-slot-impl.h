@@ -35,6 +35,7 @@
 #include "llama-moe-reclaim-policy.h"
 #include "llama-moe-release-compaction.h"
 #include "llama-moe-shared-pf-pool.h"
+#include "llama-moe-prefill-io.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -1369,6 +1370,14 @@ struct llama_moe_slot_runtime::impl {
         /// step), these are never evicted, so the resident hot set stays put.
         std::vector<uint8_t> pinned_experts;
         std::atomic<bool> dec_warmed_once{false};
+        /// True once a wide prefill chunk (>= 256 rows) has frequency-warmed
+        /// this layer's decode RAM cache in the current prefill phase. Reset
+        /// when entering Decode so a subsequent turn refreshes with the new
+        /// document's hot experts while preserving existing RAM hits on Chunk 1.
+        std::atomic<bool> dec_warmed_wide{false};
+        /// Per-expert activation counts from the previous wide prefill chunk
+        /// (>= 256 rows) on this layer; cleared on entering Decode / park.
+        std::vector<uint16_t> pf_prev_chunk_freq;
         /// True when this layer's decode window physically overlaps the shared
         /// prefill bank(s) in the same base buffer (e.g. tail layers or small
         /// mixed-quant groups under phase_reuse=1). Non-overlapping layers
@@ -1904,7 +1913,13 @@ struct llama_moe_slot_runtime::impl {
     bool publish_slot_in_window(layer_state & st, int32_t expert, int32_t slot, bool mark_pf_fresh = true);
 
     int prefill_warm_rows() const {
-        return env.prefill_warm_rows_present ? env.prefill_warm_rows_val : (default_global ? 8 : 0);
+        if (env.prefill_warm_rows_present) {
+            return env.prefill_warm_rows_val;
+        }
+        if (default_global || (decode_window > 0 && shared_bank && !pf_shared_routes_active)) {
+            return 512;
+        }
+        return 0;
     }
     void sync_pf_dsp();
     void reset_pf_delta_cursors();
@@ -2579,6 +2594,7 @@ struct llama_moe_slot_runtime::impl {
     int                   pf_prev_layer = -1;
     int                   pf_prev_nrows = 0;
     double                pf_ema_htp_ns = 0.0;
+    llama_moe::prefill_io::htp_shadow_ema pf_htp_shadow;
     std::atomic<int64_t>  pf_ema_ns_per_exp{0};
     bool                  prefill_pf_first_layer_primed = false;
     void drain_prefill_workers(bool invalidate_pf = true);

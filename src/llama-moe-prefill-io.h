@@ -278,6 +278,97 @@ inline uint32_t compute_prefill_high_conf_min_score(
     return 2u;
 }
 
+// Per-layer-class (recurrent/GDN vs full-attention) + Layer-1 HTP compute shadow
+// tracker for prefill lookahead UFS budgeting.
+//
+// Hybrid models (e.g. 3 GDN : 1 Full-Attention) exhibit 2x-3x longer HTP gaps on
+// Full-Attention layers (growing with KV cache length) and on the first hidden
+// transition (first_moe_layer + 1) than on GDN layers. A single scalar EMA
+// under-budgets Full-Attention layers (leaving UFS idle during FLASH_ATTN_EXT
+// and causing blocking Wave-2 `extra` stalls) while inflating the budget of the
+// fast GDN layer immediately following Full-Attention (Wave-1 overshoot).
+struct htp_shadow_ema {
+    double class_ema[2]    = { 0.0, 0.0 }; // [0] = non-recurrent (Full-Attn), [1] = recurrent (GDN)
+    double first_trans_ema = 0.0;          // dedicated EMA for first_moe_layer + 1 (L=1)
+    double scalar_ema      = 0.0;          // combined scalar EMA for telemetry & fallback
+
+    void reset() {
+        class_ema[0]    = 0.0;
+        class_ema[1]    = 0.0;
+        first_trans_ema = 0.0;
+        scalar_ema      = 0.0;
+    }
+
+    void observe(int layer, int first_moe_layer, bool is_recurrent, double htp_dt_ns) {
+        if (htp_dt_ns < 0.0) {
+            htp_dt_ns = 0.0;
+        }
+        if (first_moe_layer >= 0 && layer == first_moe_layer + 1) {
+            // Keep L=1 isolated so its higher initial-layer HTP latency does not
+            // inflate Chunk 1's GDN class EMA for L=2, while Chunk 2+ gives L=1
+            // its true shadow budget.
+            first_trans_ema = (first_trans_ema <= 0.0)
+                ? htp_dt_ns
+                : (0.55 * first_trans_ema + 0.45 * htp_dt_ns);
+        } else {
+            const int cls = is_recurrent ? 1 : 0;
+            class_ema[cls] = (class_ema[cls] <= 0.0)
+                ? htp_dt_ns
+                : (0.60 * class_ema[cls] + 0.40 * htp_dt_ns);
+        }
+        scalar_ema = (scalar_ema <= 0.0)
+            ? htp_dt_ns
+            : (0.60 * scalar_ema + 0.40 * htp_dt_ns);
+    }
+
+    double query(int target, int first_moe_layer, bool is_recurrent, double fallback_ns) const {
+        if (first_moe_layer >= 0 && target == first_moe_layer + 1 && first_trans_ema > 0.0) {
+            return first_trans_ema;
+        }
+        const int cls = is_recurrent ? 1 : 0;
+        if (class_ema[cls] > 0.0) {
+            return class_ema[cls];
+        }
+        if (scalar_ema > 0.0) {
+            return scalar_ema;
+        }
+        return fallback_ns;
+    }
+};
+
+// Merge persistent heavy-hitter expert frequencies from the previous wide chunk
+// of the same layer into lookahead `pf_score`. Layers with weaker 1-step router
+// correlation (e.g. L=1, L=14) otherwise assign score=0 to recurring heavy-hitter
+// experts and stall on synchronous Wave-2 `extra` reads even when HTP shadow
+// headroom is available.
+//
+// Guardrails:
+// - Active only on wide chunks (`n_rows >= 256`) with non-empty `prev_freq`.
+// - Ignores cold experts (`prev_freq < min_prev_freq`, default 4).
+// - Caps added bonus to `max_bonus` (default 12, strictly below the multi-token
+//   high-confidence overflow floor `2 * n_used_row = 16`) so current-chunk
+//   lookahead consensus always ranks first, and callers MUST count `high_conf`
+//   from pure current-chunk scores before calling this helper so historical
+//   experts never overflow the free HTP-shadow `raw_cap`.
+inline void merge_prev_chunk_hot_scores(
+        std::vector<uint32_t> & pf_score,
+        const std::vector<uint16_t> & prev_freq,
+        int32_t n_rows,
+        uint32_t min_prev_freq = 4,
+        uint32_t max_bonus     = 12) {
+    if (n_rows < 256 || prev_freq.empty() || max_bonus == 0) {
+        return;
+    }
+    const size_t n = std::min(pf_score.size(), prev_freq.size());
+    for (size_t e = 0; e < n; ++e) {
+        const uint32_t f = prev_freq[e];
+        if (f >= min_prev_freq) {
+            const uint32_t bonus = std::min<uint32_t>(std::max<uint32_t>(1u, f / 2u), max_bonus);
+            pf_score[e] += bonus;
+        }
+    }
+}
+
 struct chunk_io_telemetry {
     uint64_t batches    = 0;
     uint64_t runs       = 0;
