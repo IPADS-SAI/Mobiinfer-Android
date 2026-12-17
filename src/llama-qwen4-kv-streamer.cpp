@@ -1,5 +1,6 @@
 #include "llama-qwen4-kv-streamer.h"
 
+#include "llama-kv-config.h"
 #include "llama-thread-affinity.h"
 
 #include <algorithm>
@@ -292,11 +293,12 @@ struct llama_qwen4_kv_streamer::impl {
         }
 
         // Resolve parallel I/O, O_DIRECT, block interleaving, stripe size, and QSA hot-block LRU cache settings
-        io_threads_ = resolve_io_threads(cfg_.n_io_threads);
-        interleaved_ = resolve_bool_option(cfg_.interleave_kv, "LLAMA_KV_OFFLOAD_INTERLEAVE_KV", true);
+        const llama_kv_runtime_config kv_cfg = llama_kv_runtime_config::from_env();
+        io_threads_ = kv_cfg.resolve_io_threads(cfg_.n_io_threads);
+        interleaved_ = llama_kv_runtime_config::resolve_tribool_option(cfg_.interleave_kv, kv_cfg.interleave_kv, true);
         block_tokens_ = cfg_.block_tokens > 0 ? cfg_.block_tokens : 64u;
-        io_chunk_bytes_ = (size_t) resolve_chunk_kb(cfg_.io_chunk_kb) * 1024u;
-        const bool want_direct = resolve_bool_option(cfg_.o_direct, "LLAMA_KV_OFFLOAD_O_DIRECT", true);
+        io_chunk_bytes_ = (size_t) kv_cfg.resolve_chunk_kb(cfg_.io_chunk_kb) * 1024u;
+        const bool want_direct = llama_kv_runtime_config::resolve_tribool_option(cfg_.o_direct, kv_cfg.o_direct, true);
 
         const uint64_t cblk_k_u64 = checked_mul_u64(block_tokens_, cfg_.k_row_bytes, "cache_block_k_bytes");
         const uint64_t cblk_v_u64 = checked_mul_u64(block_tokens_, cfg_.v_row_bytes, "cache_block_v_bytes");
@@ -307,7 +309,9 @@ struct llama_qwen4_kv_streamer::impl {
         cache_block_k_bytes_  = (size_t) cblk_k_u64;
         cache_block_v_bytes_  = (size_t) cblk_v_u64;
         cache_block_bytes_    = (size_t) cblk_u64;
-        qsa_cache_cap_bytes_  = resolve_qsa_cache_bytes(cfg_.qsa_block_cache_bytes);
+        qsa_cache_cap_bytes_  = (cfg_.qsa_block_cache_bytes != kQsaCacheBytesAuto)
+            ? cfg_.qsa_block_cache_bytes
+            : (kv_cfg.qsa_cache_mb_set ? kv_cfg.qsa_cache_bytes : 0u);
         qsa_cache_max_blocks_ = (cache_block_bytes_ > 0) ? (qsa_cache_cap_bytes_ / cache_block_bytes_) : 0;
         layer_cache_gen_.assign(cfg_.n_fa_layers, 0);
 
@@ -1486,80 +1490,6 @@ struct llama_qwen4_kv_streamer::impl {
         }
     }
 
-    static size_t resolve_qsa_cache_bytes(size_t cfg_val) {
-        constexpr uint64_t kMaxEnvCacheMiB = 1024ull; // hard safety cap (1 GiB) against env overflow
-        if (cfg_val != kQsaCacheBytesAuto) {
-            return cfg_val;
-        }
-        if (const char * env = std::getenv("LLAMA_QWEN4_KV_QSA_CACHE_MB"); env && *env) {
-            char * end = nullptr;
-            errno = 0;
-            const long long v = std::strtoll(env, &end, 10);
-            if (end != env && v > 0) {
-                const uint64_t clamped_mib = std::min<uint64_t>((uint64_t) v, kMaxEnvCacheMiB);
-                return (size_t) (clamped_mib * 1024ull * 1024ull);
-            }
-        }
-        return 0; // safe default: disabled unless explicitly configured or env-enabled
-    }
-
-    static uint32_t resolve_io_threads(uint32_t cfg_val) {
-        uint32_t n = cfg_val;
-        if (n == 0) {
-            if (const char * env = std::getenv("LLAMA_KV_OFFLOAD_IO_THREADS"); env && *env) {
-                char * end = nullptr;
-                errno = 0;
-                const long v = std::strtol(env, &end, 10);
-                if (end != env && v > 0) {
-                    const long clamped = std::max<long>(1l, std::min<long>(v, 32l));
-                    n = (uint32_t) clamped;
-                }
-            }
-        }
-        if (n == 0) {
-            n = 6u; // saturates mobile UFS 4.x command queue (QD=4..8) without oversubscribing CPU
-        }
-        return std::max<uint32_t>(1u, std::min<uint32_t>(n, 32u));
-    }
-
-    static uint32_t resolve_chunk_kb(uint32_t cfg_val) {
-        uint32_t kb = cfg_val;
-        if (kb == 0) {
-            if (const char * env = std::getenv("LLAMA_KV_OFFLOAD_CHUNK_KB"); env && *env) {
-                char * end = nullptr;
-                errno = 0;
-                const long v = std::strtol(env, &end, 10);
-                if (end != env && v > 0) {
-                    const long clamped = std::max<long>(64l, std::min<long>(v, 8192l));
-                    kb = (uint32_t) clamped;
-                }
-            }
-        }
-        if (kb == 0) {
-            kb = 1024u; // ~1 MiB per UFS I/O saturates flash channel striping while keeping per-thread bounce <= 1 MiB
-        }
-        kb = std::max<uint32_t>(64u, std::min<uint32_t>(kb, 8192u));
-        // Align up to a multiple of 4 KiB so io_chunk_bytes_ is always O_DIRECT page-aligned
-        kb = (kb + 3u) & ~3u;
-        return std::min<uint32_t>(kb, 8192u);
-    }
-
-    static bool resolve_bool_option(int cfg_val, const char * env_name, bool default_val) {
-        if (cfg_val == 0) return false;
-        if (cfg_val > 0)  return true;
-        if (const char * env = std::getenv(env_name); env && *env) {
-            std::string s(env);
-            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-            if (s == "0" || s == "false" || s == "off" || s == "no") {
-                return false;
-            }
-            if (s == "1" || s == "true" || s == "on" || s == "yes") {
-                return true;
-            }
-        }
-        return default_val;
-    }
-
     static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char * what) {
         if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
             throw std::overflow_error(std::string("llama_qwen4_kv_streamer overflow in ") + what);
@@ -2085,7 +2015,7 @@ struct llama_qwen4_kv_streamer::impl {
     }
 
     void pool_worker_loop(uint32_t worker_id) {
-        llama_configure_worker_thread("kv-io", (int) worker_id, llama_worker_class::background_io);
+        llama_configure_worker_thread("kv-stream-io", (int) worker_id, llama_worker_class::background_io);
         aligned_buffer bounce;
         while (true) {
             io_batch * b = nullptr;
