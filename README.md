@@ -22,7 +22,7 @@
 
 ## 最新动态
 
-- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**、骁龙 8 Elite Gen 5 `Q2_K` Decode最高 **76.7 tok/s**、`Q3_K` 交互投机 **52.6 tok/s**、`Q4_0` 交互投机 **38.6 tok/s**
+- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**、骁龙 8 Elite Gen 5 `Q2_K` Decode最高 **76.7 tok/s**、`Q3_K` Decode **52.6 tok/s**、`Q4_0` Decode **38.6 tok/s**
 - [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速**：**Q2_K 量化版本 Decode 速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
 - [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：Qwen4-35B-A3B（Q2_K）成为默认主线模型，骁龙 8 Elite Gen5 解码达 34.1 tok/s、长上下文 Prefill 达 253–509 tok/s；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
@@ -46,7 +46,7 @@
 
 ## 介绍
 
-> 骁龙手机用 Hexagon NPU 跑 35B-A3B 级 MoE；
+> 用骁龙手机 Hexagon NPU 跑 35B-A3B 级 MoE；
 
 MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手机上打通**端侧大 MoE 模型**完整路径（专家预取调度、DFlash2 / DSpark 投机采样与**弹性专家缓存**）
 
@@ -181,42 +181,6 @@ adb install -r MobiInfer-Android-<version>.apk
 ### 3. 开跑
 
 下载完成后，在 **模型管理** 中选中该模型进入对话，直接输入文字，或附图提问。
-
-
----
-
-## 常用开关
-
-| 开关 / Flag | 作用 / Purpose |
-|---|---|
-| `--moe-experts PATH` | 专家目录 / 清单路径（专家主体路由的 MoE） |
-| `--moe-slot-bank N` | 每层常驻路由专家槽位数 |
-| `--moe-k-prefill N` | prompt eval 阶段的 top-k |
-| `--moe-k-decode N` / `--moe-k-decode-cycle 8,4` | 生成阶段的 top-k（可周期切换） |
-| `--device HTP0,...` | 选择 Hexagon 设备 / 会话（Hexagon 在 `-ngl` 语义上等同 GPU） |
-| `--split-mode layer\|tensor` | 跨会话层切分 / 跨物理核张量切分 |
-| `-ngl N` / `--load-mode` | 卸载层数 / 加载模式（`auto`/`none`/`mmap`/`mlock`/`dio`） |
-| `speculative.type = dspark` | 启用 DSpark 投机采样 |
-
-Hexagon 环境变量（`GGML_HEXAGON_DEVICES` / `GGML_HEXAGON_POWER_MODE` / `GGML_HEXAGON_PROFILE` / `GGML_HEXAGON_OPFILTER` 等）见骁龙后端文档。
-
----
-
-## 仓库结构
-
-```
-Android-App/               安卓App源码
-ggml/src/ggml-hexagon/     Hexagon 后端宿主侧（调度、多设备、DMA）+ htp/（DSP 侧 HVX/HMX 内核）
-src/llama-moe-slot.*       MoE 专家槽位运行时：预取、调度、I/O 线程池、诊断计数
-src/llama-moe-experts.*    外置专家清单与加载
-src/models/qwen35moe.cpp   Qwen3.5/3.6 MoE（含 MiniCPM-V 4.7 35B-A3B）
-src/models/dflash.cpp      DFlash / DSpark 草稿模型
-common/speculative.cpp     投机采样（DSpark 适配）
-tools/moe/                 专家提取 / 剥离 / 打包工具
-docs/backend/snapdragon/   骁龙构建、运行、多设备文档
-docs/les/                  LES 前瞻专家调度说明（中英）
-```
-
 
 ---
 
