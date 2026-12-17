@@ -134,127 +134,101 @@ static inline void vec_cas(HVX_Vector * X_val, HVX_Vector * X_idx, HVX_Vector * 
 }
 
 __attribute__((always_inline))
-static inline void bitonic_cas_32(HVX_Vector * V, HVX_Vector * I, int d, HVX_VectorPred dir_mask, HVX_Vector idx_vec, HVX_Vector zero_vec) {
-    HVX_VectorPred mask_left;
-    HVX_Vector V_rot_left, V_rot_right;
-    HVX_Vector I_rot_left, I_rot_right;
-
-    if (d == 1) {
-        mask_left = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1)), zero_vec);
-        V_rot_left = Q6_V_vror_VR(*V, 4);
-        V_rot_right = Q6_V_vror_VR(*V, 124);
-        I_rot_left = Q6_V_vror_VR(*I, 4);
-        I_rot_right = Q6_V_vror_VR(*I, 124);
-    } else if (d == 2) {
-        mask_left = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(2)), zero_vec);
-        V_rot_left = Q6_V_vror_VR(*V, 8);
-        V_rot_right = Q6_V_vror_VR(*V, 120);
-        I_rot_left = Q6_V_vror_VR(*I, 8);
-        I_rot_right = Q6_V_vror_VR(*I, 120);
-    } else if (d == 4) {
-        mask_left = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(4)), zero_vec);
-        V_rot_left = Q6_V_vror_VR(*V, 16);
-        V_rot_right = Q6_V_vror_VR(*V, 112);
-        I_rot_left = Q6_V_vror_VR(*I, 16);
-        I_rot_right = Q6_V_vror_VR(*I, 112);
-    } else if (d == 8) {
-        mask_left = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(8)), zero_vec);
-        V_rot_left = Q6_V_vror_VR(*V, 32);
-        V_rot_right = Q6_V_vror_VR(*V, 96);
-        I_rot_left = Q6_V_vror_VR(*I, 32);
-        I_rot_right = Q6_V_vror_VR(*I, 96);
-    } else {
-        mask_left = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(16)), zero_vec);
-        V_rot_left = Q6_V_vror_VR(*V, 64);
-        V_rot_right = Q6_V_vror_VR(*V, 64);
-        I_rot_left = Q6_V_vror_VR(*I, 64);
-        I_rot_right = Q6_V_vror_VR(*I, 64);
-    }
-
-    HVX_Vector V_paired = Q6_V_vmux_QVV(mask_left, V_rot_left, V_rot_right);
-    HVX_Vector I_paired = Q6_V_vmux_QVV(mask_left, I_rot_left, I_rot_right);
-
-    HVX_VectorPred V_gt_Vpaired = Q6_Q_vcmp_gt_VsfVsf(*V, V_paired);
-    HVX_VectorPred Vpaired_gt_V = Q6_Q_vcmp_gt_VsfVsf(V_paired, *V);
-    HVX_VectorPred mask_right = Q6_Q_not_Q(mask_left);
-    HVX_VectorPred Q_asc = Q6_Q_or_QQ(
-        Q6_Q_and_QQ(mask_left, V_gt_Vpaired),
-        Q6_Q_and_QQ(Vpaired_gt_V, mask_right)
-    );
-    HVX_VectorPred Q_swap = Q6_Q_or_QQ(
-        Q6_Q_and_QQ(dir_mask, Q_asc),
-        Q6_Q_and_QQ(Q6_Q_not_Q(dir_mask), Q6_Q_not_Q(Q_asc))
-    );
-
-    *V = Q6_V_vmux_QVV(Q_swap, V_paired, *V);
-    *I = Q6_V_vmux_QVV(Q_swap, I_paired, *I);
+static inline void bitonic_cas_32_hoisted_stage(
+        HVX_Vector * V, HVX_Vector * I, int rot_l, HVX_VectorPred ml, HVX_VectorPred dir_mask) {
+    const int rot_r = 128 - rot_l;
+    HVX_Vector vp = (rot_l == 64) ? Q6_V_vror_VR(*V, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*V, rot_l), Q6_V_vror_VR(*V, rot_r));
+    HVX_Vector ip = (rot_l == 64) ? Q6_V_vror_VR(*I, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*I, rot_l), Q6_V_vror_VR(*I, rot_r));
+    HVX_VectorPred gt1  = Q6_Q_vcmp_gt_VsfVsf(*V, vp);
+    HVX_VectorPred gt2  = Q6_Q_vcmp_gt_VsfVsf(vp, *V);
+    HVX_VectorPred qasc = Q6_Q_or_QQ(Q6_Q_and_QQ(ml, gt1), Q6_Q_and_QQn(gt2, ml));
+    HVX_VectorPred qsw  = Q6_Q_not_Q(Q6_Q_xor_QQ(dir_mask, qasc));
+    *V = Q6_V_vmux_QVV(qsw, vp, *V);
+    *I = Q6_V_vmux_QVV(qsw, ip, *I);
 }
 
 __attribute__((always_inline))
-static inline void bitonic_sort_generic_hvx(uint8_t * values, uint8_t * indices, int K, bool asc_order) {
-    HVX_Vector V[32];
-    HVX_Vector I[32];
+static inline void bitonic_cas_32_hoisted_uniform(
+        HVX_Vector * V, HVX_Vector * I, int rot_l, HVX_VectorPred ml, bool asc) {
+    const int rot_r = 128 - rot_l;
+    HVX_Vector vp = (rot_l == 64) ? Q6_V_vror_VR(*V, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*V, rot_l), Q6_V_vror_VR(*V, rot_r));
+    HVX_Vector ip = (rot_l == 64) ? Q6_V_vror_VR(*I, 64)
+                                  : Q6_V_vmux_QVV(ml, Q6_V_vror_VR(*I, rot_l), Q6_V_vror_VR(*I, rot_r));
+    HVX_VectorPred gt1  = Q6_Q_vcmp_gt_VsfVsf(*V, vp);
+    HVX_VectorPred gt2  = Q6_Q_vcmp_gt_VsfVsf(vp, *V);
+    HVX_VectorPred qasc = Q6_Q_or_QQ(Q6_Q_and_QQ(ml, gt1), Q6_Q_and_QQn(gt2, ml));
+    HVX_VectorPred qsw  = asc ? qasc : Q6_Q_not_Q(qasc);
+    *V = Q6_V_vmux_QVV(qsw, vp, *V);
+    *I = Q6_V_vmux_QVV(qsw, ip, *I);
+}
 
-    HVX_Vector zero_vec = Q6_V_vzero();
-    HVX_Vector idx_vec = *(const HVX_Vector *) argsort_ramp_lut;
+// Operate in-place directly on 128-byte aligned VTCM values/indices (eliminates 8 KiB
+// V[32]+I[32] stack arrays and 106 stack spills in compute_row_sort) with stage_d mask
+// and rotation amount hoisted outside the inner vector loop.
+static __attribute__((noinline)) void bitonic_sort_generic_hvx(uint8_t * values, uint8_t * indices, int K, bool asc_order) {
+    HVX_Vector * restrict V = (HVX_Vector *) values;
+    HVX_Vector * restrict I = (HVX_Vector *) indices;
+
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
 
     for (int v = 0; v < K; v++) {
-        V[v] = *(HVX_Vector *)(values + v * 128);
         I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
     }
-
-    HVX_VectorPred pred_all_1s = Q6_Q_vcmp_eq_VwVw(zero_vec, zero_vec);
-    HVX_VectorPred pred_all_0s = Q6_Q_not_Q(pred_all_1s);
 
     int M = 5;
     while ((1 << (M - 5)) < K) M++;
 
     for (int s = 1; s <= M; s++) {
         for (int stage_d = s - 1; stage_d >= 0; stage_d--) {
-            int d = 1 << stage_d;
-            if (d >= 32) {
-                int v_dist = d / 32;
+            if (stage_d >= 5) {
+                const int v_dist = 1 << (stage_d - 5);
                 for (int v1 = 0; v1 < K; v1++) {
                     if ((v1 & v_dist) == 0) {
-                        int v2 = v1 + v_dist;
-                        bool asc = (s < M) ? ((((v1 * 32) >> s) % 2) == 0) : asc_order;
-                        vec_cas(&V[v1], &I[v1], &V[v2], &I[v2], asc);
+                        const int v2 = v1 + v_dist;
+                        const bool asc = (s < M) ? ((((v1 * 32) >> s) & 1) == 0) : asc_order;
+                        HVX_Vector va = V[v1], ia = I[v1];
+                        HVX_Vector vb = V[v2], ib = I[v2];
+                        vec_cas(&va, &ia, &vb, &ib, asc);
+                        V[v1] = va; I[v1] = ia;
+                        V[v2] = vb; I[v2] = ib;
                     }
                 }
             } else {
+                const int rot_l = 4 << stage_d;
+                const HVX_VectorPred ml = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << stage_d)), zero_vec);
                 if (s < 5) {
-                    HVX_VectorPred dir_mask = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << s)), zero_vec);
+                    const HVX_VectorPred dir_mask = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << s)), zero_vec);
                     for (int v = 0; v < K; v++) {
-                        bitonic_cas_32(&V[v], &I[v], d, dir_mask, idx_vec, zero_vec);
+                        HVX_Vector va = V[v], ia = I[v];
+                        bitonic_cas_32_hoisted_stage(&va, &ia, rot_l, ml, dir_mask);
+                        V[v] = va; I[v] = ia;
                     }
                 } else {
                     for (int v = 0; v < K; v++) {
-                        bool asc = (s < M) ? ((((v * 32) >> s) % 2) == 0) : asc_order;
-                        HVX_VectorPred dir_mask = asc ? pred_all_1s : pred_all_0s;
-                        bitonic_cas_32(&V[v], &I[v], d, dir_mask, idx_vec, zero_vec);
+                        const bool asc = (s < M) ? ((((v * 32) >> s) & 1) == 0) : asc_order;
+                        HVX_Vector va = V[v], ia = I[v];
+                        bitonic_cas_32_hoisted_uniform(&va, &ia, rot_l, ml, asc);
+                        V[v] = va; I[v] = ia;
                     }
                 }
             }
         }
     }
-
-    for (int v = 0; v < K; v++) {
-        *(HVX_Vector *)(values + v * 128)  = V[v];
-        *(HVX_Vector *)(indices + v * 128) = I[v];
-    }
 }
 
-static void bitonic_sort_vtcm_desc(uint8_t * values, uint8_t * indices, uint32_t n_vec, bool init_indices) {
-    HVX_Vector zero_vec = Q6_V_vzero();
-    HVX_Vector idx_vec = *(const HVX_Vector *) argsort_ramp_lut;
-
-    HVX_VectorPred pred_all_1s = Q6_Q_vcmp_eq_VwVw(zero_vec, zero_vec);
-    HVX_VectorPred pred_all_0s = Q6_Q_not_Q(pred_all_1s);
+static __attribute__((noinline)) void bitonic_sort_vtcm_desc(uint8_t * values, uint8_t * indices, uint32_t n_vec, bool init_indices) {
+    HVX_Vector * restrict V = (HVX_Vector *) values;
+    HVX_Vector * restrict I = (HVX_Vector *) indices;
+    const HVX_Vector zero_vec = Q6_V_vzero();
+    const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
 
     if (init_indices) {
         for (uint32_t v = 0; v < n_vec; v++) {
-            HVX_Vector idx = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
-            *(HVX_Vector *)(indices + v * 128) = idx;
+            I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R((int32_t) (v * 32u)));
         }
     }
 
@@ -263,51 +237,36 @@ static void bitonic_sort_vtcm_desc(uint8_t * values, uint8_t * indices, uint32_t
 
     for (int s = 1; s <= M; s++) {
         for (int stage_d = s - 1; stage_d >= 0; stage_d--) {
-            int d = 1 << stage_d;
-            if (d >= 32) {
-                uint32_t v_dist = d / 32;
+            if (stage_d >= 5) {
+                const uint32_t v_dist = 1u << (stage_d - 5);
                 for (uint32_t v1 = 0; v1 < n_vec; v1++) {
                     if ((v1 & v_dist) == 0) {
-                        uint32_t v2 = v1 + v_dist;
-                        bool asc = (s < M) ? ((((v1 * 32) >> s) % 2) == 0) : false;
+                        const uint32_t v2 = v1 + v_dist;
+                        const bool asc = (s < M) ? ((((v1 * 32u) >> s) & 1u) == 0u) : false;
 
-                        HVX_Vector Vv1 = *(HVX_Vector *)(values + v1 * 128);
-                        HVX_Vector Iv1 = *(HVX_Vector *)(indices + v1 * 128);
-                        HVX_Vector Vv2 = *(HVX_Vector *)(values + v2 * 128);
-                        HVX_Vector Iv2 = *(HVX_Vector *)(indices + v2 * 128);
-
+                        HVX_Vector Vv1 = V[v1], Iv1 = I[v1];
+                        HVX_Vector Vv2 = V[v2], Iv2 = I[v2];
                         vec_cas(&Vv1, &Iv1, &Vv2, &Iv2, asc);
-
-                        *(HVX_Vector *)(values + v1 * 128)  = Vv1;
-                        *(HVX_Vector *)(indices + v1 * 128) = Iv1;
-                        *(HVX_Vector *)(values + v2 * 128)  = Vv2;
-                        *(HVX_Vector *)(indices + v2 * 128) = Iv2;
+                        V[v1] = Vv1; I[v1] = Iv1;
+                        V[v2] = Vv2; I[v2] = Iv2;
                     }
                 }
             } else {
+                const int rot_l = 4 << stage_d;
+                const HVX_VectorPred ml = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << stage_d)), zero_vec);
                 if (s < 5) {
-                    HVX_VectorPred dir_mask = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << s)), zero_vec);
+                    const HVX_VectorPred dir_mask = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << s)), zero_vec);
                     for (uint32_t v = 0; v < n_vec; v++) {
-                        HVX_Vector Vv = *(HVX_Vector *)(values + v * 128);
-                        HVX_Vector Iv = *(HVX_Vector *)(indices + v * 128);
-
-                        bitonic_cas_32(&Vv, &Iv, d, dir_mask, idx_vec, zero_vec);
-
-                        *(HVX_Vector *)(values + v * 128)  = Vv;
-                        *(HVX_Vector *)(indices + v * 128) = Iv;
+                        HVX_Vector Vv = V[v], Iv = I[v];
+                        bitonic_cas_32_hoisted_stage(&Vv, &Iv, rot_l, ml, dir_mask);
+                        V[v] = Vv; I[v] = Iv;
                     }
                 } else {
                     for (uint32_t v = 0; v < n_vec; v++) {
-                        bool asc = (s < M) ? ((((v * 32) >> s) % 2) == 0) : false;
-                        HVX_VectorPred dir_mask = asc ? pred_all_1s : pred_all_0s;
-
-                        HVX_Vector Vv = *(HVX_Vector *)(values + v * 128);
-                        HVX_Vector Iv = *(HVX_Vector *)(indices + v * 128);
-
-                        bitonic_cas_32(&Vv, &Iv, d, dir_mask, idx_vec, zero_vec);
-
-                        *(HVX_Vector *)(values + v * 128)  = Vv;
-                        *(HVX_Vector *)(indices + v * 128) = Iv;
+                        const bool asc = (s < M) ? ((((v * 32u) >> s) & 1u) == 0u) : false;
+                        HVX_Vector Vv = V[v], Iv = I[v];
+                        bitonic_cas_32_hoisted_uniform(&Vv, &Iv, rot_l, ml, asc);
+                        V[v] = Vv; I[v] = Iv;
                     }
                 }
             }
@@ -465,7 +424,7 @@ static inline void top_k_scan_finalize(
 
 // top-k of one row held in VTCM, k <= 64. Keeps a sorted list of the k best, rejects 1024-float blocks with 4-way vmax.
 // Writes k values and k indices (ties: first seen wins). Slots with no finite value get -INF and index 0.
-static void top_k_scan(const float * vals, uint32_t n, uint32_t k, float * out_v, int32_t * out_i) {
+static __attribute__((noinline)) void top_k_scan(const float * vals, uint32_t n, uint32_t k, float * out_v, int32_t * out_i) {
     float   best_v[64];
     int32_t best_i[64];
     int32_t nan_i[64];
@@ -515,59 +474,52 @@ static void top_k_scan_stream_row(
     top_k_scan_finalize(k, best_v, best_i, cnt, nan_i, nan_cnt, NULL, out_i);
 }
 
-__attribute__((always_inline))
 static inline void sort32_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
     bitonic_sort_generic_hvx(values, indices, 1, order == GGML_SORT_ORDER_ASC);
 }
 
-__attribute__((always_inline))
 static inline void sort64_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
     bitonic_sort_generic_hvx(values, indices, 2, order == GGML_SORT_ORDER_ASC);
 }
 
-__attribute__((always_inline))
 static inline void sort128_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
     bitonic_sort_generic_hvx(values, indices, 4, order == GGML_SORT_ORDER_ASC);
 }
 
-static void bitonic_sort_256_hvx(uint8_t * values, uint8_t * indices, bool asc_order) {
-    HVX_Vector V[8];
-    HVX_Vector I[8];
+// Operate in-place on 128-byte aligned VTCM values/indices with on-demand stage_d masks
+// (<= 3 live HVX_VectorPreds, fitting in q0..q3; eliminates 2 KiB stack arrays, allocframe 0xf80,
+// and all HVX/predicate spills).
+static __attribute__((noinline)) void bitonic_sort_256_hvx(uint8_t * values, uint8_t * indices, bool asc_order) {
+    HVX_Vector * restrict V = (HVX_Vector *) values;
+    HVX_Vector * restrict I = (HVX_Vector *) indices;
 
     const HVX_Vector zero_vec = Q6_V_vzero();
     const HVX_Vector idx_vec  = *(const HVX_Vector *) argsort_ramp_lut;
 
     for (int v = 0; v < 8; v++) {
-        V[v] = *(HVX_Vector *)(values + v * 128);
         I[v] = Q6_Vw_vadd_VwVw(idx_vec, Q6_V_vsplat_R(v * 32));
     }
 
-    const HVX_VectorPred pred_all_1s = Q6_Q_vcmp_eq_VwVw(zero_vec, zero_vec);
-    const HVX_VectorPred pred_all_0s = Q6_Q_not_Q(pred_all_1s);
+    #define BITONIC_CAS_32_STAGE(Vv, Iv, rot_l, ml, dir_mask) do { \
+        const int _rot_r = 128 - (rot_l); \
+        HVX_Vector _vp = ((rot_l) == 64) ? Q6_V_vror_VR((Vv), 64) : Q6_V_vmux_QVV((ml), Q6_V_vror_VR((Vv), (rot_l)), Q6_V_vror_VR((Vv), _rot_r)); \
+        HVX_Vector _ip = ((rot_l) == 64) ? Q6_V_vror_VR((Iv), 64) : Q6_V_vmux_QVV((ml), Q6_V_vror_VR((Iv), (rot_l)), Q6_V_vror_VR((Iv), _rot_r)); \
+        HVX_VectorPred _gt1  = Q6_Q_vcmp_gt_VsfVsf((Vv), _vp); \
+        HVX_VectorPred _gt2  = Q6_Q_vcmp_gt_VsfVsf(_vp, (Vv)); \
+        HVX_VectorPred _qasc = Q6_Q_or_QQ(Q6_Q_and_QQ((ml), _gt1), Q6_Q_and_QQn(_gt2, (ml))); \
+        HVX_VectorPred _qsw  = Q6_Q_not_Q(Q6_Q_xor_QQ((dir_mask), _qasc)); \
+        (Vv) = Q6_V_vmux_QVV(_qsw, _vp, (Vv)); \
+        (Iv) = Q6_V_vmux_QVV(_qsw, _ip, (Iv)); \
+    } while (0)
 
-    const HVX_VectorPred mleft[5] = {
-        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1)),  zero_vec),
-        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(2)),  zero_vec),
-        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(4)),  zero_vec),
-        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(8)),  zero_vec),
-        Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(16)), zero_vec),
-    };
-    const HVX_VectorPred mright[5] = {
-        Q6_Q_not_Q(mleft[0]), Q6_Q_not_Q(mleft[1]), Q6_Q_not_Q(mleft[2]),
-        Q6_Q_not_Q(mleft[3]), Q6_Q_not_Q(mleft[4]),
-    };
-
-    #define BITONIC_CAS_32_FAST(Vv, Iv, stage_d, dir_mask) do { \
-        const int _rot_l = 4 << (stage_d); \
-        const int _rot_r = 128 - _rot_l; \
-        const HVX_VectorPred _ml = mleft[stage_d]; \
-        const HVX_VectorPred _mr = mright[stage_d]; \
-        HVX_Vector _vp = (_rot_l == 64) ? Q6_V_vror_VR((Vv), 64) : Q6_V_vmux_QVV(_ml, Q6_V_vror_VR((Vv), _rot_l), Q6_V_vror_VR((Vv), _rot_r)); \
-        HVX_Vector _ip = (_rot_l == 64) ? Q6_V_vror_VR((Iv), 64) : Q6_V_vmux_QVV(_ml, Q6_V_vror_VR((Iv), _rot_l), Q6_V_vror_VR((Iv), _rot_r)); \
-        HVX_VectorPred _gt1 = Q6_Q_vcmp_gt_VsfVsf((Vv), _vp); \
-        HVX_VectorPred _gt2 = Q6_Q_vcmp_gt_VsfVsf(_vp, (Vv)); \
-        HVX_VectorPred _qasc = Q6_Q_or_QQ(Q6_Q_and_QQ(_ml, _gt1), Q6_Q_and_QQ(_gt2, _mr)); \
-        HVX_VectorPred _qsw  = Q6_Q_or_QQ(Q6_Q_and_QQ((dir_mask), _qasc), Q6_Q_and_QQ(Q6_Q_not_Q(dir_mask), Q6_Q_not_Q(_qasc))); \
+    #define BITONIC_CAS_32_UNIFORM(Vv, Iv, rot_l, ml, is_asc) do { \
+        const int _rot_r = 128 - (rot_l); \
+        HVX_Vector _vp = ((rot_l) == 64) ? Q6_V_vror_VR((Vv), 64) : Q6_V_vmux_QVV((ml), Q6_V_vror_VR((Vv), (rot_l)), Q6_V_vror_VR((Vv), _rot_r)); \
+        HVX_Vector _ip = ((rot_l) == 64) ? Q6_V_vror_VR((Iv), 64) : Q6_V_vmux_QVV((ml), Q6_V_vror_VR((Iv), (rot_l)), Q6_V_vror_VR((Iv), _rot_r)); \
+        HVX_VectorPred _gt1  = Q6_Q_vcmp_gt_VsfVsf((Vv), _vp); \
+        HVX_VectorPred _gt2  = Q6_Q_vcmp_gt_VsfVsf(_vp, (Vv)); \
+        HVX_VectorPred _qasc = Q6_Q_or_QQ(Q6_Q_and_QQ((ml), _gt1), Q6_Q_and_QQn(_gt2, (ml))); \
+        HVX_VectorPred _qsw  = (is_asc) ? _qasc : Q6_Q_not_Q(_qasc); \
         (Vv) = Q6_V_vmux_QVV(_qsw, _vp, (Vv)); \
         (Iv) = Q6_V_vmux_QVV(_qsw, _ip, (Iv)); \
     } while (0)
@@ -580,30 +532,37 @@ static void bitonic_sort_256_hvx(uint8_t * values, uint8_t * indices, bool asc_o
                     if ((v1 & v_dist) == 0) {
                         const int v2 = v1 + v_dist;
                         const bool asc = (s < 8) ? ((((v1 * 32) >> s) & 1) == 0) : asc_order;
-                        vec_cas(&V[v1], &I[v1], &V[v2], &I[v2], asc);
+                        HVX_Vector va = V[v1], ia = I[v1];
+                        HVX_Vector vb = V[v2], ib = I[v2];
+                        vec_cas(&va, &ia, &vb, &ib, asc);
+                        V[v1] = va; I[v1] = ia;
+                        V[v2] = vb; I[v2] = ib;
                     }
                 }
-            } else if (s < 5) {
-                const HVX_VectorPred dir_mask = mleft[s];
-                for (int v = 0; v < 8; v++) {
-                    BITONIC_CAS_32_FAST(V[v], I[v], stage_d, dir_mask);
-                }
             } else {
-                for (int v = 0; v < 8; v++) {
-                    const bool asc = (s < 8) ? ((((v * 32) >> s) & 1) == 0) : asc_order;
-                    const HVX_VectorPred dir_mask = asc ? pred_all_1s : pred_all_0s;
-                    BITONIC_CAS_32_FAST(V[v], I[v], stage_d, dir_mask);
+                const int rot_l = 4 << stage_d;
+                const HVX_VectorPred ml = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << stage_d)), zero_vec);
+                if (s < 5) {
+                    const HVX_VectorPred dir_mask = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(idx_vec, Q6_V_vsplat_R(1 << s)), zero_vec);
+                    for (int v = 0; v < 8; v++) {
+                        HVX_Vector va = V[v], ia = I[v];
+                        BITONIC_CAS_32_STAGE(va, ia, rot_l, ml, dir_mask);
+                        V[v] = va; I[v] = ia;
+                    }
+                } else {
+                    for (int v = 0; v < 8; v++) {
+                        const bool asc = (s < 8) ? ((((v * 32) >> s) & 1) == 0) : asc_order;
+                        HVX_Vector va = V[v], ia = I[v];
+                        BITONIC_CAS_32_UNIFORM(va, ia, rot_l, ml, asc);
+                        V[v] = va; I[v] = ia;
+                    }
                 }
             }
         }
     }
 
-    #undef BITONIC_CAS_32_FAST
-
-    for (int v = 0; v < 8; v++) {
-        *(HVX_Vector *)(values + v * 128)  = V[v];
-        *(HVX_Vector *)(indices + v * 128) = I[v];
-    }
+    #undef BITONIC_CAS_32_STAGE
+    #undef BITONIC_CAS_32_UNIFORM
 }
 
 static inline HVX_Vector hvx_vmax_uw(HVX_Vector a, HVX_Vector b) {
@@ -2051,17 +2010,14 @@ static void htp_topk_256_batch_job(const htp_thread_t * th, unsigned int n, unsi
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) r1);
 }
 
-__attribute__((always_inline))
 static inline void sort256_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
     bitonic_sort_256_hvx(values, indices, order == GGML_SORT_ORDER_ASC);
 }
 
-__attribute__((always_inline))
 static inline void sort512_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
     bitonic_sort_generic_hvx(values, indices, 16, order == GGML_SORT_ORDER_ASC);
 }
 
-__attribute__((always_inline))
 static inline void sort1024_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_order order) {
     bitonic_sort_generic_hvx(values, indices, 32, order == GGML_SORT_ORDER_ASC);
 }
