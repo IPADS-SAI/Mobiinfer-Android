@@ -391,6 +391,31 @@ inline void merge_prev_chunk_hot_scores(
     }
 }
 
+// Decide whether prefill Wave-1 prefetch planning should inspect Decode's
+// resident slot map to separate zero-UFS-cost RAM hits from UFS-miss candidates
+// before applying `pf_cap`.
+//
+// Previously this gated strictly on `dec_warmed_once`, which is only set by
+// `warm_from_prefill()` or `commit_cold_jobs_once()` when empty Decode slots are
+// filled during prefill. If a prior Decode turn (`tg128`) already filled 100%
+// of Decode's backed cache slots, `cold_dec_fills` is empty (`filled == 0`) so
+// `dec_warmed_once` remained `false` across every chunk of a subsequent long
+// prefill — dumping ~92 zero-copy RAM hits/layer into `ufs_cands` and starving
+// genuine UFS misses out of `pf_cap` (-13% to -14% pp4096/pp8192).
+//
+// Under `pf_shared_routes_active` or any disjoint managed Decode cache, probing
+// `resolve_prefill_dec_ram_hit_slot()` over `n_expert` entries costs <0.5 us/layer
+// (returning 0 hits cleanly on a cold cache) while immediately exempting live
+// Decode residents from `pf_cap` starting on Chunk 1 Layer 1.
+inline bool should_exempt_dec_ram_hits_from_pf_cap(
+        bool dec_ram_hit_eligible,
+        bool dec_warmed_once,
+        bool pf_shared_routes_active,
+        bool disjoint_managed) noexcept {
+    return dec_ram_hit_eligible &&
+           (dec_warmed_once || pf_shared_routes_active || disjoint_managed);
+}
+
 struct chunk_io_telemetry {
     uint64_t batches    = 0;
     uint64_t runs       = 0;

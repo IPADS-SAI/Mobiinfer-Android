@@ -4224,17 +4224,33 @@ std::vector<int32_t> build_tail_prefill_pf_request(
     bool check_ram_hit = false;
     if (target >= 0 && target < (int) self.layers.size()) {
         const auto & tgt = self.layers[(size_t) target];
-        check_ram_hit = self.prefill_dec_ram_hit_eligible(tgt) &&
-                        tgt.dec_warmed_once.load(std::memory_order_acquire);
+        auto probe_ctx = self.make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+        if (self.pf_shared_routes_active) {
+            probe_ctx.hybrid_prefill_reuse = false;
+            probe_ctx.feature_enabled      = true;
+        }
+        const bool eligible = llama_moe::prefill_dec_ram_hit_eligible(probe_ctx);
+        const bool disjoint_managed = (tgt.manager != nullptr) && !tgt.dec_overlaps_prefill;
+        check_ram_hit = llama_moe::prefill_io::should_exempt_dec_ram_hits_from_pf_cap(
+            eligible,
+            tgt.dec_warmed_once.load(std::memory_order_acquire),
+            self.pf_shared_routes_active,
+            disjoint_managed);
     }
     if (check_ram_hit) {
         auto & tgt = self.layers[(size_t) target];
         std::lock_guard<std::mutex> lk(tgt.mutex);
-        const auto ram_hit_ctx = self.make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+        auto ram_hit_ctx = self.make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+        if (self.pf_shared_routes_active) {
+            ram_hit_ctx.hybrid_prefill_reuse = false;
+            ram_hit_ctx.feature_enabled      = true;
+        }
         ram_hits.reserve((size_t) self.n_expert);
         for (int32_t e = 0; e < self.n_expert; ++e) {
             if (pf_score[(size_t) e] == 0) continue;
-            const bool is_hit = llama_moe::resolve_prefill_dec_ram_hit_slot(
+            const bool excl_ok = !ram_hit_ctx.hybrid_prefill_reuse ||
+                (e < 512 && tgt.pf_exclusive_resident[(size_t) e].load(std::memory_order_acquire) != 0);
+            const bool is_hit = excl_ok && llama_moe::resolve_prefill_dec_ram_hit_slot(
                 ram_hit_ctx, e, [&](int32_t slot) { return tgt.window_slot_backed(slot); }) >= 0;
             if (is_hit) {
                 ram_hits.push_back(e);
