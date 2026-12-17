@@ -2379,7 +2379,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
     // [诊断] MB_DUMP_INP_EMBD=1 时把输入 embedding 真正建成图输出。
     // 不这么做的话它只是个中间张量，缓冲区会被调度器复用，读出来是别的数据。
     // 默认关闭，不影响任何正常路径。
-    if (llama_model_config::from_env().mb_dump_inp_embd) {
+    if (llama_model_config::mb_dump_inp_embd_from_env()) {
         ggml_set_output(cur);
         ggml_build_forward_expand(gf, cur);
     }

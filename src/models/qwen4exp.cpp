@@ -1312,7 +1312,7 @@ public:
 
         const bool want_block_topk = qsa_can_use_block_topk(
                 mctx, params.ubatch, n_kv, (int64_t) ratio, width_val, n_stream, blk_bias, want_tree_dirty, has_swa,
-                llama_model_config::from_env().qsa_block_topk);
+                llama_model_config::qsa_block_topk_from_env());
         res &= (block_topk == want_block_topk);
 
         if (block_topk) {

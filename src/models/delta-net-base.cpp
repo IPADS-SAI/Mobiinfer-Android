@@ -967,7 +967,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     // logits and the current state do not depend on its kernel choice.
     // Other recurrent archs (QWEN35/QWEN35MOE/QWEN3NEXT) keep the existing
     // combined K>1 op unchanged.
-    const int fused_rs_verify = llama_model_config::from_env().q4_fused_rs_verify;
+    const int fused_rs_verify = q4_fused_rs_verify;
     const bool q4_fused_verify = arch == LLM_ARCH_QWEN4EXP && keep && !tree_verify &&
         n_seq_tokens > 1 && n_seq_tokens < 8 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1 &&
         (fused_rs_verify == 1 || (fused_rs_verify == 2 && mem_size == 1 && n_seqs == 1));

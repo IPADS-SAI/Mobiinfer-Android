@@ -286,6 +286,40 @@ void test_dynamic_reread_and_summary() {
     CHECK(c2.format_summary().empty());
 }
 
+void test_single_var_from_env_helpers() {
+    ScopedEnv g_sel("LLAMA_Q4_DFLASH_SEL_CPU", nullptr);
+    ScopedEnv g_topk("LLAMA_QSA_BLOCK_TOPK", nullptr);
+    ScopedEnv g_rs("LLAMA_Q4_FUSED_RS_VERIFY", nullptr);
+    ScopedEnv g_tokdbg("MB_TOKEN_EMBD_DEBUG", nullptr);
+    ScopedEnv g_dump("MB_DUMP_INP_EMBD", nullptr);
+
+    CHECK(llama_model_config::dflash_sel_cpu_from_env() == false);
+    CHECK(llama_model_config::qsa_block_topk_from_env() == true);
+    CHECK(llama_model_config::q4_fused_rs_verify_from_env() == 0);
+    CHECK(llama_model_config::mb_token_embd_debug_from_env() == false);
+    CHECK(llama_model_config::mb_dump_inp_embd_from_env() == false);
+
+    g_sel.set("1");
+    g_topk.set("0");
+    g_rs.set("2");
+    g_tokdbg.set("");
+    g_dump.set("1");
+
+    CHECK(llama_model_config::dflash_sel_cpu_from_env() == true);
+    CHECK(llama_model_config::qsa_block_topk_from_env() == false);
+    CHECK(llama_model_config::q4_fused_rs_verify_from_env() == 2);
+    CHECK(llama_model_config::mb_token_embd_debug_from_env() == true);
+    CHECK(llama_model_config::mb_dump_inp_embd_from_env() == true);
+
+    g_rs.set("1");
+    g_topk.set("1");
+    CHECK(llama_model_config::q4_fused_rs_verify_from_env() == 1);
+    CHECK(llama_model_config::qsa_block_topk_from_env() == true);
+
+    g_rs.set("9");
+    CHECK(llama_model_config::q4_fused_rs_verify_from_env() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -293,6 +327,7 @@ int main() {
     test_dflash_sync_scope_truth_table();
     test_qwen4_hc_ple_qsa_and_deltanet();
     test_dynamic_reread_and_summary();
+    test_single_var_from_env_helpers();
 
     if (g_failures == 0) {
         std::printf("test-qwen4-model-config: ALL PASSED\n");

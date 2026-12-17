@@ -62,21 +62,75 @@ struct llama_model_config {
         return (qwen4_ple_hoist == 2) || (qwen4_ple_hoist == 1 && ple_rows_total <= 256);
     }
 
+    // ── Single-variable zero-overhead helpers (no std::function, 1 getenv) ───
+    static bool parse_dflash_sel_cpu(const char * v) {
+        return v && *v != '\0' && *v != '0';
+    }
+
+    static bool parse_qsa_block_topk(const char * v) {
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }
+
+    static int parse_q4_fused_rs_verify(const char * v) {
+        if (v && v[0] == '1' && v[1] == '\0') {
+            return 1;
+        }
+        if (v && v[0] == '2' && v[1] == '\0') {
+            return 2;
+        }
+        return 0;
+    }
+
+    static bool parse_mb_token_embd_debug(const char * v) {
+        return v != nullptr;
+    }
+
+    static bool parse_mb_dump_inp_embd(const char * v) {
+        return v && *v != '\0' && *v != '0';
+    }
+
+    static bool dflash_sel_cpu_from_env() {
+        return parse_dflash_sel_cpu(default_lookup("LLAMA_Q4_DFLASH_SEL_CPU"));
+    }
+
+    static bool qsa_block_topk_from_env() {
+        return parse_qsa_block_topk(default_lookup("LLAMA_QSA_BLOCK_TOPK"));
+    }
+
+    static int q4_fused_rs_verify_from_env() {
+        return parse_q4_fused_rs_verify(default_lookup("LLAMA_Q4_FUSED_RS_VERIFY"));
+    }
+
+    static bool mb_token_embd_debug_from_env() {
+        return parse_mb_token_embd_debug(default_lookup("MB_TOKEN_EMBD_DEBUG"));
+    }
+
+    static bool mb_dump_inp_embd_from_env() {
+        return parse_mb_dump_inp_embd(default_lookup("MB_DUMP_INP_EMBD"));
+    }
+
     // ── Loaders ──────────────────────────────────────────────────────────────
     static llama_model_config from_env() {
-        return from_lookup(default_lookup);
+        return from_lookup_impl(default_lookup);
     }
 
     static llama_model_config from_lookup(const lookup_fn & lookup) {
+        if (!lookup) {
+            return from_lookup_impl([](const char *) -> const char * { return nullptr; });
+        }
+        return from_lookup_impl(lookup);
+    }
+
+private:
+    template <typename Lookup>
+    static llama_model_config from_lookup_impl(const Lookup & lookup) {
         llama_model_config cfg;
         auto get = [&](const char * name) -> const char * {
-            return lookup ? lookup(name) : nullptr;
+            return lookup(name);
         };
 
         // DFlash / DSpark / A4
-        if (const char * v = get("LLAMA_Q4_DFLASH_SEL_CPU")) {
-            cfg.dflash_sel_cpu = (*v != '\0' && *v != '0');
-        }
+        cfg.dflash_sel_cpu = parse_dflash_sel_cpu(get("LLAMA_Q4_DFLASH_SEL_CPU"));
         if (const char * v = get("LLAMA_Q4_DFLASH_SYNC_SCOPE")) {
             if (v[0] >= '1' && v[0] <= '6' && v[1] == '\0') {
                 cfg.dflash_sync_scope = v[0] - '0';
@@ -116,9 +170,7 @@ struct llama_model_config {
         if (const char * v = get("LLAMA_QWEN4_PLE_PREFETCH")) {
             cfg.qwen4_ple_prefetch = (*v != '0');
         }
-        if (const char * v = get("LLAMA_QSA_BLOCK_TOPK"); v && *v) {
-            cfg.qsa_block_topk = (v[0] != '0');
-        }
+        cfg.qsa_block_topk = parse_qsa_block_topk(get("LLAMA_QSA_BLOCK_TOPK"));
         if (const char * v = get("LLAMA_QSA_BLK_CACHE")) {
             cfg.qsa_blk_cache = (std::strcmp(v, "0") != 0);
         }
@@ -127,22 +179,16 @@ struct llama_model_config {
         }
 
         // Delta-Net / GDN Speculative Verify
-        if (const char * v = get("LLAMA_Q4_FUSED_RS_VERIFY")) {
-            if (v[0] == '1' && v[1] == '\0') {
-                cfg.q4_fused_rs_verify = 1;
-            } else if (v[0] == '2' && v[1] == '\0') {
-                cfg.q4_fused_rs_verify = 2;
-            }
-        }
+        cfg.q4_fused_rs_verify = parse_q4_fused_rs_verify(get("LLAMA_Q4_FUSED_RS_VERIFY"));
 
         // Model & Graph Diagnostics
-        cfg.mb_token_embd_debug = (get("MB_TOKEN_EMBD_DEBUG") != nullptr);
-        if (const char * v = get("MB_DUMP_INP_EMBD")) {
-            cfg.mb_dump_inp_embd = (*v != '\0' && *v != '0');
-        }
+        cfg.mb_token_embd_debug = parse_mb_token_embd_debug(get("MB_TOKEN_EMBD_DEBUG"));
+        cfg.mb_dump_inp_embd    = parse_mb_dump_inp_embd(get("MB_DUMP_INP_EMBD"));
 
         return cfg;
     }
+
+public:
 
     // Concise deterministic summary of non-default overrides (empty at defaults).
     std::string format_summary() const {

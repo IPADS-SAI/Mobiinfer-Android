@@ -1861,7 +1861,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     if (tn.tensor == LLM_TENSOR_DFLASH_SHORTLIST_IDS && dspark_markov_w1 == nullptr) {
         buft_list_out = &pimpl->cpu_buft_list;
     } else if (tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_PREV || tn.tensor == LLM_TENSOR_DFLASH_SELECTOR_NEXT) {
-        if (llama_model_config::from_env().dflash_sel_cpu) {
+        if (llama_model_config::dflash_sel_cpu_from_env()) {
             buft_list_out = &pimpl->cpu_buft_list;
         }
     }
@@ -2852,7 +2852,7 @@ int32_t llama_model_token_embd(
                         __func__, n_embd_inp, n_embd);
         return -1;
     }
-    const bool token_embd_debug = llama_model_config::from_env().mb_token_embd_debug;
+    const bool token_embd_debug = llama_model_config::mb_token_embd_debug_from_env();
     if (token_embd_debug) {
         LLAMA_LOG_INFO("%s: type=%s ne=[%lld,%lld] nb=[%zu,%zu]\n", __func__,
                        ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
