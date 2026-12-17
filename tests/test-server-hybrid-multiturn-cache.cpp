@@ -624,6 +624,97 @@ int main() {
                         r2.n_prompt_tokens_cache);
             srv.stop();
         }
+
+        // ── Scenario 7: 1-token edit invalidates stale cur.pos_max == pos_next ─
+        {
+            // Sub-case 7A: P = 1 single-token prompt edit ([A0] -> [B0] -> [B0, C1, D2])
+            {
+                const llama_tokens p_a = { 7 };
+                const llama_tokens p_b = { 23 };
+                const llama_tokens p_bcd = { 23, 41, 59, 83, 107, 113 };
+
+                server_harness ref_srv;
+                REQUIRE(ref_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "0",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 7A ref server start failed");
+                const auto ref_bcd = run_completion(ref_srv.ctx, p_bcd, kPredict, false).tokens;
+                sync_server_idle(ref_srv.ctx);
+                ref_srv.stop();
+
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "1",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 7A server start failed");
+
+                (void) run_completion(srv.ctx, p_a, kThinkGen, true);
+                sync_server_idle(srv.ctx);
+                (void) run_completion(srv.ctx, p_b, kThinkGen, true);
+                sync_server_idle(srv.ctx);
+                const auto r3 = run_completion(srv.ctx, p_bcd, kPredict, true);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(r3.n_prompt_tokens_cache == 1,
+                          "Scenario 7A expected cache hit on [B0]=1, got " + std::to_string(r3.n_prompt_tokens_cache));
+                CHECK_MSG(r3.tokens == ref_bcd, "Scenario 7A stale pos_max==0 checkpoint corrupted GDN state!");
+                srv.stop();
+            }
+
+            // Sub-case 7B: n_ctx_checkpoints = 2, P = n_before_user + 1
+            // ([sys, A_K] -> [sys, B_K] -> [sys, B_K, ...])
+            {
+                llama_tokens p_sys_a = sys_toks;
+                p_sys_a.push_back(11);
+                llama_tokens p_sys_b = sys_toks;
+                p_sys_b.push_back(29);
+                llama_tokens p_sys_b_ext = p_sys_b;
+                const auto ext_tail = make_prompt(24, 151);
+                p_sys_b_ext.insert(p_sys_b_ext.end(), ext_tail.begin(), ext_tail.end());
+
+                server_harness ref_srv;
+                REQUIRE(ref_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "0",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 7B ref server start failed");
+                const auto ref_b_ext = run_completion(ref_srv.ctx, p_sys_b_ext, kPredict, false).tokens;
+                sync_server_idle(ref_srv.ctx);
+                ref_srv.stop();
+
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "2", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 7B server start failed");
+
+                const int32_t k_sys = (int32_t) sys_toks.size();
+                (void) run_completion(srv.ctx, p_sys_a, kThinkGen, true, /*n_before_user=*/k_sys);
+                sync_server_idle(srv.ctx);
+                const auto r2 = run_completion(srv.ctx, p_sys_b, kThinkGen, true, /*n_before_user=*/k_sys);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(r2.n_prompt_tokens_cache == k_sys,
+                          "Scenario 7B Turn 2 expected hit at n_before_user=16, got " + std::to_string(r2.n_prompt_tokens_cache));
+
+                const auto r3 = run_completion(srv.ctx, p_sys_b_ext, kPredict, true, /*n_before_user=*/k_sys + 1);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(r3.n_prompt_tokens_cache == (int32_t) p_sys_b.size(),
+                          "Scenario 7B Turn 3 expected hit at [sys, B_K]=17, got " + std::to_string(r3.n_prompt_tokens_cache));
+                CHECK_MSG(r3.tokens == ref_b_ext, "Scenario 7B stale cur.pos_max==pos_next checkpoint corrupted GDN state!");
+                srv.stop();
+            }
+            std::printf("[Scenario 7] PASS: 1-token edit (P=1 and P=n_before_user+1) erases stale cur.pos_max==pos_next checkpoint (bit-exact)\n");
+        }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;

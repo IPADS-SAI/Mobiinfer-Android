@@ -793,7 +793,7 @@ private:
             llama_pos                        pos_min_thold,
             bool                             allow_exact_tail) const {
         if (allow_exact_tail && n_swa == 0) {
-            return (cur.pos_min <= pos_min_thold && cur.pos_max < pos_next) || cur.pos_min == 0;
+            return cur.pos_min <= pos_min_thold && cur.pos_max < pos_next;
         }
         return cur.pos_min < pos_min_thold || cur.pos_min == 0;
     }
@@ -807,17 +807,19 @@ private:
         if (raw_lcp == 0 || slot.prompt.tokens.empty()) {
             return 0u;
         }
+
+        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return 0u;
+        }
+
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0) {
             return raw_lcp;
         }
 
         const llama_pos pos_next      = slot.prompt.tokens.pos_next(raw_lcp);
         const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - n_swa - 1);
-        const llama_pos pos_min       = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
         const llama_pos pos_max       = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-        if (pos_min < 0) {
-            return 0u;
-        }
 
         const bool exact_recr_tail =
             n_swa == 0 &&
@@ -4044,10 +4046,11 @@ private:
                             }
 
                             {
-                                // erase any checkpoints with pos_max > pos_next
+                                // erase any checkpoints whose span reaches or exceeds pos_next
+                                // (tokens at >= pos_next are removed/replaced, so pos_max == pos_next is stale)
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
-                                    if (cur.pos_max > pos_next) {
+                                    if (cur.pos_max >= pos_next) {
                                         SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
