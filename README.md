@@ -22,10 +22,7 @@
 
 ## 最新动态
 
-- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：
-  - **Qwen4-35B-A3B 实测性能全面跃升（`O_DIRECT=1`）**：骁龙 8 Elite Gen 6（Hexagon v85）`Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**（`pp4096`）、`Q3_K Compact` Prefill **606.0 tok/s** / 交互投机 **58.1 tok/s**、`Q4_0` Prefill **417.7 tok/s** / 交互投机 **43.3 tok/s**，128K `Q8_0` KV `pp8192 = 626.2 tok/s` / `pp16384 = 570.6 tok/s`；骁龙 8 Elite Gen 5（Hexagon v81）`Q2_K` 交互投机最高 **76.7 tok/s**（`pp4096 = 509.3 tok/s`）、`Q3_K` 交互投机 **52.6 tok/s**、`Q4_0` 交互投机 **38.6 tok/s**，128K `Q8_0` KV `pp8192 = 511.5 tok/s`（剩余 9.0 GiB 内存）
-  - **2.5 GiB 磁盘 KV 快照与多轮加速**：长上下文会话恢复提速 **3.5×–10.5×**；多轮对话剥离 `<think>` 后保持 **100% 前缀缓存复用**
-  - **本地 API 与 App 体验全面加固**：修复本地 API 开启思考模式流式请求崩溃并新增服务端思考模式开关；新增已停用旧模型（如 `Q4_K`）可见/空间回收与残留模型目录一键清理；支持系统语言自动识别（中/英）、全球多镜像并发测速 OTA 自动回退、一键导出 Markdown 对话与脱敏诊断报告
+- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：骁龙 8 Elite Gen 6 `Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**、骁龙 8 Elite Gen 5 `Q2_K` Decode最高 **76.7 tok/s**、`Q3_K` 交互投机 **52.6 tok/s**、`Q4_0` 交互投机 **38.6 tok/s**
 - [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速**：**Q2_K 量化版本 Decode 速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
 - [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：Qwen4-35B-A3B（Q2_K）成为默认主线模型，骁龙 8 Elite Gen5 解码达 34.1 tok/s、长上下文 Prefill 达 253–509 tok/s；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
