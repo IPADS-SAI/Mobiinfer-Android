@@ -14,9 +14,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -25,6 +25,9 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Downloads an update APK from the mirror list in update.json and installs it
@@ -152,20 +155,19 @@ object ApkUpdater {
 
         val results = ConcurrentHashMap<String, MirrorProbeResult>()
         withTimeoutOrNull(budgetMs) {
-            coroutineScope {
-                normalized.map { url ->
-                    async {
-                        val outcome = try {
-                            probe(url)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            MirrorProbeResult(url = url, reachable = false)
-                        }
-                        results[url] = outcome
+            normalized.map { url ->
+                async {
+                    val outcome = try {
+                        probe(url)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        MirrorProbeResult(url = url, reachable = false)
                     }
-                }.awaitAll()
-            }
+                    results[url] = outcome
+                }
+            }.awaitAll()
         }
         currentCoroutineContext().ensureActive()
         return ApkMirrorSelector.rankMirrorsByProbe(normalized, results)
@@ -194,7 +196,7 @@ object ApkUpdater {
                 setRequestProperty("Accept", "application/octet-stream")
             }
             try {
-                val code = conn.responseCode
+                val code = awaitResponseCode(conn)
                 if (ApkMirrorSelector.isRedirectStatus(code)) {
                     val location = conn.getHeaderField("Location")
                     val next = ApkMirrorSelector.resolveSafeRedirect(current, location, hop)
@@ -213,11 +215,42 @@ object ApkUpdater {
                     httpStatus = code,
                 )
             } finally {
-                conn.disconnect()
+                runCatching { conn.disconnect() }
             }
         }
         return MirrorProbeResult(url = startUrl, reachable = false)
     }
+
+    /**
+     * Reads [HttpURLConnection.getResponseCode] in a cancellation-responsive
+     * manner: on coroutine timeout or caller cancellation, immediately schedules
+     * [HttpURLConnection.disconnect] on [Dispatchers.IO] (never on the main
+     * thread) and aborts without waiting for a stalled socket/DNS call.
+     */
+    internal suspend fun awaitResponseCode(conn: HttpURLConnection): Int =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                    runCatching { conn.disconnect() }
+                }
+            }
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                try {
+                    val code = conn.responseCode
+                    if (cont.isActive) {
+                        cont.resume(code)
+                    } else {
+                        runCatching { conn.disconnect() }
+                    }
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(t)
+                    } else {
+                        runCatching { conn.disconnect() }
+                    }
+                }
+            }
+        }
 
     private fun openHttpsFollowingSafeRedirects(startUrl: String): HttpURLConnection? {
         var current = startUrl

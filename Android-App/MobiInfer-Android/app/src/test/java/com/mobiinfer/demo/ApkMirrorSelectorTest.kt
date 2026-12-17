@@ -2,9 +2,12 @@ package com.mobiinfer.demo
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,6 +15,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ApkMirrorSelectorTest {
 
@@ -301,5 +309,99 @@ class ApkMirrorSelectorTest {
         } catch (_: CancellationException) {
             // Expected: outer cancellation is never swallowed.
         }
+    }
+
+    @Test
+    fun probeAndRankMirrorsAbortsCancellableResourcePromptlyOnBudgetExpiryAndOuterCancel() = runBlocking {
+        val fastMirror = "https://github.com/example/repo/releases/download/v0.5.7/app.apk"
+        val hungMirror = "https://gitcode.com/example/repo/releases/download/v0.5.7/app.apk"
+
+        // 1. Budget expiry triggers invokeOnCancellation hook promptly and unblocks the probe.
+        val budgetDisconnected = AtomicBoolean(false)
+        val budgetStartMs = System.nanoTime() / 1_000_000L
+        val ranked = withContext(Dispatchers.IO) {
+            ApkUpdater.probeAndRankMirrors(
+                mirrors = listOf(hungMirror, fastMirror),
+                budgetMs = 200L,
+                probe = { url ->
+                    if (url == fastMirror) {
+                        MirrorProbeResult(url = url, reachable = true, rttMs = 40L, httpStatus = 200)
+                    } else {
+                        suspendCancellableCoroutine { cont ->
+                            cont.invokeOnCancellation {
+                                budgetDisconnected.set(true)
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        val budgetElapsedMs = System.nanoTime() / 1_000_000L - budgetStartMs
+        assertTrue("Expected invokeOnCancellation to fire on budget expiry", budgetDisconnected.get())
+        assertTrue("Expected prompt unblock (<2000ms), took ${budgetElapsedMs}ms", budgetElapsedMs < 2_000L)
+        assertEquals(listOf(fastMirror, hungMirror), ranked)
+
+        // 2. Outer job cancellation also fires invokeOnCancellation promptly and propagates.
+        val outerDisconnected = AtomicBoolean(false)
+        val entered = CompletableDeferred<Unit>()
+        val outerStartMs = System.nanoTime() / 1_000_000L
+        val job = async(Dispatchers.IO) {
+            ApkUpdater.probeAndRankMirrors(
+                mirrors = listOf(hungMirror, fastMirror),
+                budgetMs = 5_000L,
+                probe = {
+                    suspendCancellableCoroutine { cont ->
+                        cont.invokeOnCancellation {
+                            outerDisconnected.set(true)
+                        }
+                        entered.complete(Unit)
+                    }
+                },
+            )
+        }
+        entered.await()
+        job.cancel(CancellationException("user cancelled"))
+        try {
+            job.await()
+            fail("Expected CancellationException to propagate")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        val outerElapsedMs = System.nanoTime() / 1_000_000L - outerStartMs
+        assertTrue("Expected invokeOnCancellation to fire on outer cancel", outerDisconnected.get())
+        assertTrue("Expected prompt outer cancel (<2000ms), took ${outerElapsedMs}ms", outerElapsedMs < 2_000L)
+
+        // 3. Production awaitResponseCode() disconnects a stalled HttpURLConnection promptly on timeout.
+        val connDisconnected = CountDownLatch(1)
+        val stalledConn = object : HttpURLConnection(URL(hungMirror)) {
+            override fun connect() {}
+            override fun disconnect() {
+                connDisconnected.countDown()
+            }
+            override fun usingProxy(): Boolean = false
+            override fun getResponseCode(): Int {
+                connDisconnected.await(5, TimeUnit.SECONDS)
+                throw IOException("disconnected")
+            }
+        }
+        val connStartMs = System.nanoTime() / 1_000_000L
+        val rankedWithConn = withContext(Dispatchers.IO) {
+            ApkUpdater.probeAndRankMirrors(
+                mirrors = listOf(hungMirror, fastMirror),
+                budgetMs = 200L,
+                probe = { url ->
+                    if (url == fastMirror) {
+                        MirrorProbeResult(url = url, reachable = true, rttMs = 30L, httpStatus = 200)
+                    } else {
+                        val code = ApkUpdater.awaitResponseCode(stalledConn)
+                        MirrorProbeResult(url = url, reachable = code == 200, rttMs = 5_000L, httpStatus = code)
+                    }
+                },
+            )
+        }
+        val connElapsedMs = System.nanoTime() / 1_000_000L - connStartMs
+        assertTrue("Expected HttpURLConnection.disconnect() on budget expiry", connDisconnected.await(2, TimeUnit.SECONDS))
+        assertTrue("Expected prompt unblock (<2000ms), took ${connElapsedMs}ms", connElapsedMs < 2_000L)
+        assertEquals(listOf(fastMirror, hungMirror), rankedWithConn)
     }
 }

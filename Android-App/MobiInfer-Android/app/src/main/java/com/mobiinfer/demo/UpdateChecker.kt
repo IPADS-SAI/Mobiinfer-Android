@@ -132,7 +132,14 @@ object UpdateChecker {
         for (url in validatedUrls) {
             currentCoroutineContext().ensureActive()
             val etagKey = etagPrefKey(url)
-            val savedEtag = prefs.getString(etagKey, null)?.takeIf { it.isNotBlank() }
+            // Skip If-None-Match on manual force checks so a user who previously
+            // dismissed an available update ("Later") is not falsely told "Up to date"
+            // by a cached 304 Not Modified response.
+            val savedEtag = if (force) {
+                null
+            } else {
+                prefs.getString(etagKey, null)?.takeIf { it.isNotBlank() }
+            }
             val result = try {
                 fetcher(url, savedEtag)
             } catch (e: CancellationException) {

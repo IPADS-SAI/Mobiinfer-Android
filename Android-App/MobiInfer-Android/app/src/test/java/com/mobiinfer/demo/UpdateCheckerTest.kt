@@ -143,8 +143,8 @@ class UpdateCheckerTest {
         val seenRequests = mutableListOf<Pair<String, String?>>()
         val result = UpdateChecker.checkWithCandidates(
             prefs = prefs,
-            nowMs = 1_000_000L,
-            force = true,
+            nowMs = UpdateChecker.CHECK_INTERVAL_MS + 1_000L,
+            force = false,
             installedVersionCode = 24L,
             candidateUrls = listOf(primaryUrl, globalUrl),
             fetcher = { url, etag ->
@@ -180,10 +180,11 @@ class UpdateCheckerTest {
         prefs.edit().putString(UpdateChecker.etagPrefKey(globalUrl), "\"gh-etag\"").apply()
 
         val seenUrls = mutableListOf<String>()
+        val now = UpdateChecker.CHECK_INTERVAL_MS + 2_000L
         val result = UpdateChecker.checkWithCandidates(
             prefs = prefs,
-            nowMs = 2_000_000L,
-            force = true,
+            nowMs = now,
+            force = false,
             installedVersionCode = 25L,
             candidateUrls = listOf(globalUrl, primaryUrl),
             fetcher = { url, etag ->
@@ -197,7 +198,34 @@ class UpdateCheckerTest {
 
         assertEquals(UpdateCheck.UpToDate, result)
         assertEquals(listOf(globalUrl), seenUrls)
-        assertEquals(2_000_000L, prefs.getLong("lastCheck", 0L))
+        assertEquals(now, prefs.getLong("lastCheck", 0L))
+    }
+
+    @Test
+    fun manualForceCheckBypassesIfNoneMatchSoDismissedUpdateIsReoffered() = runBlocking {
+        val prefs = FakeSharedPreferences()
+        prefs.edit()
+            .putLong("lastCheck", 5_000_000L)
+            .putString(UpdateChecker.etagPrefKey(globalUrl), "\"cached-etag\"")
+            .apply()
+
+        val seenEtags = mutableListOf<String?>()
+        val result = UpdateChecker.checkWithCandidates(
+            prefs = prefs,
+            nowMs = 5_001_000L,
+            force = true,
+            installedVersionCode = 24L,
+            candidateUrls = listOf(globalUrl, primaryUrl),
+            fetcher = { _, etag ->
+                seenEtags += etag
+                UpdateChecker.ManifestFetchResult.Ok("valid-json", "\"cached-etag\"")
+            },
+            parser = { sampleInfo },
+            logger = {},
+        )
+
+        assertEquals(UpdateCheck.Available(sampleInfo), result)
+        assertEquals(listOf<String?>(null), seenEtags)
     }
 
     @Test
