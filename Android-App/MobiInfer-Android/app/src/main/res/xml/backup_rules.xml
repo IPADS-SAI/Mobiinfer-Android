@@ -1,13 +1,14 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android Auto Backup rules for API < 31.
+     Explicitly exclude private SharedPreferences (Local API key/settings),
+     multi-GB model weights, KV snapshots, private chat histories, generated
+     images, and diagnostic logs so neither secrets nor large local artifacts
+     leave the device via cloud backup. -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="models/" />
+    <exclude domain="file" path="kv_snapshots/" />
+    <exclude domain="file" path="conversations/" />
+    <exclude domain="file" path="generated_images/" />
+    <exclude domain="file" path="pipeline.log" />
 </full-backup-content>
