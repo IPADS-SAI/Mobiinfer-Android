@@ -91,6 +91,7 @@ public:
             std::shared_ptr<llama_kv_snapshot_store> store,
             std::shared_ptr<std::atomic<bool>>       enabled_flag,
             uint32_t                                 min_tokens = 4096);
+    void invalidateKvSnapPreload();
     bool start();
     // Starts the OpenAI-compatible HTTP server sharing the loaded server_context.
     // Defaults to loopback-only (127.0.0.1); bind_host is strictly restricted to

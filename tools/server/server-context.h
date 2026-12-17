@@ -103,6 +103,11 @@ struct server_context {
     // must be set before load_model() is called
     void on_sleeping_changed(std::function<void(bool)> callback);
 
+    // Per-instance decode-owner MoE pressure callback, consumed on the worker
+    // thread at the top of update_slots(). Pass nullptr to unregister.
+    using moe_pressure_owner_cb_t = void (*)(llama_context * ctx);
+    void set_moe_pressure_owner_cb(moe_pressure_owner_cb_t cb);
+
     // Configure disk-backed LRU session KV snapshot persistence for long prompts.
     void configure_kv_snapshot_store(
             const std::string & snapshot_dir,

@@ -25,7 +25,6 @@ inline constexpr PropEnvMapping kJniInitDirectPropBridges[] = {
     { "debug.mobiinfer.q4_fused_rs_verify",      "LLAMA_Q4_FUSED_RS_VERIFY" },
     { "debug.mobiinfer.q4_hc_group_norm",        "LLAMA_Q4_HC_GROUP_NORM" },
     { "debug.mobiinfer.q4_fa_fixed_bc",          "LLAMA_Q4_FA_FIXED_BC" },
-    { "debug.mobiinfer.q4_dflash_sync_scope",    "LLAMA_Q4_DFLASH_SYNC_SCOPE" },
     { "debug.mobiinfer.q4_verify_slot",          "LLAMA_MOE_VERIFY_SLOT" },
     { "debug.mobiinfer.q4_dsp_boundary",         "LLAMA_Q4_DSP_BOUNDARY" },
     { "debug.mobiinfer.q4_boundary_op_mask",     "LLAMA_Q4_BOUNDARY_OP_MASK" },
@@ -226,15 +225,20 @@ inline RuntimeKvPagedConfig parse_runtime_kv_paged_json(const nlohmann::json & c
 
 inline constexpr size_t kMaxRuntimeJsonBytes = 256 * 1024; // 256 KiB
 
-inline RuntimeKvPagedConfig load_runtime_kv_paged_config(
+// Reads and parses `<model_dir>/runtime.json` with a strict 256 KiB cap and
+// exception containment. Returns true if the file existed and parsed as a JSON
+// object (stored in `out_json`). Returns false when absent (leaving `out_error`
+// untouched) or when oversized/malformed/non-object (populating `out_error`).
+inline bool load_runtime_json_file(
         const std::string & model_dir,
+        nlohmann::json & out_json,
         std::string * out_error = nullptr) {
     if (model_dir.empty()) {
-        return {};
+        return false;
     }
     std::ifstream cfg_file(model_dir + "/runtime.json", std::ios::binary);
     if (!cfg_file) {
-        return {};
+        return false;
     }
     std::string content;
     content.reserve(4096);
@@ -245,7 +249,7 @@ inline RuntimeKvPagedConfig load_runtime_kv_paged_config(
             if (out_error) {
                 *out_error = "runtime.json exceeds 256 KiB size cap";
             }
-            return {};
+            return false;
         }
         content.append(buf, got);
         if (!cfg_file) {
@@ -253,14 +257,31 @@ inline RuntimeKvPagedConfig load_runtime_kv_paged_config(
         }
     }
     try {
-        const auto cfg = nlohmann::json::parse(content);
-        return parse_runtime_kv_paged_json(cfg);
+        auto parsed = nlohmann::json::parse(content);
+        if (!parsed.is_object()) {
+            if (out_error) {
+                *out_error = "runtime.json root is not a JSON object";
+            }
+            return false;
+        }
+        out_json = std::move(parsed);
+        return true;
     } catch (const std::exception & e) {
         if (out_error) {
             *out_error = e.what();
         }
+        return false;
+    }
+}
+
+inline RuntimeKvPagedConfig load_runtime_kv_paged_config(
+        const std::string & model_dir,
+        std::string * out_error = nullptr) {
+    nlohmann::json cfg;
+    if (!load_runtime_json_file(model_dir, cfg, out_error)) {
         return {};
     }
+    return parse_runtime_kv_paged_json(cfg);
 }
 
 inline KvPagedPolicy resolve_runtime_kv_paged_policy(
