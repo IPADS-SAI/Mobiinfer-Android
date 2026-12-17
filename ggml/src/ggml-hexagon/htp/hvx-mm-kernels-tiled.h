@@ -304,6 +304,101 @@ static void quantize_row_f32_q8_1_tiled(float * restrict x, uint8_t * restrict y
     }
 }
 
+static inline HVX_Vector hvx_pack4_f16_blocks(HVX_Vector v01_hf, HVX_Vector v23_hf) {
+    // v01_hf holds block 0 fp16 in halfwords [0..31] and block 1 in [32..63]; same for v23_hf (blocks 2,3).
+    // Returns bytes [0..7] = {b0, b1, b2, b3} in four consecutive uint16_t slots.
+    const HVX_Vector p01 = Q6_Vh_vshuffe_VhVh(Q6_V_vror_VR(v01_hf, 64), v01_hf);
+    const HVX_Vector p23 = Q6_Vh_vshuffe_VhVh(Q6_V_vror_VR(v23_hf, 64), v23_hf);
+    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(4), p01, Q6_V_vror_VR(p23, 124));
+}
+
+// Compact 128-k (4 x 32-k) Q8_0/Q8_1 activation quantizer writing struct htp_q8_compact_b128 (256 B).
+// Bit-exact with quantize_block_f32_q8_0_tiled (q, d_f16) and quantize_block_f32_q8_1_tiled (q, d_f16, s_f16),
+// plus precomputed 16-k half-sums (sum_lo16, sum_hi16 for Q6_K) and 8*sum32 (sum_x8 for Q4_0).
+// Writes just two aligned 128B HVX vectors (vs 36-40 replicated vectors = 4608-5120 B).
+static inline void quantize_block_f32_q8_compact_tiled(float * restrict x, uint8_t * restrict y_block) {
+    assert((unsigned long) x % 128 == 0);
+    assert((unsigned long) y_block % 128 == 0);
+
+    const HVX_Vector * restrict vx = (const HVX_Vector *) x;
+    const HVX_Vector zero          = Q6_V_vzero();
+    const HVX_Vector inv127_hf     = Q6_Vh_vsplat_R(0x2008); // 1.0 / 127.0
+
+    const HVX_Vector vmax0_sf = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[0]));
+    const HVX_Vector vmax1_sf = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[1]));
+    const HVX_Vector vmax2_sf = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[2]));
+    const HVX_Vector vmax3_sf = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[3]));
+
+    const HVX_Vector vmax01_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+        Q6_Vqf32_vsub_VsfVsf(vmax1_sf, zero), Q6_Vqf32_vsub_VsfVsf(vmax0_sf, zero))));
+    HVX_Vector vx01_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+        Q6_Vqf32_vsub_VsfVsf(vx[1], zero), Q6_Vqf32_vsub_VsfVsf(vx[0], zero))));
+    const HVX_Vector vd01_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vmax01_hf, inv127_hf));
+    vx01_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx01_hf, hvx_vec_inverse_f16(vd01_hf)));
+
+    const HVX_Vector vmax23_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+        Q6_Vqf32_vsub_VsfVsf(vmax3_sf, zero), Q6_Vqf32_vsub_VsfVsf(vmax2_sf, zero))));
+    HVX_Vector vx23_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+        Q6_Vqf32_vsub_VsfVsf(vx[3], zero), Q6_Vqf32_vsub_VsfVsf(vx[2], zero))));
+    const HVX_Vector vd23_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vmax23_hf, inv127_hf));
+    vx23_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx23_hf, hvx_vec_inverse_f16(vd23_hf)));
+
+    const HVX_Vector vx_i8 = Q6_Vb_vpack_VhVh_sat(hvx_vec_i16_from_hf_rnd_sat(vx23_hf),
+                                                  hvx_vec_i16_from_hf_rnd_sat(vx01_hf));
+
+    struct htp_q8_compact_b128 * restrict dst = (struct htp_q8_compact_b128 *) y_block;
+    hvx_vmem(dst->q) = vx_i8;
+
+    const HVX_Vector ones = Q6_Vb_vsplat_R(1);
+    HVX_Vector v_s16 = Q6_Vw_vrmpy_VbVb(vx_i8, ones);
+    v_s16 = Q6_Vw_vadd_VwVw(v_s16, Q6_V_vror_VR(v_s16, 4));
+    v_s16 = Q6_Vw_vadd_VwVw(v_s16, Q6_V_vror_VR(v_s16, 8));
+    // v_s16 words 0,8,16,24 = sum_lo16[0..3]; words 4,12,20,28 = sum_hi16[0..3]
+    const HVX_Vector v_s32 = Q6_Vw_vadd_VwVw(v_s16, Q6_V_vror_VR(v_s16, 16));
+
+    const HVX_Vector v_inv127  = hvx_vec_splat_f32(1.0f / 127.0f);
+    const HVX_Vector v_s32_sf  = Q6_Vsf_equals_Vw(v_s32);
+    const HVX_Vector voff0_sf  = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vmax0_sf, v_inv127), v_s32_sf);
+    const HVX_Vector voff1_sf  = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vmax1_sf, v_inv127), Q6_V_vror_VR(v_s32_sf, 32));
+    const HVX_Vector voff2_sf  = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vmax2_sf, v_inv127), Q6_V_vror_VR(v_s32_sf, 64));
+    const HVX_Vector voff3_sf  = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vmax3_sf, v_inv127), Q6_V_vror_VR(v_s32_sf, 96));
+    const HVX_Vector voff01_hf = hvx_vec_f32_to_f16(voff0_sf, voff1_sf);
+    const HVX_Vector voff23_hf = hvx_vec_f32_to_f16(voff2_sf, voff3_sf);
+
+    const HVX_Vector v_d0123 = hvx_pack4_f16_blocks(vd01_hf, vd23_hf);
+    const HVX_Vector v_s0123 = hvx_pack4_f16_blocks(voff01_hf, voff23_hf);
+    // Interleave {d[b], s[b]} into 4 x uint32_t ds_f16[b] = (s[b] << 16) | d[b] in bytes [0..15].
+    const HVX_Vector v_ds    = Q6_V_lo_W(Q6_W_vshuff_VVR(v_s0123, v_d0123, -2));
+
+    // Extract words 0,4,8,12,16,20,24,28 from v_s16 into {sum_lo16[0..3]} and {sum_hi16[0..3]}
+    const HVX_Vector     t1  = Q6_V_lo_W(Q6_W_vdeal_VVR(v_s16, v_s16, -4));
+    const HVX_Vector     t2  = Q6_V_lo_W(Q6_W_vdeal_VVR(t1, t1, -4));
+    const HVX_VectorPair vp3 = Q6_W_vdeal_VVR(t2, t2, -4);
+    const HVX_Vector v_lo    = Q6_V_lo_W(vp3);
+    const HVX_Vector v_hi    = Q6_V_hi_W(vp3);
+    const HVX_Vector v_x8    = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(v_lo, v_hi), 3);
+
+    HVX_Vector v_meta = Q6_V_vmux_QVV(Q6_Q_vsetq_R(16), v_ds, Q6_V_vror_VR(v_lo, 112));
+    v_meta = Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), v_meta, Q6_V_vror_VR(v_hi, 96));
+    v_meta = Q6_V_vmux_QVV(Q6_Q_vsetq_R(48), v_meta, Q6_V_vror_VR(v_x8, 80));
+    v_meta = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), v_meta, zero);
+    hvx_vmem(dst->ds_f16) = v_meta;
+}
+
+static void quantize_row_f32_q8_compact_tiled(float * restrict x, uint8_t * restrict y, uint32_t k) {
+    assert(k % 32 == 0);
+    const uint32_t qk = HTP_MM_ACT_BLOCK_K;
+    const uint32_t nb = (k + qk - 1) / qk;
+
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (uint32_t i = 0; i < nb; i++) {
+        uint8_t * restrict y_block = y + i * HTP_MM_ACT_B128_SIZE_Q8_COMPACT;
+        quantize_block_f32_q8_compact_tiled(x + i * qk, y_block);
+    }
+}
+
 static void quantize_row_f32_q8_1_s16_tiled(float * restrict x, uint8_t * restrict y, uint32_t k) {
     assert(k % 256 == 0);
     assert((unsigned long) x % 128 == 0);
@@ -656,6 +751,104 @@ static inline void accum_4bit_32x4(
     *v_sum3_out = v_sum3;
 }
 
+// Compact scalar-broadcast 4-bit accumulators (vrmpy(Vub, Rb)) over L1D-resident struct htp_q8_compact_b128.
+// Shared by Q4_0 (unsigned 0..15 with -8*sum_q subtracted after) and Q4_1/Q4_K (unsigned 0..15 directly).
+static inline HVX_Vector accum_4bit_compact_32x1(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    HVX_Vector mask_h4
+) {
+    const uint64_t a0 = (uint64_t) q0[0];
+    HVX_VectorPair v_W_pair = unpack_and_interleave_4bit_x2(vptr[0], mask_h4);
+    HVX_Vector v_sum = Q6_Vw_vrmpy_VubRb(Q6_V_lo_W(v_W_pair), (int32_t) a0);
+    v_sum = Q6_Vw_vrmpyacc_VwVubRb(v_sum, Q6_V_hi_W(v_W_pair), (int32_t) (a0 >> 32));
+
+    #pragma unroll
+    for (int i = 1; i < 4; i++) {
+        const uint64_t a = (uint64_t) q0[i];
+        v_W_pair = unpack_and_interleave_4bit_x2(vptr[i], mask_h4);
+        v_sum = Q6_Vw_vrmpyacc_VwVubRb(v_sum, Q6_V_lo_W(v_W_pair), (int32_t) a);
+        v_sum = Q6_Vw_vrmpyacc_VwVubRb(v_sum, Q6_V_hi_W(v_W_pair), (int32_t) (a >> 32));
+    }
+    return v_sum;
+}
+
+static inline HVX_VectorPair accum_4bit_compact_32x2(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    const int64_t * restrict q1,
+    HVX_Vector mask_h4
+) {
+    const uint64_t a0 = (uint64_t) q0[0], b0 = (uint64_t) q1[0];
+    HVX_VectorPair v_W_pair = unpack_and_interleave_4bit_x2(vptr[0], mask_h4);
+    HVX_Vector v_W0 = Q6_V_lo_W(v_W_pair), v_W1 = Q6_V_hi_W(v_W_pair);
+    HVX_Vector v_sum0 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) a0);
+    HVX_Vector v_sum1 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) b0);
+    v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a0 >> 32));
+    v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b0 >> 32));
+
+    #pragma unroll
+    for (int i = 1; i < 4; i++) {
+        const uint64_t a = (uint64_t) q0[i], b = (uint64_t) q1[i];
+        v_W_pair = unpack_and_interleave_4bit_x2(vptr[i], mask_h4);
+        v_W0 = Q6_V_lo_W(v_W_pair);
+        v_W1 = Q6_V_hi_W(v_W_pair);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W0, (int32_t) a);
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W0, (int32_t) b);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a >> 32));
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b >> 32));
+    }
+    return Q6_W_vcombine_VV(v_sum1, v_sum0);
+}
+
+static inline void accum_4bit_compact_32x4(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    const int64_t * restrict q1,
+    const int64_t * restrict q2,
+    const int64_t * restrict q3,
+    HVX_Vector mask_h4,
+    HVX_Vector * restrict v_sum0_out,
+    HVX_Vector * restrict v_sum1_out,
+    HVX_Vector * restrict v_sum2_out,
+    HVX_Vector * restrict v_sum3_out
+) {
+    const uint64_t a0 = (uint64_t) q0[0], b0 = (uint64_t) q1[0];
+    const uint64_t c0 = (uint64_t) q2[0], d0 = (uint64_t) q3[0];
+    HVX_VectorPair v_W_pair = unpack_and_interleave_4bit_x2(vptr[0], mask_h4);
+    HVX_Vector v_W0 = Q6_V_lo_W(v_W_pair), v_W1 = Q6_V_hi_W(v_W_pair);
+    HVX_Vector v_sum0 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) a0);
+    HVX_Vector v_sum1 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) b0);
+    HVX_Vector v_sum2 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) c0);
+    HVX_Vector v_sum3 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) d0);
+    v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a0 >> 32));
+    v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b0 >> 32));
+    v_sum2 = Q6_Vw_vrmpyacc_VwVubRb(v_sum2, v_W1, (int32_t) (c0 >> 32));
+    v_sum3 = Q6_Vw_vrmpyacc_VwVubRb(v_sum3, v_W1, (int32_t) (d0 >> 32));
+
+    #pragma unroll
+    for (int i = 1; i < 4; i++) {
+        const uint64_t a = (uint64_t) q0[i], b = (uint64_t) q1[i];
+        const uint64_t c = (uint64_t) q2[i], d = (uint64_t) q3[i];
+        v_W_pair = unpack_and_interleave_4bit_x2(vptr[i], mask_h4);
+        v_W0 = Q6_V_lo_W(v_W_pair);
+        v_W1 = Q6_V_hi_W(v_W_pair);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W0, (int32_t) a);
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W0, (int32_t) b);
+        v_sum2 = Q6_Vw_vrmpyacc_VwVubRb(v_sum2, v_W0, (int32_t) c);
+        v_sum3 = Q6_Vw_vrmpyacc_VwVubRb(v_sum3, v_W0, (int32_t) d);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a >> 32));
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b >> 32));
+        v_sum2 = Q6_Vw_vrmpyacc_VwVubRb(v_sum2, v_W1, (int32_t) (c >> 32));
+        v_sum3 = Q6_Vw_vrmpyacc_VwVubRb(v_sum3, v_W1, (int32_t) (d >> 32));
+    }
+
+    *v_sum0_out = v_sum0;
+    *v_sum1_out = v_sum1;
+    *v_sum2_out = v_sum2;
+    *v_sum3_out = v_sum3;
+}
+
 static inline HVX_VectorPair accum_4bit_32x2_lut(
     const HVX_Vector * restrict vptr,
     const HVX_Vector * restrict v_act0,
@@ -849,6 +1042,248 @@ static inline void accum_5bit_32x4(
     *v_sum1_out = v_sum1;
     *v_sum2_out = v_sum2;
     *v_sum3_out = v_sum3;
+}
+
+// Compact scalar-broadcast 5-bit accumulators (Q5_K unsigned 0..31) over L1D-resident struct htp_q8_compact_b128.
+static inline HVX_Vector accum_5bit_compact_32x1(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    HVX_Vector mask_h4
+) {
+    const HVX_Vector v_plane = vptr[5];
+    const uint64_t a0 = (uint64_t) q0[0];
+    HVX_VectorPair v_W_pair = unpack_and_interleave_5bit_x2(vptr[0], v_plane, 0, mask_h4);
+    HVX_Vector v_sum = Q6_Vw_vrmpy_VubRb(Q6_V_lo_W(v_W_pair), (int32_t) a0);
+    v_sum = Q6_Vw_vrmpyacc_VwVubRb(v_sum, Q6_V_hi_W(v_W_pair), (int32_t) (a0 >> 32));
+
+    #pragma unroll
+    for (int i = 1; i < 4; i++) {
+        const uint64_t a = (uint64_t) q0[i];
+        v_W_pair = unpack_and_interleave_5bit_x2(vptr[i], v_plane, i, mask_h4);
+        v_sum = Q6_Vw_vrmpyacc_VwVubRb(v_sum, Q6_V_lo_W(v_W_pair), (int32_t) a);
+        v_sum = Q6_Vw_vrmpyacc_VwVubRb(v_sum, Q6_V_hi_W(v_W_pair), (int32_t) (a >> 32));
+    }
+    return v_sum;
+}
+
+static inline HVX_VectorPair accum_5bit_compact_32x2(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    const int64_t * restrict q1,
+    HVX_Vector mask_h4
+) {
+    const HVX_Vector v_plane = vptr[5];
+    const uint64_t a0 = (uint64_t) q0[0], b0 = (uint64_t) q1[0];
+    HVX_VectorPair v_W_pair = unpack_and_interleave_5bit_x2(vptr[0], v_plane, 0, mask_h4);
+    HVX_Vector v_W0 = Q6_V_lo_W(v_W_pair), v_W1 = Q6_V_hi_W(v_W_pair);
+    HVX_Vector v_sum0 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) a0);
+    HVX_Vector v_sum1 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) b0);
+    v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a0 >> 32));
+    v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b0 >> 32));
+
+    #pragma unroll
+    for (int i = 1; i < 4; i++) {
+        const uint64_t a = (uint64_t) q0[i], b = (uint64_t) q1[i];
+        v_W_pair = unpack_and_interleave_5bit_x2(vptr[i], v_plane, i, mask_h4);
+        v_W0 = Q6_V_lo_W(v_W_pair);
+        v_W1 = Q6_V_hi_W(v_W_pair);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W0, (int32_t) a);
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W0, (int32_t) b);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a >> 32));
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b >> 32));
+    }
+    return Q6_W_vcombine_VV(v_sum1, v_sum0);
+}
+
+static inline void accum_5bit_compact_32x4(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    const int64_t * restrict q1,
+    const int64_t * restrict q2,
+    const int64_t * restrict q3,
+    HVX_Vector mask_h4,
+    HVX_Vector * restrict v_sum0_out,
+    HVX_Vector * restrict v_sum1_out,
+    HVX_Vector * restrict v_sum2_out,
+    HVX_Vector * restrict v_sum3_out
+) {
+    const HVX_Vector v_plane = vptr[5];
+    const uint64_t a0 = (uint64_t) q0[0], b0 = (uint64_t) q1[0];
+    const uint64_t c0 = (uint64_t) q2[0], d0 = (uint64_t) q3[0];
+    HVX_VectorPair v_W_pair = unpack_and_interleave_5bit_x2(vptr[0], v_plane, 0, mask_h4);
+    HVX_Vector v_W0 = Q6_V_lo_W(v_W_pair), v_W1 = Q6_V_hi_W(v_W_pair);
+    HVX_Vector v_sum0 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) a0);
+    HVX_Vector v_sum1 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) b0);
+    HVX_Vector v_sum2 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) c0);
+    HVX_Vector v_sum3 = Q6_Vw_vrmpy_VubRb(v_W0, (int32_t) d0);
+    v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a0 >> 32));
+    v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b0 >> 32));
+    v_sum2 = Q6_Vw_vrmpyacc_VwVubRb(v_sum2, v_W1, (int32_t) (c0 >> 32));
+    v_sum3 = Q6_Vw_vrmpyacc_VwVubRb(v_sum3, v_W1, (int32_t) (d0 >> 32));
+
+    #pragma unroll
+    for (int i = 1; i < 4; i++) {
+        const uint64_t a = (uint64_t) q0[i], b = (uint64_t) q1[i];
+        const uint64_t c = (uint64_t) q2[i], d = (uint64_t) q3[i];
+        v_W_pair = unpack_and_interleave_5bit_x2(vptr[i], v_plane, i, mask_h4);
+        v_W0 = Q6_V_lo_W(v_W_pair);
+        v_W1 = Q6_V_hi_W(v_W_pair);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W0, (int32_t) a);
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W0, (int32_t) b);
+        v_sum2 = Q6_Vw_vrmpyacc_VwVubRb(v_sum2, v_W0, (int32_t) c);
+        v_sum3 = Q6_Vw_vrmpyacc_VwVubRb(v_sum3, v_W0, (int32_t) d);
+        v_sum0 = Q6_Vw_vrmpyacc_VwVubRb(v_sum0, v_W1, (int32_t) (a >> 32));
+        v_sum1 = Q6_Vw_vrmpyacc_VwVubRb(v_sum1, v_W1, (int32_t) (b >> 32));
+        v_sum2 = Q6_Vw_vrmpyacc_VwVubRb(v_sum2, v_W1, (int32_t) (c >> 32));
+        v_sum3 = Q6_Vw_vrmpyacc_VwVubRb(v_sum3, v_W1, (int32_t) (d >> 32));
+    }
+
+    *v_sum0_out = v_sum0;
+    *v_sum1_out = v_sum1;
+    *v_sum2_out = v_sum2;
+    *v_sum3_out = v_sum3;
+}
+
+// Q6_K weights are stored unsigned (0..63), see HTP_TENSOR_TILE_SIZE_Q6_K. Unpack k-group g as unsigned bytes (0..63);
+// the -32 offset is folded via -32 * sum_lo16 / -32 * sum_hi16 (saves 8 vsub + 32 HVX act loads per tile).
+static inline HVX_Vector unpack_q6_k_planes_u8(
+        HVX_Vector v_ql, HVX_Vector v_qh, int g, HVX_Vector mask_0f, HVX_Vector mask_30) {
+    HVX_Vector v_lo = (g & 1) ? Q6_Vub_vlsr_VubR(v_ql, 4) : Q6_V_vand_VV(v_ql, mask_0f);
+    HVX_Vector v_hi;
+    switch (g & 3) {
+        case 0:  v_hi = Q6_V_vand_VV(Q6_Vh_vasl_VhR(v_qh, 4), mask_30); break;
+        case 1:  v_hi = Q6_V_vand_VV(Q6_Vh_vasl_VhR(v_qh, 2), mask_30); break;
+        case 2:  v_hi = Q6_V_vand_VV(v_qh, mask_30);                    break;
+        default: v_hi = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(v_qh, 2), mask_30); break;
+    }
+    return Q6_V_vor_VV(v_lo, v_hi);
+}
+
+static inline HVX_VectorPair accum_q6_k_compact_32x1(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    int32_t sum_lo16,
+    int32_t sum_hi16,
+    HVX_Vector mask_0f,
+    HVX_Vector mask_30
+) {
+    const HVX_Vector ql0 = vptr[0], ql1 = vptr[1], ql2 = vptr[2], ql3 = vptr[3];
+    const HVX_Vector h0  = vptr[4], h1  = vptr[5];
+    const uint64_t a0 = (uint64_t) q0[0], a1 = (uint64_t) q0[1];
+    const uint64_t a2 = (uint64_t) q0[2], a3 = (uint64_t) q0[3];
+
+    HVX_Vector v_sum_lo = Q6_Vw_vrmpy_VubRb(unpack_q6_k_planes_u8(ql0, h0, 0, mask_0f, mask_30), (int32_t) a0);
+    HVX_Vector v_sum_hi = Q6_Vw_vrmpy_VubRb(unpack_q6_k_planes_u8(ql2, h1, 0, mask_0f, mask_30), (int32_t) a2);
+
+    v_sum_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum_lo, unpack_q6_k_planes_u8(ql0, h0, 1, mask_0f, mask_30), (int32_t) (a0 >> 32));
+    v_sum_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum_hi, unpack_q6_k_planes_u8(ql2, h1, 1, mask_0f, mask_30), (int32_t) (a2 >> 32));
+
+    v_sum_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum_lo, unpack_q6_k_planes_u8(ql1, h0, 2, mask_0f, mask_30), (int32_t) a1);
+    v_sum_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum_hi, unpack_q6_k_planes_u8(ql3, h1, 2, mask_0f, mask_30), (int32_t) a3);
+
+    v_sum_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum_lo, unpack_q6_k_planes_u8(ql1, h0, 3, mask_0f, mask_30), (int32_t) (a1 >> 32));
+    v_sum_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum_hi, unpack_q6_k_planes_u8(ql3, h1, 3, mask_0f, mask_30), (int32_t) (a3 >> 32));
+
+    v_sum_lo = Q6_Vw_vsub_VwVw(v_sum_lo, Q6_V_vsplat_R(sum_lo16 << 5));
+    v_sum_hi = Q6_Vw_vsub_VwVw(v_sum_hi, Q6_V_vsplat_R(sum_hi16 << 5));
+    return Q6_W_vcombine_VV(v_sum_hi, v_sum_lo);
+}
+
+static inline void accum_q6_k_compact_32x2(
+    const HVX_Vector * restrict vptr,
+    const int64_t * restrict q0,
+    const int64_t * restrict q1,
+    int32_t sum0_lo, int32_t sum0_hi,
+    int32_t sum1_lo, int32_t sum1_hi,
+    HVX_Vector mask_0f,
+    HVX_Vector mask_30,
+    HVX_VectorPair * v_sums0,
+    HVX_VectorPair * v_sums1
+) {
+    const HVX_Vector ql0 = vptr[0], ql1 = vptr[1], ql2 = vptr[2], ql3 = vptr[3];
+    const HVX_Vector h0  = vptr[4], h1  = vptr[5];
+    const uint64_t a0 = (uint64_t) q0[0], b0 = (uint64_t) q1[0];
+    const uint64_t a2 = (uint64_t) q0[2], b2 = (uint64_t) q1[2];
+
+    HVX_Vector w_lo = unpack_q6_k_planes_u8(ql0, h0, 0, mask_0f, mask_30);
+    HVX_Vector w_hi = unpack_q6_k_planes_u8(ql2, h1, 0, mask_0f, mask_30);
+    HVX_Vector v_sum0_lo = Q6_Vw_vrmpy_VubRb(w_lo, (int32_t) a0);
+    HVX_Vector v_sum0_hi = Q6_Vw_vrmpy_VubRb(w_hi, (int32_t) a2);
+    HVX_Vector v_sum1_lo = Q6_Vw_vrmpy_VubRb(w_lo, (int32_t) b0);
+    HVX_Vector v_sum1_hi = Q6_Vw_vrmpy_VubRb(w_hi, (int32_t) b2);
+
+    w_lo = unpack_q6_k_planes_u8(ql0, h0, 1, mask_0f, mask_30);
+    w_hi = unpack_q6_k_planes_u8(ql2, h1, 1, mask_0f, mask_30);
+    v_sum0_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum0_lo, w_lo, (int32_t) (a0 >> 32));
+    v_sum0_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum0_hi, w_hi, (int32_t) (a2 >> 32));
+    v_sum1_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum1_lo, w_lo, (int32_t) (b0 >> 32));
+    v_sum1_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum1_hi, w_hi, (int32_t) (b2 >> 32));
+
+    const uint64_t a1 = (uint64_t) q0[1], b1 = (uint64_t) q1[1];
+    const uint64_t a3 = (uint64_t) q0[3], b3 = (uint64_t) q1[3];
+    w_lo = unpack_q6_k_planes_u8(ql1, h0, 2, mask_0f, mask_30);
+    w_hi = unpack_q6_k_planes_u8(ql3, h1, 2, mask_0f, mask_30);
+    v_sum0_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum0_lo, w_lo, (int32_t) a1);
+    v_sum0_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum0_hi, w_hi, (int32_t) a3);
+    v_sum1_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum1_lo, w_lo, (int32_t) b1);
+    v_sum1_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum1_hi, w_hi, (int32_t) b3);
+
+    w_lo = unpack_q6_k_planes_u8(ql1, h0, 3, mask_0f, mask_30);
+    w_hi = unpack_q6_k_planes_u8(ql3, h1, 3, mask_0f, mask_30);
+    v_sum0_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum0_lo, w_lo, (int32_t) (a1 >> 32));
+    v_sum0_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum0_hi, w_hi, (int32_t) (a3 >> 32));
+    v_sum1_lo = Q6_Vw_vrmpyacc_VwVubRb(v_sum1_lo, w_lo, (int32_t) (b1 >> 32));
+    v_sum1_hi = Q6_Vw_vrmpyacc_VwVubRb(v_sum1_hi, w_hi, (int32_t) (b3 >> 32));
+
+    v_sum0_lo = Q6_Vw_vsub_VwVw(v_sum0_lo, Q6_V_vsplat_R(sum0_lo << 5));
+    v_sum0_hi = Q6_Vw_vsub_VwVw(v_sum0_hi, Q6_V_vsplat_R(sum0_hi << 5));
+    v_sum1_lo = Q6_Vw_vsub_VwVw(v_sum1_lo, Q6_V_vsplat_R(sum1_lo << 5));
+    v_sum1_hi = Q6_Vw_vsub_VwVw(v_sum1_hi, Q6_V_vsplat_R(sum1_hi << 5));
+    *v_sums0 = Q6_W_vcombine_VV(v_sum0_hi, v_sum0_lo);
+    *v_sums1 = Q6_W_vcombine_VV(v_sum1_hi, v_sum1_lo);
+}
+
+static inline void accum_q6_k_half_compact_32x4(
+    HVX_Vector ql0, HVX_Vector ql1, HVX_Vector qh,
+    HVX_Vector mask_0f, HVX_Vector mask_30,
+    const int64_t * restrict q0, const int64_t * restrict q1,
+    const int64_t * restrict q2, const int64_t * restrict q3,
+    int32_t sum0, int32_t sum1, int32_t sum2, int32_t sum3,
+    HVX_Vector * restrict out0, HVX_Vector * restrict out1,
+    HVX_Vector * restrict out2, HVX_Vector * restrict out3
+) {
+    const uint64_t a0 = (uint64_t) q0[0], b0 = (uint64_t) q1[0];
+    const uint64_t c0 = (uint64_t) q2[0], d0 = (uint64_t) q3[0];
+    HVX_Vector w = unpack_q6_k_planes_u8(ql0, qh, 0, mask_0f, mask_30);
+    HVX_Vector s0 = Q6_Vw_vrmpy_VubRb(w, (int32_t) a0);
+    HVX_Vector s1 = Q6_Vw_vrmpy_VubRb(w, (int32_t) b0);
+    HVX_Vector s2 = Q6_Vw_vrmpy_VubRb(w, (int32_t) c0);
+    HVX_Vector s3 = Q6_Vw_vrmpy_VubRb(w, (int32_t) d0);
+
+    w = unpack_q6_k_planes_u8(ql0, qh, 1, mask_0f, mask_30);
+    s0 = Q6_Vw_vrmpyacc_VwVubRb(s0, w, (int32_t) (a0 >> 32));
+    s1 = Q6_Vw_vrmpyacc_VwVubRb(s1, w, (int32_t) (b0 >> 32));
+    s2 = Q6_Vw_vrmpyacc_VwVubRb(s2, w, (int32_t) (c0 >> 32));
+    s3 = Q6_Vw_vrmpyacc_VwVubRb(s3, w, (int32_t) (d0 >> 32));
+
+    const uint64_t a1 = (uint64_t) q0[1], b1 = (uint64_t) q1[1];
+    const uint64_t c1 = (uint64_t) q2[1], d1 = (uint64_t) q3[1];
+    w = unpack_q6_k_planes_u8(ql1, qh, 2, mask_0f, mask_30);
+    s0 = Q6_Vw_vrmpyacc_VwVubRb(s0, w, (int32_t) a1);
+    s1 = Q6_Vw_vrmpyacc_VwVubRb(s1, w, (int32_t) b1);
+    s2 = Q6_Vw_vrmpyacc_VwVubRb(s2, w, (int32_t) c1);
+    s3 = Q6_Vw_vrmpyacc_VwVubRb(s3, w, (int32_t) d1);
+
+    w = unpack_q6_k_planes_u8(ql1, qh, 3, mask_0f, mask_30);
+    s0 = Q6_Vw_vrmpyacc_VwVubRb(s0, w, (int32_t) (a1 >> 32));
+    s1 = Q6_Vw_vrmpyacc_VwVubRb(s1, w, (int32_t) (b1 >> 32));
+    s2 = Q6_Vw_vrmpyacc_VwVubRb(s2, w, (int32_t) (c1 >> 32));
+    s3 = Q6_Vw_vrmpyacc_VwVubRb(s3, w, (int32_t) (d1 >> 32));
+
+    *out0 = Q6_Vw_vsub_VwVw(s0, Q6_V_vsplat_R(sum0 << 5));
+    *out1 = Q6_Vw_vsub_VwVw(s1, Q6_V_vsplat_R(sum1 << 5));
+    *out2 = Q6_Vw_vsub_VwVw(s2, Q6_V_vsplat_R(sum2 << 5));
+    *out3 = Q6_Vw_vsub_VwVw(s3, Q6_V_vsplat_R(sum3 << 5));
 }
 
 // Q6_K weights are stored unsigned (0..63), see HTP_TENSOR_TILE_SIZE_Q6_K. Unpack k-group g of a tile to signed bytes (q - 32).
@@ -1448,14 +1883,14 @@ static inline HVX_Vector hvx_q4_0_scale_even_f32(HVX_Vector v_sw_even, HVX_Vecto
 
 static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const float * restrict sz) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y_q = vy;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy;
 
 #if __HVX_ARCH__ >= 79
     HVX_Vector v_sum_qf = Q6_V_vzero();
 #else
     HVX_Vector v_sum_float = Q6_V_vzero();
 #endif
-    const HVX_Vector i8 = Q6_Vb_vsplat_R(8);
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
@@ -1463,14 +1898,17 @@ static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const 
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
         const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
-        const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
-        const HVX_Vector v_sum = accum_4bit_32x1(vptr, v_act, i8);
+        HVX_Vector v_sum = accum_4bit_compact_32x1(vptr, (const int64_t *) (b0->q + sub * 32u), mask_h4);
+        v_sum = Q6_Vw_vsub_VwVw(v_sum, Q6_V_vsplat_R(b0->sum_x8[sub]));
+
+        const HVX_Vector v_da = Q6_Vh_vsplat_R((int32_t) b0->ds_f16[sub]);
+        const HVX_Vector v_scale_comb = hvx_q4_0_scale_even_f32(Q6_Vh_vshuff_Vh(vptr[4]), v_da);
 #if __HVX_ARCH__ >= 79
-        const HVX_Vector v_scale_comb = hvx_vec_mul_f16_f16_to_f32_lower32(vptr[4], v_act[8]);
         v_sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum), v_scale_comb));
 #else
-        const HVX_Vector v_scale_comb = hvx_q4_0_scale_even_f32(Q6_Vh_vshuff_Vh(vptr[4]), v_act[8]);
         v_sum_float = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
             Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum), v_scale_comb), v_sum_float));
 #endif
@@ -1488,8 +1926,8 @@ static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const 
 
 static void tiled_vec_dot_q4_0_32x2(const uint32_t n, float * restrict s0, float * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const float * restrict sz0, const float * restrict sz1) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
 
 #if __HVX_ARCH__ >= 79
     HVX_Vector v_sum_qf_c0 = Q6_V_vzero();
@@ -1498,7 +1936,7 @@ static void tiled_vec_dot_q4_0_32x2(const uint32_t n, float * restrict s0, float
     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
 #endif
-    const HVX_Vector i8 = Q6_Vb_vsplat_R(8);
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
@@ -1506,22 +1944,24 @@ static void tiled_vec_dot_q4_0_32x2(const uint32_t n, float * restrict s0, float
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
         const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
-        const HVX_VectorPair v_sums = accum_4bit_32x2(vptr, v_act0, v_act1, i8);
-#if __HVX_ARCH__ >= 79
-        const HVX_Vector v_scale_w = vptr[4];
-        v_sum_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c0,
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(v_sums)), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_act0[8])));
-        v_sum_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c1,
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(v_sums)), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_act1[8])));
-#else
+        const HVX_VectorPair v_sums = accum_4bit_compact_32x2(
+            vptr, (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u), mask_h4);
+        const HVX_Vector v_s0 = Q6_Vw_vsub_VwVw(Q6_V_lo_W(v_sums), Q6_V_vsplat_R(b0->sum_x8[sub]));
+        const HVX_Vector v_s1 = Q6_Vw_vsub_VwVw(Q6_V_hi_W(v_sums), Q6_V_vsplat_R(b1->sum_x8[sub]));
+
         const HVX_Vector v_sw_even = Q6_Vh_vshuff_Vh(vptr[4]);
-        v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(v_sums)), hvx_q4_0_scale_even_f32(v_sw_even, v_act0[8])), v_sum_float_c0));
-        v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(v_sums)), hvx_q4_0_scale_even_f32(v_sw_even, v_act1[8])), v_sum_float_c1));
+        const HVX_Vector v_sc0 = hvx_q4_0_scale_even_f32(v_sw_even, Q6_Vh_vsplat_R((int32_t) b0->ds_f16[sub]));
+        const HVX_Vector v_sc1 = hvx_q4_0_scale_even_f32(v_sw_even, Q6_Vh_vsplat_R((int32_t) b1->ds_f16[sub]));
+#if __HVX_ARCH__ >= 79
+        v_sum_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c0, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_s0), v_sc0));
+        v_sum_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c1, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_s1), v_sc1));
+#else
+        v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_s0), v_sc0), v_sum_float_c0));
+        v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_s1), v_sc1), v_sum_float_c1));
 #endif
     }
 
@@ -1550,106 +1990,51 @@ static void tiled_vec_dot_q4_0_32x4(const uint32_t n,
         const float * restrict sz0, const float * restrict sz1,
         const float * restrict sz2, const float * restrict sz3) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
-    const uint8_t * restrict y2_q = vy2;
-    const uint8_t * restrict y3_q = vy3;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
+    const struct htp_q8_compact_b128 * restrict y2 = (const struct htp_q8_compact_b128 *) vy2;
+    const struct htp_q8_compact_b128 * restrict y3 = (const struct htp_q8_compact_b128 *) vy3;
 
+    // Loop-carried IEEE Vsf accumulators (immune to LLVM 21 Vqf32 stack-spill tag loss).
     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
     HVX_Vector v_sum_float_c2 = Q6_V_vzero();
     HVX_Vector v_sum_float_c3 = Q6_V_vzero();
-    const HVX_Vector i8 = Q6_Vb_vsplat_R(8);
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
-#if __HVX_ARCH__ == 79
-    // On v79, carrying 8 pipelined scale/sum vectors across accum_4bit_32x4 exceeds 32 HVX regs
-    // without XQF scheduling; the direct fused IEEE Vsf loop avoids spills while staying faster.
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 640);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
-        const HVX_Vector * restrict v_act2 = (const HVX_Vector *) (y2_q + kt * 1152);
-        const HVX_Vector * restrict v_act3 = (const HVX_Vector *) (y3_q + kt * 1152);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b2 = y2 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b3 = y3 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
         HVX_Vector v_sum_c0, v_sum_c1, v_sum_c2, v_sum_c3;
-        accum_4bit_32x4(vptr, v_act0, v_act1, v_act2, v_act3, true, i8,
-                        &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
+        accum_4bit_compact_32x4(vptr,
+            (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u),
+            (const int64_t *) (b2->q + sub * 32u), (const int64_t *) (b3->q + sub * 32u),
+            mask_h4, &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
+
+        v_sum_c0 = Q6_Vw_vsub_VwVw(v_sum_c0, Q6_V_vsplat_R(b0->sum_x8[sub]));
+        v_sum_c1 = Q6_Vw_vsub_VwVw(v_sum_c1, Q6_V_vsplat_R(b1->sum_x8[sub]));
+        v_sum_c2 = Q6_Vw_vsub_VwVw(v_sum_c2, Q6_V_vsplat_R(b2->sum_x8[sub]));
+        v_sum_c3 = Q6_Vw_vsub_VwVw(v_sum_c3, Q6_V_vsplat_R(b3->sum_x8[sub]));
 
         const HVX_Vector v_sw_even = Q6_Vh_vshuff_Vh(vptr[4]);
         v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c0), hvx_q4_0_scale_even_f32(v_sw_even, v_act0[8])), v_sum_float_c0));
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c0), hvx_q4_0_scale_even_f32(v_sw_even, Q6_Vh_vsplat_R((int32_t) b0->ds_f16[sub]))), v_sum_float_c0));
         v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c1), hvx_q4_0_scale_even_f32(v_sw_even, v_act1[8])), v_sum_float_c1));
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c1), hvx_q4_0_scale_even_f32(v_sw_even, Q6_Vh_vsplat_R((int32_t) b1->ds_f16[sub]))), v_sum_float_c1));
         v_sum_float_c2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c2), hvx_q4_0_scale_even_f32(v_sw_even, v_act2[8])), v_sum_float_c2));
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c2), hvx_q4_0_scale_even_f32(v_sw_even, Q6_Vh_vsplat_R((int32_t) b2->ds_f16[sub]))), v_sum_float_c2));
         v_sum_float_c3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
-            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c3), hvx_q4_0_scale_even_f32(v_sw_even, v_act3[8])), v_sum_float_c3));
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_c3), hvx_q4_0_scale_even_f32(v_sw_even, Q6_Vh_vsplat_R((int32_t) b3->ds_f16[sub]))), v_sum_float_c3));
     }
-#else
-    if (n_k_tiles > 0) {
-        const HVX_Vector * restrict vptr0 = (const HVX_Vector *) tile_ptr;
-        const HVX_Vector * restrict a0    = (const HVX_Vector *) y0_q;
-        const HVX_Vector * restrict a1    = (const HVX_Vector *) y1_q;
-        const HVX_Vector * restrict a2    = (const HVX_Vector *) y2_q;
-        const HVX_Vector * restrict a3    = (const HVX_Vector *) y3_q;
-
-        HVX_Vector v_sum_c0, v_sum_c1, v_sum_c2, v_sum_c3;
-        accum_4bit_32x4(vptr0, a0, a1, a2, a3, true, i8, &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
-        HVX_Vector v_sf0 = Q6_Vsf_equals_Vw(v_sum_c0);
-        HVX_Vector v_sf1 = Q6_Vsf_equals_Vw(v_sum_c1);
-        HVX_Vector v_sf2 = Q6_Vsf_equals_Vw(v_sum_c2);
-        HVX_Vector v_sf3 = Q6_Vsf_equals_Vw(v_sum_c3);
-        HVX_Vector v_sw_even = Q6_Vh_vshuff_Vh(vptr0[4]);
-        HVX_Vector v_sc0 = hvx_q4_0_scale_even_f32(v_sw_even, a0[8]);
-        HVX_Vector v_sc1 = hvx_q4_0_scale_even_f32(v_sw_even, a1[8]);
-        HVX_Vector v_sc2 = hvx_q4_0_scale_even_f32(v_sw_even, a2[8]);
-        HVX_Vector v_sc3 = hvx_q4_0_scale_even_f32(v_sw_even, a3[8]);
-
-#if defined(__clang__)
-        #pragma clang loop unroll(disable)
-#endif
-        for (uint32_t kt = 1; kt < n_k_tiles; kt++) {
-            const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 640);
-            const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
-            const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
-            const HVX_Vector * restrict v_act2 = (const HVX_Vector *) (y2_q + kt * 1152);
-            const HVX_Vector * restrict v_act3 = (const HVX_Vector *) (y3_q + kt * 1152);
-
-            v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf0, v_sc0), v_sum_float_c0));
-            v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf1, v_sc1), v_sum_float_c1));
-            v_sum_float_c2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf2, v_sc2), v_sum_float_c2));
-            v_sum_float_c3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf3, v_sc3), v_sum_float_c3));
-
-            accum_4bit_32x4(vptr, v_act0, v_act1, v_act2, v_act3, true, i8,
-                            &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
-
-            v_sf0 = Q6_Vsf_equals_Vw(v_sum_c0);
-            v_sf1 = Q6_Vsf_equals_Vw(v_sum_c1);
-            v_sf2 = Q6_Vsf_equals_Vw(v_sum_c2);
-            v_sf3 = Q6_Vsf_equals_Vw(v_sum_c3);
-            v_sw_even = Q6_Vh_vshuff_Vh(vptr[4]);
-            v_sc0 = hvx_q4_0_scale_even_f32(v_sw_even, v_act0[8]);
-            v_sc1 = hvx_q4_0_scale_even_f32(v_sw_even, v_act1[8]);
-            v_sc2 = hvx_q4_0_scale_even_f32(v_sw_even, v_act2[8]);
-            v_sc3 = hvx_q4_0_scale_even_f32(v_sw_even, v_act3[8]);
-        }
-
-#if __HVX_ARCH__ < 79
-        // Preserve IEEE Vsf normalization across the loop-to-epilog boundary on v73/v75 so
-        // clang does not fold Q6_Vsf_equals_Vqf32 + Q6_Vqf32_vadd_Vqf32Vsf into raw qf32+qf32
-        // (which can leave a 1-ULP subnormal 0x00000001 on all-zero-scale rows).
-        __asm__ volatile("" : "+v"(v_sum_float_c0), "+v"(v_sum_float_c1), "+v"(v_sum_float_c2), "+v"(v_sum_float_c3));
-#endif
-        v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf0, v_sc0), v_sum_float_c0));
-        v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf1, v_sc1), v_sum_float_c1));
-        v_sum_float_c2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf2, v_sc2), v_sum_float_c2));
-        v_sum_float_c3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(v_sf3, v_sc3), v_sum_float_c3));
-    }
-#endif
 
     hvx_vec_store_4rows_f32(s0, s1, s2, s3,
                             v_sum_float_c0, v_sum_float_c1, v_sum_float_c2, v_sum_float_c3,
@@ -1658,12 +2043,16 @@ static void tiled_vec_dot_q4_0_32x4(const uint32_t n,
 
 // Q4_1 / Q4_K / Q5_K tiles store (scale[r], offset[r]) as interleaved fp16 pairs in vptr[4]
 // (even halfwords = scale[0..31], odd halfwords = offset[0..31]). Multiplying directly against
-// splatted fp16 v_act[8] (a_scale) and v_act[9] (a_sum) produces scale*a_scale in lo_W and
-// offset*a_sum in hi_W in exact linear row order — zero vdeal(-2), zero vshuff, full Vqf32 accum.
+// splatted fp16 a_scale and a_sum produces scale*a_scale in lo_W and offset*a_sum in hi_W in
+// exact linear row order — zero vdeal(-2), zero vshuff, full Vqf32 accum.
 static inline HVX_Vector hvx_q4_1_scale_accum_qf32(
         HVX_Vector v_acc_qf, HVX_Vector v_sum_i32, HVX_Vector v_scale_offset,
         HVX_Vector v_scale_a, HVX_Vector v_sum_a) {
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_scale_sf  = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(v_scale_offset, v_scale_a));
+#else
     const HVX_Vector v_scale_sf  = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_scale_offset, v_scale_a)));
+#endif
     const HVX_Vector v_offset_qf = Q6_V_hi_W(Q6_Wqf32_vmpy_VhfVhf(v_scale_offset, v_sum_a));
     const HVX_Vector v_dot_qf    = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_i32), v_scale_sf);
     return Q6_Vqf32_vadd_Vqf32Vqf32(v_acc_qf, Q6_Vqf32_vadd_Vqf32Vqf32(v_dot_qf, v_offset_qf));
@@ -1677,7 +2066,11 @@ static inline HVX_Vector hvx_q4_1_scale_accum_qf32(
 static inline HVX_Vector hvx_q4_1_scale_accum_sf(
         HVX_Vector v_acc_sf, HVX_Vector v_sum_i32, HVX_Vector v_scale_offset,
         HVX_Vector v_scale_a, HVX_Vector v_sum_a) {
+#if __HVX_ARCH__ >= 79
+    const HVX_Vector v_scale_sf  = Q6_V_lo_W(Q6_Wsf_vmpy_VhfVhf(v_scale_offset, v_scale_a));
+#else
     const HVX_Vector v_scale_sf  = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_scale_offset, v_scale_a)));
+#endif
     const HVX_Vector v_offset_qf = Q6_V_hi_W(Q6_Wqf32_vmpy_VhfVhf(v_scale_offset, v_sum_a));
     const HVX_Vector v_dot_qf    = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_sum_i32), v_scale_sf);
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vqf32(v_dot_qf, v_offset_qf), v_acc_sf));
@@ -1685,21 +2078,24 @@ static inline HVX_Vector hvx_q4_1_scale_accum_sf(
 
 static void tiled_vec_dot_q4_1_32x1(const uint32_t n, float * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const float * restrict sz) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y_q = vy;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy;
 
     HVX_Vector v_sum_qf = Q6_V_vzero();
-    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr  = (const HVX_Vector *) (tile_ptr + kt * 640);
-        const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1280);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
+        const uint32_t ds0 = b0->ds_f16[sub];
 
-        const HVX_Vector v_sum = accum_4bit_32x1(vptr, v_act, v_zero);
-        v_sum_qf = hvx_q4_1_scale_accum_qf32(v_sum_qf, v_sum, vptr[4], v_act[8], v_act[9]);
+        const HVX_Vector v_sum = accum_4bit_compact_32x1(vptr, (const int64_t *) (b0->q + sub * 32u), mask_h4);
+        v_sum_qf = hvx_q4_1_scale_accum_qf32(v_sum_qf, v_sum, vptr[4],
+            Q6_Vh_vsplat_R((int32_t) ds0), Q6_Vh_vsplat_R((int32_t) (ds0 >> 16)));
     }
 
     const HVX_Vector v_sum_float = Q6_Vsf_equals_Vqf32(v_sum_qf);
@@ -1712,26 +2108,32 @@ static void tiled_vec_dot_q4_1_32x1(const uint32_t n, float * restrict s, const 
 
 static void tiled_vec_dot_q4_1_32x2(const uint32_t n, float * restrict s0, float * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const float * restrict sz0, const float * restrict sz1) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
 
     HVX_Vector v_sum_qf_c0 = Q6_V_vzero();
     HVX_Vector v_sum_qf_c1 = Q6_V_vzero();
-    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 640);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1280);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1280);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
+        const uint32_t ds0 = b0->ds_f16[sub];
+        const uint32_t ds1 = b1->ds_f16[sub];
 
-        const HVX_VectorPair v_sums = accum_4bit_32x2(vptr, v_act0, v_act1, v_zero);
+        const HVX_VectorPair v_sums = accum_4bit_compact_32x2(
+            vptr, (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u), mask_h4);
         const HVX_Vector v_so = vptr[4];
-        v_sum_qf_c0 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c0, Q6_V_lo_W(v_sums), v_so, v_act0[8], v_act0[9]);
-        v_sum_qf_c1 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c1, Q6_V_hi_W(v_sums), v_so, v_act1[8], v_act1[9]);
+        v_sum_qf_c0 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c0, Q6_V_lo_W(v_sums), v_so,
+            Q6_Vh_vsplat_R((int32_t) ds0), Q6_Vh_vsplat_R((int32_t) (ds0 >> 16)));
+        v_sum_qf_c1 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c1, Q6_V_hi_W(v_sums), v_so,
+            Q6_Vh_vsplat_R((int32_t) ds1), Q6_Vh_vsplat_R((int32_t) (ds1 >> 16)));
     }
 
     const HVX_Vector v_sum_float_c0 = Q6_Vsf_equals_Vqf32(v_sum_qf_c0);
@@ -1757,37 +2159,47 @@ static void tiled_vec_dot_q4_1_32x4(const uint32_t n,
         const float * restrict sz0, const float * restrict sz1,
         const float * restrict sz2, const float * restrict sz3) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
-    const uint8_t * restrict y2_q = vy2;
-    const uint8_t * restrict y3_q = vy3;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
+    const struct htp_q8_compact_b128 * restrict y2 = (const struct htp_q8_compact_b128 *) vy2;
+    const struct htp_q8_compact_b128 * restrict y3 = (const struct htp_q8_compact_b128 *) vy3;
 
+    // Loop-carried IEEE Vsf accumulators (immune to LLVM 21 Vqf32 stack-spill tag loss).
     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
     HVX_Vector v_sum_float_c2 = Q6_V_vzero();
     HVX_Vector v_sum_float_c3 = Q6_V_vzero();
-    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 640);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1280);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1280);
-        const HVX_Vector * restrict v_act2 = (const HVX_Vector *) (y2_q + kt * 1280);
-        const HVX_Vector * restrict v_act3 = (const HVX_Vector *) (y3_q + kt * 1280);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b2 = y2 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b3 = y3 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
         HVX_Vector v_sum_c0, v_sum_c1, v_sum_c2, v_sum_c3;
-        accum_4bit_32x4(vptr, v_act0, v_act1, v_act2, v_act3, false, v_zero,
-                        &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
+        accum_4bit_compact_32x4(vptr,
+            (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u),
+            (const int64_t *) (b2->q + sub * 32u), (const int64_t *) (b3->q + sub * 32u),
+            mask_h4, &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
 
         const HVX_Vector v_so = vptr[4];
-        v_sum_float_c0 = hvx_q4_1_scale_accum_sf(v_sum_float_c0, v_sum_c0, v_so, v_act0[8], v_act0[9]);
-        v_sum_float_c1 = hvx_q4_1_scale_accum_sf(v_sum_float_c1, v_sum_c1, v_so, v_act1[8], v_act1[9]);
-        v_sum_float_c2 = hvx_q4_1_scale_accum_sf(v_sum_float_c2, v_sum_c2, v_so, v_act2[8], v_act2[9]);
-        v_sum_float_c3 = hvx_q4_1_scale_accum_sf(v_sum_float_c3, v_sum_c3, v_so, v_act3[8], v_act3[9]);
+        const uint32_t ds0 = b0->ds_f16[sub], ds1 = b1->ds_f16[sub];
+        const uint32_t ds2 = b2->ds_f16[sub], ds3 = b3->ds_f16[sub];
+        v_sum_float_c0 = hvx_q4_1_scale_accum_sf(v_sum_float_c0, v_sum_c0, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds0), Q6_Vh_vsplat_R((int32_t) (ds0 >> 16)));
+        v_sum_float_c1 = hvx_q4_1_scale_accum_sf(v_sum_float_c1, v_sum_c1, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds1), Q6_Vh_vsplat_R((int32_t) (ds1 >> 16)));
+        v_sum_float_c2 = hvx_q4_1_scale_accum_sf(v_sum_float_c2, v_sum_c2, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds2), Q6_Vh_vsplat_R((int32_t) (ds2 >> 16)));
+        v_sum_float_c3 = hvx_q4_1_scale_accum_sf(v_sum_float_c3, v_sum_c3, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds3), Q6_Vh_vsplat_R((int32_t) (ds3 >> 16)));
     }
 
     hvx_vec_store_4rows_f32(s0, s1, s2, s3,
@@ -1973,21 +2385,24 @@ static void tiled_vec_dot_q8_0_32x4(const uint32_t n,
 
 static void tiled_vec_dot_q5_k_32x1(const uint32_t n, float * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const float * restrict sz) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y_q = vy;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy;
 
     HVX_Vector v_sum_qf = Q6_V_vzero();
-    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr  = (const HVX_Vector *) (tile_ptr + kt * 768);
-        const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1280);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 768);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
-        const HVX_Vector v_sum = accum_5bit_32x1(vptr, v_act, v_zero);
-        v_sum_qf = hvx_q4_1_scale_accum_qf32(v_sum_qf, v_sum, vptr[4], v_act[8], v_act[9]);
+        const HVX_Vector v_sum = accum_5bit_compact_32x1(vptr, (const int64_t *) (b0->q + sub * 32u), mask_h4);
+        const uint32_t ds0 = b0->ds_f16[sub];
+        v_sum_qf = hvx_q4_1_scale_accum_qf32(v_sum_qf, v_sum, vptr[4],
+            Q6_Vh_vsplat_R((int32_t) ds0), Q6_Vh_vsplat_R((int32_t) (ds0 >> 16)));
     }
 
     const HVX_Vector v_sum_float = Q6_Vsf_equals_Vqf32(v_sum_qf);
@@ -2000,26 +2415,31 @@ static void tiled_vec_dot_q5_k_32x1(const uint32_t n, float * restrict s, const 
 
 static void tiled_vec_dot_q5_k_32x2(const uint32_t n, float * restrict s0, float * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const float * restrict sz0, const float * restrict sz1) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
 
     HVX_Vector v_sum_qf_c0 = Q6_V_vzero();
     HVX_Vector v_sum_qf_c1 = Q6_V_vzero();
-    const HVX_Vector v_zero = Q6_V_vzero();
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 768);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1280);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1280);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 768);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
-        const HVX_VectorPair v_sums = accum_5bit_32x2(vptr, v_act0, v_act1, v_zero);
+        const HVX_VectorPair v_sums = accum_5bit_compact_32x2(
+            vptr, (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u), mask_h4);
         const HVX_Vector v_so = vptr[4];
-        v_sum_qf_c0 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c0, Q6_V_lo_W(v_sums), v_so, v_act0[8], v_act0[9]);
-        v_sum_qf_c1 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c1, Q6_V_hi_W(v_sums), v_so, v_act1[8], v_act1[9]);
+        const uint32_t ds0 = b0->ds_f16[sub], ds1 = b1->ds_f16[sub];
+        v_sum_qf_c0 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c0, Q6_V_lo_W(v_sums), v_so,
+            Q6_Vh_vsplat_R((int32_t) ds0), Q6_Vh_vsplat_R((int32_t) (ds0 >> 16)));
+        v_sum_qf_c1 = hvx_q4_1_scale_accum_qf32(v_sum_qf_c1, Q6_V_hi_W(v_sums), v_so,
+            Q6_Vh_vsplat_R((int32_t) ds1), Q6_Vh_vsplat_R((int32_t) (ds1 >> 16)));
     }
 
     const HVX_Vector v_sum_float_c0 = Q6_Vsf_equals_Vqf32(v_sum_qf_c0);
@@ -2045,54 +2465,47 @@ static void tiled_vec_dot_q5_k_32x4(const uint32_t n,
         const float * restrict sz0, const float * restrict sz1,
         const float * restrict sz2, const float * restrict sz3) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
-    const uint8_t * restrict y2_q = vy2;
-    const uint8_t * restrict y3_q = vy3;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
+    const struct htp_q8_compact_b128 * restrict y2 = (const struct htp_q8_compact_b128 *) vy2;
+    const struct htp_q8_compact_b128 * restrict y3 = (const struct htp_q8_compact_b128 *) vy3;
 
+    // Loop-carried IEEE Vsf accumulators (immune to LLVM 21 Vqf32 stack-spill tag loss).
     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
     HVX_Vector v_sum_float_c2 = Q6_V_vzero();
     HVX_Vector v_sum_float_c3 = Q6_V_vzero();
+    const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 
     const uint32_t n_k_tiles = n / 32;
-    if (n_k_tiles > 0) {
-        HVX_Vector v_sum_c0, v_sum_c1, v_sum_c2, v_sum_c3;
-        accum_5bit_32x4((const HVX_Vector *) tile_ptr,
-                        (const HVX_Vector *) y0_q, (const HVX_Vector *) y1_q,
-                        (const HVX_Vector *) y2_q, (const HVX_Vector *) y3_q,
-                        &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
-
 #if defined(__clang__)
-        #pragma clang loop unroll(disable)
+    #pragma clang loop unroll(disable)
 #endif
-        for (uint32_t kt = 1; kt < n_k_tiles; kt++) {
-            const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 768);
-            const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1280);
-            const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1280);
-            const HVX_Vector * restrict v_act2 = (const HVX_Vector *) (y2_q + kt * 1280);
-            const HVX_Vector * restrict v_act3 = (const HVX_Vector *) (y3_q + kt * 1280);
+    for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 768);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b2 = y2 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b3 = y3 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
-            const HVX_Vector v_so = vptr[-2];
-            v_sum_float_c0 = hvx_q4_1_scale_accum_sf(v_sum_float_c0, v_sum_c0, v_so, v_act0[-2], v_act0[-1]);
-            v_sum_float_c1 = hvx_q4_1_scale_accum_sf(v_sum_float_c1, v_sum_c1, v_so, v_act1[-2], v_act1[-1]);
-            v_sum_float_c2 = hvx_q4_1_scale_accum_sf(v_sum_float_c2, v_sum_c2, v_so, v_act2[-2], v_act2[-1]);
-            v_sum_float_c3 = hvx_q4_1_scale_accum_sf(v_sum_float_c3, v_sum_c3, v_so, v_act3[-2], v_act3[-1]);
+        HVX_Vector v_sum_c0, v_sum_c1, v_sum_c2, v_sum_c3;
+        accum_5bit_compact_32x4(vptr,
+            (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u),
+            (const int64_t *) (b2->q + sub * 32u), (const int64_t *) (b3->q + sub * 32u),
+            mask_h4, &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
 
-            accum_5bit_32x4(vptr, v_act0, v_act1, v_act2, v_act3,
-                            &v_sum_c0, &v_sum_c1, &v_sum_c2, &v_sum_c3);
-        }
-
-        const HVX_Vector * restrict vptr_last = (const HVX_Vector *) (tile_ptr + (n_k_tiles - 1) * 768);
-        const HVX_Vector * restrict a0_last   = (const HVX_Vector *) (y0_q + (n_k_tiles - 1) * 1280);
-        const HVX_Vector * restrict a1_last   = (const HVX_Vector *) (y1_q + (n_k_tiles - 1) * 1280);
-        const HVX_Vector * restrict a2_last   = (const HVX_Vector *) (y2_q + (n_k_tiles - 1) * 1280);
-        const HVX_Vector * restrict a3_last   = (const HVX_Vector *) (y3_q + (n_k_tiles - 1) * 1280);
-        const HVX_Vector v_so = vptr_last[4];
-        v_sum_float_c0 = hvx_q4_1_scale_accum_sf(v_sum_float_c0, v_sum_c0, v_so, a0_last[8], a0_last[9]);
-        v_sum_float_c1 = hvx_q4_1_scale_accum_sf(v_sum_float_c1, v_sum_c1, v_so, a1_last[8], a1_last[9]);
-        v_sum_float_c2 = hvx_q4_1_scale_accum_sf(v_sum_float_c2, v_sum_c2, v_so, a2_last[8], a2_last[9]);
-        v_sum_float_c3 = hvx_q4_1_scale_accum_sf(v_sum_float_c3, v_sum_c3, v_so, a3_last[8], a3_last[9]);
+        const HVX_Vector v_so = vptr[4];
+        const uint32_t ds0 = b0->ds_f16[sub], ds1 = b1->ds_f16[sub];
+        const uint32_t ds2 = b2->ds_f16[sub], ds3 = b3->ds_f16[sub];
+        v_sum_float_c0 = hvx_q4_1_scale_accum_sf(v_sum_float_c0, v_sum_c0, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds0), Q6_Vh_vsplat_R((int32_t) (ds0 >> 16)));
+        v_sum_float_c1 = hvx_q4_1_scale_accum_sf(v_sum_float_c1, v_sum_c1, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds1), Q6_Vh_vsplat_R((int32_t) (ds1 >> 16)));
+        v_sum_float_c2 = hvx_q4_1_scale_accum_sf(v_sum_float_c2, v_sum_c2, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds2), Q6_Vh_vsplat_R((int32_t) (ds2 >> 16)));
+        v_sum_float_c3 = hvx_q4_1_scale_accum_sf(v_sum_float_c3, v_sum_c3, v_so,
+            Q6_Vh_vsplat_R((int32_t) ds3), Q6_Vh_vsplat_R((int32_t) (ds3 >> 16)));
     }
 
     hvx_vec_store_4rows_f32(s0, s1, s2, s3,
@@ -2102,24 +2515,27 @@ static void tiled_vec_dot_q5_k_32x4(const uint32_t n,
 
 static void tiled_vec_dot_q6_k_32x1(const uint32_t n, float * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const float * restrict sz) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y_q = vy;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy;
 
     HVX_Vector v_sum_qf = Q6_V_vzero();
     const HVX_Vector mask_0f = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector mask_30 = Q6_Vb_vsplat_R(0x30);
-    const HVX_Vector i32     = Q6_Vb_vsplat_R(32);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr  = (const HVX_Vector *) (tile_ptr + kt * 896);
-        const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 896);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
-        const HVX_VectorPair v_sums = accum_q6_k_32x1(vptr, v_act, mask_0f, mask_30, i32);
+        const HVX_VectorPair v_sums = accum_q6_k_compact_32x1(
+            vptr, (const int64_t *) (b0->q + sub * 32u), b0->sum_lo16[sub], b0->sum_hi16[sub], mask_0f, mask_30);
         const HVX_Vector v_sw_shuff = Q6_Vh_vshuff_Vh(vptr[6]);
-        v_sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf, scale_q6_k_qf32(Q6_V_lo_W(v_sums), Q6_V_hi_W(v_sums), v_sw_shuff, v_act[8]));
+        v_sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf,
+            scale_q6_k_qf32(Q6_V_lo_W(v_sums), Q6_V_hi_W(v_sums), v_sw_shuff,
+                            Q6_Vh_vsplat_R((int32_t) b0->ds_f16[sub])));
     }
 
     const HVX_Vector v_sum_float = Q6_Vsf_equals_Vqf32(v_sum_qf);
@@ -2132,30 +2548,37 @@ static void tiled_vec_dot_q6_k_32x1(const uint32_t n, float * restrict s, const 
 
 static void tiled_vec_dot_q6_k_32x2(const uint32_t n, float * restrict s0, float * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const float * restrict sz0, const float * restrict sz1) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
 
     HVX_Vector v_sum_qf_c0 = Q6_V_vzero();
     HVX_Vector v_sum_qf_c1 = Q6_V_vzero();
     const HVX_Vector mask_0f = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector mask_30 = Q6_Vb_vsplat_R(0x30);
-    const HVX_Vector i32     = Q6_Vb_vsplat_R(32);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 896);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 896);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
 
         HVX_VectorPair v_sums0, v_sums1;
-        accum_q6_k_32x2(vptr, v_act0, v_act1, mask_0f, mask_30, i32, &v_sums0, &v_sums1);
+        accum_q6_k_compact_32x2(vptr,
+            (const int64_t *) (b0->q + sub * 32u), (const int64_t *) (b1->q + sub * 32u),
+            b0->sum_lo16[sub], b0->sum_hi16[sub], b1->sum_lo16[sub], b1->sum_hi16[sub],
+            mask_0f, mask_30, &v_sums0, &v_sums1);
 
         const HVX_Vector v_sw_shuff = Q6_Vh_vshuff_Vh(vptr[6]);
-        v_sum_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c0, scale_q6_k_qf32(Q6_V_lo_W(v_sums0), Q6_V_hi_W(v_sums0), v_sw_shuff, v_act0[8]));
-        v_sum_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c1, scale_q6_k_qf32(Q6_V_lo_W(v_sums1), Q6_V_hi_W(v_sums1), v_sw_shuff, v_act1[8]));
+        v_sum_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c0,
+            scale_q6_k_qf32(Q6_V_lo_W(v_sums0), Q6_V_hi_W(v_sums0), v_sw_shuff,
+                            Q6_Vh_vsplat_R((int32_t) b0->ds_f16[sub])));
+        v_sum_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c1,
+            scale_q6_k_qf32(Q6_V_lo_W(v_sums1), Q6_V_hi_W(v_sums1), v_sw_shuff,
+                            Q6_Vh_vsplat_R((int32_t) b1->ds_f16[sub])));
     }
 
     const HVX_Vector v_sum_float_c0 = Q6_Vsf_equals_Vqf32(v_sum_qf_c0);
@@ -2182,44 +2605,55 @@ static void tiled_vec_dot_q6_k_32x4(
         const float * restrict sz0, const float * restrict sz1,
         const float * restrict sz2, const float * restrict sz3) {
     const uint8_t * restrict tile_ptr = vx;
-    const uint8_t * restrict y0_q = vy0;
-    const uint8_t * restrict y1_q = vy1;
-    const uint8_t * restrict y2_q = vy2;
-    const uint8_t * restrict y3_q = vy3;
+    const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy0;
+    const struct htp_q8_compact_b128 * restrict y1 = (const struct htp_q8_compact_b128 *) vy1;
+    const struct htp_q8_compact_b128 * restrict y2 = (const struct htp_q8_compact_b128 *) vy2;
+    const struct htp_q8_compact_b128 * restrict y3 = (const struct htp_q8_compact_b128 *) vy3;
 
+    // Loop-carried IEEE Vsf accumulators (immune to LLVM 21 Vqf32 stack-spill tag loss).
     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
     HVX_Vector v_sum_float_c2 = Q6_V_vzero();
     HVX_Vector v_sum_float_c3 = Q6_V_vzero();
     const HVX_Vector mask_0f = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector mask_30 = Q6_Vb_vsplat_R(0x30);
-    const HVX_Vector i32     = Q6_Vb_vsplat_R(32);
 
     const uint32_t n_k_tiles = n / 32;
 #if defined(__clang__)
     #pragma clang loop unroll(disable)
 #endif
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr   = (const HVX_Vector *) (tile_ptr + kt * 896);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
-        const HVX_Vector * restrict v_act2 = (const HVX_Vector *) (y2_q + kt * 1152);
-        const HVX_Vector * restrict v_act3 = (const HVX_Vector *) (y3_q + kt * 1152);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 896);
+        const struct htp_q8_compact_b128 * restrict b0 = y0 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b1 = y1 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b2 = y2 + (kt >> 2);
+        const struct htp_q8_compact_b128 * restrict b3 = y3 + (kt >> 2);
+        const uint32_t sub = kt & 3u;
+        const int64_t * restrict q0 = (const int64_t *) (b0->q + sub * 32u);
+        const int64_t * restrict q1 = (const int64_t *) (b1->q + sub * 32u);
+        const int64_t * restrict q2 = (const int64_t *) (b2->q + sub * 32u);
+        const int64_t * restrict q3 = (const int64_t *) (b3->q + sub * 32u);
 
         HVX_Vector v_lo0, v_lo1, v_lo2, v_lo3;
-        accum_q6_k_half_32x4(vptr[0], vptr[1], vptr[4], 0, mask_0f, mask_30, i32,
-                             v_act0, v_act1, v_act2, v_act3,
-                             &v_lo0, &v_lo1, &v_lo2, &v_lo3);
+        accum_q6_k_half_compact_32x4(vptr[0], vptr[1], vptr[4], mask_0f, mask_30,
+            q0, q1, q2, q3,
+            b0->sum_lo16[sub], b1->sum_lo16[sub], b2->sum_lo16[sub], b3->sum_lo16[sub],
+            &v_lo0, &v_lo1, &v_lo2, &v_lo3);
         HVX_Vector v_hi0, v_hi1, v_hi2, v_hi3;
-        accum_q6_k_half_32x4(vptr[2], vptr[3], vptr[5], 4, mask_0f, mask_30, i32,
-                             v_act0, v_act1, v_act2, v_act3,
-                             &v_hi0, &v_hi1, &v_hi2, &v_hi3);
+        accum_q6_k_half_compact_32x4(vptr[2], vptr[3], vptr[5], mask_0f, mask_30,
+            q0 + 2, q1 + 2, q2 + 2, q3 + 2,
+            b0->sum_hi16[sub], b1->sum_hi16[sub], b2->sum_hi16[sub], b3->sum_hi16[sub],
+            &v_hi0, &v_hi1, &v_hi2, &v_hi3);
 
         const HVX_Vector v_sw_shuff = Q6_Vh_vshuff_Vh(vptr[6]);
-        v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(scale_q6_k_qf32(v_lo0, v_hi0, v_sw_shuff, v_act0[8]), v_sum_float_c0));
-        v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(scale_q6_k_qf32(v_lo1, v_hi1, v_sw_shuff, v_act1[8]), v_sum_float_c1));
-        v_sum_float_c2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(scale_q6_k_qf32(v_lo2, v_hi2, v_sw_shuff, v_act2[8]), v_sum_float_c2));
-        v_sum_float_c3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(scale_q6_k_qf32(v_lo3, v_hi3, v_sw_shuff, v_act3[8]), v_sum_float_c3));
+        v_sum_float_c0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            scale_q6_k_qf32(v_lo0, v_hi0, v_sw_shuff, Q6_Vh_vsplat_R((int32_t) b0->ds_f16[sub])), v_sum_float_c0));
+        v_sum_float_c1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            scale_q6_k_qf32(v_lo1, v_hi1, v_sw_shuff, Q6_Vh_vsplat_R((int32_t) b1->ds_f16[sub])), v_sum_float_c1));
+        v_sum_float_c2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            scale_q6_k_qf32(v_lo2, v_hi2, v_sw_shuff, Q6_Vh_vsplat_R((int32_t) b2->ds_f16[sub])), v_sum_float_c2));
+        v_sum_float_c3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+            scale_q6_k_qf32(v_lo3, v_hi3, v_sw_shuff, Q6_Vh_vsplat_R((int32_t) b3->ds_f16[sub])), v_sum_float_c3));
     }
 
     hvx_vec_store_4rows_f32(s0, s1, s2, s3,
@@ -3409,6 +3843,23 @@ static inline void quantize_f32_q8_1_tiled_kernel(
     }
 }
 
+static inline void quantize_f32_q8_compact_tiled_kernel(
+    const uint8_t * restrict src_data,
+    uint8_t * restrict dst_data,
+    uint8_t * restrict tmp_data,
+    uint32_t ne0,
+    uint32_t nrows,
+    size_t src_row_size,
+    size_t dst_row_size
+) {
+    (void) tmp_data;
+    for (uint32_t i = 0; i < nrows; ++i) {
+        quantize_row_f32_q8_compact_tiled((float *) src_data, dst_data, ne0);
+        dst_data += dst_row_size;
+        src_data += src_row_size;
+    }
+}
+
 static inline void quantize_f32_q8_1_s16_tiled_kernel(
     const uint8_t * restrict src_data,
     uint8_t * restrict dst_data,
@@ -3511,6 +3962,36 @@ static inline void quantize_f32_q8_1_tiled_block_kernel(
         uint8_t * restrict dst_ptr = dst + r * dst_row_size + c * 4 * 1280;
 
         quantize_block_f32_q8_1_tiled((float *) src_ptr, dst_ptr);
+
+        c++;
+        if (c == nb) {
+            c = 0;
+            r++;
+        }
+    }
+}
+
+static inline void quantize_f32_q8_compact_tiled_block_kernel(
+    const float * restrict src,
+    uint8_t * restrict dst,
+    uint8_t * restrict tmp_data,
+    uint32_t ne0,
+    uint32_t ib_first,
+    uint32_t ib_last,
+    size_t src_row_size,
+    size_t dst_row_size,
+    uint32_t r,
+    uint32_t c
+) {
+    (void) tmp_data;
+    const uint32_t qk = HTP_MM_ACT_BLOCK_K;
+    const uint32_t nb = (ne0 + qk - 1) / qk;
+
+    for (uint32_t ib = ib_first; ib < ib_last; ++ib) {
+        const float * restrict src_ptr = (const float *) ((const uint8_t *) src + r * src_row_size + c * qk * sizeof(float));
+        uint8_t * restrict dst_ptr = dst + r * dst_row_size + c * HTP_MM_ACT_B128_SIZE_Q8_COMPACT;
+
+        quantize_block_f32_q8_compact_tiled((float *) src_ptr, dst_ptr);
 
         c++;
         if (c == nb) {
