@@ -787,6 +787,67 @@ private:
             ctx_tgt, model_id, params_base.cache_type_k, params_base.cache_type_v);
     }
 
+    bool is_checkpoint_usable(
+            const common_prompt_checkpoint & cur,
+            llama_pos                        pos_next,
+            llama_pos                        pos_min_thold,
+            bool                             allow_exact_tail) const {
+        if (allow_exact_tail && n_swa == 0) {
+            return cur.pos_min <= pos_min_thold && cur.pos_max < pos_next;
+        }
+        return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+    }
+
+    // Compute how many prefix tokens of input_tokens can actually be reused from
+    // live RAM state (including rollback checkpoints) on hybrid/recurrent/SWA models.
+    size_t effective_ram_prefix_tokens(
+            const server_slot   & slot,
+            const server_tokens & input_tokens,
+            size_t                raw_lcp) const {
+        if (raw_lcp == 0 || slot.prompt.tokens.empty()) {
+            return 0u;
+        }
+
+        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return 0u;
+        }
+
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0) {
+            return raw_lcp;
+        }
+
+        const llama_pos pos_next      = slot.prompt.tokens.pos_next(raw_lcp);
+        const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_next - n_swa - 1);
+        const llama_pos pos_max       = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+
+        const bool exact_recr_tail =
+            n_swa == 0 &&
+            pos_next == (llama_pos) raw_lcp &&
+            (int64_t) raw_lcp == slot.prompt.n_tokens() &&
+            raw_lcp < input_tokens.size() &&
+            pos_min == pos_next - 1 &&
+            pos_max == pos_next - 1;
+
+        if (pos_min < pos_min_thold || exact_recr_tail) {
+            return raw_lcp;
+        }
+
+        const bool allow_exact_tail = (n_swa == 0 && raw_lcp < input_tokens.size());
+        const auto it = std::find_if(
+            slot.prompt.checkpoints.rbegin(),
+            slot.prompt.checkpoints.rend(),
+            [&](const auto & cur) {
+                return is_checkpoint_usable(cur, pos_next, pos_min_thold, allow_exact_tail);
+            });
+        if (it == slot.prompt.checkpoints.rend()) {
+            return 0u;
+        }
+
+        const llama_pos ckpt_pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
+        return std::min(slot.prompt.tokens.size_up_to_pos(ckpt_pos_next), (size_t) it->n_tokens);
+    }
+
     bool try_restore_kv_snapshot(server_slot & slot, const server_tokens & input_tokens) {
         if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task) {
             return false;
@@ -802,9 +863,10 @@ private:
             return false;
         }
 
-        const size_t in_ram_prefix = slot.task->params.cache_prompt
+        const size_t raw_lcp = slot.task->params.cache_prompt
             ? (size_t) slot.prompt.tokens.get_common_prefix(input_tokens)
             : 0u;
+        const size_t in_ram_prefix = effective_ram_prefix_tokens(slot, input_tokens, raw_lcp);
         if (in_ram_prefix + 1u >= raw_prompt.size()) {
             return false;
         }
@@ -888,6 +950,53 @@ private:
             return false;
         }
         return false;
+    }
+
+    void try_create_post_prefill_checkpoint(server_slot & slot) {
+        if (params_base.n_ctx_checkpoints <= 0 || !ctx_tgt || !slot.task) {
+            return;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            !slot.task->params.cache_prompt ||
+            slot.prompt.tokens.has_media()) {
+            return;
+        }
+        const bool needs_ckpt =
+            n_swa == 0 &&
+            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
+        if (!needs_ckpt) {
+            return;
+        }
+        const bool streaming_ultra_long =
+            llama_n_ctx(ctx_tgt) > 131072u ||
+            llama_context_get_pressure_stats(ctx_tgt).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING;
+        if (streaming_ultra_long) {
+            return;
+        }
+
+        const auto memory  = llama_get_memory(ctx_tgt);
+        const auto pos_min = llama_memory_seq_pos_min(memory, slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(memory, slot.id);
+        if (pos_min < 0 || pos_max + 1 != slot.prompt.tokens.pos_next()) {
+            return;
+        }
+        if (!slot.prompt.checkpoints.empty() &&
+            slot.prompt.n_tokens() <= slot.prompt.checkpoints.back().n_tokens) {
+            return;
+        }
+        const bool draft_aligned = !ctx_dft ||
+            llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
+        if (!draft_aligned) {
+            return;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        create_checkpoint(slot, /*n_tokens_cur=*/ 0, pos_min, pos_max);
+        const int64_t ckpt_us = ggml_time_us() - t0;
+        if (slot.t_start_generation > 0 && ckpt_us > 0) {
+            slot.t_start_generation += ckpt_us;
+        }
     }
 
     void try_save_kv_snapshot_after_prefill(server_slot & slot) {
@@ -3903,6 +4012,7 @@ private:
 
                                 if (pos_min >= pos_min_thold && !exact_recr_tail) {
                                     // search for a context checkpoint
+                                    const bool allow_exact_tail = (n_swa == 0 && n_past < slot.task->n_tokens());
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
                                         slot.prompt.checkpoints.rend(),
@@ -3910,7 +4020,7 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             LOG_INF("slot %12.*s: id %2d | task %d | Checking checkpoint with [%d, %d] against %d...\n", 12,
                                                 func_name, (slot).id, ((slot).task ? (slot).task->id : -1), cur.pos_min, cur.pos_max, pos_min_thold);
-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+                                            return is_checkpoint_usable(cur, pos_next, pos_min_thold, allow_exact_tail);
                                         }
                                     );
 
@@ -3936,10 +4046,11 @@ private:
                             }
 
                             {
-                                // erase any checkpoints with pos_max > pos_next
+                                // erase any checkpoints whose span reaches or exceeds pos_next
+                                // (tokens at >= pos_next are removed/replaced, so pos_max == pos_next is stale)
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
-                                    if (cur.pos_max > pos_next) {
+                                    if (cur.pos_max >= pos_next) {
                                         SLT_WRN(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
@@ -4017,6 +4128,16 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
+
+                    // With a single checkpoint slot on non-SWA hybrid/recurrent models, defer
+                    // checkpointing to exact prompt end (try_create_post_prefill_checkpoint) so
+                    // follow-up turns after <think>-stripping hit 100% of the prompt without
+                    // paying a redundant mid-prompt copy that prompt-end would immediately evict.
+                    if (do_checkpoint && n_swa == 0 && params_base.n_ctx_checkpoints == 1 &&
+                        slot.task->params.cache_prompt && !slot.task->tokens.has_media() &&
+                        !slot.prompt.tokens.has_media()) {
+                        do_checkpoint = false;
+                    }
 
                     const int32_t n_before_user = slot.task->params.n_before_user;
                     const bool n_before_user_known = n_before_user > 0;
@@ -4124,7 +4245,8 @@ private:
                         // For streaming MoE models, splitting a final <= n_ubatch chunk into a separate
                         // tail pass (e.g. 768 + 256) adds an entire redundant 40-layer UFS expert sweep;
                         // multi-chunk prompts still create a checkpoint before their final chunk below.
-                        if (do_checkpoint && params_base.moe_experts.empty()) {
+                        if (do_checkpoint && params_base.moe_experts.empty() &&
+                            (!n_before_user_known || n_swa > 0 || !slot.task->params.cache_prompt)) {
                             const int tail = std::max(4, prefill_warm_tail());
                             const int checkpoint_offsets[] = {tail + n_ubatch, tail};
 
@@ -4187,10 +4309,16 @@ private:
                             n_before_user_known &&
                             n_tokens_start > n_before_user;
 
+                        const bool defer_final_to_post_prefill =
+                            n_swa == 0 &&
+                            slot.task->params.cache_prompt &&
+                            !slot.task->tokens.has_media() &&
+                            !slot.prompt.tokens.has_media();
+
                         const bool is_allowed =
                             !n_before_user_known ||
                             is_on_user ||
-                            (is_after_user && near_prompt_end);
+                            (is_after_user && near_prompt_end && !defer_final_to_post_prefill);
 
                         if (do_checkpoint && !is_allowed) {
                             do_checkpoint = false;
@@ -4363,7 +4491,9 @@ private:
                                 params_base.moe_experts.empty() || params_base.n_ctx_checkpoints > 1;
                             const llama_pos tail_margin = (llama_pos) (n_batch + (has_penultimate_ckpt ? ubatch_tgt : 0));
                             earliest_query_pos = std::max<llama_pos>(0, earliest_query_pos - tail_margin);
-                            if (swa_slot->task->params.cache_prompt && swa_slot->task->params.n_before_user > 0) {
+                            if (swa_slot->task->params.cache_prompt &&
+                                swa_slot->task->params.n_before_user > 0 &&
+                                (params_base.n_ctx_checkpoints > 1 || n_swa > 0)) {
                                 earliest_query_pos = std::min<llama_pos>(
                                     earliest_query_pos, (llama_pos) swa_slot->task->params.n_before_user);
                             }
@@ -4741,6 +4871,7 @@ private:
 
                 const bool should_save_kv_snapshot = (slot.n_decoded == 1);
                 if (should_save_kv_snapshot) {
+                    try_create_post_prefill_checkpoint(slot);
                     try_save_kv_snapshot_after_prefill(slot);
                 }
 
