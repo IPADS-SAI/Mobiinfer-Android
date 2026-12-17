@@ -565,6 +565,12 @@ target_include_directories(test-moe-env PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJ
 llama_test(test-moe-env)
 set_tests_properties(test-moe-env PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-runtime-config test-moe-runtime-config.cpp ../src/llama-moe-env.cpp)
+target_compile_features(test-moe-runtime-config PRIVATE cxx_std_17)
+target_include_directories(test-moe-runtime-config PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
+llama_test(test-moe-runtime-config)
+set_tests_properties(test-moe-runtime-config PROPERTIES TIMEOUT 30)
+
 add_executable(test-moe-io-engine test-moe-io-engine.cpp)
 target_include_directories(test-moe-io-engine PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_test(test-moe-io-engine)

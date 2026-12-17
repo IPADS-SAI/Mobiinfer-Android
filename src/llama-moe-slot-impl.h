@@ -711,6 +711,7 @@ struct lookahead_expert_prefetch {
     moe_io_pool io_pool;
     bool pin_non_prime_cfg = false;
     int  io_nice_cfg = 0;
+    int  merge_prefetch_mode = 0;
 
     ~lookahead_expert_prefetch() { stop(); }
 

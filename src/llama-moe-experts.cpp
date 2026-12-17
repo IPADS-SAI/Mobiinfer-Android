@@ -1,4 +1,5 @@
 #include "llama-moe-experts.h"
+#include "llama-moe-env.h"
 
 #include "llama-impl.h"
 
@@ -397,15 +398,15 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
     const auto backend_layout = manifest.value("backend_layout", std::string());
     pack_layout_ = llama_moe::parse_moe_pack_layout(backend_layout);
     const bool compact = pack_layout_ == llama_moe::moe_pack_layout::MOE_PACK_LAYOUT_HEXAGON_TILED_Q3K_COMPACT_V1;
-    const char * packed_dir = std::getenv("LLAMA_MOE_HTP_PACKED_DIR");
+    const std::string packed_dir = llama_moe::env::str("LLAMA_MOE_HTP_PACKED_DIR");
     if (manifest.contains("backend_layout")) {
         if (!llama_moe::moe_pack_is_tiled(pack_layout_)) {
             throw std::runtime_error("unsupported backend expert layout");
         }
-        if (!packed_dir || !*packed_dir || !fs::equivalent(fs::path(packed_dir), manifest_dir)) {
+        if (packed_dir.empty() || !fs::equivalent(fs::path(packed_dir), manifest_dir)) {
             throw std::runtime_error("tiled expert manifest requires LLAMA_MOE_HTP_PACKED_DIR pointing at its directory");
         }
-    } else if (packed_dir && *packed_dir) {
+    } else if (!packed_dir.empty()) {
         const fs::path packed_manifest = fs::path(packed_dir) / "manifest.json";
         if (fs::is_regular_file(packed_manifest) && !fs::equivalent(manifest_path, packed_manifest)) {
             std::ifstream packed_stream(packed_manifest);
@@ -601,10 +602,8 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
         if (expert_order_.size() != layers.size()) {
             throw std::runtime_error("MoE expert_order has layers with no routed expert tensors");
         }
-        order_enabled = true;
-        const char * env = std::getenv("LLAMA_MOE_EXPERT_ORDER");
-        if (env && std::strcmp(env, "0") == 0) {
-            order_enabled = false;
+        order_enabled = llama_moe::env::expert_order_enabled();
+        if (!order_enabled) {
             LLAMA_LOG_INFO("%s: LLAMA_MOE_EXPERT_ORDER=0, using identity expert order\n", __func__);
         } else {
             LLAMA_LOG_INFO("%s: loaded expert order for %zu layers (position -> logical in manifest)\n",

@@ -385,8 +385,9 @@ void lookahead_expert_prefetch::init(int32_t slots, int32_t experts, int32_t las
     io_pool.configure(env);
     cancel_stale = env.prefetch_cancel_stale;
     g_io_demand_priority.store(env.io_demand_priority, std::memory_order_relaxed);
-    pin_non_prime_cfg = env.pin_non_prime;
-    io_nice_cfg       = env.io_nice;
+    pin_non_prime_cfg   = env.pin_non_prime;
+    io_nice_cfg         = env.io_nice;
+    merge_prefetch_mode = env.merge_prefetch;
     handoff = trace_sink;
     n_slots = slots;
     n_expert = experts;
@@ -1160,7 +1161,7 @@ void lookahead_expert_prefetch::run_single(const task & t) {
 void lookahead_expert_prefetch::worker_loop() {
     for (;;) {
         // 默认开关（MERGE_PREFETCH=0）：完全走旧单专家路径，不建 batch。
-        if (llama_moe::prefetch_merge::env_mode() == 0 || !read_batch_fn) {
+        if (merge_prefetch_mode == 0 || !read_batch_fn) {
             task t;
             {
                 std::unique_lock<std::mutex> lk(mtx);

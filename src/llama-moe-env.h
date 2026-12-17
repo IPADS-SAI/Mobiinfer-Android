@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -59,6 +60,9 @@ int64_t parse_strict_int64(const std::string & raw, int64_t default_val,
 // Double parser with [min_val, max_val] validation; returns default_val on unset/invalid.
 double dbl(const char * name, double default_val, double min_val, double max_val);
 
+// True unless LLAMA_MOE_EXPERT_ORDER is explicitly set to "0".
+bool expert_order_enabled();
+
 // ── Live (mid-runtime mutable) diagnostic & test-injection hooks ─────────────
 // These are intentionally read on demand because unit/pressure tests update them
 // between calls on an already-constructed runtime instance.
@@ -91,6 +95,7 @@ struct llama_moe_env_config {
     bool        layer_windows_present    = false; // LLAMA_MOE_LAYER_WINDOWS (present)
     int32_t     window_max_rows          = 1;     // LLAMA_MOE_WINDOW_MAX_ROWS (>= 1)
     std::string htp_packed_dir;                   // LLAMA_MOE_HTP_PACKED_DIR
+    bool        expert_order             = true;  // LLAMA_MOE_EXPERT_ORDER (false iff "0")
     int         io_threads               = 4;     // LLAMA_MOE_IO_THREADS [1..64]
     bool        io_pool                  = true;  // LLAMA_MOE_IO_POOL
     int         o_direct_mode            = 1;     // LLAMA_MOE_O_DIRECT (0=buffered, 1=direct)
@@ -214,6 +219,7 @@ struct llama_moe_env_config {
     bool        global_pressure          = false;
     std::string chunk_evict_weights;               // LLAMA_MOE_CHUNK_EVICT_WEIGHTS
     bool        chunk_near_prefetch      = false;  // LLAMA_MOE_CHUNK_NEAR_PREFETCH
+    bool        chunk_online_rebalance   = true;   // LLAMA_MOE_CHUNK_ONLINE_REBALANCE
 
     // Legacy / experimental pool & window paths (preserved 100% backward-compatible)
     std::string k8_backings_raw;                   // LLAMA_MOE_K8_BACKINGS
@@ -274,8 +280,15 @@ struct llama_moe_env_config {
     std::string test_reclaim_mode;
     std::string test_classes_path;                 // LLAMA_MOE_TEST_CLASSES
 
+    using lookup_fn      = std::function<const char *(const char *)>;
+    using prop_lookup_fn = std::function<std::string(const char *)>;
+
     // Snapshot all MoE environment variables once for a runtime instance.
     static llama_moe_env_config from_env();
+    static llama_moe_env_config from_lookup(const lookup_fn & lookup, const prop_lookup_fn & prop_lookup = {});
+
+    // Concise deterministic summary of non-default runtime settings (empty when all default).
+    std::string format_summary() const;
 
     // ── Conditional strict validating accessors ──────────────────────────────
     int         k8_backings() const;
