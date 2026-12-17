@@ -1,6 +1,5 @@
 package com.mobiinfer.demo
 
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.ClipboardManager
@@ -8,7 +7,6 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,13 +21,11 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.ImageButton
 import android.widget.ListPopupWindow
-import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -65,9 +61,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -176,18 +169,23 @@ class MainActivity : AppCompatActivity() {
     private var isTopResumed = true
     private var navigatingInternalActivity = false
 
-    // Self-update state: one silent check per process, at most one dialog, and
-    // the downloaded APK kept while the user grants "install unknown apps".
-    private var updateCheckStarted = false
-    private var updatePrompt: AlertDialog? = null
-    private var updateProgressDialog: AlertDialog? = null
-    private var pendingInstall: File? = null
-
     // Returning from "install unknown apps" must resume the install even if the
     // activity was recreated while the user was in Settings.
     private val installPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { retryPendingInstall() }
+    ) { otaUpdateCoordinator.retryPendingInstall() }
+
+    private val otaUpdateCoordinator: OtaUpdateCoordinator by lazy {
+        OtaUpdateCoordinator(
+            activity = this,
+            isBusy = ::isBusy,
+            launchInstallPermission = { intent -> installPermissionLauncher.launch(intent) },
+        )
+    }
+
+    private val chatExportCoordinator: ChatExportCoordinator by lazy {
+        ChatExportCoordinator(this)
+    }
 
     private data class PreparedImage(
         val prompt: String,
@@ -269,7 +267,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Silent once-a-day check; the manual entry is in the drawer footer.
-        checkForUpdates(manual = false)
+        otaUpdateCoordinator.checkForUpdates(manual = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -982,11 +980,14 @@ class MainActivity : AppCompatActivity() {
             .setOnClickListener { startNewConversation() }
         findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
             drawerLayout.closeDrawers()
-            exportCurrentConversationMarkdown()
+            chatExportCoordinator.exportConversationMarkdown(
+                messages = messages,
+                modelName = LlamaEngine.getSelectedModel(applicationContext).displayName,
+            )
         }
         findViewById<View>(R.id.btn_check_update).setOnClickListener {
             drawerLayout.closeDrawers()
-            checkForUpdates(manual = true)
+            otaUpdateCoordinator.checkForUpdates(manual = true)
         }
 
         etInput.setOnFocusChangeListener { _, hasFocus ->
@@ -1589,7 +1590,7 @@ class MainActivity : AppCompatActivity() {
         // runs here - the listener has to be in place before the load starts,
         // not after it, or the bar first appears at "loading done".
         val loadToken = imageGenerationToken
-        val loadUi = ImageProgressUi(statusMessageId).also { it.onStart() }
+        val loadUi = createImageProgressUi(statusMessageId).also { it.onStart() }
         engine.setProgressListener(loadToken, loadUi)
 
         val loadStart = SystemClock.elapsedRealtime()
@@ -1914,7 +1915,7 @@ class MainActivity : AppCompatActivity() {
                 // engine.progressListener there instead would stop whatever
                 // happens to be installed at that moment, which is only the same
                 // object because imageJob keeps the two draw paths exclusive.
-                drawUi = ImageProgressUi(resultId, request).also {
+                drawUi = createImageProgressUi(resultId, request).also {
                     it.expectSteps(request.steps)
                     it.onStart()
                 }
@@ -2011,658 +2012,56 @@ class MainActivity : AppCompatActivity() {
      * and replaced in place through the adapter, because re-submitting the
      * whole list would restart the RecyclerView's animations every step.
      */
-    /**
-     * One draw's cost, as measured (or as defaulted) for a given checkpoint.
-     * [recorded] carries the settings the measurement belongs to.
-     */
-    private class BaseTiming(
-        val encodeMs: Long,
-        val perStepMs: Long,
-        val decodeMs: Long,
-        val recorded: LlamaEngine.Companion.ImageTiming
-    )
-
-    private inner class ImageProgressUi(
-        private val resultId: Long,
-        /**
-         * What is being drawn. The estimate needs it: the cost depends on the
-         * step count, the pixel count, the CFG scale, the prompt length and the
-         * checkpoint (fp16 vs q4). Null while the model is only loading, which
-         * has no draw to estimate yet.
-         */
-        private val request: ImageRequest? = null
-    ) : ImageEngine.ProgressListener {
-
-        // Wall clock of the bubble, and the two marks the estimate needs:
-        // when sampling began and when the decode announced itself. The phase
-        // durations themselves live on the engine (see ImageEngine.encodeMs).
-        private val startedAt = SystemClock.elapsedRealtime()
-        // Written by the native generation thread (onStep) and read by the UI
-        // tick, so it must be volatile: without it the tick could keep seeing
-        // the initial value and the label stayed on "loading weights" for the
-        // whole draw while the phases advanced underneath.
-        @Volatile private var currentStage = ImageEngine.STAGE_LOADING
-        @Volatile private var samplingStartedAt = 0L
-        @Volatile private var decodeStartedAt = 0L
-        // When the text encoder began. Distinct from startedAt (the start of the
-        // whole draw) because the weights load first and would otherwise be
-        // counted as encoding time.
-        @Volatile private var encodingStartedAt = 0L
-        // Steps this draw will take, taken from the request: the native side
-        // only says so once denoising starts, which is too late for the
-        // estimate of the phases before it.
-        private var expectedSteps = 0
-        // Whether the reload label was used for an encoder that is faulted back
-        // in during this draw (see onStep).
-        private var reloadLabelSeen = false
-
-        private var lastPreviewStep = -1
-        private var lastPreviewMs = 0L
-        // Counters are per phase: loading counts tensors (426), sampling counts
-        // steps (8) and decode counts tiles (140). Sharing one counter let the
-        // previous phase's high-water mark swallow the next phase entirely.
-        @Volatile private var loadStepSeen = 0
-        @Volatile private var decodeStepSeen = 0
-        @Volatile private var lastStepSeen = 0
-        @Volatile private var totalSteps = 0
-        private var shownPercent = 0
-        private var lastStageTitle = 0
-
-        // Sampled once per phase so the estimate cannot oscillate between two
-        // values on every event.
-        private var cachedEta = ""
-        private var cachedEtaStage = -1
-        // Highest fraction published so far. The bar never moves backwards.
-        private var shownFraction = 0f
-        // Drives the bar during the phases that emit no events (see startTicking).
-        private var tickJob: Job? = null
-        /**
-         * Whether the one-second tick has ever started. Distinct from
-         * [startedAt], which is set in the constructor and therefore always
-         * non-zero - the old guard was a no-op.
-         */
-        private var tickStarted = false
-
-        /** Told up front so the first phases can be estimated at all. */
-        fun expectSteps(steps: Int) {
-            if (steps > 0) expectedSteps = steps
-        }
-
-        /**
-         * The native wrapper announces the phase explicitly: it emits a
-         * step-less event on every transition and only the denoising phase
-         * carries meaningful step numbers. Tiled VAE decode events (hundreds
-         * of tiles) never move the bar as if they were steps.
-         */
-        override fun onStep(
-            samplePass: Int, stage: Int, step: Int, steps: Int, elapsedMs: Double
-        ): Boolean {
-            // Events only update the phase (for the label words) and the counts
-            // used for the next draw's estimate. The percentage and the
-            // countdown come from the clock in tickSecond(): the events arrive
-            // 426 times during the 4% weight load and then not at all for the
-            // ~44% text encode, so driving the bar from them was what made it
-            // jump and stall.
-            when (stage) {
-                ImageEngine.STAGE_LOADING -> {
-                    if (steps > 0 && step > loadStepSeen) loadStepSeen = step
-                    // Only the initial weight load may move the label back to
-                    // "loading weights". The text encoder lazily (re)loads its
-                    // own weights while it runs and those events also carry the
-                    // upload flag: honouring them relabelled ~9 s of encoding as
-                    // weight loading, and the phase text never showed
-                    // "理解提示词" at all.
-                    //
-                    // The one exception is the draw's first encoder event: the
-                    // previous draw released the encoder and this one has to
-                    // fault it back in before it can encode, which is what the
-                    // reloading label is for. Later loading events stay inside
-                    // the encoding phase.
-                    if (currentStage == ImageEngine.STAGE_LOADING ||
-                        (!reloadLabelSeen && encodingStartedAt > 0L && samplingStartedAt == 0L)
-                    ) {
-                        enterStage(ImageEngine.STAGE_LOADING)
-                        reloadLabelSeen = true
-                    }
-                }
-                ImageEngine.STAGE_SAMPLING -> {
-                    if (step > lastStepSeen) lastStepSeen = step
-                    if (steps > 0) totalSteps = steps
-                    enterStage(ImageEngine.STAGE_SAMPLING)
-                }
-                ImageEngine.STAGE_DECODING -> {
-                    if (steps > 0 && step > decodeStepSeen) decodeStepSeen = step
-                    enterStage(ImageEngine.STAGE_DECODING)
-                }
-                ImageEngine.STAGE_ENCODING -> enterStage(ImageEngine.STAGE_ENCODING)
-                else -> Unit
-            }
-            // The draw itself is independent of the screen; only an explicit
-            // cancel (new request, another conversation) may stop it.
-            return true
-        }
-
-        override fun onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray) {
-            // Pass 1 only (the native side filters as well), and never before
-            // the latent has some structure.
-            if (samplePass != 1 || step < PREVIEW_FIRST_STEP || width <= 0 || height <= 0) return
-            // A repeated or older step must not overwrite a newer picture.
-            if (step <= lastPreviewStep) return
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastPreviewMs < PREVIEW_INTERVAL_MS) return
-            lastPreviewStep = step
-            lastPreviewMs = now
-
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val argb = IntArray(width * height)
-            for (i in argb.indices) {
-                val o = i * 3
-                argb[i] = (0xFF shl 24) or
-                    ((rgb[o].toInt() and 0xFF) shl 16) or
-                    ((rgb[o + 1].toInt() and 0xFF) shl 8) or
-                    (rgb[o + 2].toInt() and 0xFF)
-            }
-            bitmap.setPixels(argb, 0, width, 0, 0, width, height)
-            runOnUiThread {
-                if (isDestroyed || isChangingConfigurations) {
-                    bitmap.recycle()
-                    return@runOnUiThread
-                }
-                // Keep the frame on the message as well as on the row. Only
-                // handing it to the bound holder meant any rebind - and the
-                // progress label rebinds every couple of percent - restored
-                // the item's (null) previewBitmap and hid the thumbnail again,
-                // so the picture flickered and mostly stayed invisible.
-                val index = messages.indexOfFirst { it.id == resultId }
-                val current = messages.getOrNull(index) as? ChatMessage.ImageResult
-                // A late frame must never be painted onto a row that already
-                // finished or failed: the id is gone from the list.
-                if (current == null || !current.isGenerating) {
-                    bitmap.recycle()
-                    return@runOnUiThread
-                }
+    private fun createImageProgressUi(
+        resultId: Long,
+        request: ImageRequest? = null,
+    ): ImageProgressUi = ImageProgressUi(
+        resultId = resultId,
+        spec = request?.let {
+            ImageDrawSpec(
+                modelId = it.model.id,
+                width = it.width,
+                height = it.height,
+                steps = it.steps,
+                cfg = it.cfg,
+                promptChars = it.prompt.length,
+            )
+        },
+        context = applicationContext,
+        scope = lifecycleScope,
+        isHostActive = { !isDestroyed && !isChangingConfigurations },
+        runOnUi = { block -> runOnUiThread(block) },
+        imageEngineProvider = { imageEngine },
+        isMessageGenerating = { id ->
+            (messages.firstOrNull { it.id == id } as? ChatMessage.ImageResult)?.isGenerating == true
+        },
+        onPreviewBitmap = { id, bitmap ->
+            val index = messages.indexOfFirst { it.id == id }
+            val current = messages.getOrNull(index) as? ChatMessage.ImageResult
+            if (current == null || !current.isGenerating) {
+                false
+            } else {
                 val updated = current.copy(previewBitmap = bitmap)
                 messages[index] = updated
-                // Recorded for later rebinds and painted into the bound row in
-                // one step. Not submitList(): diffing and rebinding the row on
-                // every frame is what made the thumbnail and the bar flicker.
                 chatAdapter.updateImageItem(updated, messages.toList())
-                // The frame being replaced is NOT recycled here. submitList()
-                // commits asynchronously and DefaultItemAnimator can keep the
-                // previous drawable alive while the row cross-fades; recycling it
-                // now made the thumbnail render as an empty box. It is small
-                // (a 64 px thumbnail), it is dropped with the message, and the
-                // next frame only allocates one more, so letting the collector
-                // handle it is the safe trade.
+                true
             }
-        }
-
-        /** Marks the start of the phases the estimate needs to know about. */
-        private fun enterStage(stage: Int) {
-            if (stage == currentStage) return
-            // Phases only move forward. The text encoder loads its own weights
-            // lazily while it runs, and those events arrive as LOADING; without
-            // this the label went back to "loading weights" in the middle of
-            // encoding and never showed "理解提示词". The single reload label is
-            // decided in onStep().
-            if (stage == ImageEngine.STAGE_LOADING && currentStage != ImageEngine.STAGE_LOADING) return
-            currentStage = stage
-            // The tick keeps running across every phase now: it is the only
-            // thing that moves the bar and the countdown.
-            val now = SystemClock.elapsedRealtime()
-            when (stage) {
-                // The encoder's own clock starts here. It must not reuse
-                // startedAt, which already includes the weight loading.
-                ImageEngine.STAGE_ENCODING -> if (encodingStartedAt == 0L) encodingStartedAt = now
-                // Reloading is part of the encoding the user waits for, so it
-                // shares the encoder's clock rather than starting a new phase.
-                ImageEngine.STAGE_RELOADING -> if (encodingStartedAt == 0L) encodingStartedAt = now
-                ImageEngine.STAGE_SAMPLING -> if (samplingStartedAt == 0L) samplingStartedAt = now
-                ImageEngine.STAGE_DECODING -> if (decodeStartedAt == 0L) decodeStartedAt = now
-            }
-            // Show the new phase name immediately rather than up to a second
-            // later at the next tick. This runs on the native generation thread,
-            // so it has to hop to the UI thread.
-            val title = currentStageTitleFor(stage)
-            runOnUiThread { if (!isDestroyed) publish(title) }
-        }
-
-        private fun currentStageTitleFor(stage: Int): Int = when (stage) {
-            ImageEngine.STAGE_ENCODING -> R.string.image_stage_encoding_title
-            ImageEngine.STAGE_RELOADING -> R.string.image_stage_reloading_title
-            ImageEngine.STAGE_SAMPLING -> R.string.image_stage_sampling_title
-            ImageEngine.STAGE_DECODING -> R.string.image_stage_decoding_title
-            else -> R.string.image_stage_loading_title
-        }
-
-        /**
-         * Persists the measured step time for the next draw. Encode and decode
-         * come from the engine (ImageProgressUi does not see the native-side
-         * boundaries for them); the whole record is written anyway because the
-         * three values are stored together.
-         */
-        fun saveTiming(steps: Int) {
-            val stats = imageEngine ?: return
-            val perStep = stats.stepMs
-            val encode = stats.encodeMs
-            val decode = stats.decodeMs
-            // Only real measurements are stored. Filling a missing phase with
-            // the built-in default would write a guess to disk and it would be
-            // served as if it had been measured; an implausibly short encode is
-            // a measurement error too, and storing it poisons every later draw.
-            if (steps <= 0 || perStep < MIN_PLAUSIBLE_STEP_MS ||
-                encode < MIN_PLAUSIBLE_ENCODE_MS || decode <= 0L
-            ) return
-            val req = request ?: return
-            // Stored together with the settings it was measured under: the next
-            // draw scales by steps, area, CFG and prompt length, and the numbers
-            // are only valid for the same checkpoint (fp16 vs q4 differ ~3x).
-            LlamaEngine.setImageTiming(
-                applicationContext,
-                LlamaEngine.Companion.ImageTiming(
-                    encodeMs = encode,
-                    perStepMs = perStep,
-                    decodeMs = decode,
-                    steps = steps,
-                    width = req.width,
-                    height = req.height,
-                    cfg = req.cfg,
-                    promptChars = req.prompt.length,
-                    modelId = req.model.id
-                )
-            )
-        }
-
-        /** First paint: the indeterminate moment before any native event. */
-        fun onStart() {
-            publish(R.string.image_stage_loading_title)
-            startTicking()
-        }
-
-        /** Stops the tick; called when the draw ends, however it ends. */
-        fun stop() {
-            tickJob?.cancel()
-            tickJob = null
-        }
-
-        /** Called once the model is in memory and the prompt is being read. */
-        fun onEncoding() {
-            // Only record the phase. Emitting the end of the loading band
-            // straight away is what made the bar snap to 40% and sit there
-            // while the native side was still starting up.
-            enterStage(ImageEngine.STAGE_ENCODING)
-            // The encoder emits nothing while it runs - ~12 s of silence on
-            // this device - so the bar and the countdown are driven by a tick
-            // instead of by events that never arrive.
-            startTicking()
-        }
-
-        /**
-         * Repaints every second during the silent phases. Cancelled as soon as
-         * the denoising steps take over, and it never outlives the bubble.
-         */
-        /**
-         * Repaints the bubble once per second for the whole draw, in every
-         * phase.
-         *
-         * The single clock for both numbers: percentage and countdown are
-         * derived from elapsed time against one overall estimate, so they move
-         * together and neither can jump when a phase starts or ends. Stops when
-         * the row stops generating (finished, failed) or the screen goes away.
-         */
-        private fun startTicking() {
-            if (tickJob?.isActive == true) return
-            tickStarted = true
-            tickJob = lifecycleScope.launch {
-                while (isActive) {
-                    delay(TICK_INTERVAL_MS)
-                    if (isDestroyed || isChangingConfigurations) break
-                    val message = messages.firstOrNull { it.id == resultId } as? ChatMessage.ImageResult
-                    if (message == null || !message.isGenerating) break
-                    tickSecond()
+        },
+        onProgressLabel = { id, fraction, label ->
+            val index = messages.indexOfFirst { it.id == id }
+            if (index >= 0) {
+                val current = messages[index] as? ChatMessage.ImageResult
+                if (current != null && current.isGenerating && current.stage != label) {
+                    val updated = current.copy(progress = fraction, stage = label)
+                    messages[index] = updated
+                    chatAdapter.updateImageItem(updated, messages.toList())
                 }
-                // Clear the finished job: the guard above checks isActive, and a
-                // completed job left in place made a later startTicking() launch
-                // a second ticker against the same bubble.
-                tickJob = null
             }
-        }
-
-        /**
-         * Where the bar is right now.
-         *
-         * Driven by the clock against the overall estimate, not by the phase
-         * events: those arrive 426 times for the 4% weight load and then not at
-         * all for the ~44% text encode, so they cannot produce an even bar. It
-         * is capped at 99% - the picture is what marks the end, never the bar.
-         */
-        private fun currentFraction(): Float {
-            if (!startedTickingYet()) return shownFraction
-            val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            val fraction = elapsed.toFloat() / totalEstimateMs().coerceAtLeast(1L)
-            return fraction.coerceIn(0f, PROGRESS_MAX)
-        }
-
-        /** True while the draw is still running (the tick has a start mark). */
-        private fun startedTickingYet(): Boolean = tickStarted
-
-        private fun currentStageTitle(): Int = currentStageTitleFor(currentStage)
-
-        /**
-         * One entry point for the bubble: a single percentage for the whole
-         * draw, the phase name in words, and one estimate for the remaining
-         * time of the whole draw. Per-phase counters ("27 / 32 tensors") are
-         * noise to the user, so they never reach the label.
-         */
-        /**
-         * One repaint of the bubble. Reports the phase that is running (for the
-         * words) and the clock-driven percentage and countdown.
-         *
-         * The phase still decides the label text; the numbers come from the
-         * clock, so the bar and the countdown always agree with each other and
-         * with the elapsed time - no phase event can make either jump.
-         */
-        private fun publish(stageTitleRes: Int) {
-            if (isDestroyed || isChangingConfigurations) return
-            val fraction = maxOf(shownFraction, currentFraction()).coerceIn(0f, PROGRESS_MAX)
-            shownFraction = fraction
-            // The repaint is a full second apart, so the label is always fresh;
-            // the old "only every 10%" cache is what let the countdown sit still.
-            cachedEta = etaText()
-            cachedEtaStage = currentStage
-            lastStageTitle = stageTitleRes
-            shownPercent = (fraction * 100f).roundToInt().coerceIn(0, 100)
-            postLabel(shownPercent)
-        }
-
-        /** Repaints when the next whole second of the countdown is due. */
-        private fun tickSecond() {
-            publish(currentStageTitle())
-        }
-
-        /** Pushes the label for [percent] into the bubble, on the UI thread. */
-        private fun postLabel(percent: Int) {
-            val stageTitleRes = lastStageTitle
-            val label = if (cachedEta.isEmpty()) {
-                getString(R.string.image_progress_label_short, percent, getString(stageTitleRes))
-            } else {
-                getString(
-                    R.string.image_progress_label, percent, getString(stageTitleRes), cachedEta
-                )
-            }
-            val fraction = shownFraction
-            runOnUiThread {
-                val index = messages.indexOfFirst { it.id == resultId }
-                if (index < 0) return@runOnUiThread
-                val current = messages[index] as? ChatMessage.ImageResult ?: return@runOnUiThread
-                if (!current.isGenerating) return@runOnUiThread
-                if (current.stage == label) return@runOnUiThread
-                // copy() keeps previewBitmap; it must be stated explicitly only
-                // when it has to change from the item being replaced.
-                val updated = current.copy(progress = fraction, stage = label)
-                messages[index] = updated
-                // Repaint the bound row only. submitList() here started a diff
-                // plus a rebind on every 2%, and a rebound Material bar restarts
-                // its animation - the visible flicker. The live map keeps the
-                // newest value for when the row is rebound for another reason.
-                chatAdapter.updateImageItem(updated, messages.toList())
-            }
-        }
-
-        /**
-         * Remaining time for the whole draw: the sum of the phases still ahead.
-         *
-         * Why not "elapsed / progress": that needs the bar to reflect real time,
-         * and it cannot. Measured on the vivo (256x256, 8 steps), one draw is
-         * ~11.7 s of text encoding (52%), ~8.2 s of denoising (36%) and ~2.8 s
-         * of VAE decode (12%) - the encoder alone is the longest part, while
-         * the bar gave it 5% (40-45%) and sat at "45%" for half the run. Any
-         * estimate derived from that share is wrong by the same factor.
-         *
-         * The numbers come from the engine, so a draw that starts long after its
-         * model was loaded (the tool flow reloads the chat model in between)
-         * still measures its real encode phase. Only the first draw of a
-         * process falls back to the previous run's values.
-         */
-        /**
-         * Overall estimate for one draw, in ms.
-         *
-         * Per-phase extrapolation turned out to be more trouble than it was
-         * worth: the phases report progress with wildly different granularity
-         * (426 tensor events for ~4% of the run, then 12 s of complete silence
-         * for the text encoder), so any estimate derived from "how far into
-         * this phase am I" lurched. What the user actually wants is one honest
-         * number for the whole draw that only ever goes down, so this is just
-         * the measured total of the previous draw (or a sane default).
-         */
-        /**
-         * Overall estimate for one draw, in ms.
-         *
-         * Built from the last completed draw of the SAME checkpoint, scaled to
-         * the settings of this one. Everything that moves the time is applied:
-         *
-         *  - steps: the denoising loop runs once per step (linear).
-         *  - pixel count: every phase is dominated by HTP work proportional to
-         *    the latent area, so 512x512 costs about 4x a 256x256 draw.
-         *  - CFG: with CFG > 1 the denoiser evaluates the unconditional branch
-         *    as well, so a step costs close to twice as much; CFG <= 1 is a
-         *    single evaluation (that is what makes the q4 8-step build usable).
-         *  - prompt length: it only affects the text encoder, and only by the
-         *    number of tokens, so it is a small correction on that phase.
-         *  - weights precision: fp16 and q4 are different checkpoints with
-         *    very different costs, so a measurement is only reused for the
-         *    model it was taken on; otherwise the defaults for that model are
-         *    used instead.
-         *
-         * Measurements taken without these settings recorded (older builds) are
-         * treated as unknown rather than believed.
-         */
-        private fun totalEstimateMs(): Long {
-            val request = request
-                ?: return DEFAULT_ENCODE_MS + DEFAULT_DECODE_MS +
-                    DEFAULT_PER_STEP_MS * expectedSteps.coerceAtLeast(1)
-            val stored = LlamaEngine.getImageTiming(applicationContext)
-            val modelId = request.model.id
-
-            // What this draw would cost if a measurement of the same model under
-            // the same settings existed; otherwise the model's defaults.
-            // The checkpoint check is essential: fp16 and q4 differ by roughly
-            // 3x, so reusing one's numbers for the other parks the bar at 99%
-            // for tens of seconds while the estimate runs out early. A record
-            // without a model id predates this tracking and cannot be
-            // attributed to a checkpoint, so it is not used either.
-            val isFp16 = !modelId.contains("q4", ignoreCase = true)
-            val sameModel = stored.modelId.isNotEmpty() && stored.modelId == modelId
-            val base: BaseTiming = if (
-                sameModel &&
-                stored.encodeMs >= MIN_PLAUSIBLE_ENCODE_MS &&
-                stored.perStepMs >= MIN_PLAUSIBLE_STEP_MS &&
-                stored.decodeMs > 0L
-            ) {
-                BaseTiming(stored.encodeMs, stored.perStepMs, stored.decodeMs, stored)
-            } else {
-                defaultsFor(modelId, request)
-            }
-
-            val ref = base.recorded
-            val stepsThis = request.steps.coerceAtLeast(1)
-            val stepsRef = if (ref.steps > 0) ref.steps else stepsThis
-            val areaThis = (request.width.toLong() * request.height).coerceAtLeast(1L)
-            val areaRef = if (ref.width > 0 && ref.height > 0) {
-                (ref.width.toLong() * ref.height).coerceAtLeast(1L)
-            } else {
-                areaThis
-            }
-            // Pixels do not scale the phases equally. Measured at 3.94x the
-            // pixels (256x256 -> 448x576, CFG 1.0), the observed ratios were:
-            //   encode   1.12x fp16 / 0.94x q4   -> encoder is size-blind
-            //   per step 1.13x fp16 / 2.22x q4   -> strong precision dependence
-            //   decode   5.63x fp16 / 5.57x q4   -> tile-grid bound, ~1.58x linear
-            // So each phase gets its own factor, and denoising depends on which
-            // checkpoint is drawing: applying one area ratio to all three (as
-            // this used to) overestimated the first two and underestimated the
-            // last at large sizes.
-            val areaScale = areaThis.toDouble() / areaRef.toDouble()
-            // The encoder is dominated by the text model: 3.94x the pixels moved
-            // it 1.12x, 4x -> 4x the steps moved it 0.99x. A mild multiplier is
-            // enough.
-            val encodeArea = 1.0 + (areaScale - 1.0) * 0.03
-            // One denoising step scales sub-linearly, by a different exponent per
-            // precision. Measured as (denoise total / steps), fp16 at 256x256 is
-            // 4162 ms and the ratio at larger sizes implies k = 0.090 (448x576),
-            // 0.182 (512x512) and 0.266/0.273 (768x768): k is NOT constant, so no
-            // single power law fits and these are a compromise, not physics.
-            // 0.20 minimises total-duration error over all fifteen profiles
-            // (3.75% mean, 2 rows over 6%); 0.14 fits only the small sizes and
-            // 0.266 only the large ones.
-            //   q4    991 -> 2204 at 3.94x, 2452 at 4.00x (k ~ 0.58-0.65, so 0.62)
-            // Deriving k from the gaps between step events instead gives ~0.35
-            // for fp16 and is wrong: the first step event is emitted when that
-            // step completes, so a divide by the step count is the honest figure.
-            val stepArea = Math.pow(areaScale, if (isFp16) 0.20 else 0.62)
-            // The VAE decode is not a smooth function of pixels at all - it is
-            // the tile grid. Measured: 448x576 (258k px) is 6 tiles and 15.7 s,
-            // 512x512 (262k px, almost identical area) is 9 tiles and 23.4 s.
-            // Per tile it is a constant ~2.55 s for both precisions and all
-            // sizes; the estimate counts tiles (see the decode line below).
-            // CFG is a step function, not a gradual cost. Measured at 256x256,
-            // fp16, 4 steps: 1.0 -> 4162 ms/step and 9534 ms encode; 1.5 -> 9422
-            // and 16628; 2.0 -> 7798 and 17490; 3.0 -> 10171 and 15932. Anything
-            // above 1 turns on the unconditional branch and stays there, so the
-            // magnitude barely matters. The encoder is affected too (1.7x),
-            // which the previous "denoiser only" model did not express.
-            fun cfgFactor(cfg: Float) = if (cfg > 1.05f) 2.3 else 1.0
-            fun cfgEncodeFactor(cfg: Float) = if (cfg > 1.05f) 1.7 else 1.0
-            val cfgScale = cfgFactor(request.cfg) / cfgFactor(ref.cfg)
-            val cfgEncodeScale = cfgEncodeFactor(request.cfg) / cfgEncodeFactor(ref.cfg)
-            // Prompt length is ADDITIVE cost on the text encoder, not a ratio:
-            // measured at 256x256 fp16, 4 steps, CFG 1.0, encode went 9534 ms
-            // (13 chars) -> 12865 (230) -> 14356 (294) -> 19452 (551), i.e.
-            // ~18.6 ms per character on top of a fixed ~9.2 s. Denoise and decode
-            // did not move. A multiplier against the reference length could not
-            // express that (it matched at one length and drifted everywhere else).
-            // Stored record and defaults are both expressed at their own prompt
-            // length, so the measurement's own prompt cost has to be removed
-            // before this draw's is added. Subtracting only when this prompt is
-            // longer (the previous form) anchored the estimate to whatever the
-            // LAST draw was: after one 551-character prompt, a 13-character draw
-            // kept the full ~10 s premium.
-            val promptExtraMs = (request.prompt.length - ref.promptChars.coerceAtLeast(0)) *
-                PROMPT_MS_PER_CHAR
-
-            // The measurement is already a per-step figure for ref.steps steps,
-            // so scaling to this draw's step count is a plain multiply.
-            val encode =
-                (base.encodeMs * encodeArea * cfgEncodeScale).toLong() + promptExtraMs.toLong()
-            val perStep = (base.perStepMs * stepArea * cfgScale).toLong()
-            // Affine in the tile count, not proportional. Seven measurements
-            // (both precisions, 1/6/9/25 tiles) fit a=287 ms, b=2554 ms/tile to
-            // within 1.9%; scaling a single-tile reference instead (2790 x tiles)
-            // overstated every multi-tile draw by 6-9%, because that reference
-            // carries setup cost that is paid once, not per tile.
-            val decode =
-                (DECODE_SETUP_MS + DECODE_MS_PER_TILE * vaeTileCount(request.width, request.height)).toLong()
-            return (encode + perStep * stepsThis + decode).coerceAtLeast(MIN_TOTAL_ESTIMATE_MS)
-        }
-
-        /** First-run figures for a checkpoint, in the units the phases use. */
-        /**
-         * First-run figures for a checkpoint, at the reference size.
-         *
-         * Measured on the vivo at 256x256 and 448x576, CFG 1.0, four draws in
-         * total (fp16 4-step and q4 8-step). The three phases do NOT share a
-         * scaling factor, which is what the old "q4 is 0.34x, multiply
-         * everything" shortcut got wrong:
-         *
-         *   encode   ~9.5-10.9 s for BOTH checkpoints and BOTH sizes - it runs
-         *            the same qwen3.5-9b text encoder, so precision and pixels
-         *            barely move it (q4 1.14x of fp16, larger size 0.94-1.12x).
-         *   step     fp16 4162 ms, q4 991 ms at 256x256: precision dominates
-         *            (q4 = 0.24x). Size moves it less than the pixel count
-         *            suggests (1.13x for fp16 at 3.94x the pixels).
-         *   decode   2790 ms at 256x256 and ~15.6 s at 448x576 for BOTH
-         *            checkpoints: driven by the tile grid, so precision does not
-         *            matter (1.00x) and pixels do (5.6x).
-         */
-        private fun defaultsFor(modelId: String, request: ImageRequest): BaseTiming {
-            val isFp16 = !modelId.contains("q4", ignoreCase = true)
-            return BaseTiming(
-                // Independent factors: encode is precision-agnostic and only
-                // mildly size-dependent, per-step is the opposite way round.
-                // Reference: 256x256, 4 steps, CFG 1.0, short prompt.
-                encodeMs = if (isFp16) 9_500L else 10_600L,
-                perStepMs = if (isFp16) 4_180L else 991L,
-                decodeMs = 2_790L,
-                // The reference the figures above were measured at. Using the
-                // request's own size here (as this did) made areaScale come out
-                // as 1.0 and silently disabled every size correction.
-                recorded = LlamaEngine.Companion.ImageTiming(
-                    encodeMs = 0L,
-                    perStepMs = 0L,
-                    decodeMs = 0L,
-                    steps = REFERENCE_STEPS,
-                    width = REFERENCE_SIDE,
-                    height = REFERENCE_SIDE,
-                    cfg = 1.0f,
-                    promptChars = REFERENCE_PROMPT_CHARS
-                )
-            )
-        }
-
-        /**
-         * Number of VAE tiles the decoder splits an image into.
-         *
-         * Mirrors sd_tiling_plan_axis() in sdcpp-hexagon/src/runtime/tiling.cpp:
-         * the tiling runs on latent dimensions (pixels / 8) with 32-latent
-         * tiles and a 0.25 target overlap. Checked against the device: 256x256
-         * -> 1 tile, 448x576 -> 6, 512x512 -> 9, which is what the native
-         * progress stream reports and what the decode time divides by.
-         */
-        private fun vaeTileCount(width: Int, height: Int): Int {
-            val latentW = (width.coerceAtLeast(8) / 8).coerceAtLeast(1)
-            val latentH = (height.coerceAtLeast(8) / 8).coerceAtLeast(1)
-            return axisTiles(latentW) * axisTiles(latentH)
-        }
-
-        private fun axisTiles(dimension: Int): Int {
-            if (VAE_TILE_LATENT >= dimension) return 1
-            val extent = dimension - VAE_TILE_LATENT
-            val target = extent / ((1.0 - VAE_TILE_OVERLAP) * VAE_TILE_LATENT)
-            val minIntervals = 1 + (extent - 1) / (VAE_TILE_LATENT - 1)
-            val maxIntervals = maxOf(1, 2 * extent / VAE_TILE_LATENT)
-            fun clamp(v: Int) = v.coerceIn(minIntervals, maxIntervals)
-            val lower = clamp(kotlin.math.floor(target).toInt())
-            val upper = clamp(kotlin.math.ceil(target).toInt())
-            fun error(count: Int) = kotlin.math.abs(1.0 / count - 1.0 / target)
-            val intervals = if (error(upper) < error(lower)) upper else lower
-            return intervals + 1
-        }
-
-
-        /**
-         * Remaining time, from the clock only.
-         *
-         * Falls by exactly the time that has passed, so it is smooth and can
-         * never increase - no phase change, no event gap and no fresh estimate
-         * can make it jump. When the estimate runs out before the draw does, the
-         * countdown stops at "1 second" rather than showing 0 or going negative;
-         * the caller keeps showing that until the picture arrives.
-         */
-        private fun remainingMs(): Long {
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
-            return (totalEstimateMs() - elapsed).coerceAtLeast(MIN_REMAINING_MS)
-        }
-
-        private fun etaText(): String {
-            val remaining = remainingMs()
-            return if (remaining < 60_000L) {
-                getString(R.string.image_eta_seconds, (remaining + 999L) / 1000L)
-            } else {
-                getString(R.string.image_eta_minutes, (remaining + 30_000L) / 60_000L)
-            }
-        }
-
-    }
+        },
+        formatLocalizedString = { resId, args ->
+            if (args.isEmpty()) getString(resId) else getString(resId, *args)
+        },
+    )
 
     /**
      * A draw may finish after the screen is gone. The message list only exists
@@ -2847,7 +2246,7 @@ class MainActivity : AppCompatActivity() {
         // its placeholder for that whole wait, and then started the clock from
         // zero anyway - so the bar shot up and sat at its cap until the picture
         // arrived. Owning it here makes the wait part of the draw it belongs to.
-        val drawUi = ImageProgressUi(resultId, request).also {
+        val drawUi = createImageProgressUi(resultId, request).also {
             it.expectSteps(request.steps)
             it.onStart()
         }
@@ -3398,152 +2797,6 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
-    }
-
-    private fun exportCurrentConversationMarkdown() {
-        val turns = ConversationMarkdownExporter.fromChatMessages(messages)
-        if (turns.isEmpty()) {
-            Toast.makeText(this, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
-        val exportedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-        val labels = ConversationMarkdownExporter.ExportLabels(
-            defaultTitle = getString(R.string.export_chat_default_title),
-            modelLabel = getString(R.string.export_chat_label_model),
-            exportedAtLabel = getString(R.string.export_chat_label_exported_at),
-            userLabel = getString(R.string.export_chat_label_user),
-            assistantLabel = getString(R.string.export_chat_label_assistant),
-            thinkingSummaryLabel = getString(R.string.export_chat_label_thinking),
-            documentAttachmentLabel = getString(R.string.export_chat_label_document),
-            imageAttachmentLabel = getString(R.string.export_chat_label_image),
-            videoAttachmentLabel = getString(R.string.export_chat_label_video),
-            generatedImageLabel = getString(R.string.export_chat_label_generated_image),
-            truncatedNotice = getString(R.string.export_chat_truncated_notice)
-        )
-        val result = ConversationMarkdownExporter.export(
-            turns = turns,
-            modelName = modelName,
-            exportedAt = exportedAt,
-            labels = labels
-        )
-        if (result == null) {
-            Toast.makeText(this, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        if (!result.fitsIntentShare) {
-            shareLargeMarkdownAsFile(result, exportedAt)
-            return
-        }
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, result.title)
-            putExtra(Intent.EXTRA_TEXT, result.markdown)
-        }
-        try {
-            startActivity(
-                Intent.createChooser(
-                    shareIntent,
-                    getString(R.string.export_chat_chooser_title)
-                )
-            )
-        } catch (_: ActivityNotFoundException) {
-            copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_fallback_toast)
-        } catch (_: RuntimeException) {
-            copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_fallback_toast)
-        }
-    }
-
-    private fun shareLargeMarkdownAsFile(
-        result: ConversationMarkdownExporter.ExportResult,
-        exportedAt: String
-    ) {
-        lifecycleScope.launch {
-            val uri = withContext(Dispatchers.IO) {
-                try {
-                    val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
-                    exportDir.listFiles()?.forEach { old ->
-                        if (old.isFile && old.name.startsWith("mobiinfer-chat-")) {
-                            old.delete()
-                        }
-                    }
-                    val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
-                    val target = File(exportDir, fileName)
-                    target.writeText(result.markdown, Charsets.UTF_8)
-                    FileProvider.getUriForFile(
-                        applicationContext,
-                        "${packageName}.fileprovider",
-                        target
-                    )
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to stage Markdown export file", e)
-                    null
-                }
-            }
-            if (isDestroyed || isFinishing) return@launch
-            if (uri == null) {
-                copyMarkdownToClipboard(
-                    result.title,
-                    result.markdown,
-                    R.string.export_chat_copied_too_large_toast
-                )
-                return@launch
-            }
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/markdown"
-                putExtra(Intent.EXTRA_SUBJECT, result.title)
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            try {
-                startActivity(
-                    Intent.createChooser(
-                        shareIntent,
-                        getString(R.string.export_chat_chooser_title)
-                    )
-                )
-            } catch (_: ActivityNotFoundException) {
-                copyMarkdownToClipboard(
-                    result.title,
-                    result.markdown,
-                    R.string.export_chat_copied_too_large_toast
-                )
-            } catch (_: RuntimeException) {
-                copyMarkdownToClipboard(
-                    result.title,
-                    result.markdown,
-                    R.string.export_chat_copied_too_large_toast
-                )
-            }
-        }
-    }
-
-    private fun copyMarkdownToClipboard(label: String, markdown: String, toastRes: Int) {
-        if (isDestroyed || isFinishing) return
-        val clipboard = getSystemService(ClipboardManager::class.java)
-        if (clipboard == null) {
-            Toast.makeText(this, R.string.export_chat_copy_failed_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val (safeMarkdown, clamped) = ConversationMarkdownExporter.clampForBinderClipboard(
-            markdown = markdown,
-            truncatedNotice = getString(R.string.export_chat_truncated_notice)
-        )
-        val copied = try {
-            clipboard.setPrimaryClip(ClipData.newPlainText(label, safeMarkdown))
-            true
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Clipboard copy failed for Markdown export", e)
-            false
-        }
-        val messageRes = when {
-            !copied -> R.string.export_chat_copy_failed_toast
-            clamped -> R.string.export_chat_copied_too_large_toast
-            else -> toastRes
-        }
-        Toast.makeText(this, messageRes, Toast.LENGTH_SHORT).show()
     }
 
     private fun showInsufficientStorageDialog(
@@ -4712,176 +3965,6 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    // ---- Self-update -----------------------------------------------------
-
-    /**
-     * Called once per process at startup (silent) and from the drawer footer
-     * (manual). The manifest is small; the download only starts after the user
-     * confirms the dialog.
-     */
-    private fun checkForUpdates(manual: Boolean) {
-        if (manual) {
-            Toast.makeText(this, R.string.update_checking, Toast.LENGTH_SHORT).show()
-        } else {
-            if (updateCheckStarted) return
-            updateCheckStarted = true
-        }
-        lifecycleScope.launch {
-            when (val result = UpdateChecker.check(this@MainActivity, force = manual)) {
-                is UpdateCheck.Available -> showUpdateDialog(result.info)
-                UpdateCheck.UpToDate -> if (manual) {
-                    Toast.makeText(this@MainActivity, R.string.update_up_to_date, Toast.LENGTH_SHORT)
-                        .show()
-                }
-                UpdateCheck.Failed -> if (manual) {
-                    Toast.makeText(this@MainActivity, R.string.update_check_failed, Toast.LENGTH_LONG)
-                        .show()
-                }
-            }
-        }
-    }
-
-    private fun showUpdateDialog(info: UpdateInfo) {
-        if (isFinishing || isDestroyed) return
-        if (updatePrompt?.isShowing == true) return
-        // A version below the manifest's floor cannot be dismissed.
-        val mandatory = UpdateChecker.installedVersionCode(this) < info.minSupportedVersionCode
-        val message = buildString {
-            append(info.notes.trim())
-            if (info.sizeBytes > 0) {
-                if (isNotEmpty()) append("\n\n")
-                append(getString(R.string.update_size, info.sizeBytes / 1024.0 / 1024.0))
-            }
-        }
-        val builder = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.update_available_title, info.versionName))
-            .setMessage(message)
-            .setPositiveButton(R.string.update_action) { _, _ -> startUpdate(info) }
-        if (mandatory) {
-            builder.setCancelable(false)
-        } else {
-            builder.setNegativeButton(R.string.update_later, null)
-        }
-        updatePrompt = builder.show()
-    }
-
-    private fun startUpdate(info: UpdateInfo) {
-        if (isBusy()) {
-            Toast.makeText(this, R.string.update_busy, Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!onMeteredNetwork()) {
-            downloadAndInstall(info)
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.update_mobile_title)
-            .setMessage(R.string.update_mobile_message)
-            .setPositiveButton(R.string.update_action) { _, _ -> downloadAndInstall(info) }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
-
-    private fun downloadAndInstall(info: UpdateInfo) {
-        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            isIndeterminate = info.sizeBytes <= 0
-            val pad = (24 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad / 2, pad, pad / 4)
-        }
-        val progressDialog = AlertDialog.Builder(this)
-            .setTitle(R.string.update_downloading)
-            .setView(bar)
-            .setCancelable(false)
-            .create()
-        updateProgressDialog?.dismiss()
-        updateProgressDialog = progressDialog
-        progressDialog.show()
-
-        lifecycleScope.launch {
-            val apk = try {
-                ApkUpdater.download(this@MainActivity, info) { percent ->
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && progressDialog.isShowing) {
-                            bar.progress = percent
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } finally {
-                if (progressDialog.isShowing) {
-                    progressDialog.dismiss()
-                }
-                if (updateProgressDialog === progressDialog) {
-                    updateProgressDialog = null
-                }
-            }
-            if (isFinishing || isDestroyed) return@launch
-            if (apk == null) {
-                Toast.makeText(this@MainActivity, R.string.update_download_failed, Toast.LENGTH_LONG)
-                    .show()
-                return@launch
-            }
-            if (!ApkUpdater.canInstall(this@MainActivity)) {
-                queueInstall(apk)
-                return@launch
-            }
-            if (!ApkUpdater.install(this@MainActivity, apk)) {
-                Toast.makeText(this@MainActivity, R.string.update_install_failed, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun updaterPrefs() = getSharedPreferences("updater", Context.MODE_PRIVATE)
-
-    /** No permission yet: remember the APK and send the user to the settings page. */
-    private fun queueInstall(apk: File) {
-        pendingInstall = apk
-        updaterPrefs().edit().putString(KEY_PENDING_APK, apk.absolutePath).apply()
-        Toast.makeText(this, R.string.update_allow_install, Toast.LENGTH_LONG).show()
-        val intent = ApkUpdater.installPermissionIntent(this)
-        if (intent == null) {
-            clearPendingInstall()
-            Toast.makeText(this, R.string.update_install_failed, Toast.LENGTH_LONG).show()
-            return
-        }
-        runCatching { installPermissionLauncher.launch(intent) }.onFailure {
-            clearPendingInstall()
-            Toast.makeText(this, R.string.update_install_failed, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    /**
-     * Called from the settings-result callback and from onResume. Re-verifies the
-     * cached APK: the process may have died and the cache may have been cleared.
-     */
-    private fun retryPendingInstall() {
-        val apk = pendingInstall
-            ?: updaterPrefs().getString(KEY_PENDING_APK, null)?.let(::File)
-            ?: return
-        if (!ApkUpdater.canInstall(this)) return
-        if (!apk.exists() || !ApkUpdater.isInstallable(this, apk)) {
-            clearPendingInstall()
-            Toast.makeText(this, R.string.update_download_failed, Toast.LENGTH_LONG).show()
-            return
-        }
-        clearPendingInstall()
-        if (!ApkUpdater.install(this, apk)) {
-            Toast.makeText(this, R.string.update_install_failed, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun clearPendingInstall() {
-        pendingInstall = null
-        updaterPrefs().edit().remove(KEY_PENDING_APK).apply()
-    }
-
-    private fun onMeteredNetwork(): Boolean = runCatching {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        cm.isActiveNetworkMetered
-    }.getOrDefault(false)
-
     private fun updateDmaPaceMode(
         resumed: Boolean,
         multiWindow: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode,
@@ -4924,7 +4007,7 @@ class MainActivity : AppCompatActivity() {
             finish()
             return
         }
-        retryPendingInstall()
+        otaUpdateCoordinator.retryPendingInstall()
         if (!::engine.isInitialized) return
         // The image model / generation parameters may have changed in the
         // configuration page while we were in the background.
@@ -5049,10 +4132,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         updateKeepScreenOn(false)
-        updatePrompt?.dismiss()
-        updatePrompt = null
-        updateProgressDialog?.dismiss()
-        updateProgressDialog = null
+        otaUpdateCoordinator.dismissDialogs()
         // Never let the image stack go away underneath a running draw; the job
         // outlives this Activity and finishes on the native thread it owns.
         val imageBusy = imageJob?.isActive == true || imageEngine?.isGenerating == true
@@ -5071,68 +4151,10 @@ class MainActivity : AppCompatActivity() {
         private val TAG = MainActivity::class.java.simpleName
         private const val STREAM_PERSIST_INTERVAL_MS = 1000L
         private const val STATE_CURRENT_CONVERSATION = "state_current_conversation"
-        private const val KEY_PENDING_APK = "pendingApk"
         private const val KEY_IMAGE_PROMPTS = "recent_image_prompts"
         private const val MAX_IMAGE_PROMPTS = 10
-        // Share of the bar that belongs to each phase.
-        //
-        // Weight loading reports 426 tensors one by one, encoding reports
-        // nothing at all (a single "the encoder is running" event), denoising
-        // counts steps and the decode counts tiles. The bands have to match how
-        // long the phases really take, or the bar and the ETA disagree with the
-        // clock. Measured on the vivo, 256x256 / 8 steps: weights ~0.9 s
-        // (4%), text encoding ~11.7 s (52%), denoising ~8.2 s (36%), decode
-        // ~2.8 s (12%). Encoding used to get 40-45%, so the bar sat at "45%"
-        // for half the run while the honest answer was "halfway".
-        // The bar is driven by the clock against one overall estimate, so the
-        // per-phase bandwidths are gone; only the cap is left. 99% is the most
-        // the bar may show - the picture itself marks the end.
-        private const val PROGRESS_MAX = 0.99f
-        // Floor for the countdown once the estimate has run out: the draw is
-        // still going, so it must not read 0.
-        private const val MIN_REMAINING_MS = 1_000L
-        private const val MIN_TOTAL_ESTIMATE_MS = 3_000L
-        // Size / step count / CFG / prompt length the DEFAULT_* figures below and
-        // the per-phase area coefficients were measured at (vivo, 2026-10-31).
-        private const val REFERENCE_SIDE = 256
-        private const val REFERENCE_STEPS = 4
-        private const val REFERENCE_PROMPT_CHARS = 13
-        // Extra encoder time per prompt character beyond the reference length.
-        private const val PROMPT_MS_PER_CHAR = 18.6
-        // VAE decode: fixed setup plus a constant per tile (see totalEstimateMs).
-        private const val DECODE_SETUP_MS = 287L
-        private const val DECODE_MS_PER_TILE = 2_554L
-        // VAE tiling geometry (sdcpp runtime/tiling.cpp), in latent units.
-        private const val VAE_TILE_LATENT = 32
-        // 0.5, not the 0.25 the API documents as a default: the overlap is
-        // clamped to [0, 0.5] by resolve_tiling_params() and the measured tile
-        // counts only line up at 0.5. Checked against four sizes at once -
-        // 256x256 -> 1, 448x576 -> 6, 512x512 -> 9, 768x768 -> 25; 0.25 gives
-        // 1/6/9/16 and is wrong for the larger one.
-        private const val VAE_TILE_OVERLAP = 0.5
-        private const val PREVIEW_FIRST_STEP = 2
-        // Two previews per second is plenty for a thumbnail and keeps the
-        // downsampled JPEG-free bitmap churn off the UI thread budget.
-        private const val PREVIEW_INTERVAL_MS = 500L
-        // First-run estimates, replaced by measured values after one draw.
-        // Measured on a vivo V2546A with MOSS-Image Q4 at 256x256, 8 steps:
-        // ~0.9 s of weights, ~11.7 s of text encoding, ~1.0 s per denoising
-        // step, ~2.8 s of VAE decode (22.7 s in total). The encoding figure was
-        // 1.5 s, which is what made the very first estimate promise a finish
-        // that was still ten seconds away.
-        private const val DEFAULT_ENCODE_MS = 11_500L
-        // Below this a stored encode time cannot be a real text encode; it is
-        // treated as "unknown" rather than believed.
-        private const val MIN_PLAUSIBLE_ENCODE_MS = 1_000L
-        // Same idea for one denoising step.
-        private const val MIN_PLAUSIBLE_STEP_MS = 50L
-        // Minimum percentage change that repaints the bubble.
-        // How often the bar moves during a phase that emits no events.
-        private const val TICK_INTERVAL_MS = 1_000L
         // Files younger than this are never treated as orphans: a draw may be
         // between writing the PNG and committing it to the conversation.
         private const val PRUNE_GRACE_MS = 5 * 60_000L
-        private const val DEFAULT_PER_STEP_MS = 1_060L
-        private const val DEFAULT_DECODE_MS = 2_800L
     }
 }
