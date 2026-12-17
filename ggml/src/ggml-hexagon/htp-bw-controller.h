@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 
 #if defined(__linux__) || defined(__ANDROID__)
@@ -46,8 +47,10 @@ struct htp_bw_config {
     double   hw_l2_gbps           = 18.0;  // GGML_HEXAGON_DMA_PACE_HW_L2
 };
 
-static inline int htp_bw_env_int(const char * name, int def_val, int min_val, int max_val) {
-    const char * raw = std::getenv(name);
+static inline int htp_bw_env_int_lookup(
+        const std::function<const char *(const char *)> & lookup,
+        const char * name, int def_val, int min_val, int max_val) {
+    const char * raw = lookup ? lookup(name) : std::getenv(name);
     if (!raw || !*raw) {
         return def_val;
     }
@@ -61,21 +64,26 @@ static inline int htp_bw_env_int(const char * name, int def_val, int min_val, in
     return (int) v;
 }
 
-static inline htp_bw_config htp_bw_config_from_env() {
+static inline htp_bw_config htp_bw_config_from_lookup(
+        const std::function<const char *(const char *)> & lookup) {
     htp_bw_config cfg;
-    cfg.pace_mode            = htp_bw_env_int("GGML_HEXAGON_DMA_PACE_MODE",          0,   0, 3);
-    cfg.pace_l1              = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_L1", 240, 0, 8000);
-    cfg.pace_l2              = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_L2", 400, 0, 8000);
-    cfg.pace_force           = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_FORCE", 0, 0, 8000);
-    cfg.single_flight        = htp_bw_env_int("GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT", 1,   0, 1) != 0;
-    cfg.auto_thresh_override = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_AUTO_THRESH", 0, 0, 65535);
-    cfg.auto_max_pace        = (uint32_t) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_AUTO_MAX", 560, 0, 4080);
-    cfg.hw_l1_gbps           = (double) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_HW_L1", 10, 1, 200);
-    cfg.hw_l2_gbps           = (double) htp_bw_env_int("GGML_HEXAGON_DMA_PACE_HW_L2", 18, 2, 200);
+    cfg.pace_mode            = htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_MODE",          0,   0, 3);
+    cfg.pace_l1              = (uint32_t) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_L1", 240, 0, 8000);
+    cfg.pace_l2              = (uint32_t) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_L2", 400, 0, 8000);
+    cfg.pace_force           = (uint32_t) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_FORCE", 0, 0, 8000);
+    cfg.single_flight        = htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_SINGLE_FLIGHT", 1,   0, 1) != 0;
+    cfg.auto_thresh_override = (uint32_t) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_AUTO_THRESH", 0, 0, 65535);
+    cfg.auto_max_pace        = (uint32_t) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_AUTO_MAX", 560, 0, 4080);
+    cfg.hw_l1_gbps           = (double) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_HW_L1", 10, 1, 200);
+    cfg.hw_l2_gbps           = (double) htp_bw_env_int_lookup(lookup, "GGML_HEXAGON_DMA_PACE_HW_L2", 18, 2, 200);
     if (cfg.hw_l2_gbps <= cfg.hw_l1_gbps) {
         cfg.hw_l2_gbps = cfg.hw_l1_gbps + 4.0;
     }
     return cfg;
+}
+
+static inline htp_bw_config htp_bw_config_from_env() {
+    return htp_bw_config_from_lookup(nullptr);
 }
 
 struct htp_bw_controller {

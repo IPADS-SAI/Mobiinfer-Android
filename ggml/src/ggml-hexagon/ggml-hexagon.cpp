@@ -62,6 +62,7 @@
 #include "htp-drv.h"
 #include "ggml-hexagon-oppoll.h"
 #include "ggml-hexagon-rtt.h"
+#include "ggml-hexagon-config.h"
 #include "ggml-hexagon-graph-cache.h"
 #include "ggml-hexagon-skel.h"
 #include "htp-bw-controller.h"
@@ -73,11 +74,14 @@
 #include "htp/htp-slab-table.h"
 #include "ggml-hexagon-elastic.h"
 
+// Single-point immutable-at-init Hexagon backend configuration (populated in ggml_hexagon_init).
+static ggml_hexagon_config g_hexagon_config;
+
 // ---- P0 profiling & P1a mmap/batch counters (opt-in via LLAMA_MOE_RESIZE_PROFILE) ----
 static bool hex_p0_profile() {
     static const bool on = [] {
-        const char * v = getenv("LLAMA_MOE_RESIZE_PROFILE");
-        return v && *v && *v != '0';
+        return g_hexagon_config.moe_resize_profile ||
+               ggml_hexagon_cfg_resolve_bool_flag("LLAMA_MOE_RESIZE_PROFILE", false);
     }();
     return on;
 }
@@ -353,18 +357,6 @@ using intvec  = std::vector<int>;
 using uintvec = std::vector<unsigned int>;
 using u32vec  = std::vector<uint32_t>;
 
-#define GGML_HEXAGON_MAX_SESSIONS          16
-
-struct ggml_hexagon_device_config {
-    int         physical_idx = 0;
-    int         virtual_idx  = 0;
-    int         domain_id    = 0;
-    std::string domain_name;
-    std::string name;
-
-    std::vector<ggml_hexagon_device_config> mdev_group;
-};
-
 static ggml_hexagon_device_config opt_device_configs[GGML_HEXAGON_MAX_SESSIONS];
 
 int    opt_arch       = 0; // autodetect
@@ -383,38 +375,8 @@ bool   opt_hostbuf    = true;
 bool   opt_dma64      = false;
 int    opt_power_mode = HTP_POWER_MODE_BURST; // DCVS/HMX power profile requested at session start
 
-static const std::pair<const char *, int> htp_power_mode_names[] = {
-    { "low_power_saver",            HTP_POWER_MODE_LOW_POWER_SAVER },
-    { "power_saver",                HTP_POWER_MODE_POWER_SAVER },
-    { "high_power_saver",           HTP_POWER_MODE_HIGH_POWER_SAVER },
-    { "low_balanced",               HTP_POWER_MODE_LOW_BALANCED },
-    { "balanced",                   HTP_POWER_MODE_BALANCED },
-    { "high_performance",           HTP_POWER_MODE_HIGH_PERFORMANCE },
-    { "sustained_high_performance", HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE },
-    { "burst",                      HTP_POWER_MODE_BURST },
-    { "default",                    HTP_POWER_MODE_BURST }, // flip this to change the default mode
-};
-
-static int htp_power_mode_from_str(const char * s) {
-    for (auto & e : htp_power_mode_names) {
-#if defined(_MSC_VER)
-        if (_stricmp(s, e.first) == 0) {
-#else
-        if (strcasecmp(s, e.first) == 0) {
-#endif
-            return e.second;
-        }
-    }
-    return -1;
-}
-
 static const char * htp_power_mode_to_str(int mode) {
-    for (auto & e : htp_power_mode_names) {
-        if (e.second == mode) {
-            return e.first;
-        }
-    }
-    return "unknown";
+    return ggml_hexagon_power_mode_to_str(mode);
 }
 
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
@@ -559,9 +521,8 @@ static void ggml_hexagon_dump_op_prof(const char * sess_name, const htp_opnode &
     // Explicit investigation-only raw DSP records. Disabled unless the app
     // bridge supplies a path; ordinary profiling behavior stays unchanged.
     static FILE * q4_raw = []() -> FILE * {
-        const char * path = std::getenv("LLAMA_Q4_DSP_PROFILE_PATH");
-        if (!path || !*path) return nullptr;
-        FILE * file = std::fopen(path, "w");
+        if (g_hexagon_config.q4_dsp_profile_path.empty()) return nullptr;
+        FILE * file = std::fopen(g_hexagon_config.q4_dsp_profile_path.c_str(), "w");
         if (file) std::setvbuf(file, nullptr, _IOLBF, 0);
         return file;
     }();
@@ -1359,11 +1320,7 @@ inline ggml_tensor ggml_hexagon_session::make_fence_tensor(const volatile void *
 }
 
 static bool hex_trace_buffer() {
-    static const bool on = [] {
-        const char * v = getenv("GGML_HEXAGON_TRACE_BUF");
-        return v && *v && *v != '0';
-    }();
-    return on;
+    return g_hexagon_config.trace_buf;
 }
 
 static void ggml_backend_hexagon_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -1763,28 +1720,6 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         return std::max(tiled_size, ggml_nbytes(t));
     }
     return ggml_nbytes(t);
-}
-
-static size_t parse_size(const char * str, size_t default_unit = 1024 * 1024) {
-    if (!str || str[0] == '\0') {
-        return 0;
-    }
-    char * end = NULL;
-    double val = strtod(str, &end);
-    if (val < 0) {
-        return 0;
-    }
-    if (end && *end) {
-        while (*end == ' ') end++;
-        if (*end == 'k' || *end == 'K') {
-            return (size_t) (val * 1024);
-        } else if (*end == 'm' || *end == 'M') {
-            return (size_t) (val * 1024 * 1024);
-        } else if (*end == 'g' || *end == 'G') {
-            return (size_t) (val * 1024 * 1024 * 1024);
-        }
-    }
-    return (size_t) (val * default_unit);
 }
 
 static size_t ggml_backend_hexagon_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
@@ -6287,8 +6222,9 @@ static bool ggml_backend_hexagon_extended_prepare_buffer(ggml_backend_buffer_t b
     } catch (const std::exception &) {
         return false;
     }
-    const char * inject = std::getenv("LLAMA_MOE_TEST_FAIL_K8_MAP");
-    const int err = inject && *inject && *inject != '0' ? AEE_EFAILED :
+    const bool inject = g_hexagon_config.test_fail_k8_map ||
+                        ggml_hexagon_cfg_resolve_bool_flag("LLAMA_MOE_TEST_FAIL_K8_MAP", false);
+    const int err = inject ? AEE_EFAILED :
         htp_iface_mmap_extended(sbuf->sess->handle, sbuf->fd(), sbuf->size());
     HEX_VERBOSE("ggml-hex: extended_prepare fd=%d bytes=%zu err=0x%08x\n",
                 sbuf->fd(), sbuf->size(), (unsigned) err);
@@ -6815,23 +6751,14 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     return NULL;
 }
 
-template<typename T> std::vector<T> str_to_vec(const char* str) {
-    std::stringstream ss(str);
-    std::vector<T> v;
-    std::string    t;
-
-    while (std::getline(ss, t, ',')) {
-        v.push_back(std::stoul(t, nullptr, 0));
-    }
-
-    return v;
-}
-
-template<typename T, int BASE=10> std::string vec_to_str(std::vector<T> v) {
+template<typename T, int BASE=10> std::string vec_to_str(const std::vector<T> & v) {
     std::stringstream ss;
     ss << std::setbase(BASE) << std::showbase;
     for (auto i : v) { ss << i << ','; }
-    auto str = ss.str(); str.pop_back(); // drop last comma
+    auto str = ss.str();
+    if (!str.empty()) {
+        str.pop_back(); // drop last comma
+    }
     return str;
 }
 
@@ -6949,226 +6876,124 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
                   "please update hexagon_type to match ggml_type");
 
-    const char * str_verbose  = getenv("GGML_HEXAGON_VERBOSE");
-    const char * str_opbatch  = getenv("GGML_HEXAGON_OPBATCH");
-    const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
-    const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
-    const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
-    const char * str_vtcm_pin = getenv("GGML_HEXAGON_VTCM_PIN");
-    const char * str_q4_dsp_boundary = getenv("LLAMA_Q4_DSP_BOUNDARY");
-    const char * str_q4_boundary_op_mask = getenv("LLAMA_Q4_BOUNDARY_OP_MASK");
-    const char * str_fuse_wnorm = getenv("GGML_HEXAGON_FUSE_WNORM");
-    const char * str_fuse_router = getenv("GGML_HEXAGON_FUSE_ROUTER");
-    const char * str_fuse_attn_rope = getenv("GGML_HEXAGON_FUSE_ATTN_ROPE");
-    const char * str_fuse_qsa_expand_add = getenv("GGML_HEXAGON_FUSE_QSA_EXPAND_ADD");
-    const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
-    const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
-    const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
-    const char * str_opbufstat = getenv("GGML_HEXAGON_OPBUFSTAT");
-    const char * str_etm      = getenv("GGML_HEXAGON_ETM");
-    const char * str_nhvx     = getenv("GGML_HEXAGON_NHVX");
-    const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
-    const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
-    const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
-    const char * str_moe_hmx_pipeline = getenv("GGML_HEXAGON_MOE_HMX_PIPELINE");
-    const char * str_moe_hmx_serial = getenv("GGML_HEXAGON_MOE_HMX_SERIAL");
-    const char * str_moe_hvx_max = getenv("GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS");
-    const char * str_mm_dense_hvx_max_rows   = getenv("GGML_HEXAGON_MM_DENSE_HVX_MAX_ROWS");
-    const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
-    const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
-    const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
-    const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
-    const char * str_ar_select = getenv("GGML_HEXAGON_AR_SELECT");
-    const char * str_ar_scatter = getenv("GGML_HEXAGON_AR_SCATTER");
-    const char * str_ndev     = getenv("GGML_HEXAGON_NDEV");
-    const char * str_arch     = getenv("GGML_HEXAGON_ARCH");
-    const char * str_vmem     = getenv("GGML_HEXAGON_VMEM");
-    const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
-    const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
-    const char * str_hostbuf  = getenv("GGML_HEXAGON_HOSTBUF");
-    const char * str_dma64    = getenv("GGML_HEXAGON_DMA64");
-    const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
-    const char * str_rtt_trace  = getenv("GGML_HEXAGON_RTT_TRACE");
-    const char * str_rtt_trace_v2 = getenv("GGML_HEXAGON_RTT_TRACE_V2");
-    const char * str_graph_cache_entries = getenv("GGML_HEXAGON_GRAPH_CACHE_ENTRIES");
-    const char * str_compiled_batch_cache = getenv("GGML_HEXAGON_COMPILED_BATCH_CACHE");
-
-    // Init Arch first since it affects other defaults
-    if (!str_arch) {
-        int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &opt_arch);
+    // Step 1: Resolve Hexagon arch first since it determines vmem/dma64/device defaults.
+    // Any invalid GGML_HEXAGON_ARCH warning is reported once by Step 2 below.
+    bool arch_override = false;
+    int resolved_arch = ggml_hexagon_config_parse_arch_override(nullptr, &arch_override, nullptr);
+    if (!arch_override) {
+        int err = htpdrv_get_arch(CDSP_DOMAIN_ID, &resolved_arch);
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", err);
-            opt_arch = 73;
+            resolved_arch = 73;
         } else {
-            const int raw_arch = opt_arch;
-            if (opt_arch < 73) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
-                opt_arch = 73;
-            } else if (opt_arch > 85) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
-                opt_arch = 85;
+            const int raw_arch = resolved_arch;
+            if (resolved_arch < 73) {
+                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", resolved_arch);
+                resolved_arch = 73;
+            } else if (resolved_arch > 85) {
+                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", resolved_arch);
+                resolved_arch = 85;
             }
             const std::string lib_dir = htp_lib_dir();
             const std::vector<int> avail_skels = ggml_hexagon_discover_skel_arches(lib_dir);
-            const int selected_arch = ggml_hexagon_select_skel_arch(opt_arch, avail_skels);
-            if (selected_arch != opt_arch) {
+            const int selected_arch = ggml_hexagon_select_skel_arch(resolved_arch, avail_skels);
+            if (selected_arch != resolved_arch) {
                 std::string avail_str;
                 for (size_t i = 0; i < avail_skels.size(); ++i) {
                     if (i > 0) avail_str += ",";
                     avail_str += "v" + std::to_string(avail_skels[i]);
                 }
                 GGML_LOG_WARN("ggml-hex: no skel for detected arch v%d (raw v%d) in '%s' (available: %s); falling back to v%d\n",
-                              opt_arch, raw_arch, lib_dir.c_str(), avail_str.c_str(), selected_arch);
-                opt_arch = selected_arch;
+                              resolved_arch, raw_arch, lib_dir.c_str(), avail_str.c_str(), selected_arch);
+                resolved_arch = selected_arch;
             } else {
-                GGML_LOG_INFO("ggml-hex: detected Hexagon arch v%d (raw v%d)\n", opt_arch, raw_arch);
+                GGML_LOG_INFO("ggml-hex: detected Hexagon arch v%d (raw v%d)\n", resolved_arch, raw_arch);
             }
         }
-    } else {
-        if (str_arch[0] == 'v' || str_arch[0] == 'V') {
-            str_arch++;
-        }
-        opt_arch = strtoul(str_arch, NULL, 0);
     }
 
-    size_t MiB = 1024 * 1024;
+    // Step 2: Single-point environment parse into immutable-at-init ggml_hexagon_config.
+#if defined(__ANDROID__)
+    constexpr bool kIsAndroid = true;
+#else
+    constexpr bool kIsAndroid = false;
+#endif
+    g_hexagon_config = ggml_hexagon_config_parse(resolved_arch, nullptr, kIsAndroid);
+    const ggml_hexagon_config & cfg = g_hexagon_config;
 
-    // Update vmem default
-    opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
-    opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    for (const auto & w : cfg.warnings) {
+        GGML_LOG_WARN("%s\n", w.c_str());
+    }
 
-    auto RE_ICASE = std::regex_constants::icase;
+    // Populate backend-internal opt_* state from the single canonical config struct.
+    opt_arch                      = cfg.arch;
+    opt_vmem                      = cfg.vmem;
+    opt_dma64                     = cfg.dma64;
+    opt_opfilter                  = !cfg.opfilter.empty()
+                                        ? new std::regex(cfg.opfilter, std::regex_constants::icase)
+                                        : NULL;
+    opt_verbose                   = cfg.verbose;
+    opt_opbatch                   = cfg.opbatch;
+    opt_opqueue                   = cfg.opqueue;
+    opt_optrace                   = cfg.optrace;
+    opt_oppoll                    = cfg.oppoll;
+    opt_opfusion                  = cfg.opfusion;
+    opt_vtcm_pin                  = cfg.vtcm_pin;
+    opt_q4_dsp_boundary           = cfg.q4_dsp_boundary;
+    opt_q4_boundary_op_mask       = cfg.q4_boundary_op_mask;
+    opt_fuse_wnorm                = cfg.fuse_wnorm;
+    opt_fuse_router               = cfg.fuse_router;
+    opt_fuse_attn_rope            = cfg.fuse_attn_rope;
+    opt_fuse_qsa_expand_add       = cfg.fuse_qsa_expand_add;
+    opt_rt_repack                 = cfg.rt_repack;
+    opt_profile                   = cfg.profile;
+    opt_pmu_evt                   = cfg.pmu_evt;
+    opt_opbufstat                 = cfg.opbufstat;
+    opt_graph_cache_entries       = cfg.graph_cache_entries;
+    opt_compiled_batch_cache      = cfg.compiled_batch_cache;
+    opt_etm                       = cfg.etm;
+    opt_power_mode                = cfg.power_mode;
+    opt_nhvx                      = cfg.nhvx;
+    opt_nhmx                      = cfg.nhmx;
+    opt_vtcm_size                 = cfg.vtcm_size;
+    opt_mm_select                 = cfg.mm_select;
+    opt_moe_hmx_pipeline          = cfg.moe_hmx_pipeline;
+    opt_moe_hmx_serial            = cfg.moe_hmx_serial;
+    opt_hmx_smallm_pipeline       = cfg.hmx_smallm_pipeline;
+    opt_disable_vec_dot_32x4      = cfg.disable_vec_dot_32x4;
+    opt_mm_moe_hvx_first_max_nrows = cfg.mm_moe_hvx_first_max_nrows;
+    opt_mm_dense_hvx_max_rows     = cfg.mm_dense_hvx_max_rows;
+    opt_fa_select                 = cfg.fa_select;
+    opt_fa_split                  = cfg.fa_split;
+    opt_li_select                 = cfg.li_select;
+    opt_gdn_select                = cfg.gdn_select;
+    opt_ar_select                 = cfg.ar_select;
+    opt_ar_scatter                = cfg.ar_scatter;
+    opt_mbuf_dyn                  = cfg.mbuf_dyn;
+    opt_mbuf_static               = cfg.mbuf_static;
+    opt_mbuf_total                = cfg.mbuf_total;
+    opt_hostbuf                   = cfg.hostbuf;
+    opt_rtt_trace                 = cfg.rtt_trace.empty() ? NULL : cfg.rtt_trace.c_str();
+    opt_rtt_trace_v2              = cfg.rtt_trace_v2;
+    opt_q4_fa_numerics            = cfg.q4_fa_numerics;
+    opt_q4_fa_fixed_bc            = cfg.q4_fa_fixed_bc;
+    opt_q4_indexer_numerics       = cfg.q4_indexer_numerics;
+    opt_dma_bw_cfg                = cfg.dma_bw;
 
-    opt_opfilter  = str_opfilter ? new std::regex(str_opfilter, RE_ICASE) : NULL;
-    opt_verbose   = str_verbose  ? atoi(str_verbose)                      : 0;
-    opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
-    opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
-    opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
-    if (str_oppoll) {
-        bool clamped = false;
-        opt_oppoll = ggml_hexagon_oppoll_normalize(strtol(str_oppoll, NULL, 0), clamped);
-        if (clamped) {
-            GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_OPPOLL=%s is unsupported, using 2 (auto)\n", str_oppoll);
-        }
+    if (opt_q4_dsp_boundary) {
+        GGML_LOG_INFO("ggml-hex: Q4 DSP boundary probe mode=%d for tagged DFlash ops\n", opt_q4_dsp_boundary);
     }
-    if (str_opfusion) {
-        const char * p = str_opfusion;
-        while (*p == ' ' || *p == '\t') {
-            ++p;
-        }
-        if (*p == '-' || *p == '\0') {
-            opt_opfusion = 0;
-        } else {
-            opt_opfusion = strtoull(p, NULL, 0);
-        }
-    }
-    opt_vtcm_pin  = str_vtcm_pin ? atoi(str_vtcm_pin)                     : opt_vtcm_pin;
-    opt_q4_dsp_boundary = str_q4_dsp_boundary && str_q4_dsp_boundary[1] == '\0' &&
-        str_q4_dsp_boundary[0] >= '1' && str_q4_dsp_boundary[0] <= '7' ? str_q4_dsp_boundary[0] - '0' : 0;
-    if (opt_q4_dsp_boundary) GGML_LOG_INFO("ggml-hex: Q4 DSP boundary probe mode=%d for tagged DFlash ops\n", opt_q4_dsp_boundary);
-    if (str_q4_boundary_op_mask && *str_q4_boundary_op_mask) {
-        char * end = nullptr;
-        const long mask = std::strtol(str_q4_boundary_op_mask, &end, 10);
-        if (*end || mask < 0 || mask > 63) throw std::invalid_argument("invalid Q4 boundary op mask");
-        opt_q4_boundary_op_mask = (int) mask;
-    }
-    opt_fuse_wnorm = str_fuse_wnorm ? atoi(str_fuse_wnorm)                : opt_fuse_wnorm;
-    opt_fuse_router = str_fuse_router ? atoi(str_fuse_router)             : opt_fuse_router;
-    opt_fuse_attn_rope = str_fuse_attn_rope ? atoi(str_fuse_attn_rope)    : opt_fuse_attn_rope;
-    opt_fuse_qsa_expand_add = str_fuse_qsa_expand_add ? atoi(str_fuse_qsa_expand_add) : opt_fuse_qsa_expand_add;
-    opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
-    opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
-    opt_opbufstat = str_opbufstat ? (atoi(str_opbufstat) != 0)            : 0;
     if (opt_opbufstat) {
         ggml_hexagon_opbufstat_register();
         GGML_LOG_INFO("ggml-hex: opbuf stats enabled (GGML_HEXAGON_OPBUFSTAT=1): per-batch JSONL on stderr\n");
     }
-    {
-        bool graph_cache_entries_invalid = false;
-        bool graph_cache_entries_clamped = false;
-        opt_graph_cache_entries = (int) ggml_hexagon_graph_cache_capacity(
-            str_graph_cache_entries, graph_cache_entries_invalid, graph_cache_entries_clamped);
-        if (graph_cache_entries_invalid) {
-            GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_GRAPH_CACHE_ENTRIES='%s' is not a positive integer, using %zu\n",
-                          str_graph_cache_entries ? str_graph_cache_entries : "",
-                          GGML_HEXAGON_GRAPH_CACHE_DEFAULT_ENTRIES);
-        } else if (graph_cache_entries_clamped) {
-            GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_GRAPH_CACHE_ENTRIES='%s' exceeds %zu, clamping to %zu\n",
-                          str_graph_cache_entries ? str_graph_cache_entries : "",
-                          GGML_HEXAGON_GRAPH_CACHE_MAX_ENTRIES, GGML_HEXAGON_GRAPH_CACHE_MAX_ENTRIES);
-        }
-        GGML_LOG_INFO("ggml-hex: split graph cache entries=%d (GGML_HEXAGON_GRAPH_CACHE_ENTRIES)\n",
-                      opt_graph_cache_entries);
-    }
-    opt_compiled_batch_cache = str_compiled_batch_cache ? (atoi(str_compiled_batch_cache) != 0) : 1;
-    opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
-    if (str_power_mode) {
-        int m = htp_power_mode_from_str(str_power_mode);
-        if (m < 0) {
-            GGML_LOG_WARN("ggml-hex: unknown GGML_HEXAGON_POWER_MODE '%s', falling back to 'burst'\n", str_power_mode);
-        } else {
-            opt_power_mode = m;
-        }
-    }
-    opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
-    opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
-    opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
-    opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
-    opt_moe_hmx_pipeline = (!str_moe_hmx_pipeline || !*str_moe_hmx_pipeline) ? true : (atoi(str_moe_hmx_pipeline) != 0);
-    opt_moe_hmx_serial   = str_moe_hmx_serial   && strcmp(str_moe_hmx_serial, "1") == 0;
-    if (str_moe_hvx_max && str_moe_hvx_max[0] != '\0') {
-        // strict parse: a typo must leave the auto policy in place, not silently pick a
-        // prefix of the string. Values outside [4, 4096] (incl. strtol saturation) are rejected.
-        char * end = nullptr;
-        const long v = strtol(str_moe_hvx_max, &end, 10);
-        if (end == str_moe_hvx_max || *end != '\0' || v < 4 || v > 4096) {
-            GGML_LOG_WARN("ggml-hex: GGML_HEXAGON_MOE_HVX_FIRST_MAX_NROWS='%s' is not an integer in [4, 4096], using auto\n",
-                    str_moe_hvx_max);
-        } else {
-            opt_mm_moe_hvx_first_max_nrows = (int) v;
-        }
-    }
-    // PR-06: dense narrow-batch window (-1 = derive from n_hvx, 0 = never, >0 = explicit m limit).
-    opt_mm_dense_hvx_max_rows = str_mm_dense_hvx_max_rows
-        ? atoi(str_mm_dense_hvx_max_rows)                                 : opt_mm_dense_hvx_max_rows;
-    if (str_mm_dense_hvx_max_rows) {
+    GGML_LOG_INFO("ggml-hex: split graph cache entries=%d (GGML_HEXAGON_GRAPH_CACHE_ENTRIES)\n",
+                  opt_graph_cache_entries);
+    if (cfg.has_mm_dense_hvx_override) {
         GGML_LOG_INFO("ggml-hex: dense HVX-first max rows = %d%s\n", opt_mm_dense_hvx_max_rows,
                       opt_mm_dense_hvx_max_rows <  0 ? " (auto)"      :
                       opt_mm_dense_hvx_max_rows == 0 ? " (disabled)"  : "");
     }
-    opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
-    opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
-    opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
-    opt_gdn_select    = str_gdn_select    ? atoi(str_gdn_select)          : opt_gdn_select;
-    opt_ar_select     = str_ar_select     ? atoi(str_ar_select)           : opt_ar_select;
-    opt_ar_scatter    = str_ar_scatter    ? atoi(str_ar_scatter)          : opt_ar_scatter;
-
-    if (str_mbuf) {
-        const char * p = str_mbuf;
-        for (int idx = 0; idx < 3 && p && *p; idx++) {
-            while (*p == ' ') p++;
-            const char * comma = strchr(p, ',');
-            size_t len = comma ? (size_t)(comma - p) : strlen(p);
-            while (len > 0 && p[len - 1] == ' ') len--;
-            if (len > 0) {
-                std::string token(p, len);
-                if (idx == 0) opt_mbuf_dyn    = parse_size(token.c_str());
-                if (idx == 1) opt_mbuf_static = parse_size(token.c_str());
-                if (idx == 2) opt_mbuf_total  = parse_size(token.c_str());
-            }
-            if (!comma) break;
-            p = comma + 1;
-        }
-    }
-    opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
-    opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
-    // Host-only RTT trace: empty string means disabled (same as unset).
-    opt_rtt_trace = (str_rtt_trace && str_rtt_trace[0] != '\0') ? str_rtt_trace : NULL;
-    // v2 is additive and opt-in; defaults to v1 even when a trace path is set.
-    opt_rtt_trace_v2 = str_rtt_trace_v2 ? (atoi(str_rtt_trace_v2) != 0) : 0;
-
-    // P1-I.1: Adaptive DMA transfer pacing defaults (mode=0 unless env/API enabled)
-    opt_dma_bw_cfg = htp_bw_config_from_env();
     if (!g_dma_pace_mode_explicit.load(std::memory_order_acquire)) {
         g_dma_pace_mode.store(opt_dma_bw_cfg.pace_mode, std::memory_order_release);
     }
@@ -7179,212 +7004,20 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                       opt_dma_bw_cfg.auto_max_pace);
     }
 
-    // Parse device configuration
-    const char * str_devices  = getenv("GGML_HEXAGON_DEVICES");
-    if (!str_devices && str_ndev && str_ndev[0] != '\0') {
-        GGML_LOG_WARN("DEPRECATED: GGML_HEXAGON_NDEV is deprecated. use GGML_HEXAGON_DEVICES instead\n");
-        str_devices = str_ndev;
+    opt_ndev = std::min(cfg.devices.size(), (size_t) GGML_HEXAGON_MAX_SESSIONS);
+    for (size_t i = 0; i < opt_ndev; ++i) {
+        opt_device_configs[i] = cfg.devices[i];
     }
 
-    if (str_devices && str_devices[0] != '\0') {
-        bool is_single_number = true;
-        for (int i = 0; str_devices[i] != '\0'; i++) {
-            if (!isdigit((unsigned char)str_devices[i])) {
-                is_single_number = false;
-                break;
-            }
-        }
-        if (is_single_number) {
-            int n = atoi(str_devices);
-            if (n < 1) n = 1;
-            if (n > GGML_HEXAGON_MAX_SESSIONS) n = GGML_HEXAGON_MAX_SESSIONS;
-            opt_ndev = n;
-            for (size_t i = 0; i < opt_ndev; i++) {
-                opt_device_configs[i].physical_idx = 0;
-                opt_device_configs[i].virtual_idx  = (int)i;
-                opt_device_configs[i].name         = "HTP" + std::to_string(i);
-                opt_device_configs[i].mdev_group.clear();
-            }
-        } else {
-            std::string s_devices(str_devices);
-            std::vector<std::string> items;
-            std::string curr_item;
-            int bracket_depth = 0;
-            for (char ch : s_devices) {
-                if (ch == '[') {
-                    bracket_depth++;
-                    curr_item += ch;
-                } else if (ch == ']') {
-                    if (bracket_depth > 0) bracket_depth--;
-                    curr_item += ch;
-                } else if (ch == ',' && bracket_depth == 0) {
-                    size_t s = curr_item.find_first_not_of(" \t\r\n");
-                    size_t e = curr_item.find_last_not_of(" \t\r\n");
-                    if (s != std::string::npos) {
-                        items.push_back(curr_item.substr(s, e - s + 1));
-                    }
-                    curr_item.clear();
-                } else {
-                    curr_item += ch;
-                }
-            }
-            size_t s = curr_item.find_first_not_of(" \t\r\n");
-            size_t e = curr_item.find_last_not_of(" \t\r\n");
-            if (s != std::string::npos) {
-                items.push_back(curr_item.substr(s, e - s + 1));
-            }
-
-            opt_ndev = 0;
-            for (const auto & item : items) {
-                size_t b_open  = item.find('[');
-                size_t b_close = item.rfind(']');
-
-                if (b_open != std::string::npos && b_close != std::string::npos && b_close > b_open) {
-                    // Grouped / composite syntax: Name[phys_spec:virt] or Name[phys_spec]
-                    std::string dev_name = item.substr(0, b_open);
-                    std::string content  = item.substr(b_open + 1, b_close - b_open - 1);
-
-                    int virt = 0;
-                    std::string phys_spec = content;
-                    size_t colon_pos = content.find(':');
-                    if (colon_pos != std::string::npos) {
-                        phys_spec = content.substr(0, colon_pos);
-                        try {
-                            virt = std::stoi(content.substr(colon_pos + 1));
-                        } catch (...) {
-                            virt = 0;
-                        }
-                    } else {
-                        size_t dev_colon = dev_name.find(':');
-                        if (dev_colon != std::string::npos) {
-                            try {
-                                virt = std::stoi(dev_name.substr(dev_colon + 1));
-                            } catch (...) {
-                                virt = 0;
-                            }
-                        }
-                    }
-
-                    // Parse physical indices from phys_spec (e.g. 0-1, 0,1, 0-3, etc.)
-                    std::vector<int> phys_list;
-                    std::stringstream pss(phys_spec);
-                    std::string p_part;
-                    while (std::getline(pss, p_part, ',')) {
-                        size_t ps = p_part.find_first_not_of(" \t\r\n");
-                        size_t pe = p_part.find_last_not_of(" \t\r\n");
-                        if (ps == std::string::npos) continue;
-                        p_part = p_part.substr(ps, pe - ps + 1);
-
-                        size_t dash_pos = p_part.find('-');
-                        if (dash_pos != std::string::npos) {
-                            try {
-                                int p_start = std::stoi(p_part.substr(0, dash_pos));
-                                int p_end   = std::stoi(p_part.substr(dash_pos + 1));
-                                for (int p = p_start; p <= p_end; p++) {
-                                    if (std::find(phys_list.begin(), phys_list.end(), p) == phys_list.end()) {
-                                        phys_list.push_back(p);
-                                    }
-                                }
-                            } catch (...) {
-                                GGML_LOG_WARN("ggml-hex: failed to parse physical range in '%s'\n", p_part.c_str());
-                            }
-                        } else {
-                            try {
-                                int p = std::stoi(p_part);
-                                if (std::find(phys_list.begin(), phys_list.end(), p) == phys_list.end()) {
-                                    phys_list.push_back(p);
-                                }
-                            } catch (...) {
-                                GGML_LOG_WARN("ggml-hex: failed to parse physical index in '%s'\n", p_part.c_str());
-                            }
-                        }
-                    }
-
-                    if (phys_list.empty()) {
-                        phys_list.push_back(0);
-                    }
-
-                    if (opt_ndev < GGML_HEXAGON_MAX_SESSIONS) {
-                        auto & cfg = opt_device_configs[opt_ndev];
-                        cfg.name         = dev_name;
-                        cfg.physical_idx = phys_list[0];
-                        cfg.virtual_idx  = virt;
-                        cfg.mdev_group.clear();
-
-                        for (size_t k = 1; k < phys_list.size(); k++) {
-                            ggml_hexagon_device_config sub_cfg;
-                            sub_cfg.physical_idx = phys_list[k];
-                            sub_cfg.virtual_idx  = virt;
-                            sub_cfg.name         = "HTP" + std::to_string(phys_list[k]) + ":" + std::to_string(virt);
-                            cfg.mdev_group.push_back(sub_cfg);
-                        }
-                        opt_ndev++;
-                    } else {
-                        GGML_LOG_WARN("ggml-hex: max sessions limit reached (%d), ignoring device %s\n", GGML_HEXAGON_MAX_SESSIONS, item.c_str());
-                    }
-                } else if (item.rfind("HTP", 0) == 0) {
-                    std::string rest = item.substr(3);
-                    size_t colon_pos = rest.find(':');
-                    int phys = 0;
-                    int virt = 0;
-                    try {
-                        if (colon_pos == std::string::npos) {
-                            phys = std::stoi(rest);
-                            virt = 0;
-                        } else {
-                            phys = std::stoi(rest.substr(0, colon_pos));
-                            virt = std::stoi(rest.substr(colon_pos + 1));
-                        }
-                    } catch (...) {
-                        GGML_LOG_WARN("ggml-hex: failed to parse device index in '%s'\n", item.c_str());
-                        continue;
-                    }
-
-                    if (opt_ndev < GGML_HEXAGON_MAX_SESSIONS) {
-                        opt_device_configs[opt_ndev].physical_idx = phys;
-                        opt_device_configs[opt_ndev].virtual_idx  = virt;
-                        opt_device_configs[opt_ndev].name         = colon_pos == std::string::npos
-                            ? "HTP" + std::to_string(phys)
-                            : "HTP" + std::to_string(phys) + ":" + std::to_string(virt);
-                        opt_device_configs[opt_ndev].mdev_group.clear();
-                        opt_ndev++;
-                    } else {
-                        GGML_LOG_WARN("ggml-hex: max sessions limit reached (%d), ignoring device %s\n", GGML_HEXAGON_MAX_SESSIONS, item.c_str());
-                    }
-                } else {
-                    GGML_LOG_WARN("ggml-hex: invalid device name format '%s', must start with HTP\n", item.c_str());
-                }
-            }
-        }
-    } else {
-        opt_ndev = 1;
-        opt_device_configs[0].physical_idx = 0;
-        opt_device_configs[0].virtual_idx  = 0;
-        opt_device_configs[0].name         = "HTP0";
-        opt_device_configs[0].mdev_group.clear();
-    }
-
-#if defined(__ANDROID__)
-    if (opt_arch < 75) {
-        opt_ndev = 1;
-        GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
-    }
-#endif
+    // Emit one deterministic effective-config summary line.
+    GGML_LOG_INFO("ggml-hex: %s\n", ggml_hexagon_config_format_summary(cfg).c_str());
 
     // Resolve domain info for all configured devices
     ggml_hexagon_discover_devices();
 
-    if (str_profile) {
-        opt_pmu_evt = [&]() -> std::vector<uint32_t> {
-            auto v  = str_to_vec<uint32_t>(str_profile);
-            switch (v.size()) {
-                case 1:  opt_profile = v[0]; return opt_pmu_evt; // mode with default pmu events
-                case 8:  opt_profile = 2;    return v;           // mode with custom  pmu events
-                default: opt_profile = 0;    return {};          // garbage input
-            }}();
-        if (opt_profile == 1) opt_pmu_evt = {};
+    if (cfg.has_profile_override) {
         GGML_LOG_INFO("ggml-hex: Profiling mode %u : pmu-evt [ %s ]\n", opt_profile,
-                vec_to_str<uint32_t, 16>(opt_pmu_evt).c_str());
+                      vec_to_str<uint32_t, 16>(opt_pmu_evt).c_str());
     }
 
     reg->context = new ggml_hexagon_registry(reg);

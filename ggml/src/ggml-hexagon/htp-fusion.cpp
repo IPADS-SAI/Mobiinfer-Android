@@ -1,4 +1,5 @@
 #include "htp-fusion.h"
+#include "ggml-hexagon-config.h"
 #include "htp-kparams.h"
 #include "htp/argsort-ops.h"
 #include "htp/binary-ops.h"
@@ -1321,8 +1322,7 @@ static void htp_fusion_elide_gdn_get_rows(struct ggml_cgraph * graph) {
     if (!opt_opfusion || !htp_fusion_enabled(HTP_FUSE_GDN_CPY)) {
         return;
     }
-    const char * env_direct = getenv("LLAMA_Q4_GDN_DIRECT_SLOT");
-    if (env_direct != nullptr && env_direct[0] == '0' && env_direct[1] == '\0') {
+    if (!ggml_hexagon_cfg_resolve_q4_gdn_direct_slot()) {
         return;
     }
 
@@ -4872,8 +4872,7 @@ static bool fuse_swiglu_mul_mat_id(const ggml_hexagon_session * sess, htp_opnode
         // gate/up alive across down. Unfused sequential DMA SWIGLU + HMX MUL_MAT_ID is ~500 ms
         // faster on SM8850 v81 3.3K prefill. Default to HVX-only (decode/verify); opt-in for A/B
         // via GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX=1.
-        const char * env_hmx_swiglu = getenv("GGML_HEXAGON_FUSE_SWIGLU_MMID_HMX");
-        if (!env_hmx_swiglu || env_hmx_swiglu[0] != '1') {
+        if (!ggml_hexagon_cfg_resolve_fuse_swiglu_mmid_hmx()) {
             return false;
         }
         if (kparams.kernel_type != HTP_MM_KERNEL_HMX_2D) {
