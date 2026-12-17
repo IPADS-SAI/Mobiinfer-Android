@@ -929,10 +929,130 @@ static void test_mixed_quant_mm_nx(void) {
     }
 }
 
+// ============================================================================
+// Test 4: MUL_MAT+SIGMOID 1-row F32 multi-threaded double-buffered DMA streaming
+// ============================================================================
+static void test_mm_sigmoid_1row_mt(void) {
+    printf("\n=== [4] hvx_mm_matmul: MUL_MAT+SIGMOID 1-row F32 MT Double-Buffered DMA ===\n");
+    struct {
+        uint32_t K;
+        uint32_t M;
+        uint32_t n_hvx;
+        uint32_t act_pad_elms;
+        uint32_t dst_stride_elms;
+        size_t   vtcm_size;
+        uint32_t expect_wq;
+    } cases[] = {
+        { 2048u,   1u, 6u,  0u, 1u, sizeof(g_vtcm), 0u },
+        { 2048u,   6u, 6u,  0u, 1u, sizeof(g_vtcm), 0u },
+        { 2048u,  15u, 6u,  0u, 1u, sizeof(g_vtcm), 0u },
+        { 2048u,  16u, 6u,  0u, 1u, sizeof(g_vtcm), 1u },
+        { 2048u,  36u, 6u,  0u, 1u, sizeof(g_vtcm), 1u },
+        { 2048u,  67u, 8u, 16u, 2u, sizeof(g_vtcm), 1u },
+        { 2048u, 512u, 6u,  0u, 1u, sizeof(g_vtcm), 1u },
+        { 2048u, 512u, 8u,  0u, 1u, sizeof(g_vtcm), 1u },
+        {  103u,  64u, 6u,  5u, 3u, sizeof(g_vtcm), 1u },
+        { 2048u,  64u, 6u,  0u, 1u, 112u * 1024u,   1u }, // strip_rows shrinks to 1 (8+6*2*8=104 KiB <= 112 KiB)
+        { 2048u,  64u, 6u,  0u, 1u,  32u * 1024u,   0u }, // tight VTCM falls back to single-threaded chunked path
+    };
+
+    static dma_queue main_dma;
+    static struct htp_context ctx;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const uint32_t K   = cases[ci].K;
+        const uint32_t M   = cases[ci].M;
+        const uint32_t nh  = cases[ci].n_hvx;
+        const uint32_t act_stride_in = K + cases[ci].act_pad_elms;
+        const uint32_t dst_stride    = cases[ci].dst_stride_elms;
+        const size_t   row_stride_b  = hex_round_up((size_t) K * sizeof(float), 128);
+        const uint32_t row_stride_e  = (uint32_t) (row_stride_b / sizeof(float));
+
+        float * w     = (float *) aligned_alloc(128, row_stride_b);
+        float * a_in  = (float *) aligned_alloc(128, hex_round_up((size_t) M * act_stride_in * sizeof(float), 128));
+        float * a_ref = (float *) aligned_alloc(128, (size_t) M * row_stride_b);
+        float * d_ref = (float *) aligned_alloc(128, hex_round_up((size_t) M * dst_stride * sizeof(float), 128));
+        float * d_opt = (float *) aligned_alloc(128, hex_round_up((size_t) M * dst_stride * sizeof(float), 128));
+        CHECK(w && a_in && a_ref && d_ref && d_opt, "alloc test 4 case %u", (unsigned) ci);
+
+        uint32_t seed = 0x51A01D00u + (uint32_t) ci * 977u;
+        memset(w, 0, row_stride_b);
+        for (uint32_t j = 0; j < K; ++j) {
+            w[j] = ((int32_t) (xorshift32(&seed) % 2001u) - 1000) * 0.0005f;
+        }
+        memset(a_ref, 0, (size_t) M * row_stride_b);
+        for (uint32_t r = 0; r < M; ++r) {
+            for (uint32_t j = 0; j < act_stride_in; ++j) {
+                const float v = ((int32_t) (xorshift32(&seed) % 2001u) - 1000) * 0.002f;
+                a_in[(size_t) r * act_stride_in + j] = v;
+                if (j < K) {
+                    a_ref[(size_t) r * row_stride_e + j] = v;
+                }
+            }
+        }
+
+        // Fill sentinel pattern into dst to verify non-strided lanes are untouched
+        for (size_t i = 0; i < (size_t) M * dst_stride; ++i) {
+            d_ref[i] = -123.5f;
+            d_opt[i] = -123.5f;
+        }
+
+        hvx_mm_sigmoid_1row_f32(d_ref, dst_stride, w, a_ref, row_stride_e, K, M);
+
+        memset(&ctx, 0, sizeof(ctx));
+        main_dma.head = 0;
+        main_dma.tail = 0;
+        ctx.vtcm_base = g_vtcm;
+        ctx.vtcm_size = cases[ci].vtcm_size;
+        ctx.n_hvx     = (int) nh;
+        ctx.dma[0]    = &main_dma;
+
+        struct htp_tensor tw  = { .data = (dma_addr_t) (uintptr_t) w,     .type = HTP_TYPE_F32, .ne = { K, 1u, 1u, 1u }, .nb = { 4u, (uint32_t) (K * 4u), 0u, 0u } };
+        struct htp_tensor ta  = { .data = (dma_addr_t) (uintptr_t) a_in,  .type = HTP_TYPE_F32, .ne = { K, M,  1u, 1u }, .nb = { 4u, (uint32_t) (act_stride_in * 4u), 0u, 0u } };
+        struct htp_tensor td  = { .data = (dma_addr_t) (uintptr_t) d_opt, .type = HTP_TYPE_F32, .ne = { 1u, M, 1u, 1u }, .nb = { 4u, (uint32_t) (dst_stride * 4u), 0u, 0u } };
+
+        struct htp_mm_kernel_params kp;
+        memset(&kp, 0, sizeof(kp));
+        kp.kernel_type = HTP_MM_KERNEL_HVX_F32_F32_VTCM;
+
+        struct htp_ops_context octx;
+        memset(&octx, 0, sizeof(octx));
+        octx.ctx           = &ctx;
+        octx.op            = HTP_OP_MUL_MAT;
+        octx.op_params[15] = HTP_MM_VARIANT_SIGMOID;
+        octx.n_hvx         = nh;
+        octx.src[0]        = &tw;
+        octx.src[1]        = &ta;
+        octx.dsts[0]       = &td;
+        memcpy(octx.kernel_params, &kp, sizeof(kp));
+
+        g_wq_calls = 0;
+        const int rc = hvx_mm_matmul(&octx);
+        const int diff = memcmp(d_ref, d_opt, (size_t) M * dst_stride * sizeof(float)) != 0;
+        int n_bad = 0;
+        for (uint32_t r = 0; r < M; ++r) {
+            const float v = d_opt[(size_t) r * dst_stride];
+            if (isnan(v) || isinf(v) || v < -1e-4f || v > 1.0001f) {
+                n_bad++;
+            }
+        }
+        printf("  [4.%u] K=%u M=%u nhvx=%u pad=%u dstride=%u vtcm=%uK: rc=%d wq=%u (exp %u) diff=%d bad=%d\n",
+               (unsigned) ci, (unsigned) K, (unsigned) M, (unsigned) nh,
+               (unsigned) cases[ci].act_pad_elms, (unsigned) dst_stride,
+               (unsigned) (cases[ci].vtcm_size >> 10),
+               rc, (unsigned) g_wq_calls, (unsigned) cases[ci].expect_wq, diff, n_bad);
+        CHECK(rc == HTP_STATUS_OK && diff == 0 && n_bad == 0 && g_wq_calls == cases[ci].expect_wq,
+              "sigmoid 1row MT case %u failed rc=%d diff=%d bad=%d wq=%u",
+              (unsigned) ci, rc, diff, n_bad, (unsigned) g_wq_calls);
+
+        free(w); free(a_in); free(a_ref); free(d_ref); free(d_opt);
+    }
+}
+
 int main(void) {
     test_mmid_3stage_and_nchunk_halving();
     test_hc_pre_double_buf();
     test_mixed_quant_mm_nx();
+    test_mm_sigmoid_1row_mt();
     if (g_failures != 0) {
         printf("\nFAIL: test-prefill-wave2-sim (%d failures)\n", g_failures);
         return 1;
