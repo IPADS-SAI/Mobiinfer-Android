@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.ClipboardManager
@@ -28,6 +29,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -63,6 +65,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -78,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var layoutDocumentAttachment: View
     private lateinit var tvDocumentName: TextView
     private lateinit var tvDocumentMeta: TextView
+    private lateinit var btnExpandDocumentContext: MaterialButton
     private lateinit var progressDocumentExtract: LinearProgressIndicator
     private lateinit var btnRemoveDocument: ImageButton
     private lateinit var btnModelManager: ImageButton
@@ -147,6 +153,7 @@ class MainActivity : AppCompatActivity() {
     private var isExtractingDocument = false
     private var downloadPromptId: Long = -1L
     private var downloadModelId: String? = null
+    private var inlinePreflightInProgress = false
     private var pendingImageRequest: ImageRequest? = null
     private var onDownloadNotificationReady: ((Boolean) -> Unit)? = null
     private val downloadNotificationPrompt = DownloadNotificationPrompt(this) { proceed ->
@@ -378,6 +385,7 @@ class MainActivity : AppCompatActivity() {
         layoutDocumentAttachment = findViewById(R.id.layout_document_attachment)
         tvDocumentName = findViewById(R.id.tv_document_name)
         tvDocumentMeta = findViewById(R.id.tv_document_meta)
+        btnExpandDocumentContext = findViewById(R.id.btn_expand_document_context)
         progressDocumentExtract = findViewById(R.id.progress_document_extract)
         btnRemoveDocument = findViewById(R.id.btn_remove_document)
         btnModelManager = findViewById(R.id.btn_model_manager)
@@ -810,6 +818,10 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<com.google.android.material.button.MaterialButton>(R.id.btn_new_conversation)
             .setOnClickListener { startNewConversation() }
+        findViewById<View>(R.id.btn_export_conversation).setOnClickListener {
+            drawerLayout.closeDrawers()
+            exportCurrentConversationMarkdown()
+        }
         findViewById<View>(R.id.btn_check_update).setOnClickListener {
             drawerLayout.closeDrawers()
             checkForUpdates(manual = true)
@@ -1473,6 +1485,16 @@ class MainActivity : AppCompatActivity() {
         val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
         if (paused?.modelId == imageModel.id) {
             updateAiStatus(statusMessageId, getString(R.string.image_model_paused_hint))
+            return false
+        }
+        val spaceDecision = withContext(Dispatchers.IO) {
+            StoragePreflight.checkModelDownloadSpace(applicationContext, imageModel)
+        }
+        if (!spaceDecision.hasEnoughSpace) {
+            updateAiStatus(statusMessageId, getString(R.string.storage_preflight_title))
+            withContext(Dispatchers.Main) {
+                showInsufficientStorageDialog(imageModel.displayName, spaceDecision)
+            }
             return false
         }
         val ready = withContext(Dispatchers.Main.immediate) {
@@ -3029,6 +3051,7 @@ class MainActivity : AppCompatActivity() {
         layoutDocumentAttachment.visibility = View.VISIBLE
         tvDocumentName.text = getString(R.string.doc_extracting)
         tvDocumentMeta.text = ""
+        btnExpandDocumentContext.visibility = View.GONE
         progressDocumentExtract.visibility = View.VISIBLE
 
         documentExtractJob = lifecycleScope.launch(Dispatchers.IO) {
@@ -3169,6 +3192,213 @@ class MainActivity : AppCompatActivity() {
         progressDocumentExtract.visibility = View.GONE
         tvDocumentName.text = doc.fileName
         tvDocumentMeta.text = formatDocumentMeta(doc)
+        val currentCtx = LlamaEngine.getContextSize(applicationContext)
+        val maxCtx = LlamaEngine.getMaxContextSize(applicationContext)
+        val suggestion = DocumentContextFit.suggestContextFit(doc, currentCtx, maxCtx)
+        if (suggestion != null) {
+            btnExpandDocumentContext.text = getString(
+                R.string.doc_expand_context_action,
+                suggestion.targetLabel
+            )
+            btnExpandDocumentContext.visibility = View.VISIBLE
+            btnExpandDocumentContext.setOnClickListener {
+                applyDocumentContextFit(suggestion)
+            }
+        } else {
+            btnExpandDocumentContext.visibility = View.GONE
+            btnExpandDocumentContext.setOnClickListener(null)
+        }
+    }
+
+    private fun applyDocumentContextFit(suggestion: DocumentContextFit.ContextFitSuggestion) {
+        val maxCtx = LlamaEngine.getMaxContextSize(applicationContext)
+        val currentCtx = LlamaEngine.getContextSize(applicationContext)
+        val safeTarget = PrefillProgress.alignContextSize(
+            rawSize = suggestion.targetContextTokens.coerceAtMost(maxCtx),
+            minSize = ModelPrefsStore.MIN_CONTEXT_SIZE,
+            maxSize = maxCtx,
+            step = ModelPrefsStore.CONTEXT_SIZE_STEP
+        )
+        if (safeTarget <= currentCtx) {
+            refitAttachedDocumentIfNeeded()
+            return
+        }
+        LlamaEngine.setContextSize(applicationContext, safeTarget)
+        refitAttachedDocumentIfNeeded()
+        if (!isDestroyed && !isFinishing) {
+            Toast.makeText(
+                this,
+                getString(
+                    R.string.doc_expand_context_applied_toast,
+                    DocumentTextExtractor.formatContextPreset(safeTarget)
+                ),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun exportCurrentConversationMarkdown() {
+        val turns = ConversationMarkdownExporter.fromChatMessages(messages)
+        if (turns.isEmpty()) {
+            Toast.makeText(this, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val modelName = LlamaEngine.getSelectedModel(applicationContext).displayName
+        val exportedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        val labels = ConversationMarkdownExporter.ExportLabels(
+            defaultTitle = getString(R.string.export_chat_default_title),
+            modelLabel = getString(R.string.export_chat_label_model),
+            exportedAtLabel = getString(R.string.export_chat_label_exported_at),
+            userLabel = getString(R.string.export_chat_label_user),
+            assistantLabel = getString(R.string.export_chat_label_assistant),
+            thinkingSummaryLabel = getString(R.string.export_chat_label_thinking),
+            documentAttachmentLabel = getString(R.string.export_chat_label_document),
+            imageAttachmentLabel = getString(R.string.export_chat_label_image),
+            videoAttachmentLabel = getString(R.string.export_chat_label_video),
+            generatedImageLabel = getString(R.string.export_chat_label_generated_image),
+            truncatedNotice = getString(R.string.export_chat_truncated_notice)
+        )
+        val result = ConversationMarkdownExporter.export(
+            turns = turns,
+            modelName = modelName,
+            exportedAt = exportedAt,
+            labels = labels
+        )
+        if (result == null) {
+            Toast.makeText(this, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (!result.fitsIntentShare) {
+            shareLargeMarkdownAsFile(result, exportedAt)
+            return
+        }
+
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, result.title)
+            putExtra(Intent.EXTRA_TEXT, result.markdown)
+        }
+        try {
+            startActivity(
+                Intent.createChooser(
+                    shareIntent,
+                    getString(R.string.export_chat_chooser_title)
+                )
+            )
+        } catch (_: ActivityNotFoundException) {
+            copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_fallback_toast)
+        } catch (_: RuntimeException) {
+            copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_fallback_toast)
+        }
+    }
+
+    private fun shareLargeMarkdownAsFile(
+        result: ConversationMarkdownExporter.ExportResult,
+        exportedAt: String
+    ) {
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                try {
+                    val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
+                    exportDir.listFiles()?.forEach { old ->
+                        if (old.isFile) old.delete()
+                    }
+                    val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
+                    val target = File(exportDir, fileName)
+                    target.writeText(result.markdown, Charsets.UTF_8)
+                    FileProvider.getUriForFile(
+                        applicationContext,
+                        "${packageName}.fileprovider",
+                        target
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to stage Markdown export file", e)
+                    null
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (uri == null) {
+                copyMarkdownToClipboard(
+                    result.title,
+                    result.markdown,
+                    R.string.export_chat_copied_too_large_toast
+                )
+                return@launch
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/markdown"
+                putExtra(Intent.EXTRA_SUBJECT, result.title)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                startActivity(
+                    Intent.createChooser(
+                        shareIntent,
+                        getString(R.string.export_chat_chooser_title)
+                    )
+                )
+            } catch (_: ActivityNotFoundException) {
+                copyMarkdownToClipboard(
+                    result.title,
+                    result.markdown,
+                    R.string.export_chat_copied_too_large_toast
+                )
+            } catch (_: RuntimeException) {
+                copyMarkdownToClipboard(
+                    result.title,
+                    result.markdown,
+                    R.string.export_chat_copied_too_large_toast
+                )
+            }
+        }
+    }
+
+    private fun copyMarkdownToClipboard(label: String, markdown: String, toastRes: Int) {
+        if (isDestroyed || isFinishing) return
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            Toast.makeText(this, R.string.export_chat_copy_failed_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (safeMarkdown, clamped) = ConversationMarkdownExporter.clampForBinderClipboard(
+            markdown = markdown,
+            truncatedNotice = getString(R.string.export_chat_truncated_notice)
+        )
+        val copied = try {
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, safeMarkdown))
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Clipboard copy failed for Markdown export", e)
+            false
+        }
+        val messageRes = when {
+            !copied -> R.string.export_chat_copy_failed_toast
+            clamped -> R.string.export_chat_copied_too_large_toast
+            else -> toastRes
+        }
+        Toast.makeText(this, messageRes, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showInsufficientStorageDialog(
+        modelName: String,
+        decision: StoragePreflight.SpaceDecision
+    ) {
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.storage_preflight_title)
+            .setMessage(
+                getString(
+                    R.string.storage_preflight_message,
+                    modelName,
+                    StoragePreflight.formatStorageSize(decision.requiredBytesWithMargin),
+                    StoragePreflight.formatStorageSize(decision.availableBytes),
+                    StoragePreflight.formatStorageSize(decision.deficitBytes)
+                )
+            )
+            .setPositiveButton(R.string.storage_preflight_ok, null)
+            .show()
     }
 
     private fun clearAttachedDocument() {
@@ -3178,6 +3408,7 @@ class MainActivity : AppCompatActivity() {
         attachedDocument = null
         if (::layoutDocumentAttachment.isInitialized) {
             layoutDocumentAttachment.visibility = View.GONE
+            btnExpandDocumentContext.visibility = View.GONE
             progressDocumentExtract.visibility = View.GONE
         }
     }
@@ -3701,19 +3932,44 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
+        if (inlinePreflightInProgress) return
+        inlinePreflightInProgress = true
         val promptId = downloadPromptId
-        withDownloadNotification { proceed ->
-            if (!proceed || downloadPromptId != promptId || downloadModelId != modelId) return@withDownloadNotification
-            isInlineDownloading = true
-            updateDownloadPrompt(
-                downloading = true,
-                fraction = 0f,
-                status = getString(R.string.download_preparing),
-                paused = false
-            )
-            chatAdapter.setActiveDownload(downloadPromptId)
-            enableInput(false)
-            ModelDownloadService.start(this, modelId)
+        lifecycleScope.launch {
+            try {
+                LlamaEngine.awaitBackendProbed()
+                val resolved = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
+                if (resolved != null) {
+                    val spaceDecision = withContext(Dispatchers.IO) {
+                        StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+                    }
+                    if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
+                        return@launch
+                    }
+                    if (!spaceDecision.hasEnoughSpace) {
+                        showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+                        return@launch
+                    }
+                }
+                if (isDestroyed || isFinishing || downloadPromptId != promptId || downloadModelId != modelId) {
+                    return@launch
+                }
+                withDownloadNotification { proceed ->
+                    if (!proceed || downloadPromptId != promptId || downloadModelId != modelId) return@withDownloadNotification
+                    isInlineDownloading = true
+                    updateDownloadPrompt(
+                        downloading = true,
+                        fraction = 0f,
+                        status = getString(R.string.download_preparing),
+                        paused = false
+                    )
+                    chatAdapter.setActiveDownload(downloadPromptId)
+                    enableInput(false)
+                    ModelDownloadService.start(this@MainActivity, modelId)
+                }
+            } finally {
+                inlinePreflightInProgress = false
+            }
         }
     }
 

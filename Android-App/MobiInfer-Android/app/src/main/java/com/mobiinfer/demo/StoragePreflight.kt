@@ -1,0 +1,179 @@
+package com.mobiinfer.demo
+
+import android.content.Context
+import android.os.StatFs
+import java.io.File
+import java.util.Locale
+
+/**
+ * Preflight free-storage checker executed before starting or resuming a multi-GB
+ * model download so users see an actionable dialog immediately instead of failing
+ * midway after transferring gigabytes.
+ *
+ * All sizing and decision rules live in pure-Kotlin functions so they are verified
+ * directly by fast JVM unit tests.
+ */
+object StoragePreflight {
+
+    /** Safety headroom kept free beyond the remaining download payload (256 MiB). */
+    const val DEFAULT_SAFETY_MARGIN_BYTES: Long = 256L * 1024L * 1024L
+
+    private const val BYTES_PER_MIB: Double = 1024.0 * 1024.0
+    private const val BYTES_PER_GIB: Double = 1024.0 * 1024.0 * 1024.0
+
+    data class SpaceDecision(
+        val hasEnoughSpace: Boolean,
+        val remainingDownloadBytes: Long,
+        val requiredBytesWithMargin: Long,
+        val availableBytes: Long,
+        val deficitBytes: Long
+    )
+
+    /**
+     * Computes remaining bytes still to download after accounting for files and
+     * `.part`/`.tmp` resume artifacts already occupying space on disk.
+     *
+     * Returns `0L` when [totalDownloadBytes] is unknown (`<= 0L`) or when on-disk
+     * bytes already cover the declared total.
+     */
+    fun computeRemainingDownloadBytes(
+        totalDownloadBytes: Long,
+        alreadyOnDiskBytes: Long
+    ): Long {
+        if (totalDownloadBytes <= 0L) return 0L
+        val existing = alreadyOnDiskBytes.coerceAtLeast(0L)
+        return (totalDownloadBytes - existing).coerceAtLeast(0L)
+    }
+
+    /**
+     * Evaluates whether [availableBytes] can safely accommodate [requiredBytes]
+     * plus [safetyMarginBytes].
+     *
+     * - When [requiredBytes] is `<= 0L` (unknown size or already downloaded),
+     *   returns `hasEnoughSpace = true` so preflight never false-blocks.
+     * - When [availableBytes] is `< 0L` (storage query unavailable), fails open
+     *   with `hasEnoughSpace = true` so OEM `StatFs` quirks never lock out users;
+     *   `availableBytes == 0L` is treated as genuinely full storage and blocks.
+     */
+    fun decideDownloadSpace(
+        requiredBytes: Long,
+        availableBytes: Long,
+        safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES
+    ): SpaceDecision {
+        if (requiredBytes <= 0L) {
+            return SpaceDecision(
+                hasEnoughSpace = true,
+                remainingDownloadBytes = 0L,
+                requiredBytesWithMargin = 0L,
+                availableBytes = availableBytes.coerceAtLeast(0L),
+                deficitBytes = 0L
+            )
+        }
+        val margin = safetyMarginBytes.coerceAtLeast(0L)
+        val neededWithMargin = if (requiredBytes > Long.MAX_VALUE - margin) {
+            Long.MAX_VALUE
+        } else {
+            requiredBytes + margin
+        }
+        if (availableBytes < 0L) {
+            return SpaceDecision(
+                hasEnoughSpace = true,
+                remainingDownloadBytes = requiredBytes,
+                requiredBytesWithMargin = neededWithMargin,
+                availableBytes = 0L,
+                deficitBytes = 0L
+            )
+        }
+        val enough = availableBytes >= neededWithMargin
+        val deficit = if (enough) 0L else (neededWithMargin - availableBytes)
+        return SpaceDecision(
+            hasEnoughSpace = enough,
+            remainingDownloadBytes = requiredBytes,
+            requiredBytesWithMargin = neededWithMargin,
+            availableBytes = availableBytes,
+            deficitBytes = deficit
+        )
+    }
+
+    /**
+     * Formats byte counts cleanly for preflight storage dialogs (e.g., `12.4 GB`,
+     * `384 MB`, `0 MB`). Uses binary GiB/MiB units matching Android storage UI.
+     */
+    fun formatStorageSize(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe == 0L -> "0 MB"
+            safe >= (1024L * 1024L * 1024L) ->
+                String.format(Locale.US, "%.1f GB", safe / BYTES_PER_GIB)
+            safe < (1024L * 1024L) -> "<1 MB"
+            else ->
+                String.format(Locale.US, "%.0f MB", safe / BYTES_PER_MIB)
+        }
+    }
+
+    /**
+     * Checks available disk space under the app's model storage directory for
+     * starting or resuming [model]. Call on `Dispatchers.IO`.
+     */
+    fun checkModelDownloadSpace(
+        context: Context,
+        model: ModelInfo,
+        safetyMarginBytes: Long = DEFAULT_SAFETY_MARGIN_BYTES
+    ): SpaceDecision {
+        val totalToFetch = ModelStorage.downloadBytes(context, model)
+        val alreadyOnDisk = ModelStorage.ownDownloadedBytes(context, model) +
+            partialUninstalledExtraBytes(context, model)
+        val remaining = computeRemainingDownloadBytes(totalToFetch, alreadyOnDisk)
+        val available = readAvailableBytes(File(ModelStorage.modelDir(context)))
+        return decideDownloadSpace(
+            requiredBytes = remaining,
+            availableBytes = available,
+            safetyMarginBytes = safetyMarginBytes
+        )
+    }
+
+    /**
+     * Clamps the observed `.part` + `.tmp` size for a single extra file against
+     * its expected [expectedFileBytes] when known so one corrupted/oversized
+     * temporary file cannot mask missing bytes of sibling files.
+     */
+    fun clampPartialExtraBytes(
+        partBytes: Long,
+        tmpBytes: Long,
+        expectedFileBytes: Long?
+    ): Long {
+        val safePart = partBytes.coerceAtLeast(0L)
+        val safeTmp = tmpBytes.coerceAtLeast(0L)
+        val combined = if (safePart > Long.MAX_VALUE - safeTmp) Long.MAX_VALUE else safePart + safeTmp
+        return if (expectedFileBytes != null && expectedFileBytes > 0L) {
+            combined.coerceAtMost(expectedFileBytes)
+        } else {
+            combined
+        }
+    }
+
+    private fun partialUninstalledExtraBytes(context: Context, model: ModelInfo): Long {
+        if (model.extraFiles.isEmpty()) return 0L
+        var sum = 0L
+        for (name in model.extraFiles) {
+            if (ModelStorage.hasExtraFile(context, name)) continue
+            val base = ModelStorage.extraFilePath(context, name)
+            val part = File(base.path + ".part")
+            val tmp = File(base.path + ".tmp")
+            val partLen = if (part.isFile) part.length() else 0L
+            val tmpLen = if (tmp.isFile) tmp.length() else 0L
+            sum += clampPartialExtraBytes(partLen, tmpLen, model.extraFileBytes[name])
+        }
+        return sum
+    }
+
+    private fun readAvailableBytes(dir: File): Long {
+        return try {
+            if (!dir.exists()) dir.mkdirs()
+            val target = if (dir.exists()) dir else dir.parentFile ?: return -1L
+            StatFs(target.absolutePath).availableBytes
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+}

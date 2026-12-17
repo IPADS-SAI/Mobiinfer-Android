@@ -64,6 +64,7 @@ class ModelManagerActivity : AppCompatActivity() {
 
     private var lastRunningModelId: String? = null
     private var pendingDownloadModelId: String? = null
+    private var downloadPreflightInProgress = false
     private var refreshStatesJob: Job? = null
     private var localApiPort = 0
     private var localApiBindHost = LlamaEngine.LOCAL_API_BIND_LOOPBACK
@@ -1536,27 +1537,63 @@ class ModelManagerActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.toast_downloading, Toast.LENGTH_SHORT).show()
             return
         }
+        if (downloadPreflightInProgress) return
+        downloadPreflightInProgress = true
         lifecycleScope.launch {
-            // Wait until native backend probing finishes so a non-Snapdragon phone
-            // never starts downloading an HTP-tiled bundle before switching to the
-            // standard GGUF repository.
-            LlamaEngine.awaitBackendProbed()
-            val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
-                ?: return@launch
-            val (exists, hasUpdate) = withContext(Dispatchers.IO) {
-                LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
-                    LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
-            }
-            if (exists && !hasUpdate) {
-                Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
-                return@launch
-            }
+            try {
+                // Wait until native backend probing finishes so a non-Snapdragon phone
+                // never starts downloading an HTP-tiled bundle before switching to the
+                // standard GGUF repository.
+                LlamaEngine.awaitBackendProbed()
+                val resolved = ModelInfo.findModelFor(model.id, LlamaEngine.getActiveBackend())
+                    ?: return@launch
+                val (exists, hasUpdate) = withContext(Dispatchers.IO) {
+                    LlamaEngine.modelsExist(this@ModelManagerActivity, resolved) to
+                        LlamaEngine.hasBundleUpdate(this@ModelManagerActivity, resolved)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (exists && !hasUpdate) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.toast_already_downloaded, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
 
-            if (pendingDownloadModelId == null) {
-                pendingDownloadModelId = resolved.id
-                downloadNotificationPrompt.request()
+                val spaceDecision = withContext(Dispatchers.IO) {
+                    StoragePreflight.checkModelDownloadSpace(applicationContext, resolved)
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (!spaceDecision.hasEnoughSpace) {
+                    showInsufficientStorageDialog(resolved.displayName, spaceDecision)
+                    return@launch
+                }
+
+                if (pendingDownloadModelId == null) {
+                    pendingDownloadModelId = resolved.id
+                    downloadNotificationPrompt.request()
+                }
+            } finally {
+                downloadPreflightInProgress = false
             }
         }
+    }
+
+    private fun showInsufficientStorageDialog(
+        modelName: String,
+        decision: StoragePreflight.SpaceDecision
+    ) {
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.storage_preflight_title)
+            .setMessage(
+                getString(
+                    R.string.storage_preflight_message,
+                    modelName,
+                    StoragePreflight.formatStorageSize(decision.requiredBytesWithMargin),
+                    StoragePreflight.formatStorageSize(decision.availableBytes),
+                    StoragePreflight.formatStorageSize(decision.deficitBytes)
+                )
+            )
+            .setPositiveButton(R.string.storage_preflight_ok, null)
+            .show()
     }
 
     private fun startDownloadForModel(modelId: String, knownHasUpdate: Boolean? = null) {
