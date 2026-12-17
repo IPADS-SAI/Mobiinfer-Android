@@ -1,0 +1,329 @@
+package com.mobiinfer.demo
+
+import com.mobiinfer.demo.imagegen.ImageTool
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+
+class ServerFirstChatBridgeTest {
+
+    @Test
+    fun shouldUseServerFirstEnforcesAllRoutingAndFallbackGuards() {
+        // Happy path: NPU MoE, silent/exposed loopback bound, token present, text-only.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+            )
+        )
+
+        // Post-vision reload image turn also uses Server-First cleanly.
+        assertTrue(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 43210,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = true,
+            )
+        )
+
+        // Reversible flag OFF -> falls back to JNI.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = false,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+            )
+        )
+
+        // Non-NPU / non-MoE (Vulkan GPU / ARM CPU) -> falls back to JNI.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = false,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+            )
+        )
+
+        // Loopback not bound or missing internal token -> falls back to JNI.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 0,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+            )
+        )
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "  ",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+            )
+        )
+
+        // Benchmark runtime.json present -> falls back to JNI so benchmark_prompt_files/benchmark.jsonl work identically.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = true,
+                hasPendingOrHistoryImages = false,
+                visionLoadedOnServer = false,
+            )
+        )
+
+        // First image turn before deferred mmproj reload -> falls back to JNI once to trigger native vision reload.
+        assertFalse(
+            ServerFirstChatBridge.shouldUseServerFirst(
+                flagEnabled = true,
+                isHexagonNpuMoe = true,
+                loopbackPort = 8080,
+                internalToken = "tok-01",
+                hasBenchmarkRuntimeOverride = false,
+                hasPendingOrHistoryImages = true,
+                visionLoadedOnServer = false,
+            )
+        )
+    }
+
+    @Test
+    fun multiTurnSerializationPreservesByteIdenticalKvPrefixAndSamplingOptions() {
+        val bridge = ServerFirstChatBridge()
+        bridge.setSystemPrompt("You are MobiInfer, a helpful assistant.")
+
+        val (req1, user1) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Hello",
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.0f,
+        )
+        val json1 = LocalServerChatClient.serializeChatRequest(req1)
+
+        // Greedy sampling at 0.0 matches moe_config.h exact greedy parameters.
+        assertEquals(0.0f, req1.sampling.temperature!!, 1e-6f)
+        assertEquals(1, req1.sampling.topK)
+        assertEquals(1.0f, req1.sampling.topP!!, 1e-6f)
+        assertEquals(1.0f, req1.sampling.repeatPenalty!!, 1e-6f)
+        assertEquals(42L, req1.sampling.seed)
+
+        bridge.commitTurn(user1, "<think>\nshort thought\n</think>\nHi there!")
+
+        val (req2, user2) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Write a haiku.",
+            maxTokens = 256,
+            enableThinking = true,
+            temperature = 0.6f,
+        )
+        val json2 = LocalServerChatClient.serializeChatRequest(req2)
+
+        // Interactive sampling at 0.6 matches NEON 248K fast sampler parameters.
+        assertEquals(0.6f, req2.sampling.temperature!!, 1e-6f)
+        assertEquals(40, req2.sampling.topK)
+        assertEquals(0.95f, req2.sampling.topP!!, 1e-6f)
+        assertEquals(1.1f, req2.sampling.repeatPenalty!!, 1e-6f)
+        assertNull(req2.sampling.seed)
+        assertEquals(true, req2.enableThinking)
+
+        // Turn 2's messages[] prefix must be byte-identical to Turn 1's messages[].
+        val prefix1 = json1.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        val prefix2 = json2.substringAfter("\"messages\":[").substringBefore("],\"max_tokens\"")
+        assertTrue("Turn 2 must preserve byte-identical Turn 1 message prefix", prefix2.startsWith(prefix1))
+
+        // Assistant reasoning block was stripped before committing to multi-turn history.
+        val committedAssistant = req2.messages[2] as LocalServerChatClient.ChatMessage.Assistant
+        assertEquals("Hi there!", committedAssistant.content)
+
+        // Cancelled turn with zero tokens must NOT pollute alternating history.
+        bridge.commitTurn(user2, "")
+        val (req3, _) = bridge.buildTurnRequest(
+            modelId = "qwen4-35b-a3b-q2k",
+            userText = "Retry haiku.",
+            maxTokens = 256,
+            enableThinking = false,
+            temperature = 0.6f,
+        )
+        assertEquals(4, req3.messages.size) // system, user1, assistant1, user3
+    }
+
+    @Test
+    fun imageDataUriEncodingAndBase64SupportJpegPngWebpAndGif() {
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01)
+        val jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        val webpBytes = "RIFF\u0000\u0000\u0000\u0000WEBP".toByteArray(StandardCharsets.ISO_8859_1)
+        val gifBytes = "GIF89a".toByteArray(StandardCharsets.US_ASCII)
+
+        assertEquals("image/png", ServerFirstChatBridge.detectImageMimeType(pngBytes))
+        assertEquals("image/jpeg", ServerFirstChatBridge.detectImageMimeType(jpegBytes))
+        assertEquals("image/webp", ServerFirstChatBridge.detectImageMimeType(webpBytes))
+        assertEquals("image/gif", ServerFirstChatBridge.detectImageMimeType(gifBytes))
+
+        // Verify RFC-4648 base64 vectors directly.
+        assertEquals("", ServerFirstChatBridge.encodeBase64(byteArrayOf()))
+        assertEquals("Zg==", ServerFirstChatBridge.encodeBase64("f".toByteArray()))
+        assertEquals("Zm8=", ServerFirstChatBridge.encodeBase64("fo".toByteArray()))
+        assertEquals("Zm9v", ServerFirstChatBridge.encodeBase64("foo".toByteArray()))
+        assertEquals("Zm9vYmFy", ServerFirstChatBridge.encodeBase64("foobar".toByteArray()))
+
+        val bridge = ServerFirstChatBridge()
+        val uri = bridge.addPendingImage(pngBytes)
+        assertTrue(uri.startsWith("data:image/png;base64,"))
+        assertTrue(bridge.hasPendingImages())
+        val (req, userMsg) = bridge.buildTurnRequest("qwen4", "What is this?", 128, false, 0.6f)
+        assertFalse(bridge.hasPendingImages())
+        assertEquals(listOf(uri), userMsg.imageDataUris)
+        val serialized = LocalServerChatClient.serializeChatRequest(req)
+        assertTrue(serialized.contains("\"type\":\"image_url\""))
+        assertTrue(serialized.contains(uri))
+    }
+
+    @Test
+    fun streamChunkFormatterHandlesThinkingToolCallsAndImageToolRoundTrip() {
+        val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+        assertEquals("<think>\nstep 1", formatter.onReasoningDelta("step 1"))
+        assertEquals(" step 2", formatter.onReasoningDelta(" step 2"))
+        assertEquals("\n</think>\nSure!", formatter.onContentDelta("Sure!"))
+        assertEquals(" Drawing now.", formatter.onContentDelta(" Drawing now."))
+
+        val tc = LocalServerChatClient.ToolCall(
+            id = "call_1",
+            name = ImageTool.NAME,
+            arguments = """{"prompt":"golden sunset over alpine lake"}""",
+        )
+        val tail = formatter.onCompleted(listOf(tc))
+        val full = "<think>\nstep 1 step 2\n</think>\nSure! Drawing now.$tail"
+        val parsed = ImageTool.parse(full)
+        assertNotNull("ImageTool must parse formatted tool_call tag", parsed)
+        assertEquals("golden sunset over alpine lake", parsed!!.prompt)
+        assertEquals("<think>\nstep 1 step 2\n</think>\nSure! Drawing now.", ImageTool.strip(full))
+
+        // Verify recordImageToolTurn emits structured assistant tool_calls + tool result when schemas active.
+        val bridge = ServerFirstChatBridge()
+        bridge.setToolSchemas("""[{"type":"function","function":{"name":"generate_image","parameters":{"type":"object"}}}]""")
+        bridge.recordImageToolTurn("golden sunset over alpine lake", "img_001.png")
+        val (nextReq, _) = bridge.buildTurnRequest("qwen4", "(continue)", 160, false, 0.6f)
+        assertEquals(3, nextReq.messages.size)
+        val asst = nextReq.messages[0] as LocalServerChatClient.ChatMessage.Assistant
+        val tool = nextReq.messages[1] as LocalServerChatClient.ChatMessage.Tool
+        assertEquals(1, asst.toolCalls.size)
+        assertEquals(ImageTool.NAME, asst.toolCalls[0].name)
+        assertEquals(asst.toolCalls[0].id, tool.toolCallId)
+        assertTrue(tool.content.contains("img_001.png"))
+    }
+
+    @Test
+    fun toPerformanceMetricsMapsRatesVisionAndTruncationAccurately() {
+        val completed = LocalServerChatClient.StreamEvent.Completed(
+            finishReason = "length",
+            timings = LocalServerChatClient.ServerTimings(
+                promptN = 512,
+                promptMs = 250.0,
+                predictedN = 64,
+                predictedMs = 2000.0,
+                visionEncodeMs = 185.0,
+            ),
+        )
+        val metrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
+        assertEquals(512, metrics.prefillTokens)
+        assertEquals(2048.0, metrics.prefillRate!!, 1e-3)
+        assertEquals(64, metrics.decodeTokens)
+        assertEquals(32.0, metrics.decodeRate!!, 1e-3)
+        assertEquals(185.0, metrics.visionEncodeMs!!, 1e-3)
+        assertTrue(metrics.truncated)
+    }
+
+    @Test
+    fun endToEndLoopbackServerStreamingWithBridgeCommitsCleanHistory() {
+        val executor = Executors.newCachedThreadPool { r ->
+            Thread(r, "test-bridge-e2e").apply { isDaemon = true }
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/v1/chat/completions") { exchange ->
+            exchange.requestBody.readBytes()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { out ->
+                val sse = buildString {
+                    append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"prompt_progress\":{\"total\":100,\"cache\":20,\"processed\":100,\"time_ms\":30}}\n\n")
+                    append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n")
+                    append("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"Answer 42\"}}]}\n\n")
+                    append("data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}]}\n\n")
+                    append("data: {\"choices\":[],\"timings\":{\"prompt_n\":80,\"prompt_ms\":40.0,\"predicted_n\":10,\"predicted_ms\":250.0}}\n\n")
+                    append("data: [DONE]\n\n")
+                }
+                out.write(sse.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+            }
+        }
+        server.start()
+        try {
+            runBlocking {
+                val bridge = ServerFirstChatBridge()
+                bridge.setSystemPrompt("Be concise.")
+                val (req, userMsg) = bridge.buildTurnRequest("qwen4-35b-a3b-q2k", "What is 6*7?", 64, true, 0.6f)
+                val formatter = ServerFirstChatBridge.StreamChunkFormatter()
+                val emitted = StringBuilder()
+                var progressTotal = 0
+                val completed = LocalServerChatClient.streamChatCompletion(
+                    port = server.address.port,
+                    internalToken = "e2e-internal-token",
+                    request = req,
+                ) { ev ->
+                    when (ev) {
+                        is LocalServerChatClient.StreamEvent.PrefillProgress -> progressTotal = ev.total
+                        is LocalServerChatClient.StreamEvent.ReasoningDelta -> emitted.append(formatter.onReasoningDelta(ev.text))
+                        is LocalServerChatClient.StreamEvent.ContentDelta -> emitted.append(formatter.onContentDelta(ev.text))
+                        is LocalServerChatClient.StreamEvent.ToolCallDelta -> {}
+                        is LocalServerChatClient.StreamEvent.Completed -> emitted.append(formatter.onCompleted(ev.toolCalls))
+                    }
+                }
+                bridge.commitTurn(userMsg, formatter.accumulatedContent(), completed.toolCalls)
+                assertEquals(100, progressTotal)
+                assertEquals("<think>\nplan\n</think>\nAnswer 42", emitted.toString())
+                val metrics = ServerFirstChatBridge.toPerformanceMetrics(completed)
+                assertFalse(metrics.truncated)
+                assertEquals(40.0, metrics.decodeRate!!, 1e-3)
+                assertTrue(bridge.hasCommittedTurns())
+            }
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+}

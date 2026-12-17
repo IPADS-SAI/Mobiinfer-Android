@@ -2500,17 +2500,18 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->check_worker();
     if (!impl->server || !impl->worker.joinable()) return 0;
-    if (port < kLocalApiMinPort || port > kLocalApiMaxPort) {
-        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
-             port, kLocalApiMinPort, kLocalApiMaxPort);
-        return -2;
-    }
     if (!isValidLocalApiBindHost(bind_host)) {
         LOGw("MoE runtime: rejecting unsupported local API bind host '%s'", bind_host.c_str());
         return -3;
     }
+    const bool ephemeral_loopback = (port == 0 && bind_host == kLocalApiLoopbackHost);
+    if (!ephemeral_loopback && (port < kLocalApiMinPort || port > kLocalApiMaxPort)) {
+        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
+             port, kLocalApiMinPort, kLocalApiMaxPort);
+        return -2;
+    }
     if (impl->api_http) {
-        if (impl->api_http->port == port &&
+        if ((ephemeral_loopback || impl->api_http->port == port) &&
             impl->api_bind_host == bind_host &&
             impl->api_key_active == api_key) {
             return impl->api_http->port;
