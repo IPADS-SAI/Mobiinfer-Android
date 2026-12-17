@@ -77,11 +77,15 @@ inline bool llama_affinity_env_is_false(const char * val) {
     return s == "0" || s == "false" || s == "off" || s == "no";
 }
 
+inline const char * llama_affinity_getenv(const char * name) {
+    return (name && *name) ? std::getenv(name) : nullptr;
+}
+
 // Whether non-prime core pinning is active:
 //   - Android: enabled by default unless LLAMA_MOE_PIN_NON_PRIME=0/false/off/no.
 //   - Non-Android Linux: opt-in via LLAMA_MOE_PIN_NON_PRIME=1 (or any non-false value).
 inline bool llama_pin_non_prime_enabled() {
-    const char * env = std::getenv("LLAMA_MOE_PIN_NON_PRIME");
+    const char * env = llama_affinity_getenv("LLAMA_MOE_PIN_NON_PRIME");
     const bool explicitly_off = llama_affinity_env_is_false(env);
 #if defined(__ANDROID__)
     return !explicitly_off;
@@ -93,7 +97,7 @@ inline bool llama_pin_non_prime_enabled() {
 // Resolve background I/O worker nice priority from LLAMA_MOE_IO_NICE
 // (default 0; clamped to [0, 19]).
 inline int llama_io_worker_nice_value(int default_android_nice = 0) {
-    const char * nice_env = std::getenv("LLAMA_MOE_IO_NICE");
+    const char * nice_env = llama_affinity_getenv("LLAMA_MOE_IO_NICE");
     int nice_val = 0;
     if (nice_env && *nice_env) {
         char * end = nullptr;

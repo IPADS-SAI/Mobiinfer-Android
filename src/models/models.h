@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-model.h"
+#include "llama-model-config.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 
@@ -1968,6 +1969,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         const llama_model & model;
+        llama_model_config  mcfg = llama_model_config::from_env();
     };
 
     struct graph_mtp : public graph {

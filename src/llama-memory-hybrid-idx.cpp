@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-model-config.h"
 
 #include <algorithm>
 #include <cassert>
@@ -434,17 +435,13 @@ void llama_memory_hybrid_idx::init_blk_cache(const llama_model & model) {
         return;
     }
 
-    if (const char * env_en = std::getenv("LLAMA_QSA_BLK_CACHE"); env_en && std::strcmp(env_en, "0") == 0) {
+    const llama_model_config mcfg = llama_model_config::from_env();
+    if (!mcfg.qsa_blk_cache) {
         LLAMA_LOG_INFO("%s: QSA pooled block-key cache disabled via LLAMA_QSA_BLK_CACHE=0\n", __func__);
         return;
     }
 
-    blk_type = GGML_TYPE_F16;
-    if (const char * env_ty = std::getenv("LLAMA_QSA_BLK_CACHE_TYPE"); env_ty && *env_ty) {
-        if (std::strcmp(env_ty, "f32") == 0 || std::strcmp(env_ty, "F32") == 0) {
-            blk_type = GGML_TYPE_F32;
-        }
-    }
+    blk_type = mcfg.qsa_blk_cache_f32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
 
     const uint32_t idx_dim = model.hparams.indexer_head_size;
     std::map<ggml_backend_buffer_type_t, std::vector<uint32_t>> buft_layers;

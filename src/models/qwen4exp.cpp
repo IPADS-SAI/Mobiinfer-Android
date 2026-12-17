@@ -319,12 +319,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [hc_dim] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
-    const char * hc_fused_env = std::getenv("LLAMA_Q4_HC_FUSED");
-    const bool hc_fused = !hc_fused_env || std::strcmp(hc_fused_env, "0") != 0;
-    const char * hc_norm_env = std::getenv("LLAMA_Q4_HC_GROUP_NORM");
-    const int hc_norm_mode = hc_norm_env ? (std::strcmp(hc_norm_env, "1") == 0 ? 1 :
-                                            std::strcmp(hc_norm_env, "2") == 0 ? 2 : 0)
-                                         : (hc_fused ? 2 : 0);
+    const bool hc_fused     = mcfg.q4_hc_fused;
+    const int  hc_norm_mode = mcfg.q4_hc_group_norm;
     if (hc_norm_mode) {
         ggml_format_name(xn, "hc_group_rms-%d%s", il, hc_norm_mode == 1 ? "/q4_nf" : "");
         // Legal graph broadcast: gamma repeats over tokens while every stream
@@ -395,8 +391,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         int           il) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
-    const char * hc_fused_env = std::getenv("LLAMA_Q4_HC_FUSED");
-    const bool hc_fused = !hc_fused_env || std::strcmp(hc_fused_env, "0") != 0;
+    const bool hc_fused = mcfg.q4_hc_fused;
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
@@ -419,33 +414,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
-// LLAMA_QWEN4_PLE_HOIST:
-//   1 (default): hoist PLE GET_ROWS before Layer 0 when n_heads * n_tokens <= 256
-//                (decode/verify), collapsing the Layer-1 CPU split bounce into the
-//                initial CPU embedding split alongside tok_embd while keeping
-//                prefill (> 256 rows) at Layer 1 so its 8 async madvise threads
-//                still overlap Layer 0 HTP execution.
-//   2:           hoist unconditionally (runs prefill madvise synchronously before
-//                GET_ROWS so it never races with unfaulted pages).
-//   0:           disabled (legacy Layer-1 placement).
-static int q4_ple_hoist_mode() {
-    const char * e = std::getenv("LLAMA_QWEN4_PLE_HOIST");
-    if (!e || !*e) {
-        return 1;
-    }
-    if (e[0] == '0') {
-        return 0;
-    }
-    if (e[0] == '2') {
-        return 2;
-    }
-    return 1;
-}
-
-static bool q4_should_hoist_ple(int64_t ple_rows_total) {
-    const int mode = q4_ple_hoist_mode();
-    return (mode == 2) || (mode == 1 && ple_rows_total <= 256);
-}
+// LLAMA_QWEN4_PLE_HOIST is parsed via llama_model_config::should_hoist_ple().
 
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
@@ -487,7 +456,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     }
     if (ple_il >= 0 && model.per_layer_tok_embd != nullptr) {
         const int64_t ple_rows_total = (int64_t) hparams.ple_n_heads * n_tokens;
-        if (q4_should_hoist_ple(ple_rows_total)) {
+        if (mcfg.should_hoist_ple(ple_rows_total)) {
             hoisted_ple_embd = build_ple_embd(mctx_hyb, ple_il, /* sync_prefetch = */ ple_rows_total > 256);
             ggml_build_forward_expand(gf, hoisted_ple_embd);
         }
@@ -815,14 +784,6 @@ static bool qsa_can_use_compact_mask(
     return true;
 }
 
-static bool qsa_block_topk_env_enabled() {
-    const char * env = std::getenv("LLAMA_QSA_BLOCK_TOPK");
-    if (env == nullptr || env[0] == '\0') {
-        return true;
-    }
-    return env[0] != '0';
-}
-
 // Block-level QSA top-k selects k_blk = ceil(width / r) + 1 blocks directly on [n_blocks, s_len]
 // (4x smaller than [n_kv, s_len]), sorts those k_blk block IDs descending, expands them through
 // blk_cells [r, n_blocks], and picks exact `width` cells via pick_idx — 100% lossless across all
@@ -838,8 +799,9 @@ static bool qsa_can_use_block_topk(
         int64_t                                 n_stream,
         bool                                    blk_bias,
         bool                                    tree_dirty,
-        bool                                    has_swa) {
-    if (!qsa_block_topk_env_enabled()) {
+        bool                                    has_swa,
+        bool                                    block_topk_enabled) {
+    if (!block_topk_enabled) {
         return false;
     }
     if (!blk_bias || tree_dirty || has_swa || n_stream != 1 || r <= 1 || r > 8 || n_kv <= 0 || width <= 0) {
@@ -1349,7 +1311,8 @@ public:
         res &= (use_blk_cache == want_blk_cache);
 
         const bool want_block_topk = qsa_can_use_block_topk(
-                mctx, params.ubatch, n_kv, (int64_t) ratio, width_val, n_stream, blk_bias, want_tree_dirty, has_swa);
+                mctx, params.ubatch, n_kv, (int64_t) ratio, width_val, n_stream, blk_bias, want_tree_dirty, has_swa,
+                llama_model_config::from_env().qsa_block_topk);
         res &= (block_topk == want_block_topk);
 
         if (block_topk) {
@@ -1532,7 +1495,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     const int64_t m_blk = compact_mask ? ((n_tps + r - 1) / r + 1) : 0;
 
     const bool block_topk = !dense_skip && qsa_can_use_block_topk(
-            mctx_hyb, ubatch, n_kv, r, width, n_stream, blk_bias, tree_dirty, has_swa);
+            mctx_hyb, ubatch, n_kv, r, width, n_stream, blk_bias, tree_dirty, has_swa, mcfg.qsa_block_topk);
 
     const bool use_blk_cache = !dense_skip &&
         mctx_hyb->can_use_blk_cache(il, (uint32_t) r, n_kv, n_stream, tree_dirty);
@@ -2555,14 +2518,8 @@ static void ple_prefetch_rows(
         const ggml_tensor * table,
         const std::vector<int32_t> & idx,
         q4_ple_madvise_pool * pool = nullptr,
-        bool async_prefill = false) {
-    static const bool enabled = [] {
-        const char * e = std::getenv("LLAMA_QWEN4_PLE_PREFETCH");
-        // The Android bridge always sets the variable (default "1"); a direct
-        // non-JNI invocation with no env keeps the shipped default on.  An
-        // explicit "0..." still disables it.
-        return e == nullptr || *e != '0';
-    }();
+        bool async_prefill = false,
+        bool enabled = true) {
     if (!enabled || table == nullptr || table->data == nullptr || idx.empty()) {
         return;
     }
@@ -2651,7 +2608,7 @@ static void ple_prefetch_rows(
     }
 }
 #else
-static void ple_prefetch_rows(const ggml_tensor *, const std::vector<int32_t> &, q4_ple_madvise_pool * = nullptr, bool = false) {}
+static void ple_prefetch_rows(const ggml_tensor *, const std::vector<int32_t> &, q4_ple_madvise_pool * = nullptr, bool = false, bool = true) {}
 #endif
 
 // PLE n-gram hash embedding: each token gathers ple_n_heads rows of a shared table.
@@ -2662,8 +2619,9 @@ class llm_graph_input_ple : public llm_graph_input_i {
 public:
     llm_graph_input_ple(const llama_model_qwen4exp & pmodel,
                         const llama_kv_cache_context * mctx,
-                        bool sync_prefetch = false) :
-        pmodel(pmodel), mctx(mctx), sync_prefetch(sync_prefetch) {}
+                        bool sync_prefetch = false,
+                        bool prefetch_enabled = true) :
+        pmodel(pmodel), mctx(mctx), sync_prefetch(sync_prefetch), prefetch_enabled(prefetch_enabled) {}
     virtual ~llm_graph_input_ple() {
         madvise_pool.drain();
     }
@@ -2685,7 +2643,8 @@ public:
     // when PLE GET_ROWS is hoisted before Layer 0 on prefill (> 256 rows),
     // finish parallel MADV_WILLNEED before returning from set_input() so CPU
     // GET_ROWS in Split 0 does not race ahead of async prefetch workers.
-    bool sync_prefetch = false;
+    bool sync_prefetch    = false;
+    bool prefetch_enabled = true;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
@@ -2778,7 +2737,7 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     // Start those reads now, before the scheduler reaches the gather, so they
     // overlap the first HTP splits (or complete synchronously when hoisted on
     // prefill).  Same rows, same bytes, same values.
-    ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, &madvise_pool, /*async_prefill=*/!sync_prefetch);
+    ple_prefetch_rows(pmodel.per_layer_tok_embd, idx, &madvise_pool, /*async_prefill=*/!sync_prefetch, prefetch_enabled);
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
@@ -2899,7 +2858,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple_embd(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_ple>(
-            static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn(), sync_prefetch);
+            static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn(),
+            sync_prefetch, mcfg.qwen4_ple_prefetch);
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
