@@ -603,47 +603,118 @@ std::vector<ggml_tensor *> * llama_moe_slot_runtime::impl::k8_peers_live(size_t 
 
 
 
-bool llama_moe_slot_runtime::impl::bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
-                            std::string & fail) {
-    auto & state = layers[il];
-    k8_bind_active = false;
-    for (auto & a : window_arenas) if (a) for (auto & ke : a->k8_entries) if (ke.il == il) k8_bind_active = true;
-    struct k8_guard { bool & f; ~k8_guard() { f = false; } } k8g{k8_bind_active};
-    state.dec_bindings.clear();
-    state.dec_pack_order.clear();
-    state.dec_bind_fams.clear();
-    state.dec_pack_ok = false;
-    state.dec_pack_base = 0;
-    state.dec_pack_stride = 0;
-    state.dec_pack_path.clear();
+void llama_moe_slot_runtime::impl::staged_layer::prepare(size_t capacity, size_t experts) {
+    staged_slots.assign(capacity, kSlotFree);
+    staged_age.assign(capacity, 0);
+    requests.resize(experts);
+}
+
+
+
+void llama_moe_slot_runtime::impl::staged_layer::publish(layer_state & state) noexcept {
+    state.dec_bindings    = std::move(bindings);
+    state.dec_bind_fams   = std::move(bind_fams);
+    state.dec_pack_order  = std::move(pack_order);
+    state.dec_pack_ok     = pack_ok;
+    state.dec_pack_base   = pack_base;
+    state.dec_pack_stride = pack_stride;
+    state.dec_pack_path   = std::move(pack_path);
+    state.slot_to_expert  = std::move(staged_slots);
+    state.slot_age        = std::move(staged_age);
+    state.requests        = std::move(requests);
+    if (manager) {
+        state.manager = std::move(manager);
+    }
+    state.slab_released = false;
+}
+
+
+
+llama_moe_slot_runtime::impl::staged_layers llama_moe_slot_runtime::impl::stage_window_layers(
+        const arena_set & arenas, const std::vector<int32_t> & widths,
+        int32_t prefetch, resize_phase_acc * profile) {
+    if (llama_moe::env::live_test_fail_bind()) {
+        throw std::runtime_error("LLAMA_MOE_TEST_FAIL_BIND injected failure");
+    }
+    const int64_t t_bind = profile ? now_ns() : 0;
+    staged_layers staged;
+    for (const auto & kv : arenas) {
+        const int32_t g = kv.first;
+        const auto & arena = kv.second;
+        if (!arena) continue;
+        for (size_t il = group_begin(g); il < group_end(g); ++il) {
+            if (layers[il].enabled && widths[il] > 0) {
+                staged.try_emplace(il);
+            }
+        }
+        for (const auto & e : arena->entries) {
+            if (e.fam < 0 || e.fam >= 4 || !e.t) {
+                throw std::runtime_error("invalid staged decode entry");
+            }
+            auto & slot_view = llama_moe_detail::expert_view(staged.at(e.il).views, e.fam);
+            if (slot_view) {
+                throw std::runtime_error("duplicate decode family");
+            }
+            slot_view = e.t;
+        }
+    }
     static const char * fam_names[4] = { "gate_up", "gate", "up", "down" };
-    for (int k = 0; k < 4 && fail.empty(); ++k) {
-        if (!ts[k]) {
-            continue;
+    for (auto & kv : staged) {
+        const size_t il = kv.first;
+        auto & sc = kv.second;
+        auto & state = layers[il];
+        k8_bind_active = false;
+        for (auto & a : window_arenas) {
+            if (a) {
+                for (auto & ke : a->k8_entries) {
+                    if (ke.il == il) k8_bind_active = true;
+                }
+            }
         }
-        if (k8_bind_active) {
-            if (k == 0 && !k8_view_live(il)) continue;   // split 时 gate_up 无 8 backing；view 可绑定
-            auto * vp = k8_peers_live(il, k);
-            if (!vp || vp->size() != (size_t) k8_backings) continue;
+        struct k8_guard { bool & f; ~k8_guard() { f = false; } } k8g{k8_bind_active};
+        for (int k = 0; k < 4; ++k) {
+            ggml_tensor * tensor = llama_moe_detail::expert_view(sc.views, k);
+            if (!tensor) continue;
+            if (k8_bind_active) {
+                if (k == 0 && !k8_view_live(il)) continue;
+                auto * vp = k8_peers_live(il, k);
+                if (!vp || vp->size() != (size_t) k8_backings) continue;
+            }
+            try {
+                bind(state, tensor, widths[il], &sc.bindings);
+                sc.bind_fams.push_back(k);
+            } catch (const std::exception & e) {
+                if (profile) profile->bind_ns = now_ns() - t_bind;
+                throw std::runtime_error(format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
+                        il, fam_names[k], ggml_get_name(tensor),
+                        (long long) tensor->ne[2], ggml_nbytes(tensor),
+                        (int) widths[il], e.what()));
+            }
         }
-        try {
-            bind(state, ts[k], expect_width, &state.dec_bindings);
-            state.dec_bind_fams.push_back(k);
-        } catch (const std::exception & e) {
-            fail = format("layer %zu family %s: name=%s ne2=%lld nbytes=%zu win=%d :: %s",
-                          il, fam_names[k], ggml_get_name(ts[k]),
-                          (long long) ts[k]->ne[2], ggml_nbytes(ts[k]),
-                          (int) expect_width, e.what());
+        if (sc.bindings.empty()) {
+            if (profile) profile->bind_ns = now_ns() - t_bind;
+            throw std::runtime_error(format("layer %zu has no decode tensors", il));
+        }
+        finalize_pack(sc.bindings, sc.pack_order, sc.pack_ok, sc.pack_base, sc.pack_stride, sc.pack_path);
+        sc.prepare((size_t) std::max(n_slots, widths[il]), (size_t) n_expert);
+    }
+    const int64_t t_mgr = profile ? now_ns() : 0;
+    if (profile) profile->bind_ns = t_mgr - t_bind;
+    if (slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
+        const int32_t rows_new = compute_window_max_rows_for(widths, prefetch);
+        std::string why;
+        for (auto & kv : staged) {
+            const size_t il = kv.first;
+            auto m = make_slot_manager(il, widths[il], prefetch, rows_new, why);
+            if (!m) {
+                if (profile) profile->manager_ns = now_ns() - t_mgr;
+                throw std::runtime_error(why);
+            }
+            kv.second.manager = std::move(m);
         }
     }
-    if (fail.empty() && state.dec_bindings.empty()) {
-        fail = format("layer %zu has no decode tensors", il);
-    }
-    if (fail.empty()) {
-        finalize_pack(state.dec_bindings, state.dec_pack_order, state.dec_pack_ok,
-                      state.dec_pack_base, state.dec_pack_stride, state.dec_pack_path);
-    }
-    return fail.empty();
+    if (profile) profile->manager_ns = now_ns() - t_mgr;
+    return staged;
 }
 
 
@@ -1933,137 +2004,30 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     }
 
     // 1.5) 局部事务：在释放旧组之前完成「新张量绑定」和「slot_manager 构造」，
-    //      任何一步失败都恢复旧绑定字段/指针并保留旧窗口（bind/manager 也不
-    //      再是发布后的不可回滚点）。
-    struct staged_layer {
-        std::vector<binding> bindings;
-        std::vector<size_t> pack_order;
-        bool pack_ok = false;
-        size_t pack_base = 0, pack_stride = 0;
-        std::string pack_path;
-        std::unique_ptr<llama_moe::slot_manager> manager;
-        int32_t width = 0;
-        std::vector<int32_t> slot_to_expert;
-        std::vector<uint64_t> slot_age;
-        std::vector<llama_moe::slot_manager::result> requests;
-    };
-    struct saved_layer {
-        std::vector<binding> bindings;
-        std::vector<size_t> pack_order;
-        bool pack_ok = false;
-        size_t pack_base = 0, pack_stride = 0;
-        std::string pack_path;
-        std::vector<int> dec_bind_fams;
-    };
-    std::map<size_t, staged_layer> staged;
-    std::map<size_t, saved_layer> saved_old;
-    int64_t stage_bind_ns = -1, stage_mgr_ns = -1;
+    //      所有 staging 写入临时对象，失败时旧窗口的绑定与缓存原样不动。
+    staged_layers staged;
     bool staged_ok = false;
     if (allow_atomic) {
-        // 无分配回滚：catch 里必须先恢复旧 binding 字段，再做任何可能抛异常的诊断
-        // 字符串/日志（bad_alloc 时恢复本身不能再分配）。
-        bool restored = false;
-        auto restore_saved = [&]() noexcept {
-            if (restored) {
-                return;
-            }
-            restored = true;
-            for (auto & kv : saved_old) {
-                try {
-                    auto & st = layers[kv.first];
-                    st.dec_bindings = std::move(kv.second.bindings);
-                    st.dec_bind_fams = std::move(kv.second.dec_bind_fams);
-                    st.dec_pack_order = std::move(kv.second.pack_order);
-                    st.dec_pack_ok = kv.second.pack_ok;
-                    st.dec_pack_base = kv.second.pack_base;
-                    st.dec_pack_stride = kv.second.pack_stride;
-                    st.dec_pack_path = std::move(kv.second.pack_path);
-                } catch (...) {
-                    // move 到已有对象不应分配；真抛也只能放弃该层恢复。
-                }
-            }
-        };
-        std::string why;
-        bool ok = true;
-        const int64_t t_bind = prof_on ? now_ns() : 0;
         try {
-        std::map<size_t, std::array<ggml_tensor *, 4>> new_ts;
-        for (const auto & kv : new_arenas) {
-            if (!kv.second) {
-                continue;
-            }
-            for (const auto & e : kv.second->entries) {
-                new_ts[e.il][(size_t) e.fam] = e.t;
-            }
-        }
-        const int32_t rows_new = compute_window_max_rows_for(new_widths, K);
-        for (size_t il = 0; il < layers.size() && ok; ++il) {
-            if (!layers[il].enabled || !affected[il]) {
-                continue;
-            }
-            auto & st = layers[il];
-            saved_old[il] = saved_layer{ st.dec_bindings, st.dec_pack_order, st.dec_pack_ok,
-                                         st.dec_pack_base, st.dec_pack_stride, st.dec_pack_path , st.dec_bind_fams};
-            if (!bind_decode_layer_from(il, new_ts[il].data(), target[il], why)) {
-                ok = false;
-                break;
-            }
-            auto & sc = staged[il];
-            sc.bindings = st.dec_bindings;
-            sc.pack_order = st.dec_pack_order;
-            sc.pack_ok = st.dec_pack_ok;
-            sc.pack_base = st.dec_pack_base;
-            sc.pack_stride = st.dec_pack_stride;
-            sc.pack_path = st.dec_pack_path;
-            sc.width = target[il];
-            const size_t capacity = (size_t) std::max(n_slots, target[il]);
-            sc.slot_to_expert.assign(capacity, kSlotFree);
-            sc.slot_age.assign(capacity, 0);
-            st.requests.resize((size_t) n_expert);
-            sc.requests = st.requests;
-        }
-        stage_bind_ns = prof_on ? now_ns() - t_bind : -1;
-        const int64_t t_mgr = prof_on ? now_ns() : 0;
-        if (ok && slot_manager_enabled() && decode_window > 0 && matmul_split == 0) {
-            for (size_t il = 0; il < layers.size() && ok; ++il) {
-                if (!layers[il].enabled || !affected[il]) {
-                    continue;
-                }
-                auto m = make_slot_manager(il, target[il], K, rows_new, why);
-                if (!m) {
-                    ok = false;
-                    break;
-                }
-                staged[il].manager = std::move(m);
-            }
-        }
-        stage_mgr_ns = prof_on ? now_ns() - t_mgr : -1;
-        } catch (const std::bad_alloc &) {
-            ok = false;
-            restore_saved();
-            why = "staging bad_alloc";
+            staged = stage_window_layers(new_arenas, new_widths, K, prof_on ? &prof : nullptr);
+            staged_ok = true;
         } catch (const std::exception & e) {
-            ok = false;
-            restore_saved();
-            try { why = format("staging exception: %s", e.what()); } catch (...) { why = "staging exception"; }
-        } catch (...) {
-            ok = false;
-            restore_saved();
-            why = "staging exception (unknown)";
-        }
-        if (!ok) {
-            restore_saved();
-            moe_log("decode-cache: staged resize failed: %s; keeping old window", why.c_str());
+            moe_log("decode-cache: staged resize failed: %s; keeping old window", e.what());
             if (prof_on) {
-                prof.bind_ns = stage_bind_ns;
-                prof.manager_ns = stage_mgr_ns;
+                prof.to_w = decode_window;
+                prof.total_ns = now_ns() - prof.begin_ns;
+                log_resize_profile("resize", "staged-failed-keep-old", prof);
+            }
+            return false;
+        } catch (...) {
+            moe_log("decode-cache: staged resize failed: staging exception (unknown); keeping old window");
+            if (prof_on) {
                 prof.to_w = decode_window;
                 prof.total_ns = now_ns() - prof.begin_ns;
                 log_resize_profile("resize", "staged-failed-keep-old", prof);
             }
             return false;
         }
-        staged_ok = true;
     }
 
     // 2) 发布：统一把新 arena 视图发布到 context 持有的 dec_bindings，再释放旧组；
@@ -2085,25 +2049,10 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
                 if (!affected[il]) {
                     continue;
                 }
-                // 只清 runtime 状态；model->.dec 已由新 arena 的 create() 指向新张量。
                 drop_layer_state_locked(il);
                 auto it = staged.find(il);
                 if (it != staged.end()) {
-                    auto & sc = it->second;
-                    auto & st2 = layers[il];
-                    st2.dec_bindings = std::move(sc.bindings);
-                    st2.dec_pack_order = std::move(sc.pack_order);
-                    st2.dec_pack_ok = sc.pack_ok;
-                    st2.dec_pack_base = sc.pack_base;
-                    st2.dec_pack_stride = sc.pack_stride;
-                    st2.dec_pack_path = std::move(sc.pack_path);
-                    // commit 只做 noexcept move：requests/slot 数组已在 staging 预分配。
-                    st2.slot_to_expert = std::move(sc.slot_to_expert);
-                    st2.slot_age = std::move(sc.slot_age);
-                    st2.requests = std::move(sc.requests);
-                    if (sc.manager) {
-                        st2.manager = std::move(sc.manager);
-                    }
+                    it->second.publish(layers[il]);
                 }
             }
             if ((size_t) g < window_arenas.size() && window_arenas[(size_t) g]) {
@@ -2170,8 +2119,6 @@ bool llama_moe_slot_runtime::impl::resize_decode_window_layers(const std::vector
     //    原子路径已在发布前完成绑定/manager（staged_ok），这里只处理非原子路径。
     if (staged_ok) {
         if (prof_on) {
-            prof.bind_ns = stage_bind_ns;
-            prof.manager_ns = stage_mgr_ns;
             t_phase = now_ns();
         }
         lookahead.window_mode = prefetch_slots > 0;
