@@ -283,7 +283,7 @@ static inline bool htp_mm_weight_uses_compact_q8(int weight_type) {
     return weight_type == HTP_TYPE_Q3_K || weight_type == HTP_TYPE_Q4_0 ||
            weight_type == HTP_TYPE_Q4_1 || weight_type == HTP_TYPE_Q4_K ||
            weight_type == HTP_TYPE_Q5_K || weight_type == HTP_TYPE_Q6_K ||
-           weight_type == HTP_TYPE_Q8_0;
+           weight_type == HTP_TYPE_Q8_0 || weight_type == HTP_TYPE_IQ3_XXS;
 }
 
 static inline size_t htp_mm_q8_1_s16_compact_row_size(uint32_t ne) {

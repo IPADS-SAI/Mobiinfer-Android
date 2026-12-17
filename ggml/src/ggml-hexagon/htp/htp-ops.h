@@ -30,6 +30,7 @@ enum htp_data_type {
     HTP_TYPE_Q4_K   = 12,
     HTP_TYPE_Q5_K   = 13,
     HTP_TYPE_Q6_K   = 14,
+    HTP_TYPE_IQ3_XXS = 18,
     HTP_TYPE_IQ4_NL = 20,
     HTP_TYPE_I16    = 25,
     HTP_TYPE_I32    = 26,
