@@ -1,5 +1,6 @@
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
+#include "local_api_status.h"
 #include "moe_config.h"
 
 #include <cmath>
@@ -636,6 +637,146 @@ static void test_single_point_android_env_helpers_and_isolation() {
     CHECK(!mobiinfer::android_env_is_one("LLAMA_Q4_TRACE"), "q4_trace restored");
 }
 
+static void test_local_api_status_auth_and_mobi_progress() {
+    // 1. Per-runtime internal token generation: 64 lowercase hex chars, unique across calls.
+    const std::string tok1 = mobiinfer::generate_internal_token();
+    const std::string tok2 = mobiinfer::generate_internal_token();
+    CHECK(tok1.size() == 64, "internal token must be 64 hex chars (got %zu)", tok1.size());
+    CHECK(tok2.size() == 64, "second internal token must be 64 hex chars");
+    CHECK(tok1 != tok2, "consecutive internal tokens must differ");
+    bool all_hex = true;
+    for (char c : tok1) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) all_hex = false;
+    }
+    CHECK(all_hex, "internal token must contain lowercase hex only");
+
+    // 2. Constant-time comparison & loopback Host validation.
+    CHECK(mobiinfer::constant_time_equals("abc123", "abc123"), "ct_eq equal");
+    CHECK(!mobiinfer::constant_time_equals("abc123", "abc124"), "ct_eq diff byte");
+    CHECK(!mobiinfer::constant_time_equals("abc123", "abc12"), "ct_eq diff len");
+    CHECK(mobiinfer::is_loopback_host_header("127.0.0.1:8080"), "127.0.0.1:8080 loopback");
+    CHECK(mobiinfer::is_loopback_host_header("LOCALHOST:8080"), "LOCALHOST:8080 loopback");
+    CHECK(mobiinfer::is_loopback_host_header("[::1]:8080"), "[::1]:8080 loopback");
+    CHECK(!mobiinfer::is_loopback_host_header("203.0.113.42:8080"), "non-loopback IPv4 rejected");
+    CHECK(!mobiinfer::is_loopback_host_header(""), "empty Host rejected");
+
+    // 3. Fail-closed auth & active_source classification.
+    const std::string user_secret = "user-configured-token-value";
+    {
+        const std::map<std::string, std::string> h = {
+            {"Host", "127.0.0.1:8080"},
+            {"Authorization", "Bearer " + tok1},
+        };
+        const auto v = mobiinfer::classify_http_request_auth(h, user_secret, tok1, /*loopback_only=*/false);
+        CHECK(v.authorized && v.is_internal_app, "internal token on loopback Host allowed as app");
+    }
+    {
+        const std::map<std::string, std::string> h = {
+            {"Host", "203.0.113.42:8080"},
+            {"Authorization", "Bearer " + tok1},
+        };
+        const auto v = mobiinfer::classify_http_request_auth(h, user_secret, tok1, /*loopback_only=*/false);
+        CHECK(!v.authorized && !v.is_internal_app, "internal token on non-loopback Host MUST fail closed");
+    }
+    {
+        const std::map<std::string, std::string> h = {
+            {"Host", "203.0.113.42:8080"},
+            {"x-api-key", user_secret},
+        };
+        const auto v = mobiinfer::classify_http_request_auth(h, user_secret, tok1, /*loopback_only=*/false);
+        CHECK(v.authorized && !v.is_internal_app, "valid external key on LAN allowed as external");
+    }
+    {
+        const std::map<std::string, std::string> h = {
+            {"Host", "203.0.113.42:8080"},
+            {"Authorization", "Bearer wrong"},
+        };
+        const auto v = mobiinfer::classify_http_request_auth(h, user_secret, tok1, /*loopback_only=*/false);
+        CHECK(!v.authorized, "wrong external key rejected");
+    }
+    {
+        const std::map<std::string, std::string> h = {
+            {"Host", "127.0.0.1:8080"},
+            {"X-MobiInfer-Client", "app"},
+        };
+        const auto v_lo = mobiinfer::classify_http_request_auth(h, "", tok1, /*loopback_only=*/true);
+        CHECK(v_lo.authorized && v_lo.is_internal_app, "no-auth loopback with app header classified as app");
+        const auto v_lan = mobiinfer::classify_http_request_auth(h, "", tok1, /*loopback_only=*/false);
+        CHECK(v_lan.authorized && !v_lan.is_internal_app, "no-auth LAN cannot spoof app source via header alone");
+    }
+
+    // 4. GET /v1/status JSON formatting (idle, busy/app, busy/external, JSON escaping).
+    {
+        mobiinfer::LocalApiStatusSnapshot snap;
+        snap.ready = true;
+        snap.bound_host = "127.0.0.1";
+        snap.bound_port = 8080;
+        snap.lan_enabled = false;
+        snap.thinking = true;
+        snap.model_id = "qwen4-35b-a3b-q2k";
+        snap.moe_slots_cur = 40;
+        snap.moe_slots_max = 64;
+        snap.moe_window_width = 64;
+        snap.pressure_tier = 1;
+
+        const auto parsed = nlohmann::json::parse(mobiinfer::build_local_api_status_json(snap));
+        CHECK(parsed.at("ready") == true, "status ready=true");
+        CHECK(parsed.at("state") == "idle", "status state=idle");
+        CHECK(parsed.at("active_source") == "none", "status active_source=none");
+        CHECK(parsed.at("bound_host") == "127.0.0.1", "status bound_host");
+        CHECK(parsed.at("bound_port") == 8080, "status bound_port");
+        CHECK(parsed.at("lan_enabled") == false, "status lan_enabled=false");
+        CHECK(parsed.at("thinking") == true, "status thinking=true");
+        CHECK(parsed.at("model_id") == "qwen4-35b-a3b-q2k", "status model_id");
+        CHECK(parsed.at("moe_slots").at("cur") == 40, "status moe_slots.cur");
+        CHECK(parsed.at("moe_slots").at("max") == 64, "status moe_slots.max");
+        CHECK(parsed.at("moe_slots").at("width") == 64, "status moe_slots.width");
+        CHECK(parsed.at("moe_slots").at("pressure_tier") == 1, "status moe_slots.pressure_tier");
+
+        snap.app_request_active = true;
+        const auto app_busy = nlohmann::json::parse(mobiinfer::build_local_api_status_json(snap));
+        CHECK(app_busy.at("state") == "busy" && app_busy.at("active_source") == "app", "status app busy");
+
+        snap.app_request_active = false;
+        snap.http_external_active = 1;
+        snap.bound_host = "0.0.0.0";
+        snap.lan_enabled = true;
+        const auto ext_busy = nlohmann::json::parse(mobiinfer::build_local_api_status_json(snap));
+        CHECK(ext_busy.at("state") == "busy" && ext_busy.at("active_source") == "external", "status external busy");
+        CHECK(ext_busy.at("lan_enabled") == true, "status lan_enabled=true");
+    }
+
+    // 5. Opt-in `"mobi_progress": true` translation without affecting standard OpenAI requests.
+    {
+        std::string out;
+        bool mobi_progress = true;
+        const std::string std_req = R"({"model":"qwen4","stream":true,"messages":[{"role":"user","content":"hi"}]})";
+        const bool patched = mobiinfer::patch_chat_completions_body(std_req, false, false, out, mobi_progress);
+        CHECK(!patched && !mobi_progress, "standard OpenAI request bypassed without modification");
+    }
+    {
+        std::string out;
+        bool mobi_progress = false;
+        const std::string opt_req = R"({"model":"qwen4","stream":true,"mobi_progress":true,"messages":[{"role":"user","content":"hi"}]})";
+        const bool patched = mobiinfer::patch_chat_completions_body(opt_req, true, true, out, mobi_progress);
+        CHECK(patched && mobi_progress, "mobi_progress=true triggers patch");
+        const auto j = nlohmann::json::parse(out);
+        CHECK(!j.contains("mobi_progress"), "mobi_progress stripped from forwarded payload");
+        CHECK(j.at("return_progress") == true, "return_progress=true injected");
+        CHECK(j.at("chat_template_kwargs").at("enable_thinking") == true, "thinking toggle injected");
+    }
+    {
+        std::string out;
+        bool mobi_progress = false;
+        const std::string explicit_req = R"({"model":"qwen4","mobi_progress":true,"return_progress":false,"chat_template_kwargs":{"enable_thinking":false}})";
+        const bool patched = mobiinfer::patch_chat_completions_body(explicit_req, true, true, out, mobi_progress);
+        CHECK(patched && mobi_progress, "explicit return_progress preserved when mobi_progress stripped");
+        const auto j = nlohmann::json::parse(out);
+        CHECK(j.at("return_progress") == false, "explicit return_progress=false not overwritten");
+        CHECK(j.at("chat_template_kwargs").at("enable_thinking") == false, "explicit enable_thinking=false not overwritten");
+    }
+}
+
 int main() {
     test_set_and_restore_absent_env();
     test_overwrite_and_restore_existing_env();
@@ -649,6 +790,7 @@ int main() {
     test_declarative_prop_bridge_tables_and_rollback();
     test_unified_runtime_json_kv_paged_and_summary();
     test_single_point_android_env_helpers_and_isolation();
+    test_local_api_status_auth_and_mobi_progress();
 
     std::printf("test-android-env-guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -1,4 +1,5 @@
 #include "moe_runtime.h"
+#include "local_api_status.h"
 #include "moe_kvsnap.h"
 #include "android_env_guard.h"
 #include "android_prop_bridge.h"
@@ -236,6 +237,7 @@ struct MoeRuntime::Impl {
     std::atomic<int> api_port{0};
     std::string api_bind_host;
     std::string api_key_active;
+    std::string api_internal_token = mobiinfer::generate_internal_token();
     std::unique_ptr<server_response_reader> reader;
     std::thread worker;
     std::thread boot_pacer;
@@ -244,15 +246,17 @@ struct MoeRuntime::Impl {
     bool boot_pacer_stop = false;
     std::atomic<bool> request_active{false};
     std::atomic<int> api_active_requests{0};
+    std::atomic<int> api_active_app_requests{0};
+    std::atomic<int> api_active_external_requests{0};
     std::atomic<uint64_t> slot_external_seq{0};
     std::atomic<bool> cancel_requested{false};
     std::mutex failure_mutex;
+    std::atomic<bool> worker_failed{false};
     std::string worker_failure;
     std::string last_error;
 
-    bool failed() {
-        std::lock_guard<std::mutex> lock(failure_mutex);
-        return !worker_failure.empty();
+    bool failed() const {
+        return worker_failed.load(std::memory_order_acquire);
     }
 
     void check_worker() {
@@ -263,6 +267,7 @@ struct MoeRuntime::Impl {
     void fail_worker(const char * detail) {
         std::lock_guard<std::mutex> lock(failure_mutex);
         worker_failure = std::string("Inference stopped; reload the model. ") + detail;
+        worker_failed.store(true, std::memory_order_release);
         LOGe("MoE runtime: worker failed: %s", worker_failure.c_str());
     }
     std::vector<common_chat_msg> messages;
@@ -2447,10 +2452,14 @@ bool MoeRuntime::start() {
 std::string MoeRuntime::lastError() const { return impl->last_error; }
 
 int MoeRuntime::startLocalApi(int port, const std::string & api_key) {
-    return startLocalApi(port, api_key, kLocalApiLoopbackHost);
+    return rebindLocalApi(kLocalApiLoopbackHost, port, api_key);
 }
 
 int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::string & bind_host) {
+    return rebindLocalApi(bind_host, port, api_key);
+}
+
+int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const std::string & api_key) {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->check_worker();
     if (!impl->server || !impl->worker.joinable()) return 0;
@@ -2469,16 +2478,18 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
             impl->api_key_active == api_key) {
             return impl->api_http->port;
         }
+        // Zero-reload listener swap: stop ONLY the HTTP server socket while
+        // keeping impl->server, MoE weights, KV cache, and api_routes intact.
         impl->api_http->stop();
         if (impl->api_http->thread.joinable()) impl->api_http->thread.join();
         impl->api_http.reset();
-        impl->api_routes.reset();
         impl->api_port.store(0, std::memory_order_release);
         impl->api_bind_host.clear();
         impl->api_key_active.clear();
     }
 
     const bool loopback_only = (bind_host == kLocalApiLoopbackHost);
+    const std::string internal_token = impl->api_internal_token;
     common_params http_params;
     http_params.hostname = bind_host;
     http_params.port = port;
@@ -2496,7 +2507,12 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         http_params.timeout_read = 5;
         http_params.timeout_write = 5;
     }
-    if (!api_key.empty()) http_params.api_keys.push_back(api_key);
+    if (!api_key.empty()) {
+        http_params.api_keys.push_back(api_key);
+        if (!internal_token.empty()) {
+            http_params.api_keys.push_back(internal_token);
+        }
+    }
 
     const auto meta = impl->server->get_meta();
     const bool template_supports_thinking =
@@ -2504,14 +2520,44 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         meta.chat_params.tmpls &&
         common_chat_templates_support_enable_thinking(meta.chat_params.tmpls.get());
     const bool server_default_thinking = meta.chat_params.enable_thinking;
+    std::string status_model_id = meta.model_name;
+    if (status_model_id.empty()) {
+        status_model_id = std::filesystem::path(impl->params.model.path).filename().string();
+    }
 
-    auto routes = std::make_unique<server_routes>(impl->params, *impl->server);
-    routes->update_meta(*impl->server);
+    if (!impl->api_routes) {
+        impl->api_routes = std::make_unique<server_routes>(impl->params, *impl->server);
+    }
+    impl->api_routes->update_meta(*impl->server);
+    auto * routes_ptr = impl->api_routes.get();
     auto http = std::make_unique<server_http_context>();
     if (!http->init(http_params, /*loopback_only=*/loopback_only, /*mobile_embedded=*/true)) return 0;
 
-    auto wrap_handler = [this](const server_http_context::handler_t & handler) -> server_http_context::handler_t {
-        return [this, handler](const server_http_req & req) -> server_http_res_ptr {
+    auto make_unauthorized_res = []() -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 401;
+        res->data = safe_json_to_str(nlohmann::ordered_json {
+            {"error", {
+                {"message", "Invalid API Key"},
+                {"type", "authentication_error"},
+                {"code", 401}
+            }}
+        });
+        return res;
+    };
+
+    auto wrap_handler = [this, api_key, internal_token, loopback_only, make_unauthorized_res](
+                            const server_http_context::handler_t & handler,
+                            bool require_auth = true) -> server_http_context::handler_t {
+        return [this, handler, require_auth, api_key, internal_token, loopback_only,
+                make_unauthorized_res](const server_http_req & req) -> server_http_res_ptr {
+            if (require_auth) {
+                const auto verdict = mobiinfer::classify_http_request_auth(
+                    req.headers, api_key, internal_token, loopback_only);
+                if (!verdict.authorized) {
+                    return make_unauthorized_res();
+                }
+            }
             if (impl->failed()) {
                 auto res = std::make_unique<server_http_res>();
                 res->status = 503;
@@ -2562,56 +2608,64 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
     };
 
     auto wrap_chat_handler = [this, wrap_handler, template_supports_thinking,
-                              server_default_thinking](
+                              server_default_thinking, api_key, internal_token,
+                              loopback_only, make_unauthorized_res](
                                  const server_http_context::handler_t & handler) -> server_http_context::handler_t {
-        auto wrapped = wrap_handler(handler);
-        return [this, wrapped, template_supports_thinking, server_default_thinking](
+        auto wrapped = wrap_handler(handler, /*require_auth=*/false);
+        return [this, wrapped, template_supports_thinking, server_default_thinking,
+                api_key, internal_token, loopback_only, make_unauthorized_res](
                    const server_http_req & req) -> server_http_res_ptr {
-            // Track active Local API requests so boot_pacer stays quiet during
-            // external inference (including the entire SSE stream), and bump
-            // slot_external_seq before & after so any preloaded UI `.kvsnap` in
-            // slot 0 is never assumed still intact.
+            const auto auth = mobiinfer::classify_http_request_auth(
+                req.headers, api_key, internal_token, loopback_only);
+            if (!auth.authorized) {
+                return make_unauthorized_res();
+            }
+
+            // Track active Local API requests (split by internal app vs external
+            // client) so /v1/status reports accurate slot ownership and boot_pacer
+            // stays quiet during inference, while bumping slot_external_seq so
+            // any preloaded UI `.kvsnap` in slot 0 is never assumed still intact.
+            std::atomic<int> * source_counter = auth.is_internal_app
+                ? &impl->api_active_app_requests
+                : &impl->api_active_external_requests;
             impl->api_active_requests.fetch_add(1, std::memory_order_acq_rel);
+            source_counter->fetch_add(1, std::memory_order_acq_rel);
             impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
             struct ApiSlotGuard {
                 std::atomic<int> * active;
+                std::atomic<int> * source;
                 std::atomic<uint64_t> * seq;
-                ApiSlotGuard(std::atomic<int> * a, std::atomic<uint64_t> * s) : active(a), seq(s) {}
+                ApiSlotGuard(std::atomic<int> * a, std::atomic<int> * src, std::atomic<uint64_t> * s)
+                    : active(a), source(src), seq(s) {}
                 ApiSlotGuard(const ApiSlotGuard &) = delete;
                 ApiSlotGuard & operator=(const ApiSlotGuard &) = delete;
                 ~ApiSlotGuard() {
                     seq->fetch_add(1, std::memory_order_acq_rel);
+                    source->fetch_sub(1, std::memory_order_acq_rel);
                     active->fetch_sub(1, std::memory_order_acq_rel);
                 }
             };
             auto api_guard = std::make_shared<ApiSlotGuard>(
-                &impl->api_active_requests, &impl->slot_external_seq);
+                &impl->api_active_requests, source_counter, &impl->slot_external_seq);
 
-            // Reflect live Deep Thinking UI toggles without mutating server_context's
-            // shared chat_params concurrently. Explicit per-request
-            // chat_template_kwargs.enable_thinking always takes precedence.
-            // Keep any patched server_http_req heap-allocated and tied to streaming
-            // res->next lifetime so no caller or inner handler can ever observe a
-            // dangling stack reference.
+            // Rewrite opt-in `"mobi_progress": true` -> `"return_progress": true`
+            // and reflect live Deep Thinking UI toggles without mutating
+            // server_context's shared chat_params concurrently. Standard OpenAI
+            // requests without `"mobi_progress"` and matching default thinking
+            // bypass JSON parsing completely.
             std::shared_ptr<server_http_req> patched;
             const bool want_thinking =
                 template_supports_thinking && impl->thinking.load(std::memory_order_acquire);
-            if (want_thinking != server_default_thinking && !req.body.empty()) {
-                auto body = nlohmann::ordered_json::parse(req.body, nullptr, /*allow_exceptions=*/false);
-                if (!body.is_discarded() && body.is_object()) {
-                    const auto it = body.find("chat_template_kwargs");
-                    const bool has_explicit_override =
-                        it != body.end() && !it->is_null() &&
-                        (!it->is_object() || it->contains("enable_thinking"));
-                    if (!has_explicit_override) {
-                        if (it == body.end() || it->is_null()) {
-                            body["chat_template_kwargs"] = nlohmann::ordered_json::object();
-                        }
-                        body["chat_template_kwargs"]["enable_thinking"] = want_thinking;
-                        patched = std::make_shared<server_http_req>(req);
-                        patched->body = safe_json_to_str(body);
-                    }
-                }
+            std::string patched_body;
+            bool mobi_progress = false;
+            if (mobiinfer::patch_chat_completions_body(
+                    req.body,
+                    want_thinking != server_default_thinking,
+                    want_thinking,
+                    patched_body,
+                    mobi_progress)) {
+                patched = std::make_shared<server_http_req>(req);
+                patched->body = std::move(patched_body);
             }
             auto res = patched ? wrapped(*patched) : wrapped(req);
             if (res && res->is_stream()) {
@@ -2626,14 +2680,39 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         };
     };
 
-    http->get("/health", wrap_handler(routes->get_health));
-    http->get("/v1/models", wrap_handler(routes->get_models));
-    http->post("/v1/chat/completions", wrap_chat_handler(routes->post_chat_completions));
+    auto status_handler = [this, bind_host, port, loopback_only, status_model_id](
+                              const server_http_req &) -> server_http_res_ptr {
+        mobiinfer::LocalApiStatusSnapshot snap;
+        snap.ready = !impl->failed() && impl->server != nullptr && impl->worker.joinable();
+        snap.app_request_active = impl->request_active.load(std::memory_order_acquire);
+        snap.http_app_active = impl->api_active_app_requests.load(std::memory_order_acquire);
+        snap.http_external_active = impl->api_active_external_requests.load(std::memory_order_acquire);
+        snap.bound_host = bind_host;
+        const int active_port = impl->api_port.load(std::memory_order_acquire);
+        snap.bound_port = active_port > 0 ? active_port : port;
+        snap.lan_enabled = !loopback_only;
+        snap.thinking = impl->thinking.load(std::memory_order_acquire);
+        snap.model_id = status_model_id;
+        const MoeWindowStats ws = moeWindowStats();
+        snap.moe_slots_cur = ws.moe_slots_cur;
+        snap.moe_slots_max = ws.moe_slots_max;
+        snap.moe_window_width = ws.width;
+        snap.pressure_tier = ws.pressure_tier;
+
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->data = mobiinfer::build_local_api_status_json(snap);
+        return res;
+    };
+
+    http->get("/health", wrap_handler(routes_ptr->get_health, /*require_auth=*/false));
+    http->get("/v1/models", wrap_handler(routes_ptr->get_models, /*require_auth=*/true));
+    http->get("/v1/status", wrap_handler(status_handler, /*require_auth=*/true));
+    http->post("/v1/chat/completions", wrap_chat_handler(routes_ptr->post_chat_completions));
     http->is_ready.store(true);
     if (!http->start()) return 0;
 
     const int bound_port = http->port;
-    impl->api_routes = std::move(routes);
     impl->api_http = std::move(http);
     impl->api_bind_host = bind_host;
     impl->api_key_active = api_key;
@@ -2654,6 +2733,10 @@ int MoeRuntime::localApiPort() const {
 std::string MoeRuntime::localApiBindHost() const {
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     return impl->api_http ? impl->api_bind_host : std::string();
+}
+
+std::string MoeRuntime::localApiInternalToken() const {
+    return impl->api_internal_token;
 }
 
 void MoeRuntime::stopLocalApi() {

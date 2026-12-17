@@ -23,6 +23,10 @@
     <string name="local_api_preset_curl">curl 测试命令</string>
     <string name="local_api_config_copied">已复制 %1$s 配置</string>
     <string name="local_api_config_copy_failed">复制配置失败</string>
+    <string name="local_api_capsule_running">本地 API 运行中 · %1$s</string>
+    <string name="local_api_capsule_copy">复制配置</string>
+    <string name="local_api_capsule_stop">停止</string>
+    <string name="local_api_capsule_stopped_toast">已停止本地 API（模型保持加载）</string>
     <string name="local_api_copy_key_confirm_title">包含 API 密钥？</string>
     <string name="local_api_copy_key_confirm_message">当前本地 API 已启用密钥鉴权。建议使用占位符 YOUR_API_KEY，避免剪贴板泄露真实密钥。</string>
     <string name="local_api_copy_with_placeholder">使用占位符（推荐）</string>
