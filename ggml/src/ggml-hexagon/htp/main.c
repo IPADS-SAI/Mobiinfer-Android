@@ -78,6 +78,7 @@ static inline void mmap_slot_clear_locked(struct htp_mmap * m) {
     m->fd    = -1;
     m->flags = 0;
     m->size  = 0;
+    htp_vmem_evict_meta_clear(&m->evict);
 }
 
 static void htp_mmap_stats_log(struct htp_context * ctx, const char * ev) {
@@ -597,6 +598,7 @@ static AEEResult htp_iface_mmap_impl(remote_handle64 handle, uint32_t fd, uint64
     m->fd    = fd;
     m->size  = size;
     m->flags = flags;
+    htp_vmem_evict_meta_init(&m->evict, ctx->mmap_access_seq);
     mmap_hash_insert_locked(ctx, fd, (uint32_t) slot_idx);
     htp_mmap_stats_on_map(&ctx->mmap_stats, size);
     mmap_slot_unlock(ctx);
@@ -972,6 +974,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
     }
     htp_mmap_stats_init(&ctx->mmap_stats, HTP_MAX_MMAPS);
+    ctx->mmap_access_seq = 0;
 
     ctx->thread_id   = fastrpc_tid;
     ctx->thread_prio = main_prio;
@@ -1842,7 +1845,7 @@ static int execute_op(struct htp_ops_context * octx) {
     return HTP_STATUS_NO_SUPPORT;
 }
 
-static inline bool reuse_buf_locked(struct htp_context * ctx, uint64_t m_reuse[HTP_MMAP_MASK_WORDS], struct htp_buf_desc * b, struct htp_opbuf_stats * st) {
+static inline bool reuse_buf_locked(struct htp_context * ctx, uint64_t m_reuse[HTP_MMAP_MASK_WORDS], struct htp_buf_desc * b, struct htp_opbuf_stats * st, uint64_t cur_seq) {
     b->base = NULL;
 
     _Static_assert(HTP_MAX_MMAPS <= HTP_MMAP_MASK_BITS, "m_reuse bitmap must be widened");
@@ -1855,6 +1858,7 @@ static inline bool reuse_buf_locked(struct htp_context * ctx, uint64_t m_reuse[H
         if (m->size && !(m->flags & (HTP_BUF_LEAKED | HTP_BUF_RESERVED)) &&
                 m->fd == b->fd && m->flags == want_flags) {
             b->base = m->base;
+            htp_vmem_evict_note_reuse(&m->evict, cur_seq);
             htp_mmap_mask_set(m_reuse, (uint32_t) hit);
             htp_mmap_stats_on_reuse(&ctx->mmap_stats);
             htp_opbuf_stats_reuse(st);
@@ -1863,6 +1867,28 @@ static inline bool reuse_buf_locked(struct htp_context * ctx, uint64_t m_reuse[H
     }
 
     return false;
+}
+
+static inline int32_t pick_32bit_evict_victim_locked(
+        const struct htp_context * ctx, const uint64_t m_skip[HTP_MMAP_MASK_WORDS], uint64_t cur_seq) {
+    int32_t best_idx = -1;
+    struct htp_vmem_evict_key best_key = { 0, 0, 0, 0 };
+
+    for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
+        if (htp_mmap_mask_test(m_skip, i)) {
+            continue;
+        }
+        const struct htp_mmap * m = &ctx->mmap[i];
+        if (!m->size || (m->flags & (HTP_BUF_EXTENDED | HTP_BUF_RESERVED | HTP_BUF_LEAKED))) {
+            continue;
+        }
+        const struct htp_vmem_evict_key key = htp_vmem_evict_make_key(m->size, &m->evict, cur_seq);
+        if (best_idx < 0 || htp_vmem_evict_key_better(key, best_key)) {
+            best_idx = (int32_t) i;
+            best_key = key;
+        }
+    }
+    return best_idx;
 }
 
 static inline bool drop_32bit_mmap(struct htp_context * ctx, uint32_t idx, struct htp_opbuf_stats * st, uint64_t * dropped_size) {
@@ -1954,6 +1980,7 @@ static inline bool mmap_buf(struct htp_context * ctx, struct htp_buf_desc * b, s
             }
             if (pm->size == b->size && pm->flags == eff_flags) {
                 b->base = pm->base;
+                htp_vmem_evict_note_reuse(&pm->evict, ctx->mmap_access_seq);
                 htp_mmap_stats_on_reuse(&ctx->mmap_stats);
                 htp_opbuf_stats_reuse(st);
                 mmap_slot_unlock(ctx);
@@ -2028,11 +2055,12 @@ static inline bool mmap_buf(struct htp_context * ctx, struct htp_buf_desc * b, s
         dup = mmap_hash_find_locked(ctx, (uint32_t) b->fd);
     }
     if (dup >= 0) {
-        const struct htp_mmap * dm = &ctx->mmap[dup];
+        struct htp_mmap * dm = &ctx->mmap[dup];
         const bool compat = !(dm->flags & (HTP_BUF_LEAKED | HTP_BUF_RESERVED)) &&
                             dm->size == b->size && dm->flags == eff_flags;
         const uint64_t dup_base = dm->base;
         if (compat) {
+            htp_vmem_evict_note_reuse(&dm->evict, ctx->mmap_access_seq);
             htp_mmap_stats_on_reuse(&ctx->mmap_stats);
         }
         mmap_slot_unlock(ctx);
@@ -2061,6 +2089,7 @@ static inline bool mmap_buf(struct htp_context * ctx, struct htp_buf_desc * b, s
     m->fd    = b->fd;
     m->size  = b->size;
     m->flags = eff_flags;
+    htp_vmem_evict_meta_init(&m->evict, ctx->mmap_access_seq);
     mmap_hash_insert_locked(ctx, (uint32_t) b->fd, (uint32_t) slot_idx);
     htp_mmap_stats_on_map(&ctx->mmap_stats, b->size);
     const uint32_t live = ctx->mmap_stats.live;
@@ -2085,9 +2114,10 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
 
     // See what we can reuse (single lock acquire over the fast hash-lookup pass)
     mmap_slot_lock(ctx);
+    const uint64_t cur_seq = ++ctx->mmap_access_seq;
     for (uint32_t i = 0; i < n_bufs; i++) {
         struct htp_buf_desc * b = bufs + i;
-        if (reuse_buf_locked(ctx, m_reuse, b, st)) {
+        if (reuse_buf_locked(ctx, m_reuse, b, st, cur_seq)) {
             b_reuse++;
         } else if (!(b->flags & HTP_BUF_EXTENDED)) {
             e_vmem += b->size;
@@ -2112,17 +2142,23 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
 
     if ((m_vmem + e_vmem) > ctx->max_vmem) {
-        // Drop unused mappings
+        // Evict unused 32-bit mappings using 5-tier stale/probation/cyclic-MRU policy
+        // (avoids Slot-0 LIFO ping-pong and Belady cyclic thrash on 40-layer passes).
+        uint64_t m_skip[HTP_MMAP_MASK_WORDS];
+        memcpy(m_skip, m_reuse, sizeof(m_skip));
         bool any_dropped = false;
-        for (uint32_t i = 0; i < HTP_MAX_MMAPS; i++) {
-            const bool used = htp_mmap_mask_test(m_reuse, i);
-            if (!used) {
-                uint64_t dropped = 0;
-                if (drop_32bit_mmap(ctx, i, st, &dropped)) {
-                    any_dropped = true;
-                    m_vmem = dropped <= m_vmem ? m_vmem - dropped : 0;
-                    if (m_vmem + e_vmem <= ctx->max_vmem) break;
-                }
+        while ((m_vmem + e_vmem) > ctx->max_vmem) {
+            mmap_slot_lock(ctx);
+            const int32_t victim = pick_32bit_evict_victim_locked(ctx, m_skip, cur_seq);
+            mmap_slot_unlock(ctx);
+            if (victim < 0) {
+                break;
+            }
+            htp_mmap_mask_set(m_skip, (uint32_t) victim);
+            uint64_t dropped = 0;
+            if (drop_32bit_mmap(ctx, (uint32_t) victim, st, &dropped)) {
+                any_dropped = true;
+                m_vmem = dropped <= m_vmem ? m_vmem - dropped : 0;
             }
         }
         if (any_dropped) {
