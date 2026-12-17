@@ -5644,7 +5644,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->next = [res_this = res.get(), res_type, &req](std::string & output) -> bool {
+        res->next = [res_this = res.get(), res_type, should_stop = req.should_stop](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -5657,7 +5657,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             };
 
             try {
-                if (req.should_stop()) {
+                if (should_stop && should_stop()) {
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     return false; // should_stop condition met
                 }
@@ -5689,10 +5689,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 // receive subsequent results
-                auto result = rd.next(req.should_stop);
+                auto result = rd.next(should_stop);
                 if (result == nullptr) {
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
-                    GGML_ASSERT(req.should_stop());
+                    GGML_ASSERT(!should_stop || should_stop());
                     return false; // should_stop condition met
                 }
 
@@ -5725,6 +5725,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 output = format_error(res_type, error_json);
 
                 // terminate on exception
+                return false;
+            } catch (...) {
+                json error_json = format_error_response("Unknown streaming error", ERROR_TYPE_SERVER);
+                output = format_error(res_type, error_json);
+
+                // terminate on unknown exception
                 return false;
             }
         };

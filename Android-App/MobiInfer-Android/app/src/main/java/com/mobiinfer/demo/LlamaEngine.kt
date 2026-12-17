@@ -1923,6 +1923,7 @@ class LlamaEngine private constructor(
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
+                setEnableThinkingNative(getEnableThinking(context))
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
                 }.let {
@@ -2045,7 +2046,9 @@ class LlamaEngine private constructor(
 
     fun setEnableThinking(enable: Boolean) {
         setEnableThinkingPref(context, enable)
-        setEnableThinkingNative(enable)
+        if (nativeLoaded) {
+            setEnableThinkingNative(enable)
+        }
         Log.i(TAG, "enable_thinking=$enable")
     }
 

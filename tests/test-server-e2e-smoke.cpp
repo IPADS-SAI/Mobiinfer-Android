@@ -590,6 +590,10 @@ public:
         return cli;
     }
 
+    void add_post_route(const std::string & path, const server_http_context::handler_t & handler) {
+        register_post(path, handler);
+    }
+
 private:
     static std::map<std::string, std::string> collect_params(const httplib::Request & req) {
         std::map<std::string, std::string> out;
@@ -2091,6 +2095,151 @@ void test_case6_ddtree_dflash2_server_e2e(
     std::printf("  Case 6 PASS: server_context DDTree (host-sel + lattice + chain-fastpath + #1/#2 coex, greedy & stochastic) 100%% exact parity\n");
 }
 
+// ---------------------------------------------------------------------------
+// Case 7: Streaming /v1/chat/completions via request-patching wrapper + tools +
+//         thinking mode (regression for GitHub Issue #241 stack-UAF on &req)
+// ---------------------------------------------------------------------------
+__attribute__((noinline))
+static server_http_res_ptr invoke_with_stack_patched_req(
+        const server_http_context::handler_t & wrapped,
+        const server_http_req & req) {
+    auto body = json::parse(req.body);
+    body["chat_template_kwargs"]["enable_thinking"] = true;
+    server_http_req patched = req;
+    patched.body = body.dump();
+    return wrapped(patched);
+}
+
+__attribute__((noinline))
+static void poison_stack_frame() {
+    volatile unsigned char buf[4096];
+    std::memset(const_cast<unsigned char *>(buf), 0xA5, sizeof(buf));
+}
+
+void test_case7_streaming_patched_request_and_thinking_tools(const std::string & gguf_path) {
+    std::printf("\n[Case 7] Streaming /v1/chat/completions via request-patching wrapper (Issue #241 UAF regression)...\n");
+
+    EmbeddedHttpServer srv({
+        "llama-server", "-m", gguf_path,
+        "-c", "512", "--parallel", "1",
+        "--jinja",
+        "--reasoning", "off",
+        "--no-warmup", "-ngl", "0", "-t", "2",
+    });
+
+    // 7A: Register a route that passes a stack-local patched server_http_req to
+    //     routes->post_chat_completions, then immediately overwrites stack memory
+    //     before httplib drives res->next(). Previously server-context.cpp captured
+    //     &req by reference and crashed with UAF/SIGSEGV right after prefill.
+    srv.add_post_route("/v1/chat/completions/patched-stack", [&srv](const server_http_req & req) -> server_http_res_ptr {
+        auto res = invoke_with_stack_patched_req(srv.routes->post_chat_completions, req);
+        poison_stack_frame();
+        return res;
+    });
+
+    // 7B: Register a route using the MoeRuntime shared_ptr lifetime pattern so an
+    //     active-stream guard remains held across all streamed chunks and releases
+    //     only when the stream completes.
+    std::atomic<int> active_streams{0};
+    std::atomic<int> guard_releases{0};
+    srv.add_post_route("/v1/chat/completions/patched-shared", [&srv, &active_streams, &guard_releases](const server_http_req & req) -> server_http_res_ptr {
+        active_streams.fetch_add(1, std::memory_order_acq_rel);
+        struct StreamGuard {
+            std::atomic<int> * active;
+            std::atomic<int> * releases;
+            StreamGuard(std::atomic<int> * a, std::atomic<int> * r) : active(a), releases(r) {}
+            StreamGuard(const StreamGuard &) = delete;
+            StreamGuard & operator=(const StreamGuard &) = delete;
+            ~StreamGuard() {
+                active->fetch_sub(1, std::memory_order_acq_rel);
+                releases->fetch_add(1, std::memory_order_acq_rel);
+            }
+        };
+        auto guard = std::make_shared<StreamGuard>(&active_streams, &guard_releases);
+        auto patched = std::make_shared<server_http_req>(req);
+        auto body = json::parse(req.body);
+        body["chat_template_kwargs"]["enable_thinking"] = true;
+        patched->body = body.dump();
+        auto res = srv.routes->post_chat_completions(*patched);
+        if (res && res->is_stream()) {
+            auto inner_next = std::move(res->next);
+            res->next = [inner_next = std::move(inner_next), patched, guard](std::string & output) mutable -> bool {
+                return inner_next(output);
+            };
+        }
+        return res;
+    });
+
+    const json goose_like_body = {
+        {"model", "tiny-test"},
+        {"stream", true},
+        {"max_tokens", 12},
+        {"temperature", 0.0},
+        {"seed", 42},
+        {"ignore_eos", true},
+        {"tools", json::array({
+            {
+                {"type", "function"},
+                {"function", {
+                    {"name", "developer__shell"},
+                    {"description", "Execute a shell command"},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"command", {{"type", "string"}}}
+                        }},
+                        {"required", json::array({"command"})}
+                    }}
+                }}
+            }
+        })},
+        {"tool_choice", "auto"},
+        {"messages", json::array({
+            {{"role", "system"}, {"content", "You are a coding agent."}},
+            {{"role", "user"},   {"content", "alpha beta gamma delta check"}}
+        })}
+    };
+
+    auto cli = srv.make_client();
+
+    for (const char * endpoint : {"/v1/chat/completions/patched-stack", "/v1/chat/completions/patched-shared"}) {
+        std::string raw_sse;
+        int chunk_events = 0;
+        bool saw_active_during_stream = false;
+        auto http_res = cli.Post(
+            endpoint,
+            httplib::Headers{},
+            goose_like_body.dump(),
+            "application/json",
+            [&](const char * data, size_t len) -> bool {
+                raw_sse.append(data, len);
+                ++chunk_events;
+                if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0 &&
+                    active_streams.load(std::memory_order_acquire) > 0) {
+                    saw_active_during_stream = true;
+                }
+                return true;
+            });
+        REQUIRE(http_res != nullptr, std::string("Streaming POST failed: ") + endpoint);
+        CHECK_MSG(http_res->status == 200, std::string(endpoint) + " status=" + std::to_string(http_res->status));
+        CHECK_MSG(chunk_events >= 2, std::string(endpoint) + " expected >=2 SSE chunks, got " + std::to_string(chunk_events));
+        CHECK_MSG(raw_sse.find("data: [DONE]") != std::string::npos, std::string(endpoint) + " missing SSE [DONE]");
+        CHECK_MSG(raw_sse.find("\"error\"") == std::string::npos, std::string(endpoint) + " unexpected SSE error: " + raw_sse);
+        if (std::strcmp(endpoint, "/v1/chat/completions/patched-shared") == 0) {
+            CHECK_MSG(saw_active_during_stream, "expected StreamGuard active while SSE chunks streamed");
+        }
+    }
+
+    // Give httplib on_complete a moment to release the shared_ptr guard.
+    for (int i = 0; i < 40 && active_streams.load(std::memory_order_acquire) != 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_MSG(active_streams.load(std::memory_order_acquire) == 0, "StreamGuard leaked after stream completion");
+    CHECK_MSG(guard_releases.load(std::memory_order_acquire) == 1, "expected exactly 1 StreamGuard release");
+
+    std::printf("  Case 7 PASS: patched streaming /v1/chat/completions (stack + shared guard, thinking + tools) 0 crashes\n");
+}
+
 } // namespace
 
 int main() {
@@ -2134,6 +2283,7 @@ int main() {
         test_case4_edge_cases_errors_and_cancellation(target_gguf, slot_dir);
         test_case5_loopback_http_lifecycle_and_security(target_gguf, offload_dir);
         test_case6_ddtree_dflash2_server_e2e(qwen4_gguf, dflash2_gguf);
+        test_case7_streaming_patched_request_and_thinking_tools(target_gguf);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         ++g_fail;
