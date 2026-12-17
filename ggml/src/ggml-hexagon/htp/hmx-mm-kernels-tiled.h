@@ -28,6 +28,13 @@ static const __fp16 q4_1_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
      8, 0,  9, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0,
 };
 
+// IQ3_XXS LUT: maps 4-bit (sign << 3 | code3) to exact FP16 (+/- grid_mag / 2).
+// Halving the grid magnitudes avoids FP16 scale underflow while doubling headroom on d * (0.5 + sc4).
+static const __fp16 iq3_xxs_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
+      2, 0,   6, 0,  10, 0,  14, 0,  18, 0,  22, 0,  26, 0,  31, 0,
+     -2, 0,  -6, 0, -10, 0, -14, 0, -18, 0, -22, 0, -26, 0, -31, 0,
+};
+
 #if __HVX_ARCH__ < 79
 // Q5_K dual-bank LUT (single HVX vector):
 //   Rt=0 (q in 0..15)  reads even halfwords of lower 64B (indices 0,2,...,30)
@@ -1401,6 +1408,84 @@ static void dequantize_tiled_weight_to_fp16_task_q2_k(
             aligned_tile_size,
             sb_end - t,
             Q6_V_lo_W(vp_dd), Q6_V_hi_W(vp_dd));
+        t = sb_end;
+    }
+}
+
+// IQ3_XXS HMX FP16 dequantizer: decodes 4-chain vlut32 codes directly into [c0, c2, c1, c3] order
+// (shuff_mode = -1) with matching Q6_Q_vand_VR masks (0x08020401 / 0x80204010) so vlut16 emits HMX tile order directly.
+static inline void hmx_dq_iq3_xxs_half_vlut(
+        HVX_Vector v_qs, HVX_Vector v_signs32, int half,
+        const HVX_Vector * restrict lut, const HVX_Vector * restrict vlut_fp16_ptr,
+        HVX_VectorPair * p0, HVX_VectorPair * p1, HVX_VectorPair * p2, HVX_VectorPair * p3) {
+    HVX_Vector c0, c1, c2, c3, sb01, sb23;
+    iq3_xxs_decode_4g_codes(v_qs, lut, -1, &c0, &c1, &c2, &c3);
+    iq3_xxs_broadcast_sign_pair(v_signs32, half, &sb01, &sb23);
+    const HVX_Vector vlut_fp16 = *vlut_fp16_ptr;
+    *p0 = Q6_Wh_vlut16_VbVhR(Q6_V_vandor_VQR(c0, Q6_Q_vand_VR(sb01, 0x08020401u), 0x08080808), vlut_fp16, 0);
+    *p1 = Q6_Wh_vlut16_VbVhR(Q6_V_vandor_VQR(c1, Q6_Q_vand_VR(sb01, 0x80204010u), 0x08080808), vlut_fp16, 0);
+    *p2 = Q6_Wh_vlut16_VbVhR(Q6_V_vandor_VQR(c2, Q6_Q_vand_VR(sb23, 0x08020401u), 0x08080808), vlut_fp16, 0);
+    *p3 = Q6_Wh_vlut16_VbVhR(Q6_V_vandor_VQR(c3, Q6_Q_vand_VR(sb23, 0x80204010u), 0x08080808), vlut_fp16, 0);
+}
+
+static __attribute__((noinline)) void dequantize_iq3_xxs_sb_tiles(
+        __fp16 * restrict dst_ptr,
+        const uint8_t * restrict tile,
+        uint32_t aligned_tile_size,
+        uint32_t n_tiles,
+        HVX_Vector v_d_half_f32) {
+    if (n_tiles == 0u) {
+        return;
+    }
+
+    const HVX_Vector * restrict lut       = (const HVX_Vector *) iq3_xxs_vlut_tbl;
+    const HVX_Vector * restrict vlut_fp16 = (const HVX_Vector *) iq3_xxs_to_fp16_lut;
+    HVX_Vector * restrict dst_v           = (HVX_Vector *) dst_ptr;
+
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (uint32_t i = 0; i < n_tiles; ++i, tile += aligned_tile_size, dst_v += 16) {
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) tile;
+        const HVX_Vector v_aux     = vptr[2];
+        const HVX_Vector v_signs32 = iq3_xxs_expand_signs32(v_aux);
+
+        const HVX_Vector v_ls     = Q6_V_vor_VV(iq3_xxs_tile_ls2(v_aux), Q6_V_vsplat_R(1));
+        const HVX_Vector v_db_f32 = hvx_vec_mul_f32_f32(v_d_half_f32, Q6_Vsf_equals_Vw(v_ls));
+        const HVX_Vector v_sc_hf  = hvx_vec_f32_to_f16(v_db_f32, v_db_f32);
+        const HVX_Vector v_scale  = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc_hf, v_sc_hf, -2));
+
+        HVX_VectorPair p0, p1, p2, p3;
+        hmx_dq_iq3_xxs_half_vlut(vptr[0], v_signs32, 0, lut, vlut_fp16, &p0, &p1, &p2, &p3);
+        hmx_dq_staged_fp16_scale_store_8v(dst_v, v_scale, p0, p1, p2, p3);
+
+        hmx_dq_iq3_xxs_half_vlut(vptr[1], v_signs32, 1, lut, vlut_fp16, &p0, &p1, &p2, &p3);
+        hmx_dq_staged_fp16_scale_store_8v(dst_v + 8, v_scale, p0, p1, p2, p3);
+    }
+}
+
+static void dequantize_tiled_weight_to_fp16_task_iq3_xxs(
+        const tiled_dequantize_state_t * state,
+        uint32_t start_tile, uint32_t end_tile) {
+    const uint32_t aligned_tile_size = state->aligned_tile_size;
+    assert(aligned_tile_size == 512u);
+    uint32_t t = start_tile;
+
+    // rows hold all k tiles and n_k_tiles is a multiple of 8 (QK_K = 256), so t & 7 is the tile within its super-block.
+    while (t < end_tile) {
+        const uint32_t sb_base = t & ~7u;
+        const uint32_t sb_end  = ((sb_base + 8u) < end_tile) ? (sb_base + 8u) : end_tile;
+
+        const HVX_Vector v_d_half_f32 = hvx_vec_mul_f32_f32(
+            iq3_xxs_load_d_f32(state->src + (size_t) sb_base * aligned_tile_size),
+            hvx_vec_splat_f32(0.5f));
+
+        dequantize_iq3_xxs_sb_tiles(
+            state->dst + (size_t) t * HTP_MM_HMX_TILE_N_ELMS,
+            state->src + (size_t) t * aligned_tile_size,
+            aligned_tile_size,
+            sb_end - t,
+            v_d_half_f32);
         t = sb_end;
     }
 }

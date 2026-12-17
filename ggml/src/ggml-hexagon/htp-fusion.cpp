@@ -4161,6 +4161,7 @@ static bool fuse_mul_mat_dsv4_hc_pre(const ggml_hexagon_session * sess, htp_opno
     switch (weight->type) {
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
