@@ -1,6 +1,10 @@
 package com.mobiinfer.demo
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -82,6 +86,37 @@ class CriticalLogAndIoHardeningTest {
             assertNotEquals("", id)
             // Must parse as a standard UUID.
             assertEquals(id, UUID.fromString(id).toString())
+        }
+    }
+
+    @Test
+    fun conversationStoreIoDispatcher_enforcesStrictFifoSaveDeleteList() = runBlocking {
+        val root = tempFolder.newFolder("fifo-store")
+        for (round in 0 until 25) {
+            val id = "conv-$round"
+            val dir = File(root, id)
+            val trace = mutableListOf<String>()
+            // Simulate a slow save() queued right before delete() + list():
+            // single-lane FIFO must guarantee delete() runs AFTER save(), so
+            // the deleted conversation can never be resurrected on disk.
+            val saveJob = ConversationStore.writeScope.launch {
+                dir.mkdirs()
+                File(dir, "messages.json").writeText("""[{"id":1,"text":"hello-$round"}]""")
+                Thread.sleep(2)
+                trace += "save"
+            }
+            val deleteAndList = async(ConversationStore.ioDispatcher) {
+                dir.deleteRecursively()
+                trace += "delete"
+                val remaining = root.listFiles()?.map { it.name }.orEmpty()
+                trace += "list"
+                remaining
+            }
+            saveJob.join()
+            val remaining = deleteAndList.await()
+            assertEquals(listOf("save", "delete", "list"), trace)
+            assertFalse("Deleted conversation $id was resurrected", dir.exists())
+            assertFalse("Deleted conversation $id appeared in list()", id in remaining)
         }
     }
 }

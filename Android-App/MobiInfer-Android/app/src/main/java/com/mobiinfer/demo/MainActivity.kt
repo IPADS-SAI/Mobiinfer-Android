@@ -562,7 +562,7 @@ class MainActivity : AppCompatActivity() {
         val appCtx = applicationContext
         conversationListJob?.cancel()
         conversationListJob = lifecycleScope.launch {
-            val items = withContext(Dispatchers.IO) {
+            val items = withContext(ConversationStore.ioDispatcher) {
                 ConversationStore.list(appCtx)
             }
             if (isDestroyed || isFinishing) return@launch
@@ -645,7 +645,7 @@ class MainActivity : AppCompatActivity() {
                 enableInput(true)
             }
             conversationLoadJob = lifecycleScope.launch {
-                val list = withContext(Dispatchers.IO) {
+                val list = withContext(ConversationStore.ioDispatcher) {
                     ConversationStore.setCurrentId(appCtx, id)
                     ConversationStore.list(appCtx)
                 }
@@ -661,7 +661,7 @@ class MainActivity : AppCompatActivity() {
         chatAdapter.submitList(emptyList())
         enableInput(false)
         conversationLoadJob = lifecycleScope.launch {
-            val (loaded, list) = withContext(Dispatchers.IO) {
+            val (loaded, list) = withContext(ConversationStore.ioDispatcher) {
                 ConversationStore.setCurrentId(appCtx, id)
                 val msgs = ConversationStore.load(appCtx, id)
                 val metas = ConversationStore.list(appCtx)
@@ -706,12 +706,23 @@ class MainActivity : AppCompatActivity() {
             afterwards()
             return
         }
+        val appCtx = applicationContext
         val snapshot = ArrayList<ChatMessage>(messages.size).apply { addAll(messages) }
-        lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { ConversationStore.save(applicationContext, id, snapshot) }
-                .onFailure { Log.w(TAG, "Conversation save failed", it) }
-            runCatching(afterwards)
-                .onFailure { Log.w(TAG, "Post-save maintenance failed", it) }
+        ConversationStore.writeScope.launch {
+            try {
+                ConversationStore.save(appCtx, id, snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Conversation save failed", e)
+            }
+            try {
+                afterwards()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Post-save maintenance failed", e)
+            }
         }
     }
 
@@ -725,9 +736,16 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { persistCurrentConversation() }
             return
         }
+        val appCtx = applicationContext
         val snapshot = ArrayList<ChatMessage>(messages.size).apply { addAll(messages) }
-        lifecycleScope.launch(Dispatchers.IO) {
-            ConversationStore.save(applicationContext, id, snapshot)
+        ConversationStore.writeScope.launch {
+            try {
+                ConversationStore.save(appCtx, id, snapshot)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Conversation save failed", e)
+            }
         }
     }
 
@@ -755,7 +773,11 @@ class MainActivity : AppCompatActivity() {
             try {
                 prev?.join()
                 if (!engine.isReady) return@launch
-                val turns = ConversationStore.toHistoryTurns(ConversationStore.load(applicationContext, id))
+                val turns = ConversationStore.toHistoryTurns(
+                    withContext(ConversationStore.ioDispatcher) {
+                        ConversationStore.load(applicationContext, id)
+                    }
+                )
                 val toolEnabled = LlamaEngine.isImageToolEnabled(applicationContext)
                 if (turns.isEmpty()) {
                     val applied = engine.appliedSystemPrompt
@@ -845,7 +867,7 @@ class MainActivity : AppCompatActivity() {
                     -1L
                 }
                 lifecycleScope.launch {
-                    val nextId = withContext(Dispatchers.IO) {
+                    val nextId = withContext(ConversationStore.ioDispatcher + NonCancellable) {
                         ConversationStore.delete(appCtx, meta.id)
                         if (deletingCurrent) {
                             ConversationStore.list(appCtx).firstOrNull()?.id
@@ -894,7 +916,7 @@ class MainActivity : AppCompatActivity() {
                 if (name.isNotEmpty()) {
                     val appCtx = applicationContext
                     lifecycleScope.launch {
-                        withContext(Dispatchers.IO) {
+                        withContext(ConversationStore.ioDispatcher + NonCancellable) {
                             ConversationStore.rename(appCtx, meta.id, name)
                         }
                         if (!isDestroyed && !isFinishing) {
@@ -2655,7 +2677,7 @@ class MainActivity : AppCompatActivity() {
         elapsedMs: Long
     ) {
         val conversationId = currentConversationId ?: return
-        imageWorkScope.launch(Dispatchers.IO) {
+        imageWorkScope.launch(ConversationStore.ioDispatcher + NonCancellable) {
             runCatching {
                 val saved = ConversationStore.load(applicationContext, conversationId)
                 if (saved.any { it is ChatMessage.ImageResult && it.id == id }) return@runCatching
@@ -2749,7 +2771,7 @@ class MainActivity : AppCompatActivity() {
         // An unfinished bubble in any conversation still references a file that
         // is not on disk yet; treat it as in use for a while.
         if (SystemClock.elapsedRealtime() - lastImageStartAt < PRUNE_GRACE_MS) return
-        lifecycleScope.launch(Dispatchers.IO) {
+        lifecycleScope.launch(ConversationStore.ioDispatcher) {
             val referenced = ConversationStore.allImagePaths(applicationContext)
             ImageOutput.pruneOrphans(applicationContext, referenced, PRUNE_GRACE_MS)
         }
@@ -4394,7 +4416,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         try {
-            val turns = ConversationStore.toHistoryTurns(ConversationStore.load(applicationContext, id))
+            val turns = ConversationStore.toHistoryTurns(
+                withContext(ConversationStore.ioDispatcher) {
+                    ConversationStore.load(applicationContext, id)
+                }
+            )
             if (turns.isEmpty()) return
             // No clearContext() here: on a fresh load the context is already
             // empty, and fullReset() also drops the tool schema, the replayed

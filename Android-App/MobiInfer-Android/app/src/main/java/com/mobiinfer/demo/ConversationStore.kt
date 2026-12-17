@@ -7,6 +7,10 @@ import android.net.Uri
 import android.util.Log
 import com.mobiinfer.demo.imagegen.ImagePromptMarker
 import com.mobiinfer.demo.imagegen.ImageTool
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -48,6 +52,21 @@ object ConversationStore {
     private const val DEFAULT_TITLE = "新对话"
     private const val TITLE_MAX = 24
     private const val DECODE_MAX_DIM = 1024
+
+    /**
+     * Single-lane FIFO dispatcher serializing all disk reads and writes on the
+     * conversation store so an earlier save() can never overtake a subsequent
+     * delete() or open() on multi-threaded Dispatchers.IO.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    /**
+     * Process-lived scope bound to [ioDispatcher] for fire-and-forget writes
+     * (such as onStop() checkpoints) so immediate Activity destruction never
+     * cancels an in-flight save mid-write.
+     */
+    val writeScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     private fun root(context: Context): File = File(context.filesDir, DIR).apply { mkdirs() }
 

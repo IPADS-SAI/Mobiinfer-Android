@@ -471,7 +471,7 @@ class ChatAdapter(
 
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
         super.onDetachedFromRecyclerView(recyclerView)
-        streamRenderHandler.removeCallbacks(flushStreamRender)
+        streamRenderHandler.removeCallbacksAndMessages(null)
         activeAiHolder = null
         activeDownloadHolder = null
         activeImageHolder = null

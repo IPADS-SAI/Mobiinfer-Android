@@ -69,6 +69,7 @@ class TtsEngine private constructor(
 
     init {
         ttsScope.launch {
+            if (destroyed.get()) return@launch
             try {
                 check(_state.value is TtsState.Uninitialized)
                 _state.value = TtsState.Initializing
@@ -85,6 +86,7 @@ class TtsEngine private constructor(
     }
 
     suspend fun loadModel(): Boolean = withContext(ttsDispatcher) {
+        if (destroyed.get()) return@withContext false
         val model = LlamaEngine.getSelectedModel(context)
         val baseLmPath = LlamaEngine.modelPath(context)
         val acousticPath = LlamaEngine.acousticPath(context) ?: run {
@@ -124,6 +126,7 @@ class TtsEngine private constructor(
         referenceWavPath: String? = null,
         outputPath: String
     ): Boolean = withContext(ttsDispatcher) {
+        if (destroyed.get()) return@withContext false
         check(isLoaded) { "TTS engine not loaded" }
         check(text.isNotBlank()) { "Text must not be empty" }
         check(_state.value is TtsState.Ready) { "Engine not ready: ${_state.value}" }
@@ -159,21 +162,23 @@ class TtsEngine private constructor(
     fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
         synchronized(Companion) {
-            if (instance === this) instance = null
-        }
-        ttsScope.launch(NonCancellable) {
-            try {
-                if (isLoaded) {
-                    nativeOmniFree()
-                    isLoaded = false
-                    Log.i(TAG, "TTS engine destroyed")
+            // Enqueue teardown strictly BEFORE clearing Companion.instance so
+            // any rapid re-open queues its init behind nativeOmniFree().
+            ttsScope.launch(NonCancellable) {
+                try {
+                    if (isLoaded) {
+                        nativeOmniFree()
+                        isLoaded = false
+                        Log.i(TAG, "TTS engine destroyed")
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "TTS native teardown failed", e)
+                } finally {
+                    _state.value = TtsState.Uninitialized
+                    ttsScope.cancel()
                 }
-            } catch (e: Throwable) {
-                Log.w(TAG, "TTS native teardown failed", e)
-            } finally {
-                _state.value = TtsState.Uninitialized
-                ttsScope.cancel()
             }
+            if (instance === this) instance = null
         }
     }
 }

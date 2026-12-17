@@ -2748,48 +2748,47 @@ class LlamaEngine private constructor(
         _cancelGeneration = true
         loadedModelId = null
         synchronized(Companion) {
-            if (instance === this) instance = null
-        }
-        if (_nativeCallTimedOut) {
-            Log.w(TAG, "Skipping native destroy after timeout; restart the app")
-            pressureController.shutdown()
-            llamaScope.cancel()
-            _state.value = LlamaState.Uninitialized
-            return
-        }
-        // Dispatch native teardown onto the shared serial nativeDispatcher so
-        // Activity.onDestroy() never blocks the main thread (ANR), while any
-        // subsequently created LlamaEngine instance still serializes its init
-        // strictly after this unload()/shutdown() finishes.
-        llamaScope.launch(NonCancellable) {
-            try {
+            if (_nativeCallTimedOut) {
+                Log.w(TAG, "Skipping native destroy after timeout; restart the app")
                 pressureController.shutdown()
-                loadedElasticResize = false
-                loadedKvPaged = false
-                loadedContextSize = 0
-                _readyForSystemPrompt = false
-                settingsChatSetupPending = false
-                appliedSystemPrompt = null
-                _mmprojLoaded = false
-                _localApiPort.value = 0
-                if (nativeLoaded) {
-                    stopLocalApiNative()
-                    when (_state.value) {
-                        is LlamaState.Uninitialized -> {}
-                        is LlamaState.Initialized -> shutdown()
-                        else -> { unload(); shutdown() }
-                    }
-                    synchronized(dmaPaceLock) {
-                        nativeLoaded = false
+                llamaScope.cancel()
+                _state.value = LlamaState.Uninitialized
+            } else {
+                // Enqueue native teardown onto Companion.nativeDispatcher BEFORE
+                // clearing Companion.instance so any subsequent getInstance()
+                // queues its init strictly behind this unload()/shutdown().
+                llamaScope.launch(NonCancellable) {
+                    try {
+                        pressureController.shutdown()
+                        loadedElasticResize = false
+                        loadedKvPaged = false
+                        loadedContextSize = 0
+                        _readyForSystemPrompt = false
+                        settingsChatSetupPending = false
+                        appliedSystemPrompt = null
+                        _mmprojLoaded = false
+                        _localApiPort.value = 0
+                        if (nativeLoaded) {
+                            stopLocalApiNative()
+                            when (_state.value) {
+                                is LlamaState.Uninitialized -> {}
+                                is LlamaState.Initialized -> shutdown()
+                                else -> { unload(); shutdown() }
+                            }
+                            synchronized(dmaPaceLock) {
+                                nativeLoaded = false
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Native teardown failed during destroy()", e)
+                    } finally {
+                        loadedModelId = null
+                        _state.value = LlamaState.Uninitialized
+                        llamaScope.cancel()
                     }
                 }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Native teardown failed during destroy()", e)
-            } finally {
-                loadedModelId = null
-                _state.value = LlamaState.Uninitialized
-                llamaScope.cancel()
             }
+            if (instance === this) instance = null
         }
     }
 
