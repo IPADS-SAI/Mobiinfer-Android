@@ -2299,6 +2299,67 @@ struct ggml_hexagon_opbatch {
         return true;
     }
 
+    bool fit_tensors_empty(const htp_opnode & node) const {
+        int seen_bufs[HTP_OP_MAX_BUFS];
+        int n_seen_bufs = 0;
+        size_t total_bufs = 0;
+        size_t need_vmem = 0;
+        size_t need_tens = 0;
+
+        auto account = [&](const ggml_tensor * t) {
+            if (!t) return;
+            need_tens++;
+            auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
+            int fd = sbuf->fd();
+            for (int i = 0; i < n_seen_bufs; ++i) {
+                if (seen_bufs[i] == fd) return;
+            }
+            total_bufs++;
+            if (n_seen_bufs < HTP_OP_MAX_BUFS) {
+                seen_bufs[n_seen_bufs++] = fd;
+            }
+            if (!sbuf->extended) {
+                need_vmem += sbuf->size();
+            }
+        };
+
+        for (const auto * src : node.get_inputs()) {
+            account(src);
+        }
+        for (const auto * output : node.get_outputs()) {
+            account(output);
+        }
+
+        return total_bufs <= n_bufs_max &&
+               need_tens <= n_tens_max &&
+               need_vmem <= b_vmem_max;
+    }
+
+    // Preserve 2-op fusion (e.g., SWIGLU+MUL_MAT_ID or MUL_MAT_ID_NX) across a forced
+    // !fit_tensors batch flush by popping the trailing op from the outgoing batch and
+    // fusing it with `node` so the fused op opens the fresh batch.
+    bool try_pop_and_fuse_across_flush(const htp_opnode & node, htp_opnode & fused_out) {
+        const unsigned int min_ops = (n_ops > 0 && ops[0].opcode == HTP_OP_MDEV_GROUP) ? 3u : 2u;
+        if (n_ops < min_ops || h_ops[n_ops - 1].flags != 0) {
+            return false;
+        }
+        if (opt_q4_dsp_boundary && node.node && strstr(node.node->name, "/q4_nf")) {
+            return false;
+        }
+        htp_opnode cand = ops[n_ops - 1];
+        if (!htp_fusion_try_fuse(sess, cand, node)) {
+            return false;
+        }
+        if (!fit_tensors_empty(cand)) {
+            return false;
+        }
+        n_ops--;
+        fused_out = std::move(cand);
+        HEX_VERBOSE("ggml-hex: %s carry-fused %s across batch flush (N=%zu)\n",
+                    sess->c_name(), fused_out.name().c_str(), fused_out.fused.size() + 1);
+        return true;
+    }
+
     void sync_op_desc(unsigned int n) {
         const htp_opnode & node = ops[n];
         htp_op_desc & o = h_ops[n];
@@ -3306,6 +3367,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
         return;
     }
 
+    htp_opnode carried_fused;
+    const htp_opnode * pending = &node;
     if (op_batch->full() || !fits_tensors) {
         if (!fits_tensors) {
             const char * why = "ok";
@@ -3314,6 +3377,9 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
             if      (strcmp(why, "bufs") == 0) g_p1a_fit_bufs.fetch_add(1, std::memory_order_relaxed);
             else if (strcmp(why, "tens") == 0) g_p1a_fit_tens.fetch_add(1, std::memory_order_relaxed);
             else if (strcmp(why, "vmem") == 0) g_p1a_fit_vmem.fetch_add(1, std::memory_order_relaxed);
+            if (opt_opfusion && op_batch->try_pop_and_fuse_across_flush(node, carried_fused)) {
+                pending = &carried_fused;
+            }
         }
         flush_async();
     }
@@ -3329,30 +3395,30 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
             this->batch_graph_cache_hit = this->cur_graph_cache_hit;
         }
         start_batch();
-        if (!op_batch->fit_tensors(node)) {
+        if (!op_batch->fit_tensors(*pending)) {
             g_p1a_fit_empty_fail.fetch_add(1, std::memory_order_relaxed);
             GGML_ABORT("ggml-hex: %s op does not fit into empty batch (vmem/tensor/buffer limit exceeded)\n", c_name());
         }
     }
 
-    op_batch->add_op(node);
-    if (opt_opfusion && node.opcode == HTP_OP_GATED_DELTA_NET) {
+    op_batch->add_op(*pending);
+    if (opt_opfusion && pending->opcode == HTP_OP_GATED_DELTA_NET) {
         op_batch->try_fuse_l2_gdn();
-    } else if (opt_opfusion && node.opcode == HTP_OP_CPY && node.node && node.node->op == GGML_OP_CPY) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_CPY && pending->node && pending->node->op == GGML_OP_CPY) {
         op_batch->try_fuse_conv_snap();
-    } else if (opt_opfusion && node.opcode == HTP_OP_ADD) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_ADD) {
         if (!op_batch->try_fuse_top_k_mask() && !op_batch->try_fuse_qsa_expand_add()) {
             op_batch->try_fuse_dflash2_conv();
         }
-    } else if (opt_opfusion && node.opcode == HTP_OP_SCALE) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_SCALE) {
         op_batch->try_fuse_qsa_mean_pool();
-    } else if (opt_opfusion && node.opcode == HTP_OP_SUM_ROWS) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_SUM_ROWS) {
         op_batch->try_fuse_qsa_lightning_indexer();
-    } else if (opt_opfusion && node.opcode == HTP_OP_DIV) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_DIV) {
         op_batch->try_fuse_moe_router();
-    } else if (opt_opfusion && node.opcode == HTP_OP_CONCAT) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_CONCAT) {
         op_batch->try_fuse_topk_concat();
-    } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
+    } else if (opt_opfusion && pending->opcode == HTP_OP_GLU_SIGMOID) {
         op_batch->try_fuse_cont_glu_sigmoid();
     }
 }
@@ -4687,14 +4753,18 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     const auto & nodes = *nodes_ptr;
     size_t cursor = 0;
+    bool has_carried = false;
+    htp_opnode carried_node;
     while (true) {
-        if (cursor < nodes.size()) {
-            const htp_opnode & node = nodes[cursor];
-            sess->prepare_node_buffers(node);
+        if (has_carried || cursor < nodes.size()) {
+            const htp_opnode & node = has_carried ? carried_node : nodes[cursor];
+            if (!has_carried) {
+                sess->prepare_node_buffers(node);
+            }
 
             const bool fits_tensors = sess->op_batch->fit_tensors(node);
             if (opt_opfusion && fits_tensors && sess->op_batch->try_fuse(node)) {
-                ++cursor;
+                if (has_carried) { has_carried = false; } else { ++cursor; }
                 continue;
             }
             if (!sess->op_batch->full() && fits_tensors) {
@@ -4731,7 +4801,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 } else if (opt_opfusion && node.opcode == HTP_OP_GLU_SIGMOID) {
                     sess->op_batch->try_fuse_cont_glu_sigmoid();
                 }
-                ++cursor;
+                if (has_carried) { has_carried = false; } else { ++cursor; }
                 continue;
             }
             if (sess->op_batch->empty()) {
@@ -4745,6 +4815,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                 if      (strcmp(why, "bufs") == 0) g_p1a_fit_bufs.fetch_add(1, std::memory_order_relaxed);
                 else if (strcmp(why, "tens") == 0) g_p1a_fit_tens.fetch_add(1, std::memory_order_relaxed);
                 else if (strcmp(why, "vmem") == 0) g_p1a_fit_vmem.fetch_add(1, std::memory_order_relaxed);
+                if (!has_carried && opt_opfusion &&
+                    sess->op_batch->try_pop_and_fuse_across_flush(node, carried_node)) {
+                    has_carried = true;
+                    ++cursor;
+                }
             }
         } else if (sess->op_batch->empty()) {
             break;

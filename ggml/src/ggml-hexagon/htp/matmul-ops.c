@@ -3010,6 +3010,70 @@ static __attribute__((noinline)) void hvx_mm_sigmoid_1row_f32(
     }
 }
 
+struct hvx_mm_sigmoid_1row_mt_ctx {
+    const float * vtcm_w;
+    uint8_t     * vtcm_act_base;
+    float       * dst_ptr;
+    dma_addr_t    act_data;
+    size_t        row_bytes;
+    size_t        row_stride_bytes;
+    size_t        act_nb1;
+    uint32_t      act_stride_elms;
+    uint32_t      dst_stride_elms;
+    uint32_t      k;
+    uint32_t      act_nrows;
+    uint32_t      strip_rows;
+    size_t        slot_bytes;
+};
+
+static void hvx_mm_sigmoid_1row_mt_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    const struct hvx_mm_sigmoid_1row_mt_ctx * st = (const struct hvx_mm_sigmoid_1row_mt_ctx *) data;
+    const uint32_t r_start = (uint32_t) (((uint64_t) i * st->act_nrows) / n);
+    const uint32_t r_end   = (uint32_t) (((uint64_t) (i + 1u) * st->act_nrows) / n);
+    if (r_start >= r_end) {
+        return;
+    }
+
+    dma_queue * dma = th->dma_q;
+    uint8_t * const slots[2] = {
+        st->vtcm_act_base + (size_t) i * 2u * st->slot_bytes,
+        st->vtcm_act_base + ((size_t) i * 2u + 1u) * st->slot_bytes,
+    };
+
+    const uint32_t strip_rows = st->strip_rows;
+    uint32_t cur_r   = r_start;
+    uint32_t cur_cnt = MIN(strip_rows, r_end - cur_r);
+    uint32_t cur_buf = 0u;
+
+    dma_queue_push(dma, dma_make_data(slots[0], st->act_data + (uint64_t) cur_r * st->act_nb1),
+                   st->row_stride_bytes, st->act_nb1, st->row_bytes, cur_cnt);
+
+    while (cur_r < r_end) {
+        const uint32_t next_r   = cur_r + cur_cnt;
+        const uint32_t next_buf = cur_buf ^ 1u;
+        uint32_t next_cnt = 0u;
+        if (next_r < r_end) {
+            next_cnt = MIN(strip_rows, r_end - next_r);
+            dma_queue_push(dma, dma_make_data(slots[next_buf], st->act_data + (uint64_t) next_r * st->act_nb1),
+                           st->row_stride_bytes, st->act_nb1, st->row_bytes, next_cnt);
+        }
+
+        dma_queue_pop(dma);
+
+        hvx_mm_sigmoid_1row_f32(st->dst_ptr + (size_t) cur_r * st->dst_stride_elms,
+                                st->dst_stride_elms,
+                                st->vtcm_w,
+                                (const float *) slots[cur_buf],
+                                st->act_stride_elms,
+                                st->k,
+                                cur_cnt);
+
+        cur_r   = next_r;
+        cur_cnt = next_cnt;
+        cur_buf = next_buf;
+    }
+}
+
 static __attribute__((noinline)) void hvx_mm_apply_sigmoid_inplace_f32(
         float * restrict dst,
         uint32_t ne0,
@@ -3085,6 +3149,41 @@ static int hvx_mm_matmul(struct htp_ops_context * octx) {
             const uint32_t act_stride_elms = (uint32_t) (row_stride_bytes / sizeof(float));
             const uint32_t dst_stride_elms = (uint32_t) (dst->nb[1] / sizeof(float));
             float * const dst_ptr          = (float *) (uintptr_t) dst->data;
+
+            // Prefill multi-threaded ping-pong DMA streaming: saturates all HVX DMA channels
+            // and overlaps dot+sigmoid with DDR reads (0-ULP identical to single-threaded path).
+            if (act_nrows >= 16u && octx->n_hvx > 1u) {
+                const uint32_t n_workers = MIN((uint32_t) octx->n_hvx, (act_nrows + 7u) / 8u);
+                const size_t   avail_rows = (octx->ctx->vtcm_size - w_bytes) / row_stride_bytes;
+                uint32_t       strip_rows = (act_nrows >= n_workers * 16u) ? 8u : 4u;
+                while (strip_rows > 1u && (size_t) n_workers * 2u * strip_rows > avail_rows) {
+                    strip_rows >>= 1u;
+                }
+                if (n_workers > 1u && (size_t) n_workers * 2u * strip_rows <= avail_rows) {
+                    dma_queue_push(dma0, dma_make_data(vtcm_w, src0->data), row_stride_bytes, src0->nb[1], row_bytes, 1u);
+                    dma_queue_pop(dma0);
+
+                    struct hvx_mm_sigmoid_1row_mt_ctx st = {
+                        .vtcm_w           = vtcm_w,
+                        .vtcm_act_base    = base + w_bytes,
+                        .dst_ptr          = dst_ptr,
+                        .act_data         = act->data,
+                        .row_bytes        = row_bytes,
+                        .row_stride_bytes = row_stride_bytes,
+                        .act_nb1          = act->nb[1],
+                        .act_stride_elms  = act_stride_elms,
+                        .dst_stride_elms  = dst_stride_elms,
+                        .k                = ne10,
+                        .act_nrows        = act_nrows,
+                        .strip_rows       = strip_rows,
+                        .slot_bytes       = (size_t) strip_rows * row_stride_bytes,
+                    };
+
+                    htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+                    work_queue_run(octx->ctx->hvx_queue, hvx_mm_sigmoid_1row_mt_worker_fn, &st, n_workers);
+                    return HTP_STATUS_OK;
+                }
+            }
 
             if (act_nrows <= chunk_rows) {
                 // Single-burst DMA: pipeline weight + activation fetch before waiting.
