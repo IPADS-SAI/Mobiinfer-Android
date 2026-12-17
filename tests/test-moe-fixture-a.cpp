@@ -279,12 +279,8 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
     setenv("LLAMA_MOE_PREFILL_BANKS", prefetch ? "2" : "1", 1);
     setenv("LLAMA_MOE_PREFILL_PREFETCH", prefetch ? "1" : "0", 1);
     setenv("LLAMA_MOE_PREFILL_SPLIT", prefetch ? "1" : "0", 1);
-    const int dyn_w = 24;
     setenv("LLAMA_MOE_DECODE_WINDOW", "24", 1);
-    // Non-uniform slab release/restore per initial layer width lives in
-    // llama-moe-slot-pressure.cpp; keep non-dynamic runs on {20, 21, 22} and
-    // dynamic runs on uniform 24 so release/restore exercise cleanly.
-    setenv("LLAMA_MOE_LAYER_WINDOWS", dynamic ? "0:24,1:24,2:24" : "0:20,1:21,2:22", 1);
+    setenv("LLAMA_MOE_LAYER_WINDOWS", "0:20,1:21,2:22", 1);
     setenv("LLAMA_MOE_DYNAMIC_WINDOW", dynamic ? "1" : "0", 1);
     setenv("LLAMA_MOE_OWNERSHIP_GROUP", "1", 1);
     const bool pool = dynamic && prefetch;
@@ -329,9 +325,7 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
             "MTP weights were virtualized or left unloaded");
     if (external) {
         const auto widths = m.moe_layer_windows();
-        const std::vector<int32_t> expected_widths = dynamic
-            ? std::vector<int32_t>({dyn_w, dyn_w, dyn_w})
-            : std::vector<int32_t>({20, 21, 22});
+        const std::vector<int32_t> expected_widths = {20, 21, 22};
         require(widths == expected_widths, "layer windows");
     }
 
@@ -419,13 +413,12 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
             // must not affect the remaining full-width window.
             require(ctx->moe_release_window_slabs(0) > 0, "second slab shrink");
             const auto last = llama_moe_window_bytes(ctx.get());
-            // On origin/dev, arena allocation failure rolls back cleanly leaving the
-            // remaining full-width window intact. Atomic rollback on bind failure
-            // (LLAMA_MOE_TEST_FAIL_BIND, instead of dropping to bank-only) lands in Step B/C.
-            setenv("LLAMA_MOE_TEST_FAIL_ARENA_RESIZE", "1", 1);
-            const auto allocated = ctx->moe_restore_window_slabs(0);
-            unsetenv("LLAMA_MOE_TEST_FAIL_ARENA_RESIZE");
-            require(!allocated && last == llama_moe_window_bytes(ctx.get()), "restore rollback");
+            for (const char * point : {"LLAMA_MOE_TEST_FAIL_ARENA_RESIZE", "LLAMA_MOE_TEST_FAIL_BIND"}) {
+                setenv(point, "1", 1);
+                const auto allocated = ctx->moe_restore_window_slabs(0);
+                unsetenv(point);
+                require(!allocated && last == llama_moe_window_bytes(ctx.get()), "restore rollback");
+            }
         }
         require(ctx->moe_restore_window_slabs(0) > 0 && llama_moe_window_bytes(ctx.get()) == full,
                 "nonuniform slab widths changed on restore");
@@ -433,14 +426,15 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
         require(!duplicate, "dynamic context lease was not exclusive");
         check_model_views();
         const auto generation = llama_moe_window_generation(ctx.get());
-        const auto before_width = llama_moe_window_width(ctx.get());
         const int32_t widths[] = {20, 21, 23, 0};
-        setenv("LLAMA_MOE_TEST_FAIL_ARENA_RESIZE", "1", 1);
-        const int failed = llama_moe_resize_window_layers(ctx.get(), widths, TRUNK + 1);
-        unsetenv("LLAMA_MOE_TEST_FAIL_ARENA_RESIZE");
-        require(failed != 0 && llama_moe_window_width(ctx.get()) == before_width &&
-                llama_moe_window_generation(ctx.get()) == generation,
-                "failed partial resize changed the published window");
+        for (const char * point : {"LLAMA_MOE_TEST_FAIL_ARENA_RESIZE", "LLAMA_MOE_TEST_FAIL_BIND"}) {
+            setenv(point, "1", 1);
+            const int failed = llama_moe_resize_window_layers(ctx.get(), widths, TRUNK + 1);
+            unsetenv(point);
+            require(failed != 0 && llama_moe_window_width(ctx.get()) == 22 &&
+                    llama_moe_window_generation(ctx.get()) == generation,
+                    "failed partial resize changed the published window");
+        }
         require(llama_moe_resize_window_layers(ctx.get(), widths, TRUNK + 1) == 0 &&
                 llama_moe_window_generation(ctx.get()) > generation,
                 "partial resize failed");
@@ -452,7 +446,7 @@ trace run(bool external, bool fused, bool inverse, bool prefetch, int expert = -
         std::vector<float> bank_logits, restored_logits;
         const int next_pos = pos + (split ? 1 : 0);
         require(decode_all_logits(ctx.get(), &m, {11}, next_pos, bank_logits, err), err);
-        require(llama_moe_resize_window(ctx.get(), dyn_w) == 0, "window restore failed");
+        require(llama_moe_resize_window(ctx.get(), 24) == 0, "window restore failed");
         require(decode_all_logits(ctx.get(), &m, {11}, next_pos + 1, restored_logits, err), err);
         require(max_abs_diff(bank_logits, restored_logits) < 1e-6, "resize logits changed");
         check_model_views();
