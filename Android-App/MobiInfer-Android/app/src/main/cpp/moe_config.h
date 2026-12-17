@@ -1,5 +1,7 @@
 #pragma once
 
+#include "android_env_guard.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdlib>
@@ -12,6 +14,10 @@ inline constexpr int default_prefill_prefetch_all_rows = 512;
 
 inline int prefill_prefetch_all_rows(const nlohmann::json & config) {
     return config.value("prefill_prefetch_all_rows", default_prefill_prefetch_all_rows);
+}
+
+inline void apply_prefetch_all_rows(ScopedEnvGuard & guard, int rows) {
+    guard.set_int("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS", rows);
 }
 
 inline void apply_prefetch_all_rows(int rows) {
@@ -81,6 +87,15 @@ struct LayerWindows {
     }
 };
 
+inline bool apply_layer_windows(ScopedEnvGuard & guard, const std::string & widths, bool chunk_paging) {
+    if (widths.empty() || chunk_paging) {
+        guard.unset("LLAMA_MOE_LAYER_WINDOWS");
+        return false;
+    }
+    guard.set("LLAMA_MOE_LAYER_WINDOWS", widths);
+    return true;
+}
+
 inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
     if (widths.empty() || chunk_paging) {
         unsetenv("LLAMA_MOE_LAYER_WINDOWS");
@@ -91,6 +106,12 @@ inline bool apply_layer_windows(const std::string & widths, bool chunk_paging) {
 }
 
 // A vision budget change invalidates the text profile but keeps explicit widths.
+inline void reset_vision_layer_windows(ScopedEnvGuard & guard, bool custom) {
+    if (!custom) {
+        guard.unset("LLAMA_MOE_LAYER_WINDOWS");
+    }
+}
+
 inline void reset_vision_layer_windows(bool custom) {
     if (!custom) {
         unsetenv("LLAMA_MOE_LAYER_WINDOWS");

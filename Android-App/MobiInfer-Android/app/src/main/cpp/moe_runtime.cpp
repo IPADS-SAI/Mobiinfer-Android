@@ -1,6 +1,7 @@
 #include "moe_runtime.h"
 #include "moe_kvsnap.h"
 #include "android_env_guard.h"
+#include "android_prop_bridge.h"
 #include "src/llama-thread-affinity.h"
 #include "moe_memory.h"
 #include "moe_config.h"
@@ -39,6 +40,16 @@
 #include <sched.h>
 #endif
 
+static void log_debug_env_override(const char * prop,
+                                   const char * env,
+                                   const std::string & value) {
+    if (value == "unset") {
+        LOGi("debug env override: unset %s (from %s)", env, prop);
+    } else {
+        LOGi("debug env override: %s=%s (from %s)", env, value.c_str(), prop);
+    }
+}
+
 // Debug-only env overrides: some dynamic-window/slab/paging paths are env-gated
 // and must be set before the model/slot runtime initializes. Defaults stay off;
 // `unset` removes an inherited env var. Every change is tracked by `guard` so
@@ -50,11 +61,7 @@ static void apply_debug_env_override(mobiinfer::ScopedEnvGuard & guard,
     if (!mobiinfer::android_apply_prop_override(guard, prop, env, &value)) {
         return;
     }
-    if (value == "unset") {
-        LOGi("debug env override: unset %s (from %s)", env, prop);
-    } else {
-        LOGi("debug env override: %s=%s (from %s)", env, value.c_str(), prop);
-    }
+    log_debug_env_override(prop, env, value);
 }
 
 using mobiinfer::env_flag_enabled;
@@ -880,10 +887,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int cfg_ctx_size = 0;
     std::string cfg_cache_type_k;
     std::string cfg_cache_type_v;
-    bool has_cfg_kv_paged = false;
-    bool cfg_kv_paged = false;
-    uint32_t cfg_kv_page_size = 0;
-    uint32_t cfg_kv_paged_init_pages = 0;
+    mobiinfer::RuntimeKvPagedConfig cfg_kv_paged_opt{};
     int cfg_lookahead_horizon = 2;
     int cfg_hc_fused = 1;
     int cfg_hc_group_norm = 2;
@@ -960,30 +964,16 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         if (config.contains("draft_p_min")) {
             cfg_draft_p_min = config.value("draft_p_min", -1.0f);
         }
-        if (config.contains("spec_io_adaptive")) {
-            if (config["spec_io_adaptive"].is_boolean()) {
-                has_cfg_spec_io_adaptive = true;
-                cfg_spec_io_adaptive = config["spec_io_adaptive"].get<bool>();
-            } else if (config["spec_io_adaptive"].is_number_integer()) {
-                has_cfg_spec_io_adaptive = true;
-                cfg_spec_io_adaptive = config["spec_io_adaptive"].get<int>() != 0;
-            }
-        }
+        has_cfg_spec_io_adaptive = mobiinfer::parse_json_bool_or_int(
+                config, "spec_io_adaptive", cfg_spec_io_adaptive);
         if (config.contains("spec_io_adaptive_min") && config["spec_io_adaptive_min"].is_number_integer()) {
             const int64_t v = config["spec_io_adaptive_min"].get<int64_t>();
             if (v >= 0 && v <= 16) {
                 cfg_spec_io_adaptive_min = static_cast<int>(v);
             }
         }
-        if (config.contains("spec_ddtree")) {
-            if (config["spec_ddtree"].is_boolean()) {
-                has_cfg_spec_ddtree = true;
-                cfg_spec_ddtree = config["spec_ddtree"].get<bool>();
-            } else if (config["spec_ddtree"].is_number_integer()) {
-                has_cfg_spec_ddtree = true;
-                cfg_spec_ddtree = config["spec_ddtree"].get<int>() != 0;
-            }
-        }
+        has_cfg_spec_ddtree = mobiinfer::parse_json_bool_or_int(
+                config, "spec_ddtree", cfg_spec_ddtree);
         if (config.contains("spec_ddtree_rows") && config["spec_ddtree_rows"].is_number_integer()) {
             const int64_t v = config["spec_ddtree_rows"].get<int64_t>();
             if (v >= 2 && v <= 8) {
@@ -1009,23 +999,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_ctx_size = config.value("ctx_size", cfg_ctx_size);
         cfg_cache_type_k = config.value("cache_type_k", cfg_cache_type_k);
         cfg_cache_type_v = config.value("cache_type_v", cfg_cache_type_v);
-        if (config.contains("kv_paged")) {
-            if (config["kv_paged"].is_boolean()) {
-                has_cfg_kv_paged = true;
-                cfg_kv_paged = config["kv_paged"].get<bool>();
-            } else if (config["kv_paged"].is_number_integer()) {
-                has_cfg_kv_paged = true;
-                cfg_kv_paged = config["kv_paged"].get<int>() != 0;
-            }
-        }
-        if (config.contains("kv_page_size") && config["kv_page_size"].is_number_integer()) {
-            const int v = config["kv_page_size"].get<int>();
-            if (v > 0) cfg_kv_page_size = (uint32_t) v;
-        }
-        if (config.contains("kv_paged_init_pages") && config["kv_paged_init_pages"].is_number_integer()) {
-            const int v = config["kv_paged_init_pages"].get<int>();
-            if (v > 0) cfg_kv_paged_init_pages = (uint32_t) v;
-        }
+        cfg_kv_paged_opt = mobiinfer::parse_runtime_kv_paged_json(config);
         cfg_lookahead_horizon = config.value("lookahead_horizon", cfg_lookahead_horizon);
         cfg_hc_fused = config.value("hc_fused", cfg_hc_fused);
         cfg_hc_group_norm = config.value("hc_group_norm", cfg_hc_group_norm);
@@ -1067,13 +1041,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         cfg_prefill_split = config.value("prefill_split", cfg_prefill_split);
         cfg_moe_hmx_pipeline = config.value("moe_hmx_pipeline", cfg_moe_hmx_pipeline);
         cfg_dflash_sel_cpu = config.value("dflash_sel_cpu", cfg_dflash_sel_cpu);
-        if (config.contains("kvsnap")) {
-            if (config["kvsnap"].is_boolean()) {
-                impl->kvsnap_enabled = config["kvsnap"].get<bool>();
-            } else if (config["kvsnap"].is_number_integer()) {
-                impl->kvsnap_enabled = config["kvsnap"].get<int>() != 0;
-            }
-        }
+        mobiinfer::parse_json_bool_or_int(config, "kvsnap", impl->kvsnap_enabled);
         if (config.contains("kvsnap_max_entries") && config["kvsnap_max_entries"].is_number_integer()) {
             const int v = config["kvsnap_max_entries"].get<int>();
             if (v >= 1 && v <= 32) impl->kvsnap_max_entries = static_cast<size_t>(v);
@@ -1129,14 +1097,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             has_cfg_chunk_paging = true;
             cfg_chunk_paging = config.value("chunk_paging", false);
         }
-        if (config.contains("progressive_boot")) {
-            has_cfg_progressive_boot = true;
-            if (config["progressive_boot"].is_boolean()) {
-                cfg_progressive_boot = config["progressive_boot"].get<bool>();
-            } else if (config["progressive_boot"].is_number_integer()) {
-                cfg_progressive_boot = config["progressive_boot"].get<int>() != 0;
-            }
-        }
+        has_cfg_progressive_boot = mobiinfer::parse_json_bool_or_int(
+                config, "progressive_boot", cfg_progressive_boot);
         if (config.contains("boot_window") && config["boot_window"].is_number_integer()) {
             cfg_boot_window = config["boot_window"].get<int>();
         }
@@ -1176,30 +1138,24 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
 
     // Apply Android debug overrides for draft_n_max, draft_p_min, cache_slots, and elastic toggles.
     {
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.draft_n_max"); !prop.empty()) {
-            const int v = std::atoi(prop.c_str());
-            if (v > 0 && v <= 15) {
-                cfg_draft_n_max = v;
-                LOGi("debug override: draft_n_max=%d", cfg_draft_n_max);
-            }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.draft_n_max", -1); v > 0 && v <= 15) {
+            cfg_draft_n_max = v;
+            LOGi("debug override: draft_n_max=%d", cfg_draft_n_max);
         }
         if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.draft_p_min"); !prop.empty()) {
-            cfg_draft_p_min = std::strtof(prop.c_str(), nullptr);
-            LOGi("debug override: draft_p_min=%.3f", cfg_draft_p_min);
-        }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.cache_slots"); !prop.empty()) {
-            const int v = std::atoi(prop.c_str());
-            if (v >= 8 && v <= 256) {
-                benchmark_cache_slots = v;
-                LOGi("debug override: cache_slots=%d", benchmark_cache_slots);
+            const float parsed = mobiinfer::android_prop_parse_float(prop, -1.0f);
+            if (parsed >= 0.0f) {
+                cfg_draft_p_min = parsed;
+                LOGi("debug override: draft_p_min=%.3f", cfg_draft_p_min);
             }
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.ubatch"); !prop.empty()) {
-            const int v = std::atoi(prop.c_str());
-            if (v >= 16 && v <= 1024) {
-                cfg_ubatch = v;
-                LOGi("debug override: ubatch=%d", cfg_ubatch);
-            }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.cache_slots", -1); v >= 8 && v <= 256) {
+            benchmark_cache_slots = v;
+            LOGi("debug override: cache_slots=%d", benchmark_cache_slots);
+        }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.ubatch", -1); v >= 16 && v <= 1024) {
+            cfg_ubatch = v;
+            LOGi("debug override: ubatch=%d", cfg_ubatch);
         }
         if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kv_type"); !prop.empty()) {
             cfg_cache_type_k = prop;
@@ -1210,19 +1166,13 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
             impl->kvsnap_enabled = (prop != "0" && prop != "false" && prop != "off");
             LOGi("debug override: kvsnap=%d", impl->kvsnap_enabled ? 1 : 0);
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_max_entries"); !prop.empty()) {
-            const long v = std::strtol(prop.c_str(), nullptr, 10);
-            if (v >= 1 && v <= 32) {
-                impl->kvsnap_max_entries = static_cast<size_t>(v);
-                LOGi("debug override: kvsnap_max_entries=%zu", impl->kvsnap_max_entries);
-            }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.kvsnap_max_entries", -1); v >= 1 && v <= 32) {
+            impl->kvsnap_max_entries = static_cast<size_t>(v);
+            LOGi("debug override: kvsnap_max_entries=%zu", impl->kvsnap_max_entries);
         }
-        if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_max_mb"); !prop.empty()) {
-            const long v = std::strtol(prop.c_str(), nullptr, 10);
-            if (v >= 1 && v <= 1024) {
-                impl->kvsnap_max_bytes = static_cast<uint64_t>(v) * 1024ULL * 1024ULL;
-                LOGi("debug override: kvsnap_max_mb=%ld", v);
-            }
+        if (const int v = mobiinfer::android_prop_get_int("debug.mobiinfer.kvsnap_max_mb", -1); v >= 1 && v <= 1024) {
+            impl->kvsnap_max_bytes = static_cast<uint64_t>(v) * 1024ULL * 1024ULL;
+            LOGi("debug override: kvsnap_max_mb=%d", v);
         }
         if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.kvsnap_dir"); !prop.empty()) {
             impl->kvsnap_dir_override = prop;
@@ -1259,61 +1209,31 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         env.unset("LLAMA_MOE_OWNERSHIP_GROUP");
         env.unset("LLAMA_MOE_SHARED_PF_DEC_POOL");
     }
-    apply_debug_env_override(env, "debug.mobiinfer.slab_experiment", "LLAMA_MOE_SLAB_EXPERIMENT");
-    apply_debug_env_override(env, "debug.mobiinfer.ownership_group", "LLAMA_MOE_OWNERSHIP_GROUP");
-    apply_debug_env_override(env, "debug.mobiinfer.resize_profile", "LLAMA_MOE_RESIZE_PROFILE");
-    apply_debug_env_override(env, "debug.mobiinfer.baseless_pool", "LLAMA_MOE_BASELESS_POOL");
-    apply_debug_env_override(env, "debug.mobiinfer.baseless_direct", "LLAMA_MOE_BASELESS_DIRECT");
-    apply_debug_env_override(env, "debug.mobiinfer.baseless_prefetch", "LLAMA_MOE_BASELESS_PREFETCH");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_paging", "LLAMA_MOE_CHUNK_PAGING");
-    const bool explicit_shared_pf_prop = !mobiinfer::android_prop_get("debug.mobiinfer.shared_pf_dec_pool").empty();
-    apply_debug_env_override(env, "debug.mobiinfer.shared_pf_dec_pool", "LLAMA_MOE_SHARED_PF_DEC_POOL");
-    if (env_flag_enabled("LLAMA_MOE_SLAB_EXPERIMENT") && !has_cfg_chunk_paging) {
-        if (mobiinfer::android_prop_get("debug.mobiinfer.chunk_paging").empty()) {
-            env.unset("LLAMA_MOE_CHUNK_PAGING");
-        }
+    bool explicit_shared_pf_prop = false;
+    bool explicit_chunk_paging_prop = false;
+    mobiinfer::android_apply_prop_overrides(
+        env, mobiinfer::kMoePreSlabPropOverrides,
+        [&](const char * prop, const char * env_name, const std::string & val) {
+            if (std::strcmp(prop, "debug.mobiinfer.shared_pf_dec_pool") == 0) {
+                explicit_shared_pf_prop = true;
+            } else if (std::strcmp(prop, "debug.mobiinfer.chunk_paging") == 0) {
+                explicit_chunk_paging_prop = true;
+            }
+            log_debug_env_override(prop, env_name, val);
+        });
+    if (env_flag_enabled("LLAMA_MOE_SLAB_EXPERIMENT") && !has_cfg_chunk_paging && !explicit_chunk_paging_prop) {
+        env.unset("LLAMA_MOE_CHUNK_PAGING");
     }
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_slots", "LLAMA_MOE_CHUNK_SLOTS");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_budget_mb", "LLAMA_MOE_CHUNK_BUDGET_MB");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_budget_chunks", "LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_max_maps", "LLAMA_MOE_CHUNK_MAX_MAPS");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_prealloc", "LLAMA_MOE_CHUNK_PREALLOC");
-    apply_debug_env_override(env, "debug.mobiinfer.progressive_boot", "LLAMA_MOE_PROGRESSIVE_BOOT");
-    apply_debug_env_override(env, "debug.mobiinfer.boot_window", "LLAMA_MOE_BOOT_WINDOW");
-    apply_debug_env_override(env, "debug.mobiinfer.boot_step_chunks", "LLAMA_MOE_BOOT_STEP_CHUNKS");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_shrink_low_mb", "LLAMA_MOE_CHUNK_SHRINK_LOW_MB");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_grow_high_mb", "LLAMA_MOE_CHUNK_GROW_HIGH_MB");
-    apply_debug_env_override(env, "debug.mobiinfer.k8_backings", "LLAMA_MOE_K8_BACKINGS");
-    apply_debug_env_override(env, "debug.mobiinfer.moe_evict", "LLAMA_MOE_EVICT");
-    apply_debug_env_override(env, "debug.mobiinfer.pf_probation", "LLAMA_MOE_PF_PROBATION");
-    apply_debug_env_override(env, "debug.mobiinfer.shrunk_pf_cap", "LLAMA_MOE_SHRUNK_PF_CAP");
-    apply_debug_env_override(env, "debug.mobiinfer.chunk_evict_weights", "LLAMA_MOE_CHUNK_EVICT_WEIGHTS");
-    apply_debug_env_override(env, "debug.mobiinfer.shrunk_draft_pmin", "LLAMA_MOE_SHRUNK_DRAFT_PMIN");
-    apply_debug_env_override(env, "debug.mobiinfer.shrunk_draft_nmax", "LLAMA_MOE_SHRUNK_DRAFT_NMAX");
-    apply_debug_env_override(env, "debug.mobiinfer.dflash_causal", "LLAMA_DFLASH_CAUSAL");
+    mobiinfer::android_apply_prop_overrides(
+        env, mobiinfer::kMoeChunkPropOverrides, log_debug_env_override);
     if (has_cfg_spec_io_adaptive) {
         env.set("LLAMA_SPEC_IO_ADAPTIVE", cfg_spec_io_adaptive ? "1" : "0");
     }
     if (cfg_spec_io_adaptive_min >= 0) {
         env.set("LLAMA_SPEC_IO_ADAPTIVE_MIN", std::to_string(cfg_spec_io_adaptive_min));
     }
-    apply_debug_env_override(env, "debug.mobiinfer.spec_adaptive", "LLAMA_SPEC_ADAPTIVE");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_io_adaptive", "LLAMA_SPEC_IO_ADAPTIVE");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_io_adaptive_min", "LLAMA_SPEC_IO_ADAPTIVE_MIN");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_io_adaptive_win_cap", "LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree", "LLAMA_SPEC_DDTREE");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_rows", "LLAMA_SPEC_DDTREE_ROWS");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_temp", "LLAMA_SPEC_DDTREE_TEMP");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_topk", "LLAMA_SPEC_DDTREE_TOPK");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_max_depth", "LLAMA_SPEC_DDTREE_MAX_DEPTH");
-    apply_debug_env_override(env, "debug.mobiinfer.spec_ddtree_min_prob", "LLAMA_SPEC_DDTREE_MIN_PROB");
-    apply_debug_env_override(env, "debug.mobiinfer.dflash_fused_inject", "LLAMA_DFLASH_FUSED_INJECT");
-    apply_debug_env_override(env, "debug.mobiinfer.dflash_defer_process", "LLAMA_DFLASH_DEFER_PROCESS");
-    apply_debug_env_override(env, "debug.mobiinfer.q4_dflash_sync_scope", "LLAMA_Q4_DFLASH_SYNC_SCOPE");
-    apply_debug_env_override(env, "debug.mobiinfer.moe_spec_demote", "LLAMA_MOE_SPEC_DEMOTE");
-    apply_debug_env_override(env, "debug.mobiinfer.graph_cache_size", "LLAMA_GRAPH_CACHE_SIZE");
-    apply_debug_env_override(env, "debug.mobiinfer.pin_non_prime", "LLAMA_MOE_PIN_NON_PRIME");
-    apply_debug_env_override(env, "debug.mobiinfer.io_nice", "LLAMA_MOE_IO_NICE");
+    mobiinfer::android_apply_prop_overrides(
+        env, mobiinfer::kMoeSpecAndRuntimePropOverrides, log_debug_env_override);
     const bool baseless_pool_on = env_flag_enabled("LLAMA_MOE_BASELESS_POOL");
     bool chunk_paging_on = env_flag_enabled("LLAMA_MOE_CHUNK_PAGING");
 
@@ -1517,14 +1437,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     probe.kv_q8_0 = (resolved_kv_k == GGML_TYPE_Q8_0 && resolved_kv_v == GGML_TYPE_Q8_0);
     // Unified paged KV policy (respects runtime.json, env, low_vmem, and >32K safety gate).
-    const KvPagedPolicy kv_paged_policy = moe_resolve_kv_paged_policy(
-            probe.context_size, has_cfg_kv_paged, cfg_kv_paged,
-            cfg_kv_page_size, cfg_kv_paged_init_pages,
-            std::getenv("LLAMA_KV_PAGED"),
-            std::getenv("LLAMA_KV_PAGED_BLOCK_SIZE"),
-            std::getenv("LLAMA_KV_PAGED_INIT_PAGES"),
-            low_vmem,
-            memory_budget_mb);
+    const KvPagedPolicy kv_paged_policy = mobiinfer::resolve_runtime_kv_paged_policy(
+            probe.context_size, cfg_kv_paged_opt, low_vmem, memory_budget_mb);
     if (probe.context_size > 32768 && !low_vmem) {
         if (resolved_kv_k != GGML_TYPE_Q8_0 || resolved_kv_v != GGML_TYPE_Q8_0) {
             LOGw("MoE runtime: forcing Q8_0 KV cache for ultra-long context (%d)", probe.context_size);
@@ -1737,10 +1651,9 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     p.fit_params = false;
     p.warmup = false;
     p.ctx_shift = false;
-    uint32_t cpu_poll = 0;
-    if (const std::string prop = mobiinfer::android_prop_get("debug.mobiinfer.cpu_poll"); !prop.empty()) {
-        cpu_poll = (uint32_t) std::max(0L, std::min(100L, std::strtol(prop.c_str(), nullptr, 10)));
-    }
+    const int parsed_cpu_poll = mobiinfer::android_prop_get_int(
+            "debug.mobiinfer.cpu_poll", 0, /*allow_zero=*/true);
+    const uint32_t cpu_poll = static_cast<uint32_t>(std::clamp(parsed_cpu_poll, 0, 100));
     p.cpuparams.n_threads = p.cpuparams_batch.n_threads = 4;
     p.cpuparams.poll = p.cpuparams_batch.poll = cpu_poll;
 #ifdef __ANDROID__
@@ -2091,8 +2004,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     const std::string resolved_layer_windows = layer_windows.resolve(
             qwen4_q2k_16g, benchmark_cache_slots, config_had_prefetch,
             impl->cache_slots, prefetch, n_htp, allow_default_lw);
-    env.track("LLAMA_MOE_LAYER_WINDOWS");
-    if (mobiinfer::apply_layer_windows(resolved_layer_windows, chunk_paging_on)) {
+    if (mobiinfer::apply_layer_windows(env, resolved_layer_windows, chunk_paging_on)) {
         LOGi("MoE runtime: layer windows: %s (cache=%d prefetch=%d n_htp=%d)",
              impl->custom_layer_windows ? "custom" : "qwen4-16g-nonuniform",
              impl->cache_slots, prefetch, n_htp);
@@ -2197,9 +2109,8 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     } else {
         env.unset("LLAMA_MOE_PREFILL_PREFETCH_TOPK");
     }
-    env.track("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
     if (config_had_prefill_prefetch_all_rows) {
-        mobiinfer::apply_prefetch_all_rows(cfg_prefill_prefetch_all_rows);
+        mobiinfer::apply_prefetch_all_rows(env, cfg_prefill_prefetch_all_rows);
     } else {
         env.unset("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
     }
@@ -2308,8 +2219,7 @@ bool MoeRuntime::Impl::apply_vision_memory_budget(
         refresh = 0;
         env_guard.set("LLAMA_MOE_PREFETCH_REFRESH", "0");
     }
-    env_guard.track("LLAMA_MOE_LAYER_WINDOWS");
-    mobiinfer::reset_vision_layer_windows(custom_layer_windows);
+    mobiinfer::reset_vision_layer_windows(env_guard, custom_layer_windows);
     return true;
 }
 
@@ -2448,6 +2358,7 @@ bool MoeRuntime::start() {
         oss << ")";
         impl->last_error = oss.str();
         LOGe("MoE runtime: %s", impl->last_error.c_str());
+        impl->env_guard.restore();
         return false;
     }
     impl->vision_loaded = !impl->params.mmproj.path.empty();
@@ -2476,6 +2387,28 @@ bool MoeRuntime::start() {
              window.window_bytes / 1024.0 / 1024.0, window.full_bytes / 1024.0 / 1024.0,
              window.pool_bytes / 1024.0 / 1024.0, (unsigned long long) window.generation,
              (long long) ready_ms);
+    }
+    {
+        mobiinfer::AndroidEffectiveConfigSummary summary{};
+        summary.runtime_mode  = "moe";
+        summary.backend       = "hexagon";
+        summary.budget_mb     = impl->memory_budget_mb;
+        summary.context_size  = impl->params.n_ctx;
+        summary.kv_type_k     = ggml_type_name(impl->params.cache_type_k);
+        summary.kv_type_v     = ggml_type_name(impl->params.cache_type_v);
+        summary.kv_paged      = impl->kv_paged_active;
+        summary.kv_page_size  = impl->params.kv_page_size;
+        summary.kv_init_pages = impl->params.kv_paged_init_pages;
+        summary.kv_streaming  = impl->kv_streaming_upfront;
+        summary.thinking      = impl->thinking.load(std::memory_order_acquire);
+        summary.elastic       = impl->elastic_active;
+        summary.chunk_paging  = impl->chunk_paging_active;
+        summary.cache_slots   = impl->cache_slots;
+        summary.prefetch      = impl->prefetch;
+        summary.ubatch        = impl->params.n_ubatch;
+        summary.draft_n_max   = impl->dspark ? impl->params.speculative.draft.n_max : 0;
+        summary.guarded_envs  = impl->env_guard.size();
+        LOGi("%s", mobiinfer::format_android_effective_config(summary).c_str());
     }
     impl->worker = std::thread([this] {
 #ifdef __ANDROID__
