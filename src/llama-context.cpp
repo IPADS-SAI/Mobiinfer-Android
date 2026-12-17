@@ -30,7 +30,9 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 
 #if defined(__aarch64__)
@@ -5315,6 +5317,29 @@ private:
     std::vector<read_info> rinfos;
 };
 
+static inline bool tensor_supports_direct_host_io(const ggml_tensor * tensor) {
+    return tensor != nullptr &&
+           tensor->buffer != nullptr &&
+           tensor->data != nullptr &&
+           ggml_backend_buffer_is_host_addressable(tensor->buffer) &&
+           ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+static size_t state_io_thread_count(size_t n_slices, size_t total_bytes) {
+    if (n_slices <= 1u || total_bytes < 4u * 1024u * 1024u) {
+        return 1u;
+    }
+    if (const char * env = std::getenv("LLAMA_STATE_IO_THREADS"); env && *env) {
+        const long v = std::strtol(env, nullptr, 10);
+        if (v >= 1) {
+            return std::min<size_t>(n_slices, (size_t) std::min<long>(v, 16));
+        }
+    }
+    const size_t hw = (size_t) std::max(1u, std::thread::hardware_concurrency());
+    const size_t cap = (hw >= 6u) ? std::min<size_t>(hw - 2u, 6u) : hw;
+    return std::min<size_t>({ n_slices, cap, 6u });
+}
+
 class llama_io_write_file : public llama_io_write_i {
 public:
     llama_io_write_file(llama_file * f) : file(f) {}
@@ -5328,8 +5353,9 @@ public:
         if (size == 0) {
             return;
         }
-        // Fast zero-copy path for host-backed tensors (CPU / HTP-HOST): write directly without extra heap copy.
-        if (tensor->buffer != nullptr && ggml_backend_buffer_is_host(tensor->buffer) && tensor->data != nullptr) {
+        // Fast zero-copy path for host-addressable non-weight tensors (CPU / Hexagon rpcmem / Metal shared).
+        // Callers synchronize backends before state serialization so tensor->data is coherent.
+        if (tensor_supports_direct_host_io(tensor)) {
             write((const uint8_t *) tensor->data + offset, size);
             return;
         }
@@ -5361,30 +5387,89 @@ private:
 class llama_io_read_file : public llama_io_read_i {
 public:
     explicit llama_io_read_file(llama_file * f) : file(f) {
-        const size_t pos = file->tell();
-        if (pos > file->size()) {
+        cursor = file->tell();
+        if (cursor > file->size()) {
             throw std::runtime_error("state data starts past end of file");
         }
-        remaining = file->size() - pos;
+        remaining = file->size() - cursor;
+        use_pread = file->pread_supported() && !file->has_direct_io();
+        if (use_pread) {
+            file->advise_sequential();
+        }
     }
 
     void read(void * dst, size_t size) override {
+        if (size == 0) {
+            return;
+        }
         // Tensor reads require exact lengths, even when the file backend permits a short read.
         if (size > remaining) {
             throw std::runtime_error("unexpected end of state file");
         }
-        file->read_raw(dst, size);
-        remaining -= size;
-        size_read += size;
+        if (!use_pread) {
+            file->read_raw(dst, size);
+            cursor    += size;
+            remaining -= size;
+            size_read += size;
+            return;
+        }
+
+        uint8_t * out = reinterpret_cast<uint8_t *>(dst);
+        while (size > 0) {
+            if (cursor >= meta_off && cursor < meta_off + meta_len) {
+                const size_t avail = std::min(size, (meta_off + meta_len) - cursor);
+                std::memcpy(out, meta_buf.data() + (cursor - meta_off), avail);
+                out       += avail;
+                cursor    += avail;
+                remaining -= avail;
+                size_read += avail;
+                size      -= avail;
+                continue;
+            }
+            constexpr size_t kDirectThreshold = 32u * 1024u;
+            if (size >= kDirectThreshold) {
+                if (!file->pread_raw(out, size, cursor)) {
+                    throw std::runtime_error("unexpected end of state file");
+                }
+                cursor    += size;
+                remaining -= size;
+                size_read += size;
+                size       = 0;
+                break;
+            }
+            const size_t want = std::min(remaining, std::max(size, meta_window));
+            meta_buf.resize(want);
+            if (!file->pread_raw(meta_buf.data(), want, cursor)) {
+                throw std::runtime_error("unexpected end of state file");
+            }
+            meta_off    = cursor;
+            meta_len    = want;
+            meta_window = std::min<size_t>(meta_window * 2u, 64u * 1024u);
+        }
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         if (size == 0) {
             return;
         }
-        // Fast zero-copy path for host-backed tensors (CPU / HTP-HOST): read directly without extra heap copy.
-        if (tensor->buffer != nullptr && ggml_backend_buffer_is_host(tensor->buffer) && tensor->data != nullptr) {
-            read((uint8_t *) tensor->data + offset, size);
+        if (size > remaining) {
+            throw std::runtime_error("unexpected end of state file");
+        }
+        // Fast zero-copy path for host-addressable non-weight tensors (CPU / Hexagon rpcmem / Metal shared).
+        if (tensor_supports_direct_host_io(tensor)) {
+            constexpr size_t kMinDeferBytes = 64u * 1024u;
+            if (use_pread && size >= kMinDeferBytes) {
+                pending_reads.push_back({ cursor, reinterpret_cast<uint8_t *>(tensor->data) + offset, size });
+                pending_bytes += size;
+                cursor        += size;
+                remaining     -= size;
+                size_read     += size;
+                // Keep inter-tensor metadata probes compact (1 page) instead of reading ahead 64 KiB.
+                meta_len       = 0;
+                meta_window    = 4096u;
+                return;
+            }
+            read(reinterpret_cast<uint8_t *>(tensor->data) + offset, size);
             return;
         }
         // Bounded chunk streaming (<= 4 MiB) to avoid large transient heap spikes on restore.
@@ -5402,15 +5487,91 @@ public:
         }
     }
 
+    void flush() override {
+        if (pending_reads.empty()) {
+            return;
+        }
+        constexpr size_t kSliceBytes = 2u * 1024u * 1024u;
+        std::vector<pending_read> slices;
+        slices.reserve(pending_reads.size() + pending_bytes / kSliceBytes + 1u);
+        for (const auto & pr : pending_reads) {
+            size_t off = 0;
+            while (off < pr.size) {
+                const size_t cur = std::min(kSliceBytes, pr.size - off);
+                slices.push_back({ pr.file_off + off, pr.dst + off, cur });
+                off += cur;
+            }
+        }
+        const size_t n_threads = state_io_thread_count(slices.size(), pending_bytes);
+        pending_reads.clear();
+        pending_bytes = 0;
+
+        std::atomic<size_t> next_idx{ 0 };
+        std::atomic<bool>   failed{ false };
+        auto worker = [&]() {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (i >= slices.size()) {
+                    break;
+                }
+                const auto & s = slices[i];
+                if (!file->pread_raw(s.dst, s.size, s.file_off)) {
+                    failed.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        };
+
+        if (n_threads <= 1u) {
+            worker();
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1u);
+            for (size_t t = 1u; t < n_threads; ++t) {
+                workers.emplace_back(worker);
+            }
+            worker();
+            for (auto & th : workers) {
+                th.join();
+            }
+        }
+
+        if (failed.load(std::memory_order_acquire)) {
+            throw std::runtime_error("parallel pread failed while restoring state tensors");
+        }
+    }
+
+    void finish() {
+        flush();
+        if (use_pread) {
+            file->seek(cursor, SEEK_SET);
+        }
+    }
+
     size_t n_bytes() override {
         return size_read;
     }
 
 private:
+    struct pending_read {
+        size_t    file_off;
+        uint8_t * dst;
+        size_t    size;
+    };
+
     llama_file * file;
-    size_t remaining;
-    size_t size_read = 0;
-    std::vector<uint8_t> temp_buffer;
+    size_t cursor      = 0;
+    size_t remaining   = 0;
+    size_t size_read   = 0;
+    bool   use_pread   = false;
+
+    std::vector<uint8_t>      meta_buf;
+    size_t                    meta_off    = 0;
+    size_t                    meta_len    = 0;
+    size_t                    meta_window = 4096u;
+    std::vector<pending_read> pending_reads;
+    size_t                    pending_bytes = 0;
+    std::vector<uint8_t>      temp_buffer;
 };
 
 class llama_io_write_device : public llama_io_write_i {
@@ -5766,10 +5927,19 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 
     // restore the context state
     {
+        synchronize();
         const size_t n_state_size_cur = file.size() - file.tell();
 
-        llama_io_read_file io( &file);
+        llama_io_read_file io(&file);
         const size_t n_read = state_read_data(io);
+        try {
+            io.finish();
+        } catch (...) {
+            if (memory) {
+                memory->clear(true);
+            }
+            throw;
+        }
 
         if (n_read != n_state_size_cur) {
             LLAMA_LOG_ERROR("%s: did not read all of the session file data! size %zu, got %zu\n", __func__, n_state_size_cur, n_read);
@@ -5781,7 +5951,8 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    llama_file file(filepath, "wb");
+    synchronize();
+    llama_file file(filepath, "wb", /*use_direct_io=*/ false, /*buffer_size=*/ 2u * 1024u * 1024u);
 
     file.write_u32(LLAMA_SESSION_MAGIC);
     file.write_u32(LLAMA_SESSION_VERSION);
@@ -5793,6 +5964,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     // save the context state using stream saving
     llama_io_write_file io(&file);
     state_write_data(io);
+    file.flush();
 
     return true;
 }
@@ -5832,12 +6004,25 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 
     // restore the context state
     {
+        synchronize();
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
         const size_t nread = state_seq_read_data(io, seq_id, flags);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
+        }
+        try {
+            io.finish();
+        } catch (...) {
+            if (memory) {
+                if (seq_id < 0) {
+                    memory->clear(true);
+                } else {
+                    memory->seq_rm(seq_id, -1, -1);
+                }
+            }
+            throw;
         }
         GGML_ASSERT(nread <= state_size);
         const size_t expected_toks = n_token_count_out ? *n_token_count_out : 0;
@@ -5846,16 +6031,35 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
         }
     }
 
-    return file.tell();
+    const size_t pos_end = file.tell();
+#if defined(__ANDROID__)
+    constexpr bool k_drop_cache_default = true;
+#else
+    constexpr bool k_drop_cache_default = false;
+#endif
+    bool drop_cache = k_drop_cache_default;
+    if (const char * env = std::getenv("LLAMA_STATE_IO_DROP_CACHE"); env && *env) {
+        drop_cache = (std::strcmp(env, "0") != 0);
+    }
+    if (drop_cache && file.size() >= 32u * 1024u * 1024u) {
+        file.advise_dontneed();
+    }
+
+    return pos_end;
 }
 
-size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags, size_t prealloc_bytes) {
     const std::string tmp_path = std::string(filepath) + ".tmp";
     size_t res = 0;
 
+    synchronize();
+
     try {
         {
-            llama_file file(tmp_path.c_str(), "wb");
+            llama_file file(tmp_path.c_str(), "wb", /*use_direct_io=*/ false, /*buffer_size=*/ 2u * 1024u * 1024u);
+            if (prealloc_bytes > 0) {
+                file.preallocate(prealloc_bytes);
+            }
 
             file.write_u32(LLAMA_STATE_SEQ_MAGIC);
             file.write_u32(LLAMA_STATE_SEQ_VERSION);
@@ -5869,6 +6073,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
             // save the context state using stream saving
             llama_io_write_file io(&file);
             state_seq_write_data(io, seq_id, flags);
+            file.flush();
 
             res = file.tell();
             GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());

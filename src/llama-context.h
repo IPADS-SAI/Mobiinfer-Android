@@ -305,7 +305,8 @@ struct llama_context {
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count,
- llama_state_seq_flags   flags = 0);
+ llama_state_seq_flags   flags = 0,
+                size_t   prealloc_bytes = 0);
 
     //
     // perf
