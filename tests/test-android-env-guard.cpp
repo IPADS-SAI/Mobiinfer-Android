@@ -899,7 +899,42 @@ static void test_sampling_temperature_policy_and_runtime_override() {
         const auto bad = mobiinfer::load_runtime_sampling_override(tmp_dir.string(), &err);
         CHECK(!err.empty() && !bad.has_temp && !bad.has_seed,
               "malformed runtime.json returns empty override and error string");
+        {
+            std::ofstream ofs(tmp_dir / "runtime.json", std::ios::binary);
+            std::string oversized(mobiinfer::kMaxSamplingRuntimeJsonBytes + 32, ' ');
+            ofs.write(oversized.data(), static_cast<std::streamsize>(oversized.size()));
+        }
+        const auto huge = mobiinfer::load_runtime_sampling_override(tmp_dir.string(), &err);
+        CHECK(!err.empty() && !huge.has_temp && !huge.has_seed,
+              "oversized runtime.json rejected by 256 KiB streaming cap");
         std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    // 8. Neutral OpenAI Local API server baseline never pins top_k=1 or repeat_penalty=1.1.
+    {
+        const mobiinfer::RuntimeSamplingOverride none{};
+        const auto base_greedy = mobiinfer::resolve_server_baseline_sampling(0.0f, none);
+        CHECK(base_greedy.temp == 0.0f, "server baseline keeps temp=0.0 when UI is 0.0");
+        CHECK(base_greedy.top_k == 40, "server baseline never stamps top_k=1 onto OpenAI clients");
+        CHECK(std::fabs(base_greedy.top_p - 0.95f) < 1e-6f, "server baseline keeps top_p=0.95");
+        CHECK(std::fabs(base_greedy.penalty_repeat - 1.0f) < 1e-6f,
+              "server baseline keeps repeat_penalty=1.0 so external temp=0 hits fast_greedy");
+        CHECK(base_greedy.seed == mobiinfer::kSamplingRandomSeed,
+              "server baseline uses random seed when runtime.json omits seed");
+
+        const auto base_default = mobiinfer::resolve_server_baseline_sampling(0.6f, none);
+        CHECK(std::fabs(base_default.temp - 0.6f) < 1e-6f, "server baseline keeps temp=0.6 when UI is 0.6");
+        CHECK(base_default.top_k == 40 && std::fabs(base_default.penalty_repeat - 1.0f) < 1e-6f,
+              "server baseline keeps top_k=40 and neutral repeat_penalty=1.0");
+        CHECK(base_default.seed == mobiinfer::kSamplingRandomSeed,
+              "server baseline keeps random seed for default 0.6");
+
+        const auto rt = mobiinfer::parse_runtime_sampling_override(
+            nlohmann::json::parse(R"({"temperature": 0.0, "seed": 42})"));
+        const auto base_rt = mobiinfer::resolve_server_baseline_sampling(0.6f, rt);
+        CHECK(base_rt.temp == 0.0f && base_rt.top_k == 40 &&
+                  std::fabs(base_rt.penalty_repeat - 1.0f) < 1e-6f && base_rt.seed == 42u,
+              "server baseline honors explicit runtime.json temp/seed while remaining OpenAI-neutral");
     }
 }
 

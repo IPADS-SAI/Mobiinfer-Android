@@ -676,6 +676,21 @@ struct MoeRuntime::Impl {
             COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_REPEAT;
     }
 
+    // Keep server_context's shared baseline OpenAI-neutral so external Local API
+    // requests can freely select greedy (temp=0 -> fast_greedy) or stochastic
+    // (temp>0 -> top_k=40) without inheriting in-app top_k=1 or repeat_penalty=1.1.
+    void apply_server_baseline_sampling(common_params_sampling & out) const {
+        const auto base = mobiinfer::resolve_server_baseline_sampling(
+            sampling_temp.load(std::memory_order_acquire),
+            runtime_sampling_override);
+        out.temp           = base.temp;
+        out.top_k          = base.top_k;
+        out.top_p          = base.top_p;
+        out.penalty_repeat = base.penalty_repeat;
+        out.seed           = base.seed;
+        out.user_sampling_config |= COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
+    }
+
     bool apply_vision_memory_budget(const char * reason,
                                     bool require_known_mmproj_bytes,
                                     MoeMemoryProbe & out_probe,
@@ -1700,7 +1715,7 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     if (eff_min_tokens > 0) p.image_min_tokens = eff_min_tokens;
     p.image_max_tokens = eff_max_tokens;
     p.enable_reasoning = impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
-    impl->apply_effective_sampling(p.sampling);
+    impl->apply_server_baseline_sampling(p.sampling);
     p.sampling.no_perf = false;
 
     if (impl->dspark) {
@@ -2313,7 +2328,7 @@ bool MoeRuntime::start() {
             : steady_clock::time_point{};
         impl->params.enable_reasoning =
             impl->thinking.load(std::memory_order_acquire) ? -1 : 0;
-        impl->apply_effective_sampling(impl->params.sampling);
+        impl->apply_server_baseline_sampling(impl->params.sampling);
         const bool ok = impl->server->load_model(impl->params, mmproj_retry_until);
         if (ok && has_mmproj) {
             impl->vision_htp = impl->params.mmproj_use_gpu;

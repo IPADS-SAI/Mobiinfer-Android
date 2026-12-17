@@ -386,18 +386,39 @@ inline RuntimeSamplingOverride parse_runtime_sampling_override(const nlohmann::j
     return out;
 }
 
+inline constexpr size_t kMaxSamplingRuntimeJsonBytes = 256u * 1024u;
+
 inline RuntimeSamplingOverride load_runtime_sampling_override(
         const std::string & model_dir,
         std::string * out_error = nullptr) {
+    if (out_error) {
+        out_error->clear();
+    }
     if (model_dir.empty()) {
         return {};
     }
-    std::ifstream ifs(model_dir + "/runtime.json");
+    std::ifstream ifs(model_dir + "/runtime.json", std::ios::binary);
     if (!ifs) {
         return {};
     }
+    std::string content;
+    content.reserve(4096);
+    char buf[4096];
+    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+        const auto got = static_cast<size_t>(ifs.gcount());
+        if (content.size() + got > kMaxSamplingRuntimeJsonBytes) {
+            if (out_error) {
+                *out_error = "runtime.json exceeds 256 KiB size cap";
+            }
+            return {};
+        }
+        content.append(buf, got);
+        if (!ifs) {
+            break;
+        }
+    }
     try {
-        return parse_runtime_sampling_override(nlohmann::json::parse(ifs));
+        return parse_runtime_sampling_override(nlohmann::json::parse(content));
     } catch (const std::exception & e) {
         if (out_error) {
             *out_error = e.what();
@@ -445,6 +466,25 @@ inline EffectiveSamplingParams resolve_effective_sampling(
         out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingRandomSeed;
         out.greedy         = false;
     }
+    return out;
+}
+
+// Neutral OpenAI-safe baseline for server_context's shared `params.sampling`.
+// Never stamps in-app greedy `top_k = 1` (which would force greedy decoding
+// even when an external Local API client explicitly sends `temperature > 0`)
+// and never stamps `penalty_repeat = 1.1` (which would disable `fast_greedy`
+// when an external client explicitly sends `temperature = 0`).
+inline EffectiveSamplingParams resolve_server_baseline_sampling(
+        float ui_temp,
+        const RuntimeSamplingOverride & rt_override) {
+    const auto eff = resolve_effective_sampling(ui_temp, rt_override);
+    EffectiveSamplingParams out{};
+    out.temp           = eff.temp;
+    out.top_k          = kSamplingInteractiveTopK;
+    out.top_p          = kSamplingInteractiveTopP;
+    out.penalty_repeat = 1.0f;
+    out.seed           = rt_override.has_seed ? rt_override.seed : kSamplingRandomSeed;
+    out.greedy         = eff.greedy;
     return out;
 }
 
