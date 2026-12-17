@@ -712,6 +712,10 @@ target_include_directories(test-moe-profile-plan PRIVATE
 target_compile_features(test-moe-profile-plan PRIVATE cxx_std_17)
 llama_test(test-moe-profile-plan)
 set_tests_properties(test-moe-profile-plan PROPERTIES TIMEOUT 30)
+if (Python3_Interpreter_FOUND)
+    set_property(TEST test-moe-profile-generator APPEND PROPERTY
+        ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_PLAN_BIN=$<TARGET_FILE:test-moe-profile-plan>")
+endif()
 
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)

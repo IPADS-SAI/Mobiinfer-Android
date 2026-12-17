@@ -7,6 +7,8 @@
 
 namespace mobiinfer {
 
+inline constexpr size_t kMaxMoeProfileBytes = 64 * 1024;
+
 // Kotlin provides the verified package and hardware identity. Only the native
 // loader knows the selected draft, actual HTP topology and clamped context.
 inline MoeProfileResult match_moe_load(const nlohmann::json & request, const nlohmann::json & config,
@@ -14,7 +16,10 @@ inline MoeProfileResult match_moe_load(const nlohmann::json & request, const nlo
                                        const std::string & directory, const std::string & draft_path) {
     const auto skip = [](const char * reason) { return MoeProfileResult{false, {}, reason, {}}; };
     if (!request.is_object()) return skip("invalid profile request");
-    if (!request.contains("document") && (!config.is_object() || !config.contains("moe_profile"))) return {};
+    const bool has_doc = request.contains("document");
+    const bool has_doc_text = request.contains("document_text");
+    if (has_doc && has_doc_text) return skip("ambiguous profile document");
+    if (!has_doc && !has_doc_text && (!config.is_object() || !config.contains("moe_profile"))) return {};
     if (!request.contains("target") || !request.at("target").is_object() ||
         !request.contains("draft_file") || !request.at("draft_file").is_string()) {
         return skip("missing verified package identity");
@@ -28,7 +33,19 @@ inline MoeProfileResult match_moe_load(const nlohmann::json & request, const nlo
     target.update({{"backend", "hexagon"}, {"htp_sessions", sessions}, {"runtime_compat", "moe-v1"},
                    {"mode", vision ? "vision" : "text"}, {"context_size", probe.context_size},
                    {"budget_mb", probe.budget_mb}});
-    return parse_moe_profile(request.contains("document") ? request.at("document") : config, target);
+    if (has_doc) {
+        return parse_moe_profile(request.at("document"), target);
+    }
+    if (has_doc_text) {
+        const auto & raw_node = request.at("document_text");
+        if (!raw_node.is_string()) return skip("invalid moe_profile document");
+        const auto & raw = raw_node.get_ref<const std::string &>();
+        if (raw.empty() || raw.size() > kMaxMoeProfileBytes) return skip("invalid moe_profile document");
+        const auto parsed = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
+        if (parsed.is_discarded()) return skip("invalid moe_profile document");
+        return parse_moe_profile(parsed, target);
+    }
+    return parse_moe_profile(config, target);
 }
 
 // Both explicit settings and optional profiles go through the same final

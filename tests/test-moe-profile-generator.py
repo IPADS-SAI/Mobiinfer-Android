@@ -348,6 +348,80 @@ class MoeProfileGeneratorTest(unittest.TestCase):
             self.assertNotEqual(proc_diff.returncode, 0)
             self.assertIn("match mismatch: budget_mb", proc_diff.stderr)
 
+    def test_android_envelope_cross_validation(self) -> None:
+        plan_bin = os.environ.get("LLAMA_TEST_MOE_PROFILE_PLAN_BIN")
+        if not plan_bin:
+            self.skipTest("LLAMA_TEST_MOE_PROFILE_PLAN_BIN not set")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            self._make_sample_bundle(bundle)
+            out = root / "profile.json"
+            args = [
+                "--bundle-dir", str(bundle),
+                "--profile-id", "android-qwen4-16g-contract",
+                "--device", "test-phone",
+                "--soc", "sm8850",
+                "--ram-tier-gib", "16",
+                "--model-id", "qwen4-35b-a3b-q2k",
+                "--quant", "Q2_K",
+                "--runtime-compat", "moe-v1",
+                "--mode", "text",
+                "--htp-sessions", "1",
+                "--context-size", "4096",
+                "--budget-mb", "10200",
+                "--prefetch", "4",
+                "--cache-slots", "156",
+                "--io-threads", "4",
+                "--draft-n-max", "3",
+                "--spec-io-adaptive", "false",
+                "-o", str(out),
+            ]
+            self.assertEqual(gp.main(args), 0)
+            doc = json.loads(out.read_text(encoding="utf-8"))
+            match_fields = doc["moe_profile"]["match"]
+            kotlin_target = {
+                "device": match_fields["device"],
+                "soc": match_fields["soc"],
+                "ram_tier_gib": match_fields["ram_tier_gib"],
+                "model_id": match_fields["model_id"],
+                "quant": match_fields["quant"],
+                "package_revision": match_fields["package_revision"],
+            }
+
+            # 1. Canonical MoeProfile.kt envelope ("document" parsed JSON object) MUST pass match_moe_load + resolve_moe_profile.
+            req_doc = root / "request_document.json"
+            req_doc.write_text(
+                json.dumps({"target": kotlin_target, "draft_file": "draft.gguf", "document": doc}),
+                encoding="utf-8",
+            )
+            proc = subprocess.run([plan_bin, "--verify-envelope", str(req_doc)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn(
+                "verify-envelope: OK profile_id=android-qwen4-16g-contract cache=156 prefetch=4 io_threads=4 draft_n_max=3",
+                proc.stdout,
+            )
+
+            # 2. Backward-compatible "document_text" envelope MUST also pass.
+            req_text = root / "request_document_text.json"
+            req_text.write_text(
+                json.dumps({"target": kotlin_target, "draft_file": "draft.gguf", "document_text": out.read_text(encoding="utf-8")}),
+                encoding="utf-8",
+            )
+            proc_text = subprocess.run([plan_bin, "--verify-envelope", str(req_text)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc_text.returncode, 0, msg=f"stdout={proc_text.stdout}\nstderr={proc_text.stderr}")
+
+            # 3. Ambiguous envelope ("document" + "document_text") MUST be rejected.
+            req_ambig = root / "request_ambig.json"
+            req_ambig.write_text(
+                json.dumps({"target": kotlin_target, "draft_file": "draft.gguf", "document": doc, "document_text": out.read_text(encoding="utf-8")}),
+                encoding="utf-8",
+            )
+            proc_ambig = subprocess.run([plan_bin, "--verify-envelope", str(req_ambig)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(proc_ambig.returncode, 0)
+            self.assertIn("ambiguous profile document", proc_ambig.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,8 @@
 #include "src/llama-moe-lookahead-config.h"
 
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <utility>
@@ -257,9 +259,79 @@ int test_config_and_lookahead_helpers() {
     return 0;
 }
 
+int verify_envelope_cli(const char * request_path, const char * runtime_path) {
+    using namespace mobiinfer;
+    using nlohmann::json;
+
+    std::ifstream rf(request_path, std::ios::binary);
+    if (!rf) {
+        std::fprintf(stderr, "verify-envelope: cannot open %s\n", request_path);
+        return 2;
+    }
+    const json request = json::parse(rf, nullptr, /*allow_exceptions=*/false);
+    if (request.is_discarded()) {
+        std::fprintf(stderr, "verify-envelope: invalid request JSON\n");
+        return 2;
+    }
+    json config = json::object();
+    if (runtime_path && *runtime_path) {
+        std::ifstream cf(runtime_path, std::ios::binary);
+        if (!cf) {
+            std::fprintf(stderr, "verify-envelope: cannot open %s\n", runtime_path);
+            return 2;
+        }
+        config = json::parse(cf, nullptr, /*allow_exceptions=*/false);
+        if (config.is_discarded()) {
+            std::fprintf(stderr, "verify-envelope: invalid runtime.json\n");
+            return 2;
+        }
+    }
+
+    MoeMemoryProbe probe;
+    probe.phys_ram_bytes = 16LL << 30;
+    set_test_layout(probe, {{40, 264241152}});
+    probe.dense_bytes = 13089000096;
+    probe.draft_bytes = 233599104;
+    probe.draft_n_max = 5;
+    probe.n_attention_layers = 10;
+    probe.is_qwen4 = true;
+    probe.budget_mb = 10200;
+    probe.context_size = 4096;
+
+    const std::string draft_name =
+        (request.is_object() && request.contains("draft_file") && request.at("draft_file").is_string())
+            ? request.at("draft_file").get<std::string>()
+            : std::string();
+    const std::string draft_path = draft_name.empty() ? std::string() : ("/models/" + draft_name);
+
+    const auto matched = match_moe_load(request, config, probe, 1, false, "/models", draft_path);
+    if (!matched.matched) {
+        std::fprintf(stderr, "verify-envelope: REJECT reason=%s\n", matched.reason.c_str());
+        return 1;
+    }
+    MoeProfilePlanInput input;
+    input.draft_supported = !draft_path.empty();
+    const auto resolved = resolve_moe_profile(probe, matched, input);
+    if (!resolved.profile.matched) {
+        std::fprintf(stderr, "verify-envelope: RESOLVE_REJECT reason=%s\n", resolved.profile.reason.c_str());
+        return 1;
+    }
+    std::printf("verify-envelope: OK profile_id=%s cache=%d prefetch=%d io_threads=%d draft_n_max=%d\n",
+                resolved.profile.profile_id.c_str(),
+                resolved.plan.cache_slots,
+                resolved.plan.prefetch,
+                resolved.io_threads,
+                resolved.probe.draft_n_max);
+    return 0;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--verify-envelope") == 0) {
+        return verify_envelope_cli(argv[2], argc >= 4 ? argv[3] : nullptr);
+    }
+
     using namespace mobiinfer;
     using nlohmann::json;
 
@@ -280,6 +352,50 @@ int main() {
     };
     const auto result = load(request, 1, false, "/models/draft.gguf");
     CHECK(result.matched && result.settings.prefetch == 0 && result.settings.spec_io_adaptive == false);
+    // Backward-compatible "document_text" envelope parsing + strict rejection tests.
+    {
+        const json text_req = {
+            {"target", identity},
+            {"draft_file", "draft.gguf"},
+            {"document_text", doc.dump()},
+        };
+        const auto text_res = load(text_req, 1, false, "/models/draft.gguf");
+        CHECK(text_res.matched && text_res.profile_id == "example" && text_res.settings.prefetch == 0);
+
+        // Both "document" and "document_text" is rejected as ambiguous.
+        const json ambig_req = {
+            {"target", identity},
+            {"draft_file", "draft.gguf"},
+            {"document", doc},
+            {"document_text", doc.dump()},
+        };
+        const auto ambig_res = load(ambig_req, 1, false, "/models/draft.gguf");
+        CHECK(!ambig_res.matched && ambig_res.reason == "ambiguous profile document");
+
+        // Malformed, oversized (> 64 KiB), or float-for-int in document_text are rejected.
+        const json bad_json_req = {
+            {"target", identity},
+            {"draft_file", "draft.gguf"},
+            {"document_text", "{not json"},
+        };
+        CHECK(!load(bad_json_req, 1, false, "/models/draft.gguf").matched);
+
+        const json huge_req = {
+            {"target", identity},
+            {"draft_file", "draft.gguf"},
+            {"document_text", std::string(kMaxMoeProfileBytes + 1, ' ')},
+        };
+        CHECK(!load(huge_req, 1, false, "/models/draft.gguf").matched);
+
+        const json float_int_req = {
+            {"target", identity},
+            {"draft_file", "draft.gguf"},
+            {"document_text",
+             std::string("{\"moe_profile\":{\"version\":1.0,\"profile_id\":\"p\",\"match\":") +
+             target.dump() + ",\"settings\":{\"prefetch\":0}}}"},
+        };
+        CHECK(!load(float_int_req, 1, false, "/models/draft.gguf").matched);
+    }
     CHECK(!load(request, 2, false, "/models/draft.gguf").matched);
     CHECK(!load(request, 1, true, "/models/draft.gguf").matched);
     CHECK(!load(request, 1, false, "").matched);

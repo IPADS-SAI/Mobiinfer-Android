@@ -1,7 +1,9 @@
 package com.mobiinfer.demo
 
+import java.io.ByteArrayInputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -123,5 +125,92 @@ class MoeProfileTest {
         for (bundle in moeBundles) {
             assertTrue("${bundle.id} must declare non-blank quant", bundle.quant.isNotBlank())
         }
+    }
+
+    @Test
+    fun requestEnvelopeEmitsParsedDocumentObjectAndPreservesNumberTokens() {
+        val profileJson =
+            """{"moe_profile":{"version":1,"profile_id":"p1","match":{"ram_tier_gib":16},"settings":{"prefetch":4,"spec_io_adaptive":false}}}"""
+        val envelope = requireNotNull(
+            MoeProfile.formatRequestEnvelopeJson(
+                device = "dev\"A",
+                soc = "SM8850\\v81",
+                ramTierGib = 16,
+                modelId = "qwen4-35b-a3b-q2k",
+                quant = "Q2_K",
+                packageRevision = "a".repeat(64),
+                draftFile = "draft.gguf",
+                documentJson = "  $profileJson \n",
+            )
+        )
+        assertTrue(envelope.contains("\"document\":$profileJson"))
+        assertFalse(envelope.contains("\"document_text\""))
+        assertTrue(envelope.contains("\"device\":\"dev\\\"A\""))
+        assertTrue(envelope.contains("\"soc\":\"SM8850\\\\v81\""))
+        assertTrue(envelope.contains("\"draft_file\":\"draft.gguf\""))
+
+        // Float tokens like 1.0 must NOT be normalized to 1 by Kotlin so C++ strict int checks catch them.
+        val floatDoc = """{"moe_profile":{"version":1.0}}"""
+        val floatEnvelope = requireNotNull(
+            MoeProfile.formatRequestEnvelopeJson(
+                device = "dev",
+                soc = "SM8850",
+                ramTierGib = 16,
+                modelId = "m",
+                quant = "Q2_K",
+                packageRevision = "a".repeat(64),
+                draftFile = "",
+                documentJson = floatDoc,
+            )
+        )
+        assertTrue(floatEnvelope.contains("\"document\":$floatDoc"))
+
+        // Without private document, envelope omits "document" so C++ can inspect runtime.json.
+        val runtimeOnly = requireNotNull(
+            MoeProfile.formatRequestEnvelopeJson(
+                device = "dev",
+                soc = "SM8850",
+                ramTierGib = 16,
+                modelId = "m",
+                quant = "Q2_K",
+                packageRevision = "a".repeat(64),
+                draftFile = "",
+                documentJson = null,
+            )
+        )
+        assertFalse(runtimeOnly.contains("\"document\""))
+        assertFalse(runtimeOnly.contains("\"document_text\""))
+    }
+
+    @Test
+    fun requestEnvelopeRejectsMalformedNonObjectAndDeeplyNestedDocuments() {
+        assertNull(MoeProfile.formatRequestEnvelopeJson("d", "s", 16, "m", "Q2_K", "a".repeat(64), "", "[1,2,3]"))
+        assertNull(MoeProfile.formatRequestEnvelopeJson("d", "s", 16, "m", "Q2_K", "a".repeat(64), "", "{bad}"))
+        assertNull(MoeProfile.formatRequestEnvelopeJson("d", "s", 16, "m", "Q2_K", "a".repeat(64), "", "{\"a\":1} trailing"))
+        assertNull(MoeProfile.formatRequestEnvelopeJson("d", "s", 16, "m", "Q2_K", "a".repeat(64), "", "{\"a\":1,}"))
+        assertNull(MoeProfile.formatRequestEnvelopeJson("d", "s", 16, "m", "Q2_K", "a".repeat(64), "", "{\"a\":\"\u0007\"}"))
+
+        // Nesting depth > 16 must be rejected cleanly without recursion overflow.
+        val deep = "{\"a\":".repeat(17) + "1" + "}".repeat(17)
+        assertFalse(MoeProfile.isValidJsonObject(deep))
+        assertNull(MoeProfile.formatRequestEnvelopeJson("d", "s", 16, "m", "Q2_K", "a".repeat(64), "", deep))
+
+        val okDepth = "{\"a\":".repeat(4) + "[true,false,null,-1.5e+2,\"\\u0041\"]" + "}".repeat(4)
+        assertTrue(MoeProfile.isValidJsonObject(okDepth))
+    }
+
+    @Test
+    fun boundedStreamingReadEnforcesExactByteCap() {
+        val exact = ByteArray(1024) { 'x'.code.toByte() }
+        val over = ByteArray(1025) { 'x'.code.toByte() }
+        val readExact = MoeProfile.readBoundedBytes(ByteArrayInputStream(exact), 1024)
+        assertNotNull(readExact)
+        assertEquals(1024, readExact!!.size)
+        assertNull(MoeProfile.readBoundedBytes(ByteArrayInputStream(over), 1024))
+
+        val exactFile = bundleDir.root.resolve("exact.json").apply { writeBytes(exact) }
+        val overFile = bundleDir.root.resolve("over.json").apply { writeBytes(over) }
+        assertEquals(1024, MoeProfile.readText(exactFile, 1024)?.length)
+        assertNull(MoeProfile.readText(overFile, 1024))
     }
 }
