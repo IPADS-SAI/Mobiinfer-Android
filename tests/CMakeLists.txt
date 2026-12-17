@@ -420,6 +420,13 @@ target_link_libraries(test-moe-io-admission PRIVATE Threads::Threads)
 llama_test(test-moe-io-admission)
 set_tests_properties(test-moe-io-admission PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-prefetch-runtime test-moe-prefetch-runtime.cpp)
+target_include_directories(test-moe-prefetch-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-prefetch-runtime PRIVATE llama Threads::Threads)
+target_compile_features(test-moe-prefetch-runtime PRIVATE cxx_std_17)
+llama_test(test-moe-prefetch-runtime)
+set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
+
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -495,6 +502,19 @@ target_link_libraries(test-moe-compute PRIVATE llama ggml)
 target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
+
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
+    add_executable(${test} ${test}.cpp)
+    target_include_directories(${test} PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(${test} PRIVATE llama ggml)
+    target_compile_features(${test} PRIVATE cxx_std_17)
+    llama_test(${test})
+    set_tests_properties(${test} PROPERTIES TIMEOUT 60)
+endforeach()
 
 # Read-only moe_profile v1 schema/parser/serializer and MoE package verification tests.
 add_executable(test-moe-profile test-moe-profile.cpp)
