@@ -539,6 +539,7 @@
     <string name="export_chat_empty_toast">当前对话为空，暂无可导出内容</string>
     <string name="export_chat_copied_fallback_toast">已将 Markdown 对话复制到剪贴板</string>
     <string name="export_chat_copied_too_large_toast">对话内容较长，已将 Markdown 复制到剪贴板</string>
+    <string name="export_chat_copy_failed_toast">导出失败，无法复制到剪贴板</string>
     <string name="export_chat_default_title">MobiInfer 对话记录</string>
     <string name="export_chat_label_model">模型</string>
     <string name="export_chat_label_exported_at">导出时间</string>

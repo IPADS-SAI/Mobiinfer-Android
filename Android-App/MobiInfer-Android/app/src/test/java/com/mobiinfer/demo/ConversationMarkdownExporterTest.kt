@@ -121,4 +121,54 @@ class ConversationMarkdownExporterTest {
         assertFalse(truncated.markdown.contains("C:\\Users"))
         assertTrue(truncated.markdown.contains("[Export truncated due to length limit]"))
     }
+
+    @Test
+    fun escapesWhitespaceClosingDetailsAndAvoidsSplittingSurrogatePairsAndCapsClipboardPayload() {
+        // 1. Whitespace-padded and uppercase </details > tags inside thinking must be escaped.
+        val thinkingTurn = ConversationMarkdownExporter.ExportTurn(
+            role = ConversationMarkdownExporter.Role.ASSISTANT,
+            text = "<think>Test </details   > and </DETAILS\n> safely.</think>\nAnswer body."
+        )
+        val exported = ConversationMarkdownExporter.export(
+            turns = listOf(thinkingTurn),
+            modelName = "Qwen4",
+            exportedAt = "2026-12-17 11:00"
+        )!!
+        assertFalse(exported.markdown.contains("</details   >"))
+        assertFalse(exported.markdown.contains("</DETAILS\n>"))
+        assertTrue(exported.markdown.contains("&lt;/details&gt;"))
+        assertTrue(exported.markdown.contains("Answer body."))
+
+        // 2. Truncation landing right between high & low surrogate of an emoji must not leave an orphan surrogate.
+        val rocket = "\uD83D\uDE80" // 2 UTF-16 code units
+        val emojiBody = "a" + rocket.repeat(100)
+        val notice = "[cut]"
+        // notice block is "\n\n[cut]\n" (8 chars); pick maxChars so `keep` lands on a high surrogate.
+        val (cutOdd, wasCutOdd) = ConversationMarkdownExporter.truncateWithNotice(emojiBody, maxChars = 10, truncatedNotice = notice)
+        assertTrue(wasCutOdd)
+        assertTrue(cutOdd.length <= 10)
+        for (i in cutOdd.indices) {
+            if (Character.isHighSurrogate(cutOdd[i])) {
+                assertTrue(
+                    "High surrogate at index $i must be followed by a low surrogate",
+                    i + 1 < cutOdd.length && Character.isLowSurrogate(cutOdd[i + 1])
+                )
+            }
+        }
+
+        // 3. Binder-safe clipboard clamping caps huge 500K-char exports well under Binder 1 MiB limit.
+        val hugeMarkdown = "x".repeat(ConversationMarkdownExporter.MAX_EXPORT_CHARS)
+        val (clamped, wasClamped) = ConversationMarkdownExporter.clampForBinderClipboard(hugeMarkdown)
+        assertTrue(wasClamped)
+        assertTrue(clamped.length <= ConversationMarkdownExporter.MAX_INTENT_SHARE_CHARS)
+        assertTrue(clamped.contains("[Export truncated due to length limit]"))
+
+        val (unchanged, notClamped) = ConversationMarkdownExporter.clampForBinderClipboard("short markdown")
+        assertFalse(notClamped)
+        assertEquals("short markdown", unchanged)
+
+        // 4. Safe filename generator strips non-digits and never emits path separators.
+        assertEquals("mobiinfer-chat-202612171100.md", ConversationMarkdownExporter.buildSafeExportFileName("2026-12-17 11:00"))
+        assertEquals("mobiinfer-chat-export.md", ConversationMarkdownExporter.buildSafeExportFileName("../evil/../../"))
+    }
 }

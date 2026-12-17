@@ -5,4 +5,6 @@
     <files-path name="generated_images" path="generated_images/" />
     <!-- Downloaded update APK, see ApkUpdater.apkFile(). -->
     <cache-path name="updates" path="updates/" />
+    <!-- Temporary Markdown chat exports shared via ACTION_SEND. -->
+    <cache-path name="chat_exports" path="chat_exports/" />
 </paths>

@@ -29,6 +29,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -1484,6 +1485,16 @@ class MainActivity : AppCompatActivity() {
         val paused = ModelDownloadController.status.value as? ModelDownloadController.Status.Paused
         if (paused?.modelId == imageModel.id) {
             updateAiStatus(statusMessageId, getString(R.string.image_model_paused_hint))
+            return false
+        }
+        val spaceDecision = withContext(Dispatchers.IO) {
+            StoragePreflight.checkModelDownloadSpace(applicationContext, imageModel)
+        }
+        if (!spaceDecision.hasEnoughSpace) {
+            updateAiStatus(statusMessageId, getString(R.string.storage_preflight_title))
+            withContext(Dispatchers.Main) {
+                showInsufficientStorageDialog(imageModel.displayName, spaceDecision)
+            }
             return false
         }
         val ready = withContext(Dispatchers.Main.immediate) {
@@ -3259,7 +3270,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!result.fitsIntentShare) {
-            copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_too_large_toast)
+            shareLargeMarkdownAsFile(result, exportedAt)
             return
         }
 
@@ -3282,10 +3293,112 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun shareLargeMarkdownAsFile(
+        result: ConversationMarkdownExporter.ExportResult,
+        exportedAt: String
+    ) {
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                try {
+                    val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
+                    exportDir.listFiles()?.forEach { old ->
+                        if (old.isFile) old.delete()
+                    }
+                    val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
+                    val target = File(exportDir, fileName)
+                    target.writeText(result.markdown, Charsets.UTF_8)
+                    FileProvider.getUriForFile(
+                        applicationContext,
+                        "${packageName}.fileprovider",
+                        target
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to stage Markdown export file", e)
+                    null
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (uri == null) {
+                copyMarkdownToClipboard(
+                    result.title,
+                    result.markdown,
+                    R.string.export_chat_copied_too_large_toast
+                )
+                return@launch
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/markdown"
+                putExtra(Intent.EXTRA_SUBJECT, result.title)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                startActivity(
+                    Intent.createChooser(
+                        shareIntent,
+                        getString(R.string.export_chat_chooser_title)
+                    )
+                )
+            } catch (_: ActivityNotFoundException) {
+                copyMarkdownToClipboard(
+                    result.title,
+                    result.markdown,
+                    R.string.export_chat_copied_too_large_toast
+                )
+            } catch (_: RuntimeException) {
+                copyMarkdownToClipboard(
+                    result.title,
+                    result.markdown,
+                    R.string.export_chat_copied_too_large_toast
+                )
+            }
+        }
+    }
+
     private fun copyMarkdownToClipboard(label: String, markdown: String, toastRes: Int) {
+        if (isDestroyed || isFinishing) return
         val clipboard = getSystemService(ClipboardManager::class.java)
-        clipboard?.setPrimaryClip(ClipData.newPlainText(label, markdown))
-        Toast.makeText(this, toastRes, Toast.LENGTH_SHORT).show()
+        if (clipboard == null) {
+            Toast.makeText(this, R.string.export_chat_copy_failed_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val (safeMarkdown, clamped) = ConversationMarkdownExporter.clampForBinderClipboard(
+            markdown = markdown,
+            truncatedNotice = getString(R.string.export_chat_truncated_notice)
+        )
+        val copied = try {
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, safeMarkdown))
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Clipboard copy failed for Markdown export", e)
+            false
+        }
+        val messageRes = when {
+            !copied -> R.string.export_chat_copy_failed_toast
+            clamped -> R.string.export_chat_copied_too_large_toast
+            else -> toastRes
+        }
+        Toast.makeText(this, messageRes, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showInsufficientStorageDialog(
+        modelName: String,
+        decision: StoragePreflight.SpaceDecision
+    ) {
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.storage_preflight_title)
+            .setMessage(
+                getString(
+                    R.string.storage_preflight_message,
+                    modelName,
+                    StoragePreflight.formatStorageSize(decision.requiredBytesWithMargin),
+                    StoragePreflight.formatStorageSize(decision.availableBytes),
+                    StoragePreflight.formatStorageSize(decision.deficitBytes)
+                )
+            )
+            .setPositiveButton(R.string.storage_preflight_ok, null)
+            .show()
     }
 
     private fun clearAttachedDocument() {
@@ -3834,19 +3947,7 @@ class MainActivity : AppCompatActivity() {
                         return@launch
                     }
                     if (!spaceDecision.hasEnoughSpace) {
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle(R.string.storage_preflight_title)
-                            .setMessage(
-                                getString(
-                                    R.string.storage_preflight_message,
-                                    resolved.displayName,
-                                    StoragePreflight.formatStorageSize(spaceDecision.requiredBytesWithMargin),
-                                    StoragePreflight.formatStorageSize(spaceDecision.availableBytes),
-                                    StoragePreflight.formatStorageSize(spaceDecision.deficitBytes)
-                                )
-                            )
-                            .setPositiveButton(R.string.storage_preflight_ok, null)
-                            .show()
+                        showInsufficientStorageDialog(resolved.displayName, spaceDecision)
                         return@launch
                     }
                 }

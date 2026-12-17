@@ -543,6 +543,7 @@
     <string name="export_chat_empty_toast">Current conversation is empty</string>
     <string name="export_chat_copied_fallback_toast">Copied chat Markdown to clipboard</string>
     <string name="export_chat_copied_too_large_toast">Conversation is long; copied Markdown to clipboard</string>
+    <string name="export_chat_copy_failed_toast">Export failed: unable to copy to clipboard</string>
     <string name="export_chat_default_title">MobiInfer Chat Export</string>
     <string name="export_chat_label_model">Model</string>
     <string name="export_chat_label_exported_at">Exported</string>

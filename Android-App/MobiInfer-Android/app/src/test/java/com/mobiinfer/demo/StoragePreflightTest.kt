@@ -112,4 +112,38 @@ class StoragePreflightTest {
         assertEquals("1.0 GB", StoragePreflight.formatStorageSize(1L * gib))
         assertEquals("12.5 GB", StoragePreflight.formatStorageSize(12L * gib + 512L * mib))
     }
+
+    @Test
+    fun clampsCorruptedOversizedTmpExtraFileSoSiblingMissingBytesAreNotMasked() {
+        val expectedFileA = 1L * gib
+        val expectedFileB = 2L * gib
+        // Corrupted .tmp for file A is 5 GiB (> 1 GiB expected): must clamp to 1 GiB.
+        val countedA = StoragePreflight.clampPartialExtraBytes(
+            partBytes = 0L,
+            tmpBytes = 5L * gib,
+            expectedFileBytes = expectedFileA
+        )
+        assertEquals(expectedFileA, countedA)
+
+        // Total needed for A + B is 3 GiB; only 1 GiB of A is credited, leaving 2 GiB for B.
+        val remaining = StoragePreflight.computeRemainingDownloadBytes(
+            totalDownloadBytes = expectedFileA + expectedFileB,
+            alreadyOnDiskBytes = countedA
+        )
+        assertEquals(expectedFileB, remaining)
+
+        // When expected size is unknown/null, sums non-negative .part + .tmp without overflow.
+        assertEquals(
+            300L * mib,
+            StoragePreflight.clampPartialExtraBytes(100L * mib, 200L * mib, null)
+        )
+        assertEquals(
+            0L,
+            StoragePreflight.clampPartialExtraBytes(-10L, -20L, expectedFileA)
+        )
+        assertEquals(
+            Long.MAX_VALUE,
+            StoragePreflight.clampPartialExtraBytes(Long.MAX_VALUE - 5L, 100L, null)
+        )
+    }
 }

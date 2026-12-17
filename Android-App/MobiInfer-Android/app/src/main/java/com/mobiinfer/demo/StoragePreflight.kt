@@ -132,6 +132,26 @@ object StoragePreflight {
         )
     }
 
+    /**
+     * Clamps the observed `.part` + `.tmp` size for a single extra file against
+     * its expected [expectedFileBytes] when known so one corrupted/oversized
+     * temporary file cannot mask missing bytes of sibling files.
+     */
+    fun clampPartialExtraBytes(
+        partBytes: Long,
+        tmpBytes: Long,
+        expectedFileBytes: Long?
+    ): Long {
+        val safePart = partBytes.coerceAtLeast(0L)
+        val safeTmp = tmpBytes.coerceAtLeast(0L)
+        val combined = if (safePart > Long.MAX_VALUE - safeTmp) Long.MAX_VALUE else safePart + safeTmp
+        return if (expectedFileBytes != null && expectedFileBytes > 0L) {
+            combined.coerceAtMost(expectedFileBytes)
+        } else {
+            combined
+        }
+    }
+
     private fun partialUninstalledExtraBytes(context: Context, model: ModelInfo): Long {
         if (model.extraFiles.isEmpty()) return 0L
         var sum = 0L
@@ -140,8 +160,9 @@ object StoragePreflight {
             val base = ModelStorage.extraFilePath(context, name)
             val part = File(base.path + ".part")
             val tmp = File(base.path + ".tmp")
-            if (part.isFile) sum += part.length()
-            if (tmp.isFile) sum += tmp.length()
+            val partLen = if (part.isFile) part.length() else 0L
+            val tmpLen = if (tmp.isFile) tmp.length() else 0L
+            sum += clampPartialExtraBytes(partLen, tmpLen, model.extraFileBytes[name])
         }
         return sum
     }

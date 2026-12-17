@@ -146,13 +146,11 @@ object ConversationMarkdownExporter {
 
         val limit = maxChars.coerceAtLeast(128)
         val raw = sb.toString().trimEnd() + "\n"
-        val (finalMarkdown, truncated) = if (raw.length > limit) {
-            val notice = "\n\n" + labels.truncatedNotice.trim() + "\n"
-            val keep = (limit - notice.length).coerceAtLeast(32)
-            raw.substring(0, keep).trimEnd() + notice to true
-        } else {
-            raw to false
-        }
+        val (finalMarkdown, truncated) = truncateWithNotice(
+            text = raw,
+            maxChars = limit,
+            truncatedNotice = labels.truncatedNotice
+        )
 
         return ExportResult(
             markdown = finalMarkdown,
@@ -161,6 +159,57 @@ object ConversationMarkdownExporter {
             wasTruncated = truncated,
             fitsIntentShare = finalMarkdown.length <= maxIntentShareChars.coerceAtLeast(1)
         )
+    }
+
+    /**
+     * Clamps [markdown] to a Binder-safe length ([maxChars], default [MAX_INTENT_SHARE_CHARS])
+     * without splitting a UTF-16 surrogate pair, appending [truncatedNotice] if truncated.
+     * Used before calling `ClipboardManager.setPrimaryClip` so huge exports never trigger
+     * Android's 1 MiB Binder `TransactionTooLargeException`.
+     */
+    fun clampForBinderClipboard(
+        markdown: String,
+        maxChars: Int = MAX_INTENT_SHARE_CHARS,
+        truncatedNotice: String = ExportLabels().truncatedNotice
+    ): Pair<String, Boolean> = truncateWithNotice(
+        text = markdown,
+        maxChars = maxChars.coerceAtLeast(64),
+        truncatedNotice = truncatedNotice
+    )
+
+    /**
+     * Generates a safe ASCII filename for temporary `FileProvider` `.md` export files.
+     */
+    fun buildSafeExportFileName(timestamp: String): String {
+        val digits = timestamp.filter { it.isDigit() }.take(14)
+        val suffix = digits.ifEmpty { "export" }
+        return "mobiinfer-chat-$suffix.md"
+    }
+
+    internal fun truncateWithNotice(
+        text: String,
+        maxChars: Int,
+        truncatedNotice: String
+    ): Pair<String, Boolean> {
+        val limit = maxChars.coerceAtLeast(1)
+        if (text.length <= limit) return text to false
+        val notice = "\n\n" + truncatedNotice.trim() + "\n"
+        if (notice.length >= limit) {
+            return truncateSurrogateSafe(text, limit) to true
+        }
+        val keep = (limit - notice.length).coerceAtLeast(1)
+        val prefix = truncateSurrogateSafe(text, keep).trimEnd()
+        return (prefix + notice) to true
+    }
+
+    private fun truncateSurrogateSafe(text: String, maxLen: Int): String {
+        if (maxLen <= 0) return ""
+        if (text.length <= maxLen) return text
+        var end = maxLen
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) {
+            end -= 1
+        }
+        return text.substring(0, end)
     }
 
     private fun formatTurn(turn: ExportTurn, labels: ExportLabels): String? {
@@ -276,7 +325,7 @@ object ConversationMarkdownExporter {
     private fun sanitizeSingleLine(raw: String?): String = sanitizeHeaderLine(raw)
 
     private fun escapeDetailsTag(text: String): String =
-        text.replace(Regex("(?i)</details>"), "&lt;/details&gt;")
+        text.replace(Regex("(?i)</details\\s*>"), "&lt;/details&gt;")
 
     private fun escapeHtmlInline(text: String): String =
         sanitizeHeaderLine(text)
