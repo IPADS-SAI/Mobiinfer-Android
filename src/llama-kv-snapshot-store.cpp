@@ -939,21 +939,21 @@ bool llama_kv_snapshot_store::save_session_snapshot(
 
     auto cleanup_stage = [&]() {
         std::error_code ec;
-        for (const std::string & tp : { stage_path, stage_inner_tmp }) {
-            const auto st = std::filesystem::symlink_status(tp, ec);
-            if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
-                std::filesystem::remove(tp, ec);
-            }
+        const auto st = std::filesystem::symlink_status(stage_path, ec);
+        if (!ec && std::filesystem::exists(st) && !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st)) {
+            std::filesystem::remove(stage_path, ec);
         }
     };
 
-    // Write-before-evict: serialize to staging file first so any save failure or oversize
-    // payload leaves all existing cached entries 100% intact.
+    // Write-before-evict: serialize directly to the store's private staging file (skipping
+    // state_seq_save_file's inner ".tmp" double-rename since we atomically commit
+    // stage_path -> snap_path after validation & LRU eviction).
     size_t written = 0;
     try {
         written = ctx->state_seq_save_file(
                 seq_id, stage_path.c_str(), tokens, n_tokens, /*flags=*/ 0,
-                (size_t) std::min<uint64_t>(est_bytes, (uint64_t) (std::numeric_limits<size_t>::max)()));
+                (size_t) std::min<uint64_t>(est_bytes, (uint64_t) (std::numeric_limits<size_t>::max)()),
+                /*atomic_rename=*/ false);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: state_seq_save_file threw for key %s: %s\n", __func__, key.c_str(), err.what());
         written = 0;

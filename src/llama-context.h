@@ -234,8 +234,8 @@ struct llama_context {
     void    set_kv_offload_dir(const char * dir);
     void    set_pressure_idle(bool idle);
     llama_pressure_stats get_pressure_stats() const;
-    size_t  kv_flash_offload(bool idle_full_evict);
-    bool    kv_flash_restore();
+    size_t  kv_flash_offload(bool idle_full_evict, bool already_synced = false);
+    bool    kv_flash_restore(bool already_synced = false);
     bool    ensure_kv_resident_from_idle_offload();
 
     // Internal/test-only hook: when moe_slots is absent (host unit tests without packed experts),
@@ -305,7 +305,8 @@ struct llama_context {
            llama_token * tokens_out,
                 size_t   n_token_capacity,
                 size_t * n_token_count_out,
- llama_state_seq_flags   flags = 0);
+ llama_state_seq_flags   flags = 0,
+                  bool   already_synced = false);
 
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
@@ -313,7 +314,9 @@ struct llama_context {
      const llama_token * tokens,
                 size_t   n_token_count,
  llama_state_seq_flags   flags = 0,
-                size_t   prealloc_bytes = 0);
+                size_t   prealloc_bytes = 0,
+                  bool   atomic_rename = true,
+                  bool   already_synced = false);
 
     //
     // perf
@@ -540,7 +543,6 @@ private:
         uint64_t              last_moe_freed           = 0;
         uint64_t              last_step_us             = 0;
         int64_t               kv_restore_high_since_us = 0;
-        llama_qwen4_kv_streamer::stats accum_streamer_stats{};
         moe_pressure_test_delegate     moe_test_delegate;
     };
     mutable std::mutex pressure_stats_mu;
@@ -651,7 +653,7 @@ private:
     static bool is_wide_elastic_compute_for_cap(bool has_qsa, uint32_t ec_cap, uint32_t n_tokens, uint32_t n_kv);
     bool is_wide_elastic_compute(uint32_t n_tokens, uint32_t n_kv) const;
     uint32_t estimate_upcoming_n_kv(const llama_batch & batch_inp, uint32_t n_tokens_all) const;
-    size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true);
+    size_t shrink_elastic_compute(const char * reason, bool restore_chunks = true, bool already_synced = false);
     friend struct llama_context_test_access;
 
     ggml_backend_t backend_cpu = nullptr;

@@ -67,6 +67,53 @@ struct common_runtime_config {
     }
 
     // ── Pure single-variable parsers ─────────────────────────────────────────
+    static bool parse_bool_env(const char * val, bool fallback) {
+        if (val == nullptr || *val == '\0') {
+            return fallback;
+        }
+        if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
+            std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
+            std::strcmp(val, "OFF") == 0) {
+            return false;
+        }
+        if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
+            std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
+            std::strcmp(val, "ON") == 0) {
+            return true;
+        }
+        return fallback;
+    }
+
+    static bool parse_i32_env(const char * val, int32_t & out) {
+        if (val == nullptr || *val == '\0') {
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long parsed = std::strtol(val, &end, 10);
+        if (end == val || *end != '\0' || errno == ERANGE) {
+            return false;
+        }
+        if (parsed < std::numeric_limits<int32_t>::min() || parsed > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+        out = static_cast<int32_t>(parsed);
+        return true;
+    }
+
+    static bool parse_f32_env(const char * val, float & out) {
+        if (val == nullptr || *val == '\0') {
+            return false;
+        }
+        char * end = nullptr;
+        const float parsed = std::strtof(val, &end);
+        if (end == val || *end != '\0' || !std::isfinite(parsed)) {
+            return false;
+        }
+        out = parsed;
+        return true;
+    }
+
     static bool parse_non_zero_char(const char * v) {
         return v != nullptr && *v != '\0' && *v != '0';
     }

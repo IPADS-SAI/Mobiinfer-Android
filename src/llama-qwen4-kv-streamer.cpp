@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -343,7 +342,6 @@ struct llama_qwen4_kv_streamer::impl {
             block_k_bytes_      = (size_t) blk_k_u64;
             block_v_bytes_      = (size_t) blk_v_u64;
             block_stride_bytes_ = (size_t) blk_str_u64;
-            n_blocks_max_       = n_blks_u64;
             kv_file_slab_bytes_ = (size_t) kv_file_u64;
             layer_stride_u64    = checked_add_u64(kv_file_u64, idx_slab_u64, "layer_stride");
         } else {
@@ -2383,7 +2381,6 @@ struct llama_qwen4_kv_streamer::impl {
     size_t    block_k_bytes_          = 0;
     size_t    block_v_bytes_          = 0;
     size_t    block_stride_bytes_     = 0;
-    uint64_t  n_blocks_max_           = 0;
     size_t    kv_file_slab_bytes_     = 0;
     size_t    layer_stride_bytes_     = 0;
     uint64_t  total_file_bytes_       = 0;

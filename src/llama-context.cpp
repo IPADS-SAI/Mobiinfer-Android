@@ -734,11 +734,13 @@ uint32_t llama_context::estimate_upcoming_n_kv(const llama_batch & batch_inp, ui
     return std::min(kv_cap, padded);
 }
 
-size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks) {
+size_t llama_context::shrink_elastic_compute(const char * reason, bool restore_chunks, bool already_synced) {
     if (!elastic_compute_grown && elastic_compute_lent_bytes == 0) {
         return 0;
     }
-    sync_backends_no_perf();
+    if (!already_synced) {
+        sync_backends_no_perf();
+    }
     size_t compute_before = 0;
     if (sched) {
         for (ggml_backend_t backend : backend_ptrs) {
@@ -1900,8 +1902,8 @@ void llama_context::park_moe_expert_memory() {
     if (!moe_slots) {
         return;
     }
-    shrink_elastic_compute("park_moe_expert_memory", /*restore_chunks=*/false);
     synchronize();
+    shrink_elastic_compute("park_moe_expert_memory", /*restore_chunks=*/false, /*already_synced=*/true);
     moe_slots->park_expert_memory();
 }
 
@@ -5949,7 +5951,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     return true;
 }
 
-size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags, bool already_synced) {
     llama_file file(filepath, "rb");
 
     // version checks
@@ -5984,7 +5986,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 
     // restore the context state
     {
-        sync_backends_no_perf();
+        if (!already_synced) {
+            sync_backends_no_perf();
+        }
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file, runtime_cfg.state_io_threads);
         const size_t nread = state_seq_read_data(io, seq_id, flags);
@@ -6028,15 +6032,17 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     return pos_end;
 }
 
-size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags, size_t prealloc_bytes) {
-    const std::string tmp_path = std::string(filepath) + ".tmp";
+size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count, llama_state_seq_flags flags, size_t prealloc_bytes, bool atomic_rename, bool already_synced) {
+    const std::string write_path = atomic_rename ? (std::string(filepath) + ".tmp") : std::string(filepath);
     size_t res = 0;
 
-    synchronize();
+    if (!already_synced) {
+        synchronize();
+    }
 
     try {
         {
-            llama_file file(tmp_path.c_str(), "wb", /*use_direct_io=*/ false, /*buffer_size=*/ 2u * 1024u * 1024u);
+            llama_file file(write_path.c_str(), "wb", /*use_direct_io=*/ false, /*buffer_size=*/ 2u * 1024u * 1024u);
             if (prealloc_bytes > 0) {
                 file.preallocate(prealloc_bytes);
             }
@@ -6059,12 +6065,12 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
             GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
         }
 
-        if (std::rename(tmp_path.c_str(), filepath) != 0) {
-            std::remove(tmp_path.c_str());
-            throw std::runtime_error(format("failed to atomically rename '%s' to '%s'", tmp_path.c_str(), filepath));
+        if (atomic_rename && std::rename(write_path.c_str(), filepath) != 0) {
+            std::remove(write_path.c_str());
+            throw std::runtime_error(format("failed to atomically rename '%s' to '%s'", write_path.c_str(), filepath));
         }
     } catch (...) {
-        std::remove(tmp_path.c_str());
+        std::remove(write_path.c_str());
         throw;
     }
 
@@ -7027,11 +7033,13 @@ bool llama_context::ensure_kv_resident_from_idle_offload() {
     return kv_flash_restore();
 }
 
-size_t llama_context::kv_flash_offload(bool idle_full_evict) {
+size_t llama_context::kv_flash_offload(bool idle_full_evict, bool already_synced) {
     if (!memory) {
         return 0;
     }
-    sync_backends_no_perf();
+    if (!already_synced) {
+        sync_backends_no_perf();
+    }
     const size_t live_prev_offloaded = sync_live_kv_offload_state();
 
     const std::string dir = resolve_kv_offload_dir();
@@ -7062,7 +7070,8 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict) {
                 (compact_recr ? LLAMA_STATE_SEQ_FLAGS_COMPACT_RECURRENT : 0u);
         size_t written = 0;
         try {
-            written = state_seq_save_file(/*seq_id=*/ -1, path.c_str(), nullptr, 0, flags);
+            written = state_seq_save_file(/*seq_id=*/ -1, path.c_str(), nullptr, 0, flags,
+                    /*prealloc_bytes=*/ 0, /*atomic_rename=*/ true, /*already_synced=*/ true);
         } catch (const std::exception & e) {
             LLAMA_LOG_WARN("%s: Tier 2 idle Flash KV offload failed at '%s': %s\n",
                     __func__, path.c_str(), e.what());
@@ -7122,7 +7131,7 @@ size_t llama_context::kv_flash_offload(bool idle_full_evict) {
     return saved;
 }
 
-bool llama_context::kv_flash_restore() {
+bool llama_context::kv_flash_restore(bool already_synced) {
     (void) sync_live_kv_offload_state();
     llama_kv_offload_mode cur_mode = LLAMA_KV_OFFLOAD_MODE_NONE;
     std::string idle_path;
@@ -7137,7 +7146,9 @@ bool llama_context::kv_flash_restore() {
     if (!memory) {
         return false;
     }
-    sync_backends_no_perf();
+    if (!already_synced) {
+        sync_backends_no_perf();
+    }
 
     if (cur_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING) {
         llama_kv_cache * attn_kv = get_attn_kv_cache();
@@ -7170,7 +7181,7 @@ bool llama_context::kv_flash_restore() {
         bool load_failed = false;
         try {
             n_read = state_seq_load_file(/*seq_id=*/ -1, idle_path.c_str(),
-                    nullptr, 0, &n_tok_dummy, /*flags=*/ 0);
+                    nullptr, 0, &n_tok_dummy, /*flags=*/ 0, /*already_synced=*/ true);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: failed to reload idle Flash KV state from '%s': %s\n",
                     __func__, idle_path.c_str(), e.what());
@@ -7309,10 +7320,10 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         if (!has_tier3) {
             return 0;
         }
-        if (elastic_compute_grown) {
-            shrink_elastic_compute("pressure_step", /*restore_chunks=*/false);
-        }
         synchronize();
+        if (elastic_compute_grown) {
+            shrink_elastic_compute("pressure_step", /*restore_chunks=*/false, /*already_synced=*/true);
+        }
         const int64_t rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
         const bool shrunk_now = is_tier3_moe_shrunk();
         {
@@ -7371,11 +7382,16 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         return delta;
     };
 
+    auto reset_kv_restore_timer = [&]() {
+        std::lock_guard<std::mutex> lk(pressure_stats_mu);
+        kv_pressure.kv_restore_high_since_us = 0;
+    };
+
     // ------------------------------------------------------------------
     // SHRINK PATH (avail_mb < low_mb): Strict Tier 1 -> Tier 2 -> Tier 3
     // ------------------------------------------------------------------
     if (avail_mb < low_mb) {
-        kv_pressure.kv_restore_high_since_us = 0;
+        reset_kv_restore_timer();
         synchronize();
 
         const size_t deficit_bytes = (size_t) ((int64_t) low_mb * 1024 - avail_kb) * 1024ULL;
@@ -7383,7 +7399,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
         // Tier 1: Lossless zero-slowdown reclaim (elastic compute buffer + unused paged KV pages)
         size_t tier1_compute_freed = 0;
         if (elastic_compute_grown) {
-            tier1_compute_freed = shrink_elastic_compute("pressure_step_tier1", /*restore_chunks=*/false);
+            tier1_compute_freed = shrink_elastic_compute("pressure_step_tier1", /*restore_chunks=*/false, /*already_synced=*/true);
         }
         size_t tier1_kv_freed = 0;
         if (memory && !memory->is_evicted()) {
@@ -7467,7 +7483,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
                         (reclaimable >= min_bytes || n_kv_live >= min_tokens);
 
                 if (meets_threshold) {
-                    const size_t tier2_freed = kv_flash_offload(want_idle_evict);
+                    const size_t tier2_freed = kv_flash_offload(want_idle_evict, /*already_synced=*/true);
                     if (tier2_freed > 0) {
                         {
                             std::lock_guard<std::mutex> lk(pressure_stats_mu);
@@ -7511,17 +7527,24 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
     // Strict reverse order: MoE expert slots FIRST, Flash KV SECOND!
     // ------------------------------------------------------------------
     if (avail_mb >= restore_high_mb) {
-        synchronize();
+        bool synced = false;
+        auto ensure_synced = [&]() {
+            if (!synced) {
+                synchronize();
+                synced = true;
+            }
+        };
 
         // Step R1: Restore MoE expert slots FIRST (largest decode tok/s recovery)
         const bool moe_shrunk_before = is_tier3_moe_shrunk();
         if (has_tier3) {
+            ensure_synced();
             const int64_t moe_rc = run_tier3_moe_step(low_mb, high_mb, need_mb, cooldown_ms);
             if (moe_rc < 0) {
-                kv_pressure.kv_restore_high_since_us = 0;
                 const bool shrunk_after = is_tier3_moe_shrunk();
                 {
                     std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    kv_pressure.kv_restore_high_since_us = 0;
                     if (shrunk_after) {
                         kv_pressure.last_tier = LLAMA_PRESSURE_TIER_MOE_EXPERT_SHRINK;
                     } else if (kv_pressure.mode != LLAMA_KV_OFFLOAD_MODE_NONE) {
@@ -7534,7 +7557,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             }
             if (moe_shrunk_before || is_tier3_moe_shrunk()) {
                 // MoE is still below full capacity (e.g., waiting for cooldown): do NOT restore KV ahead of MoE!
-                kv_pressure.kv_restore_high_since_us = 0;
+                reset_kv_restore_timer();
                 return finish(0);
             }
         }
@@ -7554,28 +7577,37 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
             const int64_t reserve_kb = restore_high_mb * 1024;
             const int64_t need_kv_kb = (int64_t) ((restore_bytes + 1023) / 1024);
             if (avail_kb < reserve_kb + need_kv_kb) {
-                kv_pressure.kv_restore_high_since_us = 0;
+                reset_kv_restore_timer();
                 return finish(0);
             }
             const int64_t cooldown_us = (int64_t) std::max(0, cooldown_ms) * 1000;
             if (cooldown_us > 0) {
-                if (kv_pressure.kv_restore_high_since_us == 0) {
-                    kv_pressure.kv_restore_high_since_us = now_us;
-                    return finish(0);
-                }
-                if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
-                    return finish(0);
-                }
-            }
-            if (kv_flash_restore()) {
-                kv_pressure.kv_restore_high_since_us = 0;
+                bool cooldown_pending = false;
                 {
                     std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                    if (kv_pressure.kv_restore_high_since_us == 0) {
+                        kv_pressure.kv_restore_high_since_us = now_us;
+                        cooldown_pending = true;
+                    } else if (now_us - kv_pressure.kv_restore_high_since_us < cooldown_us) {
+                        cooldown_pending = true;
+                    }
+                }
+                if (cooldown_pending) {
+                    return finish(0);
+                }
+            }
+            ensure_synced();
+            const bool restored = kv_flash_restore(/*already_synced=*/true);
+            {
+                std::lock_guard<std::mutex> lk(pressure_stats_mu);
+                kv_pressure.kv_restore_high_since_us = 0;
+                if (restored) {
                     kv_pressure.last_tier = LLAMA_PRESSURE_TIER_NONE;
                 }
+            }
+            if (restored) {
                 return finish(-(int64_t) restore_bytes);
             }
-            kv_pressure.kv_restore_high_since_us = 0;
             return finish(0);
         }
 
@@ -7587,7 +7619,7 @@ int64_t llama_context::moe_pressure_step(int32_t low_mb, int32_t high_mb, int32_
     }
 
     // Hysteresis band (low_mb <= avail_mb < high_mb + need_mb): preserve existing pool pre-grow / idle pool trim
-    kv_pressure.kv_restore_high_since_us = 0;
+    reset_kv_restore_timer();
     if (moe_slots) {
         synchronize();
         return finish(moe_slots->pressure_step(low_mb, high_mb, need_mb, cooldown_ms));
@@ -7742,7 +7774,7 @@ size_t llama_context_kv_flash_offload(llama_context * ctx, bool idle_full_evict)
         return 0;
     }
     ctx->synchronize();
-    return ctx->kv_flash_offload(idle_full_evict);
+    return ctx->kv_flash_offload(idle_full_evict, /*already_synced=*/true);
 }
 
 bool llama_context_kv_flash_restore(llama_context * ctx) {
@@ -7750,7 +7782,7 @@ bool llama_context_kv_flash_restore(llama_context * ctx) {
         return false;
     }
     ctx->synchronize();
-    return ctx->kv_flash_restore();
+    return ctx->kv_flash_restore(/*already_synced=*/true);
 }
 
 bool llama_context_kv_ensure_resident(llama_context * ctx) {

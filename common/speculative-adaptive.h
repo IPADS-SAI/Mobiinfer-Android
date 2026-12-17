@@ -254,52 +254,6 @@ struct common_speculative_adaptive_len_config {
     }
 };
 
-inline bool common_speculative_adaptive_parse_bool_env(const char * val, bool fallback) {
-    if (val == nullptr || *val == '\0') {
-        return fallback;
-    }
-    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
-        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
-        std::strcmp(val, "OFF") == 0) {
-        return false;
-    }
-    if (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
-        std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "on") == 0 ||
-        std::strcmp(val, "ON") == 0) {
-        return true;
-    }
-    return fallback;
-}
-
-inline bool common_speculative_adaptive_parse_i32_env(const char * val, int32_t & out) {
-    if (val == nullptr || *val == '\0') {
-        return false;
-    }
-    char * end = nullptr;
-    const long parsed = std::strtol(val, &end, 10);
-    if (end == val || *end != '\0') {
-        return false;
-    }
-    if (parsed < std::numeric_limits<int32_t>::min() || parsed > std::numeric_limits<int32_t>::max()) {
-        return false;
-    }
-    out = static_cast<int32_t>(parsed);
-    return true;
-}
-
-inline bool common_speculative_adaptive_parse_f32_env(const char * val, float & out) {
-    if (val == nullptr || *val == '\0') {
-        return false;
-    }
-    char * end = nullptr;
-    const float parsed = std::strtof(val, &end);
-    if (end == val || *end != '\0' || !std::isfinite(parsed)) {
-        return false;
-    }
-    out = parsed;
-    return true;
-}
-
 // Parse comma-separated allowed draft counts k (e.g. "1,2,3,5" for verify rows m in {2,3,4,6}).
 inline bool common_speculative_adaptive_parse_buckets_env(const char * val, uint32_t & mask_out) {
     if (val == nullptr || *val == '\0') {
@@ -340,25 +294,25 @@ template <typename Lookup>
 inline common_speculative_adaptive_len_config common_speculative_adaptive_len_apply_lookup(
         common_speculative_adaptive_len_config cfg, const Lookup & lookup) {
     if (const char * v = lookup("LLAMA_SPEC_ADAPTIVE_LEN"); v != nullptr && *v != '\0') {
-        cfg.enabled = common_speculative_adaptive_parse_bool_env(v, cfg.enabled);
+        cfg.enabled = common_runtime_config::parse_bool_env(v, cfg.enabled);
     }
     int32_t iv = 0;
-    if (common_speculative_adaptive_parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MIN"), iv) && iv >= 1) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MIN"), iv) && iv >= 1) {
         cfg.min_draft = std::clamp<int32_t>(iv, 1, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
     }
-    if (common_speculative_adaptive_parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MAX"), iv) && iv >= 0) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_MAX"), iv) && iv >= 0) {
         cfg.max_draft = std::min<int32_t>(iv, COMMON_SPEC_ADAPTIVE_LEN_MAX_CAP);
     }
     float fv = 0.0f;
-    if (common_speculative_adaptive_parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_P_MIN"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_P_MIN"), fv) &&
         fv >= 0.0f && fv <= 1.0f) {
         cfg.p_surv_min = fv;
     }
-    if (common_speculative_adaptive_parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_ROW_COST"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_ROW_COST"), fv) &&
         fv >= 0.0f && fv <= 2.0f) {
         cfg.row_cost_ratio = fv;
     }
-    if (common_speculative_adaptive_parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_TEMP"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_ADAPTIVE_LEN_TEMP"), fv) &&
         fv > 1e-3f && fv <= 10.0f) {
         cfg.temp = fv;
     }
@@ -624,28 +578,28 @@ template <typename Lookup>
 inline common_speculative_io_adaptive_config common_speculative_io_adaptive_apply_lookup(
         common_speculative_io_adaptive_config cfg, const Lookup & lookup) {
     if (const char * v = lookup("LLAMA_SPEC_IO_ADAPTIVE"); v != nullptr && *v != '\0') {
-        cfg.enabled = common_speculative_adaptive_parse_bool_env(v, cfg.enabled);
+        cfg.enabled = common_runtime_config::parse_bool_env(v, cfg.enabled);
     }
     if (const char * v = lookup("LLAMA_SPEC_IO_ADAPTIVE_WIN_CAP"); v != nullptr && *v != '\0') {
-        cfg.win_cap_enabled = common_speculative_adaptive_parse_bool_env(v, cfg.win_cap_enabled);
+        cfg.win_cap_enabled = common_runtime_config::parse_bool_env(v, cfg.win_cap_enabled);
     }
     int32_t iv = 0;
-    if (common_speculative_adaptive_parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MIN"), iv) && iv >= 0) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MIN"), iv) && iv >= 0) {
         cfg.min_draft = std::clamp<int32_t>(iv, 0, COMMON_SPEC_IO_ADAPTIVE_MAX_K);
     }
-    if (common_speculative_adaptive_parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN"), iv) && iv >= 0) {
+    if (common_runtime_config::parse_i32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_COOLDOWN"), iv) && iv >= 0) {
         cfg.cooldown_steps = std::clamp<int32_t>(iv, 0, 32);
     }
     float fv = 0.0f;
-    if (common_speculative_adaptive_parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HYST"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HYST"), fv) &&
         fv >= 0.0f && fv <= 0.50f) {
         cfg.hysteresis = fv;
     }
-    if (common_speculative_adaptive_parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_HIGH_HIT"), fv) &&
         fv >= 0.50f && fv <= 1.0f) {
         cfg.high_hit_bypass = fv;
     }
-    if (common_speculative_adaptive_parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP"), fv) &&
+    if (common_runtime_config::parse_f32_env(lookup("LLAMA_SPEC_IO_ADAPTIVE_MISS_EXP"), fv) &&
         fv >= 0.20f && fv <= 1.50f) {
         cfg.miss_exp = fv;
     }
@@ -1050,3 +1004,41 @@ struct common_speculative_io_adaptive_state {
         }
     }
 };
+
+// Compose authoritative I/O-adaptive length control (io_state) with adapt_cfg's confidence
+// pruning thresholds (p_min / p_min_ext / n_base_pos).
+//
+// When io_adapt is active, io_state is the sole owner of plan.n_max and always receives the
+// caller's unshrunk n_max cap (never pre-shrunk by adapt_state.n_cur), avoiding controller
+// fights that would otherwise trigger the hard k_cur > k_eff_max safety clamp in observe().
+inline common_speculative_step_plan common_speculative_plan_step_io_adaptive(
+        const common_speculative_adaptive_config    & adapt_cfg,
+        const common_speculative_io_adaptive_config & io_cfg,
+        common_speculative_io_adaptive_state        & io_state,
+        int32_t caller_n_max,
+        float   caller_p_min,
+        int32_t window_width,
+        int32_t window_max_rows,
+        int32_t * out_caller_cap = nullptr) {
+    const int32_t lo = std::max<int32_t>(1, adapt_cfg.n_min_adapt);
+    const int32_t hi = std::max<int32_t>(lo, adapt_cfg.n_max_cap);
+    const int32_t nb = std::clamp(adapt_cfg.n_base > 0 ? adapt_cfg.n_base : hi, lo, hi);
+    const int32_t caller_cap = caller_n_max > 0 ? std::min(hi, caller_n_max) : hi;
+    if (out_caller_cap != nullptr) {
+        *out_caller_cap = caller_cap;
+    }
+
+    common_speculative_step_plan plan{};
+    plan.n_max = io_state.plan_k(io_cfg, caller_cap, window_width, window_max_rows);
+    plan.p_min = caller_p_min >= 0.0f ? std::max(adapt_cfg.p_min_base, caller_p_min) : adapt_cfg.p_min_base;
+    if (adapt_cfg.enabled) {
+        plan.n_base_pos = nb;
+        plan.p_min_ext  = (plan.n_max > nb && adapt_cfg.p_min_ext > 0.0f)
+                ? std::max(plan.p_min, adapt_cfg.p_min_ext)
+                : 0.0f;
+    } else {
+        plan.n_base_pos = plan.n_max;
+        plan.p_min_ext  = 0.0f;
+    }
+    return plan;
+}
