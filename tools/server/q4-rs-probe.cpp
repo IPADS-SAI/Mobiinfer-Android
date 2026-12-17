@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "log.h"
 #include "q4-sha256.h"
+#include "server-runtime-config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -181,11 +182,6 @@ static probe_stats compare_logits(const std::vector<float> & a, const std::vecto
     return st;
 }
 
-static std::string env_or_na(const char * name) {
-    const char * v = std::getenv(name);
-    return (v != nullptr && *v != '\0') ? std::string(v) : std::string("n/a");
-}
-
 class probe_log {
 public:
     probe_log(std::ofstream * file, std::string model, std::string apk_sha, std::string model_sha)
@@ -266,11 +262,10 @@ static std::vector<int> default_refs(const probe_case & c) {
     return {1};
 }
 
-static std::vector<int> parse_refs(const probe_case & c) {
-    const char * env = std::getenv("LLAMA_Q4_PROBE_REFS");
-    if (env == nullptr || *env == '\0') return default_refs(c);
+static std::vector<int> parse_refs(const probe_case & c, const std::string & refs_csv) {
+    if (refs_csv.empty()) return default_refs(c);
     std::vector<int> refs;
-    for (const auto & item : split_csv(env)) {
+    for (const auto & item : split_csv(refs_csv)) {
         int w = 0;
         if (item == "L" || item == "l") w = c.L;
         else w = std::atoi(item.c_str());
@@ -282,16 +277,9 @@ static std::vector<int> parse_refs(const probe_case & c) {
     return refs;
 }
 
-static bool probe_enabled() {
-    const char * p = std::getenv("LLAMA_Q4_PROBE");
-    if (p == nullptr || *p == '\0') return false;
-    return std::strcmp(p, "0") != 0;
-}
-
-static std::vector<std::string> probe_selectors() {
-    const char * p = std::getenv("LLAMA_Q4_PROBE_CASES");
-    if (p == nullptr || *p == '\0') return {};
-    std::vector<std::string> out = split_csv(p);
+static std::vector<std::string> probe_selectors(const std::string & cases_csv) {
+    if (cases_csv.empty()) return {};
+    std::vector<std::string> out = split_csv(cases_csv);
     if (out.size() == 1 && (out[0] == "smoke" || out[0] == "all" || out[0] == "full")) {
         return out;
     }
@@ -302,7 +290,8 @@ static std::vector<std::string> probe_selectors() {
 
 int q4_rs_probe_run(llama_model * model, llama_context * ctx, const char * model_path) {
     if (model == nullptr || ctx == nullptr || model_path == nullptr) return 0;
-    if (!probe_enabled()) return 0;
+    const server_runtime_config cfg = server_runtime_config::from_env();
+    if (!cfg.q4_probe) return 0;
 
     const std::string path = model_path;
     const std::string base = lower(std::filesystem::path(path).filename().string());
@@ -335,7 +324,7 @@ int q4_rs_probe_run(llama_model * model, llama_context * ctx, const char * model
         probe_file.open(log_path, std::ios::out | std::ios::app);
     }
 
-    probe_log log(&probe_file, path, env_or_na("LLAMA_Q4_APK_SHA256"), env_or_na("LLAMA_Q4_MODEL_SHA256"));
+    probe_log log(&probe_file, path, cfg.q4_apk_sha256_or_na(), cfg.q4_model_sha256_or_na());
 
     char header[512];
     std::snprintf(header, sizeof(header),
@@ -347,7 +336,7 @@ int q4_rs_probe_run(llama_model * model, llama_context * ctx, const char * model
     log.line(std::string(header) + " " + log.common_fields());
 
     auto cases = build_cases();
-    auto selectors = probe_selectors();
+    auto selectors = probe_selectors(cfg.q4_probe_cases);
     if (selectors.size() == 1 && selectors[0] == "smoke") {
         selectors = {"A1", "A2", "A5", "B-L2D3", "B-L3D3", "B-L4D3", "D-H32L2D1", "D-H128L4D1", "E-S1"};
     }
@@ -359,15 +348,11 @@ int q4_rs_probe_run(llama_model * model, llama_context * ctx, const char * model
     for (const auto & c : cases) {
         if (case_matches(c, selectors)) selected.push_back(c);
     }
-    if (const char * max_cases = std::getenv("LLAMA_Q4_PROBE_MAX_CASES")) {
-        const int n_max = std::atoi(max_cases);
-        if (n_max > 0 && (int) selected.size() > n_max) selected.resize((size_t) n_max);
+    if (cfg.q4_probe_max_cases > 0 && (int) selected.size() > cfg.q4_probe_max_cases) {
+        selected.resize((size_t) cfg.q4_probe_max_cases);
     }
 
-    const bool do_repeat = [] {
-        const char * p = std::getenv("LLAMA_Q4_PROBE_REPEAT");
-        return !(p != nullptr && *p != '\0' && std::strcmp(p, "0") == 0);
-    }();
+    const bool do_repeat = cfg.q4_probe_repeat;
 
     LOG_INF("%s: q4 probe start: cases=%zu n_rs_seq=%u path=%s repeat=%d\n",
             __func__, selected.size(), n_rs_seq, path_kind.c_str(), do_repeat ? 1 : 0);
@@ -469,7 +454,7 @@ int q4_rs_probe_run(llama_model * model, llama_context * ctx, const char * model
             continue;
         }
 
-        const auto refs = parse_refs(c);
+        const auto refs = parse_refs(c, cfg.q4_probe_refs);
         std::vector<float> test1, test2;
         bool ok = true;
 

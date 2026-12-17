@@ -11,9 +11,9 @@ This document is the canonical, mechanically audited inventory of runtime enviro
 | **Tier C** | Deprecated Aliases, Superseded Legacy Backends & Bring-Up Probes (removal candidates) | **70** |
 | **Total** | Unique runtime env vars audited across 5 runtime trees (583 read sites) | **423** |
 
-> **Single-Point Config Architecture**: Core runtime subsystems now parse environment variables once per init/context through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths.
+> **Single-Point Config Architecture**: Core runtime subsystems now parse environment variables once per init/context through authoritative typed config modules with injectable lookup callbacks and deterministic effective-config summaries (`[hexagon-cfg]`, `[ctx-cfg]`, `[kv-cfg]`, `[moe-cfg]`, `[server-cfg]`), eliminating scattered `getenv()` / `__system_property_get()` calls from hot paths.
 
-### Consolidation Progress & Measured Raw Read Sites (Post-Batch-#3)
+### Consolidation Progress & Measured Raw Read Sites (Batch #4)
 
 Exact mechanical counts of active raw `getenv()` and `__system_property_get()` calls across the 5 runtime trees (excluding comments and `tests/`):
 
@@ -25,9 +25,9 @@ Exact mechanical counts of active raw `getenv()` and `__system_property_get()` c
 | `src/llama-moe-*` | `llama-moe-env.{h,cpp}` + `llama-moe-lookahead-config.h` (#266, MoE runtime config) | **Complete** | **4** | **2** | Reduced `49 -> 4` `getenv()` (`-91.8%`) and `9 -> 2` `__system_property_get()` (`-77.8%`); 1 raw lookup in `llama-moe-env.cpp` + 3 standalone header helpers; emits `[moe-cfg]`. |
 | `src/` (remaining: models/probes/loader) | — | Tracked | **39** | **0** | Mostly model-specific debug/probe headers (`dflash.cpp`, `qwen4exp.cpp`, `q4-*-probe.h`). |
 | `Android-App/.../cpp/` | `android_prop_bridge.h` + `android_env_guard.h` (#274) | **Bridged** | **38** | **1** | Unified property/env bridges + `runtime.json` parsing (`moe_runtime.cpp`, `llama_jni.cpp`). |
-| `tools/server/` | — | Tracked | **37** | **0** | Server runtime, thermal guard, and `q4-rs-probe`. |
+| `tools/server/` | `server-runtime-config.h` | **Complete** | **13** | **0** | Reduced `37 -> 13` `getenv()` (`-64.9%`; MobiInfer `server-context` / `server-thermal-guard` / `q4-rs-probe` `25 -> 1` single lookup); remaining 12 are untouched upstream (`server-http.cpp` GCP wrapper, `server-models.cpp`, `server-common.cpp`, `server.cpp`) and `server-android.cpp` startup defaults; emits `[server-cfg]`. |
 | `common/` | — | Tracked | **84** | **0** | Speculative decoding (`speculative*.{cpp,h}`) & CLI arg defaults. |
-| **Total (5 runtime trees)** | — | — | **208** | **3** | Down from 583 scattered read sites prior to Phase 2 consolidation. |
+| **Total (5 runtime trees)** | — | — | **184** | **3** | Down from 583 scattered read sites prior to Phase 2 consolidation. |
 
 ## Change Governance: Class 1 vs. Class 2 Refactoring
 
@@ -74,7 +74,7 @@ Mutability definitions:
 | `LLAMA_MOE_CHUNK_PAGING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-moe-env.cpp` | Enables dynamic chunk-paged MoE expert residency pool. |
 | `LLAMA_KV_OFFLOAD_DIR` | path | unset (disabled) | writable directory path | `load_time` | `src/llama-context-config.h` | Storage directory for long-context KV cache streaming offload. |
 | `LLAMA_KV_STREAMING` | bool | `0` | `0` or `1` | `load_time` | `src/llama-context-config.h` | Enables streaming KV offload for long-context attention. |
-| `LLAMA_THERMAL_GUARD` | bool | `1` | `0` or `1` | `per_step` | `tools/server/server-thermal-guard.h` | Enables thermal throttling guard on mobile/server decode. |
+| `LLAMA_THERMAL_GUARD` | bool | `1` | `0` or `1` | `per_step` | `tools/server/server-runtime-config.h` (`server-thermal-guard.h`) | Enables thermal throttling guard on mobile/server decode. |
 | `ADSP_LIBRARY_PATH` | path list | system / app native lib dir | `;`-separated search directories | `load_time` | `Android-App/.../llama_jni.cpp` (FastRPC) | Qualcomm FastRPC search path for signed Hexagon DSP skels. |
 | `LLAMA_CACHE` | path | platform cache dir | writable directory path | `load_time` | `common/common.cpp` | Overrides local model/artifact cache root directory. |
 
