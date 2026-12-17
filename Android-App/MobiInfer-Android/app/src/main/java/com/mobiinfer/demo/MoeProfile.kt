@@ -7,8 +7,10 @@ import android.util.AtomicFile
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
@@ -25,6 +27,7 @@ internal object MoeProfile {
     private const val MAX_PROFILE_BYTES = 64 * 1024
     private const val MAX_TRUST_BYTES = 512 * 1024
     private const val MAX_EXPERT_MANIFEST_BYTES = 8 * 1024 * 1024
+    private const val MAX_JSON_DEPTH = 16
     private val expertManifestCache = ConcurrentHashMap<String, Pair<String, List<String>>>()
     private val routedFamilies = setOf("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps")
     private const val GIB = 1L shl 30
@@ -210,21 +213,229 @@ internal object MoeProfile {
         null
     }
 
-    private fun readText(file: File, max: Int): String? {
+    internal fun readBoundedBytes(input: InputStream, max: Int): ByteArray? {
+        if (max < 0) return null
+        val out = ByteArrayOutputStream(minOf(max, 4096))
+        val buf = ByteArray(4096)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            if (n > max - total) return null
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    internal fun readText(file: File, max: Int): String? {
         return try {
             if (!file.isFile || !file.canRead() || file.length() > max) return null
-            file.inputStream().use { it.readBytes().takeIf { b -> b.size <= max } }?.let(::decodeText)
+            file.inputStream().use { readBoundedBytes(it, max) }?.let(::decodeText)
         } catch (_: Exception) {
             null
         }
     }
 
     private fun readTrust(file: File): TrustRecord? = try {
-        require(file.length() <= MAX_TRUST_BYTES)
-        AtomicFile(file).openRead().use { it.readBytes().takeIf { b -> b.size <= MAX_TRUST_BYTES } }
+        AtomicFile(file).openRead().use { readBoundedBytes(it, MAX_TRUST_BYTES) }
             ?.let(::decodeText)?.let { JSONObject(it) }?.let(::parseTrust)
     } catch (_: Exception) {
         null
+    }
+
+    internal fun escapeJsonString(value: String): String {
+        val sb = StringBuilder(value.length + 2)
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append("\\u%04x".format(Locale.ROOT, ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
+    // Strict RFC-8259 JSON object validator with bounded nesting depth so Kotlin
+    // can embed the profile JSON verbatim under `"document"` without org.json
+    // normalizing floats (e.g. 1.0 -> 1) or permitting non-standard JSON syntax.
+    internal fun isValidJsonObject(text: String, maxDepth: Int = MAX_JSON_DEPTH): Boolean {
+        val len = text.length
+        var pos = 0
+
+        fun skipWs() {
+            while (pos < len) {
+                when (text[pos]) {
+                    ' ', '\t', '\r', '\n' -> pos++
+                    else -> return
+                }
+            }
+        }
+
+        fun parseString(): Boolean {
+            if (pos >= len || text[pos] != '"') return false
+            pos++
+            while (pos < len) {
+                val ch = text[pos++]
+                if (ch == '"') return true
+                if (ch.code < 0x20) return false
+                if (ch == '\\') {
+                    if (pos >= len) return false
+                    when (text[pos++]) {
+                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> Unit
+                        'u' -> {
+                            if (pos + 4 > len) return false
+                            for (i in 0 until 4) {
+                                val h = text[pos++]
+                                val isHex = h in '0'..'9' || h in 'a'..'f' || h in 'A'..'F'
+                                if (!isHex) return false
+                            }
+                        }
+                        else -> return false
+                    }
+                }
+            }
+            return false
+        }
+
+        fun parseNumber(): Boolean {
+            val start = pos
+            if (pos < len && text[pos] == '-') pos++
+            if (pos >= len) return false
+            if (text[pos] == '0') {
+                pos++
+            } else if (text[pos] in '1'..'9') {
+                while (pos < len && text[pos] in '0'..'9') pos++
+            } else {
+                return false
+            }
+            if (pos < len && text[pos] == '.') {
+                pos++
+                val fracStart = pos
+                while (pos < len && text[pos] in '0'..'9') pos++
+                if (pos == fracStart) return false
+            }
+            if (pos < len && (text[pos] == 'e' || text[pos] == 'E')) {
+                pos++
+                if (pos < len && (text[pos] == '+' || text[pos] == '-')) pos++
+                val expStart = pos
+                while (pos < len && text[pos] in '0'..'9') pos++
+                if (pos == expStart) return false
+            }
+            return pos > start
+        }
+
+        fun parseValue(depth: Int): Boolean {
+            skipWs()
+            if (pos >= len) return false
+            return when (text[pos]) {
+                '{' -> {
+                    if (depth >= maxDepth) return false
+                    pos++
+                    skipWs()
+                    if (pos < len && text[pos] == '}') {
+                        pos++
+                        return true
+                    }
+                    while (true) {
+                        skipWs()
+                        if (!parseString()) return false
+                        skipWs()
+                        if (pos >= len || text[pos] != ':') return false
+                        pos++
+                        if (!parseValue(depth + 1)) return false
+                        skipWs()
+                        if (pos >= len) return false
+                        when (text[pos]) {
+                            ',' -> pos++
+                            '}' -> {
+                                pos++
+                                return true
+                            }
+                            else -> return false
+                        }
+                    }
+                    false
+                }
+                '[' -> {
+                    if (depth >= maxDepth) return false
+                    pos++
+                    skipWs()
+                    if (pos < len && text[pos] == ']') {
+                        pos++
+                        return true
+                    }
+                    while (true) {
+                        if (!parseValue(depth + 1)) return false
+                        skipWs()
+                        if (pos >= len) return false
+                        when (text[pos]) {
+                            ',' -> pos++
+                            ']' -> {
+                                pos++
+                                return true
+                            }
+                            else -> return false
+                        }
+                    }
+                    false
+                }
+                '"' -> parseString()
+                't' -> if (text.regionMatches(pos, "true", 0, 4)) { pos += 4; true } else false
+                'f' -> if (text.regionMatches(pos, "false", 0, 5)) { pos += 5; true } else false
+                'n' -> if (text.regionMatches(pos, "null", 0, 4)) { pos += 4; true } else false
+                '-', in '0'..'9' -> parseNumber()
+                else -> false
+            }
+        }
+
+        skipWs()
+        if (pos >= len || text[pos] != '{') return false
+        if (!parseValue(0)) return false
+        skipWs()
+        return pos == len
+    }
+
+    internal fun formatRequestEnvelopeJson(
+        device: String,
+        soc: String,
+        ramTierGib: Int,
+        modelId: String,
+        quant: String,
+        packageRevision: String,
+        draftFile: String,
+        documentJson: String?,
+    ): String? {
+        val trimmedDoc = documentJson?.trim()
+        if (trimmedDoc != null && !isValidJsonObject(trimmedDoc)) {
+            return null
+        }
+        val sb = StringBuilder(256 + (trimmedDoc?.length ?: 0))
+        sb.append("{\"target\":{")
+        sb.append("\"device\":").append(escapeJsonString(device)).append(',')
+        sb.append("\"soc\":").append(escapeJsonString(soc)).append(',')
+        sb.append("\"ram_tier_gib\":").append(ramTierGib).append(',')
+        sb.append("\"model_id\":").append(escapeJsonString(modelId)).append(',')
+        sb.append("\"quant\":").append(escapeJsonString(quant)).append(',')
+        sb.append("\"package_revision\":").append(escapeJsonString(packageRevision))
+        sb.append("},\"draft_file\":").append(escapeJsonString(draftFile))
+        if (trimmedDoc != null) {
+            sb.append(",\"document\":").append(trimmedDoc)
+        }
+        sb.append('}')
+        return sb.toString()
     }
 
     private fun verifyRecord(record: TrustRecord, model: ModelInfo, root: File): Boolean {
@@ -303,15 +514,20 @@ internal object MoeProfile {
         } else {
             ""
         }
-        val target = JSONObject()
-            .put("device", device)
-            .put("soc", soc)
-            .put("ram_tier_gib", ramTierGib)
-            .put("model_id", model.id)
-            .put("quant", model.quant)
-            .put("package_revision", record.revision)
-        val envelope = JSONObject().put("target", target).put("draft_file", draftFile)
-        if (documentText != null) envelope.put("document_text", documentText)
-        return envelope.toString()
+        val envelope = formatRequestEnvelopeJson(
+            device = device,
+            soc = soc,
+            ramTierGib = ramTierGib,
+            modelId = model.id,
+            quant = model.quant,
+            packageRevision = record.revision,
+            draftFile = draftFile,
+            documentJson = documentText,
+        )
+        if (envelope == null) {
+            Log.w(TAG, "Skipping MoE profile for ${model.id}: malformed profile JSON")
+            return ""
+        }
+        return envelope
     }
 }

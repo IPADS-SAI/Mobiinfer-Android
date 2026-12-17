@@ -486,6 +486,15 @@ static void test_unified_runtime_json_kv_paged_and_summary() {
         const auto bad = mobiinfer::load_runtime_kv_paged_config(tmp_dir.string(), &err);
         CHECK(!bad.has_kv_paged && !err.empty(), "malformed runtime.json returns empty config + error");
     }
+    {
+        std::ofstream f(tmp_dir / "runtime.json", std::ios::trunc);
+        f << "{\"kv_paged\": true, \"pad\": \"" << std::string(mobiinfer::kMaxRuntimeJsonBytes + 32, 'a') << "\"}";
+        f.close();
+        std::string err;
+        const auto huge = mobiinfer::load_runtime_kv_paged_config(tmp_dir.string(), &err);
+        CHECK(!huge.has_kv_paged && err.find("256 KiB") != std::string::npos,
+              "oversized (> 256 KiB) runtime.json rejected cleanly");
+    }
     std::filesystem::remove_all(tmp_dir, ec);
 
     // 3. Deterministic [android-cfg] summary formatting

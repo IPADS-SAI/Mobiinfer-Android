@@ -224,18 +224,36 @@ inline RuntimeKvPagedConfig parse_runtime_kv_paged_json(const nlohmann::json & c
     return out;
 }
 
+inline constexpr size_t kMaxRuntimeJsonBytes = 256 * 1024; // 256 KiB
+
 inline RuntimeKvPagedConfig load_runtime_kv_paged_config(
         const std::string & model_dir,
         std::string * out_error = nullptr) {
     if (model_dir.empty()) {
         return {};
     }
-    std::ifstream cfg_file(model_dir + "/runtime.json");
+    std::ifstream cfg_file(model_dir + "/runtime.json", std::ios::binary);
     if (!cfg_file) {
         return {};
     }
+    std::string content;
+    content.reserve(4096);
+    char buf[4096];
+    while (cfg_file.read(buf, sizeof(buf)) || cfg_file.gcount() > 0) {
+        const auto got = static_cast<size_t>(cfg_file.gcount());
+        if (content.size() + got > kMaxRuntimeJsonBytes) {
+            if (out_error) {
+                *out_error = "runtime.json exceeds 256 KiB size cap";
+            }
+            return {};
+        }
+        content.append(buf, got);
+        if (!cfg_file) {
+            break;
+        }
+    }
     try {
-        const auto cfg = nlohmann::json::parse(cfg_file);
+        const auto cfg = nlohmann::json::parse(content);
         return parse_runtime_kv_paged_json(cfg);
     } catch (const std::exception & e) {
         if (out_error) {
