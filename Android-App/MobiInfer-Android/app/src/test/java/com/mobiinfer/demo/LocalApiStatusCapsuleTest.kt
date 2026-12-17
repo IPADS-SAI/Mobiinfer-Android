@@ -86,4 +86,36 @@ class LocalApiStatusCapsuleTest {
             LocalApiStatusCapsule.formatCompactEndpoint("", "", 8080),
         )
     }
+
+    @Test
+    fun silentInternalLoopbackDoesNotShowStatusCapsule() {
+        val silentLoopback = LlamaEngine.LocalApiRunningInfo(
+            port = 8080,
+            bindHost = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
+            lanEnabled = false,
+            displayUrl = "",
+            exposed = false,
+            externalBusy = false,
+        )
+        assertFalse("silent loopback must not report user-exposed isRunning", silentLoopback.isRunning)
+        assertFalse("silent loopback must keep capsule hidden", silentLoopback.shouldShowCapsule)
+        val ui = LocalApiStatusCapsule.buildUiState(silentLoopback)
+        assertFalse(ui.visible)
+    }
+
+    @Test
+    fun externalBusyActivitySurfacesStatusCapsuleEvenWhenNotExplicitlyExposed() {
+        val externalActive = LlamaEngine.LocalApiRunningInfo(
+            port = 8080,
+            bindHost = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK,
+            lanEnabled = false,
+            displayUrl = "http://127.0.0.1:8080/v1",
+            exposed = false,
+            externalBusy = true,
+        )
+        assertTrue(externalActive.shouldShowCapsule)
+        val ui = LocalApiStatusCapsule.buildUiState(externalActive)
+        assertTrue(ui.visible)
+        assertEquals("127.0.0.1:8080", ui.compactEndpoint)
+    }
 }

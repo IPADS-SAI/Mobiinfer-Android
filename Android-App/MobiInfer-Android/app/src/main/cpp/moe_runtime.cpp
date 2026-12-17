@@ -2500,17 +2500,18 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
     std::lock_guard<std::mutex> lock(impl->api_mutex);
     impl->check_worker();
     if (!impl->server || !impl->worker.joinable()) return 0;
-    if (port < kLocalApiMinPort || port > kLocalApiMaxPort) {
-        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
-             port, kLocalApiMinPort, kLocalApiMaxPort);
-        return -2;
-    }
     if (!isValidLocalApiBindHost(bind_host)) {
         LOGw("MoE runtime: rejecting unsupported local API bind host '%s'", bind_host.c_str());
         return -3;
     }
+    const bool ephemeral_loopback = (port == 0 && bind_host == kLocalApiLoopbackHost);
+    if (!ephemeral_loopback && (port < kLocalApiMinPort || port > kLocalApiMaxPort)) {
+        LOGw("MoE runtime: rejecting invalid local API port %d (allowed %d..%d)",
+             port, kLocalApiMinPort, kLocalApiMaxPort);
+        return -2;
+    }
     if (impl->api_http) {
-        if (impl->api_http->port == port &&
+        if ((ephemeral_loopback || impl->api_http->port == port) &&
             impl->api_bind_host == bind_host &&
             impl->api_key_active == api_key) {
             return impl->api_http->port;
@@ -2541,8 +2542,11 @@ int MoeRuntime::rebindLocalApi(const std::string & bind_host, int port, const st
         http_params.timeout_read = 60;
         http_params.timeout_write = 300;
     } else {
-        http_params.timeout_read = 5;
-        http_params.timeout_write = 5;
+        // Interactive 4K-32K prompts (including PDF pastes and multi-MB base64
+        // images) need headroom under Android GC/CPU load; keep_alive_max_count=1
+        // keeps teardown immediate on stop/rebind.
+        http_params.timeout_read = 30;
+        http_params.timeout_write = 60;
     }
     if (!api_key.empty()) {
         http_params.api_keys.push_back(api_key);

@@ -243,7 +243,7 @@ internal class LocalApiStatusCapsule(
         }
 
         internal fun buildUiState(info: LlamaEngine.LocalApiRunningInfo): CapsuleUiState {
-            if (!info.isRunning) {
+            if (!info.shouldShowCapsule) {
                 return CapsuleUiState(
                     visible = false,
                     compactEndpoint = "",

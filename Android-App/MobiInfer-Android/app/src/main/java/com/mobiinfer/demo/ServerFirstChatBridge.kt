@@ -1,0 +1,482 @@
+package com.mobiinfer.demo
+
+import com.mobiinfer.demo.imagegen.ImageTool
+
+/**
+ * Pure, JVM-testable bridge that maps MobiInfer-Android's in-app chat lifecycle
+ * onto [LocalServerChatClient] (Issue #292 Phase 1b).
+ *
+ * Responsibilities:
+ * - Maintains deterministic multi-turn `messages[]` history so `server_context`
+ *   gets byte-identical prompt prefixes and full KV cache reuse across turns.
+ * - Encodes single-image attachments to RFC-4648 base64 `data:image/...;base64,...`
+ *   URIs without depending on API-26+ `java.util.Base64` or Android `Base64`.
+ * - Maps [SamplingTemperature] live preferences (`0.0` exact greedy vs `> 0.0`
+ *   NEON 248K fast interactive sampler) into [LocalServerChatClient.SamplingOptions].
+ * - Formats streaming `ReasoningDelta` / `ContentDelta` / `ToolCall` events into
+ *   the exact `<think>...</think>` and `<tool_call>...</tool_call>` protocol
+ *   expected by `MainActivity` and [ImageTool].
+ */
+internal class ServerFirstChatBridge {
+
+    private var systemPrompt: String? = null
+    private var toolSchemasJson: String? = null
+    private val history: MutableList<LocalServerChatClient.ChatMessage> = mutableListOf()
+    private val pendingImageDataUris: MutableList<String> = mutableListOf()
+    private var nextToolCallSeq: Int = 1
+
+    fun setSystemPrompt(prompt: String?) {
+        systemPrompt = prompt?.takeIf { it.isNotBlank() }
+    }
+
+    fun getSystemPrompt(): String? = systemPrompt
+
+    fun setToolSchemas(schemasJson: String?) {
+        toolSchemasJson = schemasJson?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun getToolSchemas(): String? = toolSchemasJson
+
+    fun addPendingImage(bytes: ByteArray): String {
+        val uri = encodeImageDataUri(bytes)
+        pendingImageDataUris.add(uri)
+        return uri
+    }
+
+    fun hasPendingImages(): Boolean = pendingImageDataUris.isNotEmpty()
+
+    fun pendingImageCount(): Int = pendingImageDataUris.size
+
+    fun clearPendingImages() {
+        pendingImageDataUris.clear()
+    }
+
+    fun hasCommittedTurns(): Boolean = history.isNotEmpty()
+
+    fun hasAnyImagesInConversation(): Boolean =
+        pendingImageDataUris.isNotEmpty() ||
+            history.any { it is LocalServerChatClient.ChatMessage.User && it.imageDataUris.isNotEmpty() }
+
+    fun reset(clearSystemPrompt: Boolean = true, clearToolSchemas: Boolean = false) {
+        if (clearSystemPrompt) systemPrompt = null
+        if (clearToolSchemas) toolSchemasJson = null
+        history.clear()
+        pendingImageDataUris.clear()
+    }
+
+    /**
+     * Restores a saved conversation into the bridge's deterministic message list.
+     * Assistant `<think>...</think>` blocks are stripped to match `MoeRuntime::restore()`.
+     */
+    fun restoreTurns(turns: List<Pair<ChatHistoryTurn, List<ByteArray>>>) {
+        history.clear()
+        pendingImageDataUris.clear()
+        for ((turn, images) in turns) {
+            when (turn.role) {
+                "system" -> setSystemPrompt(turn.text)
+                "user" -> {
+                    val uris = images.map { encodeImageDataUri(it) }
+                    history.add(LocalServerChatClient.ChatMessage.User(turn.text, uris))
+                }
+                "assistant" -> {
+                    val clean = stripThinkBlock(turn.text)
+                    history.add(LocalServerChatClient.ChatMessage.Assistant(content = clean))
+                }
+            }
+        }
+    }
+
+    /**
+     * Records a completed `generate_image` tool turn as structured OpenAI assistant
+     * `tool_calls` + `tool` messages when tool schemas are active, or as plain
+     * assistant text when running without structured tools.
+     */
+    fun recordImageToolTurn(prompt: String, fileName: String) {
+        val resultText = ImageTool.formatImageReply(prompt, fileName)
+        val last = history.lastOrNull()
+        if (toolSchemasJson != null) {
+            val pendingCall = (last as? LocalServerChatClient.ChatMessage.Assistant)
+                ?.toolCalls
+                ?.lastOrNull { it.name.equals(ImageTool.NAME, ignoreCase = true) }
+            if (pendingCall != null) {
+                history.add(
+                    LocalServerChatClient.ChatMessage.Tool(
+                        toolCallId = pendingCall.id,
+                        name = ImageTool.NAME,
+                        content = resultText,
+                    )
+                )
+            } else {
+                val callId = "call_img_${nextToolCallSeq++}"
+                val argsJson = buildPromptArgumentsJson(prompt)
+                history.add(
+                    LocalServerChatClient.ChatMessage.Assistant(
+                        content = null,
+                        toolCalls = listOf(
+                            LocalServerChatClient.ToolCall(
+                                id = callId,
+                                name = ImageTool.NAME,
+                                arguments = argsJson,
+                            )
+                        ),
+                    )
+                )
+                history.add(
+                    LocalServerChatClient.ChatMessage.Tool(
+                        toolCallId = callId,
+                        name = ImageTool.NAME,
+                        content = resultText,
+                    )
+                )
+            }
+        } else {
+            val lastAsst = last as? LocalServerChatClient.ChatMessage.Assistant
+            if (lastAsst != null && lastAsst.content?.contains(ImageTool.OPEN) == true) {
+                history[history.lastIndex] = LocalServerChatClient.ChatMessage.Assistant(content = resultText)
+            } else {
+                history.add(LocalServerChatClient.ChatMessage.Assistant(content = resultText))
+            }
+        }
+    }
+
+    /**
+     * Snapshots committed text turns (system + history) for syncing back into
+     * native `restoreHistory` if a turn falls back to JNI (e.g., first deferred
+     * vision reload mid-conversation).
+     */
+    fun snapshotTextTurnsForNativeSync(): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>(history.size + 1)
+        systemPrompt?.let { out.add("system" to it) }
+        for (msg in history) {
+            when (msg) {
+                is LocalServerChatClient.ChatMessage.System -> out.add("system" to msg.content)
+                is LocalServerChatClient.ChatMessage.User -> out.add("user" to msg.text)
+                is LocalServerChatClient.ChatMessage.Assistant -> {
+                    val text = msg.content
+                        ?: msg.toolCalls.firstOrNull()?.let { formatToolCallTag(it) }
+                        ?: ""
+                    if (text.isNotEmpty()) out.add("assistant" to text)
+                }
+                is LocalServerChatClient.ChatMessage.Tool -> {
+                    if (msg.content.isNotEmpty()) out.add("user" to msg.content)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Builds the deterministic [LocalServerChatClient.ChatCompletionRequest] for the
+     * next user turn without mutating [history] until [commitTurn] is called.
+     */
+    fun buildTurnRequest(
+        modelId: String,
+        userText: String,
+        maxTokens: Int,
+        enableThinking: Boolean,
+        temperature: Float,
+        consumePendingImages: Boolean = true,
+    ): Pair<LocalServerChatClient.ChatCompletionRequest, LocalServerChatClient.ChatMessage.User> {
+        val images = if (consumePendingImages) {
+            val copy = pendingImageDataUris.toList()
+            pendingImageDataUris.clear()
+            copy
+        } else {
+            pendingImageDataUris.toList()
+        }
+        val userMessage = LocalServerChatClient.ChatMessage.User(
+            text = userText,
+            imageDataUris = images,
+        )
+        val allMessages = ArrayList<LocalServerChatClient.ChatMessage>(history.size + 2)
+        systemPrompt?.let { allMessages.add(LocalServerChatClient.ChatMessage.System(it)) }
+        allMessages.addAll(history)
+        allMessages.add(userMessage)
+
+        val request = LocalServerChatClient.ChatCompletionRequest(
+            model = modelId,
+            messages = allMessages,
+            maxTokens = maxTokens.takeIf { it > 0 },
+            enableThinking = enableThinking,
+            toolsRawJson = toolSchemasJson,
+            sampling = buildSamplingOptions(temperature),
+            includeUsage = true,
+            mobiProgress = true,
+        )
+        return request to userMessage
+    }
+
+    /**
+     * Commits a finished (or partially-streamed) turn into [history].
+     * If [assistantContent] is blank and [toolCalls] is empty (e.g. cancelled before
+     * any token arrived), neither the user nor assistant message is committed so
+     * message roles remain strictly alternating.
+     */
+    fun commitTurn(
+        userMessage: LocalServerChatClient.ChatMessage.User,
+        assistantContent: String,
+        toolCalls: List<LocalServerChatClient.ToolCall> = emptyList(),
+    ) {
+        val cleanContent = stripThinkBlock(assistantContent)
+        if (cleanContent.isEmpty() && toolCalls.isEmpty()) {
+            return
+        }
+        history.add(userMessage)
+        history.add(
+            LocalServerChatClient.ChatMessage.Assistant(
+                content = cleanContent.ifEmpty { if (toolCalls.isEmpty()) "" else null },
+                toolCalls = toolCalls,
+            )
+        )
+    }
+
+    /**
+     * Stateful per-turn chunk formatter translating SSE deltas into the exact
+     * `<think>\n...\n</think>\n` stream format produced by `MoeRuntime::next()`.
+     */
+    class StreamChunkFormatter {
+        private var reasoningStarted = false
+        private var reasoningClosed = false
+        private val rawContent = StringBuilder()
+
+        fun onReasoningDelta(delta: String): String {
+            if (delta.isEmpty()) return ""
+            val out = if (!reasoningStarted) {
+                reasoningStarted = true
+                "<think>\n$delta"
+            } else {
+                delta
+            }
+            return out
+        }
+
+        fun onContentDelta(delta: String): String {
+            if (delta.isEmpty()) return ""
+            rawContent.append(delta)
+            return if (reasoningStarted && !reasoningClosed) {
+                reasoningClosed = true
+                "\n</think>\n$delta"
+            } else {
+                delta
+            }
+        }
+
+        fun onCompleted(toolCalls: List<LocalServerChatClient.ToolCall>): String {
+            val sb = StringBuilder()
+            if (reasoningStarted && !reasoningClosed) {
+                reasoningClosed = true
+                sb.append("\n</think>\n")
+            }
+            if (toolCalls.isNotEmpty() && !rawContent.contains(ImageTool.OPEN)) {
+                for (tc in toolCalls) {
+                    if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                    sb.append(formatToolCallTag(tc))
+                }
+            }
+            return sb.toString()
+        }
+
+        fun accumulatedContent(): String = rawContent.toString()
+    }
+
+    data class TurnPerformanceMetrics(
+        val prefillMs: Double,
+        val prefillTokens: Int,
+        val decodeMs: Double,
+        val decodeTokens: Int,
+        val visionEncodeMs: Double?,
+        val truncated: Boolean,
+    ) {
+        val prefillRate: Double?
+            get() = if (prefillMs > 0.0 && prefillTokens > 0) prefillTokens * 1000.0 / prefillMs else null
+
+        val decodeRate: Double?
+            get() = if (decodeMs > 0.0 && decodeTokens > 0) decodeTokens * 1000.0 / decodeMs else null
+    }
+
+    companion object {
+        private const val THINK_OPEN = "<think>"
+        private const val THINK_CLOSE = "</think>"
+        private const val BASE64_ALPHABET =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+        /**
+         * Returns true when a model directory's `runtime.json` specifies benchmark or
+         * explicit sampling overrides (`benchmark_prompt_file(s)`, `max_tokens`, `temp`,
+         * `temperature`, or `seed`) so the turn routes through native `MoeRuntime::submit()`
+         * where `runtime.json` overrides and `benchmark.jsonl` recording are enforced.
+         */
+        fun hasBenchmarkRuntimeOverrideKeys(jsonText: String): Boolean {
+            if (jsonText.isBlank()) return false
+            val parsed = try {
+                LocalServerChatClient.MinimalJson.parse(jsonText)
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
+            val map = parsed as? Map<*, *> ?: return false
+            return map.containsKey("benchmark_prompt_file") ||
+                map.containsKey("benchmark_prompt_files") ||
+                map.containsKey("max_tokens") ||
+                map.containsKey("temp") ||
+                map.containsKey("temperature") ||
+                map.containsKey("seed")
+        }
+
+        /**
+         * HTTP 4xx errors (e.g. `400 exceed_context_size_error`) are request-scoped and
+         * leave the loaded model healthy; reserve `LlamaState.Error` for 5xx/transport failures.
+         */
+        fun isRecoverableClientError(error: Throwable): Boolean =
+            error is LocalServerChatClient.LocalServerHttpException && error.statusCode in 400..499
+
+        /**
+         * Pure routing predicate determining whether the current turn should execute
+         * through [LocalServerChatClient] or fall back to the legacy JNI path.
+         */
+        fun shouldUseServerFirst(
+            flagEnabled: Boolean,
+            isHexagonNpuMoe: Boolean,
+            loopbackPort: Int,
+            internalToken: String,
+            hasBenchmarkRuntimeOverride: Boolean,
+            hasPendingOrHistoryImages: Boolean,
+            visionLoadedOnServer: Boolean,
+        ): Boolean {
+            if (!flagEnabled) return false
+            if (!isHexagonNpuMoe) return false
+            if (loopbackPort !in LocalServerChatClient.MIN_PORT..LocalServerChatClient.MAX_PORT) return false
+            if (internalToken.isBlank()) return false
+            if (hasBenchmarkRuntimeOverride) return false
+            if (hasPendingOrHistoryImages && !visionLoadedOnServer) return false
+            return true
+        }
+
+        /**
+         * Maps the user's live [SamplingTemperature] into OpenAI sampling fields
+         * aligned with `moe_config.h:resolve_effective_sampling()`.
+         */
+        fun buildSamplingOptions(temperature: Float): LocalServerChatClient.SamplingOptions {
+            val sanitized = SamplingTemperature.sanitize(temperature)
+            return if (sanitized <= 0.0f) {
+                LocalServerChatClient.SamplingOptions(
+                    temperature = 0.0f,
+                    topK = 1,
+                    topP = 1.0f,
+                    repeatPenalty = 1.0f,
+                    seed = 42L,
+                )
+            } else {
+                LocalServerChatClient.SamplingOptions(
+                    temperature = sanitized,
+                    topK = 40,
+                    topP = 0.95f,
+                    repeatPenalty = 1.1f,
+                    seed = null,
+                )
+            }
+        }
+
+        /**
+         * Formats a structured OpenAI [LocalServerChatClient.ToolCall] into the
+         * `<tool_call>{"name":...,"arguments":...}</tool_call>` tag consumed by [ImageTool].
+         */
+        fun formatToolCallTag(tc: LocalServerChatClient.ToolCall): String {
+            val trimmedArgs = tc.arguments.trim()
+            val argsFragment = if (trimmedArgs.startsWith("{") && trimmedArgs.endsWith("}")) {
+                trimmedArgs
+            } else {
+                LocalApiSnippetBuilder.jsonString(trimmedArgs)
+            }
+            return "${ImageTool.OPEN}{\"name\":${LocalApiSnippetBuilder.jsonString(tc.name)},\"arguments\":$argsFragment}${ImageTool.CLOSE}"
+        }
+
+        fun toPerformanceMetrics(completed: LocalServerChatClient.StreamEvent.Completed): TurnPerformanceMetrics {
+            val timings = completed.timings
+            val prefillTokens = timings?.promptN?.takeIf { it > 0 }
+                ?: completed.usage?.promptTokens ?: 0
+            val decodeTokens = timings?.predictedN?.takeIf { it > 0 }
+                ?: completed.usage?.completionTokens ?: 0
+            val prefillMs = timings?.promptMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val decodeMs = timings?.predictedMs?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            val visionMs = timings?.visionEncodeMs?.takeIf { it.isFinite() && it > 0.0 }
+            return TurnPerformanceMetrics(
+                prefillMs = prefillMs,
+                prefillTokens = prefillTokens,
+                decodeMs = decodeMs,
+                decodeTokens = decodeTokens,
+                visionEncodeMs = visionMs,
+                truncated = completed.finishReason == "length",
+            )
+        }
+
+        fun stripThinkBlock(raw: String): String {
+            val start = raw.indexOf(THINK_OPEN)
+            if (start < 0) return raw
+            val end = raw.indexOf(THINK_CLOSE, start + THINK_OPEN.length)
+            if (end < 0) {
+                return raw.substring(0, start).trim()
+            }
+            val before = raw.substring(0, start)
+            val after = raw.substring(end + THINK_CLOSE.length).trimStart('\r', '\n')
+            return (before + after).trim()
+        }
+
+        fun detectImageMimeType(bytes: ByteArray): String {
+            if (bytes.size >= 8 &&
+                bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() &&
+                bytes[3] == 0x47.toByte()
+            ) {
+                return "image/png"
+            }
+            if (bytes.size >= 12 &&
+                bytes[0] == 0x52.toByte() &&
+                bytes[1] == 0x49.toByte() &&
+                bytes[2] == 0x46.toByte() &&
+                bytes[3] == 0x46.toByte() &&
+                bytes[8] == 0x57.toByte() &&
+                bytes[9] == 0x45.toByte() &&
+                bytes[10] == 0x42.toByte() &&
+                bytes[11] == 0x50.toByte()
+            ) {
+                return "image/webp"
+            }
+            if (bytes.size >= 6 &&
+                bytes[0] == 0x47.toByte() &&
+                bytes[1] == 0x49.toByte() &&
+                bytes[2] == 0x46.toByte()
+            ) {
+                return "image/gif"
+            }
+            return "image/jpeg"
+        }
+
+        fun encodeImageDataUri(bytes: ByteArray): String =
+            "data:${detectImageMimeType(bytes)};base64,${encodeBase64(bytes)}"
+
+        /** Pure RFC-4648 base64 encoder safe on minSdk 24 and pure JVM tests. */
+        internal fun encodeBase64(bytes: ByteArray): String {
+            if (bytes.isEmpty()) return ""
+            val out = StringBuilder(((bytes.size + 2) / 3) * 4)
+            var i = 0
+            while (i < bytes.size) {
+                val b0 = bytes[i].toInt() and 0xFF
+                val hasB1 = i + 1 < bytes.size
+                val hasB2 = i + 2 < bytes.size
+                val b1 = if (hasB1) bytes[i + 1].toInt() and 0xFF else 0
+                val b2 = if (hasB2) bytes[i + 2].toInt() and 0xFF else 0
+                val triple = (b0 shl 16) or (b1 shl 8) or b2
+                out.append(BASE64_ALPHABET[(triple ushr 18) and 0x3F])
+                out.append(BASE64_ALPHABET[(triple ushr 12) and 0x3F])
+                out.append(if (hasB1) BASE64_ALPHABET[(triple ushr 6) and 0x3F] else '=')
+                out.append(if (hasB2) BASE64_ALPHABET[triple and 0x3F] else '=')
+                i += 3
+            }
+            return out.toString()
+        }
+
+        private fun buildPromptArgumentsJson(prompt: String): String =
+            "{\"prompt\":${LocalApiSnippetBuilder.jsonString(prompt)}}"
+    }
+}
