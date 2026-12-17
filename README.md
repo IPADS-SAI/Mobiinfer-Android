@@ -8,7 +8,7 @@
 
 **在手机上本地运行 35B 级 MoE 大模型**
 
-[![Release](https://img.shields.io/badge/release-v0.5.6-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.7-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,7 +22,11 @@
 
 ## 最新动态
 
-- [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速与**：**Q2_K量化版本Decode速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
+- [2026.12.17] 🚀 发布 **MobiInfer-Android v0.5.7**：
+  - **Qwen4-35B-A3B 实测性能全面跃升（`O_DIRECT=1`）**：骁龙 8 Elite Gen 6（Hexagon v85）`Q2_K` 长上下文 Prefill 最高达 **767.8 tok/s**（`pp4096`）、`Q3_K Compact` Prefill **606.0 tok/s** / 交互投机 **58.1 tok/s**、`Q4_0` Prefill **417.7 tok/s** / 交互投机 **43.3 tok/s**，128K `Q8_0` KV `pp8192 = 626.2 tok/s` / `pp16384 = 570.6 tok/s`；骁龙 8 Elite Gen 5（Hexagon v81）`Q2_K` 交互投机最高 **76.7 tok/s**（`pp4096 = 509.3 tok/s`）、`Q3_K` 交互投机 **52.6 tok/s**、`Q4_0` 交互投机 **38.6 tok/s**，128K `Q8_0` KV `pp8192 = 511.5 tok/s`（剩余 9.0 GiB 内存）
+  - **2.5 GiB 磁盘 KV 快照与多轮加速**：长上下文会话恢复提速 **3.5×–10.5×**；多轮对话剥离 `<think>` 后保持 **100% 前缀缓存复用**
+  - **本地 API 与 App 体验全面加固**：修复本地 API 开启思考模式流式请求崩溃并新增服务端思考模式开关；新增已停用旧模型（如 `Q4_K`）可见/空间回收与残留模型目录一键清理；支持系统语言自动识别（中/英）、全球多镜像并发测速 OTA 自动回退、一键导出 Markdown 对话与脱敏诊断报告
+- [2026.12.16] 🚀 **Qwen4-35B-A3B 全面提速**：**Q2_K 量化版本 Decode 速度最高可达 60+ tok/s，支持 1K–10K 长上下文 Prefill 速度达 500+ tok/s**
 - [2026.12.11] 🌍 全平台 Android 后端与 Qwen4 DFlash2 草稿升级
 - [2026.12.10] 🚀 发布 **MobiInfer-Android v0.4.9**：Qwen4-35B-A3B（Q2_K）成为默认主线模型，骁龙 8 Elite Gen5 解码达 34.1 tok/s、长上下文 Prefill 达 253–509 tok/s；新增**弹性专家缓存**与**自适应 DMA 防掉帧**；Qwen3.5-35B-A3B（Q2_K imatrix）解码提升至 **29.8 tok/s**
 - [2026.12.04] 🔥 **Day-0 适配 Qwen4-35B-A3B**，可在 App 内下载模型并使用 Hexagon NPU 本地推理
@@ -126,13 +130,16 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 
 | 模型 | 配置 | SoC | 场景 / 上下文 | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
-| **Qwen4-35B-A3B** | Q2_K（Fast-LES-Q4_0 + DFlash2 Q4_0） | 8 Elite Gen 6 (NPU) | 日常结构化任务 | **384–423** | **66.5–71.2** |
-| **Qwen4-35B-A3B** | Q2_K（Fast-LES-Q4_0 + DFlash2 Q4_0） | 8 Elite Gen 5 (NPU) | 日常结构化任务 | — | **62.8–65.1** |
-| **Qwen4-35B-A3B** | Q2_K（Fast-LES-Q4_0，Sliced QSA + 2-Bank） | 8 Elite Gen 5 (NPU) | 1K–10K 长上下文 | **570–597** | — |
+| **Qwen4-35B-A3B** | Q2_K（Fast-LES-Q4_0 + DFlash2 Q4_0，`W=192`） | 8 Elite Gen 6 (NPU) | `pp4096` / 贪心投机 | **767.8** | **61.2** |
+| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0（`W=140`） | 8 Elite Gen 6 (NPU) | 交互投机 / 贪心投机 | **606.0** | **58.1** / 54.2 |
+| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0（`W=104`） | 8 Elite Gen 6 (NPU) | 交互投机 / 贪心投机 | **417.7** | **43.3** / 39.0 |
+| **Qwen4-35B-A3B** | Q2_K（128K `Q8_0` KV） | 8 Elite Gen 6 (NPU) | `pp8192` / `pp16384` | **626.2** / **570.6** | — |
+| **Qwen4-35B-A3B** | Q2_K（Fast-LES-Q4_0 + DFlash2 Q4_0，`W=192`） | 8 Elite Gen 5 (NPU) | 交互投机 / 中文代码 | **509.3** | **76.7** / 58.3 |
+| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0（`W=128`） | 8 Elite Gen 5 (NPU) | `pp4096` / 交互投机 | **381.1** | **52.6** |
+| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0（`W=96`） | 8 Elite Gen 5 (NPU) | 交互投机 / 贪心投机 | — | **38.6** / 35.8 |
+| **Qwen4-35B-A3B** | Q2_K（128K `Q8_0` KV，剩余 9.0 GiB 内存） | 8 Elite Gen 5 (NPU) | `pp8192` | **511.5** | — |
 | **Qwen4-35B-A3B** | Q2_K，4 GB 低内存档位（无损瘦身） | 8 Elite Gen 5 (NPU) | 4 GB 预算 | — | **24.3** |
 | **Qwen4-35B-A3B** | Q2_K，16 GB 与《原神》分屏并发（弹性缓存 + DMA 限流） | 8 Elite Gen 5 (NPU) | 分屏共存（0% 游戏掉帧） | — | **45.4** |
-| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0（`W=128`，`O_DIRECT=1`） | 8 Elite Gen 5 (NPU) | 通用推理 | — | **41.5** |
-| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0（`W=96`，`O_DIRECT=1`，82.2 GB/s 带宽上限） | 8 Elite Gen 6 (NPU) | 通用推理 | **180–186** | **29.0** |
 | **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix)，LES + DFlash | 8 Elite Gen 5 (NPU) | 通用推理 | — | **29.8** |
 | **Qwen3.5-35B-A3B** | Q2_K 标准 GGUF（12.3 GiB，文件映射纯 `mmap` 回退） | 16 GB 手机 (CPU) | 通用推理 | 3.9 | **0.68–1.51** |
 | MiniCPM-V 4.7 35B-A3B | Q2_K tiled，LES + DSpark | 8 Elite Gen 5 (NPU) | 41 tok | 24.57 | **31.1–31.2** |
@@ -140,7 +147,7 @@ MobiInfer-Android 引入完整的 **Qualcomm Hexagon NPU 后端**，在骁龙手
 | Qwen3-VL-4B-Instruct | Q4_K_M（Hexagon NPU / Vulkan GPU / ARM CPU） | 8 Elite Gen 5 | 通用推理 | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> 说明：0-spill HVX 内核将 `Q4_0` 实测访存带宽推至 **82.2 GB/s**（接近 LPDDR5X 物理极限），1K–10K 长上下文 Prefill 较早期版本提速 **+71%–95%**；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；16 GB 手机与《原神》分屏并发推理仍维持 **45.4 tok/s** 且游戏侧 **0% 掉帧**。
+> 说明：0-spill HVX 内核结合 2.5 GiB 磁盘 KV 快照（恢复提速 **3.5×–10.5×**）与多轮 `<think>` 剥离 **100% 前缀缓存复用**，显著提升长文档与多轮对话响应速度；弹性专家缓存可在系统内存承压时约 **10 ms** 瞬时回收 **1.85–5.60 GiB** 专家池并保持 100% 逐位一致输出；16 GB 手机与《原神》分屏并发推理仍维持 **45.4 tok/s** 且游戏侧 **0% 掉帧**。
 
 ---
 
