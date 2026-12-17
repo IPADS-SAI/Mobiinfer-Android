@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace minicpm47 {
+namespace mobiinfer {
 
 inline constexpr int default_prefill_prefetch_all_rows = 512;
 
@@ -293,4 +293,4 @@ inline std::string select_preferred_draft(const std::vector<std::string> & filen
     return best;
 }
 
-} // namespace minicpm47
+} // namespace mobiinfer
