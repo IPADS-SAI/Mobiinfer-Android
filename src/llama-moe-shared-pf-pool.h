@@ -109,6 +109,11 @@ struct shared_pf_route_plan {
 //   - `dec_resident_slot`: array of size >= n_expert; >= 0 if resident in Decode, < 0 otherwise.
 //   - `free_dec_slots`: list of genuinely empty backed Decode cache slots (ordered by priority).
 //   - `delta_cursor_start`: starting slot index in this bank's delta staging pool.
+//   - `expert_priority`: optional per-expert frequency/priority weights; when provided and
+//     `misses.size() > free_dec_slots.size()`, the top `free_dec_slots.size()` misses by
+//     descending priority (deterministic ascending expert_id tie-break) receive `cold_dec_fills`
+//     instead of arbitrary arrival order. Downstream UFS I/O still sorts all jobs by physical
+//     disk offset so sequential coalescing is unaffected.
 //
 // Invariants guaranteed:
 //   - Zero eviction: no resident expert in `dec_resident_slot` is ever displaced.
@@ -120,7 +125,8 @@ inline shared_pf_route_plan plan_shared_prefill_layer(
         const std::vector<int32_t> & dec_resident_slot,
         const std::vector<int32_t> & free_dec_slots,
         int32_t delta_cursor_start = 0,
-        bool allow_cold_fill = true) {
+        bool allow_cold_fill = true,
+        const std::vector<uint32_t> * expert_priority = nullptr) {
     shared_pf_route_plan plan{};
     plan.in_place_hits.reserve(pending_experts.size());
     plan.cold_dec_fills.reserve(allow_cold_fill ? free_dec_slots.size() : 0);
@@ -143,7 +149,30 @@ inline shared_pf_route_plan plan_shared_prefill_layer(
         }
     }
 
-    // Pass 2: assign misses to empty Decode cache slots first (zero-evict cold fill),
+    // Pass 2: rank misses by descending priority when fewer free Decode cache slots
+    // exist than misses, so heavy-hitter experts enter Decode RAM first.
+    if (allow_cold_fill &&
+        expert_priority != nullptr &&
+        !free_dec_slots.empty() &&
+        misses.size() > free_dec_slots.size()) {
+        auto prio_of = [expert_priority](int32_t e) -> uint32_t {
+            return (e >= 0 && (size_t) e < expert_priority->size()) ? (*expert_priority)[(size_t) e] : 0u;
+        };
+        std::partial_sort(
+            misses.begin(),
+            misses.begin() + (ptrdiff_t) free_dec_slots.size(),
+            misses.end(),
+            [&](const std::pair<int32_t, int32_t> & a, const std::pair<int32_t, int32_t> & b) {
+                const uint32_t pa = prio_of(a.first);
+                const uint32_t pb = prio_of(b.first);
+                if (pa != pb) {
+                    return pa > pb;
+                }
+                return a.first < b.first;
+            });
+    }
+
+    // Assign misses to empty Decode cache slots first (zero-evict cold fill),
     // spilling any overflow into the delta staging pool.
     for (const auto & item : misses) {
         const int32_t e = item.first;
