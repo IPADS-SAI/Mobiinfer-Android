@@ -1,0 +1,635 @@
+// Server-level end-to-end regression suite for multi-turn Hybrid GDN+FA prompt
+// cache reuse under <think>-stripping (Qwen4 Hybrid: Full-Attn + GDN + QSA Indexer-K).
+//
+// Zero external model files required: synthesizes tiny (< 2 MiB) Qwen4 Hybrid
+// and 1-layer Llama GGUF fixtures in a temporary directory cleaned via RAII.
+//
+// Coverage:
+//   1. n_ctx_checkpoints = 1 (single-slot mobile default): multi-turn Turn 1 ->
+//      Turn 2 -> Turn 3 under <think>-stripping (plus short <= n_batch prompt) ->
+//      100% prefix reuse (n_prompt_tokens_cache == P) & bit-exact greedy parity.
+//   2. n_ctx_checkpoints = 2: preserves both n_before_user (edit/regenerate hit)
+//      and exact prompt-end checkpoint (<think>-stripped Turn 2 100% hit).
+//   3. n_ctx_checkpoints = 0 (low-RAM slimming) + disk KV snapshot store: Turn 2
+//      under <think>-stripping detects effective_ram_prefix == 0 and restores the
+//      exact Turn-1 disk snapshot instead of falling back to n_past = 0 full re-prefill.
+//   4. Identical prompt re-submission (n_past == task.n_tokens()): honors
+//      [TAG_PROMPT_LOGITS] (evaluates >= 1 token) with bit-exact greedy match.
+//   5. Speculative decoding (ctx_dft attached) multi-turn <think>-stripping:
+//      draft stays aligned across prompt-end checkpoint rewind, 100% prefix hit,
+//      bit-exact greedy parity vs target-only reference.
+//   6. Pure Full-Attention model (COMMON_CONTEXT_SEQ_RM_TYPE_PART): retains direct
+//      in-RAM KV reuse with zero unnecessary disk snapshot reads.
+
+#include "arg.h"
+#include "common.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+#include "llama.h"
+#include "server-context.h"
+
+#include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
+#include "../src/llama-model-saver.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool cond, const char * expr, const std::string & detail, int line) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL [line %d]: %s%s%s\n",
+                     line, expr, detail.empty() ? "" : " -- ", detail.c_str());
+        std::fflush(stderr);
+    }
+}
+
+#define CHECK(cond) check_cond((cond), #cond, "", __LINE__)
+#define CHECK_MSG(cond, msg) check_cond((cond), #cond, (msg), __LINE__)
+#define REQUIRE(cond, msg)                                                     \
+    do {                                                                       \
+        const bool _ok = (cond);                                               \
+        check_cond(_ok, #cond, (msg), __LINE__);                               \
+        if (!_ok) {                                                            \
+            throw std::runtime_error(std::string("REQUIRE failed: ") + (msg)); \
+        }                                                                      \
+    } while (0)
+
+struct temp_dir_guard {
+    std::filesystem::path path;
+
+    explicit temp_dir_guard(const char * tag) {
+        std::error_code ec;
+        const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path(ec) /
+               (std::string("test_server_hybrid_multiturn_") + tag + "_" + std::to_string((long long) now_ns));
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+    }
+
+    ~temp_dir_guard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+bool silent_progress(float, void *) {
+    return true;
+}
+
+void set_tensor_data_det(struct ggml_tensor * tensor, void * userdata) {
+    std::hash<std::string> hasher;
+    std::mt19937 gen(static_cast<uint32_t>(hasher(tensor->name) + *static_cast<const size_t *>(userdata)));
+    std::normal_distribution<float> dis(0.0f, 0.15f);
+
+    const int64_t ne = ggml_nelements(tensor);
+    const bool is_norm = std::strstr(tensor->name, "norm") != nullptr;
+    if (tensor->type == GGML_TYPE_F32) {
+        std::vector<float> tmp(static_cast<size_t>(ne));
+        for (int64_t i = 0; i < ne; ++i) {
+            tmp[static_cast<size_t>(i)] = is_norm ? (1.0f + 0.05f * dis(gen)) : dis(gen);
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp(static_cast<size_t>(ne));
+        for (int64_t i = 0; i < ne; ++i) {
+            const float v = is_norm ? (1.0f + 0.05f * dis(gen)) : dis(gen);
+            tmp[static_cast<size_t>(i)] = ggml_fp32_to_fp16(v);
+        }
+        ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
+    } else {
+        GGML_ABORT("unsupported synthetic tensor type");
+    }
+}
+
+void populate_vocab(gguf_context * gguf, llama_model_saver & ms) {
+    constexpr size_t kVocabSize = 128;
+
+    ms.add_kv(LLM_KV_VOCAB_SIZE,       static_cast<uint32_t>(kVocabSize));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL,  "llama");
+    ms.add_kv(LLM_KV_TOKENIZER_BOS_ID, static_cast<uint32_t>(1));
+    ms.add_kv(LLM_KV_TOKENIZER_EOS_ID, static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_TOKENIZER_UNK_ID, static_cast<uint32_t>(0));
+
+    std::vector<std::string> tok_strs(kVocabSize);
+    std::vector<const char *> tok_ptrs(kVocabSize);
+    std::vector<float> tok_scores(kVocabSize, 0.0f);
+    std::vector<int32_t> tok_types(kVocabSize, 1);
+
+    tok_strs[0] = "<unk>"; tok_types[0] = 2;
+    tok_strs[1] = "<s>";   tok_types[1] = 3;
+    tok_strs[2] = "</s>";  tok_types[2] = 3;
+    for (size_t i = 3; i < kVocabSize; ++i) {
+        tok_strs[i] = "t" + std::to_string(i);
+    }
+    for (size_t i = 0; i < kVocabSize; ++i) {
+        tok_ptrs[i] = tok_strs[i].c_str();
+    }
+
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tok_scores.data(), tok_scores.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), tok_types.size());
+}
+
+llama_model_ptr init_cpu_model(gguf_context * gguf, size_t seed) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.progress_callback = silent_progress;
+    std::vector<ggml_backend_dev_t> devs;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs.push_back(dev);
+            break;
+        }
+    }
+    devs.push_back(nullptr);
+    mparams.devices = devs.data();
+    return llama_model_ptr(llama_model_init_from_user(gguf, set_tensor_data_det, &seed, mparams));
+}
+
+std::string write_synthetic_qwen4_hybrid_gguf(const std::string & path, uint32_t n_ctx_train, size_t seed) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_QWEN4EXP, gguf.get());
+
+    const uint32_t n_layer     = 4; // 3 GDN recurrent + 1 Full-Attn + QSA Indexer-K
+    const uint32_t n_embd      = 64;
+    const uint32_t n_head      = 4;
+    const uint32_t n_head_kv   = 2;
+    const uint32_t n_embd_head = n_embd / n_head;
+    const uint32_t n_ff        = 64;
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_QWEN4EXP));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                  n_layer);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          n_ff);
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,      static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       n_embd_head);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,         n_embd_head);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,      std::vector<uint32_t>({4, 4, 4, 4}));
+    populate_vocab(gguf.get(), ms);
+
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,    static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, static_cast<uint32_t>(16));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      static_cast<uint32_t>(8));
+    ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,    std::vector<uint32_t>({0, 0, 0, 4}));
+
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        n_ff);
+    ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, n_ff);
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                      static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,                 static_cast<uint32_t>(1));
+
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL,    static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,     static_cast<uint32_t>(16));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,     static_cast<uint32_t>(64));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT,    static_cast<uint32_t>(2));
+
+    llama_model_ptr model = init_cpu_model(gguf.get(), seed);
+    REQUIRE(model != nullptr, "synthetic Qwen4 Hybrid model init failed");
+    llama_model_save_to_file(model.get(), path.c_str());
+    return path;
+}
+
+std::string write_synthetic_llama_gguf(const std::string & path, uint32_t n_ctx_train, size_t seed) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    llama_model_saver ms(LLM_ARCH_LLAMA, gguf.get());
+
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,        llm_arch_name(LLM_ARCH_LLAMA));
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,              n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,            static_cast<uint32_t>(64));
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                 static_cast<uint32_t>(1));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,         static_cast<uint32_t>(128));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,        static_cast<uint32_t>(4));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,     static_cast<uint32_t>(2));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+    ms.add_kv(LLM_KV_ROPE_FREQ_BASE,              10000.0f);
+    populate_vocab(gguf.get(), ms);
+
+    llama_model_ptr model = init_cpu_model(gguf.get(), seed);
+    REQUIRE(model != nullptr, "synthetic Llama model init failed");
+    llama_model_save_to_file(model.get(), path.c_str());
+    return path;
+}
+
+std::vector<char *> to_argv(std::vector<std::string> & args) {
+    std::vector<char *> out;
+    out.reserve(args.size());
+    for (auto & s : args) {
+        out.push_back(s.data());
+    }
+    return out;
+}
+
+struct server_harness {
+    server_context ctx;
+    std::thread    worker;
+    bool           running = false;
+
+    bool start(std::vector<std::string> argv) {
+        common_params params;
+        if (!common_params_parse(static_cast<int>(argv.size()), to_argv(argv).data(), params, LLAMA_EXAMPLE_SERVER)) {
+            return false;
+        }
+        params.fit_params = false;
+        if (!ctx.load_model(params)) {
+            return false;
+        }
+        worker = std::thread([this]() { ctx.start_loop(); });
+        running = true;
+        return true;
+    }
+
+    void stop() {
+        if (running) {
+            ctx.terminate();
+            if (worker.joinable()) {
+                worker.join();
+            }
+            running = false;
+        }
+    }
+
+    ~server_harness() {
+        stop();
+    }
+};
+
+struct completion_outcome {
+    llama_tokens tokens;
+    int32_t      n_prompt_tokens_cache = 0;
+    int32_t      n_decoded             = 0;
+};
+
+completion_outcome run_completion(
+        server_context & ctx_server,
+        const std::vector<llama_token> & prompt_tokens,
+        int n_predict,
+        bool cache_prompt,
+        int32_t n_before_user = -1) {
+    auto rd = ctx_server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id                         = rd.get_new_id();
+    task.id_slot                    = 0;
+    task.params.n_predict           = n_predict;
+    task.params.cache_prompt        = cache_prompt;
+    task.params.n_before_user       = n_before_user;
+    task.params.stream              = false;
+    task.params.return_tokens       = true;
+    task.params.sampling.ignore_eos = true;
+    task.params.sampling.logit_bias.push_back({ 2, -INFINITY });
+    task.params.sampling.temp       = 0.0f;
+    task.params.sampling.seed       = 42;
+    task.tokens.insert(prompt_tokens);
+
+    rd.post_task(std::move(task));
+    auto res = rd.next([]() { return false; });
+    REQUIRE(res != nullptr, "completion response was null");
+    REQUIRE(!res->is_error(), "completion response returned error");
+    auto * cmpl = dynamic_cast<server_task_result_cmpl_final *>(res.get());
+    REQUIRE(cmpl != nullptr, "unexpected response type");
+    REQUIRE(cmpl->n_decoded == n_predict, "unexpected n_decoded count");
+    return {
+        cmpl->tokens,
+        cmpl->n_prompt_tokens_cache,
+        cmpl->n_decoded,
+    };
+}
+
+void sync_server_idle(server_context & ctx_server) {
+    auto rd = ctx_server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_METRICS);
+    task.id = rd.get_new_id();
+    rd.post_task(std::move(task));
+    auto res = rd.next([]() { return false; });
+    REQUIRE(res != nullptr && !res->is_error(), "metrics sync failed");
+}
+
+std::vector<llama_token> make_prompt(size_t n, uint32_t salt) {
+    std::vector<llama_token> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<llama_token>(3 + ((i * 29u + salt * 17u + 5u) % 120u));
+    }
+    return out;
+}
+
+std::vector<llama_token> concat_tokens(const std::vector<llama_token> & a, const std::vector<llama_token> & b) {
+    std::vector<llama_token> out;
+    out.reserve(a.size() + b.size());
+    out.insert(out.end(), a.begin(), a.end());
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+} // namespace
+
+int main() {
+    ggml_backend_load_all();
+    llama_backend_init();
+
+    temp_dir_guard tmp("e2e");
+    const std::string qwen4_gguf = write_synthetic_qwen4_hybrid_gguf(
+        (tmp.path / "tiny-qwen4-hybrid.gguf").string(), /*n_ctx_train=*/512, /*seed=*/2026);
+    const std::string llama_gguf = write_synthetic_llama_gguf(
+        (tmp.path / "tiny-llama.gguf").string(), /*n_ctx_train=*/512, /*seed=*/77);
+
+    // Deterministic multi-turn prompts simulating <think>-stripping:
+    // Turn 1: sys (16) + doc_user1 (192) = 208 (> n_batch=128)
+    // Turn 2: Turn 1 (208) + stripped_ans1 (20) + user2 (24) = 252  (LCP with Turn 1 + generated <think> = 208)
+    // Turn 3: Turn 2 (252) + stripped_ans2 (18) + user3 (20) = 290  (LCP with Turn 2 + generated <think> = 252)
+    // Edited Turn 1: sys (16) + edited_user1 (48) = 64              (LCP with Turn 1 = 16 == n_before_user)
+    const auto sys_toks      = make_prompt(16, 1);
+    const auto doc_user1     = make_prompt(192, 2);
+    const auto stripped_ans1 = make_prompt(20, 3);
+    const auto user2         = make_prompt(24, 4);
+    const auto stripped_ans2 = make_prompt(18, 5);
+    const auto user3         = make_prompt(20, 6);
+    const auto edited_user1  = make_prompt(48, 7);
+
+    const auto turn1_prompt  = concat_tokens(sys_toks, doc_user1);                                  // 208
+    const auto turn2_prefix  = concat_tokens(turn1_prompt, stripped_ans1);                          // 228
+    const auto turn2_prompt  = concat_tokens(turn2_prefix, user2);                                  // 252
+    const auto turn3_prefix  = concat_tokens(turn2_prompt, stripped_ans2);                          // 270
+    const auto turn3_prompt  = concat_tokens(turn3_prefix, user3);                                  // 290
+    const auto edited_prompt = concat_tokens(sys_toks, edited_user1);                               // 64
+
+    const auto short_turn1   = make_prompt(80, 11);                                                 // <= n_batch=128
+    const auto short_turn2   = concat_tokens(short_turn1, make_prompt(24, 12));                     // 104
+
+    constexpr int kThinkGen = 12; // > RS rollback depth so recurrent seq_rm alone cannot rewind
+    constexpr int kPredict  = 8;
+
+    try {
+        // ── Ground-truth greedy references (cache_prompt = false) ────────────
+        llama_tokens ref_turn1, ref_turn2, ref_turn3, ref_edited, ref_short2;
+        {
+            server_harness ref_srv;
+            REQUIRE(ref_srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "0",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "reference server start failed");
+
+            ref_turn1  = run_completion(ref_srv.ctx, turn1_prompt,  kPredict, false).tokens;
+            ref_turn2  = run_completion(ref_srv.ctx, turn2_prompt,  kPredict, false).tokens;
+            ref_turn3  = run_completion(ref_srv.ctx, turn3_prompt,  kPredict, false).tokens;
+            ref_edited = run_completion(ref_srv.ctx, edited_prompt, kPredict, false).tokens;
+            ref_short2 = run_completion(ref_srv.ctx, short_turn2,   kPredict, false).tokens;
+            ref_srv.stop();
+        }
+
+        // ── Scenario 1: n_ctx_checkpoints = 1 multi-turn <think>-stripping ───
+        {
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "scenario 1 server start failed");
+
+            // Multi-chunk prompt (> n_batch=128): Turn 1 -> Turn 2 -> Turn 3
+            const auto r1 = run_completion(srv.ctx, turn1_prompt, kThinkGen, true, /*n_before_user=*/16);
+            sync_server_idle(srv.ctx);
+            CHECK(r1.n_prompt_tokens_cache == 0);
+
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kThinkGen, true, /*n_before_user=*/228);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r2.n_prompt_tokens_cache == (int32_t) turn1_prompt.size(),
+                      "Scenario 1 Turn 2 expected 100% cache hit at 208, got " + std::to_string(r2.n_prompt_tokens_cache));
+            CHECK_MSG(llama_tokens(r2.tokens.begin(), r2.tokens.begin() + kPredict) == ref_turn2,
+                      "Scenario 1 Turn 2 greedy mismatch");
+
+            const auto r3 = run_completion(srv.ctx, turn3_prompt, kPredict, true, /*n_before_user=*/270);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r3.n_prompt_tokens_cache == (int32_t) turn2_prompt.size(),
+                      "Scenario 1 Turn 3 expected 100% cache hit at 252, got " + std::to_string(r3.n_prompt_tokens_cache));
+            CHECK_MSG(r3.tokens == ref_turn3, "Scenario 1 Turn 3 greedy mismatch");
+
+            // Single-batch short prompt (<= n_batch=128) without n_before_user
+            const auto rs1 = run_completion(srv.ctx, short_turn1, kThinkGen, true, /*n_before_user=*/-1);
+            sync_server_idle(srv.ctx);
+            (void) rs1;
+            const auto rs2 = run_completion(srv.ctx, short_turn2, kPredict, true, /*n_before_user=*/-1);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(rs2.n_prompt_tokens_cache == (int32_t) short_turn1.size(),
+                      "Scenario 1 short Turn 2 expected 100% cache hit at 80, got " + std::to_string(rs2.n_prompt_tokens_cache));
+            CHECK_MSG(rs2.tokens == ref_short2, "Scenario 1 short Turn 2 greedy mismatch");
+
+            std::printf("[Scenario 1] PASS: n_ctx_checkpoints=1 multi-turn <think>-strip (T2=%d/208, T3=%d/252, short=%d/80, bit-exact)\n",
+                        r2.n_prompt_tokens_cache, r3.n_prompt_tokens_cache, rs2.n_prompt_tokens_cache);
+            srv.stop();
+        }
+
+        // ── Scenario 2: n_ctx_checkpoints = 2 (edit/regenerate + <think>-strip) ─
+        {
+            // Branch A: Edit last user message -> hits n_before_user (16)
+            {
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "2", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 2A server start failed");
+
+                (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, /*n_before_user=*/16);
+                sync_server_idle(srv.ctx);
+
+                const auto re = run_completion(srv.ctx, edited_prompt, kPredict, true, /*n_before_user=*/16);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(re.n_prompt_tokens_cache == (int32_t) sys_toks.size(),
+                          "Scenario 2A edit expected hit at n_before_user=16, got " + std::to_string(re.n_prompt_tokens_cache));
+                CHECK_MSG(re.tokens == ref_edited, "Scenario 2A edited greedy mismatch");
+                srv.stop();
+            }
+
+            // Branch B: <think>-stripped Turn 2 -> hits exact prompt-end (208)
+            {
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "2", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 2B server start failed");
+
+                (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, /*n_before_user=*/16);
+                sync_server_idle(srv.ctx);
+
+                const auto r2 = run_completion(srv.ctx, turn2_prompt, kPredict, true, /*n_before_user=*/228);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(r2.n_prompt_tokens_cache == (int32_t) turn1_prompt.size(),
+                          "Scenario 2B Turn 2 expected 100% cache hit at 208, got " + std::to_string(r2.n_prompt_tokens_cache));
+                CHECK_MSG(r2.tokens == ref_turn2, "Scenario 2B Turn 2 greedy mismatch");
+                srv.stop();
+            }
+            std::printf("[Scenario 2] PASS: n_ctx_checkpoints=2 preserves both n_before_user (16/16) and prompt-end (208/208)\n");
+        }
+
+        // ── Scenario 3: n_ctx_checkpoints = 0 + Disk KV Snapshot fallback ────
+        {
+            const std::string snap_dir = (tmp.path / "snaps_s3").string();
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "0",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "scenario 3 server start failed");
+
+            srv.ctx.configure_kv_snapshot_store(
+                snap_dir, /*enabled=*/true, /*max_bytes=*/64ull * 1024ull * 1024ull,
+                /*max_entries=*/4u, /*min_tokens=*/64u);
+
+            (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, /*n_before_user=*/16);
+            sync_server_idle(srv.ctx);
+            const auto st1 = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(st1.saves == 1u && st1.entry_count == 1u, "Scenario 3 Turn 1 should save disk snapshot");
+
+            // Turn 2 with cache_prompt=true after <think>-stripping: RAM has 0 usable checkpoints,
+            // so try_restore_kv_snapshot() must recognize effective_ram_prefix==0 and hit disk!
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kPredict, true, /*n_before_user=*/228);
+            sync_server_idle(srv.ctx);
+            const auto st2 = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(st2.hits == 1u,
+                      "Scenario 3 Turn 2 expected disk snapshot HIT, got hits=" + std::to_string(st2.hits));
+            CHECK_MSG(r2.n_prompt_tokens_cache == (int32_t) turn1_prompt.size(),
+                      "Scenario 3 Turn 2 expected 100% cache hit via disk snapshot (208), got " + std::to_string(r2.n_prompt_tokens_cache));
+            CHECK_MSG(r2.tokens == ref_turn2, "Scenario 3 Turn 2 greedy mismatch");
+            std::printf("[Scenario 3] PASS: n_ctx_checkpoints=0 + disk snapshot HIT on <think>-strip Turn 2 (%d/208, bit-exact)\n",
+                        r2.n_prompt_tokens_cache);
+            srv.stop();
+        }
+
+        // ── Scenario 4: Identical prompt re-submission ([TAG_PROMPT_LOGITS]) ─
+        {
+            for (int n_ckpt : { 1, 2 }) {
+                server_harness srv;
+                REQUIRE(srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", std::to_string(n_ckpt), "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 4 server start failed");
+
+                const auto r1 = run_completion(srv.ctx, turn1_prompt, kPredict, true, /*n_before_user=*/16);
+                sync_server_idle(srv.ctx);
+                CHECK(r1.tokens == ref_turn1);
+
+                // Re-submit identical Turn 1 prompt: must still decode >= 1 token for logits!
+                const auto r1_dup = run_completion(srv.ctx, turn1_prompt, kPredict, true, /*n_before_user=*/16);
+                sync_server_idle(srv.ctx);
+                CHECK_MSG(r1_dup.n_prompt_tokens_cache < (int32_t) turn1_prompt.size(),
+                          "Scenario 4 identical re-submit must decode >= 1 token");
+                if (n_ckpt == 2) {
+                    CHECK_MSG(r1_dup.n_prompt_tokens_cache == (int32_t) sys_toks.size(),
+                              "Scenario 4 (n_ckpt=2) should reuse n_before_user=16, got " + std::to_string(r1_dup.n_prompt_tokens_cache));
+                }
+                CHECK_MSG(r1_dup.tokens == ref_turn1, "Scenario 4 identical re-submit greedy mismatch");
+                srv.stop();
+            }
+            std::printf("[Scenario 4] PASS: identical prompt re-submission honors [TAG_PROMPT_LOGITS] (n_ckpt=1,2)\n");
+        }
+
+        // ── Scenario 5: Speculative decoding (ctx_dft) + <think>-stripping ───
+        {
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "--spec-draft-model", llama_gguf,
+                "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "scenario 5 speculative server start failed");
+
+            (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, /*n_before_user=*/16);
+            sync_server_idle(srv.ctx);
+
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kPredict, true, /*n_before_user=*/228);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r2.n_prompt_tokens_cache == (int32_t) turn1_prompt.size(),
+                      "Scenario 5 speculative Turn 2 expected 100% cache hit at 208, got " + std::to_string(r2.n_prompt_tokens_cache));
+            CHECK_MSG(r2.tokens == ref_turn2, "Scenario 5 speculative Turn 2 greedy mismatch");
+            std::printf("[Scenario 5] PASS: speculative ctx_dft multi-turn <think>-strip (%d/208, bit-exact)\n",
+                        r2.n_prompt_tokens_cache);
+            srv.stop();
+        }
+
+        // ── Scenario 6: Pure Full-Attention model (PARTIAL seq_rm) ───────────
+        {
+            const std::string snap_dir = (tmp.path / "snaps_s6").string();
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", llama_gguf,
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "0",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "scenario 6 pure-FA server start failed");
+
+            const auto fa_ref2 = run_completion(srv.ctx, turn2_prompt, kPredict, false).tokens;
+            sync_server_idle(srv.ctx);
+
+            srv.ctx.configure_kv_snapshot_store(
+                snap_dir, /*enabled=*/true, /*max_bytes=*/64ull * 1024ull * 1024ull,
+                /*max_entries=*/4u, /*min_tokens=*/64u);
+
+            (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true);
+            sync_server_idle(srv.ctx);
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kPredict, true);
+            sync_server_idle(srv.ctx);
+            const auto st = srv.ctx.get_kv_snapshot_stats();
+            CHECK_MSG(st.hits == 0u, "Scenario 6 pure-FA should hit live RAM KV, not disk snapshot");
+            CHECK_MSG(r2.n_prompt_tokens_cache == (int32_t) turn1_prompt.size(),
+                      "Scenario 6 pure-FA Turn 2 expected 208 cached, got " + std::to_string(r2.n_prompt_tokens_cache));
+            CHECK_MSG(r2.tokens == fa_ref2, "Scenario 6 pure-FA Turn 2 greedy mismatch");
+            std::printf("[Scenario 6] PASS: pure Full-Attention model keeps direct RAM KV hit (disk_hits=0, %d/208)\n",
+                        r2.n_prompt_tokens_cache);
+            srv.stop();
+        }
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
+        ++g_fail;
+    }
+
+    llama_backend_free();
+    std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
