@@ -187,7 +187,8 @@ class TestKvFirstPressureBench(unittest.TestCase):
             self.assertTrue(p_out.is_file())
 
     def test_tap_prompt_chip_prefers_resource_id_and_falls_back(self) -> None:
-        dev = kvb.DeviceHarness(serial="EXAMPLE_SERIAL_0001")
+        with patch.object(kvb.subprocess, "run", side_effect=AssertionError("unexpected adb probe")):
+            dev = kvb.DeviceHarness(serial="EXAMPLE_SERIAL_0001", transport="run-as")
         dev.adb = MagicMock(return_value="")
 
         with patch.object(dev, "find_ui_center", side_effect=[(320, 1400)]) as mock_find:
