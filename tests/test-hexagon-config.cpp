@@ -333,6 +333,49 @@ void test_inline_resolvers_match_config() {
     CHECK(ggml_hexagon_cfg_resolve_libhtp_dir(elk) == nullptr, "empty libhtp_dir fallback");
 }
 
+void test_size_and_queue_parsing_guards() {
+    // Non-finite, negative, and overflowing size strings must return 0 safely.
+    for (const char * bad_sz : { "", "nan", "NaN", "inf", "INF", "-inf", "infM", "-1", "-4M", "abc", "1e300G", "1e400" }) {
+        CHECK(ggml_hexagon_config_parse_size(bad_sz) == 0,
+              "parse_size('%s') must return 0", bad_sz);
+    }
+    CHECK(ggml_hexagon_config_parse_size("512K") == 512ul * 1024, "parse_size('512K')");
+    CHECK(ggml_hexagon_config_parse_size("4M") == 4ul * 1024 * 1024, "parse_size('4M')");
+    CHECK(ggml_hexagon_config_parse_size("2G") == 2ul * 1024 * 1024 * 1024, "parse_size('2G')");
+    CHECK(ggml_hexagon_config_parse_size("64") == 64ul * 1024 * 1024, "parse_size('64') default MiB");
+    CHECK(ggml_hexagon_config_parse_size("1024", 1) == 1024ul, "parse_size('1024', 1)");
+
+    // Invalid OPBATCH / OPQUEUE / OPTRACE values must warn and keep defaults.
+    for (const char * bad_int : { "-1", "abc", "12x", "2147483648", "99999999999999999999999999" }) {
+        EnvMap env = {
+            { "GGML_HEXAGON_OPBATCH", bad_int },
+            { "GGML_HEXAGON_OPQUEUE", bad_int },
+            { "GGML_HEXAGON_OPTRACE", bad_int },
+        };
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        const int expect_optrace = 2048 * HTP_TRACE_MAX_EVENTS + 131072;
+        CHECK(cfg.opbatch == 2048, "bad OPBATCH='%s' preserves default 2048 (got %d)", bad_int, cfg.opbatch);
+        CHECK(cfg.opqueue == 8, "bad OPQUEUE='%s' preserves default 8 (got %d)", bad_int, cfg.opqueue);
+        CHECK(cfg.optrace == expect_optrace, "bad OPTRACE='%s' preserves default (got %d)", bad_int, cfg.optrace);
+        CHECK(has_warning_substr(cfg.warnings, "GGML_HEXAGON_OPBATCH"), "bad OPBATCH='%s' warns", bad_int);
+        CHECK(has_warning_substr(cfg.warnings, "GGML_HEXAGON_OPQUEUE"), "bad OPQUEUE='%s' warns", bad_int);
+        CHECK(has_warning_substr(cfg.warnings, "GGML_HEXAGON_OPTRACE"), "bad OPTRACE='%s' warns", bad_int);
+    }
+
+    // Valid decimal/hex/whitespace-padded non-negative values parse cleanly.
+    {
+        EnvMap env = {
+            { "GGML_HEXAGON_OPBATCH", " 0x400 " },
+            { "GGML_HEXAGON_OPQUEUE", "12" },
+            { "GGML_HEXAGON_OPTRACE", "0" },
+        };
+        const auto cfg = ggml_hexagon_config_parse(81, make_lookup(env), false);
+        CHECK(cfg.warnings.empty(), "valid OPBATCH/OPQUEUE/OPTRACE emit 0 warnings");
+        CHECK(cfg.opbatch == 1024 && cfg.opqueue == 12 && cfg.optrace == 0,
+              "valid OPBATCH/OPQUEUE/OPTRACE parsed");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +385,7 @@ int main() {
     test_invalid_clamping_and_deprecation();
     test_devices_and_profile_parsing();
     test_inline_resolvers_match_config();
+    test_size_and_queue_parsing_guards();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: test-hexagon-config (%d passed, %d failed)\n", g_pass, g_fail);

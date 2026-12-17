@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -251,28 +255,63 @@ void note_override(ggml_hexagon_config & cfg, const char * key, const std::strin
     cfg.non_default_overrides.push_back(std::string(key) + "=" + val);
 }
 
+// Strict unsigned-to-int parser for non-negative integer env knobs: rejects
+// negative values, non-numeric/trailing garbage, ERANGE overflow, and > INT_MAX.
+bool parse_nonneg_int(const char * raw, int & out) {
+    if (!raw) {
+        return false;
+    }
+    const char * p = raw;
+    while (*p != '\0' && std::isspace((unsigned char) *p)) {
+        ++p;
+    }
+    if (*p == '\0' || *p == '-') {
+        return false;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const unsigned long val = std::strtoul(p, &end, 0);
+    if (errno == ERANGE || end == p || !end) {
+        return false;
+    }
+    while (*end != '\0' && std::isspace((unsigned char) *end)) {
+        ++end;
+    }
+    if (*end != '\0' || val > (unsigned long) INT_MAX) {
+        return false;
+    }
+    out = (int) val;
+    return true;
+}
+
 } // namespace
 
 size_t ggml_hexagon_config_parse_size(const char * str, size_t default_unit) {
     if (!str || str[0] == '\0') {
         return 0;
     }
+    errno = 0;
     char * end = nullptr;
     const double val = std::strtod(str, &end);
-    if (end == str || val < 0) {
+    if (end == str || errno == ERANGE || !std::isfinite(val) || val < 0.0) {
         return 0;
     }
+    double mult = (double) default_unit;
     if (end && *end) {
         while (*end == ' ') end++;
         if (*end == 'k' || *end == 'K') {
-            return (size_t) (val * 1024.0);
+            mult = 1024.0;
         } else if (*end == 'm' || *end == 'M') {
-            return (size_t) (val * 1024.0 * 1024.0);
+            mult = 1024.0 * 1024.0;
         } else if (*end == 'g' || *end == 'G') {
-            return (size_t) (val * 1024.0 * 1024.0 * 1024.0);
+            mult = 1024.0 * 1024.0 * 1024.0;
         }
     }
-    return (size_t) (val * (double) default_unit);
+    const double scaled = val * mult;
+    if (!std::isfinite(scaled) || scaled < 0.0 || scaled >= (double) std::numeric_limits<size_t>::max()) {
+        return 0;
+    }
+    return (size_t) scaled;
 }
 
 int ggml_hexagon_power_mode_from_str(const char * s) {
@@ -379,21 +418,38 @@ ggml_hexagon_config ggml_hexagon_config_parse(
     }
 
     if (const char * str_opbatch = env("GGML_HEXAGON_OPBATCH"); str_opbatch && *str_opbatch) {
-        cfg.opbatch = (int) std::strtoul(str_opbatch, nullptr, 0);
-        if (cfg.opbatch != 2048) note_override(cfg, "GGML_HEXAGON_OPBATCH", std::to_string(cfg.opbatch));
+        int parsed = 0;
+        if (parse_nonneg_int(str_opbatch, parsed)) {
+            cfg.opbatch = parsed;
+            if (cfg.opbatch != 2048) note_override(cfg, "GGML_HEXAGON_OPBATCH", std::to_string(cfg.opbatch));
+        } else {
+            cfg.warnings.push_back(std::string("ggml-hex: GGML_HEXAGON_OPBATCH='") + str_opbatch +
+                                   "' is invalid, keeping default " + std::to_string(cfg.opbatch));
+        }
     }
 
     if (const char * str_opqueue = env("GGML_HEXAGON_OPQUEUE"); str_opqueue && *str_opqueue) {
-        cfg.opqueue = (int) std::strtoul(str_opqueue, nullptr, 0);
-        if (cfg.opqueue != 8) note_override(cfg, "GGML_HEXAGON_OPQUEUE", std::to_string(cfg.opqueue));
+        int parsed = 0;
+        if (parse_nonneg_int(str_opqueue, parsed)) {
+            cfg.opqueue = parsed;
+            if (cfg.opqueue != 8) note_override(cfg, "GGML_HEXAGON_OPQUEUE", std::to_string(cfg.opqueue));
+        } else {
+            cfg.warnings.push_back(std::string("ggml-hex: GGML_HEXAGON_OPQUEUE='") + str_opqueue +
+                                   "' is invalid, keeping default " + std::to_string(cfg.opqueue));
+        }
     }
 
     const int default_optrace = cfg.opbatch * HTP_TRACE_MAX_EVENTS + 131072;
+    cfg.optrace = default_optrace;
     if (const char * str_optrace = env("GGML_HEXAGON_OPTRACE"); str_optrace && *str_optrace) {
-        cfg.optrace = (int) std::strtoul(str_optrace, nullptr, 0);
-        if (cfg.optrace != default_optrace) note_override(cfg, "GGML_HEXAGON_OPTRACE", std::to_string(cfg.optrace));
-    } else {
-        cfg.optrace = default_optrace;
+        int parsed = 0;
+        if (parse_nonneg_int(str_optrace, parsed)) {
+            cfg.optrace = parsed;
+            if (cfg.optrace != default_optrace) note_override(cfg, "GGML_HEXAGON_OPTRACE", std::to_string(cfg.optrace));
+        } else {
+            cfg.warnings.push_back(std::string("ggml-hex: GGML_HEXAGON_OPTRACE='") + str_optrace +
+                                   "' is invalid, keeping default " + std::to_string(default_optrace));
+        }
     }
 
     if (const char * str_oppoll = env("GGML_HEXAGON_OPPOLL"); str_oppoll && *str_oppoll) {

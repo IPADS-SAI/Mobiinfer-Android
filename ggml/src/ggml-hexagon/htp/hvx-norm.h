@@ -674,9 +674,11 @@ static __attribute__((noinline, unused)) void hvx_fast_norm_f32_rows(
     }
 }
 
+// Drop restrict between src and dst (matching hvx_fast_l2_norm_f32) so in-place
+// callers (src == dst) never hit restrict-aliasing UB under Full-LTO.
 static __attribute__((noinline, unused)) void hvx_fast_l2_norm_f32_rows(
-        const uint8_t * restrict src,
-        uint8_t * restrict dst,
+        const uint8_t * src,
+        uint8_t * dst,
         uint32_t num_rows,
         size_t   src_stride,
         size_t   dst_stride,
@@ -690,14 +692,14 @@ static __attribute__((noinline, unused)) void hvx_fast_l2_norm_f32_rows(
     #pragma clang loop unroll(disable)
 #endif
     for (; ir + 3u < num_rows; ir += 4u) {
-        const HVX_Vector * restrict s0 = (const HVX_Vector *) (src + (ir + 0u) * src_stride);
-        const HVX_Vector * restrict s1 = (const HVX_Vector *) (src + (ir + 1u) * src_stride);
-        const HVX_Vector * restrict s2 = (const HVX_Vector *) (src + (ir + 2u) * src_stride);
-        const HVX_Vector * restrict s3 = (const HVX_Vector *) (src + (ir + 3u) * src_stride);
-        HVX_Vector * restrict d0       = (HVX_Vector *) (dst + (ir + 0u) * dst_stride);
-        HVX_Vector * restrict d1       = (HVX_Vector *) (dst + (ir + 1u) * dst_stride);
-        HVX_Vector * restrict d2       = (HVX_Vector *) (dst + (ir + 2u) * dst_stride);
-        HVX_Vector * restrict d3       = (HVX_Vector *) (dst + (ir + 3u) * dst_stride);
+        const HVX_Vector * s0 = (const HVX_Vector *) (src + (ir + 0u) * src_stride);
+        const HVX_Vector * s1 = (const HVX_Vector *) (src + (ir + 1u) * src_stride);
+        const HVX_Vector * s2 = (const HVX_Vector *) (src + (ir + 2u) * src_stride);
+        const HVX_Vector * s3 = (const HVX_Vector *) (src + (ir + 3u) * src_stride);
+        HVX_Vector * d0       = (HVX_Vector *) (dst + (ir + 0u) * dst_stride);
+        HVX_Vector * d1       = (HVX_Vector *) (dst + (ir + 1u) * dst_stride);
+        HVX_Vector * d2       = (HVX_Vector *) (dst + (ir + 2u) * dst_stride);
+        HVX_Vector * d3       = (HVX_Vector *) (dst + (ir + 3u) * dst_stride);
 
         HVX_Vector_x4 sq4 = { .v = {
             hvx_norm_sum_sq_f32(s0, nvec, nloe),
