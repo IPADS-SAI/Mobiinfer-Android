@@ -119,9 +119,7 @@ public:
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer, bool deferred);
-    // Backward-compatible overloads used by the pre-A2 call sites. The merged
-    // tree keeps the branch's deferred list implementation; `deferred` is
-    // accepted for API compatibility and ignored here.
+    // Non-deferred overload for callers that do not emit a matmul_split Phase B trigger.
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,

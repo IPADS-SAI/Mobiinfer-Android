@@ -18,6 +18,7 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     n_slots(model.moe_slot_bank_size()),
     layers(model.layers.size()),
     userdata(model.layers.size()),
+    userdata_deferred(model.layers.size()),
     handoff_trace(env),
     dec_bindings(model.layers.size()) {
     moe_set_io_demand_priority(env.io_demand_priority);
@@ -108,7 +109,8 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         // window_start 不在这里算 —— decode_window 要到 resolve_decode_window()
         // 才确定，此处还是 0。在那边统一赋值，否则所有层会共用窗口起点 [0, W)，
         // 层间互相覆盖（曾经的实际 bug）。
-        userdata[il] = { nullptr, (int) il };
+        userdata[il] = { nullptr, (int) il, false };
+        userdata_deferred[il] = { nullptr, (int) il, true };
         n_enabled++;
         last_moe_layer = (int) il;
         if (state.pack_ok) {
@@ -154,6 +156,9 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         n_pack_ok, n_enabled, (int) n_slots, shared_bank ? "on" : "off",
         (int) n_expert, env.io_threads, stride0,
         env.park_window ? "on" : "off");
+    if (const std::string cfg_summary = env.format_summary(); !cfg_summary.empty()) {
+        LLAMA_LOG_INFO("[moe-cfg] %s\n", cfg_summary.c_str());
+    }
 
     // recall(k) 的预测历史：按层存「谁在哪层提交的预测」，到该层执行时逐条结算。
     // 在 init() 里定容，避免塞进 ctor 的初始化列表（那边字段顺序很挤，加一项会触发 -Wreorder-ctor）。
@@ -368,6 +373,9 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
     init_k8_reclaim();
     sweep_init();
     prewarm_init();
+    // Recompute window_max_rows after permanent pins are loaded so pinned layers
+    // never advertise more rows than their remaining unpinned capacity can hold.
+    compute_window_max_rows();
     // 必须在 prewarm_init() 之后：pins 会影响「最坏并集还装不装得下」。
     resolve_live_union_rows();
     try { init_slot_managers(); init_io_admission(); init_h1_front(); init_prefetch_refresh(); }
@@ -440,18 +448,15 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                 budget_mb = std::atoi(env.slab_pool_budget_mb_raw.c_str());
             }
         }
-        if (want > 0) {
-            prealloc_pool_generic(want);
-        } else if (budget_mb > 0) {
-            prealloc_pool_budget(budget_mb);
+        // PREALLOC selects the initial depth. BUDGET bounds later growth in
+        // actual backend bytes, even if layer packs have different strides.
+        if (budget_mb > 0) {
+            pool_budget_bytes = (size_t) budget_mb << 20;
         }
-        pool_target_depth = (int32_t) fallback_pool.size();
-        if (budget_mb > 0 && want > 0 && !fallback_pool.empty()) {
-            // PREALLOC 只决定初始深度；BUDGET 决定预扩目标。
-            const size_t one = fallback_pool.front()->bytes;
-            const size_t budget = (size_t) budget_mb << 20;
-            pool_target_depth = (int32_t) std::min<size_t>(64, std::max<size_t>(1, budget / std::max<size_t>(1, one)));
+        if (want > 0 || pool_budget_bytes > 0) {
+            grow_pool_to(want > 0 ? want : 64);
         }
+        pool_target_depth = (pool_budget_bytes > 0 && want > 0) ? 64 : (int32_t) fallback_pool.size();
         pool_base_depth = (int32_t) fallback_pool.size();
     }
     if (moe_resize_profile()) {
@@ -1532,7 +1537,7 @@ void llama_moe_slot_runtime::map_custom(
     const uint64_t epoch = pimpl->graph_epoch + (data->layer == pimpl->first_moe_layer ? 1 : 0);
     const moe_handoff_context map_context = {0, epoch, data->layer, (int32_t) src->ne[1], "graph", 0, "graph"};
     moe_handoff_map_span map_span(&pimpl->handoff_trace, map_context, t0);
-    data->runtime->process(data->layer, src, dst);
+    data->runtime->process(data->layer, src, dst, data->deferred);
     const int64_t t1 = now_ns();
     data->runtime->add_process_ns(t1 - t0);
     map_span.finish(t1);
@@ -1555,7 +1560,7 @@ void llama_moe_slot_runtime::map_custom_lookahead(
     const uint64_t epoch = pimpl->graph_epoch + (data->layer == pimpl->first_moe_layer ? 1 : 0);
     const moe_handoff_context map_context = {0, epoch, data->layer, (int32_t) a->ne[1], "graph", 0, "graph"};
     moe_handoff_map_span map_span(&pimpl->handoff_trace, map_context, t0);
-    data->runtime->process(data->layer, a, dst, b);
+    data->runtime->process(data->layer, a, dst, data->deferred, b);
     const int64_t t1 = now_ns();
     data->runtime->add_process_ns(t1 - t0);
     map_span.finish(t1);
@@ -1670,6 +1675,9 @@ llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
     pimpl(std::make_unique<impl>(model)) {
     pimpl->owner_runtime = this;
     for (auto & item : pimpl->userdata) {
+        item.runtime = this;
+    }
+    for (auto & item : pimpl->userdata_deferred) {
         item.runtime = this;
     }
     for (auto & st : pimpl->layers) {
@@ -3745,7 +3753,11 @@ bool llama_moe_slot_runtime::resize_decode_window(int width) {
         return false;
     }
     pimpl->abort_all_decode_split();
-    return pimpl->resize_decode_window(width);
+    if (!pimpl->resize_decode_window(width)) {
+        return false;
+    }
+    pimpl->slab_widths.clear();
+    return true;
 }
 
 bool llama_moe_slot_runtime::resize_decode_window_layers(const std::vector<int32_t> & widths) {
@@ -3758,7 +3770,11 @@ bool llama_moe_slot_runtime::resize_decode_window_layers(const std::vector<int32
         return false;
     }
     pimpl->abort_all_decode_split();
-    return pimpl->resize_decode_window_layers(widths);
+    if (!pimpl->resize_decode_window_layers(widths)) {
+        return false;
+    }
+    pimpl->slab_widths.clear();
+    return true;
 }
 
 void llama_moe_slot_runtime::park_expert_memory() {
@@ -3894,17 +3910,7 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer) {
-    if (!uses_layer(layer)) {
-        return expert_ids;
-    }
-    // slab 层也只写一个逻辑 ids 数组（global slot 0..87）；后端间接表负责
-    // slab/local 解析，不再生成 3D 两 plane。
-    ggml_tensor * pred = pimpl->lookahead_pending;
-    pimpl->lookahead_pending = nullptr;
-    if ((pimpl->lookahead.enabled || prefill_prefetch_enabled()) && pred) {
-        return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &pimpl->userdata[(size_t) layer]);
-    }
-    return ggml_map_custom1(ctx, expert_ids, map_custom, 1, &pimpl->userdata[layer]);
+    return build_slot_ids_tensor(ctx, expert_ids, layer, /*deferred=*/false);
 }
 
 llama_moe_slot_runtime::impl::safe_slot_ids_guard::~safe_slot_ids_guard() {
@@ -4995,7 +5001,7 @@ bool llama_moe_slot_runtime::impl::process_prepare_keep_hints(int layer, layer_s
 
 void llama_moe_slot_runtime::impl::process_build_pending(
         int layer, layer_state & state, bool window_mode, bool managed,
-        bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
+        bool prefill_pf_mode, bool allow_defer, llama_moe::shared_slot_cache * shared_decode,
         int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep,
         bool & paging_evicted, const moe_handoff_context & trace_context) {
     const auto & experts = state.scratch_experts;
@@ -5007,7 +5013,7 @@ void llama_moe_slot_runtime::impl::process_build_pending(
     auto & defer_list = deferred[(size_t) layer];
     defer_list.clear();
     const int32_t split_at   = n_used_row - matmul_split;
-    const bool defer_by_rank = window_mode && matmul_split > 0 && split_at > 0;
+    const bool defer_by_rank = allow_defer && window_mode && matmul_split > 0 && split_at > 0;
 
     if (shared_decode) {
         for (int32_t expert = 0; expert < n_expert; ++expert) {
@@ -6431,7 +6437,7 @@ void llama_moe_slot_runtime::process(
     }
     bool paging_evicted = false;
     pimpl->process_build_pending(layer, state, window_mode, managed, prefill_pf_mode,
-        shared_decode, n_used, alloc_lo, alloc_hi, has_keep, paging_evicted, trace_context);
+        deferred, shared_decode, n_used, alloc_lo, alloc_hi, has_keep, paging_evicted, trace_context);
 
     llama_moe_slot_runtime::impl::io_trace_payload needed_trace{trace_context, -1, 0};
     size_t io_needed_count = 0;
@@ -6670,7 +6676,7 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     }
     bool paging_evicted = false;
     pimpl->process_build_pending(layer, state, /*window_mode=*/true, managed, /*prefill_pf_mode=*/false,
-        /*shared_decode=*/nullptr, n_used, alloc_lo, alloc_hi, has_keep, paging_evicted, trace_context);
+        /*allow_defer=*/false, /*shared_decode=*/nullptr, n_used, alloc_lo, alloc_hi, has_keep, paging_evicted, trace_context);
 
     llama_moe_slot_runtime::impl::io_trace_payload needed_trace{trace_context, -1, 0};
     size_t io_needed_count = 0;
@@ -7077,8 +7083,18 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
         int layer, bool deferred) {
-    (void) deferred;
-    return build_slot_ids_tensor(ctx, expert_ids, layer);
+    if (!uses_layer(layer)) {
+        return expert_ids;
+    }
+    // Only defer matmul_split misses when the caller actually emits a Phase B
+    // deferred trigger; fused/LoRA fallbacks pass deferred=false and must read all misses.
+    auto & ud = deferred ? pimpl->userdata_deferred[(size_t) layer] : pimpl->userdata[(size_t) layer];
+    ggml_tensor * pred = pimpl->lookahead_pending;
+    pimpl->lookahead_pending = nullptr;
+    if ((pimpl->lookahead.enabled || prefill_prefetch_enabled()) && pred) {
+        return ggml_map_custom2(ctx, expert_ids, pred, map_custom_lookahead, 1, &ud);
+    }
+    return ggml_map_custom1(ctx, expert_ids, map_custom, 1, &ud);
 }
 
 void llama_moe_slot_runtime::process_deferred(int layer) {

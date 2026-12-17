@@ -101,6 +101,7 @@ struct server_slot {
     llama_tokens spec_draft;
     llama_tokens spec_prompt;
     size_t kv_snapshot_saved_tokens = 0;
+    bool   kv_snapshot_prefix_pending = false;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     common_speculative_ddtree spec_tree;
@@ -176,6 +177,9 @@ struct server_slot {
         bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else {
+            kv_snapshot_saved_tokens   = 0;
+            kv_snapshot_prefix_pending = false;
         }
 
         return res;
@@ -195,7 +199,8 @@ struct server_slot {
 
         prompt.tokens.clear();
         prompt.checkpoints.clear();
-        kv_snapshot_saved_tokens = 0;
+        kv_snapshot_saved_tokens   = 0;
+        kv_snapshot_prefix_pending = false;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -231,6 +236,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         n_prompt_tokens_cache = 0;
+        kv_snapshot_prefix_pending = false;
         t_vision_encode = 0.0;
 
         last_nl_pos    = 0;
@@ -989,9 +995,12 @@ private:
             slot.prompt.n_tokens() <= slot.prompt.checkpoints.back().n_tokens) {
             return;
         }
-        const bool draft_aligned = !ctx_dft ||
-            llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
-        if (!draft_aligned) {
+        // If we already placed a pre-<think> checkpoint right before the trailing
+        // generation thinking tag (for templates that strip <think> from history),
+        // keep it instead of overwriting or evicting earlier checkpoints for 1-4 tokens.
+        if (slot.task->params.n_before_gen_think > 0 &&
+            !slot.prompt.checkpoints.empty() &&
+            slot.prompt.checkpoints.back().n_tokens == slot.task->params.n_before_gen_think) {
             return;
         }
 
@@ -1000,6 +1009,44 @@ private:
         const int64_t ckpt_us = ggml_time_us() - t0;
         if (slot.t_start_generation > 0 && ckpt_us > 0) {
             slot.t_start_generation += ckpt_us;
+        }
+    }
+
+    void try_save_kv_snapshot_prefix(server_slot & slot, int32_t n_prefix) {
+        slot.kv_snapshot_prefix_pending = false;
+        if (!is_kv_snapshot_active() || !ctx_tgt || !slot.task || n_prefix <= 0) {
+            return;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+            slot.task->tokens.has_media() || slot.prompt.tokens.has_media() ||
+            n_swa != 0 || (uint32_t) n_prefix < kv_snapshot_min_tokens) {
+            return;
+        }
+        const llama_tokens raw_prompt = slot.prompt.tokens.get_text_tokens();
+        if (raw_prompt.size() != slot.prompt.tokens.size() ||
+            raw_prompt.size() < (size_t) n_prefix) {
+            return;
+        }
+        const auto spec = build_kv_snapshot_spec();
+        const std::string key = llama_kv_snapshot_store::compute_key(spec, raw_prompt.data(), (size_t) n_prefix);
+        if (kv_snapshot_store->has_snapshot(key, spec)) {
+            slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
+            return;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        std::string saved_key;
+        uint64_t saved_bytes = 0;
+        const bool ok = kv_snapshot_store->save_session_snapshot(
+            ctx_tgt, slot.id, raw_prompt.data(), (size_t) n_prefix, spec, &saved_key, &saved_bytes);
+        const int64_t save_us = ggml_time_us() - t0;
+        if (ok) {
+            slot.kv_snapshot_saved_tokens = std::max(slot.kv_snapshot_saved_tokens, (size_t) n_prefix);
+            LOG_INF("[kv-snapshot] SAVED prefix %d tokens (%.2f MiB in %.1f ms, key=%.12s)\n",
+                    n_prefix,
+                    (double) saved_bytes / (1024.0 * 1024.0),
+                    save_us / 1000.0,
+                    saved_key.c_str());
         }
     }
 
@@ -2802,8 +2849,14 @@ private:
 
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt,       slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const bool dft_aligned = ctx_dft &&
+            llama_memory_seq_pos_max(llama_get_memory(ctx_dft.get()), slot.id) == pos_max;
+        if (dft_aligned) {
+            cur.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        } else {
+            cur.clear_dft();
+        }
 
         SLT_INF(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3043,6 +3096,8 @@ private:
                         }
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
                         slot->prompt.checkpoints.clear();
+                        slot->kv_snapshot_saved_tokens   = 0;
+                        slot->kv_snapshot_prefix_pending = false;
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
@@ -3063,6 +3118,8 @@ private:
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
                     slot->prompt.checkpoints.clear();
+                    slot->kv_snapshot_saved_tokens   = 0;
+                    slot->kv_snapshot_prefix_pending = false;
                     slot->prompt.tokens.insert(tokens);
 
                     const int64_t t_end = ggml_time_us();
@@ -4040,8 +4097,14 @@ private:
 
                                     if (!do_reset) {
                                         // restore the context checkpoint
-                                        it->load_tgt(ctx_tgt,       slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        it->load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        if (ctx_dft) {
+                                            if (it->has_dft) {
+                                                it->load_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                            } else {
+                                                common_context_seq_rm(ctx_dft.get(), slot.id, -1, -1);
+                                            }
+                                        }
 
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
@@ -4083,6 +4146,25 @@ private:
                         slot.n_prompt_tokens_processed = 0;
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        // Arm a one-shot [system + tools] prefix disk snapshot at n_before_user
+                        // so subsequent independent coding-agent sessions reuse the shared prefix.
+                        slot.kv_snapshot_prefix_pending = false;
+                        if (is_kv_snapshot_active() && n_swa == 0 &&
+                            slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            !input_tokens.has_media() && !slot.prompt.tokens.has_media() &&
+                            slot.task->params.n_before_user >= (int32_t) kv_snapshot_min_tokens &&
+                            slot.task->params.n_before_user < slot.task->n_tokens() &&
+                            n_past <= slot.task->params.n_before_user) {
+                            const llama_tokens raw_in = input_tokens.get_text_tokens();
+                            if (raw_in.size() == input_tokens.size() &&
+                                (int32_t) raw_in.size() > slot.task->params.n_before_user) {
+                                const auto spec = build_kv_snapshot_spec();
+                                const std::string pkey = llama_kv_snapshot_store::compute_key(
+                                    spec, raw_in.data(), (size_t) slot.task->params.n_before_user);
+                                slot.kv_snapshot_prefix_pending = !kv_snapshot_store->has_snapshot(pkey, spec);
+                            }
+                        }
 
                         // send initial 0% progress update if needed
                         // this is to signal the client that the request has started processing
@@ -4153,6 +4235,18 @@ private:
 
                     const int32_t n_before_user = slot.task->params.n_before_user;
                     const bool n_before_user_known = n_before_user > 0;
+                    const int32_t n_before_gen_think = slot.task->params.n_before_gen_think;
+                    const bool use_gen_think_ckpt =
+                        params_base.n_ctx_checkpoints > 0 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.task->params.cache_prompt &&
+                        n_swa == 0 &&
+                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) &&
+                        !slot.task->tokens.has_media() &&
+                        !slot.prompt.tokens.has_media() &&
+                        n_before_gen_think > 0 &&
+                        n_before_gen_think < slot.task->n_tokens();
 
                     bool has_mtmd = false;
 
@@ -4243,9 +4337,17 @@ private:
                         slot.n_prompt_tokens_processed++;
 
                         // stop the prompt batch exactly before the latest user input, so a checkpoint
-                        // can be created after the previous messages (only when checkpointing is active)
-                        if (do_checkpoint && slot.task->params.cache_prompt && n_before_user_known &&
+                        // or reusable [system + tools] disk snapshot can be created after previous messages
+                        if (((do_checkpoint && slot.task->params.cache_prompt) || slot.kv_snapshot_prefix_pending) &&
+                            n_before_user_known &&
                             slot.prompt.n_tokens() == n_before_user) {
+                            break;
+                        }
+
+                        // for templates that strip <think> from historical assistant turns (e.g. Qwen3/Qwen3.5),
+                        // stop right before the trailing generation thinking tag so a rollback checkpoint sits at
+                        // the exact LCP boundary of subsequent <think>-stripped turns.
+                        if (use_gen_think_ckpt && slot.prompt.n_tokens() == n_before_gen_think) {
                             break;
                         }
 
@@ -4312,6 +4414,10 @@ private:
                     // their token position is the batch start rather than the prompt end
                     const int32_t n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
+                    const bool is_on_gen_think =
+                        use_gen_think_ckpt &&
+                        n_tokens_start == n_before_gen_think;
+
                     {
                         const bool is_on_user =
                             n_before_user_known &&
@@ -4335,6 +4441,9 @@ private:
                         if (do_checkpoint && !is_allowed) {
                             do_checkpoint = false;
                         }
+                        if (is_on_gen_think) {
+                            do_checkpoint = true;
+                        }
                     }
 
                     // nothing to checkpoint yet
@@ -4350,14 +4459,24 @@ private:
                         llama_context_get_pressure_stats(ctx_tgt).kv_offload_mode == LLAMA_KV_OFFLOAD_MODE_STREAMING;
                     do_checkpoint = do_checkpoint && !has_mtmd && !streaming_ultra_long;
 
-                    // no need to create checkpoints that are too close together
-                    do_checkpoint = do_checkpoint && (slot.prompt.checkpoints.empty() || n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+                    // no need to create checkpoints that are too close together (except exact pre-<think> boundary)
+                    do_checkpoint = do_checkpoint && (slot.prompt.checkpoints.empty() ||
+                        (is_on_gen_think
+                            ? (n_tokens_start > slot.prompt.checkpoints.back().n_tokens)
+                            : (n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step)));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                    }
+
+                    // save reusable [system + tools] prefix disk snapshot right at n_before_user
+                    if (slot.kv_snapshot_prefix_pending && !has_mtmd &&
+                        n_before_user_known && n_tokens_start == n_before_user &&
+                        pos_min >= 0 && pos_max + 1 == n_before_user) {
+                        try_save_kv_snapshot_prefix(slot, n_before_user);
                     }
                 }
 
@@ -5448,6 +5567,47 @@ void server_context::clear_kv_snapshots() {
     }
 }
 
+// compute the token count of prompt[0..byte_pos)
+static int32_t prompt_prefix_token_count(
+        int32_t byte_pos,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const server_tokens * verify_against = nullptr) {
+    if (byte_pos < 0 || (size_t) byte_pos > prompt.size()) {
+        return -1;
+    }
+
+    const std::string prefix = prompt.substr(0, (size_t) byte_pos);
+
+    const std::string marker = get_media_marker();
+    size_t n_prefix_media = 0;
+    for (size_t pos = 0; (pos = prefix.find(marker, pos)) != std::string::npos; pos += marker.size()) {
+        n_prefix_media++;
+    }
+
+    if (n_prefix_media > files.size()) {
+        return -1;
+    }
+
+    if (mctx != nullptr && n_prefix_media > 0) {
+        std::vector<raw_buffer> prefix_files(files.begin(), files.begin() + n_prefix_media);
+
+        return (int32_t) process_mtmd_prompt(mctx, prefix, prefix_files).size();
+    }
+
+    auto prefix_list = tokenize_input_prompts(vocab, nullptr, prefix, true, true);
+    const auto & prefix_toks = prefix_list[0];
+    if (verify_against != nullptr) {
+        if (prefix_toks.empty() || prefix_toks.size() >= verify_against->size() ||
+            prefix_toks.get_common_prefix(*verify_against) != prefix_toks.size()) {
+            return -1;
+        }
+    }
+    return (int32_t) prefix_toks.size();
+}
+
 // compute the number of tokens before the last user message in the prompt
 static int32_t prompt_get_n_before_user(
         const json & message_spans,
@@ -5455,7 +5615,6 @@ static int32_t prompt_get_n_before_user(
         const std::vector<raw_buffer> & files,
         const llama_vocab * vocab,
         mtmd_context * mctx) {
-    int32_t result = -1;
     int32_t byte_pos = -1;
 
     for (const auto & span : message_spans) {
@@ -5466,30 +5625,9 @@ static int32_t prompt_get_n_before_user(
         }
     }
 
-    if (byte_pos >= 0) {
-        GGML_ASSERT((size_t) byte_pos <= prompt.size());
-
-        const std::string prefix = prompt.substr(0, (size_t) byte_pos);
-
-        const std::string marker = get_media_marker();
-        size_t n_prefix_media = 0;
-        for (size_t pos = 0; (pos = prefix.find(marker, pos)) != std::string::npos; pos += marker.size()) {
-            n_prefix_media++;
-        }
-
-        GGML_ASSERT(n_prefix_media <= files.size());
-
-        if (mctx != nullptr && n_prefix_media > 0) {
-            // TODO: this makes a copy - avoid it
-            std::vector<raw_buffer> prefix_files(files.begin(), files.begin() + n_prefix_media);
-
-            result = (int32_t) process_mtmd_prompt(mctx, prefix, prefix_files).size();
-        } else {
-            result = (int32_t) tokenize_input_prompts(vocab, nullptr, prefix, true, true)[0].size();
-        }
-
-        SRV_TRC("message_spans: last user message: byte_pos=%d, media=%zu, n_before_user=%d\n",
-                byte_pos, n_prefix_media, result);
+    const int32_t result = prompt_prefix_token_count(byte_pos, prompt, files, vocab, mctx);
+    if (result >= 0) {
+        SRV_TRC("message_spans: last user message: byte_pos=%d, n_before_user=%d\n", byte_pos, result);
     }
 
     return result;
@@ -5554,6 +5692,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         files,
                         ctx_server.vocab,
                         ctx_server.mctx);
+            }
+            const int32_t thinking_gen_prefix_byte_pos = json_value(data, "thinking_gen_prefix_byte_pos", -1);
+            if (prompt.is_string() && thinking_gen_prefix_byte_pos > 0 && !task.tokens.has_media()) {
+                task.params.n_before_gen_think =
+                    prompt_prefix_token_count(
+                        thinking_gen_prefix_byte_pos,
+                        prompt.get<std::string>(),
+                        files,
+                        ctx_server.vocab,
+                        ctx_server.mctx,
+                        &task.tokens);
             }
 
             task.id_slot = json_value(data, "id_slot", -1);

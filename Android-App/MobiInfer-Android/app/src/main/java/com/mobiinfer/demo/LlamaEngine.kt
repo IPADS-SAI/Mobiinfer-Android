@@ -33,6 +33,7 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.channels.FileLock
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -285,6 +286,23 @@ class LlamaEngine private constructor(
                 require(nativeLibDir.isNotBlank()) { "Expected a valid native library path!" }
                 LlamaEngine(appContext, nativeLibDir).also { instance = it }
             }
+
+        /** Returns the live [LlamaEngine] singleton if already initialized, without triggering cold init. */
+        fun getInstanceOrNull(): LlamaEngine? = synchronized(this) { instance }
+
+        /**
+         * Resolves the currently loaded model (including retired weights) if one is
+         * active in native memory, falling back to the user's selected model.
+         */
+        fun resolveLoadedOrSelectedModel(context: Context): ModelInfo {
+            val id = loadedModelId
+            if (!id.isNullOrBlank()) {
+                val resolved = ModelInfo.findModelFor(id, getActiveBackend(), includeRetired = true)
+                    ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == id }
+                if (resolved != null) return resolved
+            }
+            return getSelectedModel(context)
+        }
 
         fun getSelectedModel(context: Context): ModelInfo = ModelPrefsStore.getSelectedModel(context, getActiveBackend())
         fun setSelectedModel(context: Context, modelId: String) = ModelPrefsStore.setSelectedModel(context, modelId)
@@ -592,30 +610,47 @@ class LlamaEngine private constructor(
             }
             try {
 
-            // Bundle models (e.g. the 4.7 Hexagon package) are more than a
-            // single gguf/mmproj pair: a ModelScope-hosted checksum manifest
-            // enumerates every payload file. Handle them on their own path and
-            // skip the racing single-file logic below.
+            val preferGlobalMirrors = ModelDownloadMirrors.shouldPreferGlobal(
+                languageTag = LocaleManager.currentLanguage(context).tag,
+                timeZoneId = TimeZone.getDefault().id,
+            )
+
+            // Bundle models (e.g. the 4.7 / Qwen4 Hexagon packages) are more than
+            // a single gguf/mmproj pair: a hosted checksum manifest enumerates
+            // every payload file. Supports ModelScope-only, HuggingFace-only, or
+            // dual-source (HF + ModelScope raced via downloadFileMultiSource).
             val bundleManifest = model.bundleManifestFile
             if (bundleManifest != null) {
-                val msBase = model.msRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
-                    ?: throw RuntimeException("Model ${model.id} has no ModelScope repo for its bundle manifest")
+                val manifestSources = ModelDownloadMirrors.buildModelFileSources(
+                    model = model,
+                    relativePath = bundleManifest,
+                    preferGlobal = preferGlobalMirrors,
+                )
+                if (manifestSources.isEmpty()) {
+                    throw RuntimeException("Model ${model.id} has no remote repo for its bundle manifest")
+                }
                 val manifestRelativePath = model.expertsDirectory?.let { "$it/manifest.json" }
                 val clearingLegacyManifest = hasExpertsManifestUpdate(context, model)
                 downloadBundle(
-                    context, dir, msBase, bundleManifest, sink,
+                    context, dir, model, bundleManifest, preferGlobalMirrors, sink,
                     deferManifestPath = manifestRelativePath,
                     clearLegacyManifest = clearingLegacyManifest,
                 )
                 model.supplementalDraftSha256?.let { checksum ->
-                    val draft = File(dir, requireNotNull(model.draftFileName))
+                    val draftRelPath = requireNotNull(model.draftFileName)
+                    val draft = File(dir, draftRelPath)
                     val parent = requireNotNull(draft.parentFile)
                     parent.mkdirs()
+                    val draftSources = ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = draftRelPath,
+                        preferGlobal = preferGlobalMirrors,
+                    ).map { FileSource(it.label, URL(it.url)) }
+                    if (draftSources.isEmpty()) {
+                        throw RuntimeException("Model ${model.id} has no remote repo for draft $draftRelPath")
+                    }
                     sink.message(draft.name)
-                    downloadFileMultiSource(context, parent, draft.name,
-                        listOf(FileSource("ModelScope", URL("$msBase/${model.draftFileName}"))), null, sink,
-                        checksum)
+                    downloadFileMultiSource(context, parent, draft.name, draftSources, null, sink, checksum)
                 }
                 sink.message(context.getString(R.string.download_all_complete))
                 return@withContext
@@ -644,14 +679,12 @@ class LlamaEngine private constructor(
                 // served by just one of them (e.g. Qwen3-VL is ModelScope-only).
                 // A single source is passed to downloadFileMultiSource, which
                 // bypasses the race plumbing and streams directly.
-                val hfBase = model.hfRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://huggingface.co/$it/resolve/${model.hfBranch}" }
-                val msBase = model.msRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
-
                 fun addRemoteSources(target: MutableList<FileSource>, remotePath: String) {
-                    hfBase?.let { target.add(FileSource("HuggingFace", URL("$it/$remotePath"))) }
-                    msBase?.let { target.add(FileSource("ModelScope", URL("$it/$remotePath"))) }
+                    ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = remotePath,
+                        preferGlobal = preferGlobalMirrors,
+                    ).forEach { target.add(FileSource(it.label, URL(it.url))) }
                 }
 
                 addRemoteSources(ggufSources, model.ggufRemotePath)
@@ -691,19 +724,17 @@ class LlamaEngine private constructor(
                 files.add(FileSpec(model.mmprojFileName, mmprojSources, model.mmprojMd5, model.mmprojBytes))
             }
             // Extra accessory files (e.g. MOSS-Image TE / VAE / tokenizer),
-            // fetched from the ModelScope repo only. They are identical across
-            // checkpoints of the same family, so they go to `<models>/shared/`
-            // and are fetched once: a file already installed by any model is
-            // skipped here, and one left in this model's own directory by an
-            // older build is adopted instead of downloaded again.
+            // fetched across all configured remote repos (HF + ModelScope raced
+            // when both exist, or single-repo fallback otherwise). They are
+            // identical across checkpoints of the same family, so they go to
+            // `<models>/shared/` and are fetched once: a file already installed
+            // by any model is skipped here, and one left in this model's own
+            // directory by an older build is adopted instead of downloaded again.
             //
             // Deferred to the end of [files]: the DiT is what the user is
             // actually waiting for, so it goes first instead of sitting behind
             // a 6 GB text encoder.
             if (model.extraFiles.isNotEmpty()) {
-                val msBase = model.msRepo?.takeIf { it.isNotBlank() }
-                    ?.let { "https://www.modelscope.cn/models/$it/resolve/${model.msBranch}" }
-                    ?: throw RuntimeException("Model ${model.id} has extraFiles but no ModelScope repo")
                 for (name in model.extraFiles) {
                     if (hasExtraFile(context, name)) {
                         ModelPrefsStore.claimExtraFile(context, model, name)
@@ -718,10 +749,18 @@ class LlamaEngine private constructor(
                         sink.message(context.getString(R.string.download_file_ready, name))
                         continue
                     }
+                    val extraSources = ModelDownloadMirrors.buildModelFileSources(
+                        model = model,
+                        relativePath = name,
+                        preferGlobal = preferGlobalMirrors,
+                    ).map { FileSource(it.label, URL(it.url)) }
+                    if (extraSources.isEmpty()) {
+                        throw RuntimeException("Model ${model.id} has extraFile $name but no valid remote repo")
+                    }
                     files.add(
                         FileSpec(
                             name,
-                            listOf(FileSource("ModelScope", URL("$msBase/$name"))),
+                            extraSources,
                             null,
                             model.extraFileBytes[name],
                             shared = true,
@@ -1375,22 +1414,41 @@ class LlamaEngine private constructor(
         }
 
         // Downloads every file listed by a `sha256  <relative-path>` manifest
-        // served from a ModelScope repo into the model directory, verifying
-        // each entry. Used for multi-file bundles (see
-        // [ModelInfo.bundleManifestFile]).
+        // Fetches a checksum manifest across configured remote repos (with
+        // failover) and downloads every entry into the model directory via
+        // multi-source racing, verifying each SHA-256. Used for multi-file
+        // bundles (see [ModelInfo.bundleManifestFile]).
         private suspend fun downloadBundle(
             context: Context,
             dir: File,
-            msBase: String,
+            model: ModelInfo,
             manifestName: String,
+            preferGlobalMirrors: Boolean,
             sink: ProgressSink,
             deferManifestPath: String? = null,
             clearLegacyManifest: Boolean = false,
         ) {
-            val manifestUrl = URL("$msBase/$manifestName")
-            Log.i(TAG, "Fetching bundle manifest: $manifestUrl")
-            val rawEntries = fetchChecksumManifest(manifestUrl)
-            if (rawEntries.isEmpty()) throw RuntimeException("Empty bundle manifest: $manifestName")
+            val manifestSources = ModelDownloadMirrors.buildModelFileSources(
+                model = model,
+                relativePath = manifestName,
+                preferGlobal = preferGlobalMirrors,
+            )
+            if (manifestSources.isEmpty()) {
+                throw RuntimeException("Model ${model.id} has no remote repo for bundle manifest $manifestName")
+            }
+            val (winningSource, rawEntries) = ModelDownloadMirrors.fetchWithFailover(
+                sources = manifestSources,
+                fetcher = { source ->
+                    sink.checkCancelled()
+                    if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
+                    Log.i(TAG, "Fetching bundle manifest [${source.label}]: ${source.url}")
+                    fetchChecksumManifest(URL(source.url))
+                },
+                onMirrorFailure = { source, err ->
+                    Log.w(TAG, "Bundle manifest mirror ${source.label} failed (${err.javaClass.simpleName}): ${err.message}")
+                },
+            )
+            Log.i(TAG, "Loaded bundle manifest (${rawEntries.size} entries) from ${winningSource.label}")
             // Always commit `<expertsDir>/manifest.json` last so a paused
             // mid-update download never leaves a mixed expert directory marked
             // ready. Delete the legacy manifest only after the remote manifest
@@ -1410,17 +1468,27 @@ class LlamaEngine private constructor(
             }
             sink.message(context.getString(R.string.download_bundle_start, entries.size, manifestName))
             entries.forEachIndexed { index, (sha256, relativePath) ->
+                sink.checkCancelled()
+                if (stopRequested(model.id)) throw DownloadStoppedException(model.id)
                 val target = File(dir, relativePath)
                 require(target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
                     "Invalid bundle path: $relativePath"
                 }
                 target.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                val entrySources = ModelDownloadMirrors.buildModelFileSources(
+                    model = model,
+                    relativePath = relativePath,
+                    preferGlobal = preferGlobalMirrors,
+                ).map { FileSource(it.label, URL(it.url)) }
+                if (entrySources.isEmpty()) {
+                    throw RuntimeException("Invalid or unresolvable bundle entry path: $relativePath")
+                }
                 sink.message(context.getString(R.string.download_bundle_progress, index + 1, entries.size, relativePath))
                 downloadFileMultiSource(
                     context,
                     target.parentFile ?: dir,
                     target.name,
-                    listOf(FileSource("ModelScope", URL("$msBase/$relativePath"))),
+                    entrySources,
                     null,
                     sink,
                     sha256,
@@ -1604,6 +1672,10 @@ class LlamaEngine private constructor(
     // LAN access while the API is running preserves the session's active API key.
     @Volatile
     private var activeLocalApiKey: String = ""
+
+    fun hasActiveLocalApiKey(): Boolean = activeLocalApiKey.isNotEmpty()
+
+    fun activeLocalApiKey(): String = activeLocalApiKey
 
     @Volatile
     var appliedSystemPrompt: String? = null
@@ -2553,6 +2625,7 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = trimmedKey
                 _localApiBindHost.value = bindHost
                 _localApiPort.value = boundPort
+                syncLocalApiService(boundPort, bindHost)
                 RuntimeLogBuffer.log(
                     "local-api",
                     "Listening on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${trimmedKey.isNotEmpty()})"
@@ -2561,6 +2634,7 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                LocalApiForegroundService.stop(context)
                 RuntimeLogBuffer.log("local-api", "Start failed on $bindHost:$port (code=$boundPort)")
             }
             boundPort
@@ -2574,6 +2648,7 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                LocalApiForegroundService.stop(context)
                 return@withContext 0
             }
             val bindHost = localApiBindHost(lanEnabled)
@@ -2581,6 +2656,7 @@ class LlamaEngine private constructor(
             if (boundPort > 0) {
                 _localApiBindHost.value = bindHost
                 _localApiPort.value = boundPort
+                syncLocalApiService(boundPort, bindHost)
                 RuntimeLogBuffer.log(
                     "local-api",
                     "Rebound on http://$bindHost:$boundPort/v1 (lan=$lanEnabled, auth=${activeLocalApiKey.isNotEmpty()})"
@@ -2589,10 +2665,36 @@ class LlamaEngine private constructor(
                 activeLocalApiKey = ""
                 _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                 _localApiPort.value = 0
+                LocalApiForegroundService.stop(context)
                 RuntimeLogBuffer.log("local-api", "Rebind failed on $bindHost:$currentPort (code=$boundPort)")
             }
             boundPort
         }
+
+    private fun syncLocalApiService(port: Int, bindHost: String) {
+        if (port <= 0) {
+            LocalApiForegroundService.stop(context)
+            return
+        }
+        val lanEnabled = bindHost == ModelPrefsStore.LOCAL_API_BIND_LAN
+        val endpoint = if (lanEnabled) {
+            LocalNetworkAddress.findLanIpv4Address()
+                ?.let { LocalNetworkAddress.formatLanEndpoint(it, port) }
+                ?: LocalNetworkAddress.formatLoopbackEndpoint(port)
+        } else {
+            LocalNetworkAddress.formatLoopbackEndpoint(port)
+        }
+        val model = resolveLoadedOrSelectedModel(context)
+        val modelId = loadedModelId ?: model.id
+        LocalApiForegroundService.start(
+            context = context,
+            port = port,
+            endpoint = endpoint,
+            modelId = modelId,
+            modelName = model.displayName,
+            lanEnabled = lanEnabled,
+        )
+    }
 
     suspend fun localApiPort(): Int = withContext(llamaDispatcher) {
         val port = if (!nativeLoaded || _nativeCallTimedOut) 0 else localApiPortNative()
@@ -2630,6 +2732,7 @@ class LlamaEngine private constructor(
         activeLocalApiKey = ""
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         _localApiPort.value = 0
+        LocalApiForegroundService.stop(context)
         if (wasRunning) {
             RuntimeLogBuffer.log("local-api", "Stopped")
         }
@@ -2670,6 +2773,7 @@ class LlamaEngine private constructor(
             activeLocalApiKey = ""
             _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
             _localApiPort.value = 0
+            LocalApiForegroundService.stop(context)
             unload()
             loadedModelId = null
             loadedBackend = null
@@ -2692,6 +2796,7 @@ class LlamaEngine private constructor(
         activeLocalApiKey = ""
         _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
         _localApiPort.value = 0
+        LocalApiForegroundService.stop(context)
         _cancelGeneration = false
         _state.value = when {
             _nativeCallTimedOut -> LlamaState.Error(RuntimeException(
@@ -2719,7 +2824,10 @@ class LlamaEngine private constructor(
                     _mmprojLoaded = false
                     _state.value = LlamaState.UnloadingModel
                     stopLocalApiNative()
+                    activeLocalApiKey = ""
+                    _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                     _localApiPort.value = 0
+                    LocalApiForegroundService.stop(context)
                     unload()
                     loadedModelId = null
                     loadedBackend = null
@@ -2735,7 +2843,10 @@ class LlamaEngine private constructor(
                     appliedSystemPrompt = null
                     if (nativeLoaded) {
                         stopLocalApiNative()
+                        activeLocalApiKey = ""
+                        _localApiBindHost.value = ModelPrefsStore.LOCAL_API_BIND_LOOPBACK
                         _localApiPort.value = 0
+                        LocalApiForegroundService.stop(context)
                         unload()
                         _state.value = LlamaState.Initialized
                     }
@@ -2754,6 +2865,7 @@ class LlamaEngine private constructor(
         _cancelGeneration = true
         loadedModelId = null
         synchronized(Companion) {
+            LocalApiForegroundService.stop(context)
             if (_nativeCallTimedOut) {
                 Log.w(TAG, "Skipping native destroy after timeout; restart the app")
                 pressureController.shutdown()

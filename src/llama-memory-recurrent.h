@@ -87,6 +87,7 @@ public:
     // while multi-token verify steps record tiny (k, v, g, b) replay tapes and defer advancing s_l
     // until the exact accepted token count is known.
     bool deferred_gdn_commit = false;
+    bool a4_gdn_dbg_enabled  = false;
 
     bool is_deferred_gdn_commit() const { return deferred_gdn_commit; }
     bool has_pending_gdn_commit() const { return deferred_gdn_commit && pending_gdn_commit && pending_gdn_commit_tokens > 0; }

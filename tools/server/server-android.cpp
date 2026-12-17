@@ -1,6 +1,8 @@
 #include "arg.h"
 #include "common.h"
 #include "llama-thread-affinity.h"
+#include "log.h"
+#include "server-android-config.h"
 #include "server-context.h"
 #include "server-http.h"
 
@@ -20,12 +22,17 @@
 
 namespace {
 
-constexpr int max_context_size = 1024 * 1024;
-constexpr int streaming_kv_ctx_threshold = 128 * 1024;
-constexpr uint32_t streaming_kv_page_size = 16384u;
-constexpr uint32_t streaming_kv_init_pages = 1u;
+constexpr int streaming_kv_ctx_threshold = server_android::k_streaming_kv_ctx_threshold;
+constexpr uint32_t streaming_kv_page_size = server_android::k_streaming_kv_page_size;
+constexpr uint32_t streaming_kv_init_pages = server_android::k_streaming_kv_init_pages;
 std::atomic<bool> stop_requested{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
+
+struct log_flush_guard {
+    ~log_flush_guard() {
+        common_log_flush(common_log_main());
+    }
+};
 
 void request_stop(int) {
     stop_requested.store(true, std::memory_order_relaxed);
@@ -85,24 +92,23 @@ void apply_non_prime_cpumask(common_cpu_params & cp) {
 } // namespace
 
 int main(int argc, char ** argv) {
-    common_init();
     common_params params;
-    params.n_ctx = 4096;
-    params.cpuparams.poll = 0;
-    params.cpuparams_batch.poll = 0;
-    params.speculative.draft.cpuparams.poll = 0;
-    params.speculative.draft.cpuparams_batch.poll = 0;
+    server_android::init_default_params(params);
+
+    common_init();
+    const log_flush_guard flush_logs_on_exit;
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
-    if (params.model.path.empty() || params.hostname != "127.0.0.1") {
-        std::fputs("Provide --model and use the loopback address 127.0.0.1.\n", stderr);
+
+    const server_android::validation_result check = server_android::validate_and_normalize_params(params);
+    if (!check.ok) {
+        std::fprintf(stderr, "%s\n", check.error.c_str());
         return 1;
     }
-    if (params.n_ctx < 1 || params.n_ctx > max_context_size) {
-        std::fputs("Specify --ctx-size between 1 and 1048576 tokens.\n", stderr);
-        return 1;
+    if (!check.warning.empty()) {
+        std::fprintf(stderr, "%s\n", check.warning.c_str());
     }
     if (params.n_ctx > streaming_kv_ctx_threshold) {
         if (params.cache_type_k != GGML_TYPE_Q8_0 || params.cache_type_v != GGML_TYPE_Q8_0) {

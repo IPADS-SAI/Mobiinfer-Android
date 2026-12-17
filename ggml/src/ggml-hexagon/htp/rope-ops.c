@@ -411,7 +411,8 @@ static inline void hvx_rope_neox_mul(HVX_Vector v0, HVX_Vector v1, HVX_Vector vc
 }
 
 // theta_cache full 32-pair blocks are deinterleaved [cos | sin].
-static inline void hvx_rope_neox_f32_aa(float * restrict dst, const float * restrict src0, uint32_t ne, const float * restrict theta_cache) {
+// Note: dst and src0 may alias (in-place rotation), so neither is restrict-qualified.
+static inline void hvx_rope_neox_f32_aa(float * dst, const float * src0, uint32_t ne, const float * restrict theta_cache) {
     const uint32_t he = ne / 2;
     const uint32_t nvec = he / 32;
     const uint32_t nloe = he % 32;
@@ -450,7 +451,8 @@ static inline void hvx_rope_neox_f32_aa(float * restrict dst, const float * rest
     hvx_vec_store_u(dst + he + nvec * 32, nloe * sizeof(float), o1);
 }
 
-static inline void hvx_rope_f32_aa(float * restrict dst, const float * restrict src0, uint32_t ne, const float * restrict theta_cache) {
+// Note: dst and src0 may alias (in-place rotation), so neither is restrict-qualified.
+static inline void hvx_rope_f32_aa(float * dst, const float * src0, uint32_t ne, const float * restrict theta_cache) {
     const uint32_t nvec = ne / 64;
     const uint32_t nloe = ne % 64;
 

@@ -20,31 +20,6 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
-static bool kv_env_flag(const char * name, bool default_val) {
-    const char * v = std::getenv(name);
-    if (!v || !*v) {
-        return default_val;
-    }
-    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0 ||
-        strcmp(v, "yes") == 0 || strcmp(v, "on") == 0) {
-        return true;
-    }
-    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0 ||
-        strcmp(v, "no") == 0 || strcmp(v, "off") == 0) {
-        return false;
-    }
-    return atoi(v) != 0;
-}
-
-static uint32_t kv_env_u32(const char * name, uint32_t default_val) {
-    const char * v = std::getenv(name);
-    if (!v || !*v) {
-        return default_val;
-    }
-    const long val = std::strtol(v, nullptr, 10);
-    return val > 0 ? (uint32_t) val : default_val;
-}
-
 static void kv_copy_tensor_bytes(
               ggml_tensor * dst,
                    size_t   dst_off,
@@ -190,18 +165,23 @@ llama_kv_cache::llama_kv_cache(
 
     GGML_ASSERT(kv_size % n_pad == 0);
 
+    kv_cfg = llama_kv_runtime_config::from_env();
+    if (const std::string overrides = kv_cfg.format_overrides(); !overrides.empty()) {
+        LLAMA_LOG_INFO("[kv-cfg] %s\n", overrides.c_str());
+    }
+
     kv_size_max   = kv_size;
     kv_size_alloc = kv_size;
 
     // Resolve on-demand paged KV configuration.
     // When paged.explicit_cfg is true (e.g. CLI --kv-paged / --no-kv-paged or resolved
     // runtime policy), caller-provided values take precedence over LLAMA_KV_PAGED* env vars.
-    paged_enabled = paged.explicit_cfg ? paged.enabled : kv_env_flag("LLAMA_KV_PAGED", paged.enabled);
+    paged_enabled = paged.explicit_cfg ? paged.enabled : kv_cfg.resolve_kv_paged(paged.enabled);
     if (paged_enabled && kv_size_max > 0) {
         const uint32_t align_min = std::lcm(n_pad, 256u);
         uint32_t req_page = paged.page_size > 0
             ? paged.page_size
-            : (paged.explicit_cfg ? 256u : kv_env_u32("LLAMA_KV_PAGED_BLOCK_SIZE", 256u));
+            : (paged.explicit_cfg ? llama_kv_runtime_config::k_default_paged_block_size : kv_cfg.kv_paged_block_size);
         req_page = std::min(req_page, kv_size_max);
         if (req_page >= kv_size_max || align_min >= kv_size_max) {
             page_size = kv_size_max;
@@ -215,7 +195,7 @@ llama_kv_cache::llama_kv_cache(
         n_pages_max = (kv_size_max + page_size - 1) / page_size;
         uint32_t req_init = paged.init_pages > 0
             ? paged.init_pages
-            : (paged.explicit_cfg ? 1u : kv_env_u32("LLAMA_KV_PAGED_INIT_PAGES", 1u));
+            : (paged.explicit_cfg ? llama_kv_runtime_config::k_default_paged_init_pages : kv_cfg.kv_paged_init_pages);
         n_pages_min = std::max(1u, std::min(req_init, n_pages_max));
     } else {
         paged_enabled = false;
@@ -489,8 +469,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    const char * LLAMA_ATTN_ROT_DISABLE = getenv("LLAMA_ATTN_ROT_DISABLE");
-    const bool attn_rot_disable = LLAMA_ATTN_ROT_DISABLE ? atoi(LLAMA_ATTN_ROT_DISABLE) : false;
+    const bool attn_rot_disable = kv_cfg.attn_rot_disable;
     if (attn_rot_disable) {
         LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
     }
@@ -538,8 +517,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
-    debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+    debug = kv_cfg.kv_cache_debug;
 }
 
 llama_kv_cache::~llama_kv_cache() {
@@ -2224,8 +2202,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     const uint32_t n_pad_cur = std::max(n_pad, 256u);
 
-    const char * pin = model.arch == LLM_ARCH_QWEN4EXP ? std::getenv("LLAMA_Q4_PIN_KV_WIDTH") : nullptr;
-    const uint32_t n_min = pin && *pin == '1' ? 768u : n_pad_cur;
+    const bool pin_width = (model.arch == LLM_ARCH_QWEN4EXP) && kv_cfg.q4_pin_kv_width;
+    const uint32_t n_min = pin_width ? 768u : n_pad_cur;
     const uint32_t cap = get_alloc_size();
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -2233,8 +2211,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         result = std::max(std::min(cap, std::max(n_min, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
     }
 
-    const char * probe = model.arch == LLM_ARCH_QWEN4EXP ? std::getenv("LLAMA_Q4_RS_ROWS") : nullptr;
-    if (probe && *probe == '1' && sinfo.n_stream() == 1) {
+    if (model.arch == LLM_ARCH_QWEN4EXP && kv_cfg.q4_rs_rows_probe && sinfo.n_stream() == 1) {
         const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
         if (used >= 506 && used <= 520) {
             LLAMA_LOG_INFO("Q4KVWIDTH used=%u width=%u floor=%u\n", used, result, n_min);
@@ -4872,18 +4849,14 @@ size_t llama_kv_cache::enable_flash_streaming(const std::string & backing_path) 
     if (min_qsa_r > 0 && min_qsa_r <= 8u) {
         cfg.block_tokens = 8u;
     }
-    if (const char * bt_env = std::getenv("LLAMA_KV_OFFLOAD_BLOCK_TOKENS"); bt_env && *bt_env) {
-        char * end = nullptr;
-        const long v = std::strtol(bt_env, &end, 10);
-        if (end != bt_env && v >= 4 && v <= 256) {
-            cfg.block_tokens = (uint32_t) v;
-        }
+    if (kv_cfg.kv_offload_block_tokens > 0u) {
+        cfg.block_tokens = kv_cfg.kv_offload_block_tokens;
     }
     // Auto-enable a bounded QSA Hot-Block RAM LRU cache when LLAMA_QWEN4_KV_QSA_CACHE_MB is not
     // explicitly set: keeps the active ~2048-token QSA working set across all 10 FA layers resident
     // in RAM (eliminating ~90-98% of cold random UFS reads during decode) and is immediately
     // reclaimable to 0 bytes via release_flash_qsa_cache() under memory pressure.
-    if (const char * qsa_env = std::getenv("LLAMA_QWEN4_KV_QSA_CACHE_MB"); !qsa_env || !*qsa_env) {
+    if (!kv_cfg.qsa_cache_mb_set) {
         constexpr size_t kDefaultStreamingQsaCacheUltraLong = 96u * 1024u * 1024u; // 96 MiB for >128K (256K..1M)
         constexpr size_t kDefaultStreamingQsaCacheMax       = 64u * 1024u * 1024u; // <= 64 MiB for <=128K Tier-2
         cfg.qsa_block_cache_bytes = (kv_size_max > 131072u)

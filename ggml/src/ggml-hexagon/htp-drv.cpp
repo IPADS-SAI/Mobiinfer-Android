@@ -26,6 +26,7 @@
 
 #include "ggml-impl.h"
 #include "htp-drv.h"
+#include "ggml-hexagon-config.h"
 #include "libdl.h"
 
 #include <domain.h>
@@ -442,7 +443,7 @@ std::string htp_lib_dir() {
 
     std::vector<fs::path> candidates;
 
-    const char * env_dir = getenv("GGML_HEXAGON_LIBHTP_DIR");
+    const char * env_dir = ggml_hexagon_cfg_resolve_libhtp_dir();
     if (env_dir && *env_dir) {
         std::error_code ec;
         fs::path p = fs::absolute(env_dir, ec);

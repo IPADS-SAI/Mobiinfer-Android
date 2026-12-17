@@ -741,7 +741,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // A hybrid model with no recurrent layers has no consumer for this input.
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1256,10 +1257,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
-          ggml_tensor * ids) const {
+          ggml_tensor * ids,
+          ggml_tensor * lora_ids,
+          const char  * lora_name) const {
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
+    ggml_tensor * ab_ids = lora_ids ? lora_ids : ids;
     for (const auto & lora : *loras) {
-        llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+        llama_adapter_lora_weight * lw = lora_name
+            ? lora.first->get_weight(lora_name)
+            : lora.first->get_weight(w);
         if (lw == nullptr) {
             continue;
         }
@@ -1270,8 +1276,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
         ggml_tensor * ab_cur = ggml_mul_mat_id(
                 ctx0, lw->b,
-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
-                ids
+                ggml_mul_mat_id(ctx0, lw->a, cur, ab_ids),
+                ab_ids
                 );
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
@@ -1893,11 +1899,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     const bool use_slots = moe_slots && moe_slots->uses_layer(il);
     const bool layer_decode_window = use_moe_decode_window(cur);
+    const bool has_loras = loras && !loras->empty();
+    auto lora_base_name = [](const ggml_tensor * w, std::string & buf) -> const char * {
+        if (!w) {
+            return nullptr;
+        }
+        const char * name = ggml_get_name(w);
+        const size_t len = std::strlen(name);
+        if (len > 4 && std::strcmp(name + len - 4, ".dec") == 0) {
+            buf.assign(name, len - 4);
+            return buf.c_str();
+        }
+        return name;
+    };
     const bool split_experts = use_slots && layer_decode_window && moe_slots->matmul_split() > 0 &&
         type_op == LLM_FFN_SILU &&
         !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
         !up_exps_b && !gate_exps_b && !down_exps_b &&
         !up_exps_s && !gate_exps_s && !down_exps_s &&
+        !has_loras &&
         n_expert_used > moe_slots->matmul_split();
     const bool prefill_split_overlap = use_slots && !layer_decode_window &&
         moe_slots->prefill_split_overlap_enabled() &&
@@ -1905,7 +1925,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         type_op == LLM_FFN_SILU && !weight_before_ffn && !gate_up_exps &&
         up_exps && gate_exps && down_exps &&
         !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s;
+        !up_exps_s && !gate_exps_s && !down_exps_s &&
+        !has_loras;
     ggml_tensor * selected_experts_mm = selected_experts;
     ggml_tensor * prefill_ids_a = nullptr;
     ggml_tensor * decode_ids_a = nullptr;
@@ -2059,7 +2080,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     } else {
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts_mm); // [n_ff*2, n_expert_used, n_tokens]
+        std::string lora_name_buf;
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts_mm,
+                selected_experts, has_loras ? lora_base_name(gate_up_exps, lora_name_buf) : nullptr); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
 
         if (gate_up_exps_b) {
@@ -2108,7 +2131,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_gate", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts_mm); // [n_ff, n_expert_used, n_tokens]
+        std::string lora_name_buf;
+        up = build_lora_mm_id(up_exps, cur, selected_experts_mm,
+                selected_experts, has_loras ? lora_base_name(up_exps, lora_name_buf) : nullptr); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_b) {
@@ -2126,7 +2151,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts_mm); // [n_ff, n_expert_used, n_tokens]
+            std::string gate_lora_name_buf;
+            cur = build_lora_mm_id(gate_exps, cur, selected_experts_mm,
+                    selected_experts, has_loras ? lora_base_name(gate_exps, gate_lora_name_buf) : nullptr); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2216,7 +2243,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts_mm); // [n_embd, n_expert_used, n_tokens]
+    std::string down_lora_name_buf;
+    experts = build_lora_mm_id(down_exps, cur, selected_experts_mm,
+            selected_experts, has_loras ? lora_base_name(down_exps, down_lora_name_buf) : nullptr); // [n_embd, n_expert_used, n_tokens]
     cb(experts, "ffn_moe_down", il);
 
     if (down_exps_b) {

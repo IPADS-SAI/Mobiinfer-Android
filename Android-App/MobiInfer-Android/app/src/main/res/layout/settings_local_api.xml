@@ -196,6 +196,17 @@
     </LinearLayout>
 
     <com.google.android.material.button.MaterialButton
+        android:id="@+id/local_api_copy_config"
+        style="@style/Widget.Material3.Button.OutlinedButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:minHeight="48dp"
+        android:text="@string/local_api_copy_config"
+        android:visibility="gone"
+        app:cornerRadius="10dp" />
+
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/local_api_connect_computer"
         style="@style/Widget.Material3.Button.TextButton"
         android:layout_width="wrap_content"

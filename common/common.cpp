@@ -2078,6 +2078,7 @@ void common_prompt_checkpoint::clear() {
 
     data_tgt.clear();
     data_dft.clear();
+    has_dft = false;
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -2128,6 +2129,7 @@ void common_prompt_checkpoint::update_dft(
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+    has_dft = true;
 }
 
 void common_prompt_checkpoint::load_tgt(
@@ -2184,4 +2186,5 @@ void common_prompt_checkpoint::clear_tgt() {
 
 void common_prompt_checkpoint::clear_dft() {
     data_dft.clear();
+    has_dft = false;
 }

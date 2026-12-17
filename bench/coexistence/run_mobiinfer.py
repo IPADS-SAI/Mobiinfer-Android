@@ -136,9 +136,15 @@ def run_matrix(args, plan, root, ufs):
         else:
             htp_arch = int(getattr(args, "htp_arch", 81))
             cli = ["env", f"GGML_HEXAGON_ARCH={htp_arch}",
-                   f"GGML_HEXAGON_HOSTBUF={1 if htp_arch >= 81 else 0}",
-                   "sh", str(root / "mobiinfer_cli.sh"), args.a if arm == "A" else args.b,
-                   args.model_dir, str(args.tokens)]
+                   f"GGML_HEXAGON_HOSTBUF={1 if htp_arch >= 81 else 0}"]
+            model_profile = getattr(args, "model_profile", None)
+            if model_profile:
+                cli.append(f"MOBI_MODEL_PROFILE={model_profile}")
+            decode_window = getattr(args, "decode_window", None)
+            if decode_window is not None:
+                cli.append(f"LLAMA_MOE_DECODE_WINDOW={decode_window}")
+            cli += ["sh", str(root / "mobiinfer_cli.sh"), args.a if arm == "A" else args.b,
+                    args.model_dir, str(args.tokens)]
             row.update(run_cli(remote(args, cli, 240), fg, folder, args.tokens))
             if golden is None:
                 golden = row["prompt_tokens"], row["body_sha256"]
@@ -172,6 +178,10 @@ def main():
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--adb-port", type=int, help="optional ADB server port (passes -P)")
     parser.add_argument("--htp-arch", type=int, default=81, help="Hexagon HTP arch suffix (e.g. 79, 81, 85)")
+    parser.add_argument("--model-profile", choices=("minicpm47", "qwen4"),
+                        help="optional MOBI_MODEL_PROFILE forwarded to mobiinfer_cli.sh (default: minicpm47)")
+    parser.add_argument("--decode-window", type=int,
+                        help="optional LLAMA_MOE_DECODE_WINDOW override forwarded to mobiinfer_cli.sh")
     parser.add_argument("--serial", help="explicit ADB serial for run")
     parser.add_argument("--device-dir", type=Path, help="device directory with replayer, launcher and templates/")
     parser.add_argument("--ufs-file", help="existing large device file on UFS, read only")

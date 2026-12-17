@@ -715,6 +715,121 @@ int main() {
             }
             std::printf("[Scenario 7] PASS: 1-token edit (P=1 and P=n_before_user+1) erases stale cur.pos_max==pos_next checkpoint (bit-exact)\n");
         }
+
+        // ── Scenario 8: Speculative ctx_dft suspended above safe_ctx ─────────
+        // When a coding-agent / long-doc prompt exceeds the draft model's safe_ctx
+        // (n_ctx_train=128 < prompt=208), draft suspends (ctx_dft pos_max == -1).
+        // Target must STILL create its post-prefill checkpoint (with has_dft=false)
+        // so Turn 2 (<think>-stripped) gets 100% target prefix cache reuse!
+        {
+            const std::string small_draft_gguf = write_synthetic_llama_gguf(
+                (tmp.path / "tiny_llama_draft_128.gguf").string(), /*n_ctx_train=*/128, /*seed=*/303);
+
+            server_harness srv;
+            REQUIRE(srv.start({
+                "llama-server", "-m", qwen4_gguf,
+                "--spec-draft-model", small_draft_gguf,
+                "--spec-draft-n-max", "4", "--spec-draft-n-min", "0", "--spec-draft-p-min", "0.0",
+                "-c", "512", "--parallel", "1",
+                "-b", "128", "-ub", "128", "-fa", "on",
+                "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                "--no-warmup", "-ngl", "0", "-t", "1",
+            }), "scenario 8 suspended-draft server start failed");
+
+            (void) run_completion(srv.ctx, turn1_prompt, kThinkGen, true, /*n_before_user=*/16);
+            sync_server_idle(srv.ctx);
+
+            const auto r2 = run_completion(srv.ctx, turn2_prompt, kPredict, true, /*n_before_user=*/228);
+            sync_server_idle(srv.ctx);
+            CHECK_MSG(r2.n_prompt_tokens_cache == (int32_t) turn1_prompt.size(),
+                      "Scenario 8 suspended-draft Turn 2 expected 100% cache hit at 208, got " +
+                      std::to_string(r2.n_prompt_tokens_cache));
+            CHECK_MSG(r2.tokens == ref_turn2, "Scenario 8 suspended-draft Turn 2 greedy mismatch");
+            std::printf("[Scenario 8] PASS: suspended ctx_dft (>safe_ctx) preserves target post-prefill checkpoint (%d/208, bit-exact)\n",
+                        r2.n_prompt_tokens_cache);
+            srv.stop();
+        }
+
+        // ── Scenario 9: Cross-session [system + tools] prefix disk snapshot ──
+        // Session 1 has [sys_tools (128t) + user_A (80t)] with n_before_user=128.
+        // Session 2 (fresh server / new task) has [sys_tools (128t) + user_B (80t)].
+        // Server saves a reusable prefix snapshot at n_before_user=128 so Session 2
+        // gets an instant disk snapshot HIT on the entire [system + tools] prefix!
+        {
+            const auto sys_tools_toks = make_prompt(128, 401);
+            const auto user_a_toks    = make_prompt(80,  402);
+            const auto user_b_toks    = make_prompt(80,  403);
+            const auto session_a      = concat_tokens(sys_tools_toks, user_a_toks);
+            const auto session_b      = concat_tokens(sys_tools_toks, user_b_toks);
+            const std::string snap_dir = (tmp.path / "snaps_s9").string();
+
+            llama_tokens ref_session_b;
+            {
+                server_harness ref_srv;
+                REQUIRE(ref_srv.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "0",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 9 ref server start failed");
+                ref_session_b = run_completion(ref_srv.ctx, session_b, kPredict, false).tokens;
+                sync_server_idle(ref_srv.ctx);
+                ref_srv.stop();
+            }
+
+            // Session 1: saves [sys_tools] prefix snapshot at n_before_user=128
+            {
+                server_harness srv1;
+                REQUIRE(srv1.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 9 srv1 start failed");
+                srv1.ctx.configure_kv_snapshot_store(
+                    snap_dir, /*enabled=*/true, /*max_bytes=*/64ull * 1024ull * 1024ull,
+                    /*max_entries=*/4u, /*min_tokens=*/64u);
+
+                (void) run_completion(srv1.ctx, session_a, kPredict, true, /*n_before_user=*/128);
+                sync_server_idle(srv1.ctx);
+                const auto st1 = srv1.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(st1.saves >= 1u && st1.entry_count >= 1u,
+                          "Scenario 9 Session 1 should save [system + tools] prefix snapshot");
+                srv1.stop();
+            }
+
+            // Session 2 (fresh server instance, different user query): hits [sys_tools] snapshot!
+            {
+                server_harness srv2;
+                REQUIRE(srv2.start({
+                    "llama-server", "-m", qwen4_gguf,
+                    "-c", "512", "--parallel", "1",
+                    "-b", "128", "-ub", "128", "-fa", "on",
+                    "--ctx-checkpoints", "1", "--checkpoint-min-step", "256",
+                    "--no-warmup", "-ngl", "0", "-t", "1",
+                }), "scenario 9 srv2 start failed");
+                srv2.ctx.configure_kv_snapshot_store(
+                    snap_dir, /*enabled=*/true, /*max_bytes=*/64ull * 1024ull * 1024ull,
+                    /*max_entries=*/4u, /*min_tokens=*/64u);
+
+                const auto r_b = run_completion(srv2.ctx, session_b, kPredict, true, /*n_before_user=*/128);
+                sync_server_idle(srv2.ctx);
+                const auto st2 = srv2.ctx.get_kv_snapshot_stats();
+                CHECK_MSG(st2.hits == 1u,
+                          "Scenario 9 Session 2 expected [system + tools] disk snapshot HIT, got hits=" +
+                          std::to_string(st2.hits));
+                CHECK_MSG(r_b.n_prompt_tokens_cache == (int32_t) sys_tools_toks.size(),
+                          "Scenario 9 Session 2 expected 128 cached tokens, got " +
+                          std::to_string(r_b.n_prompt_tokens_cache));
+                CHECK_MSG(r_b.tokens == ref_session_b,
+                          "Scenario 9 Session 2 prefix disk snapshot restore greedy mismatch");
+                std::printf("[Scenario 9] PASS: cross-session [system + tools] disk snapshot HIT (%d/128, bit-exact)\n",
+                            r_b.n_prompt_tokens_cache);
+                srv2.stop();
+            }
+        }
     } catch (const std::exception & e) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
         ++g_fail;

@@ -1274,6 +1274,7 @@ struct common_prompt_checkpoint {
 
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
+    bool has_dft = false;
 
     size_t size() const;
 

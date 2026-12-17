@@ -1,6 +1,6 @@
 # MobiInfer 运行时代码清理计划
 
-这份计划用于评审保持行为不变的重构。[运行时兼容性与性能准入提案](mobiinfer-runtime-contract.md)规定调用方能观察到的行为和性能判据，本文把这些要求对应到测试和可分开撤回的改动。其中 B01、B02 与 B06–B11 已在当前 `main` 合入，其余批次（B03–B05、B12）作为后续验证清单保留。现有的[五类负载回放](../bench/coexistence/README.md)只覆盖其中的共存测试。
+这份计划用于评审保持行为不变的重构。[运行时兼容性与性能准入提案](mobiinfer-runtime-contract.md)规定调用方能观察到的行为和性能判据，本文把这些要求对应到测试和可分开撤回的改动。其中 B01、B02 与 B06–B11 已在当前 `main` 合入，其余批次（B03–B05、B12）作为后续验证清单保留；各子系统单点环境变量配置收口（Hexagon、context、KV、Android JNI 与 MoE 运行时）的当前状态与实测计数见 [runtime-env-reference.md](runtime-env-reference.md)。现有的[五类负载回放](../bench/coexistence/README.md)只覆盖其中的共存测试。
 
 以修改预取阈值为例，Android 写入的配置、构图时的判断和运行时实际发出的读取请求都可能受影响。即使输出文本相同，也要确认走了相同的路径、读了多少数据，以及前台负载是否受到影响。
 

@@ -4,7 +4,7 @@
 #undef NDEBUG
 #endif
 
-#include "minicpm47_moe_config.h"
+#include "moe_config.h"
 #include "../common/speculative-adaptive.h"
 #include "../src/llama-moe-config.h"
 #include "../src/llama-moe-slot-manager.h"
@@ -43,7 +43,7 @@ static void test_nonuniform_windows_and_phase_reuse_geometry() {
     constexpr int32_t kWindowMaxRows = 8;
 
     const auto parsed = llama_moe::config::parse_layer_windows(
-            minicpm47::kQwen4Q2k16gDefaultLayerWindows, kLayers, kUniformBase, kTopK, 1024);
+            mobiinfer::kQwen4Q2k16gDefaultLayerWindows, kLayers, kUniformBase, kTopK, 1024);
     assert(parsed.ignored.empty());
     assert((int32_t) parsed.widths.size() == kLayers);
 
@@ -312,7 +312,7 @@ static void run_step_scratch(
 
 static void test_scratch_reuse_and_slot_manager() {
     const auto parsed = llama_moe::config::parse_layer_windows(
-            minicpm47::kQwen4Q2k16gDefaultLayerWindows, 40, 172, 8, 1024);
+            mobiinfer::kQwen4Q2k16gDefaultLayerWindows, 40, 172, 8, 1024);
     constexpr int kLayers = 40;
     constexpr int kExperts = 256;
     constexpr int kPrefetch = 16;
@@ -482,8 +482,8 @@ static void test_warm_threads_policy() {
 }
 
 static void test_model_config_isolation() {
-    using minicpm47::LayerWindows;
-    using minicpm47::prefill_prefetch_all_rows;
+    using mobiinfer::LayerWindows;
+    using mobiinfer::prefill_prefetch_all_rows;
     using nlohmann::json;
 
     const json defaults = json::object();
@@ -511,8 +511,8 @@ static void test_model_config_isolation() {
     auto load = [](const json & config, bool qwen4, bool paging = false) {
         const auto windows = LayerWindows::from_config(config);
         const auto widths = windows.resolve(qwen4, -1, false, 172, 16, 1, true);
-        minicpm47::apply_layer_windows(widths, paging);
-        minicpm47::apply_prefetch_all_rows(prefill_prefetch_all_rows(config));
+        mobiinfer::apply_layer_windows(widths, paging);
+        mobiinfer::apply_prefetch_all_rows(prefill_prefetch_all_rows(config));
         return windows.custom();
     };
     auto expect = [](const char * rows, const char * widths) {
@@ -525,12 +525,12 @@ static void test_model_config_isolation() {
     const bool builtin_is_custom = load(defaults, true);
     assert(!builtin_is_custom);
     expect("512", kExpectedQwen4LayerWindows);
-    minicpm47::reset_vision_layer_windows(builtin_is_custom);
+    mobiinfer::reset_vision_layer_windows(builtin_is_custom);
     expect("512", nullptr);
     const bool overridden = load(custom, true);
     assert(overridden);
     expect("256", "0:180,39:140");
-    minicpm47::reset_vision_layer_windows(overridden);
+    mobiinfer::reset_vision_layer_windows(overridden);
     expect("256", "0:180,39:140");
     const bool explicit_uniform = load(uniform, true);
     assert(!explicit_uniform);
@@ -552,7 +552,7 @@ static void test_prefill_prefetch_all_rows_policy() {
     using llama_moe::config::prefill_prefetch_all_rows_threshold;
     using llama_moe::config::should_prefill_prefetch_all;
 
-    static_assert(minicpm47::default_prefill_prefetch_all_rows == default_prefill_prefetch_all_rows,
+    static_assert(mobiinfer::default_prefill_prefetch_all_rows == default_prefill_prefetch_all_rows,
                   "app and runtime prefill_prefetch_all_rows defaults must stay in sync");
 
     assert(parse_prefill_prefetch_all_rows(nullptr) == 512);
@@ -577,14 +577,14 @@ static void test_prefill_prefetch_all_rows_policy() {
     // Round-trip through the Android runtime env setter.
     unsetenv("LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS");
     assert(prefill_prefetch_all_rows_threshold() == 512);
-    minicpm47::apply_prefetch_all_rows(256);
+    mobiinfer::apply_prefetch_all_rows(256);
     assert(prefill_prefetch_all_rows_threshold() == 256);
     assert(!should_prefill_prefetch_all(255, prefill_prefetch_all_rows_threshold()));
     assert(should_prefill_prefetch_all(256, prefill_prefetch_all_rows_threshold()));
-    minicpm47::apply_prefetch_all_rows(0);
+    mobiinfer::apply_prefetch_all_rows(0);
     assert(prefill_prefetch_all_rows_threshold() == 0);
     assert(!should_prefill_prefetch_all(512, prefill_prefetch_all_rows_threshold()));
-    minicpm47::apply_prefetch_all_rows(512);
+    mobiinfer::apply_prefetch_all_rows(512);
     assert(prefill_prefetch_all_rows_threshold() == 512);
 
     std::printf("[PASS] test_prefill_prefetch_all_rows_policy (511/512/513 & disable boundaries)\n");
@@ -690,10 +690,10 @@ static void test_layer_resize_validation_b09() {
 }
 
 static void test_speculative_defaults_policy() {
-    using minicpm47::DraftDefaultsInput;
-    using minicpm47::default_draft_n_max;
-    using minicpm47::default_draft_p_min;
-    using minicpm47::resolve_draft_p_min;
+    using mobiinfer::DraftDefaultsInput;
+    using mobiinfer::default_draft_n_max;
+    using mobiinfer::default_draft_p_min;
+    using mobiinfer::resolve_draft_p_min;
 
     // Qwen4 DFlash2: Q2_K -> n_max=5 (narrow window 1..64 enables cum_p_sel 0.20);
     // Q3_K/Q4_K -> n_max=3 (partial cache 1..140 enables cum_p_sel 0.30).
@@ -791,7 +791,7 @@ static void test_speculative_defaults_policy() {
 }
 
 static void test_chunk_paging_htp_policy() {
-    using minicpm47::supports_chunk_paging;
+    using mobiinfer::supports_chunk_paging;
 
     assert(supports_chunk_paging(true, 1));
     assert(supports_chunk_paging(true, 0));
@@ -803,7 +803,7 @@ static void test_chunk_paging_htp_policy() {
 }
 
 static void test_select_preferred_draft_policy() {
-    using minicpm47::select_preferred_draft;
+    using mobiinfer::select_preferred_draft;
 
     // Empty / non-draft files return empty
     assert(select_preferred_draft({}).empty());
@@ -951,9 +951,9 @@ static void test_adaptive_speculative_controller() {
         assert(ext_p.p_min_ext == 0.40f);
     }
 
-    // 4. Adaptive defaults policy helper in minicpm47_moe_config.h
+    // 4. Adaptive defaults policy helper in moe_config.h
     {
-        using namespace minicpm47;
+        using namespace mobiinfer;
         DraftDefaultsInput q4q2{};
         q4q2.is_dflash = true; q4q2.qwen4 = true; q4q2.is_q2k_layer = true;
         assert(!default_adaptive_draft_enabled(q4q2));

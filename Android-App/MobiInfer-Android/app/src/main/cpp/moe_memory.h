@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 // Unified MoE runtime memory planning defaults (decimal MB/GB; these are
 // planner targets, not allocator-enforced process limits).
@@ -62,6 +64,8 @@ struct MoeMemoryProbe {
     bool low_vmem = false;               // Hexagon v73 or older (32-bit HAP_mmap ceiling)
     bool low_ram_slimming = false;       // 100%-lossless low-RAM slimming (u16 elastic compute, compact draft/sched/vocab, 4K paged KV)
     bool ddtree_enabled = false;         // Tree-verify speculative decoding (disables linear deferred-commit GDN)
+    int requested_bank = 0;              // Optional explicit prefill bank slot count override (0 = default 256)
+    int requested_ubatch = 0;            // Optional explicit ubatch override (0 = auto)
 
     int attention_layers() const {
         if (n_attention_layers >= 0) {
@@ -281,6 +285,7 @@ struct MoeMemoryPlan {
     bool shared_pf_dec_pool = false;
     int elastic_compute_cap = 0;         // Resident HTP compute cap (0 = disabled, 16 = low-RAM slimming, 256 = wide u1024)
     MoeChunkGeometry chunk{};
+    int budget_chunks = 0;               // Physical cap for a nonuniform virtual window (0 = uniform)
 };
 
 // Select a safe chunk_paging geometry (K, chunk_slots) that divides window_width,
@@ -363,6 +368,74 @@ inline MoeChunkGeometry moe_select_nonuniform_chunk_geometry(
     }
     return best;
 }
+
+inline int64_t moe_prefill_delta_bytes(int missing, int chunk_slots, int64_t expert_bytes, int banks) {
+    if (missing <= 0 || chunk_slots <= 0) {
+        throw std::invalid_argument("invalid MoE delta geometry");
+    }
+    const int64_t slots = ((int64_t(missing) + chunk_slots - 1) / chunk_slots) * chunk_slots;
+    return moe_byte_product(slots, moe_byte_product(expert_bytes, banks));
+}
+
+// A count cap permits any layer to receive its growth chunks. Charge the most
+// expensive legal assignment, including the minimum backing on every layer.
+inline int64_t moe_nonuniform_pool_bytes(
+        const MoeMemoryProbe & probe,
+        const MoeChunkGeometry & geom,
+        int chunks) {
+    const int n = int(probe.layout.layer_bytes.size());
+    if (n <= 0 || geom.k <= 0 || geom.chunk_slots <= 0 || geom.base_chunks < 0 || geom.base_chunks >= geom.k ||
+            chunks < int64_t(n) * geom.base_chunks || chunks > int64_t(n) * geom.k) {
+        throw std::invalid_argument("invalid nonuniform MoE chunk budget");
+    }
+    std::vector<int64_t> costs;
+    costs.reserve((size_t) n);
+    int64_t total = 0;
+    for (const auto & layer : probe.layout.layer_bytes) {
+        const int64_t cost = moe_byte_product(geom.chunk_slots, layer.second);
+        total = moe_byte_sum(total, moe_byte_product(geom.base_chunks, cost));
+        costs.push_back(cost);
+    }
+    std::sort(costs.begin(), costs.end(), std::greater<int64_t>());
+    int growth = chunks - n * geom.base_chunks;
+    for (const auto cost : costs) {
+        const int count = std::min(growth, geom.k - geom.base_chunks);
+        total = moe_byte_sum(total, moe_byte_product(count, cost));
+        growth -= count;
+    }
+    return total;
+}
+
+namespace mobiinfer {
+// Runtime publication and profile admission use the same geometry and byte cap.
+inline MoeChunkGeometry plan_moe_chunks(
+        const MoeMemoryProbe & probe, int width, int prefetch,
+        int rows, bool nonuniform, int & chunks) {
+    chunks = 0;
+    if (nonuniform) {
+        const int eff_layers = !probe.layout.layer_bytes.empty()
+            ? (int) probe.layout.layer_bytes.size()
+            : probe.n_active_layers;
+        auto geom = moe_select_nonuniform_chunk_geometry(
+            width, prefetch, rows, probe.n_expert_used,
+            probe.n_expert, eff_layers, chunks);
+        if (chunks > 0 && !probe.layout.layer_bytes.empty() && probe.layout.slot_bytes > 0) {
+            const int64_t budget = moe_byte_product(width, probe.layout.slot_bytes);
+            const int minimum = 3 * eff_layers + 6;
+            while (chunks >= minimum && moe_nonuniform_pool_bytes(probe, geom, chunks) > budget) {
+                --chunks;
+            }
+            if (chunks < minimum) {
+                chunks = 0;
+            }
+        }
+        if (chunks > 0) {
+            return geom;
+        }
+    }
+    return moe_select_chunk_geometry(width, prefetch, rows, probe.n_expert_used, probe.n_expert);
+}
+} // namespace mobiinfer
 
 inline int moe_prefetch_for_window(int total_w) {
     if (total_w >= 172) return 16;
@@ -519,6 +592,10 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
         batch = 512;
         prefill_banks = 1;
     }
+    if (probe.requested_ubatch > 0) {
+        ubatch = probe.requested_ubatch;
+        batch = std::max(batch, ubatch);
+    }
 
     // Fixed (non-decode-window) memory accounting:
     //   - dense weights + draft weights + optional eager mmproj
@@ -653,8 +730,9 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
     const int min_slots = std::min(n_expert, std::max(8, n_expert_used));
     const int verify_rows = eff_draft > 0 ? std::clamp(eff_draft + 1, 1, 8) : 1;
 
+    const int bank = probe.requested_bank > 0 ? probe.requested_bank : n_expert;
     const int64_t legacy_bank_bytes = has_layout
-        ? probe.layout.bank_bytes(moe_byte_product(n_expert, prefill_banks))
+        ? probe.layout.bank_bytes(moe_byte_product(bank, prefill_banks))
         : moe_byte_product(layer0_bytes, prefill_banks);
     int64_t bank_bytes = (probe.chunk_paging || !probe.phase_reuse)
         ? legacy_bank_bytes
@@ -752,7 +830,7 @@ inline MoeMemoryPlan moe_plan_memory(const MoeMemoryProbe & probe) {
 
     const int64_t fixed_bytes = moe_byte_sum(non_bank_fixed, bank_bytes);
 
-    plan.bank = 256;
+    plan.bank = bank;
     plan.bank_bytes = bank_bytes;
     plan.batch = batch;
     plan.ubatch = ubatch;

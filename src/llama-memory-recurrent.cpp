@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-kv-config.h"
 #include "llama-batch.h"
 #include "llama-model.h"
 #include "q4-rs-dump.h"
@@ -13,78 +14,16 @@
 #include <cstring>
 #include <limits>
 #include <map>
-#include <regex>
 #include <stdexcept>
 
-// task-22 / A4 P0 instrumentation: log the GDN (recurrent) snapshot "generation" bookkeeping so the
-// a_k=0 (rollback=3) vs a_k=1 (rollback=2) paths can be compared. Env gated, no behaviour change.
-//   LLAMA_A4_GDN_DBG=1 ->  GDNROLL (on partial rollback) / GDNSC (per state copy source generation)
-static bool a4_gdn_dbg() {
-    static const bool on = [] {
-        const char * v = std::getenv("LLAMA_A4_GDN_DBG");
-        return v && *v && *v != '0';
-    }();
-    return on;
-}
-
-static bool env_is_zero(const char * name) {
-    const char * v = std::getenv(name);
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
-}
-
-// Mirrors htp_fusion_enabled(HTP_FUSE_GDN_CPY) in ggml/src/ggml-hexagon/htp-fusion.h:
-// unset -> default 1 (all enabled); <=0 -> off; 1 -> all; otherwise bit (1ULL << 6).
-static bool htp_opfusion_gdn_cpy_enabled() {
-    const char * v = std::getenv("GGML_HEXAGON_OPFUSION");
-    if (v == nullptr || *v == '\0') {
-        return true;
-    }
-    const char * p = v;
-    while (*p == ' ' || *p == '\t') {
-        ++p;
-    }
-    if (*p == '-' || *p == '\0') {
-        return false;
-    }
-    const uint64_t val = std::strtoull(p, nullptr, 0);
-    if (val == 0) {
-        return false;
-    }
-    return val == 1 || (val & (1ULL << 6)) != 0;
-}
-
-// Mirrors opt_opfilter in ggml/src/ggml-hexagon/ggml-hexagon.cpp (icase regex of ops to NOT claim).
-static bool htp_opfilter_excludes_gdn() {
-    const char * v = std::getenv("GGML_HEXAGON_OPFILTER");
-    if (v == nullptr || *v == '\0') {
-        return false;
-    }
-    try {
-        std::regex re(v, std::regex_constants::icase);
-        return std::regex_match("GATED_DELTA_NET", re) || std::regex_match("CPY", re);
-    } catch (...) {
-        return true;
-    }
-}
-
-static bool env_is_enabled(const char * name) {
-    const char * v = std::getenv(name);
-    if (v == nullptr || *v == '\0') {
-        return false;
-    }
-    return std::strcmp(v, "1") == 0 ||
-           std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0 ||
-           std::strcmp(v, "on") == 0   || std::strcmp(v, "ON") == 0 ||
-           std::strcmp(v, "yes") == 0  || std::strcmp(v, "YES") == 0;
-}
-
 static bool llama_gdn_deferred_commit_requested(
+        const llama_kv_runtime_config & kv_cfg,
         const llama_model & model,
                 ggml_type   type_s,
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq) {
-    if (!env_is_enabled("LLAMA_GDN_DEFERRED_COMMIT")) {
+    if (!kv_cfg.gdn_deferred_commit) {
         return false;
     }
     if (type_s != GGML_TYPE_F32 || mem_size != 1 || n_seq_max != 1 || n_rs_seq == 0 || q4rsdump::enabled()) {
@@ -101,6 +40,7 @@ static bool llama_gdn_deferred_commit_requested(
 }
 
 static bool llama_gdn_fp16_snap_requested(
+        const llama_kv_runtime_config & kv_cfg,
         const llama_model & model,
                 ggml_type   type_s,
                  uint32_t   mem_size,
@@ -109,11 +49,11 @@ static bool llama_gdn_fp16_snap_requested(
     if (!offload || type_s != GGML_TYPE_F32 || n_rs_seq == 0 || mem_size != 1) {
         return false;
     }
-    if (env_is_zero("LLAMA_Q4_GDN_FP16_SNAP") ||
-        env_is_zero("LLAMA_Q4_GDN_DIRECT_SLOT") ||
-        !htp_opfusion_gdn_cpy_enabled() ||
-        env_is_zero("GGML_HEXAGON_GDN_SELECT") ||
-        htp_opfilter_excludes_gdn() ||
+    if (!kv_cfg.q4_gdn_fp16_snap ||
+        !kv_cfg.q4_gdn_direct_slot ||
+        !kv_cfg.htp_opfusion_gdn_cpy ||
+        !kv_cfg.htp_gdn_select ||
+        kv_cfg.htp_opfilter_excludes_gdn() ||
         q4rsdump::enabled()) {
         return false;
     }
@@ -121,8 +61,7 @@ static bool llama_gdn_fp16_snap_requested(
         case LLM_ARCH_QWEN4EXP: {
             // q4_fused_verify in delta-net-base.cpp requires n_seq_tokens < 8 (i.e. K <= 7 -> n_rs_seq < 7)
             // and LLAMA_Q4_FUSED_RS_VERIFY=2 so q4_side_snapshots can never run against 1-row s_l[i].
-            const char * fused = std::getenv("LLAMA_Q4_FUSED_RS_VERIFY");
-            return n_rs_seq < 7 && fused != nullptr && fused[0] == '2' && fused[1] == '\0';
+            return n_rs_seq < 7 && kv_cfg.q4_fused_rs_verify == 2;
         }
         case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
@@ -163,7 +102,9 @@ llama_memory_recurrent::llama_memory_recurrent(
     cells.clear();
     cells.resize(mem_size);
 
-    this->deferred_gdn_commit = llama_gdn_deferred_commit_requested(model, type_s, mem_size, n_seq_max, n_rs_seq);
+    const llama_kv_runtime_config kv_cfg = llama_kv_runtime_config::from_env();
+    this->a4_gdn_dbg_enabled  = kv_cfg.a4_gdn_dbg;
+    this->deferred_gdn_commit = llama_gdn_deferred_commit_requested(kv_cfg, model, type_s, mem_size, n_seq_max, n_rs_seq);
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -208,7 +149,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     s_tape_b_l.resize(n_layer);
     p_l.resize(n_layer);
 
-    const bool fp16_snap_req = !deferred_gdn_commit && llama_gdn_fp16_snap_requested(model, type_s, mem_size, n_rs_seq, offload);
+    const bool fp16_snap_req = !deferred_gdn_commit && llama_gdn_fp16_snap_requested(kv_cfg, model, type_s, mem_size, n_rs_seq, offload);
     uint32_t n_fp16_snap_layers = 0;
 
     for (int i = 0; i < n_layer; i++) {
@@ -228,9 +169,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             // Diagnostic: raw recurrent state is never a tiled model weight.
             // The Hexagon HOST type uses the same DSP-accessible shared allocator
             // while avoiding speculative weight-layout allocation padding.
-            const char * raw_state = std::getenv("LLAMA_Q4_RS_HOST_BUFFER");
             if (model.arch == LLM_ARCH_QWEN4EXP &&
-                    raw_state && std::strcmp(raw_state, "1") == 0 &&
+                    kv_cfg.q4_rs_host_buffer &&
                     std::strncmp(ggml_backend_dev_name(dev), "HTP", 3) == 0) {
                 auto host_buft = ggml_backend_dev_host_buffer_type(dev);
                 if (!host_buft || !ggml_backend_dev_supports_buft(dev, host_buft)) {
@@ -425,7 +365,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 const bool bounded = rollback >= 1 && rollback <= (llama_pos) n_rs_seq;
                 const bool valid   = !cell.tree_snapshots && bounded && (uint32_t) rollback < cell.n_snapshots;
-                if (a4_gdn_dbg()) {
+                if (a4_gdn_dbg_enabled) {
                     LLAMA_LOG_INFO("%s: GDNROLL seq=%d rollback=%d n_rs_seq=%u n_snapshots=%u rs_idx_before=%u pos_before=%d pos_after=%d ok=%d\n",
                             __func__, (int) seq_id, (int) rollback, n_rs_seq,
                             cell.n_snapshots,
@@ -1964,7 +1904,7 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
-            if (a4_gdn_dbg()) {
+            if (mem->a4_gdn_dbg_enabled) {
                 LLAMA_LOG_INFO("%s: GDNSC cell=%u seq=%d src0=%d gen=%u n_rs_seq=%u size=%u src_row=%d head=%d rs_z=%d\n",
                         __func__, i, (int) seq, src0, idx, mem->n_rs_seq, mem->size,
                         (int) ((int32_t)(idx * mem->size) + src0), (int) mem->head, (int) mem->rs_z);

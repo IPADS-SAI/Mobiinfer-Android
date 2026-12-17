@@ -81,6 +81,8 @@ struct llama_adapter_lora {
     ~llama_adapter_lora() = default;
 
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
+    // Canonical weight name lookup (original model role, e.g. blk.N.ffn_up_exps.weight).
+    llama_adapter_lora_weight * get_weight(const char * weight_name);
 
     uint32_t get_n_nodes() const {
         return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat

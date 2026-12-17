@@ -1,4 +1,4 @@
-#include "moe_memory.h"
+#include "moe-memory-fixture.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1057,6 +1057,16 @@ static void test_physical_layout_grouping() {
         threw = true;
     }
     CHECK(threw, "unfinished expert_layout rejected with invalid_argument");
+
+    // 4. Shared moe-memory-fixture.h helper constructs valid homogeneous and mixed layouts.
+    auto via_fixture = make_qwen4_q2k(10200, 16, /*elastic=*/true);
+    set_test_layout(via_fixture, {{20, 264241152LL}, {20, 402653184LL}});
+    const auto plan_fixture = moe_plan_memory(via_fixture);
+    CHECK(via_fixture.layout.groups.size() == 2 && via_fixture.layout.layer_bytes.size() == 40,
+          "set_test_layout builds 2 distinct bank groups across 40 layers");
+    CHECK(plan_fixture.bank_bytes > 0 && plan_fixture.cache_slots >= 32,
+          "set_test_layout output plans cleanly (cache=%d, bank=%lld)",
+          plan_fixture.cache_slots, (long long) plan_fixture.bank_bytes);
 }
 
 int main() {

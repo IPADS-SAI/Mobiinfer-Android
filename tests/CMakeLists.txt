@@ -420,6 +420,13 @@ target_link_libraries(test-moe-io-admission PRIVATE Threads::Threads)
 llama_test(test-moe-io-admission)
 set_tests_properties(test-moe-io-admission PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-prefetch-runtime test-moe-prefetch-runtime.cpp)
+target_include_directories(test-moe-prefetch-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-prefetch-runtime PRIVATE llama Threads::Threads)
+target_compile_features(test-moe-prefetch-runtime PRIVATE cxx_std_17)
+llama_test(test-moe-prefetch-runtime)
+set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
+
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -496,6 +503,19 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
+    add_executable(${test} ${test}.cpp)
+    target_include_directories(${test} PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/vendor)
+    target_link_libraries(${test} PRIVATE llama ggml)
+    target_compile_features(${test} PRIVATE cxx_std_17)
+    llama_test(${test})
+    set_tests_properties(${test} PROPERTIES TIMEOUT 60)
+endforeach()
+
 # Read-only moe_profile v1 schema/parser/serializer and MoE package verification tests.
 add_executable(test-moe-profile test-moe-profile.cpp)
 target_include_directories(test-moe-profile PRIVATE
@@ -544,6 +564,12 @@ add_executable(test-moe-env test-moe-env.cpp ../src/llama-moe-env.cpp)
 target_include_directories(test-moe-env PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
 llama_test(test-moe-env)
 set_tests_properties(test-moe-env PROPERTIES TIMEOUT 30)
+
+add_executable(test-moe-runtime-config test-moe-runtime-config.cpp ../src/llama-moe-env.cpp)
+target_compile_features(test-moe-runtime-config PRIVATE cxx_std_17)
+target_include_directories(test-moe-runtime-config PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
+llama_test(test-moe-runtime-config)
+set_tests_properties(test-moe-runtime-config PROPERTIES TIMEOUT 30)
 
 add_executable(test-moe-io-engine test-moe-io-engine.cpp)
 target_include_directories(test-moe-io-engine PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -682,9 +708,29 @@ target_include_directories(test-moe-memory-plan PRIVATE
 target_compile_features(test-moe-memory-plan PRIVATE cxx_std_17)
 llama_test(test-moe-memory-plan)
 
+add_executable(test-moe-profile-plan test-moe-profile-plan.cpp)
+target_include_directories(test-moe-profile-plan PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/vendor
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+target_compile_features(test-moe-profile-plan PRIVATE cxx_std_17)
+llama_test(test-moe-profile-plan)
+set_tests_properties(test-moe-profile-plan PROPERTIES TIMEOUT 30)
+if (Python3_Interpreter_FOUND)
+    set_property(TEST test-moe-profile-generator APPEND PROPERTY
+        ENVIRONMENT "LLAMA_TEST_MOE_PROFILE_PLAN_BIN=$<TARGET_FILE:test-moe-profile-plan>")
+endif()
+
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
-    target_include_directories(test-android-env-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_include_directories(test-android-env-guard PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/vendor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_compile_features(test-android-env-guard PRIVATE cxx_std_17)
     llama_test(test-android-env-guard)
     set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
 endif()
@@ -734,6 +780,20 @@ llama_test(test-dspark-shortlist)
 set_tests_properties(test-dspark-shortlist PROPERTIES TIMEOUT 30)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    add_executable(test-context-runtime-config test-context-runtime-config.cpp)
+    target_compile_features(test-context-runtime-config PRIVATE cxx_std_17)
+    target_include_directories(test-context-runtime-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    llama_test(test-context-runtime-config)
+    set_tests_properties(test-context-runtime-config PROPERTIES TIMEOUT 30)
+
+    add_executable(test-kv-config test-kv-config.cpp)
+    target_compile_features(test-kv-config PRIVATE cxx_std_17)
+    target_include_directories(test-kv-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    llama_test(test-kv-config)
+    set_tests_properties(test-kv-config PROPERTIES TIMEOUT 30)
+
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
@@ -756,6 +816,15 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-server-e2e-smoke)
     set_tests_properties(test-server-e2e-smoke PROPERTIES TIMEOUT 30)
 
+    add_executable(test-server-android-config test-server-android-config.cpp)
+    target_compile_features(test-server-android-config PRIVATE cxx_std_17)
+    target_include_directories(test-server-android-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+    target_link_libraries(test-server-android-config PRIVATE llama llama-common)
+    llama_test(test-server-android-config)
+    set_tests_properties(test-server-android-config PROPERTIES TIMEOUT 30)
+
     add_executable(test-moe-kvsnap-progressive-boot
         test-moe-kvsnap-progressive-boot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/moe_kvsnap.cpp
@@ -771,3 +840,14 @@ if (UNIX AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS AND (NOT WIN32 OR NOT BUIL
     llama_test(test-moe-kvsnap-progressive-boot)
     set_tests_properties(test-moe-kvsnap-progressive-boot PROPERTIES TIMEOUT 30)
 endif()
+
+# Single-point Hexagon backend configuration parser & summary formatting tests (pure host C++17).
+add_executable(test-hexagon-config
+    test-hexagon-config.cpp
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/ggml-hexagon-config.cpp)
+target_compile_features(test-hexagon-config PRIVATE cxx_std_17)
+target_include_directories(test-hexagon-config PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-hexagon/htp)
+llama_test(test-hexagon-config)
+set_tests_properties(test-hexagon-config PROPERTIES TIMEOUT 30)

@@ -603,6 +603,7 @@ struct lookahead_expert_prefetch {
     };
 
     bool enabled = false;
+    bool cancel_stale = true;
     int32_t depth = 8;
     /// 真正**读盘**的专家数；0 = 只算预测、不读盘（把预测用来指导淘汰）。
     /// 由 LLAMA_MOE_PREFETCH_READ 控制，默认 = depth（旧行为）。
@@ -710,6 +711,7 @@ struct lookahead_expert_prefetch {
     moe_io_pool io_pool;
     bool pin_non_prime_cfg = false;
     int  io_nice_cfg = 0;
+    int  merge_prefetch_mode = 0;
 
     ~lookahead_expert_prefetch() { stop(); }
 
@@ -801,6 +803,8 @@ struct lookahead_expert_prefetch {
     bool arm_managed(int32_t layer, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
 
     void arm(int32_t layer_next, const std::vector<int32_t> & pred, uint64_t epoch, int rows);
+
+    void finish_task(const task & t, read_result result, bool failed, int64_t start_ns);
 
     /// MERGE_PREFETCH=0 的单专家旧路径。原样保留读顺序 / 计数 / trace，
     /// 不引入任何 batch 分配，保证默认行为（含热路径开销）不变。
@@ -1674,8 +1678,29 @@ struct llama_moe_slot_runtime::impl {
     void map_k8_bases(moe_window_arena & arena);
     bool k8_view_live(size_t il);
     std::vector<ggml_tensor *> * k8_peers_live(size_t il, int fam);
-    bool bind_decode_layer_from(size_t il, ggml_tensor * const ts[4], int32_t expect_width,
-                                std::string & fail);
+    struct staged_layer {
+        llama_moe_routed_views views;
+        std::vector<binding> bindings;
+        std::vector<int> bind_fams;
+        std::vector<size_t> pack_order;
+        bool pack_ok = false;
+        size_t pack_base = 0;
+        size_t pack_stride = 0;
+        std::string pack_path;
+        std::unique_ptr<llama_moe::slot_manager> manager;
+        std::vector<int32_t> staged_slots;
+        std::vector<uint64_t> staged_age;
+        std::vector<llama_moe::slot_manager::result> requests;
+
+        void prepare(size_t capacity, size_t experts);
+        void publish(layer_state & state) noexcept;
+    };
+    using arena_set = std::map<int32_t, std::unique_ptr<moe_window_arena>>;
+    using staged_layers = std::map<size_t, staged_layer>;
+    staged_layers stage_window_layers(const arena_set & arenas,
+                                      const std::vector<int32_t> & widths,
+                                      int32_t prefetch,
+                                      resize_phase_acc * profile = nullptr);
     bool bind_decode_tensors(std::string & fail, const std::vector<char> * only = nullptr);
     void recompute_dec_overlaps_prefill();
     void clear_dec_bindings();
@@ -1812,14 +1837,14 @@ struct llama_moe_slot_runtime::impl {
     int32_t fallback_width_profile = 0;
     int32_t fallback_width_env() const;
     bool pool_enabled() const;
-    static void arena_family_tensors(const moe_window_arena & a, ggml_tensor * ts[4]);
-    void set_layer_dec_pointers(size_t il, const moe_window_arena & a);
-    void rename_arena_for_layer(moe_window_arena & a, size_t il);
+    bool compatible_fallback(const moe_window_arena & arena, size_t il) const;
+    void sort_cold_windows(std::vector<int32_t> & candidates, bool groups);
+    void publish_pressure_layers(staged_layers & staged, arena_set & arenas,
+                                 const std::vector<int32_t> & widths, bool to_pool);
     size_t release_pool(size_t target_bytes);
     size_t restore_pool(size_t target_bytes = 0);
     size_t grow_pool_to(int32_t target);
-    void prealloc_pool_budget(int32_t budget_mb);
-    void prealloc_pool_generic(int32_t count);
+    size_t pool_budget_bytes = 0;
     size_t release_with_fallback(size_t target_bytes);
     size_t restore_from_fallback(size_t target_bytes = 0);
     int64_t reclaim_growth_pages(int count, bool experimental);
@@ -2274,7 +2299,7 @@ struct llama_moe_slot_runtime::impl {
         const std::vector<uint8_t> & requested);
     void process_build_pending(
         int layer, layer_state & state, bool window_mode, bool managed,
-        bool prefill_pf_mode, llama_moe::shared_slot_cache * shared_decode,
+        bool prefill_pf_mode, bool allow_defer, llama_moe::shared_slot_cache * shared_decode,
         int32_t n_used_row, int32_t alloc_lo, int32_t alloc_hi, bool has_keep,
         bool & paging_evicted, const moe_handoff_context & trace_context);
     size_t process_prepare_install_budget(int layer, layer_state & state,
@@ -2406,6 +2431,9 @@ struct llama_moe_slot_runtime::impl {
     std::mutex resize_mutex;
     /// 每层窗口的总宽度（c_il + K），下标 = layer index。见 layer_state::window_width。
     std::vector<int32_t> layer_width;
+    // Preserve the actual per-layer plan while pressure temporarily shrinks
+    // or releases groups.
+    std::vector<int32_t> slab_widths;
     /// 统一 LRU：预读与主路径共用**整个窗口**（不分区）。**默认开启**。
     ///
     /// 为什么分区反而慢（实测，每 24 步）：
@@ -2450,6 +2478,7 @@ struct llama_moe_slot_runtime::impl {
     run_stats g_runs;   // 整进程累计；process() 只在 ith==0 上跑，单线程，无需原子
     std::vector<layer_state> layers;
     std::vector<map_userdata> userdata;
+    std::vector<map_userdata> userdata_deferred;
     std::unordered_map<std::string, int> fds;         // 按路径缓存的 fd（缓冲或 O_DIRECT，全进程一致）
     std::unordered_map<std::string, int> buffered_fds; // 非对齐 O_DIRECT 回退用的普通 fd（懒打开）
     std::unordered_map<int, std::string> fd_paths;    // fd -> 路径，回退时据此换普通 fd
