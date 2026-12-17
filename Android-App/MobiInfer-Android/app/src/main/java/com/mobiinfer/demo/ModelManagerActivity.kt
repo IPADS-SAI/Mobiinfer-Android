@@ -80,6 +80,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var localApiLanIp: String? = null
     private var localApiBusy = false
     private var updatingLocalApiLanSwitch = false
+    private var updatingLocalApiThinkingSwitch = false
     private var benchmarkJob: Job? = null
     private var benchmarkDialog: AlertDialog? = null
     private var logViewerDialog: AlertDialog? = null
@@ -175,6 +176,7 @@ class ModelManagerActivity : AppCompatActivity() {
         val details = findViewById<View>(R.id.local_api_connect_details)
         val portField = findViewById<EditText>(R.id.local_api_port)
         val lanSwitch = findViewById<MaterialSwitch>(R.id.local_api_lan_switch)
+        val thinkingSwitch = findViewById<MaterialSwitch>(R.id.local_api_thinking_switch)
         portField.setText(LlamaEngine.getLocalApiPort(this).toString())
         updatingLocalApiLanSwitch = true
         lanSwitch.isChecked = LlamaEngine.isLocalApiLanEnabled(this)
@@ -182,6 +184,15 @@ class ModelManagerActivity : AppCompatActivity() {
         lanSwitch.setOnCheckedChangeListener { _, enabled ->
             if (!updatingLocalApiLanSwitch) {
                 onLocalApiLanToggled(enabled)
+            }
+        }
+        updatingLocalApiThinkingSwitch = true
+        thinkingSwitch.isChecked = LlamaEngine.getEnableThinking(this)
+        updatingLocalApiThinkingSwitch = false
+        thinkingSwitch.setOnCheckedChangeListener { _, enabled ->
+            if (!updatingLocalApiThinkingSwitch) {
+                engine.setEnableThinking(enabled)
+                RuntimeLogBuffer.log("local-api", "Thinking mode set to $enabled")
             }
         }
 
@@ -314,6 +325,16 @@ class ModelManagerActivity : AppCompatActivity() {
         val lanBound = running && bindHost == LlamaEngine.LOCAL_API_BIND_LAN
         val model = LlamaEngine.getSelectedModel(this)
         findViewById<TextView>(R.id.local_api_model).text = model.displayName
+        findViewById<View>(R.id.local_api_thinking_row).isVisible = model.supportsThinking
+        findViewById<MaterialSwitch>(R.id.local_api_thinking_switch).apply {
+            val persistedThinking = LlamaEngine.getEnableThinking(this@ModelManagerActivity)
+            if (isChecked != persistedThinking) {
+                updatingLocalApiThinkingSwitch = true
+                isChecked = persistedThinking
+                updatingLocalApiThinkingSwitch = false
+            }
+            isEnabled = !localApiBusy
+        }
         findViewById<MaterialSwitch>(R.id.local_api_lan_switch).apply {
             val persistedLan = LlamaEngine.isLocalApiLanEnabled(this@ModelManagerActivity)
             if (isChecked != persistedLan) {

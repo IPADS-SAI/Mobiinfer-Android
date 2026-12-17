@@ -8,6 +8,8 @@
     <string name="local_api_scope">仅本机可连接（127.0.0.1）</string>
     <string name="local_api_scope_lan">已开启局域网访问（0.0.0.0），仅建议在可信 Wi-Fi 下使用</string>
     <string name="local_api_scope_lan_no_ip">已开启局域网访问（0.0.0.0），当前未检测到 Wi-Fi 局域网 IP</string>
+    <string name="local_api_thinking_title">思考模式</string>
+    <string name="local_api_thinking_subtitle">控制本地 API 与聊天默认的深度思考（请求显式指定时以请求为准）</string>
     <string name="local_api_lan_title">允许局域网访问</string>
     <string name="local_api_lan_warning">仅建议在可信 Wi-Fi 下开启（无鉴权），开启后同局域网设备可直接调用</string>
     <string name="local_api_start">启动</string>

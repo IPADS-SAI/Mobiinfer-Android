@@ -8,6 +8,8 @@
     <string name="local_api_scope">This device only (127.0.0.1)</string>
     <string name="local_api_scope_lan">LAN access enabled (0.0.0.0) — trusted Wi-Fi only</string>
     <string name="local_api_scope_lan_no_ip">LAN access enabled (0.0.0.0) — no Wi-Fi LAN IP detected</string>
+    <string name="local_api_thinking_title">Thinking Mode</string>
+    <string name="local_api_thinking_subtitle">Default reasoning mode for Local API and chat (per-request parameters take precedence)</string>
     <string name="local_api_lan_title">Allow LAN Access</string>
     <string name="local_api_lan_warning">Only enable on trusted Wi-Fi (unauthenticated). Devices on the same network can call this API directly.</string>
     <string name="local_api_start">Start</string>

@@ -4955,6 +4955,8 @@ class MainActivity : AppCompatActivity() {
             clearChatUI()
             updateUIForModelType()
             pendingRestore = currentConversationId != null
+        } else if (LlamaEngine.getSelectedModel(applicationContext).supportsThinking) {
+            refreshThinkButton()
         }
         if (!prepareChatAfterSettingsLoad() && pendingRestore && engine.isReady) {
             restoreCurrentConversationHistory()
