@@ -354,7 +354,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
         dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_w2_vocab }, 0);
 
-        dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + dspark_markov_rank, 1 }, 0);
+        const auto it_has_conf = gguf_kv.find("dflash.has_confidence_head");
+        const bool conf_optional = (it_has_conf != gguf_kv.end() &&
+                (it_has_conf->second == "false" || it_has_conf->second == "0"));
+        dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"),
+                { n_embd + dspark_markov_rank, 1 }, conf_optional ? TENSOR_NOT_REQUIRED : 0);
         dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
 
         LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld, w2_vocab = %lld)\n", __func__,
@@ -510,7 +514,8 @@ static void build_dspark_markov_head(
     ggml_tensor * w2     = model.dspark_markov_w2;
     ggml_tensor * sl_ids = model.dflash_shortlist_ids;
     const bool use_shortlist = sl_ids != nullptr;
-    GGML_ASSERT(w1 && w2 && model.dspark_conf_proj && "DSpark markov/confidence weights not loaded");
+    GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
+    const bool emit_conf = conf_channel && model.dspark_conf_proj != nullptr;
 
     ggml_tensor * base = base_logits; // [n_head_vocab, n_tokens]
     GGML_ASSERT(base != nullptr);
@@ -579,7 +584,7 @@ static void build_dspark_markov_head(
         ggml_tensor * bias    = ggml_mul_mat(ctx0, w2, w1_prev); // [n_head_vocab, n_blocks]
         ggml_tensor * col     = ggml_add(ctx0, base_i, bias);
 
-        if (conf_channel) {
+        if (emit_conf) {
             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
             ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
                                                     (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
@@ -619,7 +624,7 @@ static void build_dspark_markov_head(
         }
     }
 
-    if (conf_channel) {
+    if (emit_conf) {
         GGML_ASSERT(cat_conf != nullptr);
         ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
         conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));

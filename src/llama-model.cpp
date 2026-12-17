@@ -1270,7 +1270,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llama_moe::moe_model_spec_for(arch).external_experts) {
-            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe and qwen4exp");
+            throw std::runtime_error("MoE experts currently supports qwen35moe, qwen3moe, qwen4exp and minicpm5_moe");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -2149,6 +2149,16 @@ void llama_model::print_info() const {
             LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n", __func__, hparams.n_ff_shexp);
         }
 
+        if (arch == LLM_ARCH_MINICPM5_MOE) {
+            LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
+            LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp);
+            LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n",     __func__, hparams.n_ff_shexp);
+            LLAMA_LOG_INFO("%s: n_expert_shared       = %d\n",     __func__, hparams.n_expert_shared);
+            LLAMA_LOG_INFO("%s: expert_weights_scale  = %.2f\n",   __func__, hparams.expert_weights_scale);
+            LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
+            LLAMA_LOG_INFO("%s: expert_gating_func    = %s\n",     __func__, llama_expert_gating_func_name((llama_expert_gating_func_type) hparams.expert_gating_func));
+        }
+
         if (arch == LLM_ARCH_BAILINGMOE) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp);
@@ -2265,6 +2275,7 @@ llama_moe::moe_model_spec llama_model::moe_model_spec() const {
 llama_moe::moe_model_declaration llama_model::moe_model_declaration() const {
     llama_moe::moe_model_meta meta;
     meta.n_layer = hparams.n_layer;
+    meta.n_layer_dense_lead = hparams.n_layer_dense_lead;
     meta.nextn_predict_layers = hparams.nextn_predict_layers;
     meta.n_expert = hparams.n_expert;
     meta.n_expert_used = hparams.n_expert_used;
@@ -3075,6 +3086,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_MINICPM3:
         case LLM_ARCH_MINICPM4:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_HUNYUAN_MOE:
@@ -3305,8 +3317,11 @@ ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std:
     return create_tensor(*ml, tn, ne, flags);
 }
 
-void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags) {
+void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags, int il_start) {
     LLAMA_LOAD_LOCALS;
+    if (il_start < 0 || il_start > n_layers) {
+        throw std::runtime_error(format("invalid routed expert start layer %d (n_layers=%d)", il_start, n_layers));
+    }
     // ── decode 窗口的物理布局：按 (family, 量化档位) 分组，每组一个 base ──────
     //
     // 为什么必须按档位分组：**每个张量的 slot 步长必须等于该层自己的
@@ -3338,8 +3353,9 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     const int64_t k_pf = moe_prefetch_slots();
     const std::vector<int32_t> layer_c = moe_layer_windows();   // 下标 = MoE 层序号
     const bool dec_enabled = dec_c > 0 && !layer_c.empty();
-    // 某个 MoE 层序号对应的总宽度（c_il + K）
-    auto width_of = [&](int moe_idx) -> int64_t {
+    // 某个模型层号 il 对应的 MoE 窗口总宽度（c_il + K），按 MoE 层序号 (il - il_start) 索引。
+    auto width_of = [&](int il) -> int64_t {
+        const int moe_idx = il - il_start;
         if (!dec_enabled || moe_idx < 0 || moe_idx >= (int) layer_c.size()) {
             return 0;
         }
@@ -3355,7 +3371,7 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
     // A bank belongs to one device; cross-device views cannot share allocation contexts.
     using bank_key = std::tuple<size_t, ggml_type, ggml_backend_dev_t>;
     std::map<bank_key, std::vector<int>> groups[n_fam];
-    for (int il = 0; il < n_layers; ++il) {
+    for (int il = il_start; il < n_layers; ++il) {
         for (size_t fi = 0; fi < n_fam; ++fi) {
             const auto * e = moe_experts_entry(tn(llama_moe::expert_families[fi].tensor, "weight", il).str().c_str());
             if (e) {
@@ -3532,13 +3548,16 @@ void llama_model_base::load_routed_expert_tensors(llama_model_loader & ml, int n
         }
     };
 
-    const int64_t n_ff_exp = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
-    for (int il = 0; il < n_layers; ++il) {
+    const int64_t n_ff_exp_default = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
+    for (int il = il_start; il < n_layers; ++il) {
         const int flags = il < n_main ? trunk_flags : 0;
+        const int64_t n_ff_exp_il = ((size_t) il < hparams.n_ff_exp_arr.size() && hparams.n_ff_exp_arr[(size_t) il] > 0)
+            ? (int64_t) hparams.n_ff_exp_arr[(size_t) il]
+            : n_ff_exp_default;
         auto & layer = layers[il];
         layer.ffn_down_exps = create_routed_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il),
-                { n_ff_exp, n_embd, n_expert }, flags);
-        create_routed_gate_up(layer, il, n_ff_exp, flags);
+                { n_ff_exp_il, n_embd, n_expert }, flags);
+        create_routed_gate_up(layer, il, n_ff_exp_il, flags);
     }
 
     // 每组一个物理 base，组内后层是它的 view（RAM = base，而不是每组一个 base × 组内层数）。

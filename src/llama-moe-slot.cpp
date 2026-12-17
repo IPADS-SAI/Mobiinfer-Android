@@ -546,6 +546,7 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
         const std::vector<int32_t> per_layer_c = model.moe_layer_windows();
         layer_width.assign(layers.size(), 0);
         int32_t max_c = 0;
+        size_t moe_idx = 0;
         for (size_t il = 0; il < layers.size(); ++il) {
             if (!layers[il].enabled) {
                 layers[il].window_start = 0;
@@ -553,7 +554,8 @@ void llama_moe_slot_runtime::impl::resolve_decode_window() {
                 layer_width[il] = 0;
                 continue;
             }
-            const int32_t c_il = il < per_layer_c.size() ? per_layer_c[il] : decode_window;
+            const int32_t c_il = moe_idx < per_layer_c.size() ? per_layer_c[moe_idx] : decode_window;
+            ++moe_idx;
             max_c = std::max(max_c, c_il);
             const int32_t w = c_il + prefetch_slots;
             layers[il].window_start = 0;
@@ -3906,6 +3908,41 @@ void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids) {
     pimpl->lookahead_pending = pred_ids;
 }
 
+ggml_tensor * llama_moe_slot_runtime::predictor_state(
+        int64_t ne0, int64_t ne1, ggml_backend_buffer_type_t buft) {
+    if (pimpl->pred_state != nullptr) {
+        GGML_ASSERT(pimpl->pred_state->ne[0] == ne0 && pimpl->pred_state->ne[1] == ne1);
+        return pimpl->pred_state;
+    }
+    if (!buft || ne0 <= 0 || ne1 <= 0) {
+        return nullptr;
+    }
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 2,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    pimpl->pred_ctx.reset(ggml_init(params));
+    if (!pimpl->pred_ctx) {
+        throw std::runtime_error("predictor_state: ggml_init failed");
+    }
+    pimpl->pred_state = ggml_new_tensor_2d(pimpl->pred_ctx.get(), GGML_TYPE_F32, ne0, ne1);
+    ggml_set_name(pimpl->pred_state, "moe_pred_prev_state");
+    pimpl->pred_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(pimpl->pred_ctx.get(), buft));
+    if (!pimpl->pred_buf) {
+        pimpl->pred_state = nullptr;
+        pimpl->pred_ctx.reset();
+        throw std::runtime_error("predictor_state: buffer allocation failed");
+    }
+    ggml_backend_buffer_clear(pimpl->pred_buf.get(), 0);
+    pimpl->pred_step = 0;
+    return pimpl->pred_state;
+}
+
+uint64_t & llama_moe_slot_runtime::predictor_step() {
+    return pimpl->pred_step;
+}
+
 ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,
@@ -5979,7 +6016,7 @@ void llama_moe_slot_runtime::impl::process_record_and_log_layer(
         bank_miss += (uint64_t) n_miss;
     }
 
-    if (layer == 0) {
+    if (layer == first_moe_layer) {
         if (cur.n_layers > 0) {
             flush_ubatch(cur.n_tokens <= 1 ? "decode" : "prefill",
                 cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
@@ -6015,9 +6052,9 @@ void llama_moe_slot_runtime::impl::process_record_and_log_layer(
     }
 
     const uint64_t ubatch_idx = n_tokens <= 1 ? n_decode_step : n_prefill_ubatch;
-    const bool sample_layer = (layer == 0 || layer == 1 ||
+    const bool sample_layer = (layer == first_moe_layer || layer == first_moe_layer + 1 ||
         layer == last_moe_layer / 2 || layer == last_moe_layer);
-    if (ubatch_idx <= 2 && sample_layer && (n_miss > 0 || layer == 0)) {
+    if (ubatch_idx <= 2 && sample_layer && (n_miss > 0 || layer == first_moe_layer)) {
         moe_log("layer l=%d tok=%d used=%d unique=%d miss=%d hit=%d pack=%d nth=%d "
                 "pread_wall=%.1fms pread_sum=%.1fms pread_max=%.1fms bytes=%.1fMiB par=%.2f",
             layer, n_tokens, n_used, n_unique, n_miss, n_hit,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "llama-moe-config.h"
 #include "llama-moe-step.h"
 
@@ -115,6 +116,10 @@ public:
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);
     void set_lookahead_pred(ggml_tensor * pred_ids);
+    /// Per-context 2-bank state for optional trained expert predictor `_prev`
+    /// terms (e.g. minicpm5_moe). Lazily allocated in `buft` and zero-filled.
+    ggml_tensor * predictor_state(int64_t ne0, int64_t ne1, ggml_backend_buffer_type_t buft);
+    uint64_t & predictor_step();
     ggml_tensor * build_slot_ids_tensor(
         ggml_context * ctx,
         ggml_tensor * expert_ids,

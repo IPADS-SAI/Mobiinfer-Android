@@ -810,6 +810,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-spec-runtime-config)
     set_tests_properties(test-spec-runtime-config PROPERTIES TIMEOUT 30)
 
+    add_executable(test-minicpm5-moe test-minicpm5-moe.cpp)
+    target_compile_features(test-minicpm5-moe PRIVATE cxx_std_17)
+    target_include_directories(test-minicpm5-moe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+    target_link_libraries(test-minicpm5-moe PRIVATE llama)
+    llama_test(test-minicpm5-moe)
+    set_tests_properties(test-minicpm5-moe PROPERTIES TIMEOUT 60)
+
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
