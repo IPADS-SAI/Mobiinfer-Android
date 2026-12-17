@@ -44,29 +44,30 @@ for ARCH in $ARCHS; do
     ELF="$TMP/test-q80-$ARCH"
     EXTRA_FLAGS=()
     if [ "$ARCH" = "v79" ] || [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
-        EXTRA_FLAGS+=(-mhmx)
+        EXTRA_FLAGS+=(-mhmx -mllvm -enable-xqf-gen=true)
     fi
     "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B "${EXTRA_FLAGS[@]}" \
-        -mllvm -enable-xqf-gen=true -fvectorize -O3 -DNDEBUG \
+        -fvectorize -O3 -DNDEBUG \
         -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
         -I "$TMP/stubs" -I "$HEX_DIR/htp" -I "$HEX_DIR" -I "$GGML_DIR/src" -I "$GGML_DIR/include" \
         "$HERE/test-q80-hvx-sim.c" -lhexagon -lm -o "$ELF"
 
     echo "================ Q8_0 HVX Audit & Sim ($ARCH) ================"
     for sym in legacy_vec_dot_q8_0_32x1 legacy_vec_dot_q8_0_32x2 \
+               quantize_block_f32_q8_compact_tiled quantize_row_f32_q8_compact_tiled \
                tiled_vec_dot_q8_0_32x1 tiled_vec_dot_q8_0_32x2 tiled_vec_dot_q8_0_32x4; do
         d=$("$HBIN/hexagon-llvm-objdump" -d --disassemble-symbols="$sym" "$ELF")
         spills=$(echo "$d" | grep -c "vmem(r29" || true)
         pkts=$(echo "$d" | grep -c "}" || true)
         mix=$(echo "$d" | grep -Ec "vadd\([^)]*\.qf32[^)]*\.sf|vmpy\([^)]*\.qf16" || true)
         alloc=$(echo "$d" | grep -m1 "allocframe" | sed 's/.*allocframe/allocframe/' || echo "none")
-        printf "  %-28s: spills=%3d | pkts=%3d | mix=%2d | %s\n" "$sym" "$spills" "$pkts" "$mix" "$alloc"
+        printf "  %-36s: spills=%3d | pkts=%3d | mix=%2d | %s\n" "$sym" "$spills" "$pkts" "$mix" "$alloc"
         if [ "$pkts" -eq 0 ]; then
             echo "ERROR: $sym was unexpectedly inlined/missing in $ELF" >&2
             exit 1
         fi
         case "$sym" in
-            tiled_vec_dot_q8_0_32x1|tiled_vec_dot_q8_0_32x2|tiled_vec_dot_q8_0_32x4)
+            quantize_block_f32_q8_compact_tiled|quantize_row_f32_q8_compact_tiled|tiled_vec_dot_q8_0_32x1|tiled_vec_dot_q8_0_32x2|tiled_vec_dot_q8_0_32x4)
                 if [ "$spills" -ne 0 ]; then
                     echo "ERROR: $sym has $spills HVX stack spills on $ARCH (expected 0)" >&2
                     exit 1
