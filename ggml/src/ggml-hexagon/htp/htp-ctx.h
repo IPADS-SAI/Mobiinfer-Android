@@ -10,6 +10,7 @@
 #include "hex-fastdiv.h"
 #include "htp-mmap-stats.h"
 #include "htp-slab-table.h"
+#include "htp-vmem-evict.h"
 
 #include <assert.h>
 #include <dspqueue.h>
@@ -34,6 +35,7 @@
 struct htp_mmap {
     uint64_t size;
     uint64_t base;
+    struct htp_vmem_evict_meta evict;
     uint32_t fd;
     uint32_t flags;
 };
@@ -126,6 +128,7 @@ struct htp_context {
     uint16_t               mmap_hash[HTP_MMAP_HASH_SIZE];  // fd -> slot+1 (0 empty / 0xFFFF tombstone)
     uint32_t               mmap_hash_tombs;
     struct htp_mmap_stats  mmap_stats;
+    uint64_t               mmap_access_seq;
     volatile uint32_t      mmap_slot_lock;
     dma_queue_t            dma[HTP_MAX_NTHREADS];
     struct htp_thread_trace trace[HTP_MAX_NTHREADS];
