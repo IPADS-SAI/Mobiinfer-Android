@@ -527,4 +527,31 @@
     <string name="share_rejected_unsupported_toast">Unsupported shared file type (supports PDF, DOCX, text, and images)</string>
     <string name="share_rejected_empty_toast">No shareable content found in the incoming share</string>
     <string name="share_image_too_large_toast">Image is too large (max 20 MB). Please resize and try again.</string>
+
+    <!-- Download storage preflight -->
+    <string name="storage_preflight_title">Insufficient Storage Space</string>
+    <string name="storage_preflight_message">Downloading \"%1$s\" requires %2$s (including 256 MB safety headroom), but only %3$s is available (short by %4$s). Free up space or delete unused models and try again.</string>
+    <string name="storage_preflight_ok">OK</string>
+
+    <!-- Document 1-tap context fit -->
+    <string name="doc_expand_context_action">Expand context to %1$s</string>
+    <string name="doc_expand_context_applied_toast">Context expanded to %1$s (applies on next send)</string>
+
+    <!-- Conversation Markdown export -->
+    <string name="export_chat_markdown">Export Chat (Markdown)</string>
+    <string name="export_chat_chooser_title">Export Chat as Markdown</string>
+    <string name="export_chat_empty_toast">Current conversation is empty</string>
+    <string name="export_chat_copied_fallback_toast">Copied chat Markdown to clipboard</string>
+    <string name="export_chat_copied_too_large_toast">Conversation is long; copied Markdown to clipboard</string>
+    <string name="export_chat_default_title">MobiInfer Chat Export</string>
+    <string name="export_chat_label_model">Model</string>
+    <string name="export_chat_label_exported_at">Exported</string>
+    <string name="export_chat_label_user">User</string>
+    <string name="export_chat_label_assistant">Assistant</string>
+    <string name="export_chat_label_thinking">Thinking</string>
+    <string name="export_chat_label_document">Document</string>
+    <string name="export_chat_label_image">Image attached</string>
+    <string name="export_chat_label_video">Video attached</string>
+    <string name="export_chat_label_generated_image">Generated image</string>
+    <string name="export_chat_truncated_notice">... (Export truncated due to length limit)</string>
 </resources>

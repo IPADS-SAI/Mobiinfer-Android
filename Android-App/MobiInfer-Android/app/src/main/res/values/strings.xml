@@ -523,4 +523,31 @@
     <string name="share_rejected_unsupported_toast">暂不支持分享此类型文件（支持 PDF / DOCX / 文本 / 图片）</string>
     <string name="share_rejected_empty_toast">未检测到可导入的分享内容</string>
     <string name="share_image_too_large_toast">图片过大（上限 20 MB），请压缩后再试</string>
+
+    <!-- Download storage preflight -->
+    <string name="storage_preflight_title">存储空间不足</string>
+    <string name="storage_preflight_message">下载「%1$s」还需约 %2$s（含 256 MB 安全预留），当前设备仅剩 %3$s（缺少约 %4$s）。请先清理存储空间或删除未使用的模型后再试。</string>
+    <string name="storage_preflight_ok">知道了</string>
+
+    <!-- Document 1-tap context fit -->
+    <string name="doc_expand_context_action">扩大上下文至 %1$s</string>
+    <string name="doc_expand_context_applied_toast">已将上下文调整至 %1$s，发送消息时自动生效</string>
+
+    <!-- Conversation Markdown export -->
+    <string name="export_chat_markdown">导出对话 (Markdown)</string>
+    <string name="export_chat_chooser_title">导出对话为 Markdown</string>
+    <string name="export_chat_empty_toast">当前对话为空，暂无可导出内容</string>
+    <string name="export_chat_copied_fallback_toast">已将 Markdown 对话复制到剪贴板</string>
+    <string name="export_chat_copied_too_large_toast">对话内容较长，已将 Markdown 复制到剪贴板</string>
+    <string name="export_chat_default_title">MobiInfer 对话记录</string>
+    <string name="export_chat_label_model">模型</string>
+    <string name="export_chat_label_exported_at">导出时间</string>
+    <string name="export_chat_label_user">用户</string>
+    <string name="export_chat_label_assistant">助手</string>
+    <string name="export_chat_label_thinking">思考过程</string>
+    <string name="export_chat_label_document">文档附件</string>
+    <string name="export_chat_label_image">已附图片</string>
+    <string name="export_chat_label_video">已附视频</string>
+    <string name="export_chat_label_generated_image">生成图片</string>
+    <string name="export_chat_truncated_notice">…（对话过长，导出内容已截断至安全上限）</string>
 </resources>
