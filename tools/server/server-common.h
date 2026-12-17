@@ -194,6 +194,9 @@ public:
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const llama_tokens & get_tokens() const;
 
+    // Zero-copy token view valid whenever no media chunks are present (even if has_mtmd == true).
+    const llama_tokens & get_tokens_no_media() const;
+
     llama_tokens get_text_tokens() const;
 
     // for compatibility with speculative decoding

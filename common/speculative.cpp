@@ -1326,6 +1326,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<int32_t> a4_idx_buf;     // [n_vocab] top-k scratch
     std::vector<float>   a4_merged_buf;  // [n_vocab] per-token max scratch
 
+    // Reusable per-draft() sequence bookkeeping vectors (avoid 4 heap allocs per speculative step).
+    std::vector<int32_t> draft_i_block_beg;
+    std::vector<int32_t> draft_n_block;
+    std::vector<int32_t> draft_a4_block_idx;
+    std::vector<uint8_t> draft_a4_pool_mode;
+
     bool a4_active() const { return a4_armed; }
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
@@ -2528,11 +2534,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // build one batch holding every drafting sequence's noise block into a single decode)
         // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        draft_i_block_beg .assign(n_seq, -1);
+        draft_n_block     .assign(n_seq,  0);
         // G2-A4: block index inside the single ubatch + draft head mode of this cycle
-        std::vector<int32_t> a4_block_idx(n_seq, -1);
-        std::vector<uint8_t> a4_pool_mode(n_seq, 0);
+        draft_a4_block_idx.assign(n_seq, -1);
+        draft_a4_pool_mode.assign(n_seq,  0);
+        auto & i_block_beg  = draft_i_block_beg;
+        auto & n_block      = draft_n_block;
+        auto & a4_block_idx = draft_a4_block_idx;
+        auto & a4_pool_mode = draft_a4_pool_mode;
         int32_t n_blocks_added = 0;
 
         // A4TIME: the time between the end of the previous draft() and now is everything the caller

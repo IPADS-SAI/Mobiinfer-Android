@@ -399,6 +399,11 @@ const llama_tokens & server_tokens::get_tokens() const {
     return tokens;
 }
 
+const llama_tokens & server_tokens::get_tokens_no_media() const {
+    GGML_ASSERT(!has_media());
+    return tokens;
+}
+
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
     res.reserve(tokens.size());

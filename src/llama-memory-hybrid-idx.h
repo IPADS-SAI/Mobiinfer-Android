@@ -110,11 +110,27 @@ public:
     // Internal cache lifecycle & validity helpers (used by llama_memory_hybrid_idx_context)
     void sync_blk_cache_capacity();
     void blk_invalidate_all();
+    void blk_reset_contiguous_prefix();
     void blk_invalidate_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
-    void blk_invalidate_ubatch(const llama_ubatch & ubatch);
-    void blk_mark_valid(uint32_t ratio, const std::vector<int32_t> & blocks);
+    void blk_invalidate_ubatch(const llama_ubatch & ubatch, const llama_kv_cache::slot_info * sinfo = nullptr);
+    void blk_mark_valid(uint32_t ratio, const std::vector<int32_t> & blocks, uint32_t contiguous_verified_blks = 0);
+    void blk_advance_contiguous_prefix(uint32_t ratio, uint32_t contiguous_verified_blks);
     bool blk_is_valid(uint32_t ratio, uint32_t b) const;
     const std::vector<uint32_t> & get_blk_ratios() const;
+
+    // Direct read-only view of a ratio's validity array + verified contiguous prefix for O(ubatch) planning.
+    struct blk_valid_view {
+        const uint8_t * valid             = nullptr;
+        uint32_t        n_blocks_max      = 0;
+        uint32_t        valid_prefix_blks = 0;
+    };
+    blk_valid_view get_blk_valid_view(uint32_t ratio) const;
+
+    // Reusable scratch vectors owned by the cache to eliminate per-step heap churn at 32K..1M.
+    std::vector<uint32_t> & scratch_qsa_plan_filled() const    { return qsa_plan_filled; }
+    std::vector<uint8_t>  & scratch_qsa_plan_slot_mask() const { return qsa_plan_slot_mask; }
+    std::vector<int32_t>  & scratch_qsa_input_blk_of() const   { return qsa_input_blk_of; }
+    std::vector<int32_t>  & scratch_qsa_input_filled() const   { return qsa_input_filled; }
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -137,9 +153,11 @@ private:
     };
 
     struct blk_ratio_state {
-        uint32_t ratio        = 0;
-        uint32_t n_blocks_max = 0;
-        std::vector<uint8_t> valid; // [n_blocks_max], 1 iff cached blk_k[b] is up-to-date
+        uint32_t ratio             = 0;
+        uint32_t n_blocks_max      = 0;
+        uint32_t valid_max_p1      = 0; // invariant: every b >= valid_max_p1 has valid[b] == 0
+        uint32_t valid_prefix_blks = 0; // conservative prefix: blocks [0, valid_prefix_blks) are valid==1 and dense-contiguous pos[j]==j
+        std::vector<uint8_t> valid;     // [n_blocks_max], 1 iff cached blk_k[b] is up-to-date
     };
 
     void init_blk_cache(const llama_model & model);
@@ -170,6 +188,11 @@ private:
     std::vector<blk_storage_group>       blk_groups;
     std::map<uint32_t, blk_ratio_state>  blk_states;
     std::vector<uint32_t>                blk_ratios;
+
+    mutable std::vector<uint32_t>        qsa_plan_filled;
+    mutable std::vector<uint8_t>         qsa_plan_slot_mask;
+    mutable std::vector<int32_t>         qsa_input_blk_of;
+    mutable std::vector<int32_t>         qsa_input_filled;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -251,12 +274,13 @@ public:
 
 private:
     struct qsa_step_plan {
-        bool    can_use_cache = false;
-        bool    tree_active   = false;
-        bool    submitted     = false;
-        int64_t n_kv          = 0;
-        int64_t n_blocks      = 0;
-        int64_t n_upd_bucket  = 0;
+        bool     can_use_cache            = false;
+        bool     tree_active              = false;
+        bool     submitted                = false;
+        int64_t  n_kv                     = 0;
+        int64_t  n_blocks                 = 0;
+        int64_t  n_upd_bucket             = 0;
+        uint32_t contiguous_verified_blks = 0;
         std::vector<int32_t> dirty_blks;  // [n_dirty]
         std::vector<int32_t> dirty_cells; // [n_dirty * ratio]
     };
