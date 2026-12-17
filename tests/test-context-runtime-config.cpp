@@ -1,0 +1,283 @@
+// Unit tests for llama_context_runtime_config (consolidated environment parsing)
+// and llama_graph_layout_epoch (unified graph-cache invalidation epoch).
+
+#include "llama-context-config.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <map>
+#include <string>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check_cond(bool cond, const char * expr, const char * detail, int line) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL [line %d]: %s (%s)\n", line, expr, detail);
+    }
+}
+
+#define CHECK(cond, detail) check_cond((cond), #cond, (detail), __LINE__)
+
+llama_context_runtime_config parse_map(const std::map<std::string, std::string> & env_map) {
+    return llama_context_runtime_config::from_env([&](const char * name) -> const char * {
+        if (!name) {
+            return nullptr;
+        }
+        const auto it = env_map.find(name);
+        return it == env_map.end() ? nullptr : it->second.c_str();
+    });
+}
+
+void test_env_parsers() {
+    using namespace llama_ctx_env;
+
+    // parse_bool
+    CHECK(parse_bool(nullptr, true) == true, "null keeps default true");
+    CHECK(parse_bool(nullptr, false) == false, "null keeps default false");
+    CHECK(parse_bool("", true) == true, "empty keeps default");
+    CHECK(parse_bool("   ", false) == false, "whitespace keeps default");
+    for (const char * t : { "1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 2 ", "-1" }) {
+        CHECK(parse_bool(t, false) == true, "truthy token");
+    }
+    for (const char * f : { "0", "false", "FALSE", "False", "no", "NO", "off", "OFF", " 0 " }) {
+        CHECK(parse_bool(f, true) == false, "falsy token");
+    }
+    CHECK(parse_bool("junk", true) == true, "malformed bool preserves default true");
+    CHECK(parse_bool("1abc", false) == false, "trailing garbage bool preserves default false");
+
+    // parse_tribool
+    CHECK(parse_tribool(nullptr) == -1, "tribool null -> auto");
+    CHECK(parse_tribool("") == -1, "tribool empty -> auto");
+    CHECK(parse_tribool("auto") == -1, "tribool unknown -> auto");
+    CHECK(parse_tribool("0") == 0, "tribool 0 -> off");
+    CHECK(parse_tribool("OFF") == 0, "tribool OFF -> off");
+    CHECK(parse_tribool("false") == 0, "tribool false -> off");
+    CHECK(parse_tribool("no") == 0, "tribool no -> off");
+    CHECK(parse_tribool("1") == 1, "tribool 1 -> on");
+    CHECK(parse_tribool("TRUE") == 1, "tribool TRUE -> on");
+    CHECK(parse_tribool("on") == 1, "tribool on -> on");
+    CHECK(parse_tribool("yes") == 1, "tribool yes -> on");
+
+    // parse_int64_clamped
+    CHECK(parse_int64_clamped(nullptr, 8, 1, 16) == 8, "int64 null default");
+    CHECK(parse_int64_clamped("", 8, 1, 16) == 8, "int64 empty default");
+    CHECK(parse_int64_clamped("  12  ", 8, 1, 16) == 12, "int64 trimmed valid");
+    CHECK(parse_int64_clamped("0", 8, 1, 16) == 1, "int64 below lo clamps");
+    CHECK(parse_int64_clamped("-50", 8, 1, 16) == 1, "int64 negative clamps");
+    CHECK(parse_int64_clamped("999", 8, 1, 16) == 16, "int64 above hi clamps");
+    CHECK(parse_int64_clamped("999999999999999999999999", 8, 1, 16) == 16, "int64 +overflow clamps to hi");
+    CHECK(parse_int64_clamped("-999999999999999999999999", 8, 1, 16) == 1, "int64 -overflow clamps to lo");
+    CHECK(parse_int64_clamped("abc", 8, 1, 16) == 8, "int64 non-numeric keeps default");
+    CHECK(parse_int64_clamped("12px", 8, 1, 16) == 8, "int64 trailing garbage keeps default");
+
+    // parse_double_clamped
+    CHECK(std::fabs(parse_double_clamped(nullptr, 0.5, 0.0, 1.0) - 0.5) < 1e-9, "double null default");
+    CHECK(std::fabs(parse_double_clamped(" 0.75 ", 0.5, 0.0, 1.0) - 0.75) < 1e-9, "double valid");
+    CHECK(std::fabs(parse_double_clamped("-2.0", 0.5, 0.0, 1.0) - 0.0) < 1e-9, "double clamp lo");
+    CHECK(std::fabs(parse_double_clamped("9.5", 0.5, 0.0, 1.0) - 1.0) < 1e-9, "double clamp hi");
+    CHECK(std::fabs(parse_double_clamped("NaN", 0.5, 0.0, 1.0) - 0.5) < 1e-9, "double NaN keeps default");
+    CHECK(std::fabs(parse_double_clamped("inf", 0.5, 0.0, 1.0) - 0.5) < 1e-9, "double inf keeps default");
+    CHECK(std::fabs(parse_double_clamped("1.2x", 0.5, 0.0, 1.0) - 0.5) < 1e-9, "double trailing garbage keeps default");
+}
+
+void test_runtime_config_defaults() {
+    const auto cfg = parse_map({});
+    CHECK(!cfg.moe_chunk_paging_requested, "default moe_chunk_paging_requested");
+    CHECK(cfg.qwen4_rs == 0 && !cfg.qwen4_rs_set, "default qwen4_rs");
+    CHECK(cfg.q4_dflash_sync_scope.empty(), "default q4_dflash_sync_scope");
+    CHECK(!cfg.q4_dflash_sel_cpu, "default q4_dflash_sel_cpu");
+    CHECK(cfg.q4_target_sync_scope == 0, "default q4_target_sync_scope");
+    CHECK(cfg.qwen4_ple_hoist == 1, "default qwen4_ple_hoist");
+    CHECK(cfg.q4_target_sync_dir.empty(), "default q4_target_sync_dir");
+    CHECK(!cfg.graph_reuse_disable, "default graph_reuse_disable");
+    CHECK(cfg.graph_cache_cap == 8, "default graph_cache_cap");
+    CHECK(cfg.elastic_compute_ubatch == 0, "default elastic_compute_ubatch");
+    CHECK(cfg.long_ctx_ubatch_cap == true, "default long_ctx_ubatch_cap");
+    CHECK(!cfg.fw_probe && !cfg.fw_probe_sync && !cfg.dump_inp_embd, "default probes off");
+    CHECK(cfg.state_io_threads == 0, "default state_io_threads auto");
+    CHECK(cfg.state_io_drop_cache == llama_context_runtime_config::k_default_state_io_drop_cache,
+          "default state_io_drop_cache");
+    CHECK(cfg.kv_offload_dir.empty() && cfg.tmpdir.empty(), "default offload dirs");
+    CHECK(cfg.kv_streaming == -1, "default kv_streaming auto");
+    CHECK(!cfg.kv_offload_all_arch, "default kv_offload_all_arch");
+    CHECK(cfg.kv_offload_idle_compact == true, "default kv_offload_idle_compact");
+    CHECK(cfg.kv_first_pressure == true, "default kv_first_pressure");
+    CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::none, "default force_mode none");
+    CHECK(cfg.kv_offload_min_bytes == 32ULL * 1024ULL * 1024ULL, "default min_bytes 32 MiB");
+    CHECK(cfg.kv_offload_min_tokens == 2048u, "default min_tokens 2048");
+    CHECK(cfg.kv_offload_qsa_min_tokens == 16384u, "default qsa_min_tokens 16384");
+    CHECK(cfg.format_overrides().empty(), "default config produces empty override summary");
+}
+
+void test_runtime_config_overrides_and_clamping() {
+    // Valid overrides
+    {
+        const auto cfg = parse_map({
+            {"LLAMA_MOE_CHUNK_PAGING",         "1"},
+            {"LLAMA_QWEN4_RS",                 "5"},
+            {"LLAMA_Q4_DFLASH_SYNC_SCOPE",     "7"},
+            {"LLAMA_Q4_DFLASH_SEL_CPU",        "1"},
+            {"LLAMA_Q4_TARGET_SYNC_SCOPE",     "3"},
+            {"LLAMA_QWEN4_PLE_HOIST",          "2"},
+            {"LLAMA_Q4_TARGET_SYNC_DIR",       "/tmp/sync"},
+            {"LLAMA_GRAPH_CACHE_SIZE",         "12"},
+            {"LLAMA_ELASTIC_COMPUTE_UBATCH",   "256"},
+            {"LLAMA_LONG_CTX_UBATCH_CAP",      "0"},
+            {"LLAMA_FW_PROBE",                 "1"},
+            {"LLAMA_FW_PROBE_SYNC",            "true"},
+            {"MB_DUMP_INP_EMBD",               "1"},
+            {"LLAMA_STATE_IO_THREADS",         "6"},
+            {"LLAMA_STATE_IO_DROP_CACHE",      "1"},
+            {"LLAMA_KV_OFFLOAD_DIR",           "/tmp/kv"},
+            {"TMPDIR",                         "/var/tmp"},
+            {"LLAMA_KV_STREAMING",             "on"},
+            {"LLAMA_KV_OFFLOAD_ALL_ARCH",      "yes"},
+            {"LLAMA_KV_OFFLOAD_IDLE_COMPACT",  "0"},
+            {"LLAMA_KV_FIRST_PRESSURE",        "false"},
+            {"LLAMA_KV_OFFLOAD_FORCE_MODE",    "idle"},
+            {"LLAMA_KV_OFFLOAD_MIN_BYTES",     "4096"},
+            {"LLAMA_KV_OFFLOAD_MIN_MB",        "99"}, // MIN_BYTES takes precedence
+            {"LLAMA_KV_OFFLOAD_MIN_TOKENS",    "128"},
+            {"LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS","512"},
+        });
+
+        CHECK(cfg.moe_chunk_paging_requested && cfg.moe_chunk_paging_raw == "1", "override moe_chunk_paging");
+        CHECK(cfg.qwen4_rs == 5u && cfg.qwen4_rs_set, "override qwen4_rs");
+        CHECK(cfg.q4_dflash_sync_scope == "7", "override dflash_sync_scope");
+        CHECK(cfg.q4_dflash_sel_cpu, "override dflash_sel_cpu");
+        CHECK(cfg.q4_target_sync_scope == 3, "override target_sync_scope");
+        CHECK(cfg.qwen4_ple_hoist == 2, "override ple_hoist");
+        CHECK(cfg.q4_target_sync_dir == "/tmp/sync", "override target_sync_dir");
+        CHECK(!cfg.graph_reuse_disable && cfg.graph_cache_cap == 12, "override graph_cache_cap");
+        CHECK(cfg.elastic_compute_ubatch == 256, "override elastic_compute_ubatch");
+        CHECK(!cfg.long_ctx_ubatch_cap, "override long_ctx_ubatch_cap=0");
+        CHECK(cfg.fw_probe && cfg.fw_probe_sync && cfg.dump_inp_embd, "override probes");
+        CHECK(cfg.state_io_threads == 6, "override state_io_threads");
+        CHECK(cfg.state_io_drop_cache == true, "override state_io_drop_cache");
+        CHECK(cfg.kv_offload_dir == "/tmp/kv" && cfg.tmpdir == "/var/tmp", "override dirs");
+        CHECK(cfg.kv_streaming == 1, "override kv_streaming=on");
+        CHECK(cfg.kv_offload_all_arch, "override kv_offload_all_arch");
+        CHECK(!cfg.kv_offload_idle_compact, "override kv_offload_idle_compact=0");
+        CHECK(!cfg.kv_first_pressure, "override kv_first_pressure=false");
+        CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::idle, "override force_mode=idle");
+        CHECK(cfg.kv_offload_min_bytes == 4096u, "MIN_BYTES beats MIN_MB");
+        CHECK(cfg.kv_offload_min_tokens == 128u, "override min_tokens");
+        CHECK(cfg.kv_offload_qsa_min_tokens == 512u, "override qsa_min_tokens");
+
+        const std::string summary = cfg.format_overrides();
+        CHECK(summary.find("qwen4_rs=5") != std::string::npos, "summary includes qwen4_rs");
+        CHECK(summary.find("graph_cache_cap=12") != std::string::npos, "summary includes graph_cache_cap");
+        CHECK(summary.find("elastic_ubatch=256") != std::string::npos, "summary includes elastic_ubatch");
+        CHECK(summary.find("kv_offload_force_mode=idle") != std::string::npos, "summary includes force_mode");
+    }
+
+    // Precedence & clamping & malformed inputs
+    {
+        const auto cfg = parse_map({
+            {"LLAMA_GRAPH_REUSE_DISABLE",      "1"},
+            {"LLAMA_GRAPH_CACHE_SIZE",         "16"}, // forced back to 1 when reuse disabled
+            {"LLAMA_QWEN4_RS",                 "-3"}, // clamped to 0
+            {"LLAMA_STATE_IO_THREADS",         "999"}, // clamped to 16
+            {"LLAMA_KV_OFFLOAD_MIN_MB",        "64"},
+            {"LLAMA_KV_OFFLOAD_FORCE_MODE",    "streaming"},
+            {"LLAMA_KV_OFFLOAD_QSA_MIN_TOKENS","0"}, // <=0 rejected -> keeps default 16384
+            {"LLAMA_ELASTIC_COMPUTE_UBATCH",   "not-a-number"},
+            {"LLAMA_KV_FIRST_PRESSURE",        "garbage"}, // preserves default true
+            {"LLAMA_KV_STREAMING",             "bogus"},   // preserves auto (-1)
+        });
+        CHECK(cfg.graph_reuse_disable && cfg.graph_cache_cap == 1, "reuse_disable forces graph_cache_cap=1");
+        CHECK(cfg.qwen4_rs == 0u, "negative qwen4_rs clamps to 0");
+        CHECK(cfg.state_io_threads == 16, "state_io_threads clamps to 16");
+        CHECK(cfg.kv_offload_min_bytes == 64ULL * 1024ULL * 1024ULL, "MIN_MB converts to bytes");
+        CHECK(cfg.kv_offload_force_mode == llama_kv_offload_force_mode::streaming, "force_mode=streaming");
+        CHECK(cfg.kv_offload_qsa_min_tokens == 16384u, "qsa_min_tokens=0 keeps default");
+        CHECK(cfg.elastic_compute_ubatch == 0, "malformed elastic_ubatch keeps 0");
+        CHECK(cfg.kv_first_pressure == true, "malformed kv_first_pressure keeps true");
+        CHECK(cfg.kv_streaming == -1, "malformed kv_streaming keeps auto");
+    }
+
+    // Out-of-range graph cache size clamping
+    {
+        const auto low  = parse_map({ {"LLAMA_GRAPH_CACHE_SIZE", "-5"} });
+        const auto high = parse_map({ {"LLAMA_GRAPH_CACHE_SIZE", "999"} });
+        const auto junk = parse_map({ {"LLAMA_GRAPH_CACHE_SIZE", "xyz"} });
+        CHECK(low.graph_cache_cap == 1, "graph_cache_cap clamps low to 1");
+        CHECK(high.graph_cache_cap == 16, "graph_cache_cap clamps high to 16");
+        CHECK(junk.graph_cache_cap == 8, "malformed graph_cache_cap keeps default 8");
+    }
+}
+
+void test_layout_epoch_transitions() {
+    const llama_graph_layout_epoch base {
+        /* .alloc_gen              = */ 7,
+        /* .mem_storage_gen        = */ 11,
+        /* .moe_window_gen         = */ 19,
+        /* .kv_flash_active        = */ false,
+        /* .elastic_compute_active = */ false,
+    };
+
+    llama_graph_layout_epoch same = base;
+    CHECK(base == same, "identical layout epochs compare equal");
+    CHECK(!(base != same), "identical layout epochs !(a != b)");
+
+    // Dimension 1: alloc_gen
+    {
+        auto d = base;
+        d.alloc_gen = 8;
+        CHECK(d != base && !(d == base), "alloc_gen bump invalidates layout epoch");
+    }
+    // Dimension 2: mem_storage_gen
+    {
+        auto d = base;
+        d.mem_storage_gen = 12;
+        CHECK(d != base && !(d == base), "mem_storage_gen bump invalidates layout epoch");
+    }
+    // Dimension 3: moe_window_gen
+    {
+        auto d = base;
+        d.moe_window_gen = 20;
+        CHECK(d != base && !(d == base), "moe_window_gen bump invalidates layout epoch");
+    }
+    // Dimension 4: kv_flash_active
+    {
+        auto d = base;
+        d.kv_flash_active = true;
+        CHECK(d != base && !(d == base), "kv_flash_active toggle invalidates layout epoch");
+    }
+    // Dimension 5: elastic_compute_active
+    {
+        auto d = base;
+        d.elastic_compute_active = true;
+        CHECK(d != base && !(d == base), "elastic_compute_active toggle invalidates layout epoch");
+    }
+    // Round-trip back to base matches again
+    {
+        auto d = base;
+        d.elastic_compute_active = true;
+        d.kv_flash_active        = true;
+        CHECK(d != base, "combined toggle differs");
+        d.elastic_compute_active = false;
+        d.kv_flash_active        = false;
+        CHECK(d == base, "restored toggles equal base");
+    }
+}
+
+} // namespace
+
+int main() {
+    test_env_parsers();
+    test_runtime_config_defaults();
+    test_runtime_config_overrides_and_clamping();
+    test_layout_epoch_transitions();
+
+    std::printf("test-context-runtime-config: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

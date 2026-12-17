@@ -765,6 +765,13 @@ llama_test(test-dspark-shortlist)
 set_tests_properties(test-dspark-shortlist PROPERTIES TIMEOUT 30)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    add_executable(test-context-runtime-config test-context-runtime-config.cpp)
+    target_compile_features(test-context-runtime-config PRIVATE cxx_std_17)
+    target_include_directories(test-context-runtime-config PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    llama_test(test-context-runtime-config)
+    set_tests_properties(test-context-runtime-config PROPERTIES TIMEOUT 30)
+
     add_executable(test-perf-timer-mid-decode-sync test-perf-timer-mid-decode-sync.cpp)
     target_include_directories(test-perf-timer-mid-decode-sync PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src

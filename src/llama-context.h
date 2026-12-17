@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
+#include "llama-context-config.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -518,8 +519,11 @@ private:
 
     aux_head_info aux_head;
 
-    // last observed memory buffer generation (invalidates cached graph when KV/RS buffers are released/reallocated)
-    uint64_t mem_buf_gen_prev = 0;
+    // consolidated runtime configuration parsed once from environment in constructor
+    llama_context_runtime_config runtime_cfg;
+
+    // last observed unified layout epoch (invalidates cached graph on any sched/mem/MoE/Flash/elastic transition)
+    llama_graph_layout_epoch last_layout_epoch{};
 
     // Three-tier KV-First pressure ladder & Flash KV offload state
     struct kv_pressure_state {
@@ -671,12 +675,13 @@ private:
 
     struct graph_cache_entry {
         llm_graph_result_ptr            res;
-        ggml_backend_sched_graph_slot_t sched_slot = nullptr; // nullptr for active_graph_slot (state lives in sched)
-        uint64_t                        alloc_gen  = 0;
-        uint64_t                        last_used  = 0;
-        bool                            valid      = false;
+        ggml_backend_sched_graph_slot_t sched_slot   = nullptr; // nullptr for active_graph_slot (state lives in sched)
+        llama_graph_layout_epoch        layout_epoch = {};
+        uint64_t                        last_used    = 0;
+        bool                            valid        = false;
     };
 
+    llama_graph_layout_epoch current_layout_epoch() const;
     void graph_cache_init(size_t max_nodes);
     void graph_cache_invalidate();
     void graph_cache_clear();
