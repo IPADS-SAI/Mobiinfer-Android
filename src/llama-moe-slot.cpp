@@ -1464,6 +1464,8 @@ void llama_moe_slot_runtime::impl::park_expert_memory() {
         }
     }
     pf_l0_last_mask.clear();
+    pf_htp_shadow.reset();
+    pf_ema_htp_ns = 0.0;
     protected_layer = -1;
     was_window = false;
     cur_ubatch_tokens = 0;
@@ -3980,8 +3982,8 @@ void llama_moe_slot_runtime::impl::process_prepare_prefill_pf(int layer, int64_t
             pf_htp_shadow.observe(layer, first_moe_layer, is_rec, htp_dt);
             pf_ema_htp_ns = pf_htp_shadow.scalar_ema;
         } else if (pf_prev_nrows != n_rows) {
-            pf_htp_shadow.reset();
-            pf_ema_htp_ns = 0.0;
+            pf_htp_shadow.rescale_for_rows(pf_prev_nrows, n_rows);
+            pf_ema_htp_ns = pf_htp_shadow.scalar_ema;
         }
     } else if (!window_mode && pf_shared_routes_active && layer == first_moe_layer) {
         pf_chunk_gen.fetch_add(1, std::memory_order_acq_rel);

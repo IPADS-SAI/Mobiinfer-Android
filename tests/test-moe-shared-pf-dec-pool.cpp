@@ -1178,6 +1178,43 @@ static void test_htp_shadow_ema_and_prev_chunk_merge() {
         // Scalar EMA must have decayed well below FA (demonstrating why scalar under-budgeted FA).
         CHECK(ema.scalar_ema < 35.0e6, "scalar_ema decayed below 35ms after 3 GDN layers");
 
+        // Smooth rescaling across medium/wide chunk transitions (e.g. 512 -> 387 -> 256)
+        // preserves GDN vs FA shadow separation instead of resetting to an underestimated heuristic.
+        const double gdn_before = ema.query(4, 0, /*is_recurrent=*/true, 10.0e6);
+        const double fa_before  = ema.query(7, 0, /*is_recurrent=*/false, 10.0e6);
+        // Same-width call is a no-op.
+        ema.rescale_for_rows(512, 512);
+        CHECK(ema.query(7, 0, false, 10.0e6) == fa_before, "same-width rescale is a no-op");
+        // Downscale 512 -> 256: scale = 0.25 + 0.75 * 0.5 = 0.625.
+        ema.rescale_for_rows(512, 256);
+        const double scale_down = 0.25 + 0.75 * (256.0 / 512.0);
+        CHECK(std::abs(ema.query(7, 0, /*is_recurrent=*/false, 10.0e6) - fa_before * scale_down) < 1.0,
+              "rescale_for_rows(512->256) scales FA EMA smoothly (60ms -> 37.5ms)");
+        CHECK(std::abs(ema.query(4, 0, /*is_recurrent=*/true, 10.0e6) - gdn_before * scale_down) < 1.0,
+              "rescale_for_rows(512->256) scales GDN EMA smoothly");
+        CHECK(std::abs(ema.query(1, 0, /*is_recurrent=*/true, 10.0e6) - 58.0e6 * scale_down) < 1.0,
+              "rescale_for_rows(512->256) scales L=1 first_trans_ema smoothly");
+        CHECK(ema.query(4, 0, /*is_recurrent=*/true, 10.0e6) < ema.query(7, 0, /*is_recurrent=*/false, 10.0e6),
+              "GDN remains strictly below FA after rescale_for_rows");
+        // Upscale 256 -> 1024 clamps safely at 2.0x.
+        const double fa_at_256 = ema.query(7, 0, false, 10.0e6);
+        ema.rescale_for_rows(256, 1024);
+        CHECK(std::abs(ema.query(7, 0, false, 10.0e6) - fa_at_256 * 2.0) < 1.0,
+              "rescale_for_rows(256->1024) clamps scale at 2.0x");
+        // Small-chunk transitions (<128 rows in either direction) still perform a full reset.
+        ema.rescale_for_rows(1024, 32);
+        CHECK(ema.class_ema[0] == 0.0 && ema.class_ema[1] == 0.0 &&
+              ema.first_trans_ema == 0.0 && ema.scalar_ema == 0.0,
+              "rescale_for_rows to <128 rows resets all buckets");
+        ema.observe(3, 0, false, 12.0e6);
+        ema.rescale_for_rows(32, 512);
+        CHECK(ema.class_ema[0] == 0.0 && ema.scalar_ema == 0.0,
+              "rescale_for_rows from <128 rows resets all buckets");
+        ema.observe(3, 0, false, 12.0e6);
+        ema.rescale_for_rows(0, 512);
+        CHECK(ema.class_ema[0] == 0.0 && ema.scalar_ema == 0.0,
+              "rescale_for_rows from prev_rows=0 safely resets");
+
         // Reset on chunk width change clears all buckets cleanly.
         ema.reset();
         CHECK(ema.class_ema[0] == 0.0 && ema.class_ema[1] == 0.0 &&
