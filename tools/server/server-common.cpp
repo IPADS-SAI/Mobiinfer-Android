@@ -923,13 +923,38 @@ json oaicompat_chat_params_parse(
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+    std::string tool_choice = "auto";
+    std::string tool_choice_name;
+    if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) {
+        const auto & tc_val = body.at("tool_choice");
+        if (tc_val.is_string()) {
+            tool_choice = tc_val.get<std::string>();
+        } else if (tc_val.is_object()) {
+            const std::string tc_type = tc_val.contains("type") && tc_val.at("type").is_string()
+                ? tc_val.at("type").get<std::string>()
+                : std::string();
+            if (tc_type != "function") {
+                throw std::invalid_argument("Unsupported tool_choice object type: expected \"function\"");
+            }
+            if (!tc_val.contains("function") || !tc_val.at("function").is_object() ||
+                !tc_val.at("function").contains("name") || !tc_val.at("function").at("name").is_string()) {
+                throw std::invalid_argument("Invalid tool_choice object: expected {\"type\":\"function\",\"function\":{\"name\":\"...\"}}");
+            }
+            tool_choice_name = tc_val.at("function").at("name").get<std::string>();
+            if (tool_choice_name.empty()) {
+                throw std::invalid_argument("Invalid tool_choice object: function name must not be empty");
+            }
+            tool_choice = "required";
+        } else {
+            throw std::invalid_argument("Invalid 'tool_choice': expected string or object");
+        }
+    }
 
     if (!opt.use_jinja) {
         if (has_tools) {
             throw std::runtime_error("tools param requires --jinja flag");
         }
-        if (tool_choice != "auto") {
+        if (tool_choice != "auto" || !tool_choice_name.empty()) {
             throw std::runtime_error("tool_choice param requires --jinja flag");
         }
     }
@@ -1040,6 +1065,7 @@ json oaicompat_chat_params_parse(
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
+    inputs.tool_choice_name       = tool_choice_name;
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;
     inputs.use_jinja              = opt.use_jinja;
@@ -1137,6 +1163,19 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_start_tag"] = chat_params.thinking_start_tag;
             llama_params["reasoning_budget_end_tag"] = chat_params.thinking_end_tag;
             llama_params["reasoning_budget_message"] = opt.reasoning_budget_message;
+        }
+        if (chat_params.thinking_stripped_in_history &&
+            !chat_params.thinking_start_tag.empty() &&
+            !chat_params.generation_prompt.empty() &&
+            string_ends_with(chat_params.prompt, chat_params.generation_prompt)) {
+            const size_t think_pos = chat_params.generation_prompt.find(chat_params.thinking_start_tag);
+            if (think_pos != std::string::npos) {
+                const size_t prefix_bytes =
+                    chat_params.prompt.size() - (chat_params.generation_prompt.size() - think_pos);
+                if (prefix_bytes > 0 && prefix_bytes < chat_params.prompt.size()) {
+                    llama_params["thinking_gen_prefix_byte_pos"] = prefix_bytes;
+                }
+            }
         }
     }
 
