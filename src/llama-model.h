@@ -297,9 +297,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_enc   = nullptr;
 
     // ff MoE
-    struct ggml_tensor * ffn_gate_inp      = nullptr;
-    struct ggml_tensor * ffn_gate_inp_s    = nullptr; // gemma4
-    struct ggml_tensor * ffn_gate_exps     = nullptr;
+    struct ggml_tensor * ffn_gate_inp           = nullptr;
+    struct ggml_tensor * ffn_gate_inp_s         = nullptr; // gemma4
+    struct ggml_tensor * ffn_gate_inp_pred      = nullptr; // optional trained lookahead predictor
+    struct ggml_tensor * ffn_gate_inp_pred_prev = nullptr; // optional previous-token predictor term
+    struct ggml_tensor * ffn_gate_exps          = nullptr;
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
@@ -808,7 +810,7 @@ struct llama_model_base : public llama_model {
     /// 理由与 create_tensor_own_alloc 相同。
     ggml_tensor * create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, enum ggml_type type);
 
-    void load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags);
+    void load_routed_expert_tensors(llama_model_loader & ml, int n_layers, int n_main, int trunk_flags, int il_start = 0);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

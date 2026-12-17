@@ -62,6 +62,32 @@ static void test_capabilities() {
         EXPECT_TRUE(!moe_model_supports_layout(spec, moe_expert_family_no_gate));
     }
 
+    {
+        const auto m5 = moe_model_spec_for(LLM_ARCH_MINICPM5_MOE);
+        EXPECT_TRUE(m5.external_experts && !m5.hybrid_gdn && m5.prefill_acceleration);
+        EXPECT_TRUE(m5.dynamic_window && m5.phase_reuse && m5.shared_pf_dec_pool && m5.chunk_paging);
+        EXPECT_TRUE(!m5.mtp);
+        EXPECT_TRUE(moe_model_supports_layout(m5, moe_expert_family_split));
+        EXPECT_TRUE(moe_model_supports_layout(m5, moe_expert_family_fused));
+        EXPECT_TRUE(!moe_model_supports_layout(m5, moe_expert_family_no_gate));
+
+        moe_model_meta m5_meta;
+        m5_meta.n_layer            = 28;
+        m5_meta.n_layer_dense_lead = 1;
+        m5_meta.n_expert           = 160;
+        m5_meta.n_expert_used      = 16;
+        m5_meta.n_embd             = 2560;
+        m5_meta.n_ff_exp           = 512;
+        const auto decl = moe_model_declare(LLM_ARCH_MINICPM5_MOE, m5_meta);
+        EXPECT_TRUE(decl.layers.size() == 28);
+        EXPECT_TRUE(decl.routed_layer_count() == 27);
+        EXPECT_TRUE(decl.trunk_routed_layer_count() == 27);
+        EXPECT_TRUE(decl.at(0) != nullptr && decl.at(0)->ffn == moe_layer_ffn::MOE_LAYER_FFN_DENSE);
+        EXPECT_TRUE(decl.at(0) != nullptr && !decl.at(0)->has_shared);
+        EXPECT_TRUE(decl.at(1) != nullptr && decl.at(1)->ffn == moe_layer_ffn::MOE_LAYER_FFN_ROUTED);
+        EXPECT_TRUE(decl.at(1) != nullptr && decl.at(1)->has_shared);
+    }
+
     for (const llm_arch arch : { LLM_ARCH_QWEN3, LLM_ARCH_QWEN35, LLM_ARCH_STEP35, LLM_ARCH_UNKNOWN }) {
         const auto spec = moe_model_spec_for(arch);
         EXPECT_TRUE(!spec.external_experts && !spec.dynamic_window && !spec.phase_reuse &&

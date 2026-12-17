@@ -1612,6 +1612,9 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         if (!pf_weights.empty()) {
             if (cur_gate_inp != nullptr) {
                 cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                if (hparams.expert_router_f32) {
+                    ggml_mul_mat_set_prec(cur_logits, GGML_PREC_F32);
+                }
                 cb(cur_logits, "ffn_moe_logits", il);
                 ggml_build_forward_expand(gf, cur_logits);
             }
@@ -1619,6 +1622,9 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
             pf_logits.reserve(pf_weights.size());
             for (ggml_tensor * w : pf_weights) {
                 ggml_tensor * prefetch_router_logits = build_lora_mm(w, router_input);
+                if (hparams.expert_router_f32) {
+                    ggml_mul_mat_set_prec(prefetch_router_logits, GGML_PREC_F32);
+                }
                 cb(prefetch_router_logits, "prefetch_router_logits", il);
                 ggml_build_forward_expand(gf, prefetch_router_logits);
                 pf_logits.push_back(prefetch_router_logits);
@@ -1656,6 +1662,9 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
             // pass cur_logits directly (0 extra matmuls, 0 concat, 0 TOP_K) so
             // delta_z_ring[il] is updated for step t+1's lookahead into layer `il`.
             cur_logits = build_lora_mm(cur_gate_inp, router_input);
+            if (hparams.expert_router_f32) {
+                ggml_mul_mat_set_prec(cur_logits, GGML_PREC_F32);
+            }
             cb(cur_logits, "ffn_moe_logits", il);
             ggml_build_forward_expand(gf, cur_logits);
             lookahead_next = cur_logits;
@@ -1676,11 +1685,17 @@ ggml_tensor * llm_graph_context::build_expert_lookahead(const llama_model & mode
         if (!use_all && pf_k > 0) {
             if (cur_gate_inp != nullptr) {
                 cur_logits = build_lora_mm(cur_gate_inp, router_input);
+                if (hparams.expert_router_f32) {
+                    ggml_mul_mat_set_prec(cur_logits, GGML_PREC_F32);
+                }
                 cb(cur_logits, "ffn_moe_logits", il);
                 ggml_build_forward_expand(gf, cur_logits);
             }
             ggml_tensor * prefetch_router_logits =
                 build_lora_mm(model.layers[(size_t) (il + 1)].ffn_gate_inp, router_input);
+            if (hparams.expert_router_f32) {
+                ggml_mul_mat_set_prec(prefetch_router_logits, GGML_PREC_F32);
+            }
             cb(prefetch_router_logits, "prefill_pf_logits", il);
             ggml_build_forward_expand(gf, prefetch_router_logits);
             ggml_tensor * top = (model.hparams.n_expert == 256 && pf_k <= 32)
@@ -1771,6 +1786,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+        if (hparams.expert_router_f32) {
+            // Match reference F32 router precision (e.g. MiniCPM5 MoE).
+            ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
+        }
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;

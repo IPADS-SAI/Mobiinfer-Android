@@ -2495,6 +2495,10 @@ struct llama_moe_slot_runtime::impl {
     std::vector<llama_moe::io_admission::key> io_needed_snapshot;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
+    ggml_context_ptr pred_ctx;
+    ggml_backend_buffer_ptr pred_buf;
+    ggml_tensor * pred_state = nullptr;
+    uint64_t pred_step = 0;
 
     std::unique_ptr<const llama_model, void (*)(const llama_model *)> shared_decode_owner{
         nullptr, [](const llama_model * model) { model->release_moe_shared_bank(); }
