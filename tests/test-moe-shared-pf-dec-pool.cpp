@@ -1254,6 +1254,225 @@ static void test_htp_shadow_ema_and_prev_chunk_merge() {
     }
 }
 
+static void test_dec_ram_hit_pfcap_starvation_after_decode() {
+    using namespace llama_moe;
+    using namespace llama_moe::prefill_io;
+
+    // 1. Truth table for should_exempt_dec_ram_hits_from_pf_cap().
+    CHECK(!should_exempt_dec_ram_hits_from_pf_cap(false, true,  true,  true),
+          "ineligible layer must always fail closed");
+    CHECK(!should_exempt_dec_ram_hits_from_pf_cap(false, false, true,  true),
+          "ineligible layer fails closed even when shared/disjoint");
+    CHECK(!should_exempt_dec_ram_hits_from_pf_cap(true,  false, false, false),
+          "overlapping non-shared cold layer skips RAM-hit scan until warmed");
+    CHECK(should_exempt_dec_ram_hits_from_pf_cap(true,   true,  false, false),
+          "warmed hybrid/overlapping layer exempts RAM hits");
+    CHECK(should_exempt_dec_ram_hits_from_pf_cap(true,   false, true,  false),
+          "shared-pool layer exempts Decode residents on Chunk 1 even when dec_warmed_once=false");
+    CHECK(should_exempt_dec_ram_hits_from_pf_cap(true,   false, false, true),
+          "disjoint managed layer exempts Decode residents on Chunk 1 even when dec_warmed_once=false");
+
+    // 2. Reproduce exact tg128 -> pp4096 scenario (Q4_0 W=104, cache_cap=96, pf=8):
+    //    Decode fills all 96/96 backed cache slots (leaving 0 free slots), while
+    //    dec_warmed_once is still false because no prefill cold_fill ran yet.
+    constexpr int32_t E = 256;
+    constexpr int32_t W = 104;
+    constexpr int32_t C = 96;
+    constexpr int32_t P = 8;
+    std::mutex mtx;
+    slot_manager mgr(mtx, E, W, C, /*unified=*/false, P, /*pf_probation=*/true,
+                     slot_manager::evict_policy::lrfu, 24);
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        // Simulate tg128 populating all 96 Decode cache slots (experts 0..95).
+        for (int32_t e = 0; e < C; ++e) {
+            auto r = mgr.acquire_free_no_evict(e, {1, (uint64_t) (e + 1)},
+                                               slot_manager::origin::prewarm, true);
+            CHECK(r.owner && r.request.slot >= 0, "tg128 fill slot %d", (int) e);
+            CHECK(mgr.complete(r.request), "tg128 complete slot %d", (int) e);
+        }
+    }
+
+    prefill_dec_ram_hit_context ctx{};
+    ctx.enabled              = true;
+    ctx.window_mode          = false;
+    ctx.dec_overlaps_prefill = false;
+    ctx.hybrid_prefill_reuse = false;
+    ctx.slab_released        = false;
+    ctx.has_dec_bindings     = true;
+    ctx.bindings_match       = true;
+    ctx.shared_binding_base  = false;
+    ctx.has_k8_split         = false;
+    ctx.feature_enabled      = true;
+    ctx.manager              = &mgr;
+
+    // 2a. Verify snapshot sees 96 residents and 0 free slots -> cold_dec_fills == 0!
+    std::vector<int32_t> dec_res;
+    std::vector<int32_t> free_slots;
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        snapshot_shared_pf_decode_state(ctx, E, C, /*allow_cold_fill=*/true,
+                                        [](int32_t) { return true; }, dec_res, free_slots);
+    }
+    CHECK(free_slots.empty(), "post-tg128 cache has 0 free Decode slots");
+
+    std::vector<std::pair<int32_t, int32_t>> pending;
+    for (int32_t e = 0; e < 240; ++e) pending.emplace_back(e, e);
+    const auto plan = plan_shared_prefill_layer(pending, dec_res, free_slots, 0, true);
+    CHECK(plan.in_place_hits.size() == (size_t) C, "96 zero-copy in-place hits expected");
+    CHECK(plan.cold_dec_fills.empty(), "0 cold_dec_fills when Decode cache is 100%% full");
+    CHECK(plan.delta_misses.size() == (size_t) (240 - C), "remaining 144 experts route to delta");
+
+    // 2b. Verify Wave-1 pf_cap partitioning with dec_warmed_once == false:
+    //     Suppose experts 0..95 (all resident in Decode!) have high lookahead scores (50..145)
+    //     and experts 96..239 (true UFS misses) have scores (10..49), with pf_cap = 50.
+    std::vector<uint32_t> pf_score(E, 0u);
+    for (int32_t e = 0; e < C; ++e)     pf_score[(size_t) e] = (uint32_t) (50 + e);
+    for (int32_t e = C; e < 240; ++e)   pf_score[(size_t) e] = (uint32_t) (10 + (e - C) % 40);
+    constexpr int pf_cap = 50;
+
+    // With the fix, check_ram_hit is true even when dec_warmed_once == false.
+    const bool check_fixed = should_exempt_dec_ram_hits_from_pf_cap(
+        prefill_dec_ram_hit_eligible(ctx), /*dec_warmed_once=*/false,
+        /*pf_shared_routes_active=*/true, /*disjoint_managed=*/true);
+    CHECK(check_fixed, "fixed gate enables RAM-hit exemption on Chunk 1 after tg128");
+
+    std::vector<int32_t> ram_hits, ufs_cands;
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (int32_t e = 0; e < E; ++e) {
+            if (pf_score[(size_t) e] == 0) continue;
+            const bool is_hit = check_fixed &&
+                resolve_prefill_dec_ram_hit_slot(ctx, e, [](int32_t) { return true; }) >= 0;
+            if (is_hit) ram_hits.push_back(e);
+            else        ufs_cands.push_back(e);
+        }
+    }
+    CHECK(ram_hits.size() == (size_t) C, "all 96 Decode residents exempted into ram_hits");
+    CHECK(ufs_cands.size() == (size_t) (240 - C), "only 144 genuine UFS misses enter ufs_cands");
+
+    // Truncate ufs_cands to pf_cap=50: all 50 Wave-1 UFS slots go to real misses (0 starvation!),
+    // whereas the buggy dec_warmed_once==false path filled all 50 slots with RAM hits (0 misses!).
+    std::partial_sort(ufs_cands.begin(), ufs_cands.begin() + pf_cap, ufs_cands.end(),
+        [&](int32_t a, int32_t b) { return pf_score[(size_t) a] > pf_score[(size_t) b]; });
+    ufs_cands.resize((size_t) pf_cap);
+    int real_misses_prefetched = 0;
+    for (int32_t e : ufs_cands) {
+        if (dec_res[(size_t) e] < 0) ++real_misses_prefetched;
+    }
+    CHECK(real_misses_prefetched == pf_cap,
+          "all 50/50 Wave-1 pf_cap slots prefetch genuine UFS misses (got %d)", real_misses_prefetched);
+
+    // 2c. Verify explicit LLAMA_MOE_PREFILL_DEC_RAM_HIT=0 is still honored when NOT shared-pool.
+    prefill_dec_ram_hit_context disabled_ctx = ctx;
+    disabled_ctx.feature_enabled = false;
+    CHECK(!should_exempt_dec_ram_hits_from_pf_cap(
+              prefill_dec_ram_hit_eligible(disabled_ctx), /*dec_warmed_once=*/true,
+              /*pf_shared_routes_active=*/false, /*disjoint_managed=*/true),
+          "non-shared path still honors explicit feature_enabled=false");
+}
+
+static void test_cold_dec_fill_freq_ranking_and_ufs_coalesce() {
+    using namespace llama_moe;
+    using namespace llama_moe::prefill_io;
+
+    constexpr int32_t E = 256;
+    std::vector<int32_t> dec_res(E, -1);
+    // Experts 0..7 are already resident in Decode slots 0..7.
+    for (int32_t e = 0; e < 8; ++e) {
+        dec_res[(size_t) e] = e;
+    }
+    // 16 free Decode slots available (slots 8..23).
+    std::vector<int32_t> free_slots;
+    for (int32_t s = 8; s < 24; ++s) {
+        free_slots.push_back(s);
+    }
+
+    // 120 pending experts arrive in ascending ID order (0..119, plus 200..219 = 140 total,
+    // 8 in-place hits + 132 misses > 16 free slots).
+    std::vector<std::pair<int32_t, int32_t>> pending;
+    for (int32_t e = 0; e < 120; ++e)   pending.emplace_back(e, e);
+    for (int32_t e = 200; e < 220; ++e) pending.emplace_back(e, e);
+
+    // High-ID experts 200..211 have highest chunk frequencies (100..111);
+    // tie-break test: experts 50, 60, 70, 80, 90 all share freq=50 -> 50, 60, 70, 80 must win
+    // the remaining 4 slots by deterministic ascending expert ID.
+    std::vector<uint32_t> prio(E, 1u);
+    for (int32_t e = 200; e < 212; ++e) prio[(size_t) e] = (uint32_t) (100 + (e - 200));
+    prio[50] = 50u;
+    prio[60] = 50u;
+    prio[70] = 50u;
+    prio[80] = 50u;
+    prio[90] = 50u;
+
+    // 1. With expert_priority provided: top-16 heavy hitters win cold_dec_fills.
+    const auto plan = plan_shared_prefill_layer(
+        pending, dec_res, free_slots, /*delta_cursor_start=*/0, /*allow_cold_fill=*/true, &prio);
+    CHECK(plan.in_place_hits.size() == 8u, "8 in-place hits preserved");
+    CHECK(plan.cold_dec_fills.size() == 16u, "all 16 free slots filled");
+    CHECK(plan.delta_misses.size() == (140u - 8u - 16u), "remaining 116 misses route to delta");
+
+    // Verify exact top-16 order: 211..200 descending (prio 111..100), then 50, 60, 70, 80 (prio 50, id asc).
+    for (int i = 0; i < 12; ++i) {
+        const int32_t expected = 211 - i;
+        CHECK(plan.cold_dec_fills[(size_t) i].expert == expected,
+              "heavy hitter rank %d expected expert %d got %d",
+              i, (int) expected, (int) plan.cold_dec_fills[(size_t) i].expert);
+    }
+    const int32_t tie_expected[4] = { 50, 60, 70, 80 };
+    for (int i = 0; i < 4; ++i) {
+        CHECK(plan.cold_dec_fills[(size_t) (12 + i)].expert == tie_expected[i],
+              "tie-break rank %d expected expert %d got %d",
+              i, (int) tie_expected[i], (int) plan.cold_dec_fills[(size_t) (12 + i)].expert);
+    }
+
+    // 2. Downstream UFS I/O coalescing: feed cold_dec_fills + delta_misses into plan_coalesced_runs()
+    //    with identity physical positions (pos == expert) and verify ascending physical offset order
+    //    and adjacent run coalescing across cold + delta jobs!
+    std::vector<read_item> items;
+    items.reserve(plan.cold_dec_fills.size() + plan.delta_misses.size());
+    for (size_t i = 0; i < plan.cold_dec_fills.size(); ++i) {
+        items.push_back({ (uint32_t) i, plan.cold_dec_fills[i].expert, plan.cold_dec_fills[i].expert, true });
+    }
+    for (size_t i = 0; i < plan.delta_misses.size(); ++i) {
+        items.push_back({ (uint32_t) i, plan.delta_misses[i].expert, plan.delta_misses[i].expert, false });
+    }
+    coalesce_config cfg;
+    cfg.max_run_experts = 8;
+    cfg.max_run_bytes   = 16u * 1024u * 1024u;
+    cfg.n_threads       = 4;
+    cfg.stride          = 1024u * 1024u;
+    cfg.fam_bytes_sum   = 1024u * 1024u;
+    cfg.n_fam           = 3;
+    cfg.allow_coalesce  = true;
+
+    const auto io_plan = plan_coalesced_runs(std::move(items), cfg);
+    CHECK(io_plan.sorted_items.size() == 132u, "all 132 SSD reads scheduled");
+    for (size_t i = 1; i < io_plan.sorted_items.size(); ++i) {
+        CHECK(io_plan.sorted_items[i].pos > io_plan.sorted_items[i - 1].pos,
+              "UFS read items strictly sorted by ascending physical offset (%d > %d)",
+              (int) io_plan.sorted_items[i].pos, (int) io_plan.sorted_items[i - 1].pos);
+    }
+    CHECK(io_plan.runs.size() < io_plan.sorted_items.size(),
+          "adjacent cold+delta misses still coalesce into multi-expert UFS runs (%zu < %zu)",
+          io_plan.runs.size(), io_plan.sorted_items.size());
+
+    // 3. Zero behavioral change when misses.size() <= free_dec_slots.size() or expert_priority == nullptr.
+    std::vector<std::pair<int32_t, int32_t>> small_pending = { { 15, 15 }, { 10, 10 }, { 205, 205 } };
+    const auto plan_small_p = plan_shared_prefill_layer(small_pending, dec_res, free_slots, 0, true, &prio);
+    const auto plan_small_n = plan_shared_prefill_layer(small_pending, dec_res, free_slots, 0, true, nullptr);
+    CHECK(plan_small_p.cold_dec_fills.size() == 3u && plan_small_n.cold_dec_fills.size() == 3u,
+          "all 3 misses fit in 16 free slots");
+    for (size_t i = 0; i < 3u; ++i) {
+        CHECK(plan_small_p.cold_dec_fills[i].expert == plan_small_n.cold_dec_fills[i].expert,
+              "misses <= free_slots preserves arrival order identically");
+    }
+
+    const auto plan_null = plan_shared_prefill_layer(pending, dec_res, free_slots, 0, true, nullptr);
+    CHECK(plan_null.cold_dec_fills[0].expert == 8 && plan_null.cold_dec_fills[15].expert == 23,
+          "nullptr expert_priority preserves legacy arrival order");
+}
+
 int main() {
     test_pool_plan_accounting();
     test_zero_evict_router_and_multi_chunk_pp3072();
@@ -1273,6 +1492,8 @@ int main() {
     test_pf_delta_partial_cancel_and_incremental_topup();
     test_tail_prefill_ufs_cap();
     test_htp_shadow_ema_and_prev_chunk_merge();
+    test_dec_ram_hit_pfcap_starvation_after_decode();
+    test_cold_dec_fill_freq_ranking_and_ufs_coalesce();
     std::printf("test-moe-shared-pf-dec-pool: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

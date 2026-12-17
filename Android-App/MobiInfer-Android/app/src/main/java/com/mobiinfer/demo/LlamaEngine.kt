@@ -534,6 +534,9 @@ class LlamaEngine private constructor(
             model: ModelInfo,
             onProgress: (DownloadProgress) -> Unit
         ) = withContext(Dispatchers.IO) {
+            if (model.retired) {
+                throw IllegalStateException("Retired model '${model.id}' cannot be downloaded")
+            }
             try {
                 downloadModelsInner(context, model, onProgress)
             } catch (e: DownloadInterruptedException) {
@@ -1923,6 +1926,7 @@ class LlamaEngine private constructor(
                 loadedKvPaged = requestedContextSize > DEFAULT_CONTEXT_SIZE
                 setImageTokenLimitsNative(modelInfo.imageMinTokens, modelInfo.imageMaxTokens)
                 setElasticResizeEnabledNative(elasticEnabled)
+                setEnableThinkingNative(getEnableThinking(context))
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
                     load(pathToModel, expertsPath, getMemoryBudgetMb(context), requestedContextSize)
                 }.let {
@@ -2045,7 +2049,9 @@ class LlamaEngine private constructor(
 
     fun setEnableThinking(enable: Boolean) {
         setEnableThinkingPref(context, enable)
-        setEnableThinkingNative(enable)
+        if (nativeLoaded) {
+            setEnableThinkingNative(enable)
+        }
         Log.i(TAG, "enable_thinking=$enable")
     }
 

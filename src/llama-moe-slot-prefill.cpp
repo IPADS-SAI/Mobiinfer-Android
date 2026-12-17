@@ -1359,14 +1359,16 @@ struct shared_pf_installer {
     }
 
     // 阶段 3：复用既有规划器划三类去向，并计算本层每个专家的计账字节。
-    void plan_layer(const std::vector<pending_install> & pending, int32_t delta_cursor_start) {
+    void plan_layer(const std::vector<pending_install> & pending, int32_t delta_cursor_start,
+                    const std::vector<uint32_t> * expert_priority = nullptr) {
         std::vector<std::pair<int32_t, int32_t>> pending_pairs;
         pending_pairs.reserve(pending.size());
         for (const auto & item : pending) {
             pending_pairs.emplace_back(item.expert, item.slot);
         }
         plan = llama_moe::plan_shared_prefill_layer(
-            pending_pairs, dec_resident, free_dec_slots, delta_cursor_start, allow_cold_fill);
+            pending_pairs, dec_resident, free_dec_slots, delta_cursor_start, allow_cold_fill,
+            expert_priority);
         for (const auto & b : state.bindings) {
             expert_bytes += b.tiled_bytes ? b.tiled_bytes : (b.entry ? b.entry->bytes_per_expert : 0);
         }
@@ -1408,6 +1410,7 @@ struct shared_pf_installer {
             }
         }
         if (zc_ok > 0) {
+            state.dec_warmed_once.store(true, std::memory_order_release);
             const size_t zc_bytes = zc_ok * expert_bytes;
             total.n += (int) zc_ok;
             total.bytes += zc_bytes;
@@ -2217,7 +2220,8 @@ void run_shared_pf_with_steal(
 
 llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::install_pending_shared_pf(
         layer_state & state, const std::vector<pending_install> & pending,
-        bank_pf_state * pf_ready_dst) {
+        bank_pf_state * pf_ready_dst,
+        const std::vector<uint32_t> * expert_priority) {
     const size_t il = (size_t) (&state - layers.data());
     const int n_banks = std::max<int>(1, model.moe_prefill_banks());
     const int bank_id = (n_banks > 1) ? ((int) il % n_banks) : 0;
@@ -2228,7 +2232,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
         *this, state, il, bank_id, dgid, pf_ready_dst);
     const int32_t delta_cursor_start = inst.begin_layer(cur_gen);
     inst.snapshot_decode_state();
-    inst.plan_layer(pending, delta_cursor_start);
+    inst.plan_layer(pending, delta_cursor_start, expert_priority);
     inst.execute_in_place_hits();
     inst.prepare_fused_io();
     if (!inst.io_plan.runs.empty()) {
@@ -2297,17 +2301,31 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
         bool check_ram_hit = false;
         if (target >= 0 && target < (int) layers.size()) {
             const auto & tgt = layers[(size_t) target];
-            check_ram_hit = prefill_dec_ram_hit_eligible(tgt) &&
-                            tgt.dec_warmed_once.load(std::memory_order_acquire);
+            auto probe_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+            if (pf_shared_routes_active) {
+                probe_ctx.hybrid_prefill_reuse = false;
+                probe_ctx.feature_enabled      = true;
+            }
+            const bool eligible = llama_moe::prefill_dec_ram_hit_eligible(probe_ctx);
+            const bool disjoint_managed = (tgt.manager != nullptr) && !tgt.dec_overlaps_prefill;
+            check_ram_hit = llama_moe::prefill_io::should_exempt_dec_ram_hits_from_pf_cap(
+                eligible,
+                tgt.dec_warmed_once.load(std::memory_order_acquire),
+                pf_shared_routes_active,
+                disjoint_managed);
         }
         if (check_ram_hit) {
             auto & tgt = layers[(size_t) target];
             std::lock_guard<std::mutex> lk(tgt.mutex);
-            const auto ram_hit_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+            auto ram_hit_ctx = make_prefill_dec_ram_hit_ctx(tgt, /*window_mode=*/false);
+            if (pf_shared_routes_active) {
+                ram_hit_ctx.hybrid_prefill_reuse = false;
+                ram_hit_ctx.feature_enabled      = true;
+            }
             ram_hits.reserve((size_t) n_expert);
             for (int32_t e = 0; e < n_expert; ++e) {
                 if (pf_score[(size_t) e] == 0) continue;
-                const bool excl_ok = !tgt.prefill_hybrid_reuse ||
+                const bool excl_ok = !ram_hit_ctx.hybrid_prefill_reuse ||
                     (e < 512 && tgt.pf_exclusive_resident[(size_t) e].load(std::memory_order_acquire) != 0);
                 const bool is_hit = excl_ok && llama_moe::resolve_prefill_dec_ram_hit_slot(
                     ram_hit_ctx, e, [&](int32_t slot) { return tgt.window_slot_backed(slot); }) >= 0;
@@ -2364,15 +2382,21 @@ std::vector<int32_t> llama_moe_slot_runtime::impl::build_prefill_pf_request(
         } else if (n_rows < 128) {
             pf_cap = std::min(pf_cap, 32);
         }
+        // Always rank UFS candidates by descending frequency/lookahead score (deterministic
+        // ascending expert_id tie-break) even when `ufs_cands.size() <= pf_cap`, so
+        // `plan_shared_prefill_layer()` admits the hottest heavy hitters into empty Decode
+        // cache slots first (downstream UFS I/O still sorts all jobs by physical offset).
+        auto score_cmp = [&](int32_t a, int32_t b) {
+            if (pf_score[(size_t) a] != pf_score[(size_t) b]) {
+                return pf_score[(size_t) a] > pf_score[(size_t) b];
+            }
+            return a < b;
+        };
         if ((int) ufs_cands.size() > pf_cap) {
-            std::partial_sort(ufs_cands.begin(), ufs_cands.begin() + pf_cap, ufs_cands.end(),
-                [&](int32_t a, int32_t b) {
-                    if (pf_score[(size_t) a] != pf_score[(size_t) b]) {
-                        return pf_score[(size_t) a] > pf_score[(size_t) b];
-                    }
-                    return a < b;
-                });
+            std::partial_sort(ufs_cands.begin(), ufs_cands.begin() + pf_cap, ufs_cands.end(), score_cmp);
             ufs_cands.resize((size_t) pf_cap);
+        } else if (ufs_cands.size() > 1) {
+            std::sort(ufs_cands.begin(), ufs_cands.end(), score_cmp);
         }
         req.reserve(ram_hits.size() + ufs_cands.size());
         req.insert(req.end(), ram_hits.begin(), ram_hits.end());

@@ -483,7 +483,18 @@ static void process_handler_response(server_http_req_ptr && request, server_http
         std::shared_ptr r_ptr = std::move(response);
         const auto chunked_content_provider = [response = r_ptr](size_t, const httplib::DataSink & sink) -> bool {
             std::string chunk;
-            const bool has_next = response->next(chunk);
+            bool has_next = false;
+            try {
+                has_next = response->next(chunk);
+            } catch (const std::exception & e) {
+                SRV_ERR("http: stream provider exception: %s\n", e.what());
+                sink.done();
+                return false;
+            } catch (...) {
+                SRV_ERR("%s", "http: stream provider unknown exception\n");
+                sink.done();
+                return false;
+            }
             if (!chunk.empty()) {
                 if (!sink.write(chunk.data(), chunk.size())) {
                     return false;

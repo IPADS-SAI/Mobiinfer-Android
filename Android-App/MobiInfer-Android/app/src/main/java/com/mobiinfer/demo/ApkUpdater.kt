@@ -12,13 +12,22 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Downloads an update APK from the mirror list in update.json and installs it
@@ -35,6 +44,9 @@ import java.util.concurrent.atomic.AtomicInteger
 object ApkUpdater {
     private const val TAG = "ApkUpdater"
     private const val BUFFER_SIZE = 64 * 1024
+    private const val PROBE_CONNECT_TIMEOUT_MS = 3_000
+    private const val PROBE_READ_TIMEOUT_MS = 3_000
+    internal const val PROBE_BUDGET_MS = 3_500L
     private val activeDownloads = AtomicInteger(0)
 
     val isDownloading: Boolean
@@ -98,7 +110,13 @@ object ApkUpdater {
                 }
             }
 
-            for (url in mirrors) {
+            val rankedMirrors = if (mirrors.size > 1) {
+                probeAndRankMirrors(mirrors)
+            } else {
+                mirrors
+            }
+
+            for (url in rankedMirrors) {
                 ensureActive()
                 try {
                     if (fetch(url, out, info, onProgress) && isInstallable(context, out)) {
@@ -118,6 +136,126 @@ object ApkUpdater {
             null
         } finally {
             activeDownloads.decrementAndGet()
+        }
+    }
+
+    /**
+     * Concurrently probes all validated HTTPS mirrors with lightweight `HEAD`
+     * requests within [budgetMs], then ranks fastest reachable mirrors first
+     * while preserving all failed/timed-out/`405` mirrors in original order as
+     * full-`GET` fallbacks.
+     */
+    internal suspend fun probeAndRankMirrors(
+        mirrors: List<String>,
+        budgetMs: Long = PROBE_BUDGET_MS,
+        probe: suspend (String) -> MirrorProbeResult = { url -> probeMirrorHead(url, budgetMs) },
+    ): List<String> {
+        val normalized = ApkMirrorSelector.normalizeMirrorUrls(mirrors)
+        if (normalized.size <= 1) return normalized
+
+        val results = ConcurrentHashMap<String, MirrorProbeResult>()
+        withTimeoutOrNull(budgetMs) {
+            normalized.map { url ->
+                async {
+                    val outcome = try {
+                        probe(url)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        MirrorProbeResult(url = url, reachable = false)
+                    }
+                    results[url] = outcome
+                }
+            }.awaitAll()
+        }
+        currentCoroutineContext().ensureActive()
+        return ApkMirrorSelector.rankMirrorsByProbe(normalized, results)
+    }
+
+    private suspend fun probeMirrorHead(startUrl: String, deadlineBudgetMs: Long): MirrorProbeResult {
+        val startNanos = System.nanoTime()
+        val deadlineNanos = startNanos + deadlineBudgetMs * 1_000_000L
+        var current = startUrl
+        for (hop in 0..ApkMirrorSelector.MAX_REDIRECT_HOPS) {
+            currentCoroutineContext().ensureActive()
+            if (!ApkMirrorSelector.isSafeHttpsUrl(current)) {
+                return MirrorProbeResult(url = startUrl, reachable = false)
+            }
+            val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) {
+                return MirrorProbeResult(url = startUrl, reachable = false)
+            }
+            val connectMs = minOf(PROBE_CONNECT_TIMEOUT_MS, remainingMs).coerceAtLeast(1)
+            val readMs = minOf(PROBE_READ_TIMEOUT_MS, remainingMs).coerceAtLeast(1)
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = connectMs
+                readTimeout = readMs
+                instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/octet-stream")
+            }
+            try {
+                val code = awaitResponseCode(conn)
+                if (ApkMirrorSelector.isRedirectStatus(code)) {
+                    val location = conn.getHeaderField("Location")
+                    val next = ApkMirrorSelector.resolveSafeRedirect(current, location, hop)
+                    if (next == null) {
+                        Log.w(TAG, "probe blocked unsafe or excessive redirect from $current")
+                        return MirrorProbeResult(url = startUrl, reachable = false, httpStatus = code)
+                    }
+                    current = next
+                    continue
+                }
+                val rttMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
+                return MirrorProbeResult(
+                    url = startUrl,
+                    reachable = ApkMirrorSelector.isReachableProbeStatus(code),
+                    rttMs = rttMs,
+                    httpStatus = code,
+                )
+            } finally {
+                disconnectQuietly(conn)
+            }
+        }
+        return MirrorProbeResult(url = startUrl, reachable = false)
+    }
+
+    /**
+     * Reads [HttpURLConnection.getResponseCode] in a cancellation-responsive
+     * manner: on coroutine timeout or caller cancellation, immediately schedules
+     * [HttpURLConnection.disconnect] on [Dispatchers.IO] (never on the main
+     * thread) and aborts without waiting for a stalled socket/DNS call.
+     */
+    internal suspend fun awaitResponseCode(conn: HttpURLConnection): Int =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                    disconnectQuietly(conn)
+                }
+            }
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                try {
+                    val code = conn.responseCode
+                    if (cont.isActive) {
+                        cont.resume(code)
+                    } else {
+                        disconnectQuietly(conn)
+                    }
+                } catch (t: Throwable) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(t)
+                    } else {
+                        disconnectQuietly(conn)
+                    }
+                }
+            }
+        }
+
+    private fun disconnectQuietly(conn: HttpURLConnection) {
+        try {
+            conn.disconnect()
+        } catch (_: Exception) {
         }
     }
 

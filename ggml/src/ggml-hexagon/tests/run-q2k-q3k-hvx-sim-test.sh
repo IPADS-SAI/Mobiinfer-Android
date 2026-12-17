@@ -44,10 +44,10 @@ for ARCH in $ARCHS; do
     ELF="$TMP/test-q2k-q3k-$ARCH"
     EXTRA_FLAGS=()
     if [ "$ARCH" = "v79" ] || [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
-        EXTRA_FLAGS+=(-mhmx)
+        EXTRA_FLAGS+=(-mhmx -mllvm -enable-xqf-gen=true)
     fi
     "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B "${EXTRA_FLAGS[@]}" \
-        -mllvm -enable-xqf-gen=true -fvectorize -O3 -DNDEBUG \
+        -fvectorize -O3 -DNDEBUG \
         -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
         -I "$TMP/stubs" -I "$HEX_DIR/htp" -I "$HEX_DIR" -I "$GGML_DIR/src" -I "$GGML_DIR/include" \
         "$HERE/test-q2k-q3k-hvx-sim.c" -lhexagon -lm -o "$ELF"
@@ -60,10 +60,16 @@ for ARCH in $ARCHS; do
                tiled_vec_dot_q4_0_32x1 tiled_vec_dot_q4_0_32x2 tiled_vec_dot_q4_0_32x4; do
         d=$("$HBIN/hexagon-llvm-objdump" -d --disassemble-symbols="$sym" "$ELF")
         spills=$(echo "$d" | grep -c "vmem(r29" || true)
+        loop0_spills=$(echo "$d" | awk '
+            /loop0\(0x[0-9a-f]+,/ { s=$0; sub(/.*loop0\(0x/, "", s); sub(/,.*/, "", s); target=s }
+            target != "" && $1 ~ ("^" target ":$") { in_body=1 }
+            in_body && /vmem\(r29/ { c++ }
+            /:endloop0/ { in_body=0; target="" }
+            END { print c+0 }')
         pkts=$(echo "$d" | grep -c "}" || true)
         mix=$(echo "$d" | grep -Ec "vadd\([^)]*\.qf32[^)]*\.sf|vmpy\([^)]*\.qf16" || true)
         alloc=$(echo "$d" | grep -m1 "allocframe" | sed 's/.*allocframe/allocframe/' || echo "none")
-        printf "  %-34s: spills=%3d | pkts=%3d | mix=%2d | %s\n" "$sym" "$spills" "$pkts" "$mix" "$alloc"
+        printf "  %-34s: spills=%3d (l0=%2d) | pkts=%3d | mix=%2d | %s\n" "$sym" "$spills" "$loop0_spills" "$pkts" "$mix" "$alloc"
         if [ "$pkts" -eq 0 ]; then
             echo "ERROR: $sym was unexpectedly inlined/missing in $ELF" >&2
             exit 1
@@ -78,8 +84,14 @@ for ARCH in $ARCHS; do
                     exit 1
                 fi
                 ;;
+            tiled_vec_dot_q2_k_32x4)
+                if [ "$loop0_spills" -ne 0 ]; then
+                    echo "ERROR: $sym has $loop0_spills HVX stack spills inside loop0 on $ARCH (expected 0)" >&2
+                    exit 1
+                fi
+                ;;
             q3_k_compact_sb_32x4_odd)
-                if [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
+                if [ "$ARCH" = "v79" ] || [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
                     if [ "$spills" -ne 0 ]; then
                         echo "ERROR: $sym has $spills HVX stack spills on $ARCH (expected 0)" >&2
                         exit 1

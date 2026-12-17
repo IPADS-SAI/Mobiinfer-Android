@@ -3351,7 +3351,8 @@ void llama_moe_slot_runtime::impl::add_runs(run_stats & dst, const run_stats & s
 
 
 llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::install_pending(layer_state & state, const std::vector<pending_install> & pending,
-                               bool window_mode, bank_pf_state * pf_ready_dst) {
+                               bool window_mode, bank_pf_state * pf_ready_dst,
+                               const std::vector<uint32_t> * expert_priority) {
     install_timing total;
     const int n = (int) pending.size();
     if (n <= 0) {
@@ -3359,7 +3360,7 @@ llama_moe_slot_runtime::impl::install_timing llama_moe_slot_runtime::impl::insta
     }
 
     if (!window_mode && pf_shared_routes_active) {
-        return install_pending_shared_pf(state, pending, pf_ready_dst);
+        return install_pending_shared_pf(state, pending, pf_ready_dst, expert_priority);
     }
 
     // Prefill RAM-hit path: when decode windows are physically separate (!phase_reuse),

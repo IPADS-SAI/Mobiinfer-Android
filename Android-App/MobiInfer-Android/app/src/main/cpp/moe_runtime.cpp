@@ -2623,6 +2623,13 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
                     {"error", format_error_response(e.what(), ERROR_TYPE_SERVER)}
                 });
                 return res;
+            } catch (...) {
+                auto res = std::make_unique<server_http_res>();
+                res->status = 500;
+                res->data = safe_json_to_str(nlohmann::ordered_json {
+                    {"error", format_error_response("Internal server error", ERROR_TYPE_SERVER)}
+                });
+                return res;
             }
         };
     };
@@ -2634,22 +2641,32 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
         return [this, wrapped, template_supports_thinking, server_default_thinking](
                    const server_http_req & req) -> server_http_res_ptr {
             // Track active Local API requests so boot_pacer stays quiet during
-            // external inference, and bump slot_external_seq before & after so
-            // any preloaded UI `.kvsnap` in slot 0 is never assumed still intact.
+            // external inference (including the entire SSE stream), and bump
+            // slot_external_seq before & after so any preloaded UI `.kvsnap` in
+            // slot 0 is never assumed still intact.
             impl->api_active_requests.fetch_add(1, std::memory_order_acq_rel);
             impl->slot_external_seq.fetch_add(1, std::memory_order_acq_rel);
             struct ApiSlotGuard {
                 std::atomic<int> * active;
                 std::atomic<uint64_t> * seq;
+                ApiSlotGuard(std::atomic<int> * a, std::atomic<uint64_t> * s) : active(a), seq(s) {}
+                ApiSlotGuard(const ApiSlotGuard &) = delete;
+                ApiSlotGuard & operator=(const ApiSlotGuard &) = delete;
                 ~ApiSlotGuard() {
                     seq->fetch_add(1, std::memory_order_acq_rel);
                     active->fetch_sub(1, std::memory_order_acq_rel);
                 }
-            } guard{&impl->api_active_requests, &impl->slot_external_seq};
+            };
+            auto api_guard = std::make_shared<ApiSlotGuard>(
+                &impl->api_active_requests, &impl->slot_external_seq);
 
             // Reflect live Deep Thinking UI toggles without mutating server_context's
             // shared chat_params concurrently. Explicit per-request
             // chat_template_kwargs.enable_thinking always takes precedence.
+            // Keep any patched server_http_req heap-allocated and tied to streaming
+            // res->next lifetime so no caller or inner handler can ever observe a
+            // dangling stack reference.
+            std::shared_ptr<server_http_req> patched;
             const bool want_thinking =
                 template_supports_thinking && impl->thinking.load(std::memory_order_acquire);
             if (want_thinking != server_default_thinking && !req.body.empty()) {
@@ -2660,14 +2677,25 @@ int MoeRuntime::startLocalApi(int port, const std::string & api_key, const std::
                         it != body.end() && !it->is_null() &&
                         (!it->is_object() || it->contains("enable_thinking"));
                     if (!has_explicit_override) {
+                        if (it == body.end() || it->is_null()) {
+                            body["chat_template_kwargs"] = nlohmann::ordered_json::object();
+                        }
                         body["chat_template_kwargs"]["enable_thinking"] = want_thinking;
-                        server_http_req patched = req;
-                        patched.body = body.dump();
-                        return wrapped(patched);
+                        patched = std::make_shared<server_http_req>(req);
+                        patched->body = safe_json_to_str(body);
                     }
                 }
             }
-            return wrapped(req);
+            auto res = patched ? wrapped(*patched) : wrapped(req);
+            if (res && res->is_stream()) {
+                auto inner_next = std::move(res->next);
+                res->next = [inner_next = std::move(inner_next),
+                             patched = std::move(patched),
+                             api_guard = std::move(api_guard)](std::string & output) mutable -> bool {
+                    return inner_next(output);
+                };
+            }
+            return res;
         };
     };
 

@@ -94,7 +94,7 @@ object BenchmarkRunner {
         val appCtx = context.applicationContext
         val savedThinking = LlamaEngine.getEnableThinking(appCtx)
         val loadedId = LlamaEngine.loadedModelId ?: LlamaEngine.getSelectedModel(appCtx).id
-        val modelInfo = ModelInfo.AVAILABLE_MODELS.firstOrNull { it.id == loadedId }
+        val modelInfo = ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == loadedId }
             ?: LlamaEngine.getSelectedModel(appCtx)
         val backendLabel = LlamaEngine.getLoadedBackendDescription()
             .ifBlank { LlamaEngine.getActiveBackendDescription() }
