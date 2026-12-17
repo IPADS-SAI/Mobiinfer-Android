@@ -8,7 +8,7 @@
 
 **Running a 35B-class MoE locally on a phone**
 
-[![Release](https://img.shields.io/badge/release-v0.5.6-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.7-blue)](https://github.com/IPADS-SAI/Mobiinfer-Android/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Snapdragon%20%26%20Universal-3DDC84)](#)
 [![Backend](https://img.shields.io/badge/backend-Hexagon%20NPU%20%7C%20Vulkan%20GPU%20%7C%20CPU-blue)](#)
 [![Base](https://img.shields.io/badge/built%20on-llama.cpp--omni-orange)](#)
@@ -22,6 +22,12 @@
 
 ## News
 
+- [2026.12.17] 🚀 Released **MobiInfer-Android v0.5.7**:
+  - **Verified Qwen4-35B-A3B Hexagon NPU speedups (`O_DIRECT=1`)**:
+    - **Snapdragon 8 Elite Gen 6 (16 GB, Hexagon v85)**: `Q2_K` (`W=192`) prefill up to **767.8 tok/s** (`pp4096`) / greedy spec **61.2 tok/s**; `Q3_K Compact` (`W=140`) prefill **606.0 tok/s** / interactive spec **58.1 tok/s** (greedy **54.2 tok/s**); `Q4_0` (`W=104`) prefill **417.7 tok/s** / interactive spec **43.3 tok/s** (greedy **39.0 tok/s**); 128K `Q8_0` KV `pp8192 = 626.2 tok/s` / `pp16384 = 570.6 tok/s`
+    - **Snapdragon 8 Elite Gen 5 (16 GB, Hexagon v81)**: `Q2_K` (`W=192`) interactive spec **76.7 tok/s** / coding **58.3 tok/s** / `pp4096 = 509.3 tok/s`; `Q3_K Compact` (`W=128`) interactive spec **52.6 tok/s** / `pp4096 = 381.1 tok/s`; `Q4_0` (`W=96`) interactive spec **38.6 tok/s** / greedy spec **35.8 tok/s**; 128K `Q8_0` KV `pp8192 = 511.5 tok/s` (`9.0 GiB` free RAM)
+  - **2.5 GiB Disk KV Snapshot & Multi-Turn Cache Reuse**: **3.5×–10.5×** faster long-context session restore plus **100% prefix cache reuse** across multi-turn `<think>`-stripped conversations
+  - **Local API, Storage & Global UX Hardening**: fixed streaming crash when Thinking Mode is enabled on the Local API server and added a server-side Thinking Mode toggle; added retired-model (`Q4_K`) visibility/reclaim and generic orphaned model storage cleanup; added automatic system-language detection (ZH/EN), global multi-mirror OTA failover with concurrent fastest-mirror probing, and 1-tap Markdown conversation & redacted diagnostic report export
 - [2026.12.16] 🚀 **Qwen4-35B-A3B Speed Breakthrough, Q4_0 Tier & Split-Screen UX**:
   - High-accuracy **Qwen4-35B-A3B Q2_K (`Fast-LES-Q4_0`) + universal re-aligned DFlash2 Q4_0 draft** reaches **65.1–71.2 tok/s** decode on everyday structured tasks and **570–597 tok/s** on 1K–10K long-context prefill (`+71%–95%`)
   - Unlocked **32K–128K** Sliced QSA ultra-long context (on-demand paged + native Q8_0 KV) and 0-spill HVX `Q2_K` / `Q3_K` / `Q4_0` kernels saturating LPDDR5X bandwidth
@@ -118,13 +124,16 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 
 | Model | Configuration | SoC | Workload / Context | Prefill (token/s) | Decode (token/s) |
 |---|---|---|---|---:|---:|
-| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0` + DFlash2 Q4_0) | 8 Elite Gen 6 (NPU) | Everyday structured tasks | **384–423** | **66.5–71.2** |
-| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0` + DFlash2 Q4_0) | 8 Elite Gen 5 (NPU) | Everyday structured tasks | — | **62.8–65.1** |
-| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0`, Sliced QSA + 2-Bank) | 8 Elite Gen 5 (NPU) | 1K–10K long context | **570–597** | — |
+| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0` + DFlash2 Q4_0, `W=192`) | 8 Elite Gen 6 (NPU) | `pp4096` / greedy spec | **767.8** | **61.2** |
+| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0 (`W=140`) | 8 Elite Gen 6 (NPU) | Interactive / greedy spec | **606.0** | **58.1** / 54.2 |
+| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0 (`W=104`) | 8 Elite Gen 6 (NPU) | Interactive / greedy spec | **417.7** | **43.3** / 39.0 |
+| **Qwen4-35B-A3B** | Q2_K (128K `Q8_0` KV) | 8 Elite Gen 6 (NPU) | `pp8192` / `pp16384` | **626.2** / **570.6** | — |
+| **Qwen4-35B-A3B** | Q2_K (`Fast-LES-Q4_0` + DFlash2 Q4_0, `W=192`) | 8 Elite Gen 5 (NPU) | Interactive / coding spec | **509.3** | **76.7** / 58.3 |
+| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0 (`W=128`) | 8 Elite Gen 5 (NPU) | `pp4096` / interactive spec | **381.1** | **52.6** |
+| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0 (`W=96`) | 8 Elite Gen 5 (NPU) | Interactive / greedy spec | — | **38.6** / 35.8 |
+| **Qwen4-35B-A3B** | Q2_K (128K `Q8_0` KV, 9.0 GiB free RAM) | 8 Elite Gen 5 (NPU) | `pp8192` | **511.5** | — |
 | **Qwen4-35B-A3B** | Q2_K, 4 GB low-RAM tier (lossless slimming) | 8 Elite Gen 5 (NPU) | 4 GB budget | — | **24.3** |
 | **Qwen4-35B-A3B** | Q2_K, 16 GB Genshin Impact split-screen (Elastic Cache + DMA pacing) | 8 Elite Gen 5 (NPU) | Coexistence (0% game jank) | — | **45.4** |
-| **Qwen4-35B-A3B** | Q3_K Compact + DFlash2 Q4_0 (`W=128`, `O_DIRECT=1`) | 8 Elite Gen 5 (NPU) | General inference | — | **41.5** |
-| **Qwen4-35B-A3B** | Q4_0 + DFlash2 Q4_0 (`W=96`, `O_DIRECT=1`, 82.2 GB/s HTP ceiling) | 8 Elite Gen 6 (NPU) | General inference | **180–186** | **29.0** |
 | **Qwen3.5-35B-A3B** | Q2_K tiled (imatrix), LES + DFlash | 8 Elite Gen 5 (NPU) | General inference | — | **29.8** |
 | **Qwen3.5-35B-A3B** | Q2_K standard GGUF (12.3 GiB, file-backed `mmap` fallback) | 16 GB phone (CPU) | General inference | 3.9 | **0.68–1.51** |
 | MiniCPM-V 4.7 35B-A3B | Q2_K tiled, LES + DSpark | 8 Elite Gen 5 (NPU) | 41 tok | 24.57 | **31.1–31.2** |
@@ -132,7 +141,7 @@ Architecture coverage includes `qwen4`, `qwen35moe`, `qwen3`/`qwen3moe`/`qwen3ne
 | Qwen3-VL-4B-Instruct | Q4_K_M (Hexagon NPU / Vulkan GPU / ARM CPU) | 8 Elite Gen 5 | General inference | 355.3 / — / 42.9 | **22.57** / **19.4–22.4** / **8.41** |
 | Qwen3-VL-4B-Instruct | Q4_K_M | 8 Elite (NPU) | 512 tok | 1013.74 | 18.13 |
 
-> Notes: Zero-spill HVX kernels push `Q4_0` measured bandwidth to **82.2 GB/s** (near LPDDR5X ceiling), and 1K–10K long-context prefill improves by **+71%–95%**; Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
+> Notes: Zero-spill HVX kernels combined with 2.5 GiB disk KV snapshots (**3.5×–10.5×** faster restore) and **100% prefix cache reuse** after multi-turn `<think>` stripping significantly accelerate long-document and multi-turn chat; Qwen4 Elastic Expert Cache reclaims **1.85–5.60 GiB** in ~**10 ms** under OS memory pressure with 100% bit-exact output; 16 GB split-screen coexistence alongside Genshin Impact sustains **45.4 tok/s** with **0% game jank**.
 
 ---
 
