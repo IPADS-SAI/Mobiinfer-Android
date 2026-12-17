@@ -1053,7 +1053,8 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
     }
     rctx.theta_scale_32 = rctx.theta_powers[31] * rctx.theta_scale;
 
-    if (rctx.mode == HTP_ROPE_TYPE_VISION && rctx.ext_factor == 0.0f) {
+    if (rctx.mode == HTP_ROPE_TYPE_VISION && rctx.ext_factor == 0.0f &&
+        rctx.sections[0] >= 0 && rctx.sections[1] >= 0 && rctx.sections[2] >= 0 && rctx.sections[3] >= 0) {
         const uint32_t n_pairs_op = src0->ne[0] / 2u;
         const int      sect_dims  = rctx.sections[0] + rctx.sections[1] + rctx.sections[2] + rctx.sections[3];
         if (sect_dims > 0 && n_pairs_op > 0u && n_pairs_op <= 128u && n_pairs_op <= (uint32_t) sect_dims) {

@@ -153,6 +153,10 @@ static bool fuse_rms_norm_mul(const ggml_hexagon_session * sess, htp_opnode & pr
     const ggml_tensor * weight = nullptr;
     if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &weight)) return false;
 
+    const ggml_tensor * prev_out = prev.dst();
+    if (!prev_out || (cur.src0() != prev_out && cur.src1() != prev_out)) return false;
+    if (weight == prev_out) return false;
+
     const ggml_tensor * src0 = prev.src0();
     const ggml_tensor * dst  = cur.dst();
     if (src0->type != GGML_TYPE_F32 || src0->ne[0] != weight->ne[0] || !htp_same_shape_and_contiguity(prev.dst(), dst)) return false;
@@ -258,6 +262,7 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     const ggml_tensor * src1 = prev.node->src[1];
     const ggml_tensor * dst  = cur.node;
     if (!ggml_are_same_shape(prev.node, dst)) return false;
+    if (src2->ne[0] != dst->ne[0] || src2->nb[0] != sizeof(float)) return false;
 
     const bool prev_collapsed = htp_matmul_can_collapse(src0, src1, prev.node);
     const bool cur_collapsed  = htp_matmul_add_can_collapse(src0, src1, src2, dst);
@@ -274,7 +279,7 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     const int src1_nrows = src1->ne[1] * src1->ne[2] * src1->ne[3];
     if (kparams.n_hmx == 0 && src1_nrows != 1) return false;
 
-    const bool is_row_bcast = (src2->ne[1] == 1 && src2->ne[2] == 1 && src2->ne[3] == 1);
+    const bool is_row_bcast = (src2->ne[1] == 1 && src2->ne[2] == 1 && src2->ne[3] == 1 && ggml_is_contiguous(src2));
     if (kparams.n_hmx > 0 && orig_kparams->n_hmx > 0) {
         if (is_row_bcast) {
             // A 1D broadcast bias adds only N*4 bytes to VTCM (e.g. 17 KiB for N=4320).
@@ -4637,6 +4642,10 @@ static bool fuse_norm_mul(const ggml_hexagon_session * sess, htp_opnode & prev, 
     const ggml_tensor * weight = nullptr;
     if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &weight)) return false;
 
+    const ggml_tensor * prev_out = prev.dst();
+    if (!prev_out || (cur.src0() != prev_out && cur.src1() != prev_out)) return false;
+    if (weight == prev_out) return false;
+
     const ggml_tensor * src0 = prev.src0();
     const ggml_tensor * dst  = cur.dst();
     if (!src0 || !weight || !dst) return false;
@@ -4684,6 +4693,10 @@ static bool fuse_norm_mul_add(const ggml_hexagon_session * sess, htp_opnode & pr
 
     const ggml_tensor * bias = nullptr;
     if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &bias)) return false;
+
+    const ggml_tensor * prev_out = prev.dst();
+    if (!prev_out || (cur.src0() != prev_out && cur.src1() != prev_out)) return false;
+    if (bias == prev_out) return false;
 
     const ggml_tensor * src0   = prev.inputs[0];
     const ggml_tensor * weight = prev.inputs[1];
