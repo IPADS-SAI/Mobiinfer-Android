@@ -445,18 +445,15 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
                 budget_mb = std::atoi(env.slab_pool_budget_mb_raw.c_str());
             }
         }
-        if (want > 0) {
-            prealloc_pool_generic(want);
-        } else if (budget_mb > 0) {
-            prealloc_pool_budget(budget_mb);
+        // PREALLOC selects the initial depth. BUDGET bounds later growth in
+        // actual backend bytes, even if layer packs have different strides.
+        if (budget_mb > 0) {
+            pool_budget_bytes = (size_t) budget_mb << 20;
         }
-        pool_target_depth = (int32_t) fallback_pool.size();
-        if (budget_mb > 0 && want > 0 && !fallback_pool.empty()) {
-            // PREALLOC 只决定初始深度；BUDGET 决定预扩目标。
-            const size_t one = fallback_pool.front()->bytes;
-            const size_t budget = (size_t) budget_mb << 20;
-            pool_target_depth = (int32_t) std::min<size_t>(64, std::max<size_t>(1, budget / std::max<size_t>(1, one)));
+        if (want > 0 || pool_budget_bytes > 0) {
+            grow_pool_to(want > 0 ? want : 64);
         }
+        pool_target_depth = (pool_budget_bytes > 0 && want > 0) ? 64 : (int32_t) fallback_pool.size();
         pool_base_depth = (int32_t) fallback_pool.size();
     }
     if (moe_resize_profile()) {
@@ -3753,7 +3750,11 @@ bool llama_moe_slot_runtime::resize_decode_window(int width) {
         return false;
     }
     pimpl->abort_all_decode_split();
-    return pimpl->resize_decode_window(width);
+    if (!pimpl->resize_decode_window(width)) {
+        return false;
+    }
+    pimpl->slab_widths.clear();
+    return true;
 }
 
 bool llama_moe_slot_runtime::resize_decode_window_layers(const std::vector<int32_t> & widths) {
@@ -3766,7 +3767,11 @@ bool llama_moe_slot_runtime::resize_decode_window_layers(const std::vector<int32
         return false;
     }
     pimpl->abort_all_decode_split();
-    return pimpl->resize_decode_window_layers(widths);
+    if (!pimpl->resize_decode_window_layers(widths)) {
+        return false;
+    }
+    pimpl->slab_widths.clear();
+    return true;
 }
 
 void llama_moe_slot_runtime::park_expert_memory() {
