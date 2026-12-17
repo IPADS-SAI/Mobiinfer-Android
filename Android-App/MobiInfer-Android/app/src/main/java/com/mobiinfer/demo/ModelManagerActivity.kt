@@ -551,8 +551,9 @@ class ModelManagerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                val apiRunning = localApiPort > 0
                 val (report, uri) = withContext(Dispatchers.IO) {
-                    val snapshot = collectDiagnosticSnapshot(timestamp)
+                    val snapshot = collectDiagnosticSnapshot(timestamp, apiRunning)
                     val logs = RuntimeLogBuffer.collectSnapshot(includeLogcat = true, header = "")
                     val built = DiagnosticReportBuilder.buildReport(snapshot, logs)
                     val stagedUri = try {
@@ -608,7 +609,10 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
-    private fun collectDiagnosticSnapshot(generatedAt: String): DiagnosticReportBuilder.DiagnosticSnapshot {
+    private fun collectDiagnosticSnapshot(
+        generatedAt: String,
+        localApiRunning: Boolean
+    ): DiagnosticReportBuilder.DiagnosticSnapshot {
         val appCtx = applicationContext
         val (versionName, versionCode) = try {
             val info = packageManager.getPackageInfo(packageName, 0)
@@ -663,7 +667,7 @@ class ModelManagerActivity : AppCompatActivity() {
             kvSnapshotTotalBytes = kvStats.totalBytes,
             kvSnapshotMaxBytes = kvStats.maxBytes,
             thermalStatus = BenchmarkRunner.readThermalStatusLabel(appCtx),
-            localApiRunning = localApiPort > 0,
+            localApiRunning = localApiRunning,
             localApiLanEnabled = LlamaEngine.isLocalApiLanEnabled(appCtx),
             generatedAt = generatedAt
         )

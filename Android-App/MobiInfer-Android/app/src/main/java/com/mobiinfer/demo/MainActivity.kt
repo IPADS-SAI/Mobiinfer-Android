@@ -353,8 +353,10 @@ class MainActivity : AppCompatActivity() {
                 result.companionText?.let { companion ->
                     val existing = etInput.text?.toString().orEmpty()
                     val (merged, _) = ShareIntentParser.mergeSharedTextIntoDraft(existing, companion)
-                    etInput.setText(merged)
-                    etInput.setSelection(merged.length)
+                    pendingImageQuestion = merged
+                    if (existing.isNotBlank()) {
+                        etInput.text = null
+                    }
                 }
                 if (result.skippedCount > 0) {
                     Toast.makeText(
@@ -3328,7 +3330,9 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val exportDir = File(cacheDir, "chat_exports").apply { mkdirs() }
                     exportDir.listFiles()?.forEach { old ->
-                        if (old.isFile) old.delete()
+                        if (old.isFile && old.name.startsWith("mobiinfer-chat-")) {
+                            old.delete()
+                        }
                     }
                     val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
                     val target = File(exportDir, fileName)

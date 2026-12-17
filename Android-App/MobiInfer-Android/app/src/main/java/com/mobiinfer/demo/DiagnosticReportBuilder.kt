@@ -22,13 +22,19 @@ object DiagnosticReportBuilder {
         """(?i)\b(?:content|file)://[^\s"'<>)\]]+"""
     )
     private val LOCAL_UNIX_PATH_REGEX = Regex(
-        """(?<![A-Za-z0-9_])/(?:data/(?:user/\d+|data|local/tmp)|storage/emulated/\d+|sdcard|mnt/(?:user|sdcard|media_rw)|home|Users)/[^\s"'<>),;:\]]+"""
+        """(?<![A-Za-z0-9_])/(?:data/(?:user(?:_de)?/\d+|data|local/tmp)|storage/(?:emulated/\d+|self/primary|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})|sdcard|mnt/(?:user|sdcard|media_rw)|home|Users)/[^\s"'<>),;:\]]+"""
     )
     private val LOCAL_WINDOWS_PATH_REGEX = Regex(
         """(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>),;:\]]+"""
     )
     private val IPV4_REGEX = Regex(
         """(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])"""
+    )
+    private val BRACKETED_IPV6_REGEX = Regex(
+        """\[([0-9A-Fa-f:.]+(?:%[A-Za-z0-9._-]+)?)]"""
+    )
+    private val UNBRACKETED_IPV6_REGEX = Regex(
+        """(?<![A-Za-z0-9_:\[])([0-9A-Fa-f:.]{2,}(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9_:\]])"""
     )
 
     data class DiagnosticSnapshot(
@@ -70,6 +76,7 @@ object DiagnosticReportBuilder {
         out = URI_SCHEME_REGEX.replace(out, "<redacted-uri>")
         out = LOCAL_UNIX_PATH_REGEX.replace(out, "<redacted-path>")
         out = LOCAL_WINDOWS_PATH_REGEX.replace(out, "<redacted-path>")
+        out = redactIpv6(out)
         out = IPV4_REGEX.replace(out) { match ->
             val o1 = match.groupValues[1].toIntOrNull()
             val o2 = match.groupValues[2].toIntOrNull()
@@ -214,6 +221,82 @@ object DiagnosticReportBuilder {
             truncatedNotice = "... [Diagnostic report truncated to size limit]"
         )
         return bounded
+    }
+
+    private fun redactIpv6(input: String): String {
+        if (!input.contains(':')) return input
+        var out = BRACKETED_IPV6_REGEX.replace(input) { match ->
+            val inner = match.groupValues[1]
+            if (isNonLoopbackIpv6(inner)) "[<redacted-ip>]" else match.value
+        }
+        out = UNBRACKETED_IPV6_REGEX.replace(out) { match ->
+            val candidate = match.groupValues[1]
+            if (isNonLoopbackIpv6(candidate)) "<redacted-ip>" else match.value
+        }
+        return out
+    }
+
+    /**
+     * Strictly validates IPv6 addresses (full 8-hextet, `::`-compressed, optional
+     * `%zone`, and IPv4-mapped `::ffff:a.b.c.d`) while rejecting timestamps like
+     * `11:30:45` / `11:30:45.123` and preserving loopback (`::1`) / unspecified (`::`).
+     */
+    internal fun isNonLoopbackIpv6(raw: String): Boolean {
+        val host = raw.substringBefore('%')
+        if (host.count { it == ':' } < 2) return false
+        if (host.contains(":::")) return false
+
+        val doubleColonIdx = host.indexOf("::")
+        if (doubleColonIdx >= 0 && host.indexOf("::", doubleColonIdx + 2) >= 0) {
+            return false // At most one "::" allowed in IPv6.
+        }
+
+        val hasCompressed = doubleColonIdx >= 0
+        val leftPart = if (hasCompressed) host.substring(0, doubleColonIdx) else host
+        val rightPart = if (hasCompressed) host.substring(doubleColonIdx + 2) else ""
+
+        val leftTokens = if (leftPart.isEmpty()) emptyList() else leftPart.split(':')
+        val rightTokens = if (rightPart.isEmpty()) emptyList() else rightPart.split(':')
+        val allTokens = leftTokens + rightTokens
+
+        val hextets = mutableListOf<Int>()
+        for (idx in allTokens.indices) {
+            val tok = allTokens[idx]
+            if (tok.isEmpty()) return false
+            if (tok.contains('.')) {
+                // IPv4-mapped suffix is valid only as the final token.
+                if (idx != allTokens.lastIndex) return false
+                val octets = tok.split('.')
+                if (octets.size != 4) return false
+                val parsed = octets.map { it.toIntOrNull() ?: return false }
+                if (parsed.any { it !in 0..255 }) return false
+                hextets += ((parsed[0] shl 8) or parsed[1])
+                hextets += ((parsed[2] shl 8) or parsed[3])
+            } else {
+                if (tok.length !in 1..4) return false
+                val value = tok.toIntOrNull(16) ?: return false
+                hextets += value
+            }
+        }
+
+        val validGroupCount = if (hasCompressed) hextets.size <= 7 else hextets.size == 8
+        if (!validGroupCount) return false
+
+        // Expand into 8 hextets to check loopback (::1) and unspecified (::).
+        val expanded = IntArray(8)
+        if (!hasCompressed) {
+            for (i in 0 until 8) expanded[i] = hextets[i]
+        } else {
+            val leftCount = leftTokens.size
+            val rightCount = hextets.size - leftCount
+            for (i in 0 until leftCount) expanded[i] = hextets[i]
+            val rightStart = 8 - rightCount
+            for (i in 0 until rightCount) expanded[rightStart + i] = hextets[leftCount + i]
+        }
+
+        val isUnspecified = expanded.all { it == 0 }
+        val isLoopback = (0 until 7).all { expanded[it] == 0 } && expanded[7] == 1
+        return !isUnspecified && !isLoopback
     }
 
     private fun sanitizeSingleLine(raw: String?): String {

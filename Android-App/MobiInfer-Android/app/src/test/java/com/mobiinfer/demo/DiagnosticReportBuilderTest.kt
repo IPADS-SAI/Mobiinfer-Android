@@ -127,4 +127,49 @@ class DiagnosticReportBuilderTest {
             DiagnosticReportBuilder.buildSafeDiagnosticFileName("../bad/path")
         )
     }
+
+    @Test
+    fun redactsIpv6AndExtendedAndroidStoragePathsWhilePreservingLoopbackAndTimestamps() {
+        val raw = """
+            11:30:45.123 [runtime] Started server at [::1]:8080 and bind=::
+            11:30:46.789 [net] Link-local fe80::1a2b:3c4d:5e6f:7890%wlan0
+            11:30:47.001 [net] Bracketed http://[2001:db8::42]:8080/v1 and ula fd12:3456::1
+            11:30:48.555 [net] Full 2001:0db8:85a3:0000:0000:8a2e:0370:7334 mapped ::ffff:192.0.2.42
+            11:30:49.000 [fs] DE /data/user_de/0/com.mobiinfer.demo/files/secret.bin
+            11:30:49.100 [fs] Self /storage/self/primary/Download/report.pdf and SD /storage/1234-ABCD/Notes/todo.md
+        """.trimIndent()
+
+        val clean = DiagnosticReportBuilder.sanitizeDiagnosticText(raw)
+
+        // Timestamps and loopback/unspecified IPv6 must stay intact.
+        assertTrue("Must preserve HH:MM:SS.SSS timestamp", clean.contains("11:30:45.123"))
+        assertTrue("Must preserve HH:MM:SS.SSS timestamp", clean.contains("11:30:46.789"))
+        assertTrue("Must preserve HH:MM:SS.SSS timestamp", clean.contains("11:30:49.100"))
+        assertTrue("Must preserve ::1 loopback", clean.contains("[::1]:8080"))
+        assertTrue("Must preserve :: unspecified", clean.contains("bind=::"))
+
+        // Non-loopback IPv6 forms must be redacted cleanly.
+        assertFalse(clean.contains("fe80::1a2b"))
+        assertFalse(clean.contains("wlan0"))
+        assertFalse(clean.contains("2001:db8::42"))
+        assertFalse(clean.contains("fd12:3456::1"))
+        assertFalse(clean.contains("8a2e:0370:7334"))
+        assertFalse(clean.contains("192.0.2.42"))
+        assertTrue("Bracketed IPv6 keeps brackets and port", clean.contains("http://[<redacted-ip>]:8080/v1"))
+
+        // Android user_de, /storage/self/primary, and removable SD UUID paths must be redacted.
+        assertFalse(clean.contains("/data/user_de/0"))
+        assertFalse(clean.contains("/storage/self/primary"))
+        assertFalse(clean.contains("/storage/1234-ABCD"))
+
+        // Direct validator edge checks.
+        assertFalse(DiagnosticReportBuilder.isNonLoopbackIpv6("11:30:45"))
+        assertFalse(DiagnosticReportBuilder.isNonLoopbackIpv6("11:30:45.123"))
+        assertFalse(DiagnosticReportBuilder.isNonLoopbackIpv6("::1"))
+        assertFalse(DiagnosticReportBuilder.isNonLoopbackIpv6("::"))
+        assertFalse(DiagnosticReportBuilder.isNonLoopbackIpv6("0:0:0:0:0:0:0:1"))
+        assertTrue(DiagnosticReportBuilder.isNonLoopbackIpv6("2001:db8::42"))
+        assertTrue(DiagnosticReportBuilder.isNonLoopbackIpv6("fe80::1%wlan0"))
+        assertTrue(DiagnosticReportBuilder.isNonLoopbackIpv6("::ffff:192.0.2.42"))
+    }
 }

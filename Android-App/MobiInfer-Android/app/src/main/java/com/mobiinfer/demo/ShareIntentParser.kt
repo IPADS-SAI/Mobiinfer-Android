@@ -234,45 +234,62 @@ object ShareIntentParser {
                 val err = validateContentUri(uri.toString(), appPackageName)
                 if (err != null) return ShareResult.Rejected(err)
             }
-            val uriStrings = mutableListOf<String>()
-            val perItemMimes = mutableListOf<String?>()
-            val perItemNames = mutableListOf<String?>()
+            if (boundedUris.isEmpty()) {
+                return parseRawMultiple(
+                    action = snapshot.action,
+                    flags = snapshot.flags,
+                    alreadyConsumed = snapshot.alreadyConsumed,
+                    mimeType = snapshot.mimeType,
+                    streamUris = emptyList(),
+                    totalStreamCount = snapshot.totalStreamCount,
+                    sharedText = snapshot.sharedText,
+                    appPackageName = appPackageName
+                )
+            }
+            val normalizedBatchMime = normalizeMime(snapshot.mimeType)
+            val effectiveTotal = maxOf(snapshot.totalStreamCount, boundedUris.size)
+            val skipped = (effectiveTotal - 1).coerceAtLeast(0)
+            val (companion, companionTruncated) = sanitizeCompanionText(snapshot.sharedText)
+
+            // Lazily query provider metadata one item at a time and stop as soon as the
+            // first supported attachment is found so we avoid unnecessary IPC on skipped URIs.
             for (uri in boundedUris) {
-                uriStrings += uri.toString()
-                if (snapshot.needsProviderMetadataLookup) {
-                    val resolvedMime = try {
+                val itemMime = if (snapshot.needsProviderMetadataLookup) {
+                    val resolved = try {
                         resolveStreamMimeType?.invoke(uri)?.takeIf { it.isNotBlank() }
                     } catch (_: SecurityException) {
                         null
                     } catch (_: RuntimeException) {
                         null
                     }
-                    val resolvedName = try {
+                    normalizeMime(resolved).ifEmpty { normalizedBatchMime }
+                } else {
+                    normalizedBatchMime
+                }
+                val itemName = if (snapshot.needsProviderMetadataLookup &&
+                    (itemMime.isEmpty() || itemMime == "*/*" || itemMime == "application/octet-stream")
+                ) {
+                    try {
                         resolveDisplayName?.invoke(uri)
                     } catch (_: SecurityException) {
                         null
                     } catch (_: RuntimeException) {
                         null
                     }
-                    perItemMimes += resolvedMime
-                    perItemNames += resolvedName
                 } else {
-                    perItemMimes += null
-                    perItemNames += null
+                    null
                 }
+                val matched = classifySingleStream(
+                    streamUri = uri.toString(),
+                    normalizedMime = itemMime,
+                    streamDisplayName = itemName,
+                    skippedCount = skipped,
+                    companionText = companion,
+                    companionTextTruncated = companionTruncated
+                )
+                if (matched != null) return matched
             }
-            return parseRawMultiple(
-                action = snapshot.action,
-                flags = snapshot.flags,
-                alreadyConsumed = snapshot.alreadyConsumed,
-                mimeType = snapshot.mimeType,
-                streamUris = uriStrings,
-                totalStreamCount = snapshot.totalStreamCount,
-                streamMimeTypes = perItemMimes,
-                streamDisplayNames = perItemNames,
-                sharedText = snapshot.sharedText,
-                appPackageName = appPackageName
-            )
+            return ShareResult.Rejected(RejectionReason.UNSUPPORTED_TYPE)
         }
 
         val streamUri = snapshot.streamUri
